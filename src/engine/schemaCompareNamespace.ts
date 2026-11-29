@@ -38,8 +38,7 @@ export function compareNamespaceConflicts(source: SchemaComparisonSnapshot, targ
     const sameTable = relationNameEqual(source.target.table, target.target.table, target);
     if (sameServer === true && sameDatabase === true && sameTable !== true) add(row, '源外键名已被同一服务器同库的另一张源表占用，库级名称不能直接复制；请显式映射为新外键名并核验可用性');
     else if (sameDatabase !== false && (sameServer === undefined || sameServer && (sameDatabase === undefined || sameTable === undefined))) add(row, '无法证明两侧服务器或库级外键命名空间彼此独立；请重新比较并显式核验名称映射');
-    // 两表快照无法排除目标库其它表占名；不同服务器也不是名称可用性证明。
-    else add(row, '尚未核验目标库完整外键命名空间，不能确认该名称可用；请显式映射或重命名并核验，暂不生成外键新增');
+    else if (target.foreignKeyNamespaceComplete !== true) add(row, '尚未核验目标库完整外键命名空间，不能确认该名称可用；请缩小目录范围或显式映射后重试，暂不生成外键新增');
   }
   return conflicts;
 }

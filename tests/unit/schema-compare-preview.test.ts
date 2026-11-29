@@ -91,6 +91,15 @@ describe('结构比较的保守 SQL 审查稿', () => {
     const index = preview(a, b, ['i']); expect(index.statements.map(item => item.category)).toEqual(['indexes']);
     const result = preview(a, b); expect(result.statements).toEqual([]); expect(result.blocked.find(row => row.name === 'fk')?.reasons.join('')).toContain('完整外键命名空间');
   });
+  it('目标库完整外键名称目录确认无冲突后允许新增出向外键', () => {
+    const source = snapshot('`id` int, KEY `i` (`id`), CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)');
+    const target = snapshot('`id` int, KEY `i` (`id`)', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES'; target.foreignKeyNames = []; target.foreignKeyNamespaceComplete = true;
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'snapshot', expiresAt: new Date(Date.now() + 120000).toISOString() };
+    const result = buildSchemaComparePreview(source, target, report, [{ category: 'foreignKeys', name: 'fk' }]);
+    expect(result.blocked).toEqual([]); expect(result.statements).toHaveLength(1); expect(result.statements[0].sql).toContain('ADD CONSTRAINT `fk` FOREIGN KEY');
+    expect(schemaSynchronizationSql(target, report, result)).toContain('ADD CONSTRAINT `fk` FOREIGN KEY');
+  });
   it('定义比较识别FULLTEXT不会自动开放其ADD审查稿', () => {
     const result = preview(snapshot('`body` varchar(40),FULLTEXT KEY `ft` (`body`)'), snapshot('`body` varchar(40)', 'target'), ['ft']);
     expect(result.statements).toEqual([]); expect(result.blocked.find(item => item.name === 'ft')?.reasons.join('')).toContain('索引属性');

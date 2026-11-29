@@ -6,7 +6,7 @@ import { qualified } from './sql';
 import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 
-/** 仅用引擎已生成的变更，合并成一条 InnoDB 原子 ALTER；外键改动仍须人工审查。 */
+/** 仅用引擎已生成的变更，合并成一条 InnoDB 原子 ALTER；新增外键须经过目标库名称目录核验。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
   if (!preview.statements.length || preview.blocked.length || !target.namespace || !/^(?:8\.[04]\.|10\.11\.|11\.4\.)/.test(target.serverVersion)) return;
   const document = structureDocumentOf(target);
@@ -26,7 +26,8 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       if (notNull && !tokens.some(token => token.kind === 'word' && token.value.toUpperCase() === 'DEFAULT')) return;
     } else if (!(statement.category === 'columns' && row?.status === 'changed' &&
         row.changedProperties.every(property => property === 'default' || property === 'comment')) &&
-        !(statement.category === 'indexes' && row?.status === 'added')) return;
+        !(statement.category === 'indexes' && row?.status === 'added') &&
+        !(statement.category === 'foreignKeys' && row?.status === 'added')) return;
     return statement.sql.slice(prefix.length, -1);
   });
   if (clauses.some(clause => !clause)) return;
@@ -39,7 +40,9 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   const current = await readSchemaComparisonTarget(context, target.target);
   assertStructureDefinitionUnchanged(target, current);
-  if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
+  if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace) ||
+      JSON.stringify(current.foreignKeyNames) !== JSON.stringify(target.foreignKeyNames) ||
+      current.foreignKeyNamespaceComplete !== target.foreignKeyNamespaceComplete) throw Error('目标实例或名称规则已变化，未发送结构同步');
   check();
   const { rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting);
   const warningCount = Number.isSafeInteger(rows?.warningStatus) ? rows.warningStatus : null;

@@ -9,7 +9,7 @@ const createSql = 'CREATE TABLE `table.with``quote` (`id` int NOT NULL, PRIMARY 
 /** mysql2 回调协议的只读测试连接；真实 SQL 构造、回调终态和监听器清理由生产读取器承担。 */
 function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === 'mysql' ? '8.4.11' : '11.4.13-MariaDB') {
   const sent: string[] = [], controller = new AbortController();
-  const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
+  const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', namespaceRows: [] as { name: string }[], reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
   const connection = new EventEmitter();
   Object.assign(connection, { threadId: 42, query(sql: string, callback: (error: Error | null, rows?: unknown, fields?: unknown[]) => void) {
     sent.push(sql);
@@ -26,6 +26,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       else if (sql.startsWith('SHOW CREATE')) { state.reads++; rows = [{ 'Create Table': state.mutation && state.reads === 2 ? createSql.replace('int NOT', 'bigint NOT') : createSql }]; }
       else if (sql.includes('FROM information_schema.TABLES')) rows = [{ charset: 'utf8mb4', collation: 'utf8mb4_bin' }];
       else if (sql.includes('FROM information_schema.COLUMNS')) rows = [{ name: 'id', nullable: 'NO', extra: '', charset: null, collation: null }];
+      else if (sql.includes('FROM information_schema.REFERENTIAL_CONSTRAINTS')) rows = state.namespaceRows;
       else if (!sql.startsWith('SET SESSION show_gipk')) return callback(new Error(`测试遇到未预期 SQL：${sql}`));
       callback(null, rows, []);
     };
@@ -52,7 +53,7 @@ describe('比较专用结构读取', () => {
     const h = harness(dialect), result = await readSchemaComparisonTarget(h.context, target);
     expect(result.target).toEqual(target); expect(result.source).toBe(createSql); expect(h.state.reads).toBe(2); expect(h.state.commands).toBe(0);
     expect(result.originalMode).toBe('NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES'); expect(result.normalizedMode).toBe('ANSI_QUOTES');
-    expect(result.context.mode.ansiQuotes).toBe(true);
+    expect(result.context.mode.ansiQuotes).toBe(true); expect(result.foreignKeyNames).toEqual([]); expect(result.foreignKeyNamespaceComplete).toBe(true);
     expect(h.sent.filter(sql => sql.startsWith('SHOW CREATE'))).toEqual(Array(2).fill('SHOW CREATE TABLE `db.with``quote`.`table.with``quote`'));
     expect(h.sent.every(sql => /^(SELECT |SET SESSION |SET NAMES |SHOW CREATE TABLE )/.test(sql))).toBe(true);
     expect(h.sent.join('\n')).not.toMatch(/\b(?:ALTER|DROP|INSERT|DELETE|UPDATE|GRANT)\b/);
@@ -63,6 +64,11 @@ describe('比较专用结构读取', () => {
     const directorySql = h.sent.find(sql => sql.includes('FROM information_schema.COLUMNS'))!;
     expect(directorySql).toContain(Buffer.from(target.database).toString('hex')); expect(directorySql).toContain(Buffer.from(target.table).toString('hex'));
     expect(directorySql).not.toContain(`'${target.database}'`);
+  });
+  it('目标库外键目录超过有界预算时保留未完成标记，不放行名称可用性', async () => {
+    const h = harness(); h.state.namespaceRows = Array.from({ length: 4097 }, (_, index) => ({ name: 'fk' + index }));
+    const result = await readSchemaComparisonTarget(h.context, target);
+    expect(result.foreignKeyNamespaceComplete).toBe(false); expect(result.foreignKeyNames).toHaveLength(4097);
   });
   it('MySQL GIPK 开关不能证明开启则拒绝比较，不把隐藏主键报为相同', async () => {
     const h = harness(); h.state.showGipk = 0;

@@ -3,11 +3,15 @@ import { schemaCompareLimits, schemaCompareTargetSchema, type SchemaCompareTarge
 import { readStructureDefinition, assertStructureDefinitionUnchanged, structureTaskQuery, type StructureDefinitionRead, type StructureTaskContext } from './structureDefinition';
 
 import { structureDocumentOf } from './structureDefinition';
+import { stringLiteral } from './sql';
 
 export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   target: SchemaCompareTarget;
   /** 只留在引擎内：跨保存连接识别同一服务器，不能用连接编号或认证身份替代。 */
   namespace?: { serverIdentity: string; identifierCase: 0 | 1 | 2 };
+  /** 目标库级外键名称目录只用于证明新增名称可用，不把目录内容暴露给渲染层。 */
+  foreignKeyNames?: string[];
+  foreignKeyNamespaceComplete?: boolean;
 }
 
 /** 调用方必须提供私有结构短会话；所有 SET 仅规范该短会话，不能借用查询标签会话。 */
@@ -39,5 +43,9 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   if (!facts || ![0, 1, 2, '0', '1', '2'].includes(facts.identifierCase as number | string) || Number(facts.connectionId) !== context.managed.connection.threadId || typeof facts.hostname !== 'string' || !facts.hostname || !Number.isSafeInteger(Number(facts.port)) || Number(facts.port) < 1 || Number(facts.port) > 65535 || !Number.isSafeInteger(Number(facts.serverId)) || Number(facts.serverId) < 0 || read.context.dialect === 'mysql' && (typeof facts.uuid !== 'string' || !facts.uuid)) throw new Error('无法确认结构比较的服务器与命名空间身份');
   const serverIdentity = createHash('sha256').update(JSON.stringify(read.context.dialect === 'mysql' ? { dialect: 'mysql', uuid: facts.uuid } : { dialect: 'mariadb', hostname: facts.hostname, port: Number(facts.port), serverId: Number(facts.serverId) })).digest('hex');
   context.checkCancelled();
-  return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 } };
+  const namespaceRows = (await structureTaskQuery<{ name: string }[]>(context, `SELECT CONSTRAINT_NAME AS name FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ${stringLiteral(target.database, true)} ORDER BY BINARY CONSTRAINT_NAME LIMIT ${schemaCompareLimits.foreignKeyNamespace + 1}`)).rows;
+  const foreignKeyNames = namespaceRows.filter(row => typeof row.name === 'string' && row.name.length > 0).map(row => row.name);
+  const foreignKeyNamespaceComplete = namespaceRows.length <= schemaCompareLimits.foreignKeyNamespace;
+  context.checkCancelled();
+  return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyNames, foreignKeyNamespaceComplete };
 }
