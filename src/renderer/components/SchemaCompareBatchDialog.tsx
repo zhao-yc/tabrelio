@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
-import { schemaCompareScopeSchema, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferPreviewSchema, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage } from '../lib';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
-import type { SchemaCompareServices, SchemaCompareSides } from './SchemaCompareDialog';
+import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
 import { ErrorBox, Field, Modal } from './ui';
@@ -27,13 +27,14 @@ function stopBatch(work: Work, cancel: SchemaCompareServices['cancel']): void {
   });
 }
 
-export function SchemaCompareBatchDialog({ connections, services, initial, onClose, onSingle, renderPair, renderCreate }: {
+export function SchemaCompareBatchDialog({ connections, services, initial, onClose, onSingle, onRefresh, renderPair, renderCreate }: {
   connections: readonly { id: string; name: string; database?: string }[];
   services: SchemaCompareServices;
   initial: SchemaCompareSides;
   onClose(): void;
   onSingle(sides: SchemaCompareSides): void;
-  renderPair(sides: SchemaCompareSides, back: () => void, invalidate: () => void): ReactNode;
+  onRefresh?(connectionId: string): void;
+  renderPair(sides: SchemaCompareSides, back: () => void, invalidate: () => void, stage?: (plan: SchemaCompareStagedPlan) => boolean): ReactNode;
   renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: () => void): ReactNode;
 }) {
   const [{ source, target }, setSides] = useState(initial);
@@ -49,13 +50,20 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [creation, setCreation] = useState<MysqlDataTransferStructureSelection>();
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [staged, setStaged] = useState<SchemaCompareStagedPlan[]>([]);
+  const [applying, setApplying] = useState(false);
+  const [confirmation, setConfirmation] = useState('');
+  const [acknowledge, setAcknowledge] = useState(false);
+  const [receipt, setReceipt] = useState<SchemaCompareBatchApplyResult>();
   const alive = useRef(true);
   const active = useRef<Work | null>(null);
   const directoryOwner = useRef<object | null>(null);
+  const stagedRef = useRef<SchemaCompareStagedPlan[]>([]);
+  const writeOwner = useRef<object | null>(null);
   const sourceScope = schemaCompareScopeSchema.safeParse({ connectionId: source.connectionId, database: source.database });
   const targetScope = schemaCompareScopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
   const sameScope = sameCompareScope(source, target);
-  const busy = loading || running;
+  const busy = loading || running || applying;
 
   useEffect(() => {
     alive.current = true;
@@ -63,15 +71,18 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       alive.current = false;
       directoryOwner.current = null;
       if (active.current) stopBatch(active.current, services.cancel);
+      for (const item of stagedRef.current) void services.release(item.snapshotId).catch(() => undefined);
+      stagedRef.current = [];
     };
   }, [services]);
 
   function resetCatalogue() {
     setCatalogue(undefined); setPairs([]); setResults(new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
+    setReceipt(undefined); discardStages();
   }
 
   function changeScope(side: keyof SchemaCompareSides, value: SchemaCompareTarget) {
-    if (active.current || directoryOwner.current) return;
+    if (active.current || directoryOwner.current || writeOwner.current) return;
     resetCatalogue();
     setSides(previous => ({ ...previous, [side]: value }));
   }
@@ -80,10 +91,10 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     const readNames = services.catalogue;
     const read = services.objectCatalogue ?? (readNames && (async (scope: SchemaCompareScope) =>
       [...new Set(await readNames(scope))].map(name => ({ name, innoDB: true }))));
-    if (!read || active.current || directoryOwner.current || !sourceScope.success || !targetScope.success) return;
+    if (!read || active.current || directoryOwner.current || writeOwner.current || !sourceScope.success || !targetScope.success) return;
     const owner = {};
     directoryOwner.current = owner;
-    setLoading(true); setCatalogue(undefined); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError('');
+    setLoading(true); setCatalogue(undefined); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError(''); discardStages();
     try {
       const left = await read(sourceScope.data);
       if (directoryOwner.current !== owner) return;
@@ -112,7 +123,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const endpoints = (pair: ComparePair): SchemaCompareSides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
 
   function append(additions: ComparePair[]) {
-    if (active.current || directoryOwner.current) return;
+    if (active.current || directoryOwner.current || writeOwner.current) return;
     if (!additions.length) { setNotice(text.noMatches); return; }
     if (pairs.length + additions.length > batchPairLimit) { setNotice(text.limit(batchPairLimit)); return; }
     setPairs([...pairs, ...additions]); setDraft(emptyPair); setNotice('');
@@ -120,7 +131,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 
   /** 串行复用正式比较。每对只保留计数，在派发下一对前释放原始快照。 */
   async function run() {
-    if (active.current || directoryOwner.current || !catalogue || !pairs.length) return;
+    if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !pairs.length || stagedRef.current.length >= schemaCompareLimits.snapshots) return;
     const work: Work = { stopped: false };
     active.current = work;
     let cleanupError = '';
@@ -165,7 +176,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   function remove(pair: ComparePair) {
-    if (active.current || directoryOwner.current) return;
+    if (active.current || directoryOwner.current || writeOwner.current) return;
+    discardStages(item => item.target.table === pair.target);
     setPairs(previous => previous.filter(item => item !== pair));
     setResults(previous => { const next = new Map(previous); next.delete(pair); return next; });
     setNotice('');
@@ -181,7 +193,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 
   /** 复用传输的严格输入门槛。实际同名检查和建表依据仍由原引擎生成。 */
   function createMissingTables(tables: string[]) {
-    if (active.current || directoryOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
+    if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
       source: sourceScope.data, target: targetScope.data, tables, content: 'schema', taskId: crypto.randomUUID(),
     });
@@ -189,16 +201,67 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables });
   }
 
+  function updateStages(items: SchemaCompareStagedPlan[]) {
+    stagedRef.current = items; setStaged(items); setConfirmation(''); setAcknowledge(false);
+  }
+
+  function discardStages(remove = (_item: SchemaCompareStagedPlan) => true) {
+    const retained: SchemaCompareStagedPlan[] = [];
+    for (const item of stagedRef.current) {
+      if (remove(item)) void services.release(item.snapshotId).catch(() => undefined);
+      else retained.push(item);
+    }
+    updateStages(retained);
+  }
+
+  /** 快照与已选择的表对绑定，暂存后不能继续在单表窗口改同一份计划。 */
+  function stage(pair: ComparePair, plan: SchemaCompareStagedPlan): boolean {
+    const expected = endpoints(pair).target;
+    const plans = stagedRef.current;
+    if (!alive.current || writeOwner.current || plans.length >= schemaCompareLimits.snapshots ||
+        plans.some(item => item.target.table.toLowerCase() === expected.table.toLowerCase()) ||
+        plan.target.connectionId !== expected.connectionId || plan.target.database !== expected.database || plan.target.table !== expected.table) return false;
+    updateStages([...plans, plan]);
+    setError(''); setReceipt(undefined);
+    return true;
+  }
+
+  async function synchronizeBatch() {
+    const apply = services.applyBatch, plans = stagedRef.current;
+    if (!apply || active.current || directoryOwner.current || writeOwner.current || !targetScope.success) return;
+    const parsed = schemaCompareBatchApplySchema.safeParse({ taskId: crypto.randomUUID(), target: targetScope.data, confirmation, acknowledge,
+      plans: plans.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
+    if (!parsed.success) return;
+    if (plans.some(plan => Date.parse(plan.expiresAt) <= Date.now())) { setError(text.batchExpired); return; }
+    writeOwner.current = {};
+    updateStages([]); setApplying(true); setError(''); setNotice(''); setReceipt(undefined);
+    const affected = new Set(plans.map(plan => plan.target.table));
+    try {
+      const result = await apply(parsed.data);
+      if (alive.current) setReceipt(result);
+    } catch (reason) {
+      if (alive.current) setError(text.batchUnconfirmed + ' ' + errorMessage(reason));
+    } finally {
+      await Promise.allSettled(plans.map(item => services.release(item.snapshotId)));
+      writeOwner.current = null;
+      if (alive.current) {
+        setResults(previous => new Map([...previous, ...pairs.filter(pair => affected.has(pair.target)).map(pair => [pair, { stale: true }] as const)]));
+        setApplying(false);
+        onRefresh?.(target.connectionId);
+      }
+    }
+  }
+
   if (creation) return renderCreate(creation, () => setCreation(undefined), () => {
     setCatalogue(undefined); setResults(new Map()); setDraft(emptyPair);
-    setNotice(text.reloadAfterCreate);
+    discardStages(); setNotice(text.reloadAfterCreate);
   });
 
   if (inspection) return renderPair(endpoints(inspection), () => setInspection(undefined), () => {
     setResults(previous => new Map(previous).set(inspection, { stale: true }));
-  });
+  }, services.applyBatch ? plan => stage(inspection, plan) : undefined);
 
-  const close = () => { if (!active.current && !directoryOwner.current) onClose(); };
+  const close = () => { if (!active.current && !directoryOwner.current && !writeOwner.current) onClose(); };
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content schema-compare-content">
       <p>{text.scope}</p>
@@ -223,25 +286,43 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           <button type="button" disabled={!canAdd} onClick={() => { if (canAdd) append([draft]); }}>{text.add}</button>
         </fieldset>
       </>}
-      <div role="status">{stopping ? text.stopping : running ? text.progress(results.size, pairs.length) : notice}</div>
+      <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : running ? text.progress(results.size, pairs.length) : notice}</div>
       {!!pairs.length && <div className="schema-compare-results">
         <table aria-label={text.title}>
           <thead><tr><th>{singleText.source}</th><th>{singleText.target}</th><th>{text.summary}</th><th></th></tr></thead>
           <tbody>{pairs.map(pair => <tr key={pair.source}>
-            <td>{pair.source}</td><td>{pair.target}</td><td>{summarize(results.get(pair))}</td>
+            <td>{pair.source}</td><td>{pair.target}</td><td>{staged.some(item => item.target.table === pair.target) ? text.staged : summarize(results.get(pair))}</td>
             <td><div className="schema-compare-pair-actions">
-              <button disabled={busy || !catalogue} onClick={() => { if (!active.current && !directoryOwner.current && catalogue) setInspection(pair); }}>{text.inspect}</button>
+              <button disabled={busy || !catalogue || staged.length >= schemaCompareLimits.snapshots || staged.some(item => item.target.table === pair.target)}
+                onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current && catalogue) setInspection(pair); }}>{text.inspect}</button>
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button>
             </div></td>
           </tr>)}</tbody>
         </table>
       </div>}
+      {!!staged.length && <fieldset className="schema-compare-preview" disabled={busy}>
+        <legend>{text.batchTitle}</legend>
+        <p>{text.batchReady(target.database)} {staged.length === 1 ? text.batchMinimum : text.batchLimit(schemaCompareLimits.snapshots)}</p>
+        <ol>{staged.map(item => <li key={item.snapshotId}>
+          <details open><summary>{item.target.database}.{item.target.table}</summary><pre>{item.sql}</pre></details>
+          {item.destructive && <p className="warning-text">{singleText.syncDropForeignKeyRisk}</p>}
+          <button onClick={() => discardStages(plan => plan === item)}>{text.removePlan}</button>
+        </li>)}</ol>
+        <Field label={text.batchConfirm}><input type="text" aria-label={text.batchConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
+        <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.batchRisk}</label>
+        <button className="primary" disabled={staged.length < 2 || !acknowledge || confirmation !== target.database} onClick={() => void synchronizeBatch()}>{text.batchApply}</button>
+      </fieldset>}
+      {receipt && <section aria-label={text.batchReceipt} role="region">
+        <p>{receipt.status === 'verified' ? text.batchDone : text.batchIncomplete}</p>
+        {receipt.message && <p>{receipt.message}</p>}
+        <ul>{receipt.tables.map(item => <li key={item.target.table}>{item.target.database}.{item.target.table} · {text[item.status]}{item.message && ' · ' + item.message}</li>)}</ul>
+      </section>}
     </div>
     <footer className="modal-footer">
-      <button className="primary" disabled={busy || !catalogue || !pairs.length} onClick={() => void run()}>{text.run}</button>
+      <button className="primary" disabled={busy || !catalogue || !pairs.length || staged.length >= schemaCompareLimits.snapshots} onClick={() => void run()}>{text.run}</button>
       <button disabled={!running || stopping} onClick={stop}>{text.stop}</button>
       <span className="grow"/>
-      <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current) onSingle({ source, target }); }}>{text.single}</button>
+      <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current) onSingle({ source, target }); }}>{text.single}</button>
       <button disabled={busy} onClick={close}>{singleText.close}</button>
     </footer>
   </Modal>;

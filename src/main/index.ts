@@ -2319,7 +2319,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     if (shuttingDown) throw Error('客户端正在退出，不能开始数据传输');
     connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId);
   }
-  const requestConnectionId = sqlitePreview?.target.connectionId ?? sqliteApplySource?.target.connectionId ?? structureToken?.connectionId ?? input.connectionId ?? sessions.get(input.sessionId)?.connectionId ?? (command.startsWith('connections.') ? input.id : undefined);
+  const requestConnectionId = sqlitePreview?.target.connectionId ?? sqliteApplySource?.target.connectionId ?? structureToken?.connectionId ?? input.connectionId ??
+    (command === 'schema.compareBatchApply' ? input.target.connectionId : undefined) ?? sessions.get(input.sessionId)?.connectionId ?? (command.startsWith('connections.') ? input.id : undefined);
   // 切库只绑定Main已登记的原会话，不能借缺失会话或客户端连接字段走新连接。
   const databaseSwitchSession = command === 'query.databaseSwitch' ? sessions.get(input.sessionId) : undefined;
   if (command === 'query.databaseSwitch') {

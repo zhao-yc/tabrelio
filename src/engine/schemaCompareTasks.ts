@@ -1,17 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import type { TaskEvent } from '../shared/contracts';
-import { schemaCompareApplySchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
+import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
-import { applySchemaSynchronization, schemaSynchronizationSql } from './schemaCompareApply';
-import { structureDocumentOf, type StructureTaskContext } from './structureDefinition';
+import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from './schemaCompareApply';
+import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 
 interface Host {
   read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[]): Promise<SchemaComparisonSnapshot>;
   cancel(taskId: string): Promise<void>;
   write?<T>(target: SchemaCompareTarget, taskId: string, action: (context: StructureTaskContext) => Promise<T>, submitted: () => boolean): Promise<T>;
+  writeBatch?(targets: SchemaCompareTarget[], taskId: string, action: (context: StructureTaskContext) => Promise<void>, submitted: () => boolean): Promise<void>;
 }
 interface Work { input: SchemaCompareInput; childId?: string; cancelled: boolean; cancellation?: Promise<void>; done: Promise<void>; }
 interface Snapshot {
@@ -23,6 +24,7 @@ interface Snapshot {
 export class SchemaCompareTasks {
   private readonly active = new Map<string, Work>();
   private readonly snapshots = new Map<string, Snapshot>();
+  private batchBytes = 0;
   constructor(private readonly host: Host, private readonly emit: (event: TaskEvent) => void, private readonly now = Date.now) {}
   /** 公共编号在全部私有读取及关闭完成之前始终保持占用。 */
   has(taskId: string): boolean { return this.active.has(taskId); }
@@ -52,7 +54,7 @@ export class SchemaCompareTasks {
       const target = await read(input.target, foreignKeyCandidates); check();
       const report: SchemaCompareResult = { ...compareSchemaSnapshots(source, target), snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString() };
       const bytes = Buffer.byteLength(JSON.stringify({ source, target, report }));
-      if (Buffer.byteLength(JSON.stringify(report)) > schemaCompareLimits.reportBytes || [...this.snapshots.values()].reduce((sum, item) => sum + item.bytes, bytes) > schemaCompareLimits.cacheBytes || this.snapshots.size >= schemaCompareLimits.snapshots) throw new Error('结构比较结果超过内存预算，请缩小表结构');
+      if (Buffer.byteLength(JSON.stringify(report)) > schemaCompareLimits.reportBytes || [...this.snapshots.values()].reduce((sum, item) => sum + item.bytes, this.batchBytes + bytes) > schemaCompareLimits.cacheBytes || this.snapshots.size >= schemaCompareLimits.snapshots) throw new Error('结构比较结果超过内存预算，请缩小表结构');
       this.snapshots.set(report.snapshotId, { source, target, report, revision, bytes, owner });
       this.emit({ taskId: input.taskId, status: 'completed', progress: 100, message: '只读结构比较完成，尚未同步' });
       return report;
@@ -98,6 +100,74 @@ export class SchemaCompareTasks {
       if (submitted) throw Error('已发送结构同步，执行或资源收尾未确认。请重新比较实际结构，避免重复执行。');
       throw error;
     }
+  }
+  /** 同库批量同步先同步消费所有令牌，再用占有全部目标的连接预检；逐表提交，未确认即停止。 */
+  async applyBatch(input: unknown, revision: number, owner: string): Promise<SchemaCompareBatchApplyResult> {
+    const checked = schemaCompareBatchApplySchema.parse(input);
+    this.prune();
+    if (!owner || !this.host.writeBatch) throw Error('批量结构同步不可用');
+    if (this.batchBytes) throw Error('已有批量结构同步正在执行');
+    const entries = checked.plans.map(item => {
+      const snapshot = this.snapshots.get(item.snapshotId), plan = snapshot?.plan;
+      if (!snapshot || !plan || plan.id !== item.previewId || snapshot.owner !== owner || snapshot.revision !== revision ||
+          snapshot.target.target.connectionId !== checked.target.connectionId || snapshot.target.target.database !== checked.target.database)
+        throw Error('有同步预览已失效或不属于确认的目标库，请重新比较');
+      return { snapshot, plan };
+    });
+    const targets = entries.map(({ snapshot }) => snapshot.target.target);
+    if (new Set(targets.map(target => target.table.toLowerCase())).size !== targets.length) throw Error('批量结构同步含同名目标表');
+    const first = entries[0].snapshot.target;
+    if (entries.some(({ snapshot: { target } }) => target.originalMode !== first.originalMode || target.normalizedMode !== first.normalizedMode ||
+        JSON.stringify(target.namespace) !== JSON.stringify(first.namespace))) throw Error('批量预览的目标实例或 SQL 模式不同，请重新比较');
+    const newKeys = entries.flatMap(({ plan }) => plan.preview.statements.filter(item => item.category === 'foreignKeys' && !item.destructive).map(item => item.name.toLowerCase()));
+    if (new Set(newKeys).size !== newKeys.length) throw Error('批量预览中的新增外键名称冲突，请调整后重试');
+    const result: SchemaCompareBatchApplyResult = { status: 'incomplete',
+      tables: targets.map(target => ({ target, status: 'not-sent', changed: 0, warningCount: null })) };
+    const expires = Math.min(...entries.map(({ snapshot }) => Date.parse(snapshot.report.expiresAt)));
+    const check = () => { if (expires <= this.now()) throw Error('批量预览已过期，已停止后续 ALTER'); };
+    let current: number | undefined, submitted = false;
+    // 消费后执行闭包仍持有原定义，继续计入结构比较的全局内存预算。
+    this.batchBytes = entries.reduce((sum, { snapshot }) => sum + snapshot.bytes, 0);
+    for (const item of checked.plans) this.snapshots.delete(item.snapshotId);
+    try {
+      this.emit({ taskId: checked.taskId, status: 'running', progress: 0, message: '复核全部目标表' });
+      await this.host.writeBatch(targets, checked.taskId, async context => {
+        await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+        for (const [index, { snapshot, plan }] of entries.entries()) {
+          current = index;
+          check();
+          // 首次读取会规范执行连接的 SQL 模式，后续比较应核对这个已确认的模式。
+          const target = index ? { ...snapshot.target, originalMode: first.normalizedMode } : snapshot.target;
+          await checkSchemaSynchronizationTarget(context, target, plan.preview);
+        }
+        for (const [index, { snapshot, plan }] of entries.entries()) {
+          current = index;
+          submitted = false;
+          check();
+          const target = { ...snapshot.target, originalMode: first.normalizedMode };
+          const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => { submitted = true; }, check);
+          result.tables[index] = receipt;
+          submitted = false;
+          if (receipt.status !== 'verified') { result.message = '有表的执行结果需重新核对，已停止后续 ALTER。'; return; }
+        }
+        current = undefined;
+      }, () => submitted);
+      if (result.tables.every(table => table.status === 'verified')) result.status = 'verified';
+    } catch (reason) {
+      const table = current === undefined ? undefined : result.tables[current];
+      if (submitted && table) {
+        table.status = 'unverified';
+        result.message = '有 ALTER 已发送但结果未确认。请重新比较，避免重复执行。';
+      } else if (table?.status === 'not-sent') {
+        table.message = reason instanceof Error ? reason.message : String(reason);
+        result.message = '已停止后续 ALTER，请查看表级回执。';
+      } else {
+        result.message = reason instanceof Error ? reason.message : String(reason);
+      }
+    } finally { this.batchBytes = 0; }
+    this.emit({ taskId: checked.taskId, status: result.status === 'verified' ? 'completed' : 'failed', progress: 100,
+      message: result.status === 'verified' ? '批量结构同步已回读验证' : '批量结构同步未全部核验，请查看逐表回执' });
+    return result;
   }
   /** 只撤销比较自己的内存快照，不释放其它结构编辑器的能力。 */
   release(snapshotId: string, owner?: string): void { if (this.snapshots.get(snapshotId)?.owner === owner) this.snapshots.delete(snapshotId); }

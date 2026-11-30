@@ -13,6 +13,7 @@ const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
 test('跨实例传输多表并对另一个目标表应用选中结构差异', async ({}, info) => {
+  test.setTimeout(75000);
   const database = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const sourcePort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), targetPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
@@ -31,9 +32,15 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await source.query('INSERT INTO catalogue_missing VALUES (1)');
       await source.query('CREATE TABLE catalogue_late (id INT PRIMARY KEY) ENGINE=InnoDB');
       await source.query('CREATE TABLE catalogue_blocked (id INT PRIMARY KEY) ENGINE=InnoDB');
+      for (const table of ['batch_alpha', 'batch_beta'])
+        await source.query('CREATE TABLE ' + table + ' (id INT PRIMARY KEY, added INT DEFAULT 17) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
+    for (const table of ['batch_alpha', 'batch_beta']) {
+      await observer.query('CREATE TABLE ' + table + ' (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await observer.query('INSERT INTO ' + table + ' VALUES (1)');
+    }
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -206,6 +213,45 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await expect(catalogue.getByRole('checkbox', { name: 'catalogue_missing' })).toHaveCount(0);
     expect(await syncRow.count()).toBe(1);
     expect(await transferRow.count()).toBe(1);
+
+    await filter.fill('batch_');
+    await batch.getByRole('button', { name: batchText.pairSame, exact: true }).click();
+    const stageBatch = async () => {
+      for (const table of ['batch_alpha', 'batch_beta']) {
+        await batch.getByRole('row').filter({ hasText: table }).getByRole('button', { name: batchText.inspect, exact: true }).click();
+        await compare.click();
+        await comparison.getByRole('checkbox', { name: '选择 字段 added', exact: true }).check();
+        await preview.click();
+        await comparison.getByRole('button', { name: batchText.stage, exact: true }).click();
+      }
+    };
+    const applyBatch = batch.getByRole('button', { name: batchText.batchApply, exact: true });
+    const confirmBatch = async () => {
+      const confirmation = batch.getByRole('textbox', { name: batchText.batchConfirm, exact: true });
+      await batch.getByRole('checkbox', { name: batchText.batchRisk, exact: true }).check();
+      await confirmation.fill(database + '_wrong');
+      await expect(applyBatch).toBeDisabled();
+      await confirmation.fill(database);
+    };
+    const batchReceipt = batch.getByRole('region', { name: batchText.batchReceipt });
+    await stageBatch();
+    await expect(batch.getByText(`ALTER TABLE \`${database}\`.\`batch_alpha\` ADD COLUMN \`added\``, { exact: false })).toBeVisible();
+    await batch.getByRole('group', { name: batchText.batchTitle }).screenshot({ path: info.outputPath('批量结构同步清单.png') });
+    await confirmBatch();
+    await observer.query("ALTER TABLE batch_beta COMMENT = '预览后变更'");
+    await applyBatch.click();
+    await expect(batchReceipt).toContainText(batchText.batchIncomplete);
+    await expect(batchReceipt).toContainText(`${database}.batch_beta · ${batchText['not-sent']}`);
+    await expect(batchReceipt).toContainText('表定义已变化');
+    expect((await observer.query("SHOW COLUMNS FROM batch_alpha LIKE 'added'"))[0]).toEqual([]);
+    await observer.query("ALTER TABLE batch_beta COMMENT = ''");
+    await stageBatch();
+    await confirmBatch();
+    await applyBatch.click();
+    await expect(batchReceipt).toContainText(batchText.batchDone);
+    for (const table of ['batch_alpha', 'batch_beta'])
+      expect((await observer.query('SELECT id, added FROM ' + table))[0]).toEqual([{ id: 1, added: 17 }]);
+    await batchReceipt.screenshot({ path: info.outputPath('批量结构同步回执.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -15,6 +15,7 @@ export interface SchemaCompareServices {
   cancel(taskId: string): Promise<unknown>;
   preview(input: SchemaComparePreviewInput): Promise<SchemaComparePreview>;
   apply?(input: SchemaCompareApplyInput): Promise<SchemaCompareApplyResult>;
+  applyBatch?(input: SchemaCompareBatchApplyInput): Promise<SchemaCompareBatchApplyResult>;
   release(snapshotId: string): Promise<unknown>;
   save(sql: string): Promise<boolean>;
 }
@@ -22,12 +23,16 @@ export interface SchemaCompareDialogProps {
   connections: readonly { id: string; name: string; database?: string }[]; services: SchemaCompareServices;
   initialSource?: SchemaCompareTarget; initialTarget?: SchemaCompareTarget; fixedPair?: boolean; closeLabel?: string;
   onClose(): void; onRefresh?(connectionId: string): void; onBatch?(sides: SchemaCompareSides): void;
+  onStage?(plan: SchemaCompareStagedPlan): boolean;
 }
 export interface SchemaCompareSides { source: SchemaCompareTarget; target: SchemaCompareTarget; }
+export interface SchemaCompareStagedPlan {
+  snapshotId: string; previewId: string; target: SchemaCompareTarget; sql: string; expiresAt: string; destructive: boolean;
+}
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
 interface AcceptedSelection { report: SchemaCompareResult; ids: string[]; revision: number; }
 /** 通过注入服务接线，渲染侧只提交连接引用和表名，不能持有凭据或自行借用查询会话。 */
-export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, fixedPair, closeLabel = text.close }: SchemaCompareDialogProps) {
+export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, closeLabel = text.close }: SchemaCompareDialogProps) {
   const fallback = { connectionId: '', database: '', table: '' };
   const [source, setSource] = useState<SchemaCompareTarget>(initialSource ?? fallback), [target, setTarget] = useState<SchemaCompareTarget>(initialTarget ?? fallback);
   const [report, setReport] = useState<SchemaCompareResult | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false);
@@ -148,6 +153,19 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     previewWork.current = operation;
     void operation.finally(() => { if (previewWork.current === operation) previewWork.current = null; });
   }
+  /** 单表窗口把已核准的快照交给批次，再关闭；关闭清理不能同时撤销该快照。 */
+  function stage(): void {
+    const draft = acceptedPreview.current, plan = draft?.value.synchronization;
+    if (!onStage || !draft || !plan || !report || draft.selection !== acceptedSelection.current ||
+        draft.selection.report !== report || snapshot.current !== report.snapshotId || selectionBlocked.current ||
+        !alive.current || currentEpoch.current !== epoch || closeRequested.current) return;
+    if (!onStage({ snapshotId: report.snapshotId, previewId: plan.previewId, target: draft.value.target, sql: plan.sql,
+        expiresAt: draft.value.expiresAt, destructive: draft.value.statements.some(statement => statement.destructive) })) return;
+    snapshot.current = null;
+    acceptedSelection.current = null; acceptedPreview.current = null;
+    closeRequested.current = true;
+    onClose();
+  }
   const endpointsDisabled = busy || closing || previewBusy;
   const endpointName = (value: SchemaCompareTarget) => `${connections.find(connection => connection.id === value.connectionId)?.name ?? value.connectionId} · ${JSON.stringify(value.database)}.${JSON.stringify(value.table)}`;
   return <Modal title={text.title} wide onClose={() => void close()}><div className="modal-content schema-compare-content">
@@ -182,6 +200,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>
         <label><input type="checkbox" aria-label={text.syncRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.syncRisk}</label>
         <button onClick={synchronize} disabled={!acknowledge || confirmation !== preview.target.database + '.' + preview.target.table}>{text.sync}</button>
+        {onStage && <button onClick={stage}>{batchText.stage}</button>}
       </fieldset>}
       <details className="schema-compare-limits"><summary>{text.limits}</summary><ul>{report.ignored.map(reason => <li key={reason}>{reason}</li>)}</ul><details><summary>{text.rawTail}</summary>{report.ignoredFragments.map(fragment => <div key={fragment.side}><strong>{fragment.side === 'source' ? text.source : text.target}</strong><pre>{fragment.rawSql}</pre></div>)}</details></details></>}
   </div><footer className="modal-footer"><button className="primary" disabled={busy || closing || previewBusy} onClick={compare}>{text.start}</button><button disabled={!busy || closing} onClick={() => void cancel().catch(reason => setError(reason instanceof Error ? reason.message : text.failed))}>{text.cancel}</button><button disabled={!report || !selected.length || selected.length > 100 || busy || closing || previewBusy} onClick={generatePreview}>{text.preview}</button><button disabled={!preview?.statements.length || busy || closing || previewBusy} onClick={() => void savePreview()}>{text.save}</button><span className="grow"/><button disabled={closing} onClick={() => void close()}>{closeLabel}</button></footer></Modal>;

@@ -5,6 +5,7 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { persistedTaskMessage } from '../../src/main/taskPrivacy';
 import type { TaskEvent } from '../../src/shared/contracts';
+import { schemaCompareBatchApplySchema } from '../../src/shared/schemaCompare';
 
 /** 运行生产 dispatch 原文，只替换存储、配置锁及数据库进程边界。 */
 function harness() {
@@ -41,5 +42,20 @@ describe('结构比较主进程可信双连接接线', () => {
   });
   it('任何阶段都只持久化固定只读概要，错误和默认值不落盘', () => {
     for (const status of ['running', 'completed', 'failed', 'cancelled'] as const) expect(persistedTaskMessage('schema.compare', { taskId: 't', status, progress: 0, message: "DEFAULT '秘密' COMMENT '敏感'" })).toBe('结构比较仅供只读审查，尚未同步；原定义、默认值、注释和错误原文未保存。');
+  });
+  it('批量确认只收目标和令牌，并在主进程连接锁前拒绝配置变更', async () => {
+    const plans = [
+      { snapshotId: '00000000-0000-4000-8000-000000000001', previewId: '00000000-0000-4000-8000-000000000002' },
+      { snapshotId: '00000000-0000-4000-8000-000000000003', previewId: '00000000-0000-4000-8000-000000000004' },
+    ];
+    const batch = { taskId: 'batch', target: { connectionId: 'target', database: 'db' }, plans, confirmation: 'db', acknowledge: true };
+    expect(schemaCompareBatchApplySchema.safeParse(batch).success).toBe(true);
+    expect(schemaCompareBatchApplySchema.safeParse({ ...batch, plans: [plans[0], plans[0]] }).success).toBe(false);
+    expect(schemaCompareBatchApplySchema.safeParse({ ...batch, plans: [{ ...plans[0], sql: 'ALTER TABLE injected' }, plans[1]] }).success).toBe(false);
+    const h = harness();
+    h.blocked.add('target');
+    await expect(h.dispatch('schema.compareBatchApply', batch)).rejects.toThrow('配置正在保存');
+    expect(h.request).not.toHaveBeenCalled();
+    expect(persistedTaskMessage('schema.compareBatchApply', { taskId: 'batch', status: 'failed', progress: 100, message: 'DEFAULT 私有值' })).not.toContain('私有值');
   });
 });

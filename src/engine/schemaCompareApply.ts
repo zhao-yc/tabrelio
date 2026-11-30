@@ -41,10 +41,8 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
   return prefix + [...clauses, ...options].join(',\n  ') + ';';
 }
 
-/** 用执行连接复核完整目标定义，提交后从同一服务器回读所选结构。 */
-export async function applySchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
-  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
-  await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+/** 使用执行连接复核完整定义和名称目录，所有检查完成前不能提交 ALTER。 */
+export async function checkSchemaSynchronizationTarget(context: StructureTaskContext, target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
   const current = await readSchemaComparisonTarget(context, target.target);
   assertStructureDefinitionUnchanged(target, current);
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
@@ -52,6 +50,15 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   if (addedKeys.length) {
     const availability = await readSchemaForeignKeyAvailability(context, target.target.database, addedKeys);
     if (addedKeys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送结构同步');
+  }
+}
+
+/** 用执行连接复核完整目标定义，提交后从同一服务器回读所选结构。 */
+export async function applySchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
+  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
+  await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+  await checkSchemaSynchronizationTarget(context, target, preview);
+  if (preview.statements.some(statement => statement.category === 'foreignKeys' && !statement.destructive)) {
     // 只调整独立执行连接，确保服务器检查父键和目标表已有记录。
     await structureTaskQuery(context, 'SET SESSION foreign_key_checks = 1');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');

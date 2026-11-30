@@ -285,6 +285,9 @@ export class Engine {
       write: (target, taskId, action, submitted) => this.withIndependentTask(target.connectionId, taskId,
         (managed, control) => action({ managed, ...control }), undefined, '执行结构同步', 'no-default-database',
         () => ({}), false, undefined, { target, commitProtected: submitted }),
+      writeBatch: (targets, taskId, action, submitted) => this.withIndependentTask(targets[0].connectionId, taskId,
+        (managed, control) => action({ managed, ...control }), undefined, '批量结构同步', 'no-default-database',
+        undefined, true, undefined, { targets, commitProtected: submitted }),
     }, emit);
     this.columnPatches = new TableColumnPatchTasks({ run: (connectionId, taskId, action, options) => this.withIndependentTask(connectionId, taskId, (managed, control) => action({ managed, ...control }), { label: options.label, purpose: 'columns', progress: options.columnPatch, executionTarget: options.executionTarget }) }, undefined, this.structureCache);
     this.indexPatches = new TableIndexPatchTasks({ run: (connectionId, taskId, action, options) => this.withIndependentTask(connectionId, taskId, (managed, control) => action({ managed, ...control }), options) }, undefined, this.structureCache);
@@ -590,6 +593,11 @@ export class Engine {
       case 'schema.compareApply': {
         const { connectionRevision, owner, ...request } = input;
         return this.schemaComparisons.apply(request, connectionRevision, owner);
+      }
+      case 'schema.compareBatchApply': {
+        const { connectionRevision, owner, ...request } = input;
+        if (this.taskIdInUse(input.taskId)) throw new Error('任务编号已使用');
+        return this.schemaComparisons.applyBatch(request, connectionRevision, owner);
       }
       case 'connections.close': {
         if (this.disconnecting.has(input.id)) throw Error('该连接正在断开，请等待本次资源回收完成');

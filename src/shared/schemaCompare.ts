@@ -23,6 +23,18 @@ export type SchemaCompareApplyInput = z.infer<typeof schemaCompareApplySchema>;
 export interface SchemaCompareApplyResult {
   status: 'verified' | 'unverified'; target: SchemaCompareTarget; changed: number; warningCount: number | null;
 }
+export const schemaCompareBatchApplySchema = z.object({
+  taskId: z.string().min(1).max(200),
+  target: schemaCompareScopeSchema,
+  plans: z.array(schemaCompareApplySchema.pick({ snapshotId: true, previewId: true })).min(2).max(schemaCompareLimits.snapshots),
+  confirmation: name, acknowledge: z.literal(true),
+}).strict().refine(input => input.confirmation === input.target.database && new Set(input.plans.map(plan => plan.snapshotId)).size === input.plans.length);
+export type SchemaCompareBatchApplyInput = z.infer<typeof schemaCompareBatchApplySchema>;
+export interface SchemaCompareBatchApplyResult {
+  status: 'verified' | 'incomplete';
+  tables: (Omit<SchemaCompareApplyResult, 'status'> & { status: SchemaCompareApplyResult['status'] | 'not-sent'; message?: string })[];
+  message?: string;
+}
 export type SchemaComparePreviewInput = z.infer<typeof schemaComparePreviewSchema>;
 export interface SchemaCompareResult extends SchemaCompareReport { snapshotId: string; expiresAt: string; }
 export interface SchemaComparePreview {

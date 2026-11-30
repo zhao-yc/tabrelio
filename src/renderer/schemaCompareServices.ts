@@ -9,6 +9,7 @@ export const schemaCompareServices: SchemaCompareServices = {
   cancel: taskId => invoke('query.cancel', { taskId }),
   preview: input => invoke('schema.comparePreview', input),
   apply: input => invoke('schema.compareApply', input),
+  applyBatch: input => invoke('schema.compareBatchApply', input),
   release: snapshotId => invoke('schema.compareRelease', { snapshotId }),
   async save(sql) {
     const file = await invoke('files.choose', { purpose: 'export', format: 'sql', suggestedName: '结构比较预览.sql' });
