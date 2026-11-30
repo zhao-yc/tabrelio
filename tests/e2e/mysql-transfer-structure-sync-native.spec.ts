@@ -28,6 +28,13 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
   try {
     const source = await mysql.createConnection({ host: '127.0.0.1', port: sourcePort, user: database, database, password });
     try {
+      await source.query('CREATE TABLE transfer_bulk (seq INT NOT NULL, payload VARBINARY(800) NOT NULL) ENGINE=InnoDB');
+      const digits = '(' + Array.from({ length: 10 }, (_, i) => 'SELECT ' + i + ' AS d').join(' UNION ALL ') + ')';
+      await source.query('INSERT INTO transfer_bulk SELECT FLOOR(n / 2), UNHEX(REPEAT(\'00FF\',400)) FROM (' +
+        'SELECT a.d+10*b.d+100*c.d+1000*d.d+10000*e.d AS n FROM ' + digits + ' a CROSS JOIN ' + digits +
+        ' b CROSS JOIN ' + digits + ' c CROSS JOIN ' + digits + ' d CROSS JOIN (SELECT 0 AS d UNION ALL SELECT 1) e) x WHERE n < 12000');
+      await source.query('CREATE TABLE transfer_oversize (id INT PRIMARY KEY, payload LONGBLOB) ENGINE=InnoDB');
+      await source.query("INSERT INTO transfer_oversize VALUES (1, REPEAT('x', 600000))");
       await source.query('CREATE TABLE catalogue_missing (id INT PRIMARY KEY) ENGINE=InnoDB');
       await source.query('INSERT INTO catalogue_missing VALUES (1)');
       await source.query('CREATE TABLE catalogue_late (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -55,7 +62,7 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
     await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
     await dialog.getByRole('button', { name: transfer.load, exact: true }).click();
-    for (const name of ['transfer_numbers', 'transfer_text'])
+    for (const name of ['transfer_numbers', 'transfer_text', 'transfer_bulk'])
       await dialog.getByRole('checkbox', { name, exact: true }).check();
     const review = dialog.getByRole('button', { name: transfer.preview, exact: true });
     await review.click();
@@ -68,17 +75,24 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await expect(apply).toBeDisabled();
     await confirm.fill(database);
     await apply.click();
+    // 数据量跨过旧上限，等真实执行终态，再对照失败回执与目标库。
+    await expect(review).toBeEnabled({ timeout: 30000 });
+    expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
     await expect(dialog.getByRole('status')).toContainText(transfer.completed);
     await expect(dialog.getByRole('status')).toContainText('已提交 2 行');
+    await expect(dialog.getByRole('status')).toContainText('已提交 12000 行');
     const [numbers] = await observer.query('SELECT id, amount, HEX(payload) AS payload FROM transfer_numbers ORDER BY id');
     expect(numbers).toEqual([{ id: '0', amount: '9007199254740993.2500', payload: '00FF' }, { id: '2', amount: '-1.0100', payload: '' }]);
     const [strings] = await observer.query('SELECT id, label FROM transfer_text ORDER BY id');
     expect(strings).toEqual([{ id: '1', label: '中文🚢' }, { id: '2', label: null }]);
+    const [bulk] = await observer.query('SELECT CAST(COUNT(*) AS CHAR) AS records, CAST(COUNT(DISTINCT seq) AS CHAR) AS distinctRecords, ' +
+      "CAST(SUM(OCTET_LENGTH(payload)) AS CHAR) AS bytes, CAST(SUM(payload=UNHEX(REPEAT('00FF',400))) AS CHAR) AS exactPayloads FROM transfer_bulk");
+    expect(bulk).toEqual([{ records: '12000', distinctRecords: '6000', bytes: '9600000', exactPayloads: '12000' }]);
     await dialog.screenshot({ path: info.outputPath('多表数据传输.png') });
     await review.click();
     await expect(dialog.getByText(/目标库已有同名表或视图/)).toBeVisible();
     await expect(apply).toBeDisabled();
-    for (const name of ['transfer_numbers', 'transfer_text'])
+    for (const name of ['transfer_numbers', 'transfer_text', 'transfer_bulk'])
       await dialog.getByRole('checkbox', { name, exact: true }).uncheck();
     await dialog.getByRole('checkbox', { name: 'transfer_schema', exact: true }).check();
     await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('schema');
@@ -88,6 +102,15 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await apply.click();
     await expect(dialog.getByRole('status')).toContainText(transfer.completed);
     expect((await observer.query('SELECT id FROM transfer_schema'))[0]).toEqual([]);
+    await dialog.getByRole('checkbox', { name: 'transfer_schema', exact: true }).uncheck();
+    await dialog.getByRole('checkbox', { name: 'transfer_oversize', exact: true }).check();
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('all');
+    await review.click();
+    await confirm.fill(database);
+    await dialog.getByRole('checkbox', { name: transfer.acknowledge, exact: true }).check();
+    await apply.click();
+    await expect(dialog.getByRole('alert')).toContainText('超过本次数据传输的行数或字节上限');
+    expect((await observer.query("SHOW TABLES LIKE 'transfer_oversize'"))[0]).toEqual([]);
     await dialog.getByRole('button', { name: transfer.close, exact: true }).click();
 
     await open(uiCommandLabels['schema-compare']);

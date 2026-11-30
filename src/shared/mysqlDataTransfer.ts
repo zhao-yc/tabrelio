@@ -2,7 +2,10 @@ import { z } from 'zod';
 import { mysqlBackupDatabase, mysqlBackupTableName } from './mysqlDatabaseBackup';
 
 export const mysqlDataTransferTitle = 'MySQL／MariaDB 数据传输';
-export const mysqlDataTransferLimits = { tables: 32, rows: 10000, bytes: 16 * 1024 * 1024, rowBytes: 1024 * 1024, definitionBytes: 2 * 1024 * 1024, ttlMs: 120000 } as const;
+export const mysqlDataTransferLimits = {
+  tables: 32, rows: 100000, bytes: 256 * 1024 * 1024, rowBytes: 1024 * 1024,
+  spoolBytes: 384 * 1024 * 1024, definitionBytes: 2 * 1024 * 1024, ttlMs: 120000,
+} as const;
 const id = z.string().min(1).max(200);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferPreviewSchema = z.object({

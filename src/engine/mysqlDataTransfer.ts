@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { assertTableStructureExportable } from '../shared/tableColumnPatches';
@@ -8,13 +8,15 @@ import { identifier, qualified } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
+import { consumeQueryFrames } from './queryStreamProtocol';
 
 export interface TransferTable {
   name: string; definition: string; columns: { name: string; binary: boolean; expression: string }[];
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
 }
-type Values = (string | null)[];
-export interface TransferRows { values: Values[]; digest: string; bytes: number; }
+export type TransferValues = (string | null)[];
+export interface TransferRows { records: number; digest: string; bytes: number; }
+export interface TransferContext extends StructureTaskContext { stopRead(): Promise<void>; }
 type Row = Record<string, unknown>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const word = (token: { kind: string; value: string } | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';
@@ -103,9 +105,9 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   return { stamp: digest([facts, schemas[0], dialect, version]), version };
 }
 
-/** 在同一个 InnoDB 快照内先核对行数与字节上限，再读取有界、可精确回读的十六进制值。 */
-export async function readTransferRows(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable,
-  remaining: { rows: number; bytes: number }): Promise<TransferRows> {
+/** 在同一快照预核单行上限，再逐行消费。多重集摘要不依赖表顺序，重复的行也逐次计入。 */
+export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable,
+  remaining: { rows: number; bytes: number }, digestKey: Buffer, accept?: (values: TransferValues, bytes: number) => Promise<void>): Promise<TransferRows> {
   const from = qualified(endpoint.database, table.name), expressions = table.columns.map(column => column.expression);
   const length = expressions.map(expression => 'COALESCE(OCTET_LENGTH(' + expression + '), 0) + 8').join(' + ');
   const [size] = (await structureTaskQuery<Row[]>(context, 'SELECT COUNT(*) AS records, COALESCE(SUM(' + length + '),0) AS bytes, ' +
@@ -114,32 +116,53 @@ export async function readTransferRows(context: StructureTaskContext, endpoint: 
   if (![records, bytes, largest].every(value => Number.isSafeInteger(value) && value >= 0) ||
       records > remaining.rows || bytes > remaining.bytes || largest > limits.rowBytes)
     throw Error('所选表超过本次数据传输的行数或字节上限');
-  const rows = (await structureTaskQuery<Row[]>(context, 'SELECT ' +
-    expressions.map((expression, index) => expression + ' AS v' + index).join(', ') + ' FROM ' + from + ' LIMIT ' + (records + 1))).rows;
-  if (rows.length !== records) throw Error('快照行数已变化，未确认数据传输');
-  const values = rows.map(row => table.columns.map((_, index) => {
-    const value = row['v' + index];
-    if (!(value === null || typeof value === 'string' && value.length % 2 === 0 && /^[0-9A-F]*$/.test(value)))
-      throw Error('服务器返回无法证明原值的字段');
-    return value;
-  }));
-  const actualBytes = values.reduce((total, row) => total + row.reduce((cells, value) => cells + (value?.length ?? 0) + 8, 0), 0);
-  if (actualBytes !== bytes) throw Error('快照字节数不一致，未确认数据传输');
-  return { values, digest: digest(values.map(digest).sort()), bytes };
+  const sql = 'SELECT ' + expressions.map((expression, index) => expression + ' AS v' + index).join(', ') +
+    ' FROM ' + from + ' LIMIT ' + (records + 1);
+  let count = 0, actualBytes = 0, sum = 0n, started = false, ended = false;
+  await consumeQueryFrames(context.managed, sql, 'text', {
+    statementOrdinal: 1, ordinals: { results: 0, rows: 0 }, checkCancelled: context.checkCancelled,
+    commandStarted: context.commandStarted, stop: context.stopRead,
+    async consume(frame) {
+      if (frame.resultOrdinal !== 1 || ended) throw Error('数据传输收到多余的结果集');
+      if (frame.kind === 'rows-start' && !started) {
+        if (frame.columns.length !== expressions.length || frame.columns.some((column, i) => column.name !== 'v' + i))
+          throw Error('数据传输的字段目录已变化');
+        started = true;
+      } else if (frame.kind === 'row' && started) {
+        const values = frame.values.map(value => {
+          if (value !== null && (typeof value !== 'string' || value.length % 2 !== 0 || !/^[0-9A-F]*$/.test(value)))
+            throw Error('服务器返回无法证明原值的字段');
+          return value;
+        });
+        const rowBytes = values.reduce((total, value) => total + (value?.length ?? 0) + 8, 0);
+        actualBytes += rowBytes;
+        if (++count > records || actualBytes > bytes || rowBytes > limits.rowBytes) throw Error('实际数据超过所核对的行数或字节上限');
+        // 使用本次执行的密钥逐行计算再模加；不像异或，偶数次重复不会被抵消。
+        const fingerprint = createHmac('sha256', digestKey).update(JSON.stringify(values)).digest('hex');
+        sum = BigInt.asUintN(256, sum + BigInt('0x' + fingerprint));
+        if (accept) await accept(values, rowBytes);
+      } else if (frame.kind === 'rows-end' && started) {
+        if (frame.warningCount !== 0) throw Error('数据读取返回警告或未确认终包');
+        ended = true;
+      } else throw Error('数据传输未获得完整的数据结果集');
+    },
+  });
+  if (!ended || count !== records || actualBytes !== bytes) throw Error('快照行数或字节数不一致，未确认数据传输');
+  return { records, digest: sum.toString(16), bytes };
 }
 
 /** 参数传输不拼接记录值，按包限制分批；有警告或写入行数不符时由调用方回滚。 */
-export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferTable, rows: TransferRows) {
+export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferTable, values: TransferValues[]) {
   const head = 'INSERT INTO ' + qualified(target.database, table.name) + ' (' + table.columns.map(column => identifier(column.name)).join(', ') + ') VALUES ';
   // 驱动的 Buffer 参数仍可能声明为字符串类型，UNHEX 让目标服务器按原始二进制构造值。
   const group = '(' + table.columns.map(column => column.binary ? 'UNHEX(?)' : '?').join(', ') + ')';
   let index = 0;
-  while (index < rows.values.length) {
+  while (index < values.length) {
     const params: (string | null)[] = [];
     let chunks = 0, bytes = 0;
-    while (index < rows.values.length && chunks < 100 && bytes < 512 * 1024) {
+    while (index < values.length && chunks < 100 && bytes < 512 * 1024) {
       for (let i = 0; i < table.columns.length; i++) {
-        const raw = rows.values[index][i];
+        const raw = values[index][i];
         const value = raw === null || table.columns[i].binary ? raw : Buffer.from(raw, 'hex').toString('utf8');
         bytes += (value === null ? 0 : Buffer.byteLength(value)) + 8;
         params.push(value);

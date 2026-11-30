@@ -4,7 +4,8 @@ import { mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlD
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
 import { readTransferRows, readTransferTable, transferCreateSql, transferDestination, writeTransferRows,
-  type TransferRows, type TransferTable } from './mysqlDataTransfer';
+  type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
+import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 
@@ -13,8 +14,8 @@ interface Plan {
   expires: number; revision: number; owner: string;
 }
 interface Ports {
-  source<T>(endpoint: MysqlDataTransferEndpoint, action: (context: StructureTaskContext) => Promise<T>): Promise<T>;
-  target<T>(endpoint: MysqlDataTransferEndpoint, taskId: string, action: (context: StructureTaskContext) => Promise<T>,
+  source<T>(endpoint: MysqlDataTransferEndpoint, signal: AbortSignal | undefined, action: (context: TransferContext) => Promise<T>): Promise<T>;
+  target<T>(endpoint: MysqlDataTransferEndpoint, taskId: string, action: (context: TransferContext) => Promise<T>,
     write?: { tables: string[]; protected(): boolean }): Promise<T>;
 }
 const endpointMatches = (left: MysqlDataTransferEndpoint, right: MysqlDataTransferEndpoint) =>
@@ -23,7 +24,7 @@ const status = (plan: Plan): MysqlDataTransferResult => ({
   status: 'incomplete', tables: plan.definitions.map(table => ({ name: table.name, structure: 'pending', rows: null })),
 });
 
-/** 一次性预览只存目录和定义，数据留在当次执行的有界内存快照。 */
+/** 一次性预览只存目录和定义，数据只在执行时流入加密暂存。 */
 export class MysqlDataTransferTasks {
   private readonly previews = new Map<string, Plan>();
   private running = false;
@@ -51,12 +52,14 @@ export class MysqlDataTransferTasks {
     } finally { this.running = false; }
   }
 
-  private readSource(request: MysqlDataTransferPreviewInput, parent: StructureTaskContext, stage?: { rows: TransferRows[]; expected: TransferTable[] }) {
-    return this.ports.source(request.source, async connection => {
+  private readSource(request: MysqlDataTransferPreviewInput, parent: StructureTaskContext,
+    stage?: { rows: TransferRows[]; staging?: MysqlDataTransferStaging; expected: TransferTable[] }) {
+    return this.ports.source(request.source, parent.managed.signal, async connection => {
       // 目标任务可取消；读取源端命令时也逐条核对父任务，禁止取消后转入建表。
-      const context: StructureTaskContext = { ...connection, checkCancelled: () => { parent.checkCancelled(); connection.checkCancelled(); } };
+      const context: TransferContext = { ...connection, checkCancelled: () => { parent.checkCancelled(); connection.checkCancelled(); } };
       const mysql = context.managed.status.dialect === 'mysql';
-      await structureTaskQuery(context, mysql ? 'SET SESSION max_execution_time = 15000' : 'SET SESSION max_statement_time = 15');
+      const seconds = stage?.staging ? 120 : 15;
+      await structureTaskQuery(context, mysql ? 'SET SESSION max_execution_time = ' + seconds * 1000 : 'SET SESSION max_statement_time = ' + seconds);
       await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
       await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
       await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
@@ -74,9 +77,9 @@ export class MysqlDataTransferTasks {
         if (stage && JSON.stringify(table) !== JSON.stringify(stage.expected[definitions.length]))
           throw Error('来源实例、表定义或会话模式已变化，请重新预览');
         definitions.push(table);
-        if (stage && request.content === 'all') {
-          const rows = await readTransferRows(context, request.source, table, budget);
-          budget.rows -= rows.values.length; budget.bytes -= rows.bytes; stage.rows.push(rows);
+        if (stage?.staging) {
+          const rows = await stage.staging.stage(context, request.source, table, budget);
+          budget.rows -= rows.records; budget.bytes -= rows.bytes; stage.rows.push(rows);
         }
       }
       await structureTaskQuery(context, 'ROLLBACK');
@@ -92,17 +95,20 @@ export class MysqlDataTransferTasks {
     if (!plan || plan.owner !== owner || plan.revision !== revision || this.running ||
         !endpointMatches(plan.request.source, checked.source) || !endpointMatches(plan.request.target, checked.target) ||
         checked.confirmation !== plan.request.target.database) throw Error('传输预览、连接或目标库确认已失效，请重新预览');
+    const staging = plan.request.content === 'all' ? new MysqlDataTransferStaging() : undefined;
     this.previews.delete(checked.previewId);
     this.running = true;
     const result = status(plan);
+    let failure: unknown;
     let committing = false, protectedCommand = false, stage = '重新核对源和目标';
     try {
       return await this.ports.target(checked.target, checked.taskId, async context => {
         const request = plan.request, { target } = request;
         const staged: TransferRows[] = [];
-        await this.readSource(request, context, { rows: staged, expected: plan.definitions });
+        await this.readSource(request, context, { rows: staged, staging, expected: plan.definitions });
         const destination = await transferDestination(context, target, plan.definitions);
-        if (destination.stamp !== plan.stamp || plan.expires <= this.now()) throw Error('目标目录或传输预览已变化，未创建表');
+        // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
+        if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录或传输预览已变化，未创建表');
         await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
         await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
         for (const [index, table] of plan.definitions.entries()) {
@@ -117,7 +123,7 @@ export class MysqlDataTransferTasks {
           if (rows.warningStatus !== 0 || actual.definitionKey !== table.definitionKey || actual.mode !== table.mode)
             throw Error('目标返回警告或建表回读与来源不一致');
         }
-        if (request.content === 'all') {
+        if (staging) {
           stage = '准备目标事务';
           const modes = plan.definitions[0].mode.split(',').filter(Boolean);
           if (!modes.includes('NO_AUTO_VALUE_ON_ZERO')) modes.push('NO_AUTO_VALUE_ON_ZERO');
@@ -137,21 +143,24 @@ export class MysqlDataTransferTasks {
           for (const [index, table] of plan.definitions.entries()) {
             const rows = staged[index];
             stage = '写入数据 ' + table.name;
-            await writeTransferRows(context, target, table, rows);
+            for await (const batch of staging.read(index, table, rows, context.checkCancelled))
+              await writeTransferRows(context, target, table, batch);
             stage = '回读数据 ' + table.name;
-            const actual = await readTransferRows(context, target, table, { rows: rows.values.length, bytes: rows.bytes });
-            if (actual.digest !== rows.digest || actual.values.length !== rows.values.length) throw Error('目标写入回读与来源快照不一致');
+            const actual = await readTransferRows(context, target, table, { rows: rows.records, bytes: rows.bytes }, staging.digestKey);
+            if (actual.digest !== rows.digest || actual.records !== rows.records || actual.bytes !== rows.bytes)
+              throw Error('目标写入回读与来源快照不一致');
           }
           stage = '提交数据事务';
           await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; });
           committing = false; protectedCommand = false;
-          staged.forEach((rows, index) => { result.tables[index].rows = rows.values.length; });
+          staged.forEach((rows, index) => { result.tables[index].rows = rows.records; });
         }
         result.status = 'completed';
         stage = '等待目标连接收尾';
         return result;
       }, { tables: plan.request.tables, protected: () => protectedCommand });
     } catch (error) {
+      failure = error;
       if (result.tables.every(table => table.structure === 'pending')) throw error;
       const unconfirmed = committing || result.status === 'completed' || result.tables.some(table => table.structure === 'submitted');
       result.status = unconfirmed ? 'unknown' : 'incomplete';
@@ -160,6 +169,14 @@ export class MysqlDataTransferTasks {
       result.message = stage + serverCode + '。' + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
         '已确认创建的表保留，数据事务未确认提交。');
       return result;
-    } finally { this.running = false; }
+    } finally {
+      try { await staging?.dispose(); }
+      catch (error) {
+        const message = '加密暂存文件清理未确认。';
+        if (result.tables.every(table => table.structure === 'pending'))
+          throw new AggregateError([failure, error], (failure instanceof Error ? failure.message + '。' : '') + message);
+        result.message = (result.message ?? '') + message;
+      } finally { this.running = false; }
+    }
   }
 }

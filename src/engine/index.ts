@@ -273,10 +273,24 @@ export class Engine {
       cancel: taskId => this.cancelTask(taskId),
     }, emit);
     this.mysqlDataTransfers = new MysqlDataTransferTasks({
-      source: (endpoint, action) => this.withIndependentTask(endpoint.connectionId, randomUUID(),
-        (managed, control) => action({ managed, ...control }), undefined, '读取数据传输来源', 'no-default-database', undefined, true),
+      source: async (endpoint, signal, action) => {
+        if (signal?.aborted) throw Error('数据传输已取消');
+        const taskId = randomUUID();
+        let cancellation: Promise<void> | undefined;
+        const cancel = () => {
+          cancellation ??= this.cancelTask(taskId);
+          void cancellation.catch(() => undefined);
+        };
+        const pending = this.withIndependentTask(endpoint.connectionId, taskId,
+          (managed, control) => action({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, '数据传输', null) }),
+          undefined, '读取数据传输来源', 'no-default-database', undefined, true);
+        signal?.addEventListener('abort', cancel, { once: true });
+        try { return await pending; }
+        finally { signal?.removeEventListener('abort', cancel); await cancellation; }
+      },
       target: (endpoint, taskId, action, write) => this.withIndependentTask(endpoint.connectionId, taskId,
-        (managed, control) => action({ managed, ...control }), undefined, write ? '执行数据传输' : '预览数据传输', 'no-default-database',
+        (managed, control) => action({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, '数据传输', null) }),
+        undefined, write ? '执行数据传输' : '预览数据传输', 'no-default-database',
         () => ({}), false, undefined, write ? { targets: write.tables.map(table => ({ database: endpoint.database, table })), commitProtected: write.protected } : undefined),
     });
     this.schemaComparisons = new SchemaCompareTasks({
@@ -1735,7 +1749,7 @@ export class Engine {
   }
 
   /** 搜索上限或消费者失败只停止当前只读命令；不标记用户取消，也不重放后续查询。 */
-  private async stopIndependentRead(id:string):Promise<void>{
+  private async stopIndependentRead(id:string,label='搜索',database?:null):Promise<void>{
     const task=this.independentTasks.get(id);if(!task)return;
     if(task.cancelPending)return task.cancelPending;if(task.stopPending)return task.stopPending;
     const managed=task.managed,generation=task.generation,terminal=task.commandTerminal;
@@ -1743,13 +1757,13 @@ export class Engine {
       if(!managed||!task.commandInFlight||managed.broken)return;
       let control:ManagedConnection|undefined;
       try{
-        control=await connect(managed.profile,undefined,undefined,receipt=>task.resources?.capture(receipt));task.resources?.capture(control.resources);
+        control=await connect(managed.profile,database,undefined,receipt=>task.resources?.capture(receipt));task.resources?.capture(control.resources);
         if(this.independentTasks.get(id)!==task||task.managed!==managed||task.generation!==generation||!task.commandInFlight||managed.broken)return;
-        const threadId=managed.connection.threadId;if(!Number.isSafeInteger(threadId)||(threadId??0)<1)throw Error('无法确认搜索连接编号');
+        const threadId=managed.connection.threadId;if(!Number.isSafeInteger(threadId)||(threadId??0)<1)throw Error('无法确认'+label+'连接编号');
         await execute(control,`KILL QUERY ${threadId}`);await terminal;
       }catch(error){
-        if((error as{errno?:number}).errno!==1094){task.cancelError=Error('搜索停止控制失败，已关闭本地连接；请核对服务器资源状态');managed.broken=true;managed.connection.destroy();task.controller.abort();}
-      }finally{try{await control?.close({strict:true});}catch{task.resourceCloseFailed=true;task.cancelError=Error('搜索控制连接清理失败，请核对服务器资源状态');}}
+        if((error as{errno?:number}).errno!==1094){task.cancelError=Error(label+'停止控制失败，已关闭本地连接；请核对服务器资源状态');managed.broken=true;managed.connection.destroy();task.controller.abort();}
+      }finally{try{await control?.close({strict:true});}catch{task.resourceCloseFailed=true;task.cancelError=Error(label+'控制连接清理失败，请核对服务器资源状态');}}
     })();return task.stopPending;
   }
 
