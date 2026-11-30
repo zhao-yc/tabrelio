@@ -8,6 +8,14 @@ import { identifier, qualified } from './sql';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
 
+/** 不同名称的外键增删必须一起提交。COPY 保留已有记录校验，SHARED 阻止复制期间的并发写入。 */
+export function mixedForeignKeyAlterOptions(target: SchemaComparisonSnapshot, statements: SchemaComparePreview['statements']): string[] | undefined {
+  const foreignKeys = statements.filter(statement => statement.category === 'foreignKeys');
+  if (!foreignKeys.some(statement => statement.destructive) || !foreignKeys.some(statement => !statement.destructive)) return [];
+  const supported = target.context.dialect === 'mysql' ? /^8\.4\./ : /^11\.4\./;
+  if (supported.test(target.serverVersion)) return ['ALGORITHM=COPY', 'LOCK=SHARED'];
+}
+
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
 export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, report: SchemaCompareResult, selections: SchemaComparePreviewInput['selections']): SchemaComparePreview {
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
@@ -16,7 +24,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const targetKeys = readTableForeignKeyDefinition(targetDoc, target.target.database, target.serverVersion);
   const addedIndexes = new Set<string>();
   const statements: SchemaComparePreview['statements'] = [], blocked: SchemaComparePreview['blocked'] = [];
-  const table = qualified(target.target.database, target.target.table);
+  const alter = `ALTER TABLE ${qualified(target.target.database, target.target.table)} `;
   const global: string[] = [];
   /** 表尾未做语义同步；除运行中的自增计数外必须完全一致，否则不搬运字段或约束。 */
   const tail = (snapshot: SchemaComparisonSnapshot, raw: string) => {
@@ -95,8 +103,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       // 不能依赖刚才被阻止的新增字段继续生成后续索引或外键。
       if (row.category === 'columns' && row.status === 'added') availableColumns.delete(row.name);
     } else {
-      statements.push({ category: row.category, name: row.name, sql: `ALTER TABLE ${table} ${clause};`, destructive });
+      statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive });
       if (row.category === 'indexes') addedIndexes.add(row.name);
+    }
+  }
+  const options = mixedForeignKeyAlterOptions(target, statements);
+  if (!options) {
+    for (const statement of statements) {
+      if (statement.category === 'foreignKeys') blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本尚未验证同一条 ALTER 内的外键增删；请先新增并核验，再单独选择删除'] });
     }
   }
   // 多条 ALTER 不能整体回滚；一项不能生成就撤回整批，包括排在前面的外键删除。
@@ -108,5 +122,10 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '未验证入向外键、父表键、已有数据的唯一性或兼容性；表选项、分区、触发器与 CHECK 未同步。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (blocked.length) warnings.push('所选差异包含冲突或不支持项，已阻止整批预览；未生成任何 SQL，不会提供先删除后失败的部分脚本。');
   if (statements.some(item => item.destructive)) warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
-  return { target: { ...target.target }, direction: 'source-to-target', expiresAt: report.expiresAt, executable: false, statements, blocked, warnings, sql: ['-- DBArk 结构比较 SQL 审查稿；尚未同步', `-- 源：${JSON.stringify(source.target)} → 目标：${JSON.stringify(target.target)}`, `-- 快照有效期至 ${report.expiresAt}，过期后必须重新比较。`, ...warnings.map(value => `-- ${value}`), ...statements.map(item => item.sql)].join('\n') };
+  let reviewSql = statements.map(item => item.sql);
+  if (reviewSql.length && options?.length) {
+    warnings.push('外键新增与删除合并为一条 ALTER；请保持目标会话外键检查开启，整条核验，勿拆开执行。');
+    reviewSql = [alter + [...reviewSql.map(sql => sql.slice(alter.length, -1)), ...options].join(',\n  ') + ';'];
+  }
+  return { target: { ...target.target }, direction: 'source-to-target', expiresAt: report.expiresAt, executable: false, statements, blocked, warnings, sql: ['-- DBArk 结构比较 SQL 审查稿；尚未同步', `-- 源：${JSON.stringify(source.target)} → 目标：${JSON.stringify(target.target)}`, `-- 快照有效期至 ${report.expiresAt}，过期后必须重新比较。`, ...warnings.map(value => `-- ${value}`), ...reviewSql].join('\n') };
 }

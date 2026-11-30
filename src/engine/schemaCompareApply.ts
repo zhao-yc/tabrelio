@@ -1,6 +1,7 @@
 import type { ResultSetHeader } from 'mysql2';
 import type { SchemaCompareApplyResult, SchemaComparePreview, SchemaCompareResult } from '../shared/schemaCompare';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
+import { mixedForeignKeyAlterOptions } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import { identifier, qualified } from './sql';
 import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
@@ -35,8 +36,9 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
         !(statement.category === 'foreignKeys' && row?.status === 'added' && target.foreignKeyAvailability?.[statement.name] === 'available')) return;
     return statement.sql.slice(prefix.length, -1);
   });
-  if (clauses.some(clause => !clause)) return;
-  return prefix + clauses.join(',\n  ') + ';';
+  const options = mixedForeignKeyAlterOptions(target, preview.statements);
+  if (!options || clauses.some(clause => !clause)) return;
+  return prefix + [...clauses, ...options].join(',\n  ') + ';';
 }
 
 /** 用执行连接复核完整目标定义，提交后从同一服务器回读所选结构。 */

@@ -93,6 +93,48 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements[0]).toMatchObject({ category: 'foreignKeys', destructive: true });
     expect(schemaSynchronizationSql(target, report, result)).toContain('DROP FOREIGN KEY `fk`');
   });
+  it.each([
+    ['mysql', '8.4.11', true],
+    ['mariadb', '11.4.13-MariaDB', true],
+    ['mysql', '8.0.44', false],
+    ['mariadb', '10.11.15-MariaDB', false],
+  ] as const)('%s %s 外键增删使用相同的单条审查及执行 SQL，或整批阻止', (dialect, version, supported) => {
+    const columns = '`id` int, KEY `i` (`id`)';
+    const foreign = (name: string) => `CONSTRAINT \`${name}\` FOREIGN KEY (\`id\`) REFERENCES \`parent\` (\`id\`) ON DELETE CASCADE ON UPDATE RESTRICT`;
+    const source = snapshot(`${columns}, ${foreign('fk_new')}`, 'source');
+    const target = snapshot(`${columns}, ${foreign('fk_old')}`, 'target');
+    for (const side of [source, target]) {
+      side.context = { ...side.context, dialect };
+      side.serverVersion = version;
+      side.normalizedMode = 'STRICT_TRANS_TABLES';
+    }
+    target.foreignKeyAvailability = { fk_new: 'available' };
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'snapshot', expiresAt: new Date().toISOString() };
+    const result = preview(source, target);
+    const sql = schemaSynchronizationSql(target, report, result);
+    if (supported) {
+      expect(result.blocked).toEqual([]);
+      expect(result.statements).toMatchObject([{ name: 'fk_old', destructive: true }, { name: 'fk_new', destructive: false }]);
+      expect(sql?.split('\n  ')).toEqual([
+        'ALTER TABLE `db`.`target` DROP FOREIGN KEY `fk_old`,',
+        'ADD CONSTRAINT `fk_new` FOREIGN KEY (`id`) REFERENCES `db`.`parent` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT,',
+        'ALGORITHM=COPY,',
+        'LOCK=SHARED;',
+      ]);
+      expect(result.sql.split('\n').filter(line => !line.startsWith('-- ')).join('\n')).toBe(sql);
+    } else {
+      expect(sql).toBeUndefined();
+      expect(result.statements).toEqual([]);
+      expect(result.sql).not.toMatch(/^ALTER TABLE/m);
+      expect(result.blocked).toHaveLength(2);
+      expect(result.blocked.every(item => item.reasons.join('').includes('同一条 ALTER 内的外键增删'))).toBe(true);
+      // 禁止通过单项计划拼接绕过版本判断，单独新增和删除仍可同步。
+      const single = [preview(source, target, ['fk_new']), preview(source, target, ['fk_old'])];
+      expect(single.map(item => schemaSynchronizationSql(target, report, item))).toEqual([expect.stringContaining('ADD CONSTRAINT'), expect.stringContaining('DROP FOREIGN KEY')]);
+      const forgedMixed = { ...single[0], statements: single.flatMap(item => item.statements) };
+      expect(schemaSynchronizationSql(target, report, forgedMixed)).toBeUndefined();
+    }
+  });
   it('支撑索引可独立新增，外键仍因未核验全库名称而阻止整批预览', () => {
     const a = snapshot('`id` int, KEY `i` (`id`), CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)');
     const b = snapshot('`id` int', 'target');
