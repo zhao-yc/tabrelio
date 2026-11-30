@@ -27,9 +27,11 @@ export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;
   reusedParents: string[];
   tables: { name: string; sql: string }[];
+  foreignKeyStatements: { name: string; sql: string }[];
 }
 export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';
-  tables: { name: string; structure: 'pending' | 'submitted' | 'created'; rows: number | null }[];
+  tables: { name: string; structure: 'pending' | 'submitted' | 'created'; rows: number | null;
+    foreignKeys?: 'pending' | 'submitted' | 'verified' }[];
   message?: string;
 }

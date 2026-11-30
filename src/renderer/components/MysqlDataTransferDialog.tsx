@@ -117,13 +117,14 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
       {preview.reusedParents.length > 0 && <p>{text.reusedParents(preview.reusedParents)}</p>}
-      <details><summary>{text.sql}</summary><pre>{preview.tables.map(table => table.sql + ';').join('\n\n')}</pre></details>
+      {preview.foreignKeyStatements.length > 0 && <p>{text.deferredSteps}</p>}
+      <details><summary>{text.sql}</summary><pre>{[...preview.tables, ...preview.foreignKeyStatements].map(step => step.sql + ';').join('\n\n')}</pre></details>
       <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
       <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.acknowledge}</label>
     </fieldset>}
     {result && <section role="status">
       <p>{text[result.status]}</p>{result.message && <p>{result.message}</p>}
-      <ul>{result.tables.map(table => <li key={table.name}>{table.name} · {text[table.structure]}{table.rows === null ? '' : ' · ' + text.rows(table.rows)}</li>)}</ul>
+      <ul>{result.tables.map(table => <li key={table.name}>{table.name} · {text[table.structure]}{table.foreignKeys ? ' · ' + text.foreignKeys[table.foreignKeys] : ''}{table.rows === null ? '' : ' · ' + text.rows(table.rows)}</li>)}</ul>
     </section>}
   </div><footer className="modal-footer">
     <button disabled={busy || !tables.length || !target.connectionId || !target.database} onClick={review}>{text.preview}</button>

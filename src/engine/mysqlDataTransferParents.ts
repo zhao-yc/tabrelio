@@ -16,6 +16,18 @@ export interface TransferParentProof {
   tableId?: string;
 }
 
+/** 全局外键目录已经核对方言及名称规则，继续绑定同一目录中的原生表编号。 */
+export async function readTransferTableId(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string): Promise<string> {
+  const catalogue = context.managed.status.dialect === 'mysql' ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES';
+  const nativeName = endpoint.database + '/' + name;
+  const { rows } = await completionQuery<{ id: string; name: string }[]>(context.managed, context,
+    'SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.' + catalogue + ' WHERE BINARY NAME = BINARY ? LIMIT 2', [nativeName]);
+  const id = rows[0]?.id;
+  if (rows.length !== 1 || rows[0].name !== nativeName || typeof id !== 'string' || !/^[1-9]\d{0,19}$/.test(id))
+    throw Error('无法确认目标表 ' + name + ' 的物理身份');
+  return id;
+}
+
 /** 只读未选入批次的父表。对比实际引用字段，允许目标父表有其它字段、索引和已有记录。 */
 export async function readExistingTransferParents(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
   tables: readonly TransferTable[], source?: readonly TransferParentProof[]): Promise<TransferParentProof[]> {
@@ -63,13 +75,7 @@ export async function readExistingTransferParents(context: StructureTaskContext,
       if (!expected || JSON.stringify(expected.columns) !== JSON.stringify(columns))
         throw Error('目标父表 ' + name + ' 的引用字段类型或字符集与来源不一致');
       // 目标名称规则已由全局外键目录核验。绑定原生表编号，可识别同名同定义的重建。
-      const catalogue = snapshot.context.dialect === 'mysql' ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES';
-      const nativeName = endpoint.database + '/' + name;
-      const ids = await lookup<{ id: string; name: string }[]>('SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.' +
-        catalogue + ' WHERE BINARY NAME = BINARY ? LIMIT 2', [nativeName]);
-      if (ids.length !== 1 || ids[0].name !== nativeName || typeof ids[0].id !== 'string' || !/^[1-9]\d{0,19}$/.test(ids[0].id))
-        throw Error('无法确认现有目标父表 ' + name + ' 的物理身份');
-      tableId = ids[0].id;
+      tableId = await readTransferTableId(context, endpoint, name);
     }
     output.push({ name, columns, supportingKeys, ...(tableId ? { tableId } : {}) });
   }

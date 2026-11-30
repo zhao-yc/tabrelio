@@ -14,7 +14,7 @@ import { readTableIndexDefinition } from './tableIndexDefinition';
 import { consumeQueryFrames } from './queryStreamProtocol';
 
 interface TransferForeignKey {
-  name: string; parent: string; parentColumns: string[]; beforeReference: string; afterReference: string;
+  name: string; parent: string; parentColumns: string[]; beforeReference: string; afterReference: string; definitionKey: string;
 }
 export interface TransferTable {
   name: string; items: string[]; options: string[]; columns: { name: string; binary: boolean; expression: string }[];
@@ -51,8 +51,10 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   const keysByOffset = new Map(foreign.foreignKeys.map(key => {
     if (!key.name || !key.referenceRange || key.parentTarget?.database !== endpoint.database)
       throw Error('表 ' + name + ' 有跨库外键，当前仅支持同一源库的父子表');
-    return [key.range.start, { name: key.name, parent: key.parentTarget.table, parentColumns: key.parentColumnNames,
-      beforeReference: key.rawSql.slice(0, key.referenceRange.start), afterReference: key.rawSql.slice(key.referenceRange.end) }] as const;
+    const reference = { name: key.name, parent: key.parentTarget.table, parentColumns: key.parentColumnNames,
+      beforeReference: key.rawSql.slice(0, key.referenceRange.start), afterReference: key.rawSql.slice(key.referenceRange.end) };
+    const definitionKey = digest(tableDefinitionTokens(transferReference('_', reference), read.context).map(token => [token.kind, token.value]));
+    return [key.range.start, { ...reference, definitionKey }] as const;
   }));
   const tail = tableDefinitionTokens(doc.tail.raw, read.context);
   const options: string[] = [];
@@ -77,9 +79,8 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   });
   // SHOW CREATE 可能在目标展开可推导的 CHARACTER SET；用目录中的实际编码判断语义，
   // 其余属性与约束继续使用定义词法，不把隐式编码差异当作可忽略。
-  const canonical = doc.items.map(item => {
-    const key = keysByOffset.get(item.range.start);
-    if (key) return tableDefinitionTokens(transferReference('_', key), read.context).map(token => [token.kind, token.value]);
+  const baseItems = doc.items.filter(item => !keysByOffset.has(item.range.start));
+  const canonical = baseItems.map(item => {
     let raw = item.raw;
     if (item.kind === 'column') {
       const encoding = item.attributes.filter(attribute => attribute.kind === 'charset' || attribute.kind === 'collation');
@@ -89,23 +90,35 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     }
     return tableDefinitionTokens(raw, read.context).map(token => [token.kind, token.value]);
   });
-  return { name, items: doc.items.filter(item => !keysByOffset.has(item.range.start)).map(item => item.raw.trim()), options,
+  return { name, items: baseItems.map(item => item.raw.trim()), options,
     indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], columns,
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     definitionKey: digest([canonical, options, read.encodings, read.tableEncoding, read.nullability]) };
 }
 
-function transferReference(database: string, key: TransferForeignKey): string {
+function transferReference(database: string, key: Pick<TransferForeignKey, 'parent' | 'beforeReference' | 'afterReference'>): string {
   return key.beforeReference + qualified(database, key.parent) + key.afterReference;
 }
 
-export function transferCreateSql(target: MysqlDataTransferEndpoint, table: TransferTable): string {
-  const items = [...table.items, ...table.foreignKeys.map(key => transferReference(target.database, key).trim())];
+export function transferCreateSql(target: MysqlDataTransferEndpoint, table: TransferTable, deferred: ReadonlySet<string> = new Set()): string {
+  const items = [...table.items, ...table.foreignKeys.filter(key => !deferred.has(key.name)).map(key => transferReference(target.database, key).trim())];
   return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + table.options.join(' ');
 }
 
-/** 只排列随本批建立的父表，其它父表另由目标目录核验。 */
-export function orderTransferTables(tables: TransferTable[], content: 'schema' | 'all'): TransferTable[] {
+export function transferAddForeignKeysSql(target: MysqlDataTransferEndpoint, table: TransferTable, deferred: ReadonlySet<string>): string {
+  const clauses = table.foreignKeys.filter(key => deferred.has(key.name)).map(key => 'ADD ' + transferReference(target.database, key).trim());
+  return 'ALTER TABLE ' + qualified(target.database, table.name) + ' ' + clauses.join(',\n  ');
+}
+
+/** 外键补齐前后都核对其余定义。SHOW CREATE 展示外键的顺序可能随 ADD 改变。 */
+export function matchesTransferDefinition(expected: TransferTable, actual: TransferTable, deferred: ReadonlySet<string> = new Set()): boolean {
+  if (actual.definitionKey !== expected.definitionKey || actual.foreignKeys.length !== expected.foreignKeys.length - deferred.size) return false;
+  const keys = new Map(actual.foreignKeys.map(key => [key.name, key.definitionKey]));
+  return expected.foreignKeys.every(key => deferred.has(key.name) || keys.get(key.name) === key.definitionKey);
+}
+
+/** 仅结构可把循环中的边留到建表后，非循环边继续按父子顺序内联创建。 */
+export function orderTransferTables(tables: TransferTable[], content: 'schema' | 'all'): { definitions: TransferTable[]; deferred: Map<string, Set<string>> } {
   const byName = new Map(tables.map(table => [table.name, table]));
   for (const table of tables) {
     for (const key of table.foreignKeys) {
@@ -116,16 +129,30 @@ export function orderTransferTables(tables: TransferTable[], content: 'schema' |
         throw Error(`表 ${table.name} 的外键 ${key.name} 找不到可以传输的父键`);
     }
   }
+  const reaches = (name: string, target: string, visited: Set<string>): boolean => {
+    if (name === target) return true;
+    if (visited.has(name)) return false;
+    visited.add(name);
+    return byName.get(name)?.foreignKeys.some(key => reaches(key.parent, target, visited)) ?? false;
+  };
+  const deferred = new Map<string, Set<string>>();
+  if (content === 'schema') for (const table of tables) {
+    const keys = table.foreignKeys.filter(key => key.parent !== table.name && reaches(key.parent, table.name, new Set()));
+    if (keys.length) {
+      if (!/^[A-Za-z0-9_]+$/.test(table.name)) throw Error('循环外键涉及无法核对原生身份的表名 ' + table.name);
+      deferred.set(table.name, new Set(keys.map(key => key.name)));
+    }
+  }
   const pending = [...tables], ordered: TransferTable[] = [], ready = new Set<string>();
   while (pending.length) {
     const next = pending.findIndex(table => table.foreignKeys.every(key => !byName.has(key.parent) || ready.has(key.parent) ||
-      content === 'schema' && key.parent === table.name));
+      deferred.get(table.name)?.has(key.name) || content === 'schema' && key.parent === table.name));
     if (next === -1) throw Error('所选表包含循环或自引用外键，无法在保持外键检查开启时按表完成传输');
     const [table] = pending.splice(next, 1);
     ordered.push(table);
     ready.add(table.name);
   }
-  return ordered;
+  return { definitions: ordered, deferred };
 }
 
 /** 目标必须是已存在的准确库名；表和视图同名均在任何写入前拦截。 */

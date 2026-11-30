@@ -10,7 +10,8 @@ const dialect = process.env.DBARK_TRANSFER_DIALECT;
 const targetDatabase = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
 test.skip(!targetDatabase, '需要独占的外键传输目标库');
 
-test('父子表按依赖顺序传输，外键重定位到目标库', async ({}, info) => {
+test('父子表按依赖传输，复用已有父表并补齐循环外键', async ({}, info) => {
+  test.setTimeout(60000);
   const sourceDatabase = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const sourcePort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), targetPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
@@ -39,6 +40,11 @@ test('父子表按依赖顺序传输，外键重定位到目标库', async ({}, 
           [table, 'fk_' + table]);
         await source.query('INSERT INTO ?? VALUES (?)', [table, id]);
       }
+      await source.query('CREATE TABLE cycle_alpha (id int PRIMARY KEY, beta int, KEY (beta)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE cycle_beta (id int PRIMARY KEY, alpha int, KEY (alpha), ' +
+        'CONSTRAINT fk_cycle_beta FOREIGN KEY(alpha) REFERENCES cycle_alpha(id)) ENGINE=InnoDB');
+      await source.query('ALTER TABLE cycle_alpha ADD CONSTRAINT fk_cycle_alpha FOREIGN KEY(beta) REFERENCES cycle_beta(id) ON DELETE SET NULL');
+      await source.query('CREATE TABLE cycle_leaf (id int PRIMARY KEY, CONSTRAINT fk_cycle_leaf FOREIGN KEY(id) REFERENCES cycle_alpha(id)) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE TABLE name_owner_parent (id int PRIMARY KEY) ENGINE=InnoDB');
     const occupyName = () => observer.query('CREATE TABLE name_owner_child (id int PRIMARY KEY, ' +
@@ -154,6 +160,38 @@ test('父子表按依赖顺序传输，外键重定位到目标库', async ({}, 
     await expect(dialog.getByRole('status')).toContainText('ER_NO_REFERENCED_ROW_2');
     expect((await observer.query('SELECT id FROM reuse_missing'))[0]).toEqual([]);
     expect((await observer.query('SELECT id, note FROM reuse_parent'))[0]).toEqual([{ id: 7, note: '已有记录' }]);
+
+    await dialog.getByRole('checkbox', { name: 'reuse_missing', exact: true }).uncheck();
+    for (const name of ['cycle_beta', 'cycle_leaf', 'cycle_alpha']) await dialog.getByRole('checkbox', { name, exact: true }).check();
+    await review.click();
+    await expect(alert).toContainText('循环或自引用外键');
+    expect((await observer.query("SHOW TABLES LIKE 'cycle_%'"))[0]).toEqual([]);
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('schema');
+    await review.click();
+    await expect(dialog.getByText(transfer.deferredSteps, { exact: true })).toBeVisible();
+    await dialog.getByText(transfer.sql, { exact: true }).click();
+    const statements = (await dialog.locator('pre').innerText()).split(';\n\n');
+    expect(statements).toHaveLength(5);
+    expect(statements.slice(0, 3).every(sql => sql.startsWith('CREATE TABLE'))).toBe(true);
+    expect(statements[2]).toContain('CONSTRAINT `fk_cycle_leaf` FOREIGN KEY');
+    expect(statements.slice(0, 2).every(sql => !sql.includes('FOREIGN KEY'))).toBe(true);
+    expect(statements.slice(3).every(sql => sql.startsWith('ALTER TABLE'))).toBe(true);
+    await dialog.screenshot({ path: info.outputPath('循环外键迁移预览.png') });
+    await submit();
+    await expect(dialog.getByRole('status')).toContainText(transfer.completed, { timeout: 15000 });
+    await expect(dialog.getByRole('status').getByText(transfer.foreignKeys.verified, { exact: false })).toHaveCount(2);
+    const [rules] = await observer.query('SELECT TABLE_NAME AS child, UNIQUE_CONSTRAINT_SCHEMA AS db, REFERENCED_TABLE_NAME AS parent, DELETE_RULE AS action ' +
+      'FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_NAME IN (?,?,?) ORDER BY TABLE_NAME',
+    [targetDatabase, 'fk_cycle_alpha', 'fk_cycle_beta', 'fk_cycle_leaf']);
+    const restricted = dialect === 'mysql' ? 'NO ACTION' : 'RESTRICT';
+    expect(rules).toEqual([
+      { child: 'cycle_alpha', db: targetDatabase, parent: 'cycle_beta', action: 'SET NULL' },
+      { child: 'cycle_beta', db: targetDatabase, parent: 'cycle_alpha', action: restricted },
+      { child: 'cycle_leaf', db: targetDatabase, parent: 'cycle_alpha', action: restricted },
+    ]);
+    for (const name of ['cycle_alpha', 'cycle_beta', 'cycle_leaf']) expect((await observer.query('SELECT id FROM ??', [name]))[0]).toEqual([]);
+    await expect(observer.query('INSERT INTO cycle_beta VALUES (3,42)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    await dialog.getByRole('status').screenshot({ path: info.outputPath('循环外键迁移回执.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

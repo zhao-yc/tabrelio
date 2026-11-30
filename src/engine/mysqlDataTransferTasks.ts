@@ -3,15 +3,16 @@ import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
-import { orderTransferTables, readTransferRows, readTransferTable, transferCreateSql, transferDestination, writeTransferRows,
+import { matchesTransferDefinition, orderTransferTables, readTransferRows, readTransferTable, transferAddForeignKeysSql, transferCreateSql, transferDestination, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
-import { readExistingTransferParents } from './mysqlDataTransferParents';
+import { readExistingTransferParents, readTransferTableId } from './mysqlDataTransferParents';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 
 interface Plan {
   request: MysqlDataTransferPreviewInput; definitions: TransferTable[]; stamp: string;
+  deferred: Map<string, Set<string>>;
   expires: number; revision: number; owner: string;
 }
 interface Ports {
@@ -22,7 +23,8 @@ interface Ports {
 const endpointMatches = (left: MysqlDataTransferEndpoint, right: MysqlDataTransferEndpoint) =>
   left.connectionId === right.connectionId && left.database === right.database;
 const status = (plan: Plan): MysqlDataTransferResult => ({
-  status: 'incomplete', tables: plan.definitions.map(table => ({ name: table.name, structure: 'pending', rows: null })),
+  status: 'incomplete', tables: plan.definitions.map(table => ({ name: table.name, structure: 'pending', rows: null,
+    ...(plan.deferred.has(table.name) ? { foreignKeys: 'pending' as const } : {}) })),
 });
 
 /** 一次性预览只存目录和定义，数据只在执行时流入加密暂存。 */
@@ -43,16 +45,23 @@ export class MysqlDataTransferTasks {
     try {
       const result = await this.ports.target(request.target, request.taskId, async target => {
         const source = await this.readSource(request, target);
-        const definitions = orderTransferTables(source.definitions, request.content);
+        const { definitions, deferred } = orderTransferTables(source.definitions, request.content);
         await structureTaskQuery(target, 'SET SESSION lock_wait_timeout = 10');
         const destination = await transferDestination(target, request.target, definitions, source.parents);
-        return { definitions, destination };
+        return { definitions, deferred, destination };
       });
+      const { definitions, deferred, destination } = result;
+      const tables = definitions.map(table => ({ name: table.name, sql: transferCreateSql(request.target, table, deferred.get(table.name)) }));
+      const foreignKeyStatements = definitions.flatMap(table => {
+        const keys = deferred.get(table.name);
+        return keys ? [{ name: table.name, sql: transferAddForeignKeysSql(request.target, table, keys) }] : [];
+      });
+      if ([...tables, ...foreignKeyStatements].reduce((bytes, step) => bytes + Buffer.byteLength(step.sql), 0) > limits.definitionBytes)
+        throw Error('所选表定义超过传输上限');
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
-      this.previews.set(previewId, { request, definitions: result.definitions, stamp: result.destination.stamp, expires, owner, revision });
-      return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion: result.definitions[0].version,
-        targetVersion: result.destination.version, reusedParents: result.destination.parents.map(parent => parent.name),
-        tables: result.definitions.map(table => ({ name: table.name, sql: transferCreateSql(request.target, table) })) };
+      this.previews.set(previewId, { request, definitions, deferred, stamp: destination.stamp, expires, owner, revision });
+      return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion: definitions[0].version,
+        targetVersion: destination.version, reusedParents: destination.parents.map(parent => parent.name), tables, foreignKeyStatements };
     } finally { this.running = false; }
   }
 
@@ -118,17 +127,46 @@ export class MysqlDataTransferTasks {
         // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
         if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录、现有父表或传输预览已变化，未创建表');
         await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
+        const cycleTables = new Map<string, { table: TransferTable; id: string; pending?: ReadonlySet<string> }>();
         for (const [index, table] of plan.definitions.entries()) {
           stage = '创建和核对目标表 ' + table.name;
           const receipt = result.tables[index];
-          const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferCreateSql(target, table), () => {
+          const deferred = plan.deferred.get(table.name);
+          const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferCreateSql(target, table, deferred), () => {
             receipt.structure = 'submitted'; protectedCommand = true;
           });
           protectedCommand = false;
           receipt.structure = 'created';
           const actual = await readTransferTable(context, target, table.name);
-          if (rows.warningStatus !== 0 || actual.definitionKey !== table.definitionKey || actual.mode !== table.mode)
+          if (rows.warningStatus !== 0 || !matchesTransferDefinition(table, actual, deferred) || actual.mode !== table.mode)
             throw Error('目标返回警告或建表回读与来源不一致');
+          if (deferred) cycleTables.set(table.name, { table, id: await readTransferTableId(context, target, table.name), pending: deferred });
+        }
+        for (const [index, table] of plan.definitions.entries()) {
+          const deferred = plan.deferred.get(table.name);
+          if (!deferred) continue;
+          stage = '补齐并核对外键 ' + table.name;
+          const related = new Set([table.name, ...table.foreignKeys.filter(key => deferred.has(key.name)).map(key => key.parent)]);
+          // 每条 ALTER 前按上一次确认的物理身份及当前阶段定义复核父、子空表。
+          for (const name of related) {
+            const before = cycleTables.get(name);
+            if (!before || before.id !== await readTransferTableId(context, target, name)) throw Error('待补外键的表已变化');
+            const actual = await readTransferTable(context, target, name);
+            const { rows } = await structureTaskQuery<unknown[]>(context, 'SELECT 1 FROM ' + qualified(target.database, name) + ' LIMIT 1');
+            if (rows.length || actual.mode !== before.table.mode || !matchesTransferDefinition(before.table, actual, before.pending))
+              throw Error('待补外键的表已改动或写入');
+          }
+          const receipt = result.tables[index];
+          const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferAddForeignKeysSql(target, table, deferred), () => {
+            receipt.foreignKeys = 'submitted'; protectedCommand = true;
+          });
+          protectedCommand = false;
+          const actual = await readTransferTable(context, target, table.name);
+          if (rows.warningStatus !== 0 || actual.mode !== table.mode || !matchesTransferDefinition(table, actual))
+            throw Error('补齐外键后回读与来源不一致');
+          // 在开启外键检查时，服务端可能重建当前表，后续步骤使用本条 ALTER 核验后的编号。
+          cycleTables.set(table.name, { table, id: await readTransferTableId(context, target, table.name) });
+          receipt.foreignKeys = 'verified';
         }
         const recheckParents = async () => {
           if (!destination.parents.length) return;
@@ -151,7 +189,7 @@ export class MysqlDataTransferTasks {
             const { rows } = await structureTaskQuery<{ records: string | number }[]>(context,
               'SELECT COUNT(*) AS records FROM ' + qualified(target.database, table.name) + lock);
             const actual = await readTransferTable(context, target, table.name);
-            if (rows.length !== 1 || ![0, '0'].includes(rows[0].records) || actual.definitionKey !== table.definitionKey)
+            if (rows.length !== 1 || ![0, '0'].includes(rows[0].records) || !matchesTransferDefinition(table, actual))
               throw Error('目标表已被改动或写入，停止本次数据传输');
           }
           for (const [index, table] of plan.definitions.entries()) {
@@ -176,12 +214,12 @@ export class MysqlDataTransferTasks {
     } catch (error) {
       failure = error;
       if (result.tables.every(table => table.structure === 'pending')) throw error;
-      const unconfirmed = committing || result.status === 'completed' || result.tables.some(table => table.structure === 'submitted');
+      const unconfirmed = committing || result.status === 'completed' || result.tables.some(table => table.structure === 'submitted' || table.foreignKeys === 'submitted');
       result.status = unconfirmed ? 'unknown' : 'incomplete';
       const code = (error as { code?: unknown })?.code;
       const serverCode = typeof code === 'string' && /^(?:ER_[A-Z0-9_]{1,80}|ECONNRESET|ETIMEDOUT)$/.test(code) ? '（' + code + '）' : '';
       result.message = stage + serverCode + '。' + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
-        '已确认创建的表保留，数据事务未确认提交。');
+        staging ? '已确认创建的表保留，数据事务未确认提交。' : '已确认建表及补齐的外键保留。');
       return result;
     } finally {
       try { await staging?.dispose(); }
