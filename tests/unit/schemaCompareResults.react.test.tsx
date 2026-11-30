@@ -11,7 +11,7 @@ import { schemaCompareZh as labels } from '../../src/renderer/locales/schemaComp
 import { schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { applySchemaCompareResultsSelection, schemaCompareResultsId as id } from '../../src/renderer/schemaCompareResults';
 import { schemaCompareResultsFixture } from './schemaCompareResults.fixtures';
-import type { SchemaComparePreviewInput } from '../../src/shared/schemaCompare';
+import type { SchemaCompareBatchPlanInput, SchemaCompareInput, SchemaComparePreviewInput } from '../../src/shared/schemaCompare';
 
 // 包装只记录正式组件端口供迟到回调对照；真实组件、父窗口和 ReactDOM 均不替换。
 const captured = vi.hoisted(() => ({ props: [] as SchemaCompareResultsProps[], actions: [] as { preview?: () => void; save?: () => void; close?: () => void }[] }));
@@ -295,6 +295,53 @@ describe('正式父窗口快照接纳与预览', () => {
 });
 
 describe('多表结构比较', () => {
+  it('批量收集后按引擎顺序展示依赖并提交，暂存改变会撤销确认', async () => {
+    const fixture = schemaCompareResultsFixture();
+    const expiresAt = new Date(Date.now() + 120000).toISOString();
+    const child = '00000000-0000-4000-8000-000000000001', parent = '00000000-0000-4000-8000-000000000002';
+    const previewIds = { [child]: '00000000-0000-4000-8000-000000000003', [parent]: '00000000-0000-4000-8000-000000000004' };
+    const services = {
+      catalogue: vi.fn().mockResolvedValue(['child', 'parent']),
+      compare: vi.fn(async (request: SchemaCompareInput) => ({ ...fixture, source: request.source, target: request.target, snapshotId: request.target.table === 'child' ? child : parent, expiresAt })),
+      preview: vi.fn(async ({ snapshotId }: SchemaComparePreviewInput) => {
+        const target = { ...fixture.target, table: snapshotId === child ? 'child' : 'parent' };
+        const sql = 'ALTER TABLE ' + target.table;
+        return { ...targetPreview, target, expiresAt, sql, synchronization: { sql, previewId: previewIds[snapshotId as keyof typeof previewIds] } };
+      }),
+      planBatch: vi.fn(async ({ plans }: SchemaCompareBatchPlanInput) => ({
+        plans: [...plans].sort((a, b) => a.snapshotId === b.snapshotId ? 0 : a.snapshotId === parent ? -1 : 1),
+        dependencies: [{ table: 'child', parentTable: 'parent', foreignKey: 'fk' }],
+      })),
+      applyBatch: vi.fn().mockResolvedValue({ status: 'verified', tables: [] }),
+      apply: vi.fn(), release: vi.fn().mockResolvedValue(undefined), cancel: vi.fn(), save: vi.fn(),
+    };
+    const targetPreview = { direction: 'source-to-target' as const, executable: false as const, statements: [{ category: 'columns' as const, name: 'NULL', destructive: false, sql: '' }], warnings: [], blocked: [] };
+    await mount(<SchemaCompareWorkspace services={services} connections={[{ id: 'a', name: '甲', database: 'db' }, { id: 'b', name: '乙', database: 'db' }]} onClose={() => undefined}/>);
+    await input('源表 连接', 'a'); await input('目标表 连接', 'b');
+    await click(button(batchText.open)); await click(button(batchText.load)); await click(button(batchText.pairSame));
+    const stage = async (table: string) => {
+      const row = document.body.querySelectorAll('tr').find(item => item.textContent.startsWith(table))!;
+      await click(row.querySelectorAll('button').find(item => item.textContent === batchText.inspect)!);
+      await click(button(labels.start)); await check('选择 字段 NULL', true);
+      await click(button(labels.preview)); await click(button(batchText.stage));
+    };
+    await stage('child'); await stage('parent');
+    expect(services.release).not.toHaveBeenCalled();
+    await click(button(batchText.batchPlan));
+    const list = document.body.querySelectorAll('ol').find(node => node.textContent.includes('ALTER TABLE'));
+    expect(list!.textContent.indexOf('ALTER TABLE parent')).toBeLessThan(list!.textContent.indexOf('ALTER TABLE child'));
+    expect(document.body.textContent).toContain(batchText.dependency('parent', 'child', 'fk'));
+    await click(button(batchText.removePlan));
+    expect(document.body.textContent).not.toContain(batchText.batchApply);
+    await stage('parent'); await click(button(batchText.batchPlan));
+    await input(batchText.batchConfirm, 'db');
+    await check(batchText.batchRisk, true);
+    await click(button(batchText.batchApply));
+    expect(services.applyBatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      plans: [{ snapshotId: parent, previewId: previewIds[parent] }, { snapshotId: child, previewId: previewIds[child] }],
+    }));
+  });
+
   it('超额配对不截断，串行释放快照，停止后丢弃迟到结果并保留已完成对', async () => {
     const names = ['matched.1', 'matched.2', 'matched.3', ...Array.from({ length: 32 }, (_, index) => 'extra.' + index)];
     const report = schemaCompareResultsFixture('批量快照一');

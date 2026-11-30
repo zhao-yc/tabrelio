@@ -639,6 +639,7 @@ export interface CommandMap {
   'schema.comparePreview': { input: SchemaComparePreviewInput; output: SchemaComparePreview };
   'schema.compareApply': { input: import('./schemaCompare').SchemaCompareApplyInput; output: import('./schemaCompare').SchemaCompareApplyResult };
   'schema.compareBatchApply': { input: import('./schemaCompare').SchemaCompareBatchApplyInput; output: import('./schemaCompare').SchemaCompareBatchApplyResult };
+  'schema.compareBatchPlan': { input: import('./schemaCompare').SchemaCompareBatchPlanInput; output: import('./schemaCompare').SchemaCompareBatchPlan };
   'schema.compareRelease': { input: { snapshotId: string }; output: void };
   'schema.columns.get': { input: TableColumnGetInput; output: TableColumnGetOutput };
   'schema.columns.preview': { input: TableColumnPreviewInput; output: TableColumnPreviewOutput };

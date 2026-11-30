@@ -227,6 +227,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     };
     const applyBatch = batch.getByRole('button', { name: batchText.batchApply, exact: true });
     const confirmBatch = async () => {
+      await expect(applyBatch).toHaveCount(0);
+      await batch.getByRole('button', { name: batchText.batchPlan, exact: true }).click();
       const confirmation = batch.getByRole('textbox', { name: batchText.batchConfirm, exact: true });
       await batch.getByRole('checkbox', { name: batchText.batchRisk, exact: true }).check();
       await confirmation.fill(database + '_wrong');
@@ -236,8 +238,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     const batchReceipt = batch.getByRole('region', { name: batchText.batchReceipt });
     await stageBatch();
     await expect(batch.getByText(`ALTER TABLE \`${database}\`.\`batch_alpha\` ADD COLUMN \`added\``, { exact: false })).toBeVisible();
-    await batch.getByRole('group', { name: batchText.batchTitle }).screenshot({ path: info.outputPath('批量结构同步清单.png') });
     await confirmBatch();
+    await batch.getByRole('group', { name: batchText.batchTitle }).screenshot({ path: info.outputPath('批量结构同步清单.png') });
     await observer.query("ALTER TABLE batch_beta COMMENT = '预览后变更'");
     await applyBatch.click();
     await expect(batchReceipt).toContainText(batchText.batchIncomplete);

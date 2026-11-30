@@ -23,12 +23,21 @@ export type SchemaCompareApplyInput = z.infer<typeof schemaCompareApplySchema>;
 export interface SchemaCompareApplyResult {
   status: 'verified' | 'unverified'; target: SchemaCompareTarget; changed: number; warningCount: number | null;
 }
-export const schemaCompareBatchApplySchema = z.object({
-  taskId: z.string().min(1).max(200),
+const batchPlanShape = {
   target: schemaCompareScopeSchema,
   plans: z.array(schemaCompareApplySchema.pick({ snapshotId: true, previewId: true })).min(2).max(schemaCompareLimits.snapshots),
+};
+const uniquePlans = ({ plans }: { plans: { snapshotId: string }[] }) => new Set(plans.map(plan => plan.snapshotId)).size === plans.length;
+export const schemaCompareBatchPlanSchema = z.object(batchPlanShape).strict().refine(uniquePlans);
+export type SchemaCompareBatchPlanInput = z.infer<typeof schemaCompareBatchPlanSchema>;
+export interface SchemaCompareBatchPlan {
+  plans: SchemaCompareBatchPlanInput['plans'];
+  dependencies: { table: string; parentTable: string; foreignKey: string }[];
+}
+export const schemaCompareBatchApplySchema = z.object({
+  taskId: z.string().min(1).max(200), ...batchPlanShape,
   confirmation: name, acknowledge: z.literal(true),
-}).strict().refine(input => input.confirmation === input.target.database && new Set(input.plans.map(plan => plan.snapshotId)).size === input.plans.length);
+}).strict().refine(input => input.confirmation === input.target.database && uniquePlans(input));
 export type SchemaCompareBatchApplyInput = z.infer<typeof schemaCompareBatchApplySchema>;
 export interface SchemaCompareBatchApplyResult {
   status: 'verified' | 'incomplete';

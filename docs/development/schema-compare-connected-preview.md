@@ -22,11 +22,15 @@ macOS arm64 源码 Electron 分别通过 MySQL 和 MariaDB 双实例验收。清
 
 ### 批量同步现有表
 
-在每个表对的单表窗口勾选差异、生成可执行预览，再点击“加入批量同步”。清单支持同一目标连接和数据库的 2 至 8 张表，按加入顺序展示每张表的实际 ALTER 和删除外键提示。预览沿用两分钟的快照有效期，以最早过期的表为准。移除配对、刷新目录或关闭窗口会释放不再使用的快照。
+在每个表对的单表窗口勾选差异、生成可执行预览，再点击“加入批量同步”。清单支持同一目标连接和数据库的 2 至 8 张表。点击“生成批量预览”后，清单展示执行顺序、实际 ALTER 和删除外键提示；增删暂存项需要重新预览。预览沿用两分钟的快照有效期，以最早过期的表为准。移除配对、刷新目录或关闭窗口会释放不再使用的快照。
 
-核对清单后输入准确目标库名并确认。引擎一次消费本窗口的全部令牌，保留所有目标表的应用内操作锁，先复核全部目标定义和外键名称，再在每条 ALTER 前重核。每条 ALTER 单独提交和回读。发送失败、回读未确认、过期或目标变化时停止后续操作，逐表回执区分已回读验证、执行待核对和未发送；已经确认的操作保留。整库对象和跨对象依赖排序待做。
+新增外键依赖同批父表新建支持索引时，预览会将父表排到子表之前。已有合适父键时保留原顺序。缺少已选父键或形成循环时，批量预览停止并提示先处理父键。MySQL 8.4 的排序使用完整唯一键或主键，MariaDB 和 MySQL 8.0 使用已解析的 BTREE 完整前导字段。批次外的父表继续由服务器在执行新增外键时核验。 [MySQL 8.4 外键规则](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html) · [MySQL 8.0 外键规则](https://dev.mysql.com/doc/refman/8.0/en/create-table-foreign-keys.html) · [MariaDB 外键规则](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/optimization-and-indexes/foreign-keys)
+
+核对清单后输入准确目标库名并确认。引擎复核执行顺序，随后一次消费本窗口的全部令牌，保留所有目标表的应用内操作锁，先复核全部目标定义和外键名称，再在每条 ALTER 前重核。每条 ALTER 单独提交和回读。发送失败、回读未确认、过期或目标变化时停止后续操作，逐表回执区分已回读验证、执行待核对和未发送；已经确认的操作保留。整库其它对象依赖待做。
 
 MySQL 和 MariaDB 双实例通过 macOS 源码 Electron 验收。第二张表在预览后发生变更时，两张表均未发送 ALTER。重新生成预览后两张表均同步并独立回读。源码引擎另验证第二张表新增唯一索引因现有重复数据失败时，第一张表已确认结果保留，第二张表待核对，第三张表未发送。其它文档使用令牌以及已消费令牌重放均被拒绝。Windows 和安装包待验。
+
+MySQL 8.4 和 MariaDB 11.4 的双实例引擎进一步验证了子表先暂存的场景。目录预览将新增父索引排在前面，错误顺序拒绝后目标索引保持未创建，按预览顺序执行后获得两张表的已验证回执，新外键会拒绝找不到父记录的插入。桌面流程验证了先预览再确认的入口，组件专项核对了画面顺序、执行请求和移除计划后的确认失效。
 
 ### 表目录差异与目标补建
 
@@ -38,7 +42,7 @@ macOS arm64 源码 Electron 双实例验收覆盖 MySQL 和 MariaDB。既有同�
 
 ## 任务与资源边界
 
-- 正式公开命令为 `schema.compare`、`schema.comparePreview`、`schema.compareRelease`、`schema.compareApply` 和 `schema.compareBatchApply`；取消复用 `query.cancel`。共享严格校验拒绝客户端凭据、SQL、配置修订和未知字段。
+- 正式公开命令为 `schema.compare`、`schema.comparePreview`、`schema.compareRelease`、`schema.compareApply`、`schema.compareBatchPlan` 和 `schema.compareBatchApply`；取消复用 `query.cancel`。共享严格校验拒绝客户端凭据、SQL、配置修订和未知字段。
 - 两侧选表复用 `mysql.compareData.catalogue`，由用户主动读取当前连接的数据库，或当前库中的 InnoDB 普通表。目录读取使用独立连接，保留服务器返回的名称，选择后再由正式比较核对实际对象。
 - 主进程分别从存储解析两侧可信配置，在投递前检查两侧配置锁并注入修订。引擎同时登记两侧配置使用期，源侧正在读取时也不能替换目标的地址或认证配置。
 - 一个公共比较任务串行读取并关闭源、目标独立短会话，不借用查询标签的事务、临时表或 SQL 模式。每侧 SHOW CREATE/目录双读并核对完整定义；两侧不构成跨服务器事务快照。

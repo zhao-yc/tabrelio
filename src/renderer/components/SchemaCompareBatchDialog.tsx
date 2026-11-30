@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
-import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferPreviewSchema, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
@@ -14,6 +14,7 @@ import { ErrorBox, Field, Modal } from './ui';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
 type Result = { counts: SchemaCompareResult['counts'] } | { error: string } | { stale: true };
+type BatchPreview = { ordered: SchemaCompareStagedPlan[]; dependencies: SchemaCompareBatchPlan['dependencies'] };
 type Work = { stopped: boolean; taskId?: string; cancellation?: Promise<void>; cancelError?: string };
 const emptyPair: ComparePair = { source: '', target: '' };
 
@@ -52,6 +53,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [error, setError] = useState('');
   const [staged, setStaged] = useState<SchemaCompareStagedPlan[]>([]);
   const [applying, setApplying] = useState(false);
+  const [planning, setPlanning] = useState(false);
+  const [batchPreview, setBatchPreview] = useState<BatchPreview>();
   const [confirmation, setConfirmation] = useState('');
   const [acknowledge, setAcknowledge] = useState(false);
   const [receipt, setReceipt] = useState<SchemaCompareBatchApplyResult>();
@@ -59,11 +62,12 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const active = useRef<Work | null>(null);
   const directoryOwner = useRef<object | null>(null);
   const stagedRef = useRef<SchemaCompareStagedPlan[]>([]);
+  const approvedBatch = useRef<BatchPreview | undefined>(undefined);
   const writeOwner = useRef<object | null>(null);
   const sourceScope = schemaCompareScopeSchema.safeParse({ connectionId: source.connectionId, database: source.database });
   const targetScope = schemaCompareScopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
   const sameScope = sameCompareScope(source, target);
-  const busy = loading || running || applying;
+  const busy = loading || running || applying || planning;
 
   useEffect(() => {
     alive.current = true;
@@ -203,6 +207,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 
   function updateStages(items: SchemaCompareStagedPlan[]) {
     stagedRef.current = items; setStaged(items); setConfirmation(''); setAcknowledge(false);
+    approvedBatch.current = undefined; setBatchPreview(undefined);
   }
 
   function discardStages(remove = (_item: SchemaCompareStagedPlan) => true) {
@@ -226,9 +231,31 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     return true;
   }
 
+  /** 按引擎返回的顺序展示同一批令牌；任何暂存变更都撤销此前确认。 */
+  async function previewBatch() {
+    const plan = services.planBatch, staged = stagedRef.current;
+    if (!plan || writeOwner.current || active.current || directoryOwner.current || !targetScope.success || staged.length < 2) return;
+    approvedBatch.current = undefined; setBatchPreview(undefined); setConfirmation(''); setAcknowledge(false);
+    writeOwner.current = {}; setPlanning(true); setError('');
+    try {
+      const response = await plan({ target: targetScope.data, plans: staged.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
+      if (!alive.current || stagedRef.current !== staged) return;
+      const ordered = response.plans.map(({ snapshotId, previewId }) => staged.find(item => item.snapshotId === snapshotId && item.previewId === previewId));
+      if (ordered.length !== staged.length || new Set(ordered).size !== staged.length || ordered.some(item => !item)) throw Error(text.batchOrderMismatch);
+      const preview = { ordered: ordered.filter(item => item !== undefined), dependencies: response.dependencies };
+      approvedBatch.current = preview; setBatchPreview(preview);
+    } catch (reason) {
+      if (alive.current) setError(errorMessage(reason));
+    } finally {
+      writeOwner.current = null;
+      if (alive.current) setPlanning(false);
+    }
+  }
+
   async function synchronizeBatch() {
-    const apply = services.applyBatch, plans = stagedRef.current;
-    if (!apply || active.current || directoryOwner.current || writeOwner.current || !targetScope.success) return;
+    const apply = services.applyBatch, ready = approvedBatch.current;
+    if (!apply || !ready || ready !== batchPreview || active.current || directoryOwner.current || writeOwner.current || !targetScope.success) return;
+    const plans = ready.ordered;
     const parsed = schemaCompareBatchApplySchema.safeParse({ taskId: crypto.randomUUID(), target: targetScope.data, confirmation, acknowledge,
       plans: plans.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
     if (!parsed.success) return;
@@ -259,7 +286,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 
   if (inspection) return renderPair(endpoints(inspection), () => setInspection(undefined), () => {
     setResults(previous => new Map(previous).set(inspection, { stale: true }));
-  }, services.applyBatch ? plan => stage(inspection, plan) : undefined);
+  }, services.planBatch && services.applyBatch ? plan => stage(inspection, plan) : undefined);
 
   const close = () => { if (!active.current && !directoryOwner.current && !writeOwner.current) onClose(); };
   return <Modal title={text.title} wide onClose={close}>
@@ -303,14 +330,20 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       {!!staged.length && <fieldset className="schema-compare-preview" disabled={busy}>
         <legend>{text.batchTitle}</legend>
         <p>{text.batchReady(target.database)} {staged.length === 1 ? text.batchMinimum : text.batchLimit(schemaCompareLimits.snapshots)}</p>
-        <ol>{staged.map(item => <li key={item.snapshotId}>
+        {!!batchPreview?.dependencies.length && <ul>{batchPreview.dependencies.map(item => <li key={item.foreignKey}>
+          {text.dependency(item.parentTable, item.table, item.foreignKey)}
+        </li>)}</ul>}
+        <ol>{(batchPreview?.ordered ?? staged).map(item => <li key={item.snapshotId}>
           <details open><summary>{item.target.database}.{item.target.table}</summary><pre>{item.sql}</pre></details>
           {item.destructive && <p className="warning-text">{singleText.syncDropForeignKeyRisk}</p>}
           <button onClick={() => discardStages(plan => plan === item)}>{text.removePlan}</button>
         </li>)}</ol>
-        <Field label={text.batchConfirm}><input type="text" aria-label={text.batchConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
-        <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.batchRisk}</label>
-        <button className="primary" disabled={staged.length < 2 || !acknowledge || confirmation !== target.database} onClick={() => void synchronizeBatch()}>{text.batchApply}</button>
+        <button disabled={staged.length < 2 || busy} onClick={() => void previewBatch()}>{planning ? text.planning : text.batchPlan}</button>
+        {batchPreview && <>
+          <Field label={text.batchConfirm}><input type="text" aria-label={text.batchConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
+          <label><input type="checkbox" aria-label={text.batchRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.batchRisk}</label>
+          <button className="primary" disabled={!acknowledge || confirmation !== target.database} onClick={() => void synchronizeBatch()}>{text.batchApply}</button>
+        </>}
       </fieldset>}
       {receipt && <section aria-label={text.batchReceipt} role="region">
         <p>{receipt.status === 'verified' ? text.batchDone : text.batchIncomplete}</p>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -15,6 +15,7 @@ export interface SchemaCompareServices {
   cancel(taskId: string): Promise<unknown>;
   preview(input: SchemaComparePreviewInput): Promise<SchemaComparePreview>;
   apply?(input: SchemaCompareApplyInput): Promise<SchemaCompareApplyResult>;
+  planBatch?(input: SchemaCompareBatchPlanInput): Promise<SchemaCompareBatchPlan>;
   applyBatch?(input: SchemaCompareBatchApplyInput): Promise<SchemaCompareBatchApplyResult>;
   release(snapshotId: string): Promise<unknown>;
   save(sql: string): Promise<boolean>;

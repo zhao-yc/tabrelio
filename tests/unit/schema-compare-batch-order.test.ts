@@ -1,0 +1,56 @@
+import { describe, expect, it } from 'vitest';
+import { orderSchemaCompareBatch } from '../../src/engine/schemaCompareBatchOrder';
+import type { SchemaComparePreview } from '../../src/shared/schemaCompare';
+import { comparisonSnapshot as snapshot } from './schema-compare-fixtures';
+
+const columns = '`id` int NOT NULL, `code` int, PRIMARY KEY (`id`)';
+const foreign = (name: string, parent: string) =>
+  `CONSTRAINT \`${name}\` FOREIGN KEY (\`code\`) REFERENCES \`${parent}\` (\`code\`) ON DELETE RESTRICT ON UPDATE RESTRICT`;
+const unique = 'UNIQUE KEY `uq` (`code`)';
+const childIndex = 'KEY `ix` (`code`)';
+
+function entry(table: string, sourceExtra: string[], targetExtra: string[], selections: [SchemaComparePreview['statements'][number]['category'], string][]) {
+  const source = snapshot([columns, ...sourceExtra].join(', '), table);
+  const target = snapshot([columns, ...targetExtra].join(', '), table);
+  const preview: SchemaComparePreview = { target: target.target, direction: 'source-to-target', expiresAt: '', executable: false,
+    sql: '', warnings: [], blocked: [], statements: selections.map(([category, name]) => ({ category, name, sql: '', destructive: false })) };
+  return { source, target, preview };
+}
+
+describe('批量结构同步外键依赖', () => {
+  it('按已选择的新增父键将父表移到子表之前，无依赖表按就绪顺序保留', () => {
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
+    const parent = entry('parent', [unique], [], [['indexes', 'uq']]);
+    const independent = entry('other', [unique], [], [['indexes', 'uq']]);
+    expect(orderSchemaCompareBatch([child, independent, parent])).toEqual({
+      order: [1, 2, 0], dependencies: [{ table: 'child', parentTable: 'parent', foreignKey: 'fk_child' }],
+    });
+    expect(orderSchemaCompareBatch([parent, child]).order).toEqual([0, 1]);
+  });
+
+  it('已经具有完整父键时保留用户顺序，子表不自动等待其它父表修改', () => {
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
+    const parent = entry('parent', [unique, childIndex], [unique], [['indexes', 'ix']]);
+    expect(orderSchemaCompareBatch([child, parent])).toEqual({ order: [0, 1], dependencies: [] });
+  });
+
+  it('缺失或未选择的父键及 MySQL 8.4 的非标准父键阻止开始批量执行', () => {
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
+    const parent = entry('parent', [unique], [childIndex], []);
+    expect(() => orderSchemaCompareBatch([child, parent])).toThrow('完整支持索引');
+    for (const side of [child.source, child.target, parent.source, parent.target]) {
+      side.context = { ...side.context, dialect: 'mariadb' };
+      side.serverVersion = '11.4.13-MariaDB';
+    }
+    expect(orderSchemaCompareBatch([child, parent])).toEqual({ order: [0, 1], dependencies: [] });
+  });
+
+  it('两张表互相依赖对方本批新建的父键时阻止整批，已存在父键可解除循环', () => {
+    const a = entry('a', [unique, foreign('fk_a', 'b')], [], [['indexes', 'uq'], ['foreignKeys', 'fk_a']]);
+    const b = entry('b', [unique, foreign('fk_b', 'a')], [], [['indexes', 'uq'], ['foreignKeys', 'fk_b']]);
+    expect(() => orderSchemaCompareBatch([a, b])).toThrow('循环外键依赖');
+    a.target = entry('a', [unique], [unique], []).target;
+    a.preview.statements.shift();
+    expect(orderSchemaCompareBatch([a, b]).order).toEqual([1, 0]);
+  });
+});

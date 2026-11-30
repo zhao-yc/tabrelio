@@ -594,6 +594,10 @@ export class Engine {
         const { connectionRevision, owner, ...request } = input;
         return this.schemaComparisons.apply(request, connectionRevision, owner);
       }
+      case 'schema.compareBatchPlan': {
+        const { connectionRevision, owner, ...request } = input;
+        return this.schemaComparisons.planBatch(request, connectionRevision, owner);
+      }
       case 'schema.compareBatchApply': {
         const { connectionRevision, owner, ...request } = input;
         if (this.taskIdInUse(input.taskId)) throw new Error('任务编号已使用');

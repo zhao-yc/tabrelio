@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { TaskEvent } from '../shared/contracts';
-import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
+import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
 import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from './schemaCompareApply';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
+import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
 
 interface Host {
   read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[]): Promise<SchemaComparisonSnapshot>;
@@ -101,12 +102,10 @@ export class SchemaCompareTasks {
       throw error;
     }
   }
-  /** 同库批量同步先同步消费所有令牌，再用占有全部目标的连接预检；逐表提交，未确认即停止。 */
-  async applyBatch(input: unknown, revision: number, owner: string): Promise<SchemaCompareBatchApplyResult> {
-    const checked = schemaCompareBatchApplySchema.parse(input);
+  /** 预览与执行共同核对同一组可信快照，并按相同规则计算父键依赖。 */
+  private resolveBatch(checked: SchemaCompareBatchPlanInput, revision: number, owner: string) {
     this.prune();
     if (!owner || !this.host.writeBatch) throw Error('批量结构同步不可用');
-    if (this.batchBytes) throw Error('已有批量结构同步正在执行');
     const entries = checked.plans.map(item => {
       const snapshot = this.snapshots.get(item.snapshotId), plan = snapshot?.plan;
       if (!snapshot || !plan || plan.id !== item.previewId || snapshot.owner !== owner || snapshot.revision !== revision ||
@@ -121,6 +120,25 @@ export class SchemaCompareTasks {
         JSON.stringify(target.namespace) !== JSON.stringify(first.namespace))) throw Error('批量预览的目标实例或 SQL 模式不同，请重新比较');
     const newKeys = entries.flatMap(({ plan }) => plan.preview.statements.filter(item => item.category === 'foreignKeys' && !item.destructive).map(item => item.name.toLowerCase()));
     if (new Set(newKeys).size !== newKeys.length) throw Error('批量预览中的新增外键名称冲突，请调整后重试');
+    const { order, dependencies } = orderSchemaCompareBatch(entries.map(({ snapshot, plan }) =>
+      ({ source: snapshot.source, target: snapshot.target, preview: plan.preview })));
+    return { entries, targets, first, order, dependencies };
+  }
+
+  planBatch(input: unknown, revision: number, owner: string): SchemaCompareBatchPlan {
+    const checked = schemaCompareBatchPlanSchema.parse(input);
+    const { order, dependencies } = this.resolveBatch(checked, revision, owner);
+    return { plans: order.map(index => checked.plans[index]), dependencies };
+  }
+
+  /** 同库批量同步先同步消费所有令牌，再用占有全部目标的连接预检；逐表提交，未确认即停止。 */
+  async applyBatch(input: unknown, revision: number, owner: string): Promise<SchemaCompareBatchApplyResult> {
+    const checked = schemaCompareBatchApplySchema.parse(input);
+    const write = this.host.writeBatch;
+    if (!write) throw Error('批量结构同步不可用');
+    if (this.batchBytes) throw Error('已有批量结构同步正在执行');
+    const { entries, targets, first, order } = this.resolveBatch(checked, revision, owner);
+    if (order.some((index, position) => index !== position)) throw Error('批量执行顺序与父键依赖不符，请先重新生成批量预览并核对顺序');
     const result: SchemaCompareBatchApplyResult = { status: 'incomplete',
       tables: targets.map(target => ({ target, status: 'not-sent', changed: 0, warningCount: null })) };
     const expires = Math.min(...entries.map(({ snapshot }) => Date.parse(snapshot.report.expiresAt)));
@@ -131,7 +149,7 @@ export class SchemaCompareTasks {
     for (const item of checked.plans) this.snapshots.delete(item.snapshotId);
     try {
       this.emit({ taskId: checked.taskId, status: 'running', progress: 0, message: '复核全部目标表' });
-      await this.host.writeBatch(targets, checked.taskId, async context => {
+      await write(targets, checked.taskId, async context => {
         await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
         for (const [index, { snapshot, plan }] of entries.entries()) {
           current = index;
