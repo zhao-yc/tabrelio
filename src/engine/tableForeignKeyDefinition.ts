@@ -1,14 +1,24 @@
 import { tableDefinitionTokens, type TableDefinitionToken } from './tableColumnDefinition';
 import { defaultForeignKeyAction, type ForeignKeyAction } from '../shared/tableForeignKeyPatches';
 import type { DefinitionRange, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
+import type { ParsedIndex } from '../shared/tableIndexPatches';
 
 export interface ParsedForeignKey {
   range: DefinitionRange; rawSql: string; name?: string;
+  /** 相对 rawSql 的父表标识符范围，包含显式库名。 */
+  referenceRange?: DefinitionRange;
   childColumnNames: string[]; parentTarget?: { database: string; table: string }; parentColumnNames: string[];
   onUpdate?: ForeignKeyAction; onDelete?: ForeignKeyAction; opaqueReasons: string[];
 }
 export interface TableForeignKeyDefinitionRead {
   foreignKeys: ParsedForeignKey[]; complete: boolean; unclassifiedConstraintRanges: DefinitionRange[];
+}
+
+/** 仅认可可解释的完整 BTREE 父键，严格模式要求完整唯一键。 */
+export function supportsForeignKeyParentIndex(index: ParsedIndex, columns: readonly string[], strict: boolean): boolean {
+  if (index.method !== 'BTREE' || index.opaqueReasons.length || !['primary', 'unique', 'ordinary'].includes(index.kind)) return false;
+  if (strict && (index.kind === 'ordinary' || index.parts.length !== columns.length)) return false;
+  return columns.every((name, i) => index.parts[i]?.columnName === name && index.parts[i].prefixLength === undefined && index.parts[i].direction === 'asc');
 }
 /** 关键字只来自未引用词；名称、字符串及普通注释均不能伪造语法。 */
 function word(token: TableDefinitionToken | undefined): string { return token?.kind === 'word' ? token.value.toUpperCase() : ''; }
@@ -64,12 +74,14 @@ function parseForeignKey(document: TableColumnDefinitionDocument, range: Definit
   if (!child || word(tokens[child.end]) !== 'REFERENCES') return fail('子字段元组或 REFERENCES 边界不完整');
   result.childColumnNames = child.names; cursor = child.end + 1;
   if (!isName(tokens[cursor])) return fail('父表名称不完整');
+  const referenceStart = tokens[cursor].start;
   let parentDatabase = database, parentTable = tokens[cursor++].value;
   if (symbol(tokens[cursor], '.')) {
     cursor++;
     if (!isName(tokens[cursor])) return fail('跨库父表名称不完整');
     parentDatabase = parentTable; parentTable = tokens[cursor++].value;
   }
+  result.referenceRange = { start: referenceStart, end: tokens[cursor - 1].end };
   result.parentTarget = { database: parentDatabase, table: parentTable };
   const parent = names(tokens, cursor);
   if (!parent || parent.names.length !== child.names.length) return fail('父子字段元组数量或形式不匹配');

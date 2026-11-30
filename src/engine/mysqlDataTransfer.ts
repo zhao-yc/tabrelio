@@ -2,16 +2,22 @@ import { createHash, createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { assertTableStructureExportable } from '../shared/tableColumnPatches';
+import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
-import { readSchemaComparisonTarget } from './schemaCompare';
+import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { identifier, qualified } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
+import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { consumeQueryFrames } from './queryStreamProtocol';
 
+interface TransferForeignKey {
+  name: string; parent: string; parentColumns: string[]; beforeReference: string; afterReference: string;
+}
 export interface TransferTable {
-  name: string; definition: string; columns: { name: string; binary: boolean; expression: string }[];
+  name: string; items: string[]; options: string[]; columns: { name: string; binary: boolean; expression: string }[];
+  indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[];
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
 }
 export type TransferValues = (string | null)[];
@@ -25,12 +31,14 @@ const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const query = <T>(context: StructureTaskContext, sql: string, values: (string | Buffer | null)[] = []) =>
   completionQuery<T>(context.managed, context, sql, values);
 
-/** 只从服务器原始定义生成单条 CREATE，剥离运行中的自增计数，不复制外键、可执行选项或表达式。 */
+/** 保留服务器原定义，并且只重写已解析且属于同一库的外键父表引用。 */
 export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string): Promise<TransferTable> {
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }), doc = structureDocumentOf(read);
   const indexes = readTableIndexDefinition(doc);
+  const foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion);
+  const classified = new Set([...indexes.indexes, ...foreign.foreignKeys].map(item => item.range.start));
   if (!doc.columns.length || doc.columns.length > 128 ||
-      doc.items.filter(item => item.kind === 'constraint').length !== indexes.indexes.length ||
+      !foreign.complete || doc.items.some(item => item.kind === 'constraint' && !classified.has(item.range.start)) ||
       indexes.indexes.some(index => !['ordinary', 'unique', 'primary'].includes(index.kind) || index.opaqueReasons.length ||
         index.parts.some(part => !part.columnName)) ||
       doc.columns.some(column => !column.type.known || !supportedType.test(column.type.raw) ||
@@ -39,6 +47,12 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       tableDefinitionTokens(read.source, read.context).some(token => token.kind === 'executable'))
     throw Error('表 ' + name + ' 含当前数据传输不支持的字段、索引或约束');
   assertTableStructureExportable(doc, read.normalizedMode);
+  const keysByOffset = new Map(foreign.foreignKeys.map(key => {
+    if (!key.name || !key.referenceRange || key.parentTarget?.database !== endpoint.database)
+      throw Error('表 ' + name + ' 有跨库外键，当前仅支持同一源库的父子表');
+    return [key.range.start, { name: key.name, parent: key.parentTarget.table, parentColumns: key.parentColumnNames,
+      beforeReference: key.rawSql.slice(0, key.referenceRange.start), afterReference: key.rawSql.slice(key.referenceRange.end) }] as const;
+  }));
   const tail = tableDefinitionTokens(doc.tail.raw, read.context);
   const options: string[] = [];
   let engine = false;
@@ -63,6 +77,8 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   // SHOW CREATE 可能在目标展开可推导的 CHARACTER SET；用目录中的实际编码判断语义，
   // 其余属性与约束继续使用定义词法，不把隐式编码差异当作可忽略。
   const canonical = doc.items.map(item => {
+    const key = keysByOffset.get(item.range.start);
+    if (key) return tableDefinitionTokens(transferReference('_', key), read.context).map(token => [token.kind, token.value]);
     let raw = item.raw;
     if (item.kind === 'column') {
       const encoding = item.attributes.filter(attribute => attribute.kind === 'charset' || attribute.kind === 'collation');
@@ -72,13 +88,42 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     }
     return tableDefinitionTokens(raw, read.context).map(token => [token.kind, token.value]);
   });
-  return { name, definition: '(\n  ' + doc.items.map(item => item.raw.trim()).join(',\n  ') + '\n) ' + options.join(' '),
-    columns, mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
+  return { name, items: doc.items.filter(item => !keysByOffset.has(item.range.start)).map(item => item.raw.trim()), options,
+    indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], columns,
+    mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     definitionKey: digest([canonical, options, read.encodings, read.tableEncoding, read.nullability]) };
 }
 
+function transferReference(database: string, key: TransferForeignKey): string {
+  return key.beforeReference + qualified(database, key.parent) + key.afterReference;
+}
+
 export function transferCreateSql(target: MysqlDataTransferEndpoint, table: TransferTable): string {
-  return 'CREATE TABLE ' + qualified(target.database, table.name) + ' ' + table.definition;
+  const items = [...table.items, ...table.foreignKeys.map(key => transferReference(target.database, key).trim())];
+  return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + table.options.join(' ');
+}
+
+/** 父表必须随本批建立。结构模式可同条 CREATE 建自引用，数据模式需保持逐行外键验证。 */
+export function orderTransferTables(tables: TransferTable[], content: 'schema' | 'all'): TransferTable[] {
+  const byName = new Map(tables.map(table => [table.name, table]));
+  for (const table of tables) {
+    for (const key of table.foreignKeys) {
+      const parent = byName.get(key.parent);
+      if (!parent) throw Error(`表 ${table.name} 的外键 ${key.name} 需要同时选择父表 ${key.parent}`);
+      const strict = table.dialect === 'mysql' && /^8\.4\./.test(table.version);
+      if (!parent.indexes.some(index => supportsForeignKeyParentIndex(index, key.parentColumns, strict)))
+        throw Error(`表 ${table.name} 的外键 ${key.name} 找不到可以传输的父键`);
+    }
+  }
+  const pending = [...tables], ordered: TransferTable[] = [], ready = new Set<string>();
+  while (pending.length) {
+    const next = pending.findIndex(table => table.foreignKeys.every(key => ready.has(key.parent) || content === 'schema' && key.parent === table.name));
+    if (next === -1) throw Error('所选表包含循环或自引用外键，无法在保持外键检查开启时按表完成传输');
+    const [table] = pending.splice(next, 1);
+    ordered.push(table);
+    ready.add(table.name);
+  }
+  return ordered;
 }
 
 /** 目标必须是已存在的准确库名；表和视图同名均在任何写入前拦截。 */
@@ -86,7 +131,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
   const [facts] = (await query<Row[]>(context, 'SELECT @@hostname AS host, @@server_id AS serverId, @@port AS port, ' +
-    'CURRENT_USER() AS account, @@SESSION.sql_mode AS mode, @@GLOBAL.read_only AS readOnly' +
+    'CURRENT_USER() AS account, @@SESSION.sql_mode AS mode, @@GLOBAL.read_only AS readOnly, @@lower_case_table_names AS identifierCase' +
     (dialect === 'mysql' ? ', @@server_uuid AS uuid' : ''))).rows;
   const familyVersion = (value: string) => value.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+(?=\.)/)?.[0];
   if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof facts.mode !== 'string' ||
@@ -94,6 +139,8 @@ export async function transferDestination(context: StructureTaskContext, endpoin
       !['8.0', '8.4', '10.11', '11.4'].includes(familyVersion(version) ?? '') ||
       tables.some(table => table.dialect !== dialect || familyVersion(table.version) !== familyVersion(version) || table.mode !== facts.mode))
     throw Error('源和目标需要相同的已支持服务器系列、主次版本及严格 SQL 模式，且目标可写');
+  if ([1, '1'].includes(facts.identifierCase as number | string) && tables.some(table => table.name !== table.name.toLowerCase()))
+    throw Error('目标服务器会改变表名大小写，请先统一表名再传输');
   const schemas = (await query<Row[]>(context, 'SELECT SCHEMA_NAME AS name, DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation ' +
     'FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?', [endpoint.database])).rows;
   if (schemas.length !== 1 || schemas[0].name !== endpoint.database) throw Error('未找到准确的目标数据库');
@@ -102,6 +149,14 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     'WHERE BINARY TABLE_SCHEMA = BINARY ? AND LOWER(TABLE_NAME) IN (' + names.map(() => 'LOWER(?)').join(', ') + ') LIMIT 1',
   [endpoint.database, ...names])).rows;
   if (occupied.length) throw Error('目标库已有同名表或视图：' + String(occupied[0].name));
+  const keys = tables.flatMap(table => table.foreignKeys.map(key => key.name));
+  if (keys.length) {
+    if (new Set(keys.map(name => name.toLowerCase())).size !== keys.length) throw Error('本批外键约束名称冲突，未发送数据传输');
+    const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');
+    if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送数据传输');
+    const availability = await readSchemaForeignKeyAvailability(context, endpoint.database, keys);
+    if (keys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送数据传输');
+  }
   return { stamp: digest([facts, schemas[0], dialect, version]), version };
 }
 

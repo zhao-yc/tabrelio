@@ -3,7 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
-import { readTransferRows, readTransferTable, transferCreateSql, transferDestination, writeTransferRows,
+import { orderTransferTables, readTransferRows, readTransferTable, transferCreateSql, transferDestination, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { qualified } from './sql';
@@ -41,7 +41,7 @@ export class MysqlDataTransferTasks {
     this.running = true;
     try {
       const result = await this.ports.target(request.target, request.taskId, async target => {
-        const definitions = await this.readSource(request, target);
+        const definitions = orderTransferTables(await this.readSource(request, target), request.content);
         const destination = await transferDestination(target, request.target, definitions);
         return { definitions, destination };
       });
@@ -72,7 +72,7 @@ export class MysqlDataTransferTasks {
         const source = qualified(request.source.database, name);
         await structureTaskQuery(context, 'SELECT 1 FROM ' + source + ' LIMIT 0');
         const table = await readTransferTable(context, request.source, name);
-        definitionsBytes += Buffer.byteLength(table.definition);
+        definitionsBytes += Buffer.byteLength(transferCreateSql(request.target, table));
         if (definitionsBytes > limits.definitionBytes) throw Error('所选表定义超过传输上限');
         if (stage && JSON.stringify(table) !== JSON.stringify(stage.expected[definitions.length]))
           throw Error('来源实例、表定义或会话模式已变化，请重新预览');
@@ -105,7 +105,9 @@ export class MysqlDataTransferTasks {
       return await this.ports.target(checked.target, checked.taskId, async context => {
         const request = plan.request, { target } = request;
         const staged: TransferRows[] = [];
-        await this.readSource(request, context, { rows: staged, staging, expected: plan.definitions });
+        // 暂存序号与建表、写入顺序一致，不能再按窗口原始勾选顺序读取。
+        await this.readSource({ ...request, tables: plan.definitions.map(table => table.name) }, context,
+          { rows: staged, staging, expected: plan.definitions });
         const destination = await transferDestination(context, target, plan.definitions);
         // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
         if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录或传输预览已变化，未创建表');

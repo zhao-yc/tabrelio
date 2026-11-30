@@ -1,0 +1,115 @@
+import mysql from 'mysql2/promise';
+import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
+import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
+const dialect = process.env.DBARK_TRANSFER_DIALECT;
+const targetDatabase = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+test.skip(!targetDatabase, '需要独占的外键传输目标库');
+
+test('父子表按依赖顺序传输，外键重定位到目标库', async ({}, info) => {
+  const sourceDatabase = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const sourcePort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), targetPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(sourceDatabase) ||
+      targetDatabase !== sourceDatabase + '_copy' || !/^[a-f0-9]{64}$/.test(password) || sourcePort === targetPort ||
+      [sourcePort, targetPort].some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+    throw Error('本例只允许两套独占回环库');
+  const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDatabase, database, password });
+  const observer = await connect(targetPort, targetDatabase);
+  try {
+    const source = await connect(sourcePort, sourceDatabase);
+    try {
+      await source.query('CREATE TABLE transfer_fk_parent (a int NOT NULL, b int NOT NULL, PRIMARY KEY (a,b)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE transfer_fk_child (id int PRIMARY KEY, pa int, pb int, KEY child_pair(pa,pb), ' +
+        'CONSTRAINT fk_transfer_pair FOREIGN KEY(pa,pb) REFERENCES ?? . ?? (a,b) ON DELETE SET NULL ON UPDATE CASCADE) ENGINE=InnoDB',
+      [sourceDatabase, 'transfer_fk_parent']);
+      await source.query('INSERT INTO transfer_fk_parent VALUES (7,9)');
+      await source.query('INSERT INTO transfer_fk_child VALUES (1,7,9), (2,NULL,NULL)');
+      await source.query('CREATE TABLE transfer_fk_tree (id int PRIMARY KEY, pid int, ' +
+        'CONSTRAINT fk_transfer_tree FOREIGN KEY(pid) REFERENCES transfer_fk_tree(id)) ENGINE=InnoDB');
+      await source.query('INSERT INTO transfer_fk_tree VALUES (1,NULL), (2,1)');
+    } finally { await source.end(); }
+    await observer.query('CREATE TABLE name_owner_parent (id int PRIMARY KEY) ENGINE=InnoDB');
+    const occupyName = () => observer.query('CREATE TABLE name_owner_child (id int PRIMARY KEY, ' +
+      'CONSTRAINT fk_transfer_pair FOREIGN KEY(id) REFERENCES name_owner_parent(id)) ENGINE=InnoDB');
+    await occupyName();
+
+    const profiles: NetworkConnectionProfile[] = [[sourcePort, sourceDatabase, '源库'], [targetPort, targetDatabase, '目标库']].map(([port, database, name]) => ({
+      id: '', host: '127.0.0.1', dialect, port: Number(port), name: String(name), database: String(database), user: sourceDatabase,
+      password, rememberPassword: false, group: '', color: '#123456',
+    }));
+    const ids = await page.evaluate(async profiles => {
+      const result: string[] = [];
+      for (const profile of profiles) result.push((await window.dbark.invoke('connections.save', profile)).id);
+      return result;
+    }, profiles);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
+    await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
+    await dialog.getByRole('button', { name: transfer.load, exact: true }).click();
+    await dialog.getByRole('checkbox', { name: 'transfer_fk_child', exact: true }).check();
+    const review = dialog.getByRole('button', { name: transfer.preview, exact: true });
+    const alert = dialog.getByRole('alert');
+    const assertTargetEmpty = async () => expect((await observer.query("SHOW TABLES LIKE 'transfer_fk_%'"))[0]).toEqual([]);
+    await review.click();
+    await expect(alert).toContainText('需要同时选择父表 transfer_fk_parent');
+    await assertTargetEmpty();
+    await dialog.getByRole('checkbox', { name: 'transfer_fk_parent', exact: true }).check();
+    await review.click();
+    await expect(alert).toContainText('目标外键名称已被占用');
+    await assertTargetEmpty();
+    await observer.query('DROP TABLE name_owner_child');
+
+    const confirm = dialog.getByRole('textbox', { name: transfer.targetHint, exact: true });
+    const submit = async () => {
+      await confirm.fill(targetDatabase);
+      await dialog.getByRole('checkbox', { name: transfer.acknowledge, exact: true }).check();
+      await dialog.getByRole('button', { name: transfer.apply, exact: true }).click();
+    };
+    await review.click();
+    await expect(confirm).toBeVisible();
+    await occupyName();
+    await submit();
+    await expect(alert).toContainText('目标外键名称已被占用');
+    await assertTargetEmpty();
+    await observer.query('DROP TABLE name_owner_child');
+
+    await review.click();
+    await expect(confirm).toBeVisible();
+    await dialog.getByText(transfer.sql, { exact: true }).click();
+    const sql = await dialog.locator('pre').innerText();
+    expect(sql.indexOf('CREATE TABLE `' + targetDatabase + '`.`transfer_fk_parent`')).toBe(0);
+    expect(sql).toContain('REFERENCES `' + targetDatabase + '`.`transfer_fk_parent`');
+    expect(sql).not.toContain(sourceDatabase + '`');
+    await submit();
+    await expect(dialog.getByRole('status')).toContainText(transfer.completed, { timeout: 20000 });
+    expect((await observer.query('SELECT id,pa,pb FROM transfer_fk_child ORDER BY id'))[0])
+      .toEqual([{ id: 1, pa: 7, pb: 9 }, { id: 2, pa: null, pb: null }]);
+    expect((await observer.query('SELECT UNIQUE_CONSTRAINT_SCHEMA AS parentDatabase, UPDATE_RULE AS onUpdate, DELETE_RULE AS onDelete ' +
+      'FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_NAME = ?', [targetDatabase, 'fk_transfer_pair']))[0])
+      .toEqual([{ parentDatabase: targetDatabase, onUpdate: 'CASCADE', onDelete: 'SET NULL' }]);
+    await expect(observer.query('INSERT INTO transfer_fk_child VALUES (3,7,8)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    await dialog.screenshot({ path: info.outputPath('父子表传输回执.png') });
+
+    for (const name of ['transfer_fk_child', 'transfer_fk_parent']) await dialog.getByRole('checkbox', { name, exact: true }).uncheck();
+    await dialog.getByRole('checkbox', { name: 'transfer_fk_tree', exact: true }).check();
+    await review.click();
+    await expect(alert).toContainText('循环或自引用外键');
+    expect((await observer.query("SHOW TABLES LIKE 'transfer_fk_tree'"))[0]).toEqual([]);
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('schema');
+    await review.click();
+    await submit();
+    await expect(dialog.getByRole('status')).toContainText(transfer.completed);
+    expect((await observer.query('SELECT id, pid FROM transfer_fk_tree'))[0]).toEqual([]);
+    await expect(observer.query('INSERT INTO transfer_fk_tree VALUES (3,1)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await observer.end(); }
+});
