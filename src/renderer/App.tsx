@@ -122,7 +122,7 @@ import { TableCopyStructureDialog } from './components/TableCopyStructureDialog'
 import { tableCopyStructureServices, assertTableCopyStructureTargetAvailable } from './tableCopyStructureServices';
 import { tableCopyStructureZh } from './locales/tableCopyStructure.zh-CN';
 import { MysqlDataTransferDialog } from './components/MysqlDataTransferDialog';
-import { SchemaCompareDialog } from './components/SchemaCompareDialog';
+import { SchemaCompareWorkspace } from './components/SchemaCompareWorkspace';
 import { schemaCompareServices } from './schemaCompareServices';
 import { PostgresRolesDialog } from './components/PostgresRolesDialog';
 import { ServerMonitorEntry } from './components/ServerMonitorEntry';
@@ -1364,7 +1364,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {workbenchDialog && <WorkbenchDialog onOpen={openWorkbenchTarget} onClose={closeWorkbenchManager}/>}
     {objectLinkDialog && <ObjectLinkDialog onOpen={openWorkbenchTarget} onClose={closeObjectLink}/>}
 
-    {schemaCompare && <SchemaCompareDialog connections={networkConnections} services={schemaCompareServices} onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setSchemaCompare(false)}/>}
+    {schemaCompare && <SchemaCompareWorkspace connections={networkConnections} services={schemaCompareServices} onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setSchemaCompare(false)}/>}
     {postgresRoles && <PostgresRolesDialog connections={roleConnections} preferred={state.selection ?? activeTab}
       versions={state.connectionVersions} onClose={() => setPostgresRoles(false)}
       onEditConnection={profile => {setPostgresRoles(false); setConnectionDialog(profile);}}/>}

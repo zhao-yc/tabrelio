@@ -9,6 +9,7 @@ interface Props {
   connections: readonly { id: string; name: string; database?: string }[];
   value: SchemaCompareTarget;
   disabled: boolean;
+  databaseOnly?: boolean;
   catalogue?(scope: { connectionId: string; database?: string }): Promise<string[]>;
   onChange(value: SchemaCompareTarget): void;
 }
@@ -53,7 +54,7 @@ function DirectoryPicker({ label, action, choice, empty, disabled, load, onSelec
 }
 
 /** 保留原始名称输入。换库、换连接时清除旧表，必须明确选取新范围中的对象。 */
-export function SchemaCompareEndpoint({ label, connections, value, disabled, catalogue, onChange }: Props) {
+export function SchemaCompareEndpoint({ label, connections, value, disabled, databaseOnly, catalogue, onChange }: Props) {
   const { connectionId, database, table } = value;
   const changeDatabase = (next: string) => {
     if (next !== database) onChange({ connectionId, database: next, table: '' });
@@ -72,8 +73,10 @@ export function SchemaCompareEndpoint({ label, connections, value, disabled, cat
     <Field label={text.database}><input type="text" aria-label={label + ' ' + text.database} value={database} onChange={event => changeDatabase(event.target.value)}/></Field>
     {catalogue && <DirectoryPicker key={'database:' + connectionId} label={label} action={text.readDatabases} choice={text.chooseDatabase}
       disabled={!connectionId} empty={text.noDatabases} load={() => catalogue({ connectionId })} onSelect={changeDatabase}/>}
-    <Field label={text.table}><input type="text" aria-label={label + ' ' + text.table} value={table} onChange={event => changeTable(event.target.value)}/></Field>
-    {catalogue && <DirectoryPicker key={JSON.stringify(['table', connectionId, database])} label={label} action={text.readTables} choice={text.chooseTable}
-      disabled={!connectionId || !database} empty={text.noTables} load={() => catalogue({ connectionId, database })} onSelect={changeTable}/>}
+    {!databaseOnly && <>
+      <Field label={text.table}><input type="text" aria-label={label + ' ' + text.table} value={table} onChange={event => changeTable(event.target.value)}/></Field>
+      {catalogue && <DirectoryPicker key={JSON.stringify(['table', connectionId, database])} label={label} action={text.readTables} choice={text.chooseTable}
+        disabled={!connectionId || !database} empty={text.noTables} load={() => catalogue({ connectionId, database })} onSelect={changeTable}/>}
+    </>}
   </fieldset>;
 }

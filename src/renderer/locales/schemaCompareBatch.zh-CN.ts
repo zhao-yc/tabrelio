@@ -1,0 +1,21 @@
+export const schemaCompareBatchZh = {
+  open: '多表比较', title: '多表结构比较', source: '源库', target: '目标库',
+  single: '单表比较', back: '返回多表比较', inspect: '打开单表比较',
+  load: '读取两侧表目录', loading: '正在读取两侧目录…',
+  scope: '按表配对后逐对读取结构。在单表窗口可重新比较、预览并确认同步。',
+  filter: '筛选可配对的表名', pairSame: '添加当前筛选的同名配对', add: '添加配对', remove: '移除配对',
+  sourceTable: '配对源表', targetTable: '配对目标表',
+  noMatches: '当前筛选下没有可添加的同名配对。',
+  directories: (source: number, target: number) => `源库有 ${source} 张、目标库有 ${target} 张可选的 InnoDB 表。`,
+  limit: (max: number) => `一次最多比较 ${max} 对表，请缩小筛选或移除部分配对。`,
+  pairCount: (count: number, max: number) => `已配对 ${count} / ${max}`,
+  run: '比较已配对的表', stop: '停止批量比较', stopping: '正在等待当前比较结束…',
+  progress: (completed: number, total: number) => `已完成 ${completed} / ${total} 对表的比较`,
+  finished: '批量结构比较已结束。',
+  stopped: '已停止批量比较，保留已经完成的结果。',
+  cleanupFailed: '比较快照释放失败，已停止后续比较。',
+  pending: '待比较', stale: '目标已重新核对，请重新比较本批次。',
+  same: '已覆盖范围内相同', failed: '比较失败', summary: '结构差异',
+  summaryCounts: (added: number, removed: number, changed: number, unknown: number) =>
+    `新增 ${added}，删除 ${removed}，变化 ${changed}，不可可靠比较 ${unknown}`,
+} as const;

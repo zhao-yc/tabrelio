@@ -3,6 +3,7 @@ import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
 import { schemaCompareZh as structure } from '../../src/renderer/locales/schemaCompare.zh-CN';
+import { schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -84,6 +85,26 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await expect(comparison.getByLabel(side + ' ' + structure.table, { exact: true })).toHaveValue('sync_subject');
     }
     await comparison.screenshot({ path: info.outputPath('结构比较目录选表.png') });
+    await comparison.getByRole('button', { name: batchText.open, exact: true }).click();
+    const batch = page.getByRole('dialog', { name: batchText.title, exact: true });
+    await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+    const filter = batch.getByRole('searchbox', { name: batchText.filter, exact: true });
+    await filter.fill('sync_subject');
+    await batch.getByRole('button', { name: batchText.pairSame, exact: true }).click();
+    await filter.fill('');
+    await batch.getByLabel(batchText.sourceTable, { exact: true }).selectOption('transfer_numbers');
+    await batch.getByLabel(batchText.targetTable, { exact: true }).selectOption('transfer_numbers');
+    await batch.getByRole('button', { name: batchText.add, exact: true }).click();
+    const syncRow = batch.getByRole('row').filter({ hasText: 'sync_subject' });
+    const transferRow = batch.getByRole('row').filter({ hasText: 'transfer_numbers' });
+    const runBatch = batch.getByRole('button', { name: batchText.run, exact: true });
+    await runBatch.click();
+    await expect(batch.getByRole('status')).toHaveText(batchText.finished);
+    await expect(syncRow).toContainText(batchText.summaryCounts(2, 0, 0, 0));
+    await expect(transferRow).toContainText(batchText.same);
+    await batch.screenshot({ path: info.outputPath('多表结构比较.png') });
+    await syncRow.getByRole('button', { name: batchText.inspect, exact: true }).click();
+    await expect(comparison.getByLabel('目标表 表名', { exact: true })).toBeDisabled();
     const compare = comparison.getByRole('button', { name: structure.start, exact: true });
     const preview = comparison.getByRole('button', { name: structure.preview, exact: true });
     const confirmed = comparison.getByRole('textbox', { name: structure.syncTarget, exact: true });
@@ -111,6 +132,12 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     expect((await observer.query("SHOW INDEX FROM sync_subject WHERE Key_name = 'ix_label'"))[0]).toHaveLength(1);
     expect(pageErrors).toEqual([]);
     await comparison.screenshot({ path: info.outputPath('结构同步回执.png') });
+    await comparison.getByRole('button', { name: batchText.back, exact: true }).click();
+    await expect(syncRow).toContainText(batchText.stale);
+    await expect(transferRow).toContainText(batchText.same);
+    await runBatch.click();
+    await expect(batch.getByRole('status')).toHaveText(batchText.finished);
+    await expect(syncRow).toContainText(batchText.same);
     await confirmOwnedDesktopExit(info);
   } catch (error) {
     retainOwnedDesktopResources(info);

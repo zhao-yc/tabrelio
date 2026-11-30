@@ -1,0 +1,219 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
+import { schemaCompareTargetSchema, type SchemaCompareResult, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { suggestComparePairs } from '../dataCompareBatch';
+import { errorMessage } from '../lib';
+import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
+import { schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
+import type { SchemaCompareServices, SchemaCompareSides } from './SchemaCompareDialog';
+import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
+import { ErrorBox, Field, Modal } from './ui';
+
+type Catalogue = [string[], string[]];
+type Result = { counts: SchemaCompareResult['counts'] } | { error: string } | { stale: true };
+type Work = { stopped: boolean; taskId?: string; cancellation?: Promise<void>; cancelError?: string };
+const emptyPair: ComparePair = { source: '', target: '' };
+const scopeSchema = schemaCompareTargetSchema.omit({ table: true });
+
+/** 停止只取消在途的比较；已经返回的快照仍由批次负责释放。 */
+function stopBatch(work: Work, cancel: SchemaCompareServices['cancel']): void {
+  if (work.stopped) return;
+  work.stopped = true;
+  const taskId = work.taskId;
+  if (taskId) work.cancellation = Promise.resolve().then(() => cancel(taskId)).then(() => undefined, reason => {
+    work.cancelError = errorMessage(reason);
+  });
+}
+
+export function SchemaCompareBatchDialog({ connections, services, initial, onClose, onSingle, renderPair }: {
+  connections: readonly { id: string; name: string; database?: string }[];
+  services: SchemaCompareServices;
+  initial: SchemaCompareSides;
+  onClose(): void;
+  onSingle(sides: SchemaCompareSides): void;
+  renderPair(sides: SchemaCompareSides, back: () => void, invalidate: () => void): ReactNode;
+}) {
+  const [{ source, target }, setSides] = useState(initial);
+  const [catalogue, setCatalogue] = useState<Catalogue>();
+  const [loading, setLoading] = useState(false);
+  const [pairs, setPairs] = useState<ComparePair[]>([]);
+  const [draft, setDraft] = useState(emptyPair);
+  const [filter, setFilter] = useState('');
+  const [results, setResults] = useState(new Map<ComparePair, Result>());
+  const [running, setRunning] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [inspection, setInspection] = useState<ComparePair>();
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const alive = useRef(true);
+  const active = useRef<Work | null>(null);
+  const directoryOwner = useRef<object | null>(null);
+  const sourceScope = scopeSchema.safeParse({ connectionId: source.connectionId, database: source.database });
+  const targetScope = scopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
+  const sameScope = sameCompareScope(source, target);
+  const busy = loading || running;
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      directoryOwner.current = null;
+      if (active.current) stopBatch(active.current, services.cancel);
+    };
+  }, [services]);
+
+  function resetCatalogue() {
+    setCatalogue(undefined); setPairs([]); setResults(new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
+  }
+
+  function changeScope(side: keyof SchemaCompareSides, value: SchemaCompareTarget) {
+    if (active.current || directoryOwner.current) return;
+    resetCatalogue();
+    setSides(previous => ({ ...previous, [side]: value }));
+  }
+
+  async function load() {
+    const read = services.catalogue;
+    if (!read || active.current || directoryOwner.current || !sourceScope.success || !targetScope.success) return;
+    const owner = {};
+    directoryOwner.current = owner;
+    setLoading(true); resetCatalogue();
+    try {
+      const left = [...new Set(await read(sourceScope.data))];
+      if (directoryOwner.current !== owner) return;
+      const right = sameScope ? left : [...new Set(await read(targetScope.data))];
+      if (directoryOwner.current === owner) setCatalogue([left, right]);
+    } catch (reason) {
+      if (directoryOwner.current === owner) setError(errorMessage(reason));
+    } finally {
+      if (directoryOwner.current === owner) { directoryOwner.current = null; setLoading(false); }
+    }
+  }
+
+  const query = filter.trim().toLocaleLowerCase();
+  const usedSource = new Set(pairs.map(pair => pair.source));
+  const usedTarget = new Set(pairs.map(pair => pair.target));
+  const sources = (catalogue?.[0] ?? []).filter(name => !usedSource.has(name) && name.toLocaleLowerCase().includes(query));
+  const targets = (catalogue?.[1] ?? []).filter(name => !usedTarget.has(name) && name.toLocaleLowerCase().includes(query));
+  const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
+  const endpoints = (pair: ComparePair): SchemaCompareSides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
+
+  function append(additions: ComparePair[]) {
+    if (active.current || directoryOwner.current) return;
+    if (!additions.length) { setNotice(text.noMatches); return; }
+    if (pairs.length + additions.length > batchPairLimit) { setNotice(text.limit(batchPairLimit)); return; }
+    setPairs([...pairs, ...additions]); setDraft(emptyPair); setNotice('');
+  }
+
+  /** 串行复用正式比较。每对只保留计数，在派发下一对前释放原始快照。 */
+  async function run() {
+    if (active.current || directoryOwner.current || !pairs.length) return;
+    const work: Work = { stopped: false };
+    active.current = work;
+    let cleanupError = '';
+    setRunning(true); setStopping(false); setResults(new Map()); setError(''); setNotice('');
+    try {
+      for (const pair of pairs) {
+        if (work.stopped) break;
+        let outcome: Result;
+        let report: SchemaCompareResult | undefined;
+        const taskId = crypto.randomUUID();
+        work.taskId = taskId;
+        try {
+          report = await services.compare({ ...endpoints(pair), taskId });
+          outcome = { counts: report.counts };
+        } catch (reason) { outcome = { error: errorMessage(reason) }; }
+        finally { work.taskId = undefined; }
+        if (report) {
+          try { await services.release(report.snapshotId); }
+          catch (reason) {
+            cleanupError = text.cleanupFailed + ' ' + errorMessage(reason);
+            break;
+          }
+        }
+        if (!work.stopped && alive.current) setResults(previous => new Map(previous).set(pair, outcome));
+      }
+      await work.cancellation;
+      if (alive.current) {
+        const failure = cleanupError || work.cancelError;
+        if (failure) setError(failure);
+        else setNotice(work.stopped ? text.stopped : text.finished);
+      }
+    } finally {
+      active.current = null;
+      if (alive.current) { setRunning(false); setStopping(false); }
+    }
+  }
+
+  function stop() {
+    if (!active.current || active.current.stopped) return;
+    setStopping(true);
+    stopBatch(active.current, services.cancel);
+  }
+
+  function remove(pair: ComparePair) {
+    if (active.current || directoryOwner.current) return;
+    setPairs(previous => previous.filter(item => item !== pair));
+    setResults(previous => { const next = new Map(previous); next.delete(pair); return next; });
+    setNotice('');
+  }
+
+  function summarize(result: Result | undefined): ReactNode {
+    if (!result) return text.pending;
+    if ('stale' in result) return text.stale;
+    if ('error' in result) return <>{text.failed} · {result.error}</>;
+    const { added, removed, changed, unknown } = result.counts;
+    return added || removed || changed || unknown ? text.summaryCounts(added, removed, changed, unknown) : text.same;
+  }
+
+  if (inspection) return renderPair(endpoints(inspection), () => setInspection(undefined), () => {
+    setResults(previous => new Map(previous).set(inspection, { stale: true }));
+  });
+
+  const close = () => { if (!active.current && !directoryOwner.current) onClose(); };
+  return <Modal title={text.title} wide onClose={close}>
+    <div className="modal-content schema-compare-content">
+      <p>{text.scope}</p>
+      <div className="schema-compare-endpoints">
+        <SchemaCompareEndpoint label={text.source} connections={connections} value={source} disabled={busy} databaseOnly catalogue={services.catalogue} onChange={value => changeScope('source', value)}/>
+        <SchemaCompareEndpoint label={text.target} connections={connections} value={target} disabled={busy} databaseOnly catalogue={services.catalogue} onChange={value => changeScope('target', value)}/>
+      </div>
+      <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
+      <ErrorBox message={error}/>
+      {catalogue && <>
+        <p>{text.directories(catalogue[0].length, catalogue[1].length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
+        <fieldset className="schema-compare-pair-form" disabled={busy}>
+          <Field label={text.filter}><input type="search" aria-label={text.filter} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); setNotice(''); }}/></Field>
+          <button type="button" onClick={() => append(suggestComparePairs(sources, targets, false, sameScope))}>{text.pairSame}</button>
+          <Field label={text.sourceTable}><select aria-label={text.sourceTable} value={draft.source} onChange={event => setDraft({ ...draft, source: event.target.value })}>
+            <option value="">—</option>{sources.map(name => <option key={name} value={name}>{name}</option>)}
+          </select></Field>
+          <Field label={text.targetTable}><select aria-label={text.targetTable} value={draft.target} onChange={event => setDraft({ ...draft, target: event.target.value })}>
+            <option value="">—</option>{targets.map(name => <option key={name} value={name}>{name}</option>)}
+          </select></Field>
+          <button type="button" disabled={!canAdd} onClick={() => { if (canAdd) append([draft]); }}>{text.add}</button>
+        </fieldset>
+      </>}
+      <div role="status">{stopping ? text.stopping : running ? text.progress(results.size, pairs.length) : notice}</div>
+      {!!pairs.length && <div className="schema-compare-results">
+        <table aria-label={text.title}>
+          <thead><tr><th>{singleText.source}</th><th>{singleText.target}</th><th>{text.summary}</th><th></th></tr></thead>
+          <tbody>{pairs.map(pair => <tr key={pair.source}>
+            <td>{pair.source}</td><td>{pair.target}</td><td>{summarize(results.get(pair))}</td>
+            <td><div className="schema-compare-pair-actions">
+              <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current) setInspection(pair); }}>{text.inspect}</button>
+              <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button>
+            </div></td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+    </div>
+    <footer className="modal-footer">
+      <button className="primary" disabled={busy || !pairs.length} onClick={() => void run()}>{text.run}</button>
+      <button disabled={!running || stopping} onClick={stop}>{text.stop}</button>
+      <span className="grow"/>
+      <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current) onSingle({ source, target }); }}>{text.single}</button>
+      <button disabled={busy} onClick={close}>{singleText.close}</button>
+    </footer>
+  </Modal>;
+}

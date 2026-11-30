@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
+import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import { SchemaCompareResults } from './SchemaCompareResults';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
@@ -18,12 +19,14 @@ export interface SchemaCompareServices {
 }
 export interface SchemaCompareDialogProps {
   connections: readonly { id: string; name: string; database?: string }[]; services: SchemaCompareServices;
-  initialSource?: SchemaCompareTarget; initialTarget?: SchemaCompareTarget; onClose(): void; onRefresh?(connectionId: string): void;
+  initialSource?: SchemaCompareTarget; initialTarget?: SchemaCompareTarget; fixedPair?: boolean; closeLabel?: string;
+  onClose(): void; onRefresh?(connectionId: string): void; onBatch?(sides: SchemaCompareSides): void;
 }
+export interface SchemaCompareSides { source: SchemaCompareTarget; target: SchemaCompareTarget; }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
 interface AcceptedSelection { report: SchemaCompareResult; ids: string[]; revision: number; }
 /** 通过注入服务接线，渲染侧只提交连接引用和表名，不能持有凭据或自行借用查询会话。 */
-export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh }: SchemaCompareDialogProps) {
+export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, fixedPair, closeLabel = text.close }: SchemaCompareDialogProps) {
   const fallback = { connectionId: '', database: '', table: '' };
   const [source, setSource] = useState<SchemaCompareTarget>(initialSource ?? fallback), [target, setTarget] = useState<SchemaCompareTarget>(initialTarget ?? fallback);
   const [report, setReport] = useState<SchemaCompareResult | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false);
@@ -67,15 +70,15 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     await cancellation.current.promise;
   }
   /** 关闭先取消再等待读取终态；取消失败时保留窗口和错误供核对。 */
-  async function close(): Promise<void> {
+  async function close(next = onClose): Promise<void> {
     if (!alive.current || currentEpoch.current !== epoch || closeRequested.current) return;
     closeRequested.current = true; setClosing(true);
-    try { await cancel(); await work.current; await previewWork.current; if (snapshot.current) await service.current.release(snapshot.current); snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; onClose(); }
+    try { await cancel(); await work.current; await previewWork.current; if (snapshot.current) await service.current.release(snapshot.current); snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; next(); }
     catch (reason) { setError(reason instanceof Error ? reason.message : text.failed); closeRequested.current = false; setClosing(false); }
   }
   /** 输入一旦变化就撤销旧预览，避免将旧方向或旧目标显示为当前结果。 */
   function changeEndpoint(side: 'source' | 'target', value: SchemaCompareTarget): void {
-    if (!alive.current || currentEpoch.current !== epoch || active.current || selectionBlocked.current || closeRequested.current) return;
+    if (fixedPair || !alive.current || currentEpoch.current !== epoch || active.current || selectionBlocked.current || closeRequested.current) return;
     const previous = side === 'source' ? source : target;
     if (value.connectionId === previous.connectionId && value.database === previous.database && value.table === previous.table) return;
     if (snapshot.current) void service.current.release(snapshot.current).catch(() => undefined);
@@ -149,9 +152,13 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
   return <Modal title={text.title} wide onClose={() => void close()}><div className="modal-content schema-compare-content">
     <p>{text.direction}</p><UsageHelp><p>{services.apply ? text.syncScope : text.scope}</p><p>{text.exactNames}</p></UsageHelp>
     <div className="schema-compare-endpoints">
-      <SchemaCompareEndpoint label={text.source} connections={connections} value={source} disabled={endpointsDisabled} catalogue={services.catalogue} onChange={value => changeEndpoint('source', value)}/>
-      <SchemaCompareEndpoint label={text.target} connections={connections} value={target} disabled={endpointsDisabled} catalogue={services.catalogue} onChange={value => changeEndpoint('target', value)}/>
-    </div><button disabled={endpointsDisabled} onClick={() => { changeEndpoint('source', target); changeEndpoint('target', source); }}>{text.swap}</button><ErrorBox message={error}/>
+      <SchemaCompareEndpoint label={text.source} connections={connections} value={source} disabled={endpointsDisabled || !!fixedPair} catalogue={fixedPair ? undefined : services.catalogue} onChange={value => changeEndpoint('source', value)}/>
+      <SchemaCompareEndpoint label={text.target} connections={connections} value={target} disabled={endpointsDisabled || !!fixedPair} catalogue={fixedPair ? undefined : services.catalogue} onChange={value => changeEndpoint('target', value)}/>
+    </div>
+    {!fixedPair && <div className="schema-compare-pair-actions">
+      <button disabled={endpointsDisabled} onClick={() => { changeEndpoint('source', target); changeEndpoint('target', source); }}>{text.swap}</button>
+      {onBatch && <button disabled={endpointsDisabled} onClick={() => void close(() => onBatch({ source, target }))}>{batchText.open}</button>}
+    </div>}<ErrorBox message={error}/>
     <div role="status">{closing ? text.closing : busy ? text.reading : report ? <>{Object.entries(report.counts).map(([status, count]) => <span className="schema-compare-count" key={status}>{text.statuses[status as keyof typeof text.statuses]}：{count}</span>)}{report.counts.unknown > 0 ? text.unknown : report.counts.added + report.counts.removed + report.counts.changed === 0 ? text.allSame : ''}</> : syncMessage || text.empty}</div>
     {report && <><p className="schema-compare-direction">{endpointName(report.source)}（{text.version} {report.sourceVersion}） → {endpointName(report.target)}（{text.version} {report.targetVersion}）</p>
       <SchemaCompareResults report={report} selectedIds={selected} disabled={busy || closing || previewBusy} onSelectionChange={event => {
@@ -176,5 +183,5 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         <button onClick={synchronize} disabled={!acknowledge || confirmation !== preview.target.database + '.' + preview.target.table}>{text.sync}</button>
       </fieldset>}
       <details className="schema-compare-limits"><summary>{text.limits}</summary><ul>{report.ignored.map(reason => <li key={reason}>{reason}</li>)}</ul><details><summary>{text.rawTail}</summary>{report.ignoredFragments.map(fragment => <div key={fragment.side}><strong>{fragment.side === 'source' ? text.source : text.target}</strong><pre>{fragment.rawSql}</pre></div>)}</details></details></>}
-  </div><footer className="modal-footer"><button className="primary" disabled={busy || closing || previewBusy} onClick={compare}>{text.start}</button><button disabled={!busy || closing} onClick={() => void cancel().catch(reason => setError(reason instanceof Error ? reason.message : text.failed))}>{text.cancel}</button><button disabled={!report || !selected.length || selected.length > 100 || busy || closing || previewBusy} onClick={generatePreview}>{text.preview}</button><button disabled={!preview?.statements.length || busy || closing || previewBusy} onClick={() => void savePreview()}>{text.save}</button><span className="grow"/><button disabled={closing} onClick={() => void close()}>{text.close}</button></footer></Modal>;
+  </div><footer className="modal-footer"><button className="primary" disabled={busy || closing || previewBusy} onClick={compare}>{text.start}</button><button disabled={!busy || closing} onClick={() => void cancel().catch(reason => setError(reason instanceof Error ? reason.message : text.failed))}>{text.cancel}</button><button disabled={!report || !selected.length || selected.length > 100 || busy || closing || previewBusy} onClick={generatePreview}>{text.preview}</button><button disabled={!preview?.statements.length || busy || closing || previewBusy} onClick={() => void savePreview()}>{text.save}</button><span className="grow"/><button disabled={closing} onClick={() => void close()}>{closeLabel}</button></footer></Modal>;
 }

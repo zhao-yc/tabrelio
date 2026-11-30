@@ -5,8 +5,10 @@ import { memoryDocument, MemoryEvent, type MemoryNode } from '../fixtures/memory
 import type { SchemaCompareResultsProps } from '../../src/renderer/components/SchemaCompareResults';
 import { SchemaCompareResults } from '../../src/renderer/components/SchemaCompareResults';
 import { SchemaCompareDialog } from '../../src/renderer/components/SchemaCompareDialog';
+import { SchemaCompareWorkspace } from '../../src/renderer/components/SchemaCompareWorkspace';
 import { schemaCompareResultsZh as text } from '../../src/renderer/locales/schemaCompareResults.zh-CN';
 import { schemaCompareZh as labels } from '../../src/renderer/locales/schemaCompare.zh-CN';
+import { schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { applySchemaCompareResultsSelection, schemaCompareResultsId as id } from '../../src/renderer/schemaCompareResults';
 import { schemaCompareResultsFixture } from './schemaCompareResults.fixtures';
 import type { SchemaComparePreviewInput } from '../../src/shared/schemaCompare';
@@ -289,5 +291,48 @@ describe('正式父窗口快照接纳与预览', () => {
     expect(captured.props.at(-1)!.selectedIds).toEqual([id(a.rows[0])]); expect(services.preview).toHaveBeenCalledTimes(1);
     await act(async () => finish()); expect(closed).toHaveBeenCalledTimes(1); expect(services.release).toHaveBeenCalledWith(a.snapshotId); expect(document.body.querySelectorAll('textarea')).toHaveLength(0);
     await act(async () => { actions.preview!(); actions.save!(); actions.close!(); }); expect(closed).toHaveBeenCalledTimes(1); expect(services.preview).toHaveBeenCalledTimes(1); expect(services.save).not.toHaveBeenCalled();
+  });
+});
+
+describe('多表结构比较', () => {
+  it('超额配对不截断，串行释放快照，停止后丢弃迟到结果并保留已完成对', async () => {
+    const names = ['matched.1', 'matched.2', 'matched.3', ...Array.from({ length: 32 }, (_, index) => 'extra.' + index)];
+    const report = schemaCompareResultsFixture('批量快照一');
+    let finishRelease: () => void = () => undefined;
+    let finishComparison: (value: typeof report) => void = () => undefined;
+    const services = {
+      catalogue: vi.fn().mockResolvedValue(names),
+      compare: vi.fn().mockResolvedValueOnce(report).mockImplementationOnce(() => new Promise(resolve => { finishComparison = resolve; })),
+      release: vi.fn().mockImplementationOnce(() => new Promise<void>(resolve => { finishRelease = resolve; })).mockResolvedValue(undefined),
+      cancel: vi.fn().mockResolvedValue(undefined), preview: vi.fn(), save: vi.fn(),
+    };
+    await mount(<SchemaCompareWorkspace services={services} connections={[{ id: 'a', name: '甲', database: '一' }, { id: 'b', name: '乙', database: '二' }]} onClose={() => undefined}/>);
+    await input('源表 连接', 'a'); await input('目标表 连接', 'b');
+    await click(button(batchText.open));
+    await click(button(batchText.load));
+    expect(services.catalogue.mock.calls).toEqual([[{ connectionId: 'a', database: '一' }], [{ connectionId: 'b', database: '二' }]]);
+    await click(button(batchText.pairSame));
+    expect(document.body.textContent).toContain(batchText.limit(32));
+    expect(button(batchText.run).disabled).toBe(true);
+    await input(batchText.filter, 'matched');
+    await click(button(batchText.pairSame));
+    await click(button(batchText.run));
+    expect(services.compare.mock.calls).toHaveLength(1);
+    expect(services.release).toHaveBeenCalledWith(report.snapshotId);
+    await act(async () => finishRelease());
+    expect(services.compare.mock.calls).toHaveLength(2);
+    expect(services.compare.mock.calls[1][0]).toMatchObject({ source: { connectionId: 'a', database: '一', table: 'matched.2' }, target: { connectionId: 'b', database: '二', table: 'matched.2' } });
+    await click(button(batchText.stop));
+    expect(services.cancel).toHaveBeenCalledExactlyOnceWith(services.compare.mock.calls[1][0].taskId);
+    await act(async () => finishComparison({ ...report, snapshotId: '批量快照二' }));
+    expect(services.compare.mock.calls).toHaveLength(2);
+    expect(services.release).toHaveBeenLastCalledWith('批量快照二');
+    expect(document.body.textContent).toContain(batchText.stopped);
+    const [, completed, stopped, pending] = document.body.querySelectorAll('tr');
+    const { added, removed, changed, unknown } = report.counts;
+    expect(completed.textContent).toContain(batchText.summaryCounts(added, removed, changed, unknown));
+    expect(stopped.textContent).toContain(batchText.pending);
+    expect(pending.textContent).toContain(batchText.pending);
+    expect(services.preview).not.toHaveBeenCalled();
   });
 });
