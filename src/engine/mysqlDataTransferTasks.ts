@@ -5,6 +5,7 @@ import { mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlD
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
 import { orderTransferTables, readTransferRows, readTransferTable, transferCreateSql, transferDestination, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
+import { readExistingTransferParents } from './mysqlDataTransferParents';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
@@ -41,14 +42,17 @@ export class MysqlDataTransferTasks {
     this.running = true;
     try {
       const result = await this.ports.target(request.target, request.taskId, async target => {
-        const definitions = orderTransferTables(await this.readSource(request, target), request.content);
-        const destination = await transferDestination(target, request.target, definitions);
+        const source = await this.readSource(request, target);
+        const definitions = orderTransferTables(source.definitions, request.content);
+        await structureTaskQuery(target, 'SET SESSION lock_wait_timeout = 10');
+        const destination = await transferDestination(target, request.target, definitions, source.parents);
         return { definitions, destination };
       });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       this.previews.set(previewId, { request, definitions: result.definitions, stamp: result.destination.stamp, expires, owner, revision });
       return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion: result.definitions[0].version,
-        targetVersion: result.destination.version, tables: result.definitions.map(table => ({ name: table.name, sql: transferCreateSql(request.target, table) })) };
+        targetVersion: result.destination.version, reusedParents: result.destination.parents.map(parent => parent.name),
+        tables: result.definitions.map(table => ({ name: table.name, sql: transferCreateSql(request.target, table) })) };
     } finally { this.running = false; }
   }
 
@@ -82,8 +86,9 @@ export class MysqlDataTransferTasks {
           budget.rows -= rows.records; budget.bytes -= rows.bytes; stage.rows.push(rows);
         }
       }
+      const parents = await readExistingTransferParents(context, request.source, definitions);
       await structureTaskQuery(context, 'ROLLBACK');
-      return definitions;
+      return { definitions, parents };
     });
   }
 
@@ -106,12 +111,12 @@ export class MysqlDataTransferTasks {
         const request = plan.request, { target } = request;
         const staged: TransferRows[] = [];
         // 暂存序号与建表、写入顺序一致，不能再按窗口原始勾选顺序读取。
-        await this.readSource({ ...request, tables: plan.definitions.map(table => table.name) }, context,
+        const source = await this.readSource({ ...request, tables: plan.definitions.map(table => table.name) }, context,
           { rows: staged, staging, expected: plan.definitions });
-        const destination = await transferDestination(context, target, plan.definitions);
-        // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
-        if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录或传输预览已变化，未创建表');
         await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+        const destination = await transferDestination(context, target, plan.definitions, source.parents);
+        // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
+        if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录、现有父表或传输预览已变化，未创建表');
         await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
         for (const [index, table] of plan.definitions.entries()) {
           stage = '创建和核对目标表 ' + table.name;
@@ -125,6 +130,12 @@ export class MysqlDataTransferTasks {
           if (rows.warningStatus !== 0 || actual.definitionKey !== table.definitionKey || actual.mode !== table.mode)
             throw Error('目标返回警告或建表回读与来源不一致');
         }
+        const recheckParents = async () => {
+          if (!destination.parents.length) return;
+          stage = '重新核对现有父表';
+          const current = await readExistingTransferParents(context, target, plan.definitions, source.parents);
+          if (JSON.stringify(current) !== JSON.stringify(destination.parents)) throw Error('现有父表已变化');
+        };
         if (staging) {
           stage = '准备目标事务';
           const modes = plan.definitions[0].mode.split(',').filter(Boolean);
@@ -132,6 +143,7 @@ export class MysqlDataTransferTasks {
           await structureTaskQuery(context, "SET SESSION sql_mode = '" + modes.join(',') + "'");
           await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
           await structureTaskQuery(context, 'START TRANSACTION');
+          await recheckParents();
           // 复核的空表范围和元数据锁保留到事务末尾，避免并发数据进入本轮副本。
           for (const table of plan.definitions) {
             stage = '重新核对空表 ' + table.name;
@@ -156,7 +168,7 @@ export class MysqlDataTransferTasks {
           await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; });
           committing = false; protectedCommand = false;
           staged.forEach((rows, index) => { result.tables[index].rows = rows.records; });
-        }
+        } else await recheckParents();
         result.status = 'completed';
         stage = '等待目标连接收尾';
         return result;

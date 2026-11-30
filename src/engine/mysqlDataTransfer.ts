@@ -4,6 +4,7 @@ import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } fro
 import { assertTableStructureExportable } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
+import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { identifier, qualified } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
@@ -103,13 +104,13 @@ export function transferCreateSql(target: MysqlDataTransferEndpoint, table: Tran
   return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + table.options.join(' ');
 }
 
-/** 父表必须随本批建立。结构模式可同条 CREATE 建自引用，数据模式需保持逐行外键验证。 */
+/** 只排列随本批建立的父表，其它父表另由目标目录核验。 */
 export function orderTransferTables(tables: TransferTable[], content: 'schema' | 'all'): TransferTable[] {
   const byName = new Map(tables.map(table => [table.name, table]));
   for (const table of tables) {
     for (const key of table.foreignKeys) {
       const parent = byName.get(key.parent);
-      if (!parent) throw Error(`表 ${table.name} 的外键 ${key.name} 需要同时选择父表 ${key.parent}`);
+      if (!parent) continue;
       const strict = table.dialect === 'mysql' && /^8\.4\./.test(table.version);
       if (!parent.indexes.some(index => supportsForeignKeyParentIndex(index, key.parentColumns, strict)))
         throw Error(`表 ${table.name} 的外键 ${key.name} 找不到可以传输的父键`);
@@ -117,7 +118,8 @@ export function orderTransferTables(tables: TransferTable[], content: 'schema' |
   }
   const pending = [...tables], ordered: TransferTable[] = [], ready = new Set<string>();
   while (pending.length) {
-    const next = pending.findIndex(table => table.foreignKeys.every(key => ready.has(key.parent) || content === 'schema' && key.parent === table.name));
+    const next = pending.findIndex(table => table.foreignKeys.every(key => !byName.has(key.parent) || ready.has(key.parent) ||
+      content === 'schema' && key.parent === table.name));
     if (next === -1) throw Error('所选表包含循环或自引用外键，无法在保持外键检查开启时按表完成传输');
     const [table] = pending.splice(next, 1);
     ordered.push(table);
@@ -127,7 +129,8 @@ export function orderTransferTables(tables: TransferTable[], content: 'schema' |
 }
 
 /** 目标必须是已存在的准确库名；表和视图同名均在任何写入前拦截。 */
-export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[]) {
+export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
+  sourceParents: readonly TransferParentProof[]) {
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
   const [facts] = (await query<Row[]>(context, 'SELECT @@hostname AS host, @@server_id AS serverId, @@port AS port, ' +
@@ -157,7 +160,8 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     const availability = await readSchemaForeignKeyAvailability(context, endpoint.database, keys);
     if (keys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送数据传输');
   }
-  return { stamp: digest([facts, schemas[0], dialect, version]), version };
+  const parents = await readExistingTransferParents(context, endpoint, tables, sourceParents);
+  return { stamp: digest([facts, schemas[0], dialect, version, parents]), version, parents };
 }
 
 /** 在同一快照预核单行上限，再逐行消费。多重集摘要不依赖表顺序，重复的行也逐次计入。 */

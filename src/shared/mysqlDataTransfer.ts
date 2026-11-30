@@ -25,6 +25,7 @@ export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewI
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
 export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;
+  reusedParents: string[];
   tables: { name: string; sql: string }[];
 }
 export interface MysqlDataTransferResult {

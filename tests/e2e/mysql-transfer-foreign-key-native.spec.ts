@@ -32,11 +32,17 @@ test('父子表按依赖顺序传输，外键重定位到目标库', async ({}, 
       await source.query('CREATE TABLE transfer_fk_tree (id int PRIMARY KEY, pid int, ' +
         'CONSTRAINT fk_transfer_tree FOREIGN KEY(pid) REFERENCES transfer_fk_tree(id)) ENGINE=InnoDB');
       await source.query('INSERT INTO transfer_fk_tree VALUES (1,NULL), (2,1)');
+      await source.query('CREATE TABLE reuse_parent (id int PRIMARY KEY) ENGINE=InnoDB');
+      await source.query('INSERT INTO reuse_parent VALUES (7), (8)');
+      for (const [table, id] of [['reuse_child', 7], ['reuse_missing', 8]] as const) {
+        await source.query('CREATE TABLE ?? (id int PRIMARY KEY, CONSTRAINT ?? FOREIGN KEY(id) REFERENCES reuse_parent(id)) ENGINE=InnoDB',
+          [table, 'fk_' + table]);
+        await source.query('INSERT INTO ?? VALUES (?)', [table, id]);
+      }
     } finally { await source.end(); }
     await observer.query('CREATE TABLE name_owner_parent (id int PRIMARY KEY) ENGINE=InnoDB');
     const occupyName = () => observer.query('CREATE TABLE name_owner_child (id int PRIMARY KEY, ' +
       'CONSTRAINT fk_transfer_pair FOREIGN KEY(id) REFERENCES name_owner_parent(id)) ENGINE=InnoDB');
-    await occupyName();
 
     const profiles: NetworkConnectionProfile[] = [[sourcePort, sourceDatabase, '源库'], [targetPort, targetDatabase, '目标库']].map(([port, database, name]) => ({
       id: '', host: '127.0.0.1', dialect, port: Number(port), name: String(name), database: String(database), user: sourceDatabase,
@@ -61,6 +67,7 @@ test('父子表按依赖顺序传输，外键重定位到目标库', async ({}, 
     await expect(alert).toContainText('需要同时选择父表 transfer_fk_parent');
     await assertTargetEmpty();
     await dialog.getByRole('checkbox', { name: 'transfer_fk_parent', exact: true }).check();
+    await occupyName();
     await review.click();
     await expect(alert).toContainText('目标外键名称已被占用');
     await assertTargetEmpty();
@@ -108,6 +115,45 @@ test('父子表按依赖顺序传输，外键重定位到目标库', async ({}, 
     await expect(dialog.getByRole('status')).toContainText(transfer.completed);
     expect((await observer.query('SELECT id, pid FROM transfer_fk_tree'))[0]).toEqual([]);
     await expect(observer.query('INSERT INTO transfer_fk_tree VALUES (3,1)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+
+    await dialog.getByRole('checkbox', { name: 'transfer_fk_tree', exact: true }).uncheck();
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('all');
+    await dialog.getByRole('checkbox', { name: 'reuse_child', exact: true }).check();
+    await observer.query('CREATE TABLE reuse_parent (id int unsigned PRIMARY KEY) ENGINE=InnoDB');
+    await review.click();
+    await expect(alert).toContainText('目标父表 reuse_parent 的引用字段类型或字符集与来源不一致');
+    const assertChildAbsent = async () => expect((await observer.query("SHOW TABLES LIKE 'reuse_child'"))[0]).toEqual([]);
+    await assertChildAbsent();
+    const createParent = async () => {
+      // 额外字段和目标已有数据都须保留，子表只绑定引用键。
+      await observer.query('CREATE TABLE reuse_parent (id int PRIMARY KEY, note varchar(16)) ENGINE=InnoDB');
+      await observer.query("INSERT INTO reuse_parent VALUES (7,'已有记录')");
+    };
+    await observer.query('DROP TABLE reuse_parent');
+    await createParent();
+    await review.click();
+    await expect(dialog.getByText(transfer.reusedParents(['reuse_parent']), { exact: true })).toBeVisible();
+    // 同名同结构的父表重建必须使原预览失效。
+    await observer.query('DROP TABLE reuse_parent');
+    await createParent();
+    await submit();
+    await expect(alert).toContainText('现有父表或传输预览已变化');
+    await assertChildAbsent();
+
+    await review.click();
+    await expect(dialog.getByText(transfer.reusedParents(['reuse_parent']), { exact: true })).toBeVisible();
+    await dialog.screenshot({ path: info.outputPath('复用现有父表预览.png') });
+    await submit();
+    await expect(dialog.getByRole('status')).toContainText(transfer.completed);
+    expect((await observer.query('SELECT id FROM reuse_child'))[0]).toEqual([{ id: 7 }]);
+    await dialog.getByRole('checkbox', { name: 'reuse_child', exact: true }).uncheck();
+    await dialog.getByRole('checkbox', { name: 'reuse_missing', exact: true }).check();
+    await review.click();
+    await submit();
+    await expect(dialog.getByRole('status')).toContainText(transfer.incomplete);
+    await expect(dialog.getByRole('status')).toContainText('ER_NO_REFERENCED_ROW_2');
+    expect((await observer.query('SELECT id FROM reuse_missing'))[0]).toEqual([]);
+    expect((await observer.query('SELECT id, note FROM reuse_parent'))[0]).toEqual([{ id: 7, note: '已有记录' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
