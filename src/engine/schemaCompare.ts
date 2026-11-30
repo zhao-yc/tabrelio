@@ -1,21 +1,33 @@
 import { createHash } from 'node:crypto';
 import { schemaCompareLimits, schemaCompareTargetSchema, type SchemaCompareTarget } from '../shared/schemaCompare';
-import { readStructureDefinition, assertStructureDefinitionUnchanged, structureTaskQuery, type StructureDefinitionRead, type StructureTaskContext } from './structureDefinition';
-
-import { structureDocumentOf } from './structureDefinition';
-import { stringLiteral } from './sql';
+import { readStructureDefinition, assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureDefinitionRead, type StructureTaskContext } from './structureDefinition';
+import { compareForeignKeyNames, readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
+import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
+import { foreignKeyNamespaceLimits, type ForeignKeyNameAvailability } from './tableForeignKeyNamespaceEvidence';
 
 export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   target: SchemaCompareTarget;
   /** 只留在引擎内：跨保存连接识别同一服务器，不能用连接编号或认证身份替代。 */
   namespace?: { serverIdentity: string; identifierCase: 0 | 1 | 2 };
-  /** 目标库级外键名称目录只用于证明新增名称可用，不把目录内容暴露给渲染层。 */
-  foreignKeyNames?: string[];
-  foreignKeyNamespaceComplete?: boolean;
+  /** 只缓存候选名称的判定，完整目录和其它表的名称留在读取会话内。 */
+  foreignKeyAvailability?: Record<string, ForeignKeyNameAvailability>;
+}
+
+/** 普通目录受账号权限过滤，只有全局原生与逻辑目录相互印证后才判断占名。 */
+export async function readSchemaForeignKeyAvailability(context: StructureTaskContext, database: string, names: readonly string[]) {
+  const supportedName = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+  const candidates = [...new Set(names.filter(name => supportedName.test(name)))];
+  if (!supportedName.test(database) || !candidates.length || candidates.length > foreignKeyNamespaceLimits.candidates) return;
+  const { evidence } = await readForeignKeyNamespace(context);
+  if (context.managed.broken || context.managed.signal?.aborted) throw Error('外键名称核验的结构会话已断开');
+  if (evidence.kind !== 'complete') return;
+  const availability = await compareForeignKeyNames(context, evidence, database, candidates);
+  if (context.managed.broken || context.managed.signal?.aborted) throw Error('外键名称核验的结构会话已断开');
+  return Object.fromEntries(availability);
 }
 
 /** 调用方必须提供私有结构短会话；所有 SET 仅规范该短会话，不能借用查询标签会话。 */
-export async function readSchemaComparisonTarget(context: StructureTaskContext, input: SchemaCompareTarget): Promise<SchemaComparisonSnapshot> {
+export async function readSchemaComparisonTarget(context: StructureTaskContext, input: SchemaCompareTarget, foreignKeyCandidates: readonly string[] = []): Promise<SchemaComparisonSnapshot> {
   const target = schemaCompareTargetSchema.parse(input);
   context.checkCancelled();
   if (!['mysql', 'mariadb'].includes(context.managed.status.dialect)) throw new Error('首阶段结构比较仅支持 MySQL 和 MariaDB');
@@ -30,8 +42,8 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
       if (rows.length !== 1 || ![1, '1', 'ON'].includes(rows[0].visible as string | number)) throw new Error('无法确认生成不可见主键显示状态');
     }
   }
-  const read = await readStructureDefinition(context, target, true);
-  if (structureDocumentOf(read).items.length > schemaCompareLimits.objects) throw new Error('结构对象数量超过比较上限');
+  const read = await readStructureDefinition(context, target, true), document = structureDocumentOf(read);
+  if (document.items.length > schemaCompareLimits.objects) throw new Error('结构对象数量超过比较上限');
   context.checkCancelled();
   // SHOW CREATE 与目录不是原子快照；读取结束再核对，拒绝观察到的并发结构变化。
   const recheck = await readStructureDefinition(context, target, false);
@@ -42,10 +54,12 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   const identifierCase = Number(facts?.identifierCase);
   if (!facts || ![0, 1, 2, '0', '1', '2'].includes(facts.identifierCase as number | string) || Number(facts.connectionId) !== context.managed.connection.threadId || typeof facts.hostname !== 'string' || !facts.hostname || !Number.isSafeInteger(Number(facts.port)) || Number(facts.port) < 1 || Number(facts.port) > 65535 || !Number.isSafeInteger(Number(facts.serverId)) || Number(facts.serverId) < 0 || read.context.dialect === 'mysql' && (typeof facts.uuid !== 'string' || !facts.uuid)) throw new Error('无法确认结构比较的服务器与命名空间身份');
   const serverIdentity = createHash('sha256').update(JSON.stringify(read.context.dialect === 'mysql' ? { dialect: 'mysql', uuid: facts.uuid } : { dialect: 'mariadb', hostname: facts.hostname, port: Number(facts.port), serverId: Number(facts.serverId) })).digest('hex');
+  const existingKeys = foreignKeyCandidates.length
+    ? new Set(readTableForeignKeyDefinition(document, target.database, read.serverVersion).foreignKeys.map(key => key.name))
+    : undefined;
+  const foreignKeyAvailability = existingKeys
+    ? await readSchemaForeignKeyAvailability(context, target.database, foreignKeyCandidates.filter(name => !existingKeys.has(name)))
+    : undefined;
   context.checkCancelled();
-  const namespaceRows = (await structureTaskQuery<{ name: string }[]>(context, `SELECT CONSTRAINT_NAME AS name FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ${stringLiteral(target.database, true)} ORDER BY BINARY CONSTRAINT_NAME LIMIT ${schemaCompareLimits.foreignKeyNamespace + 1}`)).rows;
-  const foreignKeyNames = namespaceRows.filter(row => typeof row.name === 'string' && row.name.length > 0).map(row => row.name);
-  const foreignKeyNamespaceComplete = namespaceRows.length <= schemaCompareLimits.foreignKeyNamespace;
-  context.checkCancelled();
-  return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyNames, foreignKeyNamespaceComplete };
+  return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyAvailability };
 }

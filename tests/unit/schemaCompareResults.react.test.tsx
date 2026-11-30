@@ -131,11 +131,30 @@ describe('正式父窗口快照接纳与预览', () => {
   async function setup() {
     const a = schemaCompareResultsFixture('快照甲'), b = schemaCompareResultsFixture('快照乙');
     const services = { compare: vi.fn().mockResolvedValueOnce(a).mockResolvedValueOnce(b), cancel: vi.fn(), release: vi.fn().mockResolvedValue(undefined), save: vi.fn().mockResolvedValue(true),
-      preview: vi.fn().mockResolvedValue({ direction: 'source-to-target', target: a.target, expiresAt: a.expiresAt, sql: '仅内存 SQL 审查稿', statements: [{ category: 'columns', name: 'NULL', sql: '仅内存 SQL', destructive: false }], blocked: [], warnings: [], executable: false }) };
+      apply: vi.fn(), preview: vi.fn().mockResolvedValue({ direction: 'source-to-target', target: a.target, expiresAt: a.expiresAt, sql: '仅内存 SQL 审查稿', statements: [{ category: 'columns', name: 'NULL', sql: '仅内存 SQL', destructive: false }], blocked: [], warnings: [], executable: false }) };
     const closed = vi.fn();
     await mount(<SchemaCompareDialog connections={[{ id: 'a', name: '甲' }, { id: 'b', name: '乙' }]} services={services} initialSource={a.source} initialTarget={a.target} onClose={closed}/>);
     await click(button(labels.start)); return { a, b, services, closed };
   }
+  it('外键删除显示约束影响，准确目标与勾选确认齐备后才执行原预览', async () => {
+    const { a, services } = await setup();
+    const sql = 'ALTER TABLE `db`.`target` DROP FOREIGN KEY `fk`;';
+    services.preview.mockResolvedValueOnce({ target: a.target, sql, warnings: [], blocked: [],
+      statements: [{ category: 'foreignKeys', name: 'fk', sql, destructive: true }], synchronization: { previewId: '删除预览', sql } });
+    services.apply.mockResolvedValueOnce({ status: 'verified', changed: 1 });
+    await check('选择 外键 fk', true);
+    await click(button(labels.preview));
+    expect(document.body.textContent).toContain(labels.syncDropForeignKeyRisk);
+    expect(button(labels.sync).disabled).toBe(true);
+    await input(labels.syncTarget, 'db.target');
+    expect(button(labels.sync).disabled).toBe(true);
+    await check(labels.syncRisk, true);
+    expect(button(labels.sync).disabled).toBe(false);
+    await click(button(labels.sync));
+    expect(services.apply).toHaveBeenCalledExactlyOnceWith({ taskId: expect.any(String), snapshotId: a.snapshotId,
+      previewId: '删除预览', target: a.target, confirmation: 'db.target', acknowledge: true });
+    expect(document.body.textContent).toContain(labels.syncSuccess(1));
+  });
   it('隐藏已选仍进入正式预览，清除后撤销旧审查稿并仅预览保留项', async () => {
     const { a, services } = await setup();
     await act(async () => captured.props.at(-1)!.onSelectionChange({ snapshotId: a.snapshotId, kind: 'toggle', id: id(a.rows[0]), checked: true }));

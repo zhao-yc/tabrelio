@@ -42,7 +42,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     return row;
   });
   const selectedColumns = new Set(selected.filter(row => row.category === 'columns' && row.status === 'added').map(row => row.name));
-  const namespaceConflicts = compareNamespaceConflicts(source, target, selected, { columns: targetDoc.columns.map(column => column.name), indexes: targetIndexes.indexes.map(index => index.name), foreignKeys: target.foreignKeyNames ?? targetKeys.foreignKeys.flatMap(key => key.name ? [key.name] : []) });
+  const namespaceConflicts = compareNamespaceConflicts(source, target, selected, { columns: targetDoc.columns.map(column => column.name), indexes: targetIndexes.indexes.map(index => index.name), foreignKeys: targetKeys.foreignKeys.flatMap(key => key.name ? [key.name] : []) });
   const availableColumns = new Set([...targetDoc.columns.map(column => column.name), ...selectedColumns]);
   /** 顺序固定为删除旧外键、字段、索引、增加外键，避免依赖未就绪。 */
   const rank = (row: SchemaCompareDifference) => row.category === 'foreignKeys' && row.status === 'removed' ? 0 : row.category === 'columns' ? 1 : row.category === 'indexes' ? 2 : 3;

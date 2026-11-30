@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { readSchemaComparisonTarget } from '../../src/engine/schemaCompare';
+import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from '../../src/engine/schemaCompare';
+import { applySchemaSynchronization, schemaSynchronizationSql } from '../../src/engine/schemaCompareApply';
+import { buildSchemaComparePreview } from '../../src/engine/schemaComparePreview';
+import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection';
 import type { StructureTaskContext } from '../../src/engine/structureDefinition';
 
 const target = { connectionId: 'c', database: 'db.with`quote', table: 'table.with`quote' };
@@ -9,13 +12,14 @@ const createSql = 'CREATE TABLE `table.with``quote` (`id` int NOT NULL, PRIMARY 
 /** mysql2 回调协议的只读测试连接；真实 SQL 构造、回调终态和监听器清理由生产读取器承担。 */
 function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === 'mysql' ? '8.4.11' : '11.4.13-MariaDB') {
   const sent: string[] = [], controller = new AbortController();
-  const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', namespaceRows: [] as { name: string }[], reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
+  const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', definition: createSql, ddlEffective: true, incompleteNamespace: false, reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
   const connection = new EventEmitter();
   Object.assign(connection, { threadId: 42, query(sql: string, callback: (error: Error | null, rows?: unknown, fields?: unknown[]) => void) {
     sent.push(sql);
     const respond = () => {
       if (state.deny && sql.startsWith('SHOW CREATE')) return callback(Object.assign(new Error('无权读取完整定义'), { code: 'ER_TABLEACCESS_DENIED_ERROR' }));
       let rows: unknown = [];
+      let fields: unknown[] = [];
       if (sql.includes('@@hostname')) rows = [{ sqlMode: state.mode, hostname: '测试主机', port: 3306, serverId: 1, currentUser: state.user, connectionId: 42, identifierCase: state.identifierCase, uuid: state.uuid }];
       else if (sql.startsWith('SET SESSION sql_mode')) state.mode = /'([^']*)'/.exec(sql)![1];
       else if (sql === 'SET SESSION sql_quote_show_create = 1') state.quoted = 1;
@@ -23,12 +27,22 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       else if (sql.includes('AS quoteShowCreate')) rows = [{ sqlMode: state.mode, quoteShowCreate: state.quoted, charset: state.charset, collation: state.collation }];
       else if (sql.includes('@@server_uuid')) rows = [{ uuid: state.uuid }];
       else if (sql.includes(' AS visible')) rows = [{ visible: state.showGipk }];
-      else if (sql.startsWith('SHOW CREATE')) { state.reads++; rows = [{ 'Create Table': state.mutation && state.reads === 2 ? createSql.replace('int NOT', 'bigint NOT') : createSql }]; }
+      else if (sql.startsWith('SHOW CREATE')) { state.reads++; rows = [{ 'Create Table': state.mutation && state.reads === 2 ? state.definition.replace('int NOT', 'bigint NOT') : state.definition }]; }
       else if (sql.includes('FROM information_schema.TABLES')) rows = [{ charset: 'utf8mb4', collation: 'utf8mb4_bin' }];
       else if (sql.includes('FROM information_schema.COLUMNS')) rows = [{ name: 'id', nullable: 'NO', extra: '', charset: null, collation: null }];
-      else if (sql.includes('FROM information_schema.REFERENTIAL_CONSTRAINTS')) rows = state.namespaceRows;
+      else if (sql.startsWith('SELECT @@version_compile_os')) {
+        rows = [{ compileOs: 'Linux', lowerCaseTableNames: 0 }];
+        fields = ['compileOs', 'lowerCaseTableNames'].map(name => ({ name }));
+      } else if (/FROM information_schema\.(INNODB_FOREIGN(?:_COLS)?|REFERENTIAL_CONSTRAINTS|KEY_COLUMN_USAGE)\b/.test(sql)) {
+        fields = [...sql.matchAll(/ AS ([A-Z_]+)\b/g)].map(([, name]) => ({ name }));
+        if (state.incompleteNamespace && sql.includes('FROM information_schema.INNODB_FOREIGN ')) rows = [{ ID: 'db/fk', FOR_NAME: 'db/hidden', REF_NAME: 'db/parent', N_COLS: 1, TYPE: 0 }];
+      } else if (sql === 'SET SESSION lock_wait_timeout = 10') rows = {};
+      else if (sql.startsWith('ALTER TABLE') && sql.endsWith('DROP FOREIGN KEY `fk`;')) {
+        if (state.ddlEffective) state.definition = createSql;
+        rows = { warningStatus: 0 };
+      }
       else if (!sql.startsWith('SET SESSION show_gipk')) return callback(new Error(`测试遇到未预期 SQL：${sql}`));
-      callback(null, rows, []);
+      callback(null, rows, fields);
     };
     if (state.hold && sql.startsWith('SHOW CREATE')) state.pending = respond;
     else queueMicrotask(respond);
@@ -53,7 +67,7 @@ describe('比较专用结构读取', () => {
     const h = harness(dialect), result = await readSchemaComparisonTarget(h.context, target);
     expect(result.target).toEqual(target); expect(result.source).toBe(createSql); expect(h.state.reads).toBe(2); expect(h.state.commands).toBe(0);
     expect(result.originalMode).toBe('NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES'); expect(result.normalizedMode).toBe('ANSI_QUOTES');
-    expect(result.context.mode.ansiQuotes).toBe(true); expect(result.foreignKeyNames).toEqual([]); expect(result.foreignKeyNamespaceComplete).toBe(true);
+    expect(result.context.mode.ansiQuotes).toBe(true);
     expect(h.sent.filter(sql => sql.startsWith('SHOW CREATE'))).toEqual(Array(2).fill('SHOW CREATE TABLE `db.with``quote`.`table.with``quote`'));
     expect(h.sent.every(sql => /^(SELECT |SET SESSION |SET NAMES |SHOW CREATE TABLE )/.test(sql))).toBe(true);
     expect(h.sent.join('\n')).not.toMatch(/\b(?:ALTER|DROP|INSERT|DELETE|UPDATE|GRANT)\b/);
@@ -65,10 +79,26 @@ describe('比较专用结构读取', () => {
     expect(directorySql).toContain(Buffer.from(target.database).toString('hex')); expect(directorySql).toContain(Buffer.from(target.table).toString('hex'));
     expect(directorySql).not.toContain(`'${target.database}'`);
   });
-  it('目标库外键目录超过有界预算时保留未完成标记，不放行名称可用性', async () => {
-    const h = harness(); h.state.namespaceRows = Array.from({ length: 4097 }, (_, index) => ({ name: 'fk' + index }));
-    const result = await readSchemaComparisonTarget(h.context, target);
-    expect(result.foreignKeyNamespaceComplete).toBe(false); expect(result.foreignKeyNames).toHaveLength(4097);
+  it('逻辑目录为空但原生目录仍有外键时，不推断名称可用', async () => {
+    const h = harness();
+    expect(await readSchemaForeignKeyAvailability(h.context, 'db', ['fk'])).toEqual({ fk: 'available' });
+    h.state.incompleteNamespace = true;
+    expect(await readSchemaForeignKeyAvailability(h.context, 'db', ['fk'])).toBeUndefined();
+  });
+  it.each([true, false])('删除外键后以完整定义验证实际缺席（服务器执行变更 %s）', async ddlEffective => {
+    const subject = harness(); subject.state.mode = 'STRICT_TRANS_TABLES'; subject.state.ddlEffective = ddlEffective;
+    const source = await readSchemaComparisonTarget(subject.context, target);
+    subject.state.definition = createSql.replace(') ENGINE', ', CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)) ENGINE');
+    const before = await readSchemaComparisonTarget(subject.context, target);
+    const report = { ...compareSchemaSnapshots(source, before), snapshotId: 'snapshot', expiresAt: new Date().toISOString() };
+    const preview = buildSchemaComparePreview(source, before, report, [{ category: 'foreignKeys', name: 'fk' }]);
+    const ddl = schemaSynchronizationSql(before, report, preview);
+    expect(ddl).toContain('DROP FOREIGN KEY `fk`');
+    const submitted = vi.fn();
+    expect(await applySchemaSynchronization(subject.context, source, before, preview, ddl!, submitted, vi.fn())).toMatchObject({
+      status: ddlEffective ? 'verified' : 'unverified', changed: ddlEffective ? 1 : 0, warningCount: 0,
+    });
+    expect(submitted).toHaveBeenCalledOnce();
   });
   it('MySQL GIPK 开关不能证明开启则拒绝比较，不把隐藏主键报为相同', async () => {
     const h = harness(); h.state.showGipk = 0;

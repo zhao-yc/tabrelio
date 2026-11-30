@@ -7,7 +7,7 @@ const source = snapshot('`id` int, `a` int', 'source'), target = snapshot('`id` 
 const input = { taskId: 'compare', source: source.target, target: target.target };
 function harness() {
   let now = Date.now(); const events: TaskEvent[] = [];
-  const host = { read: vi.fn(async (value: typeof source.target, _taskId: string) => value.table === 'source' ? source : target), cancel: vi.fn(async (_id: string) => undefined) };
+  const host = { read: vi.fn(async (value: typeof source.target, _taskId: string, _names?: readonly string[]) => value.table === 'source' ? source : target), cancel: vi.fn(async (_id: string) => undefined) };
   const tasks = new SchemaCompareTasks(host, event => events.push(event), () => now);
   return { tasks, host, events, advance: (ms: number) => { now += ms; } };
 }
@@ -19,6 +19,13 @@ describe('跨连接比较任务与快照生命周期', () => {
     expect(h.events.map(event => event.status)).toEqual(['running', 'running', 'completed']);
     expect(h.events.every(event => event.taskId === input.taskId)).toBe(true);
     expect(h.tasks.preview({ snapshotId: report.snapshotId, selections: [{ category: 'columns', name: 'a' }] }, 7).statements).toHaveLength(1);
+  });
+  it('仅从源端可信定义提取外键候选，交给目标短会话核验', async () => {
+    const h = harness();
+    const withKey = snapshot('`id` int, CONSTRAINT `fk_source` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)', 'source');
+    h.host.read.mockResolvedValueOnce(withKey);
+    await h.tasks.compare(input, 7);
+    expect(h.host.read.mock.calls.map(([, , names]) => names)).toEqual([undefined, ['fk_source']]);
   });
   it('取消等待实际释放，晚到成功不缓存，也不启动目标读取', async () => {
     const h = harness(); let done!: () => void, release!: () => void;

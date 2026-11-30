@@ -5,10 +5,11 @@ import { compareSchemaSnapshots } from './schemaCompareProjection';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
 import { applySchemaSynchronization, schemaSynchronizationSql } from './schemaCompareApply';
-import type { StructureTaskContext } from './structureDefinition';
+import { structureDocumentOf, type StructureTaskContext } from './structureDefinition';
+import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 
 interface Host {
-  read(target: SchemaCompareTarget, taskId: string): Promise<SchemaComparisonSnapshot>;
+  read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[]): Promise<SchemaComparisonSnapshot>;
   cancel(taskId: string): Promise<void>;
   write?<T>(target: SchemaCompareTarget, taskId: string, action: (context: StructureTaskContext) => Promise<T>, submitted: () => boolean): Promise<T>;
 }
@@ -35,16 +36,20 @@ export class SchemaCompareTasks {
     const work: Work = { input, cancelled: false, done: new Promise<void>(resolve => { finish = resolve; }) };
     this.active.set(input.taskId, work);
     const check = () => { if (work.cancelled) throw new Error('结构比较已取消'); };
-    const read = async (target: SchemaCompareTarget) => {
+    const read = async (target: SchemaCompareTarget, foreignKeyCandidates?: readonly string[]) => {
       check(); work.childId = randomUUID();
-      try { const result = await this.host.read(target, work.childId); check(); return result; }
+      try { const result = await this.host.read(target, work.childId, foreignKeyCandidates); check(); return result; }
       finally { work.childId = undefined; }
     };
     try {
       this.emit({ taskId: input.taskId, status: 'running', progress: 0, message: '只读比较结构：读取源表' });
       const source = await read(input.source);
       this.emit({ taskId: input.taskId, status: 'running', progress: 50, message: '只读比较结构：读取目标表' });
-      const target = await read(input.target); check();
+      const foreignKeyCandidates = input.source.database === input.target.database
+        ? readTableForeignKeyDefinition(structureDocumentOf(source), input.source.database, source.serverVersion)
+          .foreignKeys.flatMap(key => key.name && !key.opaqueReasons.length ? [key.name] : [])
+        : [];
+      const target = await read(input.target, foreignKeyCandidates); check();
       const report: SchemaCompareResult = { ...compareSchemaSnapshots(source, target), snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString() };
       const bytes = Buffer.byteLength(JSON.stringify({ source, target, report }));
       if (Buffer.byteLength(JSON.stringify(report)) > schemaCompareLimits.reportBytes || [...this.snapshots.values()].reduce((sum, item) => sum + item.bytes, bytes) > schemaCompareLimits.cacheBytes || this.snapshots.size >= schemaCompareLimits.snapshots) throw new Error('结构比较结果超过内存预算，请缩小表结构');
