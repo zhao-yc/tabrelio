@@ -14,8 +14,8 @@ describe('数据传输的加密分块暂存', () => {
     const rows = Array.from({ length: 107 }, (_, index) => [index === 106 ? '' : marker, null]);
     const summary = { records: rows.length, digest: '测试摘要', bytes: 106 * marker.length + 107 * 16 };
     const reader = vi.mocked(readTransferRows);
-    reader.mockImplementationOnce(async (_context, _endpoint, _table, _budget, _digestKey, accept) => {
-      for (const row of rows) await accept!(row, (row[0]?.length ?? 0) + 16);
+    reader.mockImplementationOnce(async (_context, _endpoint, _table, _budget, _digestKey, options) => {
+      for (const row of rows) await options!.accept!(row, (row[0]?.length ?? 0) + 16);
       return summary;
     });
     const checkCancelled = vi.fn(), context = { checkCancelled } as unknown as TransferContext;

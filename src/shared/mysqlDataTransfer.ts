@@ -11,7 +11,7 @@ export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, data
 export const mysqlDataTransferPreviewSchema = z.object({
   taskId: id, source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
   tables: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).refine(tables => new Set(tables.map(table => table.toLowerCase())).size === tables.length),
-  content: z.enum(['schema', 'all']),
+  content: z.enum(['schema', 'all', 'append']),
 }).strict().refine(input => input.source.connectionId !== input.target.connectionId || input.source.database.toLowerCase() !== input.target.database.toLowerCase(),
   '请选择不同的源端和目标端');
 export const mysqlDataTransferApplySchema = z.object({
@@ -32,7 +32,7 @@ export interface MysqlDataTransferPreview {
 }
 export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';
-  tables: { name: string; structure: 'pending' | 'submitted' | 'created'; rows: number | null;
+  tables: { name: string; structure: 'pending' | 'submitted' | 'created' | 'existing'; rows: number | null;
     foreignKeys?: 'pending' | 'submitted' | 'verified' }[];
   message?: string;
 }
