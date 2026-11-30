@@ -1,0 +1,82 @@
+import { createRequire } from 'node:module';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { LocalStore } from '../../src/main/storage';
+import { validateCommand } from '../../src/shared/validation';
+
+const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
+const protector = { available: () => false, encrypt() { throw Error('不应写入凭据'); }, decrypt() { throw Error('不应读取凭据'); } };
+const source = { id: 'source', name: '来源连接', group: '', color: '', dialect: 'mysql' as const, host: 'old.invalid', port: 3306, user: 'operator' };
+const target = { ...source, id: 'target', name: '目标连接', host: 'target.invalid' };
+const configuration = { source: { connectionId: source.id, database: '库存' }, target: { connectionId: target.id, database: 'warehouse' },
+  tables: ['历史入库', 'z_receipts'], content: 'append' };
+const add = { kind: 'add', profile: { name: '仓库补录', configuration } };
+let dir: string, file: string, store: LocalStore;
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'tabrelio-transfer-profiles-'));
+  file = join(dir, 'local.sqlite');
+  store = await LocalStore.open(file, wasm, protector);
+  store.saveConnection(source);
+  store.saveConnection(target);
+});
+afterEach(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+it('重开配置库可读出方案和顺序，连接改名可继续使用', async () => {
+  const before = readFileSync(file);
+  expect(store.listMysqlDataTransferProfiles()).toEqual([]);
+  expect(readFileSync(file)).toEqual(before);
+  const [selected] = store.mutateMysqlDataTransferProfiles(add);
+  expect(Object.keys(selected).sort()).toEqual(['name', 'revision']);
+  store.saveConnection({ ...source, name: '重命名后的连接' });
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.listMysqlDataTransferProfiles()).toEqual([selected]);
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(configuration);
+  expect(store.listDataCompareProfiles({ family: 'mysql' })).toEqual([]);
+});
+
+it('改动连接路由后拒绝应用，可按新连接更新并作废旧修订', () => {
+  const [selected] = store.mutateMysqlDataTransferProfiles(add);
+  store.saveConnection({ ...source, host: 'new.invalid', port: 3307 });
+  expect(() => store.readMysqlDataTransferProfile({ selected })).toThrow('连接配置已变化');
+  const profile = { ...add.profile, configuration: { ...configuration, content: 'schema' } };
+  const [next] = store.mutateMysqlDataTransferProfiles({ kind: 'update', selected, profile });
+  expect(store.readMysqlDataTransferProfile({ selected: next })).toEqual(profile.configuration);
+  expect(() => store.mutateMysqlDataTransferProfiles({ kind: 'delete', selected })).toThrow('传输方案已变化');
+  expect(store.mutateMysqlDataTransferProfiles({ kind: 'delete', selected: next })).toEqual([]);
+});
+
+it('重名与写盘失败均保留旧版本，同一修订可重试', () => {
+  const [selected] = store.mutateMysqlDataTransferProfiles(add);
+  expect(() => store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, name: ' 仓库补录 ' } })).toThrow('同名');
+  const mutation = { kind: 'update', selected, profile: { ...add.profile, name: '月末补录' } };
+  const before = readFileSync(file);
+  mkdirSync(file + '.tmp');
+  expect(() => store.mutateMysqlDataTransferProfiles(mutation)).toThrow('修改未保存');
+  expect(readFileSync(file)).toEqual(before);
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(configuration);
+  rmdirSync(file + '.tmp');
+  const [next] = store.mutateMysqlDataTransferProfiles(mutation);
+  expect(next.name).toBe('月末补录');
+  expect(next.revision).not.toBe(selected.revision);
+});
+
+it('IPC 拒绝凭据、运行状态、同端配置和重复表名，存储拒绝跨系列', () => {
+  expect(() => validateCommand('mysqlDataTransferProfiles.list', { filter: '不存在的选项' })).toThrow();
+  for (const invalid of [
+    { ...configuration, previewId: '旧预览' },
+    { ...configuration, source: { ...configuration.source, password: '任意输入' } },
+    { ...configuration, target: configuration.source },
+    { ...configuration, tables: ['ledger', 'LEDGER'] },
+  ]) {
+    const request = { ...add, profile: { ...add.profile, configuration: invalid } };
+    expect(() => validateCommand('mysqlDataTransferProfiles.mutate', request)).toThrow();
+    expect(() => store.mutateMysqlDataTransferProfiles(request)).toThrow();
+  }
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...configuration, target: configuration.source, taskId: 'test' })).toThrow();
+  store.saveConnection({ ...target, dialect: 'mariadb' });
+  expect(() => store.mutateMysqlDataTransferProfiles(add)).toThrow('相同数据库系列');
+});

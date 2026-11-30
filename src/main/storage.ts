@@ -55,6 +55,9 @@ import { queryCreateSchema, queryUpdateSourceSchema, sameSavedQueryContext, save
 import { bindSavedQuery, queryConnectionDigest } from './queryBinding';
 import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope, readDataCompareProfiles,
   type DataCompareProfileConfiguration, type DataCompareProfileScope, type DataCompareProfileSummary, type StoredDataCompareProfile } from '../shared/dataCompareProfiles';
+import type { MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
+import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema, readMysqlDataTransferProfiles,
+  type MysqlDataTransferProfileSummary, type StoredMysqlDataTransferProfile } from '../shared/mysqlDataTransferProfiles';
 import { tablePresetDocumentSchema, tablePresetListSchema, tablePresetSaveSchema, tablePresetSelectSchema, validateTablePresetBudget, type TablePresetTarget, type TablePresetSource, type TablePresetStoredSnapshot as TablePresetSnapshot, type TablePresetSelect } from '../shared/tablePresets';
 import { mysqlPresetLayoutsSchema, postgresPresetLayoutsSchema, postgresTablePresetDocumentSchema, postgresTablePresetListSchema, postgresTablePresetSaveSchema, postgresTablePresetSelectSchema, type TablePresetSave } from '../shared/tablePresets';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
@@ -1632,6 +1635,56 @@ export class LocalStore {
       this.db.run('INSERT INTO data_compare_profiles VALUES (?,?) ON CONFLICT(family) DO UPDATE SET data=excluded.data', [this.dataCompareProfileKey(input), data]);
     });
     return current.map(({ name, revision }) => ({ name, revision }));
+  }
+  private savedMysqlDataTransferProfiles(): StoredMysqlDataTransferProfile[] {
+    if (!this.db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mysql_data_transfer_profiles'").length) return [];
+    const data = this.db.exec('SELECT data FROM mysql_data_transfer_profiles WHERE id=1')[0]?.values[0]?.[0];
+    return data === undefined ? [] : readMysqlDataTransferProfiles(String(data));
+  }
+  listMysqlDataTransferProfiles(): MysqlDataTransferProfileSummary[] {
+    return this.savedMysqlDataTransferProfiles().map(({ name, revision }) => ({ name, revision }));
+  }
+  /** 只对公开的连接路由绑定。改名或轮换密码仍可使用，改到另一个数据库服务需重新保存。 */
+  private mysqlDataTransferBindings(configuration: MysqlDataTransferConfiguration): [string, string] {
+    const connections = this.connections();
+    const bind = (id: string) => {
+      const profile = connections.find(connection => connection.id === id);
+      if (!profile || profile.pendingFiles?.length || profile.dialect !== 'mysql' && profile.dialect !== 'mariadb')
+        throw Error('传输方案的连接不可用，请重新选择连接');
+      return profile;
+    };
+    const source = bind(configuration.source.connectionId), target = bind(configuration.target.connectionId);
+    if (source.dialect !== target.dialect) throw Error('传输方案需使用相同数据库系列的连接');
+    return [queryConnectionDigest(source), queryConnectionDigest(target)];
+  }
+  readMysqlDataTransferProfile(raw: unknown): MysqlDataTransferConfiguration {
+    const { selected } = mysqlDataTransferProfileReadSchema.parse(raw);
+    const profile = this.savedMysqlDataTransferProfiles().find(item => item.name === selected.name && item.revision === selected.revision);
+    if (!profile) throw Error('传输方案已变化，请重新读取后再操作');
+    if (this.mysqlDataTransferBindings(profile.configuration).some((value, index) => value !== profile.bindings[index]))
+      throw Error('传输方案的连接配置已变化，请核对两端后重新保存');
+    return profile.configuration;
+  }
+  /** 与配置库一起原子写盘，过期修订不能覆盖另一个窗口刚保存的方案。 */
+  mutateMysqlDataTransferProfiles(raw: unknown): MysqlDataTransferProfileSummary[] {
+    const input = mysqlDataTransferProfileMutationSchema.parse(raw);
+    const profiles = this.savedMysqlDataTransferProfiles();
+    const index = input.kind === 'add' ? -1 : profiles.findIndex(item => item.name === input.selected.name && item.revision === input.selected.revision);
+    if (input.kind !== 'add' && index < 0) throw Error('传输方案已变化，请重新读取后再操作');
+    if (input.kind === 'delete') profiles.splice(index, 1);
+    else {
+      if (profiles.some((item, position) => position !== index && item.name === input.profile.name)) throw Error('已存在同名传输方案');
+      const entry = { ...input.profile, revision: randomUUID(), bindings: this.mysqlDataTransferBindings(input.profile.configuration) };
+      if (index < 0) profiles.push(entry);
+      else profiles[index] = entry;
+    }
+    const data = JSON.stringify({ version: 1, profiles });
+    readMysqlDataTransferProfiles(data);
+    this.mutate(() => {
+      this.db.run('CREATE TABLE IF NOT EXISTS mysql_data_transfer_profiles (id INTEGER PRIMARY KEY, data TEXT NOT NULL)');
+      this.db.run('INSERT INTO mysql_data_transfer_profiles VALUES (1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data', [data]);
+    });
+    return profiles.map(({ name, revision }) => ({ name, revision }));
   }
   /** 外部应用授权属于本机配置库，工作区设置、连接导出与标签持久化均不携带它。 */
   externalSqlEditorPath(): string | null {

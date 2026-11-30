@@ -1,3 +1,13 @@
+import { fullQueryExportProfilesZh as commonProfiles } from './fullQueryExportProfiles.zh-CN';
+
+export const mysqlDataTransferProfilesZh = {
+  ...commonProfiles,
+  title: '传输方案',
+  hint: '在本机保存两端连接、库名、所选表和传输方式。应用后请重新预览。',
+  applied: '已载入传输方案，请重新预览',
+  missingTables: (names: string[]) => '源库缺少方案中的可用表 ' + names.join('、'),
+};
+
 export const mysqlDataTransferZh = {
   source: '源端', target: '目标端', connection: '连接', database: '数据库',
   load: '读取源表', tables: '选择要传输的表', mode: '传输内容', structure: '仅结构', all: '结构及数据', append: '向现有表追加数据',

@@ -1,12 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTitle,
-  type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
+import { mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTitle,
+  type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
+  type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
+import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
 import { errorMessage, invoke, uid } from '../lib';
-import { mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
+import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
+import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import '../schemaCompare.css';
 
 const blank = { connectionId: '', database: '' };
+const listProfiles = () => invoke('mysqlDataTransferProfiles.list', {});
+function mutateProfiles(change: NamedProfileChange<MysqlDataTransferConfiguration>) {
+  if (change.kind === 'delete') return invoke('mysqlDataTransferProfiles.mutate', change);
+  const profile = { name: change.profile.name, configuration: change.profile.options };
+  return invoke('mysqlDataTransferProfiles.mutate', { ...change, profile });
+}
 
 /** 用当前窗口的一次性预览确认目标；切换来源或选择立即废弃旧预览。 */
 export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, title = mysqlDataTransferTitle, closeLabel = text.close }: {
@@ -21,7 +30,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
-  const active = useRef<{ taskId?: string } | null>(null), lease = useRef<string | null>(null), alive = useRef(true);
+  const active = useRef<{ taskId?: string; cancelled?: boolean } | null>(null), lease = useRef<string | null>(null), alive = useRef(true);
   function release() {
     const previewId = lease.current; lease.current = null;
     if (previewId) void invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
@@ -29,11 +38,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   useEffect(() => { alive.current = true; return () => { alive.current = false; release(); }; }, []);
   function invalidate() { release(); setPreview(null); setResult(null); setConfirm(''); setAcknowledge(false); setError(''); }
   /** 同步占用窗口，确保重复点击或关闭不能发出第二个请求。 */
-  async function run(operation: () => Promise<void>, taskId?: string) {
-    if (active.current) return;
+  async function run(operation: () => Promise<void | boolean>, taskId?: string): Promise<boolean> {
+    if (active.current) return false;
     active.current = { taskId }; setBusy(true); setError('');
-    try { await operation(); }
-    catch (reason) { if (alive.current) setError(errorMessage(reason)); }
+    try { return (await operation()) !== false && alive.current; }
+    catch (reason) { if (alive.current) setError(errorMessage(reason)); return false; }
     finally { active.current = null; if (alive.current) setBusy(false); }
   }
   function load() {
@@ -44,6 +53,24 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       invalidate(); setCatalogue(null); setTables([]); setTableSearch('');
       const names = await invoke('mysql.backup.tables', { ...parsed.data, taskId });
       if (alive.current) setCatalogue(names);
+    }, taskId);
+  }
+  /** 目录和连接全部复核成功后才更新表单；期间取消或失败时保留当前设置。 */
+  function applyProfile(selected: MysqlDataTransferProfileSummary) {
+    const taskId = uid();
+    return run(async () => {
+      const configuration = await invoke('mysqlDataTransferProfiles.read', { selected });
+      if (!alive.current || active.current?.cancelled) return false;
+      const names = await invoke('mysql.backup.tables', { ...configuration.source, taskId });
+      if (!alive.current || active.current?.cancelled) return false;
+      const available = new Set(names), missing = configuration.tables.filter(name => !available.has(name));
+      if (missing.length) throw Error(profileText.missingTables(missing));
+      // 目录读取可能等待网络，采纳方案前再次确认同一修订与连接路由。
+      await invoke('mysqlDataTransferProfiles.read', { selected });
+      if (!alive.current || active.current?.cancelled) return false;
+      invalidate();
+      setSource(configuration.source); setTarget(configuration.target); setContent(configuration.content);
+      setCatalogue(names); setTables(configuration.tables); setTableSearch('');
     }, taskId);
   }
   function review() {
@@ -92,6 +119,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const close = () => { if (!active.current) onClose(); };
   const endpointName = (value: MysqlDataTransferEndpoint) =>
     (connections.find(item => item.id === value.connectionId)?.name ?? value.connectionId) + ' · ' + value.database;
+  const configuration = mysqlDataTransferConfigurationSchema.safeParse({ source, target, tables, content });
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
     <UsageHelp><p>{initialStructure ? text.structureLimits : append ? text.appendLimits : text.limits}</p>
       <p>{initialStructure ? text.structureConsequences : append ? text.appendConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
@@ -118,6 +146,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     }}>
       <option value="all">{text.all}</option><option value="schema">{text.structure}</option><option value="append">{text.append}</option>
     </select></Field>
+    <NamedProfiles options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}
+      list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
     </>}
     {preview && <fieldset className="schema-compare-preview" disabled={busy}>
       <legend>{text.preview}</legend>
@@ -136,7 +166,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   </div><footer className="modal-footer">
     <button disabled={busy || !tables.length || !target.connectionId || !target.database} onClick={review}>{text.preview}</button>
     <button className="primary" disabled={busy || !preview || !acknowledge || confirm !== target.database} onClick={apply}>{text.apply}</button>
-    <button disabled={!active.current?.taskId} onClick={() => { const taskId = active.current?.taskId; if (taskId) void invoke('query.cancel', { taskId }).catch(reason => { if (alive.current) setError(errorMessage(reason)); }); }}>{text.stop}</button>
+    <button disabled={!active.current?.taskId} onClick={() => {
+      const task = active.current;
+      if (task?.taskId) {
+        task.cancelled = true;
+        void invoke('query.cancel', { taskId: task.taskId }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+      }
+    }}>{text.stop}</button>
     <span className="grow"/><button disabled={busy} onClick={close}>{closeLabel}</button>
   </footer></Modal>;
 }

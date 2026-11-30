@@ -250,6 +250,9 @@ export interface CommandMap {
   'dataCompareProfiles.list': { input: import('./dataCompareProfiles').DataCompareProfileScope; output: import('./dataCompareProfiles').DataCompareProfileSummary[] };
   'dataCompareProfiles.read': { input: import('./dataCompareProfiles').DataCompareProfileScope & { selected: import('./dataCompareProfiles').DataCompareProfileSummary }; output: import('./dataCompareProfiles').DataCompareProfileConfiguration };
   'dataCompareProfiles.mutate': { input: import('./dataCompareProfiles').DataCompareProfileMutation; output: import('./dataCompareProfiles').DataCompareProfileSummary[] };
+  'mysqlDataTransferProfiles.list': { input: Record<string, never>; output: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary[] };
+  'mysqlDataTransferProfiles.read': { input: { selected: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary }; output: import('./mysqlDataTransfer').MysqlDataTransferConfiguration };
+  'mysqlDataTransferProfiles.mutate': { input: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileMutation; output: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary[] };
   'workbench.save': { input: WorkbenchSnapshot; output: WorkbenchSnapshot };
   'workbench.resolve': { input: WorkbenchTarget; output: WorkbenchTarget };
   'workbench.protocolReady': { input: Record<string, never>; output: import('./externalObjectUris').ExternalObjectUriState };

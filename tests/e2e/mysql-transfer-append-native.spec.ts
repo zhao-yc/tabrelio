@@ -1,7 +1,7 @@
 import mysql from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
-import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { mysqlDataTransferProfilesZh as profilesText, mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -63,7 +63,8 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
       return result;
     }, [profile(sourcePort, sourceDatabase, '追加来源'), profile(targetPort, targetDatabase, '追加目标')]);
     await page.reload();
-    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
+    const open = async () => (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
+    await open();
     const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
     await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
     await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
@@ -105,6 +106,23 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
 
     await review.click();
     await expect(confirm).toBeVisible();
+    await dialog.getByText(profilesText.title, { exact: true }).click();
+    const saved = dialog.getByRole('combobox', { name: profilesText.select, exact: true });
+    const applyProfile = dialog.getByRole('button', { name: profilesText.apply, exact: true });
+    await dialog.getByRole('textbox', { name: profilesText.name, exact: true }).fill('库存追加');
+    await dialog.getByRole('button', { name: profilesText.add, exact: true }).click();
+    await expect(saved).toHaveValue('库存追加');
+    await confirm.fill(targetDatabase);
+    await dialog.getByRole('checkbox', { name: transfer.appendAcknowledge, exact: true }).check();
+    await expect(dialog.getByRole('button', { name: transfer.apply, exact: true })).toBeEnabled();
+    await applyProfile.click();
+    await expect(dialog.getByText(profilesText.applied, { exact: true })).toBeVisible();
+    await expect(confirm).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: transfer.apply, exact: true })).toBeDisabled();
+    expect((await observer.query('SELECT id FROM append_exact'))[0]).toEqual([{ id: '7' }]);
+
+    await review.click();
+    await expect(confirm).toBeVisible();
     await dialog.getByText(transfer.appendSql, { exact: true }).click();
     const template = await dialog.locator('pre').innerText();
     expect(template).toContain('INSERT INTO `' + targetDatabase + '`.`append_exact` (`id`, `amount`, `payload`) VALUES (?, ?, UNHEX(?))');
@@ -134,6 +152,31 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
     await expect(receipt).toContainText(transfer.completed, { timeout: 18000 });
     expect((await observer.query('SELECT id,peer FROM append_cycle_a ORDER BY id'))[0]).toEqual([{ id: 1, peer: 2 }, { id: 21, peer: 22 }]);
     expect((await observer.query('SELECT id,peer FROM append_cycle_b ORDER BY id'))[0]).toEqual([{ id: 2, peer: 1 }, { id: 22, peer: 21 }]);
+
+    await dialog.getByRole('button', { name: transfer.close, exact: true }).click();
+    await open();
+    await dialog.getByText(profilesText.title, { exact: true }).click();
+    await saved.selectOption('库存追加');
+    await applyProfile.click();
+    await expect(dialog.getByText(profilesText.applied, { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel('源端 连接', { exact: true })).toHaveValue(ids[0]);
+    await expect(dialog.getByLabel('目标端 连接', { exact: true })).toHaveValue(ids[1]);
+    await expect(dialog.getByRole('combobox', { name: transfer.mode, exact: true })).toHaveValue('append');
+    for (const name of ['append_exact', 'append_dups']) await expect(dialog.getByRole('checkbox', { name, exact: true })).toBeChecked();
+    await expect(dialog.getByRole('button', { name: transfer.apply, exact: true })).toBeDisabled();
+    await dialog.screenshot({ path: info.outputPath('传输方案重新载入.png') });
+
+    await select('append_rollback');
+    const catalogueEditor = await connect(sourcePort, sourceDatabase);
+    try {
+      await catalogueEditor.query('RENAME TABLE append_dups TO temporary_source_table');
+      try {
+        await applyProfile.click();
+        await expect(alert).toContainText(profilesText.missingTables(['append_dups']));
+        await expect(dialog.getByRole('checkbox', { name: 'append_rollback', exact: true })).toBeChecked();
+        await expect(dialog.getByRole('checkbox', { name: 'append_exact', exact: true })).not.toBeChecked();
+      } finally { await catalogueEditor.query('RENAME TABLE temporary_source_table TO append_dups'); }
+    } finally { await catalogueEditor.end(); }
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
