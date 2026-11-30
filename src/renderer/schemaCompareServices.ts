@@ -3,6 +3,7 @@ import { invoke } from './lib';
 
 /** 使用正式 IPC 和查询文件令牌保存审查稿，渲染侧不接触路径或数据库凭据。 */
 export const schemaCompareServices: SchemaCompareServices = {
+  catalogue: scope => invoke('mysql.compareData.catalogue', scope),
   compare: input => invoke('schema.compare', input),
   cancel: taskId => invoke('query.cancel', { taskId }),
   preview: input => invoke('schema.comparePreview', input),

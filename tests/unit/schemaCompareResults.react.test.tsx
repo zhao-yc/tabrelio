@@ -128,6 +128,37 @@ describe('正式结构比较结果组件（内存 ReactDOM）', () => {
 });
 
 describe('正式父窗口快照接纳与预览', () => {
+  it('换库丢弃迟到的旧表目录，确切目录名称进入正式比较请求并撤销旧快照', async () => {
+    let finishOld: (names: string[]) => void = () => undefined;
+    const report = schemaCompareResultsFixture();
+    const services = { compare: vi.fn().mockResolvedValue(report), cancel: vi.fn(), release: vi.fn().mockResolvedValue(undefined),
+      save: vi.fn(), preview: vi.fn(), catalogue: vi.fn()
+        .mockImplementationOnce(() => new Promise<string[]>(resolve => { finishOld = resolve; }))
+        .mockResolvedValueOnce(['新库.甲'])
+        .mockResolvedValueOnce(['表`2']) };
+    await mount(<SchemaCompareDialog connections={[{ id: 'a', name: '甲', database: '旧库' }, { id: 'b', name: '乙' }]}
+      services={services} initialTarget={report.target} onClose={() => undefined}/>);
+    await input('源表 连接', 'a');
+    expect(byLabel('源表 数据库').value).toBe('旧库');
+    await input('源表 表名', '旧表');
+    await click(byLabel('源表 读取表目录'));
+    expect(byLabel('源表 读取表目录').disabled).toBe(true);
+    await click(byLabel('源表 读取数据库目录'));
+    await input('源表 从目录选择数据库', '新库.甲');
+    expect(byLabel('源表 表名').value).toBe('');
+    await act(async () => finishOld(['迟到旧表']));
+    expect(document.body.textContent).not.toContain('迟到旧表');
+    await click(byLabel('源表 读取表目录'));
+    expect(services.catalogue.mock.calls).toEqual([[{ connectionId: 'a', database: '旧库' }], [{ connectionId: 'a' }], [{ connectionId: 'a', database: '新库.甲' }]]);
+    await input('源表 从目录选择表', '表`2');
+    expect(byLabel('源表 表名').value).toBe('表`2');
+    await click(button(labels.start));
+    expect(services.compare).toHaveBeenCalledWith(expect.objectContaining({ source: { connectionId: 'a', database: '新库.甲', table: '表`2' }, target: report.target }));
+    await input('源表 表名', '手填');
+    expect(services.release).toHaveBeenCalledWith(report.snapshotId);
+    expect(reportRows()).toHaveLength(0);
+  });
+
   async function setup() {
     const a = schemaCompareResultsFixture('快照甲'), b = schemaCompareResultsFixture('快照乙');
     const services = { compare: vi.fn().mockResolvedValueOnce(a).mockResolvedValueOnce(b), cancel: vi.fn(), release: vi.fn().mockResolvedValue(undefined), save: vi.fn().mockResolvedValue(true),

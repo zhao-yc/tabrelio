@@ -76,9 +76,14 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     const comparison = page.getByRole('dialog', { name: structure.title, exact: true });
     for (const [i, side] of [structure.source, structure.target].entries()) {
       await comparison.getByLabel(side + ' ' + structure.connection, { exact: true }).selectOption(ids[i]);
-      await comparison.getByLabel(side + ' ' + structure.database, { exact: true }).fill(database);
-      await comparison.getByLabel(side + ' ' + structure.table, { exact: true }).fill('sync_subject');
+      await expect(comparison.getByLabel(side + ' ' + structure.database, { exact: true })).toHaveValue(database);
+      await comparison.getByRole('button', { name: side + ' ' + structure.readDatabases, exact: true }).click();
+      await comparison.getByLabel(side + ' ' + structure.chooseDatabase, { exact: true }).selectOption(database);
+      await comparison.getByRole('button', { name: side + ' ' + structure.readTables, exact: true }).click();
+      await comparison.getByLabel(side + ' ' + structure.chooseTable, { exact: true }).selectOption('sync_subject');
+      await expect(comparison.getByLabel(side + ' ' + structure.table, { exact: true })).toHaveValue('sync_subject');
     }
+    await comparison.screenshot({ path: info.outputPath('结构比较目录选表.png') });
     const compare = comparison.getByRole('button', { name: structure.start, exact: true });
     const preview = comparison.getByRole('button', { name: structure.preview, exact: true });
     const confirmed = comparison.getByRole('textbox', { name: structure.syncTarget, exact: true });

@@ -3,12 +3,21 @@ import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaComp
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import { SchemaCompareResults } from './SchemaCompareResults';
+import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { applySchemaCompareResultsSelection } from '../schemaCompareResults';
 import '../schemaCompare.css';
 
-export interface SchemaCompareServices { compare(input: SchemaCompareInput): Promise<SchemaCompareResult>; cancel(taskId: string): Promise<unknown>; preview(input: SchemaComparePreviewInput): Promise<SchemaComparePreview>; apply?(input: SchemaCompareApplyInput): Promise<SchemaCompareApplyResult>; release(snapshotId: string): Promise<unknown>; save(sql: string): Promise<boolean>; }
+export interface SchemaCompareServices {
+  catalogue?(scope: { connectionId: string; database?: string }): Promise<string[]>;
+  compare(input: SchemaCompareInput): Promise<SchemaCompareResult>;
+  cancel(taskId: string): Promise<unknown>;
+  preview(input: SchemaComparePreviewInput): Promise<SchemaComparePreview>;
+  apply?(input: SchemaCompareApplyInput): Promise<SchemaCompareApplyResult>;
+  release(snapshotId: string): Promise<unknown>;
+  save(sql: string): Promise<boolean>;
+}
 export interface SchemaCompareDialogProps {
-  connections: readonly { id: string; name: string }[]; services: SchemaCompareServices;
+  connections: readonly { id: string; name: string; database?: string }[]; services: SchemaCompareServices;
   initialSource?: SchemaCompareTarget; initialTarget?: SchemaCompareTarget; onClose(): void; onRefresh?(connectionId: string): void;
 }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
@@ -66,8 +75,11 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
   }
   /** 输入一旦变化就撤销旧预览，避免将旧方向或旧目标显示为当前结果。 */
   function changeEndpoint(side: 'source' | 'target', value: SchemaCompareTarget): void {
+    if (!alive.current || currentEpoch.current !== epoch || active.current || selectionBlocked.current || closeRequested.current) return;
+    const previous = side === 'source' ? source : target;
+    if (value.connectionId === previous.connectionId && value.database === previous.database && value.table === previous.table) return;
     if (snapshot.current) void service.current.release(snapshot.current).catch(() => undefined);
-    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setReport(null); setPreview(null); setSelected([]); setSaved(false); setSyncMessage('');
+    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setReport(null); setPreview(null); setSelected([]); setSaved(false); setSyncMessage(''); setError('');
     if (side === 'source') setSource(value); else setTarget(value);
   }
   /** 只把稳定差异的类别与名称传给引擎；SQL 及原定义不回传。 */
@@ -132,14 +144,14 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     previewWork.current = operation;
     void operation.finally(() => { if (previewWork.current === operation) previewWork.current = null; });
   }
-  /** 表身份始终保留原始输入，引用和 SQL 转义由引擎负责。 */
-  function endpoint(label: string, value: SchemaCompareTarget, update: (value: SchemaCompareTarget) => void) {
-    return <fieldset disabled={busy || closing || previewBusy}><legend>{label}</legend><Field label={text.connection}><select aria-label={`${label} ${text.connection}`} value={value.connectionId} onChange={event => update({ ...value, connectionId: event.target.value })}><option value="">—</option>{connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}</select></Field><Field label={text.database}><input aria-label={`${label} ${text.database}`} value={value.database} onChange={event => update({ ...value, database: event.target.value })}/></Field><Field label={text.table}><input aria-label={`${label} ${text.table}`} value={value.table} onChange={event => update({ ...value, table: event.target.value })}/></Field></fieldset>;
-  }
+  const endpointsDisabled = busy || closing || previewBusy;
   const endpointName = (value: SchemaCompareTarget) => `${connections.find(connection => connection.id === value.connectionId)?.name ?? value.connectionId} · ${JSON.stringify(value.database)}.${JSON.stringify(value.table)}`;
   return <Modal title={text.title} wide onClose={() => void close()}><div className="modal-content schema-compare-content">
     <p>{text.direction}</p><UsageHelp><p>{services.apply ? text.syncScope : text.scope}</p><p>{text.exactNames}</p></UsageHelp>
-    <div className="schema-compare-endpoints">{endpoint(text.source, source, value => changeEndpoint('source', value))}{endpoint(text.target, target, value => changeEndpoint('target', value))}</div><button disabled={busy || closing || previewBusy} onClick={() => { changeEndpoint('source', target); changeEndpoint('target', source); }}>{text.swap}</button><ErrorBox message={error}/>
+    <div className="schema-compare-endpoints">
+      <SchemaCompareEndpoint label={text.source} connections={connections} value={source} disabled={endpointsDisabled} catalogue={services.catalogue} onChange={value => changeEndpoint('source', value)}/>
+      <SchemaCompareEndpoint label={text.target} connections={connections} value={target} disabled={endpointsDisabled} catalogue={services.catalogue} onChange={value => changeEndpoint('target', value)}/>
+    </div><button disabled={endpointsDisabled} onClick={() => { changeEndpoint('source', target); changeEndpoint('target', source); }}>{text.swap}</button><ErrorBox message={error}/>
     <div role="status">{closing ? text.closing : busy ? text.reading : report ? <>{Object.entries(report.counts).map(([status, count]) => <span className="schema-compare-count" key={status}>{text.statuses[status as keyof typeof text.statuses]}：{count}</span>)}{report.counts.unknown > 0 ? text.unknown : report.counts.added + report.counts.removed + report.counts.changed === 0 ? text.allSame : ''}</> : syncMessage || text.empty}</div>
     {report && <><p className="schema-compare-direction">{endpointName(report.source)}（{text.version} {report.sourceVersion}） → {endpointName(report.target)}（{text.version} {report.targetVersion}）</p>
       <SchemaCompareResults report={report} selectedIds={selected} disabled={busy || closing || previewBusy} onSelectionChange={event => {
