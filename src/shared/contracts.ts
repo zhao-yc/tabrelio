@@ -553,6 +553,7 @@ export interface CommandMap {
   'mysql.join.previewCancel': { input: { taskId: string }; output: void };
   'mysql.view.inspectQuery': { input: import('./mysqlViewFile').MysqlViewQueryInspectInput; output: QueryOutcome };
   'mysql.compareData.catalogue': { input: import('./postgresDataCompare').PostgresDataCompareCatalogueInput; output: string[] };
+  'mysql.schemaCompare.catalogue': { input: import('./schemaCompare').SchemaCompareScope; output: import('./schemaCompare').SchemaCompareCatalogueObject[] };
   'mysql.compareData.cancel': { input: { taskId: string }; output: void };
   'postgres.compareData': { input: import('./postgresDataCompare').PostgresDataCompareInput; output: import('./postgresDataCompare').PostgresDataCompareOutput };
   'postgres.compareData.catalogue': { input: import('./postgresDataCompare').PostgresDataCompareCatalogueInput; output: string[] };

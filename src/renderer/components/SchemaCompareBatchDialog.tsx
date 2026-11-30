@@ -1,19 +1,21 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
-import { schemaCompareTargetSchema, type SchemaCompareResult, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareScopeSchema, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { mysqlDataTransferPreviewSchema, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
+import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage } from '../lib';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
 import type { SchemaCompareServices, SchemaCompareSides } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
+import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
 import { ErrorBox, Field, Modal } from './ui';
 
-type Catalogue = [string[], string[]];
+type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
 type Result = { counts: SchemaCompareResult['counts'] } | { error: string } | { stale: true };
 type Work = { stopped: boolean; taskId?: string; cancellation?: Promise<void>; cancelError?: string };
 const emptyPair: ComparePair = { source: '', target: '' };
-const scopeSchema = schemaCompareTargetSchema.omit({ table: true });
 
 /** 停止只取消在途的比较；已经返回的快照仍由批次负责释放。 */
 function stopBatch(work: Work, cancel: SchemaCompareServices['cancel']): void {
@@ -25,13 +27,14 @@ function stopBatch(work: Work, cancel: SchemaCompareServices['cancel']): void {
   });
 }
 
-export function SchemaCompareBatchDialog({ connections, services, initial, onClose, onSingle, renderPair }: {
+export function SchemaCompareBatchDialog({ connections, services, initial, onClose, onSingle, renderPair, renderCreate }: {
   connections: readonly { id: string; name: string; database?: string }[];
   services: SchemaCompareServices;
   initial: SchemaCompareSides;
   onClose(): void;
   onSingle(sides: SchemaCompareSides): void;
   renderPair(sides: SchemaCompareSides, back: () => void, invalidate: () => void): ReactNode;
+  renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: () => void): ReactNode;
 }) {
   const [{ source, target }, setSides] = useState(initial);
   const [catalogue, setCatalogue] = useState<Catalogue>();
@@ -43,13 +46,14 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [running, setRunning] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [inspection, setInspection] = useState<ComparePair>();
+  const [creation, setCreation] = useState<MysqlDataTransferStructureSelection>();
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const alive = useRef(true);
   const active = useRef<Work | null>(null);
   const directoryOwner = useRef<object | null>(null);
-  const sourceScope = scopeSchema.safeParse({ connectionId: source.connectionId, database: source.database });
-  const targetScope = scopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
+  const sourceScope = schemaCompareScopeSchema.safeParse({ connectionId: source.connectionId, database: source.database });
+  const targetScope = schemaCompareScopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
   const sameScope = sameCompareScope(source, target);
   const busy = loading || running;
 
@@ -73,16 +77,23 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   async function load() {
-    const read = services.catalogue;
+    const readNames = services.catalogue;
+    const read = services.objectCatalogue ?? (readNames && (async (scope: SchemaCompareScope) =>
+      [...new Set(await readNames(scope))].map(name => ({ name, innoDB: true }))));
     if (!read || active.current || directoryOwner.current || !sourceScope.success || !targetScope.success) return;
     const owner = {};
     directoryOwner.current = owner;
-    setLoading(true); resetCatalogue();
+    setLoading(true); setCatalogue(undefined); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError('');
     try {
-      const left = [...new Set(await read(sourceScope.data))];
+      const left = await read(sourceScope.data);
       if (directoryOwner.current !== owner) return;
-      const right = sameScope ? left : [...new Set(await read(targetScope.data))];
-      if (directoryOwner.current === owner) setCatalogue([left, right]);
+      const right = sameScope ? left : await read(targetScope.data);
+      if (directoryOwner.current === owner) {
+        const available = (objects: SchemaCompareCatalogueObject[]) => new Set(objects.filter(object => object.innoDB).map(object => object.name));
+        const leftNames = available(left), rightNames = available(right);
+        setPairs(previous => previous.filter(pair => leftNames.has(pair.source) && rightNames.has(pair.target)));
+        setCatalogue([left, right]);
+      }
     } catch (reason) {
       if (directoryOwner.current === owner) setError(errorMessage(reason));
     } finally {
@@ -91,10 +102,12 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   const query = filter.trim().toLocaleLowerCase();
+  const sourceNames = catalogue?.[0].filter(object => object.innoDB).map(object => object.name) ?? [];
+  const targetNames = catalogue?.[1].filter(object => object.innoDB).map(object => object.name) ?? [];
   const usedSource = new Set(pairs.map(pair => pair.source));
   const usedTarget = new Set(pairs.map(pair => pair.target));
-  const sources = (catalogue?.[0] ?? []).filter(name => !usedSource.has(name) && name.toLocaleLowerCase().includes(query));
-  const targets = (catalogue?.[1] ?? []).filter(name => !usedTarget.has(name) && name.toLocaleLowerCase().includes(query));
+  const sources = sourceNames.filter(name => !usedSource.has(name) && name.toLocaleLowerCase().includes(query));
+  const targets = targetNames.filter(name => !usedTarget.has(name) && name.toLocaleLowerCase().includes(query));
   const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
   const endpoints = (pair: ComparePair): SchemaCompareSides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
 
@@ -107,7 +120,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 
   /** 串行复用正式比较。每对只保留计数，在派发下一对前释放原始快照。 */
   async function run() {
-    if (active.current || directoryOwner.current || !pairs.length) return;
+    if (active.current || directoryOwner.current || !catalogue || !pairs.length) return;
     const work: Work = { stopped: false };
     active.current = work;
     let cleanupError = '';
@@ -166,6 +179,21 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     return added || removed || changed || unknown ? text.summaryCounts(added, removed, changed, unknown) : text.same;
   }
 
+  /** 复用传输的严格输入门槛。实际同名检查和建表依据仍由原引擎生成。 */
+  function createMissingTables(tables: string[]) {
+    if (active.current || directoryOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
+    const parsed = mysqlDataTransferPreviewSchema.safeParse({
+      source: sourceScope.data, target: targetScope.data, tables, content: 'schema', taskId: crypto.randomUUID(),
+    });
+    if (!parsed.success) { setError(mysqlDataTransferZh.invalid); return; }
+    setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables });
+  }
+
+  if (creation) return renderCreate(creation, () => setCreation(undefined), () => {
+    setCatalogue(undefined); setResults(new Map()); setDraft(emptyPair);
+    setNotice(text.reloadAfterCreate);
+  });
+
   if (inspection) return renderPair(endpoints(inspection), () => setInspection(undefined), () => {
     setResults(previous => new Map(previous).set(inspection, { stale: true }));
   });
@@ -181,7 +209,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
       <ErrorBox message={error}/>
       {catalogue && <>
-        <p>{text.directories(catalogue[0].length, catalogue[1].length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
+        <p>{text.directories(sourceNames.length, targetNames.length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
+        {services.objectCatalogue && <SchemaCompareCatalogueDifferences catalogue={catalogue} pairs={pairs} disabled={busy} create={createMissingTables}/>}
         <fieldset className="schema-compare-pair-form" disabled={busy}>
           <Field label={text.filter}><input type="search" aria-label={text.filter} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); setNotice(''); }}/></Field>
           <button type="button" onClick={() => append(suggestComparePairs(sources, targets, false, sameScope))}>{text.pairSame}</button>
@@ -201,7 +230,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           <tbody>{pairs.map(pair => <tr key={pair.source}>
             <td>{pair.source}</td><td>{pair.target}</td><td>{summarize(results.get(pair))}</td>
             <td><div className="schema-compare-pair-actions">
-              <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current) setInspection(pair); }}>{text.inspect}</button>
+              <button disabled={busy || !catalogue} onClick={() => { if (!active.current && !directoryOwner.current && catalogue) setInspection(pair); }}>{text.inspect}</button>
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button>
             </div></td>
           </tr>)}</tbody>
@@ -209,7 +238,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </div>}
     </div>
     <footer className="modal-footer">
-      <button className="primary" disabled={busy || !pairs.length} onClick={() => void run()}>{text.run}</button>
+      <button className="primary" disabled={busy || !catalogue || !pairs.length} onClick={() => void run()}>{text.run}</button>
       <button disabled={!running || stopping} onClick={stop}>{text.stop}</button>
       <span className="grow"/>
       <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current) onSingle({ source, target }); }}>{text.single}</button>

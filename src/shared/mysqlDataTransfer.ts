@@ -18,6 +18,7 @@ export const mysqlDataTransferApplySchema = z.object({
 export const mysqlDataTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 export type MysqlDataTransferEndpoint = z.infer<typeof mysqlDataTransferEndpointSchema>;
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
+export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables'>;
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
 export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;

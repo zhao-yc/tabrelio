@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -10,6 +10,7 @@ import '../schemaCompare.css';
 
 export interface SchemaCompareServices {
   catalogue?(scope: { connectionId: string; database?: string }): Promise<string[]>;
+  objectCatalogue?(scope: SchemaCompareScope): Promise<SchemaCompareCatalogueObject[]>;
   compare(input: SchemaCompareInput): Promise<SchemaCompareResult>;
   cancel(taskId: string): Promise<unknown>;
   preview(input: SchemaComparePreviewInput): Promise<SchemaComparePreview>;

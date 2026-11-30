@@ -46,7 +46,7 @@ import { mysqlDataCompareSchema } from '../shared/mysqlDataCompare';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { batchSyncApplySchema } from '../shared/dataCompareBatchSync';
 import { MysqlDataTransferTasks } from './mysqlDataTransferTasks';
-import { readSchemaComparisonTarget } from './schemaCompare';
+import { readSchemaCompareCatalogue, readSchemaComparisonTarget } from './schemaCompare';
 import { open, rename, rm } from 'node:fs/promises';
 import { finished } from 'node:stream/promises';
 import { prepareMysqlWorkbookExport } from './mysqlWorkbookExport';
@@ -471,11 +471,14 @@ export class Engine {
         return this.withCopySourceTask(request.connectionId, taskId,
           context => inspectMysqlViewQuery(context, request, () => this.stopIndependentRead(taskId)), '检查视图定义', 'no-default-database');
       }
+      case 'mysql.schemaCompare.catalogue':
       case 'mysql.compareData.catalogue': {
         const profile = input.profile;
         if ((profile?.dialect !== 'mysql' && profile?.dialect !== 'mariadb') || profile.id !== input.connectionId)
           throw Error('缺少可信的 MySQL／MariaDB 比较连接');
         this.copySourceProfile(input);
+        if (command === 'mysql.schemaCompare.catalogue') return this.withCopySourceTask(input.connectionId, randomUUID(),
+          context => readSchemaCompareCatalogue(context, { connectionId: input.connectionId, database: input.database }), '读取结构比较目录', 'no-default-database');
         return this.withCopySourceTask(input.connectionId, randomUUID(),
           context => mysqlCompareCatalogue(context, input.database, input.table), '读取比较目录', 'no-default-database');
       }

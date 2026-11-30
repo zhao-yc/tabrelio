@@ -3085,6 +3085,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       return result;
     }
     case 'mysql.compareData.catalogue':
+    case 'mysql.schemaCompare.catalogue':
     case 'mysql.backup.tables':
     case 'postgres.backup.catalogue':
     case 'postgres.backup.nativeCatalogue':
@@ -3097,7 +3098,10 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       if (!accepts || shuttingDown) throw Error(backup ? '备份目录需要匹配的已保存连接' : '比较目录需要此工具支持的已保存连接');
       const result = await broker.request(command, { ...input, profile });
       columnsMain.assertCapturedOwner(columns);
-      if (shuttingDown || revision !== store.connectionRevision()) throw Error(backup ? '备份目录的连接已变化' : '表数据比较的连接已变化');
+      if (shuttingDown || revision !== store.connectionRevision()) {
+        const subject = backup ? '备份目录' : command === 'mysql.schemaCompare.catalogue' ? '结构比较目录' : '表数据比较';
+        throw Error(subject + '的连接已变化');
+      }
       connectionConfig.assertAvailable(input.connectionId);
       return result;
     }
@@ -3970,7 +3974,7 @@ else {
           databaseEncodingCommand = payload.command.slice('schema.databaseDefaultEncoding.'.length) as DatabaseEncodingOwnerCommand;
         }
         if (payload.command === 'query.objectDefinition'||payload.command === 'sqlite.incomingPage'||payload.command === 'sqlite.referencePage'||payload.command === 'sqlite.relationships'||payload.command === 'sqlite.valueOptions'||payload.command === 'sqlite.calendar'|| payload.command === 'sqlite.statistics'||payload.command === 'sqlite.countRows'||payload.command === 'sqlite.schemaScript'||payload.command === 'sqlite.view.inspectQuery'||payload.command === 'sqlite.view.dependencies' || payload.command.startsWith('sqlite.queryBuilder.')||payload.command.startsWith('explainFiles.')||payload.command.startsWith('schema.columns.')||payload.command.startsWith('table.presets.')||payload.command.startsWith('sqlite.tablePresets.')||payload.command.startsWith('sqlite.tableLayout.')||payload.command.startsWith('record.templates.')||payload.command.startsWith('result.presets.')||payload.command.startsWith('queryFileSources.')||fileCancel||resultSql||insertRequest||payload.command.startsWith('snippets.transfer')||payload.command.startsWith('files.importPresets.')) columns = columnsMain.capture(event);
-        if (payload.command.startsWith('mysql.join.preview') || payload.command.startsWith('schema.compare') ||
+        if (payload.command.startsWith('mysql.join.preview') || payload.command.startsWith('schema.compare') || payload.command === 'mysql.schemaCompare.catalogue' ||
             payload.command.startsWith('mysql.dataTransfer.')) columns = columnsMain.capture(event);
         if (payload.command.startsWith('joinDesigns.') || payload.command.startsWith('singleQueryDesigns.')) columns = columnsMain.capture(event);
         if (payload.command === 'metadata.schemaScript') columns = columnsMain.capture(event);

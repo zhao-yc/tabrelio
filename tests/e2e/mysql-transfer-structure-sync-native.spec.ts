@@ -25,6 +25,16 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
   const observer = await mysql.createConnection({ host: '127.0.0.1', port: targetPort, user: database, database, password,
     supportBigNumbers: true, bigNumberStrings: true });
   try {
+    const source = await mysql.createConnection({ host: '127.0.0.1', port: sourcePort, user: database, database, password });
+    try {
+      await source.query('CREATE TABLE catalogue_missing (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await source.query('INSERT INTO catalogue_missing VALUES (1)');
+      await source.query('CREATE TABLE catalogue_late (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await source.query('CREATE TABLE catalogue_blocked (id INT PRIMARY KEY) ENGINE=InnoDB');
+    } finally { await source.end(); }
+    await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
+    await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
+
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
       for (const profile of profiles) ids.push((await window.dbark.invoke('connections.save', profile)).id);
@@ -87,7 +97,13 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await comparison.screenshot({ path: info.outputPath('结构比较目录选表.png') });
     await comparison.getByRole('button', { name: batchText.open, exact: true }).click();
     const batch = page.getByRole('dialog', { name: batchText.title, exact: true });
-    await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+    const readCatalogues = async () => {
+      const load = batch.getByRole('button', { name: batchText.load, exact: true });
+      await load.click();
+      await expect(load).toBeEnabled();
+      expect(await batch.getByRole('alert').allTextContents()).toEqual([]);
+    };
+    await readCatalogues();
     const filter = batch.getByRole('searchbox', { name: batchText.filter, exact: true });
     await filter.fill('sync_subject');
     await batch.getByRole('button', { name: batchText.pairSame, exact: true }).click();
@@ -138,6 +154,59 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await runBatch.click();
     await expect(batch.getByRole('status')).toHaveText(batchText.finished);
     await expect(syncRow).toContainText(batchText.same);
+
+    const catalogue = batch.locator('.schema-compare-catalogue-differences');
+    const category = catalogue.getByLabel(batchText.catalogueCategory);
+    const readDifferences = async () => { await catalogue.locator('summary').click(); };
+    await readDifferences();
+    await category.selectOption('targetOnly');
+    await expect(catalogue.getByText('catalogue_target_only', { exact: true })).toBeVisible();
+    await category.selectOption('conflicts');
+    await expect(catalogue.getByText('catalogue_blocked', { exact: true })).toBeVisible();
+    await expect(catalogue.getByRole('checkbox')).toHaveCount(0);
+    await category.selectOption('sourceOnly');
+    await expect(catalogue.getByRole('checkbox', { name: 'catalogue_blocked' })).toHaveCount(0);
+    await catalogue.getByRole('checkbox', { name: 'catalogue_late' }).check();
+    await catalogue.getByRole('checkbox', { name: 'catalogue_missing' }).check();
+    await catalogue.screenshot({ path: info.outputPath('表目录缺失与冲突.png') });
+
+    const creation = page.getByRole('dialog', { name: batchText.createTitle, exact: true });
+    const creationConfirm = creation.getByRole('textbox', { name: transfer.targetHint, exact: true });
+    const createButton = creation.getByRole('button', { name: transfer.apply, exact: true });
+    const createPreview = async () => {
+      await catalogue.getByRole('button', { name: batchText.create, exact: true }).click();
+      await expect(creation.getByRole('combobox')).toHaveCount(0);
+      await creation.getByRole('button', { name: transfer.preview, exact: true }).click();
+      await expect(creationConfirm).toBeVisible();
+      await creation.getByRole('checkbox', { name: transfer.acknowledge, exact: true }).check();
+      await creationConfirm.fill(database + '_wrong');
+      await expect(createButton).toBeDisabled();
+      await creationConfirm.fill(database);
+    };
+    await createPreview();
+    expect((await observer.query("SHOW TABLES LIKE 'catalogue_missing'"))[0]).toEqual([]);
+    await observer.query('CREATE VIEW catalogue_late AS SELECT 20 AS id');
+    await createButton.click();
+    await expect(creation.getByText(/目标库已有同名表或视图/)).toBeVisible();
+    expect((await observer.query("SHOW TABLES LIKE 'catalogue_missing'"))[0]).toEqual([]);
+    expect((await observer.query('SELECT CAST(id AS CHAR) AS id FROM catalogue_late'))[0]).toEqual([{ id: '20' }]);
+    await creation.getByRole('button', { name: batchText.back, exact: true }).click();
+    await expect(batch.getByRole('status')).toHaveText(batchText.reloadAfterCreate);
+    await expect(runBatch).toBeDisabled();
+    await readCatalogues();
+    await readDifferences();
+    await catalogue.getByRole('checkbox', { name: 'catalogue_missing' }).check();
+    await createPreview();
+    await createButton.click();
+    await expect(creation.getByRole('status')).toContainText(transfer.completed);
+    expect((await observer.query('SELECT id FROM catalogue_missing'))[0]).toEqual([]);
+    await creation.getByRole('button', { name: batchText.back, exact: true }).click();
+    await readCatalogues();
+    await readDifferences();
+    await expect(catalogue.getByRole('checkbox', { name: 'catalogue_missing' })).toHaveCount(0);
+    expect(await syncRow.count()).toBe(1);
+    expect(await transferRow.count()).toBe(1);
+    expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {
     retainOwnedDesktopResources(info);

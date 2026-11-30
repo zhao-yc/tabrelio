@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from '../../src/engine/schemaCompare';
+import { readSchemaCompareCatalogue, readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from '../../src/engine/schemaCompare';
 import { applySchemaSynchronization, schemaSynchronizationSql } from '../../src/engine/schemaCompareApply';
 import { buildSchemaComparePreview } from '../../src/engine/schemaComparePreview';
 import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection';
@@ -14,6 +14,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
   const sent: string[] = [], controller = new AbortController();
   const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', definition: createSql, ddlEffective: true, incompleteNamespace: false, reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
   const connection = new EventEmitter();
+  const catalogue: { rows: unknown[] } = { rows: [] };
   Object.assign(connection, { threadId: 42, query(sql: string, callback: (error: Error | null, rows?: unknown, fields?: unknown[]) => void) {
     sent.push(sql);
     const respond = () => {
@@ -28,6 +29,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       else if (sql.includes('@@server_uuid')) rows = [{ uuid: state.uuid }];
       else if (sql.includes(' AS visible')) rows = [{ visible: state.showGipk }];
       else if (sql.startsWith('SHOW CREATE')) { state.reads++; rows = [{ 'Create Table': state.mutation && state.reads === 2 ? state.definition.replace('int NOT', 'bigint NOT') : state.definition }]; }
+      else if (sql.includes('FROM information_schema.SCHEMATA s')) rows = catalogue.rows;
       else if (sql.includes('FROM information_schema.TABLES')) rows = [{ charset: 'utf8mb4', collation: 'utf8mb4_bin' }];
       else if (sql.includes('FROM information_schema.COLUMNS')) rows = [{ name: 'id', nullable: 'NO', extra: '', charset: null, collation: null }];
       else if (sql.startsWith('SELECT @@version_compile_os')) {
@@ -49,10 +51,24 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
   } });
   const context = { managed: { connection, broken: false, signal: controller.signal, status: { dialect, version } },
     checkCancelled() { if (state.cancelled) throw new Error('比较已取消'); }, report: vi.fn(), commandStarted() { state.commands++; return () => { state.commands--; }; } } as unknown as StructureTaskContext;
-  return { context, state, sent, connection, controller };
+  return { context, state, sent, connection, controller, catalogue };
 }
 
 describe('比较专用结构读取', () => {
+  it('可见对象保留原名及 InnoDB 分类，空库与不可见库分别处理', async () => {
+    const h = harness(), scope = { connectionId: target.connectionId, database: target.database };
+    await expect(readSchemaCompareCatalogue(h.context, scope)).rejects.toThrow('当前账号无法读取');
+    h.catalogue.rows = [{ name: null, kind: null, engine: null }];
+    await expect(readSchemaCompareCatalogue(h.context, scope)).resolves.toEqual([]);
+    h.catalogue.rows = [{ name: 'View.1', kind: 'VIEW', engine: null }, { name: 'Table.2', kind: 'BASE TABLE', engine: 'InnoDB' }, { name: 'Table.3', kind: 'BASE TABLE', engine: 'MyISAM' }];
+    await expect(readSchemaCompareCatalogue(h.context, scope)).resolves.toEqual([
+      { name: 'View.1', innoDB: false }, { name: 'Table.2', innoDB: true }, { name: 'Table.3', innoDB: false },
+    ]);
+    expect(h.sent.every(sql => sql.includes(Buffer.from(scope.database).toString('hex')) && !sql.includes(scope.database))).toBe(true);
+    h.catalogue.rows = Array(10001).fill({ name: 'x', kind: 'BASE TABLE', engine: 'InnoDB' });
+    await expect(readSchemaCompareCatalogue(h.context, scope)).rejects.toThrow('超过 10000');
+    expect(h.state.commands).toBe(0);
+  });
   it.each(['mysql', 'mariadb'] as const)('%s 服务器命名空间标识不含账号或保存连接编号，字段/索引规则不受表名模式替代', async dialect => {
     const a = harness(dialect), b = harness(dialect); b.state.user = '另一账号'; b.state.identifierCase = 2;
     const source = await readSchemaComparisonTarget(a.context, target), other = await readSchemaComparisonTarget(b.context, { ...target, connectionId: '另一保存连接' });

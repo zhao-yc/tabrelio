@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
 import { SchemaCompareBatchDialog } from './SchemaCompareBatchDialog';
 import { SchemaCompareDialog, type SchemaCompareDialogProps, type SchemaCompareSides } from './SchemaCompareDialog';
+import { MysqlDataTransferDialog } from './MysqlDataTransferDialog';
 
 /** 批量清单在单表详情打开时保持挂载；同步返回后标记原统计需重新核对。 */
 export function SchemaCompareWorkspace(props: Pick<SchemaCompareDialogProps, 'connections' | 'services' | 'onClose' | 'onRefresh'>) {
@@ -9,6 +10,8 @@ export function SchemaCompareWorkspace(props: Pick<SchemaCompareDialogProps, 'co
   const [single, setSingle] = useState<SchemaCompareSides>();
   if (batch) return <SchemaCompareBatchDialog connections={props.connections} services={props.services} initial={batch} onClose={props.onClose}
     onSingle={sides => { setSingle(sides); setBatch(undefined); }}
+    renderCreate={(selection, back, invalidate) => <MysqlDataTransferDialog connections={props.connections} initialStructure={selection}
+      title={text.createTitle} closeLabel={text.back} onClose={back} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}
     renderPair={({ source, target }, back, invalidate) => <SchemaCompareDialog {...props} initialSource={source} initialTarget={target}
       fixedPair closeLabel={text.back} onClose={back} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}/>;
   return <SchemaCompareDialog {...props} initialSource={single?.source} initialTarget={single?.target} onBatch={props.services.catalogue ? setBatch : undefined}/>;

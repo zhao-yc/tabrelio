@@ -29,6 +29,7 @@ export const publicCommands: Record<Command, true> = {
   'mysql.view.dependencies': true,
   'mysql.view.renamePreview': true, 'mysql.view.renameApply': true,
   'mysql.compareData': true, 'mysql.compareData.catalogue': true, 'mysql.compareData.cancel': true,
+  'mysql.schemaCompare.catalogue': true,
   'postgres.compareData': true, 'postgres.compareData.catalogue': true, 'postgres.compareData.cancel': true,
   'postgres.explain': true,
   'postgres.transactionSettings.read': true, 'postgres.transactionSettings.apply': true,

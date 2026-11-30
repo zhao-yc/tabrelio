@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { schemaCompareLimits, schemaCompareTargetSchema, type SchemaCompareTarget } from '../shared/schemaCompare';
+import { schemaCompareLimits, schemaCompareScopeSchema, schemaCompareTargetSchema, type SchemaCompareCatalogueObject, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { readStructureDefinition, assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureDefinitionRead, type StructureTaskContext } from './structureDefinition';
 import { compareForeignKeyNames, readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
@@ -11,6 +11,21 @@ export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   namespace?: { serverIdentity: string; identifierCase: 0 | 1 | 2 };
   /** 只缓存候选名称的判定，完整目录和其它表的名称留在读取会话内。 */
   foreignKeyAvailability?: Record<string, ForeignKeyNameAvailability>;
+}
+
+/** 包含视图及其它引擎对象占用的名称。空库与账号不可见的库分别处理。 */
+export async function readSchemaCompareCatalogue(context: StructureTaskContext, input: unknown): Promise<SchemaCompareCatalogueObject[]> {
+  const { database } = schemaCompareScopeSchema.parse(input);
+  const encoded = Buffer.from(database, 'utf8').toString('hex');
+  const { rows } = await structureTaskQuery<{ name: string | null; kind: string | null; engine: string | null }[]>(context,
+    `SELECT t.TABLE_NAME AS name, t.TABLE_TYPE AS kind, t.ENGINE AS engine
+      FROM information_schema.SCHEMATA s
+      LEFT JOIN information_schema.TABLES t ON BINARY t.TABLE_SCHEMA = BINARY s.SCHEMA_NAME
+      WHERE BINARY s.SCHEMA_NAME = BINARY CONVERT(X'${encoded}' USING utf8mb4)
+      ORDER BY BINARY t.TABLE_NAME LIMIT 10001`);
+  if (!rows.length) throw Error('当前账号无法读取该数据库目录，或数据库名称不准确');
+  if (rows.length > 10000) throw Error('结构比较目录超过 10000 个对象，请缩小比较范围');
+  return rows.flatMap(row => row.name === null ? [] : [{ name: row.name, innoDB: row.kind === 'BASE TABLE' && row.engine?.toUpperCase() === 'INNODB' }]);
 }
 
 /** 普通目录受账号权限过滤，只有全局原生与逻辑目录相互印证后才判断占名。 */

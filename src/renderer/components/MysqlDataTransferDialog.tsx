@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { NetworkConnectionProfile } from '../../shared/contracts';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTitle,
-  type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../../shared/mysqlDataTransfer';
+  type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { errorMessage, invoke, uid } from '../lib';
 import { mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -10,11 +9,13 @@ import '../schemaCompare.css';
 const blank = { connectionId: '', database: '' };
 
 /** 用当前窗口的一次性预览确认目标；切换来源或选择立即废弃旧预览。 */
-export function MysqlDataTransferDialog({ connections, onClose, onRefresh }: {
-  connections: readonly NetworkConnectionProfile[]; onClose(): void; onRefresh(connectionId: string): void;
+export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, title = mysqlDataTransferTitle, closeLabel = text.close }: {
+  connections: readonly { id: string; name: string; database?: string }[];
+  onClose(): void; onRefresh(connectionId: string): void;
+  initialStructure?: MysqlDataTransferStructureSelection; title?: string; closeLabel?: string;
 }) {
-  const [source, setSource] = useState<MysqlDataTransferEndpoint>(blank), [target, setTarget] = useState<MysqlDataTransferEndpoint>(blank);
-  const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>([]), [tableSearch, setTableSearch] = useState('');
+  const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? blank), [target, setTarget] = useState<MysqlDataTransferEndpoint>(initialStructure?.target ?? blank);
+  const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? []), [tableSearch, setTableSearch] = useState('');
   const [content, setContent] = useState<'schema' | 'all'>('all');
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
@@ -45,7 +46,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh }: {
     }, taskId);
   }
   function review() {
-    const parsed = mysqlDataTransferPreviewSchema.safeParse({ source, target, tables, content, taskId: uid() });
+    // 从缺表清单进入时，来源和目标固定，预览始终申请仅结构模式。
+    const parsed = mysqlDataTransferPreviewSchema.safeParse({ source, target, tables, content: initialStructure ? 'schema' : content, taskId: uid() });
     if (!parsed.success) { setError(text.invalid); return; }
     void run(async () => {
       invalidate();
@@ -87,8 +89,14 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh }: {
     </fieldset>;
   }
   const close = () => { if (!active.current) onClose(); };
-  return <Modal title={mysqlDataTransferTitle} wide onClose={close}><div className="modal-content schema-compare-content">
-    <UsageHelp><p>{text.limits}</p><p>{text.consequences}</p></UsageHelp><ErrorBox message={error}/>
+  const endpointName = (value: MysqlDataTransferEndpoint) =>
+    (connections.find(item => item.id === value.connectionId)?.name ?? value.connectionId) + ' · ' + value.database;
+  return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
+    <UsageHelp><p>{initialStructure ? text.structureLimits : text.limits}</p><p>{initialStructure ? text.structureConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
+    {initialStructure ? <>
+      <p>{endpointName(source)} → {endpointName(target)}</p>
+      <fieldset><legend>{text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}</ul></fieldset>
+    </> : <>
     <div className="schema-compare-endpoints">
       {endpoint(text.source, source, value => { invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); })}
       {endpoint(text.target, target, value => { invalidate(); setTarget(value); })}
@@ -104,6 +112,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh }: {
     <Field label={text.mode}><select disabled={busy} value={content} onChange={event => { invalidate(); setContent(event.target.value === 'schema' ? 'schema' : 'all'); }}>
       <option value="all">{text.all}</option><option value="schema">{text.structure}</option>
     </select></Field>
+    </>}
     {preview && <fieldset className="schema-compare-preview" disabled={busy}>
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
@@ -119,6 +128,6 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh }: {
     <button disabled={busy || !tables.length || !target.connectionId || !target.database} onClick={review}>{text.preview}</button>
     <button className="primary" disabled={busy || !preview || !acknowledge || confirm !== target.database} onClick={apply}>{text.apply}</button>
     <button disabled={!active.current?.taskId} onClick={() => { const taskId = active.current?.taskId; if (taskId) void invoke('query.cancel', { taskId }).catch(reason => { if (alive.current) setError(errorMessage(reason)); }); }}>{text.stop}</button>
-    <span className="grow"/><button disabled={busy} onClick={close}>{text.close}</button>
+    <span className="grow"/><button disabled={busy} onClick={close}>{closeLabel}</button>
   </footer></Modal>;
 }
