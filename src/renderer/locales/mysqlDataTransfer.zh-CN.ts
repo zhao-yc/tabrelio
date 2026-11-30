@@ -9,6 +9,7 @@ export const mysqlDataTransferZh = {
   structureConsequences: '预览按外键依赖排序，并核对目标库已有父表。确认前会重新核对来源定义和目标同名对象。多条建表语句分别提交。',
   reusedParents: (names: string[]) => '使用目标库已有父表 ' + names.join('、'),
   deferredSteps: '循环外键会在空表全部建好后补齐。建表和补外键语句各自提交。',
+  verifyForeignKeysBeforeCommit: '写入循环引用数据时暂时暂停此任务连接的外键检查，提交前恢复检查并核对本批全部外键。',
   foreignKeys: { pending: '循环外键待补齐', submitted: '已发送补外键，待核对', verified: '循环外键已补齐' },
   noTables: '源库无可选的 InnoDB 表', noMatchingTables: '没有匹配当前表名筛选的源表。', tableSearch: '筛选表名', selectAll: '全选源表', clearSelection: '清空选择', tooManyTables: (count: number) => `源库有超过 ${count} 张可传输表，请手动缩小选择范围。`, sql: '查看迁移 SQL',
   completed: '传输完成，目标已回读核对', incomplete: '传输未全部完成', unknown: '部分结果需到目标库核对',

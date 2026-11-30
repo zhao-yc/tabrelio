@@ -118,6 +118,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
       {preview.reusedParents.length > 0 && <p>{text.reusedParents(preview.reusedParents)}</p>}
       {preview.foreignKeyStatements.length > 0 && <p>{text.deferredSteps}</p>}
+      {preview.verifyForeignKeysBeforeCommit && <p>{text.verifyForeignKeysBeforeCommit}</p>}
       <details><summary>{text.sql}</summary><pre>{[...preview.tables, ...preview.foreignKeyStatements].map(step => step.sql + ';').join('\n\n')}</pre></details>
       <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
       <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.acknowledge}</label>

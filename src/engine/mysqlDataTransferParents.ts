@@ -11,7 +11,7 @@ import { readTableIndexDefinition } from './tableIndexDefinition';
 
 export interface TransferParentProof {
   name: string;
-  columns: { name: string; type: string; charset: string | null; collation: string | null }[];
+  columns: { name: string; type: string; typeName: string; charset: string | null; collation: string | null }[];
   supportingKeys: string[][];
   tableId?: string;
 }
@@ -57,9 +57,9 @@ export async function readExistingTransferParents(context: StructureTaskContext,
       const encoding = snapshot.encodings.find(item => item.name === columnName);
       if (!column?.type.known || !encoding || column.attributes.some(attribute => attribute.kind === 'generated'))
         throw Error(`无法确认父表 ${name} 的引用字段 ${columnName}`);
-      const type = JSON.stringify(tableDefinitionTokens(column.type.raw, snapshot.context).map(token =>
-        [token.kind, token.kind === 'word' ? token.value.toUpperCase() : token.value]));
-      return { name: columnName, type, charset: encoding.charset, collation: encoding.collation };
+      const tokens = tableDefinitionTokens(column.type.raw, snapshot.context).map(token =>
+        [token.kind, token.kind === 'word' ? token.value.toUpperCase() : token.value]);
+      return { name: columnName, type: JSON.stringify(tokens), typeName: tokens[0]?.[1] ?? '', charset: encoding.charset, collation: encoding.collation };
     });
     const indexes = readTableIndexDefinition(document).indexes;
     const strict = snapshot.context.dialect === 'mysql' && /^8\.4\./.test(snapshot.serverVersion);

@@ -5,6 +5,7 @@ import { mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlD
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
 import { matchesTransferDefinition, orderTransferTables, readTransferRows, readTransferTable, transferAddForeignKeysSql, transferCreateSql, transferDestination, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
+import { planTransferForeignKeyChecks, setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
 import { readExistingTransferParents, readTransferTableId } from './mysqlDataTransferParents';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { qualified } from './sql';
@@ -13,6 +14,7 @@ import { structureTaskQuery, type StructureTaskContext } from './structureDefini
 interface Plan {
   request: MysqlDataTransferPreviewInput; definitions: TransferTable[]; stamp: string;
   deferred: Map<string, Set<string>>;
+  checks: ReturnType<typeof planTransferForeignKeyChecks>;
   expires: number; revision: number; owner: string;
 }
 interface Ports {
@@ -45,12 +47,14 @@ export class MysqlDataTransferTasks {
     try {
       const result = await this.ports.target(request.target, request.taskId, async target => {
         const source = await this.readSource(request, target);
-        const { definitions, deferred } = orderTransferTables(source.definitions, request.content);
+        const { definitions, deferred } = orderTransferTables(source.definitions);
         await structureTaskQuery(target, 'SET SESSION lock_wait_timeout = 10');
         const destination = await transferDestination(target, request.target, definitions, source.parents);
-        return { definitions, deferred, destination };
+        const cycle = deferred.size > 0 || definitions.some(table => table.foreignKeys.some(key => key.parent === table.name));
+        const checks = request.content === 'all' && cycle ? planTransferForeignKeyChecks(request.target, definitions, destination.parents) : [];
+        return { definitions, deferred, destination, checks };
       });
-      const { definitions, deferred, destination } = result;
+      const { definitions, deferred, destination, checks } = result;
       const tables = definitions.map(table => ({ name: table.name, sql: transferCreateSql(request.target, table, deferred.get(table.name)) }));
       const foreignKeyStatements = definitions.flatMap(table => {
         const keys = deferred.get(table.name);
@@ -59,9 +63,10 @@ export class MysqlDataTransferTasks {
       if ([...tables, ...foreignKeyStatements].reduce((bytes, step) => bytes + Buffer.byteLength(step.sql), 0) > limits.definitionBytes)
         throw Error('所选表定义超过传输上限');
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
-      this.previews.set(previewId, { request, definitions, deferred, stamp: destination.stamp, expires, owner, revision });
+      this.previews.set(previewId, { request, definitions, deferred, checks, stamp: destination.stamp, expires, owner, revision });
       return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion: definitions[0].version,
-        targetVersion: destination.version, reusedParents: destination.parents.map(parent => parent.name), tables, foreignKeyStatements };
+        targetVersion: destination.version, reusedParents: destination.parents.map(parent => parent.name), tables, foreignKeyStatements,
+        verifyForeignKeysBeforeCommit: checks.length > 0 };
     } finally { this.running = false; }
   }
 
@@ -114,7 +119,7 @@ export class MysqlDataTransferTasks {
     this.running = true;
     const result = status(plan);
     let failure: unknown;
-    let committing = false, protectedCommand = false, stage = '重新核对源和目标';
+    let committing = false, protectedCommand = false, dataRolledBack = false, stage = '重新核对源和目标';
     try {
       return await this.ports.target(checked.target, checked.taskId, async context => {
         const request = plan.request, { target } = request;
@@ -176,9 +181,12 @@ export class MysqlDataTransferTasks {
         };
         if (staging) {
           stage = '准备目标事务';
+          const checkCycles = plan.checks.length > 0;
           const modes = plan.definitions[0].mode.split(',').filter(Boolean);
           if (!modes.includes('NO_AUTO_VALUE_ON_ZERO')) modes.push('NO_AUTO_VALUE_ON_ZERO');
           await structureTaskQuery(context, "SET SESSION sql_mode = '" + modes.join(',') + "'");
+          if (checkCycles) await structureTaskQuery(context, context.managed.status.dialect === 'mysql'
+            ? 'SET SESSION max_execution_time = 120000' : 'SET SESSION max_statement_time = 120');
           await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
           await structureTaskQuery(context, 'START TRANSACTION');
           await recheckParents();
@@ -189,18 +197,43 @@ export class MysqlDataTransferTasks {
             const { rows } = await structureTaskQuery<{ records: string | number }[]>(context,
               'SELECT COUNT(*) AS records FROM ' + qualified(target.database, table.name) + lock);
             const actual = await readTransferTable(context, target, table.name);
-            if (rows.length !== 1 || ![0, '0'].includes(rows[0].records) || !matchesTransferDefinition(table, actual))
+            const created = cycleTables.get(table.name);
+            if (rows.length !== 1 || ![0, '0'].includes(rows[0].records) || !matchesTransferDefinition(table, actual) ||
+                created && created.id !== await readTransferTableId(context, target, table.name))
               throw Error('目标表已被改动或写入，停止本次数据传输');
+          }
+          if (checkCycles) {
+            stage = '准备写入循环引用数据';
+            await setTransferForeignKeyChecks(context, false);
+          }
+          for (const [index, table] of plan.definitions.entries()) {
+            stage = '写入数据 ' + table.name;
+            for await (const batch of staging.read(index, table, staged[index], context.checkCancelled))
+              await writeTransferRows(context, target, table, batch);
+          }
+          if (checkCycles) {
+            stage = '恢复传输会话的外键检查';
+            await setTransferForeignKeyChecks(context, true);
           }
           for (const [index, table] of plan.definitions.entries()) {
             const rows = staged[index];
-            stage = '写入数据 ' + table.name;
-            for await (const batch of staging.read(index, table, rows, context.checkCancelled))
-              await writeTransferRows(context, target, table, batch);
             stage = '回读数据 ' + table.name;
             const actual = await readTransferRows(context, target, table, { rows: rows.records, bytes: rows.bytes }, staging.digestKey);
             if (actual.digest !== rows.digest || actual.records !== rows.records || actual.bytes !== rows.bytes)
               throw Error('目标写入回读与来源快照不一致');
+          }
+          for (const check of plan.checks) {
+            stage = '核对外键 ' + check.table + ' · ' + check.key;
+            const { rows, fields } = await structureTaskQuery<{ orphan: unknown }[]>(context, check.sql);
+            const warnings = (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows;
+            if (fields.length !== 1 || fields[0].name !== 'orphan' || warnings.length || rows.length > 1 ||
+                rows.some(row => row.orphan !== 1 && row.orphan !== '1')) throw Error('外键复核返回无法确认的结果');
+            if (rows.length) {
+              stage += ' 时发现缺少父记录';
+              await structureTaskQuery(context, 'ROLLBACK');
+              dataRolledBack = true;
+              throw Error('存在未满足的外键约束');
+            }
           }
           stage = '提交数据事务';
           await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; });
@@ -219,7 +252,8 @@ export class MysqlDataTransferTasks {
       const code = (error as { code?: unknown })?.code;
       const serverCode = typeof code === 'string' && /^(?:ER_[A-Z0-9_]{1,80}|ECONNRESET|ETIMEDOUT)$/.test(code) ? '（' + code + '）' : '';
       result.message = stage + serverCode + '。' + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
-        staging ? '已确认创建的表保留，数据事务未确认提交。' : '已确认建表及补齐的外键保留。');
+        dataRolledBack ? '整批数据已回滚，已建表和外键保留。' :
+          staging ? '已确认创建的表保留，数据事务未确认提交。' : '已确认建表及补齐的外键保留。');
       return result;
     } finally {
       try { await staging?.dispose(); }

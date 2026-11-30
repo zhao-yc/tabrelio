@@ -28,6 +28,7 @@ export interface MysqlDataTransferPreview {
   reusedParents: string[];
   tables: { name: string; sql: string }[];
   foreignKeyStatements: { name: string; sql: string }[];
+  verifyForeignKeysBeforeCommit: boolean;
 }
 export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';

@@ -45,6 +45,23 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
         'CONSTRAINT fk_cycle_beta FOREIGN KEY(alpha) REFERENCES cycle_alpha(id)) ENGINE=InnoDB');
       await source.query('ALTER TABLE cycle_alpha ADD CONSTRAINT fk_cycle_alpha FOREIGN KEY(beta) REFERENCES cycle_beta(id) ON DELETE SET NULL');
       await source.query('CREATE TABLE cycle_leaf (id int PRIMARY KEY, CONSTRAINT fk_cycle_leaf FOREIGN KEY(id) REFERENCES cycle_alpha(id)) ENGINE=InnoDB');
+      for (const prefix of ['cycle_data', 'cycle_missing']) {
+        await source.query('CREATE TABLE ?? (id int PRIMARY KEY, peer int NOT NULL, parent_id int NOT NULL, KEY(peer), KEY(parent_id)) ENGINE=InnoDB', [prefix + '_a']);
+        await source.query('CREATE TABLE ?? (id int PRIMARY KEY, peer int NOT NULL, KEY(peer)) ENGINE=InnoDB', [prefix + '_b']);
+        await source.query('INSERT INTO ?? VALUES (1,2,8)', [prefix + '_a']);
+        await source.query('INSERT INTO ?? VALUES (2,1)', [prefix + '_b']);
+        await source.query('ALTER TABLE ?? ADD CONSTRAINT ?? FOREIGN KEY(peer) REFERENCES ?? (id)', [prefix + '_a', 'fk_' + prefix + '_a', prefix + '_b']);
+        await source.query('ALTER TABLE ?? ADD CONSTRAINT ?? FOREIGN KEY(peer) REFERENCES ?? (id)', [prefix + '_b', 'fk_' + prefix + '_b', prefix + '_a']);
+      }
+      await source.query('ALTER TABLE cycle_missing_a ADD CONSTRAINT fk_cycle_missing_external FOREIGN KEY(parent_id) REFERENCES reuse_parent(id)');
+      await source.query('CREATE TABLE cycle_self (id int PRIMARY KEY, peer int NOT NULL, KEY(peer)) ENGINE=InnoDB');
+      await source.query('INSERT INTO cycle_self VALUES (1,2),(2,1)');
+      await source.query('ALTER TABLE cycle_self ADD CONSTRAINT fk_cycle_self FOREIGN KEY(peer) REFERENCES cycle_self(id)');
+      await source.query("CREATE TABLE ordinal_parent (e ENUM('blue','red'), s SET('blue','red'), PRIMARY KEY(e,s)) ENGINE=InnoDB");
+      await source.query("CREATE TABLE ordinal_child (id int PRIMARY KEY, e ENUM('red','blue'), s SET('red','blue'), KEY(e,s), " +
+        'CONSTRAINT fk_cycle_ordinal FOREIGN KEY(e,s) REFERENCES ordinal_parent(e,s)) ENGINE=InnoDB');
+      await source.query("INSERT INTO ordinal_parent VALUES ('blue','blue')");
+      await source.query("INSERT INTO ordinal_child VALUES (1,'red','red'), (2,NULL,'blue')");
     } finally { await source.end(); }
     await observer.query('CREATE TABLE name_owner_parent (id int PRIMARY KEY) ENGINE=InnoDB');
     const occupyName = () => observer.query('CREATE TABLE name_owner_child (id int PRIMARY KEY, ' +
@@ -112,8 +129,6 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
 
     for (const name of ['transfer_fk_child', 'transfer_fk_parent']) await dialog.getByRole('checkbox', { name, exact: true }).uncheck();
     await dialog.getByRole('checkbox', { name: 'transfer_fk_tree', exact: true }).check();
-    await review.click();
-    await expect(alert).toContainText('循环或自引用外键');
     expect((await observer.query("SHOW TABLES LIKE 'transfer_fk_tree'"))[0]).toEqual([]);
     await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('schema');
     await review.click();
@@ -163,12 +178,11 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
 
     await dialog.getByRole('checkbox', { name: 'reuse_missing', exact: true }).uncheck();
     for (const name of ['cycle_beta', 'cycle_leaf', 'cycle_alpha']) await dialog.getByRole('checkbox', { name, exact: true }).check();
-    await review.click();
-    await expect(alert).toContainText('循环或自引用外键');
     expect((await observer.query("SHOW TABLES LIKE 'cycle_%'"))[0]).toEqual([]);
     await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('schema');
     await review.click();
     await expect(dialog.getByText(transfer.deferredSteps, { exact: true })).toBeVisible();
+    await expect(dialog.getByText(transfer.verifyForeignKeysBeforeCommit, { exact: true })).toHaveCount(0);
     await dialog.getByText(transfer.sql, { exact: true }).click();
     const statements = (await dialog.locator('pre').innerText()).split(';\n\n');
     expect(statements).toHaveLength(5);
@@ -192,6 +206,34 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
     for (const name of ['cycle_alpha', 'cycle_beta', 'cycle_leaf']) expect((await observer.query('SELECT id FROM ??', [name]))[0]).toEqual([]);
     await expect(observer.query('INSERT INTO cycle_beta VALUES (3,42)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
     await dialog.getByRole('status').screenshot({ path: info.outputPath('循环外键迁移回执.png') });
+
+    for (const name of ['cycle_beta', 'cycle_leaf', 'cycle_alpha']) await dialog.getByRole('checkbox', { name, exact: true }).uncheck();
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('all');
+    const dataTables = ['cycle_data_b', 'cycle_data_a', 'cycle_self', 'ordinal_child', 'ordinal_parent'];
+    for (const name of dataTables) await dialog.getByRole('checkbox', { name, exact: true }).check();
+    await review.click();
+    await expect(dialog.getByText(transfer.verifyForeignKeysBeforeCommit, { exact: true })).toBeVisible();
+    await submit();
+    await expect(dialog.getByRole('status')).toContainText(transfer.completed, { timeout: 15000 });
+    expect((await observer.query('SELECT id,peer FROM cycle_data_a'))[0]).toEqual([{ id: 1, peer: 2 }]);
+    expect((await observer.query('SELECT id,peer FROM cycle_data_b'))[0]).toEqual([{ id: 2, peer: 1 }]);
+    expect((await observer.query('SELECT id,peer FROM cycle_self ORDER BY id'))[0]).toEqual([{ id: 1, peer: 2 }, { id: 2, peer: 1 }]);
+    expect((await observer.query('SELECT id,e,s,CAST(CAST(e AS UNSIGNED) AS CHAR) AS enumId,' +
+      'CAST(CAST(s AS UNSIGNED) AS CHAR) AS setId FROM ordinal_child ORDER BY id'))[0]).toEqual([
+      { id: 1, e: 'red', s: 'red', enumId: '1', setId: '1' }, { id: 2, e: null, s: 'blue', enumId: null, setId: '2' },
+    ]);
+    await expect(observer.query('INSERT INTO cycle_self VALUES (3,42)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    await dialog.getByRole('status').screenshot({ path: info.outputPath('循环引用数据传输回执.png') });
+
+    for (const name of dataTables) await dialog.getByRole('checkbox', { name, exact: true }).uncheck();
+    for (const name of ['cycle_missing_b', 'cycle_missing_a']) await dialog.getByRole('checkbox', { name, exact: true }).check();
+    await review.click();
+    await expect(dialog.getByText(transfer.reusedParents(['reuse_parent']), { exact: true })).toBeVisible();
+    await submit();
+    await expect(dialog.getByRole('status')).toContainText('fk_cycle_missing_external 时发现缺少父记录');
+    await expect(dialog.getByRole('status')).toContainText('整批数据已回滚');
+    for (const name of ['cycle_missing_a', 'cycle_missing_b']) expect((await observer.query('SELECT id FROM ??', [name]))[0]).toEqual([]);
+    expect((await observer.query('SELECT id, note FROM reuse_parent'))[0]).toEqual([{ id: 7, note: '已有记录' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

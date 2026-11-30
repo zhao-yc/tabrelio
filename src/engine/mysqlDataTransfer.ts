@@ -4,6 +4,7 @@ import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } fro
 import { assertTableStructureExportable } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
+import { transferUsesOrdinal } from './mysqlDataTransferIntegrity';
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { identifier, qualified } from './sql';
@@ -14,10 +15,12 @@ import { readTableIndexDefinition } from './tableIndexDefinition';
 import { consumeQueryFrames } from './queryStreamProtocol';
 
 interface TransferForeignKey {
-  name: string; parent: string; parentColumns: string[]; beforeReference: string; afterReference: string; definitionKey: string;
+  name: string; parent: string; childColumns: string[]; parentColumns: string[]; beforeReference: string; afterReference: string;
+  definitionKey: string;
 }
 export interface TransferTable {
-  name: string; items: string[]; options: string[]; columns: { name: string; binary: boolean; expression: string }[];
+  name: string; items: string[]; options: string[];
+  columns: { name: string; typeName: string; binary: boolean; expression: string }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[];
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
 }
@@ -51,7 +54,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   const keysByOffset = new Map(foreign.foreignKeys.map(key => {
     if (!key.name || !key.referenceRange || key.parentTarget?.database !== endpoint.database)
       throw Error('表 ' + name + ' 有跨库外键，当前仅支持同一源库的父子表');
-    const reference = { name: key.name, parent: key.parentTarget.table, parentColumns: key.parentColumnNames,
+    const reference = { name: key.name, parent: key.parentTarget.table, childColumns: key.childColumnNames, parentColumns: key.parentColumnNames,
       beforeReference: key.rawSql.slice(0, key.referenceRange.start), afterReference: key.rawSql.slice(key.referenceRange.end) };
     const definitionKey = digest(tableDefinitionTokens(transferReference('_', reference), read.context).map(token => [token.kind, token.value]));
     return [key.range.start, { ...reference, definitionKey }] as const;
@@ -75,7 +78,9 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   if (!engine) throw Error('数据传输仅支持普通 InnoDB 表');
   const columns = doc.columns.map(column => {
     const binary = binaryType.test(column.type.raw), field = identifier(column.name);
-    return { name: column.name, binary, expression: 'HEX(' + (binary ? field : 'CAST(' + field + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
+    const typeName = word(tableDefinitionTokens(column.type.raw, read.context)[0]);
+    const value = transferUsesOrdinal(typeName) ? 'CAST(' + field + ' AS UNSIGNED)' : field;
+    return { name: column.name, typeName, binary, expression: 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
   });
   // SHOW CREATE 可能在目标展开可推导的 CHARACTER SET；用目录中的实际编码判断语义，
   // 其余属性与约束继续使用定义词法，不把隐式编码差异当作可忽略。
@@ -117,8 +122,8 @@ export function matchesTransferDefinition(expected: TransferTable, actual: Trans
   return expected.foreignKeys.every(key => deferred.has(key.name) || keys.get(key.name) === key.definitionKey);
 }
 
-/** 仅结构可把循环中的边留到建表后，非循环边继续按父子顺序内联创建。 */
-export function orderTransferTables(tables: TransferTable[], content: 'schema' | 'all'): { definitions: TransferTable[]; deferred: Map<string, Set<string>> } {
+/** 循环中的边留到建表后，非循环边继续按父子顺序内联创建。 */
+export function orderTransferTables(tables: TransferTable[]): { definitions: TransferTable[]; deferred: Map<string, Set<string>> } {
   const byName = new Map(tables.map(table => [table.name, table]));
   for (const table of tables) {
     for (const key of table.foreignKeys) {
@@ -136,7 +141,7 @@ export function orderTransferTables(tables: TransferTable[], content: 'schema' |
     return byName.get(name)?.foreignKeys.some(key => reaches(key.parent, target, visited)) ?? false;
   };
   const deferred = new Map<string, Set<string>>();
-  if (content === 'schema') for (const table of tables) {
+  for (const table of tables) {
     const keys = table.foreignKeys.filter(key => key.parent !== table.name && reaches(key.parent, table.name, new Set()));
     if (keys.length) {
       if (!/^[A-Za-z0-9_]+$/.test(table.name)) throw Error('循环外键涉及无法核对原生身份的表名 ' + table.name);
@@ -146,8 +151,8 @@ export function orderTransferTables(tables: TransferTable[], content: 'schema' |
   const pending = [...tables], ordered: TransferTable[] = [], ready = new Set<string>();
   while (pending.length) {
     const next = pending.findIndex(table => table.foreignKeys.every(key => !byName.has(key.parent) || ready.has(key.parent) ||
-      deferred.get(table.name)?.has(key.name) || content === 'schema' && key.parent === table.name));
-    if (next === -1) throw Error('所选表包含循环或自引用外键，无法在保持外键检查开启时按表完成传输');
+      deferred.get(table.name)?.has(key.name) || key.parent === table.name));
+    if (next === -1) throw Error('无法核对所选表的建表顺序');
     const [table] = pending.splice(next, 1);
     ordered.push(table);
     ready.add(table.name);
@@ -241,7 +246,8 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
 export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferTable, values: TransferValues[]) {
   const head = 'INSERT INTO ' + qualified(target.database, table.name) + ' (' + table.columns.map(column => identifier(column.name)).join(', ') + ') VALUES ';
   // 驱动的 Buffer 参数仍可能声明为字符串类型，UNHEX 让目标服务器按原始二进制构造值。
-  const group = '(' + table.columns.map(column => column.binary ? 'UNHEX(?)' : '?').join(', ') + ')';
+  // ENUM/SET 参数显式转回数字，避免把存储编号当成文本标签。
+  const group = '(' + table.columns.map(column => column.binary ? 'UNHEX(?)' : transferUsesOrdinal(column.typeName) ? 'CAST(? AS UNSIGNED)' : '?').join(', ') + ')';
   let index = 0;
   while (index < values.length) {
     const params: (string | null)[] = [];
