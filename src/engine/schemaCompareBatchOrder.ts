@@ -4,7 +4,7 @@ import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { structureDocumentOf } from './structureDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
-import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
+import { addsSchemaForeignKey, schemaForeignKeyParentForTarget } from './schemaCompareForeignKeys';
 
 interface Entry {
   source: SchemaComparisonSnapshot;
@@ -31,12 +31,13 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
     const keys = readTableForeignKeyDefinition(structureDocumentOf(source), source.target.database, source.serverVersion).foreignKeys;
     for (const { name } of additions) {
       const key = keys.find(item => item.name === name);
-      if (!key?.parentTarget || key.opaqueReasons.length) throw Error('无法从可信预览确认新增外键的父表');
-      const parent = indices.get(relation(key.parentTarget.database, key.parentTarget.table));
+      const parentTarget = schemaForeignKeyParentForTarget(source, target, key?.parentTarget);
+      if (!key || !parentTarget || key.opaqueReasons.length) throw Error('无法从可信预览确认新增外键的父表');
+      const parent = indices.get(relation(parentTarget.database, parentTarget.table));
       if (parent === undefined || parent === index) continue;
       const strict = target.context.dialect === 'mysql' && /^8\.4\./.test(target.serverVersion);
       const supports = (candidate: ParsedIndex) => supportsForeignKeyParentIndex(candidate, key.parentColumnNames, strict);
-      if (!finalIndexes[parent].some(supports)) throw Error(`新增外键 ${JSON.stringify(name)} 需要父表 ${JSON.stringify(key.parentTarget.table)} 的完整支持索引，请先选择父键后重新预览`);
+      if (!finalIndexes[parent].some(supports)) throw Error(`新增外键 ${JSON.stringify(name)} 需要父表 ${JSON.stringify(parentTarget.table)} 的完整支持索引，请先选择父键后重新预览`);
       if (targetIndexes[parent].some(supports)) continue;
       required[index].add(parent);
       dependencies.push({ table: target.target.table, parentTable: entries[parent].target.target.table, foreignKey: name });

@@ -14,6 +14,7 @@ import { schemaTableDefaultEncoding } from './schemaCompareTableOptions';
 import { sameSchemaRowStorage, schemaRowStorageClause, schemaRowStorageOptions } from './schemaCompareRowFormat';
 import { portableTransferColumn, portableTransferExpression, portableTransferType } from './mysqlTransferPortableTable';
 import { crossFamilySchemaColumn, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { crossFamilyForeignKeyAction, crossFamilyForeignKeyParentKey, schemaForeignKeyParentForTarget } from './schemaCompareForeignKeys';
 
 interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; }
 interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean;
@@ -25,7 +26,7 @@ function lexical(sql: string, context: TableDefinitionContext): unknown {
 }
 
 /** 投影来自同一 SHOW CREATE 文档与校验目录；保留全部未覆盖片段并使未知性显式传播。 */
-function project(snapshot: SchemaComparisonSnapshot, crossFamily = false): Projection {
+function project(snapshot: SchemaComparisonSnapshot, crossFamily = false, destination?: SchemaComparisonSnapshot): Projection {
   const document = structureDocumentOf(snapshot), context = document.context;
   if (document.table !== snapshot.target.table || document.database !== undefined && document.database !== snapshot.target.database) throw new Error('比较快照目标与原定义不一致');
   const indexes = readSchemaCompareIndexes(document), foreignKeys = readTableForeignKeyDefinition(document, snapshot.target.database, snapshot.serverVersion);
@@ -73,9 +74,16 @@ function project(snapshot: SchemaComparisonSnapshot, crossFamily = false): Proje
     reasons: crossFamily && !isCrossFamilySchemaIndex(index) ? [...index.opaqueReasons, '索引属性超出跨系列可核对范围'] : [...index.opaqueReasons],
     properties: { kind: index.kind, method: index.method, comment: index.comment, parts: index.parts.map(part => ({ column: part.columnName, prefix: part.prefixLength, direction: part.direction, expression: part.expressionSql ? lexical(part.expressionSql, context) : undefined })),
       attributes: index.attributes.filter(value => !['method', 'comment', 'ignored-block-size'].includes(value.kind)).map(value => lexical(value.rawSql, context)) } });
-  for (const key of foreignKeys.foreignKeys) items.foreignKeys.push({ name: key.name || `未命名外键@${key.range.start}`, rawSql: key.rawSql, reasons: [...key.opaqueReasons],
-    // 父库/父表按原身份比较，不把源库自动映射为目标库，也不将自引用名偷偷替换。
-    properties: { childColumns: key.childColumnNames, parent: key.parentTarget, parentColumns: key.parentColumnNames, onUpdate: key.onUpdate, onDelete: key.onDelete, definition: lexical(key.rawSql, context) } });
+  for (const key of foreignKeys.foreignKeys) {
+    const parent = destination ? schemaForeignKeyParentForTarget(snapshot, destination, key.parentTarget) : key.parentTarget;
+    const reasons = destination && key.parentTarget && !parent ? [...key.opaqueReasons, '配对会将其它父表指向目标子表自身'] : [...key.opaqueReasons];
+    items.foreignKeys.push({ name: key.name || `未命名外键@${key.range.start}`, rawSql: key.rawSql, reasons,
+      properties: { childColumns: key.childColumnNames, parent: crossFamily ? crossFamilyForeignKeyParentKey(destination ?? snapshot, parent) : parent,
+        parentColumns: key.parentColumnNames,
+        onUpdate: crossFamily ? crossFamilyForeignKeyAction(key.onUpdate) : key.onUpdate,
+        onDelete: crossFamily ? crossFamilyForeignKeyAction(key.onDelete) : key.onDelete,
+        ...(!crossFamily ? { definition: lexical(key.rawSql, context) } : {}) } });
+  }
   const classified = new Set([...indexes.indexes, ...foreignKeys.foreignKeys, ...tableChecks].map(item => item.range.start));
   for (const constraint of document.items.filter(value => value.kind === 'constraint' && !classified.has(value.range.start))) items.unclassified.push({ name: `其它约束@${constraint.range.start}`, rawSql: constraint.raw, properties: {}, reasons: ['CHECK 或其它约束不在首阶段可可靠比较范围内'] });
   // 列内未知 REFERENCES 也可能隐藏出向外键；此时不能证明另一侧某个外键不存在。
@@ -136,7 +144,7 @@ export function schemaComparePortableDmlProof(snapshot: SchemaComparisonSnapshot
 export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot): SchemaCompareReport {
   const crossDialect = source.context.dialect !== target.context.dialect;
   const crossFamily = supportsCrossFamilySchemaComparison(source, target);
-  const left = project(source, crossFamily), right = project(target, crossFamily), rows: SchemaCompareDifference[] = [];
+  const left = project(source, crossFamily, crossFamily ? target : undefined), right = project(target, crossFamily), rows: SchemaCompareDifference[] = [];
   const commentsComparable = !left.comment.reasons.length && !right.comment.reasons.length;
   const compareComment = !!(left.comment.range || right.comment.range) && (commentsComparable || left.tail !== right.tail);
   const defaultEncodingChanged = !sameTableEncodingPair(source.tableEncoding, target.tableEncoding);
@@ -172,7 +180,7 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
     for (const name of new Set([...a.keys(), ...b.keys()])) {
       if (category === 'tableOptions' && name === 'COMMENT' && !compareComment) continue;
       const old = a.get(name), next = b.get(name), reasons = [...(old?.reasons ?? []), ...(next?.reasons ?? [])];
-      if (crossDialect && (!crossFamily || category === 'foreignKeys' || category === 'checks' || category === 'unclassified'))
+      if (crossDialect && (!crossFamily || category === 'checks' || category === 'unclassified'))
         reasons.push('源与目标方言不同，无法证明该定义的共同语义');
       if ((category === 'indexes' || category === 'foreignKeys') && (!old || !next) && (left.unknownConstraints || right.unknownConstraints)) reasons.push('存在未分类约束，无法证明另一侧不存在同类对象');
       const changedProperties = old && next ? [...new Set([...Object.keys(old.properties), ...Object.keys(next.properties)])].filter(key => JSON.stringify(old.properties[key]) !== JSON.stringify(next.properties[key])) : [];
@@ -185,7 +193,7 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
   for (const row of rows) counts[row.status]++;
   return { source: { ...source.target }, target: { ...target.target }, direction: 'source-to-target', mode: 'read-only-definition', rows, counts, comparable: counts.unknown === 0,
     sourceVersion: source.serverVersion, targetVersion: target.serverVersion,
-    ignored: ['比较两张明确配对表的字段、主键/索引、出向外键、表级 CHECK、普通表注释、表默认编码及已核对的 InnoDB 行格式；不代表完整 M02 已完成', '未涵盖的表选项、分区、列内检查、触发器、入向外键及其它对象保留在范围说明中', '名称精确且区分大小写配对；不推断重命名，不自动映射父库/父表', '默认值与表达式保守按精确定义比较；不证明跨版本语义等价', '两个独立读取时点不构成跨服务器事务快照；只拒绝读取期间已观察到的变化', '比较阶段不执行 DDL；SQL 审查稿的支持范围另行列出'],
+    ignored: ['比较两张明确配对表的字段、主键/索引、出向外键、表级 CHECK、普通表注释、表默认编码及已核对的 InnoDB 行格式；不代表完整 M02 已完成', '未涵盖的表选项、分区、列内检查、触发器、入向外键及其它对象保留在范围说明中', crossFamily ? '跨系列外键按已选库配对库内同名父表，并将自引用指向已选目标表。' : '名称精确且区分大小写配对；不推断重命名，不自动映射父库/父表', '默认值与表达式保守按精确定义比较；不证明跨版本语义等价', '两个独立读取时点不构成跨服务器事务快照；只拒绝读取期间已观察到的变化', '比较阶段不执行 DDL；SQL 审查稿的支持范围另行列出'],
     ignoredFragments: [{ side: 'source', category: 'tableOptions', rawSql: sourceTail },
       { side: 'target', category: 'tableOptions', rawSql: targetTail }] };
 }

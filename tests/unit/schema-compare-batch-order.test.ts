@@ -43,6 +43,19 @@ describe('批量结构同步外键依赖', () => {
     });
   });
 
+  it('跨系列以已配对的目标库编排父键，不使用源库名称', () => {
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
+    const parent = entry('parent', [unique], [], [['indexes', 'uq']]);
+    for (const target of [child.target, parent.target]) {
+      target.target.database = 'destination';
+      target.context = { ...target.context, dialect: 'mariadb' };
+      target.serverVersion = '11.4.13-MariaDB';
+    }
+    expect(orderSchemaCompareBatch([child, parent])).toEqual({
+      order: [1, 0], dependencies: [{ table: 'child', parentTable: 'parent', foreignKey: 'fk_child' }],
+    });
+  });
+
   it('父表批次移除当前唯一支持索引时阻止新增依赖该键的外键', () => {
     const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
     const parent = entry('parent', [], [unique], [['indexes', 'uq']]);

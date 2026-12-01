@@ -2103,6 +2103,8 @@ MySQL 与 MariaDB 之间也可比较已有 InnoDB 表，补建兼容字段、普
 
 勾选 `PRIMARY` 可跨系列新增、更换或移除主键。更换时可同批同步相关字段的可空性和兼容的索引。应用会核对存量记录、自增和外键依赖，执行后回读目标键定义。[主键同步](development/schema-compare-connected-preview.md#同步主键)
 
+跨系列同步出向外键时，源库内的父表会配对到目标库的同名表，自引用会指向选定的目标表。预览会列出实际父表。新增或替换都保留外键检查，已有记录缺少父记录时会阻止变更。[跨系列外键同步](development/schema-compare-connected-preview.md#mysql-与-mariadb-同步现有表)
+
 同步已有视图时，从「多表比较」读取两侧目录，在「表目录差异」选择「两侧同名视图」。MySQL 与 MariaDB 之间也可比较兼容的视图，按需选择目标排序规则，再预览并确认。应用保留目标定义者及已有输出列，可在末尾补充新输出列。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)
 
 ### 全文/空间索引与XLSX

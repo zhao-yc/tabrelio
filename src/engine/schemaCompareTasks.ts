@@ -49,10 +49,8 @@ export class SchemaCompareTasks {
       this.emit({ taskId: input.taskId, status: 'running', progress: 0, message: '只读比较结构：读取源表' });
       const source = await read(input.source);
       this.emit({ taskId: input.taskId, status: 'running', progress: 50, message: '只读比较结构：读取目标表' });
-      const foreignKeyCandidates = input.source.database === input.target.database
-        ? readTableForeignKeyDefinition(structureDocumentOf(source), input.source.database, source.serverVersion)
-          .foreignKeys.flatMap(key => key.name && !key.opaqueReasons.length ? [key.name] : [])
-        : [];
+      const foreignKeyCandidates = readTableForeignKeyDefinition(structureDocumentOf(source), input.source.database, source.serverVersion)
+        .foreignKeys.flatMap(key => key.name && !key.opaqueReasons.length ? [key.name] : []);
       const target = await read(input.target, foreignKeyCandidates); check();
       const report: SchemaCompareResult = { ...compareSchemaSnapshots(source, target), snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString() };
       const bytes = Buffer.byteLength(JSON.stringify({ source, target, report }));

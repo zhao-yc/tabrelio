@@ -522,7 +522,7 @@ describe('结构比较的保守 SQL 审查稿', () => {
     ]);
     expect(sql).toContain('ADD COLUMN `bonus` int DEFAULT 8');
     expect(result.sql.split('\n').filter(line => !line.startsWith('-- ')).join('\n')).toBe(sql);
-    source.serverVersion = target.serverVersion = '8.0.44';
+    source.serverVersion = target.serverVersion = '5.7.44';
     const older = preview(source, target);
     expect(older.statements).toHaveLength(0);
     expect(older.blocked[0].reasons).toContain('目标版本尚未验证同名外键的两步同步');
@@ -530,8 +530,9 @@ describe('结构比较的保守 SQL 审查稿', () => {
   it.each([
     ['mysql', '8.4.11', true],
     ['mariadb', '11.4.13-MariaDB', true],
-    ['mysql', '8.0.44', false],
-    ['mariadb', '10.11.15-MariaDB', false],
+    ['mysql', '8.0.46', true],
+    ['mariadb', '10.11.19-MariaDB', true],
+    ['mysql', '5.7.44', false],
   ] as const)('%s %s 外键增删使用相同的单条审查及执行 SQL，或整批阻止', (dialect, version, supported) => {
     const columns = '`id` int, KEY `i` (`id`)';
     const foreign = (name: string) => `CONSTRAINT \`${name}\` FOREIGN KEY (\`id\`) REFERENCES \`parent\` (\`id\`) ON DELETE CASCADE ON UPDATE RESTRICT`;
@@ -562,12 +563,30 @@ describe('结构比较的保守 SQL 审查稿', () => {
       expect(result.sql).not.toMatch(/^ALTER TABLE/m);
       expect(result.blocked).toHaveLength(2);
       expect(result.blocked.every(item => item.reasons.join('').includes('同一条 ALTER 内的外键增删'))).toBe(true);
-      // 禁止通过单项计划拼接绕过版本判断，单独新增和删除仍可同步。
+      // 禁止通过单项计划拼接绕过版本判断。
       const single = [preview(source, target, ['fk_new']), preview(source, target, ['fk_old'])];
-      expect(single.map(item => schemaSynchronizationSql(target, report, item))).toEqual([expect.stringContaining('ADD CONSTRAINT'), expect.stringContaining('DROP FOREIGN KEY')]);
       const forgedMixed = { ...single[0], statements: single.flatMap(item => item.statements) };
       expect(schemaSynchronizationSql(target, report, forgedMixed)).toBeUndefined();
     }
+  });
+  it('跨系列外键使用目标根库并配对重命名的自引用，拒绝把其它表配成自引用', () => {
+    const columns = '`id` int NOT NULL, `ref` int, PRIMARY KEY (`id`), KEY `ix_ref` (`ref`)';
+    const key = (parent: string) => `CONSTRAINT \`fk_ref\` FOREIGN KEY (\`ref\`) REFERENCES ${parent} (\`id\`) ON DELETE SET NULL`;
+    const source = snapshot(columns + ', ' + key('`origin_table`'), 'origin_table', 'origin_db');
+    const target = snapshot(columns, 'copy_table', 'copy_db');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '10.11.19-MariaDB';
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    target.foreignKeyAvailability = { fk_ref: 'available' };
+    const plan = preview(source, target, ['fk_ref']);
+    expect(plan.blocked).toEqual([]);
+    expect(plan.statements[0].sql).toContain('REFERENCES `copy_db`.`copy_table`');
+    const expected = snapshot(columns + ', ' + key('`copy_table`') + ' ON UPDATE RESTRICT', target.target.table, target.target.database);
+    expected.context = target.context;
+    expected.serverVersion = target.serverVersion;
+    expect(compareSchemaSnapshots(source, expected).rows.find(row => row.name === 'fk_ref')?.status).toBe('same');
+    source.source = source.source.replace('REFERENCES `origin_table`', 'REFERENCES `copy_table`');
+    expect(preview(source, target, ['fk_ref']).blocked[0].reasons.join('')).toContain('指向目标子表自身');
   });
   it('支撑索引可独立新增，外键仍因未核验全库名称而阻止整批预览', () => {
     const a = snapshot('`id` int, KEY `i` (`id`), CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)');

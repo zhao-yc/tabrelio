@@ -12,7 +12,7 @@ import { assertSchemaCapacityIndexes, assertSchemaColumnValues, schemaCapacityWa
 import { comparisonRowKey } from './schemaCompareNamespace';
 import { assertSchemaIndexAndColumnDependencies } from './schemaCompareIndexes';
 import { assertSchemaColumnDropTriggers, isSchemaColumnDrop } from './schemaCompareColumnDrops';
-import { addsSchemaForeignKey, assertSchemaForeignKeySwaps, schemaForeignKeyFinalSql, schemaForeignKeyLockTables } from './schemaCompareForeignKeys';
+import { addsSchemaForeignKey, assertSchemaForeignKeySwaps, readSchemaCompareForeignKeys, schemaForeignKeyFinalSql, schemaForeignKeyLockTables } from './schemaCompareForeignKeys';
 import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { readTableCommentBudget } from './tableCommentRead';
 import { validateTableComment } from '../shared/tableComment';
@@ -268,7 +268,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       server?.errno === 3819 && server.sqlState === 'HY000' : server?.errno === 4025 && server.sqlState === '23000');
     const duplicateKey = (changesIndexes || changesGenerated || changesColumnCollation || changesStorage) &&
       server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
-    const orphan = finalSql && server?.errno === 1452 && server.sqlState === '23000';
+    const orphan = preview.statements.some(addsSchemaForeignKey) && server?.errno === 1452 && server.sqlState === '23000';
     const storageTooSmall = changesStorage && (server?.sqlState === '42000' && [1071, 1118].includes(server?.errno ?? 0) ||
       server?.sqlState === 'HY000' && server.errno === 1709);
     if (!checkViolation && !duplicateKey && !orphan && !storageTooSmall) throw error;
@@ -276,7 +276,8 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     return { status: 'rejected', target: { ...target.target }, changed: 0, warningCount: null,
       message: storageTooSmall ? '所选行格式无法容纳目标表的记录或索引，服务器已拒绝整条 ALTER。' :
         checkViolation ? '目标数据不满足检查约束，服务器已拒绝整条 ALTER。' : orphan ?
-        '目标数据未通过外键检查，服务器已拒绝第一条 ALTER，原外键定义保留。' : '目标数据有重复的键值，服务器已拒绝整条 ALTER。' };
+        finalSql ? '目标数据未通过外键检查，服务器已拒绝第一条 ALTER，原外键定义保留。' :
+          '目标数据未通过外键检查，服务器已拒绝整条 ALTER。' : '目标数据有重复的键值，服务器已拒绝整条 ALTER。' };
   }
   const result: SchemaCompareApplyResult = { status: 'unverified', target: { ...target.target }, changed: 0,
     warningCount: Number.isSafeInteger(rows?.warningStatus) ? rows.warningStatus : null };
@@ -299,6 +300,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   try {
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target, { generated: verifyGenerated, storage: changesStorage }), report = compareSchemaSnapshots(source, after);
+    const removesForeignKey = (statement: SchemaComparePreview['statements'][number]) =>
+      statement.category === 'foreignKeys' && statement.destructive && !statement.foreignKeyReplacement;
+    const remainingForeignKeys = preview.statements.some(removesForeignKey) ? readSchemaCompareForeignKeys(after) : undefined;
     let primaryAbsent = false;
     if (preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'drop')) {
       // 直接核对目标键目录，避免其它跨系列未分类项掩盖已经确认的主键移除。
@@ -346,7 +350,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
       if (isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'drop') return !row && primaryAbsent;
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
-      if (isSchemaColumnDrop(statement) || statement.category === 'foreignKeys' && statement.destructive && !statement.foreignKeyReplacement ||
+      if (removesForeignKey(statement)) return !!remainingForeignKeys?.complete && !remainingForeignKeys.foreignKeys.some(key =>
+        key.name?.toLowerCase() === statement.name.toLowerCase());
+      if (isSchemaColumnDrop(statement) ||
           statement.indexChange === 'drop' || statement.checkChange === 'drop')
         return !row && report.comparable;
       if (row?.status === 'same') return true;
