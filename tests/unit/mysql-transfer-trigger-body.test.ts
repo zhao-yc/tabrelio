@@ -3,7 +3,8 @@ import { relocateMysqlTriggerBody } from '../../src/engine/mysqlTransferTriggerB
 
 const context = { dialect: 'mysql' as const, mode: { ansiQuotes: false, noBackslashEscapes: true } };
 const names = new Map([['ledger', 'copied_ledger'], ['audit_log', 'copied_audit']]);
-const relocate = (body: string) => relocateMysqlTriggerBody(body, context, 'legacy', 'target', names);
+const relocate = (body: string) => relocateMysqlTriggerBody(body, context, 'legacy', ref =>
+  ref.database === 'legacy' && names.has(ref.table) ? { database: 'target', table: names.get(ref.table)! } : ref);
 
 describe('触发器正文只重定位已核对的表引用', () => {
   it('保留复合语句、行别名、CASE 和包含表名的文本', () => {
@@ -11,7 +12,7 @@ describe('触发器正文只重定位已核对的表引用', () => {
       "ELSEIF NEW.id = 0 THEN UPDATE audit_log SET tag = CASE WHEN id = 0 THEN '零' ELSE tag END WHERE id = NEW.id; " +
       'ELSE DELETE FROM audit_log WHERE id = OLD.id; END IF; END';
     const result = relocate(body);
-    expect(result.references).toEqual(['audit_log']);
+    expect(result.references).toEqual([{ source: { database: 'legacy', table: 'audit_log' }, privileges: ['DELETE', 'INSERT', 'UPDATE'] }]);
     expect(result.body.match(/`target`\.`copied_audit`/g)).toHaveLength(3);
     expect(result.body).toContain("'legacy.audit_log\\尾'");
     expect(result.signature).toBe(relocate(body + ';').signature);
@@ -28,8 +29,13 @@ describe('触发器正文只重定位已核对的表引用', () => {
     expect(() => relocate(sql)).toThrow('无法证明可迁移');
   });
 
-  it('拒绝库外或没有随批迁移的表', () => {
-    expect(() => relocate('DELETE FROM external.audit_log WHERE id = OLD.id')).toThrow('引用其它数据库');
-    expect(() => relocate('INSERT INTO notifications VALUES (NEW.id)')).toThrow('加入同一传输批次');
+  it('识别跨库依赖和 REPLACE 所需权限，只使用明确提供的目标库名和表名', () => {
+    const result = relocateMysqlTriggerBody('REPLACE INTO external.audit_log VALUES (NEW.id)', context, 'legacy', ref =>
+      ref.database === 'external' && ref.table === 'audit_log' ? { database: 'archive', table: 'old_logs' } : ref);
+    expect(result.references).toEqual([{ source: { database: 'external', table: 'audit_log' }, privileges: ['DELETE', 'INSERT'] }]);
+    expect(result.body).toContain('`archive`.`old_logs`');
+    expect(relocate('INSERT INTO notifications VALUES (NEW.id)').references).toEqual([
+      { source: { database: 'legacy', table: 'notifications' }, privileges: ['INSERT'] },
+    ]);
   });
 });

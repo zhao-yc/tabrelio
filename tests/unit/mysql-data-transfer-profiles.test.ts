@@ -137,3 +137,13 @@ it('建表方案按库表组合保存外键父表映射，拒绝重复来源及�
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, content: 'replace' })).toThrow();
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, parentMappings: [parentMappings[0], parentMappings[0]] })).toThrow();
 });
+
+it('触发器方案保存跨库映射，并拒绝禁用触发器或重复绑定同一来源', () => {
+  const triggerMappings = [{ source: { database: '旧审计库', table: 'event_log' }, target: { database: '审计库', table: 'archived_events' } }];
+  const mapped = { ...configuration, content: 'all', includeTriggers: true, triggerMappings };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+  const request = { ...mapped, taskId: 'test' };
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, includeTriggers: undefined })).toThrow();
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, triggerMappings: [...triggerMappings, ...triggerMappings] })).toThrow();
+});

@@ -15,7 +15,7 @@ import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
 import { planTransferViews, readTransferViews, writeTransferView, type TransferViewSource } from './mysqlDataTransferViews';
-import { assertTransferTriggerTargetsEmpty, preflightTransferTriggers, readTransferTriggers, writeTransferTrigger, type TransferTrigger } from './mysqlDataTransferTriggers';
+import { assertTransferTriggerTargetsEmpty, preflightTransferTriggers, readTransferTriggers, writeTransferTrigger, type TransferTriggerSource } from './mysqlDataTransferTriggers';
 
 interface Plan {
   request: MysqlDataTransferPreviewInput; definitions: TransferTable[]; destinations: TransferTable[]; stamp: string;
@@ -23,8 +23,8 @@ interface Plan {
   checks: ReturnType<typeof planTransferForeignKeyChecks>;
   viewSource: TransferViewSource;
   views: Awaited<ReturnType<typeof planTransferViews>>;
-  triggers: TransferTrigger[];
-  triggerAccount?: string;
+  triggers: TransferTriggerSource;
+  triggerDestination?: Awaited<ReturnType<typeof preflightTransferTriggers>>;
   existing?: ExistingTransferTarget[];
   replacement?: { key: Buffer; source: TransferRows[]; target: TransferRows[] };
   expires: number; revision: number; owner: string;
@@ -43,7 +43,7 @@ const status = (plan: Plan): MysqlDataTransferResult => ({
     ...(plan.deferred.has(table.name) ? { foreignKeys: 'pending' as const } : {}) })), ...plan.views.map(view => ({
       ...tableLabel(view.sourceName, view.name), kind: 'view' as const, structure: view.same ? 'existing' as const : 'pending' as const, rows: null,
     }))],
-  ...(plan.triggers.length ? { triggers: plan.triggers.map(({ name, table }) => ({ name, table, status: 'pending' as const })) } : {}),
+  ...(plan.triggers.definitions.length ? { triggers: plan.triggers.definitions.map(({ name, table }) => ({ name, table, status: 'pending' as const })) } : {}),
 });
 
 /** 一次性预览保留目录、定义及替换摘要，原始记录只在执行时写入加密暂存。 */
@@ -88,7 +88,8 @@ export class MysqlDataTransferTasks {
         const destination = await transferDestination(target, request.target, order.definitions, source, !!existing || viewSync, request.source.database, viewNames);
         const views = await planTransferViews(target, request.source.database, request.target, source.viewSource, names, viewSync);
         const destinations = destination.tables;
-        const triggerAccount = request.includeTriggers ? await preflightTransferTriggers(target, request.target, destinations, source.triggers) : undefined;
+        const triggerBlocked = source.triggers.dependencies.some(item => !item.target);
+        const triggerDestination = request.includeTriggers && !triggerBlocked ? await preflightTransferTriggers(target, request.target, destinations, source.triggers) : undefined;
         const sources = new Map(source.definitions.map(table => [names.get(table.name)!, table]));
         const definitions = destinations.map(table => sources.get(table.name)!);
         const existingByName = new Map(existing?.map(item => [item.table.name, item]));
@@ -106,31 +107,32 @@ export class MysqlDataTransferTasks {
           key.parent.database === request.target.database && key.parent.table === table.name));
         const checks = request.content !== 'schema' && cycle ? planTransferForeignKeyChecks(request.target, destinations, destination.parents) : [];
         return { definitions, destinations, sourceVersion: definitions[0]?.version ?? source.viewSession!.version, viewSource: source.viewSource, views,
-          triggers: source.triggers, triggerAccount,
+          triggers: source.triggers, triggerDestination, triggerBlocked,
           deferred: write ? new Map<string, Set<string>>() : order.deferred, destination, checks, existing: targets, replacement };
       });
-      const { definitions, destinations, sourceVersion, views, viewSource, triggers, triggerAccount, deferred, destination, checks, existing, replacement } = result;
-      const tables: MysqlDataTransferPreview['tables'] = destinations.map((table, i) => ({ ...tableLabel(definitions[i].name, table.name), sql: existing ? transferInsertSql(request.target, existing[i].write, 1)
+      const { definitions, destinations, sourceVersion, views, viewSource, triggers, triggerDestination, triggerBlocked, deferred, destination, checks, existing, replacement } = result;
+      const tables: MysqlDataTransferPreview['tables'] = triggerBlocked ? [] : destinations.map((table, i) => ({ ...tableLabel(definitions[i].name, table.name), sql: existing ? transferInsertSql(request.target, existing[i].write, 1)
         : transferCreateSql(request.target, table, deferred.get(table.name)) }));
-      if (!views.some(view => view.blocked))
+      if (!triggerBlocked && !views.some(view => view.blocked))
         tables.push(...views.filter(view => !view.same).map(view => ({ ...tableLabel(view.sourceName, view.name), kind: 'view' as const, sql: view.sql })));
       const comparedViews = viewSync ? views.map(view => ({ name: view.name, currentSql: view.currentSql!, desiredSql: view.sql, same: !!view.same,
         ...(view.blocked ? { blocked: view.blocked } : {}) })) : undefined;
-      const foreignKeyStatements = destinations.flatMap(table => {
+      const foreignKeyStatements = triggerBlocked ? [] : destinations.flatMap(table => {
         const keys = deferred.get(table.name);
         return keys ? [{ name: table.name, sql: transferAddForeignKeysSql(request.target, table, keys) }] : [];
       });
-      const triggerStatements = triggers.map(({ name, table, sql, mode, collation }) => ({ name, table, sql, mode, collation }));
+      const triggerStatements = triggerBlocked ? [] : triggers.definitions.map(({ name, table, sql, mode, collation }) => ({ name, table, sql, mode, collation }));
       const sqlBytes = [...tables, ...foreignKeyStatements, ...triggerStatements].reduce((bytes, step) => bytes + Buffer.byteLength(step.sql), 0);
       const reviewBytes = comparedViews?.reduce((bytes, view) => bytes + Buffer.byteLength(view.currentSql) + Buffer.byteLength(view.desiredSql), 0) ?? 0;
       if (sqlBytes + reviewBytes > limits.definitionBytes) throw Error('所选对象定义超过传输上限');
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
-      this.previews.set(previewId, { request, definitions, destinations, views, viewSource, triggers, triggerAccount, deferred, checks, existing, replacement, stamp: destination.stamp, expires, owner, revision });
+      this.previews.set(previewId, { request, definitions, destinations, views, viewSource, triggers, triggerDestination, deferred, checks, existing, replacement, stamp: destination.stamp, expires, owner, revision });
       return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion,
         targetVersion: destination.version, reusedParents: destination.parents.map(parent =>
           parent.database === request.target.database ? parent.table : parent.database + '.' + parent.table), tables, foreignKeyStatements,
         ...(comparedViews ? { comparedViews } : {}),
-        ...(request.includeTriggers ? { triggerStatements } : {}),
+        ...(request.includeTriggers && !triggerBlocked ? { triggerStatements } : {}),
+        ...(request.includeTriggers ? { triggerDependencies: triggers.dependencies.map(({ source, target }) => ({ source, ...(target ? { target } : {}) })) } : {}),
         ...(request.parentMappings ? { parentMappings: request.parentMappings } : {}),
         ...(existing ? { mappings: existing.map(item => item.mapping) } : {}),
         verifyForeignKeysBeforeCommit: checks.length > 0, ...(replacement ? { replacement: {
@@ -193,7 +195,7 @@ export class MysqlDataTransferTasks {
       }
       const relocated = creating ? relocateTransferTables(definitions, mysqlDataTransferTargetNames(request), request) : undefined;
       const parents = creating ? await readExistingTransferParents(context, request.source, definitions) : [];
-      const triggers = request.includeTriggers ? await readTransferTriggers(context, request.source, request.target, definitions, mysqlDataTransferTargetNames(request)) : [];
+      const triggers = request.includeTriggers ? await readTransferTriggers(context, request, definitions, mysqlDataTransferTargetNames(request)) : { definitions: [], dependencies: [] };
       // 自增计数不随 MVCC 快照冻结。暂存全部记录后仍须在源元数据锁内复核。
       if (stage?.staging) for (const table of definitions) {
         if (table.autoIncrement && await readTransferAutoIncrement(context, request.source, table.name) !== table.autoIncrement)
@@ -213,6 +215,7 @@ export class MysqlDataTransferTasks {
         !endpointMatches(plan.request.source, checked.source) || !endpointMatches(plan.request.target, checked.target) ||
         checked.confirmation !== plan.request.target.database) throw Error('传输预览、连接或目标库确认已失效，请重新预览');
     const viewSync = plan.request.content === 'syncViews';
+    if (plan.triggers.dependencies.some(item => !item.target)) throw Error('请先配对全部批次外触发器依赖，再重新预览');
     if (viewSync && (plan.views.some(view => view.blocked) || !plan.views.some(view => !view.same))) throw Error('所选视图没有可执行的同步计划');
     const append = plan.request.content === 'append', replacement = plan.replacement;
     const write = append ? 'append' : replacement ? 'replace' : undefined;
@@ -233,7 +236,7 @@ export class MysqlDataTransferTasks {
         const source = await this.readSource({ ...request, tables: plan.definitions.map(table => table.name) }, context,
           { rows: staged, staging, expected: plan.definitions });
         if (JSON.stringify(source.viewSource) !== JSON.stringify(plan.viewSource)) throw Error('来源视图或其依赖已变化，请重新预览');
-        if (JSON.stringify(source.triggers) !== JSON.stringify(plan.triggers)) throw Error('来源触发器已变化，请重新预览');
+        if (JSON.stringify(source.triggers) !== JSON.stringify(plan.triggers)) throw Error('来源触发器已变化或依赖表定义已变化，请重新预览');
         if (replacement && JSON.stringify(staged) !== JSON.stringify(replacement.source)) throw Error('来源数据已变化，请重新预览替换');
         await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
         if (write) {
@@ -249,8 +252,8 @@ export class MysqlDataTransferTasks {
         const destination = await transferDestination(context, target, plan.destinations, source, !!write || viewSync, undefined, plan.views.map(view => view.name));
         const views = await planTransferViews(context, request.source.database, target, source.viewSource, mysqlDataTransferTargetNames(request), viewSync);
         if (JSON.stringify(views) !== JSON.stringify(plan.views)) throw Error('目标视图计划已变化，请重新预览');
-        if (request.includeTriggers && await preflightTransferTriggers(context, target, destination.tables, source.triggers) !== plan.triggerAccount)
-          throw Error('目标触发器连接账号已变化，请重新预览');
+        if (request.includeTriggers && JSON.stringify(await preflightTransferTriggers(context, target, destination.tables, source.triggers)) !== JSON.stringify(plan.triggerDestination))
+          throw Error('目标触发器连接账号或依赖表已变化，请重新预览');
         // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
         if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录、现有父表或传输预览已变化，未写入目标');
         await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
@@ -454,19 +457,19 @@ export class MysqlDataTransferTasks {
             if (replacement) result.tables[index].replacedRows = replacement.target[index].records;
           });
         } else await recheckParents();
-        if (plan.triggers.length) {
+        if (plan.triggers.definitions.length) {
           stage = '核对触发器的目标表和占名';
           await assertTransferTriggerTargetsEmpty(context, target.database, creations.map(table => table.name));
-          if (await preflightTransferTriggers(context, target, creations, plan.triggers) !== plan.triggerAccount)
-            throw Error('目标触发器连接账号已变化');
+          if (JSON.stringify(await preflightTransferTriggers(context, target, creations, plan.triggers)) !== JSON.stringify(plan.triggerDestination))
+            throw Error('目标触发器连接账号或依赖表已变化，停止安装触发器');
           for (const table of creations) {
             const actual = await readTransferTable(context, target, table.name, { preserveTableOptions: true });
             if (!matchesTransferDefinition(table, actual)) throw Error('目标表「' + table.name + '」已变化，停止安装触发器');
           }
-          for (const [index, trigger] of plan.triggers.entries()) {
+          for (const [index, trigger] of plan.triggers.definitions.entries()) {
             stage = '安装和核对触发器 ' + trigger.name;
             const receipt = result.triggers![index];
-            await writeTransferTrigger(context, target, trigger, creations, plan.triggerAccount!, () => {
+            await writeTransferTrigger(context, target, trigger, creations, plan.triggerDestination!.account, () => {
               protectedCommand = true; receipt.status = 'submitted';
             }, () => { protectedCommand = false; });
             receipt.status = 'verified';

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableKey, mysqlDataTransferTitle,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
   type MysqlDataTransferFieldMapping, type MysqlDataTransferParentMapping, type MysqlDataTransferStructureSelection,
-  type MysqlDataTransferTableName, type MysqlDataTransferTableReference } from '../../shared/mysqlDataTransfer';
+  type MysqlDataTransferTableName, type MysqlDataTransferTableReference, type MysqlDataTransferTriggerMapping } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { errorMessage, invoke, uid } from '../lib';
@@ -33,6 +33,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
   const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>('all');
   const [includeTriggers, setIncludeTriggers] = useState(false);
+  const [externalTriggers, setExternalTriggers] = useState<MysqlDataTransferTableReference[]>([]);
+  const [triggerMappings, setTriggerMappings] = useState<MysqlDataTransferTriggerMapping[]>([]);
   const synchronizeViews = initialStructure?.synchronizeViews === true;
   const append = !initialStructure && content === 'append';
   const replace = !initialStructure && content === 'replace';
@@ -113,6 +115,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       setSource(configuration.source); setTarget(configuration.target); setContent(configuration.content);
       setCatalogue(names); setTables(configuration.tables); setTableSearch('');
       setIncludeTriggers(configuration.includeTriggers === true);
+      setExternalTriggers([]); setTriggerMappings(configuration.triggerMappings ?? []);
       setViewCatalogue(availableViews); setViews(configuration.views ?? []);
       setMappings(configuration.mappings ?? []); setTableNames(configuration.tableNames ?? []); setTargetCatalogue([]); setFieldEditor(null);
       setExternalParents(null); setParentMappings(configuration.parentMappings ?? []);
@@ -127,8 +130,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const parentDrafts = new Map(currentParentMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
   const displayedParents = new Map([...(externalParents ?? []), ...currentParentMappings.map(item => item.source)]
     .filter(isExternal).map(parent => [mysqlDataTransferTableKey(parent), parent]));
+  const currentTriggerMappings = triggerOption && includeTriggers ? triggerMappings.filter(item => isExternal(item.source)) : [];
+  const displayedTriggers = new Map([...externalTriggers, ...currentTriggerMappings.map(item => item.source)]
+    .filter(isExternal).map(ref => [mysqlDataTransferTableKey(ref), ref]));
+  const triggerDrafts = new Map(currentTriggerMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
   const selectedConfiguration = { source, target, tables, content: synchronizeViews ? 'syncViews' as const : initialStructure ? 'schema' as const : content,
     ...(triggerOption && includeTriggers ? { includeTriggers: true as const } : {}),
+    ...(currentTriggerMappings.length ? { triggerMappings: currentTriggerMappings } : {}),
     ...(currentViews.length ? { views: currentViews } : {}),
     ...(currentMappings.length ? { mappings: currentMappings } : {}), ...(currentTableNames.length ? { tableNames: currentTableNames } : {}),
     ...(currentParentMappings.length ? { parentMappings: currentParentMappings } : {}) };
@@ -161,6 +169,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     setParentMappings(items => {
       const kept = items.filter(item => mysqlDataTransferTableKey(item.source) !== key);
       return targetParent.database || targetParent.table ? [...kept, { source: parent, target: targetParent }] : kept;
+    });
+  }
+  function changeTriggerMapping(source: MysqlDataTransferTableReference, destination: MysqlDataTransferTableReference) {
+    invalidate();
+    setTriggerMappings(items => {
+      const kept = items.filter(item => mysqlDataTransferTableKey(item.source) !== mysqlDataTransferTableKey(source));
+      return destination.database || destination.table ? [...kept, { source, target: destination }] : kept;
     });
   }
   function loadTargetTables() {
@@ -221,19 +236,25 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     // 从缺表清单进入时，来源和目标固定，预览始终申请仅结构模式。
     const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, taskId: uid() });
     if (!parsed.success) {
-      const nameIssue = parsed.error.issues.find(issue => (issue.path[0] === 'tableNames' || issue.path[0] === 'parentMappings') && issue.path.length === 1);
-      setError(nameIssue?.message ?? (parsed.error.issues.some(issue => issue.path[0] === 'parentMappings') ? text.invalidParentMapping : text.invalid));
+      const nameIssue = parsed.error.issues.find(issue => ['tableNames', 'parentMappings', 'triggerMappings'].includes(String(issue.path[0])) && issue.path.length === 1);
+      setError(nameIssue?.message ?? (parsed.error.issues.some(issue => issue.path[0] === 'triggerMappings') ? text.invalidTriggerMapping :
+        parsed.error.issues.some(issue => issue.path[0] === 'parentMappings') ? text.invalidParentMapping : text.invalid));
       return;
     }
     void run(async () => {
       invalidate();
       const response = await invoke('mysql.dataTransfer.preview', parsed.data);
       if (!alive.current) { await invoke('mysql.dataTransfer.release', { previewId: response.previewId }); return; }
+      if (response.triggerDependencies) {
+        const found = new Set(response.triggerDependencies.map(item => mysqlDataTransferTableKey(item.source)));
+        setExternalTriggers(response.triggerDependencies.map(item => item.source));
+        setTriggerMappings(items => items.filter(item => found.has(mysqlDataTransferTableKey(item.source))));
+      }
       lease.current = response.previewId; setPreview(response);
     }, parsed.data.taskId);
   }
   function apply() {
-    if (!preview || lease.current !== preview.previewId || !acknowledge || confirm !== target.database) return;
+    if (!preview?.tables.length || lease.current !== preview.previewId || !acknowledge || confirm !== target.database) return;
     const taskId = uid(), previewId = preview.previewId;
     void run(async () => {
       lease.current = null; setPreview(null);
@@ -281,11 +302,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <div className="schema-compare-endpoints">
       {endpoint(text.source, source, value => {
         invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames([]);
+        setExternalTriggers([]); setTriggerMappings([]);
         setViewCatalogue(null); setViews([]);
         setFieldEditor(null); setExternalParents(null); setParentMappings([]);
       })}
       {endpoint(text.target, target, value => {
         invalidate(); setTarget(value); setMappings([]); setTableNames([]); setTargetCatalogue([]); setFieldEditor(null); setParentMappings([]);
+        setTriggerMappings([]);
       })}
     </div>
     <button onClick={load} disabled={busy || !source.connectionId || !source.database}>{text.load}</button>
@@ -384,6 +407,20 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     {triggerOption && <label><input type="checkbox" checked={includeTriggers} disabled={busy} onChange={event => {
       invalidate(); setIncludeTriggers(event.target.checked);
     }}/> {text.includeTriggers}</label>}
+    {triggerOption && includeTriggers && displayedTriggers.size > 0 && <fieldset disabled={busy} className="schema-compare-results">
+      <legend>{text.triggerMappings}</legend><p>{text.triggerMappingHint}</p>
+      <table><thead><tr><th>{text.triggerSourceTable}</th><th>{text.triggerTargetDatabase}</th><th>{text.triggerTargetTable}</th></tr></thead>
+        <tbody>{[...displayedTriggers].map(([key, ref]) => {
+          const draft = triggerDrafts.get(key) ?? { database: target.database, table: '' }, caption = parentCaption(ref);
+          return <tr key={key}><td>{caption}</td><td>
+            <input aria-label={text.parentTargetLabel(text.triggerTargetDatabase, caption)} value={draft.database}
+              onChange={event => changeTriggerMapping(ref, { ...draft, database: event.target.value })}/>
+          </td><td>
+            <input aria-label={text.parentTargetLabel(text.triggerTargetTable, caption)} value={draft.table}
+              onChange={event => changeTriggerMapping(ref, { ...draft, table: event.target.value })}/>
+          </td></tr>;
+        })}</tbody></table>
+    </fieldset>}
     {preview && <fieldset className="schema-compare-preview" disabled={busy}>
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
@@ -414,7 +451,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           {!view.same && <><p>{text.desiredViewSql}</p><pre>{view.desiredSql}</pre></>}
         </details>)}
       </section>}
-      {!synchronizeViews && <details><summary>{append ? text.appendSql : replace ? text.replaceSql : text.sql}</summary>
+      {!synchronizeViews && !!preview.tables.length && <details><summary>{append ? text.appendSql : replace ? text.replaceSql : text.sql}</summary>
         <pre>{[...(preview.replacement?.deletes ?? []), ...preview.tables.filter(item => item.kind !== 'view'), ...preview.foreignKeyStatements,
           ...preview.tables.filter(item => item.kind === 'view')].map(step => step.sql + ';').join('\n\n')}</pre>
       </details>}
@@ -424,6 +461,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           <h4>{item.table} · {item.name}</h4><p>{text.triggerSession(item.mode, item.collation)}</p><pre>{item.sql}</pre>
         </section>)}
       </details> : <p>{text.noTriggers}</p>)}
+      {preview.triggerDependencies?.some(item => !item.target) && <p role="status">{text.triggerMappingMissing}</p>}
       {!!preview.tables.length && <>
         <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
         <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {synchronizeViews ? text.viewSyncAcknowledge : append ? text.appendAcknowledge : replace ? text.replaceAcknowledge : currentViews.length ? text.viewAcknowledge : text.acknowledge}</label>

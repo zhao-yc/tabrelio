@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareCategory, type SchemaCompareDifference, type SchemaCompareReport, type SchemaCompareStatus } from '../shared/schemaCompare';
 import { hasUnprovenBinaryDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import { structureDocumentOf } from './structureDefinition';
@@ -74,6 +75,22 @@ function project(snapshot: SchemaComparisonSnapshot): Projection {
   for (const constraint of document.items.filter(value => value.kind === 'constraint' && !classified.has(value.range.start))) items.unclassified.push({ name: `其它约束@${constraint.range.start}`, rawSql: constraint.raw, properties: {}, reasons: ['CHECK 或其它约束不在首阶段可可靠比较范围内'] });
   // 列内未知 REFERENCES 也可能隐藏出向外键；此时不能证明另一侧某个外键不存在。
   return { items, unknownConstraints: !foreignKeys.complete || items.unclassified.length > 0, tail: document.tail.raw, comment };
+}
+
+/** DML 使用列顺序、默认值、生成列和约束。注释、索引和约束名称不改变触发器写入的语义。 */
+export function schemaCompareDmlSignature(snapshot: SchemaComparisonSnapshot): string {
+  const { items, unknownConstraints } = project(snapshot);
+  const categories = ['columns', 'indexes', 'foreignKeys', 'checks'] as const;
+  if (unknownConstraints || categories.some(category => items[category].some(item => item.reasons.length)))
+    throw Error('无法核对触发器依赖表的完整字段、索引或约束');
+  const signature = categories.map(category => {
+    const entries = items[category].map(item => {
+      const { comment: _comment, definition: _definition, ...properties } = item.properties;
+      return JSON.stringify(category === 'columns' ? [item.name, properties] : properties);
+    });
+    return category === 'columns' ? entries : entries.sort();
+  });
+  return createHash('sha256').update(JSON.stringify(signature)).digest('hex');
 }
 
 /** 纯源→目标比较。新增表示目标需新增，删除表示目标多出；名称精确配对，不推断重命名。 */

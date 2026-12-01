@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
+import { mysqlDataTransferTableKey, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import { qualified } from './sql';
 import { tableDefinitionTokens, type TableDefinitionToken as Token } from './tableColumnDefinition';
 
@@ -13,13 +14,15 @@ const functions = new Set(['ABS', 'CAST', 'CEIL', 'CEILING', 'CHAR', 'CHAR_LENGT
   'TRIM', 'UPPER', 'UTC_DATE', 'UTC_TIME', 'UTC_TIMESTAMP', 'UUID', 'YEAR']);
 const hiddenReads = new Set(['SELECT', 'TABLE', 'WITH', 'INTO', 'OUTFILE', 'DUMPFILE', 'CALL', 'PROCEDURE', 'PREPARE', 'EXECUTE', 'JOIN']);
 const invalid = () => Error('触发器含无法证明可迁移的语句、表达式或依赖');
+export type TriggerWritePrivilege = 'INSERT' | 'UPDATE' | 'DELETE';
+export interface TriggerReference { source: MysqlDataTransferTableReference; privileges: TriggerWritePrivilege[]; }
 
 /** 按服务器原 SQL 模式解析触发器，只有已定位的业务表引用会被改名。函数、字面量和 OLD/NEW 不参与改写。 */
-export function relocateMysqlTriggerBody(body: string, context: TableDefinitionContext, source: string, target: string,
-  names: ReadonlyMap<string, string>): { body: string; references: string[]; signature: string } {
+export function relocateMysqlTriggerBody(body: string, context: TableDefinitionContext, database: string,
+  resolve: (source: MysqlDataTransferTableReference) => MysqlDataTransferTableReference = source => source) {
   const tokens = tableDefinitionTokens(body, context);
   if (!tokens.length || tokens.some(token => token.kind === 'executable' || symbol(token, '@') || symbol(token, '?'))) throw invalid();
-  const edits: { start: number; end: number; replacement: string }[] = [], references = new Set<string>();
+  const edits: { start: number; end: number; replacement: string }[] = [], references = new Map<string, TriggerReference>();
   let cursor = 0;
   const word = (expected: string) => keyword(tokens[cursor]) === expected;
   const punctuation = (expected: string) => symbol(tokens[cursor], expected);
@@ -27,17 +30,16 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
   const expectSymbol = (expected: string) => { if (!punctuation(expected)) throw invalid(); cursor++; };
   const name = () => { const token = tokens[cursor++]; if (!identifier(token)) throw invalid(); return token; };
 
-  function table() {
+  function table(privileges: TriggerWritePrivilege[]) {
     const first = name();
-    let object = first;
-    if (punctuation('.')) {
-      if (first.value !== source) throw Error('触发器引用其它数据库「' + first.value + '」，请先处理库外依赖');
-      cursor++;
-      object = name();
-    }
-    if (!names.has(object.value)) throw Error('请将触发器引用的表「' + object.value + '」加入同一传输批次');
-    references.add(object.value);
-    edits.push({ start: first.start, end: object.end, replacement: qualified(target, names.get(object.value)!) });
+    const scoped = punctuation('.');
+    if (scoped) cursor++;
+    const object = scoped ? name() : first;
+    const source = { database: scoped ? first.value : database, table: object.value };
+    const key = mysqlDataTransferTableKey(source), before = references.get(key);
+    references.set(key, { source, privileges: [...new Set([...(before?.privileges ?? []), ...privileges])].sort() });
+    const target = resolve(source);
+    edits.push({ start: first.start, end: object.end, replacement: qualified(target.database, target.table) });
   }
 
   function expression(stops: readonly string[], terminators = [';']) {
@@ -89,7 +91,8 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
     } else if (word('SET')) {
       cursor++; assignments(true, []);
     } else if (word('INSERT') || word('REPLACE')) {
-      cursor++; expectWord('INTO'); table();
+      const replace = word('REPLACE');
+      cursor++; expectWord('INTO'); table(replace ? ['INSERT', 'DELETE'] : ['INSERT']);
       if (word('SET')) { cursor++; assignments(false, []); return; }
       if (punctuation('(')) {
         do { cursor++; name(); } while (punctuation(','));
@@ -107,7 +110,7 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
       const update = word('UPDATE');
       cursor++;
       if (!update) expectWord('FROM');
-      table();
+      table([update ? 'UPDATE' : 'DELETE']);
       if (update) { expectWord('SET'); assignments(false, ['WHERE']); }
       expectWord('WHERE'); expression([]);
     } else if (word('SIGNAL')) {
@@ -130,5 +133,5 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
   const normalized = tableDefinitionTokens(rewritten, context);
   if (symbol(normalized.at(-1), ';')) normalized.pop();
   const signature = createHash('sha256').update(JSON.stringify(normalized.map(token => [token.kind, token.value]))).digest('hex');
-  return { body: rewritten, references: [...references], signature };
+  return { body: rewritten, references: [...references.values()], signature };
 }

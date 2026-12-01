@@ -9,14 +9,16 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
-test('触发器按原顺序在数据提交后安装，并重定位附着表和审计表', async ({}, info) => {
-  test.setTimeout(85000);
+test('触发器在数据提交后安装，并能绑定目标实例的既有审计表', async ({}, info) => {
+  test.setTimeout(110000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const sourceAuditDb = process.env.DBARK_TRANSFER_SOURCE_DEPENDENCY_DATABASE ?? sourceDb;
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
       dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(sourceDb) || targetDb !== sourceDb + '_copy' ||
-      !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+      ![sourceDb, sourceDb + '_archive'].includes(sourceAuditDb) || !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] ||
+      ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
     throw Error('本例只允许两套独占回环数据库');
   const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDb, database, password, charset: 'utf8mb4_bin' });
   const source = await connect(ports[0], sourceDb);
@@ -51,7 +53,7 @@ test('触发器按原顺序在数据提交后安装，并重定位附着表和�
     await dialog.getByRole('checkbox', { name: transfer.includeTriggers, exact: true }).check();
     const review = dialog.getByRole('button', { name: transfer.preview, exact: true });
     await review.click();
-    await expect(dialog.getByRole('alert')).toContainText('请将触发器引用的表「trigger_audit_log」加入同一传输批次');
+    await expect(dialog.getByText(transfer.triggerMappingMissing, { exact: true })).toBeVisible();
     await dialog.getByRole('checkbox', { name: 'trigger_audit_log', exact: true }).check();
     for (const [name, alias] of [['trigger_ledger', 'with_trigger_ledger'], ['trigger_audit_log', 'with_trigger_audit']]) {
       await dialog.getByRole('combobox', { name: transfer.mappingTable, exact: true }).selectOption(name);
@@ -113,6 +115,46 @@ test('触发器按原顺序在数据提交后安装，并重定位附着表和�
     expect((await target.query('SELECT id FROM ?? . trigger_audit_log', [sourceDb]))[0]).toEqual([]);
     await target.query("INSERT INTO ?? . trigger_ledger VALUES (3,'补建')", [sourceDb]);
     expect((await target.query('SELECT id,label FROM ?? . trigger_audit_log', [sourceDb]))[0]).toEqual([{ id: 3, label: '补建甲乙\\审计' }]);
+
+    await source.query('CREATE TABLE order_feed (id INT PRIMARY KEY, label VARCHAR(100)) ENGINE=InnoDB');
+    await source.query('CREATE TABLE ?? . audit_inbox (id INT PRIMARY KEY, label VARCHAR(100)) ENGINE=InnoDB', [sourceAuditDb]);
+    await source.query('CREATE TRIGGER audit_feed AFTER INSERT ON order_feed FOR EACH ROW INSERT INTO ?? . audit_inbox VALUES (NEW.id,NEW.label)', [sourceAuditDb]);
+    await source.query("INSERT INTO order_feed VALUES (8,'历史数据')");
+    await target.query("CREATE TABLE ?? . audit_archive (id INT PRIMARY KEY, label VARCHAR(100) COMMENT '目标已有注释') ENGINE=InnoDB", [sourceDb]);
+    await target.query("INSERT INTO ?? . audit_archive VALUES (77,'目标原记录')", [sourceDb]);
+    await dialog.getByLabel('目标端 数据库', { exact: true }).fill(targetDb);
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('all');
+    await dialog.getByRole('button', { name: transfer.load, exact: true }).click();
+    await dialog.getByRole('checkbox', { name: 'order_feed', exact: true }).check();
+    await review.click();
+    await expect(dialog.getByText(transfer.triggerMappingMissing, { exact: true })).toBeVisible();
+    await expect(apply).toBeDisabled();
+    const dependency = sourceAuditDb + '.audit_inbox';
+    await dialog.getByLabel(transfer.parentTargetLabel(transfer.triggerTargetDatabase, dependency), { exact: true }).fill(sourceDb);
+    await dialog.getByLabel(transfer.parentTargetLabel(transfer.triggerTargetTable, dependency), { exact: true }).fill('audit_archive');
+    await target.query('ALTER TABLE ?? . audit_archive MODIFY label VARCHAR(101)', [sourceDb]);
+    await review.click();
+    await expect(dialog.getByRole('alert')).toContainText('的字段、索引或约束与来源不一致');
+    await target.query('ALTER TABLE ?? . audit_archive MODIFY label VARCHAR(100)', [sourceDb]);
+    await confirm();
+    await target.query('RENAME TABLE ?? . audit_archive TO ?? . audit_previous', [sourceDb, sourceDb]);
+    await target.query('CREATE TABLE ?? . audit_archive LIKE ?? . audit_previous', [sourceDb, sourceDb]);
+    await apply.click();
+    await expect(dialog.getByRole('alert')).toContainText('依赖表已变化');
+    expect((await target.query("SHOW TABLES LIKE 'order_feed'"))[0]).toEqual([]);
+    await target.query('DROP TABLE ?? . audit_archive', [sourceDb]);
+    await target.query('RENAME TABLE ?? . audit_previous TO ?? . audit_archive', [sourceDb, sourceDb]);
+    await confirm();
+    await dialog.getByText(transfer.triggerSteps, { exact: true }).click();
+    await expect(dialog.locator('pre:visible')).toContainText('`' + sourceDb + '`.`audit_archive`');
+    await apply.click();
+    await expect(dialog.getByRole('status')).toContainText(transfer.completed);
+    expect((await target.query('SELECT * FROM ?? . audit_archive', [sourceDb]))[0]).toEqual([{ id: 77, label: '目标原记录' }]);
+    await target.query("INSERT INTO order_feed VALUES (9,'迁移后记录')");
+    expect((await target.query('SELECT * FROM ?? . audit_archive ORDER BY id', [sourceDb]))[0]).toEqual([
+      { id: 9, label: '迁移后记录' }, { id: 77, label: '目标原记录' },
+    ]);
+    expect((await source.query('SELECT id FROM ?? . audit_inbox', [sourceAuditDb]))[0]).toEqual([{ id: 8 }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

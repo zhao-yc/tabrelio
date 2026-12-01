@@ -22,6 +22,7 @@ export type MysqlDataTransferFieldMapping = z.infer<typeof fieldMapping>;
 export type MysqlDataTransferTableName = z.infer<typeof tableNameMapping>;
 export type MysqlDataTransferTableReference = z.infer<typeof tableReference>;
 export type MysqlDataTransferParentMapping = z.infer<typeof parentMapping>;
+export type MysqlDataTransferTriggerMapping = z.infer<typeof parentMapping>;
 export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransferTableReference): string => JSON.stringify([database, table]);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferConfigurationSchema = z.object({
@@ -33,6 +34,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   mappings: z.array(fieldMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   parentMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  triggerMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
 }).strict().refine(input => !input.mappings ||
     (input.content === 'append' || input.content === 'replace') &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
@@ -46,6 +48,9 @@ export const mysqlDataTransferConfigurationSchema = z.object({
       context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });
     if (input.includeTriggers && (!input.tables.length || input.content !== 'schema' && input.content !== 'all'))
       context.addIssue({ code: 'custom', path: ['includeTriggers'], message: '触发器只随新建表的结构传输。' });
+    if (input.triggerMappings && (!input.includeTriggers ||
+        new Set(input.triggerMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.triggerMappings.length))
+      context.addIssue({ code: 'custom', path: ['triggerMappings'], message: '每个批次外的触发器依赖只能设置一个目标。' });
     if (input.parentMappings && (!input.tables.length || (input.content !== 'schema' && input.content !== 'all') ||
         new Set(input.parentMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.parentMappings.length))
       context.addIssue({ code: 'custom', path: ['parentMappings'], message: '父表映射仅用于建表，每张源父表只能设置一次' });
@@ -83,6 +88,7 @@ export interface MysqlDataTransferPreview {
   tables: (MysqlDataTransferTableLabel & { sql: string })[];
   foreignKeyStatements: { name: string; sql: string }[];
   triggerStatements?: { name: string; table: string; sql: string; mode: string; collation: string }[];
+  triggerDependencies?: { source: MysqlDataTransferTableReference; target?: MysqlDataTransferTableReference }[];
   verifyForeignKeysBeforeCommit: boolean;
   comparedViews?: { name: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
