@@ -134,7 +134,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     void run(async () => {
       const names = await readViews(parsed.data, taskId);
       if (!alive.current || active.current?.cancelled) return;
-      invalidate(); setViewCatalogue(names); setViews(views.filter(name => names.includes(name)));
+      const retained = views.filter(name => names.includes(name));
+      invalidate(); setViewCatalogue(names); setViews(retained);
+      if (retained.length !== views.length) clearCollationChoices();
     }, taskId);
   }
   /** 目录和连接全部复核成功后才更新表单；期间取消或失败时保留当前设置。 */
@@ -193,8 +195,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     .map(ref => [mysqlDataTransferTableKey(ref), ref]));
   const viewDrafts = new Map(currentViewMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
   const boundViewMappings = currentViewMappings.filter(item => item.target.database && item.target.table);
-  const canMapCollations = !existingTableMode &&
-    !synchronizeViews && !currentViews.length && !(triggerOption && includeTriggers) && tables.length > 0;
+  const canMapCollations = !existingTableMode && !(triggerOption && includeTriggers) && objects.length > 0;
   const selectedConfiguration = { source, target, tables, content: synchronizeViews ? 'syncViews' as const : initialStructure ? 'schema' as const : content,
     ...(triggerOption && includeTriggers ? { includeTriggers: true as const } : {}),
     ...(currentTriggerMappings.length ? { triggerMappings: currentTriggerMappings } : {}),
@@ -488,6 +489,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         disabled={!views.includes(name) && objects.length >= mysqlDataTransferLimits.tables}
         onChange={event => {
           invalidate(); setViews(event.target.checked ? [...views, name] : views.filter(view => view !== name));
+          setCollationChoices([]);
+          if (!event.target.checked) setCollationMappings([]);
           if (!event.target.checked) setTableNames(items => items.filter(item => item.source !== name));
         }}/> {text.view} {name}</label>)}
     </fieldset>}
@@ -617,7 +620,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {!!preview.collationMappings?.length && <>
         <ul>{preview.collationMappings.map(item => <li key={item.charset + '/' + item.sourceCollation}>
           {text.tablePair(item.sourceCollation, item.targetCollation)}</li>)}</ul>
-        <p className="warning-text">{text.collationMappingConsequences}</p>
+        <p className="warning-text">{tables.length ? text.collationMappingConsequences : text.collationViewConsequences}</p>
       </>}
       {preview.reusedParents.length > 0 && <p>{text.reusedParents(preview.reusedParents)}</p>}
       {preview.parentMappings && <ul>{preview.parentMappings.map(item =>
@@ -675,7 +678,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {preview.viewDependencies?.some(item => !item.target) && <p role="status">{text.viewMappingMissing}</p>}
       {!!preview.tables.length && <>
         <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
-        <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {synchronizeViews ? text.viewSyncAcknowledge : append ? text.appendAcknowledge : primaryMode ? text[`${primaryMode}Acknowledge`] : rangeReplace ? text.replaceRangeAcknowledge : replace ?
+        <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {synchronizeViews ? preview.collationMappings?.length ? text.collationViewAcknowledge : text.viewSyncAcknowledge : append ? text.appendAcknowledge : primaryMode ? text[`${primaryMode}Acknowledge`] : rangeReplace ? text.replaceRangeAcknowledge : replace ?
           (filteredDestinations.size ? text.replaceFilteredAcknowledge : text.replaceAcknowledge) : preview.collationMappings?.length ? text.collationMappingAcknowledge :
           currentViews.length ? text.viewAcknowledge : text.acknowledge}</label>
       </>}

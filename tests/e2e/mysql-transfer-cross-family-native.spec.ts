@@ -95,7 +95,7 @@ test('MySQL 与 MariaDB 迁移已有和缺失的表，核对结构、六种写�
     expect((await transfer({ ...config, content: 'replace' })).result).toMatchObject({ status: 'completed' });
     expect(await inspect(target)).toEqual(originals);
 
-    await expect(transfer({ ...config, content: 'schema', includeTriggers: true }, false)).rejects.toThrow('视图和触发器须使用同系列连接');
+    await expect(transfer({ ...config, content: 'schema', includeTriggers: true }, false)).rejects.toThrow('触发器须使用同系列连接');
     await target.query('ALTER TABLE cross_family_orders MODIFY qty INT UNSIGNED NOT NULL');
     await expect(transfer({ ...config, content: 'append' }, false)).rejects.toThrow('字段「qty」');
     await target.query('ALTER TABLE cross_family_orders MODIFY qty INT NOT NULL');
@@ -223,6 +223,60 @@ test('MySQL 与 MariaDB 迁移已有和缺失的表，核对结构、六种写�
     expect(collision.result).toMatchObject({ status: 'incomplete', message: expect.stringContaining('已回滚') });
     expect((await target.query('SELECT id FROM portable_plain'))[0]).toEqual([]);
     expect((await target.query('SELECT id FROM portable_colliding'))[0]).toEqual([]);
+
+    // 创建视图时同时映射表默认规则、连接规则和正文 COLLATE，并核对异名外部依赖。
+    const archive = process.env.DBARK_TRANSFER_SOURCE_DEPENDENCY_DATABASE;
+    expect(archive).toBe(sourceDb + '_archive');
+    const viewBase = ' (id INT PRIMARY KEY, caption VARCHAR(24) NOT NULL)' + encoding;
+    await source.query('CREATE TABLE portable_view_base' + viewBase + originalCollation);
+    await source.query('CREATE TABLE ??.lookup' + viewBase + originalCollation, [archive]);
+    await target.query('CREATE TABLE portable_lookup_copy' + viewBase + chosenCollation);
+    await source.query("INSERT INTO portable_view_base VALUES (1,'可见'),(2,'')");
+    await source.query("INSERT INTO ??.lookup VALUES (1,'来源')", [archive]);
+    await target.query("INSERT INTO portable_lookup_copy VALUES (1,'目标')");
+    await source.query('SET NAMES utf8mb4 COLLATE ' + originalCollation);
+    await source.query('CREATE SQL SECURITY INVOKER VIEW portable_view_one AS SELECT v.id,v.caption FROM portable_view_base v ' +
+      "WHERE v.caption COLLATE " + originalCollation + " <> ''");
+    await source.query('CREATE VIEW portable_view_two AS SELECT q.id,q.caption, lookup.caption AS label FROM portable_view_one q ' +
+      'JOIN ??.lookup ON q.id=lookup.id', [archive]);
+    const views: MysqlDataTransferConfiguration = { ...config, content: 'all', tables: ['portable_view_base'],
+      views: ['portable_view_two', 'portable_view_one'], tableNames: [
+        { source: 'portable_view_base', target: 'portable_view_base_copy' }, { source: 'portable_view_one', target: 'portable_view_one_copy' },
+        { source: 'portable_view_two', target: 'portable_view_two_copy' },
+      ], collationMappings: explicit.collationMappings };
+    expect((await transfer(views, false)).preview.viewDependencies).toEqual([{ source: { database: archive, table: 'lookup' } }]);
+    const copiedViews = await transfer({ ...views, viewMappings: [
+      { source: { database: archive!, table: 'lookup' }, target: { database: targetDb, table: 'portable_lookup_copy' } },
+    ] });
+    expect(copiedViews.result?.status, copiedViews.result?.message).toBe('completed');
+    expect(copiedViews.result?.tables.map(table => table.name)).toEqual(['portable_view_base_copy', 'portable_view_one_copy', 'portable_view_two_copy']);
+    expect((await target.query('SELECT * FROM portable_view_two_copy'))[0]).toEqual([{ id: 1, caption: '可见', label: '目标' }]);
+    const [[createdView]] = await target.query<RowDataPacket[]>(
+      "SELECT COLLATION_CONNECTION AS collation,SECURITY_TYPE AS security,VIEW_DEFINITION AS body FROM information_schema.VIEWS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_view_one_copy'");
+    expect(createdView).toMatchObject({ collation: chosenCollation, security: 'INVOKER' });
+    expect(createdView.body).toContain(chosenCollation);
+
+    // 原地同步的已有输出须保持顺序与类型，目标原定义者和下游视图都应保留。
+    await target.query('CREATE TABLE portable_view_base' + viewBase + chosenCollation);
+    await target.query("INSERT INTO portable_view_base VALUES (1,'目标数据')");
+    await target.query('SET NAMES utf8mb4 COLLATE ' + chosenCollation);
+    await target.query('CREATE VIEW portable_view_sync AS SELECT id FROM portable_view_base');
+    await target.query('CREATE VIEW portable_view_consumer AS SELECT id FROM portable_view_sync');
+    await source.query('CREATE SQL SECURITY INVOKER VIEW portable_view_sync AS SELECT id,caption FROM portable_view_base');
+    const sync: MysqlDataTransferConfiguration = { ...config, content: 'syncViews', tables: [], views: ['portable_view_sync'],
+      collationMappings: explicit.collationMappings };
+    expect((await transfer({ ...sync, collationMappings: undefined }, false)).preview)
+      .toMatchObject({ collationSelectionRequired: true, tables: [] });
+    const [definer] = await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_view_sync'");
+    expect((await transfer(sync)).result).toMatchObject({ status: 'completed', tables: [{ name: 'portable_view_sync', structure: 'updated' }] });
+    expect((await target.query('SELECT * FROM portable_view_sync'))[0]).toEqual([{ id: 1, caption: '目标数据' }]);
+    expect((await target.query('SELECT * FROM portable_view_consumer'))[0]).toEqual([{ id: 1 }]);
+    expect((await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_view_sync'"))[0]).toEqual(definer);
+    expect((await transfer(sync, false)).preview.comparedViews).toMatchObject([{ name: 'portable_view_sync', same: true }]);
+    await source.query('CREATE OR REPLACE VIEW portable_view_sync AS SELECT caption FROM portable_view_base');
+    expect((await transfer(sync, false)).preview.comparedViews).toMatchObject([{ name: 'portable_view_sync', blocked: expect.stringContaining('已有输出列') }]);
+    expect((await target.query('SELECT * FROM portable_view_sync'))[0]).toEqual([{ id: 1, caption: '目标数据' }]);
 
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

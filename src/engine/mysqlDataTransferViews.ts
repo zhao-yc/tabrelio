@@ -5,23 +5,28 @@ import { readViewReferences, type ViewRelation } from '../shared/viewReferences'
 import { mysqlDataTransferLimits, mysqlDataTransferTableKey, type MysqlDataTransferEndpoint,
   type MysqlDataTransferTableReference, type MysqlDataTransferViewMapping } from '../shared/mysqlDataTransfer';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
+import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { completionQuery } from './completionQuery';
 import { identifier, qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { renameViewLimits, tableRenameShowViewBody } from './tableRenameViewDependencies';
+import { portableTransferInteger } from './mysqlTransferPortableTable';
+import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
+import { portableViewSignature } from './mysqlTransferViewSignature';
 
 const mode = { ansiQuotes: false, noBackslashEscapes: false };
 const nameToken = (token: ReturnType<typeof tableDefinitionTokens>[number] | undefined) => token?.kind === 'identifier' || token?.kind === 'word';
 const collationName = /^utf8mb4_[A-Za-z0-9_]{1,240}$/;
-type ViewColumn = { name: string; type: string; collation: string | null; nullable: string };
+type ViewColumn = { name: string; type: string; charset: string | null; collation: string | null; nullable: string };
 type Relation = { kind: 'BASE TABLE' | 'VIEW'; columns: ViewColumn[] };
 type CanonicalHeader = ReturnType<typeof mysqlCanonicalViewHeader>;
 type ViewHeader = Omit<CanonicalHeader, 'account'>;
 type ViewProjection = [name: string, type: number, collation: number, length: number, decimals: number, flags: number][];
 interface ViewDefinition { name: string; body: string; header: ViewHeader; collation: string; definer: string;
-  account: NonNullable<CanonicalHeader['account']>; columns: ViewColumn[]; projection?: ViewProjection; }
-interface ViewPlan extends ViewDefinition { sourceName: string; sql: string; before?: ViewDefinition; currentSql?: string; same?: true; blocked?: string; requires: string[]; }
+  account: NonNullable<CanonicalHeader['account']>; columns: ViewColumn[]; projection?: ViewProjection; explicitCollations?: TableEncodingPair[]; }
+interface ViewPlan extends ViewDefinition { sourceName: string; sql: string; before?: ViewDefinition; currentSql?: string; same?: true; blocked?: string;
+  requires: string[]; crossFamily?: true; }
 type ViewDependency = { source: MysqlDataTransferTableReference; relation: Relation };
 type ViewBinding = ViewDependency & { target?: MysqlDataTransferTableReference };
 export interface TransferViewSource { definitions: ViewDefinition[]; dependencies: ViewDependency[]; }
@@ -37,10 +42,10 @@ async function readRelation(context: StructureTaskContext, database: string, nam
   const kind = objects[0]?.kind;
   if (objects.length !== 1 || !(kind === 'BASE TABLE' || kind === 'VIEW')) throw Error('未找到可读取的依赖对象「' + name + '」');
   const { rows: columns } = await query<ViewColumn>(context, 'SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, COLLATION_NAME AS collation, ' +
-    'IS_NULLABLE AS nullable FROM information_schema.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? ' +
+    'CHARACTER_SET_NAME AS charset, IS_NULLABLE AS nullable FROM information_schema.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? ' +
     'ORDER BY ORDINAL_POSITION LIMIT 1025', values);
   if (!columns.length || columns.length > 1024 || new Set(columns.map(column => column.name)).size !== columns.length) throw Error('对象「' + name + '」的列目录不完整');
-  return { kind, columns: columns.map(({ name, type, collation, nullable }) => ({ name, type, collation, nullable })) };
+  return { kind, columns: columns.map(({ name, type, charset, collation, nullable }) => ({ name, type, charset, collation, nullable })) };
 }
 
 async function readView(context: StructureTaskContext, database: string, name: string, definitionContext: TableDefinitionContext): Promise<ViewDefinition> {
@@ -79,12 +84,13 @@ async function readViewContext(context: StructureTaskContext): Promise<TableDefi
 }
 
 export async function readTransferViews(context: StructureTaskContext, database: string, views: readonly string[], tables: readonly string[],
-  crossVersion = false): Promise<TransferViewSource> {
+  crossVersion = false, crossFamily = false): Promise<TransferViewSource> {
   const definitions: ViewDefinition[] = [], dependencies: ViewDependency[] = [];
   if (!views.length) return { definitions, dependencies: [] };
   const dialect = await readViewContext(context);
   const selected = new Set([...tables, ...views]);
   const related = new Map<string, MysqlDataTransferTableReference>();
+  const explicit = new Map<string, string[]>();
   let bytes = 0;
   const enforceBytes = (value: unknown) => {
     bytes += Buffer.byteLength(JSON.stringify(value));
@@ -94,7 +100,11 @@ export async function readTransferViews(context: StructureTaskContext, database:
     const view = await readView(context, database, name, dialect);
     enforceBytes(view);
     definitions.push(view);
-    const { references } = viewBody(view.body, database, dialect);
+    const { tokens, references } = viewBody(view.body, database, dialect);
+    if (crossFamily) {
+      const collations = [...new Set(explicitCollationTokens(tokens).map(token => token.value))];
+      if (collations.length) explicit.set(name, collations);
+    }
     for (const reference of references) {
       if (reference.database !== database && (!mysqlBackupDatabase.safeParse(reference.database).success || !mysqlBackupTableName.safeParse(reference.table).success))
         throw Error('视图「' + name + '」含不支持配对的库外对象');
@@ -108,8 +118,18 @@ export async function readTransferViews(context: StructureTaskContext, database:
     enforceBytes(dependency);
     dependencies.push(dependency);
   }
+  const catalog = explicit.size ? new Map((await readTableDefaultEncodingCatalog(context)).candidates.map(pair => [pair.collation, pair])) : undefined;
   for (const view of definitions) {
     if (JSON.stringify(view) !== JSON.stringify(await readView(context, database, view.name, dialect))) throw Error('读取期间来源视图已变化');
+    const collations = explicit.get(view.name);
+    if (collations) {
+      view.explicitCollations = collations.map(name => {
+        const pair = catalog?.get(name);
+        if (!pair) throw Error('视图「' + view.name + '」的显式排序规则「' + name + '」无法唯一核对字符集');
+        return pair;
+      });
+      enforceBytes(view.explicitCollations);
+    }
     if (crossVersion) {
       const { body } = relocateView(view, database, database, ref => ref, dialect);
       view.projection = await withViewSettings(context, view.collation, () => prepareViewProjection(context, view, body));
@@ -117,6 +137,10 @@ export async function readTransferViews(context: StructureTaskContext, database:
     }
   }
   return { definitions, dependencies };
+}
+
+function explicitCollationTokens(tokens: ReturnType<typeof tableDefinitionTokens>) {
+  return tokens.flatMap((token, i) => token.kind === 'word' && token.value.toUpperCase() === 'COLLATE' && nameToken(tokens[i + 1]) ? [tokens[i + 1]] : []);
 }
 
 function viewBody(body: string, database: string, context: TableDefinitionContext) {
@@ -131,7 +155,7 @@ function viewBody(body: string, database: string, context: TableDefinitionContex
 
 /** 按解析器报告的库表身份重定位，文字常量、CTE 与已有别名保持原语义。 */
 function relocateView(view: ViewDefinition, source: string, target: string, resolve: (ref: MysqlDataTransferTableReference) => MysqlDataTransferTableReference,
-  context: TableDefinitionContext, normalize = false) {
+  context: TableDefinitionContext, normalize = false, collations?: ReadonlyMap<string, string>) {
   const { tokens, relations, references } = viewBody(view.body, source, context);
   const bindings = relations.map(relation => ({ relation, destination: resolve(relation), name: relation.alias ?? relation.table }));
   const edits = bindings.map(({ relation, destination, name }) => {
@@ -144,6 +168,12 @@ function relocateView(view: ViewDefinition, source: string, target: string, reso
       sql: qualified(destination.database, destination.table) + (renamed ? ' ' + identifier(name) : '') };
   });
   const relationStarts = new Set(relations.map(relation => relation.start));
+  // 只改写 COLLATE 子句的名称，不触碰字符串、字段名或正文中同名对象。
+  if (collations) for (const token of explicitCollationTokens(tokens)) {
+    const targetCollation = collations.get(token.value);
+    if (!targetCollation) throw Error('视图「' + view.name + '」缺少已核对的显式排序规则');
+    if (targetCollation !== token.value) edits.push({ start: token.start, end: token.end, sql: targetCollation });
+  }
   for (const [i, token] of tokens.entries()) {
     if (relationStarts.has(i) || !nameToken(token) || tokens[i + 1]?.kind !== 'symbol' || tokens[i + 1].value !== '.' ||
         !nameToken(tokens[i + 2]) || tokens[i + 3]?.kind !== 'symbol' || tokens[i + 3].value !== '.') continue;
@@ -166,14 +196,38 @@ function relocateView(view: ViewDefinition, source: string, target: string, reso
 }
 
 /** MySQL 可省略无歧义列的库前缀；仍在关系标识中保留完整库表身份。 */
-function viewSignature(view: ViewDefinition, database: string, context: TableDefinitionContext) {
+function viewSignature(view: ViewDefinition, database: string, context: TableDefinitionContext, crossFamily = false) {
   const canonical = relocateView(view, database, database, ref => ref, context, true).body;
-  return JSON.stringify(tableDefinitionTokens(canonical, { ...context, mode }).map(token => [token.kind, token.value]));
+  const tokens = tableDefinitionTokens(canonical, { ...context, mode });
+  return crossFamily ? portableViewSignature(tokens) : JSON.stringify(tokens.map(token => [token.kind, token.value]));
 }
 
-function sameView(left: ViewDefinition, right: ViewDefinition, database: string, context: TableDefinitionContext): boolean {
-  return JSON.stringify([left.header, left.columns, left.collation, left.definer]) === JSON.stringify([right.header, right.columns, right.collation, right.definer]) &&
-    viewSignature(left, database, context) === viewSignature(right, database, context);
+function columnEncoding(column: ViewColumn): TableEncodingPair | undefined {
+  if (column.charset === null && column.collation === null) return;
+  return validateTableEncodingPair({ charset: column.charset ?? '', collation: column.collation ?? '' });
+}
+
+/** 视图保存的连接规则、输出和已有依赖都参与目标排序规则选择。 */
+export function transferViewEncodings(source: TransferViewSource): TableEncodingPair[] {
+  const output = source.definitions.flatMap(view => [{ charset: 'utf8mb4', collation: view.collation }, ...view.explicitCollations ?? []]);
+  for (const column of [...source.definitions.flatMap(view => view.columns), ...source.dependencies.flatMap(item => item.relation.columns)]) {
+    const pair = columnEncoding(column);
+    if (pair) output.push(pair);
+  }
+  return output;
+}
+
+function viewColumnsMatch(left: ViewColumn[], right: ViewColumn[], crossFamily: boolean): boolean {
+  const normalized = (columns: ViewColumn[]) => columns.map(column => ({
+    ...column, type: portableTransferInteger(column.type) ?? column.type,
+  }));
+  return JSON.stringify(crossFamily ? normalized(left) : left) === JSON.stringify(crossFamily ? normalized(right) : right);
+}
+
+function sameView(left: ViewDefinition, right: ViewDefinition, database: string, context: TableDefinitionContext, crossFamily = false): boolean {
+  return JSON.stringify([left.header, left.collation, left.definer]) === JSON.stringify([right.header, right.collation, right.definer]) &&
+    viewColumnsMatch(left.columns, right.columns, crossFamily) &&
+    viewSignature(left, database, context, crossFamily) === viewSignature(right, database, context, crossFamily);
 }
 
 function transferViewSql(database: string, view: ViewDefinition, alter: boolean): string {
@@ -187,17 +241,25 @@ function transferViewSql(database: string, view: ViewDefinition, alter: boolean)
 
 /** 所有已存在依赖在任何 DDL 前核对；本批依赖先建表，再按视图引用拓扑顺序创建。 */
 export async function planTransferViews(context: StructureTaskContext, sourceDb: string, target: MysqlDataTransferEndpoint,
-  source: TransferViewSource, names: ReadonlyMap<string, string>, synchronize: boolean, mappings: readonly MysqlDataTransferViewMapping[] = []):
+  source: TransferViewSource, names: ReadonlyMap<string, string>, synchronize: boolean, mappings: readonly MysqlDataTransferViewMapping[] = [],
+  targetCollations?: ReadonlyMap<string, string>):
   Promise<{ views: ViewPlan[]; dependencies: ViewBinding[] }> {
   if (!source.definitions.length) return { views: [], dependencies: [] };
   const explicit = new Map(mappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
+  const mapCollation = (pair: TableEncodingPair) => targetCollations?.get(pair.charset + '/' + pair.collation) ?? pair.collation;
+  const mapColumns = (columns: ViewColumn[]) => columns.map(column => {
+    const pair = columnEncoding(column);
+    return pair ? { ...column, collation: mapCollation(pair) } : column;
+  });
+  const crossFamily = targetCollations !== undefined;
   const occupied = new Set([...names.values()].map(name => name.toLowerCase()));
   const dependencies = source.dependencies.map((dependency): ViewBinding => {
     const ref = dependency.source;
     const binding = ref.database === sourceDb ? { database: target.database, table: ref.table } : explicit.get(mysqlDataTransferTableKey(ref));
     if (binding && binding.database.toLowerCase() === target.database.toLowerCase() && occupied.has(binding.table.toLowerCase()))
       throw Error('已有视图依赖不能映射到本批选中的目标表或视图');
-    return { ...dependency, ...(binding ? { target: binding } : {}) };
+    const relation = crossFamily ? { ...dependency.relation, columns: mapColumns(dependency.relation.columns) } : dependency.relation;
+    return { ...dependency, relation, ...(binding ? { target: binding } : {}) };
   });
   if (dependencies.some(dependency => !dependency.target)) return { views: [], dependencies };
   const existing = new Map(dependencies.map(dependency => [mysqlDataTransferTableKey(dependency.source), dependency.target!]));
@@ -214,13 +276,17 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
   const account = accounts[0];
   if (accounts.length !== 1 || account.charset !== 'utf8mb4' || !collationName.test(account.collation) || typeof account.account !== 'string' || !account.account)
     throw Error('无法确认目标视图的账号或连接编码');
-  for (const dependency of dependencies) await assertViewBinding(context, target.database, dependency);
-  for (const collation of new Set(source.definitions.map(view => view.collation))) {
+  for (const dependency of dependencies) await assertViewBinding(context, target.database, dependency, crossFamily);
+  // 跨系列规则已由同一结构会话的完整目录核对，含 MariaDB 多字符集规则的完整名称。
+  for (const collation of new Set(crossFamily ? [] : source.definitions.map(view => view.collation))) {
     const { rows } = await query<{ charset: string }>(context,
       'SELECT CHARACTER_SET_NAME AS charset FROM information_schema.COLLATIONS WHERE BINARY COLLATION_NAME = BINARY ? LIMIT 2', [collation]);
     if (rows.length !== 1 || rows[0].charset !== 'utf8mb4') throw Error('目标实例不支持来源视图的排序规则');
   }
-  const pending = new Map(source.definitions.map(view => [view.name, { view, ...relocateView(view, sourceDb, target.database, resolve, viewContext) }]));
+  const pending = new Map(source.definitions.map(view => {
+    const collations = crossFamily ? new Map(view.explicitCollations?.map(pair => [pair.collation, mapCollation(pair)])) : undefined;
+    return [view.name, { view, ...relocateView(view, sourceDb, target.database, resolve, viewContext, false, collations) }];
+  }));
   const result: ViewPlan[] = [];
   while (pending.size) {
     const ready = [...pending.values()].filter(view => view.references.every(ref => ref.database !== sourceDb || !pending.has(ref.table)));
@@ -228,14 +294,16 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
     for (const { view, body, references } of ready) {
       const name = names.get(view.name)!;
       const before = synchronize ? await readView(context, target.database, name, viewContext) : undefined;
-      const expected = { ...view, name, body, definer: before?.definer ?? account.account, account: before?.account ?? view.account };
-      const keepsOutput = !before || JSON.stringify(expected.columns.slice(0, before.columns.length)) === JSON.stringify(before.columns);
+      const expected = { ...view, name, body, definer: before?.definer ?? account.account, account: before?.account ?? view.account,
+        ...(crossFamily ? { crossFamily: true as const, collation: mapCollation({ charset: 'utf8mb4', collation: view.collation }),
+          columns: mapColumns(view.columns) } : {}) };
+      const keepsOutput = !before || viewColumnsMatch(expected.columns.slice(0, before.columns.length), before.columns, crossFamily);
       const comparison: Pick<ViewPlan, 'before' | 'currentSql' | 'same' | 'blocked'> = before ? { before, currentSql: transferViewSql(target.database, before, true),
-        ...(keepsOutput ? sameView(before, expected, target.database, viewContext) ? { same: true as const } : {} :
+        ...(keepsOutput ? sameView(before, expected, target.database, viewContext, crossFamily) ? { same: true as const } : {} :
           { blocked: '所选变更会删除、调整或改型已有输出列，可能使依赖对象失效。' }) } : {};
       // 批内依赖要等目标建好或更新后才能编译。其余视图在预览时即可核对。
       if (view.projection && !comparison.blocked && !comparison.same && !references.some(ref => ref.database === sourceDb && names.has(ref.table)))
-        await withViewSettings(context, view.collation, () => assertViewProjection(context, expected));
+        await withViewSettings(context, expected.collation, () => assertViewProjection(context, expected));
       result.push({ ...expected, ...comparison, sourceName: view.name, sql: transferViewSql(target.database, expected, synchronize),
         requires: references.map(mysqlDataTransferTableKey).filter(key => existing.has(key)) });
       pending.delete(view.name);
@@ -244,29 +312,29 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
   return { views: result, dependencies };
 }
 
-async function assertViewBinding(context: StructureTaskContext, database: string, { target, relation }: ViewBinding): Promise<void> {
+async function assertViewBinding(context: StructureTaskContext, database: string, { target, relation }: ViewBinding, crossFamily: boolean): Promise<void> {
   if (!target) throw Error('请先配对全部库外视图依赖');
   const actual = await readRelation(context, target.database, target.table);
-  if (JSON.stringify(actual) !== JSON.stringify(relation)) {
+  if (actual.kind !== relation.kind || !viewColumnsMatch(actual.columns, relation.columns, crossFamily)) {
     const name = target.database === database ? target.table : target.database + '.' + target.table;
     throw Error('目标视图依赖「' + name + '」的类型或字段与来源不一致');
   }
 }
 
 /** 关闭结果转码后再读取字段包，比较原始排序规则而非客户端接收字符集的排序规则。 */
-async function prepareViewProjection(context: StructureTaskContext, view: ViewDefinition, body = view.body): Promise<ViewProjection> {
+async function prepareViewProjection(context: StructureTaskContext, view: ViewDefinition, body = view.body, count = view.columns.length): Promise<ViewProjection> {
   const { rows } = await structureTaskQuery<{ charset: string | null }[]>(context, 'SELECT @@SESSION.character_set_results AS charset');
   const charset = rows[0]?.charset;
   if (rows.length !== 1 || charset !== null && (typeof charset !== 'string' || !/^[A-Za-z0-9_]+$/.test(charset)))
     throw Error('无法核对视图编译会话的结果字符集');
-  if (charset === null) return compileViewProjection(context, view, body);
+  if (charset === null) return compileViewProjection(context, count, body);
   await structureTaskQuery(context, 'SET SESSION character_set_results = NULL');
-  try { return await compileViewProjection(context, view, body); }
+  try { return await compileViewProjection(context, count, body); }
   finally { await structureTaskQuery(context, "SET SESSION character_set_results = '" + charset + "'"); }
 }
 
 /** mysql2 返回 COM_STMT_PREPARE 的字段包。这里只编译 SELECT，随后释放语句。 */
-function compileViewProjection(context: StructureTaskContext, view: ViewDefinition, body: string): Promise<ViewProjection> {
+function compileViewProjection(context: StructureTaskContext, count: number, body: string): Promise<ViewProjection> {
   context.checkCancelled();
   const { connection, signal, broken } = context.managed;
   if (broken || signal?.aborted) throw Error('视图编译连接已关闭');
@@ -298,7 +366,7 @@ function compileViewProjection(context: StructureTaskContext, view: ViewDefiniti
           const { columns, parameters } = statement as typeof statement & { columns?: FieldPacket[]; parameters?: unknown[] };
           connection.unprepare(sql);
           const mask = 1 | 32 | 64 | 128; // NOT_NULL、UNSIGNED、ZEROFILL、BINARY
-          if (!Array.isArray(columns) || columns.length !== view.columns.length || !Array.isArray(parameters) || parameters.length)
+          if (!Array.isArray(columns) || columns.length !== count || !Array.isArray(parameters) || parameters.length)
             throw Error('视图编译的列或参数目录不完整');
           const projection = columns.map(({ name, columnType, characterSet, columnLength, decimals, flags }): ViewProjection[number] => {
             if (typeof name !== 'string' || typeof columnType !== 'number' || typeof characterSet !== 'number' ||
@@ -314,11 +382,34 @@ function compileViewProjection(context: StructureTaskContext, view: ViewDefiniti
   });
 }
 
-async function assertViewProjection(context: StructureTaskContext, view: ViewDefinition): Promise<void> {
+/** 整数显示宽度和排序规则编号是引擎元数据。目标规则的编号通过原生编译读取。 */
+async function portableViewProjectionMatches(context: StructureTaskContext, view: ViewDefinition, actual: ViewProjection): Promise<boolean> {
+  const encodings = view.columns.map(columnEncoding);
+  const pairs = new Map(encodings.flatMap(pair => pair ? [[pair.charset + '/' + pair.collation, pair] as const] : []));
+  const ids = new Map<string, number>();
+  if (pairs.size) {
+    const entries = [...pairs];
+    const sql = 'SELECT ' + entries.map(([, pair], i) => "CONVERT('' USING " + pair.charset + ') COLLATE ' + pair.collation + ' AS c' + i).join(', ');
+    const observed = await prepareViewProjection(context, view, sql, entries.length);
+    for (const [i, [key]] of entries.entries()) ids.set(key, observed[i][2]);
+  }
+  const integer = new Set([1, 2, 3, 8, 9]); // TINY、SHORT、LONG、LONGLONG、INT24
+  const mask = 1 | 32 | 64; // NULL、无符号与零填充仍须一致，BINARY 位可随文本规则变化。
+  return view.projection!.every(([name, type, collation, length, scale, flags], i) => {
+    const [targetName, targetType, targetCollation, targetLength, targetScale, targetFlags] = actual[i];
+    const pair = encodings[i];
+    const expectedCollation = pair ? ids.get(pair.charset + '/' + pair.collation) : collation;
+    return name === targetName && type === targetType && expectedCollation === targetCollation && scale === targetScale &&
+      (integer.has(type) || length === targetLength) && (flags & mask) === (targetFlags & mask);
+  });
+}
+
+async function assertViewProjection(context: StructureTaskContext, view: ViewDefinition & { crossFamily?: true }): Promise<void> {
   let actual: ViewProjection;
   try { actual = await prepareViewProjection(context, view); }
   catch (cause) { context.checkCancelled(); throw new ViewProjectionError('目标服务器无法编译视图「' + view.name + '」的查询', { cause }); }
-  if (JSON.stringify(actual) !== JSON.stringify(view.projection)) throw new ViewProjectionError('视图「' + view.name + '」的编译输出与来源不一致');
+  const matches = view.crossFamily ? await portableViewProjectionMatches(context, view, actual) : JSON.stringify(actual) === JSON.stringify(view.projection);
+  if (!matches) throw new ViewProjectionError('视图「' + view.name + '」的编译输出与来源不一致');
 }
 
 /** 按原视图的编码解析规范正文，预检与 DDL 使用相同的词法模式。 */
@@ -345,12 +436,13 @@ export async function writeTransferView(context: StructureTaskContext, target: M
     if (view.before && JSON.stringify(view.before) !== JSON.stringify(await readView(context, target.database, view.name, definition)))
       throw Error('目标视图「' + view.name + '」已变化，请重新比较');
     for (const dependency of dependencies) if (view.requires.includes(mysqlDataTransferTableKey(dependency.source)))
-      await assertViewBinding(context, target.database, dependency);
+      await assertViewBinding(context, target.database, dependency, !!view.crossFamily);
     if (view.projection) await assertViewProjection(context, view);
     const { rows } = await structureTaskQuery<ResultSetHeader>(context, view.sql, submitting);
     returned();
     if (rows.warningStatus !== 0) throw Error('目标视图 DDL 返回警告');
     const actual = await readView(context, target.database, view.name, definition);
-    if (!sameView(actual, view, target.database, definition)) throw Error('目标视图回读与预览不一致');
+    if (!sameView(actual, view, target.database, definition, !!view.crossFamily))
+      throw new ViewProjectionError('视图「' + view.name + '」的定义或输出回读与预览不一致');
   });
 }

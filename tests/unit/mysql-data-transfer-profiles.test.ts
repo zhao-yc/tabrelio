@@ -88,7 +88,7 @@ it('IPC 和存储拒绝凭据、运行状态、同端配置和重复表名', () 
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...configuration, target: configuration.source, taskId: 'test' })).toThrow();
 });
 
-it('允许保存和载入跨系列的普通表方案，拒绝跨系列视图或触发器', () => {
+it('允许保存和载入跨系列的普通表和视图方案，拒绝跨系列触发器', () => {
   store.saveConnection({ ...target, dialect: 'mariadb' });
   const [selected] = store.mutateMysqlDataTransferProfiles(add);
   expect(store.readMysqlDataTransferProfile({ selected })).toEqual(configuration);
@@ -104,7 +104,10 @@ it('允许保存和载入跨系列的普通表方案，拒绝跨系列视图或�
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...schema, taskId: 'test',
     collationMappings: [{ ...mapping, targetCollation: 'bad name' }] })).toThrow();
   expect(() => store.mutateMysqlDataTransferProfiles({ ...add, profile: { name: '跨系列触发器',
-    configuration: { ...schema, includeTriggers: true } } })).toThrow('视图和触发器须使用同系列');
+    configuration: { ...schema, includeTriggers: true } } })).toThrow('触发器须使用同系列');
+  const view = { ...mapped, tables: [], views: ['待办事项'] };
+  const viewSaved = store.mutateMysqlDataTransferProfiles({ ...add, profile: { name: '跨系列视图', configuration: view } });
+  expect(store.readMysqlDataTransferProfile({ selected: viewSaved.find(item => item.name === '跨系列视图')! })).toEqual(view);
 });
 
 it('现有表方案保存字段映射和明确跳过项，拒绝重复目标、全跳过或非现有表的映射', () => {

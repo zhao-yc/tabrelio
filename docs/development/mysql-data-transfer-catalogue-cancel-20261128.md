@@ -30,6 +30,10 @@ macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张�
 
 同系列不同主次版本之间也可迁移视图。服务端先编译查询并返回输出列元数据，应用核对类型、精度和编码。依赖已存在时可在预览中核对，依赖同批新建对象时会在对应视图发送前核对。编译阶段不执行查询正文。[MySQL 预处理协议](https://dev.mysql.com/doc/c-api/8.4/en/c-api-prepared-statement-interface-usage.html)
 
+MySQL 与 MariaDB 之间也可创建兼容的视图。排序规则映射覆盖视图保存的连接规则、输出列及正文的显式 `COLLATE`，同批对象和已有依赖沿用同一映射。应用按目标服务器的排序规则编号核对编译输出，比较时忽略整数显示宽度和可确认的冗余括号，并保留有意义的表达式分组。
+
+macOS 源码客户端在 MySQL 8.4.11 与 MariaDB 11.4.13、MySQL 8.0.46 与 MariaDB 10.11.19 上各通过双向实库用例，覆盖两级视图及基表改名、异名库外依赖、显式排序规则映射以及目标业务查询。见 `mysql-transfer-cross-family-native.spec.ts`。
+
 macOS 源码客户端完成 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 的双向实库验证，包括多级视图重命名、跨库依赖变化、同步复核及定义者保留。向 MariaDB 10.11 迁移引用新函数 `JSON_SCHEMA_VALID` 的视图时，现有依赖上的预览在建视图前拦截。[MariaDB JSON_SCHEMA_VALID](https://mariadb.com/docs/server/reference/sql-functions/special-functions/json-functions/json_schema_valid)
 
 macOS 源码 Electron 使用 MySQL 8.4 和 MariaDB 11.4 验证跨库传输基表及两级视图、目标改名、同名抢占、已有依赖变动、视图定义者和 `CHECK OPTION` 执行。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包尚待验收。
@@ -140,7 +144,7 @@ macOS 源码客户端在 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 
 
 ### MySQL 与 MariaDB 之间写入现有表
 
-可在 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的受支持版本之间向已有 InnoDB 表追加、整表或按条件替换、按键合并、仅更新或仅补入。可保存传输方案，沿用表和字段映射以及源端筛选。迁移触发器和同步视图仍要求两端属于同一系列。
+可在 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的受支持版本之间向已有 InnoDB 表追加、整表或按条件替换、按键合并、仅更新或仅补入。可保存传输方案，沿用表和字段映射以及源端筛选。
 
 字段映射要求兼容的数据类型、精度、符号及字符集。整数允许显示宽度不同，支持同字符集的 ASCII 或 utf8mb4 文本。目标继续使用自己的排序规则、默认值和约束。两端使用各自的严格 SQL 模式，CHAR 填充设置须一致。JSON、ZEROFILL、带旧式修饰的浮点字段以及未经支持的字符集在预览时拦截。可在映射中跳过这些源字段，目标未映射字段仍须满足原有的省略规则。
 

@@ -83,10 +83,10 @@ export const mysqlDataTransferConfigurationSchema = z.object({
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
     if (input.content === 'syncViews' && (input.tables.length || !input.views?.length || input.tableNames))
       context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });
-    if (input.collationMappings && (isMysqlDataTransferExistingTableMode(input.content) || input.content === 'syncViews' ||
-        !input.tables.length || input.views?.length || input.includeTriggers ||
+    if (input.collationMappings && (isMysqlDataTransferExistingTableMode(input.content) ||
+        !objects.length || input.includeTriggers ||
         new Set(input.collationMappings.map(item => item.charset + '/' + item.sourceCollation)).size !== input.collationMappings.length))
-      context.addIssue({ code: 'custom', path: ['collationMappings'], message: '排序规则映射只用于跨系列建表，每个源规则只能设置一次。' });
+      context.addIssue({ code: 'custom', path: ['collationMappings'], message: '排序规则映射只用于跨系列建表或迁移视图，每个源规则只能设置一次。' });
     if (input.mappings?.some(mapping => mapping.matchKey) && !isMysqlDataTransferPrimaryMode(input.content))
       context.addIssue({ code: 'custom', path: ['mappings'], message: '匹配键只用于按键合并、更新或补入。' });
     if (input.sourceFilters && (input.content === 'schema' || input.content === 'syncViews' ||
@@ -131,7 +131,7 @@ export const mysqlDataTransferReleaseSchema = z.object({ previewId: z.uuid() }).
 export type MysqlDataTransferEndpoint = z.infer<typeof mysqlDataTransferEndpointSchema>;
 export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferConfigurationSchema>;
 export function allowsMysqlCrossFamilyTransfer(config: MysqlDataTransferConfiguration): boolean {
-  return config.content !== 'syncViews' && !config.views?.length && !config.includeTriggers;
+  return !config.includeTriggers;
 }
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
 export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views'> & { synchronizeViews?: true };

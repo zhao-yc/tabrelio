@@ -31,6 +31,7 @@ import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
 import { portableTransferColumn, portableTransferExpression, portableTransferIndexes,
   portableTransferInteger, portableTransferType } from './mysqlTransferPortableTable';
 import { planTransferCollations, projectTransferCollations, projectTransferParentCollations, transferEncodingKey } from './mysqlDataTransferCollations';
+import { transferViewEncodings, type TransferViewSource } from './mysqlDataTransferViews';
 
 interface TransferForeignKey {
   name: string; parent: MysqlDataTransferTableReference; sourceParent?: MysqlDataTransferTableReference;
@@ -63,7 +64,7 @@ const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const floatingType = (type: string) => type === 'FLOAT' || type === 'DOUBLE';
 const floatingBytes = 8;
 export const mysqlDataTransferServerSeries = (version: string) => version.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+(?=\.)/)?.[0];
-export const crossFamilyTransferStructureError = 'MySQL 与 MariaDB 之间可迁移普通 InnoDB 表，视图和触发器须使用同系列连接';
+export const crossFamilyTransferStructureError = 'MySQL 与 MariaDB 之间可迁移普通 InnoDB 表和视图，触发器须使用同系列连接';
 
 /** 两端保留自己的严格模式。CHAR 的读取填充必须相同，避免对同一值生成不同的回读摘要。 */
 export function compatibleMysqlTransferModes(source: string, target: string, crossFamily: boolean): boolean {
@@ -383,7 +384,8 @@ export function orderTransferTables(tables: TransferTable[], database: string): 
 
 /** 对目标的建表能力做预检。跨版本新表固定实际编码，并按目标版本核对父键。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
-  source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSession?: { dialect: string; version: string; mode: string } },
+  source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSource: TransferViewSource;
+    viewSession?: { dialect: string; version: string; mode: string } },
   operation: 'create' | 'writeExisting' | 'syncViews', sourceDatabase?: string, viewNames: string[] = [],
   deferred: ReadonlyMap<string, ReadonlySet<string>> = new Map(), collationMappings: readonly MysqlDataTransferCollationMapping[] = []) {
   const existing = operation !== 'create';
@@ -395,8 +397,8 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   const targetSeries = mysqlDataTransferServerSeries(version) ?? '';
   const sourceSessions = [...source.definitions, ...source.viewSession ? [source.viewSession] : []];
   const crossFamily = sourceSessions.some(object => object.dialect !== dialect);
-  if (crossFamily && (source.viewSession || viewNames.length)) throw Error(crossFamilyTransferStructureError);
-  if (collationMappings.length && (!crossFamily || existing)) throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的新建表');
+  const crossStructure = crossFamily && operation !== 'writeExisting';
+  if (collationMappings.length && !crossStructure) throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的新建表或视图迁移');
   const targetMode = facts?.mode;
   if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof targetMode !== 'string' ||
       !strictTransferMode(targetMode) || !supportedTransferServer(dialect, version) || sourceSessions.some(object =>
@@ -423,6 +425,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   let destinations = tables;
   let sourceParents = source.parents;
   let collationChoices: ReturnType<typeof planTransferCollations>['choices'] | undefined;
+  let viewCollations: ReadonlyMap<string, string> | undefined;
   let encodingStamp: string | undefined;
   const storageSettings = existing || !tables.length ? undefined : await readInnoDbStorageSettings(context);
   if (!existing) {
@@ -431,39 +434,40 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     [endpoint.database, ...names])).rows;
     if (occupied.length) throw Error('目标库已有同名表或视图：' + String(occupied[0].name));
   }
+  if (crossStructure) {
+    const ddlModes = ['ANSI_QUOTES', 'NO_BACKSLASH_ESCAPES', 'PIPES_AS_CONCAT', 'HIGH_NOT_PRECEDENCE', 'NO_UNSIGNED_SUBTRACTION', 'IGNORE_SPACE'];
+    const targetFlags = new Set(targetMode.split(','));
+    const incompatible = sourceSessions.some(session => {
+      const flags = new Set(session.mode.split(','));
+      return ddlModes.some(mode => flags.has(mode) !== targetFlags.has(mode));
+    });
+    if (incompatible)
+      throw Error('两端的 SQL 模式对建表或视图语句的解析规则不同，未发送变更');
+    for (const table of tables) {
+      const definition = table.portableDefinition;
+      if (!definition || 'reason' in definition)
+        throw Error('表「' + table.name + '」' + (definition && 'reason' in definition ? '的' + definition.reason : '缺少可核对的跨系列定义'));
+    }
+  }
+  if (crossStructure || !existing && tables.length && crossVersion) {
+    const catalog = await readTableDefaultEncodingCatalog(context);
+    const supportedEncodings = new Set(catalog.candidates.map(transferEncodingKey));
+    if (crossStructure) {
+      const plan = planTransferCollations(tables, catalog.candidates, collationMappings, transferViewEncodings(source.viewSource));
+      collationChoices = plan.choices;
+      if (plan.pending) return { collationSelectionRequired: true as const, collationChoices, version };
+      destinations = tables.map(table => projectTransferCollations(table, plan.selected));
+      if (plan.selected.size) sourceParents = projectTransferParentCollations(source.parents, plan.selected);
+      if (source.viewSession) viewCollations = plan.selected;
+    }
+    for (const table of destinations) {
+      if (!table.requiredEncodings?.length) throw Error('无法核对跨版本建表所需的来源编码');
+      const missing = table.requiredEncodings.find(pair => !supportedEncodings.has(transferEncodingKey(pair)));
+      if (missing) throw Error('目标服务器不支持表「' + table.name + '」的字符集或排序规则 ' + missing.collation);
+    }
+    encodingStamp = catalog.digest;
+  }
   if (!existing && tables.length) {
-    if (crossFamily) {
-      const ddlModes = ['ANSI_QUOTES', 'NO_BACKSLASH_ESCAPES', 'PIPES_AS_CONCAT', 'HIGH_NOT_PRECEDENCE', 'NO_UNSIGNED_SUBTRACTION', 'IGNORE_SPACE'];
-      const targetFlags = new Set(targetMode.split(','));
-      const incompatible = source.definitions.some(table => {
-        const flags = new Set(table.mode.split(','));
-        return ddlModes.some(mode => flags.has(mode) !== targetFlags.has(mode));
-      });
-      if (incompatible)
-        throw Error('两端的 SQL 模式对建表语句的解析规则不同，未发送建表');
-      for (const table of tables) {
-        const definition = table.portableDefinition;
-        if (!definition || 'reason' in definition)
-          throw Error('表「' + table.name + '」' + (definition && 'reason' in definition ? '的' + definition.reason : '缺少可核对的跨系列定义'));
-      }
-    }
-    if (crossVersion) {
-      const catalog = await readTableDefaultEncodingCatalog(context);
-      const supportedEncodings = new Set(catalog.candidates.map(transferEncodingKey));
-      if (crossFamily) {
-        const plan = planTransferCollations(tables, catalog.candidates, collationMappings);
-        collationChoices = plan.choices;
-        if (plan.pending) return { collationSelectionRequired: true as const, collationChoices, version };
-        destinations = tables.map(table => projectTransferCollations(table, plan.selected));
-        if (plan.selected.size) sourceParents = projectTransferParentCollations(source.parents, plan.selected);
-      }
-      for (const table of destinations) {
-        if (!table.requiredEncodings?.length) throw Error('无法核对跨版本建表所需的来源编码');
-        const missing = table.requiredEncodings.find(pair => !supportedEncodings.has(transferEncodingKey(pair)));
-        if (missing) throw Error('目标服务器不支持表「' + table.name + '」的字符集或排序规则 ' + missing.collation);
-      }
-      encodingStamp = catalog.digest;
-    }
     if (!storageSettings) throw Error('无法确认目标库的 InnoDB 存储设置');
     for (const table of tables) {
       if (!table.storage) throw Error('无法确认表「' + table.name + '」的来源行格式');
@@ -545,7 +549,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     }
   }
   return { stamp: digest([facts, schemas[0], dialect, version, parents, storageSettings, encodingStamp, collationMappings]),
-    version, parents, sourceParents, collationChoices, tables: destinations };
+    version, parents, sourceParents, collationChoices, viewCollations, tables: destinations };
 }
 
 /** 较早的 JSON_TABLE 遇到 JSON null 会报错。必须先核对两端，避免到目标建表后才发现。 */

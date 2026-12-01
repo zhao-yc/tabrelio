@@ -71,7 +71,7 @@ describe('MySQL／MariaDB 数据传输源表选择', () => {
   });
 });
 
-it('在补建表窗口选择目标排序规则，映射变更须重新预览', async () => {
+it.each(['schema', 'syncViews'] as const)('%s 窗口选择目标排序规则，映射变更须重新预览', async content => {
   const source = { connectionId: 'source', database: 'source_db' };
   const target = { connectionId: 'target', database: 'target_db' };
   const choices = [{ charset: 'utf8mb4', sources: [{ collation: 'utf8mb4_0900_ai_ci', required: true }],
@@ -79,29 +79,35 @@ it('在补建表窗口选择目标排序规则，映射变更须重新预览', a
   const mapping = { charset: 'utf8mb4', sourceCollation: 'utf8mb4_0900_ai_ci', targetCollation: 'utf8mb4_unicode_ci' };
   const base = { previewId: '00000000-0000-4000-8000-000000000002', sourceVersion: '8.4.11', targetVersion: '11.4.13',
     tables: [], reusedParents: [], foreignKeyStatements: [], verifyForeignKeysBeforeCommit: false, collationChoices: choices };
+  const sync = content === 'syncViews';
+  const selection = sync ? { source, target, tables: [], views: ['orders'], synchronizeViews: true as const } : { source, target, tables: ['orders'] };
+  const previewLabel = sync ? text.compareViews : text.preview, applyLabel = sync ? text.applyViews : text.apply;
   invoke.mockImplementation(async (command, input) => {
     if (command !== 'mysql.dataTransfer.preview') return;
-    return input.collationMappings ? { ...base, collationMappings: input.collationMappings, tables: [{ name: 'orders', sql: 'CREATE TABLE orders (id INT)' }] } :
+    const sql = sync ? 'ALTER VIEW orders AS SELECT id FROM catalog' : 'CREATE TABLE orders (id INT)';
+    return input.collationMappings ? { ...base, collationMappings: input.collationMappings, tables: [{ name: 'orders', sql }] } :
       { ...base, collationSelectionRequired: true };
   });
   const host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host as unknown as Element);
-  await act(async () => root!.render(<MysqlDataTransferDialog connections={connections} initialStructure={{ source, target, tables: ['orders'] }}
+  await act(async () => root!.render(<MysqlDataTransferDialog connections={connections} initialStructure={selection}
     onClose={vi.fn()} onRefresh={vi.fn()} />));
-  await click(text.preview);
+  await click(previewLabel);
   expect(document.body.textContent).toContain(text.collationMappingMissing);
-  expect(button(text.apply).disabled).toBe(true);
+  expect(button(applyLabel).disabled).toBe(true);
   const label = text.collationChoice(mapping.charset, mapping.sourceCollation);
   const choose = () => document.querySelectorAll('select').find(node => node.getAttribute('aria-label') === label)!;
   const select = choose();
   select.value = mapping.targetCollation;
   await act(async () => select.dispatchEvent(new MemoryEvent('change')));
   expect(document.body.textContent).not.toContain(text.collationMappingMissing);
-  await click(text.preview);
-  expect(invoke).toHaveBeenLastCalledWith('mysql.dataTransfer.preview', expect.objectContaining({ source, target, tables: ['orders'], collationMappings: [mapping] }));
-  expect(document.body.textContent).toContain(text.collationMappingAcknowledge);
+  await click(previewLabel);
+  expect(invoke).toHaveBeenLastCalledWith('mysql.dataTransfer.preview', expect.objectContaining({
+    source, target, content, tables: selection.tables, ...(selection.views ? { views: selection.views } : {}), collationMappings: [mapping],
+  }));
+  expect(document.body.textContent).toContain(sync ? text.collationViewAcknowledge : text.collationMappingAcknowledge);
   const updated = choose();
   updated.value = 'utf8mb4_bin';
   await act(async () => updated.dispatchEvent(new MemoryEvent('change')));
   expect(invoke).toHaveBeenLastCalledWith('mysql.dataTransfer.release', { previewId: base.previewId });
-  expect(button(text.apply).disabled).toBe(true);
+  expect(button(applyLabel).disabled).toBe(true);
 });

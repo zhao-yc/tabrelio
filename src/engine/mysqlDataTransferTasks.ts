@@ -96,9 +96,9 @@ export class MysqlDataTransferTasks {
         const viewNames = (request.views ?? []).map(name => names.get(name)!);
         const destination = await transferDestination(target, request.target, order.definitions, source,
           write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', request.source.database, viewNames, order.deferred, request.collationMappings);
-        if (destination.collationSelectionRequired) return { pendingCollations: destination, sourceVersion: source.definitions[0].version };
+        if (destination.collationSelectionRequired) return { pendingCollations: destination, sourceVersion: source.definitions[0]?.version ?? source.viewSession!.version };
         const { views, dependencies: viewDependencies } = await planTransferViews(target, request.source.database, request.target,
-          source.viewSource, names, viewSync, request.viewMappings);
+          source.viewSource, names, viewSync, request.viewMappings, destination.viewCollations);
         const destinations = destination.tables;
         const triggerBlocked = source.triggers.dependencies.some(item => !item.target);
         const triggerDestination = request.includeTriggers && !triggerBlocked ? await preflightTransferTriggers(target, request.target, destinations, source.triggers) : undefined;
@@ -227,7 +227,7 @@ export class MysqlDataTransferTasks {
       await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
       await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
-      const viewSource = await readTransferViews(context, request.source.database, request.views ?? [], request.tables, crossVersion);
+      const viewSource = await readTransferViews(context, request.source.database, request.views ?? [], request.tables, crossVersion, crossFamily);
       const viewSession = viewSource.definitions.length ? {
         dialect: context.managed.status.dialect, version: context.managed.status.version,
         mode: (await structureTaskQuery<{ mode: string }[]>(context, 'SELECT @@SESSION.sql_mode AS mode')).rows[0]?.mode,
@@ -346,7 +346,7 @@ export class MysqlDataTransferTasks {
         if (destination.collationSelectionRequired || plan.destinations[0]?.portableSql && JSON.stringify(destination.tables) !== JSON.stringify(plan.destinations))
           throw Error('目标排序规则映射或建表定义已变化，请重新预览');
         const { views, dependencies: viewDependencies } = await planTransferViews(context, request.source.database, target,
-          source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings);
+          source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings, destination.viewCollations);
         if (JSON.stringify(views) !== JSON.stringify(plan.views)) throw Error('目标视图计划已变化，请重新预览');
         if (request.includeTriggers && JSON.stringify(await preflightTransferTriggers(context, target, destination.tables, source.triggers)) !== JSON.stringify(plan.triggerDestination))
           throw Error('目标触发器连接账号或依赖表已变化，请重新预览');

@@ -11,12 +11,13 @@ const mappingKey = (mapping: MysqlDataTransferCollationMapping) => transferEncod
 
 /** 每个源配对覆盖整批同编码的表默认值和字段，保持关联文本外键的编码配对。 */
 export function planTransferCollations(tables: readonly TransferTable[], candidates: readonly TableEncodingPair[],
-  mappings: readonly MysqlDataTransferCollationMapping[]) {
+  mappings: readonly MysqlDataTransferCollationMapping[], viewEncodings: readonly TableEncodingPair[] = []) {
   const sources = new Map<string, TableEncodingPair>(), targets = new Map<string, string[]>();
   for (const table of tables) {
     if (!table.requiredEncodings?.length) throw Error('无法核对跨系列建表所需的来源编码');
     for (const pair of table.requiredEncodings) sources.set(transferEncodingKey(pair), pair);
   }
+  for (const pair of viewEncodings) sources.set(transferEncodingKey(pair), pair);
   for (const pair of candidates) {
     const names = targets.get(pair.charset) ?? [];
     names.push(pair.collation);
