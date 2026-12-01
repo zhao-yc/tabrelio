@@ -4,7 +4,13 @@ import type { TransferParentProof } from './mysqlDataTransferParents';
 import { identifier, qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 
-export function transferUsesOrdinal(type: string): boolean { return type === 'ENUM' || type === 'SET'; }
+export function transferUsesUnsignedInteger(type: string): boolean { return type === 'BIT' || type === 'ENUM' || type === 'SET'; }
+
+/** MariaDB 直接 CAST SET 第 64 位会产生负数转无符号的警告，数值位运算可保留位掩码。 */
+export function transferNumericValue(column: string, type: string): string {
+  if (type === 'SET') return '(' + column + ' | 0)';
+  return transferUsesUnsignedInteger(type) ? 'CAST(' + column + ' AS UNSIGNED)' : column;
+}
 
 /** 这里的会话是会物理关闭的任务专用连接。恢复开关后仍须主动检查存量引用。 */
 export async function setTransferForeignKeyChecks(context: StructureTaskContext, enabled: boolean): Promise<void> {
@@ -23,7 +29,6 @@ export function planTransferForeignKeyChecks(endpoint: MysqlDataTransferEndpoint
     ...parents,
   ].map(table => [mysqlDataTransferTableKey(table), new Map(table.columns.map(column => [column.name, column.typeName]))]));
   const lock = tables[0].dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE';
-  const operand = (column: string, type: string) => transferUsesOrdinal(type) ? 'CAST(' + column + ' AS UNSIGNED)' : column;
   return tables.flatMap(table => table.foreignKeys.map(key => {
     const childTypes = columnsByTable.get(mysqlDataTransferTableKey({ database: endpoint.database, table: table.name }));
     const parentTypes = columnsByTable.get(mysqlDataTransferTableKey(key.parent));
@@ -34,7 +39,7 @@ export function planTransferForeignKeyChecks(endpoint: MysqlDataTransferEndpoint
       const parentType = parentTypes?.get(key.parentColumns[index]);
       if (!childType || !parentType) throw Error('无法核对外键 ' + key.name + ' 的比较类型');
       // InnoDB 使用 ENUM/SET 的存储编号，标签顺序不同的两侧必须按编号比较。
-      return operand(parent[index], parentType) + ' = ' + operand(column, childType);
+      return transferNumericValue(parent[index], parentType) + ' = ' + transferNumericValue(column, childType);
     });
     const sql = 'SELECT 1 AS orphan FROM ' + qualified(endpoint.database, table.name) + ' c LEFT JOIN ' + qualified(key.parent.database, key.parent.table) +
       ' p ON ' + comparisons.join(' AND ') + ' WHERE ' + child.map(column => column + ' IS NOT NULL').join(' AND ') +

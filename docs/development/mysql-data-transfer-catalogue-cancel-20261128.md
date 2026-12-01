@@ -10,6 +10,16 @@
 
 macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张表，其中一张含 12,000 行二进制数据。两种数据库均核对了完整回执、二进制字节一致性和单行超限时的目标目录。
 
+### 传输 BIT 和 JSON 字段
+
+「结构及数据」「向现有表追加数据」及「替换现有表数据」支持 `BIT(1)` 至 `BIT(64)`。读取、写入和回读使用精确的无符号值，保留零值、NULL 及超过有符号 64 位范围的值。`SET` 同样保留第 64 个成员，MariaDB 读取该位时通过数值位运算避免转换警告。
+
+JSON 传输以数据库自身输出的文本读写，区分 SQL NULL 和 JSON `null`，并保留数据库回读文本中的大整数。MySQL 需要 8.0.21 或更新的受支持版本。遇到经文本转换后会丢失类型的 MySQL 原生值，例如内嵌的 SQL 日期、定点小数或较小的原生无符号整数时，批次停止并指出字段。[MySQL JSON 类型](https://dev.mysql.com/doc/refman/8.4/en/json-attribute-functions.html) · [MySQL 8.0 JSON_TABLE](https://dev.mysql.com/doc/refman/8.0/en/json-table-functions.html)
+
+MariaDB 从实际字段编码及列内 `JSON_VALID` 识别 JSON 别名。追加或替换时只与同样具备 JSON 校验的目标字段配对，写入会话保持检查开启。读取到历史无效 JSON 时，在建表或者写入记录前停止。
+
+macOS 源码 Electron 用例 `mysql-transfer-document-types-native.spec.ts` 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了建表、追加及替换、BIT64 最大值、SET 最高位、JSON 大整数及两种 NULL，也核对了无法保真或无效的记录不会造成目标建表。Windows 和安装包尚待验收。
+
 ### 保存和载入传输方案
 
 展开「传输方案」可将现有选择另存为新方案、更新或删除。方案保存在本机，包含两端连接、库名、所选表及其顺序、表名映射、字段映射和传输方式。方案内容只使用连接引用，预览和确认每次重新获取。

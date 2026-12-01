@@ -128,6 +128,9 @@ export function buildChanges(info: TableInfo, changes: RowChange[], options?: {
   return { sql: statements.map(statement => statement.sql + ';\n-- 参数：' + JSON.stringify(statement.params)).join('\n\n'), statements, warnings: ['提交时在同一事务内校验完整原始行；并发冲突会回滚整批修改。'] };
 }
 
+// MySQL 8.4 会先按有符号整数推断直接 CAST 的参数；先用精确十进制容纳完整的无符号范围。
+export const mysqlUnsignedDecimalParameter = 'CAST(CAST(? AS DECIMAL(20,0)) AS UNSIGNED)';
+
 /** BIT 的驱动 Buffer 是位字节而非整数文本；赋值、定位和乐观锁必须统一按无符号整数解码。 */
 export function typedCellPlaceholder(column: ColumnInfo, value: CellValue): string {
   if (value === null || !/^BIT\b/i.test(column.type)) return '?';
@@ -143,9 +146,7 @@ export function typedCellPlaceholder(column: ColumnInfo, value: CellValue): stri
   if (typeof value === 'number' && !Number.isSafeInteger(value)) throw new Error(`字段 ${column.name} 的 BIT 数值必须使用精确字符串或安全整数`);
   const text = typeof value === 'boolean' ? (value ? '1' : '0') : String(value);
   if (!/^\d+$/.test(text) || BigInt(text) > maximum) throw new Error(`字段 ${column.name} 的值必须在 BIT(${width}) 无符号整数范围内`);
-  // MySQL 8.4 已复现预处理参数先按有符号整数推断，最大 BIT64 因而钳到 2^63-1。
-  // 显式十进制定型必须在转无符号之前完成；仍传原始参数，不经过 JavaScript Number。
-  return 'CAST(CAST(? AS DECIMAL(20,0)) AS UNSIGNED)';
+  return mysqlUnsignedDecimalParameter;
 }
 
 /** 类型只接收受支持的类型语法，不接收任意 SQL 片段。 */

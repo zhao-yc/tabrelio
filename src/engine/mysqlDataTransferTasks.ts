@@ -3,7 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
-import { matchesTransferDefinition, orderTransferTables, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
+import { assertTransferJsonVersion, matchesTransferDefinition, orderTransferTables, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
   transferInsertSql, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readExistingTransferTargets, selectTransferSourceColumns, type ExistingTransferTarget } from './mysqlDataTransferExisting';
@@ -79,6 +79,8 @@ export class MysqlDataTransferTasks {
         const existingByName = new Map(existing?.map(item => [item.table.name, item]));
         const targets = existing && destinations.map(table => existingByName.get(table.name)!);
         const destination = await transferDestination(target, request.target, destinations, source, !!existing);
+        if (request.content !== 'schema') assertTransferJsonVersion(destination.version,
+          write === 'append' ? targets!.map(item => item.write) : destinations);
         let replacement: Plan['replacement'];
         if (replacementKey) {
           await assertTransferReplacementBoundary(target, request.target, destinations);
@@ -146,6 +148,7 @@ export class MysqlDataTransferTasks {
           throw Error('来源实例、表定义或会话模式已变化，请重新预览');
         definitions.push(table);
         const selected = selectTransferSourceColumns(table, mappings.get(table.name));
+        if (request.content !== 'schema') assertTransferJsonVersion(table.version, [selected]);
         const rows = stage?.staging ? await stage.staging.stage(context, request.source, selected, budget)
           : stage?.previewKey ? await readTransferRows(context, request.source, selected, budget, stage.previewKey) : undefined;
         if (rows && stage) {
@@ -202,6 +205,13 @@ export class MysqlDataTransferTasks {
         // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
         if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录、现有父表或传输预览已变化，未写入目标');
         await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
+        if (context.managed.status.dialect === 'mariadb' && plan.destinations.some(table => table.columns.some(column => column.typeName === 'JSON'))) {
+          // 专用写入会话不能继承服务器关闭的检查开关，否则目标 JSON 别名的约束可能失效。
+          await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
+          const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
+          if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
+            throw Error('无法确认目标会话的 JSON 检查已开启');
+        }
         const cycleTables = new Map<string, { table: TransferTable; id: string; pending?: ReadonlySet<string> }>();
         const creations = write ? [] : plan.destinations;
         for (const [index, table] of creations.entries()) {

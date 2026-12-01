@@ -5,12 +5,12 @@ import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
 import { assertTableStructureExportable, readControlledTimestampDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
-import { transferUsesOrdinal } from './mysqlDataTransferIntegrity';
+import { transferNumericValue, transferUsesUnsignedInteger } from './mysqlDataTransferIntegrity';
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
-import { identifier, qualified } from './sql';
+import { identifier, mysqlUnsignedDecimalParameter, qualified } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
-import { tableDefinitionTokens } from './tableColumnDefinition';
+import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { consumeQueryFrames } from './queryStreamProtocol';
@@ -34,7 +34,7 @@ export interface TransferContext extends StructureTaskContext { stopRead(): Prom
 type Row = Record<string, unknown>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const word = (token: { kind: string; value: string } | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';
-const supportedType = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|CHAR|VARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|DATE|TIME|DATETIME|TIMESTAMP|YEAR|ENUM|SET)\b/i;
+const supportedType = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|CHAR|VARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|ENUM|SET|JSON)\b/i;
 const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const query = <T>(context: StructureTaskContext, sql: string, values: (string | Buffer | null)[] = []) =>
   completionQuery<T>(context.managed, context, sql, values);
@@ -45,12 +45,18 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   const indexes = readTableIndexDefinition(doc);
   const foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion);
   const classified = new Set([...indexes.indexes, ...foreign.foreignKeys].map(item => item.range.start));
+  const encodings = new Map(read.encodings.map(encoding => [encoding.name, encoding]));
+  // 只有目录和内联 JSON_VALID 一致时，才把 MariaDB 的 LONGTEXT 识别为 JSON 别名。
+  const jsonAliases = new Set(doc.columns.filter(column => read.context.dialect === 'mariadb' &&
+    column.attributes.filter(attribute => attribute.kind === 'check').length === 1 &&
+    editableColumnType(column, read.context, encodings.get(column.name))?.kind === 'json').map(column => column.name));
   if (!doc.columns.length || doc.columns.length > limits.columns ||
       !foreign.complete || doc.items.some(item => item.kind === 'constraint' && !classified.has(item.range.start)) ||
       indexes.indexes.some(index => !['ordinary', 'unique', 'primary'].includes(index.kind) || index.opaqueReasons.length ||
         index.parts.some(part => !part.columnName)) ||
       doc.columns.some(column => !column.type.known || !supportedType.test(column.type.raw) ||
-        column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment', 'on-update'].includes(attribute.kind)) ||
+        column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment', 'on-update'].includes(attribute.kind) &&
+          !(attribute.kind === 'check' && jsonAliases.has(column.name))) ||
         column.default.kind === 'opaque') ||
       tableDefinitionTokens(read.source, read.context).some(token => token.kind === 'executable'))
     throw Error('表 ' + name + ' 含当前数据传输不支持的字段、索引或约束');
@@ -80,15 +86,15 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     if (key !== 'AUTO_INCREMENT') options.push(doc.tail.raw.slice(start, value.end));
   }
   if (!engine) throw Error('数据传输仅支持普通 InnoDB 表');
-  const encodings = new Map(read.encodings.map(encoding => [encoding.name, encoding]));
   const columns = doc.columns.map(column => {
     const binary = binaryType.test(column.type.raw), field = identifier(column.name);
-    const tokens = tableDefinitionTokens(column.type.raw, read.context), typeName = word(tokens[0]);
-    const value = transferUsesOrdinal(typeName) ? 'CAST(' + field + ' AS UNSIGNED)' : field;
+    const tokens = tableDefinitionTokens(column.type.raw, read.context);
+    const typeName = jsonAliases.has(column.name) ? 'JSON' : word(tokens[0]);
+    const value = transferNumericValue(field, typeName);
     const encoding = encodings.get(column.name);
     if (!encoding) throw Error('表 ' + name + ' 缺少字段编码目录');
     const typeSignature = JSON.stringify([tokens.map(token => [token.kind, token.kind === 'word' ? word(token) : token.value]),
-      encoding.charset, encoding.collation]);
+      encoding.charset, encoding.collation, typeName]);
     return { name: column.name, typeName, binary, typeSignature,
       allowsOmission: column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
@@ -248,6 +254,26 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   return { stamp: digest([facts, schemas[0], dialect, version, parents]), version, parents };
 }
 
+/** 较早的 JSON_TABLE 遇到 JSON null 会报错。必须先核对两端，避免到目标建表后才发现。 */
+export function assertTransferJsonVersion(version: string, tables: readonly TransferRowTable[]): void {
+  const patch = /^8\.0\.(\d+)(?!\d)/.exec(version)?.[1];
+  if (patch !== undefined && Number(patch) < 21 && tables.some(table => table.dialect === 'mysql' &&
+    table.columns.some(column => column.typeName === 'JSON')))
+    throw Error('MySQL JSON 数据传输的两端均需 MySQL 8.0.21 或更新的受支持版本');
+}
+
+/** MySQL 的 SQL 原生标记可能在转 JSON 文本时丢失；同一条读流检查根值和各层成员。 */
+function transferJsonExpression(field: string, expression: string, dialect: TransferRowTable['dialect']): string {
+  if (dialect === 'mariadb') return 'CASE WHEN JSON_VALID(' + field + ") = 0 THEN '!JSON' ELSE " + expression + ' END';
+  // 无符号值直接转 DECIMAL 会先变成有符号整数。按实际写入的文本重解析，确认该值仍是无符号类型。
+  const losesType = (value: string) => `CASE JSON_TYPE(${value}) WHEN 'UNSIGNED INTEGER' THEN
+    JSON_TYPE(CAST(CAST(${value} AS CHAR CHARACTER SET utf8mb4) AS JSON)) <> 'UNSIGNED INTEGER'
+    ELSE JSON_TYPE(${value}) NOT IN ('NULL','BOOLEAN','STRING','INTEGER','DOUBLE','ARRAY','OBJECT') END`;
+  return 'CASE WHEN ' + losesType(field) + ' OR EXISTS (SELECT 1 FROM JSON_TABLE(JSON_EXTRACT(' + field +
+    ",'$**.*','$**[*]'),'$[*]' COLUMNS(node JSON PATH '$')) AS transfer_nodes WHERE " + losesType('transfer_nodes.node') +
+    ") THEN '!JSON' ELSE " + expression + ' END';
+}
+
 /** 在同一快照预核单行上限，再逐行消费。多重集摘要不依赖表顺序，重复的行也逐次计入。 */
 export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable,
   remaining: { rows: number; bytes: number }, digestKey: Buffer,
@@ -262,7 +288,11 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
   if (![records, bytes, largest].every(value => Number.isSafeInteger(value) && value >= 0) ||
       records > remaining.rows || bytes > remaining.bytes || largest > limits.rowBytes)
     throw Error('所选表超过本次数据传输的行数或字节上限');
-  const sql = 'SELECT ' + expressions.map((expression, index) => expression + ' AS v' + index).join(', ') +
+  const sql = 'SELECT ' + expressions.map((expression, index) => {
+    const column = table.columns[index];
+    const value = column.typeName === 'JSON' ? transferJsonExpression(from + '.' + identifier(column.name), expression, table.dialect) : expression;
+    return value + ' AS v' + index;
+  }).join(', ') +
     ' FROM ' + from + ' LIMIT ' + (records + 1) + lock;
   let count = 0, actualBytes = 0, sum = 0n, started = false, ended = false;
   await consumeQueryFrames(context.managed, sql, 'text', {
@@ -275,7 +305,10 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
           throw Error('数据传输的字段目录已变化');
         started = true;
       } else if (frame.kind === 'row' && started) {
-        const values = frame.values.map(value => {
+        const values = frame.values.map((value, index) => {
+          if (value === '!JSON' && table.columns[index]?.typeName === 'JSON')
+            throw Error('字段「' + table.columns[index].name + (table.dialect === 'mysql'
+              ? '」含无法通过文本保真的 MySQL JSON 原生值' : '」含无效 JSON'));
           if (value !== null && (typeof value !== 'string' || value.length % 2 !== 0 || !/^[0-9A-F]*$/.test(value)))
             throw Error('服务器返回无法证明原值的字段');
           return value;
@@ -297,10 +330,11 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
   return { records, digest: sum.toString(16), bytes };
 }
 
-/** 同一参数化 INSERT 用于预览和执行。UNHEX 保持原字节，ENUM/SET 写入原有存储编号。 */
+/** 同一参数化 INSERT 用于预览和执行。二进制保留原字节，BIT、ENUM/SET 通过精确十进制保留位值和存储编号。 */
 export function transferInsertSql(target: MysqlDataTransferEndpoint, table: TransferRowTable, rows: number): string {
   const head = 'INSERT INTO ' + qualified(target.database, table.name) + ' (' + table.columns.map(column => identifier(column.name)).join(', ') + ') VALUES ';
-  const group = '(' + table.columns.map(column => column.binary ? 'UNHEX(?)' : transferUsesOrdinal(column.typeName) ? 'CAST(? AS UNSIGNED)' : '?').join(', ') + ')';
+  const group = '(' + table.columns.map(column => column.binary ? 'UNHEX(?)'
+    : transferUsesUnsignedInteger(column.typeName) ? mysqlUnsignedDecimalParameter : '?').join(', ') + ')';
   return head + Array<string>(rows).fill(group).join(', ');
 }
 
