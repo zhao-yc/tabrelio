@@ -14,6 +14,7 @@ import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql
 import { readTableCommentBudget } from './tableCommentRead';
 import { validateTableComment } from '../shared/tableComment';
 import { schemaTableCommentValue, schemaTableOptionsSignature } from './schemaCompareTableOptions';
+import { assertSchemaCheckPlans, readSchemaChecks } from './schemaCompareChecks';
 
 /** 仅用引擎已生成的变更，合并成一条 InnoDB 原子 ALTER；新增外键须经过目标库名称目录核验。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
@@ -30,6 +31,10 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
     if (statement.category === 'tableOptions') {
       if (row?.status !== 'changed' || row.name !== 'COMMENT' || !row.source || statement.sql !== prefix + row.source.rawSql + ';') return;
       return row.source.rawSql;
+    }
+    if (statement.category === 'checks') {
+      if (!statement.checkChange || row?.status !== (statement.checkChange === 'drop' ? 'removed' : statement.checkChange === 'add' ? 'added' : 'changed')) return;
+      return statement.sql.slice(prefix.length, -1);
     }
     if (statement.indexChange) {
       if (statement.category !== 'indexes' || !statement.destructive) return;
@@ -77,6 +82,7 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   }
   await assertSchemaIndexDependencies(context, source, current, preview);
   await assertSchemaCapacityIndexes(context, source, current, preview);
+  await assertSchemaCheckPlans(context, source, current, preview);
   const addedKeys = preview.statements.filter(statement => statement.category === 'foreignKeys' && !statement.destructive).map(statement => statement.name);
   if (addedKeys.length) {
     const availability = await readSchemaForeignKeyAvailability(context, target.target.database, addedKeys);
@@ -105,6 +111,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   await checkSchemaSynchronizationTarget(context, source, target, preview);
   const changesTableComment = preview.statements.some(statement => statement.category === 'tableOptions');
+  const changesChecks = preview.statements.some(statement => statement.checkChange);
   const keepDataChecks = changesTableComment || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
@@ -133,16 +140,20 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   try { ({ rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting)); }
   catch (error) {
     const server = error as { code?: string; errno?: number; sqlState?: string } | undefined;
-    if (!changesExistingIndex || server?.code !== 'ER_DUP_ENTRY' || server.errno !== 1062 || server.sqlState !== '23000') throw error;
+    const checkViolation = changesChecks && (target.context.dialect === 'mysql' ?
+      server?.errno === 3819 && server.sqlState === 'HY000' : server?.errno === 4025 && server.sqlState === '23000');
+    const duplicateKey = changesExistingIndex && server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
+    if (!checkViolation && !duplicateKey) throw error;
     // 确认是原子 ALTER 的服务器拒绝回包。驱动原文可能包含重复键值，不进入回执。
     return { status: 'rejected', target: { ...target.target }, changed: 0, warningCount: null,
-      message: '目标数据有重复的键值，服务器已拒绝整条 ALTER。' };
+      message: checkViolation ? '目标数据不满足检查约束，服务器已拒绝整条 ALTER。' : '目标数据有重复的键值，服务器已拒绝整条 ALTER。' };
   }
   const warningCount = Number.isSafeInteger(rows?.warningStatus) ? rows.warningStatus : null;
   const result: SchemaCompareApplyResult = { status: 'unverified', target: { ...target.target }, changed: 0, warningCount };
   try {
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target), report = compareSchemaSnapshots(source, after);
+    if (changesChecks) await readSchemaChecks(context, after);
     const orderVerified = !preview.columnOrder ||
       JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(preview.columnOrder);
     let commentVerified = true;
@@ -160,7 +171,8 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
       if (statement.category === 'tableOptions') return commentVerified;
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
-      if (statement.category === 'foreignKeys' && statement.destructive || statement.indexChange === 'drop') return !row && report.comparable;
+      if (statement.category === 'foreignKeys' && statement.destructive || statement.indexChange === 'drop' || statement.checkChange === 'drop')
+        return !row && report.comparable;
       if (row?.status === 'same') return true;
       // SHOW CREATE 可能省略默认引用动作，语义对照仍须匹配父表、字段和动作。
       return row?.status === 'changed' && row.changedProperties.length === 1 &&
@@ -169,7 +181,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = movedColumns || changesExistingIndex || changesTableComment;
+    const checkOtherDefinitions = movedColumns || changesExistingIndex || changesTableComment || changesChecks;
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
       keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {

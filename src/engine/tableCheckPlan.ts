@@ -42,6 +42,20 @@ function signature(snapshot: TableCheckPlanSnapshot): string {
 }
 function sameTarget(left: TableCheckTarget, right: TableCheckTarget): boolean { return left.connectionId === right.connectionId && left.database === right.database && left.table === right.table; }
 
+export function tableCheckDropClause(dialect: 'mysql' | 'mariadb', name: string): string {
+  return (dialect === 'mysql' ? 'DROP CHECK ' : 'DROP CONSTRAINT ') + identifier(name);
+}
+
+/** 换行保护表达式末尾的行注释，保留方言各自的生效语法。 */
+export function tableCheckAddClause(dialect: 'mysql' | 'mariadb', check: { name: string; expression: string; enforced: boolean }): string {
+  return `ADD CONSTRAINT ${identifier(check.name)} CHECK (\n${check.expression}\n)` +
+    (dialect === 'mysql' ? check.enforced ? ' ENFORCED' : ' NOT ENFORCED' : '');
+}
+
+export function tableCheckEnforcementClause(name: string, enforced: boolean): string {
+  return `ALTER CHECK ${identifier(name)} ${enforced ? 'ENFORCED' : 'NOT ENFORCED'}`;
+}
+
 /** 一次只接受一个受控变更，生成单条原生ALTER，不重述其它列、索引、CHECK或表选项。 */
 export function planTableCheckChange(snapshot: TableCheckPlanSnapshot, supplied: TableCheckChange): TableCheckPlan {
   const target = tableCheckTargetSchema.parse(snapshot.target), change = tableCheckChangeSchema.parse(supplied), definition = snapshot.definition;
@@ -71,9 +85,10 @@ export function planTableCheckChange(snapshot: TableCheckPlanSnapshot, supplied:
     after = { name: change.name, expression: change.expression, enforced: change.enforced };
   } else if (change.op === 'enforcement') after = { name: old!.view.name, expression: old!.view.expression, enforced: change.enforced };
   if (old && after && old.view.name === after.name && old.view.enforced === after.enforced && assertTableCheckExpression(old.view.expression, definition.context).key === assertTableCheckExpression(after.expression, definition.context).key) throw Error(text.noChange);
-  const drop = old ? (definition.context.dialect === 'mysql' ? 'DROP CHECK ' : 'DROP CONSTRAINT ') + identifier(old.view.name) : undefined;
-  const add = after ? `ADD CONSTRAINT ${identifier(after.name)} CHECK (\n${after.expression}\n)` + (definition.context.dialect === 'mysql' ? after.enforced ? ' ENFORCED' : ' NOT ENFORCED' : '') : undefined;
-  const clauses = change.op === 'add' ? [add!] : change.op === 'drop' ? [drop!] : change.op === 'replace' ? [drop!, add!] : [`ALTER CHECK ${identifier(old!.view.name)} ${change.enforced ? 'ENFORCED' : 'NOT ENFORCED'}`];
+  const drop = old ? tableCheckDropClause(definition.context.dialect, old.view.name) : undefined;
+  const add = after ? tableCheckAddClause(definition.context.dialect, after) : undefined;
+  const clauses = change.op === 'add' ? [add!] : change.op === 'drop' ? [drop!] : change.op === 'replace' ? [drop!, add!] :
+    [tableCheckEnforcementClause(old!.view.name, change.enforced)];
   const sql = `ALTER TABLE ${qualified(target.database, target.table)} ${clauses.join(', ')};`;
   if (Buffer.byteLength(sql) > tableCheckLimits.ddlBytes) throw Error(text.expression);
   const scanner = new SqlScriptScanner(definition.context.mode.noBackslashEscapes, definition.context.mode.ansiQuotes);

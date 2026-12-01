@@ -89,12 +89,20 @@ describe('只读源到目标原定义比较', () => {
     const b = snapshot('id int,CONSTRAINT fk FOREIGN KEY (id) REFERENCES p (id) ON UPDATE RESTRICT ON DELETE RESTRICT', { version: '9.99.1' });
     expect(row(compareSchemaSnapshots(b, b), 'foreignKeys', 'fk').status).toBe('same');
   });
-  it('CHECK 和未知约束原文显式保留，并阻止无法证明的缺失判断', () => {
-    const a = snapshot('id int, CHECK (id > 0), KEY ix(id)'), b = snapshot('id int');
+  it('未知约束原文显式保留，并阻止无法证明的缺失判断', () => {
+    const a = snapshot('id int, CONSTRAINT x UNKNOWN_RULE (id), KEY ix(id)'), b = snapshot('id int');
     const report = compareSchemaSnapshots(a, b);
-    expect(report.rows.find(value => value.category === 'unclassified')?.source?.rawSql).toContain('CHECK');
+    expect(report.rows.find(value => value.category === 'unclassified')?.source?.rawSql).toContain('UNKNOWN_RULE');
     expect(row(report, 'indexes', 'ix').status).toBe('unknown');
     expect(row(compareSchemaSnapshots(snapshot('id int CHECK (id > 0)'), b), 'columns', 'id').status).toBe('unknown');
+  });
+  it('按名称比较表级 CHECK 的表达式和生效状态，匿名约束保留原文', () => {
+    const source = snapshot('id int, CONSTRAINT positive CHECK ((id > 4))');
+    const target = snapshot('id int, CONSTRAINT positive CHECK (id > 4) /*!80016 NOT ENFORCED */');
+    expect(row(compareSchemaSnapshots(source, target), 'checks', 'positive').changedProperties).toEqual(['enforced']);
+    expect(row(compareSchemaSnapshots(source, snapshot('id int')), 'checks', 'positive').status).toBe('added');
+    const anonymous = compareSchemaSnapshots(snapshot('id int, CHECK (id > 0)'), snapshot('id int'));
+    expect(anonymous.rows.find(item => item.category === 'checks')).toMatchObject({ status: 'unknown', source: { rawSql: ' CHECK (id > 0)' } });
   });
   it('引用名中的点/反引号与特殊对象名精确保留，大小写差异不合并', () => {
     const a = snapshot('`A.b``x` int', { table: 'table.with`quote' }), b = snapshot('`a.b``x` int');

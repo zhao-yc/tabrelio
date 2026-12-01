@@ -26,7 +26,7 @@ function relationNameEqual(a: string, b: string, snapshot: SchemaComparisonSnaps
 export function compareNamespaceConflicts(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, selected: readonly SchemaCompareDifference[], targetNames: { columns: readonly string[]; indexes: readonly string[]; foreignKeys: readonly string[] }): ReadonlyMap<string, string[]> {
   const conflicts = new Map<string, string[]>();
   const add = (row: SchemaCompareDifference, reason: string) => { const key = comparisonRowKey(row); conflicts.set(key, [...(conflicts.get(key) ?? []), reason]); };
-  const additions = selected.filter(row => row.status === 'added' && row.category !== 'unclassified' && row.category !== 'tableOptions');
+  const additions = selected.filter(row => row.status === 'added' && ['columns', 'indexes', 'foreignKeys'].includes(row.category));
   for (const row of additions) {
     const names = targetNames[row.category as keyof typeof targetNames];
     const collision = names.find(name => folded(name) === folded(row.name));

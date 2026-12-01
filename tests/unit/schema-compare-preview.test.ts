@@ -66,6 +66,26 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements).toEqual([]);
     expect(result.blocked[0].reasons.join('')).toContain('引擎参数');
   });
+  it('同批新增、重建和移除表级 CHECK 时生成单条复制 ALTER', () => {
+    const source = snapshot('`id` int, CONSTRAINT `min_id` CHECK (`id` > 4), CONSTRAINT `cap` CHECK (`id` < 900)', 'source');
+    const target = snapshot('`id` int, CONSTRAINT `min_id` CHECK (`id` > 0), CONSTRAINT `old` CHECK (`id` <> 29)', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    expect(result.statements.map(statement => statement.checkChange)).toEqual(['replace', 'add', 'drop']);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    const sql = schemaSynchronizationSql(target, report, result);
+    expect(sql).toContain('DROP CHECK `min_id`, ADD CONSTRAINT `min_id` CHECK');
+    expect(sql).toContain('ADD CONSTRAINT `cap` CHECK');
+    expect(sql).toContain('DROP CHECK `old`,\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+    expect(result.sql).toContain(sql);
+  });
+  it('使用 MySQL 原生 ALTER CHECK 同步生效标记，旧 MySQL 只展示', () => {
+    const source = snapshot('id int, CONSTRAINT ck CHECK (id > 0) /*!80016 NOT ENFORCED */', 'source');
+    const target = snapshot('id int, CONSTRAINT ck CHECK (id > 0)', 'target');
+    expect(preview(source, target).statements[0]).toMatchObject({ checkChange: 'enforcement', destructive: true, sql: 'ALTER TABLE `db`.`target` ALTER CHECK `ck` NOT ENFORCED;' });
+    source.serverVersion = target.serverVersion = '5.7.44';
+    expect(preview(source, target, ['ck']).statements).toEqual([]);
+  });
   it('在一条锁定复制的 ALTER 中同步普通字段的两种可空性变化', () => {
     const source = snapshot("`optional` int DEFAULT NULL, `required` int NOT NULL DEFAULT 17 COMMENT '新注释'", 'source');
     const target = snapshot('`optional` int NOT NULL, `required` int DEFAULT NULL', 'target');

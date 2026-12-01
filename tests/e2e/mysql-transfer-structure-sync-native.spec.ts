@@ -59,6 +59,10 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await source.query('CREATE TABLE comment_sync (id INT PRIMARY KEY, flag INT DEFAULT 17, label VARCHAR(30) DEFAULT \'初值\') ENGINE=InnoDB');
       await source.query('ALTER TABLE comment_sync COMMENT = ?', [nextComment]);
       await source.query('CREATE TABLE comment_clear (id INT PRIMARY KEY) ENGINE=InnoDB ROW_FORMAT=DYNAMIC');
+      await source.query('CREATE TABLE check_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, amount INT, bonus INT DEFAULT 7, ' +
+        'CONSTRAINT ck_min CHECK(amount >= 4), CONSTRAINT ck_bonus CHECK(bonus > 0)) ENGINE=InnoDB');
+      if (dialect === 'mysql')
+        await source.query('CREATE TABLE check_enable (id INT PRIMARY KEY, amount INT, CONSTRAINT ck_enabled CHECK(amount > 0) NOT ENFORCED) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -95,6 +99,10 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await observer.query('INSERT INTO comment_sync VALUES (1)');
     await observer.query("CREATE TABLE comment_clear (id INT PRIMARY KEY) ENGINE=InnoDB ROW_FORMAT=COMPACT COMMENT='待清空'");
     await observer.query('INSERT INTO comment_clear VALUES (3)');
+    await observer.query('CREATE TABLE check_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, amount INT, ' +
+      'CONSTRAINT ck_min CHECK(amount >= 0), CONSTRAINT ck_retired CHECK(amount < 100)) ENGINE=InnoDB');
+    await observer.query('INSERT INTO check_sync VALUES (0,2),(5,8),(6,NULL)');
+    if (dialect === 'mysql') await observer.query('CREATE TABLE check_enable (id INT PRIMARY KEY, amount INT, CONSTRAINT ck_enabled CHECK(amount > 0)) ENGINE=InnoDB');
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -496,6 +504,47 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await expect(comparison.getByText(structure.syncSuccess(1), { exact: true })).toBeVisible();
     expect(await tableNote('comment_clear')).toEqual([{ comment: '', rowFormat: 'Compact' }]);
     expect((await observer.query('SELECT id FROM comment_clear'))[0]).toEqual([{ id: 3 }]);
+
+    const checkNames = async (table: string) => (await observer.query("SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND CONSTRAINT_TYPE='CHECK' ORDER BY CONSTRAINT_NAME", [table]))[0];
+    const chooseChecks = async (table: string, names: string[], field?: string) => {
+      await compare.click();
+      for (const name of names) await comparison.getByRole('checkbox', { name: '选择 检查约束 ' + name, exact: true }).check();
+      if (field) await comparison.getByRole('checkbox', { name: '选择 字段 ' + field, exact: true }).check();
+      await confirmationFor(table);
+      await expect(comparison.getByText(structure.syncCheckChangeRisk, { exact: true })).toBeVisible();
+    };
+    await setTables('check_sync');
+    await chooseChecks('check_sync', ['ck_min', 'ck_bonus', 'ck_retired'], 'bonus');
+    const checkSql = await comparison.getByRole('textbox', { name: structure.syncSql, exact: true }).inputValue();
+    expect(checkSql).toContain('ADD COLUMN `bonus`');
+    expect(checkSql).toContain((dialect === 'mysql' ? 'DROP CHECK ' : 'DROP CONSTRAINT ') + '`ck_min`, ADD CONSTRAINT `ck_min`');
+    await applyStructure.click();
+    await expect(comparison.getByText('目标数据不满足检查约束，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
+    expect(await checkNames('check_sync')).toEqual([{ name: 'ck_min' }, { name: 'ck_retired' }]);
+    expect((await observer.query("SHOW COLUMNS FROM check_sync LIKE 'bonus'"))[0]).toEqual([]);
+    expect((await observer.query('SELECT id,amount FROM check_sync ORDER BY id'))[0])
+      .toEqual([{ id: 0, amount: 2 }, { id: 5, amount: 8 }, { id: 6, amount: null }]);
+
+    await observer.query('UPDATE check_sync SET amount=5 WHERE id=0');
+    await chooseChecks('check_sync', ['ck_min', 'ck_bonus', 'ck_retired'], 'bonus');
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(4), { exact: true })).toBeVisible();
+    expect(await checkNames('check_sync')).toEqual([{ name: 'ck_bonus' }, { name: 'ck_min' }]);
+    expect((await observer.query('SELECT id,amount,bonus FROM check_sync ORDER BY id'))[0])
+      .toEqual([{ id: 0, amount: 5, bonus: 7 }, { id: 5, amount: 8, bonus: 7 }, { id: 6, amount: null, bonus: 7 }]);
+    await expect(observer.query('INSERT INTO check_sync (amount) VALUES (3)')).rejects.toHaveProperty('errno', dialect === 'mysql' ? 3819 : 4025);
+    await comparison.screenshot({ path: info.outputPath('检查约束同步回执.png') });
+
+    if (dialect === 'mysql') {
+      await setTables('check_enable');
+      await chooseChecks('check_enable', ['ck_enabled']);
+      await applyStructure.click();
+      await expect(comparison.getByText(structure.syncSuccess(1), { exact: true })).toBeVisible();
+      expect((await observer.query("SELECT ENFORCED AS value FROM information_schema.TABLE_CONSTRAINTS " +
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='check_enable' AND CONSTRAINT_NAME='ck_enabled'"))[0]).toEqual([{ value: 'NO' }]);
+      await observer.query('INSERT INTO check_enable VALUES (1, -1)');
+    }
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {
