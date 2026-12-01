@@ -2099,6 +2099,8 @@ Hex每页4096字节；只有符合原表编辑资格且完整值在预算内时�
 
 MySQL 与 MariaDB 之间也可比较已有 InnoDB 表，补建兼容字段、普通或唯一二级索引，并同步相容字段的可空性、默认值、字段备注和表备注。收紧为 `NOT NULL` 时，已有 `NULL` 会阻止整批同步。修改现有字段的默认值只影响后续写入。文本列须采用已核对的二进制排序规则，非空新列须有固定默认值。遇到重复唯一键时，服务器会拒绝本次整条变更。[MySQL 与 MariaDB 同步现有表](development/schema-compare-connected-preview.md#mysql-与-mariadb-同步现有表)
 
+跨系列同步字段类型时，可调整变长文本、二进制、整数和定点数容量，转换受支持的精确数值类型，以及调整 `ENUM` 和 `SET` 成员。可同批重建所选普通或唯一二级索引。应用执行前检查存量记录和最终索引长度，发现无法无损保存的值会停止整批执行。[字段类型同步范围](development/schema-compare-connected-preview.md#mysql-与-mariadb-同步现有表)
+
 同步已有视图时，从「多表比较」读取两侧目录，在「表目录差异」选择「两侧同名视图」。MySQL 与 MariaDB 之间也可比较兼容的视图，按需选择目标排序规则，再预览并确认。应用保留目标定义者及已有输出列，可在末尾补充新输出列。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)
 
 ### 全文/空间索引与XLSX

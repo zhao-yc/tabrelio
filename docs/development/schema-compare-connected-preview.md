@@ -20,11 +20,15 @@
 
 两端同名字段的类型、实际编码和顺序相容时，也可同步现有普通字段的可空性、默认值和备注。可设置固定默认值或 `NULL`，也可移除原有默认值。只改默认值时使用 `ALTER COLUMN`，涉及可空性或备注时在目标原定义上替换相应属性。目标字段保留原有记录、显示宽度、位置及索引。
 
+跨系列字段类型同步支持 `VARCHAR`、`VARBINARY`、整数和有符号 `DECIMAL` 的容量变化，支持已核对的整数和定点数转换，以及 `ENUM` 和 `SET` 成员变更。缩容、数值转换和成员变更在目标表写锁内核对存量值。应用检查字符或字节长度、精确数值范围与小数位，以及仍在使用的候选成员。缩容后原索引前缀不再适用时，可同时选中普通或唯一 BTREE 二级索引差异。发出 ALTER 前按目标页大小、字段定义和编码核对最终键长度。[MySQL 精确数值运算](https://dev.mysql.com/doc/refman/8.4/en/precision-math-expressions.html) · [MariaDB DECIMAL](https://mariadb.com/docs/server/reference/data-types/numeric-data-types/decimal)
+
 跨系列收紧为 `NOT NULL` 时，应用在目标表写锁内核对存量记录并执行。目标连接账号需要 `LOCK TABLES` 和表的读写权限。发现 `NULL` 会指出对应字段并在发送 ALTER 前停止整批同步。已有主键列须保持非空，使用 `SET NULL` 动作的出向外键字段须保持可空。[MySQL 外键引用动作](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html#foreign-key-referential-actions) · [MariaDB 外键约束](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/optimization-and-indexes/foreign-keys#constraints)
 
-确认后复核目标定义及所选索引的依赖，合并为一条 `ALTER TABLE`。服务器因键值重复拒绝添加唯一索引时，同批其它所选变更也会被拒绝。执行成功后重新读取所选定义、字段顺序和未选目标定义。移除、替换和其它跨系列变更仍需单独处理。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+确认后复核目标定义及所选索引的依赖，合并为一条 `ALTER TABLE`。服务器因键值重复拒绝添加唯一索引时，同批其它所选变更也会被拒绝。执行成功后重新读取所选定义、字段顺序和未选目标定义。单独删除目标索引仍需另行处理。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
 macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。覆盖收紧和放宽可空性、预览后写入 `NULL` 的整批拦截及 `SET NULL` 外键冲突。回归同时核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
+
+同一组双向实库用例也核对了字段扩缩容、整数与定点数互转和候选成员调整。预览后写入的超长文本、超精度小数和将移除的成员会阻止整批 ALTER。有效数据同步后，核对了文本和二进制字节、整数边界、高精度小数、`NULL`、枚举标签及索引前缀。
 
 ## 多表结构比较
 

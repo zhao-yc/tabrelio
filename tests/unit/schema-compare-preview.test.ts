@@ -76,8 +76,9 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(schemaSynchronizationSql(target, report, plan)).toBe("ALTER TABLE `db`.`target` MODIFY COLUMN `qty` int(5) DEFAULT NULL COMMENT '新备注',\n" +
       "  ALTER COLUMN `name` SET DEFAULT '甲\\\\乙',\n  ALTER COLUMN `metric` SET DEFAULT 1234567890123456789012.12345678,\n  ALTER COLUMN `required` DROP DEFAULT;");
 
-    target.source = target.source.replace('varchar(30)', 'varchar(12)');
-    expect(preview(source, target, ['name']).blocked[0].reasons.join('')).toContain('跨系列支持');
+    target.source = target.source.replace('varchar(30)', 'char(12)');
+    expect(preview(source, target, ['name']).blocked[0].reasons.join('')).toContain('共同的字段容量');
+    target.source = target.source.replace('char(12)', 'varchar(12)');
     source.source = source.source.replace('varchar(30)', 'varchar(12)').replace("'甲\\乙'", "''");
     target.normalizedMode += ',EMPTY_STRING_IS_NULL';
     expect(preview(source, target, ['name']).blocked[0].reasons.join('')).toContain('解释为 NULL');
@@ -308,6 +309,30 @@ describe('结构比较的保守 SQL 审查稿', () => {
       key: assertTableCheckExpression('`amount` / 7', source.context).key };
     source.generatedColumns = target.generatedColumns = [fact];
     expect(preview(source, target, ['amount']).blocked[0].reasons).toContain('字段缩容可能改变未选生成列「fraction」的求值结果');
+  });
+  it('跨系列按目标模式同步容量、精确数值和候选值，并可同批重建索引前缀', () => {
+    const source = snapshot("`label` varchar(4) NULL, `amount` bigint unsigned, `state` enum('新\\值','旧'), `wide` varchar(64) DEFAULT '测试', " +
+      "KEY `ix` (`label`(3)) COMMENT '键\\备注'", 'source');
+    source.context = { dialect: 'mariadb', mode: { ansiQuotes: false, noBackslashEscapes: true } };
+    source.serverVersion = '11.4.13-MariaDB';
+    const target = snapshot("`label` varchar(12) DEFAULT NULL, `amount` decimal(24,4), `state` enum('旧','废弃'), `wide` varchar(24), KEY `ix` (`label`(6))", 'target');
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    expect(preview(source, target, ['ix']).blocked[0].reasons.join('')).toContain('已核对的目标字段');
+    const plan = preview(source, target);
+    expect(plan.blocked).toEqual([]);
+    const [label, amount, state, wide, index] = plan.statements;
+    expect(label).toMatchObject({ name: 'label', reducesCapacity: true });
+    expect(amount).toMatchObject({ name: 'amount', numericConversion: true });
+    expect(state).toMatchObject({ name: 'state', columnMembers: true });
+    expect(wide).toMatchObject({ name: 'wide', increasesCapacity: true });
+    expect(index).toMatchObject({ name: 'ix', indexChange: 'replace' });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: plan.expiresAt };
+    const sql = schemaSynchronizationSql(target, report, plan);
+    expect(sql).toContain("ENUM('新\\\\值','旧')");
+    expect(sql).toContain("DROP INDEX `ix`,\n  ADD KEY `ix` (`label`(3)) COMMENT '键\\\\备注'");
+
+    source.source = source.source.replace('bigint unsigned', 'decimal(55,38)');
+    expect(preview(source, target, ['amount']).blocked[0].reasons.join('')).toContain('DECIMAL 小数位上限为 30');
   });
   it.each([
     ['int unsigned', 'bigint'], ['bigint', 'bigint unsigned'], ['int', 'decimal(17,2)'],

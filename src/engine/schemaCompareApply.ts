@@ -64,8 +64,14 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       if (statement.category !== 'indexes' || !statement.destructive) return;
       const drop = primary ? 'DROP PRIMARY KEY' : 'DROP INDEX ' + identifier(statement.name);
       if (statement.indexChange === 'drop') return row?.status === 'removed' && statement.sql === prefix + drop + ';' ? drop : undefined;
-      if (row?.status !== 'changed' || !row.source || statement.sql !== prefix + drop + ',\n  ADD ' + row.source.rawSql.trim() + ';') return;
-      return statement.sql.slice(prefix.length, -1);
+      if (row?.status !== 'changed' || !row.source) return;
+      const start = prefix + drop + ',\n  ADD ';
+      const name = identifier(statement.name);
+      // 跨系列索引的注释及方向按目标方言生成，不能与源原片段作字符串等值比较。
+      if (statement.sql === start + row.source.rawSql.trim() + ';' || !primary &&
+          (statement.sql.startsWith(start + 'KEY ' + name + ' (') || statement.sql.startsWith(start + 'UNIQUE KEY ' + name + ' (')))
+        return statement.sql.slice(prefix.length, -1);
+      return;
     }
     if (statement.foreignKeyReplacement) {
       if (statement.category !== 'foreignKeys' || !statement.destructive || row?.status !== 'changed') return;
@@ -347,10 +353,11 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
         // 扩容时所有已有索引保留。删列或移位时另外核对未选对象，字段仅允许因相邻列变化而顺移。
         const statement = selected.get(comparisonRowKey(row));
         if (statement) {
-          // 跨系列回读还要保留被修改字段的目标原类型，包括跨系列比较会归一化的整数显示宽度。
+          // 未确认类型变更时保留目标原类型，包括跨系列比较会归一化的整数显示宽度。
           return !crossFamily || row.category !== 'columns' || !row.source || row.status === 'same' ||
             row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment' ||
-              property === 'nullable' && !!statement.nullability);
+              property === 'nullable' && !!statement.nullability ||
+              property === 'type' && (!!statement.increasesCapacity || needsSchemaCapacityValueCheck(statement)));
         }
         if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
         return !(crossFamily || checkOtherDefinitions) || row.status === 'same' ||

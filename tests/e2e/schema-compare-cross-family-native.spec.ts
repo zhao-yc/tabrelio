@@ -52,6 +52,17 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
     await target.query('CREATE TABLE portable_parent (id INT PRIMARY KEY) ENGINE=InnoDB');
     await target.query('CREATE TABLE portable_child (id INT PRIMARY KEY, related_id INT DEFAULT NULL, ' +
       'CONSTRAINT fk_portable_related FOREIGN KEY (related_id) REFERENCES portable_parent (id) ON DELETE SET NULL) ENGINE=InnoDB');
+    const capacityHead = 'CREATE TABLE portable_capacity (id INT PRIMARY KEY, ';
+    const capacityTail = ', KEY ix_wider (wider)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
+    await source.query(capacityHead + 'label VARCHAR(4), payload VARBINARY(2), signed_count SMALLINT, amount DECIMAL(24,2), ' +
+      'capacity INT UNSIGNED, wider VARCHAR(48), from_decimal BIGINT UNSIGNED, to_decimal DECIMAL(22,2), ' +
+      "state ENUM('live','draft','新品'), flags SET('write','read','review'), KEY ix_label (label(3)) COMMENT ?" + capacityTail, ['前缀\\备注']);
+    await target.query(capacityHead + 'label VARCHAR(12), payload VARBINARY(6), signed_count INT, amount DECIMAL(32,8), ' +
+      'capacity SMALLINT UNSIGNED, wider VARCHAR(16), from_decimal DECIMAL(24,4), to_decimal BIGINT UNSIGNED, ' +
+      "state ENUM('draft','live','retired'), flags SET('read','write','legacy'), KEY ix_label (label(6))" + capacityTail);
+    const decimalMaximum = dialects[1] === 'mysql' ? '9223372036854775807' : '18446744073709551615';
+    await target.query("INSERT INTO portable_capacity VALUES (1,'甲🚢  ',X'00FF',-32768,12345678901234567890.12000000,65535,'保留'," +
+      decimalMaximum + ".0000,18446744073709551615,'draft','read,write'), (2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
       id: '', dialect: dialects[index], name: '结构比较 ' + dialects[index], group: '', color: '#123456',
       host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
@@ -75,9 +86,9 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
     const choice = (category: keyof typeof text.categories, name: string) =>
       comparison.getByRole('checkbox', { name: '选择 ' + text.categories[category] + ' ' + name, exact: true });
     const apply = comparison.getByRole('button', { name: text.sync, exact: true });
-    const preview = async () => {
+    const preview = async (table = 'portable_catalogue') => {
       await comparison.getByRole('button', { name: text.preview, exact: true }).click();
-      await comparison.getByLabel(text.syncTarget, { exact: true }).fill(dest + '.portable_catalogue');
+      await comparison.getByLabel(text.syncTarget, { exact: true }).fill(dest + '.' + table);
       await comparison.getByRole('checkbox', { name: text.syncRisk, exact: true }).check();
       return comparison.getByRole('textbox', { name: text.syncSql, exact: true }).inputValue();
     };
@@ -156,6 +167,54 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
     await comparison.getByRole('button', { name: text.preview, exact: true }).click();
     await expect(comparison.getByText(/目标外键「fk_portable_related」使用 SET NULL/)).toBeVisible();
     await expect(apply).toHaveCount(0);
+
+    for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_capacity');
+    const prepareCapacity = async (withIndex: boolean) => {
+      await compare.click();
+      for (const name of ['label', 'payload', 'signed_count', 'amount', 'capacity', 'wider', 'from_decimal', 'to_decimal', 'state', 'flags'])
+        await choice('columns', name).check();
+      if (withIndex) await choice('indexes', 'ix_label').check();
+      return preview('portable_capacity');
+    };
+    const capacityDefinition = (await target.query('SHOW CREATE TABLE portable_capacity'))[0];
+    await prepareCapacity(false);
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('无法核对索引「ix_label」中的字段键长度');
+    expect((await target.query('SHOW CREATE TABLE portable_capacity'))[0]).toEqual(capacityDefinition);
+    for (const change of [
+      { column: 'label', value: "'甲🚢   '", original: "'甲🚢  '", message: '存在无法无损存入新类型的值' },
+      { column: 'amount', value: '12345678901234567890.12000100', original: '12345678901234567890.12000000', message: '存在无法无损存入新类型的值' },
+      { column: 'state', value: "'retired'", original: "'draft'", message: '仍有将移除的候选值' },
+      { column: 'flags', value: "'legacy'", original: "'read,write'", message: '仍有将移除的候选值' },
+    ]) {
+      await prepareCapacity(true);
+      await target.query('UPDATE portable_capacity SET ' + change.column + '=' + change.value + ' WHERE id=1');
+      const rowBefore = (await target.query('SELECT * FROM portable_capacity WHERE id=1'))[0];
+      await apply.click();
+      await expect(comparison.getByRole('alert')).toContainText('目标字段「' + change.column + '」' + change.message);
+      expect((await target.query('SHOW CREATE TABLE portable_capacity'))[0]).toEqual(capacityDefinition);
+      expect((await target.query('SELECT * FROM portable_capacity WHERE id=1'))[0]).toEqual(rowBefore);
+      await target.query('UPDATE portable_capacity SET ' + change.column + '=' + change.original + ' WHERE id=1');
+    }
+    const capacitySql = await prepareCapacity(true);
+    expect(capacitySql).toContain('DROP INDEX `ix_label`,\n  ADD KEY `ix_label` (`label`(3))');
+    expect(capacitySql).toContain('ALGORITHM=COPY,\n  LOCK=SHARED;');
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(11), { exact: true })).toBeVisible();
+    expect((await target.query('SELECT id,HEX(label) AS label,HEX(payload) AS payload,signed_count,CAST(amount AS CHAR) AS amount,capacity,wider,' +
+      'CAST(from_decimal AS CHAR) AS from_decimal,CAST(to_decimal AS CHAR) AS to_decimal,state,state+0 AS ordinal,flags ' +
+      'FROM portable_capacity ORDER BY id'))[0]).toEqual([
+      { id: 1, label: 'E794B2F09F9AA22020', payload: '00FF', signed_count: -32768, amount: '12345678901234567890.12', capacity: 65535,
+        wider: '保留', from_decimal: decimalMaximum, to_decimal: '18446744073709551615.00', state: 'draft', ordinal: 2, flags: 'write,read' },
+      { id: 2, label: null, payload: null, signed_count: null, amount: null, capacity: null, wider: null, from_decimal: null, to_decimal: null,
+        state: null, ordinal: null, flags: null },
+    ]);
+    await target.query("INSERT INTO portable_capacity (id,capacity,wider) VALUES (3,200000,REPEAT('甲',40))");
+    expect((await target.query('SELECT capacity,CHAR_LENGTH(wider) AS width FROM portable_capacity WHERE id=3'))[0]).toEqual([{ capacity: 200000, width: 40 }]);
+    expect((await target.query("SELECT INDEX_NAME AS name,SUB_PART AS prefix,INDEX_COMMENT AS comment FROM information_schema.STATISTICS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_capacity' ORDER BY INDEX_NAME"))[0])
+      .toEqual([{ name: 'ix_label', prefix: 3, comment: '前缀\\备注' }, { name: 'ix_wider', prefix: null, comment: '' },
+        { name: 'PRIMARY', prefix: null, comment: '' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

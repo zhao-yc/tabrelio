@@ -49,13 +49,14 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
   };
 }
 
-/** 在目标原定义上替换选定属性，保留该列的显示宽度、编码及其余原文。 */
+/** 在目标原定义上替换选定属性。仅在确认了类型差异时重新生成类型。 */
 export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnType<typeof crossFamilySchemaColumn>>, current: TableColumnDefinition,
   targetDoc: TableColumnDefinitionDocument, changedProperties: readonly string[], targetMode: string): string {
-  const defaultValue = changedProperties.includes('default') ? source.defaultPatch : undefined;
+  const type = changedProperties.includes('type') ? source.properties.type : undefined;
+  const defaultValue = type || changedProperties.includes('default') ? source.defaultPatch : undefined;
   const comment = changedProperties.includes('comment') ? source.properties.comment : undefined;
   const nullable = changedProperties.includes('nullable') ? source.properties.nullable : undefined;
-  const restate = comment !== undefined || nullable !== undefined;
+  const restate = !!type || comment !== undefined || nullable !== undefined;
   // MODIFY 也会重新解析目标保留的默认值，须在生成前排除空串转 NULL。
   const replayedDefault = defaultValue ?? (restate ? current.default : undefined);
   if (replayedDefault?.kind === 'literal' && replayedDefault.value === '' && targetMode.split(',').includes('EMPTY_STRING_IS_NULL'))
@@ -63,7 +64,7 @@ export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnTyp
   if (restate) {
     const access = columnRestateAccess(current, targetDoc.context.dialect);
     if (!access.editable) throw Error(access.reason ?? '目标字段不能可靠重述');
-    return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(current, { default: defaultValue, comment, nullable }, targetDoc, false).trimStart();
+    return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(current, { type, default: defaultValue, comment, nullable }, targetDoc, false).trimStart();
   }
   if (!defaultValue) throw Error('缺少待同步的字段默认值');
   const literal = columnDefaultSql(defaultValue, current.type.raw, current.nullable, targetDoc, false);
