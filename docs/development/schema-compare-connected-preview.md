@@ -14,7 +14,7 @@
 
 ## MySQL 与 MariaDB 同步现有表
 
-在「结构比较与同步」分别选定 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的已有普通 InnoDB 表。比较会识别兼容字段、普通 BTREE 索引和出向外键，整数的显示宽度差异不会误报。复杂字段、CHECK 和其它未核对的定义继续展示原文及原因。
+在「结构比较与同步」分别选定 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的已有普通 InnoDB 表。比较会识别兼容字段、普通 BTREE 索引、出向外键和命名表级 CHECK，整数的显示宽度差异不会误报。复杂字段及其它未核对的定义继续展示原文及原因。
 
 可勾选目标缺少的兼容字段、普通或唯一二级索引，以及表备注。新增非空字段须有固定默认值。文本字段须使用两端已核对的 `utf8mb4_bin` 或 `ascii_bin`，应用显式生成列编码；目标表也可以使用其它默认编码。索引引用的字段须已配对并使用相容定义，或在本批一并新增。应用按目标 SQL 模式生成默认值及备注字面量，保留精确小数和索引键顺序。
 
@@ -32,6 +32,10 @@
 
 同名替换沿用两步 ALTER，锁定目标子表及原有和新父表，先以临时名称验证记录并切换约束，再恢复原名。第一条因存量孤儿记录被拒绝时，原外键及本批所选列均保留。恢复原名中断时，回执保留已生效的临时名称供核对。
 
+可新增、替换或移除选中的命名表级 CHECK。新增和替换引用的字段须在目标表已有相容定义，或随本批调整到相容定义。支持已识别的公共函数和运算符。含文本字面量时，支持使用 `utf8mb4_bin` 或 `ascii_bin` 的字段与可确认的普通字符串直接比较相等或不等。应用按目标 SQL 模式重建字符串，并在 ALTER 返回后交叉核对 `SHOW CREATE TABLE` 和约束目录。[MySQL CHECK 约束](https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html) · [MariaDB CHECK 约束](https://mariadb.com/docs/server/reference/sql-statements/data-definition/constraint#check-constraints)
+
+MySQL 目标可启用原来未生效的 CHECK。源端 CHECK 为 `NOT ENFORCED` 且目标为 MariaDB 时，预览会阻止写入。新增和替换生效约束时，目标服务器会检查存量记录。服务器因记录违反约束而拒绝一条 ALTER 时，该语句内的字段和约束变更一并拒绝。
+
 macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。覆盖收紧和放宽可空性、预览后写入 `NULL` 的整批拦截及 `SET NULL` 外键冲突。回归同时核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
 
 同一组双向实库用例也核对了字段扩缩容、整数与定点数互转和候选成员调整。预览后写入的超长文本、超精度小数和将移除的成员会阻止整批 ALTER。有效数据同步后，核对了文本和二进制字节、整数边界、高精度小数、`NULL`、枚举标签及索引前缀。
@@ -39,6 +43,8 @@ macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4
 主键用例在上述两组版本的四个方向上验证了新增、更换和移除。覆盖复合键列序及原键列同时恢复可空、重复键导致整条拒绝、预览后写入 `NULL` 时停止、移除主键后继续执行未选外键，以及丧失入向外键或自增支持索引时的拦截。用例见 `schema-compare-primary-key-native.spec.ts`。
 
 外键用例在相同的四个方向验证了不同库名下的父表配对、约束名称占用拦截、同一条 ALTER 内的外键增删、同名替换拒绝孤儿记录及保留原表定义、恢复原名后的级联更新和删除置空，以及异名目标表的自引用。用例见 `schema-compare-cross-family-foreign-key-native.spec.ts`。
+
+表级 CHECK 用例也通过上述两个版本组合的双向实库验证。覆盖新增字段与约束同批执行、同名替换和移除、存量不合规时保留原表和记录，以及含中文及反斜杠字面量的实际写入检查。MySQL 目标验收了启用约束前的存量检查，MariaDB 目标验收了 `NOT ENFORCED` 的预览拦截。用例见 `schema-compare-cross-family-check-native.spec.ts`。
 
 ## 多表结构比较
 

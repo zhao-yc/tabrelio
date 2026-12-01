@@ -3,6 +3,7 @@ import { readStructureDefinition, structureDocumentOf, assertStructureDefinition
 import { readTableCheckDefinition, assertTableCheckExpression, tableCheckVersionCapabilities, type ParsedTableCheck, type TableCheckDefinitionRead } from './tableCheckDefinition';
 import { tableColumnDefaultRisks, tableColumnDefaultRiskMessage, hasUnprovenBinaryDefault, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import { tableCheckLimits as limits, tableCheckMessages as text, type TableCheckTarget, type TableCheckView } from '../shared/tableChecks';
+import { matchesTransferCatalogExpression } from './tableGeneratedColumnCatalog';
 
 export interface TableCheckRead extends StructureDefinitionRead {
   definition: TableColumnDefinitionDocument; checkDefinition: TableCheckDefinitionRead;
@@ -119,14 +120,17 @@ export async function readTableChecks(context: StructureTaskContext, target: Tab
   const checks = new Map<string, { view: TableCheckView; parsed: ParsedTableCheck }>(), consumed = new Set<ParsedTableCheck>();
   if (capable && complete) for (const row of clauses) {
     try {
-      const expression = row.expression as string, key = assertTableCheckExpression(expression, base.context).key;
-      const candidates = checkDefinition.checks.filter(parsed => !consumed.has(parsed) && (parsed.name !== undefined ? parsed.name === row.name : parsed.location !== 'column' || parsed.columnName === row.name) && assertTableCheckExpression(parsed.expression, base.context).key === key);
+      const catalogExpression = row.expression as string;
+      const candidates = checkDefinition.checks.filter(parsed => !consumed.has(parsed) &&
+        (parsed.name !== undefined ? parsed.name === row.name : parsed.location !== 'column' || parsed.columnName === row.name) &&
+        matchesTransferCatalogExpression(parsed.expression, assertTableCheckExpression(parsed.expression, base.context).key, catalogExpression, base.context));
       if (candidates.length !== 1) throw Error(text.incomplete); const parsed = candidates[0], constraint = constraints.find(item => item.type === 'CHECK' && item.name === row.name)!;
       const enforced = dialect === 'mariadb' ? true : constraint.enforced === 'YES' ? true : constraint.enforced === 'NO' ? false : null;
       if (enforced === null || parsed.enforced !== null && parsed.enforced !== enforced) throw Error(text.incomplete);
       consumed.add(parsed); const checkRef = randomUUID(), local = [...parsed.opaqueReasons];
       const allowed = !local.length, access = () => ({ allowed, reasons: [...local] });
-      const view: TableCheckView = { checkRef, name: row.name as string, expression, location: parsed.location, ...(parsed.columnName ? { columnName: parsed.columnName } : {}), enforced, reasons: local, access: { drop: access(), replace: access(), enforcement: dialect === 'mysql' ? access() : { allowed: false, reasons: ['MariaDB基线不支持逐约束NOT ENFORCED，不能用会话总开关代替'] } } };
+      // 目录可能用转义引号和逐字节的文本呈现。展示双方核对过的 SHOW 表达式。
+      const view: TableCheckView = { checkRef, name: row.name as string, expression: parsed.expression, location: parsed.location, ...(parsed.columnName ? { columnName: parsed.columnName } : {}), enforced, reasons: local, access: { drop: access(), replace: access(), enforcement: dialect === 'mysql' ? access() : { allowed: false, reasons: ['MariaDB基线不支持逐约束NOT ENFORCED，不能用会话总开关代替'] } } };
       checks.set(checkRef, { view, parsed });
     } catch { complete = false; reasons.push(text.incomplete); }
   }

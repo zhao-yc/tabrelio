@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, expect, page, desktop, dataDir, pageErrors } from './desktop-fixture';
 import { schemaCompareZh as text } from '../../src/renderer/locales/schemaCompare.zh-CN';
+import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { comparisonProtocol } from './schema-compare-protocol';
 
 const dialog = () => page.getByRole('dialog', { name: text.title, exact: true });
@@ -30,7 +31,7 @@ async function openComparison(port: number) {
     for (const id of ['left', 'right']) await window.dbark.invoke('connections.save', { id, name: id === 'left' ? '源侧离线夹具' : '目标侧离线夹具', host: '127.0.0.1', port: value, user: 'test', group: '', color: '#123456', dialect: 'mysql' });
   }, port);
   await page.reload(); await expect(page.locator('.app-statusbar')).toBeVisible();
-  await (await (await import('./navigation-menu')).navigationMenuItem(page, { name: text.entry, exact: true })).click();
+  await (await (await import('./navigation-menu')).navigationMenuItem(page.locator('.navigation-toolbar'), { name: uiCommandLabels['schema-compare'], exact: true })).click();
   await dialog().getByLabel('源表 连接', { exact: true }).selectOption('left'); await dialog().getByLabel('目标表 连接', { exact: true }).selectOption('right');
   for (const side of ['源表', '目标表']) await dialog().getByLabel(`${side} 数据库`, { exact: true }).fill('db');
   await dialog().getByLabel('源表 表名', { exact: true }).fill('source'); await dialog().getByLabel('目标表 表名', { exact: true }).fill('target');

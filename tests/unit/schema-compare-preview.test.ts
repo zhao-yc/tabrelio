@@ -588,6 +588,30 @@ describe('结构比较的保守 SQL 审查稿', () => {
     source.source = source.source.replace('REFERENCES `origin_table`', 'REFERENCES `copy_table`');
     expect(preview(source, target, ['fk_ref']).blocked[0].reasons.join('')).toContain('指向目标子表自身');
   });
+  it('跨系列 CHECK 按目标模式重新编码字符串并核对引用字段', () => {
+    const source = snapshot("`code` varchar(24), `qty` int, CONSTRAINT `ck_code` CHECK(code <> '甲\\乙'), CONSTRAINT `ck_qty` CHECK(qty >= 4)", 'source');
+    source.context = { dialect: 'mariadb', mode: { ansiQuotes: false, noBackslashEscapes: true } };
+    source.serverVersion = '11.4.13-MariaDB';
+    const target = snapshot('`code` varchar(18), `qty` int, CONSTRAINT `ck_qty` CHECK(`qty` >= 0)', 'target');
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    expect(preview(source, target, ['ck_code']).blocked[0].reasons.join('')).toContain('CHECK 引用的目标字段「code」尚未配对');
+    const plan = preview(source, target);
+    expect(plan.blocked).toEqual([]);
+    expect(plan.sql).toContain("ADD CONSTRAINT `ck_code` CHECK (\n`code` <> '甲\\\\乙'\n) ENFORCED");
+    expect(plan.statements.map(statement => statement.checkChange)).toEqual([undefined, 'add', 'replace']);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: plan.expiresAt };
+    expect(schemaSynchronizationSql(target, report, plan)).toContain('ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it('跨系列 CHECK 保留各自的生效能力并阻止无法核对的源表达式', () => {
+    const source = snapshot('`qty` int, CONSTRAINT `ck_amount` CHECK(qty > 0) NOT ENFORCED', 'source');
+    const target = snapshot('`qty` int', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    expect(preview(source, target, ['ck_amount']).blocked[0].reasons.join('')).toContain('目标不支持所选生效状态');
+    source.source = source.source.replace('qty > 0', 'POW(qty,2) > 0');
+    expect(preview(source, target, ['ck_amount']).blocked[0].reasons.join('')).toContain('无法跨系列核对的语法或函数');
+    expect(preview(target, source, ['ck_amount']).statements[0]).toMatchObject({ checkChange: 'drop' });
+  });
   it('支撑索引可独立新增，外键仍因未核验全库名称而阻止整批预览', () => {
     const a = snapshot('`id` int, KEY `i` (`id`), CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)');
     const b = snapshot('`id` int', 'target');

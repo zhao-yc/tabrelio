@@ -11,7 +11,7 @@ import { planTableComment, readTableCommentTail, tableTailWithoutComment } from 
 import { schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { tableCheckLimits } from '../shared/tableChecks';
 import { readTableCheckDefinition } from './tableCheckDefinition';
-import { planSchemaCheck } from './schemaCompareChecks';
+import { crossFamilySchemaCheckExpression, planSchemaCheck } from './schemaCompareChecks';
 import { isSchemaColumnDrop, schemaColumnDropBlocks } from './schemaCompareColumnDrops';
 import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalSql, schemaForeignKeyParentForTarget, schemaForeignKeyTemporaryName } from './schemaCompareForeignKeys';
 import { isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
@@ -144,9 +144,9 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let generatedColumn: SchemaComparePreview['statements'][number]['generatedColumn'];
     let explicitCollation: string | undefined;
     let convertsCharset = false;
-    if (crossFamily && !(columnMetadata || crossFamilyIndex || row.category === 'foreignKeys' || row.status === 'added' && row.category === 'columns' ||
+    if (crossFamily && !(columnMetadata || crossFamilyIndex || row.category === 'foreignKeys' || row.category === 'checks' || row.status === 'added' && row.category === 'columns' ||
         row.category === 'tableOptions' && row.name === 'COMMENT'))
-      reasons.push('跨系列支持同步普通字段、主键、兼容的二级索引与出向外键，以及表备注');
+      reasons.push('跨系列支持同步普通字段、主键、兼容的二级索引、出向外键、表级 CHECK 及表备注');
     if (columnMetadata) {
       const current = targetDoc.columnsByName.get(row.name);
       const pair = compatibleColumns.get(row.name);
@@ -330,7 +330,12 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       }
     } else if (row.category === 'checks' && checks) {
       try {
-        const check = planSchemaCheck(row, checks.source, checks.target, target.context.dialect, target.serverVersion);
+        const check = planSchemaCheck(row, checks.source, checks.target, target.context.dialect, target.serverVersion, crossFamily ? expression => {
+          const projected = crossFamilySchemaCheckExpression(expression, sourceDoc, source.encodings, target.context, target.normalizedMode);
+          const missing = projected.references.find(name => !portableColumns.has(name));
+          if (missing) throw Error('CHECK 引用的目标字段「' + missing + '」尚未配对兼容定义，请一并选择所需字段变更');
+          return projected.sql;
+        } : undefined);
         const sameNamespace = source.namespace && target.namespace && source.namespace.serverIdentity === target.namespace.serverIdentity &&
           (target.namespace.identifierCase === 0 ? source.target.database === target.target.database :
             source.target.database.toLowerCase() === target.target.database.toLowerCase());
@@ -413,7 +418,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     for (const row of selected) if (!withheld.has(comparisonRowKey(row))) blocked.push({ category: row.category, name: row.name, reasons: ['本批所选差异含冲突或不支持项，已一并阻止；未生成任何删除或新增 SQL，请处理映射后重新预览'] });
     statements.length = 0;
   }
-  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成所选字段、主键、二级索引、出向外键和表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成所选字段、主键、二级索引、出向外键、表级 CHECK 和表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (statements.some(statement => statement.checkChange)) warnings.push('生效的 CHECK 由服务器核对存量数据，违反约束会拒绝整条 ALTER。MariaDB 执行会话须开启 check_constraint_checks。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) warnings.push('表注释执行前按目标字符编码和长度复核，完成后从目标目录精确回读。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding))

@@ -2105,6 +2105,8 @@ MySQL 与 MariaDB 之间也可比较已有 InnoDB 表，补建兼容字段、普
 
 跨系列同步出向外键时，源库内的父表会配对到目标库的同名表，自引用会指向选定的目标表。预览会列出实际父表。新增或替换都保留外键检查，已有记录缺少父记录时会阻止变更。[跨系列外键同步](development/schema-compare-connected-preview.md#mysql-与-mariadb-同步现有表)
 
+MySQL 与 MariaDB 之间可新增、替换或移除命名的表级检查约束。引用的字段须使用相容定义，可与约束一起选择。目标记录违反新约束时，服务器会拒绝整条变更。MySQL 目标可启用原先未生效的约束，MariaDB 目标会在预览中拦截未生效的约束。[跨系列 CHECK 同步](development/schema-compare-connected-preview.md#mysql-与-mariadb-同步现有表)
+
 同步已有视图时，从「多表比较」读取两侧目录，在「表目录差异」选择「两侧同名视图」。MySQL 与 MariaDB 之间也可比较兼容的视图，按需选择目标排序规则，再预览并确认。应用保留目标定义者及已有输出列，可在末尾补充新输出列。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)
 
 ### 全文/空间索引与XLSX

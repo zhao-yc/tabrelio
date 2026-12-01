@@ -251,7 +251,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送结构同步');
     }
   }
-  if ((crossFamily || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
+  if ((crossFamily || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
     await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
     if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
@@ -312,7 +312,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
         literal(after.target.database) + ' AND BINARY TABLE_NAME = BINARY ' + literal(after.target.table) + ' LIMIT 1');
       primaryAbsent = Array.isArray(rows) && rows.length === 0;
     }
-    if (changesChecks) await readSchemaChecks(context, after);
+    const verifiedChecks = changesChecks ? await readSchemaChecks(context, after) : undefined;
     const expectedOrder = preview.columnOrder ?? (changesGenerated || changesColumnCollation || changesStorage ?
       structureDocumentOf(target).columns.map(column => column.name) : undefined);
     const orderVerified = !expectedOrder ||
@@ -352,8 +352,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
       if (removesForeignKey(statement)) return !!remainingForeignKeys?.complete && !remainingForeignKeys.foreignKeys.some(key =>
         key.name?.toLowerCase() === statement.name.toLowerCase());
-      if (isSchemaColumnDrop(statement) ||
-          statement.indexChange === 'drop' || statement.checkChange === 'drop')
+      if (statement.checkChange === 'drop') return !!verifiedChecks && ![...verifiedChecks.checks.values()].some(({ view }) =>
+        view.name.toLowerCase() === statement.name.toLowerCase());
+      if (isSchemaColumnDrop(statement) || statement.indexChange === 'drop')
         return !row && report.comparable;
       if (row?.status === 'same') return true;
       // SHOW CREATE 可能省略默认引用动作，语义对照仍须匹配父表、字段和动作。

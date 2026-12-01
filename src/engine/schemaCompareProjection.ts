@@ -15,8 +15,9 @@ import { sameSchemaRowStorage, schemaRowStorageClause, schemaRowStorageOptions }
 import { portableTransferColumn, portableTransferExpression, portableTransferType } from './mysqlTransferPortableTable';
 import { crossFamilySchemaColumn, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
 import { crossFamilyForeignKeyAction, crossFamilyForeignKeyParentKey, schemaForeignKeyParentForTarget } from './schemaCompareForeignKeys';
+import { crossFamilySchemaCheckExpression } from './schemaCompareChecks';
 
-interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; }
+interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; checkPortability?: string; }
 interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean;
   tail: string; comment: ReturnType<typeof readTableCommentTail>; }
 
@@ -42,8 +43,14 @@ function project(snapshot: SchemaComparisonSnapshot, crossFamily = false, destin
     const reasons = [...check.opaqueReasons];
     if (!check.name || check.enforced === null) reasons.push('缺少可准确识别的表级 CHECK 名称或生效状态');
     if (checkDefinition.coverage !== 'complete') reasons.push(...checkDefinition.reasons);
+    let expression = reasons.length ? undefined : assertTableCheckExpression(check.expression, context).key;
+    let checkPortability: string | undefined;
+    if (expression && crossFamily) {
+      try { expression = crossFamilySchemaCheckExpression(check.expression, document, snapshot.encodings, context).key; }
+      catch (error) { checkPortability = error instanceof Error ? error.message : '无法跨系列核对 CHECK 表达式'; }
+    }
     items.checks.push({ name: check.name ?? `未命名检查约束@${check.range.start}`, rawSql: check.rawSql, reasons,
-      properties: { expression: reasons.length ? undefined : assertTableCheckExpression(check.expression, context).key, enforced: check.enforced } });
+      properties: { expression, enforced: check.enforced }, checkPortability });
   }
   for (const column of document.columns) {
     const reasons: string[] = [];
@@ -180,8 +187,9 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
     for (const name of new Set([...a.keys(), ...b.keys()])) {
       if (category === 'tableOptions' && name === 'COMMENT' && !compareComment) continue;
       const old = a.get(name), next = b.get(name), reasons = [...(old?.reasons ?? []), ...(next?.reasons ?? [])];
-      if (crossDialect && (!crossFamily || category === 'checks' || category === 'unclassified'))
+      if (crossDialect && (!crossFamily || category === 'unclassified'))
         reasons.push('源与目标方言不同，无法证明该定义的共同语义');
+      if (category === 'checks' && old?.checkPortability) reasons.push(old.checkPortability);
       if ((category === 'indexes' || category === 'foreignKeys') && (!old || !next) && (left.unknownConstraints || right.unknownConstraints)) reasons.push('存在未分类约束，无法证明另一侧不存在同类对象');
       const changedProperties = old && next ? [...new Set([...Object.keys(old.properties), ...Object.keys(next.properties)])].filter(key => JSON.stringify(old.properties[key]) !== JSON.stringify(next.properties[key])) : [];
       if (positions && old && next && positions[0].get(name) !== positions[1].get(name)) changedProperties.push('position');
