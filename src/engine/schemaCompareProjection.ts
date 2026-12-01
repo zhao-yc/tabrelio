@@ -1,7 +1,7 @@
 import { schemaCompareDefaultEncoding, type SchemaCompareCategory, type SchemaCompareDifference, type SchemaCompareReport, type SchemaCompareStatus } from '../shared/schemaCompare';
 import { hasUnprovenBinaryDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import { structureDocumentOf } from './structureDefinition';
-import { tableDefinitionTokens } from './tableColumnDefinition';
+import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
@@ -42,21 +42,26 @@ function project(snapshot: SchemaComparisonSnapshot): Projection {
   }
   for (const column of document.columns) {
     const reasons: string[] = [];
+    const codec = encoding.get(column.name);
+    const inlineChecks = column.attributes.filter(value => value.kind === 'check');
+    const jsonAlias = context.dialect === 'mariadb' && codec && inlineChecks.length === 1 &&
+      editableColumnType(column, context, codec)?.kind === 'json';
     if (!column.type.known) reasons.push('字段类型未被完整识别');
     if (column.attributes.some(value => value.kind === 'opaque')) reasons.push('字段含未知属性片段');
-    if (column.attributes.some(value => value.kind === 'check')) reasons.push('字段 CHECK 约束不在首阶段可可靠比较范围内');
+    if (inlineChecks.length && !jsonAlias) reasons.push('字段 CHECK 约束不在首阶段可可靠比较范围内');
     if (column.default.kind === 'opaque') reasons.push(column.default.reason);
     if (tableDefinitionTokens(column.raw, context).some(value => value.kind === 'executable')) reasons.push('字段含可执行注释');
     if (hasUnprovenBinaryDefault(column)) reasons.push('二进制默认值原始字节不能从显示文本证明');
     if (column.nullable === undefined) reasons.push('无法确认真实可空性');
-    const codec = encoding.get(column.name);
     if (!codec) reasons.push('缺少字段实际字符集与排序规则');
     const value = column.default;
+    const generation = column.attributes.find(attribute => attribute.kind === 'generated');
     items.columns.push({ name: column.name, rawSql: column.raw, ordinal: column.ordinal, reasons,
       properties: { type: lexical(column.type.raw, context), nullable: column.nullable, default: value.kind === 'expression' ? { kind: value.kind, sql: lexical(value.sql, context) } : value,
         comment: column.comment, charset: codec?.charset, collation: codec?.collation,
-        // 生成列、ON UPDATE、可见性、SRID 等已识别属性也逐项参与，不能因编辑器只读而消失。
-        attributes: column.attributes.filter(value => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(value.kind)).map(value => [value.kind, lexical(value.raw, context)]) } });
+        generation: generation && lexical(generation.raw, context),
+        // ON UPDATE、可见性、SRID 等仍逐项参与比较。
+        attributes: column.attributes.filter(value => !['nullable', 'default', 'comment', 'charset', 'collation', 'generated'].includes(value.kind)).map(value => [value.kind, lexical(value.raw, context)]) } });
   }
   for (const index of indexes.indexes) items.indexes.push({ name: index.name || `未命名索引@${index.range.start}`, rawSql: index.rawSql, reasons: [...index.opaqueReasons],
     properties: { kind: index.kind, method: index.method, comment: index.comment, parts: index.parts.map(part => ({ column: part.columnName, prefix: part.prefixLength, direction: part.direction, expression: part.expressionSql ? lexical(part.expressionSql, context) : undefined })),

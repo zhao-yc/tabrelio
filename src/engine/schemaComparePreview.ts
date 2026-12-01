@@ -15,6 +15,7 @@ import { readTableCheckDefinition } from './tableCheckDefinition';
 import { planSchemaCheck } from './schemaCompareChecks';
 import { isSchemaColumnDrop, schemaColumnDropBlocks } from './schemaCompareColumnDrops';
 import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalSql, schemaForeignKeyTemporaryName } from './schemaCompareForeignKeys';
+import { isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
 
 export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean): boolean {
   return row.changedProperties.every(property => ['nullable', 'default', 'comment', 'position'].includes(property) || increasesCapacity && property === 'type');
@@ -35,7 +36,8 @@ function increasesColumnCapacity(before: ColumnTypePatch | undefined, after: Col
 }
 
 export function schemaCompareNeedsCheckedCopy(statement: SchemaComparePreview['statements'][number]): boolean {
-  return !!(statement.nullability || statement.increasesCapacity || statement.movesColumn || statement.indexChange || statement.checkChange || isSchemaColumnDrop(statement));
+  return !!(statement.nullability || statement.increasesCapacity || statement.movesColumn || statement.indexChange ||
+    statement.checkChange || statement.generatedColumn || isSchemaColumnDrop(statement));
 }
 
 /** 需要复制的变更合并在第一条 ALTER，SHARED 在服务器校验现有记录时阻止并发写入。 */
@@ -94,6 +96,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const namespaceConflicts = compareNamespaceConflicts(source, target, selected, { columns: targetDoc.columns.map(column => column.name), indexes: targetIndexes.indexes.map(index => index.name), foreignKeys: targetKeys.foreignKeys.flatMap(key => key.name ? [key.name] : []) });
   const originalOrder = targetDoc.columns.map(column => column.name), columnOrder = originalOrder.filter(name => !droppingColumns.has(name));
   const availableColumns = new Set([...columnOrder, ...selectedColumns]);
+  const targetDefinitions = new Set<string>();
   /** 顺序固定为删除旧外键、字段、索引、增加外键，避免依赖未就绪。 */
   const rank = (row: SchemaCompareDifference) => row.category === 'foreignKeys' && row.status === 'removed' ? 0 : row.category === 'columns' ? 1 : row.category === 'indexes' ? 2 : 3;
   selected.sort((a, b) => rank(a) - rank(b) || (a.source?.ordinal ?? 0) - (b.source?.ordinal ?? 0));
@@ -104,6 +107,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let indexChange: SchemaComparePreview['statements'][number]['indexChange'];
     let checkChange: SchemaComparePreview['statements'][number]['checkChange'];
     let foreignKeyReplacement: SchemaComparePreview['statements'][number]['foreignKeyReplacement'];
+    let generatedColumn: SchemaComparePreview['statements'][number]['generatedColumn'];
     if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
       if (row.status === 'removed' && targetDoc.columnsByName.has(row.name)) {
@@ -116,13 +120,17 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         // 只移位时重述目标原定义，保留目标的自增、自动更新时间等既有属性。
         const positionOnly = movesColumn && row.changedProperties.length === 1 && current;
         const definition = positionOnly || column;
+        if (positionOnly) targetDefinitions.add(row.name);
         const access = columnRestateAccess(definition, target.context.dialect);
         if (!access.editable) reasons.push(access.reason ?? '字段不能可靠重述');
-        if (positionOnly) {
+        if (isSchemaGeneratedColumn(column) || isSchemaGeneratedColumn(current)) {
+          reasons.push(...schemaGeneratedColumnReasons(source, target, row, column, current));
+          generatedColumn = row.status === 'added' ? 'add' : 'modify';
+        } else if (positionOnly) {
           if (!definition.access.position.editable) reasons.push(definition.access.position.reason ?? '字段顺序不能安全修改');
         } else if (column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)))
-          reasons.push('自增、生成、更新表达式或其它属性需要额外依赖核验');
-        if (row.status === 'changed') {
+          reasons.push('自增、更新表达式或其它属性需要额外依赖核验');
+        if (row.status === 'changed' && !generatedColumn) {
           if (row.changedProperties.includes('type')) {
             increasesCapacity = !!current && increasesColumnCapacity(editableColumnType(current, target.context), editableColumnType(column, source.context));
             if (!increasesCapacity) reasons.push('类型变化不属于受支持的字段扩容');
@@ -225,12 +233,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     } else {
       statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive,
         ...(nullability ? { nullability } : {}), ...(increasesCapacity ? { increasesCapacity: true } : {}), ...(movesColumn ? { movesColumn: true } : {}),
+        ...(generatedColumn ? { generatedColumn } : {}),
         ...(indexChange ? { indexChange } : {}), ...(checkChange ? { checkChange } : {}), ...(foreignKeyReplacement ? { foreignKeyReplacement } : {}) });
     }
   }
+  if (!blocked.length) blocked.push(...schemaGeneratedDependencyBlocks(source, target, sourceDoc, targetDoc, statements, columnOrder, targetDefinitions));
   if (droppingColumns.size && checks && !blocked.length) {
     const finalIndexes = schemaCompareFinalIndexes(targetIndexes.indexes, sourceIndexes.indexes, statements);
-    blocked.push(...schemaColumnDropBlocks(targetDoc, checks, finalIndexes, statements, columnOrder));
+    blocked.push(...schemaColumnDropBlocks(sourceDoc, targetDoc, checks, finalIndexes, statements, columnOrder, targetDefinitions));
   }
   const placesColumns = statements.some(statement => statement.movesColumn || isSchemaColumnDrop(statement) ||
     selectedColumns.has(statement.name) && statement.category === 'columns');
@@ -274,6 +284,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const finalForeignKeySql = schemaForeignKeyFinalSql(alter, statements);
   if (finalForeignKeySql) warnings.push('同名外键同步使用两条各自原子的 ALTER。第一条验证存量记录并切换约束，第二条恢复原名。若第二条中断，请按实际目录核对临时外键名及已执行的变更。');
   if (statements.some(item => item.indexChange)) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
+  if (statements.some(item => item.generatedColumn)) warnings.push('新增或修改生成列时，目标按自身记录重算列值和相关索引。公式变化也会影响下游生成列。');
   if (statements.some(isSchemaColumnDrop)) warnings.push('删除所选目标字段会永久删除其数据。应用内执行会锁定目标表并复核外键和触发器；请同时核对视图、存储程序等表外引用。');
   if (statements.some(schemaCompareNeedsCheckedCopy)) warnings.push('本批变更需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');
   if (statements.some(statement => statement.increasesCapacity)) warnings.push('字段扩容前须核对索引键长度和外键兼容性。直接执行审查稿前请先核对目标实例的实际限制。');

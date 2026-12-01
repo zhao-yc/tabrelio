@@ -25,5 +25,5 @@ export const schemaCompareZh = {
   unknown: '存在不可可靠比较项，请查看原因及原定义。', failed: '结构读取失败',
   categories: { columns: '字段', indexes: '主键 / 索引', foreignKeys: '外键', checks: '检查约束', unclassified: '其它约束', tableOptions: '表选项' },
   statuses: { added: '新增', removed: '删除', changed: '变化', same: '相同', unknown: '不可可靠比较' },
-  propertiesMap: { type: '类型', nullable: '可空性', default: '默认值', comment: '注释', position: '字段顺序', charset: '字符集', collation: '排序规则', attributes: '其它属性', kind: '种类', method: '索引方法', parts: '有序键部分', childColumns: '子字段', parent: '父表引用', parentColumns: '父字段', onUpdate: '更新动作', onDelete: '删除动作', definition: '完整定义', expression: '检查表达式', enforced: '生效状态' } as Record<string, string>,
+  propertiesMap: { type: '类型', nullable: '可空性', default: '默认值', comment: '注释', position: '字段顺序', charset: '字符集', collation: '排序规则', generation: '生成表达式及存储方式', attributes: '其它属性', kind: '种类', method: '索引方法', parts: '有序键部分', childColumns: '子字段', parent: '父表引用', parentColumns: '父字段', onUpdate: '更新动作', onDelete: '删除动作', definition: '完整定义', expression: '检查表达式', enforced: '生效状态' } as Record<string, string>,
 };

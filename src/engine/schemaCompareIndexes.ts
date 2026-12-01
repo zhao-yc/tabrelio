@@ -5,6 +5,7 @@ import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { schemaGeneratedValueChanges } from './schemaCompareGenerated';
 
 export function schemaCompareFinalIndexes(target: readonly ParsedIndex[], source: readonly ParsedIndex[],
   statements: SchemaComparePreview['statements']): ParsedIndex[] {
@@ -17,7 +18,8 @@ export function schemaCompareFinalIndexes(target: readonly ParsedIndex[], source
 export async function assertSchemaIndexAndColumnDependencies(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, droppedColumns: ReadonlySet<string>): Promise<void> {
   const changesIndex = preview.statements.some(statement => statement.indexChange || droppedColumns.size > 0 && statement.category === 'indexes');
-  if (!changesIndex && !droppedColumns.size) return;
+  const generatedValues = schemaGeneratedValueChanges(source, target, preview.statements);
+  if (!changesIndex && !droppedColumns.size && !generatedValues.size) return;
   const { evidence } = await readForeignKeyNamespace(context);
   if (evidence.kind !== 'complete') throw Error('无法完整核对目标表的入向及出向外键依赖，未发送 ALTER');
   const isTarget = (object: { database: string; table: string }) =>
@@ -29,10 +31,14 @@ export async function assertSchemaIndexAndColumnDependencies(context: StructureT
   for (const key of incoming) {
     if (key.parentColumns.some(name => droppedColumns.has(name.toLowerCase())))
       throw Error('所选字段仍被入向外键「' + key.name + '」引用，未发送 ALTER');
+    if (key.parentColumns.some(name => generatedValues.has(name.toLowerCase())))
+      throw Error('入向外键「' + key.name + '」引用了将重新计算的生成列，未发送 ALTER');
   }
   for (const key of outgoing) {
     if (key.childColumns.some(name => droppedColumns.has(name.toLowerCase())))
       throw Error('所选字段仍被出向外键「' + key.name + '」引用，未发送 ALTER');
+    if (key.childColumns.some(name => generatedValues.has(name.toLowerCase())))
+      throw Error('出向外键「' + key.name + '」引用了将重新计算的生成列，未发送 ALTER');
   }
   if (!changesIndex) return;
   const doc = structureDocumentOf(target);

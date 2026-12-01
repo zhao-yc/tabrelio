@@ -46,7 +46,7 @@ describe('只读源到目标原定义比较', () => {
     ["`x` enum('A','a') DEFAULT 'A'", "`x` enum('a','A') DEFAULT 'A'", 'type'],
     ["`x` varchar(30) DEFAULT 'a b' COMMENT 'A'", "`x` varchar(30) DEFAULT 'ab' COMMENT 'a'", 'default'],
     ['`x` timestamp(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)', '`x` timestamp(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(3)', 'attributes'],
-    ['`id` int,`x` int GENERATED ALWAYS AS (`id` + 1) STORED', '`id` int,`x` int GENERATED ALWAYS AS (`id` + 2) STORED', 'attributes'],
+    ['`id` int,`x` int GENERATED ALWAYS AS (`id` + 1) STORED', '`id` int,`x` int GENERATED ALWAYS AS (`id` + 2) STORED', 'generation'],
   ])('不会丢失高精度、枚举、字符串、更新/生成表达式 %#', (a, b, property) => {
     const difference = row(compareSchemaSnapshots(snapshot(a), snapshot(b)), 'columns', 'x');
     expect(difference.status).toBe('changed'); expect(difference.changedProperties).toContain(property);

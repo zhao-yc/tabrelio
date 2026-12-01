@@ -4,6 +4,7 @@ import { readStructureDefinition, assertStructureDefinitionUnchanged, structureD
 import { compareForeignKeyNames, readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { foreignKeyNamespaceLimits, type ForeignKeyNameAvailability } from './tableForeignKeyNamespaceEvidence';
+import { readVerifiedGeneratedColumns, type VerifiedGeneratedColumn } from './tableGeneratedColumnCatalog';
 
 export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   target: SchemaCompareTarget;
@@ -11,6 +12,7 @@ export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   namespace?: { serverIdentity: string; identifierCase: 0 | 1 | 2 };
   /** 只缓存候选名称的判定，完整目录和其它表的名称留在读取会话内。 */
   foreignKeyAvailability?: Record<string, ForeignKeyNameAvailability>;
+  generatedColumns?: VerifiedGeneratedColumn[];
 }
 
 /** 包含视图及其它引擎对象占用的名称。空库与账号不可见的库分别处理。 */
@@ -42,7 +44,8 @@ export async function readSchemaForeignKeyAvailability(context: StructureTaskCon
 }
 
 /** 调用方必须提供私有结构短会话；所有 SET 仅规范该短会话，不能借用查询标签会话。 */
-export async function readSchemaComparisonTarget(context: StructureTaskContext, input: SchemaCompareTarget, foreignKeyCandidates: readonly string[] = []): Promise<SchemaComparisonSnapshot> {
+export async function readSchemaComparisonTarget(context: StructureTaskContext, input: SchemaCompareTarget,
+  { foreignKeyCandidates = [], generated = false }: { foreignKeyCandidates?: readonly string[]; generated?: boolean } = {}): Promise<SchemaComparisonSnapshot> {
   const target = schemaCompareTargetSchema.parse(input);
   context.checkCancelled();
   if (!['mysql', 'mariadb'].includes(context.managed.status.dialect)) throw new Error('首阶段结构比较仅支持 MySQL 和 MariaDB');
@@ -59,11 +62,22 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   }
   const read = await readStructureDefinition(context, target, true), document = structureDocumentOf(read);
   if (document.items.length > schemaCompareLimits.objects) throw new Error('结构对象数量超过比较上限');
+  let generatedColumns: VerifiedGeneratedColumn[] | undefined;
+  if (generated) {
+    try { generatedColumns = await readVerifiedGeneratedColumns(context, target, document, read.columnExtras); }
+    catch {
+      // 附加证据不可读时保留比较，所选生成列无法形成计划。取消或断线仍终止整次读取。
+      context.checkCancelled();
+      if (context.managed.broken || context.managed.signal?.aborted) throw Error('生成列目录的结构连接已中断');
+    }
+  }
   context.checkCancelled();
   // SHOW CREATE 与目录不是原子快照；读取结束再核对，拒绝观察到的并发结构变化。
   const recheck = await readStructureDefinition(context, target, false);
   // 第一次读取可能移除了会隐藏定义的原模式；重核的是规范化后的同一短会话。
   assertStructureDefinitionUnchanged({ ...read, originalMode: read.normalizedMode }, recheck);
+  if (generated && JSON.stringify(read.columnExtras) !== JSON.stringify(recheck.columnExtras))
+    throw Error('生成列目录在结构比较期间已变化，请重新比较');
   // 同一物理短会话采集命名空间；服务器标识刻意排除 CURRENT_USER，避免不同账号绕过同库外键名冲突。
   const facts = (await structureTaskQuery<Record<string, unknown>[]>(context, `SELECT @@lower_case_table_names AS identifierCase, @@hostname AS hostname, @@port AS port, @@server_id AS serverId, CONNECTION_ID() AS connectionId${read.context.dialect === 'mysql' ? ', @@server_uuid AS uuid' : ''}`)).rows[0];
   const identifierCase = Number(facts?.identifierCase);
@@ -76,5 +90,5 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
     ? await readSchemaForeignKeyAvailability(context, target.database, foreignKeyCandidates.filter(name => !existingKeys.has(name)))
     : undefined;
   context.checkCancelled();
-  return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyAvailability };
+  return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyAvailability, generatedColumns };
 }

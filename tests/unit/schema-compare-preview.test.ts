@@ -4,6 +4,7 @@ import { schemaSynchronizationSql } from '../../src/engine/schemaCompareApply';
 import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection';
 import { validateCommand } from '../../src/shared/validation';
 import { comparisonSnapshot as snapshot } from './schema-compare-fixtures';
+import { assertTableCheckExpression } from '../../src/engine/tableCheckDefinition';
 
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
@@ -33,6 +34,25 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.sql).toContain('ALTER TABLE `db``target`.`t``target` ADD COLUMN `a` decimal(30,8) DEFAULT 1234567890123456789012.12345678 AFTER `id`;');
     expect(result.sql).toContain('ADD KEY `a``idx` (`a`)'); expect(result.executable).toBe(false); expect(result.blocked).toEqual([]);
     expect(result.warnings.join('')).toContain('隐式提交');
+  });
+  it('生成列需要核对未选的传递依赖，选择依赖的公式后才生成同一条 ALTER', () => {
+    const source = snapshot('`qty` int, `base` int AS (`qty` * 4) VIRTUAL, `middle` int AS (`base` + 1) STORED, `leaf` int AS (`middle` + 2) VIRTUAL', 'source');
+    const target = snapshot('`qty` int, `base` int AS (`qty` * 2) VIRTUAL, `middle` int AS (`base` + 1) STORED', 'target');
+    const fact = (name: string, expression: string, storage: 'VIRTUAL' | 'STORED') =>
+      ({ name, expression, storage, key: assertTableCheckExpression(expression, source.context).key });
+    source.generatedColumns = [fact('base', '`qty` * 4', 'VIRTUAL'), fact('middle', '`base` + 1', 'STORED'), fact('leaf', '`middle` + 2', 'VIRTUAL')];
+    target.generatedColumns = [fact('base', '`qty` * 2', 'VIRTUAL'), fact('middle', '`base` + 1', 'STORED')];
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const subset = preview(source, target, ['leaf']);
+    expect(subset.statements).toEqual([]);
+    expect(subset.blocked[0].reasons.join('')).toContain('依赖「base」的表达式');
+    const ready = preview(source, target, ['base', 'leaf']);
+    expect(ready.statements.map(item => item.generatedColumn)).toEqual(['modify', 'add']);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: ready.expiresAt };
+    expect(schemaSynchronizationSql(target, report, ready)).toContain('ALGORITHM=COPY,\n  LOCK=SHARED;');
+    expect(ready.columnOrder).toEqual(['qty', 'base', 'middle', 'leaf']);
+    target.generatedColumns = undefined;
+    expect(preview(source, target, ['leaf']).blocked[0].reasons.join('')).toContain('生成列表达式及存储方式目录');
   });
   it('默认值与注释变化保留原定义，不将 NULL、微秒和字符串重新数值化', () => {
     const result = preview(snapshot("`a` datetime(6) DEFAULT '2026-10-15 12:34:56.123456' COMMENT '原值'"), snapshot('`a` datetime(6) DEFAULT NULL'));

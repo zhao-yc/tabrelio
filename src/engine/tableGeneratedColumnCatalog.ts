@@ -1,5 +1,4 @@
-import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import type { TableColumnDefinitionDocument, TableDefinitionContext } from '../shared/tableColumnPatches';
+import { tableColumnPatchLimits as limits, type TableColumnDefinitionDocument, type TableColumnPatchTarget, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import { completionQuery } from './completionQuery';
 import { assertTableCheckExpression } from './tableCheckDefinition';
 import { tableDefinitionTokens, type TableDefinitionToken } from './tableColumnDefinition';
@@ -39,20 +38,22 @@ export function matchesTransferCatalogExpression(sql: string, key: string, catal
   catch { return false; }
 }
 
+export interface VerifiedGeneratedColumn { name: string; storage: 'VIRTUAL' | 'STORED'; expression: string; key: string; }
+
 /** SHOW 和独立列目录共同确定哪些字段由服务器计算，并核对实际表达式及存储方式。 */
-export async function readTransferGeneratedColumns(context: StructureTaskContext, target: MysqlDataTransferEndpoint & { table: string },
-  doc: TableColumnDefinitionDocument, extras: [string, string][] | undefined): Promise<Set<string>> {
+export async function readVerifiedGeneratedColumns(context: StructureTaskContext, target: TableColumnPatchTarget,
+  doc: TableColumnDefinitionDocument, extras: [string, string][] | undefined): Promise<VerifiedGeneratedColumn[]> {
   const declared = doc.columns.filter(column => column.attributes.some(attribute => attribute.kind === 'generated'));
   const reported = extras?.filter(([, extra]) => /\b(?:VIRTUAL|STORED|PERSISTENT)\s+GENERATED\b/i.test(extra)) ?? [];
   const unreadable = '表 ' + target.table + ' 的生成列目录与完整定义不一致';
   if (declared.length !== reported.length || declared.length && declared.length === doc.columns.length) throw Error(unreadable);
-  if (!declared.length) return new Set();
+  if (!declared.length) return [];
   const { rows } = await completionQuery<{ name: string; extra: string; expression: string }[]>(context.managed, context,
     'SELECT COLUMN_NAME AS name, EXTRA AS extra, GENERATION_EXPRESSION AS expression FROM information_schema.COLUMNS ' +
     'WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? AND GENERATION_EXPRESSION IS NOT NULL ' +
-    'AND GENERATION_EXPRESSION <> \'\' ORDER BY ORDINAL_POSITION LIMIT ' + (limits.columns + 1), [target.database, target.table]);
+    'AND GENERATION_EXPRESSION <> \'\' ORDER BY ORDINAL_POSITION LIMIT ' + (doc.columns.length + 1), [target.database, target.table]);
   if (rows.length !== declared.length || Buffer.byteLength(JSON.stringify(rows)) > limits.definitionBytes) throw Error(unreadable);
-  for (const [i, column] of declared.entries()) {
+  return declared.map((column, i) => {
     const attribute = column.attributes.find(item => item.kind === 'generated')!;
     const tokens = tableDefinitionTokens(attribute.raw, doc.context);
     const opening = tokens.find(token => symbol(token, '(')), explicitStorage = !symbol(tokens.at(-1), ')');
@@ -65,8 +66,6 @@ export async function readTransferGeneratedColumns(context: StructureTaskContext
         column.attributes.some(item => item.kind === 'auto-increment' || item.kind === 'on-update')) throw Error(unreadable);
     const sql = attribute.raw.slice(opening.end, closing.start), key = assertTableCheckExpression(sql, doc.context).key;
     if (!matchesTransferCatalogExpression(sql, key, row.expression, doc.context)) throw Error(unreadable + '，字段「' + column.name + '」');
-    if (doc.context.dialect === 'mariadb' && !isPortableMariaExpression(tableDefinitionTokens(sql, doc.context)))
-      throw Error('生成列「' + column.name + '」依赖无法验证可重复计算的表达式');
-  }
-  return new Set(declared.map(column => column.name));
+    return { name, storage: storage as VerifiedGeneratedColumn['storage'], expression: sql, key };
+  });
 }

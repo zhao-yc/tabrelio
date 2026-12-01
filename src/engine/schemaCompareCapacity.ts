@@ -12,12 +12,13 @@ export async function assertSchemaCapacityIndexes(context: StructureTaskContext,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
   const widening = new Set(preview.statements.filter(statement => statement.increasesCapacity).map(statement => statement.name));
   const rebuilt = new Set(preview.statements.filter(statement => statement.indexChange === 'replace').map(statement => statement.name));
-  if (!widening.size && !rebuilt.size) return;
+  const generated = new Set(preview.statements.filter(statement => statement.generatedColumn === 'add').map(statement => statement.name));
+  if (!widening.size && !rebuilt.size && !generated.size) return;
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
   const indexes = schemaCompareFinalIndexes(readTableIndexDefinition(targetDoc).indexes,
     readTableIndexDefinition(sourceDoc).indexes, preview.statements);
   const affected = indexes.filter(index => index.method === 'BTREE' && (rebuilt.has(index.name) ||
-    index.parts.some(part => part.columnName && widening.has(part.columnName))));
+    index.parts.some(part => part.columnName && (widening.has(part.columnName) || generated.has(part.columnName)))));
   if (!affected.length) return;
   const literal = (value: string) => stringLiteral(value, target.context.mode.noBackslashEscapes);
   const { rows } = await structureTaskQuery<{ rowFormat: unknown; pageSize: unknown }[]>(context,

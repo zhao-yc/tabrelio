@@ -1,6 +1,6 @@
 import type { TableColumnDefinitionDocument, TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { TableCheckTarget } from '../shared/tableChecks';
-import { isPortableMariaExpression, matchesTransferCatalogExpression } from './mysqlDataTransferGenerated';
+import { isPortableMariaExpression, matchesTransferCatalogExpression } from './tableGeneratedColumnCatalog';
 import type { StructureTaskContext } from './structureDefinition';
 import { assertTableCheckExpression, readTableCheckDefinition, type ParsedTableCheck } from './tableCheckDefinition';
 import { readTableCheckCatalog } from './tableCheckRead';

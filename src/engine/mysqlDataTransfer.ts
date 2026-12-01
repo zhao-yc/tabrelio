@@ -7,7 +7,7 @@ import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
 import { readTransferChecks, type TransferCheck } from './mysqlDataTransferChecks';
 import { transferNumericValue, transferUsesUnsignedInteger } from './mysqlDataTransferIntegrity';
-import { readTransferGeneratedColumns } from './mysqlDataTransferGenerated';
+import { isPortableMariaExpression, readVerifiedGeneratedColumns } from './tableGeneratedColumnCatalog';
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { identifier, mysqlUnsignedDecimalParameter, qualified } from './sql';
@@ -70,7 +70,11 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
         !verified.some(({ parsed }) => parsed.enforced === false && parsed.range.start <= token.start && token.end <= parsed.range.end)))
     throw Error('表 ' + name + ' 含当前数据传输不支持的字段、索引或约束');
   assertTableStructureExportable(doc, read.normalizedMode);
-  const generated = await readTransferGeneratedColumns(context, { ...endpoint, table: name }, doc, read.columnExtras);
+  const generated = new Set((await readVerifiedGeneratedColumns(context, { ...endpoint, table: name }, doc, read.columnExtras)).map(column => {
+    if (doc.context.dialect === 'mariadb' && !isPortableMariaExpression(tableDefinitionTokens(column.expression, doc.context)))
+      throw Error('生成列「' + column.name + '」依赖无法验证可重复计算的表达式');
+    return column.name;
+  }));
   const keysByOffset = new Map(foreign.foreignKeys.map(key => {
     if (!key.name || !key.referenceRange || !key.parentTarget)
       throw Error('表 ' + name + ' 有无法核对的外键父表');

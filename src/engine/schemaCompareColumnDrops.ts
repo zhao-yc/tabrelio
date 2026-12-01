@@ -11,9 +11,10 @@ type Statement = SchemaComparePreview['statements'][number];
 export const isSchemaColumnDrop = (statement: Statement): boolean => statement.category === 'columns' && statement.destructive;
 
 /** 按 ALTER 完成后的定义核对依赖，索引、CHECK 和生成列不能因删除字段而隐式改变。 */
-export function schemaColumnDropBlocks(target: TableColumnDefinitionDocument, checks: { source: TableCheckDefinitionRead; target: TableCheckDefinitionRead },
+export function schemaColumnDropBlocks(source: TableColumnDefinitionDocument, target: TableColumnDefinitionDocument,
+  checks: { source: TableCheckDefinitionRead; target: TableCheckDefinitionRead },
   finalIndexes: readonly ParsedIndex[], statements: readonly Statement[],
-  columnOrder: readonly string[]): SchemaComparePreview['blocked'] {
+  columnOrder: readonly string[], targetDefinitions: ReadonlySet<string>): SchemaComparePreview['blocked'] {
   const drops = statements.filter(isSchemaColumnDrop);
   if (!drops.length) return [];
   const edits = new Map(statements.filter(statement => statement.checkChange).map(statement => [statement.name, statement.checkChange]));
@@ -37,9 +38,10 @@ export function schemaColumnDropBlocks(target: TableColumnDefinitionDocument, ch
       if (part.expressionSql) noteExpression(part.expressionSql, reason);
     }
   }
-  const retained = new Set(columnOrder);
-  for (const column of target.columns) {
-    if (!retained.has(column.name)) continue;
+  const selected = new Set(statements.filter(statement => statement.category === 'columns').map(statement => statement.name));
+  for (const name of columnOrder) {
+    const column = (selected.has(name) && !targetDefinitions.has(name) ? source : target).columnsByName.get(name);
+    if (!column) continue;
     const reason = '字段仍被「' + column.name + '」的生成或默认表达式引用';
     const generation = column.attributes.find(attribute => attribute.kind === 'generated');
     if (generation) noteExpression(generation.raw, reason);

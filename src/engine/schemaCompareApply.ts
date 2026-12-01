@@ -58,6 +58,12 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       const clause = `DROP ${object} ${identifier(statement.name)}`;
       return object && row?.status === 'removed' && statement.sql === prefix + clause + ';' ? clause : undefined;
     }
+    if (statement.generatedColumn) {
+      const action = statement.generatedColumn === 'add' ? 'ADD' : 'MODIFY';
+      if (statement.category !== 'columns' || row?.status !== (action === 'ADD' ? 'added' : 'changed') ||
+          !statement.sql.startsWith(prefix + action + ' COLUMN ' + identifier(statement.name) + ' ')) return;
+      return statement.sql.slice(prefix.length, -1);
+    }
     // 类型变更只开放引擎核对过的扩容，服务器在原子 ALTER 中继续核对存量值、索引和外键。
     if (statement.category === 'columns' && row?.status === 'added' && row.source) {
       const tokens = tableDefinitionTokens(row.source.rawSql, target.context);
@@ -82,8 +88,11 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
 /** 使用执行连接复核完整定义和名称目录，所有检查完成前不能提交 ALTER。 */
 export async function checkSchemaSynchronizationTarget(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
-  const current = await readSchemaComparisonTarget(context, target.target);
+  const generated = preview.statements.some(statement => statement.generatedColumn);
+  const current = await readSchemaComparisonTarget(context, target.target, { generated });
   assertStructureDefinitionUnchanged(target, current);
+  if (generated && (!current.generatedColumns || JSON.stringify(current.generatedColumns) !== JSON.stringify(target.generatedColumns)))
+    throw Error('目标生成列目录已变化，未发送结构同步');
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
   const encoding = preview.statements.find(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
   if (encoding) {
@@ -137,11 +146,12 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   const table = qualified(target.target.database, target.target.table);
   const finalSql = schemaForeignKeyFinalSql('ALTER TABLE ' + table + ' ', preview.statements);
-  if (!finalSql && !preview.statements.some(isSchemaColumnDrop))
+  if (!finalSql && !preview.statements.some(statement => isSchemaColumnDrop(statement) || statement.generatedColumn))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
-  // 删列锁定目标以免隐式改变新添依赖；同名替换另锁定参与检查的父表。
+  // 删列或变更生成列前锁定目标，避免重核与重算之间出现新的依赖。
+  // 同名外键替换还会锁定参与检查的父表。
   await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql ? schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
     return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check);
@@ -157,6 +167,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   const changesTableComment = preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT');
   const changesTableEncoding = preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
   const changesChecks = preview.statements.some(statement => statement.checkChange);
+  const changesGenerated = preview.statements.some(statement => statement.generatedColumn);
   const keepDataChecks = !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
@@ -179,15 +190,21 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送结构同步');
     }
   }
+  if (changesGenerated && target.context.dialect === 'mariadb') {
+    await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
+    const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
+    if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
+      throw Error('目标 CHECK 约束检查未启用，未发送结构同步');
+  }
   check();
   const changesExistingIndex = preview.statements.some(statement => statement.indexChange);
   let rows: ResultSetHeader;
   try { ({ rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting)); }
   catch (error) {
     const server = error as { code?: string; errno?: number; sqlState?: string } | undefined;
-    const checkViolation = changesChecks && (target.context.dialect === 'mysql' ?
+    const checkViolation = (changesChecks || changesGenerated) && (target.context.dialect === 'mysql' ?
       server?.errno === 3819 && server.sqlState === 'HY000' : server?.errno === 4025 && server.sqlState === '23000');
-    const duplicateKey = changesExistingIndex && server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
+    const duplicateKey = (changesExistingIndex || changesGenerated) && server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
     const orphan = finalSql && server?.errno === 1452 && server.sqlState === '23000';
     if (!checkViolation && !duplicateKey && !orphan) throw error;
     // 确认是原子 ALTER 的服务器拒绝回包。驱动原文可能包含重复键值，不进入回执。
@@ -211,12 +228,13 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   }
   try {
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
-    const after = await readSchemaComparisonTarget(context, target.target), report = compareSchemaSnapshots(source, after);
+    const after = await readSchemaComparisonTarget(context, target.target, { generated: changesGenerated }), report = compareSchemaSnapshots(source, after);
     if (changesChecks) await readSchemaChecks(context, after);
-    const orderVerified = !preview.columnOrder ||
-      JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(preview.columnOrder);
+    const expectedOrder = preview.columnOrder ?? (changesGenerated ? structureDocumentOf(target).columns.map(column => column.name) : undefined);
+    const orderVerified = !expectedOrder ||
+      JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(expectedOrder);
     let commentVerified = true, encodingVerified = true, keptTableOptions = true;
-    if (changesTableComment || changesTableEncoding) {
+    if (changesTableComment || changesTableEncoding || changesGenerated) {
       let beforeTail = structureDocumentOf(target).tail.raw, afterTail = structureDocumentOf(after).tail.raw;
       if (changesTableComment) {
         const before = readTableCommentTail(beforeTail, target.context), current = readTableCommentTail(afterTail, after.context);
@@ -250,7 +268,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesTableEncoding || changesChecks ||
+    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesTableEncoding || changesChecks || changesGenerated ||
       preview.statements.some(isSchemaColumnDrop);
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
@@ -262,7 +280,14 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
           row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position';
       });
     }
-    if (result.warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity &&
+    const selectedColumns = new Set(preview.statements.filter(statement => statement.category === 'columns').map(statement => statement.name));
+    const generatedNames = new Set(preview.statements.filter(statement => statement.generatedColumn).map(statement => statement.name));
+    const expectedGenerated = [...target.generatedColumns?.filter(column => !selectedColumns.has(column.name)) ?? [],
+      ...source.generatedColumns?.filter(column => generatedNames.has(column.name)) ?? []];
+    const generatedVerified = !changesGenerated || after.generatedColumns && after.generatedColumns.length === expectedGenerated.length &&
+      expectedGenerated.every(expected => after.generatedColumns!.some(actual => actual.name === expected.name &&
+        actual.key === expected.key && actual.storage === expected.storage));
+    if (result.warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity && generatedVerified &&
         orderVerified && keptDefinitions && keptTableOptions && commentVerified && encodingVerified) result.status = 'verified';
   } catch { /* DDL 已返回，回读失败须保留需核对状态。 */ }
   return result;
