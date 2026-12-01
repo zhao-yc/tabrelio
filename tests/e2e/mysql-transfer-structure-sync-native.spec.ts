@@ -43,6 +43,9 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
         await source.query('CREATE TABLE ' + table + ' (id INT PRIMARY KEY, added INT DEFAULT 17) ENGINE=InnoDB');
       await source.query('CREATE TABLE nullability_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, `required` INT NOT NULL DEFAULT 42, ' +
         '`optional` INT DEFAULT NULL, payload VARBINARY(8)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE capacity_sync (id INT PRIMARY KEY, title VARCHAR(90), payload VARBINARY(18), ' +
+        'quantity BIGINT UNSIGNED, amount DECIMAL(25,6), KEY ix_capacity(title,quantity), UNIQUE KEY uq_capacity(payload)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE capacity_key_limit (id INT PRIMARY KEY, title VARCHAR(2000)) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -54,6 +57,11 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       '`optional` INT NOT NULL DEFAULT 11, payload VARBINARY(8)) ENGINE=InnoDB');
     await observer.query("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode,''), 'NO_AUTO_VALUE_ON_ZERO')");
     await observer.query("INSERT INTO nullability_sync VALUES (0,NULL,9,X'00FF'),(5,81,12,X'FF00')");
+    await observer.query('CREATE TABLE capacity_sync (id INT PRIMARY KEY, title VARCHAR(16), payload VARBINARY(4), ' +
+      'quantity INT UNSIGNED, amount DECIMAL(16,4), KEY ix_capacity(title,quantity), UNIQUE KEY uq_capacity(payload)) ENGINE=InnoDB');
+    await observer.query("INSERT INTO capacity_sync VALUES (1,'中文🚢 ',X'00FF',4294967295,-999999999999.0001)");
+    await observer.query('CREATE TABLE capacity_key_limit (id INT PRIMARY KEY, title VARCHAR(30), UNIQUE KEY uq_title(title), KEY ix_title(title)) ENGINE=InnoDB');
+    await observer.query("INSERT INTO capacity_key_limit VALUES (1,'原始数据')");
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -289,19 +297,19 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await comparison.getByLabel(side + ' ' + structure.connection, { exact: true }).selectOption(ids[i]);
       await comparison.getByLabel(side + ' ' + structure.table, { exact: true }).fill('nullability_sync');
     }
-    const compareNullability = async () => {
+    const chooseColumns = async (table: string, names: string[]) => {
       await compare.click();
-      for (const column of ['required', 'optional'])
+      for (const column of names)
         await comparison.getByRole('checkbox', { name: '选择 字段 ' + column, exact: true }).check();
       await preview.click();
-      await confirmed.fill(database + '.nullability_sync');
+      await confirmed.fill(database + '.' + table);
       await comparison.getByRole('checkbox', { name: structure.syncRisk, exact: true }).check();
     };
     const nullability = async () => (await observer.query(
       "SELECT COLUMN_NAME AS name, IS_NULLABLE AS allowsNull FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'nullability_sync' " +
       "AND COLUMN_NAME IN ('required','optional') ORDER BY COLUMN_NAME"))[0];
     const readRows = async () => (await observer.query('SELECT id, `required`, `optional`, HEX(payload) AS payload FROM nullability_sync ORDER BY id'))[0];
-    await compareNullability();
+    await chooseColumns('nullability_sync', ['required', 'optional']);
     await expect(comparison.getByText(/ALGORITHM=COPY,\s*LOCK=SHARED/).first()).toBeVisible();
     await applyStructure.click();
     await expect(comparison.getByRole('alert')).toContainText('目标字段「required」存在 NULL');
@@ -309,7 +317,7 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     expect(await readRows()).toEqual([{ id: 0, required: null, optional: 9, payload: '00FF' }, { id: 5, required: 81, optional: 12, payload: 'FF00' }]);
 
     await observer.query('UPDATE nullability_sync SET `required` = 80 WHERE id = 0');
-    await compareNullability();
+    await chooseColumns('nullability_sync', ['required', 'optional']);
     await applyStructure.click();
     await expect(comparison.getByText(structure.syncSuccess(2), { exact: true })).toBeVisible();
     expect(await nullability()).toEqual([{ name: 'optional', allowsNull: 'YES' }, { name: 'required', allowsNull: 'NO' }]);
@@ -317,6 +325,36 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await observer.query('INSERT INTO nullability_sync (`optional`) VALUES (NULL)');
     expect((await observer.query('SELECT id, `required`, `optional` FROM nullability_sync WHERE id > 5'))[0]).toEqual([{ id: 6, required: 42, optional: null }]);
     await comparison.screenshot({ path: info.outputPath('字段可空性同步回执.png') });
+
+    const setTables = async (name: string) => {
+      for (const side of [structure.source, structure.target])
+        await comparison.getByLabel(side + ' ' + structure.table, { exact: true }).fill(name);
+    };
+    const indexState = async (table: string) => (await observer.query('SELECT INDEX_NAME AS name, INDEX_TYPE AS method, COLUMN_NAME AS columnName, SUB_PART AS prefix ' +
+      'FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX', [table]))[0];
+    const originalIndexes = await indexState('capacity_sync');
+    await setTables('capacity_sync');
+    await chooseColumns('capacity_sync', ['title', 'payload', 'quantity', 'amount']);
+    await expect(comparison.getByText(/ALGORITHM=COPY,\s*LOCK=SHARED/).first()).toBeVisible();
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(4), { exact: true })).toBeVisible();
+    const readCapacity = async () => (await observer.query('SELECT id,title,HEX(payload) AS payload,quantity,amount FROM capacity_sync ORDER BY id'))[0];
+    expect(await readCapacity()).toEqual([{ id: 1, title: '中文🚢 ', payload: '00FF', quantity: '4294967295', amount: '-999999999999.000100' }]);
+    expect(await indexState('capacity_sync')).toEqual(originalIndexes);
+    await observer.query("INSERT INTO capacity_sync VALUES (2,REPEAT('字',40),X'0000FF112233',18446744073709551615,9007199254740993.001001)");
+    expect(await readCapacity()).toEqual([
+      { id: 1, title: '中文🚢 ', payload: '00FF', quantity: '4294967295', amount: '-999999999999.000100' },
+      { id: 2, title: '字'.repeat(40), payload: '0000FF112233', quantity: '18446744073709551615', amount: '9007199254740993.001001' },
+    ]);
+    await comparison.screenshot({ path: info.outputPath('字段扩容同步回执.png') });
+
+    const limitedIndexes = await indexState('capacity_key_limit');
+    await setTables('capacity_key_limit');
+    await chooseColumns('capacity_key_limit', ['title']);
+    await applyStructure.click();
+    await expect(comparison.getByRole('alert')).toContainText('超过目标键长度上限，未发送 ALTER');
+    expect(await indexState('capacity_key_limit')).toEqual(limitedIndexes);
+    expect((await observer.query("SELECT CAST(CHARACTER_MAXIMUM_LENGTH AS CHAR) AS width FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='capacity_key_limit' AND COLUMN_NAME='title'"))[0]).toEqual([{ width: '30' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {

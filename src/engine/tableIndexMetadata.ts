@@ -64,7 +64,7 @@ function typeTokens(type: string, context: TableDefinitionContext): string {
  * 依据：https://dev.mysql.com/doc/refman/8.4/en/storage-requirements.html
  * https://mariadb.com/docs/server/reference/data-types/data-type-storage-requirements
  */
-function scalarKeyBound(type: string, columnType: string): number | undefined {
+export function scalarKeyBound(type: string, columnType: string): number | undefined {
   const integers = new Map([['TINYINT', 1], ['SMALLINT', 2], ['MEDIUMINT', 3], ['INT', 4], ['INTEGER', 4], ['BIGINT', 8]]);
   if (integers.has(type) && /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)(?:\(\d+\))?(?: UNSIGNED)?(?: ZEROFILL)?$/i.test(columnType)) return integers.get(type);
   if (/^(?:FLOAT|DOUBLE)(?:\(\d+(?:,\d+)?\))?(?: UNSIGNED)?(?: ZEROFILL)?$/i.test(columnType)) return 8;

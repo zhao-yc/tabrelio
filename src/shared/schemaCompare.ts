@@ -49,7 +49,7 @@ export interface SchemaCompareResult extends SchemaCompareReport { snapshotId: s
 export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
-    nullability?: 'nullable' | 'required' }[];
+    nullability?: 'nullable' | 'required'; increasesCapacity?: true }[];
   blocked: { category: SchemaCompareCategory; name: string; reasons: string[] }[];
   warnings: string[]; executable: false;
   synchronization?: { previewId: string; sql: string };

@@ -140,3 +140,11 @@ node node_modules/@playwright/test/cli.js test tests/e2e/schema-compare.spec.ts
 改为 NOT NULL 时，执行连接先检查目标原有记录。发现 NULL 会指出对应字段，并停止发送 ALTER。预览和执行使用一条 `ALTER TABLE`，指定 `ALGORITHM=COPY, LOCK=SHARED`。任务连接保留原会话模式，并为复制启用严格模式、零值自增保护及外键检查。服务器在锁定复制时复核存量记录，预检之后新增的 NULL 也会使整条 ALTER 失败。完成后回读所选定义和约束。 [MySQL InnoDB DDL](https://dev.mysql.com/doc/refman/8.0/en/innodb-online-ddl-operations.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
 macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 分别通过整条操作链路，覆盖存量 NULL 拦截且两项差异均未生效、重新比较后的双向修改、原有自增零值和二进制数据、新记录的默认值和可空性。独立内核探针还确认了锁定复制自身会拒绝存量 NULL，并保留预设的下一自增值。用例见 `mysql-transfer-structure-sync-native.spec.ts`。MySQL 8.0、MariaDB 10.11、Windows 和安装包尚无本轮实测。
+
+## 同步字段扩容
+
+结构比较可以按来源定义扩大目标字段容量。支持增加 `VARCHAR` 或 `VARBINARY` 的长度、扩大同符号整数的存储位宽，以及扩大 `DECIMAL` 的精度。十进制数的整数位与小数位均须容纳原值。增加小数位时，回读可带额外的尾随零。字符集、排序规则和字段顺序仍按原定义核对。
+
+执行前按目标实例和表的实际页大小、行格式及字段字符集，计算受影响的 BTREE 完整索引与各键部分的长度。索引超出上限或所需元数据不明确时，停止发送 ALTER。MariaDB 11.4.13 的实库探针观察到，直接扩大超限字段可使普通 BTREE 变成前缀索引，或使唯一 BTREE 改用 HASH。执行连接采用锁定复制、严格模式、零值自增保护、外键检查和唯一性检查，执行后回读原有索引定义。关联外键列不兼容时由服务器拒绝。 [MySQL InnoDB 限制](https://dev.mysql.com/doc/refman/8.0/en/innodb-limits.html) · [MariaDB InnoDB 行格式](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-row-formats/innodb-row-formats-overview)
+
+MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖四种字段扩容、原有文本和二进制字节、无符号上界、高精度小数、扩大后新增记录、复合索引与唯一索引保留，以及索引超长时保持目标原定义。用例见 `mysql-transfer-structure-sync-native.spec.ts`。Windows、安装包和其它数据库版本尚无本轮实测。

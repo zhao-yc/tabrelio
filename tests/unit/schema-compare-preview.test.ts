@@ -53,6 +53,25 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements).toEqual([]);
     expect(result.blocked[0].reasons).toContain('目标字段仍属于主键，不能改为允许 NULL');
   });
+  it.each([
+    ['varchar(24)', 'varchar(160)'], ['varbinary(4)', 'varbinary(32)'],
+    ['int unsigned', 'bigint unsigned'], ['decimal(16,4)', 'decimal(25,6)'],
+  ])('允许从 %s 扩容为 %s 并锁定复制', (before, after) => {
+    const source = snapshot('`value` ' + after, 'source'), target = snapshot('`value` ' + before, 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    expect(result.statements[0]).toMatchObject({ increasesCapacity: true, name: 'value' });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toContain('ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it.each([
+    ['varchar(128)', 'varchar(64)'], ['binary(8)', 'binary(20)'],
+    ['int unsigned', 'bigint'], ['decimal(16,4)', 'decimal(17,6)'], ['decimal(16,4)', 'decimal(17,3)'],
+  ])('拒绝从 %s 变为 %s', (before, after) => {
+    const result = preview(snapshot('`value` ' + after), snapshot('`value` ' + before));
+    expect(result.statements).toEqual([]);
+    expect(result.blocked[0].reasons).toContain('类型变化不属于受支持的字段扩容');
+  });
   it('删除字段、类型变化和索引重建明确阻止，不从投影猜测破坏性 SQL', () => {
     const result = preview(snapshot('`id` bigint, KEY `i` (`id`)'), snapshot('`id` int, `extra` int, UNIQUE KEY `i` (`id`)'));
     expect(result.statements).toEqual([]); expect(result.blocked.map(item => item.name)).toEqual(expect.arrayContaining(['id', 'extra', 'i']));

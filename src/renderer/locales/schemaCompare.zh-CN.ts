@@ -6,7 +6,7 @@ export const schemaCompareZh = {
   chooseDatabase: '从目录选择数据库', chooseTable: '从目录选择表',
   noDatabases: '当前连接没有可选的数据库。', noTables: '当前数据库没有可选的 InnoDB 普通表。',
   scope: '比较字段、索引与出向外键；仅生成 SQL 审查稿，不执行同步。',
-  syncScope: '比较字段、索引与出向外键。受支持的 InnoDB 字段可空性、默认值和注释，以及新增字段、索引和已核验外键差异，可预览后同步到目标表。',
+  syncScope: '比较字段、索引与出向外键。可预览并同步受支持的 InnoDB 字段扩容、可空性、默认值、注释，以及新增字段、索引和已核验外键差异。',
   sync: '执行结构同步', syncSql: '即将执行的 ALTER', syncTarget: '输入目标库名.表名', syncRisk: '确认对目标表执行 ALTER，期间可能锁表或重建表',
   syncDropForeignKeyRisk: '本次 ALTER 将移除目标表中选定的外键，解除对应的引用完整性约束。',
   syncSuccess: (count: number) => '目标表已同步并回读验证 ' + count + ' 项差异',

@@ -1,6 +1,6 @@
 import type { SchemaCompareDifference, SchemaComparePreview, SchemaComparePreviewInput, SchemaCompareResult } from '../shared/schemaCompare';
-import { assertTableStructureExportable, columnRestateAccess } from '../shared/tableColumnPatches';
-import { tableDefinitionTokens } from './tableColumnDefinition';
+import { assertTableStructureExportable, columnRestateAccess, type ColumnTypePatch } from '../shared/tableColumnPatches';
+import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { structureDocumentOf } from './structureDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
@@ -8,19 +8,37 @@ import { identifier, qualified } from './sql';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
 
-export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference): boolean {
-  return row.changedProperties.every(property => ['nullable', 'default', 'comment'].includes(property));
+export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean): boolean {
+  return row.changedProperties.every(property => ['nullable', 'default', 'comment'].includes(property) || increasesCapacity && property === 'type');
+}
+
+const integerCapacity = ['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT'] as const;
+
+/** 只开放目标原值可被来源类型完整表示的扩容。定长字符串扩宽会改变补齐字节，数值扩容也不能收窄任一部分。 */
+function increasesColumnCapacity(before: ColumnTypePatch | undefined, after: ColumnTypePatch | undefined): boolean {
+  if (before?.kind === 'string' && after?.kind === 'string')
+    return (before.type === 'VARCHAR' || before.type === 'VARBINARY') && before.type === after.type && after.length > before.length;
+  if (before?.kind === 'integer' && after?.kind === 'integer')
+    return before.unsigned === after.unsigned && integerCapacity.indexOf(after.type) > integerCapacity.indexOf(before.type);
+  if (before?.kind === 'decimal' && after?.kind === 'decimal')
+    return before.unsigned === after.unsigned && after.scale >= before.scale && after.precision - after.scale >= before.precision - before.scale &&
+      after.precision > before.precision;
+  return false;
+}
+
+export function schemaCompareCopiesColumn(statement: SchemaComparePreview['statements'][number]): boolean {
+  return !!(statement.nullability || statement.increasesCapacity);
 }
 
 /** 需要复制的变更共用一条 ALTER。SHARED 在服务器校验现有记录时阻止并发写入。 */
 export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, statements: SchemaComparePreview['statements']): string[] | undefined {
   const foreignKeys = statements.filter(statement => statement.category === 'foreignKeys');
   const mixedForeignKeys = foreignKeys.some(statement => statement.destructive) && foreignKeys.some(statement => !statement.destructive);
-  const nullability = statements.some(statement => statement.nullability);
+  const copiesColumn = statements.some(schemaCompareCopiesColumn);
   const mysql = target.context.dialect === 'mysql';
   if (mixedForeignKeys && !(mysql ? /^8\.4\./ : /^11\.4\./).test(target.serverVersion)) return;
-  if (nullability && !(mysql ? /^8\.[04]\./ : /^(?:10\.11|11\.4)\./).test(target.serverVersion)) return;
-  return mixedForeignKeys || nullability ? ['ALGORITHM=COPY', 'LOCK=SHARED'] : [];
+  if (copiesColumn && !(mysql ? /^8\.[04]\./ : /^(?:10\.11|11\.4)\./).test(target.serverVersion)) return;
+  return mixedForeignKeys || copiesColumn ? ['ALGORITHM=COPY', 'LOCK=SHARED'] : [];
 }
 
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
@@ -64,7 +82,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   selected.sort((a, b) => rank(a) - rank(b) || (a.source?.ordinal ?? 0) - (b.source?.ordinal ?? 0));
   for (const row of selected) {
     const reasons = [...global, ...row.reasons, ...(namespaceConflicts.get(comparisonRowKey(row)) ?? [])];
-    let clause: string | undefined, destructive = false, nullability: SchemaComparePreview['statements'][number]['nullability'];
+    let clause: string | undefined, destructive = false, increasesCapacity = false;
+    let nullability: SchemaComparePreview['statements'][number]['nullability'];
     if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
       if (row.status === 'removed') reasons.push('删除字段需要完整入向外键、生成表达式及数据损失核验，本轮不生成');
@@ -73,7 +92,12 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         if (!access.editable) reasons.push(access.reason ?? '字段不能可靠重述');
         if (column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind))) reasons.push('自增、生成、更新表达式或其它属性需要额外依赖核验');
         if (row.status === 'changed') {
-          if (!schemaCompareSupportsColumnChange(row)) reasons.push('类型、顺序及其它字段变化需要完整依赖和数据核验，本轮不生成');
+          if (row.changedProperties.includes('type')) {
+            const current = targetDoc.columnsByName.get(row.name);
+            increasesCapacity = !!current && increasesColumnCapacity(editableColumnType(current, target.context), editableColumnType(column, source.context));
+            if (!increasesCapacity) reasons.push('类型变化不属于受支持的字段扩容');
+          }
+          if (!schemaCompareSupportsColumnChange(row, true)) reasons.push('字段顺序、编码及其它属性变化需要完整依赖和数据核验，本轮不生成');
           if (row.changedProperties.includes('nullable')) {
             nullability = column.nullable === true ? 'nullable' : 'required';
             if (nullability === 'nullable' && targetIndexes.indexes.some(index => index.kind === 'primary' && index.parts.some(part => part.columnName === row.name)))
@@ -117,14 +141,15 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       // 不能依赖刚才被阻止的新增字段继续生成后续索引或外键。
       if (row.category === 'columns' && row.status === 'added') availableColumns.delete(row.name);
     } else {
-      statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive, ...(nullability ? { nullability } : {}) });
+      statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive,
+        ...(nullability ? { nullability } : {}), ...(increasesCapacity ? { increasesCapacity: true } : {}) });
       if (row.category === 'indexes') addedIndexes.add(row.name);
     }
   }
   const options = schemaCompareAlterOptions(target, statements);
   if (!options) {
     for (const statement of statements) {
-      if (statement.nullability) blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本不支持本批所需的可空性变更与复制算法'] });
+      if (schemaCompareCopiesColumn(statement)) blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本不支持本批所需的字段变更与复制算法'] });
       if (statement.category === 'foreignKeys') blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本尚未验证同一条 ALTER 内的外键增删；请先新增并核验，再单独选择删除'] });
     }
   }
@@ -137,8 +162,9 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '未验证入向外键、父表键、已有数据的唯一性或兼容性；表选项、分区、触发器与 CHECK 未同步。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (blocked.length) warnings.push('所选差异包含冲突或不支持项，已阻止整批预览；未生成任何 SQL，不会提供先删除后失败的部分脚本。');
   if (statements.some(item => item.destructive)) warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
-  const copiesForNullability = statements.some(statement => statement.nullability);
-  if (copiesForNullability) warnings.push('可空性变更需要复制表。执行会话须同时启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO 和外键检查。字段改为 NOT NULL 时，有存量 NULL 会拒绝整条 ALTER。');
+  if (statements.some(schemaCompareCopiesColumn)) warnings.push('字段可空性变更或扩容需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');
+  if (statements.some(statement => statement.increasesCapacity)) warnings.push('字段扩容前须核对索引键长度和外键兼容性。直接执行审查稿前请先核对目标实例的实际限制。');
+  if (statements.some(statement => statement.nullability === 'required')) warnings.push('字段改为 NOT NULL 时，有存量 NULL 会拒绝整条 ALTER。');
   let reviewSql = statements.map(item => item.sql);
   if (reviewSql.length && options?.length) {
     if (statements.some(statement => statement.category === 'foreignKeys'))

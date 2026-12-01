@@ -156,7 +156,7 @@ export class SchemaCompareTasks {
           check();
           // 首次读取会规范执行连接的 SQL 模式，后续比较应核对这个已确认的模式。
           const target = index ? { ...snapshot.target, originalMode: first.normalizedMode } : snapshot.target;
-          await checkSchemaSynchronizationTarget(context, target, plan.preview);
+          await checkSchemaSynchronizationTarget(context, snapshot.source, target, plan.preview);
         }
         for (const [index, { snapshot, plan }] of entries.entries()) {
           current = index;
