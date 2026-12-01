@@ -1,6 +1,6 @@
 import type { SchemaCompareDifference, SchemaComparePreview, SchemaComparePreviewInput, SchemaCompareResult } from '../shared/schemaCompare';
 import { assertTableStructureExportable, columnRestateAccess, type ColumnTypePatch } from '../shared/tableColumnPatches';
-import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
+import { editableColumnType } from './tableColumnDefinition';
 import { structureDocumentOf } from './structureDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
@@ -8,6 +8,8 @@ import { identifier, qualified } from './sql';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
 import { schemaCompareFinalIndexes } from './schemaCompareIndexes';
+import { planTableComment, readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
+import { schemaTableOptionsSignature } from './schemaCompareTableOptions';
 
 export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean): boolean {
   return row.changedProperties.every(property => ['nullable', 'default', 'comment', 'position'].includes(property) || increasesCapacity && property === 'type');
@@ -51,23 +53,21 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const statements: SchemaComparePreview['statements'] = [], blocked: SchemaComparePreview['blocked'] = [];
   const alter = `ALTER TABLE ${qualified(target.target.database, target.target.table)} `;
   const global: string[] = [];
-  /** 表尾未做语义同步；除运行中的自增计数外必须完全一致，否则不搬运字段或约束。 */
-  const tail = (snapshot: SchemaComparisonSnapshot, raw: string) => {
-    const tokens = tableDefinitionTokens(raw, snapshot.context), values: string[][] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      if (tokens[i].kind === 'word' && tokens[i].value.toUpperCase() === 'AUTO_INCREMENT' && tokens[i + 1]?.value === '=' && /^\d+$/.test(tokens[i + 2]?.value ?? '')) { i += 2; continue; }
-      if (tokens[i].kind === 'executable' || tokens[i].kind === 'word' && ['PARTITION', 'VERSIONING'].includes(tokens[i].value.toUpperCase())) global.push('分区、版本表或可执行表选项需要专门核验，本轮不生成 SQL');
-      values.push([tokens[i].kind, tokens[i].value]);
-    }
-    return JSON.stringify(values);
-  };
-  if (tail(source, sourceDoc.tail.raw) !== tail(target, targetDoc.tail.raw)) global.push('表尾原始选项不同，不能从未覆盖属性推断可安全同步');
+  const sourceComment = readTableCommentTail(sourceDoc.tail.raw, source.context);
+  const targetComment = readTableCommentTail(targetDoc.tail.raw, target.context);
+  const ordinaryComments = !sourceComment.reasons.length && !targetComment.reasons.length;
+  const sourceTail = schemaTableOptionsSignature(ordinaryComments ? tableTailWithoutComment(sourceDoc.tail.raw, sourceComment) : sourceDoc.tail.raw, source.context);
+  const targetTail = schemaTableOptionsSignature(ordinaryComments ? tableTailWithoutComment(targetDoc.tail.raw, targetComment) : targetDoc.tail.raw, target.context);
+  const onlyComment = selections.length === 1 && selections[0].category === 'tableOptions' && selections[0].name === 'COMMENT';
+  // 普通表注释与其它结构独立。剩余表尾差异继续拦截字段、索引或约束。
+  if (!onlyComment && sourceTail.signature !== targetTail.signature) global.push('其它表尾选项不同，不能从未覆盖属性推断可安全同步');
+  if (sourceTail.unsupported || targetTail.unsupported) global.push('分区、版本表或可执行表选项需要专门核验，本轮不生成 SQL');
   try { assertTableStructureExportable(targetDoc, target.normalizedMode); } catch { global.push('目标含不能保真重述的默认值或 SQL 模式，本轮不生成 ALTER'); }
   const sourceVersion = source.serverVersion.match(/^\d+\.\d+(?=\.)/)?.[0], targetVersion = target.serverVersion.match(/^\d+\.\d+(?=\.)/)?.[0];
   const supportedVersions = source.context.dialect === 'mysql' ? ['5.7', '8.0', '8.4'] : ['10.11', '11.4'];
   if (!sourceVersion || !targetVersion || !supportedVersions.includes(sourceVersion) || source.context.dialect !== target.context.dialect || sourceVersion !== targetVersion) global.push('跨方言或跨主次版本仅展示差异，不搬运原始 DDL');
   if (source.normalizedMode !== target.normalizedMode || JSON.stringify(source.context.mode) !== JSON.stringify(target.context.mode)) global.push('两侧 SQL 模式不同，原片段的字面量语义不能直接搬运');
-  if (JSON.stringify(source.tableEncoding) !== JSON.stringify(target.tableEncoding)) global.push('表默认字符集或排序规则不同，不能依赖隐含字符集重述字段');
+  if (!onlyComment && JSON.stringify(source.tableEncoding) !== JSON.stringify(target.tableEncoding)) global.push('表默认字符集或排序规则不同，不能依赖隐含字符集重述字段');
   if (report.counts.unknown > 0) global.push('快照存在不可可靠比较项，不能证明依赖完整');
   const selected = selections.map(selection => {
     const row = report.rows.find(item => item.category === selection.category && item.name === selection.name);
@@ -158,6 +158,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           clause = `ADD CONSTRAINT ${identifier(key.name!)} FOREIGN KEY (${key.childColumnNames.map(identifier).join(', ')}) REFERENCES ${qualified(key.parentTarget.database, key.parentTarget.table)} (${key.parentColumnNames.map(identifier).join(', ')}) ON DELETE ${key.onDelete} ON UPDATE ${key.onUpdate}`;
         }
       }
+    } else if (row.category === 'tableOptions' && row.name === 'COMMENT') {
+      if (!ordinaryComments) reasons.push('无法准确解析普通表注释');
+      else if (row.status === 'changed') {
+        try {
+          const { sql } = planTableComment(target.target.database, target.target.table, targetComment.comment, sourceComment.comment, target.context);
+          clause = sql.slice(alter.length, -1);
+        } catch (error) { reasons.push(error instanceof Error ? error.message : '无法生成表注释变更'); }
+      }
     } else reasons.push('未分类约束不生成 SQL');
     if (!clause && reasons.length === 0) reasons.push('该差异暂不支持 SQL 生成');
     if (reasons.length) {
@@ -190,7 +198,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     for (const row of selected) if (!withheld.has(comparisonRowKey(row))) blocked.push({ category: row.category, name: row.name, reasons: ['本批所选差异含冲突或不支持项，已一并阻止；未生成任何删除或新增 SQL，请处理映射后重新预览'] });
     statements.length = 0;
   }
-  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '未验证入向外键、父表键、已有数据的唯一性或兼容性；表选项、分区、触发器与 CHECK 未同步。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '审查稿不验证入向外键、父表键及已有数据的兼容性；除普通表注释外的表选项、分区、触发器与 CHECK 不在本次同步范围。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  if (statements.some(statement => statement.category === 'tableOptions')) warnings.push('表注释执行前按目标字符编码和长度复核，完成后从目标目录精确回读。');
   if (blocked.length) warnings.push('所选差异包含冲突或不支持项，已阻止整批预览；未生成任何 SQL，不会提供先删除后失败的部分脚本。');
   if (statements.some(item => item.category === 'foreignKeys' && item.destructive)) warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
   if (statements.some(item => item.indexChange)) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');

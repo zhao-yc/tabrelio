@@ -9,6 +9,13 @@ export interface TableCommentRead extends StructureDefinitionRead {
   reasons: string[]; budget?: TableCommentBudget; preserved: string; bytes: number;
 }
 const literal = (value: string) => `CONVERT(X'${Buffer.from(value).toString('hex')}' USING utf8mb4)`;
+/** 注释文字容量和补充平面支持取实际元数据；兼容的调用方共用同一预算。 */
+export async function readTableCommentBudget(context: StructureTaskContext): Promise<TableCommentBudget> {
+  const columns = (await structureTaskQuery<{ charset: string; characters: string | number; bytes: string | number; maxlen: string | number }[]>(context, "SELECT c.CHARACTER_SET_NAME AS charset, c.CHARACTER_MAXIMUM_LENGTH AS characters, c.CHARACTER_OCTET_LENGTH AS bytes, s.MAXLEN AS maxlen FROM information_schema.COLUMNS c JOIN information_schema.CHARACTER_SETS s ON s.CHARACTER_SET_NAME=c.CHARACTER_SET_NAME WHERE c.TABLE_SCHEMA='information_schema' AND c.TABLE_NAME='TABLES' AND c.COLUMN_NAME='TABLE_COMMENT' LIMIT 2")).rows;
+  const column = columns[0];
+  if (columns.length !== 1 || !['utf8', 'utf8mb3', 'utf8mb4'].includes(column.charset) || ![3, 4, '3', '4'].includes(column.maxlen) || !/^\d+$/.test(String(column.characters)) || !/^\d+$/.test(String(column.bytes)) || Number(column.characters) < 1 || Number(column.bytes) < 1) throw new Error('注释目录字符编码或长度能力未知');
+  return { characters: Math.min(tableCommentLimits.characters, Number(column.characters)), utf8Bytes: Math.min(tableCommentLimits.utf8Bytes, Number(column.bytes)), supplementary: column.charset === 'utf8mb4' && Number(column.maxlen) === 4, metadataCharset: column.charset };
+}
 /** 独立结构会话显示完整GIPK，并保持FK/唯一检查打开，不修改查询标签或全局。 */
 async function prepare(context: StructureTaskContext): Promise<void> {
   await structureTaskQuery(context, 'SET SESSION foreign_key_checks = 1, unique_checks = 1');
@@ -48,12 +55,8 @@ export async function readTableComment(context: StructureTaskContext, target: Ta
       tableId = identities[0].id;
     } catch (error) { context.checkCancelled(); reasons.push(error instanceof Error ? error.message : '物理表身份目录不可用'); }
   }
-  try {
-    const columns = (await structureTaskQuery<{ charset: string; characters: string | number; bytes: string | number; maxlen: string | number }[]>(context, "SELECT c.CHARACTER_SET_NAME AS charset, c.CHARACTER_MAXIMUM_LENGTH AS characters, c.CHARACTER_OCTET_LENGTH AS bytes, s.MAXLEN AS maxlen FROM information_schema.COLUMNS c JOIN information_schema.CHARACTER_SETS s ON s.CHARACTER_SET_NAME=c.CHARACTER_SET_NAME WHERE c.TABLE_SCHEMA='information_schema' AND c.TABLE_NAME='TABLES' AND c.COLUMN_NAME='TABLE_COMMENT' LIMIT 2")).rows;
-    const column = columns[0];
-    if (columns.length !== 1 || !['utf8', 'utf8mb3', 'utf8mb4'].includes(column.charset) || ![3, 4, '3', '4'].includes(column.maxlen) || !/^\d+$/.test(String(column.characters)) || !/^\d+$/.test(String(column.bytes)) || Number(column.characters) < 1 || Number(column.bytes) < 1) throw new Error('注释目录字符编码或长度能力未知');
-    budget = { characters: Math.min(tableCommentLimits.characters, Number(column.characters)), utf8Bytes: Math.min(tableCommentLimits.utf8Bytes, Number(column.bytes)), supplementary: column.charset === 'utf8mb4' && Number(column.maxlen) === 4, metadataCharset: column.charset };
-  } catch (error) { context.checkCancelled(); reasons.push(error instanceof Error ? error.message : '注释编码目录不可用'); }
+  try { budget = await readTableCommentBudget(context); }
+  catch (error) { context.checkCancelled(); reasons.push(error instanceof Error ? error.message : '注释编码目录不可用'); }
   return { ...read, ...parsed, comment: row.comment, engine: row.engine, rowFormat: row.rowFormat, autoIncrement: row.autoIncrement, tableId, reasons, budget, bytes: Buffer.byteLength(read.source) * 3 + 32768 };
 }
 /** 服务器、模式、完整原定义、目录属性和原生表编号共同绑定预览。 */

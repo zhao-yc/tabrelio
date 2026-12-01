@@ -5,9 +5,12 @@ import { tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
+import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
+import { stringLiteral } from './sql';
 
 interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; }
-interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean; tail: string; }
+interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean;
+  tail: string; comment: ReturnType<typeof readTableCommentTail>; }
 
 /** 仅忽略布局和普通注释。文字量、标识符、数值精度与可执行注释都逐字保留，不猜表达式等价。 */
 function lexical(sql: string, context: TableDefinitionContext): unknown {
@@ -20,7 +23,11 @@ function project(snapshot: SchemaComparisonSnapshot): Projection {
   if (document.table !== snapshot.target.table || document.database !== undefined && document.database !== snapshot.target.database) throw new Error('比较快照目标与原定义不一致');
   const indexes = readTableIndexDefinition(document), foreignKeys = readTableForeignKeyDefinition(document, snapshot.target.database, snapshot.serverVersion);
   const encoding = new Map(snapshot.encodings.map(value => [value.name, value]));
-  const items: Projection['items'] = { columns: [], indexes: [], foreignKeys: [], unclassified: [] };
+  const items: Projection['items'] = { columns: [], indexes: [], foreignKeys: [], unclassified: [], tableOptions: [] };
+  const comment = readTableCommentTail(document.tail.raw, context);
+  const commentSql = comment.reasons.length && comment.range ? document.tail.raw.slice(comment.range.start, comment.range.end)
+    : 'COMMENT = ' + stringLiteral(comment.comment, context.mode.noBackslashEscapes);
+  items.tableOptions.push({ name: 'COMMENT', rawSql: commentSql, reasons: comment.reasons, properties: { comment: comment.comment } });
   for (const column of document.columns) {
     const reasons: string[] = [];
     if (!column.type.known) reasons.push('字段类型未被完整识别');
@@ -48,14 +55,16 @@ function project(snapshot: SchemaComparisonSnapshot): Projection {
   const classified = new Set([...indexes.indexes, ...foreignKeys.foreignKeys].map(item => item.range.start));
   for (const constraint of document.items.filter(value => value.kind === 'constraint' && !classified.has(value.range.start))) items.unclassified.push({ name: `其它约束@${constraint.range.start}`, rawSql: constraint.raw, properties: {}, reasons: ['CHECK 或其它约束不在首阶段可可靠比较范围内'] });
   // 列内未知 REFERENCES 也可能隐藏出向外键；此时不能证明另一侧某个外键不存在。
-  return { items, unknownConstraints: !foreignKeys.complete || items.unclassified.length > 0, tail: document.tail.raw };
+  return { items, unknownConstraints: !foreignKeys.complete || items.unclassified.length > 0, tail: document.tail.raw, comment };
 }
 
 /** 纯源→目标比较。新增表示目标需新增，删除表示目标多出；名称精确配对，不推断重命名。 */
 export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot): SchemaCompareReport {
   const left = project(source), right = project(target), rows: SchemaCompareDifference[] = [];
   const crossDialect = source.context.dialect !== target.context.dialect;
-  for (const category of ['columns', 'indexes', 'foreignKeys', 'unclassified'] as const) {
+  const commentsComparable = !left.comment.reasons.length && !right.comment.reasons.length;
+  for (const category of ['columns', 'indexes', 'foreignKeys', 'unclassified', 'tableOptions'] as const) {
+    if (category === 'tableOptions' && (!(left.comment.range || right.comment.range) || !commentsComparable && left.tail === right.tail)) continue;
     const a = new Map(left.items[category].map(item => [item.name, item])), b = new Map(right.items[category].map(item => [item.name, item]));
     // 新增或缺失字段本身已有差异项；把同名字段投影到共有序列，避免随后所有字段被误报移动。
     const positions = category === 'columns'
@@ -76,6 +85,7 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
   for (const row of rows) counts[row.status]++;
   return { source: { ...source.target }, target: { ...target.target }, direction: 'source-to-target', mode: 'read-only-definition', rows, counts, comparable: counts.unknown === 0,
     sourceVersion: source.serverVersion, targetVersion: target.serverVersion,
-    ignored: ['仅比较两张明确配对表的字段、主键/索引及出向外键；不代表完整 M02 已完成', '表选项、分区、CHECK、触发器、入向外键及其它对象未进行语义比较', '名称精确且区分大小写配对；不推断重命名，不自动映射父库/父表', '默认值与表达式保守按精确定义比较；不证明跨版本语义等价', '两个独立读取时点不构成跨服务器事务快照；只拒绝读取期间已观察到的变化', '比较阶段不执行 DDL；SQL 审查稿的支持范围另行列出'],
-    ignoredFragments: [{ side: 'source', category: 'tableOptions', rawSql: left.tail }, { side: 'target', category: 'tableOptions', rawSql: right.tail }] };
+    ignored: ['比较两张明确配对表的字段、主键/索引、出向外键及可解析的普通表注释；不代表完整 M02 已完成', '未涵盖的表选项、分区、CHECK、触发器、入向外键及其它对象保留在范围说明中', '名称精确且区分大小写配对；不推断重命名，不自动映射父库/父表', '默认值与表达式保守按精确定义比较；不证明跨版本语义等价', '两个独立读取时点不构成跨服务器事务快照；只拒绝读取期间已观察到的变化', '比较阶段不执行 DDL；SQL 审查稿的支持范围另行列出'],
+    ignoredFragments: [{ side: 'source', category: 'tableOptions', rawSql: commentsComparable ? tableTailWithoutComment(left.tail, left.comment) : left.tail },
+      { side: 'target', category: 'tableOptions', rawSql: commentsComparable ? tableTailWithoutComment(right.tail, right.comment) : right.tail }] };
 }

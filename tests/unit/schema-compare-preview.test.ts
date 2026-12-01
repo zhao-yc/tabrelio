@@ -38,6 +38,34 @@ describe('结构比较的保守 SQL 审查稿', () => {
     const result = preview(snapshot("`a` datetime(6) DEFAULT '2026-10-15 12:34:56.123456' COMMENT '原值'"), snapshot('`a` datetime(6) DEFAULT NULL'));
     expect(result.sql).toContain("MODIFY COLUMN `a` datetime(6) DEFAULT '2026-10-15 12:34:56.123456' COMMENT '原值'");
   });
+  it('普通表注释差异允许字段单独同步，也能合入同一条 ALTER', () => {
+    const source = snapshot('`id` int, `tag` int DEFAULT 8', 'source');
+    const target = snapshot('`id` int', 'target');
+    source.source += " COMMENT='甲''乙'";
+    target.source += " COMMENT='原说明'";
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const onlyColumn = preview(source, target, ['tag']);
+    expect(onlyColumn.statements.map(statement => statement.name)).toEqual(['tag']);
+    expect(onlyColumn.sql).not.toContain('COMMENT =');
+    const result = preview(source, target);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toBe("ALTER TABLE `db`.`target` ADD COLUMN `tag` int DEFAULT 8 AFTER `id`,\n  COMMENT = '甲''乙';");
+  });
+  it('表注释可单独清空，不搬运其它表选项', () => {
+    const source = snapshot('`id` int', 'source'), target = snapshot('`id` int', 'target');
+    source.source += ' ROW_FORMAT=DYNAMIC';
+    target.source += " ROW_FORMAT=COMPACT COMMENT='需清空'";
+    const result = preview(source, target, ['COMMENT']);
+    expect(result.statements.map(statement => statement.sql)).toEqual(["ALTER TABLE `db`.`target` COMMENT = '';"]);
+  });
+  it('表注释含引擎选项时不能转换成普通备注', () => {
+    const source = snapshot('`id` int', 'source'), target = snapshot('`id` int', 'target');
+    source.source += " COMMENT='MERGE_THRESHOLD=40'";
+    target.source += " COMMENT='普通说明'";
+    const result = preview(source, target, ['COMMENT']);
+    expect(result.statements).toEqual([]);
+    expect(result.blocked[0].reasons.join('')).toContain('引擎参数');
+  });
   it('在一条锁定复制的 ALTER 中同步普通字段的两种可空性变化', () => {
     const source = snapshot("`optional` int DEFAULT NULL, `required` int NOT NULL DEFAULT 17 COMMENT '新注释'", 'source');
     const target = snapshot('`optional` int NOT NULL, `required` int DEFAULT NULL', 'target');

@@ -113,6 +113,22 @@ describe('只读源到目标原定义比较', () => {
     expect(report.ignoredFragments[0].rawSql).toContain('AUTO_INCREMENT=42'); expect(report.ignoredFragments[1].rawSql).toContain('MyISAM');
     expect(report.ignored.join('\n')).toContain('不代表完整 M02'); expect(report.ignored.join('\n')).toContain('入向外键');
   });
+  it('仅识别顶层普通表注释，记录清空与字段注释分别变化', () => {
+    const source = snapshot("id int COMMENT '列说明'", { tail: 'ENGINE=InnoDB' });
+    const target = snapshot("id int COMMENT '原列说明'", { tail: "ENGINE=InnoDB COMMENT='旧表备注'" });
+    const report = compareSchemaSnapshots(source, target);
+    expect(row(report, 'tableOptions', 'COMMENT')).toMatchObject({ status: 'changed', source: { rawSql: "COMMENT = ''" },
+      target: { rawSql: "COMMENT = '旧表备注'" }, changedProperties: ['comment'] });
+    expect(row(report, 'columns', 'id').changedProperties).toEqual(['comment']);
+    expect(report.ignoredFragments[1].rawSql).toContain('ENGINE=InnoDB');
+    expect(report.ignoredFragments[1].rawSql).not.toContain('旧表备注');
+  });
+  it('现有备注的 NUL 保留为不可同步的差异，整表仍可查看', () => {
+    const result = compareSchemaSnapshots(snapshot('id int', { tail: "ENGINE=InnoDB COMMENT='x\\0y'" }),
+      snapshot('id int', { tail: 'ENGINE=InnoDB' }));
+    expect(row(result, 'columns', 'id').status).toBe('same');
+    expect(row(result, 'tableOptions', 'COMMENT')).toMatchObject({ status: 'unknown', reasons: ['已有表注释包含 NUL，不能保真重述'] });
+  });
   it('不修改快照；不接受凭据或 SQL 等额外输入属性', () => {
     const a = snapshot('id int'), b = snapshot('id int'), before = JSON.stringify([a, b]); compareSchemaSnapshots(a, b); expect(JSON.stringify([a, b])).toBe(before);
     expect(schemaCompareInputSchema.safeParse({ taskId: 't', source: { ...a.target, password: '不可进入比较' }, target: b.target }).success).toBe(false);

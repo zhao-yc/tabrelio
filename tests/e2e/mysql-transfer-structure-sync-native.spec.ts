@@ -25,6 +25,7 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
   });
   const observer = await mysql.createConnection({ host: '127.0.0.1', port: targetPort, user: database, database, password,
     supportBigNumbers: true, bigNumberStrings: true });
+  const nextComment = "仓库管理员的 '备注'\n路径 C:\\记录";
   try {
     const source = await mysql.createConnection({ host: '127.0.0.1', port: sourcePort, user: database, database, password });
     try {
@@ -55,6 +56,9 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
         'KEY ix_switch(code,label), CONSTRAINT fk_index_auto FOREIGN KEY(code) REFERENCES index_sync_parent(code)) ENGINE=InnoDB');
       await source.query('CREATE TABLE index_guard_parent (id INT PRIMARY KEY, code INT NOT NULL) ENGINE=InnoDB');
       await source.query('CREATE TABLE index_duplicates (id INT PRIMARY KEY, code INT, UNIQUE KEY ix_duplicate(code)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE comment_sync (id INT PRIMARY KEY, flag INT DEFAULT 17, label VARCHAR(30) DEFAULT \'初值\') ENGINE=InnoDB');
+      await source.query('ALTER TABLE comment_sync COMMENT = ?', [nextComment]);
+      await source.query('CREATE TABLE comment_clear (id INT PRIMARY KEY) ENGINE=InnoDB ROW_FORMAT=DYNAMIC');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -87,6 +91,10 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       'CONSTRAINT fk_index_guard FOREIGN KEY(code) REFERENCES index_guard_parent(code)) ENGINE=InnoDB');
     await observer.query('CREATE TABLE index_duplicates (id INT PRIMARY KEY, code INT, KEY ix_duplicate(code)) ENGINE=InnoDB');
     await observer.query('INSERT INTO index_duplicates VALUES (1,8),(2,8)');
+    await observer.query("CREATE TABLE comment_sync (id INT PRIMARY KEY) ENGINE=InnoDB COMMENT='原表备注'");
+    await observer.query('INSERT INTO comment_sync VALUES (1)');
+    await observer.query("CREATE TABLE comment_clear (id INT PRIMARY KEY) ENGINE=InnoDB ROW_FORMAT=COMPACT COMMENT='待清空'");
+    await observer.query('INSERT INTO comment_clear VALUES (3)');
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -449,6 +457,45 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await expect(comparison.getByText('目标数据有重复的键值，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
     expect(await indexState('index_duplicates')).toEqual(originalDuplicates);
     expect((await observer.query('SELECT id,code FROM index_duplicates ORDER BY id'))[0]).toEqual([{ id: 1, code: 8 }, { id: 2, code: 8 }]);
+
+    const tableNote = async (table: string) => (await observer.query('SELECT TABLE_COMMENT AS comment, ROW_FORMAT AS rowFormat ' +
+      'FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?', [table]))[0];
+    const commentChoice = comparison.getByRole('checkbox', { name: '选择 表备注 COMMENT', exact: true });
+    const confirmationFor = async (table: string) => {
+      await preview.click();
+      await confirmed.fill(database + '.' + table);
+      await comparison.getByRole('checkbox', { name: structure.syncRisk, exact: true }).check();
+    };
+    await setTables('comment_sync');
+    const originalNote = await tableNote('comment_sync');
+    await chooseColumns('comment_sync', ['flag']);
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(1), { exact: true })).toBeVisible();
+    expect(await tableNote('comment_sync')).toEqual(originalNote);
+    expect((await observer.query('SELECT id,flag FROM comment_sync'))[0]).toEqual([{ id: 1, flag: 17 }]);
+
+    await compare.click();
+    await comparison.getByRole('checkbox', { name: '选择 字段 label', exact: true }).check();
+    await commentChoice.check();
+    await confirmationFor('comment_sync');
+    const commentSql = await comparison.getByRole('textbox', { name: structure.syncSql, exact: true }).inputValue();
+    expect(commentSql).toContain('ADD COLUMN `label`');
+    expect(commentSql).toContain("COMMENT = '仓库管理员的 ''备注''");
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(2), { exact: true })).toBeVisible();
+    expect(await tableNote('comment_sync')).toEqual([{ comment: nextComment, rowFormat: 'Dynamic' }]);
+    expect((await observer.query('SELECT id,flag,label FROM comment_sync'))[0]).toEqual([{ id: 1, flag: 17, label: '初值' }]);
+    await comparison.screenshot({ path: info.outputPath('表备注同步回执.png') });
+
+    await setTables('comment_clear');
+    await compare.click();
+    await commentChoice.check();
+    await confirmationFor('comment_clear');
+    expect(await comparison.getByRole('textbox', { name: structure.syncSql, exact: true }).inputValue()).toContain("COMMENT = '';");
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(1), { exact: true })).toBeVisible();
+    expect(await tableNote('comment_clear')).toEqual([{ comment: '', rowFormat: 'Compact' }]);
+    expect((await observer.query('SELECT id FROM comment_clear'))[0]).toEqual([{ id: 3 }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {
