@@ -14,11 +14,17 @@ macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张�
 
 选择「仅结构」或「结构及数据」，点击「读取源视图」，勾选要创建的视图和需要一同迁移的基表。表和视图合计最多 32 个。可修改目标对象名。SQL 预览先列建表及外键步骤，再按依赖顺序列建视图步骤。视图查询引用目标库中迁移后的名称，保留查询正文中的字面量及别名。
 
-支持使用 `utf8mb4` 创建、可读取完整定义且依赖位于同一源库的普通视图。批次外依赖需要在目标库已有同名、同类型及列目录匹配的对象。预览后会复核来源定义、依赖和目标占名。创建后回读查询正文、列目录、算法、安全模式和检查选项。新视图的定义者是目标连接账号，预览会显示这一点。[MySQL CREATE VIEW](https://dev.mysql.com/doc/refman/8.4/en/create-view.html) · [MariaDB CREATE VIEW](https://mariadb.com/docs/server/server-usage/views/create-view)
+支持使用 `utf8mb4` 创建、可读取完整定义的普通视图。同一源库中未选入批次的依赖需要在目标库已有同名、同类型及列目录匹配的对象。预览后会复核来源定义、依赖和目标占名。创建后回读查询正文、列目录、算法、安全模式和检查选项。新视图的定义者是目标连接账号，预览会显示这一点。 [MySQL CREATE VIEW](https://dev.mysql.com/doc/refman/8.4/en/create-view.html) · [MariaDB CREATE VIEW](https://mariadb.com/docs/server/server-usage/views/create-view)
 
 在结构比较的目录差异里也可以选中目标库缺少的视图，使用同一流程补建结构。两侧已有同名视图时可[比较并同步定义](schema-compare-connected-preview.md#比较与同步已有视图)。
 
 macOS 源码 Electron 使用 MySQL 8.4 和 MariaDB 11.4 验证跨库传输基表及两级视图、目标改名、同名抢占、已有依赖变动、视图定义者和 `CHECK OPTION` 执行。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包尚待验收。
+
+#### 配对跨库视图依赖
+
+选择引用其它源库的视图后，第一次预览会列出库外依赖。逐一填写目标实例中已有的数据库和表名或视图名，再重新预览。配对完成前无法执行整批操作。应用按来源库名和对象名区分同名引用，核对目标对象类型和完整列目录，并在确认后及每次发送相关 DDL 前复核。库外对象可以配对到异名对象。涉及同名跨库对象改名的查询需用不同表别名明确区分。传输方案可保存这些配对。 [MySQL 限定标识符](https://dev.mysql.com/doc/refman/8.4/en/identifier-qualifiers.html) · [MariaDB CREATE VIEW](https://mariadb.com/docs/server/server-usage/views/create-view)
+
+MySQL 8.4 和 MariaDB 11.4 的 macOS 源码 Electron 实测覆盖同名跨库基表、三段限定列、既有视图依赖、对象类型不匹配，以及预览后依赖改型时停止建表。同步后再次比较可确认定义相同。用例见 `mysql-transfer-cross-view-native.spec.ts`。Windows 和安装包待验收。
 
 ### 传输触发器
 

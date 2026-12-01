@@ -22,7 +22,8 @@ interface Plan {
   deferred: Map<string, Set<string>>;
   checks: ReturnType<typeof planTransferForeignKeyChecks>;
   viewSource: TransferViewSource;
-  views: Awaited<ReturnType<typeof planTransferViews>>;
+  views: Awaited<ReturnType<typeof planTransferViews>>['views'];
+  viewDependencies: Awaited<ReturnType<typeof planTransferViews>>['dependencies'];
   triggers: TransferTriggerSource;
   triggerDestination?: Awaited<ReturnType<typeof preflightTransferTriggers>>;
   existing?: ExistingTransferTarget[];
@@ -86,7 +87,8 @@ export class MysqlDataTransferTasks {
         const order = orderTransferTables(existing?.map(item => item.table) ?? source.relocated ?? [], request.target.database);
         const viewNames = (request.views ?? []).map(name => names.get(name)!);
         const destination = await transferDestination(target, request.target, order.definitions, source, !!existing || viewSync, request.source.database, viewNames);
-        const views = await planTransferViews(target, request.source.database, request.target, source.viewSource, names, viewSync);
+        const { views, dependencies: viewDependencies } = await planTransferViews(target, request.source.database, request.target,
+          source.viewSource, names, viewSync, request.viewMappings);
         const destinations = destination.tables;
         const triggerBlocked = source.triggers.dependencies.some(item => !item.target);
         const triggerDestination = request.includeTriggers && !triggerBlocked ? await preflightTransferTriggers(target, request.target, destinations, source.triggers) : undefined;
@@ -106,32 +108,35 @@ export class MysqlDataTransferTasks {
         const cycle = order.deferred.size > 0 || destinations.some(table => table.foreignKeys.some(key =>
           key.parent.database === request.target.database && key.parent.table === table.name));
         const checks = request.content !== 'schema' && cycle ? planTransferForeignKeyChecks(request.target, destinations, destination.parents) : [];
-        return { definitions, destinations, sourceVersion: definitions[0]?.version ?? source.viewSession!.version, viewSource: source.viewSource, views,
+        return { definitions, destinations, sourceVersion: definitions[0]?.version ?? source.viewSession!.version, viewSource: source.viewSource, views, viewDependencies,
           triggers: source.triggers, triggerDestination, triggerBlocked,
           deferred: write ? new Map<string, Set<string>>() : order.deferred, destination, checks, existing: targets, replacement };
       });
-      const { definitions, destinations, sourceVersion, views, viewSource, triggers, triggerDestination, triggerBlocked, deferred, destination, checks, existing, replacement } = result;
-      const tables: MysqlDataTransferPreview['tables'] = triggerBlocked ? [] : destinations.map((table, i) => ({ ...tableLabel(definitions[i].name, table.name), sql: existing ? transferInsertSql(request.target, existing[i].write, 1)
+      const { definitions, destinations, sourceVersion, views, viewSource, viewDependencies, triggers, triggerDestination, triggerBlocked, deferred, destination, checks, existing, replacement } = result;
+      const incompleteBindings = triggerBlocked || viewDependencies.some(dependency => !dependency.target);
+      const tables: MysqlDataTransferPreview['tables'] = incompleteBindings ? [] : destinations.map((table, i) => ({ ...tableLabel(definitions[i].name, table.name), sql: existing ? transferInsertSql(request.target, existing[i].write, 1)
         : transferCreateSql(request.target, table, deferred.get(table.name)) }));
-      if (!triggerBlocked && !views.some(view => view.blocked))
+      if (!incompleteBindings && !views.some(view => view.blocked))
         tables.push(...views.filter(view => !view.same).map(view => ({ ...tableLabel(view.sourceName, view.name), kind: 'view' as const, sql: view.sql })));
-      const comparedViews = viewSync ? views.map(view => ({ name: view.name, currentSql: view.currentSql!, desiredSql: view.sql, same: !!view.same,
+      const comparedViews = viewSync && !incompleteBindings ? views.map(view => ({ name: view.name, currentSql: view.currentSql!, desiredSql: view.sql, same: !!view.same,
         ...(view.blocked ? { blocked: view.blocked } : {}) })) : undefined;
-      const foreignKeyStatements = triggerBlocked ? [] : destinations.flatMap(table => {
+      const foreignKeyStatements = incompleteBindings ? [] : destinations.flatMap(table => {
         const keys = deferred.get(table.name);
         return keys ? [{ name: table.name, sql: transferAddForeignKeysSql(request.target, table, keys) }] : [];
       });
-      const triggerStatements = triggerBlocked ? [] : triggers.definitions.map(({ name, table, sql, mode, collation }) => ({ name, table, sql, mode, collation }));
+      const triggerStatements = incompleteBindings ? [] : triggers.definitions.map(({ name, table, sql, mode, collation }) => ({ name, table, sql, mode, collation }));
       const sqlBytes = [...tables, ...foreignKeyStatements, ...triggerStatements].reduce((bytes, step) => bytes + Buffer.byteLength(step.sql), 0);
       const reviewBytes = comparedViews?.reduce((bytes, view) => bytes + Buffer.byteLength(view.currentSql) + Buffer.byteLength(view.desiredSql), 0) ?? 0;
       if (sqlBytes + reviewBytes > limits.definitionBytes) throw Error('所选对象定义超过传输上限');
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
-      this.previews.set(previewId, { request, definitions, destinations, views, viewSource, triggers, triggerDestination, deferred, checks, existing, replacement, stamp: destination.stamp, expires, owner, revision });
+      this.previews.set(previewId, { request, definitions, destinations, views, viewSource, viewDependencies, triggers, triggerDestination, deferred, checks, existing, replacement, stamp: destination.stamp, expires, owner, revision });
       return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion,
         targetVersion: destination.version, reusedParents: destination.parents.map(parent =>
           parent.database === request.target.database ? parent.table : parent.database + '.' + parent.table), tables, foreignKeyStatements,
         ...(comparedViews ? { comparedViews } : {}),
-        ...(request.includeTriggers && !triggerBlocked ? { triggerStatements } : {}),
+        ...(request.views ? { viewDependencies: viewDependencies.filter(({ source }) => source.database !== request.source.database)
+          .map(({ source, target }) => ({ source, ...(target ? { target } : {}) })) } : {}),
+        ...(request.includeTriggers && !incompleteBindings ? { triggerStatements } : {}),
         ...(request.includeTriggers ? { triggerDependencies: triggers.dependencies.map(({ source, target }) => ({ source, ...(target ? { target } : {}) })) } : {}),
         ...(request.parentMappings ? { parentMappings: request.parentMappings } : {}),
         ...(existing ? { mappings: existing.map(item => item.mapping) } : {}),
@@ -216,6 +221,7 @@ export class MysqlDataTransferTasks {
         checked.confirmation !== plan.request.target.database) throw Error('传输预览、连接或目标库确认已失效，请重新预览');
     const viewSync = plan.request.content === 'syncViews';
     if (plan.triggers.dependencies.some(item => !item.target)) throw Error('请先配对全部批次外触发器依赖，再重新预览');
+    if (plan.viewDependencies.some(item => !item.target)) throw Error('请先配对全部库外视图依赖，再重新预览');
     if (viewSync && (plan.views.some(view => view.blocked) || !plan.views.some(view => !view.same))) throw Error('所选视图没有可执行的同步计划');
     const append = plan.request.content === 'append', replacement = plan.replacement;
     const write = append ? 'append' : replacement ? 'replace' : undefined;
@@ -250,7 +256,8 @@ export class MysqlDataTransferTasks {
           if (JSON.stringify(current) !== JSON.stringify(plan.existing)) throw Error(existingAction + '目标表定义已变化，请重新预览');
         }
         const destination = await transferDestination(context, target, plan.destinations, source, !!write || viewSync, undefined, plan.views.map(view => view.name));
-        const views = await planTransferViews(context, request.source.database, target, source.viewSource, mysqlDataTransferTargetNames(request), viewSync);
+        const { views, dependencies: viewDependencies } = await planTransferViews(context, request.source.database, target,
+          source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings);
         if (JSON.stringify(views) !== JSON.stringify(plan.views)) throw Error('目标视图计划已变化，请重新预览');
         if (request.includeTriggers && JSON.stringify(await preflightTransferTriggers(context, target, destination.tables, source.triggers)) !== JSON.stringify(plan.triggerDestination))
           throw Error('目标触发器连接账号或依赖表已变化，请重新预览');
@@ -326,7 +333,7 @@ export class MysqlDataTransferTasks {
           if (view.same) continue;
           stage = (viewSync ? '同步和核对目标视图 ' : '创建和核对目标视图 ') + view.name;
           const receipt = result.tables[creations.length + index];
-          await writeTransferView(context, target, view, () => {
+          await writeTransferView(context, target, view, viewDependencies, () => {
             receipt.structure = 'submitted'; protectedCommand = true;
           }, () => { protectedCommand = false; });
           receipt.structure = viewSync ? 'updated' : 'created';

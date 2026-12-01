@@ -50,7 +50,7 @@ macOS arm64 源码 Electron 双实例验收覆盖 MySQL 和 MariaDB。既有同�
 
 ### 比较与同步已有视图
 
-在目录差异选择「两侧同名视图」，勾选视图后点「比较所选视图」。比较页显示目标当前定义及采用来源视图后的目标定义。两侧库名会先统一到目标库，避免库名本身产生虚假差异。定义相同的视图只显示比较结果。
+在目录差异选择「两侧同名视图」，勾选视图后点「比较所选视图」。比较页显示目标当前定义及采用来源视图后的目标定义。源视图所在库内的引用会换成目标库，引用其它源库时先[配对目标实例已有的依赖](mysql-data-transfer-catalogue-cancel-20261128.md#配对跨库视图依赖)，再比较两份定义。定义相同的视图只显示比较结果。
 
 同步使用 `ALTER VIEW`，保留目标已有定义者。支持同步查询、算法、安全模式、检查选项和在现有输出末尾新增字段。依赖对象必须可核对，原有输出列名、顺序、类型及编码必须保留。影响原有输出列时保留两份定义供查看，当前批次无法确认。[MySQL ALTER VIEW](https://dev.mysql.com/doc/refman/8.4/en/alter-view.html) · [MariaDB ALTER VIEW](https://mariadb.com/docs/server/server-usage/views/alter-view)
 

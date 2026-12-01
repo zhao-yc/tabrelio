@@ -147,3 +147,20 @@ it('触发器方案保存跨库映射，并拒绝禁用触发器或重复绑定�
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, includeTriggers: undefined })).toThrow();
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, triggerMappings: [...triggerMappings, ...triggerMappings] })).toThrow();
 });
+
+it('视图方案按来源库和对象保存依赖映射，拒绝重复、同库和未选视图的映射', () => {
+  const viewMappings = [
+    { source: { database: '旧归档库', table: 'orders' }, target: { database: '归档库', table: 'historical_orders' } },
+    { source: { database: '旧业务库', table: 'orders' }, target: { database: '业务库', table: 'recent_orders' } },
+  ];
+  const mapped = { ...configuration, content: 'schema', tables: [], views: ['orders_view'], viewMappings };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+  const request = { ...mapped, taskId: 'test' };
+  expect(validateCommand('mysql.dataTransfer.preview', { ...request, content: 'syncViews' })).toMatchObject({ viewMappings });
+  for (const invalid of [
+    { ...request, viewMappings: [viewMappings[0], viewMappings[0]] },
+    { ...request, viewMappings: [{ ...viewMappings[0], source: { database: configuration.source.database, table: 'orders' } }] },
+    { ...request, tables: ['orders'], views: undefined },
+  ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
+});

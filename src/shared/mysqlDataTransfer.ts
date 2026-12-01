@@ -4,7 +4,7 @@ import { mysqlBackupDatabase, mysqlBackupTableName } from './mysqlDatabaseBackup
 export const mysqlDataTransferTitle = 'MySQL／MariaDB 数据传输';
 export const mysqlDataTransferLimits = {
   tables: 32, columns: 128, rows: 100000, bytes: 256 * 1024 * 1024, rowBytes: 1024 * 1024,
-  spoolBytes: 384 * 1024 * 1024, definitionBytes: 2 * 1024 * 1024, ttlMs: 120000,
+  spoolBytes: 384 * 1024 * 1024, definitionBytes: 2 * 1024 * 1024, viewDependencies: 128, ttlMs: 120000,
 } as const;
 const id = z.string().min(1).max(200);
 const fieldName = z.string().min(1).max(128).refine(value => [...value].length <= 64 && !/[\x00-\x1f\x7f]/u.test(value));
@@ -23,6 +23,7 @@ export type MysqlDataTransferTableName = z.infer<typeof tableNameMapping>;
 export type MysqlDataTransferTableReference = z.infer<typeof tableReference>;
 export type MysqlDataTransferParentMapping = z.infer<typeof parentMapping>;
 export type MysqlDataTransferTriggerMapping = z.infer<typeof parentMapping>;
+export type MysqlDataTransferViewMapping = z.infer<typeof parentMapping>;
 export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransferTableReference): string => JSON.stringify([database, table]);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferConfigurationSchema = z.object({
@@ -35,6 +36,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   parentMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   triggerMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  viewMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.viewDependencies).optional(),
 }).strict().refine(input => !input.mappings ||
     (input.content === 'append' || input.content === 'replace') &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
@@ -51,6 +53,9 @@ export const mysqlDataTransferConfigurationSchema = z.object({
     if (input.triggerMappings && (!input.includeTriggers ||
         new Set(input.triggerMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.triggerMappings.length))
       context.addIssue({ code: 'custom', path: ['triggerMappings'], message: '每个批次外的触发器依赖只能设置一个目标。' });
+    if (input.viewMappings && (!input.views?.length || input.viewMappings.some(item => item.source.database === input.source.database) ||
+        new Set(input.viewMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.viewMappings.length))
+      context.addIssue({ code: 'custom', path: ['viewMappings'], message: '每个库外视图依赖只能设置一个目标。' });
     if (input.parentMappings && (!input.tables.length || (input.content !== 'schema' && input.content !== 'all') ||
         new Set(input.parentMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.parentMappings.length))
       context.addIssue({ code: 'custom', path: ['parentMappings'], message: '父表映射仅用于建表，每张源父表只能设置一次' });
@@ -89,6 +94,7 @@ export interface MysqlDataTransferPreview {
   foreignKeyStatements: { name: string; sql: string }[];
   triggerStatements?: { name: string; table: string; sql: string; mode: string; collation: string }[];
   triggerDependencies?: { source: MysqlDataTransferTableReference; target?: MysqlDataTransferTableReference }[];
+  viewDependencies?: { source: MysqlDataTransferTableReference; target?: MysqlDataTransferTableReference }[];
   verifyForeignKeysBeforeCommit: boolean;
   comparedViews?: { name: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
