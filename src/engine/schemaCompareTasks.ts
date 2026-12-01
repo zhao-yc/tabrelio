@@ -2,17 +2,18 @@ import { randomUUID } from 'node:crypto';
 import type { TaskEvent } from '../shared/contracts';
 import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
-import type { SchemaComparisonSnapshot, SchemaDefaultEncodingSource } from './schemaCompare';
+import type { SchemaComparisonSnapshot, SchemaEncodingSource } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
 import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from './schemaCompareApply';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
 import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
-import { schemaDefaultCollationChoices } from './schemaCompareTableOptions';
+import { schemaCollationChoices } from './schemaCompareTableOptions';
+import { schemaColumnCollationChoices } from './schemaCompareColumnCollation';
 
 interface Host {
-  read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[], encodingSource?: SchemaDefaultEncodingSource): Promise<SchemaComparisonSnapshot>;
+  read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[], encodingSource?: SchemaEncodingSource): Promise<SchemaComparisonSnapshot>;
   cancel(taskId: string): Promise<void>;
   write?<T>(target: SchemaCompareTarget, taskId: string, action: (context: StructureTaskContext) => Promise<T>, submitted: () => boolean): Promise<T>;
   writeBatch?(targets: SchemaCompareTarget[], taskId: string, action: (context: StructureTaskContext) => Promise<void>, submitted: () => boolean): Promise<void>;
@@ -41,7 +42,7 @@ export class SchemaCompareTasks {
     const work: Work = { input, cancelled: false, done: new Promise<void>(resolve => { finish = resolve; }) };
     this.active.set(input.taskId, work);
     const check = () => { if (work.cancelled) throw new Error('结构比较已取消'); };
-    const read = async (target: SchemaCompareTarget, foreignKeyCandidates?: readonly string[], encodingSource?: SchemaDefaultEncodingSource) => {
+    const read = async (target: SchemaCompareTarget, foreignKeyCandidates?: readonly string[], encodingSource?: SchemaEncodingSource) => {
       check(); work.childId = randomUUID();
       try { const result = await this.host.read(target, work.childId, foreignKeyCandidates, encodingSource); check(); return result; }
       finally { work.childId = undefined; }
@@ -53,9 +54,11 @@ export class SchemaCompareTasks {
       const foreignKeyCandidates = readTableForeignKeyDefinition(structureDocumentOf(source), input.source.database, source.serverVersion)
         .foreignKeys.flatMap(key => key.name && !key.opaqueReasons.length ? [key.name] : []);
       const target = await read(input.target, foreignKeyCandidates, source); check();
-      const defaultCollationChoices = schemaDefaultCollationChoices(source.tableEncoding, target.defaultCollations);
-      const report: SchemaCompareResult = { ...compareSchemaSnapshots(source, target), snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString(),
-        ...(defaultCollationChoices ? { defaultCollationChoices } : {}) };
+      const comparison = compareSchemaSnapshots(source, target);
+      const defaultCollationChoices = schemaCollationChoices(source.tableEncoding, target.defaultCollations);
+      const columnCollationChoices = schemaColumnCollationChoices(source, target, comparison);
+      const report: SchemaCompareResult = { ...comparison, snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString(),
+        ...(defaultCollationChoices ? { defaultCollationChoices } : {}), ...(columnCollationChoices ? { columnCollationChoices } : {}) };
       const bytes = Buffer.byteLength(JSON.stringify({ source, target, report }));
       if (Buffer.byteLength(JSON.stringify(report)) > schemaCompareLimits.reportBytes || [...this.snapshots.values()].reduce((sum, item) => sum + item.bytes, this.batchBytes + bytes) > schemaCompareLimits.cacheBytes || this.snapshots.size >= schemaCompareLimits.snapshots) throw new Error('结构比较结果超过内存预算，请缩小表结构');
       this.snapshots.set(report.snapshotId, { source, target, report, revision, bytes, owner });
@@ -74,7 +77,8 @@ export class SchemaCompareTasks {
     const snapshot = this.snapshots.get(input.snapshotId);
     if (!snapshot || snapshot.revision !== revision || snapshot.owner !== owner) throw new Error('比较快照已过期或连接配置已变化，请重新比较');
     snapshot.plan = undefined;
-    const preview = buildSchemaComparePreview(snapshot.source, snapshot.target, snapshot.report, input.selections, input.targetDefaultCollation);
+    const preview = buildSchemaComparePreview(snapshot.source, snapshot.target, snapshot.report, input.selections,
+      input.targetDefaultCollation, input.targetColumnCollations);
     const sql = owner && this.host.write ? schemaSynchronizationSql(snapshot.target, snapshot.report, preview) : undefined;
     if (!sql) return preview;
     const id = randomUUID();

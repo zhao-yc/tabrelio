@@ -45,7 +45,10 @@ function synchronizationWarnings(statements: SchemaComparePreview['statements'])
   return warnings;
 }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
-interface AcceptedSelection { report: SchemaCompareResult; ids: string[]; revision: number; targetDefaultCollation?: string; }
+interface AcceptedSelection {
+  report: SchemaCompareResult; ids: string[]; revision: number; targetDefaultCollation?: string;
+  targetColumnCollations?: ReadonlyMap<string, string>;
+}
 const defaultEncodingSelection = JSON.stringify(['tableOptions', schemaCompareDefaultEncoding]);
 /** 通过注入服务接线，渲染侧只提交连接引用和表名，不能持有凭据或自行借用查询会话。 */
 export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, closeLabel = text.close }: SchemaCompareDialogProps) {
@@ -55,6 +58,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
   const [selected, setSelected] = useState<string[]>([]), [preview, setPreview] = useState<SchemaComparePreview | null>(null), [previewBusy, setPreviewBusy] = useState(false), [saved, setSaved] = useState(false);
   const [confirmation, setConfirmation] = useState(''), [acknowledge, setAcknowledge] = useState(false), [syncMessage, setSyncMessage] = useState('');
   const [defaultCollation, setDefaultCollation] = useState('');
+  const [columnCollations, setColumnCollations] = useState<ReadonlyMap<string, string>>(() => new Map());
   const snapshot = useRef<string | null>(null), previewWork = useRef<Promise<void> | null>(null);
   const active = useRef<string | null>(null), work = useRef<Promise<void> | null>(null), cancellation = useRef<{ taskId: string; promise: Promise<unknown> } | null>(null), stopRequested = useRef(false), alive = useRef(true), closeRequested = useRef(false), service = useRef(services);
   const activeService = useRef(services), cancelFailure = useRef<string | null>(null);
@@ -71,7 +75,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     if (!parsed.success) { setError(text.invalid); return; }
     const taskId = parsed.data.taskId, current = service.current;
     if (snapshot.current) void current.release(snapshot.current).catch(() => undefined);
-    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setSelected([]); setDefaultCollation(''); setPreview(null); setSaved(false); setSyncMessage('');
+    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setSelected([]); setDefaultCollation(''); setColumnCollations(new Map()); setPreview(null); setSaved(false); setSyncMessage('');
     activeService.current = current;
     active.current = taskId; stopRequested.current = false; cancelFailure.current = null; setBusy(true); setReport(null); setError('');
     const operation = (async () => {
@@ -105,7 +109,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     const previous = side === 'source' ? source : target;
     if (value.connectionId === previous.connectionId && value.database === previous.database && value.table === previous.table) return;
     if (snapshot.current) void service.current.release(snapshot.current).catch(() => undefined);
-    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setReport(null); setPreview(null); setSelected([]); setDefaultCollation(''); setSaved(false); setSyncMessage(''); setError('');
+    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setReport(null); setPreview(null); setSelected([]); setDefaultCollation(''); setColumnCollations(new Map()); setSaved(false); setSyncMessage(''); setError('');
     if (side === 'source') setSource(value); else setTarget(value);
   }
   /** 替代规则与差异选择共用原快照的同步屏障，换规则立即撤销旧 SQL 和确认。 */
@@ -118,6 +122,22 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     acceptedPreview.current = null;
     setDefaultCollation(value); setPreview(null); setSaved(false);
   }
+  /** 字段候选也绑定原快照及所选字段，任何变动立即废弃旧预览。 */
+  function changeColumnCollation(report: SchemaCompareResult, name: string, value: string): void {
+    const current = acceptedSelection.current;
+    const options = report.columnCollationChoices;
+    const choice = options?.columns.find(item => item.name === name);
+    if (!current || current.report !== report || snapshot.current !== report.snapshotId || !alive.current ||
+        currentEpoch.current !== epoch || selectionBlocked.current || closeRequested.current ||
+        !current.ids.includes(JSON.stringify(['columns', name])) || !choice ||
+        value && (!options?.targetsByCharset[choice.source.charset]?.includes(value) ||
+          choice.source.charset === choice.current.charset && value === choice.current.collation)) return;
+    const next = new Map(current.targetColumnCollations);
+    if (value) next.set(name, value); else next.delete(name);
+    acceptedSelection.current = { ...current, targetColumnCollations: next, revision: current.revision + 1 };
+    acceptedPreview.current = null;
+    setColumnCollations(next); setPreview(null); setSaved(false);
+  }
   /** 只把稳定差异的类别、名称及已选候选传给引擎；SQL 及原定义不回传。 */
   function generatePreview(): void {
     const selection = acceptedSelection.current;
@@ -125,8 +145,14 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     // 服务可以在首个 await 前同步回调；先登记 owner 并封锁选择，重绘不能清掉进行中的封锁。
     const owner = {}; previewOwner.current = owner; selectionBlocked.current = true;
     setPreviewBusy(true); setError(''); setSaved(false);
+    const selectedRows = report.rows.filter(row => selection.ids.includes(JSON.stringify([row.category, row.name])));
+    const targetColumnCollations = selectedRows.flatMap(({ category, name }) => {
+      const collation = category === 'columns' ? selection.targetColumnCollations?.get(name) : undefined;
+      return collation ? [{ name, collation }] : [];
+    });
     const id = report.snapshotId, input: SchemaComparePreviewInput = { snapshotId: id,
-      selections: report.rows.filter(row => selection.ids.includes(JSON.stringify([row.category, row.name]))).map(({ category, name }) => ({ category, name })),
+      selections: selectedRows.map(({ category, name }) => ({ category, name })),
+      ...(targetColumnCollations.length ? { targetColumnCollations } : {}),
       ...(selection.targetDefaultCollation && selection.ids.includes(defaultEncodingSelection) ?
         { targetDefaultCollation: selection.targetDefaultCollation } : {}) };
     const operation = (async () => {
@@ -229,6 +255,16 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
           {report.defaultCollationChoices.targets.map(collation => <option key={collation} value={collation}>{collation}</option>)}
         </select>
       </Field>}
+      {report.columnCollationChoices?.columns.filter(({ name }) => selected.includes(JSON.stringify(['columns', name])))
+        .map(({ name, source, current }) => <Field key={name} label={text.targetColumnCollation(name)}>
+          <select aria-label={text.targetColumnCollation(name)} disabled={endpointsDisabled} value={columnCollations.get(name) ?? ''}
+            onChange={event => changeColumnCollation(report, name, event.target.value)}>
+            <option value="">{text.chooseDefaultCollation(source.collation)}</option>
+            {report.columnCollationChoices?.targetsByCharset[source.charset]
+              ?.filter(collation => source.charset !== current.charset || collation !== current.collation)
+              .map(collation => <option key={collation} value={collation}>{collation}</option>)}
+          </select>
+        </Field>)}
       <p>{text.previewScope} {text.selected}：{selected.length}</p>
       {preview && <section className="schema-compare-preview"><h3>{text.sql}</h3><ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul><textarea aria-label={text.sql} readOnly value={preview.sql}/>
         {preview.columnOrder && <details><summary>{text.columnOrder}</summary><p>{preview.columnOrder.map(name => JSON.stringify(name)).join(' → ')}</p></details>}

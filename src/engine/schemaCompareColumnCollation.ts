@@ -1,10 +1,11 @@
-import type { SchemaComparePreview } from '../shared/schemaCompare';
+import type { SchemaComparePreview, SchemaCompareReport, SchemaCompareResult } from '../shared/schemaCompare';
 import type { TableColumnDefinition } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { sameTableEncodingPair, validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaGeneratedDependents } from './schemaCompareGenerated';
-import { schemaColumnWithExplicitEncoding } from './schemaCompareTableOptions';
+import { planSchemaEncoding, schemaCollationChoices, schemaCollationsForCharset, schemaColumnWithExplicitEncoding, schemaNativeCollations } from './schemaCompareTableOptions';
+import { crossFamilySchemaColumn, isSchemaCollationText, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { columnEncodingRoundTrip, textColumnByteLimit } from './tableColumnEncodingSql';
@@ -14,26 +15,61 @@ export function schemaColumnCollationNames(statements: SchemaComparePreview['sta
   return new Set(statements.filter(statement => statement.columnCollation).map(statement => statement.name.toLowerCase()));
 }
 
+/** 宽表的多个字段共享同字符集的候选，只传一次服务器目录。 */
+export function schemaColumnCollationChoices(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
+  report: SchemaCompareReport): SchemaCompareResult['columnCollationChoices'] {
+  if (!target.columnCollations?.length) return;
+  const leftDoc = structureDocumentOf(source), rightDoc = structureDocumentOf(target);
+  const left = new Map(source.encodings.map(item => [item.name, item]));
+  const right = new Map(target.encodings.map(item => [item.name, item]));
+  const targetsByCharset = new Map<string, string[]>();
+  for (const pair of target.columnCollations) {
+    const group = targetsByCharset.get(pair.charset);
+    if (group) group.push(pair.collation); else targetsByCharset.set(pair.charset, [pair.collation]);
+  }
+  const output = report.rows.flatMap(row => {
+    if (row.category !== 'columns' || row.status !== 'changed' || !row.changedProperties.includes('collation')) return [];
+    const column = leftDoc.columnsByName.get(row.name), currentColumn = rightDoc.columnsByName.get(row.name);
+    if (!column || !currentColumn || !isSchemaCollationText(column) || !isSchemaCollationText(currentColumn)) return [];
+    const next = left.get(row.name), before = right.get(row.name);
+    if (!next?.charset || !next.collation || !before?.charset || !before.collation) return [];
+    const expected = { charset: next.charset, collation: next.collation };
+    const current = { charset: before.charset, collation: before.collation };
+    const candidates = targetsByCharset.get(expected.charset)?.filter(name => current.charset !== expected.charset || name !== current.collation);
+    return schemaCollationChoices(expected, candidates) ? [{ name: row.name, source: expected, current }] : [];
+  });
+  return output.length ? { columns: output, targetsByCharset: Object.fromEntries([...new Set(output.map(item => item.source.charset))]
+    .map(charset => [charset, targetsByCharset.get(charset)!])) } : undefined;
+}
+
 /** 只处理普通文本列。原定义和目录须证明完整配对，避免从排序规则名称推断字符集。 */
 export function planSchemaColumnCollation(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
-  column: TableColumnDefinition, current: TableColumnDefinition): { before: TableEncodingPair; next: TableEncodingPair; definition: string } {
+  column: TableColumnDefinition, current: TableColumnDefinition, selected?: string): { before: TableEncodingPair; next: TableEncodingPair; definition: string } {
   const pair = (snapshot: SchemaComparisonSnapshot, name: string) => {
     const value = snapshot.encodings.find(item => item.name === name);
     if (!value?.charset || !value.collation) throw Error('未能核对字段当前的字符集及排序规则');
     return validateTableEncodingPair({ charset: value.charset, collation: value.collation });
   };
-  const before = pair(target, current.name), next = pair(source, column.name);
+  const before = pair(target, current.name), expected = pair(source, column.name);
+  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const candidates = target.columnCollations && schemaCollationsForCharset(target.columnCollations, expected, before);
+  const next = planSchemaEncoding(expected, candidates, crossFamily, selected);
   if (sameTableEncodingPair(before, next)) throw Error('字段排序规则没有实际差异');
-  const text = /^(?:(?:CHAR|VARCHAR)\s*\(\s*\d+\s*\)|(?:TINY|MEDIUM|LONG)?TEXT)$/i;
-  if ([column, current].some(item => !text.test(item.type.raw) || item.default.kind === 'expression' ||
+  if ([column, current].some(item => !isSchemaCollationText(item) || item.default.kind === 'expression' ||
       item.default.kind === 'literal' && item.default.introducer !== undefined ||
       item.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind))))
     throw Error('字段编码同步需要普通 CHAR、VARCHAR 或 TEXT 列和可保真重述的默认值');
-  if (before.charset !== next.charset && ([before.charset, next.charset].includes('binary') ||
-      column.default.kind === 'literal' && column.default.valueType !== 'text'))
+  if ([before.charset, next.charset].includes('binary') || column.default.kind === 'literal' && column.default.valueType !== 'text')
     throw Error('跨字符集同步需要普通文本列及文本默认值');
   schemaColumnWithExplicitEncoding(current, target);
-  return { before, next, definition: schemaColumnWithExplicitEncoding(column, source) };
+  const sourceDefinition = schemaColumnWithExplicitEncoding(column, source);
+  if (!crossFamily) return { before, next, definition: sourceDefinition };
+  const portable = crossFamilySchemaColumn(column, source, undefined, true);
+  if (!portable || !crossFamilySchemaColumn(current, target, undefined, true))
+    throw Error('两端字段类型或默认值无法跨系列重建');
+  if (column.default.kind === 'literal' && column.default.value === '' && target.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'))
+    throw Error('目标 SQL 模式会把空字符串默认值解释为 NULL');
+  return { before, next, definition: portable.definition(target.context.mode.noBackslashEscapes, next.collation) };
 }
 
 /** 只拦截受影响且尚未核实重建语义的索引，普通、唯一及主键由复制 ALTER 检查。 */
@@ -62,7 +98,8 @@ export async function assertSchemaColumnCollationPlans(context: StructureTaskCon
   for (const statement of edits) {
     const column = next.columnsByName.get(statement.name), current = before.columnsByName.get(statement.name);
     if (!column || !current) throw Error('字段排序规则同步的目标或来源已变化，未发送 ALTER');
-    const plan = planSchemaColumnCollation(source, target, column, current);
+    const available = { ...target, columnCollations: schemaNativeCollations(candidates, target.context.dialect) };
+    const plan = planSchemaColumnCollation(source, available, column, current, statement.targetColumnCollation);
     if (![plan.before, plan.next].every(pair => candidates.some(candidate => sameTableEncodingPair(candidate, pair))))
       throw Error('字段「' + statement.name + '」的排序规则不在目标编译目录中，未发送 ALTER');
     const expected = prefix + 'MODIFY COLUMN ' + plan.definition;

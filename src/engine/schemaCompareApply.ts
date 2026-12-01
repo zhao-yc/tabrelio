@@ -361,6 +361,13 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
         view.name.toLowerCase() === statement.name.toLowerCase());
       if (isSchemaColumnDrop(statement) || statement.indexChange === 'drop')
         return !row && report.comparable;
+      if (statement.targetColumnCollation) {
+        const current = after.encodings.find(item => item.name === statement.name);
+        const expected = source.encodings.find(item => item.name === statement.name);
+        if (!expected?.charset || current?.charset !== expected.charset || current.collation !== statement.targetColumnCollation) return false;
+        if (row?.status === 'changed' && row.changedProperties.every(property =>
+          property === 'collation' || property === 'position' && orderVerified)) return true;
+      }
       if (row?.status === 'same') return true;
       // SHOW CREATE 可能省略默认引用动作，语义对照仍须匹配父表、字段和动作。
       return row?.status === 'changed' && row.changedProperties.length === 1 &&
@@ -380,7 +387,8 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
           // 未确认类型变更时保留目标原类型，包括跨系列比较会归一化的整数显示宽度。
           return !crossFamily || row.category !== 'columns' || !row.source || row.status === 'same' ||
             row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment' ||
-              !!statement.generatedColumn && (property === 'generation' || property === 'position' && !!statement.movesColumn) ||
+              property === 'generation' && !!statement.generatedColumn || property === 'position' && !!statement.movesColumn ||
+              property === 'collation' && !!statement.columnCollation || property === 'charset' && !!statement.columnCharset ||
               property === 'nullable' && !!statement.nullability ||
               property === 'type' && (!!statement.increasesCapacity || needsSchemaCapacityValueCheck(statement)));
         }

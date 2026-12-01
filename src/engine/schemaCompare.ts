@@ -6,9 +6,10 @@ import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { foreignKeyNamespaceLimits, type ForeignKeyNameAvailability } from './tableForeignKeyNamespaceEvidence';
 import { readVerifiedGeneratedColumns, type VerifiedGeneratedColumn } from './tableGeneratedColumnCatalog';
 import { readSchemaRowStorage, type SchemaRowStorage } from './schemaCompareRowFormat';
-import { isMysql0900Collation, readSchemaDefaultCollations } from './schemaCompareTableOptions';
+import { isMysql0900Collation, schemaCollationsForCharset, schemaNativeCollations } from './schemaCompareTableOptions';
 import { supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
-import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
+import { sameTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
+import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 
 export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   target: SchemaCompareTarget;
@@ -20,8 +21,9 @@ export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   rowStorage?: SchemaRowStorage;
   /** 只缓存本次结构比较所需源字符集的目标排序规则。 */
   defaultCollations?: string[];
+  columnCollations?: TableEncodingPair[];
 }
-export type SchemaDefaultEncodingSource = Pick<SchemaComparisonSnapshot, 'context' | 'serverVersion' | 'tableEncoding'>;
+export type SchemaEncodingSource = Pick<SchemaComparisonSnapshot, 'context' | 'serverVersion' | 'tableEncoding' | 'encodings'>;
 
 /** 包含视图及其它引擎对象占用的名称。空库与账号不可见的库分别处理。 */
 export async function readSchemaCompareCatalogue(context: StructureTaskContext, input: unknown): Promise<SchemaCompareCatalogueObject[]> {
@@ -55,7 +57,7 @@ export async function readSchemaForeignKeyAvailability(context: StructureTaskCon
 /** 调用方必须提供私有结构短会话；所有 SET 仅规范该短会话，不能借用查询标签会话。 */
 export async function readSchemaComparisonTarget(context: StructureTaskContext, input: SchemaCompareTarget,
   { foreignKeyCandidates = [], generated = false, storage = false, encodingSource }:
-    { foreignKeyCandidates?: readonly string[]; generated?: boolean; storage?: boolean; encodingSource?: SchemaDefaultEncodingSource } = {}): Promise<SchemaComparisonSnapshot> {
+    { foreignKeyCandidates?: readonly string[]; generated?: boolean; storage?: boolean; encodingSource?: SchemaEncodingSource } = {}): Promise<SchemaComparisonSnapshot> {
   const target = schemaCompareTargetSchema.parse(input);
   context.checkCancelled();
   if (!['mysql', 'mariadb'].includes(context.managed.status.dialect)) throw new Error('首阶段结构比较仅支持 MySQL 和 MariaDB');
@@ -83,13 +85,27 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
     }
   }
   let defaultCollations: string[] | undefined;
-  if (encodingSource && supportsCrossFamilySchemaComparison(encodingSource, read) &&
-      (!sameTableEncodingPair(encodingSource.tableEncoding, read.tableEncoding) || isMysql0900Collation(read.tableEncoding.collation))) {
-    try { defaultCollations = await readSchemaDefaultCollations(context, encodingSource.tableEncoding, read.tableEncoding); }
-    catch {
-      // 排序规则目录不可读时保留普通结构比较，未核对的默认编码不进入执行计划。
-      context.checkCancelled();
-      if (context.managed.broken || context.managed.signal?.aborted) throw Error('排序规则目录的结构连接已中断');
+  let columnCollations: TableEncodingPair[] | undefined;
+  if (encodingSource && supportsCrossFamilySchemaComparison(encodingSource, read)) {
+    const defaultChanges = !sameTableEncodingPair(encodingSource.tableEncoding, read.tableEncoding) || isMysql0900Collation(read.tableEncoding.collation);
+    const currentEncodings = new Map(read.encodings.map(item => [item.name, item]));
+    const charsets = new Set<string>();
+    for (const { name, charset, collation } of encodingSource.encodings) {
+      const current = currentEncodings.get(name);
+      if (charset && collation && current?.charset && current.collation &&
+          (charset !== current.charset || collation !== current.collation || isMysql0900Collation(collation))) charsets.add(charset);
+    }
+    if (defaultChanges || charsets.size) {
+      try {
+        const { candidates } = await readTableDefaultEncodingCatalog(context);
+        const native = schemaNativeCollations(candidates, read.context.dialect);
+        if (defaultChanges) defaultCollations = schemaCollationsForCharset(native, encodingSource.tableEncoding, read.tableEncoding);
+        if (charsets.size) columnCollations = native.filter(pair => charsets.has(pair.charset));
+      } catch {
+        // 目录不可读时保留普通结构比较，未核对的配对不生成 SQL。
+        context.checkCancelled();
+        if (context.managed.broken || context.managed.signal?.aborted) throw Error('排序规则目录的结构连接已中断');
+      }
     }
   }
   context.checkCancelled();
@@ -114,5 +130,6 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
     : undefined;
   context.checkCancelled();
   return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyAvailability, generatedColumns,
-    ...(rowStorage ? { rowStorage } : {}), ...(defaultCollations ? { defaultCollations } : {}) };
+    ...(rowStorage ? { rowStorage } : {}), ...(defaultCollations ? { defaultCollations } : {}),
+    ...(columnCollations ? { columnCollations } : {}) };
 }

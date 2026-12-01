@@ -40,6 +40,8 @@ MySQL 目标可启用原来未生效的 CHECK。源端 CHECK 为 `NOT ENFORCED` 
 
 在「表选项」勾选 `DEFAULT CHARACTER SET` 可跨系列同步表默认字符集和排序规则。应用读取目标的编译目录，并在执行前重新核对所用配对。目标缺少源排序规则，或源规则属于可能被 MariaDB 解释为 UCA 14 的 MySQL 0900 名称时，从同字符集的目标原生规则中明确选择替代项。改变选择会撤销原预览，回读按本次确认的目标规则核对。表默认编码用于后续新增字段，现有列和数据继续使用自身编码。同批新增或重述字段会显式写出该列的实际配对。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB 字符集和排序规则](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
 
+在「字段」可同步已有普通 `CHAR`、`VARCHAR`、`TEXT` 系列字段的字符集或排序规则。目标支持源配对时可直接同步，需替代时选择目标目录中同字符集的规则。操作在目标表写锁内核对字符往返、文本容量、索引键长度和外键依赖。可同批调整受影响的索引前缀。转换无法保留文本或存量数据违反唯一键与 CHECK 时，应用会停止该条变更。回读核对选定列的实际编码及其他对象的原定义。[MySQL 列字符集转换](https://dev.mysql.com/doc/refman/8.4/en/charset-conversion.html) · [MariaDB 字符集和排序规则](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/setting-character-sets-and-collations)
+
 macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。覆盖收紧和放宽可空性、预览后写入 `NULL` 的整批拦截及 `SET NULL` 外键冲突。回归同时核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
 
 同一组双向实库用例也核对了字段扩缩容、整数与定点数互转和候选成员调整。预览后写入的超长文本、超精度小数和将移除的成员会阻止整批 ALTER。有效数据同步后，核对了文本和二进制字节、整数边界、高精度小数、`NULL`、枚举标签及索引前缀。
@@ -250,6 +252,8 @@ macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 上验证了候选标签�
 目标按新规则重建受影响的主键、普通及唯一 BTREE 索引，并重算依赖的生成列。新规则造成唯一键碰撞或违反 CHECK 时，服务器拒绝整条 ALTER。回读核对实际列编码、索引、字段顺序及未选定义。
 
 macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了 `utf8mb4` 和 `latin1` 同字符集内同步、文本尾随空格及原始字节保留、复合唯一键和前缀索引、生成列重算、目标定义漂移、CHECK 拒绝及跨库入向外键拦截。用例见 `schema-compare-column-collation-native.spec.ts`。
+
+同一用例也在 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 双向通过。覆盖 Latin-1 与 UTF-8 的文本往返、三字节 UTF-8 升级、TEXT 编码后容量、同批更新索引前缀，以及显式选择 MySQL 0900 或 MariaDB UCA 14 并核对最终列编码。失败场景保留目标原定义和记录。
 
 同一用例还验证了 `latin1` 与 `utf8mb4` 双向转换，以及 `utf8mb3` 升级为 `utf8mb4`。覆盖预览后写入不可表示字符、`TINYTEXT` 转码后超限、缩短索引前缀后合并提交，以及转换后的默认值、尾随空格、NULL 和原有二进制列。Windows 与安装包尚待验收。
 

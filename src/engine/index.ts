@@ -604,8 +604,8 @@ export class Engine {
         return this.withConnectionUse(input.source.connectionId, () => this.withConnectionUse(input.target.connectionId, () => this.schemaComparisons.compare({ taskId: input.taskId, source: input.source, target: input.target }, input.connectionRevision, input.owner)));
       }
       case 'schema.comparePreview': {
-        const { snapshotId, selections, targetDefaultCollation, connectionRevision, owner } = input;
-        return this.schemaComparisons.preview({ snapshotId, selections, targetDefaultCollation }, connectionRevision, owner);
+        const { snapshotId, selections, targetDefaultCollation, targetColumnCollations, connectionRevision, owner } = input;
+        return this.schemaComparisons.preview({ snapshotId, selections, targetDefaultCollation, targetColumnCollations }, connectionRevision, owner);
       }
       case 'schema.compareRelease': return this.schemaComparisons.release(input.snapshotId, input.owner);
       case 'schema.compareApply': {

@@ -7,6 +7,8 @@ import { editableColumnType } from './tableColumnDefinition';
 import { columnDefaultSql, modifiedColumnDefinitionSql, typeSql } from './tableColumnPatchSql';
 
 type SchemaCompareServer = Pick<SchemaComparisonSnapshot, 'context' | 'serverVersion'>;
+export const isSchemaCollationText = (column: TableColumnDefinition): boolean =>
+  /^(?:(?:CHAR|VARCHAR)\s*\(\s*\d+\s*\)|(?:TINY|MEDIUM|LONG)?TEXT)$/i.test(column.type.raw);
 export function supportsCrossFamilySchemaComparison(source: SchemaCompareServer, target: SchemaCompareServer): boolean {
   const supported = (snapshot: SchemaCompareServer) =>
     (snapshot.context.dialect === 'mysql' ? /^8\.[04]\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\./).test(snapshot.serverVersion);
@@ -15,10 +17,11 @@ export function supportsCrossFamilySchemaComparison(source: SchemaCompareServer,
 
 /** 普通列和生成列共用类型与编码投影，字段存储属性由各自的定义规划核对。 */
 export function crossFamilySchemaColumnType(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
-  encoding = snapshot.encodings.find(item => item.name === column.name)) {
+  encoding = snapshot.encodings.find(item => item.name === column.name), allowTextEncoding = false) {
   if (!encoding || column.nullable === undefined || !column.type.known) return;
   if (encoding.charset !== null || encoding.collation !== null) {
-    if (!encoding.charset || !encoding.collation || !portableTransferEncoding({ charset: encoding.charset, collation: encoding.collation })) return;
+    if (!encoding.charset || !encoding.collation || !portableTransferEncoding({ charset: encoding.charset, collation: encoding.collation }) &&
+        !(allowTextEncoding && encoding.charset !== 'binary' && isSchemaCollationText(column))) return;
   }
   const type = editableColumnType(column, snapshot.context, encoding);
   if (!type || type.kind === 'json' || type.kind === 'bit' ||
@@ -29,8 +32,8 @@ export function crossFamilySchemaColumnType(column: TableColumnDefinition, snaps
 
 /** 仅将两端有共同值域、字面量和已知列编码的原定义投影成可重建字段。 */
 export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
-  encoding = snapshot.encodings.find(item => item.name === column.name)) {
-  const projected = crossFamilySchemaColumnType(column, snapshot, encoding);
+  encoding = snapshot.encodings.find(item => item.name === column.name), allowTextEncoding = false) {
+  const projected = crossFamilySchemaColumnType(column, snapshot, encoding, allowTextEncoding);
   if (!projected || column.attributes.some(item => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment'].includes(item.kind))) return;
   const { type, charset, collation } = projected;
   const name = /^[A-Z]+/i.exec(column.type.raw)?.[0].toUpperCase() ?? '';
@@ -47,10 +50,10 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
     properties: { ...projected, default: defaultValue, comment: column.comment ?? '', autoIncrement },
     defaultPatch,
     /** 显式生成目标编码、可空性和字面量，避免沿用目标表默认编码或源连接转义方式。 */
-    definition(noBackslashEscapes: boolean) {
+    definition(noBackslashEscapes: boolean, selectedCollation = collation) {
       const literal = value.kind === 'literal' ? numeric ? value.value : stringLiteral(value.value, noBackslashEscapes) : 'NULL';
       return [identifier(column.name), typeSql(type, noBackslashEscapes),
-        charset ? `CHARACTER SET ${charset} COLLATE ${collation}` : '',
+        charset ? `CHARACTER SET ${charset} COLLATE ${selectedCollation}` : '',
         column.nullable ? 'NULL' : 'NOT NULL', value.kind === 'none' && !column.nullable ? '' : 'DEFAULT ' + literal,
         column.comment ? 'COMMENT ' + stringLiteral(column.comment, noBackslashEscapes) : ''].filter(Boolean).join(' ');
     },

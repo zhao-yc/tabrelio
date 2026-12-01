@@ -8,7 +8,7 @@ import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
 import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
 import { planTableComment, readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
-import { planSchemaDefaultEncoding, schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
+import { planSchemaEncoding, schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { tableDefaultEncodingClause, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
 import type { TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { tableCheckLimits } from '../shared/tableChecks';
@@ -48,7 +48,8 @@ export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, stat
 
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
 export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, report: SchemaCompareResult,
-  selections: SchemaComparePreviewInput['selections'], targetDefaultCollation?: string): SchemaComparePreview {
+  selections: SchemaComparePreviewInput['selections'], targetDefaultCollation?: string,
+  targetColumnCollations: SchemaComparePreviewInput['targetColumnCollations'] = []): SchemaComparePreview {
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
   const crossFamily = supportsCrossFamilySchemaComparison(source, target);
   const sourceIndexes = readSchemaCompareIndexes(sourceDoc), targetIndexes = readSchemaCompareIndexes(targetDoc);
@@ -115,6 +116,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const compatibleColumns = new Map<string, { source: PortableColumn; target: PortableColumn }>();
   const portableColumns = new Set<string>();
   const portableGeneratedColumns = new Set<string>();
+  const collatedColumns = new Set<string>();
+  const mappedCollations = new Map(targetColumnCollations.map(item => [item.name, item.collation]));
   if (crossFamily) {
     const sourceEncodings = new Map(source.encodings.map(item => [item.name, item]));
     const targetEncodings = new Map(target.encodings.map(item => [item.name, item]));
@@ -146,6 +149,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     const column = row.category === 'columns' ? sourceDoc.columnsByName.get(row.name) : undefined;
     const current = row.category === 'columns' ? targetDoc.columnsByName.get(row.name) : undefined;
     const generated = isSchemaGeneratedColumn(column) || isSchemaGeneratedColumn(current);
+    const columnEncoding = row.status === 'changed' && !!column && !!current && !generated && row.changedProperties.includes('collation');
+    const selectedCollation = row.category === 'columns' ? mappedCollations.get(row.name) : undefined;
     const columnMetadata = crossFamily && !generated && row.category === 'columns' && row.status === 'changed' &&
       row.changedProperties.length > 0 && row.changedProperties.every(property => ['default', 'comment', 'nullable', 'type'].includes(property));
     const crossFamilyIndex = crossFamily && row.category === 'indexes' &&
@@ -159,7 +164,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let generatedColumn: SchemaComparePreview['statements'][number]['generatedColumn'];
     let explicitCollation: string | undefined;
     let convertsCharset = false;
-    if (crossFamily && !(columnMetadata || crossFamilyIndex || row.category === 'foreignKeys' || row.category === 'checks' ||
+    if (selectedCollation && !columnEncoding) reasons.push('替代排序规则必须用于已选字段的编码差异');
+    if (crossFamily && !(columnMetadata || columnEncoding || crossFamilyIndex || row.category === 'foreignKeys' || row.category === 'checks' ||
         row.category === 'columns' && (row.status === 'added' || generated && row.status === 'changed') ||
         row.category === 'tableOptions' && ['COMMENT', schemaCompareDefaultEncoding].includes(row.name)))
       reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注及表默认编码');
@@ -215,9 +221,9 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         } else if (column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)))
           reasons.push('自增、更新表达式或其它属性需要额外依赖核验');
         if (row.status === 'changed' && !generatedColumn) {
-          if (current && row.changedProperties.some(property => property === 'charset' || property === 'collation')) {
+          if (current && columnEncoding) {
             try {
-              const plan = planSchemaColumnCollation(source, target, column, current);
+              const plan = planSchemaColumnCollation(source, target, column, current, selectedCollation);
               explicitCollation = plan.definition;
               convertsCharset = plan.before.charset !== plan.next.charset;
             }
@@ -296,7 +302,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           for (const part of index!.parts) {
             const name = part.columnName!;
             const column = (changedColumns.has(name) ? sourceDoc : targetDoc).columnsByName.get(name);
-            if (!availableColumns.has(name) || crossFamily && !portableColumns.has(name) || !column || column.nullable !== false ||
+            if (!availableColumns.has(name) || crossFamily && !portableColumns.has(name) && !collatedColumns.has(name) || !column || column.nullable !== false ||
                 column.attributes.some(attribute => attribute.kind === 'generated' || attribute.kind === 'visibility'))
               reasons.push('目标主键字段「' + name + '」须为完整普通 NOT NULL 字段且类型与编码相容，请一并选择所需字段变更');
           }
@@ -308,7 +314,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       if (crossFamilyIndex && !primary) {
         if (!index || !isCrossFamilySchemaIndex(index) ||
             row.status === 'changed' && (!current || !isCrossFamilySchemaIndex(current)) ||
-            index.parts.some(part => !portableColumns.has(part.columnName!) && !portableGeneratedColumns.has(part.columnName!)))
+            index.parts.some(part => !portableColumns.has(part.columnName!) && !portableGeneratedColumns.has(part.columnName!) && !collatedColumns.has(part.columnName!)))
           reasons.push('跨系列同步索引需要普通或唯一 BTREE，以及已核对的目标字段类型、可空性和编码');
         else {
           indexChange = row.status === 'added' ? 'add' : 'replace';
@@ -381,7 +387,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         try {
           if (crossFamily) reasons.push(...tableDefaultEncodingColumnReasons(target));
           if (!reasons.length) {
-            const pair = planSchemaDefaultEncoding(source.tableEncoding, target.defaultCollations, crossFamily, targetDefaultCollation);
+            const pair = planSchemaEncoding(source.tableEncoding, target.defaultCollations, crossFamily, targetDefaultCollation);
             clause = tableDefaultEncodingClause(pair);
             plannedEncoding = pair;
           }
@@ -400,6 +406,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       // 不能依赖刚才被阻止的新增字段继续生成后续索引或外键。
       if (row.category === 'columns' && row.status === 'added') availableColumns.delete(row.name);
     } else {
+      if (explicitCollation) collatedColumns.add(row.name);
       statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive,
         ...(nullability ? { nullability } : {}), ...(capacityChange === 'increase' ? { increasesCapacity: true } : {}),
         ...(capacityChange === 'reduce' ? { reducesCapacity: true } : {}), ...(movesColumn ? { movesColumn: true } : {}),
@@ -407,6 +414,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         ...(capacityChange === 'members' ? { columnMembers: true } : {}),
         ...(generatedColumn ? { generatedColumn } : {}), ...(explicitCollation ? { columnCollation: true as const } : {}),
         ...(convertsCharset ? { columnCharset: true as const } : {}),
+        ...(selectedCollation ? { targetColumnCollation: selectedCollation } : {}),
         ...(indexChange ? { indexChange } : {}), ...(checkChange ? { checkChange } : {}), ...(foreignKeyReplacement ? { foreignKeyReplacement } : {}) });
     }
   }
@@ -464,6 +472,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (statements.some(item => item.generatedColumn)) warnings.push('新增或修改生成列时，目标按自身记录重算列值和相关索引。公式变化也会影响下游生成列。');
   if (plannedEncoding && !blocked.length && targetDefaultCollation)
     warnings.push('表默认排序规则按本次选择同步为 ' + plannedEncoding.collation + '，源规则为 ' + source.tableEncoding.collation + '。');
+  for (const item of statements) if (item.targetColumnCollation)
+    warnings.push('字段「' + item.name + '」采用明确选定的目标排序规则 ' + item.targetColumnCollation + '。');
   if (statements.some(item => item.columnCollation)) warnings.push('字段排序规则会改变文本比较。服务器按新规则检查存量唯一键及 CHECK，并重算依赖的生成列。');
   if (statements.some(item => item.columnCharset)) warnings.push('跨字符集同步会在目标表锁内逐行核对文本往返字节及新编码容量，也会核对最终索引的长度。');
   if (statements.some(isSchemaRowFormat)) warnings.push('同步行格式会重建目标表。应用按新格式检查最终索引，执行会话启用 InnoDB 严格模式，完成后回读有效格式及压缩块大小。');

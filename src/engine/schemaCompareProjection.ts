@@ -70,11 +70,13 @@ function project(snapshot: SchemaComparisonSnapshot, crossFamily = false, destin
     const value = column.default;
     const generation = column.attributes.find(attribute => attribute.kind === 'generated');
     const portable = crossFamily && (generation ? crossFamilySchemaGeneratedColumn(column, snapshot, document) :
-      crossFamilySchemaColumn(column, snapshot, codec));
+      crossFamilySchemaColumn(column, snapshot, codec, true));
     if (crossFamily && !portable) reasons.push(generation ? '无法跨系列核对生成列的类型、实际编码或表达式' :
       '字段类型、默认值、属性或实际编码超出跨系列可核对范围');
     items.columns.push({ name: column.name, rawSql: column.raw, ordinal: column.ordinal, reasons,
-      properties: portable ? portable.properties : { type: lexical(column.type.raw, context), nullable: column.nullable, default: value.kind === 'expression' ? { kind: value.kind, sql: lexical(value.sql, context) } : value,
+      properties: portable ? { ...portable.properties,
+        collation: codec?.collation && isMysql0900Collation(codec.collation) ? [context.dialect, codec.collation] : portable.properties.collation } :
+      { type: lexical(column.type.raw, context), nullable: column.nullable, default: value.kind === 'expression' ? { kind: value.kind, sql: lexical(value.sql, context) } : value,
         comment: column.comment, charset: codec?.charset, collation: codec?.collation,
         generation: generation && lexical(generation.raw, context),
         // ON UPDATE、可见性、SRID 等仍逐项参与比较。

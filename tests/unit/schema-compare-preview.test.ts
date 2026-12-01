@@ -10,6 +10,7 @@ import { assertInnoDbIndexCapacity } from '../../src/engine/innodbIndexCapacity'
 import { readSchemaCompareIndexes } from '../../src/engine/schemaCompareIndexes';
 import { structureDocumentOf } from '../../src/engine/structureDefinition';
 import { editableColumnType } from '../../src/engine/tableColumnDefinition';
+import { schemaColumnCollationChoices } from '../../src/engine/schemaCompareColumnCollation';
 
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
@@ -18,6 +19,44 @@ function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof 
   return buildSchemaComparePreview(source, target, report, selections);
 }
 describe('结构比较的保守 SQL 审查稿', () => {
+  it('跨系列转码可与目标新索引前缀同批计划，未核对编码会撤回整批', () => {
+    const source = snapshot('`code` varchar(240) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, KEY `ix` (`code`(96))', 'source');
+    const target = snapshot('`code` varchar(240) CHARACTER SET latin1 COLLATE latin1_bin, KEY `ix` (`code`)', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    target.encodings[0] = { name: 'code', charset: 'latin1', collation: 'latin1_bin' };
+    expect(preview(source, target, ['code', 'ix']).statements).toEqual([]);
+    target.columnCollations = [{ charset: 'utf8mb4', collation: 'utf8mb4_bin' }];
+    const accepted = preview(source, target, ['code', 'ix']);
+    expect(accepted.blocked).toEqual([]);
+    expect(accepted.statements[0]).toMatchObject({ name: 'code', columnCollation: true, columnCharset: true });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'snapshot', expiresAt: accepted.expiresAt };
+    expect(schemaSynchronizationSql(target, report, accepted)).toContain('ADD KEY `ix` (`code`(96)),\n  ALGORITHM=COPY');
+  });
+  it('字段替代只允许目标真实同字符集候选，且预览绑定该字段', () => {
+    const source = snapshot('`code` varchar(20) COLLATE utf8mb4_0900_ai_ci', 'source');
+    const target = snapshot('`code` varchar(20)', 'target');
+    source.encodings[0].collation = 'utf8mb4_0900_ai_ci';
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.columnCollations = [{ charset: 'utf8mb4', collation: 'utf8mb4_uca1400_nopad_ai_ci' },
+      { charset: 'latin1', collation: 'latin1_bin' }];
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'snapshot', expiresAt: new Date(Date.now() + 120000).toISOString() };
+    const selections = [{ category: 'columns', name: 'code' }] as const;
+    expect(schemaColumnCollationChoices(source, target, report)).toEqual({
+      columns: [{ name: 'code', source: { charset: 'utf8mb4', collation: 'utf8mb4_0900_ai_ci' },
+        current: { charset: 'utf8mb4', collation: 'utf8mb4_bin' } }],
+      targetsByCharset: { utf8mb4: ['utf8mb4_uca1400_nopad_ai_ci'] },
+    });
+    const plan = (collation: string) => buildSchemaComparePreview(source, target, report, [...selections], undefined, [{ name: 'code', collation }]);
+    expect(plan('latin1_bin').statements).toEqual([]);
+    expect(plan('utf8mb4_uca1400_nopad_ai_ci').statements[0]).toMatchObject({
+      name: 'code', columnCollation: true, targetColumnCollation: 'utf8mb4_uca1400_nopad_ai_ci',
+    });
+    expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', selections,
+      targetColumnCollations: [{ name: 'unselected', collation: 'latin1_bin' }] }).success).toBe(false);
+  });
   it('跨系列默认排序规则需要目标候选，明确替代后保留同批重述字段的实际编码', () => {
     const source = snapshot('`tag` varchar(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT \'来源\'', 'source');
     const target = snapshot('`tag` varchar(24) COMMENT \'原备注\'', 'target');
