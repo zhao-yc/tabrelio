@@ -20,10 +20,12 @@ export interface TriggerBodyCompilation { sql: string; table?: MysqlDataTransfer
 
 /** 按服务器原 SQL 模式解析触发器，只有已定位的业务表引用会被改名。函数、字面量和 OLD/NEW 不参与改写。 */
 export function relocateMysqlTriggerBody(body: string, context: TableDefinitionContext, database: string,
-  resolve: (source: MysqlDataTransferTableReference) => MysqlDataTransferTableReference = source => source, compile = false) {
+  resolve: (source: MysqlDataTransferTableReference) => MysqlDataTransferTableReference = source => source, compile = false,
+  settings?: { collations: ReadonlyMap<string, string>; rowCharsets?: ReadonlyMap<string, string | null> }) {
   const tokens = tableDefinitionTokens(body, context);
   if (!tokens.length || tokens.some(token => token.kind === 'executable' || symbol(token, '@') || symbol(token, '?'))) throw invalid();
   const edits: { start: number; end: number; replacement: string }[] = [], references = new Map<string, TriggerReference>();
+  const collationNames = new Set<string>();
   const fragments: { start: number; end: number; table?: MysqlDataTransferTableReference }[] = [];
   let cursor = 0;
   const word = (expected: string) => keyword(tokens[cursor]) === expected;
@@ -65,6 +67,15 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
       else if (symbol(token, ')') && --depth < 0) throw invalid();
       if (symbol(token, '.') && (!['OLD', 'NEW'].includes(keyword(prior)) || !identifier(next))) throw invalid();
       if (identifier(token) && symbol(next, '(') && !['IN', 'NOT'].includes(key) && !functions.has(key)) throw invalid();
+      if (key === 'COLLATE') {
+        if (!identifier(next)) throw invalid();
+        collationNames.add(next.value);
+        if (settings) {
+          const replacement = settings.collations.get(next.value);
+          if (!replacement || !/^[A-Za-z0-9_]{1,255}$/.test(replacement)) throw Error('触发器正文缺少已核对的排序规则');
+          if (replacement !== next.value) edits.push({ start: next.start, end: next.end, replacement });
+        }
+      }
     }
     if (cursor === start || depth || cases) throw invalid();
     if (prepare) fragment(start);
@@ -148,9 +159,17 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
   const compilations: TriggerBodyCompilation[] = [];
   if (compile) {
     // 预编译不执行。用占位符模拟行字段，仅把已定位的真实表重定位，保留字面量。
-    const rowEdits = tokens.flatMap((token, i) => ['OLD', 'NEW'].includes(keyword(token)) && symbol(tokens[i + 1], '.') &&
-        identifier(tokens[i + 2]) && !edits.some(edit => token.start >= edit.start && token.start < edit.end) ?
-      [{ start: token.start, end: tokens[i + 2].end, replacement: '?' }] : []);
+    const rowEdits = tokens.flatMap((token, i) => {
+      const column = tokens[i + 2];
+      if (!['OLD', 'NEW'].includes(keyword(token)) || !symbol(tokens[i + 1], '.') ||
+          !identifier(column) || edits.some(edit => token.start >= edit.start && token.start < edit.end)) return [];
+      const charset = settings?.rowCharsets?.get(column.value.toLowerCase());
+      if (settings?.rowCharsets && charset === undefined) throw Error('触发器引用了无法核对的行字段「' + column.value + '」');
+      if (charset && !/^[A-Za-z0-9_]{1,64}$/.test(charset)) throw invalid();
+      // 非连接字符集的文本列需要显式转型，否则占位符采用会话字符集，无法真实预编译 COLLATE。
+      const replacement = charset && charset !== 'utf8mb4' ? 'CONVERT(? USING ' + charset + ')' : '?';
+      return [{ start: token.start, end: column.end, replacement }];
+    });
     const replacements = [...edits, ...rowEdits].sort((a, b) => b.start - a.start);
     for (const { start, end, table } of fragments) {
       const sql = replacements.filter(edit => edit.start >= start && edit.end <= end).reduce((value, edit) =>
@@ -158,5 +177,5 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
       compilations.push(table ? { sql, table } : { sql: 'SELECT ' + sql });
     }
   }
-  return { body: rewritten, references: [...references.values()], signature, compilations };
+  return { body: rewritten, references: [...references.values()], signature, compilations, collationNames: [...collationNames] };
 }

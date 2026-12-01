@@ -195,7 +195,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     .map(ref => [mysqlDataTransferTableKey(ref), ref]));
   const viewDrafts = new Map(currentViewMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
   const boundViewMappings = currentViewMappings.filter(item => item.target.database && item.target.table);
-  const canMapCollations = !existingTableMode && !(triggerOption && includeTriggers) && objects.length > 0;
+  const canMapCollations = !existingTableMode && objects.length > 0;
   const selectedConfiguration = { source, target, tables, content: synchronizeViews ? 'syncViews' as const : initialStructure ? 'schema' as const : content,
     ...(triggerOption && includeTriggers ? { includeTriggers: true as const } : {}),
     ...(currentTriggerMappings.length ? { triggerMappings: currentTriggerMappings } : {}),
@@ -594,6 +594,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     {canMapCollations && (!!collationChoices.length || !!collationMappings.length) && <fieldset disabled={busy} className="schema-compare-results">
       <legend>{text.collationMappings}</legend>
       <p>{text.collationMappingHint}</p>
+      {triggerOption && includeTriggers && <p>{text.triggerCollationMappingHint}</p>}
       {collationChoices.flatMap(group => group.sources.map(({ collation, required }) => {
         const label = text.collationChoice(group.charset, collation);
         const sameSource = (item: MysqlDataTransferCollationMapping) => item.charset === group.charset && item.sourceCollation === collation;
@@ -671,7 +672,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {preview.triggerStatements && (preview.triggerStatements.length ? <details><summary>{text.triggerSteps}</summary>
         <p>{text.triggerConsequences}</p>
         {preview.triggerStatements.map(item => <section key={item.name}>
-          <h4>{item.table} · {item.name}</h4><p>{text.triggerSession(item.mode, item.collation)}</p><pre>{item.sql}</pre>
+          <h4>{item.table} · {item.name}</h4><p>{text.triggerSession(item.mode, item.collation, item.databaseCollation)}</p><pre>{item.sql}</pre>
         </section>)}
       </details> : <p>{text.noTriggers}</p>)}
       {preview.triggerDependencies?.some(item => !item.target) && <p role="status">{text.triggerMappingMissing}</p>}

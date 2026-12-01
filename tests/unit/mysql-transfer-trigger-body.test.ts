@@ -54,4 +54,18 @@ describe('触发器正文只重定位已核对的表引用', () => {
     expect(result.body).toContain('NEW.tag');
     expect(result.signature).toBe(relocateMysqlTriggerBody(source, context, 'legacy', () => target).signature);
   });
+
+  it('只改写显式 COLLATE 名称，预编译片段与实际正文沿用同一映射', () => {
+    const source = "SET NEW.tag = CONCAT('COLLATE utf8mb4_bin', NEW.tag COLLATE utf8mb4_bin)";
+    const result = relocateMysqlTriggerBody(source, context, 'target', undefined, true, {
+      collations: new Map([['utf8mb4_bin', 'utf8mb4_unicode_ci']]),
+    });
+    expect(result.collationNames).toEqual(['utf8mb4_bin']);
+    expect(result.body).toBe("SET NEW.tag = CONCAT('COLLATE utf8mb4_bin', NEW.tag COLLATE utf8mb4_unicode_ci)");
+    expect(result.compilations).toEqual([{ sql: "SELECT CONCAT('COLLATE utf8mb4_bin', ? COLLATE utf8mb4_unicode_ci)" }]);
+    const asciiSource = "SET NEW.short_code = CONCAT(NEW.short_code COLLATE ascii_bin, 'Z')";
+    expect(relocateMysqlTriggerBody(asciiSource, context, 'target', undefined, true, {
+      collations: new Map([['ascii_bin', 'ascii_bin']]), rowCharsets: new Map([['short_code', 'ascii']]),
+    }).compilations).toEqual([{ sql: "SELECT CONCAT(CONVERT(? USING ascii) COLLATE ascii_bin, 'Z')" }]);
+  });
 });

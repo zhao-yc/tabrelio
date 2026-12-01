@@ -55,7 +55,7 @@ import { queryCreateSchema, queryUpdateSourceSchema, sameSavedQueryContext, save
 import { bindSavedQuery, queryConnectionDigest } from './queryBinding';
 import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope, readDataCompareProfiles,
   type DataCompareProfileConfiguration, type DataCompareProfileScope, type DataCompareProfileSummary, type StoredDataCompareProfile } from '../shared/dataCompareProfiles';
-import { allowsMysqlCrossFamilyTransfer, type MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
+import type { MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema, readMysqlDataTransferProfiles,
   type MysqlDataTransferProfileSummary, type StoredMysqlDataTransferProfile } from '../shared/mysqlDataTransferProfiles';
 import { tablePresetDocumentSchema, tablePresetListSchema, tablePresetSaveSchema, tablePresetSelectSchema, validateTablePresetBudget, type TablePresetTarget, type TablePresetSource, type TablePresetStoredSnapshot as TablePresetSnapshot, type TablePresetSelect } from '../shared/tablePresets';
@@ -1654,10 +1654,8 @@ export class LocalStore {
       return profile;
     };
     const source = bind(configuration.source.connectionId), target = bind(configuration.target.connectionId);
-    if (source.dialect !== target.dialect && !allowsMysqlCrossFamilyTransfer(configuration))
-      throw Error('跨系列传输方案可保存普通 InnoDB 表和视图，触发器须使用同系列连接');
     if (source.dialect === target.dialect && configuration.collationMappings)
-      throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的新建表或视图迁移');
+      throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的结构迁移');
     return [queryConnectionDigest(source), queryConnectionDigest(target)];
   }
   readMysqlDataTransferProfile(raw: unknown): MysqlDataTransferConfiguration {

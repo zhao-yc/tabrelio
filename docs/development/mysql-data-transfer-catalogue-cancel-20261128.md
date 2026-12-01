@@ -50,6 +50,10 @@ MySQL 8.4 和 MariaDB 11.4 的 macOS 源码 Electron 实测覆盖同名跨库基
 
 同系列跨版本迁移时，应用额外验证目标可以还原每个触发器保存的 SQL 模式及连接排序规则。独立表达式和写入语句用 `PREPARE` 检查，`OLD` 和 `NEW` 字段在这些检查语句中用参数代替。批内依赖表创建后再编译相关语句。预编译不执行这些语句。安装使用配对后的完整正文，随后核对目标目录、定义者和 `ACTION_ORDER`。[MySQL PREPARE](https://dev.mysql.com/doc/refman/8.4/en/prepare.html) · [MariaDB PREPARE](https://mariadb.com/docs/server/reference/sql-statements/prepared-statements/prepare-statement)
 
+MySQL 与 MariaDB 之间也可随表迁移兼容的触发器。排序规则映射覆盖保存的连接规则、库规则以及正文的显式 `COLLATE`。保存的库规则须映射到目标库当前的默认值。预览列出实际目标 SQL 模式和排序规则。迁入 MySQL 时会去掉仅与 `GRANT` 有关的 `NO_AUTO_CREATE_USER`。其余模式须由目标服务器原样接受，用目标目录的规范顺序保存并回读。[MySQL SQL 模式](https://dev.mysql.com/doc/refman/8.4/en/sql-mode.html) · [MariaDB SQL 模式](https://mariadb.com/docs/server/server-management/variables-and-modes/sql_mode)
+
+macOS 源码 Electron 验证了 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向迁移。仅结构可安装触发器，结构及数据会先提交历史记录，再按原顺序安装触发器。用例核对了源 SQL 模式、排序规则和批次外审计表配对，以及迁移后新增、更新和删除产生的审计记录。目标库规则不匹配、依赖表结构不兼容或目标无法保存源 SQL 模式时均在建表前拦截。用例见 `mysql-transfer-cross-family-native.spec.ts`。Windows 和安装包待验收。
+
 macOS 源码客户端完成 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 的双向实库验证。用例覆盖仅结构和结构及数据、保存的 `NO_BACKSLASH_ESCAPES`、同事件的安装顺序、目标库默认排序规则不匹配的拦截，以及历史记录和后续写入的分别核对。用例见 `mysql-transfer-cross-version-native.spec.ts` 与 `mysql-transfer-triggers-native.spec.ts`。
 
 同一表、事件和时机内按 `ACTION_ORDER` 安装。正文中的已核对写入表引用随表名映射更新，字符串、`OLD` 和 `NEW` 保留原语义。支持可核对的 `SET NEW`、`INSERT`、`REPLACE`、单表条件 `UPDATE` 和 `DELETE`、`SIGNAL` 及 `BEGIN`、`IF` 组合。子查询、例程调用及未覆盖的正文语法会阻止整批预览。
@@ -60,7 +64,7 @@ macOS 源码客户端完成 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.
 
 目标依赖须为普通 InnoDB 表。应用核对列顺序、类型、默认值、生成列、索引及约束，并按正文需要的操作核对目标定义者的直接表权限。注释以及索引和约束名称允许不同。确认和安装前再次核对目标定义及原生表编号，识别同名同结构重建。安装及导入不会写入依赖表，后续目标表上的业务操作才会触发写入。[MySQL CREATE TRIGGER](https://dev.mysql.com/doc/refman/8.4/en/create-trigger.html) · [MySQL REPLACE](https://dev.mysql.com/doc/refman/8.4/en/replace.html)
 
-两端连接账号需要直接可核对的 `TRIGGER` 权限，源触发器须使用 `utf8mb4`，目标库默认排序规则须匹配源触发器保存的库排序规则。应用核对二进制日志相关的创建权限。同名占用或源触发器在确认前变化时停止执行。新触发器使用目标连接账号作为定义者。数据提交和触发器安装分别回执，安装中断时保留已验证提交的数据。
+两端连接账号需要直接可核对的 `TRIGGER` 权限，源触发器须使用 `utf8mb4`，目标库默认排序规则须匹配预览里的触发器库规则。跨系列依赖允许整数显示宽度和名称不同，并按所选映射核对实际字段规则和约束。应用核对二进制日志相关的创建权限。同名占用或源触发器在确认前变化时停止执行。新触发器使用目标连接账号作为定义者。数据提交和触发器安装分别回执，安装中断时保留已验证提交的数据。
 
 macOS 源码 Electron 在 MySQL 8.4 和 MariaDB 11.4 验证了仅结构和结构及数据模式。覆盖源端新增触发器与目标占名拦截、审计表及附着表改名、原有触发顺序和转义语义、历史数据导入不重复触发，以及迁移后新增、更新、删除均能作用于正确的审计表。跨库配对用例还验证了目标表结构不兼容时阻止预览、同名同结构重建后拦截旧预览，以及保留目标审计表的原记录。用例见 `mysql-transfer-triggers-native.spec.ts`。Windows 和安装包待验收。
 

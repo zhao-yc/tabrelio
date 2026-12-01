@@ -6,7 +6,7 @@ import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopRe
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_TRANSFER_CROSS_FAMILY !== '1', '需要 MySQL 和 MariaDB 的独占回环实例');
 
-test('MySQL 与 MariaDB 迁移已有和缺失的表，核对结构、六种写入模式及事务回滚', async ({}, info) => {
+test('MySQL 与 MariaDB 迁移表、视图和附属触发器，核对实际查询、写入及回滚', async ({}, info) => {
   test.setTimeout(150000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -95,7 +95,6 @@ test('MySQL 与 MariaDB 迁移已有和缺失的表，核对结构、六种写�
     expect((await transfer({ ...config, content: 'replace' })).result).toMatchObject({ status: 'completed' });
     expect(await inspect(target)).toEqual(originals);
 
-    await expect(transfer({ ...config, content: 'schema', includeTriggers: true }, false)).rejects.toThrow('触发器须使用同系列连接');
     await target.query('ALTER TABLE cross_family_orders MODIFY qty INT UNSIGNED NOT NULL');
     await expect(transfer({ ...config, content: 'append' }, false)).rejects.toThrow('字段「qty」');
     await target.query('ALTER TABLE cross_family_orders MODIFY qty INT NOT NULL');
@@ -277,6 +276,78 @@ test('MySQL 与 MariaDB 迁移已有和缺失的表，核对结构、六种写�
     await source.query('CREATE OR REPLACE VIEW portable_view_sync AS SELECT caption FROM portable_view_base');
     expect((await transfer(sync, false)).preview.comparedViews).toMatchObject([{ name: 'portable_view_sync', blocked: expect.stringContaining('已有输出列') }]);
     expect((await target.query('SELECT * FROM portable_view_sync'))[0]).toEqual([{ id: 1, caption: '目标数据' }]);
+
+    await source.query('ALTER DATABASE ?? DEFAULT CHARACTER SET utf8mb4 COLLATE ' + originalCollation, [sourceDb]);
+    await source.query("CREATE TABLE portable_trigger_base (id INT PRIMARY KEY, label VARCHAR(60) NOT NULL, " +
+      "short_code VARCHAR(12) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'Ab')" + encoding + originalCollation);
+    await source.query("INSERT INTO portable_trigger_base (id,label) VALUES (1,'历史')");
+    const auditFields = '(id INT AUTO_INCREMENT PRIMARY KEY, record_id INT NOT NULL, verb VARCHAR(4) NOT NULL, label VARCHAR(60))';
+    await source.query('CREATE TABLE ??.portable_audit ' + auditFields + encoding + originalCollation, [archive]);
+    await target.query('CREATE TABLE portable_audit_copy ' + auditFields.replace('record_id INT ', 'record_id BIGINT ') + encoding + chosenCollation);
+    const savedModes = [...new Set([...sessions[0].mode.split(','), 'NO_BACKSLASH_ESCAPES'])];
+    await source.query('SET SESSION sql_mode = ?', [savedModes.join(',')]);
+    await source.query(`CREATE TRIGGER z_portable_prefix BEFORE INSERT ON portable_trigger_base FOR EACH ROW
+      BEGIN
+        IF NEW.id < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '拒绝负编号'; END IF;
+        SET NEW.label = CONCAT('前缀\\', NEW.label COLLATE ${originalCollation});
+      END`);
+    await source.query("CREATE TRIGGER a_portable_suffix BEFORE INSERT ON portable_trigger_base FOR EACH ROW FOLLOWS z_portable_prefix " +
+      "BEGIN SET NEW.label = CONCAT(NEW.label, '-尾'); SET NEW.short_code=CONCAT(NEW.short_code COLLATE ascii_bin,'Z'); END");
+    await source.query('CREATE TRIGGER portable_after_insert AFTER INSERT ON portable_trigger_base FOR EACH ROW ' +
+      "INSERT INTO ??.portable_audit (record_id,verb,label) VALUES (NEW.id,'I',NEW.label)", [archive]);
+    await source.query('CREATE TRIGGER portable_after_update AFTER UPDATE ON portable_trigger_base FOR EACH ROW ' +
+      "UPDATE ??.portable_audit SET verb='U',label=NEW.label WHERE record_id=OLD.id", [archive]);
+    await source.query('CREATE TRIGGER portable_after_delete AFTER DELETE ON portable_trigger_base FOR EACH ROW ' +
+      "BEGIN DELETE FROM ??.portable_audit WHERE record_id=OLD.id; INSERT INTO ??.portable_audit (record_id,verb,label) VALUES (OLD.id,'D',OLD.label); END",
+    [archive, archive]);
+    const triggerCopy: MysqlDataTransferConfiguration = { ...config, content: 'all', tables: ['portable_trigger_base'], includeTriggers: true,
+      tableNames: [{ source: 'portable_trigger_base', target: 'portable_trigger_copy' }], collationMappings: explicit.collationMappings };
+    expect((await transfer(triggerCopy, false)).preview.triggerDependencies)
+      .toEqual([{ source: { database: archive, table: 'portable_audit' } }]);
+    const triggered = { ...triggerCopy, triggerMappings: [
+      { source: { database: archive!, table: 'portable_audit' }, target: { database: targetDb, table: 'portable_audit_copy' } },
+    ] };
+    await expect(transfer(triggered, false)).rejects.toThrow('库排序规则须映射到目标库默认值');
+    await target.query('ALTER DATABASE ?? DEFAULT CHARACTER SET utf8mb4 COLLATE ' + chosenCollation, [targetDb]);
+    await expect(transfer(triggered, false)).rejects.toThrow('字段、索引或约束与来源不一致');
+    expect((await target.query("SHOW TABLES LIKE 'portable_trigger_copy'"))[0]).toEqual([]);
+    await target.query('ALTER TABLE portable_audit_copy MODIFY record_id INT NOT NULL');
+    const schemaTriggers = await transfer({ ...triggered, content: 'schema' });
+    expect(schemaTriggers.result?.status, schemaTriggers.result?.message).toBe('completed');
+    expect(schemaTriggers.result?.triggers?.map(trigger => trigger.status)).toEqual(Array(5).fill('verified'));
+    expect((await target.query('SELECT id FROM portable_trigger_copy'))[0]).toEqual([]);
+    await target.query('DROP TABLE portable_trigger_copy');
+    const appliedTriggers = await transfer(triggered);
+    expect(appliedTriggers.result?.status, appliedTriggers.result?.message).toBe('completed');
+    expect(appliedTriggers.result?.triggers).toHaveLength(5);
+    expect(appliedTriggers.result?.triggers?.every(trigger => trigger.status === 'verified')).toBe(true);
+    const scoped = appliedTriggers.preview.triggerStatements?.filter(trigger => ['z_portable_prefix', 'a_portable_suffix'].includes(trigger.name));
+    expect(scoped?.map(trigger => trigger.name)).toEqual(['z_portable_prefix', 'a_portable_suffix']);
+    expect(scoped?.[0]).toMatchObject({ collation: chosenCollation, databaseCollation: chosenCollation });
+    expect(scoped?.[0]?.sql).toContain('COLLATE ' + chosenCollation);
+    expect(scoped?.[0]?.mode.split(',').sort()).toEqual(savedModes.filter(flag => dialects[1] !== 'mysql' || flag !== 'NO_AUTO_CREATE_USER').sort());
+    expect((await target.query('SELECT * FROM portable_trigger_copy'))[0]).toEqual([{ id: 1, label: '历史', short_code: 'Ab' }]);
+    expect((await target.query('SELECT * FROM portable_audit_copy'))[0]).toEqual([]);
+    await expect(target.query("INSERT INTO portable_trigger_copy (id,label) VALUES (-1,'测试')")).rejects.toThrow('拒绝负编号');
+    await target.query("INSERT INTO portable_trigger_copy (id,label) VALUES (2,'新记录')");
+    expect((await target.query('SELECT short_code FROM portable_trigger_copy WHERE id=2'))[0]).toEqual([{ short_code: 'AbZ' }]);
+    expect((await target.query('SELECT record_id,verb,label FROM portable_audit_copy'))[0])
+      .toEqual([{ record_id: 2, verb: 'I', label: '前缀\\新记录-尾' }]);
+    await target.query("UPDATE portable_trigger_copy SET label='已更新' WHERE id=2");
+    expect((await target.query('SELECT record_id,verb,label FROM portable_audit_copy'))[0])
+      .toEqual([{ record_id: 2, verb: 'U', label: '已更新' }]);
+    await target.query('DELETE FROM portable_trigger_copy WHERE id=2');
+    expect((await target.query('SELECT record_id,verb,label FROM portable_audit_copy'))[0])
+      .toEqual([{ record_id: 2, verb: 'D', label: '已更新' }]);
+
+    if (dialects[0] === 'mariadb') {
+      await source.query('CREATE TABLE portable_mode_incompatible (id INT PRIMARY KEY)' + encoding + originalCollation);
+      await source.query('SET SESSION sql_mode = ?', [[...savedModes, 'EMPTY_STRING_IS_NULL'].join(',')]);
+      await source.query('CREATE TRIGGER portable_mode_trigger BEFORE INSERT ON portable_mode_incompatible FOR EACH ROW SET NEW.id = NEW.id');
+      await expect(transfer({ ...triggerCopy, content: 'schema', tables: ['portable_mode_incompatible'], tableNames: undefined }, false))
+        .rejects.toThrow('目标不能还原触发器「portable_mode_trigger」保存的 SQL 模式');
+      expect((await target.query("SHOW TABLES LIKE 'portable_mode_incompatible'"))[0]).toEqual([]);
+    }
 
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

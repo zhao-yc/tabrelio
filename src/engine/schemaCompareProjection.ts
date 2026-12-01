@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareCategory, type SchemaCompareDifference, type SchemaCompareReport, type SchemaCompareStatus } from '../shared/schemaCompare';
 import { hasUnprovenBinaryDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
-import { structureDocumentOf } from './structureDefinition';
+import { structureDocumentOf, type StructureColumnEncoding } from './structureDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
@@ -12,6 +12,7 @@ import { assertTableCheckExpression, readTableCheckDefinition } from './tableChe
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 import { schemaTableDefaultEncoding } from './schemaCompareTableOptions';
 import { sameSchemaRowStorage, schemaRowStorageClause, schemaRowStorageOptions } from './schemaCompareRowFormat';
+import { portableTransferColumn, portableTransferExpression, portableTransferType } from './mysqlTransferPortableTable';
 
 interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; }
 interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean;
@@ -91,6 +92,40 @@ export function schemaCompareDmlSignature(snapshot: SchemaComparisonSnapshot): s
     return category === 'columns' ? entries : entries.sort();
   });
   return createHash('sha256').update(JSON.stringify(signature)).digest('hex');
+}
+
+export interface PortableDmlProof { signature: string; encodings: StructureColumnEncoding[]; }
+
+/** 跨系列依赖使用同一值域、默认值及生成规则。排序规则单独按本批已确认的映射核对。 */
+export function schemaComparePortableDmlProof(snapshot: SchemaComparisonSnapshot): PortableDmlProof {
+  const { items, unknownConstraints } = project(snapshot);
+  const categories = ['columns', 'indexes', 'foreignKeys', 'checks'] as const;
+  const unavailable = () => Error('无法核对触发器依赖表的跨系列字段、索引或约束');
+  if (unknownConstraints || categories.some(category => items[category].some(item => item.reasons.length))) throw unavailable();
+  const document = structureDocumentOf(snapshot), context = document.context;
+  const encodings = new Map(snapshot.encodings.map(column => [column.name, column]));
+  const generated = new Map(snapshot.generatedColumns?.map(column => [column.name, column]));
+  const columns = document.columns.map(column => {
+    const found = encodings.get(column.name), computed = generated.get(column.name);
+    const attributes = new Set(['nullable', 'default', 'comment', 'charset', 'collation', 'on-update', 'auto-increment', 'generated']);
+    if (!found || column.attributes.some(item => !attributes.has(item.kind)) ||
+        column.attributes.some(item => item.kind === 'generated') && (!computed || !portableTransferExpression(computed.expression, context))) throw unavailable();
+    const tokens = tableDefinitionTokens(column.type.raw, context);
+    const name = tokens[0]?.value.toUpperCase() ?? '';
+    const type = portableTransferType(column.type.raw, name, tokens, found.charset);
+    const signature = type === undefined ? undefined : portableTransferColumn({ ...column, comment: undefined }, type, name, computed);
+    if (signature === undefined) throw unavailable();
+    return signature;
+  });
+  const checks = readTableCheckDefinition(document, snapshot.serverVersion).checks;
+  if (checks.some(check => !check.enforced || !portableTransferExpression(check.expression, context))) throw unavailable();
+  const constraints = (['indexes', 'foreignKeys', 'checks'] as const).map(category => items[category].map(item => {
+    const { comment: _comment, definition: _definition, ...properties } = item.properties;
+    const parent = properties.parent as { database: string; table: string } | undefined;
+    if (parent?.database === snapshot.target.database && parent.table === snapshot.target.table) properties.parent = null;
+    return JSON.stringify(properties);
+  }).sort());
+  return { signature: createHash('sha256').update(JSON.stringify([columns, constraints])).digest('hex'), encodings: snapshot.encodings };
 }
 
 /** 纯源→目标比较。新增表示目标需新增，删除表示目标多出；名称精确配对，不推断重命名。 */

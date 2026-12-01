@@ -32,6 +32,7 @@ import { portableTransferColumn, portableTransferExpression, portableTransferInd
   portableTransferInteger, portableTransferType } from './mysqlTransferPortableTable';
 import { planTransferCollations, projectTransferCollations, projectTransferParentCollations, transferEncodingKey } from './mysqlDataTransferCollations';
 import { transferViewEncodings, type TransferViewSource } from './mysqlDataTransferViews';
+import type { TransferTriggerSource } from './mysqlDataTransferTriggers';
 
 interface TransferForeignKey {
   name: string; parent: MysqlDataTransferTableReference; sourceParent?: MysqlDataTransferTableReference;
@@ -64,7 +65,6 @@ const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const floatingType = (type: string) => type === 'FLOAT' || type === 'DOUBLE';
 const floatingBytes = 8;
 export const mysqlDataTransferServerSeries = (version: string) => version.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+(?=\.)/)?.[0];
-export const crossFamilyTransferStructureError = 'MySQL 与 MariaDB 之间可迁移普通 InnoDB 表和视图，触发器须使用同系列连接';
 
 /** 两端保留自己的严格模式。CHAR 的读取填充必须相同，避免对同一值生成不同的回读摘要。 */
 export function compatibleMysqlTransferModes(source: string, target: string, crossFamily: boolean): boolean {
@@ -384,7 +384,7 @@ export function orderTransferTables(tables: TransferTable[], database: string): 
 
 /** 对目标的建表能力做预检。跨版本新表固定实际编码，并按目标版本核对父键。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
-  source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSource: TransferViewSource;
+  source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSource: TransferViewSource; triggers: TransferTriggerSource;
     viewSession?: { dialect: string; version: string; mode: string } },
   operation: 'create' | 'writeExisting' | 'syncViews', sourceDatabase?: string, viewNames: string[] = [],
   deferred: ReadonlyMap<string, ReadonlySet<string>> = new Map(), collationMappings: readonly MysqlDataTransferCollationMapping[] = []) {
@@ -398,7 +398,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   const sourceSessions = [...source.definitions, ...source.viewSession ? [source.viewSession] : []];
   const crossFamily = sourceSessions.some(object => object.dialect !== dialect);
   const crossStructure = crossFamily && operation !== 'writeExisting';
-  if (collationMappings.length && !crossStructure) throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的新建表或视图迁移');
+  if (collationMappings.length && !crossStructure) throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的结构迁移');
   const targetMode = facts?.mode;
   if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof targetMode !== 'string' ||
       !strictTransferMode(targetMode) || !supportedTransferServer(dialect, version) || sourceSessions.some(object =>
@@ -425,7 +425,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   let destinations = tables;
   let sourceParents = source.parents;
   let collationChoices: ReturnType<typeof planTransferCollations>['choices'] | undefined;
-  let viewCollations: ReadonlyMap<string, string> | undefined;
+  let collationRules: ReadonlyMap<string, string> | undefined;
   let encodingStamp: string | undefined;
   const storageSettings = existing || !tables.length ? undefined : await readInnoDbStorageSettings(context);
   if (!existing) {
@@ -453,12 +453,13 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     const catalog = await readTableDefaultEncodingCatalog(context);
     const supportedEncodings = new Set(catalog.candidates.map(transferEncodingKey));
     if (crossStructure) {
-      const plan = planTransferCollations(tables, catalog.candidates, collationMappings, transferViewEncodings(source.viewSource));
+      const plan = planTransferCollations(tables, catalog.candidates, collationMappings,
+        [...transferViewEncodings(source.viewSource), ...source.triggers.encodings ?? []]);
       collationChoices = plan.choices;
       if (plan.pending) return { collationSelectionRequired: true as const, collationChoices, version };
       destinations = tables.map(table => projectTransferCollations(table, plan.selected));
       if (plan.selected.size) sourceParents = projectTransferParentCollations(source.parents, plan.selected);
-      if (source.viewSession) viewCollations = plan.selected;
+      collationRules = plan.selected;
     }
     for (const table of destinations) {
       if (!table.requiredEncodings?.length) throw Error('无法核对跨版本建表所需的来源编码');
@@ -549,7 +550,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     }
   }
   return { stamp: digest([facts, schemas[0], dialect, version, parents, storageSettings, encodingStamp, collationMappings]),
-    version, parents, sourceParents, collationChoices, viewCollations, tables: destinations };
+    version, parents, sourceParents, collationChoices, collationRules, tables: destinations };
 }
 
 /** 较早的 JSON_TABLE 遇到 JSON null 会报错。必须先核对两端，避免到目标建表后才发现。 */

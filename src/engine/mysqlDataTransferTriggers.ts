@@ -2,16 +2,19 @@ import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits, mysqlDataTransferTableKey, type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint,
   type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
+import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { completionQuery } from './completionQuery';
 import type { TransferTable } from './mysqlDataTransfer';
 import { relocateMysqlTriggerBody, type TriggerBodyCompilation, type TriggerReference } from './mysqlTransferTriggerBody';
 import { hasDirectMysqlTablePrivilege, resultInsertTriggerVisibility } from './resultInsert';
 import { readTransferTableId } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget } from './schemaCompare';
-import { schemaCompareDmlSignature } from './schemaCompareProjection';
+import { schemaCompareDmlSignature, schemaComparePortableDmlProof, type PortableDmlProof } from './schemaCompareProjection';
 import { identifier, qualified, stringLiteral } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens, type TableDefinitionToken as Token } from './tableColumnDefinition';
+import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
+import { transferEncodingKey } from './mysqlDataTransferCollations';
 
 const limit = 128;
 const enumWord = (token: Token | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';
@@ -22,9 +25,10 @@ interface TriggerRow { name: string; tableName: string; event: string; timing: s
   definer: string; charset: string; collation: string; databaseCollation: string; }
 export interface TransferTrigger { name: string; sourceTable: string; table: string; signature: string; sourceDefiner: string;
   sql: string; mode: string; collation: string; databaseCollation: string; event: string; timing: string; position: number;
-  references: MysqlDataTransferTableReference[]; compilations?: TriggerBodyCompilation[]; }
-interface TriggerDependency extends TriggerReference { target?: MysqlDataTransferTableReference; signature?: string; }
-export interface TransferTriggerSource { definitions: TransferTrigger[]; dependencies: TriggerDependency[]; }
+  references: MysqlDataTransferTableReference[]; compilations?: TriggerBodyCompilation[];
+  portable?: { body: string; databaseEncoding: TableEncodingPair; explicitCollations: TableEncodingPair[] }; }
+interface TriggerDependency extends TriggerReference { target?: MysqlDataTransferTableReference; signature?: string; portable?: PortableDmlProof; }
+export interface TransferTriggerSource { definitions: TransferTrigger[]; dependencies: TriggerDependency[]; encodings?: TableEncodingPair[]; }
 export class TriggerCompilationError extends Error {}
 
 async function triggerRows(context: StructureTaskContext, database: string, tables: readonly string[]) {
@@ -98,7 +102,8 @@ async function triggerBodyFromShow(context: StructureTaskContext, database: stri
   return raw.slice(tokens[at].start).trim();
 }
 
-async function triggerDependencySignature(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, ref: MysqlDataTransferTableReference): Promise<string> {
+async function readTriggerDependency(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
+  ref: MysqlDataTransferTableReference, portable = false) {
   const { rows } = await query<{ kind: string; engine: string; partition: string | null }>(context,
     'SELECT t.TABLE_TYPE AS kind, t.ENGINE AS engine, p.PARTITION_NAME AS `partition` FROM information_schema.TABLES t ' +
     'JOIN information_schema.PARTITIONS p ON BINARY p.TABLE_SCHEMA = BINARY t.TABLE_SCHEMA AND BINARY p.TABLE_NAME = BINARY t.TABLE_NAME ' +
@@ -107,12 +112,12 @@ async function triggerDependencySignature(context: StructureTaskContext, endpoin
     throw Error('未找到可核对的普通 InnoDB 触发器依赖表「' + ref.database + '.' + ref.table + '」');
   // 读源快照时持有事务内元数据锁；目标安装前会再次复核定义及原生编号。
   await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(ref.database, ref.table) + ' LIMIT 0');
-  return schemaCompareDmlSignature(await readSchemaComparisonTarget(context, { ...endpoint, ...ref }));
+  return readSchemaComparisonTarget(context, { ...endpoint, ...ref }, { generated: portable });
 }
 
 export async function readTransferTriggers(context: StructureTaskContext,
   request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'triggerMappings'>,
-  tables: readonly TransferTable[], names: ReadonlyMap<string, string>, crossVersion = false): Promise<TransferTriggerSource> {
+  tables: readonly TransferTable[], names: ReadonlyMap<string, string>, crossVersion = false, crossFamily = false): Promise<TransferTriggerSource> {
   const { source, target, triggerMappings } = request;
   const dialect = tables[0].dialect, tableNames = tables.map(table => table.name);
   const renames = new Map(tableNames.map(name => [name, names.get(name)!]));
@@ -124,6 +129,9 @@ export async function readTransferTriggers(context: StructureTaskContext,
     explicit.get(mysqlDataTransferTableKey(ref));
   await assertTriggerGrants(context, source, tableNames, dialect);
   const rows = await triggerRows(context, source.database, tableNames);
+  const catalog = crossFamily && rows.length ? new Map((await readTableDefaultEncodingCatalog(context)).candidates.map(pair => [pair.collation, pair])) : undefined;
+  const encodings = new Map<string, TableEncodingPair>();
+  const noteEncoding = (pair: TableEncodingPair) => encodings.set(transferEncodingKey(pair), pair);
   const ordering = new Map<string, number>();
   const definitions: TransferTrigger[] = [];
   let bytes = 0;
@@ -150,33 +158,97 @@ export async function readTransferTriggers(context: StructureTaskContext,
     // 未配对时只保留发现结果。引擎不会授权预览中的任何 DDL。
     const actual = relocateMysqlTriggerBody(row.body, definition, source.database, ref => targetOf(ref) ?? ref, crossVersion);
     const table = renames.get(row.tableName)!;
-    const sql = 'CREATE TRIGGER ' + qualified(target.database, row.name) + ' ' + row.timing + ' ' + row.event + ' ON ' +
-      qualified(target.database, table) + ' FOR EACH ROW\n' + actual.body.trim().replace(/;\s*$/, '');
-    bytes += Buffer.byteLength(sql) + (crossVersion ? Buffer.byteLength(JSON.stringify(actual.compilations)) : 0);
+    const body = actual.body.trim().replace(/;\s*$/, '');
+    const sql = transferTriggerSql(target.database, row.name, table, row.timing, row.event, body);
+    let portable: TransferTrigger['portable'];
+    if (catalog) {
+      const pair = (name: string) => {
+        const found = catalog.get(name);
+        if (!found) throw Error('无法核对触发器「' + row.name + '」的来源排序规则「' + name + '」');
+        return found;
+      };
+      portable = { body, databaseEncoding: pair(row.databaseCollation), explicitCollations: actual.collationNames.map(pair) };
+      for (const encoding of [{ charset: 'utf8mb4', collation: row.collation }, portable.databaseEncoding, ...portable.explicitCollations])
+        noteEncoding(encoding);
+    }
+    bytes += Buffer.byteLength(sql) + (crossVersion ? Buffer.byteLength(JSON.stringify(actual.compilations)) : 0) +
+      (portable ? Buffer.byteLength(JSON.stringify(portable)) : 0);
     if (bytes > mysqlDataTransferLimits.definitionBytes) throw Error('触发器定义超过传输预算');
     definitions.push({ name: row.name, sourceTable: row.tableName, table, signature: actual.signature, sourceDefiner: row.definer,
       sql, mode: row.sqlMode, collation: row.collation, databaseCollation: row.databaseCollation, position, timing: row.timing, event: row.event,
       references: original.references.map(reference => targetOf(reference.source) ?? reference.source),
+      ...(portable ? { portable } : {}),
       ...(crossVersion ? { compilations: actual.compilations } : {}) });
   }
   if (JSON.stringify(rows) !== JSON.stringify(await triggerRows(context, source.database, tableNames))) throw Error('读取期间源触发器目录已变化，请重新预览');
   const dependencies = [...depends.values()];
-  if (dependencies.some(item => !item.target)) return { definitions: [], dependencies };
-  for (const dependency of dependencies)
-    dependency.signature = await triggerDependencySignature(context, source, dependency.source);
-  return { definitions, dependencies };
+  if (dependencies.some(item => !item.target)) return { definitions: [], dependencies,
+    ...(encodings.size ? { encodings: [...encodings.values()] } : {}) };
+  for (const dependency of dependencies) {
+    const snapshot = await readTriggerDependency(context, source, dependency.source, crossFamily);
+    if (crossFamily) {
+      dependency.portable = schemaComparePortableDmlProof(snapshot);
+      bytes += Buffer.byteLength(JSON.stringify(dependency.portable));
+      if (bytes > mysqlDataTransferLimits.definitionBytes) throw Error('触发器及其依赖定义超过传输预算');
+      for (const column of dependency.portable.encodings) if (column.charset !== null || column.collation !== null)
+        noteEncoding(validateTableEncodingPair({ charset: column.charset ?? '', collation: column.collation ?? '' }));
+    } else dependency.signature = schemaCompareDmlSignature(snapshot);
+  }
+  return { definitions, dependencies, ...(encodings.size ? { encodings: [...encodings.values()] } : {}) };
+}
+
+function transferTriggerSql(database: string, name: string, table: string, timing: string, event: string, body: string): string {
+  return 'CREATE TRIGGER ' + qualified(database, name) + ' ' + timing + ' ' + event + ' ON ' + qualified(database, table) + ' FOR EACH ROW\n' + body;
+}
+
+/** NO_AUTO_CREATE_USER 只影响被正文语法排除的 GRANT。其余保存模式要求目标完整还原。 */
+async function projectTrigger(context: StructureTaskContext, target: MysqlDataTransferEndpoint, trigger: TransferTrigger,
+  table: TransferTable, mapped: ReadonlyMap<string, string>, modes: Map<string, string>): Promise<TransferTrigger> {
+  const source = trigger.portable;
+  const definition = table.portableDefinition;
+  if (!source || !definition || !('key' in definition)) throw Error('缺少触发器「' + trigger.name + '」的跨系列定义');
+  const dialect = table.dialect;
+  const select = (pair: TableEncodingPair) => mapped.get(transferEncodingKey(pair)) ?? pair.collation;
+  const collation = select({ charset: 'utf8mb4', collation: trigger.collation });
+  const flags = trigger.mode.split(',').filter(flag => flag && !(dialect === 'mysql' && flag === 'NO_AUTO_CREATE_USER'));
+  const intended = flags.join(',');
+  let mode = modes.get(intended);
+  if (mode === undefined) {
+    try {
+      mode = await withTriggerSession(context, { mode: intended, collation }, async () => {
+        const { rows } = await structureTaskQuery<{ mode: string }[]>(context, 'SELECT @@SESSION.sql_mode AS mode');
+        const observed = rows[0]?.mode;
+        if (rows.length !== 1 || typeof observed !== 'string' || !sqlMode.test(observed) ||
+            observed.split(',').filter(Boolean).sort().join(',') !== [...flags].sort().join(','))
+          throw Error('目标改变了触发器保存的 SQL 模式');
+        return observed;
+      });
+      modes.set(intended, mode);
+    } catch (cause) {
+      context.checkCancelled();
+      throw new TriggerCompilationError('目标不能还原触发器「' + trigger.name + '」保存的 SQL 模式或连接排序规则', { cause });
+    }
+  }
+  const explicit = new Map(source.explicitCollations.map(pair => [pair.collation, select(pair)]));
+  const rowCharsets = new Map(definition.encodings.map(column => [column.name.toLowerCase(), column.charset]));
+  const actual = relocateMysqlTriggerBody(source.body, definitionMode(dialect, mode), target.database, undefined, true, {
+    collations: explicit, rowCharsets,
+  });
+  return { ...trigger, mode, collation, databaseCollation: select(source.databaseEncoding), signature: actual.signature,
+    compilations: actual.compilations, sql: transferTriggerSql(target.database, trigger.name, trigger.table, trigger.timing, trigger.event, actual.body) };
 }
 
 /** 授权及全批占名核对在建表前完成。数据库默认排序规则影响新触发器的保存上下文。 */
 export async function preflightTransferTriggers(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
-  tables: readonly TransferTable[], source: TransferTriggerSource, tablesReady = false) {
-  const { definitions: triggers, dependencies } = source;
-  const { grants, mode } = await assertTriggerGrants(context, target, tables.map(table => table.name), tables[0].dialect);
+  tables: readonly TransferTable[], source: TransferTriggerSource, mapped?: ReadonlyMap<string, string>, tablesReady = false) {
+  const { dependencies } = source;
+  const dialect = tables[0].dialect;
+  const { grants, mode } = await assertTriggerGrants(context, target, tables.map(table => table.name), dialect);
   const { rows: session } = await structureTaskQuery<{ charset: string; account: string; binaryLog: string | number; trust: string | number }[]>(context,
     'SELECT @@SESSION.character_set_client AS charset,CURRENT_USER() AS account,@@GLOBAL.log_bin AS binaryLog,@@GLOBAL.log_bin_trust_function_creators AS trust');
   if (session.length !== 1 || session[0].charset !== 'utf8mb4' || !session[0].account) throw Error('无法确认目标触发器账号或连接编码');
   const existing: { ref: MysqlDataTransferTableReference; id: string }[] = [];
-  if (!triggers.length) return { account: session[0].account, existing };
+  if (!source.definitions.length) return { account: session[0].account, existing, definitions: [] as TransferTrigger[] };
   if (Number(session[0].binaryLog) === 1 && Number(session[0].trust) !== 1) {
     const globalGrant = grants.some(grant => {
       const tokens = tableDefinitionTokens(grant, mode), on = tokens.findIndex(token => enumWord(token) === 'ON');
@@ -189,11 +261,25 @@ export async function preflightTransferTriggers(context: StructureTaskContext, t
   }
   const { rows: schemas } = await query<{ collation: string }>(context,
     'SELECT DEFAULT_COLLATION_NAME AS collation FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ? LIMIT 2', [target.database]);
-  if (schemas.length !== 1 || triggers.some(trigger => trigger.databaseCollation !== schemas[0].collation))
+  if (schemas.length !== 1) throw Error('无法核对目标库的默认排序规则');
+  if (mapped && source.definitions.some(trigger => {
+    const pair = trigger.portable?.databaseEncoding;
+    return !pair || (mapped.get(transferEncodingKey(pair)) ?? pair.collation) !== schemas[0].collation;
+  })) throw Error('触发器保存的库排序规则须映射到目标库默认值「' + schemas[0].collation + '」');
+  if (!mapped && source.definitions.some(trigger => trigger.databaseCollation !== schemas[0].collation))
     throw Error('目标库默认排序规则与源触发器保存环境不同');
-  const { rows: collations } = await structureTaskQuery<{ name: string }[]>(context,
-    "SELECT COLLATION_NAME AS name FROM information_schema.COLLATIONS WHERE CHARACTER_SET_NAME = 'utf8mb4'");
-  if (triggers.some(trigger => !collations.some(item => item.name === trigger.collation))) throw Error('目标实例缺少源触发器所用排序规则');
+  if (!mapped) {
+    const { rows: collations } = await structureTaskQuery<{ name: string }[]>(context,
+      "SELECT COLLATION_NAME AS name FROM information_schema.COLLATIONS WHERE CHARACTER_SET_NAME = 'utf8mb4'");
+    if (source.definitions.some(trigger => !collations.some(item => item.name === trigger.collation))) throw Error('目标实例缺少源触发器所用排序规则');
+  }
+  const targetModes = new Map<string, string>(), triggers: TransferTrigger[] = [];
+  const tablesByName = new Map(tables.map(table => [table.name, table]));
+  for (const trigger of source.definitions) {
+    const table = tablesByName.get(trigger.table);
+    if (!table) throw Error('无法核对触发器「' + trigger.name + '」附着的目标表');
+    triggers.push(mapped ? await projectTrigger(context, target, trigger, table, mapped, targetModes) : trigger);
+  }
   const { rows: occupied } = await query<{ name: string }>(context, 'SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS ' +
     'WHERE BINARY TRIGGER_SCHEMA = BINARY ? AND LOWER(TRIGGER_NAME) IN (' + triggers.map(() => 'LOWER(?)').join(', ') + ') LIMIT 1',
   [target.database, ...triggers.map(trigger => trigger.name)]);
@@ -206,13 +292,22 @@ export async function preflightTransferTriggers(context: StructureTaskContext, t
     if (needed.some(privilege => !hasDirectMysqlTablePrivilege(grants, endpoint, mode, privilege)))
       throw Error('目标连接缺少依赖表「' + ref.database + '.' + ref.table + '」所需的直接权限');
     const id = await readTransferTableId(context, endpoint, ref.table);
-    if (await triggerDependencySignature(context, target, ref) !== dependency.signature)
+    const snapshot = await readTriggerDependency(context, target, ref, !!mapped);
+    let matches: boolean;
+    if (mapped && dependency.portable) {
+      const actual = schemaComparePortableDmlProof(snapshot);
+      const encodings = dependency.portable.encodings.map(column => !column.charset || !column.collation ? column : {
+        ...column, collation: mapped.get(transferEncodingKey({ charset: column.charset, collation: column.collation })) ?? column.collation,
+      });
+      matches = actual.signature === dependency.portable.signature && JSON.stringify(actual.encodings) === JSON.stringify(encodings);
+    } else matches = !mapped && schemaCompareDmlSignature(snapshot) === dependency.signature;
+    if (!matches)
       throw Error('目标触发器依赖表「' + ref.database + '.' + ref.table + '」的字段、索引或约束与来源不一致');
     if (id !== await readTransferTableId(context, endpoint, ref.table)) throw Error('读取期间目标触发器依赖表已重建');
     existing.push({ ref, id });
   }
   await assertTransferTriggerCompilations(context, target, tables, triggers, tablesReady);
-  return { account: session[0].account, existing };
+  return { account: session[0].account, existing, definitions: triggers };
 }
 
 /** 跨版本核对保存设置，并只 PREPARE 可独立解析的正文片段。批内写入表就绪前推迟对应检查。 */
@@ -251,7 +346,7 @@ export async function assertTransferTriggerTargetsEmpty(context: StructureTaskCo
 }
 
 /** 预编译和安装共用同一保存上下文，并在后续数据库命令前恢复原会话设置。 */
-async function withTriggerSession<T>(context: StructureTaskContext, trigger: TransferTrigger, operation: () => Promise<T>): Promise<T> {
+async function withTriggerSession<T>(context: StructureTaskContext, trigger: Pick<TransferTrigger, 'mode' | 'collation'>, operation: () => Promise<T>): Promise<T> {
   const { rows: session } = await structureTaskQuery<{ mode: string; collation: string }[]>(context,
     'SELECT @@SESSION.sql_mode AS mode, @@SESSION.collation_connection AS collation');
   if (session.length !== 1 || !sqlMode.test(session[0].mode) || !collation.test(session[0].collation) ||
