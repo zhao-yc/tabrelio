@@ -1,9 +1,9 @@
-import type { SchemaComparePreview } from '../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, type SchemaComparePreview } from '../shared/schemaCompare';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import type { TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
-import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
+import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { schemaGeneratedDependents, schemaGeneratedValueChanges } from './schemaCompareGenerated';
@@ -28,18 +28,32 @@ export function schemaCompareFinalIndexes(target: readonly ParsedIndex[], source
 /** 跨库入向外键不在 SHOW CREATE 内。用同一份完整目录核对字段及索引的最终依赖。 */
 export async function assertSchemaIndexAndColumnDependencies(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, droppedColumns: ReadonlySet<string>): Promise<void> {
-  const changesIndex = preview.statements.some(statement => statement.indexChange || droppedColumns.size > 0 && statement.category === 'indexes');
+  const replacesIndex = preview.statements.some(statement => statement.category === 'indexes' &&
+    (statement.indexChange === 'replace' || statement.indexChange === 'drop' || droppedColumns.size > 0));
+  const addsPrimary = preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'add');
+  const changesIndex = replacesIndex || addsPrimary;
   const generatedValues = schemaGeneratedValueChanges(source, target, preview.statements);
   const collated = schemaGeneratedDependents(target, schemaColumnCollationNames(preview.statements));
   if (!changesIndex && !droppedColumns.size && !generatedValues.size && !collated.size) return;
-  const { evidence } = await readForeignKeyNamespace(context);
-  if (evidence.kind !== 'complete') throw Error('无法完整核对目标表的入向及出向外键依赖，未发送 ALTER');
-  const isTarget = (object: { database: string; table: string }) =>
-    object.database === target.target.database && object.table === target.target.table;
+  const doc = structureDocumentOf(target);
   const removedKeys = new Set(preview.statements.filter(statement => statement.category === 'foreignKeys' && statement.destructive)
     .map(statement => statement.name));
-  const incoming = evidence.entries.filter(key => isTarget(key.parent) && !(isTarget(key.child) && removedKeys.has(key.name)));
-  const outgoing = evidence.entries.filter(key => isTarget(key.child) && !removedKeys.has(key.name));
+  let incoming: { name: string; parentColumns: readonly string[] }[] = [];
+  let outgoing: { name: string; childColumns: readonly string[] }[];
+  if (replacesIndex || droppedColumns.size || generatedValues.size || collated.size) {
+    const { evidence } = await readForeignKeyNamespace(context);
+    if (evidence.kind !== 'complete') throw Error('无法完整核对目标表的入向及出向外键依赖，未发送 ALTER');
+    const isTarget = (object: { database: string; table: string }) =>
+      object.database === target.target.database && object.table === target.target.table;
+    incoming = evidence.entries.filter(key => isTarget(key.parent) && !(isTarget(key.child) && removedKeys.has(key.name)));
+    outgoing = evidence.entries.filter(key => isTarget(key.child) && !removedKeys.has(key.name));
+  } else {
+    // 单独增加主键时复核目标表的原有外键子键，避免服务器静默移除外键自动创建的辅助索引。
+    const definition = readTableForeignKeyDefinition(doc, target.target.database, target.serverVersion);
+    if (!definition.complete) throw Error('无法核对目标表的出向外键依赖，未发送 ALTER');
+    outgoing = definition.foreignKeys.flatMap(key => key.name && !removedKeys.has(key.name) ?
+      [{ name: key.name, childColumns: key.childColumnNames }] : []);
+  }
   for (const key of incoming) {
     if (key.parentColumns.some(name => droppedColumns.has(name.toLowerCase())))
       throw Error('所选字段仍被入向外键「' + key.name + '」引用，未发送 ALTER');
@@ -57,7 +71,6 @@ export async function assertSchemaIndexAndColumnDependencies(context: StructureT
       throw Error('出向外键「' + key.name + '」受字段排序规则变更影响，未发送 ALTER');
   }
   if (!changesIndex) return;
-  const doc = structureDocumentOf(target);
   const indexes = schemaCompareFinalIndexes(readSchemaCompareIndexes(doc).indexes,
     readSchemaCompareIndexes(structureDocumentOf(source)).indexes, preview.statements);
   const selectedIndexes = new Set(preview.statements.filter(statement => statement.category === 'indexes').map(statement => statement.name));

@@ -1,5 +1,5 @@
 import type { ResultSetHeader } from 'mysql2';
-import { schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareApplyResult, type SchemaComparePreview, type SchemaCompareResult } from '../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareApplyResult, type SchemaComparePreview, type SchemaCompareResult } from '../shared/schemaCompare';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaCompareAlterOptions, schemaCompareNeedsCheckedCopy, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
@@ -46,8 +46,14 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       return statement.sql.slice(prefix.length, -1);
     }
     if (statement.indexChange) {
+      const primary = isSchemaPrimaryKeyChange(statement);
+      if (statement.indexChange === 'add') {
+        if (!primary || statement.destructive || row?.status !== 'added' || !row.source) return;
+        const add = 'ADD ' + row.source.rawSql.trim();
+        return statement.sql === prefix + add + ';' ? add : undefined;
+      }
       if (statement.category !== 'indexes' || !statement.destructive) return;
-      const drop = 'DROP INDEX ' + identifier(statement.name);
+      const drop = primary ? 'DROP PRIMARY KEY' : 'DROP INDEX ' + identifier(statement.name);
       if (statement.indexChange === 'drop') return row?.status === 'removed' && statement.sql === prefix + drop + ';' ? drop : undefined;
       if (row?.status !== 'changed' || !row.source || statement.sql !== prefix + drop + ',\n  ADD ' + row.source.rawSql.trim() + ';') return;
       return statement.sql.slice(prefix.length, -1);
@@ -100,6 +106,14 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   if (generated && (!current.generatedColumns || JSON.stringify(current.generatedColumns) !== JSON.stringify(target.generatedColumns)))
     throw Error('目标生成列目录已变化，未发送结构同步');
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
+  const mysqlVersion = current.serverVersion.match(/^8\.(0|4)\.(\d+)/);
+  if (current.context.dialect === 'mysql' && mysqlVersion && (mysqlVersion[1] === '4' || Number(mysqlVersion[2]) >= 13) &&
+      preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'drop')) {
+    const { rows } = await structureTaskQuery<{ primaryRequired: unknown }[]>(context, 'SELECT @@SESSION.sql_require_primary_key AS primaryRequired');
+    if (rows.length !== 1 || ![0, 1, '0', '1'].some(value => value === rows[0].primaryRequired))
+      throw Error('无法确认目标服务器的主键策略，未发送 ALTER');
+    if (rows[0].primaryRequired === 1 || rows[0].primaryRequired === '1') throw Error('目标服务器要求保留主键，未发送 ALTER');
+  }
   if (storage) {
     if (!current.rowStorage || JSON.stringify(current.rowStorage) !== JSON.stringify(target.rowStorage))
       throw Error('目标行格式或存储设置已变化，未发送 ALTER');
@@ -162,14 +176,18 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   const table = qualified(target.target.database, target.target.table);
   const finalSql = schemaForeignKeyFinalSql('ALTER TABLE ' + table + ' ', preview.statements);
-  if (!finalSql && !preview.statements.some(statement =>
+  // COPY 添加主键时可能隐式处理 NULL。在同批收紧可空性的情况下锁定目标，保持预检至 ALTER 之间的数据一致。
+  const checksPrimaryNull = preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange !== 'drop') &&
+    preview.statements.some(statement => statement.nullability === 'required');
+  if (!finalSql && !checksPrimaryNull && !preview.statements.some(statement =>
     isSchemaColumnDrop(statement) || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
   // 删列及行格式或字段语义变更前锁定目标，避免重核与复制之间出现新的依赖。
   // 同名外键替换还会锁定参与检查的父表。
-  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql ? schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
+  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql || checksPrimaryNull ?
+    schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
     return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check);
   } finally {
@@ -218,14 +236,14 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   }
   if (changesStorage) await requireInnoDbStrictMode(context);
   check();
-  const changesExistingIndex = preview.statements.some(statement => statement.indexChange);
+  const changesIndexes = preview.statements.some(statement => statement.indexChange);
   let rows: ResultSetHeader;
   try { ({ rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting)); }
   catch (error) {
     const server = error as { code?: string; errno?: number; sqlState?: string } | undefined;
     const checkViolation = (changesChecks || changesGenerated || changesColumnCollation || changesStorage) && (target.context.dialect === 'mysql' ?
       server?.errno === 3819 && server.sqlState === 'HY000' : server?.errno === 4025 && server.sqlState === '23000');
-    const duplicateKey = (changesExistingIndex || changesGenerated || changesColumnCollation || changesStorage) &&
+    const duplicateKey = (changesIndexes || changesGenerated || changesColumnCollation || changesStorage) &&
       server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
     const orphan = finalSql && server?.errno === 1452 && server.sqlState === '23000';
     const storageTooSmall = changesStorage && (server?.sqlState === '42000' && [1071, 1118].includes(server?.errno ?? 0) ||
@@ -302,7 +320,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation || changesStorage ||
+    const checkOtherDefinitions = !!finalSql || movedColumns || changesIndexes || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation || changesStorage ||
       preview.statements.some(isSchemaColumnDrop);
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));

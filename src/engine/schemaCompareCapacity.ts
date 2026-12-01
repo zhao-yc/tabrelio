@@ -12,7 +12,7 @@ export async function assertSchemaCapacityIndexes(context: StructureTaskContext,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
   const widening = new Set(preview.statements.filter(statement => statement.increasesCapacity).map(statement => statement.name));
   const converting = new Set(preview.statements.filter(statement => statement.columnCharset).map(statement => statement.name));
-  const rebuilt = new Set(preview.statements.filter(statement => statement.indexChange === 'replace').map(statement => statement.name));
+  const rebuilt = new Set(preview.statements.filter(statement => statement.indexChange === 'replace' || statement.indexChange === 'add').map(statement => statement.name));
   const generated = new Set(preview.statements.filter(statement => statement.generatedColumn === 'add').map(statement => statement.name));
   const changesFormat = preview.statements.some(isSchemaRowFormat);
   if (!widening.size && !converting.size && !rebuilt.size && !generated.size && !changesFormat) return;

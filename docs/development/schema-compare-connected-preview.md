@@ -153,7 +153,7 @@ node node_modules/@playwright/test/cli.js test tests/e2e/schema-compare.spec.ts
 
 ## 同步字段可空性
 
-在「结构比较」勾选普通 InnoDB 字段的「可空性」差异，生成 SQL 预览并输入目标「库名.表名」确认。可以将字段设为允许 NULL 或改为 NOT NULL，同行的默认值和注释也可按来源定义同步。字段类型、顺序、编码及其他属性有额外差异时停止，目标主键字段保持非空。
+在「结构比较」勾选普通 InnoDB 字段的「可空性」差异，生成 SQL 预览并输入目标「库名.表名」确认。可以将字段设为允许 NULL 或改为 NOT NULL，同行的默认值和注释也可按来源定义同步。字段类型、顺序、编码及其他属性有额外差异时停止，最终主键中的字段保持非空。
 
 改为 NOT NULL 时，执行连接先检查目标原有记录。发现 NULL 会指出对应字段，并停止发送 ALTER。预览和执行使用一条 `ALTER TABLE`，指定 `ALGORITHM=COPY, LOCK=SHARED`。任务连接保留原会话模式，并为复制启用严格模式、零值自增保护及外键检查。服务器在锁定复制时复核存量记录，预检之后新增的 NULL 也会使整条 ALTER 失败。完成后回读所选定义和约束。 [MySQL InnoDB DDL](https://dev.mysql.com/doc/refman/8.0/en/innodb-online-ddl-operations.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
@@ -208,6 +208,14 @@ macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了缺失依赖
 执行会话启用外键和唯一性检查。将普通索引改为唯一索引时，目标已有重复值会由服务器拒绝整条 ALTER，回执会提示重复键值。提交后回读所选索引及未选对象的定义。
 
 MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖同名复合索引及父键索引重建、移除额外索引、自增零值保留、最后一个父键索引拦截、自动外键索引的显式选择，以及唯一索引遇重复值时的明确拒绝和原值回读。用例见 `mysql-transfer-structure-sync-native.spec.ts`。Windows、安装包及其它版本未纳入本轮实测。
+
+## 同步主键
+
+在「结构比较」的「主键 / 索引」内勾选 `PRIMARY`，可为已有 InnoDB 表新增、更换或移除主键。更换主键时在同一条 ALTER 中移除旧键并新增来源主键，保留复合键的字段顺序。目标最终键必须使用完整普通的 `NOT NULL` 字段。若目标字段当前可空，可同时勾选该字段的非空变更。 [MySQL InnoDB ALTER 操作](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB 主键约束](https://mariadb.com/docs/server/architecture/server-constraints/primary-key-constraints)
+
+同批设置非空并新增或更换主键时，应用锁定目标后核对存量 NULL。执行前按最终键定义核对键长度及相关外键、自增支持索引。MySQL 会话启用 `sql_require_primary_key` 时会拦截移除主键。服务器检测到重复键值时拒绝整条 ALTER。成功后回读主键及未选对象。 [MySQL 主键策略](https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_sql_require_primary_key)
+
+macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 分别通过主键增删、复合主键更换、重复键与 NULL 拒绝、跨库外键及自增字段依赖拦截的实库验收。用例见 `schema-compare-primary-key-native.spec.ts`。Windows、安装包及其他版本的实库验收待补。
 
 ## 同步表备注
 

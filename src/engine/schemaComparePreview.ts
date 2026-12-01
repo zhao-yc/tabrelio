@@ -1,4 +1,4 @@
-import { schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
 import { assertTableStructureExportable, columnRestateAccess, type ColumnTypePatch } from '../shared/tableColumnPatches';
 import { editableColumnType } from './tableColumnDefinition';
 import { structureDocumentOf } from './structureDefinition';
@@ -101,6 +101,10 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (report.counts.unknown > 0) global.push('快照存在不可可靠比较项，不能证明依赖完整');
   const selectedColumns = new Set(selected.filter(row => row.category === 'columns' && row.status === 'added').map(row => row.name));
   const droppingColumns = new Set(selected.filter(row => row.category === 'columns' && row.status === 'removed').map(row => row.name));
+  const currentPrimary = targetIndexes.indexes.find(index => index.kind === 'primary');
+  const selectedPrimary = selected.find(row => row.category === 'indexes' && row.name === 'PRIMARY');
+  const finalPrimary = !selectedPrimary ? currentPrimary : selectedPrimary.status === 'removed' ? undefined :
+    sourceIndexes.indexes.find(index => index.kind === 'primary');
   const checks = droppingColumns.size || selected.some(row => row.category === 'checks') ? {
     source: readTableCheckDefinition(sourceDoc, source.serverVersion), target: readTableCheckDefinition(targetDoc, target.serverVersion),
   } : undefined;
@@ -160,7 +164,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
             reasons.push('编码及其它属性变化需要完整依赖和数据核验，本轮不生成');
           if (row.changedProperties.includes('nullable')) {
             nullability = column.nullable === true ? 'nullable' : 'required';
-            if (nullability === 'nullable' && targetIndexes.indexes.some(index => index.kind === 'primary' && index.parts.some(part => part.columnName === row.name)))
+            if (nullability === 'nullable' && finalPrimary?.parts.some(part => part.columnName === row.name))
               reasons.push('目标字段仍属于主键，不能改为允许 NULL');
           }
         }
@@ -184,10 +188,36 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     } else if (row.category === 'indexes') {
       const index = sourceIndexes.indexes.find(item => item.name === row.name);
       const current = targetIndexes.indexes.find(item => item.name === row.name);
-      const drop = `DROP INDEX ${identifier(row.name)}`;
+      const primary = row.name === 'PRIMARY';
+      const drop = primary ? 'DROP PRIMARY KEY' : `DROP INDEX ${identifier(row.name)}`;
       const secondary = (item: typeof index) => item && (item.kind === 'ordinary' || item.kind === 'unique') &&
         item.method === 'BTREE' && !item.opaqueReasons.length;
-      if (row.status === 'changed' || row.status === 'removed') {
+      if (primary) {
+        const supportedPrimary = (item: typeof index, document: typeof sourceDoc) => item?.kind === 'primary' && item.method === 'BTREE' &&
+          !item.opaqueReasons.length && item.parts.length > 0 && item.parts.every(part => {
+            const column = part.columnName ? document.columnsByName.get(part.columnName) : undefined;
+            return part.prefixLength === undefined && !part.expressionSql && column && column.nullable === false &&
+              !column.attributes.some(attribute => attribute.kind === 'generated' || attribute.kind === 'visibility');
+          });
+        if (row.status !== 'added' && !supportedPrimary(current, targetDoc) || row.status !== 'removed' && !supportedPrimary(index, sourceDoc))
+          reasons.push('主键同步仅支持使用完整普通非空字段的 BTREE 主键');
+        else {
+          indexChange = row.status === 'removed' ? 'drop' : row.status === 'changed' ? 'replace' : 'add';
+          destructive = indexChange !== 'add';
+        }
+        if (indexChange === 'add' || indexChange === 'replace') {
+          // 字段先于主键生成。使用实际将写入的列定义，防止服务器隐式把未选择的字段改成 NOT NULL。
+          const changedColumns = new Set(statements.filter(statement => statement.category === 'columns' && !targetDefinitions.has(statement.name))
+            .map(statement => statement.name));
+          for (const part of index!.parts) {
+            const name = part.columnName!;
+            const column = (changedColumns.has(name) ? sourceDoc : targetDoc).columnsByName.get(name);
+            if (!availableColumns.has(name) || !column || column.nullable !== false ||
+                column.attributes.some(attribute => attribute.kind === 'generated' || attribute.kind === 'visibility'))
+              reasons.push('目标主键字段「' + name + '」须为完整普通 NOT NULL 字段，请一并选择所需字段变更');
+          }
+        }
+      } else if (row.status === 'changed' || row.status === 'removed') {
         if (!secondary(current) || row.status === 'changed' && !secondary(index)) reasons.push('仅支持重建或移除可核对的普通及唯一 BTREE 索引');
         else { indexChange = row.status === 'changed' ? 'replace' : 'drop'; destructive = true; }
       }
@@ -195,7 +225,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       else if (row.status === 'added' || indexChange === 'replace') {
         if (!index || index.opaqueReasons.length || !['ordinary', 'unique', 'primary'].includes(index.kind) ||
             index.parts.some(part => !part.columnName || !availableColumns.has(part.columnName))) reasons.push('索引属性或字段依赖不完整');
-        else if (index.kind === 'primary' && targetIndexes.indexes.some(item => item.kind === 'primary')) reasons.push('目标已存在主键，不能隐式重建');
+        else if (index.kind === 'primary' && currentPrimary && indexChange !== 'replace') reasons.push('目标已存在主键，不能隐式重建');
         else clause = (indexChange === 'replace' ? drop + ',\n  ' : '') + `ADD ${index.rawSql.trim()}`;
       }
     } else if (row.category === 'foreignKeys') {
@@ -314,7 +344,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
   const finalForeignKeySql = schemaForeignKeyFinalSql(alter, statements);
   if (finalForeignKeySql) warnings.push('同名外键同步使用两条各自原子的 ALTER。第一条验证存量记录并切换约束，第二条恢复原名。若第二条中断，请按实际目录核对临时外键名及已执行的变更。');
-  if (statements.some(item => item.indexChange)) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
+  if (statements.some(isSchemaPrimaryKeyChange)) warnings.push('主键变更会重建目标表。执行前核对键长度、外键和自增依赖，服务器在执行时检查存量记录。');
+  if (statements.some(item => item.indexChange && !isSchemaPrimaryKeyChange(item))) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
   if (statements.some(item => item.generatedColumn)) warnings.push('新增或修改生成列时，目标按自身记录重算列值和相关索引。公式变化也会影响下游生成列。');
   if (statements.some(item => item.columnCollation)) warnings.push('字段排序规则会改变文本比较。服务器按新规则检查存量唯一键及 CHECK，并重算依赖的生成列。');
   if (statements.some(item => item.columnCharset)) warnings.push('跨字符集同步会在目标表锁内逐行核对文本往返字节及新编码容量，也会核对最终索引的长度。');

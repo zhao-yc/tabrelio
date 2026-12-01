@@ -171,6 +171,36 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements).toEqual([]);
     expect(result.blocked[0].reasons).toContain('目标字段仍属于主键，不能改为允许 NULL');
   });
+  it('新增主键要求目标字段已非空，或显式选中同批的非空变更', () => {
+    const source = snapshot('`id` int NOT NULL, PRIMARY KEY (`id`)', 'source');
+    const target = snapshot('`id` int DEFAULT NULL', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const incomplete = preview(source, target, ['PRIMARY']);
+    expect(incomplete.statements).toEqual([]);
+    expect(incomplete.blocked[0].reasons.join('')).toContain('须为完整普通 NOT NULL 字段');
+    const result = preview(source, target);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(result.statements[1]).toMatchObject({ indexChange: 'add', destructive: false });
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `id` int NOT NULL,\n  ADD PRIMARY KEY (`id`),\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it('使用同一条 ALTER 更换复合主键，并允许原键字段随变更恢复可空', () => {
+    const source = snapshot('`old` int DEFAULT NULL, `a` int NOT NULL, `b` int NOT NULL, PRIMARY KEY (`b`,`a`)', 'source');
+    const target = snapshot('`old` int NOT NULL, `a` int NOT NULL, `b` int NOT NULL, PRIMARY KEY (`old`)', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(result.statements[1]).toMatchObject({ indexChange: 'replace', destructive: true });
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `old` int DEFAULT NULL,\n  DROP PRIMARY KEY,\n  ADD PRIMARY KEY (`b`,`a`),\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it('删除主键使用原生 DROP PRIMARY KEY，保留未选的列定义', () => {
+    const source = snapshot('`id` int DEFAULT NULL', 'source');
+    const target = snapshot('`id` int NOT NULL, PRIMARY KEY (`id`)', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target, ['PRIMARY']);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(result.statements[0]).toMatchObject({ indexChange: 'drop', destructive: true });
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` DROP PRIMARY KEY,\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
   it.each([
     ['varchar(24)', 'varchar(160)'], ['varbinary(4)', 'varbinary(32)'],
     ['int unsigned', 'bigint unsigned'], ['decimal(16,4)', 'decimal(25,6)'],

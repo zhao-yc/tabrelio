@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -36,7 +36,8 @@ function synchronizationWarnings(statements: SchemaComparePreview['statements'])
   if (statements.some(item => item.category === 'foreignKeys' && item.destructive && !item.foreignKeyReplacement)) warnings.push(text.syncDropForeignKeyRisk);
   if (statements.some(item => item.foreignKeyReplacement)) warnings.push(text.syncReplaceForeignKeyRisk);
   if (statements.some(item => item.category === 'columns' && item.destructive)) warnings.push(text.syncDropColumnRisk);
-  if (statements.some(item => item.indexChange)) warnings.push(text.syncIndexChangeRisk);
+  if (statements.some(isSchemaPrimaryKeyChange)) warnings.push(text.syncPrimaryKeyRisk);
+  if (statements.some(item => item.indexChange && !isSchemaPrimaryKeyChange(item))) warnings.push(text.syncIndexChangeRisk);
   if (statements.some(item => item.checkChange)) warnings.push(text.syncCheckChangeRisk);
   return warnings;
 }

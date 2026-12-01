@@ -54,7 +54,7 @@ export interface SchemaCompareResult extends SchemaCompareReport { snapshotId: s
 export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
-    nullability?: 'nullable' | 'required'; increasesCapacity?: true; movesColumn?: true; indexChange?: 'replace' | 'drop';
+    nullability?: 'nullable' | 'required'; increasesCapacity?: true; movesColumn?: true; indexChange?: 'add' | 'replace' | 'drop';
     generatedColumn?: 'add' | 'modify'; columnCollation?: true; columnCharset?: true;
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
     checkChange?: 'add' | 'replace' | 'drop' | 'enforcement' }[];
@@ -63,6 +63,8 @@ export interface SchemaComparePreview {
   warnings: string[]; executable: false;
   synchronization?: { previewId: string; sql: string };
 }
+export const isSchemaPrimaryKeyChange = (statement: SchemaComparePreview['statements'][number]): boolean =>
+  statement.category === 'indexes' && statement.name === 'PRIMARY' && statement.indexChange !== undefined;
 export type SchemaCompareCategory = z.infer<typeof schemaCompareSelectionSchema>['category'];
 export type SchemaCompareStatus = 'added' | 'removed' | 'changed' | 'same' | 'unknown';
 export interface SchemaCompareFragment { rawSql: string; ordinal?: number; }

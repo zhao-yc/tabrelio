@@ -13,6 +13,7 @@ export const schemaCompareZh = {
   syncReplaceForeignKeyRisk: '同名外键先校验存量数据并切换约束，再恢复原名。中途退出时，临时外键及第一条 ALTER 的其他变更可能已生效。',
   syncDropColumnRisk: '本次 ALTER 会永久删除目标表中所选字段及其存量值。请核对目标表、字段和表外引用。',
   syncIndexChangeRisk: '本次 ALTER 将重建或移除所选索引，可能改变唯一性约束。',
+  syncPrimaryKeyRisk: '主键变更会重建目标表。新增或替换主键时，服务器会校验存量记录的唯一性。',
   syncCheckChangeRisk: '本次 ALTER 将修改检查约束。服务器会校验新启用的约束，删除、停用或替换可改变数据保护规则。',
   syncSuccess: (count: number) => '目标表已同步并回读验证 ' + count + ' 项差异',
   syncUnverified: '目标服务器已返回 ALTER 回执。部分差异或警告仍需复核，请重新比较。',
