@@ -14,7 +14,7 @@
 
 ## MySQL 与 MariaDB 同步现有表
 
-在「结构比较与同步」分别选定 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的已有普通 InnoDB 表。比较会识别兼容字段、普通 BTREE 索引、出向外键和命名表级 CHECK，整数的显示宽度差异不会误报。复杂字段及其它未核对的定义继续展示原文及原因。
+在「结构比较与同步」分别选定 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的已有普通 InnoDB 表。比较会识别兼容字段、生成列、普通 BTREE 索引、出向外键和命名表级 CHECK，整数的显示宽度差异不会误报。复杂字段及其它未核对的定义继续展示原文及原因。
 
 可勾选目标缺少的兼容字段、普通或唯一二级索引，以及表备注。新增非空字段须有固定默认值。文本字段须使用两端已核对的 `utf8mb4_bin` 或 `ascii_bin`，应用显式生成列编码；目标表也可以使用其它默认编码。索引引用的字段须已配对并使用相容定义，或在本批一并新增。应用按目标 SQL 模式生成默认值及备注字面量，保留精确小数和索引键顺序。
 
@@ -36,6 +36,8 @@
 
 MySQL 目标可启用原来未生效的 CHECK。源端 CHECK 为 `NOT ENFORCED` 且目标为 MariaDB 时，预览会阻止写入。新增和替换生效约束时，目标服务器会检查存量记录。服务器因记录违反约束而拒绝一条 ALTER 时，该语句内的字段和约束变更一并拒绝。
 
+跨系列可新增 `VIRTUAL`、`STORED` 生成列，并同步已有生成列的公式、备注或顺序。应用使用目标 SQL 模式生成定义，并核对两端的输入类型、编码、生成链和求值模式。可一并同步依赖列和普通或唯一二级索引。含字符串字面量、方言专有函数或依赖会话除法精度的公式留在比较结果中供核对。已有生成列保留原存储方式、类型、编码和可空性。应用用目标表原有数据重算结果，发现唯一索引冲突或 CHECK 违规时，服务器拒绝整条 ALTER。[MySQL 生成列 ALTER](https://dev.mysql.com/doc/refman/8.4/en/alter-table-generated-columns.html) · [MariaDB 生成列](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/generated-columns)
+
 macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。覆盖收紧和放宽可空性、预览后写入 `NULL` 的整批拦截及 `SET NULL` 外键冲突。回归同时核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
 
 同一组双向实库用例也核对了字段扩缩容、整数与定点数互转和候选成员调整。预览后写入的超长文本、超精度小数和将移除的成员会阻止整批 ALTER。有效数据同步后，核对了文本和二进制字节、整数边界、高精度小数、`NULL`、枚举标签及索引前缀。
@@ -45,6 +47,8 @@ macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4
 外键用例在相同的四个方向验证了不同库名下的父表配对、约束名称占用拦截、同一条 ALTER 内的外键增删、同名替换拒绝孤儿记录及保留原表定义、恢复原名后的级联更新和删除置空，以及异名目标表的自引用。用例见 `schema-compare-cross-family-foreign-key-native.spec.ts`。
 
 表级 CHECK 用例也通过上述两个版本组合的双向实库验证。覆盖新增字段与约束同批执行、同名替换和移除、存量不合规时保留原表和记录，以及含中文及反斜杠字面量的实际写入检查。MySQL 目标验收了启用约束前的存量检查，MariaDB 目标验收了 `NOT ENFORCED` 的预览拦截。用例见 `schema-compare-cross-family-check-native.spec.ts`。
+
+生成列用例在上述四个方向验证了依赖列、生成链及索引同批新增，公式修改后下游重算，生成列移位及含中文和反斜杠的备注回读。目标定义漂移会阻止执行，计算结果重复时服务器拒绝整条 ALTER。修复重复值后回读验证生成列、普通列字节及 MariaDB 原有整数显示宽度。用例见 `schema-compare-generated-native.spec.ts`。
 
 ## 多表结构比较
 

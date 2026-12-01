@@ -105,6 +105,27 @@ describe('结构比较的保守 SQL 审查稿', () => {
     target.generatedColumns = undefined;
     expect(preview(source, target, ['leaf']).blocked[0].reasons.join('')).toContain('生成列表达式及存储方式目录');
   });
+  it('跨系列按兼容输入类型重建生成列及索引，拒绝缺失依赖和求值模式差异', () => {
+    const source = snapshot('`qty` int, `factor` int NOT NULL DEFAULT 3, `calc` int AS (`qty` * `factor`) VIRTUAL, ' +
+      '`result` int AS (`calc` + 1) STORED, KEY `ix_result` (`result`)', 'source');
+    const target = snapshot('`qty` int(11)', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.generatedColumns = [];
+    source.generatedColumns = [
+      { name: 'calc', expression: '(`qty` * `factor`)', key: '目录已核对', storage: 'VIRTUAL' },
+      { name: 'result', expression: '(`calc` + 1)', key: '目录已核对', storage: 'STORED' },
+    ];
+    expect(preview(source, target, ['calc', 'result', 'ix_result']).blocked[0].reasons.join('')).toContain('目标缺少生成列依赖「factor」');
+    const ready = preview(source, target);
+    expect(ready.blocked).toEqual([]);
+    expect(ready.columnOrder).toEqual(['qty', 'factor', 'calc', 'result']);
+    expect(ready.statements.map(item => item.generatedColumn)).toEqual([undefined, 'add', 'add', undefined]);
+    expect(ready.sql).toContain('ADD COLUMN `result` INT GENERATED ALWAYS AS');
+    expect(ready.sql).toContain('ADD KEY `ix_result` (`result`)');
+    target.normalizedMode = 'NO_UNSIGNED_SUBTRACTION';
+    expect(preview(source, target, ['calc']).blocked[0].reasons.join('')).toContain('求值 SQL 模式不同');
+  });
   it('默认值与注释变化保留原定义，不将 NULL、微秒和字符串重新数值化', () => {
     const result = preview(snapshot("`a` datetime(6) DEFAULT '2026-10-15 12:34:56.123456' COMMENT '原值'"), snapshot('`a` datetime(6) DEFAULT NULL'));
     expect(result.sql).toContain("MODIFY COLUMN `a` datetime(6) DEFAULT '2026-10-15 12:34:56.123456' COMMENT '原值'");

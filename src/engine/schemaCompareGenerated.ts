@@ -1,12 +1,69 @@
 import type { SchemaCompareDifference, SchemaComparePreview } from '../shared/schemaCompare';
 import type { TableColumnDefinition, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
+import { crossFamilySchemaColumn, crossFamilySchemaColumnType, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { portableTransferExpression } from './mysqlTransferPortableTable';
+import { identifier, stringLiteral } from './sql';
+import { assertTableCheckExpression } from './tableCheckDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { isPortableMariaExpression } from './tableGeneratedColumnCatalog';
+import { typeSql } from './tableColumnPatchSql';
 import { sameStructureFragment, structureDocumentOf } from './structureDefinition';
 
 export const isSchemaGeneratedColumn = (column: TableColumnDefinition | undefined): boolean =>
   !!column?.attributes.some(attribute => attribute.kind === 'generated');
+
+/** 目录与 SHOW 已互证。目标定义只重建公共表达式及实际字段编码，避免重放方言专有片段。 */
+export function crossFamilySchemaGeneratedColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
+  document: TableColumnDefinitionDocument) {
+  const generation = snapshot.generatedColumns?.find(item => item.name === column.name);
+  const columnType = crossFamilySchemaColumnType(column, snapshot);
+  if (!generation || !columnType || column.comment?.includes('\0') || column.attributes.some(attribute =>
+    !['generated', 'charset', 'collation', 'nullable', 'comment'].includes(attribute.kind))) return;
+  const { expression, storage } = generation;
+  if (!portableTransferExpression(expression, snapshot.context)) return;
+  const tokens = tableDefinitionTokens(expression, snapshot.context);
+  // 跨系列计算不重放带字符集的字面量或依赖 div_precision_increment 的除法。
+  if (tokens.some(token => token.kind === 'string' || token.kind === 'symbol' && token.value === '/' ||
+    token.kind === 'word' && token.value.toUpperCase() === 'DIV')) return;
+  const names = new Map(document.columns.map(item => [item.name.toLowerCase(), item.name]));
+  let sql = '', cursor = 0;
+  for (const [index, token] of tokens.entries()) {
+    if (token.kind !== 'identifier' && token.kind !== 'word') continue;
+    const previous = tokens[index - 1];
+    // 两端 SHOW 分别输出中缀 MOD 和 %。只归一化中缀运算，保留 MOD(...) 函数及引用字段。
+    const remainder = token.kind === 'word' && token.value.toUpperCase() === 'MOD' && previous &&
+      (previous.kind === 'number' || previous.kind === 'identifier' || previous.kind === 'word' && names.has(previous.value.toLowerCase()) ||
+        previous.kind === 'symbol' && previous.value === ')');
+    if (remainder) {
+      sql += expression.slice(cursor, token.start) + '%';
+      cursor = token.end;
+      continue;
+    }
+    const next = tokens[index + 1];
+    if (next?.kind === 'symbol' && next.value === '(') continue;
+    const name = names.get(token.value.toLowerCase());
+    if (name === undefined) {
+      if (token.kind === 'identifier') return;
+      continue;
+    }
+    sql += expression.slice(cursor, token.start) + identifier(name);
+    cursor = token.end;
+  }
+  sql += expression.slice(cursor);
+  const { key } = assertTableCheckExpression(sql, snapshot.context);
+  const { type, charset, collation, nullable } = columnType;
+  return {
+    properties: { ...columnType, comment: column.comment ?? '', generation: { key, storage } },
+    definition(noBackslashEscapes: boolean, currentType?: string) {
+      // 修改已有列时保留目标的原类型拼写及整数显示宽度。
+      return [identifier(column.name), currentType ?? typeSql(type, noBackslashEscapes),
+        charset ? `CHARACTER SET ${charset} COLLATE ${collation}` : '',
+        `GENERATED ALWAYS AS (\n${sql}\n) ${storage}`, nullable ? '' : 'NOT NULL',
+        column.comment ? 'COMMENT ' + stringLiteral(column.comment, noBackslashEscapes) : ''].filter(Boolean).join(' ');
+    },
+  };
+}
 
 /** 原表达式和存储种类由独立目录核对，已有列不切换生成属性、编码或存储种类。 */
 export function schemaGeneratedColumnReasons(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
@@ -16,6 +73,13 @@ export function schemaGeneratedColumnReasons(source: SchemaComparisonSnapshot, t
   if (!isSchemaGeneratedColumn(column) || current && !isSchemaGeneratedColumn(current))
     return ['普通字段与生成字段之间的转换无法保留原存储语义'];
   if (!next || !target.generatedColumns || current && !before) return ['无法用生成列表达式及存储方式目录核对定义'];
+  if (supportsCrossFamilySchemaComparison(source, target)) {
+    const left = source.normalizedMode.split(','), right = target.normalizedMode.split(',');
+    if ([...left, ...right].some(mode => ['ORACLE', 'MSSQL', 'DB2', 'MAXDB', 'POSTGRESQL'].includes(mode)) ||
+        ['NO_UNSIGNED_SUBTRACTION', 'PAD_CHAR_TO_FULL_LENGTH', 'HIGH_NOT_PRECEDENCE', 'ERROR_FOR_DIVISION_BY_ZERO']
+          .some(mode => left.includes(mode) !== right.includes(mode)))
+      return ['两侧生成列的求值 SQL 模式不同，无法保持表达式语义'];
+  }
   const tokens = tableDefinitionTokens(next.expression, source.context);
   if (tokens.some(token => token.kind === 'symbol' && ['.', '@'].includes(token.value)) ||
       source.context.dialect === 'mariadb' && !isPortableMariaExpression(tokens))
@@ -49,6 +113,7 @@ export function schemaGeneratedDependencyBlocks(source: SchemaComparisonSnapshot
   if (!generated.length) return [];
   const selected = new Set(statements.filter(statement => statement.category === 'columns').map(statement => statement.name));
   const positions = new Map(order.map((name, i) => [name, i]));
+  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
   const fromSource = (name: string) => selected.has(name) && !targetDefinitions.has(name);
   const verified = new Set<string>();
   const active = new Set<string>();
@@ -63,17 +128,25 @@ export function schemaGeneratedDependencyBlocks(source: SchemaComparisonSnapshot
     for (const reference of references(definition.expression, sourceDoc)) {
       const before = sourceDoc.columnsByName.get(reference)!;
       const resolved = fromSource(reference) ? source : target;
-      const actual = (resolved === source ? sourceDoc : targetDoc).columnsByName.get(reference);
+      const resolvedDoc = resolved === source ? sourceDoc : targetDoc;
+      const actual = resolvedDoc.columnsByName.get(reference);
       if (!actual || !positions.has(reference)) return '目标缺少生成列依赖「' + reference + '」，请一并选择该字段';
       const sourceEncoding = source.encodings.find(column => column.name === reference);
       const resolvedEncoding = resolved.encodings.find(column => column.name === reference);
-      if (!sameStructureFragment(before.type.raw, actual.type.raw, source.context) ||
-          JSON.stringify(sourceEncoding) !== JSON.stringify(resolvedEncoding) || isSchemaGeneratedColumn(before) !== isSchemaGeneratedColumn(actual))
+      const computed = isSchemaGeneratedColumn(before);
+      const sourceType = crossFamily ? crossFamilySchemaColumnType(before, source, sourceEncoding) : undefined;
+      const targetType = crossFamily ? crossFamilySchemaColumnType(actual, resolved, resolvedEncoding) : undefined;
+      const compatibleType = crossFamily ? sourceType && targetType && JSON.stringify(sourceType) === JSON.stringify(targetType) :
+        sameStructureFragment(before.type.raw, actual.type.raw, source.context) && JSON.stringify(sourceEncoding) === JSON.stringify(resolvedEncoding);
+      if (!compatibleType || computed !== isSchemaGeneratedColumn(actual) || crossFamily && !computed &&
+          (!crossFamilySchemaColumn(before, source, sourceEncoding) || !crossFamilySchemaColumn(actual, resolved, resolvedEncoding)))
         return '生成列依赖「' + reference + '」的类型、编码或生成属性不同，请先同步该字段';
       if (isSchemaGeneratedColumn(before)) {
         const sourceGeneration = source.generatedColumns?.find(column => column.name === reference);
         const resolvedGeneration = resolved.generatedColumns?.find(column => column.name === reference);
-        if (!sourceGeneration || !resolvedGeneration || sourceGeneration.key !== resolvedGeneration.key ||
+        const sourceKey = crossFamily ? crossFamilySchemaGeneratedColumn(before, source, sourceDoc)?.properties.generation.key : sourceGeneration?.key;
+        const resolvedKey = crossFamily ? crossFamilySchemaGeneratedColumn(actual, resolved, resolvedDoc)?.properties.generation.key : resolvedGeneration?.key;
+        if (!sourceGeneration || !resolvedGeneration || !sourceKey || sourceKey !== resolvedKey ||
             sourceGeneration.storage !== resolvedGeneration.storage)
           return '生成列依赖「' + reference + '」的表达式或存储方式不同，请一并选择该字段';
         if (positions.get(reference)! >= positions.get(name)!) return '依赖的生成列「' + reference + '」须位于「' + name + '」之前';

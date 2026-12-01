@@ -12,11 +12,10 @@ export function supportsCrossFamilySchemaComparison(source: SchemaComparisonSnap
   return source.context.dialect !== target.context.dialect && supported(source) && supported(target);
 }
 
-/** 仅将两端有共同值域、字面量和已知列编码的原定义投影成可重建字段。 */
-export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
+/** 普通列和生成列共用类型与编码投影，字段存储属性由各自的定义规划核对。 */
+export function crossFamilySchemaColumnType(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
   encoding = snapshot.encodings.find(item => item.name === column.name)) {
-  if (!encoding || column.nullable === undefined || !column.type.known ||
-      column.attributes.some(item => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment'].includes(item.kind))) return;
+  if (!encoding || column.nullable === undefined || !column.type.known) return;
   if (encoding.charset !== null || encoding.collation !== null) {
     if (!encoding.charset || !encoding.collation || !portableTransferEncoding({ charset: encoding.charset, collation: encoding.collation })) return;
   }
@@ -24,6 +23,15 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
   if (!type || type.kind === 'json' || type.kind === 'bit' ||
       (type.kind === 'decimal' || type.kind === 'float') && type.unsigned ||
       type.kind === 'temporal' && (type.type === 'TIMESTAMP' || type.type.startsWith('YEAR'))) return;
+  return { type, nullable: column.nullable, charset: encoding.charset, collation: encoding.collation };
+}
+
+/** 仅将两端有共同值域、字面量和已知列编码的原定义投影成可重建字段。 */
+export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
+  encoding = snapshot.encodings.find(item => item.name === column.name)) {
+  const projected = crossFamilySchemaColumnType(column, snapshot, encoding);
+  if (!projected || column.attributes.some(item => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment'].includes(item.kind))) return;
+  const { type, charset, collation } = projected;
   const name = /^[A-Z]+/i.exec(column.type.raw)?.[0].toUpperCase() ?? '';
   const value = column.default, numeric = ['integer', 'decimal', 'float'].includes(type.kind);
   if (value.kind === 'opaque' || value.kind === 'expression' || value.kind === 'null' && !column.nullable ||
@@ -35,14 +43,13 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
   const defaultPatch: ColumnDefaultPatch = value.kind === 'literal'
     ? { kind: 'literal', valueType: numeric ? 'number' : 'text', value: value.value } : value;
   return {
-    properties: { type, nullable: column.nullable, default: defaultValue, comment: column.comment ?? '',
-      charset: encoding.charset, collation: encoding.collation, autoIncrement },
+    properties: { ...projected, default: defaultValue, comment: column.comment ?? '', autoIncrement },
     defaultPatch,
     /** 显式生成目标编码、可空性和字面量，避免沿用目标表默认编码或源连接转义方式。 */
     definition(noBackslashEscapes: boolean) {
       const literal = value.kind === 'literal' ? numeric ? value.value : stringLiteral(value.value, noBackslashEscapes) : 'NULL';
       return [identifier(column.name), typeSql(type, noBackslashEscapes),
-        encoding.charset ? `CHARACTER SET ${encoding.charset} COLLATE ${encoding.collation}` : '',
+        charset ? `CHARACTER SET ${charset} COLLATE ${collation}` : '',
         column.nullable ? 'NULL' : 'NOT NULL', value.kind === 'none' && !column.nullable ? '' : 'DEFAULT ' + literal,
         column.comment ? 'COMMENT ' + stringLiteral(column.comment, noBackslashEscapes) : ''].filter(Boolean).join(' ');
     },

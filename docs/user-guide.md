@@ -2107,6 +2107,8 @@ MySQL 与 MariaDB 之间也可比较已有 InnoDB 表，补建兼容字段、普
 
 MySQL 与 MariaDB 之间可新增、替换或移除命名的表级检查约束。引用的字段须使用相容定义，可与约束一起选择。目标记录违反新约束时，服务器会拒绝整条变更。MySQL 目标可启用原先未生效的约束，MariaDB 目标会在预览中拦截未生效的约束。[跨系列 CHECK 同步](development/schema-compare-connected-preview.md#mysql-与-mariadb-同步现有表)
 
+已有 InnoDB 表也可跨系列补建虚拟或存储生成列，并同步兼容的公式、备注和顺序。缺少依赖字段或生成列时，可一起选择同步。应用根据目标表已有记录重算生成值，并回读核对生成列和关联索引。[同步生成列](development/schema-compare-connected-preview.md#同步生成列)
+
 同步已有视图时，从「多表比较」读取两侧目录，在「表目录差异」选择「两侧同名视图」。MySQL 与 MariaDB 之间也可比较兼容的视图，按需选择目标排序规则，再预览并确认。应用保留目标定义者及已有输出列，可在末尾补充新输出列。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)
 
 ### 全文/空间索引与XLSX

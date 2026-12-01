@@ -16,6 +16,7 @@ import { portableTransferColumn, portableTransferExpression, portableTransferTyp
 import { crossFamilySchemaColumn, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
 import { crossFamilyForeignKeyAction, crossFamilyForeignKeyParentKey, schemaForeignKeyParentForTarget } from './schemaCompareForeignKeys';
 import { crossFamilySchemaCheckExpression } from './schemaCompareChecks';
+import { crossFamilySchemaGeneratedColumn } from './schemaCompareGenerated';
 
 interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; checkPortability?: string; }
 interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean;
@@ -66,10 +67,12 @@ function project(snapshot: SchemaComparisonSnapshot, crossFamily = false, destin
     if (hasUnprovenBinaryDefault(column)) reasons.push('二进制默认值原始字节不能从显示文本证明');
     if (column.nullable === undefined) reasons.push('无法确认真实可空性');
     if (!codec) reasons.push('缺少字段实际字符集与排序规则');
-    const portable = crossFamily && crossFamilySchemaColumn(column, snapshot, codec);
-    if (crossFamily && !portable) reasons.push('字段类型、默认值、属性或实际编码超出跨系列可核对范围');
     const value = column.default;
     const generation = column.attributes.find(attribute => attribute.kind === 'generated');
+    const portable = crossFamily && (generation ? crossFamilySchemaGeneratedColumn(column, snapshot, document) :
+      crossFamilySchemaColumn(column, snapshot, codec));
+    if (crossFamily && !portable) reasons.push(generation ? '无法跨系列核对生成列的类型、实际编码或表达式' :
+      '字段类型、默认值、属性或实际编码超出跨系列可核对范围');
     items.columns.push({ name: column.name, rawSql: column.raw, ordinal: column.ordinal, reasons,
       properties: portable ? portable.properties : { type: lexical(column.type.raw, context), nullable: column.nullable, default: value.kind === 'expression' ? { kind: value.kind, sql: lexical(value.sql, context) } : value,
         comment: column.comment, charset: codec?.charset, collation: codec?.collation,

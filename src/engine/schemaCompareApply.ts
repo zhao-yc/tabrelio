@@ -375,6 +375,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
           // 未确认类型变更时保留目标原类型，包括跨系列比较会归一化的整数显示宽度。
           return !crossFamily || row.category !== 'columns' || !row.source || row.status === 'same' ||
             row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment' ||
+              !!statement.generatedColumn && (property === 'generation' || property === 'position' && !!statement.movesColumn) ||
               property === 'nullable' && !!statement.nullability ||
               property === 'type' && (!!statement.increasesCapacity || needsSchemaCapacityValueCheck(statement)));
         }
@@ -387,9 +388,10 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const generatedNames = new Set(preview.statements.filter(statement => statement.generatedColumn).map(statement => statement.name));
     const expectedGenerated = [...target.generatedColumns?.filter(column => !selectedColumns.has(column.name)) ?? [],
       ...source.generatedColumns?.filter(column => generatedNames.has(column.name)) ?? []];
+    // 已选跨系列公式由差异回读核对公共表达式键，目录检查还须确认每列及其存储方式。
     const generatedVerified = !verifyGenerated || after.generatedColumns && after.generatedColumns.length === expectedGenerated.length &&
       expectedGenerated.every(expected => after.generatedColumns!.some(actual => actual.name === expected.name &&
-        actual.key === expected.key && actual.storage === expected.storage));
+        actual.storage === expected.storage && (crossFamily && generatedNames.has(expected.name) || actual.key === expected.key)));
     if (warningsVerified && result.changed === preview.statements.length && after.identity === target.identity && generatedVerified &&
         orderVerified && keptDefinitions && keptTableOptions && commentVerified && encodingVerified && storageVerified) result.status = 'verified';
   } catch { /* DDL 已返回，回读失败须保留需核对状态。 */ }
