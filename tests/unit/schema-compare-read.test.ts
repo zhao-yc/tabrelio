@@ -12,6 +12,7 @@ const createSql = 'CREATE TABLE `table.with``quote` (`id` int NOT NULL, PRIMARY 
 /** mysql2 回调协议的只读测试连接；真实 SQL 构造、回调终态和监听器清理由生产读取器承担。 */
 function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === 'mysql' ? '8.4.11' : '11.4.13-MariaDB') {
   const sent: string[] = [], controller = new AbortController();
+  const writes: { alter?: (sql: string) => Error | { warningStatus: number } } = {};
   const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', definition: createSql, ddlEffective: true, incompleteNamespace: false, reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
   const connection = new EventEmitter();
   const catalogue: { rows: unknown[] } = { rows: [] };
@@ -26,6 +27,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       else if (sql === 'SET SESSION sql_quote_show_create = 1') state.quoted = 1;
       else if (sql.startsWith('SET NAMES')) { state.charset = 'utf8mb4'; state.collation = 'utf8mb4_bin'; }
       else if (sql.includes('AS quoteShowCreate')) rows = [{ sqlMode: state.mode, quoteShowCreate: state.quoted, charset: state.charset, collation: state.collation }];
+      else if (sql === 'SELECT @@SESSION.sql_mode AS sqlMode') rows = [{ sqlMode: state.mode }];
       else if (sql.includes('@@server_uuid')) rows = [{ uuid: state.uuid }];
       else if (sql.includes(' AS visible')) rows = [{ visible: state.showGipk }];
       else if (sql.startsWith('SHOW CREATE')) { state.reads++; rows = [{ 'Create Table': state.mutation && state.reads === 2 ? state.definition.replace('int NOT', 'bigint NOT') : state.definition }]; }
@@ -38,7 +40,14 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       } else if (/FROM information_schema\.(INNODB_FOREIGN(?:_COLS)?|REFERENTIAL_CONSTRAINTS|KEY_COLUMN_USAGE)\b/.test(sql)) {
         fields = [...sql.matchAll(/ AS ([A-Z_]+)\b/g)].map(([, name]) => ({ name }));
         if (state.incompleteNamespace && sql.includes('FROM information_schema.INNODB_FOREIGN ')) rows = [{ ID: 'db/fk', FOR_NAME: 'db/hidden', REF_NAME: 'db/parent', N_COLS: 1, TYPE: 0 }];
-      } else if (sql === 'SET SESSION lock_wait_timeout = 10') rows = {};
+      } else if (sql.startsWith('LOCK TABLES ') || sql === 'UNLOCK TABLES' || sql === 'SET SESSION lock_wait_timeout = 10' ||
+        sql === 'SET SESSION foreign_key_checks = 1, unique_checks = 1') rows = {};
+      else if (sql === 'SELECT @@SESSION.foreign_key_checks AS fk, @@SESSION.unique_checks AS uniqueKeys') rows = [{ fk: 1, uniqueKeys: 1 }];
+      else if (sql.startsWith('ALTER TABLE') && writes.alter) {
+        const receipt = writes.alter(sql);
+        if (receipt instanceof Error) return callback(receipt);
+        rows = receipt;
+      }
       else if (sql.startsWith('ALTER TABLE') && sql.endsWith('DROP FOREIGN KEY `fk`;')) {
         if (state.ddlEffective) state.definition = createSql;
         rows = { warningStatus: 0 };
@@ -51,7 +60,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
   } });
   const context = { managed: { connection, broken: false, signal: controller.signal, status: { dialect, version } },
     checkCancelled() { if (state.cancelled) throw new Error('比较已取消'); }, report: vi.fn(), commandStarted() { state.commands++; return () => { state.commands--; }; } } as unknown as StructureTaskContext;
-  return { context, state, sent, connection, controller, catalogue };
+  return { context, state, sent, connection, controller, catalogue, writes };
 }
 
 describe('比较专用结构读取', () => {
@@ -115,6 +124,39 @@ describe('比较专用结构读取', () => {
       status: ddlEffective ? 'verified' : 'unverified', changed: ddlEffective ? 1 : 0, warningCount: 0,
     });
     expect(submitted).toHaveBeenCalledOnce();
+  });
+  it.each([false, true])('同名外键失败时保留最后一份有效定义（恢复原名时失败 %s）', async failOnRestore => {
+    const h = harness(), table = { ...target, database: 'db' };
+    h.state.mode = 'STRICT_TRANS_TABLES';
+    const definition = (name: string, parent: string) => createSql.replace(') ENGINE',
+      ', CONSTRAINT `' + name + '` FOREIGN KEY (`id`) REFERENCES `' + parent + '` (`id`)) ENGINE');
+    h.state.definition = definition('fk_order', 'new_parent');
+    const source = await readSchemaComparisonTarget(h.context, table);
+    h.state.definition = definition('fk_order', 'old_parent');
+    const before = await readSchemaComparisonTarget(h.context, table);
+    const report = { ...compareSchemaSnapshots(source, before), snapshotId: 'snapshot', expiresAt: '' };
+    const preview = buildSchemaComparePreview(source, before, report, [{ category: 'foreignKeys', name: 'fk_order' }]);
+    const ddl = schemaSynchronizationSql(before, report, preview);
+    expect(ddl).toBeDefined();
+    const temporaryName = preview.statements[0].foreignKeyReplacement!.temporaryName;
+    h.writes.alter = sql => {
+      if (sql.includes('ADD CONSTRAINT `' + temporaryName + '`')) {
+        if (!failOnRestore) return Object.assign(new Error('测试模拟存量数据未满足外键'), { errno: 1452, sqlState: '23000' });
+        h.state.definition = definition(temporaryName, 'new_parent');
+        return { warningStatus: 0 };
+      }
+      return Object.assign(new Error('测试模拟恢复原名时名称已被占用'), { code: 'ER_FK_DUP_NAME', errno: 1826 });
+    };
+    const submitted = vi.fn();
+    expect(await applySchemaSynchronization(h.context, source, before, preview, ddl!, submitted, vi.fn())).toMatchObject({
+      status: failOnRestore ? 'unverified' : 'rejected',
+      message: expect.stringContaining(failOnRestore ? temporaryName : '原外键定义保留'),
+    });
+    expect(h.state.definition).toBe(failOnRestore ? definition(temporaryName, 'new_parent') : definition('fk_order', 'old_parent'));
+    expect(submitted).toHaveBeenCalledTimes(failOnRestore ? 2 : 1);
+    expect(h.sent.filter(sql => sql.startsWith('ALTER TABLE'))).toHaveLength(failOnRestore ? 2 : 1);
+    expect(h.sent.find(sql => sql.startsWith('LOCK TABLES'))).toContain('`db`.`new_parent` READ, `db`.`old_parent` READ');
+    expect(h.sent.at(-1)).toBe('UNLOCK TABLES');
   });
   it('MySQL GIPK 开关不能证明开启则拒绝比较，不把隐藏主键报为相同', async () => {
     const h = harness(); h.state.showGipk = 0;

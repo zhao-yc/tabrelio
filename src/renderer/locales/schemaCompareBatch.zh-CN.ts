@@ -29,7 +29,7 @@ export const schemaCompareBatchZh = {
   batchTitle: '批量结构同步清单', batchLimit: (max: number) => `同一批次最多暂存 ${max} 张表的同步预览。`,
   batchMinimum: '至少暂存两张表后可批量执行。',
   batchPlan: '生成批量预览', planning: '正在核对外键依赖…',
-  dependency: (parent: string, child: string, key: string) => `先同步 ${parent} 的支持索引，再新增 ${child} 的外键 ${key}。`,
+  dependency: (parent: string, child: string, key: string) => `先同步 ${parent} 的支持索引，再同步 ${child} 的外键 ${key}。`,
   batchOrderMismatch: '未能核对批量预览的表清单，请重新预览。',
   removePlan: '移出同步清单', batchLoading: '正在复核和同步目标表…',
   batchRisk: '确认按清单顺序执行，每张表的 ALTER 分别提交，中途失败会停止后续操作。',

@@ -335,7 +335,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         </li>)}</ul>}
         <ol>{(batchPreview?.ordered ?? staged).map(item => <li key={item.snapshotId}>
           <details open><summary>{item.target.database}.{item.target.table}</summary><pre>{item.sql}</pre></details>
-          {item.destructive && <p className="warning-text">{singleText.syncDropForeignKeyRisk}</p>}
+          {item.warnings.map(warning => <p key={warning} className="warning-text">{warning}</p>)}
           <button onClick={() => discardStages(plan => plan === item)}>{text.removePlan}</button>
         </li>)}</ol>
         <button disabled={staged.length < 2 || busy} onClick={() => void previewBatch()}>{planning ? text.planning : text.batchPlan}</button>

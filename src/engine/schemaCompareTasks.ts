@@ -8,6 +8,7 @@ import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSyn
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
+import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
 
 interface Host {
   read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[]): Promise<SchemaComparisonSnapshot>;
@@ -118,7 +119,8 @@ export class SchemaCompareTasks {
     const first = entries[0].snapshot.target;
     if (entries.some(({ snapshot: { target } }) => target.originalMode !== first.originalMode || target.normalizedMode !== first.normalizedMode ||
         JSON.stringify(target.namespace) !== JSON.stringify(first.namespace))) throw Error('批量预览的目标实例或 SQL 模式不同，请重新比较');
-    const newKeys = entries.flatMap(({ plan }) => plan.preview.statements.filter(item => item.category === 'foreignKeys' && !item.destructive).map(item => item.name.toLowerCase()));
+    const newKeys = entries.flatMap(({ plan }) => plan.preview.statements.filter(addsSchemaForeignKey)
+      .flatMap(item => [item.name.toLowerCase(), ...(item.foreignKeyReplacement ? [item.foreignKeyReplacement.temporaryName.toLowerCase()] : [])]));
     if (new Set(newKeys).size !== newKeys.length) throw Error('批量预览中的新增外键名称冲突，请调整后重试');
     const { order, dependencies } = orderSchemaCompareBatch(entries.map(({ snapshot, plan }) =>
       ({ source: snapshot.source, target: snapshot.target, preview: plan.preview })));

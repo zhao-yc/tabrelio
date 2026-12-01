@@ -236,6 +236,26 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements[0]).toMatchObject({ category: 'foreignKeys', destructive: true });
     expect(schemaSynchronizationSql(target, report, result)).toContain('DROP FOREIGN KEY `fk`');
   });
+  it('同名外键用两个独立 ALTER 完成切换与恢复原名，所选新增字段在第一条执行', () => {
+    const source = snapshot('`id` int, `bonus` int DEFAULT 8, KEY `i` (`id`), CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `new_parent` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT', 'source');
+    const target = snapshot('`id` int, KEY `i` (`id`), CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `old_parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'snapshot', expiresAt: result.expiresAt };
+    const temporaryName = result.statements[1].foreignKeyReplacement!.temporaryName;
+    expect(temporaryName).toMatch(/^tabrelio_fk_[0-9a-f]{32}$/);
+    const sql = schemaSynchronizationSql(target, report, result)!;
+    expect(sql.split(';\n')).toEqual([
+      expect.stringContaining('DROP FOREIGN KEY `fk`,\n  ADD CONSTRAINT `' + temporaryName + '` FOREIGN KEY (`id`) REFERENCES `db`.`new_parent`'),
+      expect.stringContaining('DROP FOREIGN KEY `' + temporaryName + '`,\n  ADD CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `db`.`new_parent`'),
+    ]);
+    expect(sql).toContain('ADD COLUMN `bonus` int DEFAULT 8');
+    expect(result.sql.split('\n').filter(line => !line.startsWith('-- ')).join('\n')).toBe(sql);
+    source.serverVersion = target.serverVersion = '8.0.44';
+    const older = preview(source, target);
+    expect(older.statements).toHaveLength(0);
+    expect(older.blocked[0].reasons).toContain('目标版本尚未验证同名外键的两步同步');
+  });
   it.each([
     ['mysql', '8.4.11', true],
     ['mariadb', '11.4.13-MariaDB', true],

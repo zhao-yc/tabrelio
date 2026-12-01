@@ -65,6 +65,10 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
         await source.query('CREATE TABLE check_enable (id INT PRIMARY KEY, amount INT, CONSTRAINT ck_enabled CHECK(amount > 0) NOT ENFORCED) ENGINE=InnoDB');
       await source.query('CREATE TABLE column_drop_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, bonus INT DEFAULT 7, ' +
         'payload VARBINARY(8), KEY ix_survivor(payload)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE fk_switch_parent (region INT, code INT, PRIMARY KEY(region,code)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE fk_switch_child (id INT PRIMARY KEY, legacy INT, region INT, code INT, stage_flag INT DEFAULT 7, ' +
+        'KEY ix_legacy(legacy), KEY ix_pair(region,code), CONSTRAINT fk_switch_ref FOREIGN KEY(region,code) ' +
+        'REFERENCES fk_switch_parent(region,code) ON DELETE SET NULL ON UPDATE CASCADE) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -113,6 +117,13 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await observer.query('CREATE TABLE ' + referencingTable + ' (id INT PRIMARY KEY, ref INT, CONSTRAINT fk_keep_extra ' +
       'FOREIGN KEY(ref) REFERENCES `' + database + '`.`column_drop_sync`(extra)) ENGINE=InnoDB');
     await observer.query('INSERT INTO ' + referencingTable + ' VALUES (1,8)');
+    await observer.query('CREATE TABLE fk_switch_parent (region INT, code INT, PRIMARY KEY(region,code)) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE fk_switch_old (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await observer.query('INSERT INTO fk_switch_parent VALUES (7,1)');
+    await observer.query('INSERT INTO fk_switch_old VALUES (10),(20)');
+    await observer.query('CREATE TABLE fk_switch_child (id INT PRIMARY KEY, legacy INT, region INT, code INT, ' +
+      'KEY ix_legacy(legacy), KEY ix_pair(region,code), CONSTRAINT fk_switch_ref FOREIGN KEY(legacy) REFERENCES fk_switch_old(id)) ENGINE=InnoDB');
+    await observer.query('INSERT INTO fk_switch_child VALUES (1,10,7,1),(2,20,7,2),(3,NULL,7,NULL)');
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -595,6 +606,62 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       { name: 'PRIMARY', method: 'BTREE', columnName: 'id', prefix: null },
     ]);
     await comparison.screenshot({ path: info.outputPath('删除字段同步回执.png') });
+
+    await setTables('fk_switch_child');
+    const chooseForeignKeySwap = async () => {
+      await compare.click();
+      await comparison.getByRole('checkbox', { name: '选择 外键 fk_switch_ref', exact: true }).check();
+      await comparison.getByRole('checkbox', { name: '选择 字段 stage_flag', exact: true }).check();
+      await confirmationFor('fk_switch_child');
+      await expect(comparison.getByText(structure.syncReplaceForeignKeyRisk, { exact: true })).toBeVisible();
+    };
+    await chooseForeignKeySwap();
+    const swapSql = await comparison.getByRole('textbox', { name: structure.syncSql, exact: true }).inputValue();
+    expect(swapSql.match(/^ALTER TABLE /gm)).toHaveLength(2);
+    expect(swapSql).toMatch(/DROP FOREIGN KEY `fk_switch_ref`,\s*ADD CONSTRAINT `tabrelio_fk_[a-f0-9]{32}`/);
+    const originalForeignKey = (await observer.query('SHOW CREATE TABLE fk_switch_child'))[0];
+    const originalChildRows = (await observer.query('SELECT * FROM fk_switch_child ORDER BY id'))[0];
+    await applyStructure.click();
+    await expect(comparison.getByText('目标数据未通过外键检查，服务器已拒绝第一条 ALTER，原外键定义保留。', { exact: true })).toBeVisible();
+    expect((await observer.query('SHOW CREATE TABLE fk_switch_child'))[0]).toEqual(originalForeignKey);
+    expect((await observer.query('SELECT * FROM fk_switch_child ORDER BY id'))[0]).toEqual(originalChildRows);
+    await observer.query('INSERT INTO fk_switch_parent VALUES (7,2)');
+    await observer.query('ALTER TABLE fk_switch_parent DROP PRIMARY KEY');
+
+    await comparison.getByRole('button', { name: batchText.open, exact: true }).click();
+    await readCatalogues();
+    await filter.fill('fk_switch_');
+    await batch.getByRole('button', { name: batchText.pairSame, exact: true }).click();
+    for (const [table, labels] of [
+      ['fk_switch_child', ['外键 fk_switch_ref', '字段 stage_flag']],
+      ['fk_switch_parent', ['主键 / 索引 PRIMARY']],
+    ] as const) {
+      await batch.getByRole('row').filter({ hasText: table }).getByRole('button', { name: batchText.inspect, exact: true }).click();
+      await compare.click();
+      for (const label of labels) await comparison.getByRole('checkbox', { name: '选择 ' + label, exact: true }).check();
+      await preview.click();
+      await comparison.getByRole('button', { name: batchText.stage, exact: true }).click();
+    }
+    await expect(batch.getByText(structure.syncReplaceForeignKeyRisk, { exact: true })).toBeVisible();
+    await confirmBatch();
+    await expect(batch.getByText(batchText.dependency('fk_switch_parent', 'fk_switch_child', 'fk_switch_ref'), { exact: true })).toBeVisible();
+    await applyBatch.click();
+    await expect(batchReceipt).toContainText(batchText.batchDone);
+    await expect(batchReceipt).toContainText(`${database}.fk_switch_child · ${batchText.verified}`);
+    expect((await observer.query('SELECT id,legacy,region,code,stage_flag FROM fk_switch_child ORDER BY id'))[0]).toEqual([
+      { id: 1, legacy: 10, region: 7, code: 1, stage_flag: 7 },
+      { id: 2, legacy: 20, region: 7, code: 2, stage_flag: 7 },
+      { id: 3, legacy: null, region: 7, code: null, stage_flag: 7 },
+    ]);
+    expect((await observer.query("SELECT CONSTRAINT_NAME AS name, REFERENCED_TABLE_NAME AS parent FROM information_schema.REFERENTIAL_CONSTRAINTS " +
+      "WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME='fk_switch_child'"))[0]).toEqual([{ name: 'fk_switch_ref', parent: 'fk_switch_parent' }]);
+    await expect(observer.query('INSERT INTO fk_switch_child(id,region,code) VALUES (4,7,4)')).rejects.toHaveProperty('errno', 1452);
+    await observer.query('UPDATE fk_switch_parent SET code=10 WHERE region=7 AND code=1');
+    await observer.query('DELETE FROM fk_switch_parent WHERE region=7 AND code=2');
+    expect((await observer.query('SELECT id,region,code FROM fk_switch_child ORDER BY id'))[0]).toEqual([
+      { id: 1, region: 7, code: 10 }, { id: 2, region: null, code: null }, { id: 3, region: 7, code: null },
+    ]);
+    await batchReceipt.screenshot({ path: info.outputPath('同名外键同步回执.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {

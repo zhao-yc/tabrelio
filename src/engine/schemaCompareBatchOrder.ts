@@ -5,6 +5,7 @@ import { structureDocumentOf } from './structureDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { schemaCompareFinalIndexes } from './schemaCompareIndexes';
+import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
 
 interface Entry {
   source: SchemaComparisonSnapshot;
@@ -26,7 +27,7 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
     readTableIndexDefinition(structureDocumentOf(source)).indexes, preview.statements));
 
   for (const [index, { source, target, preview }] of entries.entries()) {
-    const additions = preview.statements.filter(item => item.category === 'foreignKeys' && !item.destructive);
+    const additions = preview.statements.filter(addsSchemaForeignKey);
     if (!additions.length) continue;
     const keys = readTableForeignKeyDefinition(structureDocumentOf(source), source.target.database, source.serverVersion).foreignKeys;
     for (const { name } of additions) {

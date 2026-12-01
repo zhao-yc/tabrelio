@@ -11,13 +11,14 @@ import { assertSchemaCapacityIndexes } from './schemaCompareCapacity';
 import { comparisonRowKey } from './schemaCompareNamespace';
 import { assertSchemaIndexAndColumnDependencies } from './schemaCompareIndexes';
 import { assertSchemaColumnDropTriggers, isSchemaColumnDrop } from './schemaCompareColumnDrops';
+import { addsSchemaForeignKey, assertSchemaForeignKeySwaps, schemaForeignKeyFinalSql, schemaForeignKeyLockTables } from './schemaCompareForeignKeys';
 import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { readTableCommentBudget } from './tableCommentRead';
 import { validateTableComment } from '../shared/tableComment';
 import { schemaTableCommentValue, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { assertSchemaCheckPlans, readSchemaChecks } from './schemaCompareChecks';
 
-/** 仅用引擎已生成的变更，合并成一条 InnoDB 原子 ALTER；新增外键须经过目标库名称目录核验。 */
+/** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
   if (!preview.statements.length || preview.blocked.length || !target.namespace || !/^(?:8\.[04]\.|10\.11\.|11\.4\.)/.test(target.serverVersion)) return;
   const document = structureDocumentOf(target);
@@ -44,6 +45,10 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       if (row?.status !== 'changed' || !row.source || statement.sql !== prefix + drop + ',\n  ADD ' + row.source.rawSql.trim() + ';') return;
       return statement.sql.slice(prefix.length, -1);
     }
+    if (statement.foreignKeyReplacement) {
+      if (statement.category !== 'foreignKeys' || !statement.destructive || row?.status !== 'changed') return;
+      return statement.sql.slice(prefix.length, -1);
+    }
     if (statement.destructive) {
       const object = isSchemaColumnDrop(statement) ? 'COLUMN' : statement.category === 'foreignKeys' ? 'FOREIGN KEY' : undefined;
       const clause = `DROP ${object} ${identifier(statement.name)}`;
@@ -65,7 +70,9 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
   });
   const options = schemaCompareAlterOptions(target, preview.statements);
   if (!options || clauses.some(clause => !clause)) return;
-  return prefix + [...clauses, ...options].join(',\n  ') + ';';
+  const first = prefix + [...clauses, ...options].join(',\n  ') + ';';
+  const finalSql = schemaForeignKeyFinalSql(prefix, preview.statements);
+  return finalSql ? first + '\n' + finalSql : first;
 }
 
 /** 使用执行连接复核完整定义和名称目录，所有检查完成前不能提交 ALTER。 */
@@ -86,8 +93,10 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   if (droppedColumns.size) await assertSchemaColumnDropTriggers(context, current);
   await assertSchemaCapacityIndexes(context, source, current, preview);
   await assertSchemaCheckPlans(context, source, current, preview);
-  const addedKeys = preview.statements.filter(statement => statement.category === 'foreignKeys' && !statement.destructive).map(statement => statement.name);
+  const addedKeys = preview.statements.filter(addsSchemaForeignKey).map(statement => statement.foreignKeyReplacement?.temporaryName ?? statement.name);
   if (addedKeys.length) {
+    if (new Set(addedKeys.map(name => name.toLowerCase())).size !== addedKeys.length)
+      throw Error('同批要创建的外键名称冲突，未发送结构同步');
     const availability = await readSchemaForeignKeyAvailability(context, target.target.database, addedKeys);
     if (addedKeys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送结构同步');
   }
@@ -112,22 +121,28 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
 export async function applySchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
-  if (!preview.statements.some(isSchemaColumnDrop)) return executeSchemaSynchronization(context, source, target, preview, sql, submitting, check);
-  // 防止目录复核后有其它会话新增索引、约束或替换同名表，否则 DROP COLUMN 可能隐式移除未选依赖。
-  await structureTaskQuery(context, 'LOCK TABLES ' + qualified(target.target.database, target.target.table) + ' WRITE');
+  const table = qualified(target.target.database, target.target.table);
+  const finalSql = schemaForeignKeyFinalSql('ALTER TABLE ' + table + ' ', preview.statements);
+  if (!finalSql && !preview.statements.some(isSchemaColumnDrop))
+    return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
+  if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
+  const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
+  // 删列锁定目标以免隐式改变新添依赖；同名替换另锁定参与检查的父表。
+  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql ? schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
-    return await executeSchemaSynchronization(context, source, target, preview, sql, submitting, check);
+    return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check);
   } finally {
     await structureTaskQuery(context, 'UNLOCK TABLES');
   }
 }
 
 async function executeSchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
-  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
+  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, finalSql: string | undefined,
+  submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
   await checkSchemaSynchronizationTarget(context, source, target, preview);
   const changesTableComment = preview.statements.some(statement => statement.category === 'tableOptions');
   const changesChecks = preview.statements.some(statement => statement.checkChange);
-  const keepDataChecks = changesTableComment || preview.statements.some(schemaCompareNeedsCheckedCopy);
+  const keepDataChecks = !!finalSql || changesTableComment || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
     const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
@@ -136,7 +151,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     if (rows.length !== 1 || typeof rows[0].sqlMode !== 'string' || !sameTableColumnAutoIncrementMode(rows[0].sqlMode, mode))
       throw Error('未能确认本批变更所需的严格 SQL 模式，未发送 ALTER');
   }
-  if (keepDataChecks || preview.statements.some(statement => statement.category === 'foreignKeys' && !statement.destructive)) {
+  if (keepDataChecks || preview.statements.some(addsSchemaForeignKey)) {
     // 只调整独立执行连接，确保服务器检查父键和目标表已有记录。
     await structureTaskQuery(context, keepDataChecks ? 'SET SESSION foreign_key_checks = 1, unique_checks = 1' : 'SET SESSION foreign_key_checks = 1');
     if (keepDataChecks) {
@@ -158,13 +173,27 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const checkViolation = changesChecks && (target.context.dialect === 'mysql' ?
       server?.errno === 3819 && server.sqlState === 'HY000' : server?.errno === 4025 && server.sqlState === '23000');
     const duplicateKey = changesExistingIndex && server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
-    if (!checkViolation && !duplicateKey) throw error;
+    const orphan = finalSql && server?.errno === 1452 && server.sqlState === '23000';
+    if (!checkViolation && !duplicateKey && !orphan) throw error;
     // 确认是原子 ALTER 的服务器拒绝回包。驱动原文可能包含重复键值，不进入回执。
     return { status: 'rejected', target: { ...target.target }, changed: 0, warningCount: null,
-      message: checkViolation ? '目标数据不满足检查约束，服务器已拒绝整条 ALTER。' : '目标数据有重复的键值，服务器已拒绝整条 ALTER。' };
+      message: checkViolation ? '目标数据不满足检查约束，服务器已拒绝整条 ALTER。' : orphan ?
+        '目标数据未通过外键检查，服务器已拒绝第一条 ALTER，原外键定义保留。' : '目标数据有重复的键值，服务器已拒绝整条 ALTER。' };
   }
-  const warningCount = Number.isSafeInteger(rows?.warningStatus) ? rows.warningStatus : null;
-  const result: SchemaCompareApplyResult = { status: 'unverified', target: { ...target.target }, changed: 0, warningCount };
+  const result: SchemaCompareApplyResult = { status: 'unverified', target: { ...target.target }, changed: 0,
+    warningCount: Number.isSafeInteger(rows?.warningStatus) ? rows.warningStatus : null };
+  if (finalSql) {
+    try {
+      if (result.warningCount !== 0) throw Error('第一条 ALTER 有警告');
+      await assertSchemaForeignKeySwaps(context, source, target, preview.statements);
+      const restored = await structureTaskQuery<ResultSetHeader>(context, finalSql, submitting);
+      result.warningCount = Number.isSafeInteger(restored.rows?.warningStatus) ? restored.rows.warningStatus : null;
+    } catch {
+      const names = preview.statements.flatMap(statement => statement.foreignKeyReplacement ? [statement.foreignKeyReplacement.temporaryName] : []);
+      result.message = '第一条 ALTER 已返回，恢复外键原名未获确认。请重新比较实际定义，并核对临时外键 ' + names.map(identifier).join('、') + '。';
+      return result;
+    }
+  }
   try {
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target), report = compareSchemaSnapshots(source, after);
@@ -186,7 +215,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (statement.category === 'tableOptions') return commentVerified;
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
-      if (isSchemaColumnDrop(statement) || statement.category === 'foreignKeys' && statement.destructive ||
+      if (isSchemaColumnDrop(statement) || statement.category === 'foreignKeys' && statement.destructive && !statement.foreignKeyReplacement ||
           statement.indexChange === 'drop' || statement.checkChange === 'drop')
         return !row && report.comparable;
       if (row?.status === 'same') return true;
@@ -197,7 +226,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = movedColumns || changesExistingIndex || changesTableComment || changesChecks ||
+    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesChecks ||
       preview.statements.some(isSchemaColumnDrop);
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
@@ -209,7 +238,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
           row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position';
       });
     }
-    if (warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity &&
+    if (result.warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity &&
         orderVerified && keptDefinitions && commentVerified) result.status = 'verified';
   } catch { /* DDL 已返回，回读失败须保留需核对状态。 */ }
   return result;

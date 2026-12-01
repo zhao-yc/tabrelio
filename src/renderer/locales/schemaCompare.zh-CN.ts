@@ -10,6 +10,7 @@ export const schemaCompareZh = {
   columnOrder: '同步后的目标字段顺序',
   sync: '执行结构同步', syncSql: '即将执行的 ALTER', syncTarget: '输入目标库名.表名', syncRisk: '确认对目标表执行 ALTER，期间可能锁表或重建表',
   syncDropForeignKeyRisk: '本次 ALTER 将移除目标表中选定的外键，解除对应的引用完整性约束。',
+  syncReplaceForeignKeyRisk: '同名外键先校验存量数据并切换约束，再恢复原名。中途退出时，临时外键及第一条 ALTER 的其他变更可能已生效。',
   syncDropColumnRisk: '本次 ALTER 会永久删除目标表中所选字段及其存量值。请核对目标表、字段和表外引用。',
   syncIndexChangeRisk: '本次 ALTER 将重建或移除所选索引，可能改变唯一性约束。',
   syncCheckChangeRisk: '本次 ALTER 将修改检查约束。服务器会校验新启用的约束，删除、停用或替换可改变数据保护规则。',

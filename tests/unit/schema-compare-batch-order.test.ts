@@ -34,6 +34,15 @@ describe('批量结构同步外键依赖', () => {
     expect(orderSchemaCompareBatch([child, parent])).toEqual({ order: [0, 1], dependencies: [] });
   });
 
+  it('同名外键改指向时按新父键编排', () => {
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex, foreign('fk_child', 'old_parent')], [['foreignKeys', 'fk_child']]);
+    Object.assign(child.preview.statements[0], { destructive: true, foreignKeyReplacement: { temporaryName: 'temporary', finalClause: '测试' } });
+    const parent = entry('parent', [unique], [], [['indexes', 'uq']]);
+    expect(orderSchemaCompareBatch([child, parent])).toEqual({
+      order: [1, 0], dependencies: [{ table: 'child', parentTable: 'parent', foreignKey: 'fk_child' }],
+    });
+  });
+
   it('父表批次移除当前唯一支持索引时阻止新增依赖该键的外键', () => {
     const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
     const parent = entry('parent', [], [unique], [['indexes', 'uq']]);

@@ -28,7 +28,17 @@ export interface SchemaCompareDialogProps {
 }
 export interface SchemaCompareSides { source: SchemaCompareTarget; target: SchemaCompareTarget; }
 export interface SchemaCompareStagedPlan {
-  snapshotId: string; previewId: string; target: SchemaCompareTarget; sql: string; expiresAt: string; destructive: boolean;
+  snapshotId: string; previewId: string; target: SchemaCompareTarget; sql: string; expiresAt: string; warnings: string[];
+}
+/** 单表和批量确认显示对应的风险，暂存后也保留本表的具体提示。 */
+function synchronizationWarnings(statements: SchemaComparePreview['statements']): string[] {
+  const warnings: string[] = [];
+  if (statements.some(item => item.category === 'foreignKeys' && item.destructive && !item.foreignKeyReplacement)) warnings.push(text.syncDropForeignKeyRisk);
+  if (statements.some(item => item.foreignKeyReplacement)) warnings.push(text.syncReplaceForeignKeyRisk);
+  if (statements.some(item => item.category === 'columns' && item.destructive)) warnings.push(text.syncDropColumnRisk);
+  if (statements.some(item => item.indexChange)) warnings.push(text.syncIndexChangeRisk);
+  if (statements.some(item => item.checkChange)) warnings.push(text.syncCheckChangeRisk);
+  return warnings;
 }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
 interface AcceptedSelection { report: SchemaCompareResult; ids: string[]; revision: number; }
@@ -161,7 +171,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         draft.selection.report !== report || snapshot.current !== report.snapshotId || selectionBlocked.current ||
         !alive.current || currentEpoch.current !== epoch || closeRequested.current) return;
     if (!onStage({ snapshotId: report.snapshotId, previewId: plan.previewId, target: draft.value.target, sql: plan.sql,
-        expiresAt: draft.value.expiresAt, destructive: draft.value.statements.some(statement => statement.destructive) })) return;
+        expiresAt: draft.value.expiresAt, warnings: synchronizationWarnings(draft.value.statements) })) return;
     snapshot.current = null;
     acceptedSelection.current = null; acceptedPreview.current = null;
     closeRequested.current = true;
@@ -199,10 +209,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         {preview.blocked.length > 0 && <div><strong>{text.blocked}</strong><ul>{preview.blocked.map(item => <li key={JSON.stringify([item.category, item.name])}>{text.categories[item.category]} {JSON.stringify(item.name)}：{item.reasons.join('；')}</li>)}</ul></div>}{saved && <p role="status">{text.saved}</p>}</section>}
       {preview?.synchronization && services.apply && <fieldset disabled={closing || previewBusy} className="schema-compare-preview">
         <legend>{text.sync}</legend><Field label={text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
-        {preview.statements.some(statement => statement.category === 'foreignKeys' && statement.destructive) && <p className="warning-text">{text.syncDropForeignKeyRisk}</p>}
-        {preview.statements.some(statement => statement.category === 'columns' && statement.destructive) && <p className="warning-text">{text.syncDropColumnRisk}</p>}
-        {preview.statements.some(statement => statement.indexChange) && <p className="warning-text">{text.syncIndexChangeRisk}</p>}
-        {preview.statements.some(statement => statement.checkChange) && <p className="warning-text">{text.syncCheckChangeRisk}</p>}
+        {synchronizationWarnings(preview.statements).map(warning => <p key={warning} className="warning-text">{warning}</p>)}
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>
         <label><input type="checkbox" aria-label={text.syncRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.syncRisk}</label>
         <button onClick={synchronize} disabled={!acknowledge || confirmation !== preview.target.database + '.' + preview.target.table}>{text.sync}</button>
