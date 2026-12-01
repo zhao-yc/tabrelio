@@ -497,6 +497,7 @@ export interface CommandMap {
   'postgres.backup.database': { input: import('./postgresDatabaseBackup').PostgresDatabaseBackupInput; output: import('./postgresDatabaseBackup').PostgresDatabaseBackupResult };
   'mysql.backup.chooseTool': { input: Record<string, never>; output: FileChoice | null };
   'mysql.dataTransfer.preview': { input: import('./mysqlDataTransfer').MysqlDataTransferPreviewInput; output: import('./mysqlDataTransfer').MysqlDataTransferPreview };
+  'mysql.dataTransfer.fields': { input: import('./mysqlDataTransfer').MysqlDataTransferEndpoint & { table: string; taskId: string }; output: TableInfo };
   'mysql.dataTransfer.apply': { input: import('./mysqlDataTransfer').MysqlDataTransferApplyInput; output: import('./mysqlDataTransfer').MysqlDataTransferResult };
   'mysql.dataTransfer.release': { input: { previewId: string }; output: void };
   'mysql.backup.tables': { input: import('./mysqlDatabaseBackup').MysqlBackupTablesInput; output: string[] };

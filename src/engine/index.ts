@@ -766,15 +766,19 @@ export class Engine {
         if (input.profile) this.copySourceProfile(input);
         return this.withIndependentTask(input.connectionId, input.taskId, (managed, control) => readRoutineInvocationMetadata({ managed, ...control }, input as RoutineInvocationInput), undefined, routineInvocationZh.reading, true);
       }
+      case 'mysql.dataTransfer.fields':
       case 'metadata.table': {
         // 方案应用由Main补充已验证配置，直接进入原独立元数据租约；不另开无法取消的连接。
+        const transfer = command === 'mysql.dataTransfer.fields';
+        if (transfer && (!input.taskId || input.profile?.dialect !== 'mysql' && input.profile?.dialect !== 'mariadb'))
+          throw Error('传输字段目录须使用可信连接和独立任务');
         if(input.profile)this.copySourceProfile(input);
         return input.taskId ? this.withIndependentTask(input.connectionId, input.taskId, async (connection, control) => {
         // 独立预览元数据也等待实际目录查询终态和连接关闭；KILL ACK 不能替代资源收尾。
         const ended = control.commandStarted();
         try { return await metadata.tableInfo(connection, input.database, input.table); }
         finally { ended(); }
-      }, undefined, '读取表格元数据', true) : this.withConnection(input.connectionId, connection => metadata.tableInfo(connection, input.database, input.table));
+      }, undefined, '读取表格元数据', transfer ? 'no-default-database' : true) : this.withConnection(input.connectionId, connection => metadata.tableInfo(connection, input.database, input.table));
       }
       case 'metadata.ddl': return this.withConnection(input.connectionId, connection => metadata.objectDdl(connection, input.database, input.name, input.kind));
       case 'metadata.schemaScript': {

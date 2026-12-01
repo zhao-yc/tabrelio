@@ -1,7 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
-  type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferSourceFilter, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
+  type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferRowFilter, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
 import { assertTableStructureExportable, readControlledTimestampDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
@@ -408,18 +408,18 @@ function transferJsonExpression(field: string, expression: string, dialect: Tran
     ") THEN '!JSON' ELSE " + expression + ' END';
 }
 
-/** 先按完整源目录编译条件。追加和替换可按未映射字段筛选，值沿用表页的精确数值和文本规则。 */
-export function transferSourceWhere(table: TransferTable, condition: MysqlDataTransferSourceFilter): string {
+/** 按当前端点的完整列目录编译。条件允许使用未投影字段，值沿用表页的精确比较规则。 */
+export function transferRowsWhere(table: TransferTable, condition: MysqlDataTransferRowFilter): string {
   const { where } = buildTableFilterSql(table, condition.filters, condition.filterMode, undefined, tableReadTextLiteral);
-  if (!where) throw Error('源表「' + table.name + '」未启用任何筛选条件');
+  if (!where) throw Error('表「' + table.name + '」未启用任何筛选条件');
   return ' WHERE ' + where;
 }
 
-/** 在同一快照预核单行上限，再逐行消费。源筛选同时作用于统计及读流，目标回读仍核对全部应有记录。 */
+/** 在同一快照预核单行上限，再逐行消费。条件同时作用于统计及读流。 */
 export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable,
   remaining: { rows: number; bytes: number }, digestKey: Buffer,
-  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update'; sourceWhere?: string } = {}): Promise<TransferRows> {
-  const from = qualified(endpoint.database, table.name), scope = from + (options.sourceWhere ?? '');
+  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update'; where?: string } = {}): Promise<TransferRows> {
+  const from = qualified(endpoint.database, table.name), scope = from + (options.where ?? '');
   const floating = table.columns.map(column => floatingType(column.typeName));
   const length = table.columns.map(({ expression }, i) => floating[i]
     ? 'IF(' + expression + ' IS NULL, 0, ' + floatingBytes * 2 + ') + 8'
@@ -428,8 +428,8 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
   const lock = options.lock === 'update' ? ' FOR UPDATE' : options.lock === 'share' ? table.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE' : '';
   const [size] = (await structureTaskQuery<Row[]>(context, 'SELECT COUNT(*) AS records, COALESCE(SUM(' + length + '),0) AS bytes, ' +
     'COALESCE(MAX(' + length + '),0) AS largest FROM ' + scope + lock)).rows;
-  if (options.sourceWhere && (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows.length)
-    throw Error('源表「' + table.name + '」的筛选统计返回警告，请核对条件值');
+  if (options.where && (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows.length)
+    throw Error('表「' + table.name + '」的筛选统计返回警告，请核对条件值');
   const records = Number(size?.records), bytes = Number(size?.bytes), largest = Number(size?.largest);
   if (![records, bytes, largest].every(value => Number.isSafeInteger(value) && value >= 0) ||
       records > remaining.rows || bytes > remaining.bytes || largest > limits.rowBytes)

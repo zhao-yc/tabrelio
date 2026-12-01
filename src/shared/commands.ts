@@ -88,7 +88,7 @@ export const publicCommands: Record<Command, true> = {
   'postgres.backup.chooseDumpTool': true, 'postgres.backup.chooseDatabaseFile': true, 'postgres.backup.database': true,
   'mysql.backup.chooseTool': true, 'mysql.backup.chooseFile': true, 'mysql.backup.database': true,
   'mysql.backup.tables': true,
-  'mysql.dataTransfer.preview': true, 'mysql.dataTransfer.apply': true, 'mysql.dataTransfer.release': true,
+  'mysql.dataTransfer.fields': true, 'mysql.dataTransfer.preview': true, 'mysql.dataTransfer.apply': true, 'mysql.dataTransfer.release': true,
   'mysql.sqlFile.choose': true, 'mysql.sqlFile.execute': true,
   'mysql.sqlFile.inspect': true, 'mysql.sqlFile.cancelInspection': true,
   'postgres.sqlFile.choose': true, 'postgres.sqlFile.execute': true, 'postgres.sqlFile.target': true,

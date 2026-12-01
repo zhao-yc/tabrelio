@@ -1,4 +1,4 @@
-import { mysqlDataTransferApplySchema, mysqlDataTransferPreviewSchema, mysqlDataTransferReleaseSchema } from './mysqlDataTransfer';
+import { mysqlDataTransferApplySchema, mysqlDataTransferFieldsSchema, mysqlDataTransferPreviewSchema, mysqlDataTransferReleaseSchema } from './mysqlDataTransfer';
 import { sidebarViewSchema } from './sidebarView';
 import { objectInformationWidthSchema } from './objectInformationLayout';
 import { mysqlJoinPreviewSchema } from './mysqlJoinPreview';
@@ -426,6 +426,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.backup.chooseTool': z.object({}).strict(), 'mysql.backup.chooseFile': mysqlDatabaseBackupChooseSchema,
   'mysql.backup.database': mysqlDatabaseBackupExecuteSchema,
   'mysql.dataTransfer.preview': mysqlDataTransferPreviewSchema,
+  'mysql.dataTransfer.fields': mysqlDataTransferFieldsSchema,
   'mysql.dataTransfer.apply': mysqlDataTransferApplySchema,
   'mysql.dataTransfer.release': mysqlDataTransferReleaseSchema,
   'mysql.backup.tables': mysqlBackupTablesSchema,

@@ -37,7 +37,7 @@ export class MysqlDataTransferStaging {
       });
       batch = []; batchBytes = 0;
     };
-    const summary = await readTransferRows(context, endpoint, table, budget, this.digestKey, { sourceWhere, async accept(row, bytes) {
+    const summary = await readTransferRows(context, endpoint, table, budget, this.digestKey, { where: sourceWhere, async accept(row, bytes) {
       if (batch.length >= chunkRows || batchBytes + bytes > chunkBytes) await flush();
       batch.push(row); batchBytes += bytes;
     } });

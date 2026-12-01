@@ -1,0 +1,134 @@
+import mysql from 'mysql2/promise';
+import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { mysqlDataTransferTitle, type MysqlDataTransferPreviewInput } from '../../src/shared/mysqlDataTransfer';
+import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
+import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
+const dialect = process.env.DBARK_TRANSFER_DIALECT;
+test.skip(!dialect, '需要两套独占回环数据库');
+
+test('按目标范围替换数据，保留未命中记录并校验其外键', async ({}, info) => {
+  test.setTimeout(115000);
+  const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(sourceDb) || targetDb !== sourceDb + '_copy' ||
+      !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+    throw Error('本例只允许两套独占回环数据库');
+  const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDb, database, password,
+    charset: 'utf8mb4_bin' });
+  const source = await connect(ports[0], sourceDb);
+  let target: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    target = await connect(ports[1], targetDb);
+    await source.query('CREATE TABLE incoming_orders (id INT PRIMARY KEY, site INT, payload LONGBLOB) ENGINE=InnoDB');
+    await source.query("INSERT INTO incoming_orders VALUES (1,1,X'1001'),(2,2,X'2002')");
+    await target.query('CREATE TABLE live_orders (id INT PRIMARY KEY, tenant INT, payload LONGBLOB) ENGINE=InnoDB');
+    await target.query("INSERT INTO live_orders VALUES (10,1,X'1A'),(11,1,X'1B'),(20,2,REPEAT('x',600000)),(30,NULL,X'3A')");
+    const profile = (port: number, database: string, name: string): NetworkConnectionProfile => ({ id: '', dialect, name, group: '',
+      color: '#123456', host: '127.0.0.1', port, database, user: sourceDb, password, rememberPassword: false });
+    const ids = await page.evaluate(async profiles => {
+      const result: string[] = [];
+      for (const item of profiles) result.push((await window.dbark.invoke('connections.save', item)).id);
+      return result;
+    }, [profile(ports[0], sourceDb, '范围替换来源'), profile(ports[1], targetDb, '范围替换目标')]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
+    await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
+    await dialog.getByRole('button', { name: transfer.load, exact: true }).click();
+    await dialog.getByRole('checkbox', { name: 'incoming_orders', exact: true }).check();
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('replaceRange');
+    await dialog.getByLabel(transfer.targetTable, { exact: true }).fill('live_orders');
+    await dialog.getByRole('button', { name: transfer.loadFields, exact: true }).click();
+    const siteMapping = dialog.getByRole('combobox', { name: transfer.mappingTarget('site'), exact: true });
+    await expect.poll(async () => await siteMapping.isVisible() ? '已读取' : (await dialog.getByRole('alert').allTextContents()).join('；')).toBe('已读取');
+    await siteMapping.selectOption('tenant');
+    await dialog.getByRole('button', { name: transfer.saveMapping, exact: true }).click();
+    await expect(dialog.getByText(transfer.mappingSaved, { exact: true })).toBeVisible();
+    const review = dialog.getByRole('button', { name: transfer.preview, exact: true });
+    const apply = dialog.getByRole('button', { name: transfer.apply, exact: true });
+    await review.click();
+    await expect(dialog.getByRole('alert')).toContainText('每个配对必须有一组目标条件');
+    await expect(apply).toBeDisabled();
+
+    const addFilter = async (title: string, load: string, column: string) => {
+      const section = dialog.locator('details').filter({ has: page.getByText(title, { exact: true }) });
+      await section.locator('summary').click();
+      await section.getByRole('button', { name: load, exact: true }).click();
+      await section.getByLabel(zh.table.text009, { exact: true }).selectOption(column);
+      await section.getByLabel(zh.table.filterOperatorLabel, { exact: true }).selectOption('=');
+      await section.getByLabel(zh.table.text011, { exact: true }).fill('1');
+      await section.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    };
+    await addFilter(transfer.targetFilters, transfer.readTargetFilterFields, 'tenant');
+    const caption = transfer.tablePair('incoming_orders', 'live_orders');
+    const ready = async (rows: number) => {
+      await review.click();
+      await expect(dialog.getByText(transfer.replaceRangeCount(caption, 2, rows), { exact: false })).toBeVisible();
+      await dialog.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+      await dialog.getByRole('checkbox', { name: transfer.replaceRangeAcknowledge, exact: true }).check();
+    };
+    const baseline = await target.query('SELECT id,tenant,SHA2(payload,256) AS content FROM live_orders ORDER BY id');
+    await ready(2);
+    await dialog.getByText(transfer.replaceSql, { exact: true }).click();
+    expect(await dialog.locator('pre:visible').innerText()).toContain('DELETE FROM `' + targetDb + '`.`live_orders` WHERE ((`tenant` =');
+    await apply.click();
+    // 未筛选的来源有一行落在目标范围外。全批回滚，旧匹配行和未匹配行的原值都能读回。
+    await expect(dialog.getByRole('status').filter({ hasText: '整批替换已回滚' })).toContainText('核对写入记录均命中目标条件');
+    expect((await target.query('SELECT id,tenant,SHA2(payload,256) AS content FROM live_orders ORDER BY id'))[0]).toEqual(baseline[0]);
+
+    await addFilter(transfer.sourceFilters, transfer.readFilterFields, 'site');
+    await ready(1);
+    await target.query("UPDATE live_orders SET payload=X'2A' WHERE id=10");
+    await apply.click();
+    await expect(dialog.getByRole('alert')).toContainText('目标原有数据已变化');
+    expect((await target.query('SELECT HEX(payload) AS payload FROM live_orders WHERE id=10'))[0]).toEqual([{ payload: '2A' }]);
+    await ready(1);
+    await target.query("INSERT INTO live_orders VALUES (21,2,X'21')");
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: transfer.completed })).toContainText(transfer.replacedRows(2));
+    expect((await target.query('SELECT id,tenant,OCTET_LENGTH(payload) AS bytes FROM live_orders ORDER BY id'))[0]).toEqual([
+      { id: 1, tenant: 1, bytes: 2 }, { id: 20, tenant: 2, bytes: 600000 }, { id: 21, tenant: 2, bytes: 1 }, { id: 30, tenant: null, bytes: 1 },
+    ]);
+    expect((await target.query('SELECT id,tenant,SHA2(payload,256) AS content FROM live_orders WHERE id IN (20,30) ORDER BY id'))[0])
+      .toEqual((baseline[0] as { id: number }[]).filter(row => row.id === 20 || row.id === 30));
+    await dialog.getByRole('button', { name: transfer.close, exact: true }).click();
+
+    // 范围外子记录仍引用目标父表。禁止级联改变其值，并在提交前发现被筛选结果漏掉的父键。
+    for (const connection of [source, target]) {
+      await connection.query('CREATE TABLE range_parent (id INT PRIMARY KEY, tenant INT, note INT) ENGINE=InnoDB');
+      await connection.query('CREATE TABLE range_child (id INT PRIMARY KEY, tenant INT, parent_id INT, ' +
+        'CONSTRAINT fk_range_parent FOREIGN KEY(parent_id) REFERENCES range_parent(id) ON DELETE CASCADE) ENGINE=InnoDB');
+    }
+    await source.query('INSERT INTO range_parent VALUES (2,1,70)');
+    await target.query('INSERT INTO range_parent VALUES (1,1,10),(8,2,20)');
+    await target.query('INSERT INTO range_child VALUES (17,2,1)');
+    const config: Omit<MysqlDataTransferPreviewInput, 'taskId'> = { content: 'replaceRange', tables: ['range_child', 'range_parent'],
+      source: { connectionId: ids[0], database: sourceDb }, target: { connectionId: ids[1], database: targetDb },
+      targetFilters: ['range_child', 'range_parent'].map(table => ({ table, filterMode: 'all' as const, filters: [{ column: 'tenant', operator: '=' as const, value: '1' }] })) };
+    const runTransfer = () => page.evaluate(async input => {
+      const preview = await window.dbark.invoke('mysql.dataTransfer.preview', { ...input, taskId: crypto.randomUUID() });
+      try {
+        const result = await window.dbark.invoke('mysql.dataTransfer.apply', { taskId: crypto.randomUUID(), previewId: preview.previewId,
+          source: input.source, target: input.target, confirmation: input.target.database, acknowledge: true });
+        return { verifyKeys: preview.verifyForeignKeysBeforeCommit, status: result.status, message: result.message };
+      } finally { await window.dbark.invoke('mysql.dataTransfer.release', { previewId: preview.previewId }); }
+    }, config);
+    expect(await runTransfer()).toMatchObject({ verifyKeys: true, status: 'incomplete', message: expect.stringContaining('发现缺少父记录') });
+    expect((await target.query('SELECT * FROM range_parent ORDER BY id'))[0]).toEqual([{ id: 1, tenant: 1, note: 10 }, { id: 8, tenant: 2, note: 20 }]);
+    expect((await target.query('SELECT * FROM range_child'))[0]).toEqual([{ id: 17, tenant: 2, parent_id: 1 }]);
+    await source.query('UPDATE range_parent SET id=1');
+    expect(await runTransfer()).toMatchObject({ verifyKeys: true, status: 'completed' });
+    expect((await target.query('SELECT * FROM range_parent ORDER BY id'))[0]).toEqual([{ id: 1, tenant: 1, note: 70 }, { id: 8, tenant: 2, note: 20 }]);
+    expect((await target.query('SELECT * FROM range_child'))[0]).toEqual([{ id: 17, tenant: 2, parent_id: 1 }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await target?.end(); await source.end(); }
+});

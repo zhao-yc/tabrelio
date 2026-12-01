@@ -18,12 +18,14 @@ export async function assertTransferReplacementBoundary(context: StructureTaskCo
   if (outside) throw Error(`替换目标表 ${outside.parent.table} 被批次外的表 ${outside.child.database}.${outside.child.table} 引用`);
 }
 
-/** 预览读取快照，执行以当前读锁定和复核相同的内容及键范围。 */
+/** 预览读取快照，执行以当前读锁定和复核相同的内容及键范围。缺省范围沿用整表替换。 */
 export async function readReplacementTargetRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint,
-  definitions: readonly TransferTable[], key: Buffer, lock?: 'update'): Promise<TransferRows[]> {
+  definitions: readonly TransferTable[], key: Buffer, lock?: 'update', ranges?: readonly string[]): Promise<TransferRows[]> {
   const remaining = { rows: limits.rows as number, bytes: limits.bytes as number }, output: TransferRows[] = [];
-  for (const table of definitions) {
-    const rows = await readTransferRows(context, endpoint, table, remaining, key, { lock });
+  for (const [index, table] of definitions.entries()) {
+    const where = ranges?.[index];
+    if (ranges && !where) throw Error('目标表缺少已确认的替换范围');
+    const rows = await readTransferRows(context, endpoint, table, remaining, key, { lock, where });
     remaining.rows -= rows.records; remaining.bytes -= rows.bytes;
     output.push(rows);
   }
@@ -31,6 +33,6 @@ export async function readReplacementTargetRows(context: TransferContext, endpoi
 }
 
 /** 使用事务内 DELETE 而非会隐式提交的 TRUNCATE。 */
-export function transferDeleteSql(endpoint: MysqlDataTransferEndpoint, table: TransferTable): string {
-  return 'DELETE FROM ' + qualified(endpoint.database, table.name);
+export function transferDeleteSql(endpoint: MysqlDataTransferEndpoint, table: TransferTable, where?: string): string {
+  return 'DELETE FROM ' + qualified(endpoint.database, table.name) + (where ?? '');
 }

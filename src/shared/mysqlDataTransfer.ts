@@ -15,19 +15,20 @@ const fields = z.array(z.object({ source: fieldName, target: fieldName.nullable(
     return targets.length > 0 && new Set(targets).size === targets.length &&
       new Set(items.map(item => item.source.toLowerCase())).size === items.length;
   }, '字段映射须包含待写入字段且不能重复');
-const fieldMapping = z.object({ table: mysqlBackupTableName, fields }).strict();
-const sourceFilter = z.object({ table: mysqlBackupTableName, filterMode: z.enum(['all', 'any']),
+export const mysqlDataTransferFieldMappingSchema = z.object({ table: mysqlBackupTableName, fields }).strict();
+const rowFilter = z.object({ table: mysqlBackupTableName, filterMode: z.enum(['all', 'any']),
   filters: z.array(filterRuleSchema).min(1).max(FILTER_LIMITS.conditions) }).strict().superRefine(({ filters, filterMode }, context) => {
   try {
     validateFilterRules(filters, filterMode);
-    if (!filters.some(filter => filter.enabled !== false)) throw Error('源表至少需要启用一条筛选条件，或清空该表的筛选。');
-  } catch (reason) { context.addIssue({ code: 'custom', message: reason instanceof Error ? reason.message : '源表筛选条件无效。' }); }
+    if (!filters.some(filter => filter.enabled !== false)) throw Error('每个筛选范围至少需要启用一条条件。');
+  } catch (reason) { context.addIssue({ code: 'custom', message: reason instanceof Error ? reason.message : '筛选条件无效。' }); }
 });
 const tableNameMapping = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict();
 const tableReference = z.object({ database: mysqlBackupDatabase, table: mysqlBackupTableName }).strict();
 const parentMapping = z.object({ source: tableReference, target: tableReference }).strict();
-export type MysqlDataTransferFieldMapping = z.infer<typeof fieldMapping>;
-export type MysqlDataTransferSourceFilter = z.infer<typeof sourceFilter>;
+export type MysqlDataTransferFieldMapping = z.infer<typeof mysqlDataTransferFieldMappingSchema>;
+/** 两端筛选均按源表键索引。目标列按该源表当前配对的实际目标表解析。 */
+export type MysqlDataTransferRowFilter = z.infer<typeof rowFilter>;
 export type MysqlDataTransferTableName = z.infer<typeof tableNameMapping>;
 export type MysqlDataTransferTableReference = z.infer<typeof tableReference>;
 export type MysqlDataTransferParentMapping = z.infer<typeof parentMapping>;
@@ -35,20 +36,22 @@ export type MysqlDataTransferTriggerMapping = z.infer<typeof parentMapping>;
 export type MysqlDataTransferViewMapping = z.infer<typeof parentMapping>;
 export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransferTableReference): string => JSON.stringify([database, table]);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
+export const mysqlDataTransferFieldsSchema = mysqlDataTransferEndpointSchema.extend({ table: mysqlBackupTableName, taskId: z.uuid() });
 export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
   tables: z.array(mysqlBackupTableName).max(mysqlDataTransferLimits.tables),
   views: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).optional(),
-  content: z.enum(['schema', 'all', 'append', 'replace', 'syncViews']),
+  content: z.enum(['schema', 'all', 'append', 'replace', 'replaceRange', 'syncViews']),
   includeTriggers: z.literal(true).optional(),
-  mappings: z.array(fieldMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  mappings: z.array(mysqlDataTransferFieldMappingSchema).min(1).max(mysqlDataTransferLimits.tables).optional(),
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   parentMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   triggerMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   viewMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.viewDependencies).optional(),
-  sourceFilters: z.array(sourceFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  sourceFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  targetFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
 }).strict().refine(input => !input.mappings ||
-    (input.content === 'append' || input.content === 'replace') &&
+    (input.content === 'append' || input.content === 'replace' || input.content === 'replaceRange') &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
     input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表')
   .superRefine((input, context) => {
@@ -63,6 +66,13 @@ export const mysqlDataTransferConfigurationSchema = z.object({
         input.sourceFilters.some(item => !input.tables.includes(item.table)) ||
         new TextEncoder().encode(JSON.stringify(input.sourceFilters)).byteLength > mysqlDataTransferLimits.filterBytes))
       context.addIssue({ code: 'custom', path: ['sourceFilters'], message: '筛选须用于已选源表的数据传输，每表一组且合计不超过 256 KiB。' });
+    if (input.content === 'replaceRange') {
+      const conditions = new Set(input.targetFilters?.map(item => item.table));
+      if (!input.targetFilters || conditions.size !== input.targetFilters.length || conditions.size !== input.tables.length ||
+          input.tables.some(name => !conditions.has(name)) ||
+          new TextEncoder().encode(JSON.stringify(input.targetFilters)).byteLength > mysqlDataTransferLimits.filterBytes)
+        context.addIssue({ code: 'custom', path: ['targetFilters'], message: '每个配对必须有一组目标条件，合计不超过 256 KiB。' });
+    } else if (input.targetFilters) context.addIssue({ code: 'custom', path: ['targetFilters'], message: '目标条件仅用于按条件替换。' });
     if (input.includeTriggers && (!input.tables.length || input.content !== 'schema' && input.content !== 'all'))
       context.addIssue({ code: 'custom', path: ['includeTriggers'], message: '触发器只随新建表的结构传输。' });
     if (input.triggerMappings && (!input.includeTriggers ||

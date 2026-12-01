@@ -182,3 +182,21 @@ it('在方案中保存源表筛选原值，拒绝全停用条件或仅结构模�
     { ...request, sourceFilters: [{ ...condition, where: '1=1' }] },
   ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
 });
+
+it('条件替换方案按源表保存两端条件，每张目标表都须有独立的有效范围', () => {
+  const targetFilters = configuration.tables.map(table => ({ table, filterMode: 'all', filters: [{ column: '账期', operator: '=', value: '2026-12' }] }));
+  const scoped = { ...configuration, content: 'replaceRange', targetFilters,
+    tableNames: [{ source: '历史入库', target: '月末入库' }], sourceFilters: [{ table: '历史入库', filterMode: 'any', filters: [{ column: '月份', operator: '>=', value: '2026-12' }] }] };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: scoped } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(scoped);
+  const request = { ...scoped, taskId: 'test' };
+  for (const invalid of [
+    { ...request, content: 'replace' }, { ...request, targetFilters: undefined },
+    { ...request, targetFilters: [targetFilters[0]] }, { ...request, targetFilters: [targetFilters[0], targetFilters[0]] },
+    { ...request, targetFilters: [{ ...targetFilters[0], table: '月末入库' }, targetFilters[1]] },
+    { ...request, targetFilters: [{ ...targetFilters[0], filters: [{ ...targetFilters[0].filters[0], enabled: false }] }, targetFilters[1]] },
+  ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
+  const fields = { ...configuration.target, table: '月末入库', taskId: '7cae5fef-4266-430f-9e06-0eac6a0e73bf' };
+  expect(validateCommand('mysql.dataTransfer.fields', fields)).toEqual(fields);
+  expect(() => validateCommand('mysql.dataTransfer.fields', { ...fields, profile: target })).toThrow();
+});
