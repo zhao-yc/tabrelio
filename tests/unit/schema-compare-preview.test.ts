@@ -6,6 +6,10 @@ import { validateCommand } from '../../src/shared/validation';
 import { comparisonSnapshot as snapshot } from './schema-compare-fixtures';
 import { assertTableCheckExpression } from '../../src/engine/tableCheckDefinition';
 import { schemaCompareRowFormat } from '../../src/shared/schemaCompare';
+import { assertInnoDbIndexCapacity } from '../../src/engine/innodbIndexCapacity';
+import { readSchemaCompareIndexes } from '../../src/engine/schemaCompareIndexes';
+import { structureDocumentOf } from '../../src/engine/structureDefinition';
+import { editableColumnType } from '../../src/engine/tableColumnDefinition';
 
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
@@ -244,11 +248,35 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `value` ' + after + ',\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
   });
   it.each([
-    ['binary(8)', 'binary(20)'], ['double', 'decimal(17,2)'], ['varchar(40)', 'bigint'],
+    ["enum('新','a,b','')", "enum('','新','a,b','更多')"], ["set('读','写')", "set('写','审核','读')"],
+  ])('候选成员变化 %s → %s 使用锁定复制的 ALTER', (before, after) => {
+    const source = snapshot('`value` ' + after, 'source'), target = snapshot('`value` ' + before, 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    expect(result.statements[0]).toMatchObject({ columnMembers: true, name: 'value' });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `value` ' + after + ',\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it('SET 第 33 个成员增加到完整的八字节，组合键超过 3072 字节时拒绝', () => {
+    const verify = (count: number) => {
+      const members = Array.from({ length: count }, (_, index) => "'m" + index + "'").join(',');
+      const subject = snapshot('`payload` varbinary(3065), `flags` set(' + members + '), KEY `ix` (`payload`, `flags`)');
+      const document = structureDocumentOf(subject);
+      assertInnoDbIndexCapacity(readSchemaCompareIndexes(document).indexes, name => {
+        const column = document.columnsByName.get(name)!;
+        return { rawType: column.type.raw, charset: null, parsed: editableColumnType(column, subject.context) };
+      }, 16384, 'DYNAMIC', new Map(), '目标键长度上限');
+    };
+    expect(() => verify(32)).not.toThrow();
+    expect(() => verify(33)).toThrow('索引「ix」超过目标键长度上限');
+  });
+  it.each([
+    ['binary(8)', 'binary(20)'], ['double', 'decimal(17,2)'], ['varchar(40)', 'bigint'], ["enum('x','y')", "set('x','y')"],
+    ["set('','y')", "set('y','x')"], ["enum('x','x')", "enum('x','y')"],
   ])('拒绝从 %s 变为 %s', (before, after) => {
     const result = preview(snapshot('`value` ' + after), snapshot('`value` ' + before));
     expect(result.statements).toEqual([]);
-    expect(result.blocked[0].reasons).toContain('该类型变化无法使用受支持的字段容量或精确数值转换');
+    expect(result.blocked[0].reasons).toContain('该类型变化无法按字段容量、精确数值或同类候选值同步');
   });
   it('删除字段与所选索引重建及 CHECK 删除合并，生成最终字段顺序', () => {
     const source = snapshot('`id` int, `bonus` int DEFAULT 7, `keep` int, KEY `i` (`keep`)', 'source');

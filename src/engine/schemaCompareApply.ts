@@ -245,7 +245,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   try { ({ rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting)); }
   catch (error) {
     const server = error as { code?: string; errno?: number; sqlState?: string } | undefined;
-    const checkViolation = (changesChecks || changesGenerated || changesColumnCollation || changesStorage) && (target.context.dialect === 'mysql' ?
+    const checkViolation = (changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && (target.context.dialect === 'mysql' ?
       server?.errno === 3819 && server.sqlState === 'HY000' : server?.errno === 4025 && server.sqlState === '23000');
     const duplicateKey = (changesIndexes || changesGenerated || changesColumnCollation || changesStorage) &&
       server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';

@@ -15,8 +15,8 @@ type ExactNumericType = Extract<ColumnTypePatch, { kind: 'integer' | 'decimal' }
 const isExactNumericType = (type: ColumnTypePatch | undefined): type is ExactNumericType =>
   type?.kind === 'integer' || type?.kind === 'decimal';
 
-/** 仅同步同族变长字段与精确数值。数值种类或符号发生变化时使用锁内值域核对。 */
-export function schemaColumnCapacityChange(before: ColumnTypePatch | undefined, after: ColumnTypePatch | undefined): 'increase' | 'reduce' | 'convert' | undefined {
+/** 字段的类型差异须能用同族容量、精确数值或候选成员的规则完整核对。 */
+export function schemaColumnCapacityChange(before: ColumnTypePatch | undefined, after: ColumnTypePatch | undefined): 'increase' | 'reduce' | 'convert' | 'members' | undefined {
   if (before?.kind === 'string' && after?.kind === 'string' && before.type === after.type && ['VARCHAR', 'VARBINARY'].includes(before.type)) {
     if (after.length !== before.length) return after.length > before.length ? 'increase' : 'reduce';
   }
@@ -27,6 +27,12 @@ export function schemaColumnCapacityChange(before: ColumnTypePatch | undefined, 
     if (after.scale < before.scale || after.precision - after.scale < before.precision - before.scale) return 'reduce';
     if (after.precision > before.precision) return 'increase';
   }
+  if (before?.kind === 'enumeration' && after?.kind === 'enumeration' && before.type === after.type) {
+    const types = [before, after];
+    if (types.some(({ values, type }) => new Set(values).size !== values.length ||
+        type === 'SET' && (values.length > 64 || values.some(value => !value || value.includes(','))))) return;
+    if (before.values.length !== after.values.length || before.values.some((value, index) => value !== after.values[index])) return 'members';
+  }
 }
 
 /** 类型容量参与生成表达式求值。同批没有明确选中重算的存量生成列必须保留原语义。 */
@@ -35,10 +41,10 @@ export function schemaCapacityValueBlocks(target: SchemaComparisonSnapshot, stat
   if (!conversions.length) return [];
   const changed = new Set(statements.filter(statement => statement.category === 'columns' && (statement.generatedColumn || statement.destructive))
     .map(statement => statement.name.toLowerCase()));
-  return conversions.flatMap(({ name, numericConversion }) => {
+  return conversions.flatMap(({ name, numericConversion, columnMembers }) => {
     const key = name.toLowerCase();
     const dependent = [...schemaGeneratedDependents(target, new Set([key]))].find(column => column !== key && !changed.has(column));
-    const change = numericConversion ? '数值类型转换' : '字段缩容';
+    const change = columnMembers ? '候选值变更' : numericConversion ? '数值类型转换' : '字段缩容';
     return dependent ? [{ category: 'columns', name, reasons: [change + '可能改变未选生成列「' + dependent + '」的求值结果'] }] : [];
   });
 }
@@ -68,15 +74,26 @@ export async function assertSchemaColumnValues(context: StructureTaskContext, so
   const edits = preview.statements.filter(needsSchemaCapacityValueCheck);
   if (!edits.length) return;
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
-  const predicates = edits.flatMap<{ name: string; sql: string; note?: string }>(({ name, columnCharset, numericConversion }) => {
+  const predicates = edits.flatMap<{ name: string; sql: string; note?: string; columnMembers?: true }>(({ name, columnCharset, numericConversion, columnMembers }) => {
     const original = targetDoc.columnsByName.get(name), selected = sourceDoc.columnsByName.get(name);
     const before = original && editableColumnType(original, target.context);
     const after = selected && editableColumnType(selected, source.context);
-    if (schemaColumnCapacityChange(before, after) !== (numericConversion ? 'convert' : 'reduce') || !after)
+    const expected = columnMembers ? 'members' : numericConversion ? 'convert' : 'reduce';
+    if (schemaColumnCapacityChange(before, after) !== expected || !after)
       throw Error('字段「' + name + '」的容量变更与预览不一致，未发送 ALTER');
     // 跨字符集时已用目标编码转换结果检查字符数，同时核对了往返字节。
     if (columnCharset) return [];
     const column = identifier(name);
+    if (before?.kind === 'enumeration' && after.kind === 'enumeration') {
+      // 用旧序号检查成员，避免不区分大小写的排序规则把删除成员误认作新标签。
+      const retained = new Set(after.values), removed = before.values.flatMap((value, index) => retained.has(value) ? [] : [index]);
+      if (after.type === 'ENUM') {
+        // 序号 0 是历史非法值，和明确声明的空字符串候选值分开处理。
+        return [{ name, columnMembers: true, sql: column + ' + 0 IN (' + [0, ...removed.map(index => index + 1)].join(', ') + ')' }];
+      }
+      const mask = removed.reduce((bits, index) => bits | 1n << BigInt(index), 0n);
+      return mask === 0n ? [] : [{ name, columnMembers: true, sql: '((' + column + ' + 0) & ' + mask + ') <> 0' }];
+    }
     if (after.kind === 'string') {
       const measure = after.type === 'VARCHAR' ? 'CHAR_LENGTH' : 'OCTET_LENGTH';
       return [{ name, sql: measure + '(' + column + ') > ' + after.length }];
@@ -99,7 +116,8 @@ export async function assertSchemaColumnValues(context: StructureTaskContext, so
     const raw = rows[0].matched;
     const ordinal = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : 0;
     if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > predicates.length) throw Error('无法确认目标字段的值域核对结果，未发送 ALTER');
-    const { name, note } = predicates[ordinal - 1];
+    const { name, note, columnMembers } = predicates[ordinal - 1];
+    if (columnMembers) throw Error('目标字段「' + name + '」仍有将移除的候选值或历史无效值，未发送 ALTER');
     throw Error('目标字段「' + name + '」存在无法无损存入新类型的值，未发送 ALTER' + (note ?? ''));
   }
 }

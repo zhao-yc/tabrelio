@@ -33,7 +33,9 @@ export function assertInnoDbIndexCapacity(indexes: readonly ParsedIndex[], colum
         const length = part.prefixLength ?? (parsed.kind === 'string' ? parsed.length : undefined);
         if (maxBytes && length && (parsed.kind !== 'string' || length <= parsed.length)) bytes = maxBytes * length;
       } else if (parsed?.kind === 'enumeration' && part.prefixLength === undefined) {
-        bytes = parsed.type === 'ENUM' ? (parsed.values.length <= 255 ? 1 : 2) : Math.ceil(parsed.values.length / 8);
+        const members = parsed.values.length;
+        // SET 从 33 个成员起占用完整的 8 字节，不能按连续字节数估算组合索引。
+        bytes = parsed.type === 'ENUM' ? (members <= 255 ? 1 : 2) : members > 32 ? 8 : Math.ceil(members / 8);
       } else if (column && part.prefixLength === undefined) {
         const raw = column.rawType.trim().replace(/\s+/g, ' ');
         const type = /^[A-Z]+/i.exec(raw)?.[0].toUpperCase() ?? '';

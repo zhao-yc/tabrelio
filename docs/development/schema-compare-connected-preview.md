@@ -185,6 +185,14 @@ MySQL 把有符号 DECIMAL 转为 BIGINT UNSIGNED 时，复制步骤先使用有
 
 MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面通过了实库验收，覆盖符号与整数边界、小数位拦截、无符号上界、NULL 保留、索引回读以及 MySQL 弃用提示。用例见 `schema-compare-column-reduction-native.spec.ts`。Windows、安装包及其它数据库版本待验。
 
+## 同步枚举与集合候选值
+
+在「结构比较」勾选普通 `ENUM` 或 `SET` 字段的类型变化，可按来源新增、移除或调整候选值顺序。两侧使用相同的字段字符集和排序规则。应用锁定目标表，按旧枚举序号或集合位图扫描被移除的候选值，目标仍在使用时会停止该表的 ALTER。应用分别识别明确声明的 ENUM 空字符串和序号为 0 的历史无效值。 [MySQL ENUM](https://dev.mysql.com/doc/refman/8.0/en/enum.html) · [MySQL SET](https://dev.mysql.com/doc/refman/8.4/en/set.html) · [MariaDB ENUM](https://mariadb.com/docs/server/reference/data-types/string-data-types/enum)
+
+调整顺序会改变 ENUM 的序号及排序、SET 的位图及文本顺序。复制 ALTER 按候选标签保留记录，执行前核对最终索引所需的字节数，完成后回读字段和未选结构。可能影响未选生成列求值时会阻止预览。 [MySQL 类型存储大小](https://dev.mysql.com/doc/refman/8.4/en/storage-requirements.html) · [MariaDB 类型存储大小](https://mariadb.com/docs/server/reference/data-types/data-type-storage-requirements)
+
+macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 上验证了候选标签重排、大小写等价旧值拦截、空字符串、NULL、SET 第 64 位、历史无效值与索引回读。用例见 `schema-compare-column-members-native.spec.ts`。Windows、安装包及其他数据库版本待验。
+
 ## 同步字段字符集与排序规则
 
 在「字段」勾选字符集或排序规则存在差异的普通 `CHAR`、`VARCHAR` 或 `TEXT` 列。可以单独执行，也可与受支持的字段属性合并。列定义写明有效字符集和排序规则，执行前由目标编译目录复核配对。只勾选字段时，目标表默认设置和其他字段保持原样。

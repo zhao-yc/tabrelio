@@ -16,6 +16,7 @@ export const schemaCompareZh = {
   syncPrimaryKeyRisk: '主键变更会重建目标表。新增或替换主键时，服务器会校验存量记录的唯一性。',
   syncReduceCapacityRisk: '同步会锁定目标表并核对存量值。存在超长文本、超长二进制值或超出新类型精度的数值时，整条 ALTER 会停止。',
   syncNumericConversionRisk: '同步会在目标表锁内检查数值范围和小数位。存在超界值或转换后需要舍入的值时，该表的 ALTER 会停止。',
+  syncColumnMembersRisk: '同步会锁定目标表并检查正在使用的 ENUM 或 SET 候选值。调整顺序会改变枚举序号、集合位图和显示顺序。',
   syncCheckChangeRisk: '本次 ALTER 将修改检查约束。服务器会校验新启用的约束，删除、停用或替换可改变数据保护规则。',
   syncSuccess: (count: number) => '目标表已同步并回读验证 ' + count + ' 项差异',
   syncUnverified: '目标服务器已返回 ALTER 回执。部分差异或警告仍需复核，请重新比较。',

@@ -146,7 +146,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           }
           if (row.changedProperties.includes('type')) {
             capacityChange = schemaColumnCapacityChange(current && editableColumnType(current, target.context), editableColumnType(column, source.context));
-            if (!capacityChange) reasons.push('该类型变化无法使用受支持的字段容量或精确数值转换');
+            if (!capacityChange) reasons.push('该类型变化无法按字段容量、精确数值或同类候选值同步');
           }
           if (!schemaCompareSupportsColumnChange(row, true, !!explicitCollation, convertsCharset))
             reasons.push('编码及其它属性变化需要完整依赖和数据核验，本轮不生成');
@@ -281,6 +281,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         ...(nullability ? { nullability } : {}), ...(capacityChange === 'increase' ? { increasesCapacity: true } : {}),
         ...(capacityChange === 'reduce' ? { reducesCapacity: true } : {}), ...(movesColumn ? { movesColumn: true } : {}),
         ...(capacityChange === 'convert' ? { numericConversion: true } : {}),
+        ...(capacityChange === 'members' ? { columnMembers: true } : {}),
         ...(generatedColumn ? { generatedColumn } : {}), ...(explicitCollation ? { columnCollation: true as const } : {}),
         ...(convertsCharset ? { columnCharset: true as const } : {}),
         ...(indexChange ? { indexChange } : {}), ...(checkChange ? { checkChange } : {}), ...(foreignKeyReplacement ? { foreignKeyReplacement } : {}) });
@@ -346,6 +347,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (statements.some(statement => statement.increasesCapacity)) warnings.push('字段扩容前须核对索引键长度和外键兼容性。直接执行审查稿前请先核对目标实例的实际限制。');
   if (statements.some(statement => statement.reducesCapacity)) warnings.push('字段缩容须在应用内锁定目标表并校验实际值。SQL 审查稿只显示 ALTER，直接执行可能截断文本或舍入数值。');
   if (statements.some(statement => statement.numericConversion)) warnings.push('转换整数与 DECIMAL 或改变数值符号属性时，应用会在目标表锁内检查范围和小数位。直接执行审查稿可能舍入小数或使数值溢出。');
+  if (statements.some(statement => statement.columnMembers)) warnings.push('应用会在目标表锁内核对正在使用的 ENUM 或 SET 成员。调整定义顺序会改变 ENUM 序号及排序，或改变 SET 位图及输出顺序。');
   if (statements.some(statement => statement.nullability === 'required')) warnings.push('字段改为 NOT NULL 时，有存量 NULL 会拒绝整条 ALTER。');
   let reviewSql = statements.map(item => item.sql);
   if (reviewSql.length && options && (options.length || syncEncoding)) {
