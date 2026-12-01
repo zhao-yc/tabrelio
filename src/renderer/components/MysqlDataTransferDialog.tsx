@@ -39,7 +39,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const targetOptions = useId();
   const [mappingTable, setMappingTable] = useState('');
   const [fieldEditor, setFieldEditor] = useState<{
-    table: string; source: { name: string; type: string }[]; target: { name: string; type: string }[];
+    table: string; source: { name: string; type: string; generated: boolean }[]; target: { name: string; type: string; generated: boolean }[];
     fields: MysqlDataTransferFieldMapping['fields'];
   } | null>(null);
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
@@ -178,6 +178,10 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   }
   function saveMapping() {
     if (!fieldEditor) return;
+    const writable = new Set(fieldEditor.target.filter(column => !column.generated).map(column => column.name));
+    if (!fieldEditor.fields.some(field => field.target !== null && writable.has(field.target))) {
+      setError(text.noWritableMapping); return;
+    }
     const next = [...mappings.filter(item => item.table !== fieldEditor.table), { table: fieldEditor.table, fields: fieldEditor.fields }];
     if (!mysqlDataTransferConfigurationSchema.safeParse({ ...selectedConfiguration, mappings: next.filter(item => tables.includes(item.table)) }).success) {
       setError(text.invalidMapping); return;
@@ -300,13 +304,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {fieldEditor?.table === currentTable && <>
         <table><thead><tr><th>{text.sourceField}</th><th>{text.targetField}</th></tr></thead>
           <tbody>{fieldEditor.source.map((column, index) => <tr key={column.name}>
-            <td>{column.name} · {column.type}</td>
+            <td>{column.name} · {column.type}{column.generated && ' · ' + text.generatedSource}</td>
             <td><select aria-label={text.mappingTarget(column.name)} value={fieldEditor.fields[index].target ?? ''} onChange={event => {
               const name = event.target.value || null;
               setFieldEditor({ ...fieldEditor, fields: fieldEditor.fields.map(field => field.source === column.name ? { ...field, target: name } : field) });
             }}>
               <option value="">{text.skipField}</option>
-              {fieldEditor.target.map(option => <option key={option.name} value={option.name}>{option.name} · {option.type}</option>)}
+              {fieldEditor.target.map(option => <option key={option.name} value={option.name}>{option.name} · {option.type}{option.generated && ' · ' + text.generatedTarget}</option>)}
             </select></td>
           </tr>)}</tbody></table>
         <button type="button" onClick={saveMapping}>{text.saveMapping}</button>
@@ -353,6 +357,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           <h4>{tableCaption({ name: mapping.targetTable ?? mapping.table, sourceName: mapping.targetTable ? mapping.table : undefined })}</h4>
           <ul>{mapping.fields.map(field => <li key={field.source}>{field.source} → {field.target ?? text.skipField}</li>)}</ul>
           {!!mapping.defaultFields.length && <p>{text.defaultFields(mapping.defaultFields)}</p>}
+          {!!mapping.generatedFields?.length && <p>{text.generatedFields(mapping.generatedFields)}</p>}
         </section>)}
       </details>}
       <details><summary>{append ? text.appendSql : replace ? text.replaceSql : text.sql}</summary>

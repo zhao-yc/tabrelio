@@ -342,11 +342,14 @@ export class MysqlDataTransferTasks {
           }
           for (const [index, table] of writable.entries()) {
             const rows = append ? appendTransferSummary(baseline[index], staged[index]) : staged[index];
-            stage = '回读数据 ' + table.name;
+            stage = (table.columns.some(column => column.generated) ? '回读数据和生成值 ' : '回读数据 ') + table.name;
             const actual = await readTransferRows(context, target, table, { rows: rows.records, bytes: rows.bytes }, staging.digestKey,
               write ? { lock: 'share' } : undefined);
-            if (actual.digest !== rows.digest || actual.records !== rows.records || actual.bytes !== rows.bytes)
+            if (actual.digest !== rows.digest || actual.records !== rows.records || actual.bytes !== rows.bytes) {
+              await structureTaskQuery(context, 'ROLLBACK');
+              dataRolledBack = true;
               throw Error('目标写入回读与来源快照不一致');
+            }
           }
           for (const check of plan.checks) {
             stage = '核对外键 ' + check.table + ' · ' + check.key;

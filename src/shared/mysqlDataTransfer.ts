@@ -73,7 +73,7 @@ export interface MysqlDataTransferPreview {
   tables: (MysqlDataTransferTableLabel & { sql: string })[];
   foreignKeyStatements: { name: string; sql: string }[];
   verifyForeignKeysBeforeCommit: boolean;
-  mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[] })[];
+  mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
   replacement?: { tables: (MysqlDataTransferTableLabel & { sourceRows: number; targetRows: number })[]; deletes: { name: string; sql: string }[] };
 }
 export interface MysqlDataTransferResult {

@@ -39,14 +39,17 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
     return actual;
   });
   const omitted = target.columns.filter(column => !used.has(column.name));
+  if (columns.every(column => column.generated)) throw Error(mismatch + '至少需要映射一个可写的目标字段');
   const required = omitted.find(column => !column.allowsOmission);
   if (required) throw Error(mismatch + '目标字段「' + required.name + '」没有默认值，必须映射');
   const names = new Map(writable.columns.map((column, i) => [column.name, columns[i].name]));
+  const generatedFields = target.columns.filter(column => column.generated).map(column => column.name);
   return {
     write: { name: target.name, dialect: target.dialect, columns },
     mapping: { table: source.name, ...(source.name === target.name ? {} : { targetTable: target.name }),
       fields: source.columns.map(column => ({ source: column.name, target: names.get(column.name) ?? null })),
-      defaultFields: omitted.map(column => column.name) },
+      defaultFields: omitted.filter(column => !column.generated).map(column => column.name),
+      ...(generatedFields.length ? { generatedFields } : {}) },
   };
 }
 

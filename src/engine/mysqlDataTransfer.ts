@@ -6,6 +6,7 @@ import { assertTableStructureExportable, readControlledTimestampDefault, type Ta
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
 import { transferNumericValue, transferUsesUnsignedInteger } from './mysqlDataTransferIntegrity';
+import { readTransferGeneratedColumns } from './mysqlDataTransferGenerated';
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { identifier, mysqlUnsignedDecimalParameter, qualified } from './sql';
@@ -22,7 +23,7 @@ interface TransferForeignKey {
 }
 export interface TransferTable {
   name: string; items: string[]; options: string[];
-  columns: { name: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean }[];
+  columns: { name: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[];
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
   serverIdentity: string; context: TableDefinitionContext; safeDefaults: boolean; legacyFloatingWarnings: number;
@@ -57,12 +58,13 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       indexes.indexes.some(index => !['ordinary', 'unique', 'primary'].includes(index.kind) || index.opaqueReasons.length ||
         index.parts.some(part => !part.columnName)) ||
       doc.columns.some(column => !column.type.known || !supportedType.test(column.type.raw) ||
-        column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment', 'on-update'].includes(attribute.kind) &&
+        column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment', 'on-update', 'generated'].includes(attribute.kind) &&
           !(attribute.kind === 'check' && jsonAliases.has(column.name))) ||
         column.default.kind === 'opaque') ||
       tableDefinitionTokens(read.source, read.context).some(token => token.kind === 'executable'))
     throw Error('表 ' + name + ' 含当前数据传输不支持的字段、索引或约束');
   assertTableStructureExportable(doc, read.normalizedMode);
+  const generated = await readTransferGeneratedColumns(context, { ...endpoint, table: name }, doc, read.columnExtras);
   const keysByOffset = new Map(foreign.foreignKeys.map(key => {
     if (!key.name || !key.referenceRange || !key.parentTarget)
       throw Error('表 ' + name + ' 有无法核对的外键父表');
@@ -100,8 +102,9 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     if (!encoding) throw Error('表 ' + name + ' 缺少字段编码目录');
     const typeSignature = JSON.stringify([tokens.map(token => [token.kind, token.kind === 'word' ? word(token) : token.value]),
       encoding.charset, encoding.collation, typeName]);
-    return { name: column.name, typeName, binary, typeSignature,
-      allowsOmission: column.nullable === true || column.default.kind !== 'none' ||
+    const computed = generated.has(column.name);
+    return { name: column.name, typeName, binary, typeSignature, ...(computed ? { generated: true as const } : {}),
+      allowsOmission: computed || column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
       expression: floatingType(typeName) ? field : 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
   });
@@ -348,8 +351,10 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
 
 /** 同一参数化 INSERT 用于预览和执行。二进制保留原字节，BIT、ENUM/SET 通过精确十进制保留位值和存储编号。 */
 export function transferInsertSql(target: MysqlDataTransferEndpoint, table: TransferRowTable, rows: number): string {
-  const head = 'INSERT INTO ' + qualified(target.database, table.name) + ' (' + table.columns.map(column => identifier(column.name)).join(', ') + ') VALUES ';
-  const group = '(' + table.columns.map(column => column.binary ? 'UNHEX(?)'
+  const writable = table.columns.filter(column => !column.generated);
+  if (!writable.length) throw Error('表 ' + table.name + ' 至少需要一个可写字段');
+  const head = 'INSERT INTO ' + qualified(target.database, table.name) + ' (' + writable.map(column => identifier(column.name)).join(', ') + ') VALUES ';
+  const group = '(' + writable.map(column => column.binary ? 'UNHEX(?)'
     : transferUsesUnsignedInteger(column.typeName) ? mysqlUnsignedDecimalParameter : '?').join(', ') + ')';
   return head + Array<string>(rows).fill(group).join(', ');
 }
@@ -367,13 +372,15 @@ function transferParameter(column: TransferRowTable['columns'][number], raw: str
 
 /** 参数传输不拼接记录值，按包限制分批；有警告或写入行数不符时由调用方回滚。 */
 export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferRowTable, values: TransferValues[]) {
+  // 生成列仍留在暂存及整行摘要中，实际参数按同一列序跳过目标会计算的值。
+  const fields = table.columns.flatMap((column, index) => column.generated ? [] : [{ column, index }]);
   let index = 0;
   while (index < values.length) {
     const params: (string | number | null)[] = [];
     let chunks = 0, bytes = 0;
     while (index < values.length && chunks < 100 && bytes < 512 * 1024) {
-      for (let i = 0; i < table.columns.length; i++) {
-        const value = transferParameter(table.columns[i], values[index][i]);
+      for (const field of fields) {
+        const value = transferParameter(field.column, values[index][field.index]);
         bytes += (value === null ? 0 : typeof value === 'number' ? floatingBytes : Buffer.byteLength(value)) + 8;
         params.push(value);
       }

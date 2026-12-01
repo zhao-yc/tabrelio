@@ -10,6 +10,14 @@
 
 macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张表，其中一张含 12,000 行二进制数据。两种数据库均核对了完整回执、二进制字节一致性和单行超限时的目标目录。
 
+### 传输生成列
+
+复制表时保留虚拟生成列和存储生成列的原表达式、存储方式及索引。读取时交叉核对 `SHOW CREATE TABLE` 与列目录。两处定义无法核对时停止预览。MariaDB 还会核对表达式调用的内置函数，遇到 `UUID()` 等无法验证可重复计算的表达式时停止。[MySQL 生成列](https://dev.mysql.com/doc/refman/8.4/en/create-table-generated-columns.html) · [MariaDB 生成列](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/generated-columns)
+
+写入数据时由目标数据库计算生成列。字段映射把目标生成列标为「仅校验」，可保留映射参与数据回读，也可明确跳过。批次仍须至少映射一个可写的目标字段。提交前，应用核对实际写入值和参与映射的生成值，生成值不一致时停止提交。替换模式同时保留对目标原行的完整保护。
+
+macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了仅复制结构、建表并传输、链式生成列、生成列索引、字段映射、追加及替换。目标公式改动导致生成结果不同时，两种写入模式均确认回滚并保留目标原记录。用例见 `mysql-transfer-generated-native.spec.ts`。Windows 和安装包尚待验收。
+
 ### 传输 FLOAT 和 DOUBLE 字段
 
 新建表并传输、向现有表追加及替换现有记录时，可传输 `FLOAT` 和 `DOUBLE`。含浮点字段的表用二进制协议读取，浮点值以定长字节编码进入原有加密暂存和摘要。写入使用预处理参数，提交前按相同编码核对回读结果，包括字段的 NULL 状态和原有零值符号。替换执行前，只要任一端的浮点值与预览时不同，即使表行数与编码长度相同，也须重新预览。
