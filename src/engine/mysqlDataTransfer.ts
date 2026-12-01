@@ -302,22 +302,27 @@ export function orderTransferTables(tables: TransferTable[], database: string): 
   return { definitions: ordered, deferred };
 }
 
-/** 校验目标库与会话能力；建表模式在写入前拦截同名表和视图。 */
+/** 已有表只传输经映射核对的值。涉及 DDL 的模式还需核对两端的主次版本。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
   source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSession?: { dialect: string; version: string; mode: string } },
-  existing = false, sourceDatabase?: string, viewNames: string[] = []) {
+  operation: 'create' | 'writeExisting' | 'syncViews', sourceDatabase?: string, viewNames: string[] = []) {
+  const existing = operation !== 'create';
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
   const [facts] = (await query<Row[]>(context, 'SELECT @@hostname AS host, @@server_id AS serverId, @@port AS port, ' +
     'CURRENT_USER() AS account, @@SESSION.sql_mode AS mode, @@GLOBAL.read_only AS readOnly, @@lower_case_table_names AS identifierCase' +
     (dialect === 'mysql' ? ', @@server_uuid AS uuid' : ''))).rows;
   const familyVersion = (value: string) => value.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+(?=\.)/)?.[0];
+  const targetSeries = familyVersion(version) ?? '';
+  const sourceSessions = [...source.definitions, ...source.viewSession ? [source.viewSession] : []];
+  const supported = dialect === 'mysql' ? ['8.0', '8.4'] : ['10.11', '11.4'];
   if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof facts.mode !== 'string' ||
       !facts.mode.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES') ||
-      !['8.0', '8.4', '10.11', '11.4'].includes(familyVersion(version) ?? '') ||
-      [...source.definitions, ...source.viewSession ? [source.viewSession] : []].some(object =>
-        object.dialect !== dialect || familyVersion(object.version) !== familyVersion(version) || object.mode !== facts.mode))
-    throw Error('源和目标需要相同的已支持服务器系列、主次版本及严格 SQL 模式，且目标可写');
+      !supported.includes(targetSeries) || sourceSessions.some(object =>
+        object.dialect !== dialect || !supported.includes(familyVersion(object.version) ?? '') || object.mode !== facts.mode))
+    throw Error('两端须使用同系列的受支持版本及相同的严格 SQL 模式，且目标可写');
+  if (operation !== 'writeExisting' && sourceSessions.some(object => familyVersion(object.version) !== targetSeries))
+    throw Error('传输表结构或同步视图要求两端主次版本相同');
   if (tables.some(table => table.checks.length) && !tableCheckVersionCapabilities(dialect, version).writable)
     throw Error('目标服务器版本无法复现 CHECK 约束，未发送数据传输');
   const names = [...tables.map(table => table.name), ...viewNames];

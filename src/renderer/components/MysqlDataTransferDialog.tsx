@@ -422,6 +422,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure ? text.structureLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
+      {existingTableMode && <p>{text.existingVersionLimits}</p>}
       <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure ? text.structureConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
         rangeReplace ? text.replaceRangeConsequences : replace ? text.replaceConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
     {initialStructure ? <>

@@ -45,6 +45,7 @@ export const mysqlDataTransferZh = {
   deferredSteps: '循环外键会在空表全部建好后补齐。建表和补外键语句各自提交。',
   verifyForeignKeysBeforeCommit: '写入循环引用数据时暂时暂停此任务连接的外键检查，提交前恢复检查并核对本批全部外键。',
   appendLimits: '支持映射至多 32 张现有 InnoDB 表。参与回读的目标原记录和待追加记录合计最多 100,000 行和 256 MiB 编码数据。',
+  existingVersionLimits: '可在 MySQL 8.0 与 8.4 或 MariaDB 10.11 与 11.4 的受支持版本间传输。两端字段须兼容，严格 SQL 模式须一致。',
   appendConsequences: '保留原有记录，锁定并核对追加前后的数据。键值冲突会停止整批追加。',
   appendAcknowledge: '确认向目标库中的现有表追加数据', appendSql: '查看追加 SQL 模板',
   merge: '按键合并到现有表',

@@ -93,7 +93,8 @@ export class MysqlDataTransferTasks {
         // 写现有表时由目标实际约束决定顺序。源端仅负责提供对应的记录和定义。
         const order = orderTransferTables(existing?.map(item => item.table) ?? source.relocated ?? [], request.target.database);
         const viewNames = (request.views ?? []).map(name => names.get(name)!);
-        const destination = await transferDestination(target, request.target, order.definitions, source, !!existing || viewSync, request.source.database, viewNames);
+        const destination = await transferDestination(target, request.target, order.definitions, source,
+          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', request.source.database, viewNames);
         const { views, dependencies: viewDependencies } = await planTransferViews(target, request.source.database, request.target,
           source.viewSource, names, viewSync, request.viewMappings);
         const destinations = destination.tables;
@@ -321,7 +322,8 @@ export class MysqlDataTransferTasks {
           if (current.some((item, index) => item.id !== plan.existing?.[index].id)) throw Error(existingAction + '目标表已重建，请重新预览');
           if (JSON.stringify(current) !== JSON.stringify(plan.existing)) throw Error(existingAction + '目标表定义已变化，请重新预览');
         }
-        const destination = await transferDestination(context, target, plan.destinations, source, !!write || viewSync, undefined, plan.views.map(view => view.name));
+        const destination = await transferDestination(context, target, plan.destinations, source,
+          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', undefined, plan.views.map(view => view.name));
         const { views, dependencies: viewDependencies } = await planTransferViews(context, request.source.database, target,
           source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings);
         if (JSON.stringify(views) !== JSON.stringify(plan.views)) throw Error('目标视图计划已变化，请重新预览');
