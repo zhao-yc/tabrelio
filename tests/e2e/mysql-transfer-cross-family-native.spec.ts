@@ -175,12 +175,54 @@ test('MySQL 与 MariaDB 迁移已有和缺失的表，核对结构、六种写�
     expect((await target.query('SELECT id,peer FROM portable_right'))[0]).toEqual([{ id: 2, peer: 1 }]);
     await expect(target.query('INSERT INTO portable_left VALUES (3,99)')).rejects.toThrow();
 
-    await source.query('CREATE TABLE portable_unknown_order (id INT PRIMARY KEY, label VARCHAR(20)) ' +
-      'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci');
+    const originalCollation = dialects[0] === 'mysql' ? 'utf8mb4_0900_ai_ci' : 'utf8mb4_general_ci';
+    const aliasAvailable = (await target.query<RowDataPacket[]>(
+      "SELECT COLLATION_NAME FROM information_schema.COLLATIONS WHERE COLLATION_NAME='utf8mb4_0900_ai_ci'"))[0].length > 0;
+    const chosenCollation = aliasAvailable ? 'utf8mb4_0900_ai_ci' : 'utf8mb4_uca1400_ai_ci';
+    const encoding = ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=';
+    await source.query('CREATE TABLE portable_text_parent (code VARCHAR(24) PRIMARY KEY)' + encoding + originalCollation);
+    await target.query('CREATE TABLE portable_text_parent_copy (code VARCHAR(24) PRIMARY KEY)' + encoding + 'utf8mb4_bin');
+    await source.query("INSERT INTO portable_text_parent VALUES ('仓库ABC')");
+    await target.query("INSERT INTO portable_text_parent_copy VALUES ('仓库ABC')");
+    await source.query('CREATE TABLE portable_text_child (id INT PRIMARY KEY, code VARCHAR(24), ' +
+      "message VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin DEFAULT 'ok', " +
+      'CONSTRAINT fk_portable_text_parent FOREIGN KEY (code) REFERENCES portable_text_parent(code) ON UPDATE CASCADE)' + encoding + originalCollation);
+    await source.query("INSERT INTO portable_text_child VALUES (1,'仓库abc','ok')");
+    const textCopy: MysqlDataTransferConfiguration = { ...config, content: 'all', tables: ['portable_text_child'],
+      parentMappings: [{ source: { database: sourceDb, table: 'portable_text_parent' },
+        target: { database: targetDb, table: 'portable_text_parent_copy' } }] };
+    const choices = await transfer(textCopy, false);
+    expect(choices.preview).toMatchObject({ collationSelectionRequired: true, tables: [] });
+    expect(choices.preview.collationChoices).toEqual(expect.arrayContaining([
+      { charset: 'utf8mb4', sources: [{ collation: originalCollation, required: true }], targets: expect.arrayContaining([chosenCollation]) },
+      { charset: 'ascii', sources: [{ collation: 'ascii_bin', required: false }], targets: expect.arrayContaining(['ascii_bin']) },
+    ]));
+    await expect(transfer(textCopy)).rejects.toThrow('目标库确认已失效');
+    expect((await target.query("SHOW TABLES LIKE 'portable_text_child'"))[0]).toEqual([]);
+    const explicit = { ...textCopy, collationMappings: [{ charset: 'utf8mb4', sourceCollation: originalCollation, targetCollation: chosenCollation }] };
+    await expect(transfer(explicit, false)).rejects.toThrow('引用字段类型或字符集与来源不一致');
+    await target.query('ALTER TABLE portable_text_parent_copy CONVERT TO CHARACTER SET utf8mb4 COLLATE ' + chosenCollation);
+    const mapped = await transfer(explicit);
+    expect(mapped).toMatchObject({ preview: { collationMappings: explicit.collationMappings }, result: { status: 'completed' } });
+    expect((await target.query('SELECT id,code,message FROM portable_text_child'))[0]).toEqual([{ id: 1, code: '仓库abc', message: 'ok' }]);
+    expect((await target.query("SELECT TABLE_COLLATION AS collation FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_text_child'"))[0])
+      .toEqual([{ collation: chosenCollation }]);
+    expect((await target.query("SELECT COLUMN_NAME AS name,COLLATION_NAME AS collation FROM information_schema.COLUMNS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_text_child' AND COLLATION_NAME IS NOT NULL ORDER BY ORDINAL_POSITION"))[0])
+      .toEqual([{ name: 'code', collation: chosenCollation }, { name: 'message', collation: 'ascii_bin' }]);
+    await target.query("UPDATE portable_text_parent_copy SET code='目标XYZ' WHERE code='仓库abc'");
+    expect((await target.query('SELECT code FROM portable_text_child'))[0]).toEqual([{ code: '目标XYZ' }]);
+
+    // 唯一索引碰撞时，前面已写入的普通表也必须回滚。
     await source.query('CREATE TABLE portable_plain (id INT PRIMARY KEY)' + tableOptions);
-    await expect(transfer({ ...config, content: 'schema', tables: ['portable_plain', 'portable_unknown_order'] }, false))
-      .rejects.toThrow('排序规则「utf8mb4_general_ci」');
-    expect((await target.query("SHOW TABLES LIKE 'portable_plain'"))[0]).toEqual([]);
+    await source.query('INSERT INTO portable_plain VALUES (1)');
+    await source.query('CREATE TABLE portable_colliding (id INT PRIMARY KEY, code VARCHAR(20) UNIQUE)' + tableOptions);
+    await source.query("INSERT INTO portable_colliding VALUES (1,'Case'),(2,'case')");
+    const collision = await transfer({ ...config, content: 'all', tables: ['portable_plain', 'portable_colliding'],
+      collationMappings: [{ charset: 'utf8mb4', sourceCollation: 'utf8mb4_bin', targetCollation: chosenCollation }] });
+    expect(collision.result).toMatchObject({ status: 'incomplete', message: expect.stringContaining('已回滚') });
+    expect((await target.query('SELECT id FROM portable_plain'))[0]).toEqual([]);
+    expect((await target.query('SELECT id FROM portable_colliding'))[0]).toEqual([]);
 
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

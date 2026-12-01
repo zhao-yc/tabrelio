@@ -95,6 +95,14 @@ it('允许保存和载入跨系列的普通表方案，拒绝跨系列视图或�
   const schema = { ...configuration, content: 'schema' };
   const result = store.mutateMysqlDataTransferProfiles({ ...add, profile: { name: '跨系列建表', configuration: schema } });
   expect(store.readMysqlDataTransferProfile({ selected: result.find(item => item.name === '跨系列建表')! })).toEqual(schema);
+  const mapping = { charset: 'utf8mb4', sourceCollation: 'utf8mb4_0900_ai_ci', targetCollation: 'utf8mb4_unicode_ci' };
+  const mapped = { ...schema, collationMappings: [mapping] };
+  const saved = store.mutateMysqlDataTransferProfiles({ ...add, profile: { name: '跨系列排序规则', configuration: mapped } });
+  expect(store.readMysqlDataTransferProfile({ selected: saved.find(item => item.name === '跨系列排序规则')! })).toEqual(mapped);
+  for (const rejected of [{ ...mapped, content: 'append' }, { ...mapped, collationMappings: [mapping, mapping] }])
+    expect(() => validateCommand('mysql.dataTransfer.preview', { ...rejected, taskId: 'test' })).toThrow();
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...schema, taskId: 'test',
+    collationMappings: [{ ...mapping, targetCollation: 'bad name' }] })).toThrow();
   expect(() => store.mutateMysqlDataTransferProfiles({ ...add, profile: { name: '跨系列触发器',
     configuration: { ...schema, includeTriggers: true } } })).toThrow('视图和触发器须使用同系列');
 });

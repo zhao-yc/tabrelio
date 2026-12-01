@@ -150,11 +150,17 @@ macOS 源码客户端在 MySQL 8.4.11 与 MariaDB 11.4.13、MySQL 8.0.46 与 Mar
 
 目标表缺失时可选择「仅结构」或「结构及数据」。允许目标表改名、批内外键随表名迁移，以及配对目标已有的外键父表。应用显式列出两端可能采用不同缺省值的外键动作，并核对字段类型、默认值、索引、受支持的生成列、CHECK、自增计数和行格式。
 
-跨系列建表目前保留 `utf8mb4_bin` 和 `ascii_bin`。其它排序规则需要确认两端的比较语义。例如 MariaDB 的部分 `utf8mb4_0900_*` 是 UCA 14 排序规则的别名。[MariaDB 字符集及排序规则目录](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
+跨系列建表可直接沿用 `utf8mb4_bin` 和 `ascii_bin`。其它规则在首次预览后需选择目标排序规则，同名也需确认。例如 MariaDB 的部分 `utf8mb4_0900_*` 是 UCA 14 排序规则的别名。[MariaDB 字符集及排序规则目录](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
+
+「排序规则映射」列出所选表的默认规则及字段实际规则。目标选项来自实际服务器上同字符集的目录。一条映射在本批覆盖使用同一源规则的表默认值和字段，可随传输方案保存。选择完成后重新预览，检查建表 SQL 和映射清单，再输入目标库名确认。缺少映射时只返回候选，确认操作须使用完整预览。
+
+确认前后都会复核目标目录、新表投影及已有父表的引用字段。创建后回读实际的表默认规则和字段规则。目标排序规则决定文本比较，可能使源端两个不同值在目标唯一键下相等，或影响 CHECK、生成列及外键。写入失败时整批记录回滚，已建表保留。
 
 预览逐表在目标连接上使用 `PREPARE` 检查建表语句。确认执行后回读表定义及约束，结构核对通过才写入事务并核对记录。建表各自提交，数据失败可能保留新建表。[MySQL 预处理语句](https://dev.mysql.com/doc/refman/8.4/en/sql-prepared-statements.html) · [MariaDB PREPARE](https://mariadb.com/docs/server/reference/sql-statements/prepared-statements/prepare-statement)
 
-macOS 源码客户端在 MySQL 8.4.11 与 MariaDB 11.4.13、MySQL 8.0.46 与 MariaDB 10.11.19 上各完成双向验证。用例覆盖仅结构、结构及数据、目标库默认编码不同、外部父表配对、批内表改名、循环外键、CHECK、自增计数和不兼容排序规则的整批预览拦截。
+macOS 源码客户端在 MySQL 8.4.11 与 MariaDB 11.4.13、MySQL 8.0.46 与 MariaDB 10.11.19 上各完成双向验证。用例覆盖仅结构、结构及数据、目标库默认编码不同、外部父表配对、批内表改名、循环外键、CHECK、自增计数和未选择必要排序规则时的执行拦截。
+
+以上四个方向也验证了显式排序规则映射。同名 `utf8mb4_0900_ai_ci` 在 MariaDB 11.4 仍需确认，MariaDB 10.11 可选择 `utf8mb4_uca1400_ai_ci`。用例核对了实际表和字段目录、文本外键的级联更新，以及唯一键碰撞后的多表回滚。
 
 ### 向现有表追加数据
 

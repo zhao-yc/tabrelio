@@ -31,6 +31,9 @@ const rowFilter = z.object({ table: mysqlBackupTableName, filterMode: z.enum(['a
 const tableNameMapping = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict();
 const tableReference = z.object({ database: mysqlBackupDatabase, table: mysqlBackupTableName }).strict();
 const parentMapping = z.object({ source: tableReference, target: tableReference }).strict();
+const collationName = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
+const collationMapping = z.object({ charset: z.string().regex(/^[A-Za-z0-9_]{1,64}$/),
+  sourceCollation: collationName, targetCollation: collationName }).strict();
 export type MysqlDataTransferFieldMapping = z.infer<typeof mysqlDataTransferFieldMappingSchema>;
 /** 两端筛选均按源表键索引。目标列按该源表当前配对的实际目标表解析。 */
 export type MysqlDataTransferRowFilter = z.infer<typeof rowFilter>;
@@ -38,6 +41,12 @@ export type MysqlDataTransferTableName = z.infer<typeof tableNameMapping>;
 export type MysqlDataTransferTableReference = z.infer<typeof tableReference>;
 export type MysqlDataTransferParentMapping = z.infer<typeof parentMapping>;
 export type MysqlDataTransferTriggerMapping = z.infer<typeof parentMapping>;
+export type MysqlDataTransferCollationMapping = z.infer<typeof collationMapping>;
+export interface MysqlDataTransferCollationChoices {
+  charset: string;
+  sources: { collation: string; required: boolean }[];
+  targets: string[];
+}
 export type MysqlDataTransferViewMapping = z.infer<typeof parentMapping>;
 export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransferTableReference): string => JSON.stringify([database, table]);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
@@ -62,6 +71,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   viewMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.viewDependencies).optional(),
   sourceFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
   targetFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  collationMappings: z.array(collationMapping).min(1).max(mysqlDataTransferLimits.columns * mysqlDataTransferLimits.tables).optional(),
 }).strict().refine(input => !input.mappings ||
     isMysqlDataTransferExistingTableMode(input.content) &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
@@ -73,6 +83,10 @@ export const mysqlDataTransferConfigurationSchema = z.object({
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
     if (input.content === 'syncViews' && (input.tables.length || !input.views?.length || input.tableNames))
       context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });
+    if (input.collationMappings && (isMysqlDataTransferExistingTableMode(input.content) || input.content === 'syncViews' ||
+        !input.tables.length || input.views?.length || input.includeTriggers ||
+        new Set(input.collationMappings.map(item => item.charset + '/' + item.sourceCollation)).size !== input.collationMappings.length))
+      context.addIssue({ code: 'custom', path: ['collationMappings'], message: '排序规则映射只用于跨系列建表，每个源规则只能设置一次。' });
     if (input.mappings?.some(mapping => mapping.matchKey) && !isMysqlDataTransferPrimaryMode(input.content))
       context.addIssue({ code: 'custom', path: ['mappings'], message: '匹配键只用于按键合并、更新或补入。' });
     if (input.sourceFilters && (input.content === 'schema' || input.content === 'syncViews' ||
@@ -132,6 +146,9 @@ export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;
   reusedParents: string[];
   parentMappings?: MysqlDataTransferParentMapping[];
+  collationMappings?: MysqlDataTransferCollationMapping[];
+  collationChoices?: MysqlDataTransferCollationChoices[];
+  collationSelectionRequired?: true;
   tables: (MysqlDataTransferTableLabel & { sql: string })[];
   foreignKeyStatements: { name: string; sql: string }[];
   triggerStatements?: { name: string; table: string; sql: string; mode: string; collation: string }[];

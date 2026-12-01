@@ -95,7 +95,8 @@ export class MysqlDataTransferTasks {
         const order = orderTransferTables(existing?.map(item => item.table) ?? source.relocated ?? [], request.target.database);
         const viewNames = (request.views ?? []).map(name => names.get(name)!);
         const destination = await transferDestination(target, request.target, order.definitions, source,
-          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', request.source.database, viewNames, order.deferred);
+          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', request.source.database, viewNames, order.deferred, request.collationMappings);
+        if (destination.collationSelectionRequired) return { pendingCollations: destination, sourceVersion: source.definitions[0].version };
         const { views, dependencies: viewDependencies } = await planTransferViews(target, request.source.database, request.target,
           source.viewSource, names, viewSync, request.viewMappings);
         const destinations = destination.tables;
@@ -142,6 +143,13 @@ export class MysqlDataTransferTasks {
           triggers: source.triggers, triggerDestination, triggerBlocked,
           deferred: write ? new Map<string, Set<string>>() : order.deferred, destination, checks, existing: targets, sourceSnapshot, replacement, merged, mergeFacts };
       });
+      if (result.pendingCollations) {
+        snapshotKey?.fill(0);
+        // 缺少映射时只返回目录候选，不签发任何可执行的预览。
+        return { previewId: randomUUID(), expiresAt: new Date(this.now() + limits.ttlMs).toISOString(), sourceVersion: result.sourceVersion,
+          targetVersion: result.pendingCollations.version, reusedParents: [], tables: [], foreignKeyStatements: [],
+          verifyForeignKeysBeforeCommit: false, collationSelectionRequired: true, collationChoices: result.pendingCollations.collationChoices };
+      }
       const { definitions, destinations, sourceVersion, views, viewSource, viewDependencies, triggers, triggerDestination, triggerBlocked, deferred, destination, checks, existing, sourceSnapshot, replacement, merged, mergeFacts } = result;
       const incompleteBindings = triggerBlocked || viewDependencies.some(dependency => !dependency.target);
       const tables: MysqlDataTransferPreview['tables'] = incompleteBindings ? [] : destinations.map((table, i) => {
@@ -178,6 +186,8 @@ export class MysqlDataTransferTasks {
       return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion,
         targetVersion: destination.version, reusedParents: destination.parents.map(parent =>
           parent.database === request.target.database ? parent.table : parent.database + '.' + parent.table), tables, foreignKeyStatements,
+        ...(destination.collationChoices ? { collationChoices: destination.collationChoices } : {}),
+        ...(request.collationMappings ? { collationMappings: request.collationMappings } : {}),
         ...(comparedViews ? { comparedViews } : {}),
         ...(request.views ? { viewDependencies: viewDependencies.filter(({ source }) => source.database !== request.source.database)
           .map(({ source, target }) => ({ source, ...(target ? { target } : {}) })) } : {}),
@@ -329,8 +339,12 @@ export class MysqlDataTransferTasks {
           if (current.some((item, index) => item.id !== plan.existing?.[index].id)) throw Error(existingAction + '目标表已重建，请重新预览');
           if (JSON.stringify(current) !== JSON.stringify(plan.existing)) throw Error(existingAction + '目标表定义已变化，请重新预览');
         }
-        const destination = await transferDestination(context, target, plan.destinations, source,
-          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', undefined, plan.views.map(view => view.name), plan.deferred);
+        // 跨系列目标必须从复核过的源定义重新投影，不能以已经改写的排序规则推导来源。
+        const projected = plan.destinations[0]?.portableSql ? source.relocated! : plan.destinations;
+        const destination = await transferDestination(context, target, projected, source,
+          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', undefined, plan.views.map(view => view.name), plan.deferred, request.collationMappings);
+        if (destination.collationSelectionRequired || plan.destinations[0]?.portableSql && JSON.stringify(destination.tables) !== JSON.stringify(plan.destinations))
+          throw Error('目标排序规则映射或建表定义已变化，请重新预览');
         const { views, dependencies: viewDependencies } = await planTransferViews(context, request.source.database, target,
           source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings);
         if (JSON.stringify(views) !== JSON.stringify(plan.views)) throw Error('目标视图计划已变化，请重新预览');
@@ -401,7 +415,7 @@ export class MysqlDataTransferTasks {
         const recheckParents = async () => {
           if (!destination.parents.length) return;
           stage = '重新核对现有父表';
-          const current = await readExistingTransferParents(context, target, plan.destinations, source.parents, false, !!plan.destinations[0]?.portableSql);
+          const current = await readExistingTransferParents(context, target, plan.destinations, destination.sourceParents, false, !!plan.destinations[0]?.portableSql);
           if (JSON.stringify(current) !== JSON.stringify(destination.parents)) throw Error('现有父表已变化');
         };
         for (const [index, view] of views.entries()) {

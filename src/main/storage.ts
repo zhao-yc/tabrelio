@@ -1656,6 +1656,8 @@ export class LocalStore {
     const source = bind(configuration.source.connectionId), target = bind(configuration.target.connectionId);
     if (source.dialect !== target.dialect && !allowsMysqlCrossFamilyTransfer(configuration))
       throw Error('跨系列传输方案可保存普通 InnoDB 表，视图和触发器须使用同系列连接');
+    if (source.dialect === target.dialect && configuration.collationMappings)
+      throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的新建表');
     return [queryConnectionDigest(source), queryConnectionDigest(target)];
   }
   readMysqlDataTransferProfile(raw: unknown): MysqlDataTransferConfiguration {

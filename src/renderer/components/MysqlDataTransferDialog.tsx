@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { isMysqlDataTransferPrimaryMode, mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferFieldMappingSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableKey, mysqlDataTransferTitle,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
+  type MysqlDataTransferCollationChoices, type MysqlDataTransferCollationMapping,
   type MysqlDataTransferFieldMapping, type MysqlDataTransferMatchKey, type MysqlDataTransferParentMapping, type MysqlDataTransferRowFilter, type MysqlDataTransferStructureSelection,
   type MysqlDataTransferTableName, type MysqlDataTransferTableReference, type MysqlDataTransferTriggerMapping, type MysqlDataTransferViewMapping } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
@@ -78,6 +79,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [mappings, setMappings] = useState<MysqlDataTransferFieldMapping[]>([]);
   const [tableNames, setTableNames] = useState<MysqlDataTransferTableName[]>([]);
   const [parentMappings, setParentMappings] = useState<MysqlDataTransferParentMapping[]>([]);
+  const [collationMappings, setCollationMappings] = useState<MysqlDataTransferCollationMapping[]>([]);
+  const [collationChoices, setCollationChoices] = useState<MysqlDataTransferCollationChoices[]>([]);
   const [externalParents, setExternalParents] = useState<MysqlDataTransferTableReference[] | null>(null);
   const [targetCatalogue, setTargetCatalogue] = useState<string[]>([]);
   const targetOptions = useId();
@@ -98,6 +101,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   }
   useEffect(() => { alive.current = true; return () => { alive.current = false; release(); }; }, []);
   function invalidate() { release(); setPreview(null); setResult(null); setConfirm(''); setAcknowledge(false); setError(''); }
+  function clearCollationChoices() { setCollationMappings([]); setCollationChoices([]); }
   /** 同步占用窗口，确保重复点击或关闭不能发出第二个请求。 */
   async function run(operation: () => Promise<void | boolean>, taskId?: string): Promise<boolean> {
     if (active.current) return false;
@@ -112,6 +116,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     const taskId = uid();
     void run(async () => {
       invalidate(); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames(items => items.filter(item => views.includes(item.source))); setFieldEditor(null);
+      clearCollationChoices();
       setExternalParents(null); setParentMappings([]);
       setSourceFilters([]); setTargetFilters([]); setFilterEditors({});
       const names = await invoke('mysql.backup.tables', { ...parsed.data, taskId });
@@ -158,6 +163,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       setSourceFilters(configuration.sourceFilters ?? []); setTargetFilters(configuration.targetFilters ?? []); setFilterEditors({});
       setMappings(configuration.mappings ?? []); setTableNames(configuration.tableNames ?? []); setTargetCatalogue([]); setFieldEditor(null);
       setExternalParents(null); setParentMappings(configuration.parentMappings ?? []);
+      setCollationChoices([]); setCollationMappings(configuration.collationMappings ?? []);
     }, taskId);
   }
   const currentTable = objects.includes(mappingTable) ? mappingTable : objects[0] ?? '';
@@ -187,6 +193,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     .map(ref => [mysqlDataTransferTableKey(ref), ref]));
   const viewDrafts = new Map(currentViewMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
   const boundViewMappings = currentViewMappings.filter(item => item.target.database && item.target.table);
+  const canMapCollations = !existingTableMode &&
+    !synchronizeViews && !currentViews.length && !(triggerOption && includeTriggers) && tables.length > 0;
   const selectedConfiguration = { source, target, tables, content: synchronizeViews ? 'syncViews' as const : initialStructure ? 'schema' as const : content,
     ...(triggerOption && includeTriggers ? { includeTriggers: true as const } : {}),
     ...(currentTriggerMappings.length ? { triggerMappings: currentTriggerMappings } : {}),
@@ -194,6 +202,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...(selectedFilters.length ? { sourceFilters: selectedFilters } : {}),
     ...(selectedTargetFilters.length ? { targetFilters: selectedTargetFilters } : {}),
     ...(boundViewMappings.length ? { viewMappings: boundViewMappings } : {}),
+    ...(canMapCollations && collationMappings.length ? { collationMappings } : {}),
     ...(currentMappings.length ? { mappings: currentMappings } : {}), ...(currentTableNames.length ? { tableNames: currentTableNames } : {}),
     ...(currentParentMappings.length ? { parentMappings: currentParentMappings } : {}) };
   /** 目录读取可取消，已保存的父表映射按新的实际引用范围保留。 */
@@ -328,7 +337,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     // 从缺表清单进入时，来源和目标固定，预览始终申请仅结构模式。
     const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, taskId: uid() });
     if (!parsed.success) {
-      const nameIssue = parsed.error.issues.find(issue => ['tableNames', 'parentMappings', 'triggerMappings', 'viewMappings', 'sourceFilters', 'targetFilters'].includes(String(issue.path[0])) && issue.path.length === 1);
+      const nameIssue = parsed.error.issues.find(issue => ['tableNames', 'parentMappings', 'triggerMappings', 'viewMappings', 'collationMappings', 'sourceFilters', 'targetFilters'].includes(String(issue.path[0])) && issue.path.length === 1);
       setError(nameIssue?.message ?? (parsed.error.issues.some(issue => issue.path[0] === 'triggerMappings') ? text.invalidTriggerMapping :
         parsed.error.issues.some(issue => issue.path[0] === 'sourceFilters') ? text.invalidSourceFilter :
         parsed.error.issues.some(issue => issue.path[0] === 'targetFilters') ? text.invalidTargetFilter :
@@ -340,6 +349,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       invalidate();
       const response = await invoke('mysql.dataTransfer.preview', parsed.data);
       if (!alive.current) { await invoke('mysql.dataTransfer.release', { previewId: response.previewId }); return; }
+      setCollationChoices(response.collationChoices ?? []);
       if (response.triggerDependencies) {
         const found = new Set(response.triggerDependencies.map(item => mysqlDataTransferTableKey(item.source)));
         setExternalTriggers(response.triggerDependencies.map(item => item.source));
@@ -350,7 +360,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         setExternalViews(response.viewDependencies.map(item => item.source));
         setViewMappings(items => items.filter(item => found.has(mysqlDataTransferTableKey(item.source))));
       }
-      lease.current = response.previewId; setPreview(response);
+      if (!response.collationSelectionRequired) lease.current = response.previewId;
+      setPreview(response);
     }, parsed.data.taskId);
   }
   function apply() {
@@ -373,9 +384,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     const merged = [...new Set([...tables, ...candidates])];
     if (merged.length + currentViews.length > mysqlDataTransferLimits.tables) { setError(text.tooManyTables(mysqlDataTransferLimits.tables)); return; }
     invalidate(); setTables(merged); setExternalParents(null);
+    setCollationChoices([]);
   }
   function clearTables() {
     invalidate(); setTables([]); setMappings([]); setTableNames(items => items.filter(item => views.includes(item.source))); setFieldEditor(null); setExternalParents(null); setParentMappings([]);
+    clearCollationChoices();
     setSourceFilters([]); setTargetFilters([]); setFilterEditors({});
   }
   function endpoint(label: string, value: MysqlDataTransferEndpoint, update: (value: MysqlDataTransferEndpoint) => void) {
@@ -433,6 +446,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <div className="schema-compare-endpoints">
       {endpoint(text.source, source, value => {
         invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames([]);
+        clearCollationChoices();
         setExternalTriggers([]); setTriggerMappings([]);
         setViewCatalogue(null); setViews([]);
         setExternalViews([]); setViewMappings([]);
@@ -441,6 +455,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       })}
       {endpoint(text.target, target, value => {
         invalidate(); setTarget(value); setMappings([]); setTableNames([]); setTargetCatalogue([]); setFieldEditor(null); setParentMappings([]);
+        clearCollationChoices();
         setTriggerMappings([]); setViewMappings([]);
         setTargetFilters([]); setFilterEditors(items => ({ ...items, target: undefined }));
       })}
@@ -454,7 +469,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         disabled={!tables.includes(name) && objects.length >= mysqlDataTransferLimits.tables}
         onChange={event => {
           invalidate(); setTables(event.target.checked ? [...tables, name] : tables.filter(table => table !== name)); setExternalParents(null);
+          setCollationChoices([]);
           if (!event.target.checked) {
+            setCollationMappings([]);
             setMappings(items => items.filter(item => item.table !== name)); setTableNames(items => items.filter(item => item.source !== name));
             setSourceFilters(items => items.filter(item => item.table !== name));
             setTargetFilters(items => items.filter(item => item.table !== name));
@@ -571,9 +588,37 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         database: text.viewTargetDatabase, object: text.viewTargetObject }}
       references={displayedViewDependencies} drafts={viewDrafts} targetDatabase={target.database} disabled={busy}
       onChange={(ref, destination) => changeDependencyMapping('view', ref, destination)}/>}
+    {canMapCollations && (!!collationChoices.length || !!collationMappings.length) && <fieldset disabled={busy} className="schema-compare-results">
+      <legend>{text.collationMappings}</legend>
+      <p>{text.collationMappingHint}</p>
+      {collationChoices.flatMap(group => group.sources.map(({ collation, required }) => {
+        const label = text.collationChoice(group.charset, collation);
+        const sameSource = (item: MysqlDataTransferCollationMapping) => item.charset === group.charset && item.sourceCollation === collation;
+        const value = collationMappings.find(sameSource)?.targetCollation ?? '';
+        return <Field label={label} key={group.charset + '/' + collation}><select aria-label={label} value={value}
+          onChange={event => {
+            const targetCollation = event.target.value;
+            invalidate();
+            setCollationMappings(items => [...items.filter(item => !sameSource(item)), ...(targetCollation ?
+              [{ charset: group.charset, sourceCollation: collation, targetCollation }] : [])]);
+          }}>
+          <option value="">{required ? text.chooseCollation : text.keepCollation}</option>
+          {group.targets.map(name => <option key={name} value={name}>{name}</option>)}
+        </select></Field>;
+      }))}
+      {!collationChoices.length && <ul>{collationMappings.map(item => <li key={item.charset + '/' + item.sourceCollation}>
+        {text.tablePair(item.sourceCollation, item.targetCollation)}</li>)}</ul>}
+      {!!collationMappings.length && <button type="button" onClick={() => { invalidate(); setCollationMappings([]); }}>{text.clearCollationMappings}</button>}
+    </fieldset>}
     {preview && <fieldset className="schema-compare-preview" disabled={busy}>
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
+      {preview.collationSelectionRequired && <p role="status">{text.collationMappingMissing}</p>}
+      {!!preview.collationMappings?.length && <>
+        <ul>{preview.collationMappings.map(item => <li key={item.charset + '/' + item.sourceCollation}>
+          {text.tablePair(item.sourceCollation, item.targetCollation)}</li>)}</ul>
+        <p className="warning-text">{text.collationMappingConsequences}</p>
+      </>}
       {preview.reusedParents.length > 0 && <p>{text.reusedParents(preview.reusedParents)}</p>}
       {preview.parentMappings && <ul>{preview.parentMappings.map(item =>
         <li key={mysqlDataTransferTableKey(item.source)}>{text.tablePair(parentCaption(item.source), parentCaption(item.target))}</li>)}</ul>}
@@ -631,7 +676,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {!!preview.tables.length && <>
         <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
         <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {synchronizeViews ? text.viewSyncAcknowledge : append ? text.appendAcknowledge : primaryMode ? text[`${primaryMode}Acknowledge`] : rangeReplace ? text.replaceRangeAcknowledge : replace ?
-          (filteredDestinations.size ? text.replaceFilteredAcknowledge : text.replaceAcknowledge) : currentViews.length ? text.viewAcknowledge : text.acknowledge}</label>
+          (filteredDestinations.size ? text.replaceFilteredAcknowledge : text.replaceAcknowledge) : preview.collationMappings?.length ? text.collationMappingAcknowledge :
+          currentViews.length ? text.viewAcknowledge : text.acknowledge}</label>
       </>}
     </fieldset>}
     {result && <section role="status">
