@@ -25,8 +25,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
 }) {
   const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? blank), [target, setTarget] = useState<MysqlDataTransferEndpoint>(initialStructure?.target ?? blank);
   const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? []), [tableSearch, setTableSearch] = useState('');
-  const [content, setContent] = useState<'schema' | 'all' | 'append'>('all');
+  const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>('all');
   const append = !initialStructure && content === 'append';
+  const replace = !initialStructure && content === 'replace';
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
@@ -121,8 +122,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     (connections.find(item => item.id === value.connectionId)?.name ?? value.connectionId) + ' · ' + value.database;
   const configuration = mysqlDataTransferConfigurationSchema.safeParse({ source, target, tables, content });
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
-    <UsageHelp><p>{initialStructure ? text.structureLimits : append ? text.appendLimits : text.limits}</p>
-      <p>{initialStructure ? text.structureConsequences : append ? text.appendConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
+    <UsageHelp><p>{initialStructure ? text.structureLimits : append ? text.appendLimits : replace ? text.replaceLimits : text.limits}</p>
+      <p>{initialStructure ? text.structureConsequences : append ? text.appendConsequences : replace ? text.replaceConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
     {initialStructure ? <>
       <p>{endpointName(source)} → {endpointName(target)}</p>
       <fieldset><legend>{text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}</ul></fieldset>
@@ -142,9 +143,10 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <Field label={text.mode}><select disabled={busy} value={content} onChange={event => {
       invalidate();
       const mode = event.target.value;
-      setContent(mode === 'schema' || mode === 'append' ? mode : 'all');
+      setContent(mode === 'schema' || mode === 'append' || mode === 'replace' ? mode : 'all');
     }}>
       <option value="all">{text.all}</option><option value="schema">{text.structure}</option><option value="append">{text.append}</option>
+      <option value="replace">{text.replace}</option>
     </select></Field>
     <NamedProfiles options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}
       list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
@@ -155,13 +157,18 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {preview.reusedParents.length > 0 && <p>{text.reusedParents(preview.reusedParents)}</p>}
       {preview.foreignKeyStatements.length > 0 && <p>{text.deferredSteps}</p>}
       {preview.verifyForeignKeysBeforeCommit && <p>{text.verifyForeignKeysBeforeCommit}</p>}
-      <details><summary>{append ? text.appendSql : text.sql}</summary><pre>{[...preview.tables, ...preview.foreignKeyStatements].map(step => step.sql + ';').join('\n\n')}</pre></details>
+      {preview.replacement && <ul>{preview.replacement.tables.map(table =>
+        <li key={table.name}>{text.replaceCount(table.name, table.targetRows, table.sourceRows)}</li>)}</ul>}
+      <details><summary>{append ? text.appendSql : replace ? text.replaceSql : text.sql}</summary>
+        <pre>{[...(preview.replacement?.deletes ?? []), ...preview.tables, ...preview.foreignKeyStatements].map(step => step.sql + ';').join('\n\n')}</pre>
+      </details>
       <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
-      <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {append ? text.appendAcknowledge : text.acknowledge}</label>
+      <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {append ? text.appendAcknowledge : replace ? text.replaceAcknowledge : text.acknowledge}</label>
     </fieldset>}
     {result && <section role="status">
       <p>{text[result.status]}</p>{result.message && <p>{result.message}</p>}
-      <ul>{result.tables.map(table => <li key={table.name}>{table.name} · {text[table.structure]}{table.foreignKeys ? ' · ' + text.foreignKeys[table.foreignKeys] : ''}{table.rows === null ? '' : ' · ' + text.rows(table.rows)}</li>)}</ul>
+      <ul>{result.tables.map(table => <li key={table.name}>{table.name} · {text[table.structure]}{table.foreignKeys ? ' · ' + text.foreignKeys[table.foreignKeys] : ''}
+        {table.replacedRows === undefined ? '' : ' · ' + text.replacedRows(table.replacedRows)}{table.rows === null ? '' : ' · ' + text.rows(table.rows)}</li>)}</ul>
     </section>}
   </div><footer className="modal-footer">
     <button disabled={busy || !tables.length || !target.connectionId || !target.database} onClick={review}>{text.preview}</button>

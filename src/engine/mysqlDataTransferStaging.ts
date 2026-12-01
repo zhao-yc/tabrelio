@@ -10,10 +10,14 @@ const tagBytes = 16;
 
 /** 只把加密分块写入已有的私有暂存文件。密钥和跨顺序回读摘要仅在本次任务内存中存在。 */
 export class MysqlDataTransferStaging {
-  readonly digestKey = randomBytes(32);
+  readonly digestKey: Buffer;
   private readonly encryptionKey = randomBytes(32);
   private readonly files: TableFilteredUpdateSpool[] = [];
   private bytes = 0;
+
+  constructor(digestKey?: Buffer) {
+    this.digestKey = digestKey ? Buffer.from(digestKey) : randomBytes(32);
+  }
 
   async stage(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable, budget: { rows: number; bytes: number }): Promise<TransferRows> {
     const check = context.checkCancelled;

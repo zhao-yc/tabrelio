@@ -165,7 +165,7 @@ export function orderTransferTables(tables: TransferTable[]): { definitions: Tra
 
 /** 校验目标库与会话能力；建表模式在写入前拦截同名表和视图。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
-  sourceParents: readonly TransferParentProof[], append = false) {
+  sourceParents: readonly TransferParentProof[], existing = false) {
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
   const [facts] = (await query<Row[]>(context, 'SELECT @@hostname AS host, @@server_id AS serverId, @@port AS port, ' +
@@ -182,7 +182,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   const schemas = (await query<Row[]>(context, 'SELECT SCHEMA_NAME AS name, DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation ' +
     'FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?', [endpoint.database])).rows;
   if (schemas.length !== 1 || schemas[0].name !== endpoint.database) throw Error('未找到准确的目标数据库');
-  if (!append) {
+  if (!existing) {
     const names = tables.map(table => table.name);
     const occupied = (await query<Row[]>(context, 'SELECT TABLE_NAME AS name FROM information_schema.TABLES ' +
       'WHERE BINARY TABLE_SCHEMA = BINARY ? AND LOWER(TABLE_NAME) IN (' + names.map(() => 'LOWER(?)').join(', ') + ') LIMIT 1',
@@ -194,7 +194,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     if (new Set(keys.map(name => name.toLowerCase())).size !== keys.length) throw Error('本批外键约束名称冲突，未发送数据传输');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');
     if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送数据传输');
-    if (!append) {
+    if (!existing) {
       const availability = await readSchemaForeignKeyAvailability(context, endpoint.database, keys);
       if (keys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送数据传输');
     }
@@ -206,11 +206,11 @@ export async function transferDestination(context: StructureTaskContext, endpoin
 /** 在同一快照预核单行上限，再逐行消费。多重集摘要不依赖表顺序，重复的行也逐次计入。 */
 export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable,
   remaining: { rows: number; bytes: number }, digestKey: Buffer,
-  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: true } = {}): Promise<TransferRows> {
+  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update' } = {}): Promise<TransferRows> {
   const from = qualified(endpoint.database, table.name), expressions = table.columns.map(column => column.expression);
   const length = expressions.map(expression => 'COALESCE(OCTET_LENGTH(' + expression + '), 0) + 8').join(' + ');
-  // 追加以锁定当前读保护目标原值以及键范围；源端仍使用只读事务快照。
-  const lock = options.lock ? table.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE' : '';
+  // 现有表写入以锁定当前读保护目标原值以及键范围；源端仍使用只读事务快照。
+  const lock = options.lock === 'update' ? ' FOR UPDATE' : options.lock === 'share' ? table.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE' : '';
   const [size] = (await structureTaskQuery<Row[]>(context, 'SELECT COUNT(*) AS records, COALESCE(SUM(' + length + '),0) AS bytes, ' +
     'COALESCE(MAX(' + length + '),0) AS largest FROM ' + from + lock)).rows;
   const records = Number(size?.records), bytes = Number(size?.bytes), largest = Number(size?.largest);

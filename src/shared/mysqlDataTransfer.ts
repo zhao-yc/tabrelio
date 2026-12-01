@@ -11,7 +11,7 @@ export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, data
 export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
   tables: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).refine(tables => new Set(tables.map(table => table.toLowerCase())).size === tables.length),
-  content: z.enum(['schema', 'all', 'append']),
+  content: z.enum(['schema', 'all', 'append', 'replace']),
 }).strict().refine(input => input.source.connectionId !== input.target.connectionId || input.source.database.toLowerCase() !== input.target.database.toLowerCase(),
   '请选择不同的源端和目标端');
 export const mysqlDataTransferPreviewSchema = mysqlDataTransferConfigurationSchema.safeExtend({ taskId: id });
@@ -31,10 +31,11 @@ export interface MysqlDataTransferPreview {
   tables: { name: string; sql: string }[];
   foreignKeyStatements: { name: string; sql: string }[];
   verifyForeignKeysBeforeCommit: boolean;
+  replacement?: { tables: { name: string; sourceRows: number; targetRows: number }[]; deletes: { name: string; sql: string }[] };
 }
 export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';
-  tables: { name: string; structure: 'pending' | 'submitted' | 'created' | 'existing'; rows: number | null;
+  tables: { name: string; structure: 'pending' | 'submitted' | 'created' | 'existing'; rows: number | null; replacedRows?: number;
     foreignKeys?: 'pending' | 'submitted' | 'verified' }[];
   message?: string;
 }
