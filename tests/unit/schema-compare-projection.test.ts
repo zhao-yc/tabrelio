@@ -35,6 +35,12 @@ describe('只读源到目标原定义比较', () => {
     expect(row(changed, 'columns', 'title').changedProperties).toContain('collation');
     expect(row(compareSchemaSnapshots(a, snapshot('`title` varchar(20) DEFAULT \'x\',`id` int NULL')), 'columns', 'id').changedProperties).toContain('position');
   });
+  it('单侧独有字段不会引发共有字段的顺序差异，展示仍保留实际序号', () => {
+    const result = compareSchemaSnapshots(snapshot('`new` int, `a` int, `b` int'), snapshot('`a` int, `extra` int, `b` int'));
+    expect(row(result, 'columns', 'a')).toMatchObject({ status: 'same', source: { ordinal: 1 }, target: { ordinal: 0 } });
+    expect(row(result, 'columns', 'b').status).toBe('same');
+    expect(result.counts).toEqual({ same: 2, added: 1, removed: 1, changed: 0, unknown: 0 });
+  });
   it.each([
     ["`x` decimal(65,30) DEFAULT 123456789012345678901234567890.123456789012345678901234567890", "`x` decimal(65,30) DEFAULT 123456789012345678901234567890.123456789012345678901234567891", 'default'],
     ["`x` enum('A','a') DEFAULT 'A'", "`x` enum('a','A') DEFAULT 'A'", 'type'],

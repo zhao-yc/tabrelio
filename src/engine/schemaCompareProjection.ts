@@ -35,7 +35,7 @@ function project(snapshot: SchemaComparisonSnapshot): Projection {
     const value = column.default;
     items.columns.push({ name: column.name, rawSql: column.raw, ordinal: column.ordinal, reasons,
       properties: { type: lexical(column.type.raw, context), nullable: column.nullable, default: value.kind === 'expression' ? { kind: value.kind, sql: lexical(value.sql, context) } : value,
-        comment: column.comment, position: column.ordinal, charset: codec?.charset, collation: codec?.collation,
+        comment: column.comment, charset: codec?.charset, collation: codec?.collation,
         // 生成列、ON UPDATE、可见性、SRID 等已识别属性也逐项参与，不能因编辑器只读而消失。
         attributes: column.attributes.filter(value => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(value.kind)).map(value => [value.kind, lexical(value.raw, context)]) } });
   }
@@ -57,11 +57,17 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
   const crossDialect = source.context.dialect !== target.context.dialect;
   for (const category of ['columns', 'indexes', 'foreignKeys', 'unclassified'] as const) {
     const a = new Map(left.items[category].map(item => [item.name, item])), b = new Map(right.items[category].map(item => [item.name, item]));
+    // 新增或缺失字段本身已有差异项；把同名字段投影到共有序列，避免随后所有字段被误报移动。
+    const positions = category === 'columns'
+      ? [new Map([...a.keys()].filter(name => b.has(name)).map((name, index) => [name, index])),
+        new Map([...b.keys()].filter(name => a.has(name)).map((name, index) => [name, index]))]
+      : undefined;
     for (const name of new Set([...a.keys(), ...b.keys()])) {
       const old = a.get(name), next = b.get(name), reasons = [...(old?.reasons ?? []), ...(next?.reasons ?? [])];
       if (crossDialect) reasons.push('源与目标方言不同，无法证明定义语义可直接比较');
       if ((category === 'indexes' || category === 'foreignKeys') && (!old || !next) && (left.unknownConstraints || right.unknownConstraints)) reasons.push('存在未分类约束，无法证明另一侧不存在同类对象');
       const changedProperties = old && next ? [...new Set([...Object.keys(old.properties), ...Object.keys(next.properties)])].filter(key => JSON.stringify(old.properties[key]) !== JSON.stringify(next.properties[key])) : [];
+      if (positions && old && next && positions[0].get(name) !== positions[1].get(name)) changedProperties.push('position');
       const status: SchemaCompareStatus = reasons.length ? 'unknown' : !next ? 'added' : !old ? 'removed' : changedProperties.length ? 'changed' : 'same';
       rows.push({ category, name, status, source: old ? { rawSql: old.rawSql, ordinal: old.ordinal } : undefined, target: next ? { rawSql: next.rawSql, ordinal: next.ordinal } : undefined, reasons: [...new Set(reasons)], changedProperties });
     }

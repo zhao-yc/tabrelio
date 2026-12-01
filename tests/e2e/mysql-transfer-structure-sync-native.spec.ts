@@ -46,6 +46,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await source.query('CREATE TABLE capacity_sync (id INT PRIMARY KEY, title VARCHAR(90), payload VARBINARY(18), ' +
         'quantity BIGINT UNSIGNED, amount DECIMAL(25,6), KEY ix_capacity(title,quantity), UNIQUE KEY uq_capacity(payload)) ENGINE=InnoDB');
       await source.query('CREATE TABLE capacity_key_limit (id INT PRIMARY KEY, title VARCHAR(2000)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE column_order_sync (title VARCHAR(20), missing INT, bonus INT DEFAULT 17, id INT NOT NULL AUTO_INCREMENT, ' +
+        'body VARBINARY(8), qty INT, PRIMARY KEY(id), KEY ix_title_body(title, body)) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -62,6 +64,10 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await observer.query("INSERT INTO capacity_sync VALUES (1,'中文🚢 ',X'00FF',4294967295,-999999999999.0001)");
     await observer.query('CREATE TABLE capacity_key_limit (id INT PRIMARY KEY, title VARCHAR(30), UNIQUE KEY uq_title(title), KEY ix_title(title)) ENGINE=InnoDB');
     await observer.query("INSERT INTO capacity_key_limit VALUES (1,'原始数据')");
+    await observer.query('CREATE TABLE column_order_sync (id INT NOT NULL AUTO_INCREMENT, extra_a INT, qty INT, extra_b INT, ' +
+      'body VARBINARY(8), title VARCHAR(20), PRIMARY KEY(id), KEY ix_title_body(title, body)) ENGINE=InnoDB');
+    await observer.query("INSERT INTO column_order_sync VALUES (0,1,2,3,X'00FF','中文🚢 '),(5,4,5,6,X'FF00','保留')");
+    await observer.query('ALTER TABLE column_order_sync AUTO_INCREMENT = 900');
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -355,6 +361,24 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await expect(comparison.getByRole('alert')).toContainText('超过目标键长度上限，未发送 ALTER');
     expect(await indexState('capacity_key_limit')).toEqual(limitedIndexes);
     expect((await observer.query("SELECT CAST(CHARACTER_MAXIMUM_LENGTH AS CHAR) AS width FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='capacity_key_limit' AND COLUMN_NAME='title'"))[0]).toEqual([{ width: '30' }]);
+
+    const originalOrderIndexes = await indexState('column_order_sync');
+    await setTables('column_order_sync');
+    await chooseColumns('column_order_sync', ['id', 'title', 'bonus']);
+    await comparison.getByText(structure.columnOrder, { exact: true }).click();
+    await expect(comparison.getByText('"title" → "bonus" → "id" → "extra_a" → "qty" → "extra_b" → "body"', { exact: true })).toBeVisible();
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(3), { exact: true })).toBeVisible();
+    expect((await observer.query("SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='column_order_sync' ORDER BY ORDINAL_POSITION"))[0])
+      .toEqual(['title', 'bonus', 'id', 'extra_a', 'qty', 'extra_b', 'body'].map(name => ({ name })));
+    expect((await observer.query('SELECT title,bonus,id,extra_a,qty,extra_b,HEX(body) AS body FROM column_order_sync ORDER BY id'))[0]).toEqual([
+      { title: '中文🚢 ', bonus: 17, id: 0, extra_a: 1, qty: 2, extra_b: 3, body: '00FF' },
+      { title: '保留', bonus: 17, id: 5, extra_a: 4, qty: 5, extra_b: 6, body: 'FF00' },
+    ]);
+    expect(await indexState('column_order_sync')).toEqual(originalOrderIndexes);
+    await observer.query('INSERT INTO column_order_sync (qty) VALUES (9)');
+    expect((await observer.query('SELECT id FROM column_order_sync WHERE qty = 9'))[0]).toEqual([{ id: 900 }]);
+    await comparison.screenshot({ path: info.outputPath('字段顺序同步回执.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {

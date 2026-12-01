@@ -194,7 +194,9 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         setPreview(null); setSaved(false);
       }}/>
       <p>{text.previewScope} {text.selected}：{selected.length}</p>
-      {preview && <section className="schema-compare-preview"><h3>{text.sql}</h3><ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul><textarea aria-label={text.sql} readOnly value={preview.sql}/>{preview.blocked.length > 0 && <div><strong>{text.blocked}</strong><ul>{preview.blocked.map(item => <li key={JSON.stringify([item.category, item.name])}>{text.categories[item.category]} {JSON.stringify(item.name)}：{item.reasons.join('；')}</li>)}</ul></div>}{saved && <p role="status">{text.saved}</p>}</section>}
+      {preview && <section className="schema-compare-preview"><h3>{text.sql}</h3><ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul><textarea aria-label={text.sql} readOnly value={preview.sql}/>
+        {preview.columnOrder && <details><summary>{text.columnOrder}</summary><p>{preview.columnOrder.map(name => JSON.stringify(name)).join(' → ')}</p></details>}
+        {preview.blocked.length > 0 && <div><strong>{text.blocked}</strong><ul>{preview.blocked.map(item => <li key={JSON.stringify([item.category, item.name])}>{text.categories[item.category]} {JSON.stringify(item.name)}：{item.reasons.join('；')}</li>)}</ul></div>}{saved && <p role="status">{text.saved}</p>}</section>}
       {preview?.synchronization && services.apply && <fieldset disabled={closing || previewBusy} className="schema-compare-preview">
         <legend>{text.sync}</legend><Field label={text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
         {preview.statements.some(statement => statement.destructive) && <p className="warning-text">{text.syncDropForeignKeyRisk}</p>}

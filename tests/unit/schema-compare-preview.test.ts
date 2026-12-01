@@ -82,6 +82,28 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(preview(a, b).sql).toContain('`db`.`target` ADD COLUMN');
     const reverse = preview(b, a); expect(reverse.target.table).toBe('source'); expect(reverse.statements).toEqual([]); expect(reverse.blocked[0].name).toBe('a');
   });
+  it('同一条 ALTER 按目标当时序列移动、新增所选字段，跳过未选缺列', () => {
+    const source = snapshot('`title` varchar(20), `missing` int, `bonus` int DEFAULT 17, `id` int NOT NULL AUTO_INCREMENT, `body` int, `qty` int, PRIMARY KEY (`id`)', 'source');
+    const target = snapshot('`id` int NOT NULL AUTO_INCREMENT, `extra_a` int, `qty` int, `extra_b` int, `body` int, `title` varchar(20), PRIMARY KEY (`id`)', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target, ['id', 'bonus', 'title']);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(result.columnOrder).toEqual(['title', 'bonus', 'id', 'extra_a', 'qty', 'extra_b', 'body']);
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `title` varchar(20) FIRST,\n  ADD COLUMN `bonus` int DEFAULT 17 AFTER `title`,\n  MODIFY COLUMN `id` int NOT NULL AUTO_INCREMENT AFTER `bonus`,\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it('保持相同共有位次的字段无需选中，也能计划完整逆序', () => {
+    const source = snapshot('`a` int, `b` int, `c` int');
+    const target = snapshot('`c` int, `b` int, `a` int');
+    const result = preview(source, target);
+    expect(result.statements.map(statement => statement.name)).toEqual(['a', 'c']);
+    expect(result.columnOrder).toEqual(['a', 'b', 'c']);
+  });
+  it('部分选择若无法产生实际字段顺序变化，给出原因并省略 ALTER', () => {
+    const result = preview(snapshot('`a` int, `b` int, `c` int, `d` int'), snapshot('`c` int, `d` int, `a` int, `b` int'), ['b']);
+    expect(result.statements).toEqual([]);
+    expect(result.columnOrder).toBeUndefined();
+    expect(result.blocked[0].reasons).toContain('本次选择未改变目标字段顺序，请一并选择需要移动的前置字段');
+  });
   it.each(['方言', '版本', '模式', '字符集', '未知约束'])('%s 不明确时不搬运原始 DDL', kind => {
     const a = snapshot('`id` int, `a` int'), b = snapshot('`id` int');
     if (kind === '方言') b.context.dialect = 'mariadb' as 'mysql';

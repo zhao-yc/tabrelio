@@ -8,6 +8,7 @@ import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQ
 import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { assertSchemaCapacityIndexes } from './schemaCompareCapacity';
+import { comparisonRowKey } from './schemaCompareNamespace';
 
 /** 仅用引擎已生成的变更，合并成一条 InnoDB 原子 ALTER；新增外键须经过目标库名称目录核验。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
@@ -34,6 +35,7 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       if (notNull && !tokens.some(token => token.kind === 'word' && token.value.toUpperCase() === 'DEFAULT')) return;
     } else if (!(statement.category === 'columns' && row?.status === 'changed' &&
         schemaCompareSupportsColumnChange(row, !!statement.increasesCapacity) && row.changedProperties.includes('type') === !!statement.increasesCapacity &&
+        row.changedProperties.includes('position') === !!statement.movesColumn &&
         row.changedProperties.includes('nullable') === !!statement.nullability) &&
         !(statement.category === 'indexes' && row?.status === 'added') &&
         !(statement.category === 'foreignKeys' && row?.status === 'added' && target.foreignKeyAvailability?.[statement.name] === 'available')) return;
@@ -107,7 +109,10 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   try {
     if (copiesColumns) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target), report = compareSchemaSnapshots(source, after);
+    const orderVerified = !preview.columnOrder ||
+      JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(preview.columnOrder);
     result.changed = preview.statements.filter(statement => {
+      if (statement.movesColumn && !orderVerified) return false;
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
       if (statement.category === 'foreignKeys' && statement.destructive) return !row && report.comparable;
@@ -115,11 +120,21 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
       // SHOW CREATE 可能省略默认引用动作，语义对照仍须匹配父表、字段和动作。
       return row?.status === 'changed' && row.changedProperties.length === 1 &&
         (statement.category === 'foreignKeys' && row.changedProperties[0] === 'definition' ||
-          statement.category === 'columns' && row.changedProperties[0] === 'position');
+          statement.category === 'columns' && row.changedProperties[0] === 'position' && orderVerified);
     }).length;
-    const keptIndexes = !preview.statements.some(statement => statement.increasesCapacity) ||
-      compareSchemaSnapshots(target, after).rows.every(row => row.category !== 'indexes' || !row.source || row.status === 'same');
-    if (warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity && keptIndexes) result.status = 'verified';
+    const movedColumns = preview.statements.some(statement => statement.movesColumn);
+    let keptDefinitions = true;
+    if (movedColumns || preview.statements.some(statement => statement.increasesCapacity)) {
+      const selected = new Set(preview.statements.map(comparisonRowKey));
+      keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {
+        // 扩容时所有已有索引保留。移位时另外核对未选择对象，字段仅允许因相邻列移动而顺移。
+        if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
+        return !movedColumns || selected.has(comparisonRowKey(row)) || row.status === 'same' ||
+          row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position';
+      });
+    }
+    if (warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity &&
+        orderVerified && keptDefinitions) result.status = 'verified';
   } catch { /* DDL 已返回，回读失败须保留需核对状态。 */ }
   return result;
 }

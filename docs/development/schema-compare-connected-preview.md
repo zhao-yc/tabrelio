@@ -148,3 +148,13 @@ macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 分别通过整条操作�
 执行前按目标实例和表的实际页大小、行格式及字段字符集，计算受影响的 BTREE 完整索引与各键部分的长度。索引超出上限或所需元数据不明确时，停止发送 ALTER。MariaDB 11.4.13 的实库探针观察到，直接扩大超限字段可使普通 BTREE 变成前缀索引，或使唯一 BTREE 改用 HASH。执行连接采用锁定复制、严格模式、零值自增保护、外键检查和唯一性检查，执行后回读原有索引定义。关联外键列不兼容时由服务器拒绝。 [MySQL InnoDB 限制](https://dev.mysql.com/doc/refman/8.0/en/innodb-limits.html) · [MariaDB InnoDB 行格式](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-row-formats/innodb-row-formats-overview)
 
 MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖四种字段扩容、原有文本和二进制字节、无符号上界、高精度小数、扩大后新增记录、复合索引与唯一索引保留，以及索引超长时保持目标原定义。用例见 `mysql-transfer-structure-sync-native.spec.ts`。Windows、安装包和其它数据库版本尚无本轮实测。
+
+## 同步字段顺序
+
+结构比较按双方共有字段的相对顺序识别变化，单侧缺列及多出的字段各自列为新增或删除。勾选要移动的字段及需要补建的列后，展开 SQL 预览中的「同步后的目标字段顺序」核对结果。
+
+按来源顺序安排所选字段，锚定目标已有或本批新增的最近来源前置字段。没有可用前置字段时放在首位。未选的目标字段之间保持原有相对顺序。仅移动且整批不会造成实际顺序变化时，窗口会提示同时选择相关前置字段。
+
+既有字段移位可和新增字段合并为一条锁定复制的 ALTER。纯移位复用目标字段的原定义，执行连接启用严格模式、零值自增保护、外键及唯一性检查。完成后核对预览中的整表字段序列和未选对象的定义。
+
+macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 通过 `mysql-transfer-structure-sync-native.spec.ts`。验证了部分选择、跳过未选的缺列、预览与实际序列一致、原文本和二进制值、复合索引、自增值 0 及预设的下一自增值 900。Windows、安装包及其它版本未纳入本轮实测。
