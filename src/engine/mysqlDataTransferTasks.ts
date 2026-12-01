@@ -3,7 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
-import { assertTransferJsonVersion, matchesTransferDefinition, orderTransferTables, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
+import { assertTransferJsonVersion, matchesTransferDefinition, orderTransferTables, readTransferAutoIncrement, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
   transferInsertSql, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readExistingTransferTargets, selectTransferSourceColumns, type ExistingTransferTarget } from './mysqlDataTransferExisting';
@@ -127,6 +127,7 @@ export class MysqlDataTransferTasks {
       // 目标任务可取消；读取源端命令时也逐条核对父任务，禁止取消后转入建表。
       const context: TransferContext = { ...connection, checkCancelled: () => { parent.checkCancelled(); connection.checkCancelled(); } };
       const mysql = context.managed.status.dialect === 'mysql';
+      const creating = request.content === 'schema' || request.content === 'all';
       const seconds = stage?.staging || stage?.previewKey ? 120 : 15;
       await structureTaskQuery(context, mysql ? 'SET SESSION max_execution_time = ' + seconds * 1000 : 'SET SESSION max_statement_time = ' + seconds);
       await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
@@ -141,11 +142,16 @@ export class MysqlDataTransferTasks {
         // 先获取读取元数据锁，防止 SHOW CREATE 与本快照中的 SELECT 观察到不同定义。
         const source = qualified(request.source.database, name);
         await structureTaskQuery(context, 'SELECT 1 FROM ' + source + ' LIMIT 0');
-        const table = await readTransferTable(context, request.source, name);
+        const table = await readTransferTable(context, request.source, name, { preserveCounter: creating });
         definitionsBytes += Buffer.byteLength(transferCreateSql(request.target, table));
         if (definitionsBytes > limits.definitionBytes) throw Error('所选表定义超过传输上限');
-        if (stage?.expected && JSON.stringify(table) !== JSON.stringify(stage.expected[definitions.length]))
-          throw Error('来源实例、表定义或会话模式已变化，请重新预览');
+        if (stage?.expected) {
+          const expected = stage.expected[definitions.length];
+          if (table.autoIncrement !== expected?.autoIncrement)
+            throw Error('来源表「' + name + '」的自增计数已变化，请重新预览');
+          if (JSON.stringify(table) !== JSON.stringify(expected))
+            throw Error('来源实例、表定义或会话模式已变化，请重新预览');
+        }
         definitions.push(table);
         const selected = selectTransferSourceColumns(table, mappings.get(table.name));
         if (request.content !== 'schema') assertTransferJsonVersion(table.version, [selected]);
@@ -156,9 +162,13 @@ export class MysqlDataTransferTasks {
           stage.rows.push(rows);
         }
       }
-      const creating = request.content === 'schema' || request.content === 'all';
       const relocated = creating ? relocateTransferTables(definitions, mysqlDataTransferTargetNames(request), request) : undefined;
       const parents = creating ? await readExistingTransferParents(context, request.source, definitions) : [];
+      // 自增计数不随 MVCC 快照冻结。暂存全部记录后仍须在源元数据锁内复核。
+      if (stage?.staging) for (const table of definitions) {
+        if (table.autoIncrement && await readTransferAutoIncrement(context, request.source, table.name) !== table.autoIncrement)
+          throw Error('读取期间来源表「' + table.name + '」的自增计数已变化，请重新预览');
+      }
       await structureTaskQuery(context, 'ROLLBACK');
       return { definitions, parents, relocated };
     });
@@ -232,7 +242,7 @@ export class MysqlDataTransferTasks {
             if (warnings.length !== count || warnings.some(warning => warning.Level !== 'Warning' || warning.Code !== 1681))
               throw Error('目标创建表返回未识别的警告');
           }
-          const actual = await readTransferTable(context, target, table.name);
+          const actual = await readTransferTable(context, target, table.name, { preserveCounter: true });
           if (!matchesTransferDefinition(table, actual, deferred) || actual.mode !== table.mode)
             throw Error('目标建表回读与来源不一致');
           if (deferred) cycleTables.set(table.name, { table, id: await readTransferTableId(context, target, table.name), pending: deferred });
@@ -246,7 +256,7 @@ export class MysqlDataTransferTasks {
           for (const name of related) {
             const before = cycleTables.get(name);
             if (!before || before.id !== await readTransferTableId(context, target, name)) throw Error('待补外键的表已变化');
-            const actual = await readTransferTable(context, target, name);
+            const actual = await readTransferTable(context, target, name, { preserveCounter: true });
             const { rows } = await structureTaskQuery<unknown[]>(context, 'SELECT 1 FROM ' + qualified(target.database, name) + ' LIMIT 1');
             if (rows.length || actual.mode !== before.table.mode || !matchesTransferDefinition(before.table, actual, before.pending))
               throw Error('待补外键的表已改动或写入');
@@ -256,7 +266,7 @@ export class MysqlDataTransferTasks {
             receipt.foreignKeys = 'submitted'; protectedCommand = true;
           });
           protectedCommand = false;
-          const actual = await readTransferTable(context, target, table.name);
+          const actual = await readTransferTable(context, target, table.name, { preserveCounter: true });
           if (rows.warningStatus !== 0 || actual.mode !== table.mode || !matchesTransferDefinition(table, actual))
             throw Error('补齐外键后回读与来源不一致');
           // 在开启外键检查时，服务端可能重建当前表，后续步骤使用本条 ALTER 核验后的编号。
@@ -302,7 +312,7 @@ export class MysqlDataTransferTasks {
             const lock = context.managed.status.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE';
             const { rows } = await structureTaskQuery<{ records: string | number }[]>(context,
               'SELECT COUNT(*) AS records FROM ' + qualified(target.database, table.name) + lock);
-            const actual = await readTransferTable(context, target, table.name);
+            const actual = await readTransferTable(context, target, table.name, { preserveCounter: true });
             const created = cycleTables.get(table.name);
             if (rows.length !== 1 || ![0, '0'].includes(rows[0].records) || !matchesTransferDefinition(plan.destinations[index], actual) ||
                 created && created.id !== await readTransferTableId(context, target, table.name))
@@ -373,6 +383,15 @@ export class MysqlDataTransferTasks {
           if (replacement) {
             stage = '提交前核对替换目标的入向外键';
             await assertTransferReplacementBoundary(context, target, plan.destinations);
+          }
+          for (const table of creations) {
+            if (!table.autoIncrement) continue;
+            stage = '提交前核对目标自增计数 ' + table.name;
+            if (await readTransferAutoIncrement(context, target, table.name) !== table.autoIncrement) {
+              await structureTaskQuery(context, 'ROLLBACK');
+              dataRolledBack = true;
+              throw Error('写入后的目标自增计数与来源快照不一致');
+            }
           }
           stage = '提交数据事务';
           await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; });

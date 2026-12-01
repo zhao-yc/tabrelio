@@ -22,6 +22,7 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
   const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDatabase, database, password });
   const observer = await connect(targetPort, targetDatabase);
   try {
+    if (dialect === 'mysql') await observer.query('SET SESSION information_schema_stats_expiry = 0');
     const source = await connect(sourcePort, sourceDatabase);
     try {
       await source.query('CREATE TABLE transfer_fk_parent (a int NOT NULL, b int NOT NULL, PRIMARY KEY (a,b)) ENGINE=InnoDB');
@@ -40,13 +41,14 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
           [table, 'fk_' + table]);
         await source.query('INSERT INTO ?? VALUES (?)', [table, id]);
       }
-      await source.query('CREATE TABLE cycle_alpha (id int PRIMARY KEY, beta int, KEY (beta)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE cycle_alpha (id int AUTO_INCREMENT PRIMARY KEY, beta int, KEY (beta)) ENGINE=InnoDB AUTO_INCREMENT=711');
       await source.query('CREATE TABLE cycle_beta (id int PRIMARY KEY, alpha int, KEY (alpha), ' +
         'CONSTRAINT fk_cycle_beta FOREIGN KEY(alpha) REFERENCES cycle_alpha(id)) ENGINE=InnoDB');
       await source.query('ALTER TABLE cycle_alpha ADD CONSTRAINT fk_cycle_alpha FOREIGN KEY(beta) REFERENCES cycle_beta(id) ON DELETE SET NULL');
       await source.query('CREATE TABLE cycle_leaf (id int PRIMARY KEY, CONSTRAINT fk_cycle_leaf FOREIGN KEY(id) REFERENCES cycle_alpha(id)) ENGINE=InnoDB');
       for (const prefix of ['cycle_data', 'cycle_missing']) {
-        await source.query('CREATE TABLE ?? (id int PRIMARY KEY, peer int NOT NULL, parent_id int NOT NULL, KEY(peer), KEY(parent_id)) ENGINE=InnoDB', [prefix + '_a']);
+        await source.query('CREATE TABLE ?? (id int AUTO_INCREMENT PRIMARY KEY, peer int NOT NULL, parent_id int NOT NULL, ' +
+          'KEY(peer), KEY(parent_id)) ENGINE=InnoDB AUTO_INCREMENT=801', [prefix + '_a']);
         await source.query('CREATE TABLE ?? (id int PRIMARY KEY, peer int NOT NULL, KEY(peer)) ENGINE=InnoDB', [prefix + '_b']);
         await source.query('INSERT INTO ?? VALUES (1,2,8)', [prefix + '_a']);
         await source.query('INSERT INTO ?? VALUES (2,1)', [prefix + '_b']);
@@ -212,6 +214,8 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
       { child: 'cycle_leaf', db: targetDatabase, parent: 'cycle_alpha', action: restricted },
     ]);
     for (const name of ['cycle_alpha', 'cycle_beta', 'cycle_leaf']) expect((await observer.query('SELECT id FROM ??', [name]))[0]).toEqual([]);
+    expect((await observer.execute('SELECT CAST(AUTO_INCREMENT AS CHAR) AS value FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
+      [targetDatabase, 'cycle_alpha']))[0]).toEqual([{ value: '711' }]);
     await expect(observer.query('INSERT INTO cycle_beta VALUES (3,42)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
     await dialog.getByRole('status').screenshot({ path: info.outputPath('循环外键迁移回执.png') });
 
@@ -228,6 +232,8 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
     await submit();
     await expect(dialog.getByRole('status')).toContainText(transfer.completed, { timeout: 15000 });
     expect((await observer.query('SELECT id,peer FROM cycle_archive_a'))[0]).toEqual([{ id: 1, peer: 2 }]);
+    expect((await observer.execute('SELECT CAST(AUTO_INCREMENT AS CHAR) AS value FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
+      [targetDatabase, 'cycle_archive_a']))[0]).toEqual([{ value: '801' }]);
     expect((await observer.query('SELECT id,peer FROM cycle_archive_b'))[0]).toEqual([{ id: 2, peer: 1 }]);
     expect((await observer.query('SELECT id,peer FROM cycle_archive_self ORDER BY id'))[0]).toEqual([{ id: 1, peer: 2 }, { id: 2, peer: 1 }]);
     expect((await observer.query('SELECT TABLE_NAME AS child, REFERENCED_TABLE_NAME AS parent FROM information_schema.REFERENTIAL_CONSTRAINTS ' +

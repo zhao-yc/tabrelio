@@ -2,6 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
+import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
 import { assertTableStructureExportable, readControlledTimestampDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
@@ -12,6 +13,7 @@ import { readExistingTransferParents, type TransferParentProof } from './mysqlDa
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
 import { identifier, mysqlUnsignedDecimalParameter, qualified } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { readTableAutoIncrementNativeCounter } from './tableAutoIncrementCapabilities';
 import { tableCheckVersionCapabilities } from './tableCheckDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
@@ -24,7 +26,7 @@ interface TransferForeignKey {
   definitionKey: string;
 }
 export interface TransferTable {
-  name: string; items: string[]; options: string[];
+  name: string; items: string[]; options: string[]; autoIncrement?: string;
   columns: { name: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
@@ -44,8 +46,22 @@ const floatingBytes = 8;
 const query = <T>(context: StructureTaskContext, sql: string, values: (string | number | Buffer | null)[] = []) =>
   completionQuery<T>(context.managed, context, sql, values);
 
+/** 精确读取表级观测计数。MySQL 的目录必须禁用统计缓存；MariaDB 使用同名 InnoDB 原生状态。 */
+export async function readTransferAutoIncrement(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string): Promise<string> {
+  if (context.managed.status.dialect === 'mariadb')
+    return validateTableAutoIncrement(await readTableAutoIncrementNativeCounter(context, { ...endpoint, table: name }));
+  await structureTaskQuery(context, 'SET SESSION information_schema_stats_expiry = 0');
+  const { rows } = await query<{ value: unknown; expiry: unknown }[]>(context,
+    'SELECT CAST(AUTO_INCREMENT AS CHAR) AS value, CAST(@@SESSION.information_schema_stats_expiry AS CHAR) AS expiry ' +
+    "FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? AND ENGINE = 'InnoDB' LIMIT 2",
+    [endpoint.database, name]);
+  if (rows.length !== 1 || rows[0].expiry !== '0') throw Error('无法确认表「' + name + '」的无缓存自增目录');
+  return validateTableAutoIncrement(rows[0].value);
+}
+
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
-export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string): Promise<TransferTable> {
+export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string,
+  { preserveCounter = false }: { preserveCounter?: boolean } = {}): Promise<TransferTable> {
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }), doc = structureDocumentOf(read);
   const indexes = readTableIndexDefinition(doc);
   const verified = await readTransferChecks(context, { ...endpoint, table: name }, doc, read.serverVersion);
@@ -85,7 +101,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   }));
   const tail = tableDefinitionTokens(doc.tail.raw, read.context);
   const options: string[] = [];
-  let engine = false;
+  let engine = false, declaredCounter: string | undefined;
   // 表定义解析器的尾部区间从字段列表自身的闭括号开始。
   if (tail[0]?.kind !== 'symbol' || tail[0].value !== ')') throw Error('表定义缺少可确认的字段边界');
   for (let i = 1; i < tail.length;) {
@@ -97,9 +113,23 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
         (key === 'COMMENT' ? value.kind !== 'string' : !/^[A-Za-z0-9_]+$/.test(value.value)))
       throw Error('表 ' + name + ' 含当前数据传输不支持的表选项');
     if (key === 'ENGINE') engine = word(value) === 'INNODB';
+    if (key === 'AUTO_INCREMENT' && preserveCounter) {
+      if (declaredCounter !== undefined || value.kind !== 'number') throw Error('表「' + name + '」的自增计数定义不唯一');
+      declaredCounter = validateTableAutoIncrement(value.value);
+    }
     if (key !== 'AUTO_INCREMENT') options.push(doc.tail.raw.slice(start, value.end));
   }
   if (!engine) throw Error('数据传输仅支持普通 InnoDB 表');
+  let autoIncrement: string | undefined;
+  if (preserveCounter) {
+    const autoColumns = doc.columns.filter(column => column.attributes.some(attribute => attribute.kind === 'auto-increment'));
+    if (autoColumns.length > 1 || !autoColumns.length && declaredCounter !== undefined)
+      throw Error('表「' + name + '」的自增列与表级计数定义不一致');
+    if (autoColumns.length) {
+      autoIncrement = await readTransferAutoIncrement(context, endpoint, name);
+      if (autoIncrement !== (declaredCounter ?? '1')) throw Error('表「' + name + '」的自增目录与定义不同，请重新预览');
+    }
+  }
   let legacyFloatingWarnings = 0;
   const columns = doc.columns.map(column => {
     const binary = binaryType.test(column.type.raw), field = identifier(column.name);
@@ -131,7 +161,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     }
     return tableDefinitionTokens(raw, read.context).map(token => [token.kind, token.value]);
   });
-  return { name, items: baseItems.map(item => item.raw.trim()), options,
+  return { name, items: baseItems.map(item => item.raw.trim()), options, ...(autoIncrement !== undefined ? { autoIncrement } : {}),
     indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], checks: verified.map(({ check }) => check), columns,
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
@@ -179,7 +209,8 @@ export function transferCreateSql(target: MysqlDataTransferEndpoint, table: Tran
   const checks = table.checks.filter(check => check.column === undefined).map(check =>
     'CONSTRAINT ' + identifier(check.name) + ' CHECK (\n    ' + check.sql + '\n  )' + (check.enforced ? '' : ' NOT ENFORCED'));
   const items = [...table.items, ...table.foreignKeys.filter(key => !deferred.has(key.name)).map(key => transferReference(key).trim()), ...checks];
-  return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + table.options.join(' ');
+  const options = table.autoIncrement ? [...table.options, 'AUTO_INCREMENT=' + table.autoIncrement] : table.options;
+  return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + options.join(' ');
 }
 
 export function transferAddForeignKeysSql(target: MysqlDataTransferEndpoint, table: TransferTable, deferred: ReadonlySet<string>): string {
@@ -189,7 +220,7 @@ export function transferAddForeignKeysSql(target: MysqlDataTransferEndpoint, tab
 
 /** 外键补齐前后都核对其余定义，外键和 CHECK 的展示顺序可能随创建和命名变化。 */
 export function matchesTransferDefinition(expected: TransferTable, actual: TransferTable, deferred: ReadonlySet<string> = new Set()): boolean {
-  if (actual.definitionKey !== expected.definitionKey || actual.checks.length !== expected.checks.length ||
+  if (actual.definitionKey !== expected.definitionKey || actual.autoIncrement !== expected.autoIncrement || actual.checks.length !== expected.checks.length ||
       actual.foreignKeys.length !== expected.foreignKeys.length - deferred.size) return false;
   const checks = new Map(actual.checks.map(check => [check.name, check]));
   if (expected.checks.some(check => {
