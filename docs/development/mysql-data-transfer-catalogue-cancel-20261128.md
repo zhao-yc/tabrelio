@@ -44,6 +44,10 @@ MySQL 8.4 和 MariaDB 11.4 的 macOS 源码 Electron 实测覆盖同名跨库基
 
 在「仅结构」或「结构及数据」勾选「一并迁移所选表的触发器」。迁移方案可以保存这一选项。结构比较补建缺表时也可勾选。预览列出每个触发器的目标表、安装 SQL 和保存时的 SQL 模式、连接排序规则。触发器在数据事务提交后逐个安装并回读，历史记录导入不会执行这些新触发器。[MySQL CREATE TRIGGER](https://dev.mysql.com/doc/refman/8.4/en/create-trigger.html) · [MariaDB CREATE TRIGGER](https://mariadb.com/docs/server/server-usage/triggers-events/triggers/create-trigger)
 
+同系列跨版本迁移时，应用额外验证目标可以还原每个触发器保存的 SQL 模式及连接排序规则。独立表达式和写入语句用 `PREPARE` 检查，`OLD` 和 `NEW` 字段在这些检查语句中用参数代替。批内依赖表创建后再编译相关语句。预编译不执行这些语句。安装使用配对后的完整正文，随后核对目标目录、定义者和 `ACTION_ORDER`。[MySQL PREPARE](https://dev.mysql.com/doc/refman/8.4/en/prepare.html) · [MariaDB PREPARE](https://mariadb.com/docs/server/reference/sql-statements/prepared-statements/prepare-statement)
+
+macOS 源码客户端完成 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 的双向实库验证。用例覆盖仅结构和结构及数据、保存的 `NO_BACKSLASH_ESCAPES`、同事件的安装顺序、目标库默认排序规则不匹配的拦截，以及历史记录和后续写入的分别核对。用例见 `mysql-transfer-cross-version-native.spec.ts` 与 `mysql-transfer-triggers-native.spec.ts`。
+
 同一表、事件和时机内按 `ACTION_ORDER` 安装。正文中的已核对写入表引用随表名映射更新，字符串、`OLD` 和 `NEW` 保留原语义。支持可核对的 `SET NEW`、`INSERT`、`REPLACE`、单表条件 `UPDATE` 和 `DELETE`、`SIGNAL` 及 `BEGIN`、`IF` 组合。子查询、例程调用及未覆盖的正文语法会阻止整批预览。
 
 #### 配对批次外触发器依赖
@@ -122,7 +126,7 @@ MySQL 8.4.11 和 MariaDB 11.4.13 桌面实测覆盖保存、重新打开窗口�
 
 在同系列受支持版本之间可选「仅结构」或「结构及数据」，将多张普通 InnoDB 表迁到目标库，也可给目标表改名。预览检查目标的字符集和排序规则目录。建表语句明确声明源表及字符列的实际编码，避免目标的默认配置影响结果。[MariaDB 字符集及排序规则目录](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
 
-目标的建表规则在预览和执行前核对。迁入 MySQL 8.4 时，应用要求批内外键引用完整的主键或唯一键。父表改名后，批内引用随之调整。每条建表语句单独提交，建表回读通过后才写入数据。传输触发器仍要求两端主次版本相同。[MySQL 8.4 外键规则](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)
+目标的建表规则在预览和执行前核对。迁入 MySQL 8.4 时，应用要求批内外键引用完整的主键或唯一键。父表改名后，批内引用随之调整。每条建表语句单独提交，建表回读通过后才写入数据。[MySQL 8.4 外键规则](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)
 
 macOS 源码客户端在 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 完成双向实库验证，覆盖不同默认编码、仅结构、结构和记录、生成列、CHECK、自增计数和批内父表改名。MySQL 8.0 的非唯一父键在迁入 8.4 前被拦截，用例核对了目标两张表均未创建。用例见 `mysql-transfer-cross-version-native.spec.ts`。
 

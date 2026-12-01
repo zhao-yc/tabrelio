@@ -17,7 +17,8 @@ import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
 import { planTransferViews, readTransferViews, ViewProjectionError, writeTransferView, type TransferViewSource } from './mysqlDataTransferViews';
-import { assertTransferTriggerTargetsEmpty, preflightTransferTriggers, readTransferTriggers, writeTransferTrigger, type TransferTriggerSource } from './mysqlDataTransferTriggers';
+import { assertTransferTriggerCompilations, assertTransferTriggerTargetsEmpty, preflightTransferTriggers, readTransferTriggers,
+  TriggerCompilationError, writeTransferTrigger, type TransferTriggerSource } from './mysqlDataTransferTriggers';
 
 interface Plan {
   request: MysqlDataTransferPreviewInput; definitions: TransferTable[]; destinations: TransferTable[]; stamp: string;
@@ -265,7 +266,7 @@ export class MysqlDataTransferTasks {
       }
       const relocated = creating ? relocateTransferTables(definitions, mysqlDataTransferTargetNames(request), request) : undefined;
       const parents = creating ? await readExistingTransferParents(context, request.source, definitions) : [];
-      const triggers = request.includeTriggers ? await readTransferTriggers(context, request, definitions, mysqlDataTransferTargetNames(request)) : { definitions: [], dependencies: [] };
+      const triggers = request.includeTriggers ? await readTransferTriggers(context, request, definitions, mysqlDataTransferTargetNames(request), crossVersion) : { definitions: [], dependencies: [] };
       // 自增计数不随 MVCC 快照冻结。暂存全部记录后仍须在源元数据锁内复核。
       if (stage?.staging) for (const table of definitions) {
         if (table.autoIncrement && await readTransferAutoIncrement(context, request.source, table.name) !== table.autoIncrement)
@@ -451,6 +452,7 @@ export class MysqlDataTransferTasks {
           if (request.includeTriggers) {
             stage = '导入前核对目标触发器';
             await assertTransferTriggerTargetsEmpty(context, target.database, creations.map(table => table.name));
+            await assertTransferTriggerCompilations(context, target, creations, plan.triggers.definitions, true);
           }
           if (replacement) {
             stage = '锁定并核对待替换的记录';
@@ -579,7 +581,7 @@ export class MysqlDataTransferTasks {
         if (plan.triggers.definitions.length) {
           stage = '核对触发器的目标表和占名';
           await assertTransferTriggerTargetsEmpty(context, target.database, creations.map(table => table.name));
-          if (JSON.stringify(await preflightTransferTriggers(context, target, creations, plan.triggers)) !== JSON.stringify(plan.triggerDestination))
+          if (JSON.stringify(await preflightTransferTriggers(context, target, creations, plan.triggers, true)) !== JSON.stringify(plan.triggerDestination))
             throw Error('目标触发器连接账号或依赖表已变化，停止安装触发器');
           for (const table of creations) {
             const actual = await readTransferTable(context, target, table.name, { preserveTableOptions: true });
@@ -606,7 +608,7 @@ export class MysqlDataTransferTasks {
       result.status = unconfirmed ? 'unknown' : 'incomplete';
       const code = (error as { code?: unknown })?.code;
       const serverCode = typeof code === 'string' && /^(?:ER_[A-Z0-9_]{1,80}|ECONNRESET|ETIMEDOUT)$/.test(code) ? '（' + code + '）' : '';
-      const detail = error instanceof ViewProjectionError ? error.message + '。' : '';
+      const detail = error instanceof ViewProjectionError || error instanceof TriggerCompilationError ? error.message + '。' : '';
       result.message = stage + serverCode + '。' + detail + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
         dataRolledBack ? write ? '整批' + existingAction + '已回滚。' : '整批数据已回滚，已建表和外键保留。' :
           result.triggers?.length && result.tables.some(table => table.rows !== null) ? '已验证提交的数据保留，请核对未装配的触发器。' :

@@ -38,4 +38,20 @@ describe('触发器正文只重定位已核对的表引用', () => {
       { source: { database: 'legacy', table: 'notifications' }, privileges: ['INSERT'] },
     ]);
   });
+
+  it('跨版本只提取可预编译片段，保持字面量并以参数代替 OLD 和 NEW 字段', () => {
+    const source = "BEGIN IF NEW.id > OLD.id THEN SET NEW.tag = CONCAT(NEW.tag,'OLD.tag\\字面量'); " +
+      "INSERT INTO legacy.audit_log (id,tag) VALUES (NEW.id,NEW.tag); ELSE " +
+      "UPDATE legacy.audit_log SET tag = OLD.tag WHERE id = NEW.id; END IF; END";
+    const target = { database: 'target', table: 'copied_audit' };
+    const result = relocateMysqlTriggerBody(source, context, 'legacy', () => target, true);
+    expect(result.compilations).toEqual([
+      { sql: 'SELECT ? > ?' },
+      { sql: "SELECT CONCAT(?,'OLD.tag\\字面量')" },
+      { sql: 'INSERT INTO `target`.`copied_audit` (id,tag) VALUES (?,?)', table: target },
+      { sql: 'UPDATE `target`.`copied_audit` SET tag = ? WHERE id = ?', table: target },
+    ]);
+    expect(result.body).toContain('NEW.tag');
+    expect(result.signature).toBe(relocateMysqlTriggerBody(source, context, 'legacy', () => target).signature);
+  });
 });

@@ -126,10 +126,15 @@ test('同系列跨版本建表及传输记录，核对编码、约束及回读�
         .rejects.toThrow('目标服务器无法编译视图「version_new_builtin」');
       expect((await target.query("SHOW TABLES LIKE 'version_new_builtin'"))[0]).toEqual([]);
     }
-    await source.query('CREATE TRIGGER version_balance BEFORE INSERT ON version_orders FOR EACH ROW SET NEW.balance = NEW.balance');
-    await expect(transfer({ ...config, content: 'schema', includeTriggers: true,
-      tableNames: [{ source: 'version_orders', target: 'version_trigger_copy' }] }, false)).rejects.toThrow('要求两端主次版本相同');
+    await source.query('CREATE TRIGGER version_balance BEFORE INSERT ON version_orders FOR EACH ROW SET NEW.balance = NEW.balance + 1');
+    const triggerCopy: MysqlDataTransferConfiguration = { ...config, content: 'schema', includeTriggers: true,
+      tableNames: [{ source: 'version_orders', target: 'version_trigger_copy' }] };
+    await expect(transfer(triggerCopy, false)).rejects.toThrow('目标库默认排序规则与源触发器保存环境不同');
     expect((await target.query("SHOW TABLES LIKE 'version_trigger_copy'"))[0]).toEqual([]);
+    await target.query('ALTER DATABASE ?? DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin', [targetDb]);
+    expect((await transfer(triggerCopy)).result).toMatchObject({ status: 'completed', triggers: [{ name: 'version_balance', status: 'verified' }] });
+    await target.query("INSERT INTO version_trigger_copy (id,code,balance) VALUES (1,'触发器',2.3750)");
+    expect((await target.query('SELECT CAST(balance AS CHAR) AS balance FROM version_trigger_copy'))[0]).toEqual([{ balance: '3.3750' }]);
 
     if (dialect === 'mysql' && versions[0].startsWith('8.0.')) {
       // 旧版可用的非唯一父索引不能在目标 8.4 上创建，整批在预览时停止。
