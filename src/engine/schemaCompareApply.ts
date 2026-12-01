@@ -9,7 +9,8 @@ import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql'
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { assertSchemaCapacityIndexes } from './schemaCompareCapacity';
 import { comparisonRowKey } from './schemaCompareNamespace';
-import { assertSchemaIndexDependencies } from './schemaCompareIndexes';
+import { assertSchemaIndexAndColumnDependencies } from './schemaCompareIndexes';
+import { assertSchemaColumnDropTriggers, isSchemaColumnDrop } from './schemaCompareColumnDrops';
 import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { readTableCommentBudget } from './tableCommentRead';
 import { validateTableComment } from '../shared/tableComment';
@@ -44,9 +45,9 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       return statement.sql.slice(prefix.length, -1);
     }
     if (statement.destructive) {
-      // 仅删除明确选中的出向外键，普通列或索引删除仍不进入执行计划。
-      const clause = `DROP FOREIGN KEY ${identifier(statement.name)}`;
-      return statement.category === 'foreignKeys' && row?.status === 'removed' && statement.sql === prefix + clause + ';' ? clause : undefined;
+      const object = isSchemaColumnDrop(statement) ? 'COLUMN' : statement.category === 'foreignKeys' ? 'FOREIGN KEY' : undefined;
+      const clause = `DROP ${object} ${identifier(statement.name)}`;
+      return object && row?.status === 'removed' && statement.sql === prefix + clause + ';' ? clause : undefined;
     }
     // 类型变更只开放引擎核对过的扩容，服务器在原子 ALTER 中继续核对存量值、索引和外键。
     if (statement.category === 'columns' && row?.status === 'added' && row.source) {
@@ -80,7 +81,9 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
       throw Error('SHOW CREATE 与目标目录的表注释无法一致核对，未发送 ALTER');
     validateTableComment(next.comment, await readTableCommentBudget(context));
   }
-  await assertSchemaIndexDependencies(context, source, current, preview);
+  const droppedColumns = new Set(preview.statements.filter(isSchemaColumnDrop).map(statement => statement.name.toLowerCase()));
+  await assertSchemaIndexAndColumnDependencies(context, source, current, preview, droppedColumns);
+  if (droppedColumns.size) await assertSchemaColumnDropTriggers(context, current);
   await assertSchemaCapacityIndexes(context, source, current, preview);
   await assertSchemaCheckPlans(context, source, current, preview);
   const addedKeys = preview.statements.filter(statement => statement.category === 'foreignKeys' && !statement.destructive).map(statement => statement.name);
@@ -109,6 +112,18 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
 export async function applySchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+  if (!preview.statements.some(isSchemaColumnDrop)) return executeSchemaSynchronization(context, source, target, preview, sql, submitting, check);
+  // 防止目录复核后有其它会话新增索引、约束或替换同名表，否则 DROP COLUMN 可能隐式移除未选依赖。
+  await structureTaskQuery(context, 'LOCK TABLES ' + qualified(target.target.database, target.target.table) + ' WRITE');
+  try {
+    return await executeSchemaSynchronization(context, source, target, preview, sql, submitting, check);
+  } finally {
+    await structureTaskQuery(context, 'UNLOCK TABLES');
+  }
+}
+
+async function executeSchemaSynchronization(context: StructureTaskContext, source: SchemaComparisonSnapshot,
+  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
   await checkSchemaSynchronizationTarget(context, source, target, preview);
   const changesTableComment = preview.statements.some(statement => statement.category === 'tableOptions');
   const changesChecks = preview.statements.some(statement => statement.checkChange);
@@ -171,7 +186,8 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
       if (statement.category === 'tableOptions') return commentVerified;
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
-      if (statement.category === 'foreignKeys' && statement.destructive || statement.indexChange === 'drop' || statement.checkChange === 'drop')
+      if (isSchemaColumnDrop(statement) || statement.category === 'foreignKeys' && statement.destructive ||
+          statement.indexChange === 'drop' || statement.checkChange === 'drop')
         return !row && report.comparable;
       if (row?.status === 'same') return true;
       // SHOW CREATE 可能省略默认引用动作，语义对照仍须匹配父表、字段和动作。
@@ -181,11 +197,12 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = movedColumns || changesExistingIndex || changesTableComment || changesChecks;
+    const checkOtherDefinitions = movedColumns || changesExistingIndex || changesTableComment || changesChecks ||
+      preview.statements.some(isSchemaColumnDrop);
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
       keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {
-        // 扩容时所有已有索引保留。移位时另外核对未选择对象，字段仅允许因相邻列移动而顺移。
+        // 扩容时所有已有索引保留。删列或移位时另外核对未选对象，字段仅允许因相邻列变化而顺移。
         if (selected.has(comparisonRowKey(row))) return true;
         if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
         return !checkOtherDefinitions || row.status === 'same' ||

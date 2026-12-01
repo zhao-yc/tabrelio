@@ -13,6 +13,7 @@ import { schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { tableCheckLimits } from '../shared/tableChecks';
 import { readTableCheckDefinition } from './tableCheckDefinition';
 import { planSchemaCheck } from './schemaCompareChecks';
+import { isSchemaColumnDrop, schemaColumnDropBlocks } from './schemaCompareColumnDrops';
 
 export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean): boolean {
   return row.changedProperties.every(property => ['nullable', 'default', 'comment', 'position'].includes(property) || increasesCapacity && property === 'type');
@@ -33,7 +34,7 @@ function increasesColumnCapacity(before: ColumnTypePatch | undefined, after: Col
 }
 
 export function schemaCompareNeedsCheckedCopy(statement: SchemaComparePreview['statements'][number]): boolean {
-  return !!(statement.nullability || statement.increasesCapacity || statement.movesColumn || statement.indexChange || statement.checkChange);
+  return !!(statement.nullability || statement.increasesCapacity || statement.movesColumn || statement.indexChange || statement.checkChange || isSchemaColumnDrop(statement));
 }
 
 /** 需要复制的变更共用一条 ALTER。SHARED 在服务器校验现有记录时阻止并发写入。 */
@@ -78,12 +79,13 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     return row;
   });
   const selectedColumns = new Set(selected.filter(row => row.category === 'columns' && row.status === 'added').map(row => row.name));
-  const checks = selected.some(row => row.category === 'checks') ? {
+  const droppingColumns = new Set(selected.filter(row => row.category === 'columns' && row.status === 'removed').map(row => row.name));
+  const checks = droppingColumns.size || selected.some(row => row.category === 'checks') ? {
     source: readTableCheckDefinition(sourceDoc, source.serverVersion), target: readTableCheckDefinition(targetDoc, target.serverVersion),
   } : undefined;
   const namespaceConflicts = compareNamespaceConflicts(source, target, selected, { columns: targetDoc.columns.map(column => column.name), indexes: targetIndexes.indexes.map(index => index.name), foreignKeys: targetKeys.foreignKeys.flatMap(key => key.name ? [key.name] : []) });
-  const availableColumns = new Set([...targetDoc.columns.map(column => column.name), ...selectedColumns]);
-  const originalOrder = targetDoc.columns.map(column => column.name), columnOrder = [...originalOrder];
+  const originalOrder = targetDoc.columns.map(column => column.name), columnOrder = originalOrder.filter(name => !droppingColumns.has(name));
+  const availableColumns = new Set([...columnOrder, ...selectedColumns]);
   /** 顺序固定为删除旧外键、字段、索引、增加外键，避免依赖未就绪。 */
   const rank = (row: SchemaCompareDifference) => row.category === 'foreignKeys' && row.status === 'removed' ? 0 : row.category === 'columns' ? 1 : row.category === 'indexes' ? 2 : 3;
   selected.sort((a, b) => rank(a) - rank(b) || (a.source?.ordinal ?? 0) - (b.source?.ordinal ?? 0));
@@ -95,7 +97,10 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let checkChange: SchemaComparePreview['statements'][number]['checkChange'];
     if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
-      if (row.status === 'removed') reasons.push('删除字段需要完整入向外键、生成表达式及数据损失核验，本轮不生成');
+      if (row.status === 'removed' && targetDoc.columnsByName.has(row.name)) {
+        clause = `DROP COLUMN ${identifier(row.name)}`;
+        destructive = true;
+      }
       else if (column) {
         const current = targetDoc.columnsByName.get(row.name);
         movesColumn = row.status === 'changed' && row.changedProperties.includes('position');
@@ -197,7 +202,12 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         ...(indexChange ? { indexChange } : {}), ...(checkChange ? { checkChange } : {}) });
     }
   }
-  const placesColumns = statements.some(statement => statement.movesColumn || selectedColumns.has(statement.name) && statement.category === 'columns');
+  if (droppingColumns.size && checks && !blocked.length) {
+    const finalIndexes = schemaCompareFinalIndexes(targetIndexes.indexes, sourceIndexes.indexes, statements);
+    blocked.push(...schemaColumnDropBlocks(targetDoc, checks, finalIndexes, statements, columnOrder));
+  }
+  const placesColumns = statements.some(statement => statement.movesColumn || isSchemaColumnDrop(statement) ||
+    selectedColumns.has(statement.name) && statement.category === 'columns');
   if (placesColumns && !blocked.length &&
       selected.every(row => row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position') &&
       columnOrder.every((name, index) => originalOrder[index] === name)) {
@@ -231,6 +241,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (blocked.length) warnings.push('所选差异包含冲突或不支持项，已阻止整批预览；未生成任何 SQL，不会提供先删除后失败的部分脚本。');
   if (statements.some(item => item.category === 'foreignKeys' && item.destructive)) warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
   if (statements.some(item => item.indexChange)) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
+  if (statements.some(isSchemaColumnDrop)) warnings.push('删除所选目标字段会永久删除其数据。应用内执行会锁定目标表并复核外键和触发器；请同时核对视图、存储程序等表外引用。');
   if (statements.some(schemaCompareNeedsCheckedCopy)) warnings.push('本批变更需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');
   if (statements.some(statement => statement.increasesCapacity)) warnings.push('字段扩容前须核对索引键长度和外键兼容性。直接执行审查稿前请先核对目标实例的实际限制。');
   if (statements.some(statement => statement.nullability === 'required')) warnings.push('字段改为 NOT NULL 时，有存量 NULL 会拒绝整条 ALTER。');

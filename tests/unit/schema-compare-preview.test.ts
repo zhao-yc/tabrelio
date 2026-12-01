@@ -120,15 +120,36 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements).toEqual([]);
     expect(result.blocked[0].reasons).toContain('类型变化不属于受支持的字段扩容');
   });
-  it('删除字段、类型变化和索引重建明确阻止，不从投影猜测破坏性 SQL', () => {
-    const result = preview(snapshot('`id` bigint, KEY `i` (`id`)'), snapshot('`id` int, `extra` int, UNIQUE KEY `i` (`id`)'));
-    expect(result.statements).toEqual([]); expect(result.blocked.map(item => item.name)).toEqual(expect.arrayContaining(['id', 'extra', 'i']));
-    expect(result.blocked.flatMap(item => item.reasons).join('')).toContain('入向外键');
+  it('删除字段与所选索引重建及 CHECK 删除合并，生成最终字段顺序', () => {
+    const source = snapshot('`id` int, `bonus` int DEFAULT 7, `keep` int, KEY `i` (`keep`)', 'source');
+    const target = snapshot('`id` int, `extra` int, `keep` int, KEY `i` (`extra`, `keep`), CONSTRAINT `ck_extra` CHECK (`extra` >= 0)', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const all = preview(source, target);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: all.expiresAt };
+    expect(all.blocked).toEqual([]);
+    expect(all.columnOrder).toEqual(['id', 'bonus', 'keep']);
+    expect(all.statements[0]).toMatchObject({ name: 'extra', category: 'columns', destructive: true });
+    expect(schemaSynchronizationSql(target, report, all)).toBe('ALTER TABLE `db`.`target` DROP COLUMN `extra`,\n  ADD COLUMN `bonus` int DEFAULT 7 AFTER `id`,\n  DROP INDEX `i`,\n  ADD KEY `i` (`keep`),\n  DROP CHECK `ck_extra`,\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+    const partial = preview(source, target, ['extra', 'bonus']);
+    expect(partial.statements).toEqual([]);
+    expect(partial.blocked[0]).toMatchObject({ name: 'extra', reasons: [expect.stringContaining('索引「i」'), expect.stringContaining('检查约束「ck_extra」')] });
+  });
+  it('保留引用字段的生成列时禁止删除，未选最后一个剩余字段时也不生成 ALTER', () => {
+    const source = snapshot('`id` int');
+    const target = snapshot('`id` int, `extra` int, `derived` int GENERATED ALWAYS AS ((`extra` + 1)) STORED');
+    const result = preview(source, target, ['extra']);
+    expect(result.statements).toEqual([]);
+    expect(result.blocked[0].reasons).toContain('字段仍被「derived」的生成或默认表达式引用');
+    const last = preview(source, snapshot('`extra` int'), ['extra']);
+    expect(last.statements).toEqual([]);
+    expect(last.blocked[0].reasons).toContain('目标表须保留至少一个字段');
   });
   it('方向反转不沿用原计划或原目标', () => {
     const a = snapshot('`id` int, `a` int', 'source'), b = snapshot('`id` int', 'target');
     expect(preview(a, b).sql).toContain('`db`.`target` ADD COLUMN');
-    const reverse = preview(b, a); expect(reverse.target.table).toBe('source'); expect(reverse.statements).toEqual([]); expect(reverse.blocked[0].name).toBe('a');
+    const reverse = preview(b, a);
+    expect(reverse.target.table).toBe('source');
+    expect(reverse.statements).toEqual([{ name: 'a', category: 'columns', destructive: true, sql: 'ALTER TABLE `db`.`source` DROP COLUMN `a`;' }]);
   });
   it('同一条 ALTER 按目标当时序列移动、新增所选字段，跳过未选缺列', () => {
     const source = snapshot('`title` varchar(20), `missing` int, `bonus` int DEFAULT 17, `id` int NOT NULL AUTO_INCREMENT, `body` int, `qty` int, PRIMARY KEY (`id`)', 'source');

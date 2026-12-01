@@ -84,7 +84,7 @@ describe('结构比较命名空间与整批预览保护', () => {
     const { source, target } = targets('mysql', '8.4.11');
     const { preview } = compare(source, target, [{ category: 'foreignKeys', name: 'target_fk' }]);
     expect(preview.blocked).toEqual([]); expect(preview.statements[0].sql).toContain('DROP FOREIGN KEY `target_fk`');
-    const a = snapshot('`id` int,`safe` int', 'source'), b = snapshot('`id` int,`old` int', 'target');
+    const a = snapshot('`id` int,`safe` int', 'source'), b = snapshot('`id` int,`old` int, KEY `ix_old` (`old`)', 'target');
     expect(compare(a, b, [{ category: 'columns', name: 'safe' }]).preview.statements).toHaveLength(1);
     expect(compare(a, b, [{ category: 'columns', name: 'safe' }, { category: 'columns', name: 'old' }]).preview.statements).toEqual([]);
   });

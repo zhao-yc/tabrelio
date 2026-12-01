@@ -200,6 +200,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
       {preview?.synchronization && services.apply && <fieldset disabled={closing || previewBusy} className="schema-compare-preview">
         <legend>{text.sync}</legend><Field label={text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
         {preview.statements.some(statement => statement.category === 'foreignKeys' && statement.destructive) && <p className="warning-text">{text.syncDropForeignKeyRisk}</p>}
+        {preview.statements.some(statement => statement.category === 'columns' && statement.destructive) && <p className="warning-text">{text.syncDropColumnRisk}</p>}
         {preview.statements.some(statement => statement.indexChange) && <p className="warning-text">{text.syncIndexChangeRisk}</p>}
         {preview.statements.some(statement => statement.checkChange) && <p className="warning-text">{text.syncCheckChangeRisk}</p>}
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>

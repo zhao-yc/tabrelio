@@ -63,6 +63,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
         'CONSTRAINT ck_min CHECK(amount >= 4), CONSTRAINT ck_bonus CHECK(bonus > 0)) ENGINE=InnoDB');
       if (dialect === 'mysql')
         await source.query('CREATE TABLE check_enable (id INT PRIMARY KEY, amount INT, CONSTRAINT ck_enabled CHECK(amount > 0) NOT ENFORCED) ENGINE=InnoDB');
+      await source.query('CREATE TABLE column_drop_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, bonus INT DEFAULT 7, ' +
+        'payload VARBINARY(8), KEY ix_survivor(payload)) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -103,6 +105,14 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       'CONSTRAINT ck_min CHECK(amount >= 0), CONSTRAINT ck_retired CHECK(amount < 100)) ENGINE=InnoDB');
     await observer.query('INSERT INTO check_sync VALUES (0,2),(5,8),(6,NULL)');
     if (dialect === 'mysql') await observer.query('CREATE TABLE check_enable (id INT PRIMARY KEY, amount INT, CONSTRAINT ck_enabled CHECK(amount > 0)) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE column_drop_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, extra INT, payload VARBINARY(8), ' +
+      'UNIQUE KEY uq_drop_extra(extra), KEY ix_drop_extra(extra,payload), KEY ix_survivor(payload), ' +
+      'CONSTRAINT fk_drop_extra FOREIGN KEY(extra) REFERENCES index_sync_parent(code), CONSTRAINT ck_drop_extra CHECK(extra >= 0)) ENGINE=InnoDB');
+    await observer.query("INSERT INTO column_drop_sync VALUES (0,8,X'00FF'),(5,NULL,X'FF00')");
+    const referencingTable = '`' + database + '_copy`.`column_drop_ref`';
+    await observer.query('CREATE TABLE ' + referencingTable + ' (id INT PRIMARY KEY, ref INT, CONSTRAINT fk_keep_extra ' +
+      'FOREIGN KEY(ref) REFERENCES `' + database + '`.`column_drop_sync`(extra)) ENGINE=InnoDB');
+    await observer.query('INSERT INTO ' + referencingTable + ' VALUES (1,8)');
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -545,6 +555,46 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
         "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='check_enable' AND CONSTRAINT_NAME='ck_enabled'"))[0]).toEqual([{ value: 'NO' }]);
       await observer.query('INSERT INTO check_enable VALUES (1, -1)');
     }
+
+    await setTables('column_drop_sync');
+    await compare.click();
+    await comparison.getByRole('checkbox', { name: '选择 字段 extra', exact: true }).check();
+    await preview.click();
+    await expect(comparison.getByText(/字段仍被索引「ix_drop_extra」/).first()).toBeVisible();
+    await expect(comparison.getByText(/字段仍用于检查约束「ck_drop_extra」/).first()).toBeVisible();
+    await expect(applyStructure).toHaveCount(0);
+    const chooseColumnDrop = async () => {
+      await compare.click();
+      for (const name of ['字段 extra', '字段 bonus', '主键 / 索引 uq_drop_extra', '主键 / 索引 ix_drop_extra',
+        '外键 fk_drop_extra', '检查约束 ck_drop_extra'])
+        await comparison.getByRole('checkbox', { name: '选择 ' + name, exact: true }).check();
+      await confirmationFor('column_drop_sync');
+      await expect(comparison.getByText(structure.syncDropColumnRisk, { exact: true })).toBeVisible();
+    };
+    const originalColumns = (await observer.query('SHOW CREATE TABLE column_drop_sync'))[0];
+    await chooseColumnDrop();
+    await applyStructure.click();
+    await expect(comparison.getByRole('alert')).toContainText('仍被入向外键「fk_keep_extra」引用');
+    expect((await observer.query('SHOW CREATE TABLE column_drop_sync'))[0]).toEqual(originalColumns);
+    await observer.query('ALTER TABLE ' + referencingTable + ' DROP FOREIGN KEY fk_keep_extra');
+    await chooseColumnDrop();
+    await observer.query('CREATE TRIGGER trigger_keep_extra BEFORE INSERT ON column_drop_sync FOR EACH ROW SET NEW.extra = 8');
+    await applyStructure.click();
+    await expect(comparison.getByRole('alert')).toContainText('目标表含触发器');
+    expect((await observer.query('SHOW CREATE TABLE column_drop_sync'))[0]).toEqual(originalColumns);
+    await observer.query('DROP TRIGGER trigger_keep_extra');
+    await chooseColumnDrop();
+    await expect(comparison.getByRole('textbox', { name: structure.syncSql, exact: true })).toHaveValue(/DROP COLUMN `extra`/);
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(6), { exact: true })).toBeVisible();
+    expect(await checkNames('column_drop_sync')).toEqual([]);
+    expect((await observer.query('SELECT id,bonus,HEX(payload) AS payload FROM column_drop_sync ORDER BY id'))[0])
+      .toEqual([{ id: 0, bonus: 7, payload: '00FF' }, { id: 5, bonus: 7, payload: 'FF00' }]);
+    expect(await indexState('column_drop_sync')).toEqual([
+      { name: 'ix_survivor', method: 'BTREE', columnName: 'payload', prefix: null },
+      { name: 'PRIMARY', method: 'BTREE', columnName: 'id', prefix: null },
+    ]);
+    await comparison.screenshot({ path: info.outputPath('删除字段同步回执.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {
