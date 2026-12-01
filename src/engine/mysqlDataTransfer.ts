@@ -31,7 +31,7 @@ interface TransferForeignKey {
 }
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
-  columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true }[];
+  columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true; onUpdate?: true }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
@@ -48,6 +48,11 @@ const supportedType = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL
 const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const floatingType = (type: string) => type === 'FLOAT' || type === 'DOUBLE';
 const floatingBytes = 8;
+export function transferColumnExpression(field: string, typeName: string, binary: boolean): string {
+  if (floatingType(typeName)) return field;
+  const value = transferNumericValue(field, typeName);
+  return 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')';
+}
 const query = <T>(context: StructureTaskContext, sql: string, values: (string | number | Buffer | null)[] = []) =>
   completionQuery<T>(context.managed, context, sql, values);
 
@@ -146,16 +151,17 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     const typeName = jsonAliases.has(column.name) ? 'JSON' : word(tokens[0]);
     if (floatingType(typeName)) legacyFloatingWarnings += tokens.filter(token =>
       token.kind === 'symbol' && token.value === ',' || ['UNSIGNED', 'ZEROFILL'].includes(word(token))).length;
-    const value = transferNumericValue(field, typeName);
     const encoding = encodings.get(column.name);
     if (!encoding) throw Error('表 ' + name + ' 缺少字段编码目录');
     const typeSignature = JSON.stringify([tokens.map(token => [token.kind, token.kind === 'word' ? word(token) : token.value]),
       encoding.charset, encoding.collation, typeName]);
     const computed = generated.has(column.name);
+    const onUpdate = column.attributes.some(attribute => attribute.kind === 'on-update');
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature, ...(computed ? { generated: true as const } : {}),
+      ...(onUpdate ? { onUpdate: true as const } : {}),
       allowsOmission: computed || column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
-      expression: floatingType(typeName) ? field : 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
+      expression: transferColumnExpression(field, typeName, binary) };
   });
   // SHOW CREATE 可能在目标展开可推导的 CHARACTER SET；用目录中的实际编码判断语义，
   // 其余属性与约束继续使用定义词法，不把隐式编码差异当作可忽略。
@@ -489,13 +495,16 @@ export function transferInsertSql(target: MysqlDataTransferEndpoint, table: Tran
   const writable = table.columns.filter(column => !column.generated);
   if (!writable.length) throw Error('表 ' + table.name + ' 至少需要一个可写字段');
   const head = 'INSERT INTO ' + qualified(target.database, table.name) + ' (' + writable.map(column => identifier(column.name)).join(', ') + ') VALUES ';
-  const group = '(' + writable.map(column => column.binary ? 'UNHEX(?)'
-    : transferUsesUnsignedInteger(column.typeName) ? mysqlUnsignedDecimalParameter : '?').join(', ') + ')';
+  const group = '(' + writable.map(transferValuePlaceholder).join(', ') + ')';
   return head + Array<string>(rows).fill(group).join(', ');
 }
 
 /** 加密暂存的浮点字节恢复为原数值，再按驱动 DOUBLE 参数绑定。 */
-function transferParameter(column: TransferRowTable['columns'][number], raw: string | null): string | number | null {
+export function transferValuePlaceholder(column: TransferRowTable['columns'][number]): string {
+  return column.binary ? 'UNHEX(?)' : transferUsesUnsignedInteger(column.typeName) ? mysqlUnsignedDecimalParameter : '?';
+}
+
+export function transferParameter(column: TransferRowTable['columns'][number], raw: string | null): string | number | null {
   if (raw === null || column.binary) return raw;
   const bytes = Buffer.from(raw, 'hex');
   if (!floatingType(column.typeName)) return bytes.toString('utf8');

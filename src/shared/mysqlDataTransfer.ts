@@ -41,7 +41,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
   tables: z.array(mysqlBackupTableName).max(mysqlDataTransferLimits.tables),
   views: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).optional(),
-  content: z.enum(['schema', 'all', 'append', 'replace', 'replaceRange', 'syncViews']),
+  content: z.enum(['schema', 'all', 'append', 'merge', 'replace', 'replaceRange', 'syncViews']),
   includeTriggers: z.literal(true).optional(),
   mappings: z.array(mysqlDataTransferFieldMappingSchema).min(1).max(mysqlDataTransferLimits.tables).optional(),
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
@@ -51,7 +51,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   sourceFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
   targetFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
 }).strict().refine(input => !input.mappings ||
-    (input.content === 'append' || input.content === 'replace' || input.content === 'replaceRange') &&
+    (input.content === 'append' || input.content === 'merge' || input.content === 'replace' || input.content === 'replaceRange') &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
     input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表')
   .superRefine((input, context) => {
@@ -124,11 +124,13 @@ export interface MysqlDataTransferPreview {
   comparedViews?: { name: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
   sourceSelection?: (MysqlDataTransferTableLabel & { rows: number; filtered: boolean })[];
+  merge?: (MysqlDataTransferTableLabel & { matchedRows: number; insertedRows: number; retainedRows: number; keys: string[]; updateSql?: string })[];
   replacement?: { tables: (MysqlDataTransferTableLabel & { sourceRows: number; targetRows: number })[]; deletes: { name: string; sql: string }[] };
 }
 export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';
   tables: (MysqlDataTransferTableLabel & { structure: 'pending' | 'submitted' | 'created' | 'existing' | 'updated'; rows: number | null; replacedRows?: number;
+    matchedRows?: number; insertedRows?: number;
     foreignKeys?: 'pending' | 'submitted' | 'verified' })[];
   triggers?: { name: string; table: string; status: 'pending' | 'submitted' | 'verified' }[];
   message?: string;

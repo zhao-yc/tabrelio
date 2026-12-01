@@ -11,6 +11,7 @@ export interface ExistingTransferTarget {
   table: TransferTable;
   write: TransferRowTable;
   mapping: NonNullable<MysqlDataTransferPreview['mappings']>[number];
+  requiredForInsert?: string;
 }
 
 /** 保持源字段顺序，与加密暂存、参数序号及目标回读的摘要一致。 */
@@ -23,7 +24,8 @@ export function selectTransferSourceColumns(table: TransferTable, mapping?: Mysq
 }
 
 /** 类型、编码和存储编号必须一致。未写入的目标字段由服务器按已核对的默认规则赋值。 */
-function mapExistingTransferTable(source: TransferTable, target: TransferTable, operation: string, mapping?: MysqlDataTransferFieldMapping) {
+function mapExistingTransferTable(source: TransferTable, target: TransferTable, operation: string, mapping?: MysqlDataTransferFieldMapping,
+  permitsUpdates = false) {
   const writable = selectTransferSourceColumns(source, mapping);
   const selectedTargets = new Map(mapping?.fields.map(field => [field.source, field.target]));
   const targets = new Map(target.columns.map(column => [column.name, column]));
@@ -41,11 +43,11 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
   const omitted = target.columns.filter(column => !used.has(column.name));
   if (columns.every(column => column.generated)) throw Error(mismatch + '至少需要映射一个可写的目标字段');
   const required = omitted.find(column => !column.allowsOmission);
-  if (required) throw Error(mismatch + '目标字段「' + required.name + '」没有默认值，必须映射');
+  if (required && !permitsUpdates) throw Error(mismatch + '目标字段「' + required.name + '」没有默认值，必须映射');
   const names = new Map(writable.columns.map((column, i) => [column.name, columns[i].name]));
   const generatedFields = target.columns.filter(column => column.generated).map(column => column.name);
   return {
-    write: { name: target.name, dialect: target.dialect, columns },
+    write: { name: target.name, dialect: target.dialect, columns }, ...(required ? { requiredForInsert: required.name } : {}),
     mapping: { table: source.name, ...(source.name === target.name ? {} : { targetTable: target.name }),
       fields: source.columns.map(column => ({ source: column.name, target: names.get(column.name) ?? null })),
       defaultFields: omitted.filter(column => !column.generated).map(column => column.name),
@@ -56,9 +58,9 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
 /** 复用已有表前按目录、触发器可见性、完整定义和原生表编号绑定目标。执行路径先取得事务内 MDL。 */
 export async function readExistingTransferTargets(context: StructureTaskContext,
   request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'mappings'>,
-  definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, mode: 'append' | 'replace', lock: boolean): Promise<ExistingTransferTarget[]> {
+  definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, mode: 'append' | 'replace' | 'merge', lock: boolean): Promise<ExistingTransferTarget[]> {
   const { source, target, mappings } = request;
-  const operation = mode === 'replace' ? '替换' : '追加';
+  const operation = mode === 'replace' ? '替换' : mode === 'merge' ? '合并' : '追加';
   const raw = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
   if (raw.length > 256) throw Error('无法核对' + operation + '目标的触发器权限');
   let bytes = 0;
@@ -88,7 +90,7 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
       throw Error(operation + '目标 SQL 模式不同或含未支持的默认表达式 ' + table.name);
     definitionBytes += Buffer.byteLength(transferCreateSql(target, actual));
     if (definitionBytes > limits.definitionBytes) throw Error('所选目标表定义超过传输上限');
-    const projected = mapExistingTransferTable(table, actual, operation, index.get(table.name));
+    const projected = mapExistingTransferTable(table, actual, operation, index.get(table.name), mode === 'merge');
     const visible = resultInsertTriggerVisibility(grants, { ...target, table: targetName }, actual.context);
     if (!visible) throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + targetName);
     const triggers = (await completionQuery<unknown[]>(context.managed, context,

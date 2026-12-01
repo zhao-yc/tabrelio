@@ -109,6 +109,16 @@ it('现有表方案保存字段映射和明确跳过项，拒绝重复目标、�
   });
 });
 
+it('主键合并方案保留字段映射和来源条件，应用前需要重新预览', () => {
+  const mapped = { ...configuration, content: 'merge',
+    mappings: [{ table: '历史入库', fields: [{ source: '编号', target: 'id' }] }],
+    sourceFilters: [{ table: '历史入库', filterMode: 'all', filters: [{ column: '编号', operator: '>', value: '5' }] }] };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+  expect(validateCommand('mysql.dataTransfer.preview', { ...mapped, taskId: 'test' })).toEqual({ ...mapped, taskId: 'test' });
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...mapped, targetFilters: mapped.sourceFilters, taskId: 'test' })).toThrow();
+});
+
 it('表名映射可保存同库配对，拒绝漏配的同库表及与默认目标重名', () => {
   const tableNames = [{ source: '历史入库', target: '入库归档' }, { source: 'z_receipts', target: 'receipts_copy' }];
   const mapped = { ...configuration, target: configuration.source, tableNames };
