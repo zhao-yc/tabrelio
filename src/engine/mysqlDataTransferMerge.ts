@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
-import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
+import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferFieldMapping,
+  type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
 import { readTransferRows, transferColumnExpression, transferParameter, transferValuePlaceholder, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable, type TransferTable, type TransferValues } from './mysqlDataTransfer';
@@ -15,6 +16,8 @@ interface MergeColumns {
   keys: number[];
   targetKeys: number[];
   projection: number[];
+  matchedSource: number[];
+  matchedProjection: number[];
   update: number[];
   omitted: number[];
 }
@@ -30,13 +33,13 @@ interface MergeFacts {
   retainedRows: number;
   skippedSourceRows?: number;
 }
-export interface MergeTargetState extends MergeFacts { rows: Map<string, MergeRow>; }
+export interface MergeTargetState extends MergeFacts { rows: Map<string, MergeRow>; nullKeyRows: Map<string, number>; }
 type Budget = { rows: number; bytes: number };
 const hash = (key: Buffer, values: TransferValues) => createHmac('sha256', key).update(JSON.stringify(values)).digest('base64');
 const extract = (row: TransferValues, indexes: readonly number[]) => indexes.map(index => row[index]);
 
-/** 主键配对使用完整有序元组的原值，区分排序规则下相等但字节不同的文本。 */
-export function transferMergePrimary(table: TransferTable, selected: TransferRowTable): number[] {
+/** 默认使用完整主键配对，保持既有传输方案的行为。 */
+function transferMergePrimary(table: TransferTable, selected: TransferRowTable): number[] {
   const key = table.indexes.find(index => index.kind === 'primary' && index.method === 'BTREE');
   if (!key?.parts.length || key.parts.some(part => part.prefixLength !== undefined || !part.columnName))
     throw Error('表「' + table.name + '」须有完整的主键才能合并');
@@ -45,24 +48,50 @@ export function transferMergePrimary(table: TransferTable, selected: TransferRow
   return indexes;
 }
 
-export function transferMergeKey(key: Buffer, row: TransferValues, indexes: readonly number[]): string {
+/** 显式选用目标唯一键时，源端按字段映射取其完整元组。 */
+export function transferMergeSourceKey(table: TransferTable, selected: TransferRowTable, mapping?: MysqlDataTransferFieldMapping): number[] {
+  if (!mapping?.matchKey) return transferMergePrimary(table, selected);
+  const sourceByTarget = new Map(mapping.fields.map(field => [field.target, field.source]));
+  const positions = mapping.matchKey.columns.map(name => selected.columns.findIndex(column => column.name === sourceByTarget.get(name)));
+  if (positions.some(index => index < 0)) throw Error('表「' + table.name + '」的全部匹配键字段都须参与映射');
+  return positions;
+}
+
+export function transferMergeKey(key: Buffer, row: TransferValues, indexes: readonly number[]): string | undefined {
   const values = extract(row, indexes);
-  if (values.some(value => typeof value !== 'string')) throw Error('合并记录的主键值无法完整核对');
+  if (values.includes(null)) return undefined;
+  if (values.some(value => typeof value !== 'string')) throw Error('记录的匹配键值无法完整核对');
   return hash(key, values);
 }
 
-/** 使用源主键顺序核对映射，目标复合主键可以使用不同的字段顺序。 */
+/** 核对明确选择的唯一键仍含相同的字段。默认主键配对允许两侧的字段顺序不同。 */
 export function planTransferMerge(source: TransferTable, target: ExistingTransferTarget, mode: MysqlDataTransferPrimaryMode): MergeColumns {
   const selected = { ...target.write, name: source.name, columns: target.mapping.fields.flatMap(field => field.target === null ?
     [] : [source.columns.find(column => column.name === field.source)!]) };
-  const keys = transferMergePrimary(source, selected), targetKeys = transferMergePrimary(target.table, target.table);
+  const keys = transferMergeSourceKey(source, selected, target.mapping);
   const projection = target.write.columns.map(column => target.table.columns.findIndex(actual => actual.name === column.name));
   const matched = keys.map(index => projection[index]);
-  if (targetKeys.length !== matched.length || matched.some(index => !targetKeys.includes(index)))
-    throw Error('表「' + target.table.name + '」的主键须与源主键完整配对');
-  return { target, mode, keys, targetKeys: matched, projection,
-    update: mode === 'insertMissing' ? [] : target.write.columns.flatMap((column, index) => column.generated || keys.includes(index) ? [] : [index]),
-    omitted: target.table.columns.flatMap((column, index) => column.generated || projection.includes(index) ? [] : [index]) };
+  const { matchKey } = target.mapping;
+  if (matchKey) {
+    const index = target.table.indexes.find(candidate => candidate.name === matchKey.name && candidate.method === 'BTREE' &&
+      (candidate.kind === 'primary' || candidate.kind === 'unique'));
+    if (!index || index.parts.length !== matched.length || index.parts.some((part, slot) =>
+      part.prefixLength !== undefined || part.columnName !== matchKey.columns[slot] ||
+      target.table.columns[matched[slot]]?.name !== part.columnName || target.table.columns[matched[slot]]?.generated))
+      throw Error('表「' + target.table.name + '」的匹配键已变化或缺少完整普通唯一索引，请重新选择');
+  } else {
+    const targetKeys = transferMergePrimary(target.table, target.table);
+    if (targetKeys.length !== matched.length || matched.some(index => !targetKeys.includes(index)))
+      throw Error('表「' + target.table.name + '」的主键须与源主键完整配对');
+  }
+  // 业务键可配对主键不同的行。更新时保留目标物理主键，新增行仍按完整字段映射写入。
+  const nativePrimary = new Set(target.table.indexes.find(index => index.kind === 'primary')?.parts.map(part => part.columnName));
+  const matchedSource = target.write.columns.flatMap((column, index) =>
+    !nativePrimary.has(column.name) || keys.includes(index) ? [index] : []);
+  const matchedProjection = matchedSource.map(index => projection[index]);
+  return { target, mode, keys, targetKeys: matched, projection, matchedSource, matchedProjection,
+    update: mode === 'insertMissing' ? [] : matchedSource.filter(index => !target.write.columns[index].generated && !keys.includes(index)),
+    omitted: target.table.columns.flatMap((column, index) => column.generated || matchedProjection.includes(index) ? [] : [index]) };
 }
 
 /** 禁止合并改写有外键引用的非主键和生成列，避免事务内触发任何表外级联更新。 */
@@ -79,15 +108,24 @@ export async function assertTransferMergeBoundary(context: StructureTaskContext,
   if (outside) throw Error('合并会更新外键「' + outside.name + '」引用的目标字段，未写入数据');
 }
 
-/** 预览只保留摘要和行数。执行用当前读锁定全表，并按主键记录写入及保留字段的验证证据。 */
+/** 预览只保留摘要和行数。执行用当前读锁定全表，并按匹配键记录写入及保留字段的验证证据。 */
 export async function readTransferMergeTarget(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
   incoming: ReadonlySet<string>, key: Buffer, budget: Budget, lock = false): Promise<MergeTargetState> {
   const rows = new Map<string, MergeRow>();
+  const nullKeyRows = new Map<string, number>();
   let matchingKeys = 0;
   const before = await readTransferRows(context, endpoint, plan.target.table, budget, key, {
     lock: lock ? 'update' : undefined, async accept(row) {
       const identity = transferMergeKey(key, row, plan.targetKeys);
-      if (rows.has(identity)) throw Error('合并目标含无法区分的主键值');
+      if (identity === undefined) {
+        // 可空唯一索引可以有多条 NULL 键。按整行有重集合保留这些原记录。
+        if (lock) {
+          const digest = hash(key, row);
+          nullKeyRows.set(digest, (nullKeyRows.get(digest) ?? 0) + 1);
+        }
+        return;
+      }
+      if (rows.has(identity)) throw Error('合并目标含无法区分的匹配键值');
       const hit = incoming.has(identity);
       if (hit) matchingKeys++;
       // 仅新增时把所有原行作为整行保留证据，包括键已存在的来源行。
@@ -98,13 +136,13 @@ export async function readTransferMergeTarget(context: TransferContext, endpoint
   budget.rows -= before.records; budget.bytes -= before.bytes;
   const matchedRows = plan.mode === 'insertMissing' ? 0 : matchingKeys;
   const insertedRows = plan.mode === 'updateExisting' ? 0 : incoming.size - matchingKeys;
-  return { before, matchedRows, insertedRows, retainedRows: before.records - matchedRows, rows,
+  return { before, matchedRows, insertedRows, retainedRows: before.records - matchedRows, rows, nullKeyRows,
     ...(plan.mode !== 'merge' ? { skippedSourceRows: incoming.size - matchedRows - insertedRows } : {}) };
 }
 
-export const transferMergeFacts = ({ rows: _rows, ...facts }: MergeTargetState): MergeFacts => facts;
+export const transferMergeFacts = ({ rows: _rows, nullKeyRows: _nullKeyRows, ...facts }: MergeTargetState): MergeFacts => facts;
 
-/** 预处理参数携带每行完整主键。布尔连接再次核对原始编码，避免排序规则替换主键。 */
+/** 用可索引的键条件定位记录，附加原值核对以防排序规则将不同字节视为同一记录。 */
 function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, rows: number) {
   const { target, keys, update } = plan;
   const keyColumns = keys.map(index => target.write.columns[index]);
@@ -119,6 +157,12 @@ function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, ro
     const text = 'CONVERT(UNHEX(' + incoming + ') USING utf8mb4)';
     if (/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)$/.test(column.typeName))
       return original + ' = CAST(' + text + ' AS DECIMAL(20,0)) AND ' + exact;
+    if (column.typeName === 'CHAR' || column.typeName === 'VARCHAR') {
+      const [, charset, collation] = JSON.parse(column.typeSignature) as unknown[];
+      const name = /^[A-Za-z0-9_]+$/;
+      if (typeof charset === 'string' && typeof collation === 'string' && name.test(charset) && name.test(collation))
+        return original + ' = CONVERT(' + text + ' USING ' + charset + ') COLLATE ' + collation + ' AND ' + exact;
+    }
     return exact;
   }).join(' AND ');
   const setters = fields.map((column, index) => 'dest.' + identifier(column.name) + ' = incoming.v' + index);
@@ -142,11 +186,13 @@ export async function writeTransferMergeRows(context: StructureTaskContext, endp
   const inserts: TransferValues[] = [], updates: (string | number | null)[] = [];
   let updatesCount = 0;
   for (const row of batch) {
-    const id = transferMergeKey(key, row, plan.keys), before = state.rows.get(id);
+    const id = transferMergeKey(key, row, plan.keys);
+    if (id === undefined) throw Error('来源记录的匹配键含 NULL');
+    const before = state.rows.get(id);
     if (before ? plan.mode === 'insertMissing' : plan.mode === 'updateExisting') continue;
-    const projected = hash(key, row);
+    const projected = hash(key, before ? extract(row, plan.matchedSource) : row);
     if (!before) { inserts.push(row); state.rows.set(id, { projected }); continue; }
-    if (before.untouched || before.projected) throw Error('合并的主键配对与预览不一致');
+    if (before.untouched || before.projected) throw Error('合并的匹配键与预览不一致');
     before.projected = projected;
     if (!plan.update.length) continue;
     updatesCount++;
@@ -170,17 +216,25 @@ export async function writeTransferMergeRows(context: StructureTaskContext, endp
 /** 验证新增行及更新字段，核对所有目标独有记录和匹配行未映射的普通字段。 */
 export async function verifyTransferMergeTarget(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
   state: MergeTargetState, budget: Budget, key: Buffer): Promise<void> {
-  const { rows } = state;
-  const expected = rows.size;
+  const { rows, nullKeyRows } = state;
+  const expected = state.before.records + state.insertedRows;
   const result = await readTransferRows(context, endpoint, plan.target.table, budget, key, { lock: 'share', async accept(row) {
-    const id = transferMergeKey(key, row, plan.targetKeys), entry = rows.get(id);
+    const id = transferMergeKey(key, row, plan.targetKeys);
+    if (id === undefined) {
+      const digest = hash(key, row), count = nullKeyRows.get(digest) ?? 0;
+      if (count === 0) throw Error('匹配键含 NULL 的目标原行已变化');
+      if (count === 1) nullKeyRows.delete(digest);
+      else nullKeyRows.set(digest, count - 1);
+      return;
+    }
+    const entry = rows.get(id);
     if (!entry || (entry.untouched ? entry.untouched !== hash(key, row) :
-        entry.projected !== hash(key, extract(row, plan.projection)) ||
+        entry.projected !== hash(key, extract(row, entry.retained === undefined ? plan.projection : plan.matchedProjection)) ||
         entry.retained !== undefined && entry.retained !== hash(key, extract(row, plan.omitted))))
       throw Error('按主键合并后的目标记录与预览不一致');
     rows.delete(id);
   } });
-  if (rows.size || result.records !== expected) throw Error('按主键合并后的记录数与预览不一致');
+  if (rows.size || nullKeyRows.size || result.records !== expected) throw Error('按键传输后的记录数与预览不一致');
   budget.rows -= result.records; budget.bytes -= result.bytes;
 }
 

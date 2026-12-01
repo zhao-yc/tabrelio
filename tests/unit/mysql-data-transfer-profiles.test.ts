@@ -119,6 +119,24 @@ it.each(['merge', 'updateExisting', 'insertMissing'])('按主键传输方案 %s 
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...mapped, targetFilters: mapped.sourceFilters, taskId: 'test' })).toThrow();
 });
 
+it('传输方案保存目标匹配索引的字段顺序，并拒绝超出字段映射的匹配键', async () => {
+  const fields = [{ source: '来源订单号', target: 'order_no' }, { source: '来源店号', target: 'store_no' }];
+  const matchKey = { name: 'uq_store_order', columns: ['store_no', 'order_no'] };
+  const mapping = { table: '历史入库', fields, matchKey };
+  const mapped = { ...configuration, content: 'merge', mappings: [mapping] };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+
+  const request = { ...mapped, taskId: 'test' };
+  expect(validateCommand('mysql.dataTransfer.preview', request)).toEqual(request);
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, content: 'append' })).toThrow();
+  for (const columns of [['store_no', 'store_no'], ['store_no', 'unmapped']]) {
+    expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, mappings: [{ ...mapping, matchKey: { ...matchKey, columns } }] })).toThrow();
+  }
+});
+
 it('表名映射可保存同库配对，拒绝漏配的同库表及与默认目标重名', () => {
   const tableNames = [{ source: '历史入库', target: '入库归档' }, { source: 'z_receipts', target: 'receipts_copy' }];
   const mapped = { ...configuration, target: configuration.source, tableNames };

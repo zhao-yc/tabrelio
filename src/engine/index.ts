@@ -776,7 +776,7 @@ export class Engine {
         return input.taskId ? this.withIndependentTask(input.connectionId, input.taskId, async (connection, control) => {
         // 独立预览元数据也等待实际目录查询终态和连接关闭；KILL ACK 不能替代资源收尾。
         const ended = control.commandStarted();
-        try { return await metadata.tableInfo(connection, input.database, input.table); }
+        try { return await metadata.tableInfo(connection, input.database, input.table, undefined, transfer); }
         finally { ended(); }
       }, undefined, '读取表格元数据', transfer ? 'no-default-database' : true) : this.withConnection(input.connectionId, connection => metadata.tableInfo(connection, input.database, input.table));
       }

@@ -9,6 +9,8 @@ export const mysqlDataTransferProfilesZh = {
   missingViews: (names: string[]) => '源库缺少方案中的可用视图 ' + names.join('、'),
 };
 
+const transferKeySummary = (keys: string[], name?: string) => name ? '匹配键 ' + name + '（' + keys.join('、') + '）' : '主键 ' + keys.join('、');
+
 export const mysqlDataTransferZh = {
   source: '源端', target: '目标端', connection: '连接', database: '数据库',
   load: '读取源表', tables: '选择要传输的表', mode: '传输内容', structure: '仅结构', all: '结构及数据', append: '向现有表追加数据', replace: '替换现有表数据',
@@ -45,26 +47,26 @@ export const mysqlDataTransferZh = {
   appendLimits: '支持映射至多 32 张现有 InnoDB 表。参与回读的目标原记录和待追加记录合计最多 100,000 行和 256 MiB 编码数据。',
   appendConsequences: '保留原有记录，锁定并核对追加前后的数据。键值冲突会停止整批追加。',
   appendAcknowledge: '确认向目标库中的现有表追加数据', appendSql: '查看追加 SQL 模板',
-  merge: '按主键合并到现有表',
-  mergeLimits: '两端须完整配对主键。支持至多 32 张现有 InnoDB 表，来源、目标原数据及合并结果各自最多 100,000 行和 256 MiB 编码数据。',
-  mergeConsequences: '以主键原值匹配记录。匹配时更新映射字段，缺失时插入新行，目标独有行保留。两端数据变化或键冲突会停止整批合并。',
-  mergeAcknowledge: '确认按预览的主键配对更新和新增目标记录', mergeSql: '查看合并 SQL 模板',
-  mergeCount: (name: string, keys: string[], matched: number, inserted: number, retained: number) =>
-    `${name} · 主键 ${keys.join('、')} · 匹配 ${matched} 行 · 新增 ${inserted} 行 · 保留目标独有 ${retained} 行`,
+  merge: '按键合并到现有表',
+  mergeLimits: '默认按主键原值配对，可在字段映射中选择目标唯一键。支持至多 32 张现有 InnoDB 表，来源、目标原数据及结果各自最多 100,000 行和 256 MiB 编码数据。',
+  mergeConsequences: '以匹配键原值配对。匹配时更新映射字段，缺失时插入新行，目标独有行保留。两端数据变化或键冲突会停止整批合并。',
+  mergeAcknowledge: '确认按预览的匹配键更新和新增目标记录', mergeSql: '查看合并 SQL 模板',
+  mergeCount: (name: string, keys: string[], matched: number, inserted: number, retained: number, matchKeyName?: string) =>
+    `${name} · ${transferKeySummary(keys, matchKeyName)} · 匹配 ${matched} 行 · 新增 ${inserted} 行 · 保留目标独有 ${retained} 行`,
   mergeReceipt: (matched: number, inserted: number) => `已核对匹配 ${matched} 行 · 已新增 ${inserted} 行`,
   mergeDefaultFields: (names: string[]) => '新增行沿用目标默认规则，匹配行保留字段 ' + names.join('、'),
-  updateExisting: '按主键更新已有记录',
-  updateExistingConsequences: '以主键原值匹配记录。只更新已匹配行的映射字段，跳过目标缺少的源记录。',
+  updateExisting: '按键更新已有记录',
+  updateExistingConsequences: '以匹配键原值配对。只更新已匹配行的映射字段，跳过目标缺少的源记录。',
   updateExistingAcknowledge: '确认更新预览列出的匹配记录',
-  updateExistingCount: (name: string, keys: string[], matched: number, retained: number) =>
-    `${name} · 主键 ${keys.join('、')} · 匹配 ${matched} 行 · 保留目标独有 ${retained} 行`,
+  updateExistingCount: (name: string, keys: string[], matched: number, retained: number, matchKeyName?: string) =>
+    `${name} · ${transferKeySummary(keys, matchKeyName)} · 匹配 ${matched} 行 · 保留目标独有 ${retained} 行`,
   updateExistingReceipt: (matched: number) => `已核对匹配 ${matched} 行`,
   updateExistingDefaultFields: (names: string[]) => '匹配行保留字段 ' + names.join('、'),
-  insertMissing: '按主键补入缺失记录',
-  insertMissingConsequences: '以主键原值匹配记录。只插入目标缺少的源记录，保留全部目标原行。',
+  insertMissing: '按键补入缺失记录',
+  insertMissingConsequences: '以匹配键原值配对。只插入目标缺少的源记录，保留全部目标原行。',
   insertMissingAcknowledge: '确认补入预览列出的缺失记录',
-  insertMissingCount: (name: string, keys: string[], inserted: number, retained: number) =>
-    `${name} · 主键 ${keys.join('、')} · 新增 ${inserted} 行 · 保留目标原有 ${retained} 行`,
+  insertMissingCount: (name: string, keys: string[], inserted: number, retained: number, matchKeyName?: string) =>
+    `${name} · ${transferKeySummary(keys, matchKeyName)} · 新增 ${inserted} 行 · 保留目标原有 ${retained} 行`,
   insertMissingReceipt: (inserted: number) => `已新增 ${inserted} 行`,
   skippedSourceRows: (rows: number) => `跳过源记录 ${rows} 行`,
   replaceLimits: '支持映射至多 32 张现有 InnoDB 表。来源参与传输的字段与目标原有记录各自最多 100,000 行和 256 MiB 编码数据。',
@@ -94,6 +96,10 @@ export const mysqlDataTransferZh = {
   tableMapping: '表名映射', mappingTable: '选择要设置映射的表', targetTable: '目标表名', loadTargets: '读取目标表',
   tablePair: (source: string, target: string) => source + ' → ' + target,
   fieldMapping: '字段映射', loadFields: '读取两侧字段',
+  matchKey: '目标匹配键', defaultMatchKey: '按两端主键配对',
+  matchKeySummary: (name: string, keys: string[]) => transferKeySummary(keys, name),
+  unavailableMatchKey: '已保存的匹配键不可用或定义已变化，请重新选择',
+  unmappedMatchKey: '匹配键的全部目标字段都须参与映射',
   sourceField: '源字段', targetField: '目标字段', skipField: '不传输此字段',
   mappingTarget: (name: string) => '字段「' + name + '」的目标字段',
   saveMapping: '使用这组映射', resetMapping: '恢复按同名匹配',

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { isMysqlDataTransferPrimaryMode, mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferFieldMappingSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableKey, mysqlDataTransferTitle,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
-  type MysqlDataTransferFieldMapping, type MysqlDataTransferParentMapping, type MysqlDataTransferRowFilter, type MysqlDataTransferStructureSelection,
+  type MysqlDataTransferFieldMapping, type MysqlDataTransferMatchKey, type MysqlDataTransferParentMapping, type MysqlDataTransferRowFilter, type MysqlDataTransferStructureSelection,
   type MysqlDataTransferTableName, type MysqlDataTransferTableReference, type MysqlDataTransferTriggerMapping, type MysqlDataTransferViewMapping } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
@@ -85,6 +85,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [fieldEditor, setFieldEditor] = useState<{
     table: string; source: { name: string; type: string; generated: boolean }[]; target: { name: string; type: string; generated: boolean }[];
     fields: MysqlDataTransferFieldMapping['fields'];
+    matchKeys: MysqlDataTransferMatchKey[];
+    matchKey?: MysqlDataTransferMatchKey;
   } | null>(null);
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
@@ -165,7 +167,12 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const targetTableOf = (table: string) => tableNames.find(item => item.source === table)?.target ?? table;
   const targetName = tableNames.find(item => item.source === currentTable)?.target ?? '';
   const currentTableNames = initialStructure ? [] : tableNames.filter(item => objects.includes(item.source));
-  const currentMappings = existingTableMode ? mappings.filter(item => tables.includes(item.table)) : [];
+  const currentMappings = existingTableMode ? mappings.filter(item => tables.includes(item.table))
+    .map(({ table, fields, matchKey }) => ({ table, fields, ...(primaryMode && matchKey ? { matchKey } : {}) })) : [];
+  const currentMatchKey = currentMappings.find(item => item.table === currentTable)?.matchKey;
+  const draftMatchKey = fieldEditor?.matchKey;
+  const staleMatchKey = !!draftMatchKey && !fieldEditor?.matchKeys.some(key =>
+    key.name === draftMatchKey.name && JSON.stringify(key.columns) === JSON.stringify(draftMatchKey.columns));
   const isExternal = (parent: MysqlDataTransferTableReference) => parent.database !== source.database || !tables.includes(parent.table);
   const currentParentMappings = !existingTableMode ? parentMappings.filter(item => isExternal(item.source)) : [];
   const parentDrafts = new Map(currentParentMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
@@ -285,9 +292,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       if (!alive.current || active.current?.cancelled) return false;
       if ([left, right].some(info => info.objectKind !== 'table' || info.engine.toUpperCase() !== 'INNODB' ||
           !info.columns.length || info.columns.length > mysqlDataTransferLimits.columns)) throw Error(text.invalidFieldCatalogue);
-      const configured = new Map(mappings.find(item => item.table === table)?.fields.map(field => [field.source, field.target]));
+      const mapping = mappings.find(item => item.table === table);
+      const configured = new Map(mapping?.fields.map(field => [field.source, field.target]));
       const names = new Set(right.columns.map(column => column.name));
-      setFieldEditor({ table, source: left.columns, target: right.columns, fields: left.columns.map(column => {
+      setFieldEditor({ table, source: left.columns, target: right.columns, matchKey: mapping?.matchKey,
+        matchKeys: right.transferMatchKeys ?? [], fields: left.columns.map(column => {
         const targetName = configured.has(column.name) ? configured.get(column.name) : column.name;
         return { source: column.name, target: targetName && names.has(targetName) ? targetName : null };
       }) });
@@ -299,7 +308,17 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     if (!fieldEditor.fields.some(field => field.target !== null && writable.has(field.target))) {
       setError(text.noWritableMapping); return;
     }
-    const mapping = mysqlDataTransferFieldMappingSchema.safeParse({ table: fieldEditor.table, fields: fieldEditor.fields });
+    const matchKey = primaryMode ? fieldEditor.matchKey : undefined;
+    if (matchKey) {
+      const current = fieldEditor.matchKeys.find(candidate => candidate.name === matchKey.name);
+      if (!current || JSON.stringify(current.columns) !== JSON.stringify(matchKey.columns)) {
+        setError(text.unavailableMatchKey); return;
+      }
+      if (matchKey.columns.some(name => !fieldEditor.fields.some(field => field.target === name))) {
+        setError(text.unmappedMatchKey); return;
+      }
+    }
+    const mapping = mysqlDataTransferFieldMappingSchema.safeParse({ table: fieldEditor.table, fields: fieldEditor.fields, ...(matchKey ? { matchKey } : {}) });
     if (!mapping.success || !tables.includes(fieldEditor.table)) {
       setError(text.invalidMapping); return;
     }
@@ -483,12 +502,22 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <button type="button" onClick={loadMappingFields}>{text.loadFields}</button>
         {currentMappings.some(item => item.table === currentTable) ? <>
           <span>{text.mappingSaved}</span>
+          {currentMatchKey && <span>{text.matchKeySummary(currentMatchKey.name, currentMatchKey.columns)}</span>}
           <button type="button" onClick={() => {
             invalidate(); setMappings(items => items.filter(item => item.table !== currentTable)); setFieldEditor(null);
           }}>{text.resetMapping}</button>
         </> : <span>{text.mappingDefault}</span>}
       </div>}
       {fieldEditor?.table === currentTable && <>
+        {primaryMode && <Field label={text.matchKey}><select
+          value={staleMatchKey ? 'stale' : fieldEditor.matchKey ? 'key:' + fieldEditor.matchKey.name : ''} onChange={event => {
+          const name = event.target.value.slice(4);
+          setFieldEditor({ ...fieldEditor, matchKey: fieldEditor.matchKeys.find(key => key.name === name) });
+        }}>
+          <option value="">{text.defaultMatchKey}</option>
+          {staleMatchKey && <option value="stale" disabled>{text.unavailableMatchKey}</option>}
+          {fieldEditor.matchKeys.map(key => <option key={key.name} value={'key:' + key.name}>{text.matchKeySummary(key.name, key.columns)}</option>)}
+        </select></Field>}
         <table><thead><tr><th>{text.sourceField}</th><th>{text.targetField}</th></tr></thead>
           <tbody>{fieldEditor.source.map((column, index) => <tr key={column.name}>
             <td>{column.name} · {column.type}{column.generated && ' · ' + text.generatedSource}</td>
@@ -559,9 +588,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
             {!rangeReplace && !table.sourceRows && <p className="warning-text">{text.emptyFilteredReplacement(table.name)}</p>}</>}
         </li>)}</ul>}
       {preview.merge && <ul>{preview.merge.map(table => <li key={table.name}>
-        {primaryMode === 'updateExisting' ? text.updateExistingCount(tableCaption(table), table.keys, table.matchedRows, table.retainedRows) :
-          primaryMode === 'insertMissing' ? text.insertMissingCount(tableCaption(table), table.keys, table.insertedRows, table.retainedRows) :
-            text.mergeCount(tableCaption(table), table.keys, table.matchedRows, table.insertedRows, table.retainedRows)}
+        {primaryMode === 'updateExisting' ? text.updateExistingCount(tableCaption(table), table.keys, table.matchedRows, table.retainedRows, table.matchKeyName) :
+          primaryMode === 'insertMissing' ? text.insertMissingCount(tableCaption(table), table.keys, table.insertedRows, table.retainedRows, table.matchKeyName) :
+            text.mergeCount(tableCaption(table), table.keys, table.matchedRows, table.insertedRows, table.retainedRows, table.matchKeyName)}
         {!!table.skippedSourceRows && <> · {text.skippedSourceRows(table.skippedSourceRows)}</>}
         {filteredDestinations.has(table.name) && <> · {text.filteredRows}</>}
       </li>)}</ul>}

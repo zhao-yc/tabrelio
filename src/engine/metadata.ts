@@ -100,7 +100,7 @@ export async function objectDdl(connection: ManagedConnection, database: string,
 }
 
 /** 只有不含 NULL 的唯一键才能作为可编辑行标识；函数索引不作为定位键。 */
-export async function tableInfo(connection: ManagedConnection, database: string, table: string, query?: MetadataQuery): Promise<TableInfo> {
+export async function tableInfo(connection: ManagedConnection, database: string, table: string, query?: MetadataQuery, includeTransferKeys = false): Promise<TableInfo> {
   const read = metadataReader(connection, query);
   const columns = await read<{ name: string; type: string; nullable: string; defaultValue: string | null; extra: string; comment: string; characterSet?: string | null }[]>(
     'SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, IS_NULLABLE AS nullable, COLUMN_DEFAULT AS defaultValue, EXTRA AS extra, COLUMN_COMMENT AS comment, CHARACTER_SET_NAME AS characterSet FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION', [database, table]);
@@ -110,10 +110,12 @@ export async function tableInfo(connection: ManagedConnection, database: string,
   const indexMap = new Map<string, IndexInfo>();
   const unusableIndexes = new Set<string>();
   const unsupportedIndexes = new Set<string>();
+  const nonFullBtree = new Set<string>();
   for (const row of stats.rows) {
     let index = indexMap.get(row.name);
     if (!index) { index = { name: row.name, unique: Number(row.nonUnique) === 0, columns: [] }; indexMap.set(row.name, index); }
     if (row.columnName) index.columns.push(row.columnName); else unusableIndexes.add(row.name);
+    if (includeTransferKeys && (row.subPart !== null || row.indexType !== 'BTREE')) nonFullBtree.add(row.name);
     if (row.subPart !== null || row.indexType !== 'BTREE' || row.sortDirection === 'D') unsupportedIndexes.add(row.name);
   }
   const keys = await read<{ name: string; columnName: string; referencedDatabase: string; referencedTable: string; referencedColumn: string; onUpdate: string | null; onDelete: string | null }[]>(
@@ -150,6 +152,10 @@ export async function tableInfo(connection: ManagedConnection, database: string,
   // 对象种类只取服务器目录；空引擎不等于视图，未确认种类保持 undefined。
   const tableType = tableResult.rows[0]?.tableType;
   const result: TableInfo = { database, name: table, columns: mappedColumns, indexes, foreignKeys: [...keyMap.values()], primaryKey: indexMap.get('PRIMARY')?.columns ?? [], editableKey: candidate && !unusableIndexes.has(candidate.name) ? candidate.columns : [], engine: tableResult.rows[0]?.engine ?? '', charset: tableResult.rows[0]?.charset ?? undefined, collation: tableResult.rows[0]?.collation ?? undefined, comment: tableResult.rows[0]?.comment ?? '', ddl, objectKind: tableType === 'BASE TABLE' ? 'table' : tableType === 'VIEW' ? 'view' : undefined };
+  if (includeTransferKeys) result.transferMatchKeys = indexes.filter(index => index.unique && index.columns.length &&
+    !unusableIndexes.has(index.name) && !nonFullBtree.has(index.name) &&
+    index.columns.every(name => mappedColumns.some(column => column.name === name && !column.generated)))
+    .map(({ name, columns }) => ({ name, columns }));
   // 内部标记防止普通设计器意外覆盖函数索引、前缀索引、全文索引等额外属性。
   const unsupportedDefaults = columns.rows.some(column => column.defaultValue !== null && !temporalDefault(column.defaultValue) && (maria ? !(column.defaultValue === 'NULL' || column.defaultValue.startsWith("'") || /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(column.defaultValue)) : /DEFAULT_GENERATED/i.test(column.extra)));
   // 旧整表设计器会重述所有列；只在实际存在二进制非 NULL 默认时解析既有 DDL，不增加目录查询。

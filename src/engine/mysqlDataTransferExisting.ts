@@ -50,6 +50,7 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
   return {
     write: { name: target.name, dialect: target.dialect, columns }, ...(required ? { requiredForInsert: required.name } : {}),
     mapping: { table: source.name, ...(source.name === target.name ? {} : { targetTable: target.name }),
+      ...(mapping?.matchKey ? { matchKey: mapping.matchKey } : {}),
       fields: source.columns.map(column => ({ source: column.name, target: names.get(column.name) ?? null })),
       defaultFields: omitted.filter(column => !column.generated).map(column => column.name),
       ...(generatedFields.length ? { generatedFields } : {}) },

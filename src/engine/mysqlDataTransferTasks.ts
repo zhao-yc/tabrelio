@@ -12,7 +12,7 @@ import { readExistingTransferParents, readTransferTableId } from './mysqlDataTra
 import { assertTransferReplacementBoundary, readReplacementTargetRows, transferDeleteSql } from './mysqlDataTransferReplace';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { assertTransferMergeBoundary, newTransferMergeBudget, planTransferMerge, readTransferMergeTarget, transferMergeFacts, transferMergeKey,
-  transferMergePrimary, transferMergeUpdateSql, verifyTransferMergeTarget, writeTransferMergeRows } from './mysqlDataTransferMerge';
+  transferMergeSourceKey, transferMergeUpdateSql, verifyTransferMergeTarget, writeTransferMergeRows } from './mysqlDataTransferMerge';
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
@@ -163,7 +163,8 @@ export class MysqlDataTransferTasks {
         const updateSql = matchedRows ? transferMergeUpdateSql(request.target, item) : undefined;
         return { ...tableLabel(definitions[index].name, item.target.table.name), matchedRows, insertedRows, retainedRows,
           ...(skippedSourceRows !== undefined ? { skippedSourceRows } : {}),
-          keys: item.targetKeys.map(slot => item.target.table.columns[slot].name), ...(updateSql ? { updateSql } : {}) };
+          keys: item.targetKeys.map(slot => item.target.table.columns[slot].name),
+          ...(item.target.mapping.matchKey ? { matchKeyName: item.target.mapping.matchKey.name } : {}), ...(updateSql ? { updateSql } : {}) };
       });
       const sqlBytes = [...tables, ...foreignKeyStatements, ...triggerStatements, ...deletes].reduce((bytes, step) => bytes + Buffer.byteLength(step.sql), 0) +
         (mergePreview?.reduce((bytes, table) => bytes + Buffer.byteLength(table.updateSql ?? ''), 0) ?? 0);
@@ -238,13 +239,15 @@ export class MysqlDataTransferTasks {
         definitions.push(table);
         const condition = filters.get(table.name);
         const sourceWhere = condition ? transferRowsWhere(table, condition) : undefined;
-        const selected = selectTransferSourceColumns(table, mappings.get(table.name));
+        const mapping = mappings.get(table.name);
+        const selected = selectTransferSourceColumns(table, mapping);
         const mergeKey = stage?.staging?.digestKey ?? stage?.previewKey;
-        const primary = isMysqlDataTransferPrimaryMode(request.content) ? transferMergePrimary(table, selected) : undefined;
+        const primary = isMysqlDataTransferPrimaryMode(request.content) ? transferMergeSourceKey(table, selected, mapping) : undefined;
         const observed = new Set<string>();
         const observe = primary && mergeKey ? (row: Parameters<typeof transferMergeKey>[1]) => {
           const key = transferMergeKey(mergeKey, row, primary);
-          if (observed.has(key)) throw Error('来源表「' + name + '」含无法区分的主键值');
+          if (key === undefined) throw Error('来源表「' + name + '」的匹配键含 NULL，请调整来源筛选');
+          if (observed.has(key)) throw Error('来源表「' + name + '」含重复匹配键，未生成传输预览');
           observed.add(key);
         } : undefined;
         if (observe) mergeKeys.set(name, observed);
@@ -461,7 +464,10 @@ export class MysqlDataTransferTasks {
                 staging.digestKey, budget, true);
               merging.push(rows);
             }
-            if (JSON.stringify(merging.map(transferMergeFacts)) !== JSON.stringify(merge)) throw Error('目标数据或主键配对已变化，请重新预览' + existingAction);
+            if (JSON.stringify(merging.map(transferMergeFacts)) !== JSON.stringify(merge)) {
+              const key = request.mappings?.some(mapping => mapping.matchKey) ? '匹配键' : '主键配对';
+              throw Error('目标数据或' + key + '已变化，请重新预览' + existingAction);
+            }
             await assertTransferMergeBoundary(context, target, merged, merge);
           }
           if (replacement || verifyForeignKeys) {

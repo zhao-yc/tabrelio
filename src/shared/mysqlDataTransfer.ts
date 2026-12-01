@@ -15,7 +15,12 @@ const fields = z.array(z.object({ source: fieldName, target: fieldName.nullable(
     return targets.length > 0 && new Set(targets).size === targets.length &&
       new Set(items.map(item => item.source.toLowerCase())).size === items.length;
   }, '字段映射须包含待写入字段且不能重复');
-export const mysqlDataTransferFieldMappingSchema = z.object({ table: mysqlBackupTableName, fields }).strict();
+const matchKey = z.object({ name: fieldName, columns: z.array(fieldName).min(1).max(mysqlDataTransferLimits.columns) }).strict()
+  .refine(key => new Set(key.columns.map(name => name.toLowerCase())).size === key.columns.length, '匹配键字段不能重复');
+export type MysqlDataTransferMatchKey = z.infer<typeof matchKey>;
+export const mysqlDataTransferFieldMappingSchema = z.object({ table: mysqlBackupTableName, fields, matchKey: matchKey.optional() }).strict()
+  .refine(mapping => !mapping.matchKey || mapping.matchKey.columns.every(name => mapping.fields.some(field => field.target === name)),
+    '匹配键的全部目标字段都须参与映射');
 const rowFilter = z.object({ table: mysqlBackupTableName, filterMode: z.enum(['all', 'any']),
   filters: z.array(filterRuleSchema).min(1).max(FILTER_LIMITS.conditions) }).strict().superRefine(({ filters, filterMode }, context) => {
   try {
@@ -65,6 +70,8 @@ export const mysqlDataTransferConfigurationSchema = z.object({
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
     if (input.content === 'syncViews' && (input.tables.length || !input.views?.length || input.tableNames))
       context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });
+    if (input.mappings?.some(mapping => mapping.matchKey) && !isMysqlDataTransferPrimaryMode(input.content))
+      context.addIssue({ code: 'custom', path: ['mappings'], message: '匹配键只用于按键合并、更新或补入。' });
     if (input.sourceFilters && (input.content === 'schema' || input.content === 'syncViews' ||
         new Set(input.sourceFilters.map(item => item.table)).size !== input.sourceFilters.length ||
         input.sourceFilters.some(item => !input.tables.includes(item.table)) ||
@@ -128,7 +135,8 @@ export interface MysqlDataTransferPreview {
   comparedViews?: { name: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
   sourceSelection?: (MysqlDataTransferTableLabel & { rows: number; filtered: boolean })[];
-  merge?: (MysqlDataTransferTableLabel & { matchedRows: number; insertedRows: number; retainedRows: number; skippedSourceRows?: number; keys: string[]; updateSql?: string })[];
+  merge?: (MysqlDataTransferTableLabel & { matchedRows: number; insertedRows: number; retainedRows: number; skippedSourceRows?: number;
+    keys: string[]; matchKeyName?: string; updateSql?: string })[];
   replacement?: { tables: (MysqlDataTransferTableLabel & { sourceRows: number; targetRows: number })[]; deletes: { name: string; sql: string }[] };
 }
 export interface MysqlDataTransferResult {
