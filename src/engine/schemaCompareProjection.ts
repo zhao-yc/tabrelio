@@ -10,7 +10,7 @@ import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql
 import { stringLiteral } from './sql';
 import { assertTableCheckExpression, readTableCheckDefinition } from './tableCheckDefinition';
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
-import { schemaTableDefaultEncoding } from './schemaCompareTableOptions';
+import { isMysql0900Collation, schemaTableDefaultEncoding } from './schemaCompareTableOptions';
 import { sameSchemaRowStorage, schemaRowStorageClause, schemaRowStorageOptions } from './schemaCompareRowFormat';
 import { portableTransferColumn, portableTransferExpression, portableTransferType } from './mysqlTransferPortableTable';
 import { crossFamilySchemaColumn, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
@@ -157,15 +157,17 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
   const left = project(source, crossFamily, crossFamily ? target : undefined), right = project(target, crossFamily), rows: SchemaCompareDifference[] = [];
   const commentsComparable = !left.comment.reasons.length && !right.comment.reasons.length;
   const compareComment = !!(left.comment.range || right.comment.range) && (commentsComparable || left.tail !== right.tail);
-  const defaultEncodingChanged = !sameTableEncodingPair(source.tableEncoding, target.tableEncoding);
+  const defaultEncodingChanged = !sameTableEncodingPair(source.tableEncoding, target.tableEncoding) ||
+    crossFamily && isMysql0900Collation(source.tableEncoding.collation);
   const rowStorageAvailable = !!source.rowStorage && !!target.rowStorage;
   const rowStorageChanged = rowStorageAvailable && !sameSchemaRowStorage(source.rowStorage!, target.rowStorage!);
   function remainingTail(side: Projection, snapshot: SchemaComparisonSnapshot): string {
     let sql = commentsComparable ? tableTailWithoutComment(side.tail, side.comment) : side.tail;
     if (defaultEncodingChanged) {
       const encoding = schemaTableDefaultEncoding(sql, snapshot);
+      const { charset, collation } = snapshot.tableEncoding;
       side.items.tableOptions.push({ name: schemaCompareDefaultEncoding, rawSql: encoding.clause ?? '',
-        properties: { ...snapshot.tableEncoding }, reasons: encoding.reasons });
+        properties: { charset, collation: crossFamily && isMysql0900Collation(collation) ? [snapshot.context.dialect, collation] : collation }, reasons: encoding.reasons });
       sql = encoding.withoutEncoding;
     }
     if (rowStorageAvailable && snapshot.rowStorage) {

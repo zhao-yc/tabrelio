@@ -5,7 +5,7 @@ import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection
 import { validateCommand } from '../../src/shared/validation';
 import { comparisonSnapshot as snapshot } from './schema-compare-fixtures';
 import { assertTableCheckExpression } from '../../src/engine/tableCheckDefinition';
-import { schemaCompareRowFormat } from '../../src/shared/schemaCompare';
+import { schemaCompareDefaultEncoding, schemaComparePreviewSchema, schemaCompareRowFormat } from '../../src/shared/schemaCompare';
 import { assertInnoDbIndexCapacity } from '../../src/engine/innodbIndexCapacity';
 import { readSchemaCompareIndexes } from '../../src/engine/schemaCompareIndexes';
 import { structureDocumentOf } from '../../src/engine/structureDefinition';
@@ -18,6 +18,56 @@ function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof 
   return buildSchemaComparePreview(source, target, report, selections);
 }
 describe('结构比较的保守 SQL 审查稿', () => {
+  it('跨系列默认排序规则需要目标候选，明确替代后保留同批重述字段的实际编码', () => {
+    const source = snapshot('`tag` varchar(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT \'来源\'', 'source');
+    const target = snapshot('`tag` varchar(24) COMMENT \'原备注\'', 'target');
+    source.source = source.source.replace('COLLATE=utf8mb4_bin', 'COLLATE=utf8mb4_0900_ai_ci');
+    source.tableEncoding.collation = 'utf8mb4_0900_ai_ci';
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    target.defaultCollations = ['utf8mb4_general_ci', 'utf8mb4_unicode_ci'];
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'snapshot', expiresAt: new Date(Date.now() + 120000).toISOString() };
+    const selections = [{ category: 'tableOptions', name: schemaCompareDefaultEncoding }, { category: 'columns', name: 'tag' }] as const;
+    const plan = (collation?: string) => buildSchemaComparePreview(source, target, report, [...selections], collation);
+    expect(plan().statements).toEqual([]);
+    expect(plan().blocked.find(item => item.name === schemaCompareDefaultEncoding)?.reasons.join('')).toContain('选择目标服务器同字符集');
+    expect(plan('latin1_bin').statements).toEqual([]);
+    const accepted = plan('utf8mb4_unicode_ci');
+    expect(accepted.tableDefaultEncoding).toEqual({ charset: 'utf8mb4', collation: 'utf8mb4_unicode_ci' });
+    expect(schemaSynchronizationSql(target, report, accepted)).toContain('DEFAULT CHARACTER SET = utf8mb4 COLLATE = utf8mb4_unicode_ci');
+    expect(accepted.sql).toContain("MODIFY COLUMN `tag` varchar(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT '来源'");
+    expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', selections: [selections[1]], targetDefaultCollation: 'utf8mb4_unicode_ci' }).success).toBe(false);
+    expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', selections: [selections[0]], targetDefaultCollation: 'x; ALTER' }).success).toBe(false);
+  });
+  it('跨系列目录支持的默认字符集与排序规则直接生成元数据 ALTER', () => {
+    const source = snapshot('`id` int', 'source');
+    const target = snapshot('`id` int(11)', 'target');
+    source.source = source.source.replace('utf8mb4 COLLATE=utf8mb4_bin', 'latin1 COLLATE=latin1_bin');
+    source.tableEncoding = { charset: 'latin1', collation: 'latin1_bin' };
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '10.11.19-MariaDB';
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    expect(preview(source, target).blocked[0].reasons.join('')).toContain('目标目录未确认');
+    target.defaultCollations = ['latin1_bin'];
+    const accepted = preview(source, target);
+    expect(accepted.blocked).toEqual([]);
+    expect(accepted.sql).toContain('DEFAULT CHARACTER SET = latin1 COLLATE = latin1_bin,\n  ALGORITHM=INPLACE,\n  LOCK=NONE');
+  });
+  it('MySQL 与 MariaDB 的同名 0900 默认规则仍需要明确替代', () => {
+    const source = snapshot('`id` int', 'source');
+    const target = snapshot('`id` int(11)', 'target');
+    for (const item of [source, target]) {
+      item.source = item.source.replace('COLLATE=utf8mb4_bin', 'COLLATE=utf8mb4_0900_ai_ci');
+      item.tableEncoding.collation = 'utf8mb4_0900_ai_ci';
+    }
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.defaultCollations = ['utf8mb4_uca1400_nopad_ai_ci'];
+    expect(compareSchemaSnapshots(source, target).rows.find(row => row.name === schemaCompareDefaultEncoding))
+      .toMatchObject({ status: 'changed', changedProperties: ['collation'] });
+    expect(preview(source, target).statements).toEqual([]);
+  });
   it('同步仅发布一次原子 ALTER，新增列须有可明确定义的现有行值', () => {
     const target = snapshot('`id` int', 'target');
     target.normalizedMode = 'STRICT_TRANS_TABLES';

@@ -19,7 +19,7 @@ import { validateTableComment } from '../shared/tableComment';
 import { schemaTableCommentValue, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { assertSchemaCheckPlans, readSchemaChecks } from './schemaCompareChecks';
 import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
-import { planTableDefaultEncoding, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
+import { planTableDefaultEncoding, tableDefaultEncodingClause, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 import { assertSchemaColumnCollationPlans } from './schemaCompareColumnCollation';
 import { isSchemaRowFormat, requireInnoDbStrictMode, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
@@ -43,6 +43,10 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
         const sql = statement.sql.slice(prefix.length, -1);
         const tokens = tableDefinitionTokens(sql, target.context);
         return tokens.length === 3 && tokens[0].value === 'COMMENT' && tokens[1].value === '=' && tokens[2].kind === 'string' ? sql : undefined;
+      }
+      if (row.name === schemaCompareDefaultEncoding) {
+        const clause = preview.tableDefaultEncoding ? tableDefaultEncodingClause(preview.tableDefaultEncoding) : row.source.rawSql;
+        return statement.sql === prefix + clause + ';' ? clause : undefined;
       }
       const clearBlock = isSchemaRowFormat(statement) && target.rowStorage?.format === 'COMPRESSED' && !row.source.rawSql.includes('KEY_BLOCK_SIZE');
       const clause = row.source.rawSql + (clearBlock ? ', KEY_BLOCK_SIZE = 0' : '');
@@ -147,7 +151,8 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
     const expected = schemaTableDefaultEncoding(structureDocumentOf(source).tail.raw, source);
     const reasons = [...actual.reasons, ...expected.reasons, ...tableDefaultEncodingColumnReasons(current)];
     if (reasons.length) throw Error('表默认编码未通过执行前核对。' + reasons[0]);
-    const { sql } = planTableDefaultEncoding(current.target.database, current.target.table, current.tableEncoding, source.tableEncoding, candidates);
+    const { sql } = planTableDefaultEncoding(current.target.database, current.target.table, current.tableEncoding,
+      preview.tableDefaultEncoding ?? source.tableEncoding, candidates);
     if (encoding.sql !== sql) throw Error('表默认编码与已确认的预览不一致，未发送 ALTER');
   }
   if (columnCollation) await assertSchemaColumnCollationPlans(context, source, current, preview.statements, candidates,
@@ -330,7 +335,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       }
       if (changesTableEncoding) {
         const before = schemaTableDefaultEncoding(beforeTail, target), current = schemaTableDefaultEncoding(afterTail, after);
-        encodingVerified = !current.reasons.length && sameTableEncodingPair(after.tableEncoding, source.tableEncoding);
+        encodingVerified = !current.reasons.length && sameTableEncodingPair(after.tableEncoding, preview.tableDefaultEncoding ?? source.tableEncoding);
         beforeTail = before.withoutEncoding;
         afterTail = current.withoutEncoding;
       }

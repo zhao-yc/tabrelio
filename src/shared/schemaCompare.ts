@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { TableEncodingPair } from './tableDefaultEncoding';
 
 export const schemaCompareDefaultEncoding = 'DEFAULT CHARACTER SET';
 export const schemaCompareRowFormat = 'ROW_FORMAT';
@@ -15,8 +16,13 @@ export type SchemaCompareTarget = z.infer<typeof schemaCompareTargetSchema>;
 export type SchemaCompareInput = z.infer<typeof schemaCompareInputSchema>;
 export const schemaCompareLimits = { active: 2, snapshots: 8, snapshotMs: 120_000, definitionBytes: 2 * 1024 * 1024, objects: 4608, reportBytes: 12 * 1024 * 1024, cacheBytes: 32 * 1024 * 1024, selections: 100 } as const;
 export const schemaCompareSelectionSchema = z.object({ category: z.enum(['columns', 'indexes', 'foreignKeys', 'checks', 'unclassified', 'tableOptions']), name }).strict();
-export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(1).max(200), selections: z.array(schemaCompareSelectionSchema).min(1).max(schemaCompareLimits.selections) }).strict().superRefine((value, context) => {
+export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(1).max(200),
+  selections: z.array(schemaCompareSelectionSchema).min(1).max(schemaCompareLimits.selections),
+  targetDefaultCollation: z.string().regex(/^[A-Za-z0-9_]{1,255}$/).optional(),
+}).strict().superRefine((value, context) => {
   if (new Set(value.selections.map(item => JSON.stringify([item.category, item.name]))).size !== value.selections.length) context.addIssue({ code: 'custom', message: '不能重复选择差异项' });
+  if (value.targetDefaultCollation && !value.selections.some(item => item.category === 'tableOptions' && item.name === schemaCompareDefaultEncoding))
+    context.addIssue({ code: 'custom', path: ['targetDefaultCollation'], message: '选择表默认编码差异后才能设置目标排序规则' });
 });
 export const schemaCompareReleaseSchema = z.object({ snapshotId: z.string().min(1).max(200) }).strict();
 export const schemaCompareApplySchema = z.object({
@@ -50,7 +56,10 @@ export interface SchemaCompareBatchApplyResult {
   message?: string;
 }
 export type SchemaComparePreviewInput = z.infer<typeof schemaComparePreviewSchema>;
-export interface SchemaCompareResult extends SchemaCompareReport { snapshotId: string; expiresAt: string; }
+export interface SchemaCompareResult extends SchemaCompareReport {
+  snapshotId: string; expiresAt: string;
+  defaultCollationChoices?: { source: TableEncodingPair; targets: string[] };
+}
 export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
@@ -60,6 +69,7 @@ export interface SchemaComparePreview {
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
     checkChange?: 'add' | 'replace' | 'drop' | 'enforcement' }[];
   columnOrder?: string[];
+  tableDefaultEncoding?: TableEncodingPair;
   blocked: { category: SchemaCompareCategory; name: string; reasons: string[] }[];
   warnings: string[]; executable: false;
   synchronization?: { previewId: string; sql: string };

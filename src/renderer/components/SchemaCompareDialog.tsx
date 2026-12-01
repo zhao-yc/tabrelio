@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { isSchemaPrimaryKeyChange, schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, schemaCompareDefaultEncoding, schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -45,7 +45,8 @@ function synchronizationWarnings(statements: SchemaComparePreview['statements'])
   return warnings;
 }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
-interface AcceptedSelection { report: SchemaCompareResult; ids: string[]; revision: number; }
+interface AcceptedSelection { report: SchemaCompareResult; ids: string[]; revision: number; targetDefaultCollation?: string; }
+const defaultEncodingSelection = JSON.stringify(['tableOptions', schemaCompareDefaultEncoding]);
 /** 通过注入服务接线，渲染侧只提交连接引用和表名，不能持有凭据或自行借用查询会话。 */
 export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, closeLabel = text.close }: SchemaCompareDialogProps) {
   const fallback = { connectionId: '', database: '', table: '' };
@@ -53,6 +54,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
   const [report, setReport] = useState<SchemaCompareResult | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false);
   const [selected, setSelected] = useState<string[]>([]), [preview, setPreview] = useState<SchemaComparePreview | null>(null), [previewBusy, setPreviewBusy] = useState(false), [saved, setSaved] = useState(false);
   const [confirmation, setConfirmation] = useState(''), [acknowledge, setAcknowledge] = useState(false), [syncMessage, setSyncMessage] = useState('');
+  const [defaultCollation, setDefaultCollation] = useState('');
   const snapshot = useRef<string | null>(null), previewWork = useRef<Promise<void> | null>(null);
   const active = useRef<string | null>(null), work = useRef<Promise<void> | null>(null), cancellation = useRef<{ taskId: string; promise: Promise<unknown> } | null>(null), stopRequested = useRef(false), alive = useRef(true), closeRequested = useRef(false), service = useRef(services);
   const activeService = useRef(services), cancelFailure = useRef<string | null>(null);
@@ -69,7 +71,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     if (!parsed.success) { setError(text.invalid); return; }
     const taskId = parsed.data.taskId, current = service.current;
     if (snapshot.current) void current.release(snapshot.current).catch(() => undefined);
-    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setSelected([]); setPreview(null); setSaved(false); setSyncMessage('');
+    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setSelected([]); setDefaultCollation(''); setPreview(null); setSaved(false); setSyncMessage('');
     activeService.current = current;
     active.current = taskId; stopRequested.current = false; cancelFailure.current = null; setBusy(true); setReport(null); setError('');
     const operation = (async () => {
@@ -103,17 +105,30 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     const previous = side === 'source' ? source : target;
     if (value.connectionId === previous.connectionId && value.database === previous.database && value.table === previous.table) return;
     if (snapshot.current) void service.current.release(snapshot.current).catch(() => undefined);
-    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setReport(null); setPreview(null); setSelected([]); setSaved(false); setSyncMessage(''); setError('');
+    snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null; setReport(null); setPreview(null); setSelected([]); setDefaultCollation(''); setSaved(false); setSyncMessage(''); setError('');
     if (side === 'source') setSource(value); else setTarget(value);
   }
-  /** 只把稳定差异的类别与名称传给引擎；SQL 及原定义不回传。 */
+  /** 替代规则与差异选择共用原快照的同步屏障，换规则立即撤销旧 SQL 和确认。 */
+  function changeDefaultCollation(report: SchemaCompareResult, value: string): void {
+    const current = acceptedSelection.current;
+    if (!current || current.report !== report || snapshot.current !== report.snapshotId || !alive.current ||
+        currentEpoch.current !== epoch || selectionBlocked.current || closeRequested.current ||
+        !current.ids.includes(defaultEncodingSelection) || value && !report.defaultCollationChoices?.targets.includes(value)) return;
+    acceptedSelection.current = { ...current, targetDefaultCollation: value || undefined, revision: current.revision + 1 };
+    acceptedPreview.current = null;
+    setDefaultCollation(value); setPreview(null); setSaved(false);
+  }
+  /** 只把稳定差异的类别、名称及已选候选传给引擎；SQL 及原定义不回传。 */
   function generatePreview(): void {
     const selection = acceptedSelection.current;
     if (!report || !selection || selection.report !== report || !selection.ids.length || selection.ids.length > 100 || !alive.current || currentEpoch.current !== epoch || snapshot.current !== report.snapshotId || selectionBlocked.current || active.current || closeRequested.current) return;
     // 服务可以在首个 await 前同步回调；先登记 owner 并封锁选择，重绘不能清掉进行中的封锁。
     const owner = {}; previewOwner.current = owner; selectionBlocked.current = true;
     setPreviewBusy(true); setError(''); setSaved(false);
-    const id = report.snapshotId, input = { snapshotId: id, selections: report.rows.filter(row => selection.ids.includes(JSON.stringify([row.category, row.name]))).map(({ category, name }) => ({ category, name })) };
+    const id = report.snapshotId, input: SchemaComparePreviewInput = { snapshotId: id,
+      selections: report.rows.filter(row => selection.ids.includes(JSON.stringify([row.category, row.name]))).map(({ category, name }) => ({ category, name })),
+      ...(selection.targetDefaultCollation && selection.ids.includes(defaultEncodingSelection) ?
+        { targetDefaultCollation: selection.targetDefaultCollation } : {}) };
     const operation = (async () => {
       try {
         const result = await service.current.preview(input);
@@ -203,10 +218,17 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         const next = applySchemaCompareResultsSelection(report, current.ids, event);
         if (next.length === current.ids.length && next.every((id, index) => id === current.ids[index])) return;
         // 在同一个同步段先发布权威选择代次并撤销旧稿，再排队显示状态；预览不再读取旧闭包。
-        acceptedSelection.current = { report, ids: next, revision: current.revision + 1 }; acceptedPreview.current = null;
+        acceptedSelection.current = { ...current, ids: next, revision: current.revision + 1 }; acceptedPreview.current = null;
         setSelected(next);
         setPreview(null); setSaved(false);
       }}/>
+      {report.defaultCollationChoices && selected.includes(defaultEncodingSelection) && <Field label={text.targetDefaultCollation}>
+        <select aria-label={text.targetDefaultCollation} disabled={endpointsDisabled} value={defaultCollation}
+          onChange={event => changeDefaultCollation(report, event.target.value)}>
+          <option value="">{text.chooseDefaultCollation(report.defaultCollationChoices.source.collation)}</option>
+          {report.defaultCollationChoices.targets.map(collation => <option key={collation} value={collation}>{collation}</option>)}
+        </select>
+      </Field>}
       <p>{text.previewScope} {text.selected}：{selected.length}</p>
       {preview && <section className="schema-compare-preview"><h3>{text.sql}</h3><ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul><textarea aria-label={text.sql} readOnly value={preview.sql}/>
         {preview.columnOrder && <details><summary>{text.columnOrder}</summary><p>{preview.columnOrder.map(name => JSON.stringify(name)).join(' → ')}</p></details>}

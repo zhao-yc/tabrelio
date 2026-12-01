@@ -294,8 +294,8 @@ export class Engine {
         () => ({}), false, undefined, write ? { targets: write.tables.map(table => ({ database: endpoint.database, table })), commitProtected: write.protected } : undefined),
     });
     this.schemaComparisons = new SchemaCompareTasks({
-      read: (target, taskId, foreignKeyCandidates) => this.withIndependentTask(target.connectionId, taskId, (managed, control) =>
-        readSchemaComparisonTarget({ managed, ...control }, target, { foreignKeyCandidates, generated: true, storage: true }), undefined, '只读结构比较', true, undefined, true),
+      read: (target, taskId, foreignKeyCandidates, encodingSource) => this.withIndependentTask(target.connectionId, taskId, (managed, control) =>
+        readSchemaComparisonTarget({ managed, ...control }, target, { foreignKeyCandidates, generated: true, storage: true, encodingSource }), undefined, '只读结构比较', true, undefined, true),
       cancel: taskId => this.cancelTask(taskId),
       write: (target, taskId, action, submitted) => this.withIndependentTask(target.connectionId, taskId,
         (managed, control) => action({ managed, ...control }), undefined, '执行结构同步', 'no-default-database',
@@ -603,7 +603,10 @@ export class Engine {
         if (this.taskIdInUse(input.taskId)) throw new Error('任务编号已使用');
         return this.withConnectionUse(input.source.connectionId, () => this.withConnectionUse(input.target.connectionId, () => this.schemaComparisons.compare({ taskId: input.taskId, source: input.source, target: input.target }, input.connectionRevision, input.owner)));
       }
-      case 'schema.comparePreview': return this.schemaComparisons.preview({ snapshotId: input.snapshotId, selections: input.selections }, input.connectionRevision, input.owner);
+      case 'schema.comparePreview': {
+        const { snapshotId, selections, targetDefaultCollation, connectionRevision, owner } = input;
+        return this.schemaComparisons.preview({ snapshotId, selections, targetDefaultCollation }, connectionRevision, owner);
+      }
       case 'schema.compareRelease': return this.schemaComparisons.release(input.snapshotId, input.owner);
       case 'schema.compareApply': {
         const { connectionRevision, owner, ...request } = input;

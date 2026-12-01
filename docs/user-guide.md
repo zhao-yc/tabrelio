@@ -2109,6 +2109,8 @@ MySQL 与 MariaDB 之间可新增、替换或移除命名的表级检查约束�
 
 已有 InnoDB 表也可跨系列补建虚拟或存储生成列，并同步兼容的公式、备注和顺序。缺少依赖字段或生成列时，可一起选择同步。应用根据目标表已有记录重算生成值，并回读核对生成列和关联索引。[同步生成列](development/schema-compare-connected-preview.md#同步生成列)
 
+勾选表选项 `DEFAULT CHARACTER SET` 可跨系列同步表默认字符集和排序规则。需要替代规则时，从目标服务器支持的同字符集规则中选择，再生成预览。现有列和存量记录保持原有编码，后续未显式指定编码的新列继承新的表默认值。[同步表默认字符集与排序规则](development/schema-compare-connected-preview.md#同步表默认字符集与排序规则)
+
 同步已有视图时，从「多表比较」读取两侧目录，在「表目录差异」选择「两侧同名视图」。MySQL 与 MariaDB 之间也可比较兼容的视图，按需选择目标排序规则，再预览并确认。应用保留目标定义者及已有输出列，可在末尾补充新输出列。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)
 
 ### 全文/空间索引与XLSX

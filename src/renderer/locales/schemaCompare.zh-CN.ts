@@ -8,6 +8,8 @@ export const schemaCompareZh = {
   scope: '比较表选项、字段、索引与出向外键。预览不执行同步。',
   syncScope: '比较并同步受支持的 InnoDB 表选项、字段、索引、外键及检查约束差异。',
   columnOrder: '同步后的目标字段顺序',
+  targetDefaultCollation: '目标表默认排序规则',
+  chooseDefaultCollation: (source: string) => '选择替代规则（源为 ' + source + '）',
   sync: '执行结构同步', syncSql: '即将执行的 ALTER', syncTarget: '输入目标库名.表名', syncRisk: '确认对目标表执行 ALTER，期间可能锁表或重建表',
   syncDropForeignKeyRisk: '本次 ALTER 将移除目标表中选定的外键，解除对应的引用完整性约束。',
   syncReplaceForeignKeyRisk: '同名外键先校验存量数据并切换约束，再恢复原名。中途退出时，临时外键及第一条 ALTER 的其他变更可能已生效。',

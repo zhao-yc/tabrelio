@@ -6,8 +6,9 @@ import { identifier, stringLiteral } from './sql';
 import { editableColumnType } from './tableColumnDefinition';
 import { columnDefaultSql, modifiedColumnDefinitionSql, typeSql } from './tableColumnPatchSql';
 
-export function supportsCrossFamilySchemaComparison(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot): boolean {
-  const supported = (snapshot: SchemaComparisonSnapshot) =>
+type SchemaCompareServer = Pick<SchemaComparisonSnapshot, 'context' | 'serverVersion'>;
+export function supportsCrossFamilySchemaComparison(source: SchemaCompareServer, target: SchemaCompareServer): boolean {
+  const supported = (snapshot: SchemaCompareServer) =>
     (snapshot.context.dialect === 'mysql' ? /^8\.[04]\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\./).test(snapshot.serverVersion);
   return source.context.dialect !== target.context.dialect && supported(source) && supported(target);
 }
@@ -58,7 +59,7 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
 
 /** 在目标原定义上替换选定属性。仅在确认了类型差异时重新生成类型。 */
 export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnType<typeof crossFamilySchemaColumn>>, current: TableColumnDefinition,
-  targetDoc: TableColumnDefinitionDocument, changedProperties: readonly string[], targetMode: string): string {
+  targetDoc: TableColumnDefinitionDocument, changedProperties: readonly string[], targetMode: string, syncEncoding = false): string {
   const type = changedProperties.includes('type') ? source.properties.type : undefined;
   const defaultValue = type || changedProperties.includes('default') ? source.defaultPatch : undefined;
   const comment = changedProperties.includes('comment') ? source.properties.comment : undefined;
@@ -71,7 +72,9 @@ export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnTyp
   if (restate) {
     const access = columnRestateAccess(current, targetDoc.context.dialect);
     if (!access.editable) throw Error(access.reason ?? '目标字段不能可靠重述');
-    return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(current, { type, default: defaultValue, comment, nullable }, targetDoc, false).trimStart();
+    const { charset, collation } = source.properties;
+    const encoding = syncEncoding && charset && collation ? { charset, collation } : undefined;
+    return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(current, { type, default: defaultValue, comment, nullable }, targetDoc, false, encoding).trimStart();
   }
   if (!defaultValue) throw Error('缺少待同步的字段默认值');
   const literal = columnDefaultSql(defaultValue, current.type.raw, current.nullable, targetDoc, false);

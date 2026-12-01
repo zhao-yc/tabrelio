@@ -1,10 +1,35 @@
 import type { TableColumnDefinition, TableDefinitionContext } from '../shared/tableColumnPatches';
-import { validateTableEncodingPair } from '../shared/tableDefaultEncoding';
+import { sameTableEncodingPair, validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
+import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { stringLiteral } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { columnEncodingAttributes, readTableDefaultEncodingTail, tableDefaultEncodingClause } from './tableDefaultEncodingSql';
+
+export const isMysql0900Collation = (collation: string) => collation.startsWith('utf8mb4_') && collation.includes('_0900_');
+
+/** MariaDB 的 MySQL 0900 名称可能指向 UCA 14。跨系列替代选项使用目标目录可回读的原生名称。 */
+export async function readSchemaDefaultCollations(context: StructureTaskContext, source: TableEncodingPair, current: TableEncodingPair): Promise<string[]> {
+  const { candidates } = await readTableDefaultEncodingCatalog(context);
+  return candidates.filter(pair => pair.charset === source.charset && !sameTableEncodingPair(pair, current) &&
+    !(context.managed.status.dialect === 'mariadb' && isMysql0900Collation(pair.collation))).map(pair => pair.collation);
+}
+
+/** 同名的 0900 跨系列不能视为等价，要求明确确认目标原生排序规则。 */
+export function schemaDefaultCollationChoices(source: TableEncodingPair, candidates: string[] | undefined) {
+  return candidates?.length && (isMysql0900Collation(source.collation) || !candidates.includes(source.collation)) ?
+    { source, targets: candidates } : undefined;
+}
+
+/** 只接受快照目录证明的原生候选。选择替代项时始终保持源字符集。 */
+export function planSchemaDefaultEncoding(source: TableEncodingPair, candidates: string[] | undefined, crossFamily: boolean, selected?: string): TableEncodingPair {
+  const choices = crossFamily ? schemaDefaultCollationChoices(source, candidates) : undefined;
+  if (choices && (!selected || !choices.targets.includes(selected))) throw Error('请选择目标服务器同字符集下的已核对排序规则');
+  if (!choices && selected) throw Error('当前比较没有可选的表默认排序规则映射，请重新比较');
+  if (crossFamily && !candidates?.includes(selected ?? source.collation)) throw Error('目标目录未确认源字符集及可用排序规则');
+  return { charset: source.charset, collation: selected ?? source.collation };
+}
 
 /** SHOW 的名字与实际目录一致后，才把该组选项从表尾分离并生成明确的完整配对。 */
 export function schemaTableDefaultEncoding(tail: string, snapshot: SchemaComparisonSnapshot) {

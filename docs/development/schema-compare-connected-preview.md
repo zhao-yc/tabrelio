@@ -38,6 +38,8 @@ MySQL 目标可启用原来未生效的 CHECK。源端 CHECK 为 `NOT ENFORCED` 
 
 跨系列可新增 `VIRTUAL`、`STORED` 生成列，并同步已有生成列的公式、备注或顺序。应用使用目标 SQL 模式生成定义，并核对两端的输入类型、编码、生成链和求值模式。可一并同步依赖列和普通或唯一二级索引。含字符串字面量、方言专有函数或依赖会话除法精度的公式留在比较结果中供核对。已有生成列保留原存储方式、类型、编码和可空性。应用用目标表原有数据重算结果，发现唯一索引冲突或 CHECK 违规时，服务器拒绝整条 ALTER。[MySQL 生成列 ALTER](https://dev.mysql.com/doc/refman/8.4/en/alter-table-generated-columns.html) · [MariaDB 生成列](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/generated-columns)
 
+在「表选项」勾选 `DEFAULT CHARACTER SET` 可跨系列同步表默认字符集和排序规则。应用读取目标的编译目录，并在执行前重新核对所用配对。目标缺少源排序规则，或源规则属于可能被 MariaDB 解释为 UCA 14 的 MySQL 0900 名称时，从同字符集的目标原生规则中明确选择替代项。改变选择会撤销原预览，回读按本次确认的目标规则核对。表默认编码用于后续新增字段，现有列和数据继续使用自身编码。同批新增或重述字段会显式写出该列的实际配对。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB 字符集和排序规则](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
+
 macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。覆盖收紧和放宽可空性、预览后写入 `NULL` 的整批拦截及 `SET NULL` 外键冲突。回归同时核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
 
 同一组双向实库用例也核对了字段扩缩容、整数与定点数互转和候选成员调整。预览后写入的超长文本、超精度小数和将移除的成员会阻止整批 ALTER。有效数据同步后，核对了文本和二进制字节、整数边界、高精度小数、`NULL`、枚举标签及索引前缀。
@@ -304,6 +306,8 @@ macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了只同步字段�
 可单独同步，也可与表备注、受支持的新增或修改字段一起提交。只变更表级设置时使用 `ALGORITHM=INPLACE, LOCK=NONE`。同批新增或重述字段时，SQL 显式写出该字段的实际字符集及排序规则。提交后回读表默认编码、所选对象和未选字段定义。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
 macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了字符集切换、同字符集下切换排序规则、预览后目标变化时拒绝执行，以及字段、备注与默认编码同条提交。独立连接核对原文本和二进制字节、原列编码、未选表选项及后续新增字段继承情况。用例见 `schema-compare-default-encoding-native.spec.ts`。Windows 和安装包尚待验收。
+
+同一用例在 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 双向通过。验证了同名配对、MySQL 0900 与 MariaDB UCA 14 规则的显式替代、更换替代项后撤销旧预览，以及目标表和后续新字段回读采用所选原生规则。
 
 ## 同步 InnoDB 行格式
 

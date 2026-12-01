@@ -8,7 +8,9 @@ import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
 import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
 import { planTableComment, readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
-import { schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
+import { planSchemaDefaultEncoding, schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
+import { tableDefaultEncodingClause, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
+import type { TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { tableCheckLimits } from '../shared/tableChecks';
 import { readTableCheckDefinition } from './tableCheckDefinition';
 import { crossFamilySchemaCheckExpression, planSchemaCheck } from './schemaCompareChecks';
@@ -45,7 +47,8 @@ export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, stat
 }
 
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
-export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, report: SchemaCompareResult, selections: SchemaComparePreviewInput['selections']): SchemaComparePreview {
+export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, report: SchemaCompareResult,
+  selections: SchemaComparePreviewInput['selections'], targetDefaultCollation?: string): SchemaComparePreview {
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
   const crossFamily = supportsCrossFamilySchemaComparison(source, target);
   const sourceIndexes = readSchemaCompareIndexes(sourceDoc), targetIndexes = readSchemaCompareIndexes(targetDoc);
@@ -60,6 +63,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const sourceOptions = ordinaryComments ? tableTailWithoutComment(sourceDoc.tail.raw, sourceComment) : sourceDoc.tail.raw;
   const targetOptions = ordinaryComments ? tableTailWithoutComment(targetDoc.tail.raw, targetComment) : targetDoc.tail.raw;
   const syncEncoding = selections.some(item => item.category === 'tableOptions' && item.name === schemaCompareDefaultEncoding);
+  let plannedEncoding: TableEncodingPair | undefined;
   const syncStorage = selections.some(isSchemaRowFormat);
   const sourceEncoding = syncEncoding ? schemaTableDefaultEncoding(sourceOptions, source) : undefined;
   const targetEncoding = syncEncoding ? schemaTableDefaultEncoding(targetOptions, target) : undefined;
@@ -157,8 +161,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let convertsCharset = false;
     if (crossFamily && !(columnMetadata || crossFamilyIndex || row.category === 'foreignKeys' || row.category === 'checks' ||
         row.category === 'columns' && (row.status === 'added' || generated && row.status === 'changed') ||
-        row.category === 'tableOptions' && row.name === 'COMMENT'))
-      reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK 及表备注');
+        row.category === 'tableOptions' && ['COMMENT', schemaCompareDefaultEncoding].includes(row.name)))
+      reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注及表默认编码');
     if (columnMetadata) {
       const pair = compatibleColumns.get(row.name);
       if (!current || !pair || pair.source.properties.autoIncrement || pair.target.properties.autoIncrement)
@@ -185,7 +189,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         }
         if (!reasons.length) {
           try {
-            clause = crossFamilySchemaColumnMetadataSql(portable, current, targetDoc, row.changedProperties, target.normalizedMode);
+            clause = crossFamilySchemaColumnMetadataSql(portable, current, targetDoc, row.changedProperties, target.normalizedMode, syncEncoding);
             portableColumns.add(row.name);
           } catch (error) { reasons.push(error instanceof Error ? error.message : '无法生成跨系列字段属性变更'); }
         }
@@ -373,7 +377,16 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       }
     } else if (row.category === 'tableOptions' && row.name === schemaCompareDefaultEncoding && sourceEncoding && targetEncoding) {
       reasons.push(...sourceEncoding.reasons, ...targetEncoding.reasons);
-      if (row.status === 'changed') clause = sourceEncoding.clause;
+      if (row.status === 'changed' && !reasons.length) {
+        try {
+          if (crossFamily) reasons.push(...tableDefaultEncodingColumnReasons(target));
+          if (!reasons.length) {
+            const pair = planSchemaDefaultEncoding(source.tableEncoding, target.defaultCollations, crossFamily, targetDefaultCollation);
+            clause = tableDefaultEncodingClause(pair);
+            plannedEncoding = pair;
+          }
+        } catch (error) { reasons.push(error instanceof Error ? error.message : '无法确认目标表默认编码'); }
+      }
     } else if (isSchemaRowFormat(row) && sourceStorage && targetStorage) {
       reasons.push(...sourceStorage.reasons, ...targetStorage.reasons);
       if (row.status === 'changed' && !reasons.length) {
@@ -449,6 +462,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (statements.some(isSchemaPrimaryKeyChange)) warnings.push('主键变更会重建目标表。执行前核对键长度、外键和自增依赖，服务器在执行时检查存量记录。');
   if (statements.some(item => item.indexChange && !isSchemaPrimaryKeyChange(item))) warnings.push('更改索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
   if (statements.some(item => item.generatedColumn)) warnings.push('新增或修改生成列时，目标按自身记录重算列值和相关索引。公式变化也会影响下游生成列。');
+  if (plannedEncoding && !blocked.length && targetDefaultCollation)
+    warnings.push('表默认排序规则按本次选择同步为 ' + plannedEncoding.collation + '，源规则为 ' + source.tableEncoding.collation + '。');
   if (statements.some(item => item.columnCollation)) warnings.push('字段排序规则会改变文本比较。服务器按新规则检查存量唯一键及 CHECK，并重算依赖的生成列。');
   if (statements.some(item => item.columnCharset)) warnings.push('跨字符集同步会在目标表锁内逐行核对文本往返字节及新编码容量，也会核对最终索引的长度。');
   if (statements.some(isSchemaRowFormat)) warnings.push('同步行格式会重建目标表。应用按新格式检查最终索引，执行会话启用 InnoDB 严格模式，完成后回读有效格式及压缩块大小。');
@@ -468,5 +483,6 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (finalForeignKeySql) reviewSql.push(finalForeignKeySql);
   return { target: { ...target.target }, direction: 'source-to-target', expiresAt: report.expiresAt, executable: false, statements, blocked, warnings,
     ...(placesColumns && !blocked.length ? { columnOrder } : {}),
+    ...(plannedEncoding && !blocked.length ? { tableDefaultEncoding: plannedEncoding } : {}),
     sql: ['-- DBArk 结构比较 SQL 审查稿；尚未同步', `-- 源：${JSON.stringify(source.target)} → 目标：${JSON.stringify(target.target)}`, `-- 快照有效期至 ${report.expiresAt}，过期后必须重新比较。`, ...warnings.map(value => `-- ${value}`), ...reviewSql].join('\n') };
 }

@@ -5,6 +5,7 @@ import { columnRestateAccess, hasUnprovenBinaryDefault, readControlledTimestampD
 import { generatedColumnAcknowledgement, generatedColumnMessages } from '../shared/tableGeneratedColumn';
 import { compileGeneratedColumnExpression } from './tableGeneratedColumn';
 import { planGeneratedExpressionChange, structureTokensMentionColumn as mentions, structureTailHasUnknownDependencies as tailUnknown } from './tableGeneratedExpressionPlan';
+import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 
 export interface ColumnPatchPlanOptions {
   database: string; serverVersion: string;
@@ -99,7 +100,8 @@ function assertDependencies(document: TableColumnDefinitionDocument, column: Tab
 }
 
 /** 同一位置插入先合并，现有属性按精确源范围逆序替换，保留其他原始文本。 */
-export function modifiedColumnDefinitionSql(column: TableColumnDefinition, changes: Alter['changes'], document: TableColumnDefinitionDocument, largeDefaultUnsupported: boolean): string {
+export function modifiedColumnDefinitionSql(column: TableColumnDefinition, changes: Alter['changes'], document: TableColumnDefinitionDocument,
+  largeDefaultUnsupported: boolean, retainedEncoding?: TableEncodingPair): string {
   const replacements: { range: DefinitionRange; value: string }[] = [], insertions = new Map<number, string>();
   const insert = (at: number, value: string): void => { insertions.set(at, (insertions.get(at) ?? '') + value); };
   const last = column.attributes.at(-1)?.range.end ?? column.type.range.end;
@@ -110,6 +112,13 @@ export function modifiedColumnDefinitionSql(column: TableColumnDefinition, chang
   };
   if (changes.name !== undefined) replacements.push({ range: column.nameRange, value: identifier(changes.name) });
   if (changes.type) replacements.push({ range: column.type.range, value: typeSql(changes.type, document.context.mode.noBackslashEscapes) });
+  if (retainedEncoding) {
+    const { charset, collation } = validateTableEncodingPair(retainedEncoding);
+    // 与表默认编码同条 ALTER 时，重述的字段继续使用目录已经确认的有效编码。
+    for (const item of column.attributes.filter(item => item.kind === 'charset' || item.kind === 'collation'))
+      replacements.push({ range: item.range, value: '' });
+    insert(column.type.range.end, ' CHARACTER SET ' + charset + ' COLLATE ' + collation);
+  }
   if (changes.nullable !== undefined) attribute('nullable', changes.nullable ? 'NULL' : 'NOT NULL');
   if (changes.default) {
     const sql = columnDefaultSql(changes.default, changes.type ? typeSql(changes.type, document.context.mode.noBackslashEscapes) : column.type.raw, changes.nullable ?? column.nullable, document, largeDefaultUnsupported);
