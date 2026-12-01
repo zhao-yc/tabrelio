@@ -12,7 +12,7 @@ export const schemaCompareZh = {
   syncDropForeignKeyRisk: '本次 ALTER 将移除目标表中选定的外键，解除对应的引用完整性约束。',
   syncReplaceForeignKeyRisk: '同名外键先校验存量数据并切换约束，再恢复原名。中途退出时，临时外键及第一条 ALTER 的其他变更可能已生效。',
   syncDropColumnRisk: '本次 ALTER 会永久删除目标表中所选字段及其存量值。请核对目标表、字段和表外引用。',
-  syncIndexChangeRisk: '本次 ALTER 将重建或移除所选索引，可能改变唯一性约束。',
+  syncIndexChangeRisk: '本次 ALTER 将更改所选索引，可能改变唯一性约束。',
   syncPrimaryKeyRisk: '主键变更会重建目标表。新增或替换主键时，服务器会校验存量记录的唯一性。',
   syncReduceCapacityRisk: '同步会锁定目标表并核对存量值。存在超长文本、超长二进制值或超出新类型精度的数值时，整条 ALTER 会停止。',
   syncNumericConversionRisk: '同步会在目标表锁内检查数值范围和小数位。存在超界值或转换后需要舍入的值时，该表的 ALTER 会停止。',

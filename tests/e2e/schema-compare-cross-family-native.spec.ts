@@ -1,0 +1,119 @@
+import mysql, { type RowDataPacket } from 'mysql2/promise';
+import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
+import { schemaCompareZh as text } from '../../src/renderer/locales/schemaCompare.zh-CN';
+import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
+test.skip(process.env.DBARK_TRANSFER_CROSS_FAMILY !== '1', '需要 MySQL 和 MariaDB 的独占回环实例');
+
+test('跨系列比较现有表并同步缺列、索引和备注，保护目标数据和未选定义', async ({}, info) => {
+  test.setTimeout(90000);
+  const user = process.env.DBARK_TRANSFER_DATABASE ?? '', dest = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
+  const dialect = process.env.DBARK_TRANSFER_SOURCE_DIALECT;
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(user) || dest !== user + '_copy' ||
+      !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+    throw Error('本例只允许两套独占回环数据库');
+  const dialects = [dialect, dialect === 'mysql' ? 'mariadb' : 'mysql'] as const;
+  const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user, database, password, charset: 'utf8mb4_bin' });
+  const source = await connect(ports[0], user);
+  let target: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    target = await connect(ports[1], dest);
+    const versions = await Promise.all([source, target].map(async connection =>
+      (await connection.query<(RowDataPacket & { version: string })[]>('SELECT VERSION() AS version'))[0][0].version));
+    for (const [index, version] of versions.entries())
+      expect(version).toMatch(dialects[index] === 'mysql' ? /^8\.(?:0|4)\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\..*MariaDB/);
+    console.log('实库版本', versions.join(' → '));
+    const setup = async (connection: typeof source, role: 'source' | 'target') => {
+      const isSource = role === 'source';
+      const fields = isSource ? 'label VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ?, ' +
+        'metric DECIMAL(24,4) DEFAULT 9007199254740993.2500, code INT NOT NULL, payload JSON, ' +
+        'KEY ix_label (label(8)) COMMENT ?, UNIQUE KEY uq_code (code)' : 'code INT NOT NULL, keep_bytes VARBINARY(4) NOT NULL';
+      await connection.query('CREATE TABLE portable_catalogue (id INT PRIMARY KEY, ' + fields + ') ENGINE=InnoDB ' +
+        (isSource ? 'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin' : 'DEFAULT CHARSET=latin1 COLLATE=latin1_bin') + ' COMMENT=?',
+      isSource ? ['仓库\\甲', '标签\\索引', '新版\\备注'] : ['旧版']);
+    };
+    await setup(source, 'source');
+    await setup(target, 'target');
+    await target.query("INSERT INTO portable_catalogue VALUES (1,42,X'00FF'),(2,42,X'BEEF')");
+    const profile = (index: number, database: string): NetworkConnectionProfile => ({
+      id: '', dialect: dialects[index], name: '结构比较 ' + dialects[index], group: '', color: '#123456',
+      host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
+    });
+    const ids = await page.evaluate(async profiles => {
+      const result: string[] = [];
+      for (const profile of profiles) result.push((await window.dbark.invoke('connections.save', profile)).id);
+      return result;
+    }, [profile(0, user), profile(1, dest)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: uiCommandLabels['schema-compare'], exact: true })).click();
+    const comparison = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [i, side] of [text.source, text.target].entries()) {
+      await comparison.getByLabel(side + ' ' + text.connection, { exact: true }).selectOption(ids[i]);
+      await comparison.getByRole('button', { name: side + ' ' + text.readDatabases, exact: true }).click();
+      await comparison.getByLabel(side + ' ' + text.chooseDatabase, { exact: true }).selectOption(i ? dest : user);
+      await comparison.getByRole('button', { name: side + ' ' + text.readTables, exact: true }).click();
+      await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_catalogue');
+    }
+    const compare = comparison.getByRole('button', { name: text.start, exact: true });
+    const choice = (category: keyof typeof text.categories, name: string) =>
+      comparison.getByRole('checkbox', { name: '选择 ' + text.categories[category] + ' ' + name, exact: true });
+    const apply = comparison.getByRole('button', { name: text.sync, exact: true });
+    const preview = async () => {
+      await comparison.getByRole('button', { name: text.preview, exact: true }).click();
+      await comparison.getByLabel(text.syncTarget, { exact: true }).fill(dest + '.portable_catalogue');
+      await comparison.getByRole('checkbox', { name: text.syncRisk, exact: true }).check();
+      return comparison.getByRole('textbox', { name: text.syncSql, exact: true }).inputValue();
+    };
+    const tableInfo = async () => (await target!.query('SELECT TABLE_COLLATION AS collation, TABLE_COMMENT AS comment FROM information_schema.TABLES ' +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue'"))[0];
+    const before = (await target.query('SHOW CREATE TABLE portable_catalogue'))[0];
+    await compare.click();
+    await choice('columns', 'metric').check();
+    await choice('indexes', 'uq_code').check();
+    const rejectedSql = await preview();
+    expect(rejectedSql).toContain('ADD UNIQUE KEY `uq_code` (`code`)');
+    await apply.click();
+    await expect(comparison.getByText('目标数据有重复的键值，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
+    expect((await target.query('SHOW CREATE TABLE portable_catalogue'))[0]).toEqual(before);
+
+    const selectAdditions = async () => {
+      await compare.click();
+      await choice('columns', 'label').check();
+      await choice('columns', 'metric').check();
+      await choice('indexes', 'ix_label').check();
+      await choice('tableOptions', 'COMMENT').check();
+      return preview();
+    };
+    const sql = await selectAdditions();
+    expect(sql.match(/ALTER TABLE/g)).toHaveLength(1);
+    expect(sql).toContain('ADD COLUMN `label` VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL');
+    expect(sql).toContain('ADD COLUMN `metric` DECIMAL(24,4) NULL DEFAULT 9007199254740993.2500');
+    expect(sql).toContain('ADD KEY `ix_label` (`label`(8))');
+    await target.query("ALTER TABLE portable_catalogue COMMENT='预览后更新'");
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('已变化');
+    expect(await tableInfo()).toEqual([{ collation: 'latin1_bin', comment: '预览后更新' }]);
+    expect((await target.query('SHOW CREATE TABLE portable_catalogue'))[0]).not.toEqual(before);
+
+    expect(await selectAdditions()).toEqual(sql);
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(4), { exact: true })).toBeVisible();
+    expect(await tableInfo()).toEqual([{ collation: 'latin1_bin', comment: '新版\\备注' }]);
+    expect((await target.query('SELECT id,label,CAST(metric AS CHAR) AS metric,code,HEX(keep_bytes) AS hex FROM portable_catalogue ORDER BY id'))[0]).toEqual([
+      { id: 1, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: '00FF' },
+      { id: 2, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: 'BEEF' },
+    ]);
+    expect((await target.query("SELECT INDEX_NAME AS name,SUB_PART AS prefix,INDEX_COMMENT AS comment FROM information_schema.STATISTICS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue' ORDER BY INDEX_NAME"))[0])
+      .toEqual([{ name: 'ix_label', prefix: 8, comment: '标签\\索引' }, { name: 'PRIMARY', prefix: null, comment: '' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await target?.end(); await source.end(); }
+});

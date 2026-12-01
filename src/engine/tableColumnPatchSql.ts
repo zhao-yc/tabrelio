@@ -22,7 +22,7 @@ type Positioned = Exclude<ColumnPatch, { kind: 'drop' }>;
 interface ColumnNode { ref: string; name: string; original?: TableColumnDefinition; }
 
 /** 类型参数先经共享严格校验，只生成受控语法；枚举元素始终是字符串文字量。 */
-function typeSql(type: ColumnTypePatch, noBackslashEscapes: boolean): string {
+export function typeSql(type: ColumnTypePatch, noBackslashEscapes: boolean): string {
   switch (type.kind) {
     case 'integer': return type.type + (type.unsigned ? ' UNSIGNED' : '');
     case 'decimal': return `DECIMAL(${type.precision},${type.scale})` + (type.unsigned ? ' UNSIGNED' : '');

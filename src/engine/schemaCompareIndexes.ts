@@ -1,4 +1,4 @@
-import { isSchemaPrimaryKeyChange, type SchemaComparePreview } from '../shared/schemaCompare';
+import type { SchemaComparePreview } from '../shared/schemaCompare';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import type { TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
@@ -30,8 +30,8 @@ export async function assertSchemaIndexAndColumnDependencies(context: StructureT
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, droppedColumns: ReadonlySet<string>): Promise<void> {
   const replacesIndex = preview.statements.some(statement => statement.category === 'indexes' &&
     (statement.indexChange === 'replace' || statement.indexChange === 'drop' || droppedColumns.size > 0));
-  const addsPrimary = preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'add');
-  const changesIndex = replacesIndex || addsPrimary;
+  const addsIndex = preview.statements.some(statement => statement.category === 'indexes' && statement.indexChange === 'add');
+  const changesIndex = replacesIndex || addsIndex;
   const generatedValues = schemaGeneratedValueChanges(source, target, preview.statements);
   const collated = schemaGeneratedDependents(target, schemaColumnCollationNames(preview.statements));
   if (!changesIndex && !droppedColumns.size && !generatedValues.size && !collated.size) return;
@@ -48,7 +48,7 @@ export async function assertSchemaIndexAndColumnDependencies(context: StructureT
     incoming = evidence.entries.filter(key => isTarget(key.parent) && !(isTarget(key.child) && removedKeys.has(key.name)));
     outgoing = evidence.entries.filter(key => isTarget(key.child) && !removedKeys.has(key.name));
   } else {
-    // 单独增加主键时复核目标表的原有外键子键，避免服务器静默移除外键自动创建的辅助索引。
+    // 增加索引时复核目标表的原有外键子键，避免服务器静默移除外键自动创建的辅助索引。
     const definition = readTableForeignKeyDefinition(doc, target.target.database, target.serverVersion);
     if (!definition.complete) throw Error('无法核对目标表的出向外键依赖，未发送 ALTER');
     outgoing = definition.foreignKeys.flatMap(key => key.name && !removedKeys.has(key.name) ?

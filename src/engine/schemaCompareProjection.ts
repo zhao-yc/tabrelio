@@ -13,6 +13,7 @@ import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 import { schemaTableDefaultEncoding } from './schemaCompareTableOptions';
 import { sameSchemaRowStorage, schemaRowStorageClause, schemaRowStorageOptions } from './schemaCompareRowFormat';
 import { portableTransferColumn, portableTransferExpression, portableTransferType } from './mysqlTransferPortableTable';
+import { crossFamilySchemaColumn, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
 
 interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; }
 interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean;
@@ -24,7 +25,7 @@ function lexical(sql: string, context: TableDefinitionContext): unknown {
 }
 
 /** 投影来自同一 SHOW CREATE 文档与校验目录；保留全部未覆盖片段并使未知性显式传播。 */
-function project(snapshot: SchemaComparisonSnapshot): Projection {
+function project(snapshot: SchemaComparisonSnapshot, crossFamily = false): Projection {
   const document = structureDocumentOf(snapshot), context = document.context;
   if (document.table !== snapshot.target.table || document.database !== undefined && document.database !== snapshot.target.database) throw new Error('比较快照目标与原定义不一致');
   const indexes = readSchemaCompareIndexes(document), foreignKeys = readTableForeignKeyDefinition(document, snapshot.target.database, snapshot.serverVersion);
@@ -57,16 +58,19 @@ function project(snapshot: SchemaComparisonSnapshot): Projection {
     if (hasUnprovenBinaryDefault(column)) reasons.push('二进制默认值原始字节不能从显示文本证明');
     if (column.nullable === undefined) reasons.push('无法确认真实可空性');
     if (!codec) reasons.push('缺少字段实际字符集与排序规则');
+    const portable = crossFamily && crossFamilySchemaColumn(column, snapshot, codec);
+    if (crossFamily && !portable) reasons.push('字段类型、默认值、属性或实际编码超出跨系列可核对范围');
     const value = column.default;
     const generation = column.attributes.find(attribute => attribute.kind === 'generated');
     items.columns.push({ name: column.name, rawSql: column.raw, ordinal: column.ordinal, reasons,
-      properties: { type: lexical(column.type.raw, context), nullable: column.nullable, default: value.kind === 'expression' ? { kind: value.kind, sql: lexical(value.sql, context) } : value,
+      properties: portable ? portable.properties : { type: lexical(column.type.raw, context), nullable: column.nullable, default: value.kind === 'expression' ? { kind: value.kind, sql: lexical(value.sql, context) } : value,
         comment: column.comment, charset: codec?.charset, collation: codec?.collation,
         generation: generation && lexical(generation.raw, context),
         // ON UPDATE、可见性、SRID 等仍逐项参与比较。
         attributes: column.attributes.filter(value => !['nullable', 'default', 'comment', 'charset', 'collation', 'generated'].includes(value.kind)).map(value => [value.kind, lexical(value.raw, context)]) } });
   }
-  for (const index of indexes.indexes) items.indexes.push({ name: index.name || `未命名索引@${index.range.start}`, rawSql: index.rawSql, reasons: [...index.opaqueReasons],
+  for (const index of indexes.indexes) items.indexes.push({ name: index.name || `未命名索引@${index.range.start}`, rawSql: index.rawSql,
+    reasons: crossFamily && !isCrossFamilySchemaIndex(index) ? [...index.opaqueReasons, '索引属性超出跨系列可核对范围'] : [...index.opaqueReasons],
     properties: { kind: index.kind, method: index.method, comment: index.comment, parts: index.parts.map(part => ({ column: part.columnName, prefix: part.prefixLength, direction: part.direction, expression: part.expressionSql ? lexical(part.expressionSql, context) : undefined })),
       attributes: index.attributes.filter(value => !['method', 'comment', 'ignored-block-size'].includes(value.kind)).map(value => lexical(value.rawSql, context)) } });
   for (const key of foreignKeys.foreignKeys) items.foreignKeys.push({ name: key.name || `未命名外键@${key.range.start}`, rawSql: key.rawSql, reasons: [...key.opaqueReasons],
@@ -130,8 +134,9 @@ export function schemaComparePortableDmlProof(snapshot: SchemaComparisonSnapshot
 
 /** 纯源→目标比较。新增表示目标需新增，删除表示目标多出；名称精确配对，不推断重命名。 */
 export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot): SchemaCompareReport {
-  const left = project(source), right = project(target), rows: SchemaCompareDifference[] = [];
   const crossDialect = source.context.dialect !== target.context.dialect;
+  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const left = project(source, crossFamily), right = project(target, crossFamily), rows: SchemaCompareDifference[] = [];
   const commentsComparable = !left.comment.reasons.length && !right.comment.reasons.length;
   const compareComment = !!(left.comment.range || right.comment.range) && (commentsComparable || left.tail !== right.tail);
   const defaultEncodingChanged = !sameTableEncodingPair(source.tableEncoding, target.tableEncoding);
@@ -167,7 +172,8 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
     for (const name of new Set([...a.keys(), ...b.keys()])) {
       if (category === 'tableOptions' && name === 'COMMENT' && !compareComment) continue;
       const old = a.get(name), next = b.get(name), reasons = [...(old?.reasons ?? []), ...(next?.reasons ?? [])];
-      if (crossDialect) reasons.push('源与目标方言不同，无法证明定义语义可直接比较');
+      if (crossDialect && (!crossFamily || category === 'foreignKeys' || category === 'checks' || category === 'unclassified'))
+        reasons.push('源与目标方言不同，无法证明该定义的共同语义');
       if ((category === 'indexes' || category === 'foreignKeys') && (!old || !next) && (left.unknownConstraints || right.unknownConstraints)) reasons.push('存在未分类约束，无法证明另一侧不存在同类对象');
       const changedProperties = old && next ? [...new Set([...Object.keys(old.properties), ...Object.keys(next.properties)])].filter(key => JSON.stringify(old.properties[key]) !== JSON.stringify(next.properties[key])) : [];
       if (positions && old && next && positions[0].get(name) !== positions[1].get(name)) changedProperties.push('position');

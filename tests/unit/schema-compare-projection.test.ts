@@ -123,7 +123,11 @@ describe('只读源到目标原定义比较', () => {
     const a = snapshot("x varchar(8) DEFAULT 'a\\\\b'", { mode: { ansiQuotes: false, noBackslashEscapes: false } });
     const b = snapshot("x varchar(8) DEFAULT 'a\\b'", { mode: { ansiQuotes: false, noBackslashEscapes: true } });
     expect(row(compareSchemaSnapshots(a, b), 'columns', 'x').status).toBe('same');
-    expect(row(compareSchemaSnapshots(snapshot('id int'), snapshot('id int', { dialect: 'mariadb', version: '11.4.13' })), 'columns', 'id').status).toBe('unknown');
+    const source = snapshot('id int, payload JSON');
+    const target = snapshot('id int(11) DEFAULT NULL, payload JSON', { dialect: 'mariadb', version: '11.4.13' });
+    const cross = compareSchemaSnapshots(source, target);
+    expect(row(cross, 'columns', 'id').status).toBe('same');
+    expect(row(cross, 'columns', 'payload').status).toBe('unknown');
   });
   it('表选项差异显式列为忽略范围并保留原文，不制造整表一致承诺', () => {
     const report = compareSchemaSnapshots(snapshot('id int', { tail: 'ENGINE=InnoDB AUTO_INCREMENT=42' }), snapshot('id int', { tail: 'ENGINE=MyISAM' }));

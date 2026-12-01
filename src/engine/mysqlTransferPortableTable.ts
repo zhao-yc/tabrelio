@@ -44,7 +44,7 @@ export function portableTransferExpression(sql: string, context: TableDefinition
   });
 }
 
-function portableDefault(column: TableColumnDefinition, typeName: string): unknown {
+export function portableTransferDefault(column: TableColumnDefinition, typeName: string): unknown {
   const value = column.default;
   if (value.kind === 'none' || value.kind === 'null') return column.nullable || value.kind === 'null' ? ['null'] : ['none'];
   if (value.kind === 'expression') {
@@ -64,7 +64,7 @@ function portableDefault(column: TableColumnDefinition, typeName: string): unkno
 /** 比较各列的实际定义，消去服务端展开的整数显示宽度、隐式 NULL 等价写法。 */
 export function portableTransferColumn(column: TableColumnDefinition, type: string, typeName: string,
   generated: { storage: string; key: string } | undefined): unknown {
-  const value = portableDefault(column, typeName);
+  const value = portableTransferDefault(column, typeName);
   const onUpdate = column.attributes.find(item => item.kind === 'on-update');
   const time = onUpdate && readControlledTimestampDefault(onUpdate.raw.replace(/^ON\s+UPDATE\s+/i, ''));
   if (value === undefined || onUpdate && !time || column.attributes.some(item => item.kind === 'check')) return;

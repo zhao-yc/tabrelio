@@ -3,6 +3,7 @@ import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaCompareD
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaCompareAlterOptions, schemaCompareNeedsCheckedCopy, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
+import { supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
 import { identifier, qualified, stringLiteral } from './sql';
 import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
@@ -37,6 +38,12 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
     const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
     if (statement.category === 'tableOptions') {
       if (row?.status !== 'changed' || !['COMMENT', schemaCompareDefaultEncoding, schemaCompareRowFormat].includes(row.name) || !row.source) return;
+      if (row.name === 'COMMENT') {
+        // 注释已按目标会话重新编码，源审查片段可能使用不同的反斜杠转义。
+        const sql = statement.sql.slice(prefix.length, -1);
+        const tokens = tableDefinitionTokens(sql, target.context);
+        return tokens.length === 3 && tokens[0].value === 'COMMENT' && tokens[1].value === '=' && tokens[2].kind === 'string' ? sql : undefined;
+      }
       const clearBlock = isSchemaRowFormat(statement) && target.rowStorage?.format === 'COMPRESSED' && !row.source.rawSql.includes('KEY_BLOCK_SIZE');
       const clause = row.source.rawSql + (clearBlock ? ', KEY_BLOCK_SIZE = 0' : '');
       return statement.sql === prefix + clause + ';' ? clause : undefined;
@@ -48,7 +55,9 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
     if (statement.indexChange) {
       const primary = isSchemaPrimaryKeyChange(statement);
       if (statement.indexChange === 'add') {
-        if (!primary || statement.destructive || row?.status !== 'added' || !row.source) return;
+        if (statement.destructive || row?.status !== 'added' || !row.source) return;
+        if (!primary) return statement.category === 'indexes' && /^ADD (?:UNIQUE )?KEY /.test(statement.sql.slice(prefix.length))
+          ? statement.sql.slice(prefix.length, -1) : undefined;
         const add = 'ADD ' + row.source.rawSql.trim();
         return statement.sql === prefix + add + ';' ? add : undefined;
       }
@@ -76,7 +85,7 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
     const changesCapacity = !!statement.increasesCapacity || needsSchemaCapacityValueCheck(statement);
     // 类型变更由引擎生成。缩容及精确数值转换另外在目标表锁内检查值域。
     if (statement.category === 'columns' && row?.status === 'added' && row.source) {
-      const tokens = tableDefinitionTokens(row.source.rawSql, target.context);
+      const tokens = tableDefinitionTokens(statement.sql.slice(prefix.length, -1), target.context);
       const notNull = tokens.some((token, index) => token.kind === 'word' && token.value.toUpperCase() === 'NOT' &&
         tokens[index + 1]?.kind === 'word' && tokens[index + 1].value.toUpperCase() === 'NULL');
       if (notNull && !tokens.some(token => token.kind === 'word' && token.value.toUpperCase() === 'DEFAULT')) return;
@@ -209,8 +218,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   const changesColumnCollation = preview.statements.some(statement => statement.columnCollation);
   const checksCapacityValues = preview.statements.some(needsSchemaCapacityValueCheck);
   const changesStorage = preview.statements.some(isSchemaRowFormat);
+  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
   const verifyGenerated = changesGenerated || changesColumnCollation && !!target.generatedColumns?.length;
-  const keepDataChecks = !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
+  const keepDataChecks = crossFamily || !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
     const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
@@ -232,13 +242,13 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送结构同步');
     }
   }
-  if ((changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
+  if ((crossFamily || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
     await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
     if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
       throw Error('目标 CHECK 约束检查未启用，未发送结构同步');
   }
-  if (changesStorage) await requireInnoDbStrictMode(context);
+  if (crossFamily || changesStorage) await requireInnoDbStrictMode(context);
   check();
   const changesIndexes = preview.statements.some(statement => statement.indexChange);
   let rows: ResultSetHeader;
@@ -286,7 +296,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const orderVerified = !expectedOrder ||
       JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(expectedOrder);
     let commentVerified = true, encodingVerified = true, storageVerified = true, keptTableOptions = true;
-    if (changesTableComment || changesTableEncoding || changesGenerated || changesColumnCollation || changesStorage) {
+    if (crossFamily || changesTableComment || changesTableEncoding || changesGenerated || changesColumnCollation || changesStorage) {
       let beforeTail = structureDocumentOf(target).tail.raw, afterTail = structureDocumentOf(after).tail.raw;
       if (changesTableComment) {
         const before = readTableCommentTail(beforeTail, target.context), current = readTableCommentTail(afterTail, after.context);
@@ -330,13 +340,13 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     let keptDefinitions = true;
     const checkOtherDefinitions = !!finalSql || movedColumns || changesIndexes || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues ||
       preview.statements.some(isSchemaColumnDrop);
-    if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
+    if (crossFamily || checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
       keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {
         // 扩容时所有已有索引保留。删列或移位时另外核对未选对象，字段仅允许因相邻列变化而顺移。
         if (selected.has(comparisonRowKey(row))) return true;
         if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
-        return !checkOtherDefinitions || row.status === 'same' ||
+        return !(crossFamily || checkOtherDefinitions) || row.status === 'same' ||
           row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position';
       });
     }

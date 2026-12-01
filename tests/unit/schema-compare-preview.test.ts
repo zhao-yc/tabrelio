@@ -40,6 +40,25 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.sql).toContain('ADD KEY `a``idx` (`a`)'); expect(result.executable).toBe(false); expect(result.blocked).toEqual([]);
     expect(result.warnings.join('')).toContain('隐式提交');
   });
+  it('跨系列按目标词法重建兼容缺列、二级索引和表备注', () => {
+    const source = snapshot("`id` int(11), `tag` varchar(24) NOT NULL DEFAULT '甲\\乙', KEY `ix` (`tag`(12))", 'source');
+    source.context = { dialect: 'mariadb', mode: { ansiQuotes: false, noBackslashEscapes: true } };
+    source.serverVersion = '11.4.13-MariaDB';
+    source.normalizedMode = 'STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES';
+    source.source += " COMMENT='表\\备注'";
+    const target = snapshot('`id` int', 'target');
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const plan = preview(source, target);
+    expect(plan.blocked).toEqual([]);
+    expect(plan.columnOrder).toEqual(['id', 'tag']);
+    expect(plan.sql).toContain("ADD COLUMN `tag` VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT '甲\\\\乙' AFTER `id`");
+    expect(plan.sql).toContain('ADD KEY `ix` (`tag`(12))');
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: plan.expiresAt };
+    expect(schemaSynchronizationSql(target, report, plan)).toContain("COMMENT = '表\\\\备注',\n  ALGORITHM=COPY,\n  LOCK=SHARED;");
+    expect(preview(source, target, ['ix']).blocked[0].reasons.join('')).toContain('目标字段');
+    const incompatible = snapshot('`id` int, `tag` varchar(12) NOT NULL', 'target');
+    expect(preview(source, incompatible, ['ix']).blocked[0].reasons.join('')).toContain('目标字段');
+  });
   it('生成列需要核对未选的传递依赖，选择依赖的公式后才生成同一条 ALTER', () => {
     const source = snapshot('`qty` int, `base` int AS (`qty` * 4) VIRTUAL, `middle` int AS (`base` + 1) STORED, `leaf` int AS (`middle` + 2) VIRTUAL', 'source');
     const target = snapshot('`qty` int, `base` int AS (`qty` * 2) VIRTUAL, `middle` int AS (`base` + 1) STORED', 'target');
