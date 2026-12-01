@@ -58,7 +58,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       throw Error('表 ' + name + ' 有跨库外键，当前仅支持同一源库的父子表');
     const reference = { name: key.name, parent: key.parentTarget.table, childColumns: key.childColumnNames, parentColumns: key.parentColumnNames,
       beforeReference: key.rawSql.slice(0, key.referenceRange.start), afterReference: key.rawSql.slice(key.referenceRange.end) };
-    const definitionKey = digest(tableDefinitionTokens(transferReference('_', reference), read.context).map(token => [token.kind, token.value]));
+    const definitionKey = transferForeignKeyDefinitionKey(reference, read.context);
     return [key.range.start, { ...reference, definitionKey }] as const;
   }));
   const tail = tableDefinitionTokens(doc.tail.raw, read.context);
@@ -117,6 +117,26 @@ function transferReference(database: string, key: Pick<TransferForeignKey, 'pare
   return key.beforeReference + qualified(database, key.parent) + key.afterReference;
 }
 
+function transferForeignKeyDefinitionKey(key: Pick<TransferForeignKey, 'parent' | 'beforeReference' | 'afterReference'>, context: TableDefinitionContext): string {
+  return digest(tableDefinitionTokens(transferReference('_', key), context).map(token => [token.kind, token.value]));
+}
+
+/** 只改写所选表的名称与原外键中的父表标识符。未选父表继续按原名查找。 */
+export function relocateTransferTables(tables: readonly TransferTable[], names: ReadonlyMap<string, string>): TransferTable[] {
+  const reserved = new Set([...names.values()].map(name => name.toLowerCase()));
+  return tables.map(table => {
+    const foreignKeys = table.foreignKeys.map(key => {
+      const parent = names.get(key.parent);
+      if (parent === undefined && reserved.has(key.parent.toLowerCase()))
+        throw Error(`目标表名「${key.parent}」与未选入批次的父表冲突，无法保留外键「${key.name}」的引用`);
+      if (parent === undefined || parent === key.parent) return key;
+      const moved = { ...key, parent };
+      return { ...moved, definitionKey: transferForeignKeyDefinitionKey(moved, table.context) };
+    });
+    return { ...table, name: names.get(table.name)!, foreignKeys };
+  });
+}
+
 export function transferCreateSql(target: MysqlDataTransferEndpoint, table: TransferTable, deferred: ReadonlySet<string> = new Set()): string {
   const items = [...table.items, ...table.foreignKeys.filter(key => !deferred.has(key.name)).map(key => transferReference(target.database, key).trim())];
   return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + table.options.join(' ');
@@ -173,8 +193,8 @@ export function orderTransferTables(tables: TransferTable[]): { definitions: Tra
 }
 
 /** 校验目标库与会话能力；建表模式在写入前拦截同名表和视图。 */
-export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
-  sourceParents: readonly TransferParentProof[], existing?: readonly TransferTable[]) {
+export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: readonly TransferTable[],
+  source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[] }, existing = false) {
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
   const [facts] = (await query<Row[]>(context, 'SELECT @@hostname AS host, @@server_id AS serverId, @@port AS port, ' +
@@ -184,7 +204,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof facts.mode !== 'string' ||
       !facts.mode.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES') ||
       !['8.0', '8.4', '10.11', '11.4'].includes(familyVersion(version) ?? '') ||
-      tables.some(table => table.dialect !== dialect || familyVersion(table.version) !== familyVersion(version) || table.mode !== facts.mode))
+      source.definitions.some(table => table.dialect !== dialect || familyVersion(table.version) !== familyVersion(version) || table.mode !== facts.mode))
     throw Error('源和目标需要相同的已支持服务器系列、主次版本及严格 SQL 模式，且目标可写');
   if ([1, '1'].includes(facts.identifierCase as number | string) && tables.some(table => table.name !== table.name.toLowerCase()))
     throw Error('目标服务器会改变表名大小写，请先统一表名再传输');
@@ -198,8 +218,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     [endpoint.database, ...names])).rows;
     if (occupied.length) throw Error('目标库已有同名表或视图：' + String(occupied[0].name));
   }
-  const graph = existing ?? tables;
-  const keys = graph.flatMap(table => table.foreignKeys.map(key => key.name));
+  const keys = tables.flatMap(table => table.foreignKeys.map(key => key.name));
   if (keys.length) {
     if (new Set(keys.map(name => name.toLowerCase())).size !== keys.length) throw Error('本批外键约束名称冲突，未发送数据传输');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');
@@ -209,7 +228,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
       if (keys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送数据传输');
     }
   }
-  const parents = await readExistingTransferParents(context, endpoint, graph, existing ? undefined : sourceParents, !!existing);
+  const parents = await readExistingTransferParents(context, endpoint, tables, existing ? undefined : source.parents, existing);
   return { stamp: digest([facts, schemas[0], dialect, version, parents]), version, parents };
 }
 

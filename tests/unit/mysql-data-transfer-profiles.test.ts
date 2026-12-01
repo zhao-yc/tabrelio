@@ -99,3 +99,18 @@ it('现有表方案保存字段映射和明确跳过项，拒绝重复目标、�
     ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
   });
 });
+
+it('表名映射可保存同库配对，拒绝漏配的同库表及与默认目标重名', () => {
+  const tableNames = [{ source: '历史入库', target: '入库归档' }, { source: 'z_receipts', target: 'receipts_copy' }];
+  const mapped = { ...configuration, target: configuration.source, tableNames };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+  const request = { ...configuration, taskId: 'test' };
+  expect(validateCommand('mysql.dataTransfer.preview', { ...mapped, taskId: 'test' })).toMatchObject({ tableNames });
+  for (const invalid of [
+    { ...request, tableNames: [{ source: '未选的表', target: '归档' }] },
+    { ...request, tableNames: [{ source: '历史入库', target: 'Z_RECEIPTS' }] },
+    { ...request, target: configuration.source, tableNames: [{ source: '历史入库', target: '入库归档' }] },
+    { ...request, tableNames: [{ source: '历史入库', target: '归档' }, { source: '历史入库', target: '备份' }] },
+  ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
+});

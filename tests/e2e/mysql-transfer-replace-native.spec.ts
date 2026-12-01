@@ -44,10 +44,11 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       await source.query("INSERT INTO replace_rows VALUES (3,20,X'00FF')");
       await observer.query("INSERT INTO replace_rows VALUES (1,10,X'ABAB'),(2,11,X'CDCD')");
       await observer.query('INSERT INTO replace_empty VALUES (7)');
-      await source.query('CREATE TABLE replace_map (id INT PRIMARY KEY, old_payload VARBINARY(8), retired INT) ENGINE=InnoDB');
-      await source.query("INSERT INTO replace_map VALUES (5,X'00F0',8)");
-      await observer.query('CREATE TABLE replace_map (note INT NOT NULL DEFAULT 17, payload VARBINARY(8), id INT PRIMARY KEY) ENGINE=InnoDB');
-      await observer.query("INSERT INTO replace_map VALUES (99,X'ABBA',1)");
+      // 原生身份核验需要 PROCESS。此同库场景使用已授予该权限的目标测试实例。
+      await observer.query('CREATE TABLE replace_map (id INT PRIMARY KEY, old_payload VARBINARY(8), retired INT) ENGINE=InnoDB');
+      await observer.query("INSERT INTO replace_map VALUES (5,X'00F0',8)");
+      await observer.query('CREATE TABLE replace_map_live (note INT NOT NULL DEFAULT 17, payload VARBINARY(8), id INT PRIMARY KEY) ENGINE=InnoDB');
+      await observer.query("INSERT INTO replace_map_live VALUES (99,X'ABBA',1)");
       const originalRows = [{ id: 1, amount: 10, payload: 'ABAB' }, { id: 2, amount: 11, payload: 'CDCD' }];
       const readRows = async () => (await observer.query('SELECT id,amount,HEX(payload) AS payload FROM replace_rows ORDER BY id'))[0];
       const profile = (port: number, database: string, name: string): NetworkConnectionProfile => ({
@@ -57,7 +58,8 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
         const result: string[] = [];
         for (const entry of profiles) result.push((await window.dbark.invoke('connections.save', entry)).id);
         return result;
-      }, [profile(sourcePort, sourceDatabase, '替换来源'), profile(targetPort, targetDatabase, '替换目标')]);
+      }, [profile(sourcePort, sourceDatabase, '替换来源'), profile(targetPort, targetDatabase, '替换目标'),
+        profile(targetPort, targetDatabase, '目标同库别名')]);
       await page.reload();
       await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
       const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
@@ -145,13 +147,31 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       expect((await observer.query('SELECT id,peer FROM replace_cycle_b'))[0]).toEqual([{ id: 2, peer: 1 }]);
       await expect(observer.query('INSERT INTO replace_cycle_b VALUES (3,99)')).rejects.toHaveProperty('code', 'ER_NO_REFERENCED_ROW_2');
 
+      await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[1]);
+      await dialog.getByRole('button', { name: transfer.load, exact: true }).click();
       await select('replace_map');
+      await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[2]);
+      await review.click();
+      await expect(alert).toContainText('无法区分源表与目标表');
+      await expect(confirm).toHaveCount(0);
+      await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
+      await review.click();
+      await expect(alert).toContainText('同库传输时，每张源表都须指定不同名称的目标表');
+      await dialog.getByLabel(transfer.targetTable, { exact: true }).fill('replace_map_live');
       await dialog.getByRole('button', { name: transfer.loadFields, exact: true }).click();
       await dialog.getByRole('combobox', { name: transfer.mappingTarget('old_payload'), exact: true }).selectOption('payload');
       await dialog.getByRole('button', { name: transfer.saveMapping, exact: true }).click();
-      const readMappedRows = async () => (await observer.query('SELECT id,note,HEX(payload) AS payload FROM replace_map'))[0];
+      const readMappedRows = async () => (await observer.query('SELECT id,note,HEX(payload) AS payload FROM replace_map_live'))[0];
       await preview();
-      await observer.query('UPDATE replace_map SET note=98 WHERE id=1');
+      await observer.query('CREATE TABLE replace_map_watch (id INT PRIMARY KEY, FOREIGN KEY(id) REFERENCES replace_map_live(id)) ENGINE=InnoDB');
+      await observer.query('INSERT INTO replace_map_watch VALUES (1)');
+      await submit();
+      await expect(alert).toContainText('替换目标表 replace_map_live 被批次外的表');
+      expect(await readMappedRows()).toEqual([{ id: 1, note: 99, payload: 'ABBA' }]);
+      await observer.query('DROP TABLE replace_map_watch');
+
+      await preview();
+      await observer.query('UPDATE replace_map_live SET note=98 WHERE id=1');
       await submit();
       await expect(alert).toContainText('目标原有数据已变化');
       expect(await readMappedRows()).toEqual([{ id: 1, note: 98, payload: 'ABBA' }]);
@@ -159,8 +179,9 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       await preview();
       await submit();
       await expect(receipt).toContainText(transfer.completed, { timeout: 20000 });
-      await expect(receipt.getByText(/replace_map.*已移除 1 行.*已提交 1 行/)).toBeVisible();
+      await expect(receipt.getByText(/replace_map → replace_map_live.*已移除 1 行.*已提交 1 行/)).toBeVisible();
       expect(await readMappedRows()).toEqual([{ id: 5, note: 17, payload: '00F0' }]);
+      expect((await observer.query('SELECT id,retired,HEX(old_payload) AS payload FROM replace_map'))[0]).toEqual([{ id: 5, retired: 8, payload: '00F0' }]);
       await receipt.screenshot({ path: info.outputPath('字段映射替换回执.png') });
       expect(pageErrors).toEqual([]);
       await confirmOwnedDesktopExit(info);

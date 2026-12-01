@@ -15,18 +15,31 @@ const fields = z.array(z.object({ source: fieldName, target: fieldName.nullable(
       new Set(items.map(item => item.source.toLowerCase())).size === items.length;
   }, '字段映射须包含待写入字段且不能重复');
 const fieldMapping = z.object({ table: mysqlBackupTableName, fields }).strict();
+const tableNameMapping = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict();
 export type MysqlDataTransferFieldMapping = z.infer<typeof fieldMapping>;
+export type MysqlDataTransferTableName = z.infer<typeof tableNameMapping>;
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
   tables: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).refine(tables => new Set(tables.map(table => table.toLowerCase())).size === tables.length),
   content: z.enum(['schema', 'all', 'append', 'replace']),
   mappings: z.array(fieldMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
-}).strict().refine(input => input.source.connectionId !== input.target.connectionId || input.source.database.toLowerCase() !== input.target.database.toLowerCase(),
-  '请选择不同的源端和目标端').refine(input => !input.mappings ||
+  tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
+}).strict().refine(input => !input.mappings ||
     (input.content === 'append' || input.content === 'replace') &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
-    input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表');
+    input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表')
+  .superRefine((input, context) => {
+    if (input.tableNames && (new Set(input.tableNames.map(item => item.source)).size !== input.tableNames.length ||
+        input.tableNames.some(item => !input.tables.includes(item.source))))
+      context.addIssue({ code: 'custom', path: ['tableNames'], message: '表名映射须对应已经选择的源表，且每张源表只能设置一次' });
+    const names = mysqlDataTransferTargetNames(input);
+    if (new Set([...names.values()].map(name => name.toLowerCase())).size !== input.tables.length)
+      context.addIssue({ code: 'custom', path: ['tableNames'], message: '本批的目标表名不能重复' });
+    if (input.source.connectionId === input.target.connectionId && input.source.database.toLowerCase() === input.target.database.toLowerCase() &&
+        [...names].some(([source, target]) => source.toLowerCase() === target.toLowerCase()))
+      context.addIssue({ code: 'custom', path: ['tableNames'], message: '同库传输时，每张源表都须指定不同名称的目标表' });
+  });
 export const mysqlDataTransferPreviewSchema = mysqlDataTransferConfigurationSchema.safeExtend({ taskId: id });
 export const mysqlDataTransferApplySchema = z.object({
   taskId: id, previewId: z.uuid(), source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
@@ -38,18 +51,24 @@ export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferCon
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
 export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables'>;
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
+/** 未配置别名的表沿用源名，预览与执行使用同一份完整配对。 */
+export function mysqlDataTransferTargetNames(input: { tables: readonly string[]; tableNames?: readonly MysqlDataTransferTableName[] }): Map<string, string> {
+  const configured = new Map(input.tableNames?.map(item => [item.source, item.target]));
+  return new Map(input.tables.map(name => [name, configured.get(name) ?? name]));
+}
+interface MysqlDataTransferTableLabel { name: string; sourceName?: string; }
 export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;
   reusedParents: string[];
-  tables: { name: string; sql: string }[];
+  tables: (MysqlDataTransferTableLabel & { sql: string })[];
   foreignKeyStatements: { name: string; sql: string }[];
   verifyForeignKeysBeforeCommit: boolean;
-  mappings?: (MysqlDataTransferFieldMapping & { defaultFields: string[] })[];
-  replacement?: { tables: { name: string; sourceRows: number; targetRows: number }[]; deletes: { name: string; sql: string }[] };
+  mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[] })[];
+  replacement?: { tables: (MysqlDataTransferTableLabel & { sourceRows: number; targetRows: number })[]; deletes: { name: string; sql: string }[] };
 }
 export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';
-  tables: { name: string; structure: 'pending' | 'submitted' | 'created' | 'existing'; rows: number | null; replacedRows?: number;
-    foreignKeys?: 'pending' | 'submitted' | 'verified' }[];
+  tables: (MysqlDataTransferTableLabel & { structure: 'pending' | 'submitted' | 'created' | 'existing'; rows: number | null; replacedRows?: number;
+    foreignKeys?: 'pending' | 'submitted' | 'verified' })[];
   message?: string;
 }

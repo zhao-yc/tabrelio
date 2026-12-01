@@ -85,6 +85,7 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
     await dialog.getByRole('checkbox', { name: 'transfer_fk_child', exact: true }).check();
     const review = dialog.getByRole('button', { name: transfer.preview, exact: true });
     const alert = dialog.getByRole('alert');
+    const targetName = dialog.getByLabel(transfer.targetTable, { exact: true });
     const assertTargetEmpty = async () => expect((await observer.query("SHOW TABLES LIKE 'transfer_fk_%'"))[0]).toEqual([]);
     await review.click();
     await expect(alert).toContainText('需要同时选择父表 transfer_fk_parent');
@@ -131,15 +132,22 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
     await dialog.getByRole('checkbox', { name: 'transfer_fk_tree', exact: true }).check();
     expect((await observer.query("SHOW TABLES LIKE 'transfer_fk_tree'"))[0]).toEqual([]);
     await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('schema');
+    await targetName.fill('transfer_tree_archive');
     await review.click();
     await submit();
     await expect(dialog.getByRole('status')).toContainText(transfer.completed);
-    expect((await observer.query('SELECT id, pid FROM transfer_fk_tree'))[0]).toEqual([]);
-    await expect(observer.query('INSERT INTO transfer_fk_tree VALUES (3,1)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    expect((await observer.query('SELECT id, pid FROM transfer_tree_archive'))[0]).toEqual([]);
+    expect((await observer.query("SHOW TABLES LIKE 'transfer_fk_tree'"))[0]).toEqual([]);
+    await expect(observer.query('INSERT INTO transfer_tree_archive VALUES (3,1)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
 
     await dialog.getByRole('checkbox', { name: 'transfer_fk_tree', exact: true }).uncheck();
     await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('all');
     await dialog.getByRole('checkbox', { name: 'reuse_child', exact: true }).check();
+    await targetName.fill('reuse_parent');
+    await review.click();
+    await expect(alert).toContainText('与未选入批次的父表冲突');
+    expect((await observer.query("SHOW TABLES LIKE 'reuse_parent'"))[0]).toEqual([]);
+    await targetName.fill('');
     await observer.query('CREATE TABLE reuse_parent (id int unsigned PRIMARY KEY) ENGINE=InnoDB');
     await review.click();
     await expect(alert).toContainText('目标父表 reuse_parent 的引用字段类型或字符集与来源不一致');
@@ -211,18 +219,28 @@ test('父子表按依赖传输，复用已有父表并补齐循环外键', async
     await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('all');
     const dataTables = ['cycle_data_b', 'cycle_data_a', 'cycle_self', 'ordinal_child', 'ordinal_parent'];
     for (const name of dataTables) await dialog.getByRole('checkbox', { name, exact: true }).check();
+    for (const [from, to] of [['cycle_data_a', 'cycle_archive_a'], ['cycle_data_b', 'cycle_archive_b'], ['cycle_self', 'cycle_archive_self']]) {
+      await dialog.getByRole('combobox', { name: transfer.mappingTable, exact: true }).selectOption(from);
+      await targetName.fill(to);
+    }
     await review.click();
     await expect(dialog.getByText(transfer.verifyForeignKeysBeforeCommit, { exact: true })).toBeVisible();
     await submit();
     await expect(dialog.getByRole('status')).toContainText(transfer.completed, { timeout: 15000 });
-    expect((await observer.query('SELECT id,peer FROM cycle_data_a'))[0]).toEqual([{ id: 1, peer: 2 }]);
-    expect((await observer.query('SELECT id,peer FROM cycle_data_b'))[0]).toEqual([{ id: 2, peer: 1 }]);
-    expect((await observer.query('SELECT id,peer FROM cycle_self ORDER BY id'))[0]).toEqual([{ id: 1, peer: 2 }, { id: 2, peer: 1 }]);
+    expect((await observer.query('SELECT id,peer FROM cycle_archive_a'))[0]).toEqual([{ id: 1, peer: 2 }]);
+    expect((await observer.query('SELECT id,peer FROM cycle_archive_b'))[0]).toEqual([{ id: 2, peer: 1 }]);
+    expect((await observer.query('SELECT id,peer FROM cycle_archive_self ORDER BY id'))[0]).toEqual([{ id: 1, peer: 2 }, { id: 2, peer: 1 }]);
+    expect((await observer.query('SELECT TABLE_NAME AS child, REFERENCED_TABLE_NAME AS parent FROM information_schema.REFERENTIAL_CONSTRAINTS ' +
+      'WHERE BINARY CONSTRAINT_SCHEMA = BINARY ? AND CONSTRAINT_NAME IN (?,?,?) ORDER BY TABLE_NAME',
+    [targetDatabase, 'fk_cycle_data_a', 'fk_cycle_data_b', 'fk_cycle_self']))[0]).toEqual([
+      { child: 'cycle_archive_a', parent: 'cycle_archive_b' }, { child: 'cycle_archive_b', parent: 'cycle_archive_a' },
+      { child: 'cycle_archive_self', parent: 'cycle_archive_self' },
+    ]);
     expect((await observer.query('SELECT id,e,s,CAST(CAST(e AS UNSIGNED) AS CHAR) AS enumId,' +
       'CAST(CAST(s AS UNSIGNED) AS CHAR) AS setId FROM ordinal_child ORDER BY id'))[0]).toEqual([
       { id: 1, e: 'red', s: 'red', enumId: '1', setId: '1' }, { id: 2, e: null, s: 'blue', enumId: null, setId: '2' },
     ]);
-    await expect(observer.query('INSERT INTO cycle_self VALUES (3,42)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
+    await expect(observer.query('INSERT INTO cycle_archive_self VALUES (3,42)')).rejects.toMatchObject({ code: 'ER_NO_REFERENCED_ROW_2' });
     await dialog.getByRole('status').screenshot({ path: info.outputPath('循环引用数据传输回执.png') });
 
     for (const name of dataTables) await dialog.getByRole('checkbox', { name, exact: true }).uncheck();

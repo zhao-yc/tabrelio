@@ -1,4 +1,4 @@
-import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferFieldMapping, type MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
+import { mysqlDataTransferLimits as limits, type MysqlDataTransferConfiguration, type MysqlDataTransferFieldMapping, type MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
 import { readTransferTable, transferCreateSql, type TransferRows, type TransferRowTable, type TransferTable } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
@@ -44,15 +44,17 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
   const names = new Map(writable.columns.map((column, i) => [column.name, columns[i].name]));
   return {
     write: { name: target.name, dialect: target.dialect, columns },
-    mapping: { table: source.name, fields: source.columns.map(column => ({ source: column.name, target: names.get(column.name) ?? null })),
+    mapping: { table: source.name, ...(source.name === target.name ? {} : { targetTable: target.name }),
+      fields: source.columns.map(column => ({ source: column.name, target: names.get(column.name) ?? null })),
       defaultFields: omitted.map(column => column.name) },
   };
 }
 
 /** 复用已有表前按目录、触发器可见性、完整定义和原生表编号绑定目标。执行路径先取得事务内 MDL。 */
-export async function readExistingTransferTargets(context: StructureTaskContext, source: MysqlDataTransferEndpoint, target: MysqlDataTransferEndpoint,
-  definitions: readonly TransferTable[], mode: 'append' | 'replace', lock: boolean,
-  mappings: readonly MysqlDataTransferFieldMapping[] = []): Promise<ExistingTransferTarget[]> {
+export async function readExistingTransferTargets(context: StructureTaskContext,
+  request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'mappings'>,
+  definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, mode: 'append' | 'replace', lock: boolean): Promise<ExistingTransferTarget[]> {
+  const { source, target, mappings } = request;
   const operation = mode === 'replace' ? '替换' : '追加';
   const raw = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
   if (raw.length > 256) throw Error('无法核对' + operation + '目标的触发器权限');
@@ -65,29 +67,31 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
     return values[0];
   });
   const output: ExistingTransferTarget[] = [];
-  const index = new Map(mappings.map(mapping => [mapping.table, mapping]));
+  const index = new Map(mappings?.map(mapping => [mapping.table, mapping]));
   let definitionBytes = 0;
   for (const table of definitions) {
-    const parameters = [target.database, table.name];
+    const targetName = names.get(table.name)!;
+    const parameters = [target.database, targetName];
     const { rows } = await completionQuery<{ kind: string; engine: string }[]>(context.managed, context,
       'SELECT TABLE_TYPE AS kind, ENGINE AS engine FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? LIMIT 2', parameters);
     if (rows.length !== 1 || rows[0].kind !== 'BASE TABLE' || rows[0].engine !== 'InnoDB')
-      throw Error(operation + '目标必须是已存在的同名 InnoDB 表 ' + table.name);
-    if (lock) await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(target.database, table.name) + ' LIMIT 0');
-    const actual = await readTransferTable(context, target, table.name);
-    if (!table.serverIdentity || !actual.serverIdentity || table.serverIdentity === actual.serverIdentity && source.database.toLowerCase() === target.database.toLowerCase())
+      throw Error(operation + '目标必须是已存在的 InnoDB 表 ' + targetName);
+    if (lock) await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(target.database, targetName) + ' LIMIT 0');
+    const actual = await readTransferTable(context, target, targetName);
+    if (!table.serverIdentity || !actual.serverIdentity || table.serverIdentity === actual.serverIdentity &&
+        source.database.toLowerCase() === target.database.toLowerCase() && table.name.toLowerCase() === actual.name.toLowerCase())
       throw Error('无法区分源表与目标表，未' + operation + '数据');
     if (actual.mode !== table.mode || !actual.safeDefaults)
       throw Error(operation + '目标 SQL 模式不同或含未支持的默认表达式 ' + table.name);
     definitionBytes += Buffer.byteLength(transferCreateSql(target, actual));
     if (definitionBytes > limits.definitionBytes) throw Error('所选目标表定义超过传输上限');
     const projected = mapExistingTransferTable(table, actual, operation, index.get(table.name));
-    const visible = resultInsertTriggerVisibility(grants, { ...target, table: table.name }, actual.context);
-    if (!visible) throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + table.name);
+    const visible = resultInsertTriggerVisibility(grants, { ...target, table: targetName }, actual.context);
+    if (!visible) throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + targetName);
     const triggers = (await completionQuery<unknown[]>(context.managed, context,
       'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? LIMIT 1', parameters)).rows;
-    if (triggers.length) throw Error(operation + '目标表含触发器 ' + table.name);
-    output.push({ id: await readTransferTableId(context, target, table.name), table: actual, ...projected });
+    if (triggers.length) throw Error(operation + '目标表含触发器 ' + targetName);
+    output.push({ id: await readTransferTableId(context, target, targetName), table: actual, ...projected });
   }
   return output;
 }
