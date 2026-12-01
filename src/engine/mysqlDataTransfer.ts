@@ -20,11 +20,12 @@ interface TransferForeignKey {
 }
 export interface TransferTable {
   name: string; items: string[]; options: string[];
-  columns: { name: string; typeName: string; binary: boolean; expression: string }[];
+  columns: { name: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[];
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
   serverIdentity: string; context: TableDefinitionContext; safeDefaults: boolean;
 }
+export type TransferRowTable = Pick<TransferTable, 'name' | 'columns' | 'dialect'>;
 export type TransferValues = (string | null)[];
 export interface TransferRows { records: number; digest: string; bytes: number; }
 export interface TransferContext extends StructureTaskContext { stopRead(): Promise<void>; }
@@ -42,7 +43,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   const indexes = readTableIndexDefinition(doc);
   const foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion);
   const classified = new Set([...indexes.indexes, ...foreign.foreignKeys].map(item => item.range.start));
-  if (!doc.columns.length || doc.columns.length > 128 ||
+  if (!doc.columns.length || doc.columns.length > limits.columns ||
       !foreign.complete || doc.items.some(item => item.kind === 'constraint' && !classified.has(item.range.start)) ||
       indexes.indexes.some(index => !['ordinary', 'unique', 'primary'].includes(index.kind) || index.opaqueReasons.length ||
         index.parts.some(part => !part.columnName)) ||
@@ -77,11 +78,19 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     if (key !== 'AUTO_INCREMENT') options.push(doc.tail.raw.slice(start, value.end));
   }
   if (!engine) throw Error('数据传输仅支持普通 InnoDB 表');
+  const encodings = new Map(read.encodings.map(encoding => [encoding.name, encoding]));
   const columns = doc.columns.map(column => {
     const binary = binaryType.test(column.type.raw), field = identifier(column.name);
-    const typeName = word(tableDefinitionTokens(column.type.raw, read.context)[0]);
+    const tokens = tableDefinitionTokens(column.type.raw, read.context), typeName = word(tokens[0]);
     const value = transferUsesOrdinal(typeName) ? 'CAST(' + field + ' AS UNSIGNED)' : field;
-    return { name: column.name, typeName, binary, expression: 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
+    const encoding = encodings.get(column.name);
+    if (!encoding) throw Error('表 ' + name + ' 缺少字段编码目录');
+    const typeSignature = JSON.stringify([tokens.map(token => [token.kind, token.kind === 'word' ? word(token) : token.value]),
+      encoding.charset, encoding.collation]);
+    return { name: column.name, typeName, binary, typeSignature,
+      allowsOmission: column.nullable === true || column.default.kind !== 'none' ||
+        column.attributes.some(attribute => attribute.kind === 'auto-increment'),
+      expression: 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
   });
   // SHOW CREATE 可能在目标展开可推导的 CHARACTER SET；用目录中的实际编码判断语义，
   // 其余属性与约束继续使用定义词法，不把隐式编码差异当作可忽略。
@@ -165,7 +174,7 @@ export function orderTransferTables(tables: TransferTable[]): { definitions: Tra
 
 /** 校验目标库与会话能力；建表模式在写入前拦截同名表和视图。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
-  sourceParents: readonly TransferParentProof[], existing = false) {
+  sourceParents: readonly TransferParentProof[], existing?: readonly TransferTable[]) {
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
   const [facts] = (await query<Row[]>(context, 'SELECT @@hostname AS host, @@server_id AS serverId, @@port AS port, ' +
@@ -189,7 +198,8 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     [endpoint.database, ...names])).rows;
     if (occupied.length) throw Error('目标库已有同名表或视图：' + String(occupied[0].name));
   }
-  const keys = tables.flatMap(table => table.foreignKeys.map(key => key.name));
+  const graph = existing ?? tables;
+  const keys = graph.flatMap(table => table.foreignKeys.map(key => key.name));
   if (keys.length) {
     if (new Set(keys.map(name => name.toLowerCase())).size !== keys.length) throw Error('本批外键约束名称冲突，未发送数据传输');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');
@@ -199,12 +209,12 @@ export async function transferDestination(context: StructureTaskContext, endpoin
       if (keys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送数据传输');
     }
   }
-  const parents = await readExistingTransferParents(context, endpoint, tables, sourceParents);
+  const parents = await readExistingTransferParents(context, endpoint, graph, existing ? undefined : sourceParents, !!existing);
   return { stamp: digest([facts, schemas[0], dialect, version, parents]), version, parents };
 }
 
 /** 在同一快照预核单行上限，再逐行消费。多重集摘要不依赖表顺序，重复的行也逐次计入。 */
-export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable,
+export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable,
   remaining: { rows: number; bytes: number }, digestKey: Buffer,
   options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update' } = {}): Promise<TransferRows> {
   const from = qualified(endpoint.database, table.name), expressions = table.columns.map(column => column.expression);
@@ -253,14 +263,14 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
 }
 
 /** 同一参数化 INSERT 用于预览和执行。UNHEX 保持原字节，ENUM/SET 写入原有存储编号。 */
-export function transferInsertSql(target: MysqlDataTransferEndpoint, table: TransferTable, rows: number): string {
+export function transferInsertSql(target: MysqlDataTransferEndpoint, table: TransferRowTable, rows: number): string {
   const head = 'INSERT INTO ' + qualified(target.database, table.name) + ' (' + table.columns.map(column => identifier(column.name)).join(', ') + ') VALUES ';
   const group = '(' + table.columns.map(column => column.binary ? 'UNHEX(?)' : transferUsesOrdinal(column.typeName) ? 'CAST(? AS UNSIGNED)' : '?').join(', ') + ')';
   return head + Array<string>(rows).fill(group).join(', ');
 }
 
 /** 参数传输不拼接记录值，按包限制分批；有警告或写入行数不符时由调用方回滚。 */
-export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferTable, values: TransferValues[]) {
+export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferRowTable, values: TransferValues[]) {
   let index = 0;
   while (index < values.length) {
     const params: (string | null)[] = [];

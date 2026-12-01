@@ -30,7 +30,7 @@ export async function readTransferTableId(context: StructureTaskContext, endpoin
 
 /** 只读未选入批次的父表。对比实际引用字段，允许目标父表有其它字段、索引和已有记录。 */
 export async function readExistingTransferParents(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
-  tables: readonly TransferTable[], source?: readonly TransferParentProof[]): Promise<TransferParentProof[]> {
+  tables: readonly TransferTable[], source?: readonly TransferParentProof[], bindIdentity = false): Promise<TransferParentProof[]> {
   const selected = new Set(tables.map(table => table.name));
   const dependencies = tables.flatMap(table => table.foreignKeys.filter(key => !selected.has(key.parent)));
   if (dependencies.length > foreignKeyNamespaceLimits.candidates) throw Error('本批现有父表的外键数量超过名称核验上限');
@@ -69,14 +69,13 @@ export async function readExistingTransferParents(context: StructureTaskContext,
       return matching.map(index => index.rawSql).sort();
     });
 
-    let tableId: string | undefined;
     if (source) {
       const expected = source.find(parent => parent.name === name);
       if (!expected || JSON.stringify(expected.columns) !== JSON.stringify(columns))
         throw Error('目标父表 ' + name + ' 的引用字段类型或字符集与来源不一致');
-      // 目标名称规则已由全局外键目录核验。绑定原生表编号，可识别同名同定义的重建。
-      tableId = await readTransferTableId(context, endpoint, name);
     }
+    // 目标父表绑定原生编号，可识别同名同定义的重建。
+    const tableId = source || bindIdentity ? await readTransferTableId(context, endpoint, name) : undefined;
     output.push({ name, columns, supportingKeys, ...(tableId ? { tableId } : {}) });
   }
   return output;

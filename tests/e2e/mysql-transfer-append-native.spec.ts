@@ -46,6 +46,12 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
       await source.query('INSERT INTO append_conflict VALUES (9)');
       await source.query('INSERT INTO append_triggered VALUES (8)');
       await source.query('CREATE TABLE append_mismatch (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await source.query('CREATE TABLE append_requires (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await source.query('CREATE TABLE append_map_parent (label VARCHAR(20), id INT PRIMARY KEY) ENGINE=InnoDB');
+      await source.query('CREATE TABLE append_map_child (id BIGINT PRIMARY KEY, legacy_amount DECIMAL(30,4), source_bytes VARBINARY(8), ' +
+        'parent_id INT NOT NULL, retired INT) ENGINE=InnoDB');
+      await source.query("INSERT INTO append_map_parent VALUES ('来源父表', 7)");
+      await source.query("INSERT INTO append_map_child VALUES (9007199254740997,-9007199254740995.5000,X'00FE',7,13)");
     } finally { await source.end(); }
     const original = "INSERT INTO append_exact VALUES (7,7.2500,X'00FF')";
     await observer.query(original);
@@ -53,6 +59,12 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
     await observer.query('INSERT INTO append_rollback VALUES (1)');
     await observer.query('INSERT INTO append_conflict VALUES (9)');
     await observer.query('CREATE TABLE append_mismatch (id BIGINT PRIMARY KEY) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE append_requires (id INT PRIMARY KEY, required_col INT NOT NULL) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE append_map_parent (id INT PRIMARY KEY, label VARCHAR(20)) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE append_map_child (payload VARBINARY(8), stamp INT NOT NULL DEFAULT 37, parent_id INT NOT NULL, ' +
+      'amount DECIMAL(30,4), id BIGINT PRIMARY KEY, CONSTRAINT fk_map_actual FOREIGN KEY (parent_id) REFERENCES append_map_parent(id)) ENGINE=InnoDB');
+    await observer.query("INSERT INTO append_map_parent VALUES (1,'保留父表')");
+    await observer.query("INSERT INTO append_map_child VALUES (X'F0',99,1,4.25,1)");
     const createTrigger = () => observer.query('CREATE TRIGGER append_target_trigger BEFORE INSERT ON append_triggered FOR EACH ROW SET NEW.id = 99');
     const profile = (port: number, database: string, name: string): NetworkConnectionProfile => ({
       id: '', host: '127.0.0.1', dialect, port, name, database, user: sourceDatabase, password, rememberPassword: false, group: '', color: '#123456',
@@ -177,6 +189,44 @@ test('向现有同名表追加，保留原记录并在冲突时回滚整批', as
         await expect(dialog.getByRole('checkbox', { name: 'append_exact', exact: true })).not.toBeChecked();
       } finally { await catalogueEditor.query('RENAME TABLE temporary_source_table TO append_dups'); }
     } finally { await catalogueEditor.end(); }
+
+    await select('append_requires');
+    await review.click();
+    await expect(alert).toContainText('目标字段「required_col」没有默认值，必须映射');
+    await select('append_map_child', 'append_map_parent');
+    await review.click();
+    await expect(alert).toContainText('找不到字段「legacy_amount」对应的目标字段');
+    await dialog.getByRole('button', { name: transfer.loadFields, exact: true }).click();
+    await dialog.getByRole('combobox', { name: transfer.mappingTarget('legacy_amount'), exact: true }).selectOption('amount');
+    await dialog.getByRole('combobox', { name: transfer.mappingTarget('source_bytes'), exact: true }).selectOption('payload');
+    await dialog.getByRole('button', { name: transfer.saveMapping, exact: true }).click();
+    await dialog.getByRole('textbox', { name: profilesText.name, exact: true }).fill('字段映射追加');
+    await dialog.getByRole('button', { name: profilesText.add, exact: true }).click();
+    await expect(saved).toHaveValue('字段映射追加');
+    await dialog.getByRole('button', { name: transfer.resetMapping, exact: true }).click();
+    await applyProfile.click();
+    await expect(dialog.getByText(transfer.mappingSaved, { exact: true })).toBeVisible();
+
+    await review.click();
+    await expect(confirm).toBeVisible();
+    await dialog.getByText(transfer.showMapping, { exact: true }).click();
+    await expect(dialog.getByText('legacy_amount → amount', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('retired → ' + transfer.skipField, { exact: true })).toBeVisible();
+    await expect(dialog.getByText(transfer.defaultFields(['stamp']), { exact: true })).toBeVisible();
+    await dialog.getByText(transfer.appendSql, { exact: true }).click();
+    const mappedTemplate = await dialog.locator('pre').innerText();
+    expect(mappedTemplate.indexOf('append_map_parent')).toBeLessThan(mappedTemplate.indexOf('append_map_child'));
+    expect(mappedTemplate).toContain('`append_map_child` (`id`, `amount`, `payload`, `parent_id`)');
+    await submit();
+    await expect(receipt).toContainText(transfer.completed, { timeout: 18000 });
+    expect((await observer.query('SELECT id,label FROM append_map_parent ORDER BY id'))[0]).toEqual([
+      { id: 1, label: '保留父表' }, { id: 7, label: '来源父表' },
+    ]);
+    expect((await observer.query('SELECT id,amount,HEX(payload) AS payload,parent_id,stamp FROM append_map_child ORDER BY id'))[0]).toEqual([
+      { id: '1', amount: '4.2500', payload: 'F0', parent_id: 1, stamp: 99 },
+      { id: '9007199254740997', amount: '-9007199254740995.5000', payload: '00FE', parent_id: 7, stamp: 37 },
+    ]);
+    await receipt.screenshot({ path: info.outputPath('字段映射追加回执.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

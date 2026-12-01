@@ -1,14 +1,58 @@
-import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
+import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferFieldMapping, type MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
-import { matchesTransferDefinition, readTransferTable, type TransferRows, type TransferTable } from './mysqlDataTransfer';
+import { readTransferTable, transferCreateSql, type TransferRows, type TransferRowTable, type TransferTable } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { resultInsertTriggerVisibility } from './tableFilteredUpdateProtocol';
 
+export interface ExistingTransferTarget {
+  id: string;
+  table: TransferTable;
+  write: TransferRowTable;
+  mapping: NonNullable<MysqlDataTransferPreview['mappings']>[number];
+}
+
+/** 保持源字段顺序，与加密暂存、参数序号及目标回读的摘要一致。 */
+export function selectTransferSourceColumns(table: TransferTable, mapping?: MysqlDataTransferFieldMapping): TransferRowTable {
+  if (!mapping) return table;
+  const fields = new Map(mapping.fields.map(field => [field.source, field.target]));
+  if (fields.size !== table.columns.length || table.columns.some(column => !fields.has(column.name)))
+    throw Error('表 ' + table.name + ' 的源字段目录已变化，请重新设置字段映射');
+  return { name: table.name, dialect: table.dialect, columns: table.columns.filter(column => fields.get(column.name) !== null) };
+}
+
+/** 类型、编码和存储编号必须一致。未写入的目标字段由服务器按已核对的默认规则赋值。 */
+function mapExistingTransferTable(source: TransferTable, target: TransferTable, operation: string, mapping?: MysqlDataTransferFieldMapping) {
+  const writable = selectTransferSourceColumns(source, mapping);
+  const selectedTargets = new Map(mapping?.fields.map(field => [field.source, field.target]));
+  const targets = new Map(target.columns.map(column => [column.name, column]));
+  const used = new Set<string>();
+  const mismatch = operation + '目标表的定义与源表不一致，表 ' + source.name + '：';
+  const columns = writable.columns.map(column => {
+    const name = mapping ? selectedTargets.get(column.name)! : column.name;
+    const actual = name === null ? undefined : targets.get(name);
+    if (!actual) throw Error(mismatch + '找不到字段「' + column.name + '」对应的目标字段，请检查字段映射');
+    if (column.typeSignature !== actual.typeSignature)
+      throw Error(mismatch + '字段「' + column.name + '」与「' + actual.name + '」的类型或字符编码不同');
+    used.add(actual.name);
+    return actual;
+  });
+  const omitted = target.columns.filter(column => !used.has(column.name));
+  const required = omitted.find(column => !column.allowsOmission);
+  if (required) throw Error(mismatch + '目标字段「' + required.name + '」没有默认值，必须映射');
+  const names = new Map(writable.columns.map((column, i) => [column.name, columns[i].name]));
+  return {
+    write: { name: target.name, dialect: target.dialect, columns },
+    mapping: { table: source.name, fields: source.columns.map(column => ({ source: column.name, target: names.get(column.name) ?? null })),
+      defaultFields: omitted.map(column => column.name) },
+  };
+}
+
 /** 复用已有表前按目录、触发器可见性、完整定义和原生表编号绑定目标。执行路径先取得事务内 MDL。 */
 export async function readExistingTransferTargets(context: StructureTaskContext, source: MysqlDataTransferEndpoint, target: MysqlDataTransferEndpoint,
-  definitions: readonly TransferTable[], mode: 'append' | 'replace', lock: boolean): Promise<string[]> {
+  definitions: readonly TransferTable[], mode: 'append' | 'replace', lock: boolean,
+  mappings: readonly MysqlDataTransferFieldMapping[] = []): Promise<ExistingTransferTarget[]> {
   const operation = mode === 'replace' ? '替换' : '追加';
   const raw = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
   if (raw.length > 256) throw Error('无法核对' + operation + '目标的触发器权限');
@@ -20,7 +64,9 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
     if (bytes > 512 * 1024) throw Error(operation + '目标的权限目录超过核验上限');
     return values[0];
   });
-  const ids: string[] = [];
+  const output: ExistingTransferTarget[] = [];
+  const index = new Map(mappings.map(mapping => [mapping.table, mapping]));
+  let definitionBytes = 0;
   for (const table of definitions) {
     const parameters = [target.database, table.name];
     const { rows } = await completionQuery<{ kind: string; engine: string }[]>(context.managed, context,
@@ -31,16 +77,19 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
     const actual = await readTransferTable(context, target, table.name);
     if (!table.serverIdentity || !actual.serverIdentity || table.serverIdentity === actual.serverIdentity && source.database.toLowerCase() === target.database.toLowerCase())
       throw Error('无法区分源表与目标表，未' + operation + '数据');
-    if (actual.mode !== table.mode || !actual.safeDefaults || !matchesTransferDefinition(table, actual))
-      throw Error(operation + '目标表的定义与源表不一致或含未支持的默认表达式 ' + table.name);
+    if (actual.mode !== table.mode || !actual.safeDefaults)
+      throw Error(operation + '目标 SQL 模式不同或含未支持的默认表达式 ' + table.name);
+    definitionBytes += Buffer.byteLength(transferCreateSql(target, actual));
+    if (definitionBytes > limits.definitionBytes) throw Error('所选目标表定义超过传输上限');
+    const projected = mapExistingTransferTable(table, actual, operation, index.get(table.name));
     const visible = resultInsertTriggerVisibility(grants, { ...target, table: table.name }, actual.context);
     if (!visible) throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + table.name);
     const triggers = (await completionQuery<unknown[]>(context.managed, context,
       'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? LIMIT 1', parameters)).rows;
     if (triggers.length) throw Error(operation + '目标表含触发器 ' + table.name);
-    ids.push(await readTransferTableId(context, target, table.name));
+    output.push({ id: await readTransferTableId(context, target, table.name), table: actual, ...projected });
   }
-  return ids;
+  return output;
 }
 
 /** 目标回读应等于旧记录和源记录的有重集合，重复的相同行也应逐次计入。 */

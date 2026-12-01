@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { readTransferRows, type TransferContext, type TransferRows, type TransferTable, type TransferValues } from './mysqlDataTransfer';
+import { readTransferRows, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
 import { TableFilteredUpdateSpool } from './tableFilteredUpdateSpool';
 
 const chunkBytes = 512 * 1024;
@@ -19,7 +19,7 @@ export class MysqlDataTransferStaging {
     this.digestKey = digestKey ? Buffer.from(digestKey) : randomBytes(32);
   }
 
-  async stage(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferTable, budget: { rows: number; bytes: number }): Promise<TransferRows> {
+  async stage(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable, budget: { rows: number; bytes: number }): Promise<TransferRows> {
     const check = context.checkCancelled;
     const file = await TableFilteredUpdateSpool.create(check), tableIndex = this.files.length;
     this.files.push(file);
@@ -46,7 +46,7 @@ export class MysqlDataTransferStaging {
     return summary;
   }
 
-  async *read(tableIndex: number, table: TransferTable, expected: TransferRows, check: () => void): AsyncGenerator<TransferValues[]> {
+  async *read(tableIndex: number, table: TransferRowTable, expected: TransferRows, check: () => void): AsyncGenerator<TransferValues[]> {
     let records = 0, sequence = 0;
     for await (const { values } of this.files[tableIndex].read(check)) {
       const cell = values[0];

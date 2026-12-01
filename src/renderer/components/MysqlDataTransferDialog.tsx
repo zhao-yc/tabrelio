@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTitle,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
-  type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
+  type MysqlDataTransferFieldMapping, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
 import { errorMessage, invoke, uid } from '../lib';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
@@ -28,6 +28,12 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>('all');
   const append = !initialStructure && content === 'append';
   const replace = !initialStructure && content === 'replace';
+  const [mappings, setMappings] = useState<MysqlDataTransferFieldMapping[]>([]);
+  const [mappingTable, setMappingTable] = useState('');
+  const [fieldEditor, setFieldEditor] = useState<{
+    table: string; source: { name: string; type: string }[]; target: { name: string; type: string }[];
+    fields: MysqlDataTransferFieldMapping['fields'];
+  } | null>(null);
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
@@ -51,7 +57,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     if (!parsed.success) { setError(text.invalid); return; }
     const taskId = uid();
     void run(async () => {
-      invalidate(); setCatalogue(null); setTables([]); setTableSearch('');
+      invalidate(); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setFieldEditor(null);
       const names = await invoke('mysql.backup.tables', { ...parsed.data, taskId });
       if (alive.current) setCatalogue(names);
     }, taskId);
@@ -72,11 +78,47 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       invalidate();
       setSource(configuration.source); setTarget(configuration.target); setContent(configuration.content);
       setCatalogue(names); setTables(configuration.tables); setTableSearch('');
+      setMappings(configuration.mappings ?? []); setFieldEditor(null);
     }, taskId);
+  }
+  const currentTable = tables.includes(mappingTable) ? mappingTable : tables[0] ?? '';
+  const currentMappings = append || replace ? mappings.filter(item => tables.includes(item.table)) : [];
+  const selectedConfiguration = { source, target, tables, content: initialStructure ? 'schema' as const : content,
+    ...(currentMappings.length ? { mappings: currentMappings } : {}) };
+  function loadMappingFields() {
+    if (!currentTable || !mysqlDataTransferEndpointSchema.safeParse(source).success || !mysqlDataTransferEndpointSchema.safeParse(target).success) {
+      setError(text.invalid); return;
+    }
+    const taskId = uid(), table = currentTable;
+    void run(async () => {
+      invalidate(); setFieldEditor(null);
+      const left = await invoke('metadata.table', { ...source, table, taskId });
+      if (!alive.current || active.current?.cancelled) return false;
+      const targetTask = uid();
+      active.current!.taskId = targetTask;
+      const right = await invoke('metadata.table', { ...target, table, taskId: targetTask });
+      if (!alive.current || active.current?.cancelled) return false;
+      if ([left, right].some(info => info.objectKind !== 'table' || info.engine.toUpperCase() !== 'INNODB' ||
+          !info.columns.length || info.columns.length > mysqlDataTransferLimits.columns)) throw Error(text.invalidFieldCatalogue);
+      const configured = new Map(mappings.find(item => item.table === table)?.fields.map(field => [field.source, field.target]));
+      const names = new Set(right.columns.map(column => column.name));
+      setFieldEditor({ table, source: left.columns, target: right.columns, fields: left.columns.map(column => {
+        const targetName = configured.has(column.name) ? configured.get(column.name) : column.name;
+        return { source: column.name, target: targetName && names.has(targetName) ? targetName : null };
+      }) });
+    }, taskId);
+  }
+  function saveMapping() {
+    if (!fieldEditor) return;
+    const next = [...mappings.filter(item => item.table !== fieldEditor.table), { table: fieldEditor.table, fields: fieldEditor.fields }];
+    if (!mysqlDataTransferConfigurationSchema.safeParse({ ...selectedConfiguration, mappings: next.filter(item => tables.includes(item.table)) }).success) {
+      setError(text.invalidMapping); return;
+    }
+    invalidate(); setMappings(next); setFieldEditor(null);
   }
   function review() {
     // 从缺表清单进入时，来源和目标固定，预览始终申请仅结构模式。
-    const parsed = mysqlDataTransferPreviewSchema.safeParse({ source, target, tables, content: initialStructure ? 'schema' : content, taskId: uid() });
+    const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, taskId: uid() });
     if (!parsed.success) { setError(text.invalid); return; }
     void run(async () => {
       invalidate();
@@ -106,7 +148,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     if (merged.length > mysqlDataTransferLimits.tables) { setError(text.tooManyTables(mysqlDataTransferLimits.tables)); return; }
     invalidate(); setTables(merged);
   }
-  function clearTables() { invalidate(); setTables([]); }
+  function clearTables() { invalidate(); setTables([]); setMappings([]); setFieldEditor(null); }
   function endpoint(label: string, value: MysqlDataTransferEndpoint, update: (value: MysqlDataTransferEndpoint) => void) {
     return <fieldset disabled={busy}><legend>{label}</legend>
       <Field label={text.connection}><select aria-label={label + ' ' + text.connection} value={value.connectionId}
@@ -120,7 +162,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const close = () => { if (!active.current) onClose(); };
   const endpointName = (value: MysqlDataTransferEndpoint) =>
     (connections.find(item => item.id === value.connectionId)?.name ?? value.connectionId) + ' · ' + value.database;
-  const configuration = mysqlDataTransferConfigurationSchema.safeParse({ source, target, tables, content });
+  const configuration = mysqlDataTransferConfigurationSchema.safeParse(selectedConfiguration);
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
     <UsageHelp><p>{initialStructure ? text.structureLimits : append ? text.appendLimits : replace ? text.replaceLimits : text.limits}</p>
       <p>{initialStructure ? text.structureConsequences : append ? text.appendConsequences : replace ? text.replaceConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
@@ -129,8 +171,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <fieldset><legend>{text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}</ul></fieldset>
     </> : <>
     <div className="schema-compare-endpoints">
-      {endpoint(text.source, source, value => { invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); })}
-      {endpoint(text.target, target, value => { invalidate(); setTarget(value); })}
+      {endpoint(text.source, source, value => { invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setFieldEditor(null); })}
+      {endpoint(text.target, target, value => { invalidate(); setTarget(value); setMappings([]); setFieldEditor(null); })}
     </div>
     <button onClick={load} disabled={busy || !source.connectionId || !source.database}>{text.load}</button>
     {catalogue?.length === 0 && <p role="status">{text.noTables}</p>}
@@ -138,16 +180,48 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {!catalogue.some(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase())) && <p role="status">{text.noMatchingTables}</p>}
       {catalogue.filter(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase())).map(name => <div key={name}><label><input type="checkbox" checked={tables.includes(name)}
         disabled={!tables.includes(name) && tables.length >= mysqlDataTransferLimits.tables}
-        onChange={event => { invalidate(); setTables(event.target.checked ? [...tables, name] : tables.filter(table => table !== name)); }}/> {name}</label></div>)}
+        onChange={event => {
+          invalidate(); setTables(event.target.checked ? [...tables, name] : tables.filter(table => table !== name));
+          if (!event.target.checked) { setMappings(items => items.filter(item => item.table !== name)); if (fieldEditor?.table === name) setFieldEditor(null); }
+        }}/> {name}</label></div>)}
     </fieldset>}
     <Field label={text.mode}><select disabled={busy} value={content} onChange={event => {
-      invalidate();
+      invalidate(); setFieldEditor(null);
       const mode = event.target.value;
       setContent(mode === 'schema' || mode === 'append' || mode === 'replace' ? mode : 'all');
     }}>
       <option value="all">{text.all}</option><option value="schema">{text.structure}</option><option value="append">{text.append}</option>
       <option value="replace">{text.replace}</option>
     </select></Field>
+    {(append || replace) && !!tables.length && <fieldset disabled={busy} className="schema-compare-results">
+      <legend>{text.fieldMapping}</legend>
+      <div className="inline-field">
+        <Field label={text.mappingTable}><select value={currentTable} onChange={event => { setMappingTable(event.target.value); setFieldEditor(null); }}>
+          {tables.map(table => <option key={table}>{table}</option>)}
+        </select></Field>
+        <button type="button" onClick={loadMappingFields}>{text.loadFields}</button>
+        {currentMappings.some(item => item.table === currentTable) ? <>
+          <span>{text.mappingSaved}</span>
+          <button type="button" onClick={() => {
+            invalidate(); setMappings(items => items.filter(item => item.table !== currentTable)); setFieldEditor(null);
+          }}>{text.resetMapping}</button>
+        </> : <span>{text.mappingDefault}</span>}
+      </div>
+      {fieldEditor?.table === currentTable && <>
+        <table><thead><tr><th>{text.sourceField}</th><th>{text.targetField}</th></tr></thead>
+          <tbody>{fieldEditor.source.map((column, index) => <tr key={column.name}>
+            <td>{column.name} · {column.type}</td>
+            <td><select aria-label={text.mappingTarget(column.name)} value={fieldEditor.fields[index].target ?? ''} onChange={event => {
+              const name = event.target.value || null;
+              setFieldEditor({ ...fieldEditor, fields: fieldEditor.fields.map(field => field.source === column.name ? { ...field, target: name } : field) });
+            }}>
+              <option value="">{text.skipField}</option>
+              {fieldEditor.target.map(option => <option key={option.name} value={option.name}>{option.name} · {option.type}</option>)}
+            </select></td>
+          </tr>)}</tbody></table>
+        <button type="button" onClick={saveMapping}>{text.saveMapping}</button>
+      </>}
+    </fieldset>}
     <NamedProfiles options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}
       list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
     </>}
@@ -159,6 +233,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {preview.verifyForeignKeysBeforeCommit && <p>{text.verifyForeignKeysBeforeCommit}</p>}
       {preview.replacement && <ul>{preview.replacement.tables.map(table =>
         <li key={table.name}>{text.replaceCount(table.name, table.targetRows, table.sourceRows)}</li>)}</ul>}
+      {preview.mappings && <details><summary>{text.showMapping}</summary>
+        {preview.mappings.map(mapping => <section key={mapping.table}>
+          <h4>{mapping.table}</h4>
+          <ul>{mapping.fields.map(field => <li key={field.source}>{field.source} → {field.target ?? text.skipField}</li>)}</ul>
+          {!!mapping.defaultFields.length && <p>{text.defaultFields(mapping.defaultFields)}</p>}
+        </section>)}
+      </details>}
       <details><summary>{append ? text.appendSql : replace ? text.replaceSql : text.sql}</summary>
         <pre>{[...(preview.replacement?.deletes ?? []), ...preview.tables, ...preview.foreignKeyStatements].map(step => step.sql + ';').join('\n\n')}</pre>
       </details>

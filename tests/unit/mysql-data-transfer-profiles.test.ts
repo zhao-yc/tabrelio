@@ -80,3 +80,22 @@ it('IPC 拒绝凭据、运行状态、同端配置和重复表名，存储拒绝
   store.saveConnection({ ...target, dialect: 'mariadb' });
   expect(() => store.mutateMysqlDataTransferProfiles(add)).toThrow('相同数据库系列');
 });
+
+it('现有表方案保存字段映射和明确跳过项，拒绝重复目标、全跳过或非现有表的映射', () => {
+  const fields = [{ source: '旧编号', target: '新编号' }, { source: '历史备注', target: null }];
+  const mapped = { ...configuration, mappings: [{ table: '历史入库', fields }] };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  store.close();
+  return LocalStore.open(file, wasm, protector).then(reopened => {
+    store = reopened;
+    expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+    const request = { ...mapped, taskId: 'test' };
+    expect(validateCommand('mysql.dataTransfer.preview', request)).toEqual(request);
+    for (const invalid of [
+      { ...request, content: 'all' },
+      { ...request, mappings: [{ table: '未选表', fields }] },
+      { ...request, mappings: [{ table: '历史入库', fields: [fields[0], { source: '其他编号', target: '新编号' }] }] },
+      { ...request, mappings: [{ table: '历史入库', fields: [fields[1]] }] },
+    ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
+  });
+});
