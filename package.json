@@ -1,6 +1,6 @@
 {
   "name": "tabrelio",
-  "version": "0.29.17",
+  "version": "0.29.18",
   "private": true,
   "description": "tabrelio 开源数据库客户端",
   "license": "MIT",
