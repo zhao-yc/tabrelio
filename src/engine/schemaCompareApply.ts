@@ -20,6 +20,7 @@ import { assertSchemaCheckPlans, readSchemaChecks } from './schemaCompareChecks'
 import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 import { planTableDefaultEncoding, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
+import { assertSchemaColumnCollationPlans } from './schemaCompareColumnCollation';
 
 /** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
@@ -71,7 +72,8 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
         tokens[index + 1]?.kind === 'word' && tokens[index + 1].value.toUpperCase() === 'NULL');
       if (notNull && !tokens.some(token => token.kind === 'word' && token.value.toUpperCase() === 'DEFAULT')) return;
     } else if (!(statement.category === 'columns' && row?.status === 'changed' &&
-        schemaCompareSupportsColumnChange(row, !!statement.increasesCapacity) && row.changedProperties.includes('type') === !!statement.increasesCapacity &&
+        schemaCompareSupportsColumnChange(row, !!statement.increasesCapacity, !!statement.columnCollation) &&
+        row.changedProperties.includes('type') === !!statement.increasesCapacity && row.changedProperties.includes('collation') === !!statement.columnCollation &&
         row.changedProperties.includes('position') === !!statement.movesColumn &&
         row.changedProperties.includes('nullable') === !!statement.nullability) &&
         !(statement.category === 'indexes' && row?.status === 'added') &&
@@ -88,22 +90,25 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
 /** 使用执行连接复核完整定义和名称目录，所有检查完成前不能提交 ALTER。 */
 export async function checkSchemaSynchronizationTarget(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
-  const generated = preview.statements.some(statement => statement.generatedColumn);
+  const columnCollation = preview.statements.some(statement => statement.columnCollation);
+  const generated = preview.statements.some(statement => statement.generatedColumn) || columnCollation && !!target.generatedColumns?.length;
   const current = await readSchemaComparisonTarget(context, target.target, { generated });
   assertStructureDefinitionUnchanged(target, current);
   if (generated && (!current.generatedColumns || JSON.stringify(current.generatedColumns) !== JSON.stringify(target.generatedColumns)))
     throw Error('目标生成列目录已变化，未发送结构同步');
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
   const encoding = preview.statements.find(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
+  const candidates = encoding || columnCollation ? (await readTableDefaultEncodingCatalog(context)).candidates : [];
   if (encoding) {
     const actual = schemaTableDefaultEncoding(structureDocumentOf(current).tail.raw, current);
     const expected = schemaTableDefaultEncoding(structureDocumentOf(source).tail.raw, source);
     const reasons = [...actual.reasons, ...expected.reasons, ...tableDefaultEncodingColumnReasons(current)];
     if (reasons.length) throw Error('表默认编码未通过执行前核对。' + reasons[0]);
-    const { candidates } = await readTableDefaultEncodingCatalog(context);
     const { sql } = planTableDefaultEncoding(current.target.database, current.target.table, current.tableEncoding, source.tableEncoding, candidates);
     if (encoding.sql !== sql) throw Error('表默认编码与已确认的预览不一致，未发送 ALTER');
   }
+  if (columnCollation) assertSchemaColumnCollationPlans(source, current, preview.statements, candidates,
+    'ALTER TABLE ' + qualified(current.target.database, current.target.table) + ' ');
   if (preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) {
     const before = readTableCommentTail(structureDocumentOf(current).tail.raw, current.context);
     const next = readTableCommentTail(structureDocumentOf(source).tail.raw, source.context);
@@ -146,11 +151,11 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   const table = qualified(target.target.database, target.target.table);
   const finalSql = schemaForeignKeyFinalSql('ALTER TABLE ' + table + ' ', preview.statements);
-  if (!finalSql && !preview.statements.some(statement => isSchemaColumnDrop(statement) || statement.generatedColumn))
+  if (!finalSql && !preview.statements.some(statement => isSchemaColumnDrop(statement) || statement.generatedColumn || statement.columnCollation))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
-  // 删列或变更生成列前锁定目标，避免重核与重算之间出现新的依赖。
+  // 删列及生成列或字段排序规则变更前锁定目标，避免重核与复制之间出现新的依赖。
   // 同名外键替换还会锁定参与检查的父表。
   await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql ? schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
@@ -168,6 +173,8 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   const changesTableEncoding = preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
   const changesChecks = preview.statements.some(statement => statement.checkChange);
   const changesGenerated = preview.statements.some(statement => statement.generatedColumn);
+  const changesColumnCollation = preview.statements.some(statement => statement.columnCollation);
+  const verifyGenerated = changesGenerated || changesColumnCollation && !!target.generatedColumns?.length;
   const keepDataChecks = !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
@@ -190,7 +197,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送结构同步');
     }
   }
-  if (changesGenerated && target.context.dialect === 'mariadb') {
+  if ((changesGenerated || changesColumnCollation) && target.context.dialect === 'mariadb') {
     await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
     if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
@@ -202,9 +209,10 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   try { ({ rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting)); }
   catch (error) {
     const server = error as { code?: string; errno?: number; sqlState?: string } | undefined;
-    const checkViolation = (changesChecks || changesGenerated) && (target.context.dialect === 'mysql' ?
+    const checkViolation = (changesChecks || changesGenerated || changesColumnCollation) && (target.context.dialect === 'mysql' ?
       server?.errno === 3819 && server.sqlState === 'HY000' : server?.errno === 4025 && server.sqlState === '23000');
-    const duplicateKey = (changesExistingIndex || changesGenerated) && server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
+    const duplicateKey = (changesExistingIndex || changesGenerated || changesColumnCollation) &&
+      server?.code === 'ER_DUP_ENTRY' && server.errno === 1062 && server.sqlState === '23000';
     const orphan = finalSql && server?.errno === 1452 && server.sqlState === '23000';
     if (!checkViolation && !duplicateKey && !orphan) throw error;
     // 确认是原子 ALTER 的服务器拒绝回包。驱动原文可能包含重复键值，不进入回执。
@@ -228,13 +236,13 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   }
   try {
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
-    const after = await readSchemaComparisonTarget(context, target.target, { generated: changesGenerated }), report = compareSchemaSnapshots(source, after);
+    const after = await readSchemaComparisonTarget(context, target.target, { generated: verifyGenerated }), report = compareSchemaSnapshots(source, after);
     if (changesChecks) await readSchemaChecks(context, after);
-    const expectedOrder = preview.columnOrder ?? (changesGenerated ? structureDocumentOf(target).columns.map(column => column.name) : undefined);
+    const expectedOrder = preview.columnOrder ?? (changesGenerated || changesColumnCollation ? structureDocumentOf(target).columns.map(column => column.name) : undefined);
     const orderVerified = !expectedOrder ||
       JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(expectedOrder);
     let commentVerified = true, encodingVerified = true, keptTableOptions = true;
-    if (changesTableComment || changesTableEncoding || changesGenerated) {
+    if (changesTableComment || changesTableEncoding || changesGenerated || changesColumnCollation) {
       let beforeTail = structureDocumentOf(target).tail.raw, afterTail = structureDocumentOf(after).tail.raw;
       if (changesTableComment) {
         const before = readTableCommentTail(beforeTail, target.context), current = readTableCommentTail(afterTail, after.context);
@@ -268,7 +276,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesTableEncoding || changesChecks || changesGenerated ||
+    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation ||
       preview.statements.some(isSchemaColumnDrop);
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
@@ -284,7 +292,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const generatedNames = new Set(preview.statements.filter(statement => statement.generatedColumn).map(statement => statement.name));
     const expectedGenerated = [...target.generatedColumns?.filter(column => !selectedColumns.has(column.name)) ?? [],
       ...source.generatedColumns?.filter(column => generatedNames.has(column.name)) ?? []];
-    const generatedVerified = !changesGenerated || after.generatedColumns && after.generatedColumns.length === expectedGenerated.length &&
+    const generatedVerified = !verifyGenerated || after.generatedColumns && after.generatedColumns.length === expectedGenerated.length &&
       expectedGenerated.every(expected => after.generatedColumns!.some(actual => actual.name === expected.name &&
         actual.key === expected.key && actual.storage === expected.storage));
     if (result.warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity && generatedVerified &&

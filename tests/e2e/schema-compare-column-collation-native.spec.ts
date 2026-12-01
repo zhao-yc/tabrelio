@@ -1,0 +1,137 @@
+import mysql from 'mysql2/promise';
+import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
+import { schemaCompareZh as text } from '../../src/renderer/locales/schemaCompare.zh-CN';
+import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
+const dialect = process.env.DBARK_TRANSFER_DIALECT;
+test.skip(!dialect, '需要两套独占回环数据库');
+
+test('同字符集同步字段排序规则，回读文本字节并保护唯一键、CHECK 和跨库外键', async ({}, info) => {
+  test.setTimeout(100000);
+  const database = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const related = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE;
+  const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) ||
+      related !== database + '_copy' || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+    throw Error('本例只允许两套独占回环数据库');
+  const connect = (port: number) => mysql.createConnection({ host: '127.0.0.1', port, user: database, database, password, charset: 'utf8mb4_bin' });
+  const source = await connect(ports[0]);
+  let target: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    target = await connect(ports[1]);
+    const table = (code: string, body: string, rowFormat: string) => 'CREATE TABLE collation_values (id INT PRIMARY KEY, tenant INT NOT NULL, ' +
+      "code VARCHAR(32) CHARACTER SET utf8mb4 COLLATE " + code + " DEFAULT 'p' COMMENT '原列', " +
+      'body TEXT CHARACTER SET latin1 COLLATE ' + body + ', keep_text VARCHAR(20), ' +
+      "folded INT AS (code = 'A') STORED, UNIQUE KEY uk_code(tenant,code), KEY ix_body(body(10)), KEY ix_folded(folded)) " +
+      'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=' + code + ' ROW_FORMAT=' + rowFormat + " COMMENT='原表'";
+    await source.query(table('utf8mb4_general_ci', 'latin1_swedish_ci', 'DYNAMIC'));
+    await target.query(table('utf8mb4_bin', 'latin1_bin', 'COMPACT'));
+    await target.execute('INSERT INTO collation_values (id,tenant,code,body,keep_text) VALUES (1,1,?,?,?),(2,1,?,?,?),(3,2,?,?,?)',
+      ['a', 'café  ', '原值🚢', 'A', 'À', '大写', '文🚢 ', null, '末尾 ']);
+    const plain = (name: string, collation: string, rest = '') => 'CREATE TABLE ' + name +
+      ' (code VARCHAR(32) CHARACTER SET utf8mb4 COLLATE ' + collation + ' PRIMARY KEY' + rest +
+      ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
+    for (const [connection, collation] of [[source, 'utf8mb4_general_ci'], [target, 'utf8mb4_bin']] as const) {
+      await connection.query(plain('collation_check', collation, ", CONSTRAINT ck_code CHECK (code <> 'A')"));
+      await connection.query(plain('collation_parent', collation));
+    }
+    await target.query("INSERT INTO collation_check VALUES ('a')");
+    await target.query("INSERT INTO collation_parent VALUES ('p')");
+    await target.query('CREATE TABLE ?? . collation_child (id INT PRIMARY KEY, code VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, ' +
+      'KEY(code), CONSTRAINT fk_column_collation FOREIGN KEY(code) REFERENCES ?? . collation_parent(code)) ENGINE=InnoDB', [related, database]);
+    await target.query("INSERT INTO ?? . collation_child VALUES (1,'p')", [related]);
+
+    const profile = (port: number, name: string): NetworkConnectionProfile => ({
+      id: '', dialect, name, group: '', color: '#123456', host: '127.0.0.1', port, database, user: database, password, rememberPassword: false,
+    });
+    const ids = await page.evaluate(async profiles => {
+      const result: string[] = [];
+      for (const entry of profiles) result.push((await window.dbark.invoke('connections.save', entry)).id);
+      return result;
+    }, [profile(ports[0], '列排序规则来源'), profile(ports[1], '列排序规则目标')]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: uiCommandLabels['schema-compare'], exact: true })).click();
+    const comparison = page.getByRole('dialog', { name: text.title, exact: true }), sides = [text.source, text.target];
+    for (const [i, side] of sides.entries()) {
+      await comparison.getByLabel(side + ' ' + text.connection, { exact: true }).selectOption(ids[i]);
+      await comparison.getByRole('button', { name: side + ' ' + text.readDatabases, exact: true }).click();
+      await comparison.getByLabel(side + ' ' + text.chooseDatabase, { exact: true }).selectOption(database);
+      await comparison.getByRole('button', { name: side + ' ' + text.readTables, exact: true }).click();
+    }
+    const compare = comparison.getByRole('button', { name: text.start, exact: true });
+    const choice = (name: string) => comparison.getByRole('checkbox', { name: '选择 ' + text.categories.columns + ' ' + name, exact: true });
+    const apply = comparison.getByRole('button', { name: text.sync, exact: true });
+    const select = async (name: string) => {
+      for (const side of sides) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption(name);
+      await compare.click();
+    };
+    const preview = async (tableName: string, columns: string[]) => {
+      for (const column of columns) await choice(column).check();
+      await comparison.getByRole('button', { name: text.preview, exact: true }).click();
+      await comparison.getByLabel(text.syncTarget, { exact: true }).fill(database + '.' + tableName);
+      await comparison.getByRole('checkbox', { name: text.syncRisk, exact: true }).check();
+      return comparison.getByRole('textbox', { name: text.syncSql, exact: true }).inputValue();
+    };
+    const bytes = async () => (await target!.query(
+      'SELECT id,HEX(code) AS code, HEX(body) AS body, HEX(keep_text) AS kept FROM collation_values ORDER BY id'))[0];
+    const encodings = async (name: string) => (await target!.query(
+      'SELECT COLUMN_NAME AS name,COLLATION_NAME AS collation FROM information_schema.COLUMNS ' +
+      'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLLATION_NAME IS NOT NULL ORDER BY ORDINAL_POSITION', [name]))[0];
+
+    await select('collation_values');
+    const sql = await preview('collation_values', ['code', 'body']);
+    expect(sql.match(/ALTER TABLE/g)).toHaveLength(1);
+    expect(sql).toContain('CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci');
+    expect(sql).toContain('CHARACTER SET latin1 COLLATE latin1_swedish_ci');
+    expect(sql).toContain('ALGORITHM=COPY');
+    const initial = await bytes();
+    await apply.click();
+    await expect(comparison.getByText('目标数据有重复的键值，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
+    expect(await bytes()).toEqual(initial);
+    expect(await encodings('collation_values')).toEqual([{ name: 'code', collation: 'utf8mb4_bin' },
+      { name: 'body', collation: 'latin1_bin' }, { name: 'keep_text', collation: 'utf8mb4_bin' }]);
+
+    await target.query("UPDATE collation_values SET code='b' WHERE id=2");
+    const corrected = await bytes();
+    await compare.click();
+    await preview('collation_values', ['code', 'body']);
+    await target.query("ALTER TABLE collation_values COMMENT='外部更新'");
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('已变化');
+    await compare.click();
+    await preview('collation_values', ['code', 'body']);
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(2), { exact: true })).toBeVisible();
+    expect(await bytes()).toEqual(corrected);
+    expect(await encodings('collation_values')).toEqual([{ name: 'code', collation: 'utf8mb4_general_ci' },
+      { name: 'body', collation: 'latin1_swedish_ci' }, { name: 'keep_text', collation: 'utf8mb4_bin' }]);
+    expect((await target.query('SELECT id,folded FROM collation_values ORDER BY id'))[0]).toEqual([
+      { id: 1, folded: 1 }, { id: 2, folded: 0 }, { id: 3, folded: 0 },
+    ]);
+    expect((await target.query("SELECT TABLE_COLLATION AS collation, ROW_FORMAT AS rowFormat,TABLE_COMMENT AS comment " +
+      "FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='collation_values'"))[0]).toEqual([
+      { collation: 'utf8mb4_bin', rowFormat: 'Compact', comment: '外部更新' },
+    ]);
+
+    await select('collation_check');
+    await preview('collation_check', ['code']);
+    await apply.click();
+    await expect(comparison.getByText('目标数据不满足检查约束，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
+    expect(await encodings('collation_check')).toEqual([{ name: 'code', collation: 'utf8mb4_bin' }]);
+    expect((await target.query('SELECT code FROM collation_check'))[0]).toEqual([{ code: 'a' }]);
+
+    await select('collation_parent');
+    await preview('collation_parent', ['code']);
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('入向外键「fk_column_collation」受字段排序规则变更影响');
+    expect(await encodings('collation_parent')).toEqual([{ name: 'code', collation: 'utf8mb4_bin' }]);
+    expect((await target.query('SELECT code FROM ?? . collation_child', [related]))[0]).toEqual([{ code: 'p' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await target?.end(); await source.end(); }
+});

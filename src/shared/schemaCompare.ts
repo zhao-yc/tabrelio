@@ -53,7 +53,7 @@ export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
     nullability?: 'nullable' | 'required'; increasesCapacity?: true; movesColumn?: true; indexChange?: 'replace' | 'drop';
-    generatedColumn?: 'add' | 'modify';
+    generatedColumn?: 'add' | 'modify'; columnCollation?: true;
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
     checkChange?: 'add' | 'replace' | 'drop' | 'enforcement' }[];
   columnOrder?: string[];

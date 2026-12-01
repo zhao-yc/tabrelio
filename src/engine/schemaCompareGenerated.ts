@@ -107,6 +107,12 @@ export function schemaGeneratedValueChanges(source: SchemaComparisonSnapshot, ta
   const affected = new Set(statements.filter(item => item.generatedColumn === 'modify' &&
     source.generatedColumns?.find(column => column.name === item.name)?.key !== target.generatedColumns?.find(column => column.name === item.name)?.key)
     .map(item => item.name.toLowerCase()));
+  return schemaGeneratedDependents(target, affected);
+}
+
+/** 生成列可引用靠后的普通列，但生成列之间的依赖按字段顺序排列。 */
+export function schemaGeneratedDependents(target: SchemaComparisonSnapshot, names: ReadonlySet<string>): Set<string> {
+  const affected = new Set(names);
   if (!affected.size) return affected;
   const document = structureDocumentOf(target);
   for (const column of document.columns) {

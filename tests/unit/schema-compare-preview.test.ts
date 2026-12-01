@@ -71,6 +71,30 @@ describe('结构比较的保守 SQL 审查稿', () => {
     const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
     expect(schemaSynchronizationSql(target, report, result)).toBe("ALTER TABLE `db`.`target` ADD COLUMN `tag` int DEFAULT 8 AFTER `id`,\n  COMMENT = '甲''乙';");
   });
+  it('显式同步字段排序规则，表默认设置不同仍只重述所选列', () => {
+    const source = snapshot("`tag` varchar(48) COLLATE utf8mb4_general_ci DEFAULT '新值', UNIQUE KEY `ix` (`tag`)", 'source');
+    const target = snapshot("`tag` varchar(24) DEFAULT '旧值', UNIQUE KEY `ix` (`tag`)", 'target');
+    source.source += ' ROW_FORMAT=DYNAMIC';
+    target.source += ' ROW_FORMAT=COMPACT';
+    source.encodings[0].collation = 'utf8mb4_general_ci';
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target, ['tag']);
+    expect(result.blocked).toEqual([]);
+    expect(result.statements[0]).toMatchObject({ increasesCapacity: true, columnCollation: true });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toBe("ALTER TABLE `db`.`target` MODIFY COLUMN `tag` varchar(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci  DEFAULT '新值',\n  ALGORITHM=COPY,\n  LOCK=SHARED;");
+
+    source.encodings[0] = { name: 'tag', charset: 'latin1', collation: 'latin1_bin' };
+    expect(preview(source, target, ['tag']).blocked[0].reasons).toContain('跨字符集字段需要独立转换及数据核验');
+  });
+  it('未选但受排序规则变化影响的全文索引阻止预览', () => {
+    const source = snapshot('`value` varchar(40) COLLATE utf8mb4_general_ci, FULLTEXT KEY `ft` (`value`)', 'source');
+    const target = snapshot('`value` varchar(40), FULLTEXT KEY `ft` (`value`)', 'target');
+    source.encodings[0].collation = 'utf8mb4_general_ci';
+    const result = preview(source, target, ['value']);
+    expect(result.statements).toEqual([]);
+    expect(result.blocked[0].reasons.join('')).toContain('受影响的索引「ft」');
+  });
   it('表注释可单独清空，不搬运其它表选项', () => {
     const source = snapshot('`id` int', 'source'), target = snapshot('`id` int', 'target');
     source.source += ' ROW_FORMAT=DYNAMIC';
