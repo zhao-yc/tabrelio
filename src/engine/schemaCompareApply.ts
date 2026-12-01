@@ -7,7 +7,7 @@ import { identifier, qualified, stringLiteral } from './sql';
 import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
 import { tableDefinitionTokens } from './tableColumnDefinition';
-import { assertSchemaCapacityIndexes } from './schemaCompareCapacity';
+import { assertSchemaCapacityIndexes, assertSchemaReducedColumns } from './schemaCompareCapacity';
 import { comparisonRowKey } from './schemaCompareNamespace';
 import { assertSchemaIndexAndColumnDependencies } from './schemaCompareIndexes';
 import { assertSchemaColumnDropTriggers, isSchemaColumnDrop } from './schemaCompareColumnDrops';
@@ -73,15 +73,16 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
           !statement.sql.startsWith(prefix + action + ' COLUMN ' + identifier(statement.name) + ' ')) return;
       return statement.sql.slice(prefix.length, -1);
     }
-    // 类型变更只开放引擎核对过的扩容，服务器在原子 ALTER 中继续核对存量值、索引和外键。
+    const changesCapacity = !!(statement.increasesCapacity || statement.reducesCapacity);
+    // 类型变更只接受引擎生成的同族容量调整，缩容另外在目标表锁内检查值域。
     if (statement.category === 'columns' && row?.status === 'added' && row.source) {
       const tokens = tableDefinitionTokens(row.source.rawSql, target.context);
       const notNull = tokens.some((token, index) => token.kind === 'word' && token.value.toUpperCase() === 'NOT' &&
         tokens[index + 1]?.kind === 'word' && tokens[index + 1].value.toUpperCase() === 'NULL');
       if (notNull && !tokens.some(token => token.kind === 'word' && token.value.toUpperCase() === 'DEFAULT')) return;
     } else if (!(statement.category === 'columns' && row?.status === 'changed' &&
-        schemaCompareSupportsColumnChange(row, !!statement.increasesCapacity, !!statement.columnCollation, !!statement.columnCharset) &&
-        row.changedProperties.includes('type') === !!statement.increasesCapacity && row.changedProperties.includes('collation') === !!statement.columnCollation &&
+        schemaCompareSupportsColumnChange(row, changesCapacity, !!statement.columnCollation, !!statement.columnCharset) &&
+        row.changedProperties.includes('type') === changesCapacity && row.changedProperties.includes('collation') === !!statement.columnCollation &&
         row.changedProperties.includes('charset') === !!statement.columnCharset && row.changedProperties.includes('position') === !!statement.movesColumn &&
         row.changedProperties.includes('nullable') === !!statement.nullability) &&
         !(statement.category === 'indexes' && row?.status === 'added') &&
@@ -134,6 +135,7 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   }
   if (columnCollation) await assertSchemaColumnCollationPlans(context, source, current, preview.statements, candidates,
     'ALTER TABLE ' + qualified(current.target.database, current.target.table) + ' ');
+  await assertSchemaReducedColumns(context, source, current, preview);
   if (preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) {
     const before = readTableCommentTail(structureDocumentOf(current).tail.raw, current.context);
     const next = readTableCommentTail(structureDocumentOf(source).tail.raw, source.context);
@@ -179,14 +181,15 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   // COPY 添加主键时可能隐式处理 NULL。在同批收紧可空性的情况下锁定目标，保持预检至 ALTER 之间的数据一致。
   const checksPrimaryNull = preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange !== 'drop') &&
     preview.statements.some(statement => statement.nullability === 'required');
-  if (!finalSql && !checksPrimaryNull && !preview.statements.some(statement =>
+  const checksLockedValues = checksPrimaryNull || preview.statements.some(statement => statement.reducesCapacity);
+  if (!finalSql && !checksLockedValues && !preview.statements.some(statement =>
     isSchemaColumnDrop(statement) || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
   // 删列及行格式或字段语义变更前锁定目标，避免重核与复制之间出现新的依赖。
   // 同名外键替换还会锁定参与检查的父表。
-  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql || checksPrimaryNull ?
+  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql || checksLockedValues ?
     schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
     return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check);
@@ -204,6 +207,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   const changesChecks = preview.statements.some(statement => statement.checkChange);
   const changesGenerated = preview.statements.some(statement => statement.generatedColumn);
   const changesColumnCollation = preview.statements.some(statement => statement.columnCollation);
+  const reducesCapacity = preview.statements.some(statement => statement.reducesCapacity);
   const changesStorage = preview.statements.some(isSchemaRowFormat);
   const verifyGenerated = changesGenerated || changesColumnCollation && !!target.generatedColumns?.length;
   const keepDataChecks = !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
@@ -228,7 +232,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送结构同步');
     }
   }
-  if ((changesGenerated || changesColumnCollation || changesStorage) && target.context.dialect === 'mariadb') {
+  if ((changesGenerated || changesColumnCollation || changesStorage || reducesCapacity) && target.context.dialect === 'mariadb') {
     await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
     if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
@@ -320,7 +324,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = !!finalSql || movedColumns || changesIndexes || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation || changesStorage ||
+    const checkOtherDefinitions = !!finalSql || movedColumns || changesIndexes || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation || changesStorage || reducesCapacity ||
       preview.statements.some(isSchemaColumnDrop);
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));

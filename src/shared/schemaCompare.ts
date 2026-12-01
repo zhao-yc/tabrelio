@@ -54,7 +54,7 @@ export interface SchemaCompareResult extends SchemaCompareReport { snapshotId: s
 export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
-    nullability?: 'nullable' | 'required'; increasesCapacity?: true; movesColumn?: true; indexChange?: 'add' | 'replace' | 'drop';
+    nullability?: 'nullable' | 'required'; increasesCapacity?: true; reducesCapacity?: true; movesColumn?: true; indexChange?: 'add' | 'replace' | 'drop';
     generatedColumn?: 'add' | 'modify'; columnCollation?: true; columnCharset?: true;
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
     checkChange?: 'add' | 'replace' | 'drop' | 'enforcement' }[];

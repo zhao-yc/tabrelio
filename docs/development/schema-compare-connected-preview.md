@@ -167,6 +167,14 @@ macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 分别通过整条操作�
 
 MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖四种字段扩容、原有文本和二进制字节、无符号上界、高精度小数、扩大后新增记录、复合索引与唯一索引保留，以及索引超长时保持目标原定义。用例见 `mysql-transfer-structure-sync-native.spec.ts`。Windows、安装包和其它数据库版本尚无本轮实测。
 
+## 同步字段缩容
+
+勾选字段的类型差异，可按来源缩小目标 `VARCHAR` 的字符数、`VARBINARY` 的字节数、同符号整数的位宽，或 `DECIMAL` 的整数位数和小数位数。应用在目标表锁内用数据库原生表达式扫描存量值，只接收一个失败字段的标记。超长文本、超长二进制、超出整数值域或需要舍入的小数都会在发送 ALTER 前拦截。 [MySQL VARCHAR 尾随空格](https://dev.mysql.com/doc/refman/8.4/en/char.html) · [MySQL 精确数值计算](https://dev.mysql.com/doc/refman/8.4/en/precision-math-expressions.html) · [MariaDB DECIMAL](https://mariadb.com/docs/server/reference/data-types/numeric-data-types/decimal)
+
+执行前按变更后的字段与索引校验键长度。现有索引的前缀超过新字段长度时，可一并勾选兼容的索引变更。缩容可能改变未选生成列的求值时停止预览。服务器以严格模式执行一条复制 ALTER，完成后回读所选定义和未选对象。保存的 SQL 审查稿需要在执行前另行核对存量值。
+
+macOS 源码客户端在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了预览后写入的超界值拦截、原表定义和数据保留，以及缩容成功后的字符字节、整数边界、高精度小数、NULL 与索引回读。用例见 `schema-compare-column-reduction-native.spec.ts`。Windows、安装包及其他数据库版本待验。
+
 ## 同步字段字符集与排序规则
 
 在「字段」勾选字符集或排序规则存在差异的普通 `CHAR`、`VARCHAR` 或 `TEXT` 列。可以单独执行，也可与受支持的字段属性合并。列定义写明有效字符集和排序规则，执行前由目标编译目录复核配对。只勾选字段时，目标表默认设置和其他字段保持原样。

@@ -213,12 +213,31 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(schemaSynchronizationSql(target, report, result)).toContain('ALGORITHM=COPY,\n  LOCK=SHARED;');
   });
   it.each([
-    ['varchar(128)', 'varchar(64)'], ['binary(8)', 'binary(20)'],
-    ['int unsigned', 'bigint'], ['decimal(16,4)', 'decimal(17,6)'], ['decimal(16,4)', 'decimal(17,3)'],
+    ['varchar(128)', 'varchar(64)'], ['varbinary(32)', 'varbinary(4)'],
+    ['bigint unsigned', 'int unsigned'], ['int', 'smallint'],
+    ['decimal(28,8)', 'decimal(24,2)'], ['decimal(16,4)', 'decimal(17,6)'], ['decimal(16,4)', 'decimal(17,3)'],
+  ])('允许从 %s 缩容为 %s 并要求锁定校验', (before, after) => {
+    const source = snapshot('`value` ' + after, 'source'), target = snapshot('`value` ' + before, 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    expect(result.statements[0]).toMatchObject({ reducesCapacity: true, name: 'value' });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `value` ' + after + ',\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it('依赖字段精度的未选生成列会阻止缩容', () => {
+    const source = snapshot('`amount` decimal(16,2), `fraction` decimal(22,10) AS (`amount` / 7) STORED', 'source');
+    const target = snapshot('`amount` decimal(16,6), `fraction` decimal(22,10) AS (`amount` / 7) STORED', 'target');
+    const fact = { name: 'fraction', expression: '`amount` / 7', storage: 'STORED' as const,
+      key: assertTableCheckExpression('`amount` / 7', source.context).key };
+    source.generatedColumns = target.generatedColumns = [fact];
+    expect(preview(source, target, ['amount']).blocked[0].reasons).toContain('字段缩容可能改变未选生成列「fraction」的求值结果');
+  });
+  it.each([
+    ['binary(8)', 'binary(20)'], ['int unsigned', 'bigint'], ['int', 'decimal(17,2)'],
   ])('拒绝从 %s 变为 %s', (before, after) => {
     const result = preview(snapshot('`value` ' + after), snapshot('`value` ' + before));
     expect(result.statements).toEqual([]);
-    expect(result.blocked[0].reasons).toContain('类型变化不属于受支持的字段扩容');
+    expect(result.blocked[0].reasons).toContain('类型变化不属于受支持的同族字段容量调整');
   });
   it('删除字段与所选索引重建及 CHECK 删除合并，生成最终字段顺序', () => {
     const source = snapshot('`id` int, `bonus` int DEFAULT 7, `keep` int, KEY `i` (`keep`)', 'source');
