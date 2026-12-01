@@ -29,6 +29,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   tables: z.array(mysqlBackupTableName).max(mysqlDataTransferLimits.tables),
   views: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).optional(),
   content: z.enum(['schema', 'all', 'append', 'replace', 'syncViews']),
+  includeTriggers: z.literal(true).optional(),
   mappings: z.array(fieldMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   parentMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
@@ -43,6 +44,8 @@ export const mysqlDataTransferConfigurationSchema = z.object({
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
     if (input.content === 'syncViews' && (input.tables.length || !input.views?.length || input.tableNames))
       context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });
+    if (input.includeTriggers && (!input.tables.length || input.content !== 'schema' && input.content !== 'all'))
+      context.addIssue({ code: 'custom', path: ['includeTriggers'], message: '触发器只随新建表的结构传输。' });
     if (input.parentMappings && (!input.tables.length || (input.content !== 'schema' && input.content !== 'all') ||
         new Set(input.parentMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.parentMappings.length))
       context.addIssue({ code: 'custom', path: ['parentMappings'], message: '父表映射仅用于建表，每张源父表只能设置一次' });
@@ -79,6 +82,7 @@ export interface MysqlDataTransferPreview {
   parentMappings?: MysqlDataTransferParentMapping[];
   tables: (MysqlDataTransferTableLabel & { sql: string })[];
   foreignKeyStatements: { name: string; sql: string }[];
+  triggerStatements?: { name: string; table: string; sql: string; mode: string; collation: string }[];
   verifyForeignKeysBeforeCommit: boolean;
   comparedViews?: { name: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
@@ -88,5 +92,6 @@ export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';
   tables: (MysqlDataTransferTableLabel & { structure: 'pending' | 'submitted' | 'created' | 'existing' | 'updated'; rows: number | null; replacedRows?: number;
     foreignKeys?: 'pending' | 'submitted' | 'verified' })[];
+  triggers?: { name: string; table: string; status: 'pending' | 'submitted' | 'verified' }[];
   message?: string;
 }

@@ -20,6 +20,16 @@ macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张�
 
 macOS 源码 Electron 使用 MySQL 8.4 和 MariaDB 11.4 验证跨库传输基表及两级视图、目标改名、同名抢占、已有依赖变动、视图定义者和 `CHECK OPTION` 执行。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包尚待验收。
 
+### 传输触发器
+
+在「仅结构」或「结构及数据」勾选「一并迁移所选表的触发器」。迁移方案可以保存这一选项。结构比较补建缺表时也可勾选。预览列出每个触发器的目标表、安装 SQL 和保存时的 SQL 模式、连接排序规则。触发器在数据事务提交后逐个安装并回读，历史记录导入不会执行这些新触发器。[MySQL CREATE TRIGGER](https://dev.mysql.com/doc/refman/8.4/en/create-trigger.html) · [MariaDB CREATE TRIGGER](https://mariadb.com/docs/server/server-usage/triggers-events/triggers/create-trigger)
+
+同一表、事件和时机内按 `ACTION_ORDER` 安装。正文中的已核对写入表引用随表名映射更新，字符串、`OLD` 和 `NEW` 保留原语义。支持可核对的 `SET NEW`、`INSERT`、`REPLACE`、单表条件 `UPDATE` 和 `DELETE`、`SIGNAL` 及 `BEGIN`、`IF` 组合。正文引用的表应位于同一源库并随批迁移。子查询、例程调用、库外引用及未覆盖的正文语法会阻止整批预览。
+
+两端连接账号需要直接可核对的 `TRIGGER` 权限，源触发器须使用 `utf8mb4`，目标库默认排序规则须匹配源触发器保存的库排序规则。应用核对二进制日志相关的创建权限。同名占用或源触发器在确认前变化时停止执行。新触发器使用目标连接账号作为定义者。数据提交和触发器安装分别回执，安装中断时保留已验证提交的数据。
+
+macOS 源码 Electron 在 MySQL 8.4 和 MariaDB 11.4 验证了仅结构和结构及数据模式。覆盖源端新增触发器与目标占名拦截、审计表及附着表改名、原有触发顺序和转义语义、历史数据导入不重复触发，以及迁移后新增、更新、删除均能作用于正确的审计表。用例见 `mysql-transfer-triggers-native.spec.ts`。Windows 和安装包待验收。
+
 ### 传输 InnoDB 行格式
 
 「仅结构」和「结构及数据」保留新表的实际 InnoDB 行格式及压缩块大小。来源依赖默认行格式时，若目标默认值不同，建表预览会写入源表的实际格式。压缩表需要两侧可读 InnoDB 原生目录，应用按目录中的编码名称核对中文和带连字符的表名。[MySQL 文件名映射](https://dev.mysql.com/doc/refman/8.4/en/identifier-mapping.html)

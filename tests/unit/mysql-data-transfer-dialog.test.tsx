@@ -38,7 +38,10 @@ async function mount(names: string[] | Promise<string[]> = ['orders', 'users', '
 }
 function deferred<T>() { let resolve!: (value: T) => void, reject!: (reason: Error) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 function button(label: string) { const value = document.querySelectorAll('button').find(node => node.textContent === label); if (!value) throw Error('缺少按钮：' + label); return value; }
-function tableChecks() { return document.querySelectorAll('input[type="checkbox"]'); }
+function tableChecks() {
+  const catalogue = document.querySelectorAll('fieldset').find(field => field.querySelector('legend')?.textContent.startsWith(text.tables));
+  return catalogue?.querySelectorAll('input[type="checkbox"]') ?? [];
+}
 async function click(label: string) { const value = button(label); expect(value.disabled).toBe(false); await act(async () => value.dispatchEvent(new MemoryEvent('click'))); }
 
 describe('MySQL／MariaDB 数据传输源表选择', () => {

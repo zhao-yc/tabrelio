@@ -87,7 +87,9 @@ test('跨库传输表与视图，从结构目录补建和同步已有视图', as
     expect(sql).toContain(label);
     expect(sql).not.toContain('DEFINER=');
     await apply(dialog);
-    await expect(dialog.getByRole('status')).toContainText(transfer.completed);
+    const receipt = dialog.getByRole('status');
+    await expect.poll(async () => await receipt.isVisible() ? await receipt.textContent() : (await dialog.getByRole('alert').allTextContents()).join('；'),
+      { timeout: 5000 }).toContain(transfer.completed);
     expect((await target.query('SELECT id,label,marker FROM overview'))[0]).toEqual([{ id: 1, label: '甲🚢 ', marker: label }]);
     expect((await target.query('SELECT id,label FROM copied_detail ORDER BY id'))[0]).toEqual([{ id: 1, label: '甲🚢 ' }, { id: 2, label: '乙' }]);
     expect((await target.query("SELECT CHECK_OPTION AS ck, SECURITY_TYPE AS sec,DEFINER=CURRENT_USER() AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='copied_detail'"))[0])
