@@ -32,6 +32,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? []), [tableSearch, setTableSearch] = useState('');
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
   const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>('all');
+  const synchronizeViews = initialStructure?.synchronizeViews === true;
   const append = !initialStructure && content === 'append';
   const replace = !initialStructure && content === 'replace';
   const currentViews = append || replace ? [] : views;
@@ -123,7 +124,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const parentDrafts = new Map(currentParentMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
   const displayedParents = new Map([...(externalParents ?? []), ...currentParentMappings.map(item => item.source)]
     .filter(isExternal).map(parent => [mysqlDataTransferTableKey(parent), parent]));
-  const selectedConfiguration = { source, target, tables, content: initialStructure ? 'schema' as const : content,
+  const selectedConfiguration = { source, target, tables, content: synchronizeViews ? 'syncViews' as const : initialStructure ? 'schema' as const : content,
     ...(currentViews.length ? { views: currentViews } : {}),
     ...(currentMappings.length ? { mappings: currentMappings } : {}), ...(currentTableNames.length ? { tableNames: currentTableNames } : {}),
     ...(currentParentMappings.length ? { parentMappings: currentParentMappings } : {}) };
@@ -266,11 +267,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     (connections.find(item => item.id === value.connectionId)?.name ?? value.connectionId) + ' · ' + value.database;
   const configuration = mysqlDataTransferConfigurationSchema.safeParse(selectedConfiguration);
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
-    <UsageHelp><p>{initialStructure ? text.structureLimits : append ? text.appendLimits : replace ? text.replaceLimits : text.limits}</p>
-      <p>{initialStructure ? text.structureConsequences : append ? text.appendConsequences : replace ? text.replaceConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
+    <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure ? text.structureLimits : append ? text.appendLimits : replace ? text.replaceLimits : text.limits}</p>
+      <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure ? text.structureConsequences : append ? text.appendConsequences : replace ? text.replaceConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
     {initialStructure ? <>
       <p>{endpointName(source)} → {endpointName(target)}</p>
-      <fieldset><legend>{text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}
+      <fieldset><legend>{synchronizeViews ? text.viewSelection : text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}
         {views.map(name => <li key={name}>{text.view} {name}</li>)}</ul></fieldset>
     </> : <>
     <div className="schema-compare-endpoints">
@@ -384,7 +385,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         <li key={mysqlDataTransferTableKey(item.source)}>{text.tablePair(parentCaption(item.source), parentCaption(item.target))}</li>)}</ul>}
       {preview.foreignKeyStatements.length > 0 && <p>{text.deferredSteps}</p>}
       {preview.verifyForeignKeysBeforeCommit && <p>{text.verifyForeignKeysBeforeCommit}</p>}
-      {preview.tables.some(item => item.kind === 'view') && <p>{text.viewDefiner}</p>}
+      {!synchronizeViews && preview.tables.some(item => item.kind === 'view') && <p>{text.viewDefiner}</p>}
       {!preview.replacement && preview.tables.some(table => table.sourceName) && <ul>
         {preview.tables.filter(table => table.sourceName).map(table => <li key={table.name}>{tableCaption(table)}</li>)}
       </ul>}
@@ -398,21 +399,33 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           {!!mapping.generatedFields?.length && <p>{text.generatedFields(mapping.generatedFields)}</p>}
         </section>)}
       </details>}
-      <details><summary>{append ? text.appendSql : replace ? text.replaceSql : text.sql}</summary>
+      {preview.comparedViews && <section aria-label={text.comparedViews}>
+        {preview.comparedViews.map(view => <details key={view.name}>
+          <summary>{view.name} · {view.blocked ? text.blockedView : view.same ? text.sameView : text.changedView}</summary>
+          {view.blocked && <p>{view.blocked}</p>}
+          <p>{text.currentViewSql}</p><pre>{view.currentSql}</pre>
+          {!view.same && <><p>{text.desiredViewSql}</p><pre>{view.desiredSql}</pre></>}
+        </details>)}
+      </section>}
+      {!synchronizeViews && <details><summary>{append ? text.appendSql : replace ? text.replaceSql : text.sql}</summary>
         <pre>{[...(preview.replacement?.deletes ?? []), ...preview.tables.filter(item => item.kind !== 'view'), ...preview.foreignKeyStatements,
           ...preview.tables.filter(item => item.kind === 'view')].map(step => step.sql + ';').join('\n\n')}</pre>
-      </details>
-      <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
-      <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {append ? text.appendAcknowledge : replace ? text.replaceAcknowledge : currentViews.length ? text.viewAcknowledge : text.acknowledge}</label>
+      </details>}
+      {!!preview.tables.length && <>
+        <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
+        <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {synchronizeViews ? text.viewSyncAcknowledge : append ? text.appendAcknowledge : replace ? text.replaceAcknowledge : currentViews.length ? text.viewAcknowledge : text.acknowledge}</label>
+      </>}
     </fieldset>}
     {result && <section role="status">
-      <p>{text[result.status]}</p>{result.message && <p>{result.message}</p>}
-      <ul>{result.tables.map(table => <li key={table.name}>{tableCaption(table)} · {text[table.structure]}{table.foreignKeys ? ' · ' + text.foreignKeys[table.foreignKeys] : ''}
+      <p>{synchronizeViews && result.status === 'completed' ? text.viewsUpdated : synchronizeViews && result.status === 'incomplete' ? text.viewsIncomplete : text[result.status]}</p>{result.message && <p>{result.message}</p>}
+      <ul>{result.tables.map(table => <li key={table.name}>{tableCaption(table)} · {synchronizeViews && table.structure === 'pending' ? text.viewPending :
+        synchronizeViews && table.structure === 'submitted' ? text.viewSubmitted : synchronizeViews && table.structure === 'existing' ? text.sameView : text[table.structure]}
+        {table.foreignKeys ? ' · ' + text.foreignKeys[table.foreignKeys] : ''}
         {table.replacedRows === undefined ? '' : ' · ' + text.replacedRows(table.replacedRows)}{table.rows === null ? '' : ' · ' + text.rows(table.rows)}</li>)}</ul>
     </section>}
   </div><footer className="modal-footer">
-    <button disabled={busy || !objects.length || !target.connectionId || !target.database} onClick={review}>{text.preview}</button>
-    <button className="primary" disabled={busy || !preview || !acknowledge || confirm !== target.database} onClick={apply}>{text.apply}</button>
+    <button disabled={busy || !objects.length || !target.connectionId || !target.database} onClick={review}>{synchronizeViews ? text.compareViews : text.preview}</button>
+    <button className="primary" disabled={busy || !preview?.tables.length || !acknowledge || confirm !== target.database} onClick={apply}>{synchronizeViews ? text.applyViews : text.apply}</button>
     <button disabled={!active.current?.taskId} onClick={() => {
       const task = active.current;
       if (task?.taskId) {

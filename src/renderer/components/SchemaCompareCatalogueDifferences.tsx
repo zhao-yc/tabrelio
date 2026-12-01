@@ -7,7 +7,7 @@ import { schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-C
 import { Field } from './ui';
 
 const pageSize = 50;
-const categories = ['sourceOnly', 'targetOnly', 'conflicts'] as const;
+const categories = ['sourceOnly', 'targetOnly', 'conflicts', 'commonViews'] as const;
 type Category = typeof categories[number];
 
 /** 对象种类不一致、其它引擎表和仅大小写不同的名称都视为占用。 */
@@ -22,11 +22,12 @@ function differences(left: SchemaCompareCatalogueObject[], right: SchemaCompareC
   return { missing, conflicts };
 }
 
-export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, create }: {
+export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, create, compareViews }: {
   catalogue: [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
   pairs: readonly ComparePair[];
   disabled: boolean;
   create(tables: string[], views: string[]): void;
+  compareViews(views: string[]): void;
 }) {
   const [category, setCategory] = useState<Category>('sourceOnly');
   const [filter, setFilter] = useState('');
@@ -34,11 +35,13 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
   const [selection, setSelection] = useState<string[]>([]);
   const [left, right] = catalogue;
   const views = new Set(left.filter(object => object.view).map(object => object.name));
+  const commonViews = right.filter(object => object.view && views.has(object.name)).map(object => object.name);
   const source = differences(left, right, new Set(pairs.map(pair => pair.source)));
   const target = differences(right, left, new Set(pairs.map(pair => pair.target)));
-  const names = { sourceOnly: source.missing, targetOnly: target.missing, conflicts: [...new Set([...source.conflicts, ...target.conflicts])] };
-  const sourceOnly = new Set(names.sourceOnly);
-  const selected = selection.filter(name => sourceOnly.has(name));
+  const names = { sourceOnly: source.missing, targetOnly: target.missing, conflicts: [...new Set([...source.conflicts, ...target.conflicts])], commonViews };
+  const comparing = category === 'commonViews';
+  const candidates = new Set(comparing ? commonViews : source.missing);
+  const selected = selection.filter(name => candidates.has(name));
   const selectedViews = selected.filter(name => views.has(name));
   const selectedNames = new Set(selected.map(name => name.toLowerCase()));
   const matching = names[category].filter(name => name.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
@@ -60,7 +63,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
       </div>
       {!matching.length ? <p>{text.noDifferences}</p> : <ul>{matching.slice(current * pageSize, (current + 1) * pageSize).map(name => {
         const checked = selected.includes(name), supported = mysqlBackupTableName.safeParse(name).success;
-        return <li key={name}>{category === 'sourceOnly' ? <label>
+        return <li key={name}>{category === 'sourceOnly' || comparing ? <label>
           <input type="checkbox" checked={checked} disabled={!supported || !checked && (selected.length >= limit || selectedNames.has(name.toLowerCase()))}
             onChange={event => setSelection(event.target.checked ? [...selected, name] : selected.filter(value => value !== name))}/>
           {' '}{name}{views.has(name) && ' · ' + text.view}{!supported && ' · ' + text.cannotCreateName}
@@ -72,7 +75,8 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
         <button disabled={current === pageCount - 1} onClick={() => setPage(current + 1)}>{text.next}</button>
       </div>}
       <div className="schema-compare-pair-actions">
-        <button disabled={!selected.length} onClick={() => create(selected.filter(name => !views.has(name)), selectedViews)}>{selectedViews.length ? text.createObjects : text.create}</button>
+        {comparing ? <button disabled={!selected.length} onClick={() => compareViews(selected)}>{text.compareViews}</button> :
+          <button disabled={!selected.length} onClick={() => create(selected.filter(name => !views.has(name)), selectedViews)}>{selectedViews.length ? text.createObjects : text.create}</button>}
         <span>{text.selectedForCreation(selected.length, limit)}</span>
       </div>
     </fieldset>

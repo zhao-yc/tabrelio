@@ -5,7 +5,7 @@ export const mysqlDataTransferProfileLimits = { count: 32, name: 80, bytes: 2 * 
 const name = z.string().trim().min(1).max(mysqlDataTransferProfileLimits.name).refine(value => !/\p{Cc}/u.test(value));
 const revision = z.uuid();
 const selection = z.object({ name, revision }).strict();
-const profile = z.object({ name, configuration: mysqlDataTransferConfigurationSchema }).strict();
+const profile = z.object({ name, configuration: mysqlDataTransferConfigurationSchema.refine(item => item.content !== 'syncViews') }).strict();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const stored = profile.extend({ revision, bindings: z.tuple([digest, digest]) });
 

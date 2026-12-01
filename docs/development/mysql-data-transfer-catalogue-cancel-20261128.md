@@ -16,7 +16,7 @@ macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张�
 
 支持使用 `utf8mb4` 创建、可读取完整定义且依赖位于同一源库的普通视图。批次外依赖需要在目标库已有同名、同类型及列目录匹配的对象。预览后会复核来源定义、依赖和目标占名。创建后回读查询正文、列目录、算法、安全模式和检查选项。新视图的定义者是目标连接账号，预览会显示这一点。[MySQL CREATE VIEW](https://dev.mysql.com/doc/refman/8.4/en/create-view.html) · [MariaDB CREATE VIEW](https://mariadb.com/docs/server/server-usage/views/create-view)
 
-在结构比较的目录差异里也可以选中目标库缺少的视图，使用同一流程补建结构。已有同名视图仍可在视图设计器中独立编辑。
+在结构比较的目录差异里也可以选中目标库缺少的视图，使用同一流程补建结构。两侧已有同名视图时可[比较并同步定义](schema-compare-connected-preview.md#比较与同步已有视图)。
 
 macOS 源码 Electron 使用 MySQL 8.4 和 MariaDB 11.4 验证跨库传输基表及两级视图、目标改名、同名抢占、已有依赖变动、视图定义者和 `CHECK OPTION` 执行。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包尚待验收。
 

@@ -14,9 +14,11 @@ const nameToken = (token: ReturnType<typeof tableDefinitionTokens>[number] | und
 const collationName = /^utf8mb4_[A-Za-z0-9_]{1,240}$/;
 type ViewColumn = { name: string; type: string; collation: string | null; nullable: string };
 type Relation = { kind: 'BASE TABLE' | 'VIEW'; columns: ViewColumn[] };
-type ViewHeader = ReturnType<typeof mysqlCanonicalViewHeader>;
-interface ViewDefinition { name: string; body: string; header: ViewHeader; collation: string; definer: string; columns: ViewColumn[]; }
-interface ViewPlan extends ViewDefinition { sourceName: string; sql: string; }
+type CanonicalHeader = ReturnType<typeof mysqlCanonicalViewHeader>;
+type ViewHeader = Omit<CanonicalHeader, 'account'>;
+interface ViewDefinition { name: string; body: string; header: ViewHeader; collation: string; definer: string;
+  account: NonNullable<CanonicalHeader['account']>; columns: ViewColumn[]; }
+interface ViewPlan extends ViewDefinition { sourceName: string; sql: string; before?: ViewDefinition; currentSql?: string; same?: true; blocked?: string; }
 export interface TransferViewSource { definitions: ViewDefinition[]; dependencies: [string, Relation][]; }
 
 const query = <T>(context: StructureTaskContext, sql: string, values: string[]) => completionQuery<T[]>(context.managed, context, sql, values);
@@ -49,11 +51,12 @@ async function readView(context: StructureTaskContext, database: string, name: s
   if (rows.length !== 1 || rows[0].View !== name || typeof raw !== 'string' || rows[0].character_set_client !== fact.charset ||
       rows[0].collation_connection !== fact.collation)
     throw Error('视图「' + name + '」的 SHOW 定义与目录不一致');
-  const header = mysqlCanonicalViewHeader(raw, database, name, definitionContext.mode.ansiQuotes);
-  if (header.security !== fact.security || header.check !== fact.checkOption) throw Error('视图「' + name + '」的安全或检查选项无法核对');
+  const { account, ...header } = mysqlCanonicalViewHeader(raw, database, name, definitionContext.mode.ansiQuotes);
+  if (!account || account.user + '@' + account.host !== fact.definer || header.security !== fact.security || header.check !== fact.checkOption)
+    throw Error('视图「' + name + '」的定义者、安全或检查选项无法核对');
   const relation = await readRelation(context, database, name);
   if (relation.kind !== 'VIEW') throw Error('视图「' + name + '」已变化');
-  const result = { name, body: fact.body.trim(), header, collation: fact.collation, definer: fact.definer, columns: relation.columns };
+  const result = { name, body: fact.body.trim(), header, collation: fact.collation, definer: fact.definer, account, columns: relation.columns };
   const shown = tableRenameShowViewBody(raw, { database, table: name }, definitionContext);
   if (shown !== result.body && viewSignature({ ...result, body: shown }, database, definitionContext) !== viewSignature(result, database, definitionContext))
     throw Error('视图「' + name + '」的 SHOW 正文与目录不一致');
@@ -146,9 +149,23 @@ function viewSignature(view: ViewDefinition, database: string, context: TableDef
   return JSON.stringify(tableDefinitionTokens(canonical, { ...context, mode }).map(token => [token.kind, token.value]));
 }
 
+function sameView(left: ViewDefinition, right: ViewDefinition, database: string, context: TableDefinitionContext): boolean {
+  return JSON.stringify([left.header, left.columns, left.collation, left.definer]) === JSON.stringify([right.header, right.columns, right.collation, right.definer]) &&
+    viewSignature(left, database, context) === viewSignature(right, database, context);
+}
+
+function transferViewSql(database: string, view: ViewDefinition, alter: boolean): string {
+  const { algorithm, security, check, aliases } = view.header;
+  const columns = aliases.length ? ' (' + aliases.map(identifier).join(', ') + ')' : '';
+  // 同步现有对象时显式保留目标定义者，避免 ALTER 默认使用当前连接账号。
+  const definer = alter ? ' DEFINER=' + identifier(view.account.user) + '@' + identifier(view.account.host) : '';
+  return (alter ? 'ALTER' : 'CREATE') + ' ALGORITHM=' + algorithm + definer + ' SQL SECURITY ' + security + ' VIEW ' +
+    qualified(database, view.name) + columns + ' AS\n' + view.body + (check === 'NONE' ? '' : '\nWITH ' + check + ' CHECK OPTION');
+}
+
 /** 所有已存在依赖在任何 DDL 前核对；本批依赖先建表，再按视图引用拓扑顺序创建。 */
 export async function planTransferViews(context: StructureTaskContext, sourceDb: string, target: MysqlDataTransferEndpoint,
-  source: TransferViewSource, names: ReadonlyMap<string, string>): Promise<ViewPlan[]> {
+  source: TransferViewSource, names: ReadonlyMap<string, string>, synchronize = false): Promise<ViewPlan[]> {
   if (!source.definitions.length) return [];
   const viewContext = await readViewContext(context);
   const { rows: accounts } = await structureTaskQuery<{ charset: string; collation: string; account: string }[]>(context,
@@ -172,19 +189,21 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
     if (!ready.length) throw Error('所选视图存在无法排序的循环依赖');
     for (const { view, body } of ready) {
       const name = names.get(view.name)!;
-      const { algorithm, security, check, aliases } = view.header;
-      const columns = aliases.length ? ' (' + aliases.map(identifier).join(', ') + ')' : '';
-      const ddl = 'CREATE ALGORITHM=' + algorithm + ' SQL SECURITY ' + security + ' VIEW ' + qualified(target.database, name) + columns + ' AS\n' + body +
-        (check === 'NONE' ? '' : '\nWITH ' + check + ' CHECK OPTION');
-      result.push({ ...view, name, body, sourceName: view.name, definer: account.account, sql: ddl });
+      const before = synchronize ? await readView(context, target.database, name, viewContext) : undefined;
+      const expected = { ...view, name, body, definer: before?.definer ?? account.account, account: before?.account ?? view.account };
+      const keepsOutput = !before || JSON.stringify(expected.columns.slice(0, before.columns.length)) === JSON.stringify(before.columns);
+      const comparison = before ? { before, currentSql: transferViewSql(target.database, before, true),
+        ...(keepsOutput ? sameView(before, expected, target.database, viewContext) ? { same: true as const } : {} :
+          { blocked: '所选变更会删除、调整或改型已有输出列，可能使依赖对象失效。' }) } : {};
+      result.push({ ...expected, ...comparison, sourceName: view.name, sql: transferViewSql(target.database, expected, synchronize) });
       pending.delete(view.name);
     }
   }
   return result;
 }
 
-/** 服务器原生 CREATE 拒绝并发占用。回读正文、选项和列目录，定义者取目标执行账号。 */
-export async function createTransferView(context: StructureTaskContext, target: MysqlDataTransferEndpoint, view: ViewPlan,
+/** 使用原生 CREATE 或 ALTER。ALTER 不能在显式表锁内执行，故在发送前立即复核既有定义。 */
+export async function writeTransferView(context: StructureTaskContext, target: MysqlDataTransferEndpoint, view: ViewPlan,
   submitting: () => void, returned: () => void): Promise<void> {
   const { rows: settings } = await structureTaskQuery<{ mode: string; collation: string; charset: string }[]>(context,
     'SELECT @@SESSION.sql_mode AS mode, @@SESSION.collation_connection AS collation, @@SESSION.character_set_client AS charset');
@@ -194,12 +213,14 @@ export async function createTransferView(context: StructureTaskContext, target: 
   const canonicalMode = before.mode.split(',').filter(value => value !== 'NO_BACKSLASH_ESCAPES').join(',');
   try {
     await structureTaskQuery(context, "SET SESSION sql_mode = '" + canonicalMode + "', SESSION collation_connection = '" + view.collation + "'");
+    const definition = await readViewContext(context);
+    if (view.before && JSON.stringify(view.before) !== JSON.stringify(await readView(context, target.database, view.name, definition)))
+      throw Error('目标视图「' + view.name + '」已变化，请重新比较');
     const { rows } = await structureTaskQuery<ResultSetHeader>(context, view.sql, submitting);
     returned();
-    if (rows.warningStatus !== 0) throw Error('目标创建视图返回警告');
-    const definition = await readViewContext(context), actual = await readView(context, target.database, view.name, definition);
-    if (JSON.stringify([actual.header, actual.columns, actual.collation, actual.definer]) !== JSON.stringify([view.header, view.columns, view.collation, view.definer]) ||
-        viewSignature(actual, target.database, definition) !== viewSignature(view, target.database, definition)) throw Error('目标视图回读与预览不一致');
+    if (rows.warningStatus !== 0) throw Error('目标视图 DDL 返回警告');
+    const actual = await readView(context, target.database, view.name, definition);
+    if (!sameView(actual, view, target.database, definition)) throw Error('目标视图回读与预览不一致');
   } finally {
     await structureTaskQuery(context, "SET SESSION sql_mode = '" + before.mode + "', SESSION collation_connection = '" + before.collation + "'");
   }

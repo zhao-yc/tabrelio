@@ -22,6 +22,7 @@ export const schemaCompareBatchZh = {
   catalogueScope: '按当前账号可见的目录核对名称。支持补建 InnoDB 表和视图。种类不同或仅大小写不同的对象视为名称冲突。',
   create: '补建所选目标表', createTitle: '补建目标表', noDifferences: '当前筛选下没有目录差异。',
   createObjects: '补建所选表和视图', createObjectsTitle: '补建目标表和视图', view: '视图',
+  commonViews: (count: number) => `两侧同名视图（${count}）`, compareViews: '比较所选视图', viewComparisonTitle: '视图结构比较与同步',
   cannotCreateName: '名称不支持结构传输',
   selectedForCreation: (count: number, max: number) => `已选 ${count} / ${max} 个对象`,
   page: (current: number, total: number) => `第 ${current} / ${total} 页`, previous: '上一页', next: '下一页',

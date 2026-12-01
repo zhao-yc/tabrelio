@@ -79,7 +79,9 @@ function mysqlViewParts(source: string, database: string, view: string, quotes: 
     return value;
   };
   const expectAccount = () => {
-    if (!['string', 'word', 'identifier', 'number'].includes(tokens[at++]?.kind ?? '')) throw Error(invalidDraft);
+    const token = tokens[at++];
+    if (!token || !['string', 'word', 'identifier', 'number'].includes(token.kind)) throw Error(invalidDraft);
+    return token;
   };
   const verb = word(tokens[at++]);
   if (verb !== 'CREATE' && verb !== 'ALTER') throw Error(invalidDraft);
@@ -91,11 +93,12 @@ function mysqlViewParts(source: string, database: string, view: string, quotes: 
     algorithm = tokens[at++];
     if (!mysqlViewAttributeOptions.algorithm.some(value => value === word(algorithm))) throw Error(invalidDraft);
   }
+  let definer: { user: string; host: string } | undefined;
   if (word(tokens[at]) === 'DEFINER') {
     at++; expectSymbol('=');
     const implicitAccount = ['CURRENT_USER', 'CURRENT_ROLE'].includes(word(tokens[at]));
-    expectAccount();
-    if (symbol(tokens[at], '@')) { at++; expectAccount(); }
+    const user = expectAccount();
+    if (symbol(tokens[at], '@')) { at++; definer = { user: user.value, host: expectAccount().value }; }
     else if (implicitAccount && symbol(tokens[at], '(')) { at++; expectSymbol(')'); }
   }
   let security: CompletionToken | undefined;
@@ -131,7 +134,7 @@ function mysqlViewParts(source: string, database: string, view: string, quotes: 
   if (!tokens[at]) throw Error(invalidDraft);
   const option = checkOption(tokens);
   const checkTokens = option ? tokens.slice(tokens.lastIndexOf(option)) : [];
-  return { statement, aliases, aliasTokens, aliasList, headerEnd: tokens[at - 1].end, bodyTokens: tokens.slice(at), option,
+  return { statement, aliases, aliasTokens, aliasList, definer, headerEnd: tokens[at - 1].end, bodyTokens: tokens.slice(at), option,
     targetToken, viewKeyword, algorithm, algorithmAt: tokens[algorithmAt].start, security, securityAt: tokens[securityAt].start, checkTokens };
 }
 
@@ -152,7 +155,7 @@ export function mysqlViewDraftAttributes(source: string, database: string, view:
 /** 原生 SHOW 定义按已知引号模式解析，给结构迁移保留列清单和视图选项。 */
 export function mysqlCanonicalViewHeader(source: string, database: string, view: string, ansiQuotes: boolean) {
   const parts = mysqlViewParts(source, database, view, ansiQuotes, false);
-  return { ...viewAttributes(parts), aliases: parts.aliases };
+  return { ...viewAttributes(parts), aliases: parts.aliases, account: parts.definer };
 }
 
 /** 只改动所选属性的关键字，定义者、列清单、查询正文和原注释继续沿用。 */

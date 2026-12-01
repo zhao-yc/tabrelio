@@ -12,8 +12,8 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
-test('跨库传输表及依赖视图，并从结构目录补建所选视图', async ({}, info) => {
-  test.setTimeout(100000);
+test('跨库传输表与视图，从结构目录补建和同步已有视图', async ({}, info) => {
+  test.setTimeout(115000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
@@ -35,6 +35,11 @@ test('跨库传输表及依赖视图，并从结构目录补建所选视图', as
     for (const connection of [source, target]) await connection.query('CREATE TABLE compatible ' + base);
     await target.query("INSERT INTO compatible VALUES (1,'目标原有记录')");
     await source.query('CREATE VIEW only_structure AS SELECT id, label FROM compatible');
+    await source.query('CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW shared_feed AS SELECT id,label,CHAR_LENGTH(label) AS label_length FROM compatible WHERE id = 1');
+    await target.query('CREATE VIEW shared_feed AS SELECT id,label FROM compatible WHERE id = 2');
+    for (const connection of [source, target]) await connection.query('CREATE VIEW consumer AS SELECT id,label FROM shared_feed');
+    await source.query('CREATE VIEW incompatible AS SELECT id FROM compatible');
+    await target.query('CREATE VIEW incompatible AS SELECT id,label FROM compatible');
 
     const profile = (port: number, database: string, name: string): NetworkConnectionProfile => ({ id: '', dialect, name, group: '', color: '#123456',
       host: '127.0.0.1', port, database, user: sourceDb, password, rememberPassword: false });
@@ -115,6 +120,54 @@ test('跨库传输表及依赖视图，并从结构目录补建所选视图', as
     await apply(creation);
     await expect(creation.getByRole('status')).toContainText(transfer.completed);
     expect((await target.query('SELECT id,label FROM only_structure'))[0]).toEqual([{ id: 1, label: '目标原有记录' }]);
+    await creation.getByRole('button', { name: batchText.back, exact: true }).click();
+
+    const openViewComparison = async (names: string[]) => {
+      const category = differences.getByLabel(batchText.catalogueCategory);
+      await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+      if (!await category.isVisible()) await differences.locator('summary').click();
+      await category.selectOption('commonViews');
+      for (const name of names) await differences.getByRole('checkbox', { name: name + ' · 视图', exact: true }).check();
+      await differences.getByRole('button', { name: batchText.compareViews, exact: true }).click();
+      return page.getByRole('dialog', { name: batchText.viewComparisonTitle, exact: true });
+    };
+    const actualDefiner = async () => (await target!.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='shared_feed'"))[0];
+    const originalDefiner = await actualDefiner();
+    const blocked = await openViewComparison(['incompatible']);
+    await blocked.getByRole('button', { name: transfer.compareViews, exact: true }).click();
+    await blocked.getByText('incompatible · ' + transfer.blockedView, { exact: true }).click();
+    await expect(blocked.getByText(/会删除、调整或改型已有输出列/)).toBeVisible();
+    await expect(blocked.getByRole('button', { name: transfer.applyViews, exact: true })).toBeDisabled();
+    expect((await target.query('SELECT id,label FROM incompatible'))[0]).toEqual([{ id: 1, label: '目标原有记录' }]);
+    await blocked.getByRole('button', { name: batchText.back, exact: true }).click();
+
+    const sync = await openViewComparison(['consumer', 'shared_feed']);
+    const readySync = async () => {
+      await sync.getByRole('button', { name: transfer.compareViews, exact: true }).click();
+      await expect(sync.getByText('consumer · ' + transfer.sameView, { exact: true })).toBeVisible();
+      await sync.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+      await sync.getByRole('checkbox', { name: transfer.viewSyncAcknowledge, exact: true }).check();
+    };
+    const syncButton = sync.getByRole('button', { name: transfer.applyViews, exact: true });
+    await readySync();
+    await sync.getByText('shared_feed · ' + transfer.changedView, { exact: true }).click();
+    const comparisonSql = await sync.getByRole('region', { name: transfer.comparedViews }).locator('pre:visible').allTextContents();
+    expect(comparisonSql).toHaveLength(2);
+    expect(comparisonSql[1]).toMatch(/^ALTER ALGORITHM=MERGE DEFINER=.*SQL SECURITY INVOKER VIEW/s);
+    expect(comparisonSql[1]).toContain('label_length');
+    await target.query('ALTER VIEW shared_feed AS SELECT id,label FROM compatible WHERE id = 3');
+    await syncButton.click();
+    await expect(sync.getByRole('alert')).toContainText('目标视图计划已变化');
+    expect((await target.query('SELECT id,label FROM shared_feed'))[0]).toEqual([]);
+    await readySync();
+    await syncButton.click();
+    await expect(sync.getByRole('status')).toContainText(transfer.viewsUpdated);
+    expect(await actualDefiner()).toEqual(originalDefiner);
+    expect((await target.query('SELECT id,label,label_length FROM shared_feed'))[0]).toEqual([{ id: 1, label: '目标原有记录', label_length: 6 }]);
+    expect((await target.query('SELECT * FROM consumer'))[0]).toEqual([{ id: 1, label: '目标原有记录' }]);
+    await sync.getByRole('button', { name: transfer.compareViews, exact: true }).click();
+    await expect(sync.getByText('shared_feed · ' + transfer.sameView, { exact: true })).toBeVisible();
+    await expect(syncButton).toBeDisabled();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

@@ -196,13 +196,15 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   /** 复用传输的严格输入门槛。实际同名检查和建表依据仍由原引擎生成。 */
-  function createMissingTables(tables: string[], views: string[]) {
+  function openObjectTransfer(tables: string[], views: string[], synchronizeViews = false) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
-      source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}), content: 'schema', taskId: crypto.randomUUID(),
+      source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}),
+      content: synchronizeViews ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
     });
     if (!parsed.success) { setError(mysqlDataTransferZh.invalid); return; }
-    setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views });
+    setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views,
+      ...(synchronizeViews ? { synchronizeViews: true as const } : {}) });
   }
 
   function updateStages(items: SchemaCompareStagedPlan[]) {
@@ -300,7 +302,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       <ErrorBox message={error}/>
       {catalogue && <>
         <p>{text.directories(sourceNames.length, targetNames.length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
-        {services.objectCatalogue && <SchemaCompareCatalogueDifferences catalogue={catalogue} pairs={pairs} disabled={busy} create={createMissingTables}/>}
+        {services.objectCatalogue && <SchemaCompareCatalogueDifferences catalogue={catalogue} pairs={pairs} disabled={busy}
+          create={openObjectTransfer} compareViews={views => openObjectTransfer([], views, true)}/>}
         <fieldset className="schema-compare-pair-form" disabled={busy}>
           <Field label={text.filter}><input type="search" aria-label={text.filter} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); setNotice(''); }}/></Field>
           <button type="button" onClick={() => append(suggestComparePairs(sources, targets, false, sameScope))}>{text.pairSame}</button>

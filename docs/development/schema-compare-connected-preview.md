@@ -40,6 +40,16 @@ MySQL 8.4 和 MariaDB 11.4 的双实例引擎进一步验证了子表先暂存�
 
 macOS arm64 源码 Electron 双实例验收覆盖 MySQL 和 MariaDB。既有同名视图进入冲突列表，预览后创建的同名视图阻止整个补建批次。刷新目录后再次预览，已确认的目标表结构正常创建，源表记录未复制，重新读目录可看到该差异消失。Windows 和安装包待验。
 
+### 比较与同步已有视图
+
+在目录差异选择「两侧同名视图」，勾选视图后点「比较所选视图」。比较页显示目标当前定义及采用来源视图后的目标定义。两侧库名会先统一到目标库，避免库名本身产生虚假差异。定义相同的视图只显示比较结果。
+
+同步使用 `ALTER VIEW`，保留目标已有定义者。支持同步查询、算法、安全模式、检查选项和在现有输出末尾新增字段。依赖对象必须可核对，原有输出列名、顺序、类型及编码必须保留。影响原有输出列时保留两份定义供查看，当前批次无法确认。[MySQL ALTER VIEW](https://dev.mysql.com/doc/refman/8.4/en/alter-view.html) · [MariaDB ALTER VIEW](https://mariadb.com/docs/server/server-usage/views/alter-view)
+
+输入目标库名后，应用在发送前复核来源、目标和依赖。多项变更依次独立提交，依赖的视图优先执行；有失败或回读未确认时停止后续视图。两种引擎均拒绝在显式表锁内执行 `ALTER VIEW`，所以最后一次复核与服务器获取 DDL 元数据锁之间存在外部变更窗口。同步期间应避免从其他会话变更这些目标视图。
+
+macOS 源码 Electron 在 MySQL 8.4 和 MariaDB 11.4 验证了已有定义变化拦截、删除原列拦截、源目标库名重定位、目标定义者保留，以及增加输出列后下游视图仍可查询。同步后再次比较可确认结构相同。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包待验收。
+
 ## 任务与资源边界
 
 - 正式公开命令为 `schema.compare`、`schema.comparePreview`、`schema.compareRelease`、`schema.compareApply`、`schema.compareBatchPlan` 和 `schema.compareBatchApply`；取消复用 `query.cancel`。共享严格校验拒绝客户端凭据、SQL、配置修订和未知字段。

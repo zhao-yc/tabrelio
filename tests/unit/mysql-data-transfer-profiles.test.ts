@@ -64,6 +64,15 @@ it('重名与写盘失败均保留旧版本，同一修订可重试', () => {
   expect(next.revision).not.toBe(selected.revision);
 });
 
+it('已有视图同步只接受同名视图的预览，不能和建表或保存方案混用', () => {
+  const comparison = { ...configuration, tables: [], views: ['visible_orders'], content: 'syncViews' as const };
+  const preview = { ...comparison, taskId: '视图比较任务' };
+  expect(validateCommand('mysql.dataTransfer.preview', preview)).toEqual(preview);
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...preview, tables: ['orders'] })).toThrow();
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...preview, tableNames: [{ source: 'visible_orders', target: 'other' }] })).toThrow();
+  expect(() => store.mutateMysqlDataTransferProfiles({ kind: 'add', profile: { name: '已有视图', configuration: comparison } })).toThrow();
+});
+
 it('IPC 拒绝凭据、运行状态、同端配置和重复表名，存储拒绝跨系列', () => {
   expect(() => validateCommand('mysqlDataTransferProfiles.list', { filter: '不存在的选项' })).toThrow();
   for (const invalid of [
