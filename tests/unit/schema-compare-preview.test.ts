@@ -5,6 +5,7 @@ import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection
 import { validateCommand } from '../../src/shared/validation';
 import { comparisonSnapshot as snapshot } from './schema-compare-fixtures';
 import { assertTableCheckExpression } from '../../src/engine/tableCheckDefinition';
+import { schemaCompareRowFormat } from '../../src/shared/schemaCompare';
 
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
@@ -101,6 +102,19 @@ describe('结构比较的保守 SQL 审查稿', () => {
     target.source += " ROW_FORMAT=COMPACT COMMENT='需清空'";
     const result = preview(source, target, ['COMMENT']);
     expect(result.statements.map(statement => statement.sql)).toEqual(["ALTER TABLE `db`.`target` COMMENT = '';"]);
+  });
+  it('按实际行格式同步省略的默认值，并清除目标的压缩块设置', () => {
+    const source = snapshot('`id` int', 'source'), target = snapshot('`id` int', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    source.rowStorage = { format: 'DYNAMIC', blockSize: 0, pageSize: 16384, filePerTable: true };
+    target.rowStorage = { format: 'COMPRESSED', blockSize: 4, pageSize: 16384, filePerTable: true };
+    target.source += " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 COMMENT='ROW_FORMAT=COMPACT'";
+    const result = preview(source, target, [schemaCompareRowFormat]);
+    expect(result.blocked).toEqual([]);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` ROW_FORMAT = DYNAMIC, KEY_BLOCK_SIZE = 0,\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+    source.rowStorage.filePerTable = false;
+    expect(preview(target, source, [schemaCompareRowFormat]).blocked[0].reasons.join('')).toContain('独立表空间');
   });
   it('表注释含引擎选项时不能转换成普通备注', () => {
     const source = snapshot('`id` int', 'source'), target = snapshot('`id` int', 'target');

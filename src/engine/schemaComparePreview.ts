@@ -1,13 +1,12 @@
-import { schemaCompareDefaultEncoding, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
+import { schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
 import { assertTableStructureExportable, columnRestateAccess, type ColumnTypePatch } from '../shared/tableColumnPatches';
 import { editableColumnType } from './tableColumnDefinition';
 import { structureDocumentOf } from './structureDefinition';
-import { readTableIndexDefinition } from './tableIndexDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { identifier, qualified, SqlScriptScanner } from './sql';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
-import { schemaCompareFinalIndexes } from './schemaCompareIndexes';
+import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
 import { planTableComment, readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { tableCheckLimits } from '../shared/tableChecks';
@@ -17,6 +16,9 @@ import { isSchemaColumnDrop, schemaColumnDropBlocks } from './schemaCompareColum
 import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalSql, schemaForeignKeyTemporaryName } from './schemaCompareForeignKeys';
 import { isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
 import { planSchemaColumnCollation, schemaColumnCollationIndexBlocks } from './schemaCompareColumnCollation';
+import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
+
+const tableOptions = ['COMMENT', schemaCompareDefaultEncoding, schemaCompareRowFormat];
 
 export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean, columnCollation = false): boolean {
   return row.changedProperties.every(property => ['nullable', 'default', 'comment', 'position'].includes(property) ||
@@ -39,7 +41,7 @@ function increasesColumnCapacity(before: ColumnTypePatch | undefined, after: Col
 
 export function schemaCompareNeedsCheckedCopy(statement: SchemaComparePreview['statements'][number]): boolean {
   return !!(statement.nullability || statement.increasesCapacity || statement.movesColumn || statement.indexChange ||
-    statement.checkChange || statement.generatedColumn || statement.columnCollation || isSchemaColumnDrop(statement));
+    statement.checkChange || statement.generatedColumn || statement.columnCollation || isSchemaColumnDrop(statement) || isSchemaRowFormat(statement));
 }
 
 /** 需要复制的变更合并在第一条 ALTER，SHARED 在服务器校验现有记录时阻止并发写入。 */
@@ -50,7 +52,7 @@ export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, stat
   const mysql = target.context.dialect === 'mysql';
   if (mixedForeignKeys && !(mysql ? /^8\.4\./ : /^11\.4\./).test(target.serverVersion)) return;
   if (checkedCopy && !(mysql ? /^8\.[04]\./ : /^(?:10\.11|11\.4)\./).test(target.serverVersion)) return;
-  if (statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding) &&
+  if (!checkedCopy && statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding) &&
       statements.every(statement => statement.category === 'tableOptions')) return ['ALGORITHM=INPLACE', 'LOCK=NONE'];
   return mixedForeignKeys || checkedCopy ? ['ALGORITHM=COPY', 'LOCK=SHARED'] : [];
 }
@@ -58,7 +60,7 @@ export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, stat
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
 export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, report: SchemaCompareResult, selections: SchemaComparePreviewInput['selections']): SchemaComparePreview {
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
-  const sourceIndexes = readTableIndexDefinition(sourceDoc), targetIndexes = readTableIndexDefinition(targetDoc);
+  const sourceIndexes = readSchemaCompareIndexes(sourceDoc), targetIndexes = readSchemaCompareIndexes(targetDoc);
   const sourceKeys = readTableForeignKeyDefinition(sourceDoc, source.target.database, source.serverVersion);
   const targetKeys = readTableForeignKeyDefinition(targetDoc, target.target.database, target.serverVersion);
   const statements: SchemaComparePreview['statements'] = [], blocked: SchemaComparePreview['blocked'] = [];
@@ -70,18 +72,23 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const sourceOptions = ordinaryComments ? tableTailWithoutComment(sourceDoc.tail.raw, sourceComment) : sourceDoc.tail.raw;
   const targetOptions = ordinaryComments ? tableTailWithoutComment(targetDoc.tail.raw, targetComment) : targetDoc.tail.raw;
   const syncEncoding = selections.some(item => item.category === 'tableOptions' && item.name === schemaCompareDefaultEncoding);
+  const syncStorage = selections.some(isSchemaRowFormat);
   const sourceEncoding = syncEncoding ? schemaTableDefaultEncoding(sourceOptions, source) : undefined;
   const targetEncoding = syncEncoding ? schemaTableDefaultEncoding(targetOptions, target) : undefined;
-  const sourceTail = schemaTableOptionsSignature(sourceEncoding?.withoutEncoding ?? sourceOptions, source.context);
-  const targetTail = schemaTableOptionsSignature(targetEncoding?.withoutEncoding ?? targetOptions, target.context);
-  const onlyTableOptions = selections.every(item => item.category === 'tableOptions' && ['COMMENT', schemaCompareDefaultEncoding].includes(item.name));
+  const alignStorage = syncStorage || source.rowStorage && target.rowStorage && sameSchemaRowStorage(source.rowStorage, target.rowStorage);
+  const sourceTailSql = sourceEncoding?.withoutEncoding ?? sourceOptions, targetTailSql = targetEncoding?.withoutEncoding ?? targetOptions;
+  const sourceStorage = alignStorage ? schemaRowStorageOptions(sourceTailSql, source) : undefined;
+  const targetStorage = alignStorage ? schemaRowStorageOptions(targetTailSql, target) : undefined;
+  const sourceTail = schemaTableOptionsSignature(sourceStorage?.withoutStorage ?? sourceTailSql, source.context);
+  const targetTail = schemaTableOptionsSignature(targetStorage?.withoutStorage ?? targetTailSql, target.context);
+  const onlyTableOptions = selections.every(item => item.category === 'tableOptions' && tableOptions.includes(item.name));
   const selected = selections.map(selection => {
     const row = report.rows.find(item => item.category === selection.category && item.name === selection.name);
     if (!row || row.status === 'same') throw new Error('所选差异不存在或已相同，请重新比较');
     return row;
   });
   const independentCollations = selected.every(row => row.category === 'columns' && row.status === 'changed' &&
-    row.changedProperties.includes('collation') || row.category === 'tableOptions' && ['COMMENT', schemaCompareDefaultEncoding].includes(row.name));
+    row.changedProperties.includes('collation') || row.category === 'tableOptions' && tableOptions.includes(row.name));
   // 独立的表选项及显式列编码从已核对的来源片段生成，无须搬运原表默认设置。
   if (!onlyTableOptions && !independentCollations && sourceTail.signature !== targetTail.signature) global.push('其它表尾选项不同，不能从未覆盖属性推断可安全同步');
   if (sourceTail.unsupported || targetTail.unsupported) global.push('分区、版本表或可执行表选项需要专门核验，本轮不生成 SQL');
@@ -233,6 +240,12 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     } else if (row.category === 'tableOptions' && row.name === schemaCompareDefaultEncoding && sourceEncoding && targetEncoding) {
       reasons.push(...sourceEncoding.reasons, ...targetEncoding.reasons);
       if (row.status === 'changed') clause = sourceEncoding.clause;
+    } else if (isSchemaRowFormat(row) && sourceStorage && targetStorage) {
+      reasons.push(...sourceStorage.reasons, ...targetStorage.reasons);
+      if (row.status === 'changed' && !reasons.length) {
+        try { clause = schemaRowStoragePlan(source, target); }
+        catch (error) { reasons.push(error instanceof Error ? error.message : '无法确认目标支持的行格式'); }
+      }
     } else reasons.push('未分类约束不生成 SQL');
     if (!clause && reasons.length === 0) reasons.push('该差异暂不支持 SQL 生成');
     if (reasons.length) {
@@ -284,7 +297,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     for (const row of selected) if (!withheld.has(comparisonRowKey(row))) blocked.push({ category: row.category, name: row.name, reasons: ['本批所选差异含冲突或不支持项，已一并阻止；未生成任何删除或新增 SQL，请处理映射后重新预览'] });
     statements.length = 0;
   }
-  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释和表默认编码。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (statements.some(statement => statement.checkChange)) warnings.push('生效的 CHECK 由服务器核对存量数据，违反约束会拒绝整条 ALTER。MariaDB 执行会话须开启 check_constraint_checks。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) warnings.push('表注释执行前按目标字符编码和长度复核，完成后从目标目录精确回读。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding))
@@ -297,6 +310,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (statements.some(item => item.indexChange)) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
   if (statements.some(item => item.generatedColumn)) warnings.push('新增或修改生成列时，目标按自身记录重算列值和相关索引。公式变化也会影响下游生成列。');
   if (statements.some(item => item.columnCollation)) warnings.push('字段排序规则会改变文本比较。服务器按新规则检查存量唯一键及 CHECK，并重算依赖的生成列。');
+  if (statements.some(isSchemaRowFormat)) warnings.push('同步行格式会重建目标表。应用按新格式检查最终索引，执行会话启用 InnoDB 严格模式，完成后回读有效格式及压缩块大小。');
   if (statements.some(isSchemaColumnDrop)) warnings.push('删除所选目标字段会永久删除其数据。应用内执行会锁定目标表并复核外键和触发器；请同时核对视图、存储程序等表外引用。');
   if (statements.some(schemaCompareNeedsCheckedCopy)) warnings.push('本批变更需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');
   if (statements.some(statement => statement.increasesCapacity)) warnings.push('字段扩容前须核对索引键长度和外键兼容性。直接执行审查稿前请先核对目标实例的实际限制。');

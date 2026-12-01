@@ -203,6 +203,16 @@ macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了只同步字段�
 
 macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了字符集切换、同字符集下切换排序规则、预览后目标变化时拒绝执行，以及字段、备注与默认编码同条提交。独立连接核对原文本和二进制字节、原列编码、未选表选项及后续新增字段继承情况。用例见 `schema-compare-default-encoding-native.spec.ts`。Windows 和安装包尚待验收。
 
+## 同步 InnoDB 行格式
+
+在「表选项」勾选 `ROW_FORMAT`，可同步 `DYNAMIC`、`COMPACT`、`REDUNDANT` 与 `COMPRESSED` 的实际行格式。比较读取表目录中的有效格式，压缩表还从 InnoDB 原生目录读取实际块大小。压缩目标需具备可用的独立表空间和兼容的页大小。取消压缩时同时清除旧的压缩块设置。[MySQL 压缩表](https://dev.mysql.com/doc/refman/8.4/en/innodb-compression-usage.html) · [MariaDB 压缩行格式](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-row-formats/innodb-compressed-row-format)
+
+可单独执行，也可与受支持的列、索引及表默认编码合并。应用锁定目标并核对最终索引，在严格模式下执行一条复制 ALTER。目标索引超出新格式上限时停止发送。服务器发现目标记录无法放入新格式时会拒绝整条 ALTER。执行后回读实际行格式、压缩块和未选结构。[MySQL InnoDB 限制](https://dev.mysql.com/doc/refman/8.4/en/innodb-limits.html)
+
+InnoDB 有时会在重建后把原块大小显示为索引上的 `KEY_BLOCK_SIZE` 提示。比较依据表的实际压缩块，并继续核对索引键列、前缀、方法和其他属性。[MySQL 压缩选项](https://dev.mysql.com/doc/refman/8.4/en/innodb-compression-usage.html) · [MariaDB 建表选项](https://mariadb.com/docs/server/server-usage/tables/create-table)
+
+macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证四种行格式、隐含的实际格式、调整及清除压缩块、目标定义漂移、索引超限拦截、联合重建前缀索引和存量行过大拒绝。另核对了原文本、二进制值、编号 0、自增计数及未选备注。用例见 `schema-compare-row-format-native.spec.ts`。
+
 ## 同步表级 CHECK
 
 「检查约束」类别按准确名称列出表级 CHECK 的表达式和生效状态差异。可选中新增、重建或移除，也可与受支持的字段、索引等差异合并为同一条 ALTER。MySQL 可单独同步生效状态。列内检查和无法准确定位的约束保留原定义供查看。

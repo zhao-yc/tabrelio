@@ -58,6 +58,15 @@ describe('只读源到目标原定义比较', () => {
     expect(row(report, 'indexes', 'PRIMARY').status).toBe('changed');
     expect(row(report, 'indexes', 'ix').changedProperties).toEqual(expect.arrayContaining(['parts', 'comment']));
   });
+  it('InnoDB 索引显示的压缩块提示不掩盖实际索引选项', () => {
+    const source = snapshot("`id` int, KEY `ix` (`id`) COMMENT '原值'");
+    const target = snapshot("`id` int, KEY `ix` (`id`) KEY_BLOCK_SIZE=8 COMMENT '原值'");
+    expect(row(compareSchemaSnapshots(source, target), 'indexes', 'ix').status).toBe('same');
+    target.source = target.source.replace("COMMENT '原值'", "COMMENT '新值'");
+    expect(row(compareSchemaSnapshots(source, target), 'indexes', 'ix').changedProperties).toEqual(['comment']);
+    target.source = target.source.replace('KEY_BLOCK_SIZE=8', 'KEY_BLOCK_SIZE=8 INVISIBLE');
+    expect(row(compareSchemaSnapshots(source, target), 'indexes', 'ix').status).toBe('unknown');
+  });
   it('外键保留跨库父目标、有序字段映射、动作及原定义，父库不会自动映射', () => {
     const body = (parent: string, action: string) => `a int,b int,CONSTRAINT \`fk\` FOREIGN KEY (a,b) REFERENCES ${parent} (x,y) ON UPDATE CASCADE ON DELETE ${action}`;
     const report = compareSchemaSnapshots(snapshot(body('`db`.`parent`', 'RESTRICT')), snapshot(body('`other`.`parent`', 'SET NULL'), { database: 'other' }));

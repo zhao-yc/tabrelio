@@ -42,7 +42,7 @@ function readParts(tokens: TableDefinitionToken[], start: number, source: string
 }
 
 /** 提取已知索引语法；不完整理解的选项按整条只读，原范围保持精确。 */
-function readIndex(document: TableColumnDefinitionDocument, range: DefinitionRange): ParsedIndex | undefined {
+function readIndex(document: TableColumnDefinitionDocument, range: DefinitionRange, ignoreInnoDbBlockSize: boolean): ParsedIndex | undefined {
   const source = document.source;
   const tokens = tableDefinitionTokens(source.slice(range.start, range.end), document.context).map(token => ({ ...token, start: token.start + range.start, end: token.end + range.start }));
   let cursor = 0, constraintPrefix = false;
@@ -74,13 +74,23 @@ function readIndex(document: TableColumnDefinitionDocument, range: DefinitionRan
   if (word(tokens[cursor]) === 'USING') readMethod();
   if (!symbol(tokens[cursor], '(')) reasons.push('无法识别索引键部分边界');
   else { const read = readParts(tokens, cursor, source); result.parts = read.parts; cursor = read.end; }
-  let comment: string | undefined;
+  let comment: string | undefined, blockSize = false;
   while (cursor < tokens.length) {
     if (word(tokens[cursor]) === 'USING') { readMethod(); continue; }
     if (word(tokens[cursor]) === 'COMMENT' && tokens[cursor + 1]?.kind === 'string') {
       if (comment !== undefined) reasons.push('索引注释重复');
       const start = tokens[cursor++].start, value = tokens[cursor++]; comment = value.value;
       attributes.push({ kind: 'comment', range: { start, end: value.end }, rawSql: source.slice(start, value.end) }); continue;
+    }
+    if (ignoreInnoDbBlockSize && !blockSize && word(tokens[cursor]) === 'KEY_BLOCK_SIZE') {
+      const assigned = symbol(tokens[cursor + 1], '='), value = tokens[cursor + (assigned ? 2 : 1)];
+      if (value?.kind === 'number' && /^(?:0|1|2|4|8|16)$/.test(value.value)) {
+        const start = tokens[cursor].start, end = value.end;
+        attributes.push({ kind: 'ignored-block-size', range: { start, end }, rawSql: source.slice(start, end) });
+        cursor += assigned ? 3 : 2;
+        blockSize = true;
+        continue;
+      }
     }
     const start = tokens[cursor].start, end = tokens[tokens.length - 1].end;
     attributes.push({ kind: 'opaque', range: { start, end }, rawSql: source.slice(start, end) });
@@ -102,12 +112,12 @@ function readIndex(document: TableColumnDefinitionDocument, range: DefinitionRan
 }
 
 /** 复用已有表定义边界和词法上下文；列、外键、CHECK 和表尾完全不重建。 */
-export function readTableIndexDefinition(document: TableColumnDefinitionDocument): TableIndexDefinitionDocument {
+export function readTableIndexDefinition(document: TableColumnDefinitionDocument, { ignoreInnoDbBlockSize = false } = {}): TableIndexDefinitionDocument {
   const indexes: ParsedIndex[] = [], otherConstraintRanges: DefinitionRange[] = [];
   const names = new Set<string>();
   for (const item of document.items) {
     if (item.kind !== 'constraint') continue;
-    const index = readIndex(document, item.range);
+    const index = readIndex(document, item.range, ignoreInnoDbBlockSize);
     if (!index) { otherConstraintRanges.push(item.range); continue; }
     if (indexes.length >= tableIndexPatchLimits.indexes) throw new Error('表索引超过 256 项预算');
     const folded = index.name.toLowerCase();

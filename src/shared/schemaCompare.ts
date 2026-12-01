@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const schemaCompareDefaultEncoding = 'DEFAULT CHARACTER SET';
+export const schemaCompareRowFormat = 'ROW_FORMAT';
 
 /** 首阶段只接受两张明确配对的基本表，不由客户端传入凭据或 SQL。 */
 const name = z.string().min(1).max(64).refine(value => !value.includes('\0'), '名称不能包含 NUL');

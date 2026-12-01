@@ -3,8 +3,7 @@ import type { ParsedIndex } from '../shared/tableIndexPatches';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { structureDocumentOf } from './structureDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
-import { readTableIndexDefinition } from './tableIndexDefinition';
-import { schemaCompareFinalIndexes } from './schemaCompareIndexes';
+import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
 import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
 
 interface Entry {
@@ -22,9 +21,9 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
   const indices = new Map(entries.map(({ target }, i) => [relation(target.target.database, target.target.table), i]));
   const required = entries.map(() => new Set<number>());
   const dependencies: SchemaCompareBatchPlan['dependencies'] = [];
-  const targetIndexes = entries.map(({ target }) => readTableIndexDefinition(structureDocumentOf(target)).indexes);
+  const targetIndexes = entries.map(({ target }) => readSchemaCompareIndexes(structureDocumentOf(target)).indexes);
   const finalIndexes = entries.map(({ source, preview }, i) => schemaCompareFinalIndexes(targetIndexes[i],
-    readTableIndexDefinition(structureDocumentOf(source)).indexes, preview.statements));
+    readSchemaCompareIndexes(structureDocumentOf(source)).indexes, preview.statements));
 
   for (const [index, { source, target, preview }] of entries.entries()) {
     const additions = preview.statements.filter(addsSchemaForeignKey);

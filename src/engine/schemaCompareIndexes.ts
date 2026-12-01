@@ -1,5 +1,6 @@
 import type { SchemaComparePreview } from '../shared/schemaCompare';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
+import type { TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
@@ -7,6 +8,15 @@ import { readTableIndexDefinition } from './tableIndexDefinition';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { schemaGeneratedDependents, schemaGeneratedValueChanges } from './schemaCompareGenerated';
 import { schemaColumnCollationNames } from './schemaCompareColumnCollation';
+import { readTableDefaultEncodingTail } from './tableDefaultEncodingSql';
+
+/** COPY 可将旧压缩块显示为索引提示。只在顶层引擎明确为 InnoDB 时按物理表块大小比较。 */
+export function readSchemaCompareIndexes(document: TableColumnDefinitionDocument) {
+  const { tail, reasons } = readTableDefaultEncodingTail(document.tail.raw, document.context);
+  const ignoreInnoDbBlockSize = !reasons.length && tail.some((token, i) => token.kind === 'word' && token.value.toUpperCase() === 'ENGINE' &&
+    tail[i + 1]?.value === '=' && tail[i + 2]?.kind === 'word' && tail[i + 2].value.toUpperCase() === 'INNODB');
+  return readTableIndexDefinition(document, { ignoreInnoDbBlockSize });
+}
 
 export function schemaCompareFinalIndexes(target: readonly ParsedIndex[], source: readonly ParsedIndex[],
   statements: SchemaComparePreview['statements']): ParsedIndex[] {
@@ -48,8 +58,8 @@ export async function assertSchemaIndexAndColumnDependencies(context: StructureT
   }
   if (!changesIndex) return;
   const doc = structureDocumentOf(target);
-  const indexes = schemaCompareFinalIndexes(readTableIndexDefinition(doc).indexes,
-    readTableIndexDefinition(structureDocumentOf(source)).indexes, preview.statements);
+  const indexes = schemaCompareFinalIndexes(readSchemaCompareIndexes(doc).indexes,
+    readSchemaCompareIndexes(structureDocumentOf(source)).indexes, preview.statements);
   const selectedIndexes = new Set(preview.statements.filter(statement => statement.category === 'indexes').map(statement => statement.name));
   for (const column of doc.columns.filter(item => !droppedColumns.has(item.name.toLowerCase()) &&
     item.attributes.some(attribute => attribute.kind === 'auto-increment'))) {

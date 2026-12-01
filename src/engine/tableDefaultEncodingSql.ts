@@ -43,7 +43,8 @@ export function readTableDefaultEncodingTail(sql: string, context: TableDefiniti
   const tokens = tableDefinitionTokens(sql, context);
   const keys = new Set(['ENGINE', 'AUTO_INCREMENT', 'CHARSET', 'COLLATE', 'COMMENT', 'ROW_FORMAT', 'KEY_BLOCK_SIZE', 'STATS_PERSISTENT', 'STATS_AUTO_RECALC', 'STATS_SAMPLE_PAGES', 'PACK_KEYS', 'CHECKSUM', 'DELAY_KEY_WRITE', 'COMPRESSION', 'ENCRYPTION', 'AUTOEXTEND_SIZE']);
   let cursor = 1, charset: string | undefined, collation: string | undefined; const tail = [tokens[0]], reasons: string[] = [], seen = new Set<string>();
-  const ranges: [number, number][] = [];
+  const ranges: [number, number][] = [], storageRanges: [number, number][] = [];
+  let rowFormat: string | undefined, keyBlockSize: string | undefined;
   while (cursor < tokens.length) {
     const start = cursor;
     if (tokens[cursor].value === ';' && cursor === tokens.length - 1) { cursor++; break; }
@@ -58,11 +59,21 @@ export function readTableDefaultEncodingTail(sql: string, context: TableDefiniti
       if (!['word', 'identifier'].includes(value.kind)) { reasons.push('表默认编码选项不是可证明的名称'); break; }
       if (key === 'CHARSET') charset = value.value; else collation = value.value;
       ranges.push([tokens[start].start, value.end]);
-    } else tail.push(...tokens.slice(start, cursor));
+    } else {
+      if (key === 'ROW_FORMAT' || key === 'KEY_BLOCK_SIZE') {
+        if (key === 'ROW_FORMAT') rowFormat = value.value;
+        else keyBlockSize = value.value;
+        storageRanges.push([tokens[start].start, value.end]);
+      }
+      tail.push(...tokens.slice(start, cursor));
+    }
   }
-  let withoutEncoding = sql;
-  if (!reasons.length) for (const [start, end] of ranges.reverse()) withoutEncoding = withoutEncoding.slice(0, start) + ' ' + withoutEncoding.slice(end);
-  return { charset, collation, reasons, tail, withoutEncoding };
+  const without = (parts: [number, number][]) => {
+    let result = sql;
+    if (!reasons.length) for (const [start, end] of parts.reverse()) result = result.slice(0, start) + ' ' + result.slice(end);
+    return result;
+  };
+  return { charset, collation, reasons, tail, withoutEncoding: without(ranges), rowFormat, keyBlockSize, withoutStorage: without(storageRanges) };
 }
 
 /** 只允许已识别的顶层默认编码选项变化；列的显式编码交给目录真值独立核对。 */
