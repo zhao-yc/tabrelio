@@ -1581,9 +1581,9 @@ export class LocalStore {
     });
     return next;
   }
-  /** 单表沿用旧键，批次使用独立命名空间，无需迁移已保存的方案。 */
+  /** 单表及数据比较批次沿用旧键，结构比较使用独立的方案键。 */
   private dataCompareProfileKey(scope: DataCompareProfileScope): string {
-    return scope.area === 'batch' ? 'batch:' + scope.family : scope.family;
+    return scope.area ? scope.area + ':' + scope.family : scope.family;
   }
   private savedDataCompareProfiles(scope: DataCompareProfileScope): StoredDataCompareProfile[] {
     if (!this.db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_compare_profiles'").length) return [];

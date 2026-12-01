@@ -146,3 +146,44 @@ describe('多表比较方案', () => {
     expect(readFileSync(file)).toEqual(before);
   });
 });
+
+describe('多表结构比较方案', () => {
+  const scope = { ...mysql, area: 'structure' } as const;
+  const configuration = { ...scope, source: { connectionId: 'mysql', database: 'staging' },
+    target: { connectionId: 'mysql', database: 'dev' }, pairs: [{ source: '新账簿', target: '账簿' }, { source: '流水', target: '流水' }] };
+  const request = { ...scope, kind: 'add', profile: { name: '账簿核对', configuration } };
+
+  it('与数据比较方案独立，重开后保留两侧及配对顺序，连接变更禁止沿用旧绑定', async () => {
+    store.saveConnection(network);
+    const dataScope = { ...mysql, area: 'batch' };
+    const { area: _area, ...dataConfiguration } = configuration;
+    const data = store.mutateDataCompareProfiles({ ...request, ...dataScope, profile: { ...request.profile, configuration: dataConfiguration } });
+    const [selected] = store.mutateDataCompareProfiles(request);
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.listDataCompareProfiles(scope)).toEqual([selected]);
+    expect(store.listDataCompareProfiles(dataScope)).toEqual(data);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(configuration);
+    expect(store.readDataCompareProfile({ ...dataScope, selected: data[0] })).toEqual(dataConfiguration);
+    store.saveConnection({ ...network, port: 3308 });
+    expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('连接配置已变化');
+  });
+
+  it('拒绝非 MySQL 结构方案，以及数据映射、重复配对、自比较和旧同步状态', () => {
+    const before = readFileSync(file);
+    const [first, second] = configuration.pairs;
+    for (const input of [
+      { ...request, family: 'sqlite' }, { ...request, area: 'batch' },
+      ...[
+        { ...configuration, pairs: [{ ...first, mapping: [] }] },
+        { ...configuration, pairs: [first, { ...second, target: first.target }] },
+        { ...configuration, target: configuration.source },
+        { ...configuration, plans: [{ sql: 'ALTER TABLE 表' }] },
+      ].map(configuration => ({ ...request, profile: { ...request.profile, configuration } })),
+    ]) {
+      expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
+      expect(() => store.mutateDataCompareProfiles(input)).toThrow();
+    }
+    expect(readFileSync(file)).toEqual(before);
+  });
+});

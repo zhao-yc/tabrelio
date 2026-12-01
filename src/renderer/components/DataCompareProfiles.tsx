@@ -23,6 +23,7 @@ export function DataCompareProfiles(props: Props) {
     }}
     onApply={async selected => {
       const configuration = await invoke('dataCompareProfiles.read', { ...scope, selected });
+      if ('area' in configuration) return false;
       if ('pairs' in configuration) return props.area === 'batch' && props.onApply(configuration);
       return !props.area && props.onApply(configuration);
     }}/>;

@@ -1,3 +1,12 @@
+import { dataCompareBatchProfilesZh } from './dataCompareProfiles.zh-CN';
+
+export const schemaCompareBatchProfilesZh = {
+  ...dataCompareBatchProfilesZh,
+  title: '结构比较方案',
+  hint: '在本机保存源库、目标库及表配对。载入后请手动开始比较。',
+  applied: '已载入结构比较方案，请重新比较',
+};
+
 export const schemaCompareBatchZh = {
   open: '多表比较', title: '多表结构比较', source: '源库', target: '目标库',
   single: '单表比较', back: '返回多表比较', inspect: '打开单表比较',
@@ -9,6 +18,9 @@ export const schemaCompareBatchZh = {
   directories: (source: number, target: number) => `源库有 ${source} 张、目标库有 ${target} 张可选的 InnoDB 表。`,
   limit: (max: number) => `一次最多比较 ${max} 对表，请缩小筛选或移除部分配对。`,
   pairCount: (count: number, max: number) => `已配对 ${count} / ${max}`,
+  swap: '交换源库与目标库',
+  swapped: '已交换比较方向，请重新比较。',
+  unavailableProfile: (source: string, target: string) => `方案中的表配对「${source} → ${target}」当前不可用。`,
   run: '比较已配对的表', stop: '停止批量比较', stopping: '正在等待当前比较结束…',
   progress: (completed: number, total: number) => `已完成 ${completed} / ${total} 对表的比较`,
   finished: '批量结构比较已结束。',

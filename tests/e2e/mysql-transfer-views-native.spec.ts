@@ -4,7 +4,7 @@ import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
 import { schemaCompareZh as compare } from '../../src/renderer/locales/schemaCompare.zh-CN';
-import { schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { schemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -12,7 +12,7 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
-test('跨库传输表与视图，从结构目录补建和同步已有视图', async ({}, info) => {
+test('跨库传输和同步视图，并复用多表结构比较方案', async ({}, info) => {
   test.setTimeout(115000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -170,6 +170,68 @@ test('跨库传输表与视图，从结构目录补建和同步已有视图', as
     await sync.getByRole('button', { name: transfer.compareViews, exact: true }).click();
     await expect(sync.getByText('shared_feed · ' + transfer.sameView, { exact: true })).toBeVisible();
     await expect(syncButton).toBeDisabled();
+    await sync.getByRole('button', { name: batchText.back, exact: true }).click();
+
+    await source.query('CREATE TABLE current_ledger (id INT PRIMARY KEY, added INT DEFAULT 17) ENGINE=InnoDB');
+    await target.query('CREATE TABLE archived_ledger (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('INSERT INTO archived_ledger VALUES (71)');
+    await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+    for (const [left, right] of [['compatible', 'compatible'], ['current_ledger', 'archived_ledger']]) {
+      await batch.getByLabel(batchText.sourceTable, { exact: true }).selectOption(left);
+      await batch.getByLabel(batchText.targetTable, { exact: true }).selectOption(right);
+      await batch.getByRole('button', { name: batchText.add, exact: true }).click();
+    }
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    const openProfiles = () => profiles.locator('summary').click();
+    const applyProfile = () => profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    const pairRows = batch.getByRole('table', { name: batchText.title, exact: true }).locator('tbody tr');
+    const runPairs = () => batch.getByRole('button', { name: batchText.run, exact: true }).click();
+    const labels = (index: number) => pairRows.nth(index).getByRole('cell').allTextContents();
+    const profileName = '月末结构核对';
+    await openProfiles();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill(profileName);
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await runPairs();
+    await expect(pairRows.nth(1)).toContainText('新增 1，删除 0');
+    await pairRows.nth(1).getByRole('button', { name: batchText.inspect, exact: true }).click();
+    await comparison.getByRole('button', { name: compare.start, exact: true }).click();
+    await comparison.getByRole('checkbox', { name: '选择 字段 added', exact: true }).check();
+    await comparison.getByRole('button', { name: compare.preview, exact: true }).click();
+    await comparison.getByRole('button', { name: batchText.stage, exact: true }).click();
+    await expect(batch.getByRole('group', { name: batchText.batchTitle, exact: true })).toBeVisible();
+    await batch.getByRole('button', { name: batchText.swap, exact: true }).click();
+    await expect(batch.getByRole('group', { name: batchText.batchTitle, exact: true })).toHaveCount(0);
+    await expect(pairRows.nth(1)).toContainText(batchText.pending);
+    expect((await labels(1)).slice(0, 2)).toEqual(['archived_ledger', 'current_ledger']);
+    await runPairs();
+    await expect(pairRows.nth(1)).toContainText('新增 0，删除 1');
+
+    await target.query('RENAME TABLE archived_ledger TO archived_ledger_hidden');
+    await openProfiles();
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption(profileName);
+    await applyProfile();
+    await expect(profiles.getByRole('alert')).toContainText(batchText.unavailableProfile('current_ledger', 'archived_ledger'));
+    await expect(pairRows.nth(1)).toContainText('新增 0，删除 1');
+    await expect(batch.getByLabel(batchText.source + ' ' + compare.connection, { exact: true })).toHaveValue(ids[1]);
+    await target.query('RENAME TABLE archived_ledger_hidden TO archived_ledger');
+
+    await page.reload();
+    await (await command(uiCommandLabels['schema-compare'])).click();
+    await comparison.getByRole('button', { name: batchText.open, exact: true }).click();
+    await openProfiles();
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption(profileName);
+    await applyProfile();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(batch.getByLabel(batchText.source + ' ' + compare.connection, { exact: true })).toHaveValue(ids[0]);
+    await expect(batch.getByLabel(batchText.target + ' ' + compare.connection, { exact: true })).toHaveValue(ids[1]);
+    expect((await labels(0)).slice(0, 2)).toEqual(['compatible', 'compatible']);
+    expect((await labels(1)).slice(0, 2)).toEqual(['current_ledger', 'archived_ledger']);
+    await expect(pairRows.nth(1)).toContainText(batchText.pending);
+    await runPairs();
+    await expect(pairRows.nth(1)).toContainText('新增 1，删除 0');
+    expect((await target.query('SELECT * FROM archived_ledger'))[0]).toEqual([{ id: 71 }]);
+    await batch.screenshot({ path: info.outputPath('载入结构比较方案.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

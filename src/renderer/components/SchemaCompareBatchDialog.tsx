@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
+import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration } from '../../shared/dataCompareProfiles';
 import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferPreviewSchema, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
-import { errorMessage } from '../lib';
+import { errorMessage, invoke } from '../lib';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
-import { schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
+import { schemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
+import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
@@ -17,6 +19,16 @@ type Result = { counts: SchemaCompareResult['counts'] } | { error: string } | { 
 type BatchPreview = { ordered: SchemaCompareStagedPlan[]; dependencies: SchemaCompareBatchPlan['dependencies'] };
 type Work = { stopped: boolean; taskId?: string; cancellation?: Promise<void>; cancelError?: string };
 const emptyPair: ComparePair = { source: '', target: '' };
+const profileScope = { family: 'mysql', area: 'structure' } as const;
+const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
+
+function mutateProfiles(input: NamedProfileChange<SchemaCompareBatchConfiguration>) {
+  if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...profileScope, ...input });
+  const { profile: { name, options: configuration }, ...change } = input;
+  return invoke('dataCompareProfiles.mutate', { ...profileScope, ...change, profile: { name, configuration } });
+}
+
+const innoDBNames = (objects: SchemaCompareCatalogueObject[]) => objects.filter(object => object.innoDB).map(object => object.name);
 
 /** 停止只取消在途的比较；已经返回的快照仍由批次负责释放。 */
 function stopBatch(work: Work, cancel: SchemaCompareServices['cancel']): void {
@@ -68,6 +80,11 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const targetScope = schemaCompareScopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
   const sameScope = sameCompareScope(source, target);
   const busy = loading || running || applying || planning;
+  const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
+    source: sourceScope.data, target: targetScope.data, pairs });
+  const readNames = services.catalogue;
+  const readCatalogue = services.objectCatalogue ?? (readNames && (async (scope: SchemaCompareScope) =>
+    [...new Set(await readNames(scope))].map(name => ({ name, innoDB: true }))));
 
   useEffect(() => {
     alive.current = true;
@@ -92,20 +109,16 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   async function load() {
-    const readNames = services.catalogue;
-    const read = services.objectCatalogue ?? (readNames && (async (scope: SchemaCompareScope) =>
-      [...new Set(await readNames(scope))].map(name => ({ name, innoDB: true }))));
-    if (!read || active.current || directoryOwner.current || writeOwner.current || !sourceScope.success || !targetScope.success) return;
+    if (!readCatalogue || active.current || directoryOwner.current || writeOwner.current || !sourceScope.success || !targetScope.success) return;
     const owner = {};
     directoryOwner.current = owner;
     setLoading(true); setCatalogue(undefined); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError(''); discardStages();
     try {
-      const left = await read(sourceScope.data);
+      const left = await readCatalogue(sourceScope.data);
       if (directoryOwner.current !== owner) return;
-      const right = sameScope ? left : await read(targetScope.data);
+      const right = sameScope ? left : await readCatalogue(targetScope.data);
       if (directoryOwner.current === owner) {
-        const available = (objects: SchemaCompareCatalogueObject[]) => new Set(objects.filter(object => object.innoDB).map(object => object.name));
-        const leftNames = available(left), rightNames = available(right);
+        const leftNames = new Set(innoDBNames(left)), rightNames = new Set(innoDBNames(right));
         setPairs(previous => previous.filter(pair => leftNames.has(pair.source) && rightNames.has(pair.target)));
         setCatalogue([left, right]);
       }
@@ -116,9 +129,44 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     }
   }
 
+  /** 读取方案和两侧目录期间占用同一目录操作。失败保留原配置及当前同步清单。 */
+  async function applyProfile(selected: DataCompareProfileSummary): Promise<boolean> {
+    if (!readCatalogue || active.current || directoryOwner.current || writeOwner.current) return false;
+    const owner = {};
+    directoryOwner.current = owner;
+    setLoading(true);
+    try {
+      const next = schemaCompareBatchConfigurationSchema.parse(await invoke('dataCompareProfiles.read', { ...profileScope, selected }));
+      if (directoryOwner.current !== owner) return false;
+      const left = await readCatalogue(next.source);
+      if (directoryOwner.current !== owner) return false;
+      const right = sameCompareScope(next.source, next.target) ? left : await readCatalogue(next.target);
+      if (directoryOwner.current !== owner) return false;
+      const leftNames = new Set(innoDBNames(left)), rightNames = new Set(innoDBNames(right));
+      const unavailable = next.pairs.find(pair => !leftNames.has(pair.source) || !rightNames.has(pair.target));
+      if (unavailable) throw Error(text.unavailableProfile(unavailable.source, unavailable.target));
+      resetCatalogue();
+      setSides({ source: { ...next.source, table: '' }, target: { ...next.target, table: '' } });
+      setCatalogue([left, right]); setPairs(next.pairs);
+      return true;
+    } finally {
+      if (directoryOwner.current === owner) { directoryOwner.current = null; setLoading(false); }
+    }
+  }
+
+  /** 换向保留配对顺序，旧方向的结果和写入预览全部失效。 */
+  function swap() {
+    if (!catalogue || active.current || directoryOwner.current || writeOwner.current) return;
+    resetCatalogue();
+    setSides({ source: target, target: source });
+    setCatalogue([catalogue[1], catalogue[0]]);
+    setPairs(pairs.map(pair => ({ source: pair.target, target: pair.source })));
+    setNotice(text.swapped);
+  }
+
   const query = filter.trim().toLocaleLowerCase();
-  const sourceNames = catalogue?.[0].filter(object => object.innoDB).map(object => object.name) ?? [];
-  const targetNames = catalogue?.[1].filter(object => object.innoDB).map(object => object.name) ?? [];
+  const sourceNames = catalogue ? innoDBNames(catalogue[0]) : [];
+  const targetNames = catalogue ? innoDBNames(catalogue[1]) : [];
   const usedSource = new Set(pairs.map(pair => pair.source));
   const usedTarget = new Set(pairs.map(pair => pair.target));
   const sources = sourceNames.filter(name => !usedSource.has(name) && name.toLocaleLowerCase().includes(query));
@@ -299,6 +347,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         <SchemaCompareEndpoint label={text.target} connections={connections} value={target} disabled={busy} databaseOnly catalogue={services.catalogue} onChange={value => changeScope('target', value)}/>
       </div>
       <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
+      <button onClick={swap} disabled={busy || !catalogue}>{text.swap}</button>
+      <NamedProfiles options={catalogue ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
+        text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <ErrorBox message={error}/>
       {catalogue && <>
         <p>{text.directories(sourceNames.length, targetNames.length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
