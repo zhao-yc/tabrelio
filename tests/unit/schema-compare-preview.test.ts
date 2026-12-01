@@ -270,6 +270,21 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements[1]).toMatchObject({ indexChange: 'replace', destructive: true });
     expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `old` int DEFAULT NULL,\n  DROP PRIMARY KEY,\n  ADD PRIMARY KEY (`b`,`a`),\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
   });
+  it('跨系列可同步复合主键，按目标模式保留列序、方向和备注', () => {
+    const source = snapshot("`old` int DEFAULT NULL, `a` int NOT NULL, `b` int NOT NULL, PRIMARY KEY (`b` DESC,`a`) COMMENT '键\\备注'", 'source');
+    source.context = { dialect: 'mariadb', mode: { ansiQuotes: false, noBackslashEscapes: true } };
+    source.serverVersion = '11.4.13-MariaDB';
+    const target = snapshot('`old` int NOT NULL, `a` int NOT NULL, `b` int NOT NULL, PRIMARY KEY (`old`)', 'target');
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    expect(preview(source, target, ['old']).blocked[0].reasons.join('')).toContain('目标字段仍属于主键');
+    const plan = preview(source, target);
+    expect(plan.blocked).toEqual([]);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: plan.expiresAt };
+    expect(schemaSynchronizationSql(target, report, plan)).toContain("DROP PRIMARY KEY,\n  ADD PRIMARY KEY (`b` DESC, `a`) COMMENT '键\\\\备注'");
+
+    target.source = target.source.replace('`b` int NOT NULL', '`b` bigint NOT NULL');
+    expect(preview(source, target, ['PRIMARY']).blocked[0].reasons.join('')).toContain('类型与编码相容');
+  });
   it('删除主键使用原生 DROP PRIMARY KEY，保留未选的列定义', () => {
     const source = snapshot('`id` int DEFAULT NULL', 'source');
     const target = snapshot('`id` int NOT NULL, PRIMARY KEY (`id`)', 'target');

@@ -82,6 +82,7 @@ export function isCrossFamilySchemaIndex(index: ParsedIndex): boolean {
 export function crossFamilySchemaIndexSql(index: ParsedIndex, noBackslashEscapes: boolean): string {
   const parts = index.parts.map(part => identifier(part.columnName!) + (part.prefixLength === undefined ? '' : `(${part.prefixLength})`) +
     (part.direction === 'desc' ? ' DESC' : ''));
-  return `ADD ${index.kind === 'unique' ? 'UNIQUE ' : ''}KEY ${identifier(index.name)} (${parts.join(', ')})` +
+  const subject = index.kind === 'primary' ? 'PRIMARY KEY' : (index.kind === 'unique' ? 'UNIQUE KEY ' : 'KEY ') + identifier(index.name);
+  return `ADD ${subject} (${parts.join(', ')})` +
     (index.comment ? ' COMMENT ' + stringLiteral(index.comment, noBackslashEscapes) : '');
 }

@@ -59,7 +59,8 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
         if (!primary) return statement.category === 'indexes' && /^ADD (?:UNIQUE )?KEY /.test(statement.sql.slice(prefix.length))
           ? statement.sql.slice(prefix.length, -1) : undefined;
         const add = 'ADD ' + row.source.rawSql.trim();
-        return statement.sql === prefix + add + ';' ? add : undefined;
+        return statement.sql === prefix + add + ';' || statement.sql.startsWith(prefix + 'ADD PRIMARY KEY (')
+          ? statement.sql.slice(prefix.length, -1) : undefined;
       }
       if (statement.category !== 'indexes' || !statement.destructive) return;
       const drop = primary ? 'DROP PRIMARY KEY' : 'DROP INDEX ' + identifier(statement.name);
@@ -68,8 +69,9 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       const start = prefix + drop + ',\n  ADD ';
       const name = identifier(statement.name);
       // 跨系列索引的注释及方向按目标方言生成，不能与源原片段作字符串等值比较。
-      if (statement.sql === start + row.source.rawSql.trim() + ';' || !primary &&
-          (statement.sql.startsWith(start + 'KEY ' + name + ' (') || statement.sql.startsWith(start + 'UNIQUE KEY ' + name + ' (')))
+      const projected = primary ? statement.sql.startsWith(start + 'PRIMARY KEY (') :
+        statement.sql.startsWith(start + 'KEY ' + name + ' (') || statement.sql.startsWith(start + 'UNIQUE KEY ' + name + ' (');
+      if (statement.sql === start + row.source.rawSql.trim() + ';' || projected)
         return statement.sql.slice(prefix.length, -1);
       return;
     }
@@ -297,6 +299,15 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   try {
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target, { generated: verifyGenerated, storage: changesStorage }), report = compareSchemaSnapshots(source, after);
+    let primaryAbsent = false;
+    if (preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'drop')) {
+      // 直接核对目标键目录，避免其它跨系列未分类项掩盖已经确认的主键移除。
+      const literal = (value: string) => stringLiteral(value, after.context.mode.noBackslashEscapes);
+      const { rows } = await structureTaskQuery(context,
+        "SELECT 1 FROM information_schema.STATISTICS WHERE INDEX_NAME = 'PRIMARY' AND BINARY TABLE_SCHEMA = BINARY " +
+        literal(after.target.database) + ' AND BINARY TABLE_NAME = BINARY ' + literal(after.target.table) + ' LIMIT 1');
+      primaryAbsent = Array.isArray(rows) && rows.length === 0;
+    }
     if (changesChecks) await readSchemaChecks(context, after);
     const expectedOrder = preview.columnOrder ?? (changesGenerated || changesColumnCollation || changesStorage ?
       structureDocumentOf(target).columns.map(column => column.name) : undefined);
@@ -333,6 +344,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (isSchemaRowFormat(statement)) return storageVerified;
       if (statement.category === 'tableOptions') return statement.name === schemaCompareDefaultEncoding ? encodingVerified : commentVerified;
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
+      if (isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'drop') return !row && primaryAbsent;
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
       if (isSchemaColumnDrop(statement) || statement.category === 'foreignKeys' && statement.destructive && !statement.foreignKeyReplacement ||
           statement.indexChange === 'drop' || statement.checkChange === 'drop')

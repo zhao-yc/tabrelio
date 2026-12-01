@@ -134,8 +134,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     const reasons = [...global, ...row.reasons, ...(namespaceConflicts.get(comparisonRowKey(row)) ?? [])];
     const columnMetadata = crossFamily && row.category === 'columns' && row.status === 'changed' &&
       row.changedProperties.length > 0 && row.changedProperties.every(property => ['default', 'comment', 'nullable', 'type'].includes(property));
-    const crossFamilyIndex = crossFamily && row.category === 'indexes' && row.name !== 'PRIMARY' &&
-      (row.status === 'added' || row.status === 'changed');
+    const crossFamilyIndex = crossFamily && row.category === 'indexes' &&
+      (row.name === 'PRIMARY' || row.status === 'added' || row.status === 'changed');
     let clause: string | undefined, destructive = false, movesColumn = false;
     let capacityChange: ReturnType<typeof schemaColumnCapacityChange>;
     let nullability: SchemaComparePreview['statements'][number]['nullability'];
@@ -147,7 +147,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let convertsCharset = false;
     if (crossFamily && !(columnMetadata || crossFamilyIndex || row.status === 'added' && row.category === 'columns' ||
         row.category === 'tableOptions' && row.name === 'COMMENT'))
-      reasons.push('跨系列支持补建兼容字段、补建或重建二级索引，以及同步受支持的字段类型、可空性、默认值和备注');
+      reasons.push('跨系列支持补建兼容字段、同步主键、补建或重建二级索引，以及同步受支持的字段类型、可空性、默认值和备注');
     if (columnMetadata) {
       const current = targetDoc.columnsByName.get(row.name);
       const pair = compatibleColumns.get(row.name);
@@ -164,7 +164,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         }
         if (row.changedProperties.includes('nullable')) {
           nullability = portable.properties.nullable ? 'nullable' : 'required';
-          if (nullability === 'nullable' && currentPrimary?.parts.some(part => part.columnName === row.name))
+          if (nullability === 'nullable' && finalPrimary?.parts.some(part => part.columnName === row.name))
             reasons.push('目标字段仍属于主键，不能改为允许 NULL');
           if (nullability === 'required') {
             if (!targetKeys.complete) reasons.push('无法核对目标出向外键的引用动作');
@@ -257,7 +257,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         item.method === 'BTREE' && !item.opaqueReasons.length;
       if (primary) {
         const supportedPrimary = (item: typeof index, document: typeof sourceDoc) => item?.kind === 'primary' && item.method === 'BTREE' &&
-          !item.opaqueReasons.length && item.parts.length > 0 && item.parts.every(part => {
+          !item.opaqueReasons.length && (!crossFamily || isCrossFamilySchemaIndex(item)) && item.parts.length > 0 && item.parts.every(part => {
             const column = part.columnName ? document.columnsByName.get(part.columnName) : undefined;
             return part.prefixLength === undefined && !part.expressionSql && column && column.nullable === false &&
               !column.attributes.some(attribute => attribute.kind === 'generated' || attribute.kind === 'visibility');
@@ -275,16 +275,16 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           for (const part of index!.parts) {
             const name = part.columnName!;
             const column = (changedColumns.has(name) ? sourceDoc : targetDoc).columnsByName.get(name);
-            if (!availableColumns.has(name) || !column || column.nullable !== false ||
+            if (!availableColumns.has(name) || crossFamily && !portableColumns.has(name) || !column || column.nullable !== false ||
                 column.attributes.some(attribute => attribute.kind === 'generated' || attribute.kind === 'visibility'))
-              reasons.push('目标主键字段「' + name + '」须为完整普通 NOT NULL 字段，请一并选择所需字段变更');
+              reasons.push('目标主键字段「' + name + '」须为完整普通 NOT NULL 字段且类型与编码相容，请一并选择所需字段变更');
           }
         }
       } else if (row.status === 'changed' || row.status === 'removed') {
         if (!secondary(current) || row.status === 'changed' && !secondary(index)) reasons.push('仅支持重建或移除可核对的普通及唯一 BTREE 索引');
         else { indexChange = row.status === 'changed' ? 'replace' : 'drop'; destructive = true; }
       }
-      if (crossFamilyIndex) {
+      if (crossFamilyIndex && !primary) {
         if (!index || !isCrossFamilySchemaIndex(index) ||
             row.status === 'changed' && (!current || !isCrossFamilySchemaIndex(current)) ||
             index.parts.some(part => !portableColumns.has(part.columnName!)))
@@ -298,7 +298,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         if (!index || index.opaqueReasons.length || !['ordinary', 'unique', 'primary'].includes(index.kind) ||
             index.parts.some(part => !part.columnName || !availableColumns.has(part.columnName))) reasons.push('索引属性或字段依赖不完整');
         else if (index.kind === 'primary' && currentPrimary && indexChange !== 'replace') reasons.push('目标已存在主键，不能隐式重建');
-        else clause = (indexChange === 'replace' ? drop + ',\n  ' : '') + `ADD ${index.rawSql.trim()}`;
+        else clause = (indexChange === 'replace' ? drop + ',\n  ' : '') +
+          (crossFamily ? crossFamilySchemaIndexSql(index, target.context.mode.noBackslashEscapes) : `ADD ${index.rawSql.trim()}`);
       }
     } else if (row.category === 'foreignKeys') {
       if (row.status === 'removed') { clause = `DROP FOREIGN KEY ${identifier(row.name)}`; destructive = true; }
@@ -410,7 +411,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     for (const row of selected) if (!withheld.has(comparisonRowKey(row))) blocked.push({ category: row.category, name: row.name, reasons: ['本批所选差异含冲突或不支持项，已一并阻止；未生成任何删除或新增 SQL，请处理映射后重新预览'] });
     statements.length = 0;
   }
-  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成所选字段、二级索引和表备注的改动。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成所选字段、主键、二级索引和表备注的改动。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (statements.some(statement => statement.checkChange)) warnings.push('生效的 CHECK 由服务器核对存量数据，违反约束会拒绝整条 ALTER。MariaDB 执行会话须开启 check_constraint_checks。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) warnings.push('表注释执行前按目标字符编码和长度复核，完成后从目标目录精确回读。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding))

@@ -26,9 +26,13 @@
 
 确认后复核目标定义及所选索引的依赖，合并为一条 `ALTER TABLE`。服务器因键值重复拒绝添加唯一索引时，同批其它所选变更也会被拒绝。执行成功后重新读取所选定义、字段顺序和未选目标定义。单独删除目标索引仍需另行处理。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
+勾选 `PRIMARY` 可在已有表上新增、更换或移除主键。复合键按来源字段顺序和排序方向生成。目标最终主键字段须为完整普通的 `NOT NULL` 字段，可同批选择所需的字段变化。更换主键和放宽原键字段的可空性可合入同一条 ALTER。执行前检查目标的自增和外键支持索引，添加主键且收紧字段时在目标表写锁内核对 `NULL`。移除主键后从目标索引目录核对结果。[MySQL InnoDB 主键操作](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+
 macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。覆盖收紧和放宽可空性、预览后写入 `NULL` 的整批拦截及 `SET NULL` 外键冲突。回归同时核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
 
 同一组双向实库用例也核对了字段扩缩容、整数与定点数互转和候选成员调整。预览后写入的超长文本、超精度小数和将移除的成员会阻止整批 ALTER。有效数据同步后，核对了文本和二进制字节、整数边界、高精度小数、`NULL`、枚举标签及索引前缀。
+
+主键用例在上述两组版本的四个方向上验证了新增、更换和移除。覆盖复合键列序及原键列同时恢复可空、重复键导致整条拒绝、预览后写入 `NULL` 时停止、移除主键后继续执行未选外键，以及丧失入向外键或自增支持索引时的拦截。用例见 `schema-compare-primary-key-native.spec.ts`。
 
 ## 多表结构比较
 

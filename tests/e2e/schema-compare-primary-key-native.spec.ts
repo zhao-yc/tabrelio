@@ -1,4 +1,4 @@
-import mysql from 'mysql2/promise';
+import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { schemaCompareZh as text } from '../../src/renderer/locales/schemaCompare.zh-CN';
@@ -6,7 +6,8 @@ import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopRe
 import { navigationMenuItem } from './navigation-menu';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
-const dialect = process.env.DBARK_TRANSFER_DIALECT;
+const crossFamily = process.env.DBARK_TRANSFER_CROSS_FAMILY === '1';
+const dialect = crossFamily ? process.env.DBARK_TRANSFER_SOURCE_DIALECT : process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
 test('新增、更换和移除主键，保护存量记录及键依赖', async ({}, info) => {
@@ -23,16 +24,25 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
   let target: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     target = await connect(ports[1]);
-    const shape = ' (legacy INT NOT NULL, region INT NOT NULL, code INT NOT NULL, ';
-    await source.query('CREATE TABLE pk_switch' + shape + 'PRIMARY KEY (region, code)) ENGINE=InnoDB');
-    await target.query('CREATE TABLE pk_switch' + shape + 'PRIMARY KEY (legacy), KEY ix_code (code)) ENGINE=InnoDB');
+    const dialects = [dialect, crossFamily ? dialect === 'mysql' ? 'mariadb' : 'mysql' : dialect] as const;
+    const versions = await Promise.all([source, target].map(async connection =>
+      (await connection.query<(RowDataPacket & { version: string })[]>('SELECT VERSION() AS version'))[0][0].version));
+    for (const [index, version] of versions.entries())
+      expect(version).toMatch(dialects[index] === 'mysql' ? /^8\.(?:0|4)\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\..*MariaDB/);
+    console.log('实库版本', versions.join(' → '));
+    const shape = 'region INT NOT NULL, code INT NOT NULL, ';
+    await source.query('CREATE TABLE pk_switch (legacy INT DEFAULT NULL, ' + shape + 'PRIMARY KEY (region, code)) ENGINE=InnoDB');
+    await target.query('CREATE TABLE pk_switch (legacy INT NOT NULL, ' + shape + 'PRIMARY KEY (legacy), KEY ix_code (code)) ENGINE=InnoDB');
     await target.query('INSERT INTO pk_switch VALUES (1,10,22),(2,10,22)');
     await source.query('CREATE TABLE pk_add (id INT NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB');
     await target.query('CREATE TABLE pk_add (id INT DEFAULT NULL) ENGINE=InnoDB');
-    await target.query('INSERT INTO pk_add VALUES (NULL),(5)');
-    await source.query('CREATE TABLE pk_drop (id INT NOT NULL) ENGINE=InnoDB');
-    await target.query('CREATE TABLE pk_drop (id INT NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB');
-    await target.query('INSERT INTO pk_drop VALUES (9)');
+    await target.query('INSERT INTO pk_add VALUES (7),(5)');
+    await source.query('CREATE TABLE pk_drop (id INT NOT NULL, ref INT) ENGINE=InnoDB');
+    await target.query('CREATE TABLE pk_drop_ref (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('CREATE TABLE pk_drop (id INT NOT NULL, ref INT, PRIMARY KEY (id), KEY ix_ref (ref), ' +
+      'CONSTRAINT fk_drop_ref FOREIGN KEY (ref) REFERENCES pk_drop_ref (id)) ENGINE=InnoDB');
+    await target.query('INSERT INTO pk_drop_ref VALUES (88)');
+    await target.query('INSERT INTO pk_drop VALUES (9,88)');
     await source.query('CREATE TABLE pk_parent (id INT NOT NULL, code INT NOT NULL, PRIMARY KEY (code)) ENGINE=InnoDB');
     await target.query('CREATE TABLE pk_parent (id INT NOT NULL, code INT NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB');
     await target.query('CREATE TABLE ' + childDatabase + '.pk_child (pid INT NOT NULL, CONSTRAINT fk_pk_parent ' +
@@ -40,14 +50,14 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     await source.query('CREATE TABLE pk_auto (id INT NOT NULL, code INT NOT NULL, PRIMARY KEY (code)) ENGINE=InnoDB');
     await target.query('CREATE TABLE pk_auto (id INT NOT NULL AUTO_INCREMENT, code INT NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB');
 
-    const profile = (port: number, name: string): NetworkConnectionProfile => ({
-      id: '', dialect, name, group: '', color: '#123456', host: '127.0.0.1', port, database, user: database, password, rememberPassword: false,
+    const profile = (index: number, name: string): NetworkConnectionProfile => ({
+      id: '', dialect: dialects[index], name, group: '', color: '#123456', host: '127.0.0.1', port: ports[index], database, user: database, password, rememberPassword: false,
     });
     const ids = await page.evaluate(async profiles => {
       const result: string[] = [];
       for (const profile of profiles) result.push((await window.dbark.invoke('connections.save', profile)).id);
       return result;
-    }, [profile(ports[0], '主键来源'), profile(ports[1], '主键目标')]);
+    }, [profile(0, '主键来源'), profile(1, '主键目标')]);
     await page.reload();
     await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: uiCommandLabels['schema-compare'], exact: true })).click();
     const comparison = page.getByRole('dialog', { name: text.title, exact: true }), sides = [text.source, text.target];
@@ -59,6 +69,7 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     }
     const compare = comparison.getByRole('button', { name: text.start, exact: true });
     const choosePrimary = comparison.getByRole('checkbox', { name: '选择 ' + text.categories.indexes + ' PRIMARY', exact: true });
+    const chooseField = (name: string) => comparison.getByRole('checkbox', { name: '选择 ' + text.categories.columns + ' ' + name, exact: true });
     const preview = comparison.getByRole('button', { name: text.preview, exact: true });
     const apply = comparison.getByRole('button', { name: text.sync, exact: true });
     const select = async (table: string) => {
@@ -80,7 +91,7 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     const success = (count: number) => expect(comparison.getByText(text.syncSuccess(count), { exact: true })).toBeVisible();
 
     await select('pk_switch');
-    expect(await confirm('pk_switch')).toContain('DROP PRIMARY KEY,\n  ADD PRIMARY KEY (`region`,`code`)');
+    expect(await confirm('pk_switch')).toMatch(/DROP PRIMARY KEY,\n  ADD PRIMARY KEY \(`region`,\s*`code`\)/);
     await apply.click();
     await expect(comparison.getByText('目标数据有重复的键值，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
     expect(await indexes('pk_switch')).toEqual([{ name: 'legacy' }]);
@@ -88,19 +99,23 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     await target.query('UPDATE pk_switch SET code=23 WHERE legacy=2');
     const beforeSwitch = await rows('SELECT * FROM pk_switch ORDER BY legacy');
     await select('pk_switch');
+    await chooseField('legacy').check();
     await confirm('pk_switch');
     await apply.click();
-    await success(1);
+    await success(2);
     expect(await indexes('pk_switch')).toEqual([{ name: 'region' }, { name: 'code' }]);
     expect(await indexes('pk_switch', 'ix_code')).toEqual([{ name: 'code' }]);
     expect(await rows('SELECT * FROM pk_switch ORDER BY legacy')).toEqual(beforeSwitch);
+    await target.query('UPDATE pk_switch SET legacy=NULL WHERE code=23');
+    expect(await rows('SELECT legacy FROM pk_switch WHERE code=23')).toEqual([{ legacy: null }]);
 
     await select('pk_add');
     await preview.click();
     await expect(comparison.getByText(/须为完整普通 NOT NULL 字段/)).toBeVisible();
-    const chooseId = comparison.getByRole('checkbox', { name: '选择 ' + text.categories.columns + ' id', exact: true });
+    const chooseId = chooseField('id');
     await chooseId.check();
     expect(await confirm('pk_add')).toContain('ADD PRIMARY KEY (`id`)');
+    await target.query('UPDATE pk_add SET id=NULL WHERE id=7');
     await apply.click();
     await expect(comparison.getByRole('alert')).toContainText('存在 NULL');
     expect(await indexes('pk_add')).toEqual([]);
@@ -119,7 +134,9 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     await apply.click();
     await success(1);
     expect(await indexes('pk_drop')).toEqual([]);
-    expect(await rows('SELECT id FROM pk_drop')).toEqual([{ id: 9 }]);
+    expect(await rows('SELECT id,ref FROM pk_drop')).toEqual([{ id: 9, ref: 88 }]);
+    expect(await indexes('pk_drop', 'ix_ref')).toEqual([{ name: 'ref' }]);
+    await expect(target.query('UPDATE pk_drop SET ref=99 WHERE id=9')).rejects.toMatchObject({ errno: 1452 });
 
     for (const [table, message] of [['pk_parent', '将失去完整父键索引'], ['pk_auto', '将失去自增支持索引']]) {
       await select(table);
