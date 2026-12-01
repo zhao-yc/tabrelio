@@ -10,13 +10,13 @@ const pageSize = 50;
 const categories = ['sourceOnly', 'targetOnly', 'conflicts'] as const;
 type Category = typeof categories[number];
 
-/** 另一侧的视图、其它引擎表和仅大小写不同的名称可能占用名称，不能推荐直接补建。 */
+/** 对象种类不一致、其它引擎表和仅大小写不同的名称都视为占用。 */
 function differences(left: SchemaCompareCatalogueObject[], right: SchemaCompareCatalogueObject[], paired: Set<string>) {
-  const exact = new Set(right.filter(object => object.innoDB).map(object => object.name));
+  const exact = new Map(right.map(object => [object.name, object]));
   const names = new Set(right.map(object => object.name.toLowerCase()));
   const missing: string[] = [], conflicts: string[] = [];
-  for (const { name, innoDB } of left) {
-    if (!innoDB || paired.has(name) || exact.has(name)) continue;
+  for (const { name, innoDB, view } of left) {
+    if (!innoDB && !view || innoDB && paired.has(name) || (view ? exact.get(name)?.view : exact.get(name)?.innoDB)) continue;
     (names.has(name.toLowerCase()) ? conflicts : missing).push(name);
   }
   return { missing, conflicts };
@@ -26,18 +26,20 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
   catalogue: [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
   pairs: readonly ComparePair[];
   disabled: boolean;
-  create(tables: string[]): void;
+  create(tables: string[], views: string[]): void;
 }) {
   const [category, setCategory] = useState<Category>('sourceOnly');
   const [filter, setFilter] = useState('');
   const [page, setPage] = useState(0);
   const [selection, setSelection] = useState<string[]>([]);
   const [left, right] = catalogue;
+  const views = new Set(left.filter(object => object.view).map(object => object.name));
   const source = differences(left, right, new Set(pairs.map(pair => pair.source)));
   const target = differences(right, left, new Set(pairs.map(pair => pair.target)));
   const names = { sourceOnly: source.missing, targetOnly: target.missing, conflicts: [...new Set([...source.conflicts, ...target.conflicts])] };
   const sourceOnly = new Set(names.sourceOnly);
   const selected = selection.filter(name => sourceOnly.has(name));
+  const selectedViews = selected.filter(name => views.has(name));
   const selectedNames = new Set(selected.map(name => name.toLowerCase()));
   const matching = names[category].filter(name => name.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
   const pageCount = Math.max(1, Math.ceil(matching.length / pageSize));
@@ -61,7 +63,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
         return <li key={name}>{category === 'sourceOnly' ? <label>
           <input type="checkbox" checked={checked} disabled={!supported || !checked && (selected.length >= limit || selectedNames.has(name.toLowerCase()))}
             onChange={event => setSelection(event.target.checked ? [...selected, name] : selected.filter(value => value !== name))}/>
-          {' '}{name}{!supported && ' · ' + text.cannotCreateName}
+          {' '}{name}{views.has(name) && ' · ' + text.view}{!supported && ' · ' + text.cannotCreateName}
         </label> : name}</li>;
       })}</ul>}
       {pageCount > 1 && <div className="schema-compare-pair-actions">
@@ -70,7 +72,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
         <button disabled={current === pageCount - 1} onClick={() => setPage(current + 1)}>{text.next}</button>
       </div>}
       <div className="schema-compare-pair-actions">
-        <button disabled={!selected.length} onClick={() => create(selected)}>{text.create}</button>
+        <button disabled={!selected.length} onClick={() => create(selected.filter(name => !views.has(name)), selectedViews)}>{selectedViews.length ? text.createObjects : text.create}</button>
         <span>{text.selectedForCreation(selected.length, limit)}</span>
       </div>
     </fieldset>

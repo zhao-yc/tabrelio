@@ -145,7 +145,7 @@ import { taskCancelInputSchema } from './taskCancelState';
 import { tableApplyReceiptListSchema } from './tableApplyReceipt';
 import { tlsPassphraseMaxLength, tlsCredentialMessages, validTlsPassphrase } from './tlsCredentials';
 import { workbenchSaveSchema, workbenchTargetSchema } from './workbench';
-import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaComparePreviewSchema, schemaCompareReleaseSchema, schemaCompareScopeSchema } from './schemaCompare';
+import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareCatalogueSchema, schemaCompareInputSchema, schemaComparePreviewSchema, schemaCompareReleaseSchema } from './schemaCompare';
 import { queryCreateSchema, queryUpdateSourceSchema, querySourceBindingSchema } from './queryBinding';
 import{savedQueryPageInputSchema,savedQueryPageNextSchema,savedQueryPageReleaseSchema,savedQueryDeleteCheckedSchema,savedQueryFavoriteSchema,savedQueryRememberOpenSchema,savedQueryExportSqlArchiveSchema}from'./savedQueryPages';
 import { savedQueryRenameSchema } from './savedQueryRename';
@@ -476,7 +476,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.view.dependencies': mysqlViewDependenciesSchema,
   'mysql.view.renamePreview': mysqlViewRenamePreviewSchema, 'mysql.view.renameApply': mysqlViewRenameApplySchema,
   'mysql.compareData.catalogue': postgresDataCompareCatalogueSchema,
-  'mysql.schemaCompare.catalogue': schemaCompareScopeSchema,
+  'mysql.schemaCompare.catalogue': schemaCompareCatalogueSchema,
   'mysql.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'postgres.compareData': postgresDataCompareSchema,
   'postgres.compareData.catalogue': postgresDataCompareCatalogueSchema,

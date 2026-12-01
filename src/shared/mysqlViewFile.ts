@@ -149,6 +149,12 @@ export function mysqlViewDraftAttributes(source: string, database: string, view:
   return commonSql((quotes, escapes) => viewAttributes(mysqlViewParts(source, database, view, quotes, escapes)), invalidDraft);
 }
 
+/** 原生 SHOW 定义按已知引号模式解析，给结构迁移保留列清单和视图选项。 */
+export function mysqlCanonicalViewHeader(source: string, database: string, view: string, ansiQuotes: boolean) {
+  const parts = mysqlViewParts(source, database, view, ansiQuotes, false);
+  return { ...viewAttributes(parts), aliases: parts.aliases };
+}
+
 /** 只改动所选属性的关键字，定义者、列清单、查询正文和原注释继续沿用。 */
 export function changeMysqlViewDraftAttribute(source: string, database: string, view: string, change: MysqlViewAttributeChange): string {
   if (!mysqlViewAttributeOptions[change.key].some(value => value === change.value)) throw Error(invalidDraft);

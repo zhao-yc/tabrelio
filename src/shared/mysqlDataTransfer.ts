@@ -26,7 +26,8 @@ export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransfer
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
-  tables: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).refine(tables => new Set(tables.map(table => table.toLowerCase())).size === tables.length),
+  tables: z.array(mysqlBackupTableName).max(mysqlDataTransferLimits.tables),
+  views: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).optional(),
   content: z.enum(['schema', 'all', 'append', 'replace']),
   mappings: z.array(fieldMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
@@ -36,14 +37,18 @@ export const mysqlDataTransferConfigurationSchema = z.object({
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
     input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表')
   .superRefine((input, context) => {
-    if (input.parentMappings && ((input.content !== 'schema' && input.content !== 'all') ||
+    const objects = [...input.tables, ...input.views ?? []];
+    if (!objects.length || objects.length > mysqlDataTransferLimits.tables || new Set(objects.map(name => name.toLowerCase())).size !== objects.length ||
+        input.views && input.content !== 'schema' && input.content !== 'all')
+      context.addIssue({ code: 'custom', path: ['tables'], message: '请选择不重复的表或视图。视图仅用于创建新对象。' });
+    if (input.parentMappings && (!input.tables.length || (input.content !== 'schema' && input.content !== 'all') ||
         new Set(input.parentMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.parentMappings.length))
       context.addIssue({ code: 'custom', path: ['parentMappings'], message: '父表映射仅用于建表，每张源父表只能设置一次' });
     if (input.tableNames && (new Set(input.tableNames.map(item => item.source)).size !== input.tableNames.length ||
-        input.tableNames.some(item => !input.tables.includes(item.source))))
+        input.tableNames.some(item => !objects.includes(item.source))))
       context.addIssue({ code: 'custom', path: ['tableNames'], message: '表名映射须对应已经选择的源表，且每张源表只能设置一次' });
     const names = mysqlDataTransferTargetNames(input);
-    if (new Set([...names.values()].map(name => name.toLowerCase())).size !== input.tables.length)
+    if (new Set([...names.values()].map(name => name.toLowerCase())).size !== objects.length)
       context.addIssue({ code: 'custom', path: ['tableNames'], message: '本批的目标表名不能重复' });
     if (input.source.connectionId === input.target.connectionId && input.source.database.toLowerCase() === input.target.database.toLowerCase() &&
         [...names].some(([source, target]) => source.toLowerCase() === target.toLowerCase()))
@@ -58,14 +63,14 @@ export const mysqlDataTransferReleaseSchema = z.object({ previewId: z.uuid() }).
 export type MysqlDataTransferEndpoint = z.infer<typeof mysqlDataTransferEndpointSchema>;
 export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferConfigurationSchema>;
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
-export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables'>;
+export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views'>;
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
 /** 未配置别名的表沿用源名，预览与执行使用同一份完整配对。 */
-export function mysqlDataTransferTargetNames(input: { tables: readonly string[]; tableNames?: readonly MysqlDataTransferTableName[] }): Map<string, string> {
+export function mysqlDataTransferTargetNames(input: { tables: readonly string[]; views?: readonly string[]; tableNames?: readonly MysqlDataTransferTableName[] }): Map<string, string> {
   const configured = new Map(input.tableNames?.map(item => [item.source, item.target]));
-  return new Map(input.tables.map(name => [name, configured.get(name) ?? name]));
+  return new Map([...input.tables, ...input.views ?? []].map(name => [name, configured.get(name) ?? name]));
 }
-interface MysqlDataTransferTableLabel { name: string; sourceName?: string; }
+interface MysqlDataTransferTableLabel { name: string; sourceName?: string; kind?: 'view'; }
 export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;
   reusedParents: string[];

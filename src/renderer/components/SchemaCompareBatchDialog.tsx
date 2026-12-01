@@ -196,13 +196,13 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   /** 复用传输的严格输入门槛。实际同名检查和建表依据仍由原引擎生成。 */
-  function createMissingTables(tables: string[]) {
+  function createMissingTables(tables: string[], views: string[]) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
-      source: sourceScope.data, target: targetScope.data, tables, content: 'schema', taskId: crypto.randomUUID(),
+      source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}), content: 'schema', taskId: crypto.randomUUID(),
     });
     if (!parsed.success) { setError(mysqlDataTransferZh.invalid); return; }
-    setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables });
+    setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views });
   }
 
   function updateStages(items: SchemaCompareStagedPlan[]) {

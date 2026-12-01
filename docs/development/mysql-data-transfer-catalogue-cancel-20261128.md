@@ -10,6 +10,16 @@
 
 macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张表，其中一张含 12,000 行二进制数据。两种数据库均核对了完整回执、二进制字节一致性和单行超限时的目标目录。
 
+### 传输视图
+
+选择「仅结构」或「结构及数据」，点击「读取源视图」，勾选要创建的视图和需要一同迁移的基表。表和视图合计最多 32 个。可修改目标对象名。SQL 预览先列建表及外键步骤，再按依赖顺序列建视图步骤。视图查询引用目标库中迁移后的名称，保留查询正文中的字面量及别名。
+
+支持使用 `utf8mb4` 创建、可读取完整定义且依赖位于同一源库的普通视图。批次外依赖需要在目标库已有同名、同类型及列目录匹配的对象。预览后会复核来源定义、依赖和目标占名。创建后回读查询正文、列目录、算法、安全模式和检查选项。新视图的定义者是目标连接账号，预览会显示这一点。[MySQL CREATE VIEW](https://dev.mysql.com/doc/refman/8.4/en/create-view.html) · [MariaDB CREATE VIEW](https://mariadb.com/docs/server/server-usage/views/create-view)
+
+在结构比较的目录差异里也可以选中目标库缺少的视图，使用同一流程补建结构。已有同名视图仍可在视图设计器中独立编辑。
+
+macOS 源码 Electron 使用 MySQL 8.4 和 MariaDB 11.4 验证跨库传输基表及两级视图、目标改名、同名抢占、已有依赖变动、视图定义者和 `CHECK OPTION` 执行。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包尚待验收。
+
 ### 传输 InnoDB 行格式
 
 「仅结构」和「结构及数据」保留新表的实际 InnoDB 行格式及压缩块大小。来源依赖默认行格式时，若目标默认值不同，建表预览会写入源表的实际格式。压缩表需要两侧可读 InnoDB 原生目录，应用按目录中的编码名称核对中文和带连字符的表名。[MySQL 文件名映射](https://dev.mysql.com/doc/refman/8.4/en/identifier-mapping.html)

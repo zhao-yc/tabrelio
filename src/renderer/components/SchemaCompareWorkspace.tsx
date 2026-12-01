@@ -11,7 +11,7 @@ export function SchemaCompareWorkspace(props: Pick<SchemaCompareDialogProps, 'co
   if (batch) return <SchemaCompareBatchDialog connections={props.connections} services={props.services} initial={batch} onClose={props.onClose}
     onSingle={sides => { setSingle(sides); setBatch(undefined); }}
     renderCreate={(selection, back, invalidate) => <MysqlDataTransferDialog connections={props.connections} initialStructure={selection}
-      title={text.createTitle} closeLabel={text.back} onClose={back} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}
+      title={selection.views?.length ? text.createObjectsTitle : text.createTitle} closeLabel={text.back} onClose={back} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}
     onRefresh={props.onRefresh}
     renderPair={({ source, target }, back, invalidate, stage) => <SchemaCompareDialog {...props} initialSource={source} initialTarget={target}
       fixedPair closeLabel={text.back} onClose={back} onStage={stage} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}/>;

@@ -1,0 +1,122 @@
+import mysql from 'mysql2/promise';
+import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
+import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
+import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { schemaCompareZh as compare } from '../../src/renderer/locales/schemaCompare.zh-CN';
+import { schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
+const dialect = process.env.DBARK_TRANSFER_DIALECT;
+test.skip(!dialect, '需要两套独占回环数据库');
+
+test('跨库传输表及依赖视图，并从结构目录补建所选视图', async ({}, info) => {
+  test.setTimeout(100000);
+  const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(sourceDb) || targetDb !== sourceDb + '_copy' ||
+      !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+    throw Error('本例只允许两套独占回环数据库');
+  const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDb, database, password, charset: 'utf8mb4_bin' });
+  const source = await connect(ports[0], sourceDb);
+  let target: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    target = await connect(ports[1], targetDb);
+    const base = '(id INT PRIMARY KEY, label VARCHAR(60)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
+    await source.query('CREATE TABLE ledger ' + base);
+    await source.query("INSERT INTO ledger VALUES (1,'甲🚢 '),(2,'乙'),(-1,'隐藏')");
+    await source.query('CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW detail AS SELECT ledger.id, ledger.label FROM ledger WHERE id > 0 WITH LOCAL CHECK OPTION');
+    const label = `${sourceDb}.ledger 是原文字面量`;
+    await source.query('CREATE VIEW overview AS SELECT q.id, q.label, ? AS marker FROM detail AS q WHERE q.id = 1', [label]);
+    for (const connection of [source, target]) await connection.query('CREATE TABLE compatible ' + base);
+    await target.query("INSERT INTO compatible VALUES (1,'目标原有记录')");
+    await source.query('CREATE VIEW only_structure AS SELECT id, label FROM compatible');
+
+    const profile = (port: number, database: string, name: string): NetworkConnectionProfile => ({ id: '', dialect, name, group: '', color: '#123456',
+      host: '127.0.0.1', port, database, user: sourceDb, password, rememberPassword: false });
+    const ids = await page.evaluate(async profiles => {
+      const result: string[] = [];
+      for (const item of profiles) result.push((await window.dbark.invoke('connections.save', item)).id);
+      return result;
+    }, [profile(ports[0], sourceDb, '传输来源'), profile(ports[1], targetDb, '传输目标')]);
+    await page.reload();
+    const command = (name: string) => navigationMenuItem(page.locator('.navigation-toolbar'), { name, exact: true });
+    await (await command(mysqlDataTransferTitle)).click();
+    const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
+    await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
+    await dialog.getByRole('button', { name: transfer.load, exact: true }).click();
+    await dialog.getByRole('checkbox', { name: 'ledger', exact: true }).check();
+    await dialog.getByRole('button', { name: transfer.loadViews, exact: true }).click();
+    for (const name of ['overview', 'detail']) await dialog.getByRole('checkbox', { name: '视图 ' + name, exact: true }).check();
+    for (const [name, alias] of [['ledger', 'copied_ledger'], ['detail', 'copied_detail']]) {
+      await dialog.getByRole('combobox', { name: transfer.mappingTable, exact: true }).selectOption(name);
+      await dialog.getByLabel(transfer.targetTable, { exact: true }).fill(alias);
+    }
+    const preview = async (window: typeof dialog) => {
+      await window.getByRole('button', { name: transfer.preview, exact: true }).click();
+      const confirmation = window.getByLabel(transfer.targetHint, { exact: true });
+      await expect.poll(async () => await confirmation.isVisible() ? '预览可确认' : (await window.getByRole('alert').allTextContents()).join('；'),
+        { timeout: 8000 }).toBe('预览可确认');
+      await confirmation.fill(targetDb);
+      await window.getByRole('checkbox', { name: transfer.viewAcknowledge, exact: true }).check();
+      await expect(window.getByText(transfer.viewDefiner, { exact: true })).toBeVisible();
+    };
+    const apply = (window: typeof dialog) => window.getByRole('button', { name: transfer.apply, exact: true }).click();
+    await preview(dialog);
+    await target.query('CREATE VIEW overview AS SELECT 9 AS occupied');
+    await apply(dialog);
+    await expect(dialog.getByRole('alert')).toContainText('目标库已有同名表或视图');
+    expect((await target.query("SHOW TABLES LIKE 'copied_ledger'"))[0]).toEqual([]);
+    await target.query('DROP VIEW overview');
+    await preview(dialog);
+    await dialog.getByText(transfer.sql, { exact: true }).click();
+    const sql = await dialog.locator('pre').innerText();
+    expect(sql).toContain(`VIEW \`${targetDb}\`.\`copied_detail\``);
+    expect(sql.toLowerCase()).toContain(`from \`${targetDb}\`.\`copied_ledger\``);
+    expect(sql.indexOf('copied_detail')).toBeLessThan(sql.indexOf('overview'));
+    expect(sql).toContain(label);
+    expect(sql).not.toContain('DEFINER=');
+    await apply(dialog);
+    await expect(dialog.getByRole('status')).toContainText(transfer.completed);
+    expect((await target.query('SELECT id,label,marker FROM overview'))[0]).toEqual([{ id: 1, label: '甲🚢 ', marker: label }]);
+    expect((await target.query('SELECT id,label FROM copied_detail ORDER BY id'))[0]).toEqual([{ id: 1, label: '甲🚢 ' }, { id: 2, label: '乙' }]);
+    expect((await target.query("SELECT CHECK_OPTION AS ck, SECURITY_TYPE AS sec,DEFINER=CURRENT_USER() AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='copied_detail'"))[0])
+      .toEqual([{ ck: 'LOCAL', sec: 'INVOKER', owner: 1 }]);
+    await expect(target.query("INSERT INTO copied_detail VALUES (-2,'被检查选项拒绝')")).rejects.toMatchObject({ code: 'ER_VIEW_CHECK_FAILED' });
+    await dialog.getByRole('button', { name: transfer.close, exact: true }).click();
+
+    await (await command(uiCommandLabels['schema-compare'])).click();
+    const comparison = page.getByRole('dialog', { name: compare.title, exact: true });
+    for (const [index, side] of [compare.source, compare.target].entries()) {
+      await comparison.getByLabel(side + ' ' + compare.connection, { exact: true }).selectOption(ids[index]);
+      await comparison.getByRole('button', { name: side + ' ' + compare.readDatabases, exact: true }).click();
+      await comparison.getByLabel(side + ' ' + compare.chooseDatabase, { exact: true }).selectOption(index ? targetDb : sourceDb);
+    }
+    await comparison.getByRole('button', { name: batchText.open, exact: true }).click();
+    const batch = page.getByRole('dialog', { name: batchText.title, exact: true });
+    await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+    const differences = batch.locator('.schema-compare-catalogue-differences');
+    await differences.locator('summary').click();
+    await differences.getByRole('checkbox', { name: /only_structure/ }).check();
+    await differences.getByRole('button', { name: batchText.createObjects, exact: true }).click();
+    const creation = page.getByRole('dialog', { name: batchText.createObjectsTitle, exact: true });
+    await preview(creation);
+    await target.query('ALTER TABLE compatible MODIFY label VARCHAR(80)');
+    await apply(creation);
+    await expect(creation.getByRole('alert')).toContainText('目标视图依赖「compatible」的类型或字段与来源不一致');
+    expect((await target.query("SHOW TABLES LIKE 'only_structure'"))[0]).toEqual([]);
+    await target.query('ALTER TABLE compatible MODIFY label VARCHAR(60)');
+    await preview(creation);
+    await apply(creation);
+    await expect(creation.getByRole('status')).toContainText(transfer.completed);
+    expect((await target.query('SELECT id,label FROM only_structure'))[0]).toEqual([{ id: 1, label: '目标原有记录' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await target?.end(); await source.end(); }
+});

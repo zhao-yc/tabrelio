@@ -495,7 +495,7 @@ export class Engine {
         if ((profile?.dialect !== 'mysql' && profile?.dialect !== 'mariadb') || profile.id !== input.connectionId)
           throw Error('缺少可信的 MySQL／MariaDB 比较连接');
         this.copySourceProfile(input);
-        if (command === 'mysql.schemaCompare.catalogue') return this.withCopySourceTask(input.connectionId, randomUUID(),
+        if (command === 'mysql.schemaCompare.catalogue') return this.withCopySourceTask(input.connectionId, input.taskId ?? randomUUID(),
           context => readSchemaCompareCatalogue(context, { connectionId: input.connectionId, database: input.database }), '读取结构比较目录', 'no-default-database');
         return this.withCopySourceTask(input.connectionId, randomUUID(),
           context => mysqlCompareCatalogue(context, input.database, input.table), '读取比较目录', 'no-default-database');

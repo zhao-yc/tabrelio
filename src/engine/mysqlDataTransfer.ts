@@ -297,7 +297,8 @@ export function orderTransferTables(tables: TransferTable[], database: string): 
 
 /** 校验目标库与会话能力；建表模式在写入前拦截同名表和视图。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
-  source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[] }, existing = false, sourceDatabase?: string) {
+  source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSession?: { dialect: string; version: string; mode: string } },
+  existing = false, sourceDatabase?: string, viewNames: string[] = []) {
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
   const [facts] = (await query<Row[]>(context, 'SELECT @@hostname AS host, @@server_id AS serverId, @@port AS port, ' +
@@ -307,23 +308,26 @@ export async function transferDestination(context: StructureTaskContext, endpoin
   if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof facts.mode !== 'string' ||
       !facts.mode.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES') ||
       !['8.0', '8.4', '10.11', '11.4'].includes(familyVersion(version) ?? '') ||
-      source.definitions.some(table => table.dialect !== dialect || familyVersion(table.version) !== familyVersion(version) || table.mode !== facts.mode))
+      [...source.definitions, ...source.viewSession ? [source.viewSession] : []].some(object =>
+        object.dialect !== dialect || familyVersion(object.version) !== familyVersion(version) || object.mode !== facts.mode))
     throw Error('源和目标需要相同的已支持服务器系列、主次版本及严格 SQL 模式，且目标可写');
   if (tables.some(table => table.checks.length) && !tableCheckVersionCapabilities(dialect, version).writable)
     throw Error('目标服务器版本无法复现 CHECK 约束，未发送数据传输');
-  if ([1, '1'].includes(facts.identifierCase as number | string) && tables.some(table => table.name !== table.name.toLowerCase()))
+  const names = [...tables.map(table => table.name), ...viewNames];
+  if ([1, '1'].includes(facts.identifierCase as number | string) && names.some(name => name !== name.toLowerCase()))
     throw Error('目标服务器会改变表名大小写，请先统一表名再传输');
   const schemas = (await query<Row[]>(context, 'SELECT SCHEMA_NAME AS name, DEFAULT_CHARACTER_SET_NAME AS charset, DEFAULT_COLLATION_NAME AS collation ' +
     'FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?', [endpoint.database])).rows;
   if (schemas.length !== 1 || schemas[0].name !== endpoint.database) throw Error('未找到准确的目标数据库');
   let destinations = tables;
-  const storageSettings = existing ? undefined : await readInnoDbStorageSettings(context);
+  const storageSettings = existing || !tables.length ? undefined : await readInnoDbStorageSettings(context);
   if (!existing) {
-    const names = tables.map(table => table.name);
     const occupied = (await query<Row[]>(context, 'SELECT TABLE_NAME AS name FROM information_schema.TABLES ' +
       'WHERE BINARY TABLE_SCHEMA = BINARY ? AND LOWER(TABLE_NAME) IN (' + names.map(() => 'LOWER(?)').join(', ') + ') LIMIT 1',
     [endpoint.database, ...names])).rows;
     if (occupied.length) throw Error('目标库已有同名表或视图：' + String(occupied[0].name));
+  }
+  if (!existing && tables.length) {
     if (!storageSettings) throw Error('无法确认目标库的 InnoDB 存储设置');
     for (const table of tables) {
       if (!table.storage) throw Error('无法确认表「' + table.name + '」的来源行格式');

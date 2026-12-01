@@ -29,7 +29,8 @@ export async function readSchemaCompareCatalogue(context: StructureTaskContext, 
       ORDER BY BINARY t.TABLE_NAME LIMIT 10001`);
   if (!rows.length) throw Error('当前账号无法读取该数据库目录，或数据库名称不准确');
   if (rows.length > 10000) throw Error('结构比较目录超过 10000 个对象，请缩小比较范围');
-  return rows.flatMap(row => row.name === null ? [] : [{ name: row.name, innoDB: row.kind === 'BASE TABLE' && row.engine?.toUpperCase() === 'INNODB' }]);
+  return rows.flatMap(row => row.name === null ? [] : [{ name: row.name, innoDB: row.kind === 'BASE TABLE' && row.engine?.toUpperCase() === 'INNODB',
+    ...(row.kind === 'VIEW' ? { view: true as const } : {}) }]);
 }
 
 /** 普通目录受账号权限过滤，只有全局原生与逻辑目录相互印证后才判断占名。 */

@@ -8,7 +8,8 @@ const name = z.string().min(1).max(64).refine(value => !value.includes('\0'), 'å
 export const schemaCompareTargetSchema = z.object({ connectionId: z.string().min(1).max(200), database: name, table: name }).strict();
 export const schemaCompareScopeSchema = schemaCompareTargetSchema.omit({ table: true });
 export type SchemaCompareScope = z.infer<typeof schemaCompareScopeSchema>;
-export interface SchemaCompareCatalogueObject { name: string; innoDB: boolean; }
+export const schemaCompareCatalogueSchema = schemaCompareScopeSchema.extend({ taskId: z.string().min(1).max(200).optional() });
+export interface SchemaCompareCatalogueObject { name: string; innoDB: boolean; view?: true; }
 export const schemaCompareInputSchema = z.object({ taskId: z.string().min(1).max(200), source: schemaCompareTargetSchema, target: schemaCompareTargetSchema }).strict();
 export type SchemaCompareTarget = z.infer<typeof schemaCompareTargetSchema>;
 export type SchemaCompareInput = z.infer<typeof schemaCompareInputSchema>;

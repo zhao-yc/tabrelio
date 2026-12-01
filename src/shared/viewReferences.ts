@@ -2,6 +2,7 @@ import { sqliteDefinitionTokens } from './sqliteCompletionAnalysis';
 import { foldSqliteCompletionName } from './sqliteCompletion';
 
 export interface ViewReference { database: string; table: string; }
+export interface ViewRelation extends ViewReference { start: number; end: number; alias?: string; }
 interface Token { kind: 'word' | 'number' | 'identifier' | 'string' | 'symbol' | 'executable'; value: string; }
 export const viewReferenceLimits = { depth: 64, references: 32768 } as const;
 const key = (value: ViewReference) => JSON.stringify([value.database, value.table]);
@@ -16,7 +17,8 @@ const joinWords = new Set(['JOIN', 'INNER', 'CROSS', 'LEFT', 'RIGHT', 'NATURAL',
 class ViewReferences {
   private readonly pairs = new Map<number, number>();
   private readonly refs = new Map<string, ViewReference>();
-  constructor(private readonly tokens: Token[], private readonly database: string, private readonly sqlite = false) {
+  constructor(private readonly tokens: Token[], private readonly database: string, private readonly sqlite = false,
+    private readonly relation?: (value: ViewRelation) => void) {
     const stack: number[] = [];
     for (let i = 0; i < tokens.length; i++) {
       if (tokens[i].kind === 'executable' || tokens[i].value === ';' && tokens[i].kind === 'symbol') throw Error('视图含不受控可执行内容或语句分隔符');
@@ -138,21 +140,24 @@ class ViewReferences {
     let i = start, needRelation = true;
     while (i < end) {
       if (needRelation) {
+        let reference: ViewRelation | undefined;
         if (symbol(this.tokens[i], '(')) {
           const close = this.pairs.get(i); if (close === undefined || close >= end) throw Error('视图派生关系范围未知');
           if (this.queryLike(i + 1, close)) this.query(i + 1, close, scope, depth + 1); else this.relations(i + 1, close, scope, depth + 1);
           i = close + 1;
         } else {
-          const first = this.tokens[i++]; if (!this.isName(first) || word(first) && ['LATERAL', 'JSON_TABLE', 'SELECT', 'WITH'].includes(first.value.toUpperCase())) throw Error('视图含未知表函数或关系语法');
+          const start = i, first = this.tokens[i++]; if (!this.isName(first) || word(first) && ['LATERAL', 'JSON_TABLE', 'SELECT', 'WITH'].includes(first.value.toUpperCase())) throw Error('视图含未知表函数或关系语法');
           let database = this.database, table = first.value, qualifiedName = false;
           if (symbol(this.tokens[i], '.')) { qualifiedName = true; database = table; const second = this.tokens[++i]; if (!this.isName(second)) throw Error('视图限定关系名称未知'); table = second.value; i++; }
           if (symbol(this.tokens[i], '(') || symbol(this.tokens[i], '.')) throw Error('视图表函数或多段限定名尚未证明');
-          if (qualifiedName || !scope.has(this.fold(table)) && (this.sqlite || !word(first, 'DUAL'))) { const value = { database, table }; this.refs.set(key(value), value); if (this.refs.size > viewReferenceLimits.references) throw Error('视图引用超过证明预算'); }
+          if (qualifiedName || !scope.has(this.fold(table)) && (this.sqlite || !word(first, 'DUAL'))) { const value = { database, table }; this.refs.set(key(value), value); if (this.refs.size > viewReferenceLimits.references) throw Error('视图引用超过证明预算'); if (this.relation) reference = { ...value, start, end: i }; }
         }
-        if (word(this.tokens[i], 'AS')) { i++; if (!this.isName(this.tokens[i])) throw Error('视图关系别名缺失'); i++; }
-        else if (this.tokens[i]?.kind === 'identifier' || this.sqlite && this.tokens[i]?.kind === 'string' ||
+        const aliasAt = i;
+        if (i < end && word(this.tokens[i], 'AS')) { i++; if (i >= end || !this.isName(this.tokens[i])) throw Error('视图关系别名缺失'); i++; }
+        else if (i < end && (this.tokens[i]?.kind === 'identifier' || this.sqlite && this.tokens[i]?.kind === 'string' ||
             word(this.tokens[i]) && !this.isJoin(this.tokens[i]) && !['ON', 'USING', 'USE', 'FORCE', 'IGNORE', 'PARTITION'].includes(this.tokens[i].value.toUpperCase()) &&
-            !(this.sqlite && (word(this.tokens[i], 'INDEXED') || word(this.tokens[i], 'NOT')))) i++;
+            !(this.sqlite && (word(this.tokens[i], 'INDEXED') || word(this.tokens[i], 'NOT'))))) i++;
+        if (reference) this.relation?.({ ...reference, ...(i !== aliasAt ? { alias: this.tokens[i - 1].value } : {}) });
         if (this.sqlite && word(this.tokens[i], 'INDEXED')) {
           if (!word(this.tokens[++i], 'BY') || !this.isName(this.tokens[++i])) throw Error('视图索引提示未知');
           i++;
@@ -182,8 +187,8 @@ class ViewReferences {
   read(): ViewReference[] { if (!this.tokens.length) throw Error('视图定义为空'); this.query(0, this.tokens.length, new Set(), 0); return [...this.refs.values()]; }
 }
 
-export function readViewReferences(tokens: Token[], database: string): ViewReference[] {
-  return new ViewReferences(tokens, database).read();
+export function readViewReferences(tokens: Token[], database: string, relation?: (value: ViewRelation) => void): ViewReference[] {
+  return new ViewReferences(tokens, database, false, relation).read();
 }
 
 /** 解析 SQLite 已保存的视图查询，标识符规则与关系扫描使用同一方言。 */

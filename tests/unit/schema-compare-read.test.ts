@@ -71,7 +71,7 @@ describe('比较专用结构读取', () => {
     await expect(readSchemaCompareCatalogue(h.context, scope)).resolves.toEqual([]);
     h.catalogue.rows = [{ name: 'View.1', kind: 'VIEW', engine: null }, { name: 'Table.2', kind: 'BASE TABLE', engine: 'InnoDB' }, { name: 'Table.3', kind: 'BASE TABLE', engine: 'MyISAM' }];
     await expect(readSchemaCompareCatalogue(h.context, scope)).resolves.toEqual([
-      { name: 'View.1', innoDB: false }, { name: 'Table.2', innoDB: true }, { name: 'Table.3', innoDB: false },
+      { name: 'View.1', innoDB: false, view: true }, { name: 'Table.2', innoDB: true }, { name: 'Table.3', innoDB: false },
     ]);
     expect(h.sent.every(sql => sql.includes(Buffer.from(scope.database).toString('hex')) && !sql.includes(scope.database))).toBe(true);
     h.catalogue.rows = Array(10001).fill({ name: 'x', kind: 'BASE TABLE', engine: 'InnoDB' });

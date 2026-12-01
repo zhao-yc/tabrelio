@@ -3,19 +3,24 @@ import { fullQueryExportProfilesZh as commonProfiles } from './fullQueryExportPr
 export const mysqlDataTransferProfilesZh = {
   ...commonProfiles,
   title: '传输方案',
-  hint: '在本机保存两端连接、库名、传输方式及表名、字段和父表映射。应用后请重新预览。',
+  hint: '在本机保存两端连接、库名、传输方式及所选表、视图和映射。应用后请重新预览。',
   applied: '已载入传输方案，请重新预览',
   missingTables: (names: string[]) => '源库缺少方案中的可用表 ' + names.join('、'),
+  missingViews: (names: string[]) => '源库缺少方案中的可用视图 ' + names.join('、'),
 };
 
 export const mysqlDataTransferZh = {
   source: '源端', target: '目标端', connection: '连接', database: '数据库',
   load: '读取源表', tables: '选择要传输的表', mode: '传输内容', structure: '仅结构', all: '结构及数据', append: '向现有表追加数据', replace: '替换现有表数据',
+  loadViews: '读取源视图', views: '选择要传输的视图', view: '视图', noViews: '源库无可选视图',
+  viewAcknowledge: '确认在目标库创建所选表或视图',
+  viewLimits: '表和视图合计最多 32 个。视图依赖必须已在目标库存在，或与视图一同传输。',
+  viewDefiner: '目标连接账号将成为新视图的定义者。视图的 SQL SECURITY 模式沿用来源。',
   preview: '预览传输', apply: '确认传输', stop: '停止任务', close: '关闭',
-  limits: '支持相同服务器系列和主次版本的普通 InnoDB 表，每批最多 32 张表、100,000 行和 256 MiB 编码数据。',
+  limits: '支持相同服务器系列和主次版本的普通 InnoDB 表及视图，表数据每批最多 100,000 行和 256 MiB 编码数据。',
   targetHint: '输入目标数据库名', acknowledge: '确认在目标库创建所选表',
   consequences: '预览按外键依赖排序，也可使用目标库中已存在的兼容父表。目标表名已被占用时会停止建表。建表各自提交，数据在一个事务中验证并提交。',
-  structureLimits: '支持相同服务器系列和主次版本的普通 InnoDB 表，每批最多补建 32 张表。',
+  structureLimits: '支持相同服务器系列和主次版本的普通 InnoDB 表及视图，每批最多补建 32 个对象。',
   structureConsequences: '预览按外键依赖排序，并核对目标库已有父表。确认前会重新核对来源定义和目标同名对象。多条建表语句分别提交。',
   reusedParents: (names: string[]) => '使用目标库已有父表 ' + names.join('、'),
   deferredSteps: '循环外键会在空表全部建好后补齐。建表和补外键语句各自提交。',
