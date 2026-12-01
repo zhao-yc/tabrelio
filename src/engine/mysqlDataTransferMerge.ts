@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
-import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
+import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
 import { readTransferRows, transferColumnExpression, transferParameter, transferValuePlaceholder, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable, type TransferTable, type TransferValues } from './mysqlDataTransfer';
@@ -11,6 +11,7 @@ import type { StructureTaskContext } from './structureDefinition';
 
 interface MergeColumns {
   target: ExistingTransferTarget;
+  mode: MysqlDataTransferPrimaryMode;
   keys: number[];
   targetKeys: number[];
   projection: number[];
@@ -27,6 +28,7 @@ interface MergeFacts {
   matchedRows: number;
   insertedRows: number;
   retainedRows: number;
+  skippedSourceRows?: number;
 }
 export interface MergeTargetState extends MergeFacts { rows: Map<string, MergeRow>; }
 type Budget = { rows: number; bytes: number };
@@ -50,7 +52,7 @@ export function transferMergeKey(key: Buffer, row: TransferValues, indexes: read
 }
 
 /** 使用源主键顺序核对映射，目标复合主键可以使用不同的字段顺序。 */
-export function planTransferMerge(source: TransferTable, target: ExistingTransferTarget): MergeColumns {
+export function planTransferMerge(source: TransferTable, target: ExistingTransferTarget, mode: MysqlDataTransferPrimaryMode): MergeColumns {
   const selected = { ...target.write, name: source.name, columns: target.mapping.fields.flatMap(field => field.target === null ?
     [] : [source.columns.find(column => column.name === field.source)!]) };
   const keys = transferMergePrimary(source, selected), targetKeys = transferMergePrimary(target.table, target.table);
@@ -58,8 +60,8 @@ export function planTransferMerge(source: TransferTable, target: ExistingTransfe
   const matched = keys.map(index => projection[index]);
   if (targetKeys.length !== matched.length || matched.some(index => !targetKeys.includes(index)))
     throw Error('表「' + target.table.name + '」的主键须与源主键完整配对');
-  return { target, keys, targetKeys: matched, projection,
-    update: target.write.columns.flatMap((column, index) => column.generated || keys.includes(index) ? [] : [index]),
+  return { target, mode, keys, targetKeys: matched, projection,
+    update: mode === 'insertMissing' ? [] : target.write.columns.flatMap((column, index) => column.generated || keys.includes(index) ? [] : [index]),
     omitted: target.table.columns.flatMap((column, index) => column.generated || projection.includes(index) ? [] : [index]) };
 }
 
@@ -81,22 +83,26 @@ export async function assertTransferMergeBoundary(context: StructureTaskContext,
 export async function readTransferMergeTarget(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
   incoming: ReadonlySet<string>, key: Buffer, budget: Budget, lock = false): Promise<MergeTargetState> {
   const rows = new Map<string, MergeRow>();
-  let matchedRows = 0;
+  let matchingKeys = 0;
   const before = await readTransferRows(context, endpoint, plan.target.table, budget, key, {
     lock: lock ? 'update' : undefined, async accept(row) {
       const identity = transferMergeKey(key, row, plan.targetKeys);
       if (rows.has(identity)) throw Error('合并目标含无法区分的主键值');
       const hit = incoming.has(identity);
-      if (hit) matchedRows++;
-      rows.set(identity, !lock ? {} : hit ? { retained: hash(key, extract(row, plan.omitted)) } : { untouched: hash(key, row) });
+      if (hit) matchingKeys++;
+      // 仅新增时把所有原行作为整行保留证据，包括键已存在的来源行。
+      const updates = hit && plan.mode !== 'insertMissing';
+      rows.set(identity, !lock ? {} : updates ? { retained: hash(key, extract(row, plan.omitted)) } : { untouched: hash(key, row) });
     },
   });
   budget.rows -= before.records; budget.bytes -= before.bytes;
-  return { before, matchedRows, insertedRows: incoming.size - matchedRows, retainedRows: before.records - matchedRows, rows };
+  const matchedRows = plan.mode === 'insertMissing' ? 0 : matchingKeys;
+  const insertedRows = plan.mode === 'updateExisting' ? 0 : incoming.size - matchingKeys;
+  return { before, matchedRows, insertedRows, retainedRows: before.records - matchedRows, rows,
+    ...(plan.mode !== 'merge' ? { skippedSourceRows: incoming.size - matchedRows - insertedRows } : {}) };
 }
 
-export const transferMergeFacts = ({ before, matchedRows, insertedRows, retainedRows }: MergeTargetState): MergeFacts =>
-  ({ before, matchedRows, insertedRows, retainedRows });
+export const transferMergeFacts = ({ rows: _rows, ...facts }: MergeTargetState): MergeFacts => facts;
 
 /** 预处理参数携带每行完整主键。布尔连接再次核对原始编码，避免排序规则替换主键。 */
 function mergeUpdate(plan: MergeColumns, endpoint: MysqlDataTransferEndpoint, rows: number) {
@@ -132,11 +138,12 @@ export function transferMergeUpdateSql(endpoint: MysqlDataTransferEndpoint, plan
 
 /** 先按已锁定的主键拆分 UPDATE 和 INSERT。其他唯一索引冲突由服务器拒绝。 */
 export async function writeTransferMergeRows(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
-  state: MergeTargetState, batch: readonly TransferValues[], key: Buffer): Promise<void> {
+  state: MergeTargetState, batch: readonly TransferValues[], key: Buffer, writing: () => void): Promise<void> {
   const inserts: TransferValues[] = [], updates: (string | number | null)[] = [];
   let updatesCount = 0;
   for (const row of batch) {
     const id = transferMergeKey(key, row, plan.keys), before = state.rows.get(id);
+    if (before ? plan.mode === 'insertMissing' : plan.mode === 'updateExisting') continue;
     const projected = hash(key, row);
     if (!before) { inserts.push(row); state.rows.set(id, { projected }); continue; }
     if (before.untouched || before.projected) throw Error('合并的主键配对与预览不一致');
@@ -150,11 +157,14 @@ export async function writeTransferMergeRows(context: StructureTaskContext, endp
     for (const index of plan.update) updates.push(transferParameter(plan.target.write.columns[index], row[index]));
   }
   if (updatesCount) {
-    const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, mergeUpdate(plan, endpoint, updatesCount), updates);
+    const { rows } = await completionQuery<ResultSetHeader>(context.managed, context, mergeUpdate(plan, endpoint, updatesCount), updates, writing);
     if (rows.warningStatus !== 0 || !Number.isSafeInteger(rows.affectedRows) || rows.affectedRows < 0 || rows.affectedRows > updatesCount)
       throw Error('按主键更新返回警告或记录数异常');
   }
-  if (inserts.length) await writeTransferRows(context, endpoint, plan.target.write, inserts);
+  if (inserts.length) {
+    writing();
+    await writeTransferRows(context, endpoint, plan.target.write, inserts);
+  }
 }
 
 /** 验证新增行及更新字段，核对所有目标独有记录和匹配行未映射的普通字段。 */

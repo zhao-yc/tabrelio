@@ -109,8 +109,8 @@ it('现有表方案保存字段映射和明确跳过项，拒绝重复目标、�
   });
 });
 
-it('主键合并方案保留字段映射和来源条件，应用前需要重新预览', () => {
-  const mapped = { ...configuration, content: 'merge',
+it.each(['merge', 'updateExisting', 'insertMissing'])('按主键传输方案 %s 保留字段映射和来源条件', content => {
+  const mapped = { ...configuration, content,
     mappings: [{ table: '历史入库', fields: [{ source: '编号', target: 'id' }] }],
     sourceFilters: [{ table: '历史入库', filterMode: 'all', filters: [{ column: '编号', operator: '>', value: '5' }] }] };
   const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });

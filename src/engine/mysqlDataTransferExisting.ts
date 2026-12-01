@@ -1,4 +1,5 @@
-import { mysqlDataTransferLimits as limits, type MysqlDataTransferConfiguration, type MysqlDataTransferFieldMapping, type MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
+import { isMysqlDataTransferPrimaryMode, mysqlDataTransferLimits as limits, type MysqlDataTransferConfiguration, type MysqlDataTransferFieldMapping,
+  type MysqlDataTransferPreview, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
 import { readTransferTable, transferCreateSql, type TransferRows, type TransferRowTable, type TransferTable } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
@@ -58,9 +59,10 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
 /** 复用已有表前按目录、触发器可见性、完整定义和原生表编号绑定目标。执行路径先取得事务内 MDL。 */
 export async function readExistingTransferTargets(context: StructureTaskContext,
   request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'mappings'>,
-  definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, mode: 'append' | 'replace' | 'merge', lock: boolean): Promise<ExistingTransferTarget[]> {
+  definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, mode: 'append' | 'replace' | MysqlDataTransferPrimaryMode,
+  lock: boolean): Promise<ExistingTransferTarget[]> {
   const { source, target, mappings } = request;
-  const operation = mode === 'replace' ? '替换' : mode === 'merge' ? '合并' : '追加';
+  const operation = mode === 'replace' ? '替换' : mode === 'merge' ? '合并' : mode === 'updateExisting' ? '更新' : mode === 'insertMissing' ? '补入' : '追加';
   const raw = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
   if (raw.length > 256) throw Error('无法核对' + operation + '目标的触发器权限');
   let bytes = 0;
@@ -90,7 +92,7 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
       throw Error(operation + '目标 SQL 模式不同或含未支持的默认表达式 ' + table.name);
     definitionBytes += Buffer.byteLength(transferCreateSql(target, actual));
     if (definitionBytes > limits.definitionBytes) throw Error('所选目标表定义超过传输上限');
-    const projected = mapExistingTransferTable(table, actual, operation, index.get(table.name), mode === 'merge');
+    const projected = mapExistingTransferTable(table, actual, operation, index.get(table.name), isMysqlDataTransferPrimaryMode(mode));
     const visible = resultInsertTriggerVisibility(grants, { ...target, table: targetName }, actual.context);
     if (!visible) throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + targetName);
     const triggers = (await completionQuery<unknown[]>(context.managed, context,
