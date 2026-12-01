@@ -107,14 +107,28 @@ test('同系列跨版本建表及传输记录，核对编码、约束及回读�
     await expect(target.query('INSERT INTO version_lines_copy (order_id,qty) VALUES (1,0)')).rejects.toThrow();
     await expect(target.query('INSERT INTO version_lines_copy (order_id,qty) VALUES (999,1)')).rejects.toThrow();
 
-    for (const connection of [source, target]) await connection.query('CREATE VIEW version_view AS SELECT id FROM version_orders');
-    await expect(transfer({ ...config, content: 'syncViews', tables: [], views: ['version_view'] }, false)).rejects.toThrow('要求两端主次版本相同');
-    await expect(transfer({ ...config, content: 'schema', tables: [], views: ['version_view'],
-      tableNames: [{ source: 'version_view', target: 'version_view_copy' }] }, false)).rejects.toThrow('要求两端主次版本相同');
+    await source.query('CREATE SQL SECURITY INVOKER VIEW version_view AS SELECT id FROM version_orders WHERE id=1');
+    await target.query('CREATE VIEW version_view AS SELECT id FROM version_orders WHERE id=2');
+    const definer = await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='version_view'");
+    expect((await transfer({ ...config, content: 'syncViews', tables: [], views: ['version_view'] })).result).toMatchObject({ status: 'completed' });
+    expect((await target.query('SELECT id FROM version_view'))[0]).toEqual([{ id: '1' }]);
+    expect((await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='version_view'"))[0]).toEqual(definer[0]);
+    await source.query('CREATE VIEW version_nested AS SELECT v.id FROM version_view AS v');
+    const viewCopy = await transfer({ ...config, content: 'schema', tables: [], views: ['version_nested', 'version_view'], tableNames: [
+      { source: 'version_view', target: 'version_view_copy' }, { source: 'version_nested', target: 'version_nested_copy' },
+    ] });
+    expect(viewCopy.result).toMatchObject({ status: 'completed', tables: [{ name: 'version_view_copy' }, { name: 'version_nested_copy' }] });
+    expect((await target.query('SELECT id FROM version_nested_copy'))[0]).toEqual([{ id: '1' }]);
+    if (dialect === 'mariadb' && versions[1].startsWith('10.11.')) {
+      // MariaDB 11.4 可编译此函数，10.11 应在创建缺失视图之前报告明确的不兼容。
+      await source.query(`CREATE VIEW version_new_builtin AS SELECT id,JSON_SCHEMA_VALID('{"type":"object"}',details) AS valid_schema FROM version_orders`);
+      await expect(transfer({ ...config, content: 'schema', tables: [], views: ['version_new_builtin'] }, false))
+        .rejects.toThrow('目标服务器无法编译视图「version_new_builtin」');
+      expect((await target.query("SHOW TABLES LIKE 'version_new_builtin'"))[0]).toEqual([]);
+    }
     await source.query('CREATE TRIGGER version_balance BEFORE INSERT ON version_orders FOR EACH ROW SET NEW.balance = NEW.balance');
     await expect(transfer({ ...config, content: 'schema', includeTriggers: true,
       tableNames: [{ source: 'version_orders', target: 'version_trigger_copy' }] }, false)).rejects.toThrow('要求两端主次版本相同');
-    expect((await target.query("SHOW TABLES LIKE 'version_view_copy'"))[0]).toEqual([]);
     expect((await target.query("SHOW TABLES LIKE 'version_trigger_copy'"))[0]).toEqual([]);
 
     if (dialect === 'mysql' && versions[0].startsWith('8.0.')) {

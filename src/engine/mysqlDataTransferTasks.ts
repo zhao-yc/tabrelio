@@ -16,7 +16,7 @@ import { assertTransferMergeBoundary, newTransferMergeBudget, planTransferMerge,
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
-import { planTransferViews, readTransferViews, writeTransferView, type TransferViewSource } from './mysqlDataTransferViews';
+import { planTransferViews, readTransferViews, ViewProjectionError, writeTransferView, type TransferViewSource } from './mysqlDataTransferViews';
 import { assertTransferTriggerTargetsEmpty, preflightTransferTriggers, readTransferTriggers, writeTransferTrigger, type TransferTriggerSource } from './mysqlDataTransferTriggers';
 
 interface Plan {
@@ -206,14 +206,14 @@ export class MysqlDataTransferTasks {
       const context: TransferContext = { ...connection, checkCancelled: () => { parent.checkCancelled(); connection.checkCancelled(); } };
       const mysql = context.managed.status.dialect === 'mysql';
       const creating = request.content === 'schema' || request.content === 'all';
-      const explicitEncoding = creating && mysqlDataTransferServerSeries(context.managed.status.version) !== mysqlDataTransferServerSeries(parent.managed.status.version);
+      const crossVersion = mysqlDataTransferServerSeries(context.managed.status.version) !== mysqlDataTransferServerSeries(parent.managed.status.version);
       const seconds = stage?.staging || stage?.previewKey ? 120 : 15;
       await structureTaskQuery(context, mysql ? 'SET SESSION max_execution_time = ' + seconds * 1000 : 'SET SESSION max_statement_time = ' + seconds);
       await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
       await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
       await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
-      const viewSource = await readTransferViews(context, request.source.database, request.views ?? [], request.tables);
+      const viewSource = await readTransferViews(context, request.source.database, request.views ?? [], request.tables, crossVersion);
       const viewSession = viewSource.definitions.length ? {
         dialect: context.managed.status.dialect, version: context.managed.status.version,
         mode: (await structureTaskQuery<{ mode: string }[]>(context, 'SELECT @@SESSION.sql_mode AS mode')).rows[0]?.mode,
@@ -228,7 +228,7 @@ export class MysqlDataTransferTasks {
         // 先获取读取元数据锁，防止 SHOW CREATE 与本快照中的 SELECT 观察到不同定义。
         const source = qualified(request.source.database, name);
         await structureTaskQuery(context, 'SELECT 1 FROM ' + source + ' LIMIT 0');
-        const table = await readTransferTable(context, request.source, name, { preserveTableOptions: creating, explicitEncoding });
+        const table = await readTransferTable(context, request.source, name, { preserveTableOptions: creating, explicitEncoding: creating && crossVersion });
         definitionsBytes += Buffer.byteLength(transferCreateSql(request.target, table));
         if (definitionsBytes > limits.definitionBytes) throw Error('所选表定义超过传输上限');
         if (stage?.expected) {
@@ -606,7 +606,8 @@ export class MysqlDataTransferTasks {
       result.status = unconfirmed ? 'unknown' : 'incomplete';
       const code = (error as { code?: unknown })?.code;
       const serverCode = typeof code === 'string' && /^(?:ER_[A-Z0-9_]{1,80}|ECONNRESET|ETIMEDOUT)$/.test(code) ? '（' + code + '）' : '';
-      result.message = stage + serverCode + '。' + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
+      const detail = error instanceof ViewProjectionError ? error.message + '。' : '';
+      result.message = stage + serverCode + '。' + detail + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
         dataRolledBack ? write ? '整批' + existingAction + '已回滚。' : '整批数据已回滚，已建表和外键保留。' :
           result.triggers?.length && result.tables.some(table => table.rows !== null) ? '已验证提交的数据保留，请核对未装配的触发器。' :
           write ? existingAction + '事务未确认提交。' : staging ? '已确认创建的表保留，数据事务未确认提交。' :

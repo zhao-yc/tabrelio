@@ -310,7 +310,7 @@ export function orderTransferTables(tables: TransferTable[], database: string): 
   return { definitions: ordered, deferred };
 }
 
-/** 对目标的建表能力做预检。跨版本新表固定实际编码，视图和触发器仍用原版本核对路径。 */
+/** 对目标的建表能力做预检。跨版本新表固定实际编码，触发器仍按原版本核对。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
   source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSession?: { dialect: string; version: string; mode: string };
     triggers: { definitions: readonly unknown[] } },
@@ -330,8 +330,8 @@ export async function transferDestination(context: StructureTaskContext, endpoin
         object.dialect !== dialect || !supported.includes(mysqlDataTransferServerSeries(object.version) ?? '') || object.mode !== facts.mode))
     throw Error('两端须使用同系列的受支持版本及相同的严格 SQL 模式，且目标可写');
   const crossVersion = sourceSessions.some(object => mysqlDataTransferServerSeries(object.version) !== targetSeries);
-  if (crossVersion && (source.viewSession || source.triggers.definitions.length))
-    throw Error('传输或同步视图及迁移触发器要求两端主次版本相同');
+  if (crossVersion && source.triggers.definitions.length)
+    throw Error('迁移触发器要求两端主次版本相同');
   // 目标 MySQL 8.4 需要完整的主键或唯一键，不能沿用 MySQL 8.0 已存在的弱父键。
   const strictParents = dialect === 'mysql' && targetSeries === '8.4';
   const selectedTables = new Map(tables.map(table => [table.name, table]));

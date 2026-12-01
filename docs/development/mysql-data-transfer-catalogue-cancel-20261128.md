@@ -28,6 +28,10 @@ macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张�
 
 在结构比较的目录差异里也可以选中目标库缺少的视图，使用同一流程补建结构。两侧已有同名视图时可[比较并同步定义](schema-compare-connected-preview.md#比较与同步已有视图)。
 
+同系列不同主次版本之间也可迁移视图。服务端先编译查询并返回输出列元数据，应用核对类型、精度和编码。依赖已存在时可在预览中核对，依赖同批新建对象时会在对应视图发送前核对。编译阶段不执行查询正文。[MySQL 预处理协议](https://dev.mysql.com/doc/c-api/8.4/en/c-api-prepared-statement-interface-usage.html)
+
+macOS 源码客户端完成 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 的双向实库验证，包括多级视图重命名、跨库依赖变化、同步复核及定义者保留。向 MariaDB 10.11 迁移引用新函数 `JSON_SCHEMA_VALID` 的视图时，现有依赖上的预览在建视图前拦截。[MariaDB JSON_SCHEMA_VALID](https://mariadb.com/docs/server/reference/sql-functions/special-functions/json-functions/json_schema_valid)
+
 macOS 源码 Electron 使用 MySQL 8.4 和 MariaDB 11.4 验证跨库传输基表及两级视图、目标改名、同名抢占、已有依赖变动、视图定义者和 `CHECK OPTION` 执行。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包尚待验收。
 
 #### 配对跨库视图依赖
@@ -118,7 +122,7 @@ MySQL 8.4.11 和 MariaDB 11.4.13 桌面实测覆盖保存、重新打开窗口�
 
 在同系列受支持版本之间可选「仅结构」或「结构及数据」，将多张普通 InnoDB 表迁到目标库，也可给目标表改名。预览检查目标的字符集和排序规则目录。建表语句明确声明源表及字符列的实际编码，避免目标的默认配置影响结果。[MariaDB 字符集及排序规则目录](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
 
-目标的建表规则在预览和执行前核对。迁入 MySQL 8.4 时，应用要求批内外键引用完整的主键或唯一键。父表改名后，批内引用随之调整。每条建表语句单独提交，建表回读通过后才写入数据。传输视图或触发器及同步已有视图仍要求两端主次版本相同。[MySQL 8.4 外键规则](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)
+目标的建表规则在预览和执行前核对。迁入 MySQL 8.4 时，应用要求批内外键引用完整的主键或唯一键。父表改名后，批内引用随之调整。每条建表语句单独提交，建表回读通过后才写入数据。传输触发器仍要求两端主次版本相同。[MySQL 8.4 外键规则](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)
 
 macOS 源码客户端在 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 完成双向实库验证，覆盖不同默认编码、仅结构、结构和记录、生成列、CHECK、自增计数和批内父表改名。MySQL 8.0 的非唯一父键在迁入 8.4 前被拦截，用例核对了目标两张表均未创建。用例见 `mysql-transfer-cross-version-native.spec.ts`。
 

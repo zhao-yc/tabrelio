@@ -1,4 +1,4 @@
-import type { ResultSetHeader } from 'mysql2';
+import type { FieldPacket, ResultSetHeader } from 'mysql2';
 import { mysqlCanonicalViewHeader } from '../shared/mysqlViewFile';
 import { mysqlBackupDatabase, mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { readViewReferences, type ViewRelation } from '../shared/viewReferences';
@@ -18,12 +18,14 @@ type ViewColumn = { name: string; type: string; collation: string | null; nullab
 type Relation = { kind: 'BASE TABLE' | 'VIEW'; columns: ViewColumn[] };
 type CanonicalHeader = ReturnType<typeof mysqlCanonicalViewHeader>;
 type ViewHeader = Omit<CanonicalHeader, 'account'>;
+type ViewProjection = [name: string, type: number, collation: number, length: number, decimals: number, flags: number][];
 interface ViewDefinition { name: string; body: string; header: ViewHeader; collation: string; definer: string;
-  account: NonNullable<CanonicalHeader['account']>; columns: ViewColumn[]; }
+  account: NonNullable<CanonicalHeader['account']>; columns: ViewColumn[]; projection?: ViewProjection; }
 interface ViewPlan extends ViewDefinition { sourceName: string; sql: string; before?: ViewDefinition; currentSql?: string; same?: true; blocked?: string; requires: string[]; }
 type ViewDependency = { source: MysqlDataTransferTableReference; relation: Relation };
 type ViewBinding = ViewDependency & { target?: MysqlDataTransferTableReference };
 export interface TransferViewSource { definitions: ViewDefinition[]; dependencies: ViewDependency[]; }
+export class ViewProjectionError extends Error {}
 
 const query = <T>(context: StructureTaskContext, sql: string, values: string[]) => completionQuery<T[]>(context.managed, context, sql, values);
 
@@ -76,7 +78,8 @@ async function readViewContext(context: StructureTaskContext): Promise<TableDefi
   return { dialect, mode: { ...mode, ansiQuotes: rows[0].sqlMode.split(',').includes('ANSI_QUOTES') } };
 }
 
-export async function readTransferViews(context: StructureTaskContext, database: string, views: readonly string[], tables: readonly string[]): Promise<TransferViewSource> {
+export async function readTransferViews(context: StructureTaskContext, database: string, views: readonly string[], tables: readonly string[],
+  crossVersion = false): Promise<TransferViewSource> {
   const definitions: ViewDefinition[] = [], dependencies: ViewDependency[] = [];
   if (!views.length) return { definitions, dependencies: [] };
   const dialect = await readViewContext(context);
@@ -107,6 +110,11 @@ export async function readTransferViews(context: StructureTaskContext, database:
   }
   for (const view of definitions) {
     if (JSON.stringify(view) !== JSON.stringify(await readView(context, database, view.name, dialect))) throw Error('读取期间来源视图已变化');
+    if (crossVersion) {
+      const { body } = relocateView(view, database, database, ref => ref, dialect);
+      view.projection = await withViewSettings(context, view.collation, () => prepareViewProjection(context, view, body));
+      enforceBytes(view.projection);
+    }
   }
   return { definitions, dependencies };
 }
@@ -222,9 +230,12 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
       const before = synchronize ? await readView(context, target.database, name, viewContext) : undefined;
       const expected = { ...view, name, body, definer: before?.definer ?? account.account, account: before?.account ?? view.account };
       const keepsOutput = !before || JSON.stringify(expected.columns.slice(0, before.columns.length)) === JSON.stringify(before.columns);
-      const comparison = before ? { before, currentSql: transferViewSql(target.database, before, true),
+      const comparison: Pick<ViewPlan, 'before' | 'currentSql' | 'same' | 'blocked'> = before ? { before, currentSql: transferViewSql(target.database, before, true),
         ...(keepsOutput ? sameView(before, expected, target.database, viewContext) ? { same: true as const } : {} :
           { blocked: '所选变更会删除、调整或改型已有输出列，可能使依赖对象失效。' }) } : {};
+      // 批内依赖要等目标建好或更新后才能编译。其余视图在预览时即可核对。
+      if (view.projection && !comparison.blocked && !comparison.same && !references.some(ref => ref.database === sourceDb && names.has(ref.table)))
+        await withViewSettings(context, view.collation, () => assertViewProjection(context, expected));
       result.push({ ...expected, ...comparison, sourceName: view.name, sql: transferViewSql(target.database, expected, synchronize),
         requires: references.map(mysqlDataTransferTableKey).filter(key => existing.has(key)) });
       pending.delete(view.name);
@@ -242,28 +253,104 @@ async function assertViewBinding(context: StructureTaskContext, database: string
   }
 }
 
-/** 使用原生 CREATE 或 ALTER。ALTER 不能在显式表锁内执行，故在发送前立即复核既有定义。 */
-export async function writeTransferView(context: StructureTaskContext, target: MysqlDataTransferEndpoint, view: ViewPlan,
-  dependencies: readonly ViewBinding[], submitting: () => void, returned: () => void): Promise<void> {
+/** 关闭结果转码后再读取字段包，比较原始排序规则而非客户端接收字符集的排序规则。 */
+async function prepareViewProjection(context: StructureTaskContext, view: ViewDefinition, body = view.body): Promise<ViewProjection> {
+  const { rows } = await structureTaskQuery<{ charset: string | null }[]>(context, 'SELECT @@SESSION.character_set_results AS charset');
+  const charset = rows[0]?.charset;
+  if (rows.length !== 1 || charset !== null && (typeof charset !== 'string' || !/^[A-Za-z0-9_]+$/.test(charset)))
+    throw Error('无法核对视图编译会话的结果字符集');
+  if (charset === null) return compileViewProjection(context, view, body);
+  await structureTaskQuery(context, 'SET SESSION character_set_results = NULL');
+  try { return await compileViewProjection(context, view, body); }
+  finally { await structureTaskQuery(context, "SET SESSION character_set_results = '" + charset + "'"); }
+}
+
+/** mysql2 返回 COM_STMT_PREPARE 的字段包。这里只编译 SELECT，随后释放语句。 */
+function compileViewProjection(context: StructureTaskContext, view: ViewDefinition, body: string): Promise<ViewProjection> {
+  context.checkCancelled();
+  const { connection, signal, broken } = context.managed;
+  if (broken || signal?.aborted) throw Error('视图编译连接已关闭');
+  const sql = '/* tabrelio_view_projection */ ' + body;
+  return new Promise((resolve, reject) => {
+    const end = context.commandStarted();
+    let settled = false;
+    const finish = (failure?: unknown, projection?: ViewProjection) => {
+      if (settled) return;
+      settled = true;
+      connection.removeListener('error', failed);
+      connection.removeListener('end', ended);
+      signal?.removeEventListener('abort', ended);
+      end();
+      if (failure) reject(failure);
+      else resolve(projection!);
+    };
+    const failed = (error: Error) => finish(error);
+    const ended = () => finish(Error('视图编译连接已终止'));
+    connection.once('error', failed);
+    connection.once('end', ended);
+    signal?.addEventListener('abort', ended, { once: true });
+    try {
+      connection.prepare(sql, (error, statement) => {
+        if (settled) return;
+        if (error) return finish(error);
+        try {
+          // mysql2 的运行时语句对象含列和参数，声明文件只描述了执行与释放方法。
+          const { columns, parameters } = statement as typeof statement & { columns?: FieldPacket[]; parameters?: unknown[] };
+          connection.unprepare(sql);
+          const mask = 1 | 32 | 64 | 128; // NOT_NULL、UNSIGNED、ZEROFILL、BINARY
+          if (!Array.isArray(columns) || columns.length !== view.columns.length || !Array.isArray(parameters) || parameters.length)
+            throw Error('视图编译的列或参数目录不完整');
+          const projection = columns.map(({ name, columnType, characterSet, columnLength, decimals, flags }): ViewProjection[number] => {
+            if (typeof name !== 'string' || typeof columnType !== 'number' || typeof characterSet !== 'number' ||
+              typeof columnLength !== 'number' || typeof flags !== 'number' ||
+              [columnType, characterSet, columnLength, decimals, flags].some(value => !Number.isSafeInteger(value)))
+              throw Error('视图编译的列类型元数据不完整');
+            return [name, columnType, characterSet, columnLength, decimals, flags & mask];
+          });
+          finish(undefined, projection);
+        } catch (failure) { finish(failure); }
+      });
+    } catch (failure) { finish(failure); }
+  });
+}
+
+async function assertViewProjection(context: StructureTaskContext, view: ViewDefinition): Promise<void> {
+  let actual: ViewProjection;
+  try { actual = await prepareViewProjection(context, view); }
+  catch (cause) { context.checkCancelled(); throw new ViewProjectionError('目标服务器无法编译视图「' + view.name + '」的查询', { cause }); }
+  if (JSON.stringify(actual) !== JSON.stringify(view.projection)) throw new ViewProjectionError('视图「' + view.name + '」的编译输出与来源不一致');
+}
+
+/** 按原视图的编码解析规范正文，预检与 DDL 使用相同的词法模式。 */
+async function withViewSettings<T>(context: StructureTaskContext, collation: string, operation: () => Promise<T>): Promise<T> {
   const { rows: settings } = await structureTaskQuery<{ mode: string; collation: string; charset: string }[]>(context,
     'SELECT @@SESSION.sql_mode AS mode, @@SESSION.collation_connection AS collation, @@SESSION.character_set_client AS charset');
   const before = settings[0];
-  if (settings.length !== 1 || before.charset !== 'utf8mb4' || !collationName.test(before.collation) || !/^[A-Z0-9_,]*$/.test(before.mode))
+  if (settings.length !== 1 || before.charset !== 'utf8mb4' || !collationName.test(before.collation) || !collationName.test(collation) || !/^[A-Z0-9_,]*$/.test(before.mode))
     throw Error('无法确认目标视图的执行会话编码');
   const canonicalMode = before.mode.split(',').filter(value => value !== 'NO_BACKSLASH_ESCAPES').join(',');
   try {
-    await structureTaskQuery(context, "SET SESSION sql_mode = '" + canonicalMode + "', SESSION collation_connection = '" + view.collation + "'");
+    await structureTaskQuery(context, "SET SESSION sql_mode = '" + canonicalMode + "', SESSION collation_connection = '" + collation + "'");
+    return await operation();
+  } finally {
+    await structureTaskQuery(context, "SET SESSION sql_mode = '" + before.mode + "', SESSION collation_connection = '" + before.collation + "'");
+  }
+}
+
+/** 使用原生 CREATE 或 ALTER。ALTER 不能在显式表锁内执行，故在发送前立即复核既有定义。 */
+export async function writeTransferView(context: StructureTaskContext, target: MysqlDataTransferEndpoint, view: ViewPlan,
+  dependencies: readonly ViewBinding[], submitting: () => void, returned: () => void): Promise<void> {
+  await withViewSettings(context, view.collation, async () => {
     const definition = await readViewContext(context);
     if (view.before && JSON.stringify(view.before) !== JSON.stringify(await readView(context, target.database, view.name, definition)))
       throw Error('目标视图「' + view.name + '」已变化，请重新比较');
     for (const dependency of dependencies) if (view.requires.includes(mysqlDataTransferTableKey(dependency.source)))
       await assertViewBinding(context, target.database, dependency);
+    if (view.projection) await assertViewProjection(context, view);
     const { rows } = await structureTaskQuery<ResultSetHeader>(context, view.sql, submitting);
     returned();
     if (rows.warningStatus !== 0) throw Error('目标视图 DDL 返回警告');
     const actual = await readView(context, target.database, view.name, definition);
     if (!sameView(actual, view, target.database, definition)) throw Error('目标视图回读与预览不一致');
-  } finally {
-    await structureTaskQuery(context, "SET SESSION sql_mode = '" + before.mode + "', SESSION collation_connection = '" + before.collation + "'");
-  }
+  });
 }

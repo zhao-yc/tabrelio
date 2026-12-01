@@ -54,6 +54,8 @@ macOS arm64 源码 Electron 双实例验收覆盖 MySQL 和 MariaDB。既有同�
 
 同步使用 `ALTER VIEW`，保留目标已有定义者。支持同步查询、算法、安全模式、检查选项和在现有输出末尾新增字段。依赖对象必须可核对，原有输出列名、顺序、类型及编码必须保留。影响原有输出列时保留两份定义供查看，当前批次无法确认。[MySQL ALTER VIEW](https://dev.mysql.com/doc/refman/8.4/en/alter-view.html) · [MariaDB ALTER VIEW](https://mariadb.com/docs/server/server-usage/views/alter-view)
 
+在同系列不同主次版本间同步时，应用在发送 `ALTER VIEW` 前由目标服务器编译迁移后的查询，核对输出列元数据。较旧目标遇到新版本函数或无法确认的输出类型时会停止同步。
+
 输入目标库名后，应用在发送前复核来源、目标和依赖。多项变更依次独立提交，依赖的视图优先执行；有失败或回读未确认时停止后续视图。两种引擎均拒绝在显式表锁内执行 `ALTER VIEW`，所以最后一次复核与服务器获取 DDL 元数据锁之间存在外部变更窗口。同步期间应避免从其他会话变更这些目标视图。
 
 macOS 源码 Electron 在 MySQL 8.4 和 MariaDB 11.4 验证了已有定义变化拦截、删除原列拦截、源目标库名重定位、目标定义者保留，以及增加输出列后下游视图仍可查询。同步后再次比较可确认结构相同。用例见 `mysql-transfer-views-native.spec.ts`。Windows 和安装包待验收。
