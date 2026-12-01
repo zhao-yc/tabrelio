@@ -10,6 +10,16 @@
 
 macOS 桌面端已使用 MySQL 8.4 和 MariaDB 11.4 验证跨实例传输多张表，其中一张含 12,000 行二进制数据。两种数据库均核对了完整回执、二进制字节一致性和单行超限时的目标目录。
 
+### 传输 CHECK 约束
+
+「仅结构」和「结构及数据」保留表级 CHECK、MariaDB 列级 CHECK、表达式，以及 MySQL 的启用状态。建表前交叉核对 `SHOW CREATE TABLE` 与约束目录，建表后按名称、表达式及启用状态回读。两端对四字节字符的显示方式有差异时，应用交叉核对原始表达式，保留字面量。
+
+MySQL 在同一数据库中复制为另一张表时，预览会为新表生成该批使用的 CHECK 名称。跨库或跨实例默认沿用源名称，目标库可见的同名 CHECK 会在预览或执行前阻止建表。MariaDB 的 CHECK 按表归属，复制时保留源名称。
+
+向现有表追加或替换时，目标表沿用自己的 CHECK。MariaDB 的传输会话会开启检查。记录违反约束时，本批数据写入回滚，目标原有记录保留。
+
+macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了仅结构、结构及数据、同库复制和跨表写入回滚。MySQL 同时覆盖启用状态、预览前后发生同名冲突和四字节字面量。MariaDB 在目标实例默认关闭检查的情况下复核了写入仍会触发约束。用例见 `mysql-transfer-checks-native.spec.ts`。
+
 ### 传输生成列
 
 复制表时保留虚拟生成列和存储生成列的原表达式、存储方式及索引。读取时交叉核对 `SHOW CREATE TABLE` 与列目录。两处定义无法核对时停止预览。MariaDB 还会核对表达式调用的内置函数，遇到 `UUID()` 等无法验证可重复计算的表达式时停止。[MySQL 生成列](https://dev.mysql.com/doc/refman/8.4/en/create-table-generated-columns.html) · [MariaDB 生成列](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/generated-columns)

@@ -73,12 +73,12 @@ export class MysqlDataTransferTasks {
         const existing = write ? await readExistingTransferTargets(target, request, source.definitions, names, write, !!replacementKey) : undefined;
         // 写现有表时由目标实际约束决定顺序。源端仅负责提供对应的记录和定义。
         const order = orderTransferTables(existing?.map(item => item.table) ?? source.relocated!, request.target.database);
-        const destinations = order.definitions;
+        const destination = await transferDestination(target, request.target, order.definitions, source, !!existing, request.source.database);
+        const destinations = destination.tables;
         const sources = new Map(source.definitions.map(table => [names.get(table.name)!, table]));
         const definitions = destinations.map(table => sources.get(table.name)!);
         const existingByName = new Map(existing?.map(item => [item.table.name, item]));
         const targets = existing && destinations.map(table => existingByName.get(table.name)!);
-        const destination = await transferDestination(target, request.target, destinations, source, !!existing);
         if (request.content !== 'schema') assertTransferJsonVersion(destination.version,
           write === 'append' ? targets!.map(item => item.write) : destinations);
         let replacement: Plan['replacement'];
@@ -205,12 +205,12 @@ export class MysqlDataTransferTasks {
         // 令牌已在启动前核对并消费。完整来源读取之后仍必须复核实际目标，但运行时长不重新计算为确认等待。
         if (destination.stamp !== plan.stamp || !staging && plan.expires <= this.now()) throw Error('目标目录、现有父表或传输预览已变化，未写入目标');
         await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
-        if (context.managed.status.dialect === 'mariadb' && plan.destinations.some(table => table.columns.some(column => column.typeName === 'JSON'))) {
-          // 专用写入会话不能继承服务器关闭的检查开关，否则目标 JSON 别名的约束可能失效。
+        if (context.managed.status.dialect === 'mariadb' && plan.destinations.some(table => table.checks.length)) {
+          // 专用写入会话不能继承服务器关闭的检查开关，JSON 与普通 CHECK 都须按目标定义生效。
           await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
           const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
           if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
-            throw Error('无法确认目标会话的 JSON 检查已开启');
+            throw Error('无法确认目标会话的 CHECK 检查已开启');
         }
         const cycleTables = new Map<string, { table: TransferTable; id: string; pending?: ReadonlySet<string> }>();
         const creations = write ? [] : plan.destinations;
@@ -333,7 +333,13 @@ export class MysqlDataTransferTasks {
             stage = '写入数据 ' + table.name;
             for await (const batch of staging.read(index, table, staged[index], context.checkCancelled)) {
               if (write) existingWritesStarted = true;
-              await writeTransferRows(context, target, table, batch);
+              try { await writeTransferRows(context, target, table, batch); }
+              catch (error) {
+                // 约束拒绝只终止当前 INSERT；先确认事务回滚，再报告之前的写入和删除均已撤销。
+                try { await structureTaskQuery(context, 'ROLLBACK'); dataRolledBack = true; }
+                catch { /* 连接或取消阻断了回滚确认，沿用未确认提交的回执。 */ }
+                throw error;
+              }
             }
           }
           if (checkCycles) {

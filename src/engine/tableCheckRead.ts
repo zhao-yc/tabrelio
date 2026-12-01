@@ -40,6 +40,19 @@ function reader(context: StructureTaskContext) {
   };
 }
 
+/** 读取约束归属、启用状态和独立表达式目录，供编辑与传输共同核对。 */
+export async function readTableCheckCatalog(context: StructureTaskContext, target: TableCheckTarget,
+  dialect: 'mysql' | 'mariadb', read = reader(context)) {
+  const constraints = await read(`SELECT CONSTRAINT_SCHEMA AS schemaName, TABLE_SCHEMA AS databaseName, TABLE_NAME AS tableName, CONSTRAINT_NAME AS name, CONSTRAINT_TYPE AS type, ${dialect === 'mysql' ? 'ENFORCED' : 'NULL'} AS enforced FROM information_schema.TABLE_CONSTRAINTS WHERE ${where(target)} ORDER BY CONSTRAINT_NAME, CONSTRAINT_TYPE LIMIT 4097`, ['schemaName', 'databaseName', 'tableName', 'name', 'type', 'enforced'], 4096);
+  const checkWhere = dialect === 'mysql' ? where(target, 't.TABLE_SCHEMA', 't.TABLE_NAME') : where(target, 'c.CONSTRAINT_SCHEMA', 'c.TABLE_NAME');
+  const join = dialect === 'mysql' ? ' JOIN information_schema.TABLE_CONSTRAINTS t ON CAST(c.CONSTRAINT_SCHEMA AS BINARY)=CAST(t.CONSTRAINT_SCHEMA AS BINARY) AND CAST(c.CONSTRAINT_NAME AS BINARY)=CAST(t.CONSTRAINT_NAME AS BINARY)' : '';
+  const clauses = await read(`SELECT c.CONSTRAINT_SCHEMA AS schemaName, ${dialect === 'mysql' ? 't.TABLE_NAME' : 'c.TABLE_NAME'} AS tableName, c.CONSTRAINT_NAME AS name, c.CHECK_CLAUSE AS expression FROM information_schema.CHECK_CONSTRAINTS c${join} WHERE ${checkWhere}${dialect === 'mysql' ? " AND t.CONSTRAINT_TYPE='CHECK'" : ''} ORDER BY c.CONSTRAINT_NAME LIMIT ${limits.checks + 1}`, ['schemaName', 'tableName', 'name', 'expression'], limits.checks);
+  if (constraints.some(row => row.schemaName !== target.database || row.databaseName !== target.database || row.tableName !== target.table || typeof row.name !== 'string' || !row.name || !['CHECK', 'PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY'].includes(String(row.type))) || clauses.some(row => row.schemaName !== target.database || row.tableName !== target.table || typeof row.name !== 'string' || !row.name || typeof row.expression !== 'string' || !row.expression)) throw Error(text.incomplete);
+  const checkRows = constraints.filter(row => row.type === 'CHECK');
+  if (checkRows.length !== clauses.length || new Set(clauses.map(row => row.name)).size !== clauses.length || clauses.some(row => checkRows.filter(candidate => candidate.name === row.name).length !== 1)) throw Error(text.incomplete);
+  return { constraints, clauses, checkRows };
+}
+
 /** 仅调整独立结构连接，保持CHECK/FK/唯一检查打开并显式显示GIPK，不改变原查询会话。 */
 async function prepare(context: StructureTaskContext, read: ReturnType<typeof reader>): Promise<void> {
   await structureTaskQuery(context, 'SET SESSION foreign_key_checks = 1, unique_checks = 1');
@@ -89,13 +102,10 @@ export async function readTableChecks(context: StructureTaskContext, target: Tab
   let constraints: Row[] = [], clauses: Row[] = [], namespace: Row[] = [], complete = capable && checkDefinition.coverage === 'complete';
   if (checkDefinition.checks.length > limits.checks) throw Error(text.incomplete);
   if (capable) try {
-    constraints = await read(`SELECT CONSTRAINT_SCHEMA AS schemaName, TABLE_SCHEMA AS databaseName, TABLE_NAME AS tableName, CONSTRAINT_NAME AS name, CONSTRAINT_TYPE AS type, ${dialect === 'mysql' ? 'ENFORCED' : 'NULL'} AS enforced FROM information_schema.TABLE_CONSTRAINTS WHERE ${where(target)} ORDER BY CONSTRAINT_NAME, CONSTRAINT_TYPE LIMIT 4097`, ['schemaName', 'databaseName', 'tableName', 'name', 'type', 'enforced'], 4096);
-    const checkWhere = dialect === 'mysql' ? where(target, 't.TABLE_SCHEMA', 't.TABLE_NAME') : where(target, 'c.CONSTRAINT_SCHEMA', 'c.TABLE_NAME');
-    const join = dialect === 'mysql' ? ' JOIN information_schema.TABLE_CONSTRAINTS t ON CAST(c.CONSTRAINT_SCHEMA AS BINARY)=CAST(t.CONSTRAINT_SCHEMA AS BINARY) AND CAST(c.CONSTRAINT_NAME AS BINARY)=CAST(t.CONSTRAINT_NAME AS BINARY)' : '';
-    clauses = await read(`SELECT c.CONSTRAINT_SCHEMA AS schemaName, ${dialect === 'mysql' ? 't.TABLE_NAME' : 'c.TABLE_NAME'} AS tableName, c.CONSTRAINT_NAME AS name, c.CHECK_CLAUSE AS expression FROM information_schema.CHECK_CONSTRAINTS c${join} WHERE ${checkWhere}${dialect === 'mysql' ? " AND t.CONSTRAINT_TYPE='CHECK'" : ''} ORDER BY c.CONSTRAINT_NAME LIMIT ${limits.checks + 1}`, ['schemaName', 'tableName', 'name', 'expression'], limits.checks);
-    if (constraints.some(row => row.schemaName !== target.database || row.databaseName !== target.database || row.tableName !== target.table || typeof row.name !== 'string' || !row.name || !['CHECK', 'PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY'].includes(String(row.type))) || clauses.some(row => row.schemaName !== target.database || row.tableName !== target.table || typeof row.name !== 'string' || !row.name || typeof row.expression !== 'string' || !row.expression)) throw Error(text.incomplete);
-    const checkRows = constraints.filter(row => row.type === 'CHECK');
-    if (checkRows.length !== clauses.length || clauses.length !== checkDefinition.checks.length || new Set(clauses.map(row => row.name)).size !== clauses.length || clauses.some(row => checkRows.filter(candidate => candidate.name === row.name).length !== 1)) throw Error(text.incomplete);
+    const catalog = await readTableCheckCatalog(context, target, dialect, read);
+    const { checkRows } = catalog;
+    ({ constraints, clauses } = catalog);
+    if (clauses.length !== checkDefinition.checks.length) throw Error(text.incomplete);
     if (dialect === 'mariadb') {
       // 只把库/表限制为准确字节；名字相等留给真实TC列排序规则，不能用JS大小写猜Unicode/重音等价。
       namespace = await read(`SELECT a.CONSTRAINT_NAME AS checkName, b.CONSTRAINT_NAME AS name, b.CONSTRAINT_TYPE AS type FROM information_schema.TABLE_CONSTRAINTS a JOIN information_schema.TABLE_CONSTRAINTS b ON a.CONSTRAINT_NAME=b.CONSTRAINT_NAME WHERE ${where(target, 'a.TABLE_SCHEMA', 'a.TABLE_NAME')} AND ${where(target, 'b.TABLE_SCHEMA', 'b.TABLE_NAME')} AND a.CONSTRAINT_TYPE='CHECK' ORDER BY a.CONSTRAINT_NAME, b.CONSTRAINT_NAME, b.CONSTRAINT_TYPE LIMIT 4097`, ['checkName', 'name', 'type'], 4096);

@@ -19,8 +19,8 @@ const mariaSessionWords = new Set(['CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIME
 const groupWords = new Set(['AND', 'OR', 'XOR', 'NOT', 'IN', 'WHEN', 'THEN', 'ELSE', 'BETWEEN', 'CASE']);
 const castTypes = new Set(['BINARY', 'CHAR', 'DATE', 'DATETIME', 'DECIMAL', 'DOUBLE', 'FLOAT', 'TIME']);
 
-/** MariaDB 的虚拟列允许非确定内置函数和 UDF。核对调用为可移植的内置函数后才读取生成值。 */
-function portableMariaExpression(tokens: TableDefinitionToken[]): boolean {
+/** MariaDB 表达式可能使用非确定函数或 UDF，可迁移表达式只允许已核对的内置函数。 */
+export function isPortableMariaExpression(tokens: TableDefinitionToken[]): boolean {
   return tokens.every((token, index) => {
     if (symbol(token, '@') || symbol(token, '.') || mariaSessionWords.has(word(token))) return false;
     if (!['word', 'identifier'].includes(token.kind) || !symbol(tokens[index + 1], '(')) return true;
@@ -30,7 +30,7 @@ function portableMariaExpression(tokens: TableDefinitionToken[]): boolean {
 }
 
 /** MySQL 目录可能按原字节转义引号和反斜杠。只用已核对的 SHOW 表达式生成 DDL。 */
-function matchesCatalogExpression(sql: string, key: string, catalog: string, context: TableDefinitionContext): boolean {
+export function matchesTransferCatalogExpression(sql: string, key: string, catalog: string, context: TableDefinitionContext): boolean {
   if (context.dialect === 'mysql') {
     const escaped = sql.trim().replace(/[\\']/g, char => '\\' + char);
     if (catalog === escaped || catalog === Buffer.from(escaped, 'utf8').toString('latin1')) return true;
@@ -64,8 +64,8 @@ export async function readTransferGeneratedColumns(context: StructureTaskContext
         typeof row.expression !== 'string' || column.default.kind !== 'none' ||
         column.attributes.some(item => item.kind === 'auto-increment' || item.kind === 'on-update')) throw Error(unreadable);
     const sql = attribute.raw.slice(opening.end, closing.start), key = assertTableCheckExpression(sql, doc.context).key;
-    if (!matchesCatalogExpression(sql, key, row.expression, doc.context)) throw Error(unreadable + '，字段「' + column.name + '」');
-    if (doc.context.dialect === 'mariadb' && !portableMariaExpression(tableDefinitionTokens(sql, doc.context)))
+    if (!matchesTransferCatalogExpression(sql, key, row.expression, doc.context)) throw Error(unreadable + '，字段「' + column.name + '」');
+    if (doc.context.dialect === 'mariadb' && !isPortableMariaExpression(tableDefinitionTokens(sql, doc.context)))
       throw Error('生成列「' + column.name + '」依赖无法验证可重复计算的表达式');
   }
   return new Set(declared.map(column => column.name));

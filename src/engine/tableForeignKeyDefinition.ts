@@ -107,11 +107,15 @@ function parseForeignKey(document: TableColumnDefinitionDocument, range: Definit
 }
 
 /** 完整性覆盖所有原片段；无法识别的可执行内容不能被当作“没有出向外键”。 */
-export function readTableForeignKeyDefinition(document: TableColumnDefinitionDocument, database: string, serverVersion: string): TableForeignKeyDefinitionRead {
+export function readTableForeignKeyDefinition(document: TableColumnDefinitionDocument, database: string, serverVersion: string,
+  verifiedChecks: readonly DefinitionRange[] = []): TableForeignKeyDefinitionRead {
   if (!database || document.database !== undefined && document.database !== database) throw new Error('外键定义数据库与可信目标不一致');
   const result: TableForeignKeyDefinitionRead = { foreignKeys: [], complete: true, unclassifiedConstraintRanges: [] };
   for (const item of document.items) {
-    const tokens = tableDefinitionTokens(item.raw, document.context);
+    // 调用方可提供已通过 CHECK 目录核验的完整约束区间，避免把内联定义和启用后缀误作外键。
+    if (verifiedChecks.some(check => check.start === item.range.start && check.end === item.range.end)) continue;
+    const tokens = tableDefinitionTokens(item.raw, document.context).filter(token => !verifiedChecks.some(check =>
+      check.start <= token.start + item.range.start && token.end + item.range.start <= check.end));
     if (item.kind !== 'constraint') {
       if (tokens.some(token => token.kind === 'executable' || ['REFERENCES', 'FOREIGN', 'CONSTRAINT'].includes(word(token)))) { result.complete = false; result.unclassifiedConstraintRanges.push(item.range); }
       continue;
