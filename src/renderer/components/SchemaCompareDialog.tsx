@@ -141,7 +141,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
       try {
         const result = await apply({ taskId: crypto.randomUUID(), snapshotId: id, previewId: draft.value.synchronization!.previewId,
           target: draft.value.target, confirmation, acknowledge: true });
-        if (alive.current) setSyncMessage(result.status === 'verified' ? text.syncSuccess(result.changed) : text.syncUnverified);
+        if (alive.current) setSyncMessage(result.status === 'verified' ? text.syncSuccess(result.changed) : result.message ?? text.syncUnverified);
       } catch (reason) { if (alive.current) setError(reason instanceof Error ? reason.message : text.failed); }
       finally {
         onRefresh?.(draft.value.target.connectionId);
@@ -199,7 +199,8 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         {preview.blocked.length > 0 && <div><strong>{text.blocked}</strong><ul>{preview.blocked.map(item => <li key={JSON.stringify([item.category, item.name])}>{text.categories[item.category]} {JSON.stringify(item.name)}：{item.reasons.join('；')}</li>)}</ul></div>}{saved && <p role="status">{text.saved}</p>}</section>}
       {preview?.synchronization && services.apply && <fieldset disabled={closing || previewBusy} className="schema-compare-preview">
         <legend>{text.sync}</legend><Field label={text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
-        {preview.statements.some(statement => statement.destructive) && <p className="warning-text">{text.syncDropForeignKeyRisk}</p>}
+        {preview.statements.some(statement => statement.category === 'foreignKeys' && statement.destructive) && <p className="warning-text">{text.syncDropForeignKeyRisk}</p>}
+        {preview.statements.some(statement => statement.indexChange) && <p className="warning-text">{text.syncIndexChangeRisk}</p>}
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>
         <label><input type="checkbox" aria-label={text.syncRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.syncRisk}</label>
         <button onClick={synchronize} disabled={!acknowledge || confirmation !== preview.target.database + '.' + preview.target.table}>{text.sync}</button>

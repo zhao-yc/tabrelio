@@ -104,6 +104,24 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.columnOrder).toBeUndefined();
     expect(result.blocked[0].reasons).toContain('本次选择未改变目标字段顺序，请一并选择需要移动的前置字段');
   });
+  it('同名二级索引重建和独立索引移除只生成一条 ALTER', () => {
+    const source = snapshot('`id` int, `tag` varchar(16), UNIQUE KEY `ix` (`tag`(8), `id` DESC)', 'source');
+    const target = snapshot('`id` int, `tag` varchar(16), KEY `ix` (`id`), KEY `obsolete` (`tag`)', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    expect(result.statements.map(statement => [statement.name, statement.indexChange])).toEqual([['ix', 'replace'], ['obsolete', 'drop']]);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    const sql = 'ALTER TABLE `db`.`target` DROP INDEX `ix`,\n  ADD UNIQUE KEY `ix` (`tag`(8), `id` DESC),\n  DROP INDEX `obsolete`,\n  ALGORITHM=COPY,\n  LOCK=SHARED;';
+    expect(schemaSynchronizationSql(target, report, result)).toBe(sql);
+    expect(result.sql).toContain(sql);
+  });
+  it('待移除的索引不能作为同批新增外键的支持键', () => {
+    const source = snapshot('`id` int, CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `parent` (`id`)', 'source');
+    const target = snapshot('`id` int, KEY `old` (`id`)', 'target');
+    const result = preview(source, target);
+    expect(result.statements).toEqual([]);
+    expect(result.blocked.find(item => item.name === 'fk')?.reasons.join('')).toContain('缺少明确');
+  });
   it.each(['方言', '版本', '模式', '字符集', '未知约束'])('%s 不明确时不搬运原始 DDL', kind => {
     const a = snapshot('`id` int, `a` int'), b = snapshot('`id` int');
     if (kind === '方言') b.context.dialect = 'mariadb' as 'mysql';

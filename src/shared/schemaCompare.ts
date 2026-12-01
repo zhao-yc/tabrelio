@@ -21,7 +21,8 @@ export const schemaCompareApplySchema = z.object({
 }).strict();
 export type SchemaCompareApplyInput = z.infer<typeof schemaCompareApplySchema>;
 export interface SchemaCompareApplyResult {
-  status: 'verified' | 'unverified'; target: SchemaCompareTarget; changed: number; warningCount: number | null;
+  status: 'verified' | 'unverified' | 'rejected'; target: SchemaCompareTarget; changed: number; warningCount: number | null;
+  message?: string;
 }
 const batchPlanShape = {
   target: schemaCompareScopeSchema,
@@ -41,7 +42,7 @@ export const schemaCompareBatchApplySchema = z.object({
 export type SchemaCompareBatchApplyInput = z.infer<typeof schemaCompareBatchApplySchema>;
 export interface SchemaCompareBatchApplyResult {
   status: 'verified' | 'incomplete';
-  tables: (Omit<SchemaCompareApplyResult, 'status'> & { status: SchemaCompareApplyResult['status'] | 'not-sent'; message?: string })[];
+  tables: (Omit<SchemaCompareApplyResult, 'status'> & { status: SchemaCompareApplyResult['status'] | 'not-sent' })[];
   message?: string;
 }
 export type SchemaComparePreviewInput = z.infer<typeof schemaComparePreviewSchema>;
@@ -49,7 +50,7 @@ export interface SchemaCompareResult extends SchemaCompareReport { snapshotId: s
 export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
-    nullability?: 'nullable' | 'required'; increasesCapacity?: true; movesColumn?: true }[];
+    nullability?: 'nullable' | 'required'; increasesCapacity?: true; movesColumn?: true; indexChange?: 'replace' | 'drop' }[];
   columnOrder?: string[];
   blocked: { category: SchemaCompareCategory; name: string; reasons: string[] }[];
   warnings: string[]; executable: false;

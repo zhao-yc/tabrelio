@@ -34,6 +34,13 @@ describe('批量结构同步外键依赖', () => {
     expect(orderSchemaCompareBatch([child, parent])).toEqual({ order: [0, 1], dependencies: [] });
   });
 
+  it('父表批次移除当前唯一支持索引时阻止新增依赖该键的外键', () => {
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
+    const parent = entry('parent', [], [unique], [['indexes', 'uq']]);
+    parent.preview.statements[0].indexChange = 'drop';
+    expect(() => orderSchemaCompareBatch([child, parent])).toThrow('完整支持索引');
+  });
+
   it('缺失或未选择的父键及 MySQL 8.4 的非标准父键阻止开始批量执行', () => {
     const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
     const parent = entry('parent', [unique], [childIndex], []);

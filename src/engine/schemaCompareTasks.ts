@@ -166,7 +166,10 @@ export class SchemaCompareTasks {
           const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => { submitted = true; }, check);
           result.tables[index] = receipt;
           submitted = false;
-          if (receipt.status !== 'verified') { result.message = '有表的执行结果需重新核对，已停止后续 ALTER。'; return; }
+          if (receipt.status !== 'verified') {
+            result.message = receipt.status === 'rejected' ? '服务器已拒绝当前 ALTER，已停止后续操作。' : '有表的执行结果需重新核对，已停止后续 ALTER。';
+            return;
+          }
         }
         current = undefined;
       }, () => submitted);

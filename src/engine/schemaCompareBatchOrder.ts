@@ -4,6 +4,7 @@ import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { structureDocumentOf } from './structureDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
+import { schemaCompareFinalIndexes } from './schemaCompareIndexes';
 
 interface Entry {
   source: SchemaComparisonSnapshot;
@@ -21,10 +22,8 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
   const required = entries.map(() => new Set<number>());
   const dependencies: SchemaCompareBatchPlan['dependencies'] = [];
   const targetIndexes = entries.map(({ target }) => readTableIndexDefinition(structureDocumentOf(target)).indexes);
-  const addedIndexes = entries.map(({ source, preview }) => {
-    const selected = new Set(preview.statements.filter(item => item.category === 'indexes').map(item => item.name));
-    return selected.size ? readTableIndexDefinition(structureDocumentOf(source)).indexes.filter(index => selected.has(index.name)) : [];
-  });
+  const finalIndexes = entries.map(({ source, preview }, i) => schemaCompareFinalIndexes(targetIndexes[i],
+    readTableIndexDefinition(structureDocumentOf(source)).indexes, preview.statements));
 
   for (const [index, { source, target, preview }] of entries.entries()) {
     const additions = preview.statements.filter(item => item.category === 'foreignKeys' && !item.destructive);
@@ -37,8 +36,8 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
       if (parent === undefined || parent === index) continue;
       const strict = target.context.dialect === 'mysql' && /^8\.4\./.test(target.serverVersion);
       const supports = (candidate: ParsedIndex) => supportsForeignKeyParentIndex(candidate, key.parentColumnNames, strict);
+      if (!finalIndexes[parent].some(supports)) throw Error(`新增外键 ${JSON.stringify(name)} 需要父表 ${JSON.stringify(key.parentTarget.table)} 的完整支持索引，请先选择父键后重新预览`);
       if (targetIndexes[parent].some(supports)) continue;
-      if (!addedIndexes[parent].some(supports)) throw Error(`新增外键 ${JSON.stringify(name)} 需要父表 ${JSON.stringify(key.parentTarget.table)} 的完整支持索引，请先选择父键后重新预览`);
       required[index].add(parent);
       dependencies.push({ table: target.target.table, parentTable: entries[parent].target.target.table, foreignKey: name });
     }

@@ -7,6 +7,7 @@ import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { identifier, qualified } from './sql';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
+import { schemaCompareFinalIndexes } from './schemaCompareIndexes';
 
 export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean): boolean {
   return row.changedProperties.every(property => ['nullable', 'default', 'comment', 'position'].includes(property) || increasesCapacity && property === 'type');
@@ -26,19 +27,19 @@ function increasesColumnCapacity(before: ColumnTypePatch | undefined, after: Col
   return false;
 }
 
-export function schemaCompareCopiesColumn(statement: SchemaComparePreview['statements'][number]): boolean {
-  return !!(statement.nullability || statement.increasesCapacity || statement.movesColumn);
+export function schemaCompareNeedsCheckedCopy(statement: SchemaComparePreview['statements'][number]): boolean {
+  return !!(statement.nullability || statement.increasesCapacity || statement.movesColumn || statement.indexChange);
 }
 
 /** 需要复制的变更共用一条 ALTER。SHARED 在服务器校验现有记录时阻止并发写入。 */
 export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, statements: SchemaComparePreview['statements']): string[] | undefined {
   const foreignKeys = statements.filter(statement => statement.category === 'foreignKeys');
   const mixedForeignKeys = foreignKeys.some(statement => statement.destructive) && foreignKeys.some(statement => !statement.destructive);
-  const copiesColumn = statements.some(schemaCompareCopiesColumn);
+  const checkedCopy = statements.some(schemaCompareNeedsCheckedCopy);
   const mysql = target.context.dialect === 'mysql';
   if (mixedForeignKeys && !(mysql ? /^8\.4\./ : /^11\.4\./).test(target.serverVersion)) return;
-  if (copiesColumn && !(mysql ? /^8\.[04]\./ : /^(?:10\.11|11\.4)\./).test(target.serverVersion)) return;
-  return mixedForeignKeys || copiesColumn ? ['ALGORITHM=COPY', 'LOCK=SHARED'] : [];
+  if (checkedCopy && !(mysql ? /^8\.[04]\./ : /^(?:10\.11|11\.4)\./).test(target.serverVersion)) return;
+  return mixedForeignKeys || checkedCopy ? ['ALGORITHM=COPY', 'LOCK=SHARED'] : [];
 }
 
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
@@ -47,7 +48,6 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const sourceIndexes = readTableIndexDefinition(sourceDoc), targetIndexes = readTableIndexDefinition(targetDoc);
   const sourceKeys = readTableForeignKeyDefinition(sourceDoc, source.target.database, source.serverVersion);
   const targetKeys = readTableForeignKeyDefinition(targetDoc, target.target.database, target.serverVersion);
-  const addedIndexes = new Set<string>();
   const statements: SchemaComparePreview['statements'] = [], blocked: SchemaComparePreview['blocked'] = [];
   const alter = `ALTER TABLE ${qualified(target.target.database, target.target.table)} `;
   const global: string[] = [];
@@ -85,6 +85,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     const reasons = [...global, ...row.reasons, ...(namespaceConflicts.get(comparisonRowKey(row)) ?? [])];
     let clause: string | undefined, destructive = false, increasesCapacity = false, movesColumn = false;
     let nullability: SchemaComparePreview['statements'][number]['nullability'];
+    let indexChange: SchemaComparePreview['statements'][number]['indexChange'];
     if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
       if (row.status === 'removed') reasons.push('删除字段需要完整入向外键、生成表达式及数据损失核验，本轮不生成');
@@ -125,14 +126,21 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         clause = `${row.status === 'added' ? 'ADD' : 'MODIFY'} COLUMN ${definition.raw.trim()}${placement}`;
       }
     } else if (row.category === 'indexes') {
-      if (row.status !== 'added') reasons.push('删除或重建索引需要完整入向外键与自增依赖核验，本轮不生成');
-      else {
-        const index = sourceIndexes.indexes.find(item => item.name === row.name);
-        if (!index || index.opaqueReasons.length || !['ordinary', 'unique', 'primary'].includes(index.kind) || index.parts.some(part => !part.columnName || !availableColumns.has(part.columnName))) reasons.push('索引属性或字段依赖不完整');
-        else {
-          if (index.kind === 'primary' && targetIndexes.indexes.some(item => item.kind === 'primary')) reasons.push('目标已存在主键，不能隐式重建');
-          clause = `ADD ${index.rawSql.trim()}`;
-        }
+      const index = sourceIndexes.indexes.find(item => item.name === row.name);
+      const current = targetIndexes.indexes.find(item => item.name === row.name);
+      const drop = `DROP INDEX ${identifier(row.name)}`;
+      const secondary = (item: typeof index) => item && (item.kind === 'ordinary' || item.kind === 'unique') &&
+        item.method === 'BTREE' && !item.opaqueReasons.length;
+      if (row.status === 'changed' || row.status === 'removed') {
+        if (!secondary(current) || row.status === 'changed' && !secondary(index)) reasons.push('仅支持重建或移除可核对的普通及唯一 BTREE 索引');
+        else { indexChange = row.status === 'changed' ? 'replace' : 'drop'; destructive = true; }
+      }
+      if (indexChange === 'drop') clause = drop;
+      else if (row.status === 'added' || indexChange === 'replace') {
+        if (!index || index.opaqueReasons.length || !['ordinary', 'unique', 'primary'].includes(index.kind) ||
+            index.parts.some(part => !part.columnName || !availableColumns.has(part.columnName))) reasons.push('索引属性或字段依赖不完整');
+        else if (index.kind === 'primary' && targetIndexes.indexes.some(item => item.kind === 'primary')) reasons.push('目标已存在主键，不能隐式重建');
+        else clause = (indexChange === 'replace' ? drop + ',\n  ' : '') + `ADD ${index.rawSql.trim()}`;
       }
     } else if (row.category === 'foreignKeys') {
       if (row.status === 'removed') { clause = `DROP FOREIGN KEY ${identifier(row.name)}`; destructive = true; }
@@ -143,7 +151,9 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         else if (source.target.database !== target.target.database) reasons.push('跨库外键不能自动映射父库或父表，请单独核对引用');
         else {
           // 列名前导相同不代表能支撑外键，全文和空间索引必须排除；完整命名空间门槛继续独立保留。
-          const supported = [...targetIndexes.indexes, ...sourceIndexes.indexes.filter(index => addedIndexes.has(index.name))].some(index => ['ordinary', 'unique', 'primary'].includes(index.kind) && index.method === 'BTREE' && !index.opaqueReasons.length && key.childColumnNames.every((name, i) => index.parts[i]?.columnName === name && !index.parts[i]?.prefixLength));
+          const supported = schemaCompareFinalIndexes(targetIndexes.indexes, sourceIndexes.indexes, statements)
+            .some(index => ['ordinary', 'unique', 'primary'].includes(index.kind) && index.method === 'BTREE' && !index.opaqueReasons.length &&
+              key.childColumnNames.every((name, i) => index.parts[i]?.columnName === name && !index.parts[i]?.prefixLength));
           if (!supported) reasons.push('外键缺少明确的完整前导支撑索引，不依赖服务器隐式建索引');
           clause = `ADD CONSTRAINT ${identifier(key.name!)} FOREIGN KEY (${key.childColumnNames.map(identifier).join(', ')}) REFERENCES ${qualified(key.parentTarget.database, key.parentTarget.table)} (${key.parentColumnNames.map(identifier).join(', ')}) ON DELETE ${key.onDelete} ON UPDATE ${key.onUpdate}`;
         }
@@ -156,8 +166,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       if (row.category === 'columns' && row.status === 'added') availableColumns.delete(row.name);
     } else {
       statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive,
-        ...(nullability ? { nullability } : {}), ...(increasesCapacity ? { increasesCapacity: true } : {}), ...(movesColumn ? { movesColumn: true } : {}) });
-      if (row.category === 'indexes') addedIndexes.add(row.name);
+        ...(nullability ? { nullability } : {}), ...(increasesCapacity ? { increasesCapacity: true } : {}), ...(movesColumn ? { movesColumn: true } : {}),
+        ...(indexChange ? { indexChange } : {}) });
     }
   }
   const placesColumns = statements.some(statement => statement.movesColumn || selectedColumns.has(statement.name) && statement.category === 'columns');
@@ -170,7 +180,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const options = schemaCompareAlterOptions(target, statements);
   if (!options) {
     for (const statement of statements) {
-      if (schemaCompareCopiesColumn(statement)) blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本不支持本批所需的字段变更与复制算法'] });
+      if (schemaCompareNeedsCheckedCopy(statement)) blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本不支持本批所需的变更与复制算法'] });
       if (statement.category === 'foreignKeys') blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本尚未验证同一条 ALTER 内的外键增删；请先新增并核验，再单独选择删除'] });
     }
   }
@@ -182,8 +192,9 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   }
   const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '未验证入向外键、父表键、已有数据的唯一性或兼容性；表选项、分区、触发器与 CHECK 未同步。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (blocked.length) warnings.push('所选差异包含冲突或不支持项，已阻止整批预览；未生成任何 SQL，不会提供先删除后失败的部分脚本。');
-  if (statements.some(item => item.destructive)) warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
-  if (statements.some(schemaCompareCopiesColumn)) warnings.push('修改字段可空性、容量或顺序需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');
+  if (statements.some(item => item.category === 'foreignKeys' && item.destructive)) warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
+  if (statements.some(item => item.indexChange)) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
+  if (statements.some(schemaCompareNeedsCheckedCopy)) warnings.push('本批变更需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');
   if (statements.some(statement => statement.increasesCapacity)) warnings.push('字段扩容前须核对索引键长度和外键兼容性。直接执行审查稿前请先核对目标实例的实际限制。');
   if (statements.some(statement => statement.nullability === 'required')) warnings.push('字段改为 NOT NULL 时，有存量 NULL 会拒绝整条 ALTER。');
   let reviewSql = statements.map(item => item.sql);

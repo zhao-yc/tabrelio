@@ -37,7 +37,7 @@ export const schemaCompareBatchZh = {
   batchExpired: '批量预览已过期，请移除过期项并重新生成预览。',
   batchDone: '批量结构同步已回读验证。', batchIncomplete: '批量结构同步未全部核验。',
   batchUnconfirmed: '未收到批量同步回执，请重新比较目标表。',
-  batchReceipt: '批量同步回执', verified: '已回读验证', unverified: '执行待核对', 'not-sent': '未发送 ALTER',
+  batchReceipt: '批量同步回执', verified: '已回读验证', unverified: '执行待核对', rejected: '服务器已拒绝', 'not-sent': '未发送 ALTER',
   same: '已覆盖范围内相同', failed: '比较失败', summary: '结构差异',
   summaryCounts: (added: number, removed: number, changed: number, unknown: number) =>
     `新增 ${added}，删除 ${removed}，变化 ${changed}，不可可靠比较 ${unknown}`,

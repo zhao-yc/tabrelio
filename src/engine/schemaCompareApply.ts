@@ -1,7 +1,7 @@
 import type { ResultSetHeader } from 'mysql2';
 import type { SchemaCompareApplyResult, SchemaComparePreview, SchemaCompareResult } from '../shared/schemaCompare';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
-import { schemaCompareAlterOptions, schemaCompareCopiesColumn, schemaCompareSupportsColumnChange } from './schemaComparePreview';
+import { schemaCompareAlterOptions, schemaCompareNeedsCheckedCopy, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import { identifier, qualified, stringLiteral } from './sql';
 import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
@@ -9,6 +9,7 @@ import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql'
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { assertSchemaCapacityIndexes } from './schemaCompareCapacity';
 import { comparisonRowKey } from './schemaCompareNamespace';
+import { assertSchemaIndexDependencies } from './schemaCompareIndexes';
 
 /** 仅用引擎已生成的变更，合并成一条 InnoDB 原子 ALTER；新增外键须经过目标库名称目录核验。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
@@ -22,6 +23,13 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
   const clauses = preview.statements.map(statement => {
     if (!statement.sql.startsWith(prefix) || !statement.sql.endsWith(';')) return;
     const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
+    if (statement.indexChange) {
+      if (statement.category !== 'indexes' || !statement.destructive) return;
+      const drop = 'DROP INDEX ' + identifier(statement.name);
+      if (statement.indexChange === 'drop') return row?.status === 'removed' && statement.sql === prefix + drop + ';' ? drop : undefined;
+      if (row?.status !== 'changed' || !row.source || statement.sql !== prefix + drop + ',\n  ADD ' + row.source.rawSql.trim() + ';') return;
+      return statement.sql.slice(prefix.length, -1);
+    }
     if (statement.destructive) {
       // 仅删除明确选中的出向外键，普通列或索引删除仍不进入执行计划。
       const clause = `DROP FOREIGN KEY ${identifier(statement.name)}`;
@@ -52,6 +60,7 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   const current = await readSchemaComparisonTarget(context, target.target);
   assertStructureDefinitionUnchanged(target, current);
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
+  await assertSchemaIndexDependencies(context, source, current, preview);
   await assertSchemaCapacityIndexes(context, source, current, preview);
   const addedKeys = preview.statements.filter(statement => statement.category === 'foreignKeys' && !statement.destructive).map(statement => statement.name);
   if (addedKeys.length) {
@@ -80,19 +89,19 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   await checkSchemaSynchronizationTarget(context, source, target, preview);
-  const copiesColumns = preview.statements.some(schemaCompareCopiesColumn);
-  if (copiesColumns) {
+  const checkedCopy = preview.statements.some(schemaCompareNeedsCheckedCopy);
+  if (checkedCopy) {
     // COPY 期间以严格模式重新检查所有记录，包括预检后的并发写入；保留自增字段原有的零值。
     const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
     await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(mode));
     const { rows } = await structureTaskQuery<{ sqlMode: unknown }[]>(context, 'SELECT @@SESSION.sql_mode AS sqlMode');
     if (rows.length !== 1 || typeof rows[0].sqlMode !== 'string' || !sameTableColumnAutoIncrementMode(rows[0].sqlMode, mode))
-      throw Error('未能确认字段变更所需的严格 SQL 模式，未发送 ALTER');
+      throw Error('未能确认本批变更所需的严格 SQL 模式，未发送 ALTER');
   }
-  if (copiesColumns || preview.statements.some(statement => statement.category === 'foreignKeys' && !statement.destructive)) {
+  if (checkedCopy || preview.statements.some(statement => statement.category === 'foreignKeys' && !statement.destructive)) {
     // 只调整独立执行连接，确保服务器检查父键和目标表已有记录。
-    await structureTaskQuery(context, copiesColumns ? 'SET SESSION foreign_key_checks = 1, unique_checks = 1' : 'SET SESSION foreign_key_checks = 1');
-    if (copiesColumns) {
+    await structureTaskQuery(context, checkedCopy ? 'SET SESSION foreign_key_checks = 1, unique_checks = 1' : 'SET SESSION foreign_key_checks = 1');
+    if (checkedCopy) {
       const { rows } = await structureTaskQuery<{ fk: number | string; uniqueKeys: number | string }[]>(context,
         'SELECT @@SESSION.foreign_key_checks AS fk, @@SESSION.unique_checks AS uniqueKeys');
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].fk) || ![1, '1'].includes(rows[0].uniqueKeys))
@@ -103,11 +112,20 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
     }
   }
   check();
-  const { rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting);
+  const changesExistingIndex = preview.statements.some(statement => statement.indexChange);
+  let rows: ResultSetHeader;
+  try { ({ rows } = await structureTaskQuery<ResultSetHeader>(context, sql, submitting)); }
+  catch (error) {
+    const server = error as { code?: string; errno?: number; sqlState?: string } | undefined;
+    if (!changesExistingIndex || server?.code !== 'ER_DUP_ENTRY' || server.errno !== 1062 || server.sqlState !== '23000') throw error;
+    // 确认是原子 ALTER 的服务器拒绝回包。驱动原文可能包含重复键值，不进入回执。
+    return { status: 'rejected', target: { ...target.target }, changed: 0, warningCount: null,
+      message: '目标数据有重复的键值，服务器已拒绝整条 ALTER。' };
+  }
   const warningCount = Number.isSafeInteger(rows?.warningStatus) ? rows.warningStatus : null;
   const result: SchemaCompareApplyResult = { status: 'unverified', target: { ...target.target }, changed: 0, warningCount };
   try {
-    if (copiesColumns) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
+    if (checkedCopy) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target), report = compareSchemaSnapshots(source, after);
     const orderVerified = !preview.columnOrder ||
       JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(preview.columnOrder);
@@ -115,7 +133,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
       if (statement.movesColumn && !orderVerified) return false;
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
-      if (statement.category === 'foreignKeys' && statement.destructive) return !row && report.comparable;
+      if (statement.category === 'foreignKeys' && statement.destructive || statement.indexChange === 'drop') return !row && report.comparable;
       if (row?.status === 'same') return true;
       // SHOW CREATE 可能省略默认引用动作，语义对照仍须匹配父表、字段和动作。
       return row?.status === 'changed' && row.changedProperties.length === 1 &&
@@ -124,12 +142,14 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    if (movedColumns || preview.statements.some(statement => statement.increasesCapacity)) {
+    const checkOtherDefinitions = movedColumns || changesExistingIndex;
+    if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
       keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {
         // 扩容时所有已有索引保留。移位时另外核对未选择对象，字段仅允许因相邻列移动而顺移。
+        if (selected.has(comparisonRowKey(row))) return true;
         if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
-        return !movedColumns || selected.has(comparisonRowKey(row)) || row.status === 'same' ||
+        return !checkOtherDefinitions || row.status === 'same' ||
           row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position';
       });
     }

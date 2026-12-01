@@ -5,17 +5,19 @@ import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } fr
 import { editableColumnType } from './tableColumnDefinition';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { scalarKeyBound } from './tableIndexMetadata';
+import { schemaCompareFinalIndexes } from './schemaCompareIndexes';
 
 /** 扩容可能让 MariaDB 自动截短普通索引或将唯一索引改为 HASH。按执行端的实际能力核对完整键。 */
 export async function assertSchemaCapacityIndexes(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
   const widening = new Set(preview.statements.filter(statement => statement.increasesCapacity).map(statement => statement.name));
-  if (!widening.size) return;
+  const rebuilt = new Set(preview.statements.filter(statement => statement.indexChange === 'replace').map(statement => statement.name));
+  if (!widening.size && !rebuilt.size) return;
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
-  const sourceIndexes = new Set(preview.statements.filter(statement => statement.category === 'indexes').map(statement => statement.name));
-  const indexes = [...readTableIndexDefinition(targetDoc).indexes,
-    ...readTableIndexDefinition(sourceDoc).indexes.filter(index => sourceIndexes.has(index.name))];
-  const affected = indexes.filter(index => index.method === 'BTREE' && index.parts.some(part => part.columnName && widening.has(part.columnName)));
+  const indexes = schemaCompareFinalIndexes(readTableIndexDefinition(targetDoc).indexes,
+    readTableIndexDefinition(sourceDoc).indexes, preview.statements);
+  const affected = indexes.filter(index => index.method === 'BTREE' && (rebuilt.has(index.name) ||
+    index.parts.some(part => part.columnName && widening.has(part.columnName))));
   if (!affected.length) return;
   const literal = (value: string) => stringLiteral(value, target.context.mode.noBackslashEscapes);
   const { rows } = await structureTaskQuery<{ rowFormat: unknown; pageSize: unknown }[]>(context,
@@ -24,7 +26,7 @@ export async function assertSchemaCapacityIndexes(context: StructureTaskContext,
   const rowFormat = typeof rows[0]?.rowFormat === 'string' ? rows[0].rowFormat.toUpperCase() : '';
   const pageSize = Number(rows[0]?.pageSize);
   if (rows.length !== 1 || !['DYNAMIC', 'COMPRESSED', 'COMPACT', 'REDUNDANT'].includes(rowFormat) || ![4096, 8192, 16384, 32768, 65536].includes(pageSize))
-    throw Error('无法确认目标行格式及索引键长度上限，未发送字段扩容');
+    throw Error('无法确认目标行格式及索引键长度上限，未发送 ALTER');
   const keyLimit = Math.min(pageSize, 16384) * 3 / 16;
   const partLimit = ['COMPACT', 'REDUNDANT'].includes(rowFormat) ? 767 : keyLimit;
   const { rows: charsetRows } = await structureTaskQuery<{ name: string; maxBytes: unknown }[]>(context,
@@ -32,7 +34,7 @@ export async function assertSchemaCapacityIndexes(context: StructureTaskContext,
   const charsets = new Map(charsetRows.map(row => [row.name, Number(row.maxBytes)]));
   if (charsetRows.length === 0 || charsetRows.length > 256 || charsets.size !== charsetRows.length ||
       [...charsets].some(([name, bytes]) => typeof name !== 'string' || !Number.isInteger(bytes) || bytes < 1 || bytes > 4))
-    throw Error('无法确认目标字符集的单字符字节上限，未发送字段扩容');
+    throw Error('无法确认目标字符集的单字符字节上限，未发送 ALTER');
   const addedColumns = new Set(preview.statements.filter(statement => statement.category === 'columns' &&
     !targetDoc.columnsByName.has(statement.name)).map(statement => statement.name));
   for (const index of affected) {
@@ -49,15 +51,15 @@ export async function assertSchemaCapacityIndexes(context: StructureTaskContext,
         const binary = parsed.type.includes('BINARY') || parsed.type.includes('BLOB');
         const maxBytes = binary ? 1 : charsets.get(encoding?.charset ?? '');
         const length = part.prefixLength ?? (parsed.kind === 'string' ? parsed.length : undefined);
-        if (maxBytes && length) bytes = maxBytes * length;
+        if (maxBytes && length && (parsed.kind !== 'string' || length <= parsed.length)) bytes = maxBytes * length;
       } else if (column && part.prefixLength === undefined) {
         const raw = column.type.raw.trim().replace(/\s+/g, ' ');
         const type = /^[A-Z]+/i.exec(raw)?.[0].toUpperCase() ?? '';
         bytes = scalarKeyBound(type, raw);
       }
-      if (bytes === undefined) throw Error('无法核对索引「' + index.name + '」中的字段键长度，未发送字段扩容');
+      if (bytes === undefined) throw Error('无法核对索引「' + index.name + '」中的字段键长度，未发送 ALTER');
       total += bytes;
-      if (bytes > partLimit || total > keyLimit) throw Error('字段扩容后索引「' + index.name + '」超过目标键长度上限，未发送 ALTER');
+      if (bytes > partLimit || total > keyLimit) throw Error('索引「' + index.name + '」超过目标键长度上限，未发送 ALTER');
     }
   }
 }

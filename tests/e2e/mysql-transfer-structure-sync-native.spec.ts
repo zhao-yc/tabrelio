@@ -48,6 +48,13 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await source.query('CREATE TABLE capacity_key_limit (id INT PRIMARY KEY, title VARCHAR(2000)) ENGINE=InnoDB');
       await source.query('CREATE TABLE column_order_sync (title VARCHAR(20), missing INT, bonus INT DEFAULT 17, id INT NOT NULL AUTO_INCREMENT, ' +
         'body VARBINARY(8), qty INT, PRIMARY KEY(id), KEY ix_title_body(title, body)) ENGINE=InnoDB');
+      await source.query("CREATE TABLE index_sync_parent (id INT PRIMARY KEY, code INT NOT NULL, UNIQUE KEY uq_code(code) COMMENT '来源') ENGINE=InnoDB");
+      await source.query('CREATE TABLE index_sync_child (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, code INT NOT NULL, label VARCHAR(30), ' +
+        'KEY ix_sync(code,label DESC), CONSTRAINT fk_index_sync FOREIGN KEY(code) REFERENCES index_sync_parent(code)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE index_auto_child (id INT PRIMARY KEY, code INT NOT NULL, label VARCHAR(30), ' +
+        'KEY ix_switch(code,label), CONSTRAINT fk_index_auto FOREIGN KEY(code) REFERENCES index_sync_parent(code)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE index_guard_parent (id INT PRIMARY KEY, code INT NOT NULL) ENGINE=InnoDB');
+      await source.query('CREATE TABLE index_duplicates (id INT PRIMARY KEY, code INT, UNIQUE KEY ix_duplicate(code)) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -68,6 +75,18 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       'body VARBINARY(8), title VARCHAR(20), PRIMARY KEY(id), KEY ix_title_body(title, body)) ENGINE=InnoDB');
     await observer.query("INSERT INTO column_order_sync VALUES (0,1,2,3,X'00FF','中文🚢 '),(5,4,5,6,X'FF00','保留')");
     await observer.query('ALTER TABLE column_order_sync AUTO_INCREMENT = 900');
+    await observer.query('CREATE TABLE index_sync_parent (id INT PRIMARY KEY, code INT NOT NULL, UNIQUE KEY uq_code(code)) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE index_sync_child (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, code INT NOT NULL, label VARCHAR(30), ' +
+      'KEY ix_sync(code), KEY ix_obsolete(label), CONSTRAINT fk_index_sync FOREIGN KEY(code) REFERENCES index_sync_parent(code)) ENGINE=InnoDB');
+    await observer.query('INSERT INTO index_sync_parent VALUES (1,8)');
+    await observer.query("INSERT INTO index_sync_child VALUES (0,8,'甲'),(9,8,'乙')");
+    await observer.query('CREATE TABLE index_auto_child (id INT PRIMARY KEY, code INT NOT NULL, label VARCHAR(30), ' +
+      'KEY ix_switch(label), CONSTRAINT fk_index_auto FOREIGN KEY(code) REFERENCES index_sync_parent(code)) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE index_guard_parent (id INT PRIMARY KEY, code INT NOT NULL, UNIQUE KEY uq_guard(code)) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE index_guard_child (id INT PRIMARY KEY, code INT NOT NULL, KEY (code), ' +
+      'CONSTRAINT fk_index_guard FOREIGN KEY(code) REFERENCES index_guard_parent(code)) ENGINE=InnoDB');
+    await observer.query('CREATE TABLE index_duplicates (id INT PRIMARY KEY, code INT, KEY ix_duplicate(code)) ENGINE=InnoDB');
+    await observer.query('INSERT INTO index_duplicates VALUES (1,8),(2,8)');
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -379,6 +398,57 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     await observer.query('INSERT INTO column_order_sync (qty) VALUES (9)');
     expect((await observer.query('SELECT id FROM column_order_sync WHERE qty = 9'))[0]).toEqual([{ id: 900 }]);
     await comparison.screenshot({ path: info.outputPath('字段顺序同步回执.png') });
+
+    const chooseIndexes = async (table: string, names: string[]) => {
+      await setTables(table);
+      await compare.click();
+      for (const name of names) await comparison.getByRole('checkbox', { name: '选择 主键 / 索引 ' + name, exact: true }).check();
+      await preview.click();
+      await confirmed.fill(database + '.' + table);
+      await comparison.getByRole('checkbox', { name: structure.syncRisk, exact: true }).check();
+      await expect(comparison.getByText(structure.syncIndexChangeRisk, { exact: true })).toBeVisible();
+    };
+    await chooseIndexes('index_sync_child', ['ix_sync', 'ix_obsolete']);
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(2), { exact: true })).toBeVisible();
+    expect((await observer.query("SELECT COLUMN_NAME AS name, COLLATION AS direction FROM information_schema.STATISTICS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='index_sync_child' AND INDEX_NAME='ix_sync' ORDER BY SEQ_IN_INDEX"))[0])
+      .toEqual([{ name: 'code', direction: 'A' }, { name: 'label', direction: 'D' }]);
+    expect((await observer.query("SHOW INDEX FROM index_sync_child WHERE Key_name='ix_obsolete'"))[0]).toEqual([]);
+    expect((await observer.query('SELECT id,code,label FROM index_sync_child ORDER BY id'))[0])
+      .toEqual([{ id: 0, code: 8, label: '甲' }, { id: 9, code: 8, label: '乙' }]);
+
+    await chooseIndexes('index_sync_parent', ['uq_code']);
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(1), { exact: true })).toBeVisible();
+    expect((await observer.query("SELECT INDEX_COMMENT AS note FROM information_schema.STATISTICS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='index_sync_parent' AND INDEX_NAME='uq_code'"))[0]).toEqual([{ note: '来源' }]);
+    await expect(observer.query("INSERT INTO index_sync_child (code,label) VALUES(55,'孤立记录')")).rejects.toHaveProperty('code', 'ER_NO_REFERENCED_ROW_2');
+    await comparison.screenshot({ path: info.outputPath('索引重建回执.png') });
+
+    const originalAuto = await indexState('index_auto_child');
+    await chooseIndexes('index_auto_child', ['ix_switch']);
+    await applyStructure.click();
+    await expect(comparison.getByRole('alert')).toContainText('未选支持索引被自动移除，未发送 ALTER');
+    expect(await indexState('index_auto_child')).toEqual(originalAuto);
+    await chooseIndexes('index_auto_child', ['ix_switch', 'fk_index_auto']);
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(2), { exact: true })).toBeVisible();
+    expect((await observer.query("SHOW INDEX FROM index_auto_child WHERE Key_name='fk_index_auto'"))[0]).toEqual([]);
+    await expect(observer.query("INSERT INTO index_auto_child VALUES(1,55,'孤立记录')")).rejects.toHaveProperty('code', 'ER_NO_REFERENCED_ROW_2');
+
+    const originalGuard = await indexState('index_guard_parent');
+    await chooseIndexes('index_guard_parent', ['uq_guard']);
+    await applyStructure.click();
+    await expect(comparison.getByRole('alert')).toContainText('入向外键「fk_index_guard」将失去完整父键索引');
+    expect(await indexState('index_guard_parent')).toEqual(originalGuard);
+
+    const originalDuplicates = await indexState('index_duplicates');
+    await chooseIndexes('index_duplicates', ['ix_duplicate']);
+    await applyStructure.click();
+    await expect(comparison.getByText('目标数据有重复的键值，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
+    expect(await indexState('index_duplicates')).toEqual(originalDuplicates);
+    expect((await observer.query('SELECT id,code FROM index_duplicates ORDER BY id'))[0]).toEqual([{ id: 1, code: 8 }, { id: 2, code: 8 }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {
