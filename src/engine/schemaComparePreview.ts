@@ -18,7 +18,7 @@ import { isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedD
 import { planSchemaColumnCollation, schemaColumnCollationIndexBlocks } from './schemaCompareColumnCollation';
 import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
 import { schemaCapacityValueBlocks, schemaColumnCapacityChange } from './schemaCompareCapacity';
-import { crossFamilySchemaColumn, crossFamilySchemaIndexSql, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { crossFamilySchemaColumn, crossFamilySchemaColumnMetadataSql, crossFamilySchemaIndexSql, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
 
 const tableOptions = ['COMMENT', schemaCompareDefaultEncoding, schemaCompareRowFormat];
 
@@ -127,6 +127,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   selected.sort((a, b) => rank(a) - rank(b) || (a.source?.ordinal ?? 0) - (b.source?.ordinal ?? 0));
   for (const row of selected) {
     const reasons = [...global, ...row.reasons, ...(namespaceConflicts.get(comparisonRowKey(row)) ?? [])];
+    const columnMetadata = crossFamily && row.category === 'columns' && row.status === 'changed' &&
+      row.changedProperties.length > 0 && row.changedProperties.every(property => property === 'default' || property === 'comment');
     let clause: string | undefined, destructive = false, movesColumn = false;
     let capacityChange: ReturnType<typeof schemaColumnCapacityChange>;
     let nullability: SchemaComparePreview['statements'][number]['nullability'];
@@ -136,10 +138,20 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let generatedColumn: SchemaComparePreview['statements'][number]['generatedColumn'];
     let explicitCollation: string | undefined;
     let convertsCharset = false;
-    if (crossFamily && !(row.status === 'added' && (row.category === 'columns' || row.category === 'indexes') ||
+    if (crossFamily && !(columnMetadata || row.status === 'added' && (row.category === 'columns' || row.category === 'indexes') ||
         row.category === 'tableOptions' && row.name === 'COMMENT'))
-      reasons.push('跨系列仅支持补建兼容字段、二级索引及同步普通表备注');
-    if (row.category === 'columns') {
+      reasons.push('跨系列支持补建兼容字段和二级索引，以及同步字段默认值、字段备注和表备注');
+    if (columnMetadata) {
+      const column = sourceDoc.columnsByName.get(row.name);
+      const current = targetDoc.columnsByName.get(row.name);
+      const portable = column && crossFamilySchemaColumn(column, source);
+      if (!current || !portable || portable.properties.autoIncrement || !portableColumns.has(row.name))
+        reasons.push('跨系列同步字段默认值和备注需要类型、可空性及编码相容的普通字段');
+      else {
+        try { clause = crossFamilySchemaColumnMetadataSql(portable, current, targetDoc, row.changedProperties, target.normalizedMode); }
+        catch (error) { reasons.push(error instanceof Error ? error.message : '无法生成跨系列字段属性变更'); }
+      }
+    } else if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
       if (row.status === 'removed' && targetDoc.columnsByName.has(row.name)) {
         clause = `DROP COLUMN ${identifier(row.name)}`;
@@ -367,7 +379,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     for (const row of selected) if (!withheld.has(comparisonRowKey(row))) blocked.push({ category: row.category, name: row.name, reasons: ['本批所选差异含冲突或不支持项，已一并阻止；未生成任何删除或新增 SQL，请处理映射后重新预览'] });
     statements.length = 0;
   }
-  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成新增字段、二级索引和普通表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成新增字段、字段默认值与备注、二级索引和表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (statements.some(statement => statement.checkChange)) warnings.push('生效的 CHECK 由服务器核对存量数据，违反约束会拒绝整条 ALTER。MariaDB 执行会话须开启 check_constraint_checks。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) warnings.push('表注释执行前按目标字符编码和长度复核，完成后从目标目录精确回读。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding))

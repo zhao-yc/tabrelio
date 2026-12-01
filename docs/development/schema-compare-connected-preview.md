@@ -18,9 +18,11 @@
 
 可勾选目标缺少的兼容字段、普通或唯一二级索引，以及表备注。新增非空字段须有固定默认值。文本字段须使用两端已核对的 `utf8mb4_bin` 或 `ascii_bin`，应用显式生成列编码；目标表也可以使用其它默认编码。索引引用的字段须已配对并使用相容定义，或在本批一并新增。应用按目标 SQL 模式生成默认值及备注字面量，保留精确小数和索引键顺序。
 
+两端同名字段的类型、可空性、实际编码和顺序相容时，也可同步现有普通字段的默认值及备注。可设置固定值或 `NULL`，也可移除原有默认值。只改默认值时使用 `ALTER COLUMN`，涉及备注时在目标原定义上替换相应属性。目标字段保留原有记录、显示宽度、位置及索引。
+
 确认后复核目标定义及所选索引的依赖，合并为一条 `ALTER TABLE`。服务器因键值重复拒绝添加唯一索引时，同批其它所选变更也会被拒绝。执行成功后重新读取所选定义、字段顺序和未选目标定义。移除、替换和其它跨系列变更仍需单独处理。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
-macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、精确小数默认值、反斜杠和原有二进制字段保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
+macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
 
 ## 多表结构比较
 

@@ -59,6 +59,32 @@ describe('结构比较的保守 SQL 审查稿', () => {
     const incompatible = snapshot('`id` int, `tag` varchar(12) NOT NULL', 'target');
     expect(preview(source, incompatible, ['ix']).blocked[0].reasons.join('')).toContain('目标字段');
   });
+  it('跨系列同步目标原字段的默认值和备注，保留目标字面量和显示宽度', () => {
+    const source = snapshot("`qty` int COMMENT '新备注', `name` varchar(30) DEFAULT '甲\\乙' COMMENT '留\"原\"', " +
+      '`metric` decimal(30,8) DEFAULT 1234567890123456789012.12345678, `required` int NOT NULL', 'source');
+    source.context.mode.noBackslashEscapes = true;
+    source.normalizedMode = 'STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES';
+    const target = snapshot("`qty` int(5) DEFAULT NULL COMMENT '旧备注', `name` varchar(30) DEFAULT '旧值' COMMENT '留\"原\"', " +
+      '`metric` decimal(30,8) DEFAULT NULL, `required` int(8) NOT NULL DEFAULT 10', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.normalizedMode = 'STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER';
+    const plan = preview(source, target);
+    expect(plan.blocked).toEqual([]);
+    expect(plan.columnOrder).toBeUndefined();
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: plan.expiresAt };
+    expect(schemaSynchronizationSql(target, report, plan)).toBe("ALTER TABLE `db`.`target` MODIFY COLUMN `qty` int(5) DEFAULT NULL COMMENT '新备注',\n" +
+      "  ALTER COLUMN `name` SET DEFAULT '甲\\\\乙',\n  ALTER COLUMN `metric` SET DEFAULT 1234567890123456789012.12345678,\n  ALTER COLUMN `required` DROP DEFAULT;");
+
+    target.source = target.source.replace('varchar(30)', 'varchar(12)');
+    expect(preview(source, target, ['name']).blocked[0].reasons.join('')).toContain('跨系列支持');
+    source.source = source.source.replace('varchar(30)', 'varchar(12)').replace("'甲\\乙'", "''");
+    target.normalizedMode += ',EMPTY_STRING_IS_NULL';
+    expect(preview(source, target, ['name']).blocked[0].reasons.join('')).toContain('解释为 NULL');
+    source.source = source.source.replace('留"原"', '新备注');
+    target.source = target.source.replace("'旧值'", "''");
+    expect(preview(source, target, ['name']).blocked[0].reasons.join('')).toContain('解释为 NULL');
+  });
   it('生成列需要核对未选的传递依赖，选择依赖的公式后才生成同一条 ALTER', () => {
     const source = snapshot('`qty` int, `base` int AS (`qty` * 4) VIRTUAL, `middle` int AS (`base` + 1) STORED, `leaf` int AS (`middle` + 2) VIRTUAL', 'source');
     const target = snapshot('`qty` int, `base` int AS (`qty` * 2) VIRTUAL, `middle` int AS (`base` + 1) STORED', 'target');

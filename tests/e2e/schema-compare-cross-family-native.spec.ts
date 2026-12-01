@@ -8,7 +8,7 @@ import { navigationMenuItem } from './navigation-menu';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_TRANSFER_CROSS_FAMILY !== '1', '需要 MySQL 和 MariaDB 的独占回环实例');
 
-test('跨系列比较现有表并同步缺列、索引和备注，保护目标数据和未选定义', async ({}, info) => {
+test('跨系列同步缺列、索引和字段属性，核对原数据及新记录默认值', async ({}, info) => {
   test.setTimeout(90000);
   const user = process.env.DBARK_TRANSFER_DATABASE ?? '', dest = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -31,16 +31,21 @@ test('跨系列比较现有表并同步缺列、索引和备注，保护目标�
     console.log('实库版本', versions.join(' → '));
     const setup = async (connection: typeof source, role: 'source' | 'target') => {
       const isSource = role === 'source';
-      const fields = isSource ? 'label VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ?, ' +
-        'metric DECIMAL(24,4) DEFAULT 9007199254740993.2500, code INT NOT NULL, payload JSON, ' +
-        'KEY ix_label (label(8)) COMMENT ?, UNIQUE KEY uq_code (code)' : 'code INT NOT NULL, keep_bytes VARBINARY(4) NOT NULL';
+      const mariaTarget = !isSource && dialects[1] === 'mariadb';
+      const existing = 'code ' + (mariaTarget ? 'INT(4)' : 'INT') + ' NOT NULL COMMENT ?, ' +
+        'threshold DECIMAL(24,4) NOT NULL DEFAULT ' + (isSource ? '9007199254740993.1250' : '1.2500') + ' COMMENT ?, ' +
+        'marker VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT ?, ' +
+        'required_code INT NOT NULL' + (isSource ? '' : ' DEFAULT 17') + ', ';
+      const fields = existing + (isSource ? 'label VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ?, ' +
+        'metric DECIMAL(24,4) DEFAULT 9007199254740993.2500, payload JSON, ' +
+        'KEY ix_label (label(8)) COMMENT ?, UNIQUE KEY uq_code (code)' : 'keep_bytes VARBINARY(4) NOT NULL');
       await connection.query('CREATE TABLE portable_catalogue (id INT PRIMARY KEY, ' + fields + ') ENGINE=InnoDB ' +
         (isSource ? 'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin' : 'DEFAULT CHARSET=latin1 COLLATE=latin1_bin') + ' COMMENT=?',
-      isSource ? ['仓库\\甲', '标签\\索引', '新版\\备注'] : ['旧版']);
+      isSource ? ['业务\\键', '阈值\\备注', null, '仓库\\甲', '标签\\索引', '新版\\备注'] : ['原键', '原阈值', '保留过往\\记录', '旧版']);
     };
     await setup(source, 'source');
     await setup(target, 'target');
-    await target.query("INSERT INTO portable_catalogue VALUES (1,42,X'00FF'),(2,42,X'BEEF')");
+    await target.query("INSERT INTO portable_catalogue (id,code,keep_bytes) VALUES (1,42,X'00FF'),(2,42,X'BEEF')");
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
       id: '', dialect: dialects[index], name: '结构比较 ' + dialects[index], group: '', color: '#123456',
       host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
@@ -74,6 +79,7 @@ test('跨系列比较现有表并同步缺列、索引和备注，保护目标�
       "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue'"))[0];
     const before = (await target.query('SHOW CREATE TABLE portable_catalogue'))[0];
     await compare.click();
+    await choice('columns', 'threshold').check();
     await choice('columns', 'metric').check();
     await choice('indexes', 'uq_code').check();
     const rejectedSql = await preview();
@@ -84,6 +90,7 @@ test('跨系列比较现有表并同步缺列、索引和备注，保护目标�
 
     const selectAdditions = async () => {
       await compare.click();
+      for (const name of ['code', 'threshold', 'marker', 'required_code']) await choice('columns', name).check();
       await choice('columns', 'label').check();
       await choice('columns', 'metric').check();
       await choice('indexes', 'ix_label').check();
@@ -95,6 +102,8 @@ test('跨系列比较现有表并同步缺列、索引和备注，保护目标�
     expect(sql).toContain('ADD COLUMN `label` VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL');
     expect(sql).toContain('ADD COLUMN `metric` DECIMAL(24,4) NULL DEFAULT 9007199254740993.2500');
     expect(sql).toContain('ADD KEY `ix_label` (`label`(8))');
+    expect(sql).toContain('ALTER COLUMN `marker` SET DEFAULT NULL');
+    expect(sql).toContain('ALTER COLUMN `required_code` DROP DEFAULT');
     await target.query("ALTER TABLE portable_catalogue COMMENT='预览后更新'");
     await apply.click();
     await expect(comparison.getByRole('alert')).toContainText('已变化');
@@ -103,12 +112,22 @@ test('跨系列比较现有表并同步缺列、索引和备注，保护目标�
 
     expect(await selectAdditions()).toEqual(sql);
     await apply.click();
-    await expect(comparison.getByText(text.syncSuccess(4), { exact: true })).toBeVisible();
+    await expect(comparison.getByText(text.syncSuccess(8), { exact: true })).toBeVisible();
     expect(await tableInfo()).toEqual([{ collation: 'latin1_bin', comment: '新版\\备注' }]);
-    expect((await target.query('SELECT id,label,CAST(metric AS CHAR) AS metric,code,HEX(keep_bytes) AS hex FROM portable_catalogue ORDER BY id'))[0]).toEqual([
-      { id: 1, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: '00FF' },
-      { id: 2, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: 'BEEF' },
+    expect((await target.query('SELECT id,label,CAST(metric AS CHAR) AS metric,code,HEX(keep_bytes) AS hex, ' +
+      'CAST(threshold AS CHAR) AS threshold,marker,required_code FROM portable_catalogue ORDER BY id'))[0]).toEqual([
+      { id: 1, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: '00FF', threshold: '1.2500', marker: '保留过往\\记录', required_code: 17 },
+      { id: 2, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: 'BEEF', threshold: '1.2500', marker: '保留过往\\记录', required_code: 17 },
     ]);
+    await expect(target.query("INSERT INTO portable_catalogue (id,code,keep_bytes) VALUES (3,1,X'01')"))
+      .rejects.toMatchObject({ code: 'ER_NO_DEFAULT_FOR_FIELD' });
+    await target.query("INSERT INTO portable_catalogue (id,code,required_code,keep_bytes) VALUES (3,1,8,X'01')");
+    expect((await target.query('SELECT CAST(threshold AS CHAR) AS threshold,marker FROM portable_catalogue WHERE id=3'))[0])
+      .toEqual([{ threshold: '9007199254740993.1250', marker: null }]);
+    expect((await target.query('SELECT COLUMN_TYPE AS type, COLUMN_COMMENT AS comment FROM information_schema.COLUMNS ' +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue' AND COLUMN_NAME IN ('code','threshold') ORDER BY ORDINAL_POSITION"))[0])
+      .toEqual([{ type: dialects[1] === 'mariadb' ? 'int(4)' : 'int', comment: '业务\\键' },
+        { type: 'decimal(24,4)', comment: '阈值\\备注' }]);
     expect((await target.query("SELECT INDEX_NAME AS name,SUB_PART AS prefix,INDEX_COMMENT AS comment FROM information_schema.STATISTICS " +
       "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue' ORDER BY INDEX_NAME"))[0])
       .toEqual([{ name: 'ix_label', prefix: 8, comment: '标签\\索引' }, { name: 'PRIMARY', prefix: null, comment: '' }]);

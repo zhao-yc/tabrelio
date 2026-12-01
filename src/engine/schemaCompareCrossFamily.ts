@@ -1,10 +1,10 @@
-import type { TableColumnDefinition } from '../shared/tableColumnPatches';
+import { columnRestateAccess, type ColumnDefaultPatch, type TableColumnDefinition, type TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { portableTransferDefault, portableTransferEncoding } from './mysqlTransferPortableTable';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { identifier, stringLiteral } from './sql';
 import { editableColumnType } from './tableColumnDefinition';
-import { typeSql } from './tableColumnPatchSql';
+import { columnDefaultSql, modifiedColumnDefinitionSql, typeSql } from './tableColumnPatchSql';
 
 export function supportsCrossFamilySchemaComparison(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot): boolean {
   const supported = (snapshot: SchemaComparisonSnapshot) =>
@@ -32,9 +32,12 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
   const defaultValue = portableTransferDefault(column, name);
   if (defaultValue === undefined || column.comment?.includes('\0')) return;
   const autoIncrement = column.attributes.some(item => item.kind === 'auto-increment');
+  const defaultPatch: ColumnDefaultPatch = value.kind === 'literal'
+    ? { kind: 'literal', valueType: numeric ? 'number' : 'text', value: value.value } : value;
   return {
     properties: { type, nullable: column.nullable, default: defaultValue, comment: column.comment ?? '',
       charset: encoding.charset, collation: encoding.collation, autoIncrement },
+    defaultPatch,
     /** 显式生成目标编码、可空性和字面量，避免沿用目标表默认编码或源连接转义方式。 */
     definition(noBackslashEscapes: boolean) {
       const literal = value.kind === 'literal' ? numeric ? value.value : stringLiteral(value.value, noBackslashEscapes) : 'NULL';
@@ -44,6 +47,25 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
         column.comment ? 'COMMENT ' + stringLiteral(column.comment, noBackslashEscapes) : ''].filter(Boolean).join(' ');
     },
   };
+}
+
+/** 修改备注时仅在目标原定义上替换选定属性，保留该列的显示宽度、编码及其余原文。 */
+export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnType<typeof crossFamilySchemaColumn>>, current: TableColumnDefinition,
+  targetDoc: TableColumnDefinitionDocument, changedProperties: readonly string[], targetMode: string): string {
+  const defaultValue = changedProperties.includes('default') ? source.defaultPatch : undefined;
+  const changesComment = changedProperties.includes('comment');
+  // MODIFY 也会重新解析目标保留的默认值。纯备注变更时同样要排除空串被转成 NULL。
+  const replayedDefault = defaultValue ?? (changesComment ? current.default : undefined);
+  if (replayedDefault?.kind === 'literal' && replayedDefault.value === '' && targetMode.split(',').includes('EMPTY_STRING_IS_NULL'))
+    throw Error('目标 SQL 模式会把空字符串默认值解释为 NULL');
+  if (changesComment) {
+    const access = columnRestateAccess(current, targetDoc.context.dialect);
+    if (!access.editable) throw Error(access.reason ?? '目标字段不能可靠重述');
+    return 'MODIFY COLUMN ' + modifiedColumnDefinitionSql(current, { default: defaultValue, comment: source.properties.comment }, targetDoc, false);
+  }
+  if (!defaultValue) throw Error('缺少待同步的字段默认值');
+  const literal = columnDefaultSql(defaultValue, current.type.raw, current.nullable, targetDoc, false);
+  return 'ALTER COLUMN ' + identifier(current.name) + (literal === undefined ? ' DROP DEFAULT' : ' SET DEFAULT ' + literal);
 }
 
 /** 索引比较和重建只使用目录已能解析的普通 BTREE 属性，方向及前缀参与回读。 */

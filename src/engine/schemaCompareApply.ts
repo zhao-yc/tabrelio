@@ -344,7 +344,11 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       const selected = new Set(preview.statements.map(comparisonRowKey));
       keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {
         // 扩容时所有已有索引保留。删列或移位时另外核对未选对象，字段仅允许因相邻列变化而顺移。
-        if (selected.has(comparisonRowKey(row))) return true;
+        if (selected.has(comparisonRowKey(row))) {
+          // 跨系列回读还要保留被修改字段的目标原类型，包括跨系列比较会归一化的整数显示宽度。
+          return !crossFamily || row.category !== 'columns' || !row.source || row.status === 'same' ||
+            row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment');
+        }
         if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
         return !(crossFamily || checkOtherDefinitions) || row.status === 'same' ||
           row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position';

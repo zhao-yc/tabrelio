@@ -37,7 +37,7 @@ export function typeSql(type: ColumnTypePatch, noBackslashEscapes: boolean): str
 }
 
 /** 默认值编码不使用 Number 舍入，也不把文字量 CURRENT_TIMESTAMP 自动识别成表达式。 */
-function defaultSql(value: ColumnDefaultPatch, type: string, nullable: boolean | undefined, document: TableColumnDefinitionDocument, largeDefaultUnsupported: boolean): string | undefined {
+export function columnDefaultSql(value: ColumnDefaultPatch, type: string, nullable: boolean | undefined, document: TableColumnDefinitionDocument, largeDefaultUnsupported: boolean): string | undefined {
   if (value.kind === 'none') return undefined;
   const base = /^[A-Za-z]+/.exec(type.trim())?.[0].toUpperCase() ?? '';
   if (value.kind === 'null') { if (nullable === false) throw new Error('NOT NULL 列不能设置 NULL 默认值'); return 'NULL'; }
@@ -99,7 +99,7 @@ function assertDependencies(document: TableColumnDefinitionDocument, column: Tab
 }
 
 /** 同一位置插入先合并，现有属性按精确源范围逆序替换，保留其他原始文本。 */
-function modifiedDefinition(column: TableColumnDefinition, changes: Alter['changes'], document: TableColumnDefinitionDocument, largeDefaultUnsupported: boolean): string {
+export function modifiedColumnDefinitionSql(column: TableColumnDefinition, changes: Alter['changes'], document: TableColumnDefinitionDocument, largeDefaultUnsupported: boolean): string {
   const replacements: { range: DefinitionRange; value: string }[] = [], insertions = new Map<number, string>();
   const insert = (at: number, value: string): void => { insertions.set(at, (insertions.get(at) ?? '') + value); };
   const last = column.attributes.at(-1)?.range.end ?? column.type.range.end;
@@ -112,7 +112,7 @@ function modifiedDefinition(column: TableColumnDefinition, changes: Alter['chang
   if (changes.type) replacements.push({ range: column.type.range, value: typeSql(changes.type, document.context.mode.noBackslashEscapes) });
   if (changes.nullable !== undefined) attribute('nullable', changes.nullable ? 'NULL' : 'NOT NULL');
   if (changes.default) {
-    const sql = defaultSql(changes.default, changes.type ? typeSql(changes.type, document.context.mode.noBackslashEscapes) : column.type.raw, changes.nullable ?? column.nullable, document, largeDefaultUnsupported);
+    const sql = columnDefaultSql(changes.default, changes.type ? typeSql(changes.type, document.context.mode.noBackslashEscapes) : column.type.raw, changes.nullable ?? column.nullable, document, largeDefaultUnsupported);
     attribute('default', sql === undefined ? '' : 'DEFAULT ' + sql);
   }
   if (changes.comment !== undefined) attribute('comment', 'COMMENT ' + stringLiteral(changes.comment, document.context.mode.noBackslashEscapes));
@@ -260,7 +260,7 @@ export function buildTableColumnPatchSql(document: TableColumnDefinitionDocument
         clauses.push(`ADD COLUMN ${identifier(operation.name)} ${type} GENERATED ALWAYS AS (${generated.sql}) ${operation.generated.storage} COMMENT ${stringLiteral(operation.comment, document.context.mode.noBackslashEscapes)}${positionSql}`);
         acknowledgements.add(generatedColumnAcknowledgement); warnings.push(generatedColumnMessages.computation); continue;
       }
-      const type = typeSql(operation.type, document.context.mode.noBackslashEscapes), value = defaultSql(operation.default, type, operation.nullable, document, largeDefaultUnsupported);
+      const type = typeSql(operation.type, document.context.mode.noBackslashEscapes), value = columnDefaultSql(operation.default, type, operation.nullable, document, largeDefaultUnsupported);
       const precision = operation.type.kind === 'temporal' ? operation.type.precision ?? 0 : 0;
       const onUpdate = operation.onUpdate ? ' ON UPDATE CURRENT_TIMESTAMP' + (precision ? `(${precision})` : '') : '';
       clauses.push(`ADD COLUMN ${identifier(operation.name)} ${type} ${operation.nullable ? 'NULL' : 'NOT NULL'}${value === undefined ? '' : ' DEFAULT ' + value}${onUpdate} COMMENT ${stringLiteral(operation.comment, document.context.mode.noBackslashEscapes)}${positionSql}`); continue;
@@ -269,12 +269,12 @@ export function buildTableColumnPatchSql(document: TableColumnDefinitionDocument
     const keys = Object.keys(changes); if (!keys.length) continue;
     changed.add(column.name);
     if (keys.length === 1 && changes.default) {
-      const value = defaultSql(changes.default, column.type.raw, column.nullable, document, largeDefaultUnsupported);
+      const value = columnDefaultSql(changes.default, column.type.raw, column.nullable, document, largeDefaultUnsupported);
       const largeMysqlLiteral = document.context.dialect === 'mysql' && !largeDefaultUnsupported && changes.default.kind === 'literal' && /^(?:TINY|MEDIUM|LONG)?(?:TEXT|BLOB)\b/i.test(column.type.raw);
       if ((changes.default.kind === 'expression' && mysql57) || largeMysqlLiteral) {
         // 5.7 时间表达式、8.x 大对象文字量的 setter 均不支持；预先只替换原 DEFAULT，不能失败后重放。
         const restate = columnRestateAccess(column, document.context.dialect); if (!restate.editable) throw new Error(restate.reason);
-        clauses.push(`MODIFY COLUMN ${modifiedDefinition(column, changes, document, largeDefaultUnsupported)}`);
+        clauses.push(`MODIFY COLUMN ${modifiedColumnDefinitionSql(column, changes, document, largeDefaultUnsupported)}`);
       } else {
         const expression = changes.default.kind === 'expression' && document.context.dialect === 'mysql' ? `(${value})` : value;
         clauses.push(`ALTER COLUMN ${identifier(column.name)} ${value === undefined ? 'DROP DEFAULT' : 'SET DEFAULT ' + expression}`);
@@ -283,7 +283,7 @@ export function buildTableColumnPatchSql(document: TableColumnDefinitionDocument
     else {
       const restate = columnRestateAccess(column, document.context.dialect);
       if (!restate.editable) throw new Error(restate.reason);
-      clauses.push(`${changes.name ? 'CHANGE COLUMN ' + identifier(column.name) : 'MODIFY COLUMN'} ${modifiedDefinition(column, changes, document, largeDefaultUnsupported)}\n${changes.position ? positionSql : ''}`);
+      clauses.push(`${changes.name ? 'CHANGE COLUMN ' + identifier(column.name) : 'MODIFY COLUMN'} ${modifiedColumnDefinitionSql(column, changes, document, largeDefaultUnsupported)}\n${changes.position ? positionSql : ''}`);
     }
   }
   for (const [ref, operation] of operations) {
