@@ -1,7 +1,7 @@
 import { isMysqlDataTransferPrimaryMode, mysqlDataTransferLimits as limits, type MysqlDataTransferConfiguration, type MysqlDataTransferFieldMapping,
   type MysqlDataTransferPreview, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
-import { readTransferTable, transferCreateSql, type TransferRows, type TransferRowTable, type TransferTable } from './mysqlDataTransfer';
+import { compatibleMysqlTransferModes, readTransferTable, transferCreateSql, type TransferRows, type TransferRowTable, type TransferTable } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
@@ -24,20 +24,22 @@ export function selectTransferSourceColumns(table: TransferTable, mapping?: Mysq
   return { name: table.name, dialect: table.dialect, columns: table.columns.filter(column => fields.get(column.name) !== null) };
 }
 
-/** 类型、编码和存储编号必须一致。未写入的目标字段由服务器按已核对的默认规则赋值。 */
+/** 字段必须可无损回读。未写入的目标字段由服务器按已核对的默认规则赋值。 */
 function mapExistingTransferTable(source: TransferTable, target: TransferTable, operation: string, mapping?: MysqlDataTransferFieldMapping,
   permitsUpdates = false) {
   const writable = selectTransferSourceColumns(source, mapping);
   const selectedTargets = new Map(mapping?.fields.map(field => [field.source, field.target]));
   const targets = new Map(target.columns.map(column => [column.name, column]));
   const used = new Set<string>();
+  const crossFamily = source.dialect !== target.dialect;
   const mismatch = operation + '目标表的定义与源表不一致，表 ' + source.name + '：';
   const columns = writable.columns.map(column => {
     const name = mapping ? selectedTargets.get(column.name)! : column.name;
     const actual = name === null ? undefined : targets.get(name);
     if (!actual) throw Error(mismatch + '找不到字段「' + column.name + '」对应的目标字段，请检查字段映射');
-    if (column.typeSignature !== actual.typeSignature)
-      throw Error(mismatch + '字段「' + column.name + '」与「' + actual.name + '」的类型或字符编码不同');
+    if (crossFamily ? column.crossFamilyType === undefined || column.crossFamilyType !== actual.crossFamilyType :
+        column.typeSignature !== actual.typeSignature)
+      throw Error(mismatch + '字段「' + column.name + '」与「' + actual.name + '」的类型或字符编码不同' + (crossFamily ? '，或不支持跨系列写入' : ''));
     used.add(actual.name);
     return actual;
   });
@@ -89,7 +91,7 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
     if (!table.serverIdentity || !actual.serverIdentity || table.serverIdentity === actual.serverIdentity &&
         source.database.toLowerCase() === target.database.toLowerCase() && table.name.toLowerCase() === actual.name.toLowerCase())
       throw Error('无法区分源表与目标表，未' + operation + '数据');
-    if (actual.mode !== table.mode || !actual.safeDefaults)
+    if (!compatibleMysqlTransferModes(table.mode, actual.mode, table.dialect !== actual.dialect) || !actual.safeDefaults)
       throw Error(operation + '目标 SQL 模式不同或含未支持的默认表达式 ' + table.name);
     definitionBytes += Buffer.byteLength(transferCreateSql(target, actual));
     if (definitionBytes > limits.definitionBytes) throw Error('所选目标表定义超过传输上限');

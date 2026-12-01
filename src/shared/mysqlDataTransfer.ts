@@ -46,6 +46,9 @@ export type MysqlDataTransferPrimaryMode = 'merge' | 'updateExisting' | 'insertM
 export function isMysqlDataTransferPrimaryMode(content: string): content is MysqlDataTransferPrimaryMode {
   return content === 'merge' || content === 'updateExisting' || content === 'insertMissing';
 }
+export function isMysqlDataTransferExistingTableMode(content: string): boolean {
+  return content === 'append' || content === 'replace' || content === 'replaceRange' || isMysqlDataTransferPrimaryMode(content);
+}
 export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
   tables: z.array(mysqlBackupTableName).max(mysqlDataTransferLimits.tables),
@@ -60,7 +63,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   sourceFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
   targetFilters: z.array(rowFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
 }).strict().refine(input => !input.mappings ||
-    (input.content === 'append' || isMysqlDataTransferPrimaryMode(input.content) || input.content === 'replace' || input.content === 'replaceRange') &&
+    isMysqlDataTransferExistingTableMode(input.content) &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
     input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表')
   .superRefine((input, context) => {

@@ -1,9 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
-import { isMysqlDataTransferPrimaryMode, mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
+import { isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
-import { assertTransferJsonVersion, matchesTransferDefinition, mysqlDataTransferServerSeries, orderTransferTables, readTransferAutoIncrement, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
+import { assertTransferJsonVersion, crossFamilyTransferStructureError, matchesTransferDefinition, mysqlDataTransferServerSeries, orderTransferTables, readTransferAutoIncrement, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
   transferInsertSql, transferRowsWhere, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readExistingTransferTargets, selectTransferSourceColumns, type ExistingTransferTarget } from './mysqlDataTransferExisting';
@@ -205,6 +205,8 @@ export class MysqlDataTransferTasks {
     return this.ports.source(request.source, parent.managed.signal, async connection => {
       // 目标任务可取消；读取源端命令时也逐条核对父任务，禁止取消后转入建表。
       const context: TransferContext = { ...connection, checkCancelled: () => { parent.checkCancelled(); connection.checkCancelled(); } };
+      if (context.managed.status.dialect !== parent.managed.status.dialect && !isMysqlDataTransferExistingTableMode(request.content))
+        throw Error(crossFamilyTransferStructureError);
       const mysql = context.managed.status.dialect === 'mysql';
       const creating = request.content === 'schema' || request.content === 'all';
       const crossVersion = mysqlDataTransferServerSeries(context.managed.status.version) !== mysqlDataTransferServerSeries(parent.managed.status.version);
@@ -411,7 +413,8 @@ export class MysqlDataTransferTasks {
         if (staging) {
           stage = '准备目标事务';
           const verifyForeignKeys = plan.checks.length > 0;
-          const modes = plan.definitions[0].mode.split(',').filter(Boolean);
+          // MariaDB 的会话可能包含 MySQL 无法识别的模式，写入沿用已复核的目标配置。
+          const modes = plan.destinations[0].mode.split(',').filter(Boolean);
           if (!modes.includes('NO_AUTO_VALUE_ON_ZERO')) modes.push('NO_AUTO_VALUE_ON_ZERO');
           await structureTaskQuery(context, "SET SESSION sql_mode = '" + modes.join(',') + "'");
           if (write || verifyForeignKeys) await structureTaskQuery(context, context.managed.status.dialect === 'mysql'

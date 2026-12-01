@@ -34,7 +34,8 @@ interface TransferForeignKey {
 }
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
-  columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true; onUpdate?: true }[];
+  columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string;
+    crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   requiredEncodings?: TableEncodingPair[];
@@ -53,6 +54,32 @@ const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const floatingType = (type: string) => type === 'FLOAT' || type === 'DOUBLE';
 const floatingBytes = 8;
 export const mysqlDataTransferServerSeries = (version: string) => version.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+(?=\.)/)?.[0];
+const crossFamilyInteger = /^(TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)(?:\s*\(\s*\d+\s*\))?(?:\s+(UNSIGNED))?$/i;
+const crossFamilyCharsets = new Set([null, 'ascii', 'utf8mb4']);
+export const crossFamilyTransferStructureError = 'MySQL 与 MariaDB 之间仅支持写入已有 InnoDB 表，请选择现有表写入模式';
+
+/** 两端保留自己的严格模式。CHAR 的读取填充必须相同，避免对同一值生成不同的回读摘要。 */
+export function compatibleMysqlTransferModes(source: string, target: string, crossFamily: boolean): boolean {
+  if (!crossFamily) return source === target;
+  const sourceModes = source.split(','), targetModes = target.split(',');
+  return sourceModes.includes('PAD_CHAR_TO_FULL_LENGTH') === targetModes.includes('PAD_CHAR_TO_FULL_LENGTH');
+}
+
+/** 忽略整数显示宽度和文本排序规则，保留实际值域、字符集、精度及 ENUM／SET 存储编号。 */
+function crossFamilyColumnType(raw: string, typeName: string, tokens: ReturnType<typeof tableDefinitionTokens>, charset: string | null): string | undefined {
+  if (typeName === 'JSON' || !crossFamilyCharsets.has(charset) || tokens.some(token => word(token) === 'ZEROFILL')) return;
+  const integer = crossFamilyInteger.exec(raw);
+  if (integer) return (integer[1].toUpperCase() === 'INTEGER' ? 'INT' : integer[1].toUpperCase()) + (integer[2] ? ' UNSIGNED' : '');
+  if (floatingType(typeName) && tokens.length !== 1) return;
+  if (typeName === 'YEAR') return /^YEAR(?:\s*\(\s*4\s*\))?$/i.test(raw) ? 'YEAR' : undefined;
+  return JSON.stringify([tokens.map(token => [token.kind, token.kind === 'word' ? word(token) : token.value]), charset, typeName]);
+}
+
+function supportedTransferServer(dialect: string, version: string): boolean {
+  const series = mysqlDataTransferServerSeries(version);
+  return dialect === 'mysql' ? series === '8.0' || series === '8.4' : dialect === 'mariadb' && (series === '10.11' || series === '11.4');
+}
+const strictTransferMode = (value: string) => value.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES');
 export function transferColumnExpression(field: string, typeName: string, binary: boolean): string {
   if (floatingType(typeName)) return field;
   const value = transferNumericValue(field, typeName);
@@ -174,7 +201,8 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       encoding.charset, encoding.collation, typeName]);
     const computed = generated.has(column.name);
     const onUpdate = column.attributes.some(attribute => attribute.kind === 'on-update');
-    return { name: column.name, type: column.type.raw, typeName, binary, typeSignature, ...(computed ? { generated: true as const } : {}),
+    return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
+      crossFamilyType: crossFamilyColumnType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
       ...(onUpdate ? { onUpdate: true as const } : {}),
       allowsOmission: computed || column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
@@ -322,12 +350,14 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     (dialect === 'mysql' ? ', @@server_uuid AS uuid' : ''))).rows;
   const targetSeries = mysqlDataTransferServerSeries(version) ?? '';
   const sourceSessions = [...source.definitions, ...source.viewSession ? [source.viewSession] : []];
-  const supported = dialect === 'mysql' ? ['8.0', '8.4'] : ['10.11', '11.4'];
-  if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof facts.mode !== 'string' ||
-      !facts.mode.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES') ||
-      !supported.includes(targetSeries) || sourceSessions.some(object =>
-        object.dialect !== dialect || !supported.includes(mysqlDataTransferServerSeries(object.version) ?? '') || object.mode !== facts.mode))
-    throw Error('两端须使用同系列的受支持版本及相同的严格 SQL 模式，且目标可写');
+  if (operation !== 'writeExisting' && sourceSessions.some(object => object.dialect !== dialect))
+    throw Error(crossFamilyTransferStructureError);
+  const targetMode = facts?.mode;
+  if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof targetMode !== 'string' ||
+      !strictTransferMode(targetMode) || !supportedTransferServer(dialect, version) || sourceSessions.some(object =>
+        !supportedTransferServer(object.dialect, object.version) || !strictTransferMode(object.mode) ||
+        !compatibleMysqlTransferModes(object.mode, targetMode, object.dialect !== dialect)))
+    throw Error('两端须使用受支持的版本和兼容的严格 SQL 模式，且目标可写');
   const crossVersion = sourceSessions.some(object => mysqlDataTransferServerSeries(object.version) !== targetSeries);
   // 目标 MySQL 8.4 需要完整的主键或唯一键，不能沿用 MySQL 8.0 已存在的弱父键。
   const strictParents = dialect === 'mysql' && targetSeries === '8.4';

@@ -55,7 +55,7 @@ import { queryCreateSchema, queryUpdateSourceSchema, sameSavedQueryContext, save
 import { bindSavedQuery, queryConnectionDigest } from './queryBinding';
 import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope, readDataCompareProfiles,
   type DataCompareProfileConfiguration, type DataCompareProfileScope, type DataCompareProfileSummary, type StoredDataCompareProfile } from '../shared/dataCompareProfiles';
-import type { MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
+import { isMysqlDataTransferExistingTableMode, type MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema, readMysqlDataTransferProfiles,
   type MysqlDataTransferProfileSummary, type StoredMysqlDataTransferProfile } from '../shared/mysqlDataTransferProfiles';
 import { tablePresetDocumentSchema, tablePresetListSchema, tablePresetSaveSchema, tablePresetSelectSchema, validateTablePresetBudget, type TablePresetTarget, type TablePresetSource, type TablePresetStoredSnapshot as TablePresetSnapshot, type TablePresetSelect } from '../shared/tablePresets';
@@ -1654,7 +1654,8 @@ export class LocalStore {
       return profile;
     };
     const source = bind(configuration.source.connectionId), target = bind(configuration.target.connectionId);
-    if (source.dialect !== target.dialect) throw Error('传输方案需使用相同数据库系列的连接');
+    if (source.dialect !== target.dialect && !isMysqlDataTransferExistingTableMode(configuration.content))
+      throw Error('MySQL 与 MariaDB 之间的传输方案仅支持写入已有 InnoDB 表');
     return [queryConnectionDigest(source), queryConnectionDigest(target)];
   }
   readMysqlDataTransferProfile(raw: unknown): MysqlDataTransferConfiguration {

@@ -73,7 +73,7 @@ it('已有视图同步只接受同名视图的预览，不能和建表或保存�
   expect(() => store.mutateMysqlDataTransferProfiles({ kind: 'add', profile: { name: '已有视图', configuration: comparison } })).toThrow();
 });
 
-it('IPC 拒绝凭据、运行状态、同端配置和重复表名，存储拒绝跨系列', () => {
+it('IPC 和存储拒绝凭据、运行状态、同端配置和重复表名', () => {
   expect(() => validateCommand('mysqlDataTransferProfiles.list', { filter: '不存在的选项' })).toThrow();
   for (const invalid of [
     { ...configuration, previewId: '旧预览' },
@@ -86,8 +86,14 @@ it('IPC 拒绝凭据、运行状态、同端配置和重复表名，存储拒绝
     expect(() => store.mutateMysqlDataTransferProfiles(request)).toThrow();
   }
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...configuration, target: configuration.source, taskId: 'test' })).toThrow();
+});
+
+it('允许保存和载入跨系列的现有表方案，拒绝跨系列结构方案', () => {
   store.saveConnection({ ...target, dialect: 'mariadb' });
-  expect(() => store.mutateMysqlDataTransferProfiles(add)).toThrow('相同数据库系列');
+  const [selected] = store.mutateMysqlDataTransferProfiles(add);
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(configuration);
+  const schema = { ...configuration, content: 'schema' };
+  expect(() => store.mutateMysqlDataTransferProfiles({ ...add, profile: { name: '跨系列建表', configuration: schema } })).toThrow('仅支持写入已有');
 });
 
 it('现有表方案保存字段映射和明确跳过项，拒绝重复目标、全跳过或非现有表的映射', () => {
