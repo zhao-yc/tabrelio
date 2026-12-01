@@ -26,7 +26,7 @@ export function tableReadIdentifier(value: string): string {
   assertTableReadUnicode(value); return '`' + value.replaceAll('`', '``') + '`';
 }
 /** 精确数值参数显式转为 DECIMAL，防止 MySQL 将字符串与 BIGINT 比较时降为 DOUBLE。 */
-function filterParameter(column: ColumnInfo, value: string, pattern: boolean): string {
+function filterParameter(column: Pick<ColumnInfo, 'name' | 'type'>, value: string, pattern: boolean): string {
   if (pattern || !/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FIXED|BIT|YEAR)\b/i.test(column.type)) return '?';
   if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) throw new Error(`字段 ${column.name} 的筛选值必须为普通十进制数，不接受科学计数法或其他文本`);
   const [integer, fraction = ''] = value.replace(/^[+-]/, '').split('.');
@@ -54,7 +54,7 @@ export function tableReadTextComparison(column: string, input: string, operator:
 }
 
 /** 表页及整范围聚合共用同一元数据白名单、启停及分组语义，不重新解析任意SQL。 */
-export function buildTableFilterSql(info: TableInfo, filters: FilterRule[], filterMode: FilterMode = 'all', filterGroup?: FilterGroup, parameterLiteral?: (value: string) => string, columnReference?: (column: string) => string): { where: string | undefined; params: CellValue[] } {
+export function buildTableFilterSql(info: { columns: readonly Pick<ColumnInfo, 'name' | 'type'>[] }, filters: FilterRule[], filterMode: FilterMode = 'all', filterGroup?: FilterGroup, parameterLiteral?: (value: string) => string, columnReference?: (column: string) => string): { where: string | undefined; params: CellValue[] } {
   const admitted=copyFilterRules(filters),group=validateFilterGroup(admitted,filterMode,filterGroup);
   const columns = new Map(info.columns.map(column => [column.name, column]));
   const params: CellValue[] = [];

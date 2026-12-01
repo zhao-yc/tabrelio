@@ -1,10 +1,11 @@
 import { z } from 'zod';
+import { FILTER_LIMITS, filterRuleSchema, validateFilterRules } from './filtering';
 import { mysqlBackupDatabase, mysqlBackupTableName } from './mysqlDatabaseBackup';
 
 export const mysqlDataTransferTitle = 'MySQL／MariaDB 数据传输';
 export const mysqlDataTransferLimits = {
   tables: 32, columns: 128, rows: 100000, bytes: 256 * 1024 * 1024, rowBytes: 1024 * 1024,
-  spoolBytes: 384 * 1024 * 1024, definitionBytes: 2 * 1024 * 1024, viewDependencies: 128, ttlMs: 120000,
+  spoolBytes: 384 * 1024 * 1024, definitionBytes: 2 * 1024 * 1024, filterBytes: 256 * 1024, viewDependencies: 128, ttlMs: 120000,
 } as const;
 const id = z.string().min(1).max(200);
 const fieldName = z.string().min(1).max(128).refine(value => [...value].length <= 64 && !/[\x00-\x1f\x7f]/u.test(value));
@@ -15,10 +16,18 @@ const fields = z.array(z.object({ source: fieldName, target: fieldName.nullable(
       new Set(items.map(item => item.source.toLowerCase())).size === items.length;
   }, '字段映射须包含待写入字段且不能重复');
 const fieldMapping = z.object({ table: mysqlBackupTableName, fields }).strict();
+const sourceFilter = z.object({ table: mysqlBackupTableName, filterMode: z.enum(['all', 'any']),
+  filters: z.array(filterRuleSchema).min(1).max(FILTER_LIMITS.conditions) }).strict().superRefine(({ filters, filterMode }, context) => {
+  try {
+    validateFilterRules(filters, filterMode);
+    if (!filters.some(filter => filter.enabled !== false)) throw Error('源表至少需要启用一条筛选条件，或清空该表的筛选。');
+  } catch (reason) { context.addIssue({ code: 'custom', message: reason instanceof Error ? reason.message : '源表筛选条件无效。' }); }
+});
 const tableNameMapping = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict();
 const tableReference = z.object({ database: mysqlBackupDatabase, table: mysqlBackupTableName }).strict();
 const parentMapping = z.object({ source: tableReference, target: tableReference }).strict();
 export type MysqlDataTransferFieldMapping = z.infer<typeof fieldMapping>;
+export type MysqlDataTransferSourceFilter = z.infer<typeof sourceFilter>;
 export type MysqlDataTransferTableName = z.infer<typeof tableNameMapping>;
 export type MysqlDataTransferTableReference = z.infer<typeof tableReference>;
 export type MysqlDataTransferParentMapping = z.infer<typeof parentMapping>;
@@ -37,6 +46,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   parentMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   triggerMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   viewMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.viewDependencies).optional(),
+  sourceFilters: z.array(sourceFilter).min(1).max(mysqlDataTransferLimits.tables).optional(),
 }).strict().refine(input => !input.mappings ||
     (input.content === 'append' || input.content === 'replace') &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
@@ -48,6 +58,11 @@ export const mysqlDataTransferConfigurationSchema = z.object({
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
     if (input.content === 'syncViews' && (input.tables.length || !input.views?.length || input.tableNames))
       context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });
+    if (input.sourceFilters && (input.content === 'schema' || input.content === 'syncViews' ||
+        new Set(input.sourceFilters.map(item => item.table)).size !== input.sourceFilters.length ||
+        input.sourceFilters.some(item => !input.tables.includes(item.table)) ||
+        new TextEncoder().encode(JSON.stringify(input.sourceFilters)).byteLength > mysqlDataTransferLimits.filterBytes))
+      context.addIssue({ code: 'custom', path: ['sourceFilters'], message: '筛选须用于已选源表的数据传输，每表一组且合计不超过 256 KiB。' });
     if (input.includeTriggers && (!input.tables.length || input.content !== 'schema' && input.content !== 'all'))
       context.addIssue({ code: 'custom', path: ['includeTriggers'], message: '触发器只随新建表的结构传输。' });
     if (input.triggerMappings && (!input.includeTriggers ||
@@ -98,6 +113,7 @@ export interface MysqlDataTransferPreview {
   verifyForeignKeysBeforeCommit: boolean;
   comparedViews?: { name: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
+  sourceSelection?: (MysqlDataTransferTableLabel & { rows: number; filtered: boolean })[];
   replacement?: { tables: (MysqlDataTransferTableLabel & { sourceRows: number; targetRows: number })[]; deletes: { name: string; sql: string }[] };
 }
 export interface MysqlDataTransferResult {

@@ -1,7 +1,8 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
-  type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
+  type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferSourceFilter, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
+import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
 import { assertTableStructureExportable, readControlledTimestampDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
@@ -30,7 +31,7 @@ interface TransferForeignKey {
 }
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
-  columns: { name: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true }[];
+  columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
@@ -151,7 +152,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     const typeSignature = JSON.stringify([tokens.map(token => [token.kind, token.kind === 'word' ? word(token) : token.value]),
       encoding.charset, encoding.collation, typeName]);
     const computed = generated.has(column.name);
-    return { name: column.name, typeName, binary, typeSignature, ...(computed ? { generated: true as const } : {}),
+    return { name: column.name, type: column.type.raw, typeName, binary, typeSignature, ...(computed ? { generated: true as const } : {}),
       allowsOmission: computed || column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
       expression: floatingType(typeName) ? field : 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
@@ -407,11 +408,18 @@ function transferJsonExpression(field: string, expression: string, dialect: Tran
     ") THEN '!JSON' ELSE " + expression + ' END';
 }
 
-/** 在同一快照预核单行上限，再逐行消费。多重集摘要不依赖表顺序，重复的行也逐次计入。 */
+/** 先按完整源目录编译条件。追加和替换可按未映射字段筛选，值沿用表页的精确数值和文本规则。 */
+export function transferSourceWhere(table: TransferTable, condition: MysqlDataTransferSourceFilter): string {
+  const { where } = buildTableFilterSql(table, condition.filters, condition.filterMode, undefined, tableReadTextLiteral);
+  if (!where) throw Error('源表「' + table.name + '」未启用任何筛选条件');
+  return ' WHERE ' + where;
+}
+
+/** 在同一快照预核单行上限，再逐行消费。源筛选同时作用于统计及读流，目标回读仍核对全部应有记录。 */
 export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable,
   remaining: { rows: number; bytes: number }, digestKey: Buffer,
-  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update' } = {}): Promise<TransferRows> {
-  const from = qualified(endpoint.database, table.name);
+  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update'; sourceWhere?: string } = {}): Promise<TransferRows> {
+  const from = qualified(endpoint.database, table.name), scope = from + (options.sourceWhere ?? '');
   const floating = table.columns.map(column => floatingType(column.typeName));
   const length = table.columns.map(({ expression }, i) => floating[i]
     ? 'IF(' + expression + ' IS NULL, 0, ' + floatingBytes * 2 + ') + 8'
@@ -419,7 +427,9 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
   // 现有表写入以锁定当前读保护目标原值以及键范围；源端仍使用只读事务快照。
   const lock = options.lock === 'update' ? ' FOR UPDATE' : options.lock === 'share' ? table.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE' : '';
   const [size] = (await structureTaskQuery<Row[]>(context, 'SELECT COUNT(*) AS records, COALESCE(SUM(' + length + '),0) AS bytes, ' +
-    'COALESCE(MAX(' + length + '),0) AS largest FROM ' + from + lock)).rows;
+    'COALESCE(MAX(' + length + '),0) AS largest FROM ' + scope + lock)).rows;
+  if (options.sourceWhere && (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows.length)
+    throw Error('源表「' + table.name + '」的筛选统计返回警告，请核对条件值');
   const records = Number(size?.records), bytes = Number(size?.bytes), largest = Number(size?.largest);
   if (![records, bytes, largest].every(value => Number.isSafeInteger(value) && value >= 0) ||
       records > remaining.rows || bytes > remaining.bytes || largest > limits.rowBytes)
@@ -429,7 +439,7 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
     const value = column.typeName === 'JSON' ? transferJsonExpression(from + '.' + identifier(column.name), expression, table.dialect) : expression;
     return value + ' AS v' + index;
   }).join(', ') +
-    ' FROM ' + from + ' LIMIT ' + (records + 1) + lock;
+    ' FROM ' + scope + ' LIMIT ' + (records + 1) + lock;
   let count = 0, actualBytes = 0, sum = 0n, started = false, ended = false;
   await consumeQueryFrames(context.managed, sql, floating.includes(true) ? 'binary' : 'text', {
     statementOrdinal: 1, ordinals: { results: 0, rows: 0 }, checkCancelled: context.checkCancelled,

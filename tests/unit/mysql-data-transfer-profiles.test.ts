@@ -164,3 +164,21 @@ it('视图方案按来源库和对象保存依赖映射，拒绝重复、同库�
     { ...request, tables: ['orders'], views: undefined },
   ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
 });
+
+it('在方案中保存源表筛选原值，拒绝全停用条件或仅结构模式的筛选', () => {
+  const condition = { table: '历史入库', filterMode: 'any', filters: [
+    { column: '金额', operator: '>=', value: '9007199254740993' }, { column: '备注', operator: 'IS NULL' },
+  ] };
+  const filtered = { ...configuration, sourceFilters: [condition] };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: filtered } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(filtered);
+  const request = { ...filtered, taskId: 'test' };
+  expect(validateCommand('mysql.dataTransfer.preview', { ...request, content: 'replace' })).toMatchObject({ sourceFilters: [condition] });
+  for (const invalid of [
+    { ...request, content: 'schema' },
+    { ...request, sourceFilters: [condition, condition] },
+    { ...request, sourceFilters: [{ ...condition, table: '未选表' }] },
+    { ...request, sourceFilters: [{ ...condition, filters: condition.filters.map(rule => ({ ...rule, enabled: false })) }] },
+    { ...request, sourceFilters: [{ ...condition, where: '1=1' }] },
+  ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
+});

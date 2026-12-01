@@ -19,7 +19,7 @@ export class MysqlDataTransferStaging {
     this.digestKey = digestKey ? Buffer.from(digestKey) : randomBytes(32);
   }
 
-  async stage(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable, budget: { rows: number; bytes: number }): Promise<TransferRows> {
+  async stage(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable, budget: { rows: number; bytes: number }, sourceWhere?: string): Promise<TransferRows> {
     const check = context.checkCancelled;
     const file = await TableFilteredUpdateSpool.create(check), tableIndex = this.files.length;
     this.files.push(file);
@@ -37,7 +37,7 @@ export class MysqlDataTransferStaging {
       });
       batch = []; batchBytes = 0;
     };
-    const summary = await readTransferRows(context, endpoint, table, budget, this.digestKey, { async accept(row, bytes) {
+    const summary = await readTransferRows(context, endpoint, table, budget, this.digestKey, { sourceWhere, async accept(row, bytes) {
       if (batch.length >= chunkRows || batchBytes + bytes > chunkBytes) await flush();
       batch.push(row); batchBytes += bytes;
     } });
