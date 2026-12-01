@@ -72,7 +72,7 @@ export class MysqlDataTransferTasks {
         }
         const existing = write ? await readExistingTransferTargets(target, request, source.definitions, names, write, !!replacementKey) : undefined;
         // 写现有表时由目标实际约束决定顺序。源端仅负责提供对应的记录和定义。
-        const order = orderTransferTables(existing?.map(item => item.table) ?? relocateTransferTables(source.definitions, names));
+        const order = orderTransferTables(existing?.map(item => item.table) ?? source.relocated!, request.target.database);
         const destinations = order.definitions;
         const sources = new Map(source.definitions.map(table => [names.get(table.name)!, table]));
         const definitions = destinations.map(table => sources.get(table.name)!);
@@ -86,7 +86,8 @@ export class MysqlDataTransferTasks {
             target: await readReplacementTargetRows(target, request.target, destinations, replacementKey) };
           await structureTaskQuery(target, 'ROLLBACK');
         }
-        const cycle = order.deferred.size > 0 || destinations.some(table => table.foreignKeys.some(key => key.parent === table.name));
+        const cycle = order.deferred.size > 0 || destinations.some(table => table.foreignKeys.some(key =>
+          key.parent.database === request.target.database && key.parent.table === table.name));
         const checks = request.content !== 'schema' && cycle ? planTransferForeignKeyChecks(request.target, destinations, destination.parents) : [];
         return { definitions, destinations, deferred: write ? new Map<string, Set<string>>() : order.deferred, destination, checks, existing: targets, replacement };
       });
@@ -102,7 +103,9 @@ export class MysqlDataTransferTasks {
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       this.previews.set(previewId, { request, definitions, destinations, deferred, checks, existing, replacement, stamp: destination.stamp, expires, owner, revision });
       return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion: definitions[0].version,
-        targetVersion: destination.version, reusedParents: destination.parents.map(parent => parent.name), tables, foreignKeyStatements,
+        targetVersion: destination.version, reusedParents: destination.parents.map(parent =>
+          parent.database === request.target.database ? parent.table : parent.database + '.' + parent.table), tables, foreignKeyStatements,
+        ...(request.parentMappings ? { parentMappings: request.parentMappings } : {}),
         ...(existing ? { mappings: existing.map(item => item.mapping) } : {}),
         verifyForeignKeysBeforeCommit: checks.length > 0, ...(replacement ? { replacement: {
           tables: destinations.map((table, i) => ({ ...tableLabel(definitions[i].name, table.name),
@@ -150,10 +153,11 @@ export class MysqlDataTransferTasks {
           stage.rows.push(rows);
         }
       }
-      const parents = request.content === 'append' || request.content === 'replace' ? [] :
-        await readExistingTransferParents(context, request.source, definitions);
+      const creating = request.content === 'schema' || request.content === 'all';
+      const relocated = creating ? relocateTransferTables(definitions, mysqlDataTransferTargetNames(request), request) : undefined;
+      const parents = creating ? await readExistingTransferParents(context, request.source, definitions) : [];
       await structureTaskQuery(context, 'ROLLBACK');
-      return { definitions, parents };
+      return { definitions, parents, relocated };
     });
   }
 
@@ -218,7 +222,7 @@ export class MysqlDataTransferTasks {
           const deferred = plan.deferred.get(table.name);
           if (!deferred) continue;
           stage = '补齐并核对外键 ' + table.name;
-          const related = new Set([table.name, ...table.foreignKeys.filter(key => deferred.has(key.name)).map(key => key.parent)]);
+          const related = new Set([table.name, ...table.foreignKeys.filter(key => deferred.has(key.name)).map(key => key.parent.table)]);
           // 每条 ALTER 前按上一次确认的物理身份及当前阶段定义复核父、子空表。
           for (const name of related) {
             const before = cycleTables.get(name);

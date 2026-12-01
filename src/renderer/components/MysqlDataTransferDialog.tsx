@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTitle,
+import { mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableKey, mysqlDataTransferTitle,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
-  type MysqlDataTransferFieldMapping, type MysqlDataTransferStructureSelection, type MysqlDataTransferTableName } from '../../shared/mysqlDataTransfer';
+  type MysqlDataTransferFieldMapping, type MysqlDataTransferParentMapping, type MysqlDataTransferStructureSelection,
+  type MysqlDataTransferTableName, type MysqlDataTransferTableReference } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
 import { errorMessage, invoke, uid } from '../lib';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
@@ -12,6 +13,7 @@ import '../schemaCompare.css';
 const blank = { connectionId: '', database: '' };
 const listProfiles = () => invoke('mysqlDataTransferProfiles.list', {});
 const tableCaption = ({ name, sourceName }: { name: string; sourceName?: string }) => sourceName ? text.tablePair(sourceName, name) : name;
+const parentCaption = ({ database, table }: MysqlDataTransferTableReference) => database + '.' + table;
 function mutateProfiles(change: NamedProfileChange<MysqlDataTransferConfiguration>) {
   if (change.kind === 'delete') return invoke('mysqlDataTransferProfiles.mutate', change);
   const profile = { name: change.profile.name, configuration: change.profile.options };
@@ -31,6 +33,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const replace = !initialStructure && content === 'replace';
   const [mappings, setMappings] = useState<MysqlDataTransferFieldMapping[]>([]);
   const [tableNames, setTableNames] = useState<MysqlDataTransferTableName[]>([]);
+  const [parentMappings, setParentMappings] = useState<MysqlDataTransferParentMapping[]>([]);
+  const [externalParents, setExternalParents] = useState<MysqlDataTransferTableReference[] | null>(null);
   const [targetCatalogue, setTargetCatalogue] = useState<string[]>([]);
   const targetOptions = useId();
   const [mappingTable, setMappingTable] = useState('');
@@ -62,6 +66,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     const taskId = uid();
     void run(async () => {
       invalidate(); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames([]); setFieldEditor(null);
+      setExternalParents(null); setParentMappings([]);
       const names = await invoke('mysql.backup.tables', { ...parsed.data, taskId });
       if (alive.current) setCatalogue(names);
     }, taskId);
@@ -83,14 +88,52 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       setSource(configuration.source); setTarget(configuration.target); setContent(configuration.content);
       setCatalogue(names); setTables(configuration.tables); setTableSearch('');
       setMappings(configuration.mappings ?? []); setTableNames(configuration.tableNames ?? []); setTargetCatalogue([]); setFieldEditor(null);
+      setExternalParents(null); setParentMappings(configuration.parentMappings ?? []);
     }, taskId);
   }
   const currentTable = tables.includes(mappingTable) ? mappingTable : tables[0] ?? '';
   const targetName = tableNames.find(item => item.source === currentTable)?.target ?? '';
   const currentTableNames = initialStructure ? [] : tableNames.filter(item => tables.includes(item.source));
   const currentMappings = append || replace ? mappings.filter(item => tables.includes(item.table)) : [];
+  const isExternal = (parent: MysqlDataTransferTableReference) => parent.database !== source.database || !tables.includes(parent.table);
+  const currentParentMappings = !append && !replace ? parentMappings.filter(item => isExternal(item.source)) : [];
+  const parentDrafts = new Map(currentParentMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
+  const displayedParents = new Map([...(externalParents ?? []), ...currentParentMappings.map(item => item.source)]
+    .filter(isExternal).map(parent => [mysqlDataTransferTableKey(parent), parent]));
   const selectedConfiguration = { source, target, tables, content: initialStructure ? 'schema' as const : content,
-    ...(currentMappings.length ? { mappings: currentMappings } : {}), ...(currentTableNames.length ? { tableNames: currentTableNames } : {}) };
+    ...(currentMappings.length ? { mappings: currentMappings } : {}), ...(currentTableNames.length ? { tableNames: currentTableNames } : {}),
+    ...(currentParentMappings.length ? { parentMappings: currentParentMappings } : {}) };
+  /** 目录读取可取消，已保存的父表映射按新的实际引用范围保留。 */
+  function loadParentTables() {
+    if (!mysqlDataTransferEndpointSchema.safeParse(source).success || !tables.length) { setError(text.invalid); return; }
+    const taskId = uid();
+    void run(async () => {
+      const found = new Map<string, MysqlDataTransferTableReference>();
+      let readId = taskId;
+      for (const table of tables) {
+        active.current!.taskId = readId;
+        const info = await invoke('metadata.table', { ...source, table, taskId: readId });
+        if (!alive.current || active.current?.cancelled) return false;
+        for (const key of info.foreignKeys) {
+          const parent = { database: key.referencedDatabase, table: key.referencedTable };
+          if (isExternal(parent)) found.set(mysqlDataTransferTableKey(parent), parent);
+        }
+        if (found.size > mysqlDataTransferLimits.tables) throw Error(text.parentsOverLimit);
+        readId = uid();
+      }
+      invalidate();
+      setExternalParents([...found.values()]);
+      setParentMappings(items => items.filter(item => found.has(mysqlDataTransferTableKey(item.source))));
+    }, taskId);
+  }
+  function changeParentMapping(parent: MysqlDataTransferTableReference, targetParent: MysqlDataTransferTableReference) {
+    invalidate();
+    const key = mysqlDataTransferTableKey(parent);
+    setParentMappings(items => {
+      const kept = items.filter(item => mysqlDataTransferTableKey(item.source) !== key);
+      return targetParent.database || targetParent.table ? [...kept, { source: parent, target: targetParent }] : kept;
+    });
+  }
   function loadTargetTables() {
     const endpoint = mysqlDataTransferEndpointSchema.safeParse(target);
     if (!endpoint.success) { setError(text.invalid); return; }
@@ -145,8 +188,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     // 从缺表清单进入时，来源和目标固定，预览始终申请仅结构模式。
     const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, taskId: uid() });
     if (!parsed.success) {
-      const nameIssue = parsed.error.issues.find(issue => issue.path[0] === 'tableNames' && issue.path.length === 1);
-      setError(nameIssue?.message ?? text.invalid); return;
+      const nameIssue = parsed.error.issues.find(issue => (issue.path[0] === 'tableNames' || issue.path[0] === 'parentMappings') && issue.path.length === 1);
+      setError(nameIssue?.message ?? (parsed.error.issues.some(issue => issue.path[0] === 'parentMappings') ? text.invalidParentMapping : text.invalid));
+      return;
     }
     void run(async () => {
       invalidate();
@@ -174,9 +218,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     const query = tableSearch.trim().toLocaleLowerCase(), candidates = catalogue.filter(name => name.toLocaleLowerCase().includes(query));
     const merged = [...new Set([...tables, ...candidates])];
     if (merged.length > mysqlDataTransferLimits.tables) { setError(text.tooManyTables(mysqlDataTransferLimits.tables)); return; }
-    invalidate(); setTables(merged);
+    invalidate(); setTables(merged); setExternalParents(null);
   }
-  function clearTables() { invalidate(); setTables([]); setMappings([]); setTableNames([]); setFieldEditor(null); }
+  function clearTables() {
+    invalidate(); setTables([]); setMappings([]); setTableNames([]); setFieldEditor(null); setExternalParents(null); setParentMappings([]);
+  }
   function endpoint(label: string, value: MysqlDataTransferEndpoint, update: (value: MysqlDataTransferEndpoint) => void) {
     return <fieldset disabled={busy}><legend>{label}</legend>
       <Field label={text.connection}><select aria-label={label + ' ' + text.connection} value={value.connectionId}
@@ -199,8 +245,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <fieldset><legend>{text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}</ul></fieldset>
     </> : <>
     <div className="schema-compare-endpoints">
-      {endpoint(text.source, source, value => { invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames([]); setFieldEditor(null); })}
-      {endpoint(text.target, target, value => { invalidate(); setTarget(value); setMappings([]); setTableNames([]); setTargetCatalogue([]); setFieldEditor(null); })}
+      {endpoint(text.source, source, value => {
+        invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames([]);
+        setFieldEditor(null); setExternalParents(null); setParentMappings([]);
+      })}
+      {endpoint(text.target, target, value => {
+        invalidate(); setTarget(value); setMappings([]); setTableNames([]); setTargetCatalogue([]); setFieldEditor(null); setParentMappings([]);
+      })}
     </div>
     <button onClick={load} disabled={busy || !source.connectionId || !source.database}>{text.load}</button>
     {catalogue?.length === 0 && <p role="status">{text.noTables}</p>}
@@ -209,7 +260,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {catalogue.filter(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase())).map(name => <div key={name}><label><input type="checkbox" checked={tables.includes(name)}
         disabled={!tables.includes(name) && tables.length >= mysqlDataTransferLimits.tables}
         onChange={event => {
-          invalidate(); setTables(event.target.checked ? [...tables, name] : tables.filter(table => table !== name));
+          invalidate(); setTables(event.target.checked ? [...tables, name] : tables.filter(table => table !== name)); setExternalParents(null);
           if (!event.target.checked) {
             setMappings(items => items.filter(item => item.table !== name)); setTableNames(items => items.filter(item => item.source !== name));
             if (fieldEditor?.table === name) setFieldEditor(null);
@@ -264,10 +315,32 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <NamedProfiles options={configuration.data} disabled={busy} limits={mysqlDataTransferProfileLimits} text={profileText}
       list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
     </>}
+    {!append && !replace && !!tables.length && <fieldset disabled={busy} className="schema-compare-results">
+      <legend>{text.parentMapping}</legend>
+      <button type="button" onClick={loadParentTables}>{text.loadParents}</button>
+      {!!displayedParents.size && <>
+        <p>{text.parentMappingHint}</p>
+        <table><thead><tr><th>{text.sourceParent}</th><th>{text.targetParentDatabase}</th><th>{text.targetParentTable}</th></tr></thead>
+          <tbody>{[...displayedParents].map(([key, parent]) => {
+            const draft = parentDrafts.get(key) ?? { database: '', table: '' };
+            const caption = parentCaption(parent), local = parent.database === source.database;
+            return <tr key={key}><td>{caption}</td><td>
+              <input aria-label={text.parentTargetLabel(text.targetParentDatabase, caption)} value={draft.database}
+                placeholder={local ? target.database : undefined} onChange={event => changeParentMapping(parent, { ...draft, database: event.target.value })}/>
+            </td><td>
+              <input aria-label={text.parentTargetLabel(text.targetParentTable, caption)} value={draft.table}
+                placeholder={local ? parent.table : undefined} onChange={event => changeParentMapping(parent, { ...draft, table: event.target.value })}/>
+            </td></tr>;
+          })}</tbody></table>
+      </>}
+      {externalParents && !displayedParents.size && <p>{text.noExternalParents}</p>}
+    </fieldset>}
     {preview && <fieldset className="schema-compare-preview" disabled={busy}>
       <legend>{text.preview}</legend>
       <p>{source.database} ({preview.sourceVersion}) → {target.database} ({preview.targetVersion})</p>
       {preview.reusedParents.length > 0 && <p>{text.reusedParents(preview.reusedParents)}</p>}
+      {preview.parentMappings && <ul>{preview.parentMappings.map(item =>
+        <li key={mysqlDataTransferTableKey(item.source)}>{text.tablePair(parentCaption(item.source), parentCaption(item.target))}</li>)}</ul>}
       {preview.foreignKeyStatements.length > 0 && <p>{text.deferredSteps}</p>}
       {preview.verifyForeignKeysBeforeCommit && <p>{text.verifyForeignKeysBeforeCommit}</p>}
       {!preview.replacement && preview.tables.some(table => table.sourceName) && <ul>

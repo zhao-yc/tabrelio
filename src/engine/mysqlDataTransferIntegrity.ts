@@ -1,4 +1,4 @@
-import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
+import { mysqlDataTransferTableKey, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import type { TransferTable } from './mysqlDataTransfer';
 import type { TransferParentProof } from './mysqlDataTransferParents';
 import { identifier, qualified } from './sql';
@@ -18,20 +18,25 @@ export async function setTransferForeignKeyChecks(context: StructureTaskContext,
 /** MATCH SIMPLE 跳过部分 NULL 元组。锁定当前读会保护命中的父记录，直到本批事务结束。 */
 export function planTransferForeignKeyChecks(endpoint: MysqlDataTransferEndpoint, tables: readonly TransferTable[],
   parents: readonly TransferParentProof[]): { table: string; key: string; sql: string }[] {
-  const columnsByTable = new Map([...tables, ...parents].map(table => [table.name, new Map(table.columns.map(column => [column.name, column.typeName]))]));
+  const columnsByTable = new Map([
+    ...tables.map(table => ({ database: endpoint.database, table: table.name, columns: table.columns })),
+    ...parents,
+  ].map(table => [mysqlDataTransferTableKey(table), new Map(table.columns.map(column => [column.name, column.typeName]))]));
   const lock = tables[0].dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE';
   const operand = (column: string, type: string) => transferUsesOrdinal(type) ? 'CAST(' + column + ' AS UNSIGNED)' : column;
   return tables.flatMap(table => table.foreignKeys.map(key => {
+    const childTypes = columnsByTable.get(mysqlDataTransferTableKey({ database: endpoint.database, table: table.name }));
+    const parentTypes = columnsByTable.get(mysqlDataTransferTableKey(key.parent));
     const child = key.childColumns.map(name => 'c.' + identifier(name));
     const parent = key.parentColumns.map(name => 'p.' + identifier(name));
     const comparisons = child.map((column, index) => {
-      const childType = columnsByTable.get(table.name)?.get(key.childColumns[index]);
-      const parentType = columnsByTable.get(key.parent)?.get(key.parentColumns[index]);
+      const childType = childTypes?.get(key.childColumns[index]);
+      const parentType = parentTypes?.get(key.parentColumns[index]);
       if (!childType || !parentType) throw Error('无法核对外键 ' + key.name + ' 的比较类型');
       // InnoDB 使用 ENUM/SET 的存储编号，标签顺序不同的两侧必须按编号比较。
       return operand(parent[index], parentType) + ' = ' + operand(column, childType);
     });
-    const sql = 'SELECT 1 AS orphan FROM ' + qualified(endpoint.database, table.name) + ' c LEFT JOIN ' + qualified(endpoint.database, key.parent) +
+    const sql = 'SELECT 1 AS orphan FROM ' + qualified(endpoint.database, table.name) + ' c LEFT JOIN ' + qualified(key.parent.database, key.parent.table) +
       ' p ON ' + comparisons.join(' AND ') + ' WHERE ' + child.map(column => column + ' IS NOT NULL').join(' AND ') +
       ' AND ' + parent[0] + ' IS NULL LIMIT 1' + lock;
     return { table: table.name, key: key.name, sql };

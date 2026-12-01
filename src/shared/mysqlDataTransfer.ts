@@ -16,8 +16,13 @@ const fields = z.array(z.object({ source: fieldName, target: fieldName.nullable(
   }, '字段映射须包含待写入字段且不能重复');
 const fieldMapping = z.object({ table: mysqlBackupTableName, fields }).strict();
 const tableNameMapping = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict();
+const tableReference = z.object({ database: mysqlBackupDatabase, table: mysqlBackupTableName }).strict();
+const parentMapping = z.object({ source: tableReference, target: tableReference }).strict();
 export type MysqlDataTransferFieldMapping = z.infer<typeof fieldMapping>;
 export type MysqlDataTransferTableName = z.infer<typeof tableNameMapping>;
+export type MysqlDataTransferTableReference = z.infer<typeof tableReference>;
+export type MysqlDataTransferParentMapping = z.infer<typeof parentMapping>;
+export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransferTableReference): string => JSON.stringify([database, table]);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
@@ -25,11 +30,15 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   content: z.enum(['schema', 'all', 'append', 'replace']),
   mappings: z.array(fieldMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  parentMappings: z.array(parentMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
 }).strict().refine(input => !input.mappings ||
     (input.content === 'append' || input.content === 'replace') &&
     new Set(input.mappings.map(item => item.table)).size === input.mappings.length &&
     input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表')
   .superRefine((input, context) => {
+    if (input.parentMappings && ((input.content !== 'schema' && input.content !== 'all') ||
+        new Set(input.parentMappings.map(item => mysqlDataTransferTableKey(item.source))).size !== input.parentMappings.length))
+      context.addIssue({ code: 'custom', path: ['parentMappings'], message: '父表映射仅用于建表，每张源父表只能设置一次' });
     if (input.tableNames && (new Set(input.tableNames.map(item => item.source)).size !== input.tableNames.length ||
         input.tableNames.some(item => !input.tables.includes(item.source))))
       context.addIssue({ code: 'custom', path: ['tableNames'], message: '表名映射须对应已经选择的源表，且每张源表只能设置一次' });
@@ -60,6 +69,7 @@ interface MysqlDataTransferTableLabel { name: string; sourceName?: string; }
 export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;
   reusedParents: string[];
+  parentMappings?: MysqlDataTransferParentMapping[];
   tables: (MysqlDataTransferTableLabel & { sql: string })[];
   foreignKeyStatements: { name: string; sql: string }[];
   verifyForeignKeysBeforeCommit: boolean;

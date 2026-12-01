@@ -3,7 +3,7 @@ import { fullQueryExportProfilesZh as commonProfiles } from './fullQueryExportPr
 export const mysqlDataTransferProfilesZh = {
   ...commonProfiles,
   title: '传输方案',
-  hint: '在本机保存两端连接、库名、表名映射、传输方式和字段映射。应用后请重新预览。',
+  hint: '在本机保存两端连接、库名、传输方式及表名、字段和父表映射。应用后请重新预览。',
   applied: '已载入传输方案，请重新预览',
   missingTables: (names: string[]) => '源库缺少方案中的可用表 ' + names.join('、'),
 };
@@ -39,6 +39,13 @@ export const mysqlDataTransferZh = {
   invalidFieldCatalogue: '两端都需要存在可读取字段的 InnoDB 表。',
   showMapping: '查看实际字段映射',
   defaultFields: (names: string[]) => '目标端按默认规则赋值 ' + names.join('、'),
+  parentMapping: '外键父表映射', loadParents: '读取外键父表',
+  sourceParent: '源父表', targetParentDatabase: '目标父库', targetParentTable: '目标父表',
+  parentTargetLabel: (label: string, name: string) => name + ' 的' + label,
+  parentMappingHint: '跨库外键需指定目标实例已有的父库和父表。同库引用留空时沿用目标库中的同名父表。',
+  invalidParentMapping: '请填写准确且完整的目标父库和目标父表。',
+  parentsOverLimit: '本批需要配对的父表超过 32 张，请缩小选择范围。',
+  noExternalParents: '所选表没有批次外的父表。',
   foreignKeys: { pending: '循环外键待补齐', submitted: '已发送补外键，待核对', verified: '循环外键已补齐' },
   noTables: '源库无可选的 InnoDB 表', noMatchingTables: '没有匹配当前表名筛选的源表。', tableSearch: '筛选表名', selectAll: '全选源表', clearSelection: '清空选择', tooManyTables: (count: number) => `源库有超过 ${count} 张可传输表，请手动缩小选择范围。`, sql: '查看迁移 SQL',
   completed: '传输完成，目标已回读核对', incomplete: '传输未全部完成', unknown: '部分结果需到目标库核对',

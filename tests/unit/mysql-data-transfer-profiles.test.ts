@@ -114,3 +114,17 @@ it('表名映射可保存同库配对，拒绝漏配的同库表及与默认目�
     { ...request, tableNames: [{ source: '历史入库', target: '归档' }, { source: '历史入库', target: '备份' }] },
   ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
 });
+
+it('建表方案按库表组合保存外键父表映射，拒绝重复来源及写现有表时改指向', () => {
+  const parentMappings = [
+    { source: { database: 'archive', table: 'parent' }, target: { database: 'ref', table: 'archive_parent' } },
+    { source: { database: 'recent', table: 'parent' }, target: { database: 'ref', table: 'recent_parent' } },
+  ];
+  const mapped = { ...configuration, content: 'all', parentMappings };
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+  const request = { ...mapped, taskId: 'test' };
+  expect(validateCommand('mysql.dataTransfer.preview', request)).toEqual(request);
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, content: 'replace' })).toThrow();
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, parentMappings: [parentMappings[0], parentMappings[0]] })).toThrow();
+});
