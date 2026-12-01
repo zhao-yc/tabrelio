@@ -13,6 +13,7 @@ import { assertTransferReplacementBoundary, readReplacementTargetRows, transferD
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
 
 interface Plan {
   request: MysqlDataTransferPreviewInput; definitions: TransferTable[]; destinations: TransferTable[]; stamp: string;
@@ -142,7 +143,7 @@ export class MysqlDataTransferTasks {
         // 先获取读取元数据锁，防止 SHOW CREATE 与本快照中的 SELECT 观察到不同定义。
         const source = qualified(request.source.database, name);
         await structureTaskQuery(context, 'SELECT 1 FROM ' + source + ' LIMIT 0');
-        const table = await readTransferTable(context, request.source, name, { preserveCounter: creating });
+        const table = await readTransferTable(context, request.source, name, { preserveTableOptions: creating });
         definitionsBytes += Buffer.byteLength(transferCreateSql(request.target, table));
         if (definitionsBytes > limits.definitionBytes) throw Error('所选表定义超过传输上限');
         if (stage?.expected) {
@@ -224,6 +225,7 @@ export class MysqlDataTransferTasks {
         }
         const cycleTables = new Map<string, { table: TransferTable; id: string; pending?: ReadonlySet<string> }>();
         const creations = write ? [] : plan.destinations;
+        if (creations.length) await requireInnoDbStrictMode(context);
         for (const [index, table] of creations.entries()) {
           stage = '创建和核对目标表 ' + table.name;
           const receipt = result.tables[index];
@@ -242,7 +244,7 @@ export class MysqlDataTransferTasks {
             if (warnings.length !== count || warnings.some(warning => warning.Level !== 'Warning' || warning.Code !== 1681))
               throw Error('目标创建表返回未识别的警告');
           }
-          const actual = await readTransferTable(context, target, table.name, { preserveCounter: true });
+          const actual = await readTransferTable(context, target, table.name, { preserveTableOptions: true });
           if (!matchesTransferDefinition(table, actual, deferred) || actual.mode !== table.mode)
             throw Error('目标建表回读与来源不一致');
           if (deferred) cycleTables.set(table.name, { table, id: await readTransferTableId(context, target, table.name), pending: deferred });
@@ -256,7 +258,7 @@ export class MysqlDataTransferTasks {
           for (const name of related) {
             const before = cycleTables.get(name);
             if (!before || before.id !== await readTransferTableId(context, target, name)) throw Error('待补外键的表已变化');
-            const actual = await readTransferTable(context, target, name, { preserveCounter: true });
+            const actual = await readTransferTable(context, target, name, { preserveTableOptions: true });
             const { rows } = await structureTaskQuery<unknown[]>(context, 'SELECT 1 FROM ' + qualified(target.database, name) + ' LIMIT 1');
             if (rows.length || actual.mode !== before.table.mode || !matchesTransferDefinition(before.table, actual, before.pending))
               throw Error('待补外键的表已改动或写入');
@@ -266,7 +268,7 @@ export class MysqlDataTransferTasks {
             receipt.foreignKeys = 'submitted'; protectedCommand = true;
           });
           protectedCommand = false;
-          const actual = await readTransferTable(context, target, table.name, { preserveCounter: true });
+          const actual = await readTransferTable(context, target, table.name, { preserveTableOptions: true });
           if (rows.warningStatus !== 0 || actual.mode !== table.mode || !matchesTransferDefinition(table, actual))
             throw Error('补齐外键后回读与来源不一致');
           // 在开启外键检查时，服务端可能重建当前表，后续步骤使用本条 ALTER 核验后的编号。
@@ -312,7 +314,7 @@ export class MysqlDataTransferTasks {
             const lock = context.managed.status.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE';
             const { rows } = await structureTaskQuery<{ records: string | number }[]>(context,
               'SELECT COUNT(*) AS records FROM ' + qualified(target.database, table.name) + lock);
-            const actual = await readTransferTable(context, target, table.name, { preserveCounter: true });
+            const actual = await readTransferTable(context, target, table.name, { preserveTableOptions: true });
             const created = cycleTables.get(table.name);
             if (rows.length !== 1 || ![0, '0'].includes(rows[0].records) || !matchesTransferDefinition(plan.destinations[index], actual) ||
                 created && created.id !== await readTransferTableId(context, target, table.name))

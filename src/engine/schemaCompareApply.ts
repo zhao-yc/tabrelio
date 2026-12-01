@@ -21,7 +21,7 @@ import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 import { planTableDefaultEncoding, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 import { assertSchemaColumnCollationPlans } from './schemaCompareColumnCollation';
-import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
+import { isSchemaRowFormat, requireInnoDbStrictMode, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
 
 /** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
@@ -216,17 +216,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
       throw Error('目标 CHECK 约束检查未启用，未发送结构同步');
   }
-  if (changesStorage) {
-    const strict = async () => {
-      const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.innodb_strict_mode AS enabled');
-      return rows.length === 1 && [1, '1', 'ON'].some(value => value === rows[0].enabled);
-    };
-    // MySQL 对 SET 可能要求额外权限。已经继承严格模式时保持实际状态。
-    if (!await strict()) {
-      await structureTaskQuery(context, 'SET SESSION innodb_strict_mode = ON');
-      if (!await strict()) throw Error('无法确认 InnoDB 严格模式已开启，未发送行格式同步');
-    }
-  }
+  if (changesStorage) await requireInnoDbStrictMode(context);
   check();
   const changesExistingIndex = preview.statements.some(statement => statement.indexChange);
   let rows: ResultSetHeader;

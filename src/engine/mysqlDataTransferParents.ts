@@ -8,6 +8,7 @@ import { tableDefinitionTokens } from './tableColumnDefinition';
 import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { foreignKeyNamespaceLimits } from './tableForeignKeyNamespaceEvidence';
 import { readTableIndexDefinition } from './tableIndexDefinition';
+import { innoDbNativeTableName } from './schemaCompareRowFormat';
 
 export interface TransferParentProof extends MysqlDataTransferTableReference {
   columns: { name: string; type: string; typeName: string; charset: string | null; collation: string | null }[];
@@ -18,7 +19,8 @@ export interface TransferParentProof extends MysqlDataTransferTableReference {
 /** 全局外键目录已经核对方言及名称规则，继续绑定同一目录中的原生表编号。 */
 export async function readTransferTableId(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string): Promise<string> {
   const catalogue = context.managed.status.dialect === 'mysql' ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES';
-  const nativeName = endpoint.database + '/' + name;
+  const nativeName = innoDbNativeTableName(endpoint.database, name);
+  if (!nativeName) throw Error('无法确认目标表 ' + name + ' 的原生目录名称');
   const { rows } = await completionQuery<{ id: string; name: string }[]>(context.managed, context,
     'SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.' + catalogue + ' WHERE BINARY NAME = BINARY ? LIMIT 2', [nativeName]);
   const id = rows[0]?.id;

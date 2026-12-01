@@ -17,8 +17,11 @@ import { readTableAutoIncrementNativeCounter } from './tableAutoIncrementCapabil
 import { tableCheckVersionCapabilities } from './tableCheckDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
-import { readTableIndexDefinition } from './tableIndexDefinition';
 import { consumeQueryFrames } from './queryStreamProtocol';
+import { readSchemaCompareIndexes } from './schemaCompareIndexes';
+import { assertInnoDbCompressionCatalog, assertInnoDbRowFormatSupported, readInnoDbStorageSettings, sameSchemaRowStorage,
+  schemaRowStorageClause, schemaRowStorageOptions, type SchemaRowStorage } from './schemaCompareRowFormat';
+import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths, type InnoDbIndexColumn } from './innodbIndexCapacity';
 
 interface TransferForeignKey {
   name: string; parent: MysqlDataTransferTableReference; sourceParent?: MysqlDataTransferTableReference;
@@ -29,6 +32,7 @@ export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
   columns: { name: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean; generated?: true }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
+  storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
   serverIdentity: string; context: TableDefinitionContext; safeDefaults: boolean; legacyFloatingWarnings: number;
 }
@@ -61,9 +65,9 @@ export async function readTransferAutoIncrement(context: StructureTaskContext, e
 
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
 export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string,
-  { preserveCounter = false }: { preserveCounter?: boolean } = {}): Promise<TransferTable> {
-  const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }), doc = structureDocumentOf(read);
-  const indexes = readTableIndexDefinition(doc);
+  { preserveTableOptions = false }: { preserveTableOptions?: boolean } = {}): Promise<TransferTable> {
+  const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }, { storage: preserveTableOptions }), doc = structureDocumentOf(read);
+  const indexes = readSchemaCompareIndexes(doc);
   const verified = await readTransferChecks(context, { ...endpoint, table: name }, doc, read.serverVersion);
   const checkRanges = verified.map(({ parsed }) => parsed.range);
   const tableChecks = new Set(verified.filter(({ parsed }) => parsed.location === 'table').map(({ parsed }) => parsed.range.start));
@@ -101,27 +105,31 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   }));
   const tail = tableDefinitionTokens(doc.tail.raw, read.context);
   const options: string[] = [];
-  let engine = false, declaredCounter: string | undefined;
+  let engine = false, declaredCounter: string | undefined, usesDefaultRowFormat = true;
   // 表定义解析器的尾部区间从字段列表自身的闭括号开始。
   if (tail[0]?.kind !== 'symbol' || tail[0].value !== ')') throw Error('表定义缺少可确认的字段边界');
   for (let i = 1; i < tail.length;) {
     const start = tail[i].start;
     if (word(tail[i]) === 'DEFAULT') i++;
     const key = word(tail[i++]), separator = tail[i++], value = tail[i++];
-    if (!['ENGINE', 'CHARSET', 'COLLATE', 'ROW_FORMAT', 'COMMENT', 'AUTO_INCREMENT'].includes(key) ||
+    if (!['ENGINE', 'CHARSET', 'COLLATE', 'ROW_FORMAT', 'KEY_BLOCK_SIZE', 'COMMENT', 'AUTO_INCREMENT'].includes(key) ||
         separator?.value !== '=' || !value ||
         (key === 'COMMENT' ? value.kind !== 'string' : !/^[A-Za-z0-9_]+$/.test(value.value)))
       throw Error('表 ' + name + ' 含当前数据传输不支持的表选项');
     if (key === 'ENGINE') engine = word(value) === 'INNODB';
-    if (key === 'AUTO_INCREMENT' && preserveCounter) {
+    if (key === 'ROW_FORMAT' && word(value) !== 'DEFAULT' || key === 'KEY_BLOCK_SIZE' && value.value !== '0') usesDefaultRowFormat = false;
+    if (key === 'AUTO_INCREMENT' && preserveTableOptions) {
       if (declaredCounter !== undefined || value.kind !== 'number') throw Error('表「' + name + '」的自增计数定义不唯一');
       declaredCounter = validateTableAutoIncrement(value.value);
     }
-    if (key !== 'AUTO_INCREMENT') options.push(doc.tail.raw.slice(start, value.end));
+    if (key !== 'AUTO_INCREMENT' && !(preserveTableOptions && ['ROW_FORMAT', 'KEY_BLOCK_SIZE'].includes(key)))
+      options.push(doc.tail.raw.slice(start, value.end));
   }
   if (!engine) throw Error('数据传输仅支持普通 InnoDB 表');
   let autoIncrement: string | undefined;
-  if (preserveCounter) {
+  if (preserveTableOptions) {
+    if (!read.rowStorage || schemaRowStorageOptions(doc.tail.raw, read).reasons.length)
+      throw Error('表「' + name + '」的实际行格式或压缩块无法核对');
     const autoColumns = doc.columns.filter(column => column.attributes.some(attribute => attribute.kind === 'auto-increment'));
     if (autoColumns.length > 1 || !autoColumns.length && declaredCounter !== undefined)
       throw Error('表「' + name + '」的自增列与表级计数定义不一致');
@@ -150,9 +158,15 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
   });
   // SHOW CREATE 可能在目标展开可推导的 CHARACTER SET；用目录中的实际编码判断语义，
   // 其余属性与约束继续使用定义词法，不把隐式编码差异当作可忽略。
-  const baseItems = doc.items.filter(item => !keysByOffset.has(item.range.start) && !tableChecks.has(item.range.start));
-  const canonical = baseItems.map(item => {
+  const indexHints = new Map(indexes.indexes.map(index => [index.range.start,
+    index.attributes.filter(attribute => attribute.kind === 'ignored-block-size')]));
+  const baseItems = doc.items.filter(item => !keysByOffset.has(item.range.start) && !tableChecks.has(item.range.start)).map(item => {
     let raw = item.raw;
+    for (const hint of [...indexHints.get(item.range.start) ?? []].reverse())
+      raw = raw.slice(0, hint.range.start - item.range.start) + ' ' + raw.slice(hint.range.end - item.range.start);
+    return { item, raw };
+  });
+  const canonical = baseItems.map(({ item, raw }) => {
     if (item.kind === 'column') {
       const encoding = item.attributes.filter(attribute => attribute.kind === 'charset' || attribute.kind === 'collation');
       for (const attribute of encoding.reverse()) {
@@ -161,7 +175,15 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     }
     return tableDefinitionTokens(raw, read.context).map(token => [token.kind, token.value]);
   });
-  return { name, items: baseItems.map(item => item.raw.trim()), options, ...(autoIncrement !== undefined ? { autoIncrement } : {}),
+  const keyColumns = new Set(indexes.indexes.flatMap(index => index.parts.map(part => part.columnName)));
+  const indexColumns: [string, InnoDbIndexColumn][] | undefined = read.rowStorage ?
+    doc.columns.filter(column => keyColumns.has(column.name)).map(column => {
+      const encoding = encodings.get(column.name);
+      return [column.name, { rawType: column.type.raw, charset: encoding?.charset ?? null, parsed: editableColumnType(column, read.context, encoding) }];
+    }) : undefined;
+  return { name, items: baseItems.map(({ raw }) => raw.trim()), options, ...(autoIncrement !== undefined ? { autoIncrement } : {}),
+    ...(read.rowStorage ? { storage: read.rowStorage, indexColumns,
+      ...(usesDefaultRowFormat && read.rowStorage.format !== 'COMPRESSED' ? { usesDefaultRowFormat: true as const } : {}) } : {}),
     indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], checks: verified.map(({ check }) => check), columns,
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
@@ -209,7 +231,8 @@ export function transferCreateSql(target: MysqlDataTransferEndpoint, table: Tran
   const checks = table.checks.filter(check => check.column === undefined).map(check =>
     'CONSTRAINT ' + identifier(check.name) + ' CHECK (\n    ' + check.sql + '\n  )' + (check.enforced ? '' : ' NOT ENFORCED'));
   const items = [...table.items, ...table.foreignKeys.filter(key => !deferred.has(key.name)).map(key => transferReference(key).trim()), ...checks];
-  const options = table.autoIncrement ? [...table.options, 'AUTO_INCREMENT=' + table.autoIncrement] : table.options;
+  const options = [...table.options, ...(table.storage && !table.usesDefaultRowFormat ? [schemaRowStorageClause(table.storage, false, ' ')] : []),
+    ...(table.autoIncrement ? ['AUTO_INCREMENT=' + table.autoIncrement] : [])];
   return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + options.join(' ');
 }
 
@@ -220,7 +243,8 @@ export function transferAddForeignKeysSql(target: MysqlDataTransferEndpoint, tab
 
 /** 外键补齐前后都核对其余定义，外键和 CHECK 的展示顺序可能随创建和命名变化。 */
 export function matchesTransferDefinition(expected: TransferTable, actual: TransferTable, deferred: ReadonlySet<string> = new Set()): boolean {
-  if (actual.definitionKey !== expected.definitionKey || actual.autoIncrement !== expected.autoIncrement || actual.checks.length !== expected.checks.length ||
+  if (actual.definitionKey !== expected.definitionKey || actual.autoIncrement !== expected.autoIncrement ||
+      expected.storage && (!actual.storage || !sameSchemaRowStorage(expected.storage, actual.storage)) || actual.checks.length !== expected.checks.length ||
       actual.foreignKeys.length !== expected.foreignKeys.length - deferred.size) return false;
   const checks = new Map(actual.checks.map(check => [check.name, check]));
   if (expected.checks.some(check => {
@@ -293,19 +317,46 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     'FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ?', [endpoint.database])).rows;
   if (schemas.length !== 1 || schemas[0].name !== endpoint.database) throw Error('未找到准确的目标数据库');
   let destinations = tables;
+  const storageSettings = existing ? undefined : await readInnoDbStorageSettings(context);
   if (!existing) {
     const names = tables.map(table => table.name);
     const occupied = (await query<Row[]>(context, 'SELECT TABLE_NAME AS name FROM information_schema.TABLES ' +
       'WHERE BINARY TABLE_SCHEMA = BINARY ? AND LOWER(TABLE_NAME) IN (' + names.map(() => 'LOWER(?)').join(', ') + ') LIMIT 1',
     [endpoint.database, ...names])).rows;
     if (occupied.length) throw Error('目标库已有同名表或视图：' + String(occupied[0].name));
+    if (!storageSettings) throw Error('无法确认目标库的 InnoDB 存储设置');
+    for (const table of tables) {
+      if (!table.storage) throw Error('无法确认表「' + table.name + '」的来源行格式');
+      assertInnoDbRowFormatSupported(table.storage, storageSettings, dialect);
+    }
+    const compressed = tables.filter(table => table.storage?.format === 'COMPRESSED');
+    if (compressed.length) {
+      await assertInnoDbCompressionCatalog(context, endpoint.database, compressed.map(table => table.name));
+      if (dialect === 'mariadb') {
+        const { rows } = await structureTaskQuery<{ readOnly: unknown }[]>(context, 'SELECT @@GLOBAL.innodb_read_only_compressed AS readOnly');
+        if (rows.length !== 1 || ![0, '0', 'OFF'].some(value => value === rows[0].readOnly))
+          throw Error('目标 MariaDB 的压缩表只读或写入能力无法核对，未发送建表');
+      }
+    }
+    const smaller = tables.filter(table => table.storage!.pageSize > storageSettings.pageSize && table.indexes.length);
+    if (smaller.length) {
+      const charsets = await readInnoDbIndexCharsetWidths(context, 'CREATE');
+      for (const table of smaller) {
+        const columns = new Map(table.indexColumns);
+        assertInnoDbIndexCapacity(table.indexes, name => columns.get(name), storageSettings.pageSize, table.storage!.format,
+          charsets, '目标页大小及行格式的键长度上限', 'CREATE');
+      }
+    }
+    // 源表沿用默认格式且目标的实际默认值一致时保留省略形式；否则明确写入已观测到的格式。
+    destinations = tables.map(table => table.usesDefaultRowFormat && table.storage!.format !== storageSettings.defaultFormat ?
+      { ...table, usesDefaultRowFormat: undefined } : table);
     if (dialect === 'mysql') {
       const sameDatabase = facts.identifierCase === 0 || facts.identifierCase === '0' ? sourceDatabase === endpoint.database :
         sourceDatabase?.toLowerCase() === endpoint.database.toLowerCase();
       const identity = digest({ dialect, uuid: facts.uuid });
       // MySQL 的同库副本不能复用旧表的 CHECK 名。预览展示稳定的新名称，执行只使用该批已确认的名称。
       if (sameDatabase && source.definitions.every(table => table.serverIdentity === identity))
-        destinations = tables.map(table => ({ ...table, checks: table.checks.map(check => ({ ...check,
+        destinations = destinations.map(table => ({ ...table, checks: table.checks.map(check => ({ ...check,
           name: 'tabrelio_chk_' + digest([table.name, check.name]).slice(0, 48) })) }));
       const checkNames = destinations.flatMap(table => table.checks.map(check => check.name));
       // 分块沿用服务端的名称排序规则，覆盖大小写等价的占名。账号看不到的冲突仍由原生 CREATE 拒绝。
@@ -329,7 +380,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     }
   }
   const parents = await readExistingTransferParents(context, endpoint, tables, existing ? undefined : source.parents, existing);
-  return { stamp: digest([facts, schemas[0], dialect, version, parents]), version, parents, tables: destinations };
+  return { stamp: digest([facts, schemas[0], dialect, version, parents, storageSettings]), version, parents, tables: destinations };
 }
 
 /** 较早的 JSON_TABLE 遇到 JSON null 会报错。必须先核对两端，避免到目标建表后才发现。 */
