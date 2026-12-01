@@ -9,9 +9,10 @@ import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { foreignKeyNamespaceLimits } from './tableForeignKeyNamespaceEvidence';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { innoDbNativeTableName } from './schemaCompareRowFormat';
+import { portableTransferType } from './mysqlTransferPortableTable';
 
 export interface TransferParentProof extends MysqlDataTransferTableReference {
-  columns: { name: string; type: string; typeName: string; charset: string | null; collation: string | null }[];
+  columns: { name: string; type: string; typeName: string; charset: string | null; collation: string | null; portableType?: string }[];
   supportingKeys: string[][];
   tableId?: string;
 }
@@ -31,7 +32,7 @@ export async function readTransferTableId(context: StructureTaskContext, endpoin
 
 /** 只读未选入批次的父表。对比实际引用字段，允许目标父表有其它字段、索引和已有记录。 */
 export async function readExistingTransferParents(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
-  tables: readonly TransferTable[], source?: readonly TransferParentProof[], bindIdentity = false): Promise<TransferParentProof[]> {
+  tables: readonly TransferTable[], source?: readonly TransferParentProof[], bindIdentity = false, crossFamily = false): Promise<TransferParentProof[]> {
   const selected = new Set(tables.map(table => mysqlDataTransferTableKey({ database: endpoint.database, table: table.name })));
   const dependencies = tables.flatMap(table => table.foreignKeys.filter(key => !selected.has(mysqlDataTransferTableKey(key.parent))));
   if (dependencies.length > foreignKeyNamespaceLimits.candidates) throw Error('本批现有父表的外键数量超过名称核验上限');
@@ -67,9 +68,11 @@ export async function readExistingTransferParents(context: StructureTaskContext,
       const encoding = snapshot.encodings.find(item => item.name === columnName);
       if (!column?.type.known || !encoding || column.attributes.some(attribute => attribute.kind === 'generated'))
         throw Error(`无法确认父表 ${name} 的引用字段 ${columnName}`);
-      const tokens = tableDefinitionTokens(column.type.raw, snapshot.context).map(token =>
-        [token.kind, token.kind === 'word' ? token.value.toUpperCase() : token.value]);
-      return { name: columnName, type: JSON.stringify(tokens), typeName: tokens[0]?.[1] ?? '', charset: encoding.charset, collation: encoding.collation };
+      const raw = tableDefinitionTokens(column.type.raw, snapshot.context);
+      const tokens = raw.map(token => [token.kind, token.kind === 'word' ? token.value.toUpperCase() : token.value]);
+      const typeName = tokens[0]?.[1] ?? '';
+      return { name: columnName, type: JSON.stringify(tokens), typeName, charset: encoding.charset, collation: encoding.collation,
+        ...(crossFamily ? { portableType: portableTransferType(column.type.raw, typeName, raw, encoding.charset) } : {}) };
     });
     const indexes = readTableIndexDefinition(document).indexes;
     const strict = snapshot.context.dialect === 'mysql' && /^8\.4\./.test(snapshot.serverVersion);
@@ -83,9 +86,12 @@ export async function readExistingTransferParents(context: StructureTaskContext,
       // 多个源父表可映射到同一实际父表，按每条外键有序列范围核对相应来源。
       for (const key of positions) {
         const expected = key.sourceParent && sourceParents.get(mysqlDataTransferTableKey(key.sourceParent));
-        if (!expected || key.parentColumns.some(columnName =>
-          JSON.stringify(expected.columns.find(column => column.name === columnName)) !==
-          JSON.stringify(columns.find(column => column.name === columnName))))
+        if (!expected || key.parentColumns.some(columnName => {
+          const left = expected.columns.find(column => column.name === columnName), right = columns.find(column => column.name === columnName);
+          if (!crossFamily) return JSON.stringify(left) !== JSON.stringify(right);
+          return left?.portableType === undefined || left.portableType !== right?.portableType ||
+            left.charset !== right.charset || left.collation !== right.collation;
+        }))
           throw Error('目标父表 ' + name + ' 的引用字段类型或字符集与来源不一致');
       }
     }

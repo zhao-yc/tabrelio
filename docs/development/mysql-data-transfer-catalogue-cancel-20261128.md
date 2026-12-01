@@ -140,11 +140,21 @@ macOS 源码客户端在 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 
 
 ### MySQL 与 MariaDB 之间写入现有表
 
-可在 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的受支持版本之间向已有 InnoDB 表追加、整表或按条件替换、按键合并、仅更新或仅补入。可保存传输方案，沿用表和字段映射以及源端筛选。建表、迁移触发器和同步视图仍要求两端属于同一系列。
+可在 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的受支持版本之间向已有 InnoDB 表追加、整表或按条件替换、按键合并、仅更新或仅补入。可保存传输方案，沿用表和字段映射以及源端筛选。迁移触发器和同步视图仍要求两端属于同一系列。
 
 字段映射要求兼容的数据类型、精度、符号及字符集。整数允许显示宽度不同，支持同字符集的 ASCII 或 utf8mb4 文本。目标继续使用自己的排序规则、默认值和约束。两端使用各自的严格 SQL 模式，CHAR 填充设置须一致。JSON、ZEROFILL、带旧式修饰的浮点字段以及未经支持的字符集在预览时拦截。可在映射中跳过这些源字段，目标未映射字段仍须满足原有的省略规则。
 
 macOS 源码客户端在 MySQL 8.4.11 与 MariaDB 11.4.13、MySQL 8.0.46 与 MariaDB 10.11.19 上分别完成双向实库验证。用例覆盖不同 SQL 模式与排序规则下的精确数值、二进制、BIT、ENUM、SET、时间和浮点值，业务唯一键命中时保留目标主键，并核对目标约束拒绝后原有记录的恢复。见 `mysql-transfer-cross-family-native.spec.ts`。
+
+### MySQL 与 MariaDB 之间建表并传输数据
+
+目标表缺失时可选择「仅结构」或「结构及数据」。允许目标表改名、批内外键随表名迁移，以及配对目标已有的外键父表。应用显式列出两端可能采用不同缺省值的外键动作，并核对字段类型、默认值、索引、受支持的生成列、CHECK、自增计数和行格式。
+
+跨系列建表目前保留 `utf8mb4_bin` 和 `ascii_bin`。其它排序规则需要确认两端的比较语义。例如 MariaDB 的部分 `utf8mb4_0900_*` 是 UCA 14 排序规则的别名。[MariaDB 字符集及排序规则目录](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
+
+预览逐表在目标连接上使用 `PREPARE` 检查建表语句。确认执行后回读表定义及约束，结构核对通过才写入事务并核对记录。建表各自提交，数据失败可能保留新建表。[MySQL 预处理语句](https://dev.mysql.com/doc/refman/8.4/en/sql-prepared-statements.html) · [MariaDB PREPARE](https://mariadb.com/docs/server/reference/sql-statements/prepared-statements/prepare-statement)
+
+macOS 源码客户端在 MySQL 8.4.11 与 MariaDB 11.4.13、MySQL 8.0.46 与 MariaDB 10.11.19 上各完成双向验证。用例覆盖仅结构、结构及数据、目标库默认编码不同、外部父表配对、批内表改名、循环外键、CHECK、自增计数和不兼容排序规则的整批预览拦截。
 
 ### 向现有表追加数据
 

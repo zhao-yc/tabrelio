@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
-import { isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
+import { allowsMysqlCrossFamilyTransfer, isMysqlDataTransferPrimaryMode, mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
 import { assertTransferJsonVersion, crossFamilyTransferStructureError, matchesTransferDefinition, mysqlDataTransferServerSeries, orderTransferTables, readTransferAutoIncrement, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
@@ -95,7 +95,7 @@ export class MysqlDataTransferTasks {
         const order = orderTransferTables(existing?.map(item => item.table) ?? source.relocated ?? [], request.target.database);
         const viewNames = (request.views ?? []).map(name => names.get(name)!);
         const destination = await transferDestination(target, request.target, order.definitions, source,
-          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', request.source.database, viewNames);
+          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', request.source.database, viewNames, order.deferred);
         const { views, dependencies: viewDependencies } = await planTransferViews(target, request.source.database, request.target,
           source.viewSource, names, viewSync, request.viewMappings);
         const destinations = destination.tables;
@@ -205,7 +205,8 @@ export class MysqlDataTransferTasks {
     return this.ports.source(request.source, parent.managed.signal, async connection => {
       // 目标任务可取消；读取源端命令时也逐条核对父任务，禁止取消后转入建表。
       const context: TransferContext = { ...connection, checkCancelled: () => { parent.checkCancelled(); connection.checkCancelled(); } };
-      if (context.managed.status.dialect !== parent.managed.status.dialect && !isMysqlDataTransferExistingTableMode(request.content))
+      const crossFamily = context.managed.status.dialect !== parent.managed.status.dialect;
+      if (crossFamily && !allowsMysqlCrossFamilyTransfer(request))
         throw Error(crossFamilyTransferStructureError);
       const mysql = context.managed.status.dialect === 'mysql';
       const creating = request.content === 'schema' || request.content === 'all';
@@ -231,7 +232,9 @@ export class MysqlDataTransferTasks {
         // 先获取读取元数据锁，防止 SHOW CREATE 与本快照中的 SELECT 观察到不同定义。
         const source = qualified(request.source.database, name);
         await structureTaskQuery(context, 'SELECT 1 FROM ' + source + ' LIMIT 0');
-        const table = await readTransferTable(context, request.source, name, { preserveTableOptions: creating, explicitEncoding: creating && crossVersion });
+        const table = await readTransferTable(context, request.source, name, {
+          preserveTableOptions: creating, explicitEncoding: creating && crossVersion, portableSql: creating && crossFamily,
+        });
         definitionsBytes += Buffer.byteLength(transferCreateSql(request.target, table));
         if (definitionsBytes > limits.definitionBytes) throw Error('所选表定义超过传输上限');
         if (stage?.expected) {
@@ -267,7 +270,7 @@ export class MysqlDataTransferTasks {
         }
       }
       const relocated = creating ? relocateTransferTables(definitions, mysqlDataTransferTargetNames(request), request) : undefined;
-      const parents = creating ? await readExistingTransferParents(context, request.source, definitions) : [];
+      const parents = creating ? await readExistingTransferParents(context, request.source, definitions, undefined, false, crossFamily) : [];
       const triggers = request.includeTriggers ? await readTransferTriggers(context, request, definitions, mysqlDataTransferTargetNames(request), crossVersion) : { definitions: [], dependencies: [] };
       // 自增计数不随 MVCC 快照冻结。暂存全部记录后仍须在源元数据锁内复核。
       if (stage?.staging) for (const table of definitions) {
@@ -327,7 +330,7 @@ export class MysqlDataTransferTasks {
           if (JSON.stringify(current) !== JSON.stringify(plan.existing)) throw Error(existingAction + '目标表定义已变化，请重新预览');
         }
         const destination = await transferDestination(context, target, plan.destinations, source,
-          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', undefined, plan.views.map(view => view.name));
+          write ? 'writeExisting' : viewSync ? 'syncViews' : 'create', undefined, plan.views.map(view => view.name), plan.deferred);
         const { views, dependencies: viewDependencies } = await planTransferViews(context, request.source.database, target,
           source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings);
         if (JSON.stringify(views) !== JSON.stringify(plan.views)) throw Error('目标视图计划已变化，请重新预览');
@@ -398,7 +401,7 @@ export class MysqlDataTransferTasks {
         const recheckParents = async () => {
           if (!destination.parents.length) return;
           stage = '重新核对现有父表';
-          const current = await readExistingTransferParents(context, target, plan.destinations, source.parents);
+          const current = await readExistingTransferParents(context, target, plan.destinations, source.parents, false, !!plan.destinations[0]?.portableSql);
           if (JSON.stringify(current) !== JSON.stringify(destination.parents)) throw Error('现有父表已变化');
         };
         for (const [index, view] of views.entries()) {

@@ -6,7 +6,7 @@ import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopRe
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_TRANSFER_CROSS_FAMILY !== '1', '需要 MySQL 和 MariaDB 的独占回环实例');
 
-test('MySQL 与 MariaDB 写入已有表，核对六种写入模式、字段兼容性及约束回滚', async ({}, info) => {
+test('MySQL 与 MariaDB 迁移已有和缺失的表，核对结构、六种写入模式及事务回滚', async ({}, info) => {
   test.setTimeout(150000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -95,7 +95,7 @@ test('MySQL 与 MariaDB 写入已有表，核对六种写入模式、字段兼�
     expect((await transfer({ ...config, content: 'replace' })).result).toMatchObject({ status: 'completed' });
     expect(await inspect(target)).toEqual(originals);
 
-    await expect(transfer({ ...config, content: 'schema' }, false)).rejects.toThrow('仅支持写入已有 InnoDB 表');
+    await expect(transfer({ ...config, content: 'schema', includeTriggers: true }, false)).rejects.toThrow('视图和触发器须使用同系列连接');
     await target.query('ALTER TABLE cross_family_orders MODIFY qty INT UNSIGNED NOT NULL');
     await expect(transfer({ ...config, content: 'append' }, false)).rejects.toThrow('字段「qty」');
     await target.query('ALTER TABLE cross_family_orders MODIFY qty INT NOT NULL');
@@ -103,6 +103,85 @@ test('MySQL 与 MariaDB 写入已有表，核对六种写入模式、字段兼�
     await target.query('ALTER TABLE cross_family_orders ADD document JSON');
     await expect(transfer({ ...config, content: 'append' }, false)).rejects.toThrow('字段「document」');
     expect(await inspect(target)).toEqual(originals);
+
+    // 源表默认编码必须显式延续，不能随目标库默认值变化。独立父表允许异名配对。
+    await target.query('ALTER DATABASE ?? DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci', [targetDb]);
+    await source.query('CREATE TABLE portable_external (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('CREATE TABLE portable_external_copy (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await source.query('INSERT INTO portable_external VALUES (42)');
+    await target.query('INSERT INTO portable_external_copy VALUES (42)');
+    const tableOptions = ' ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
+    await source.query('CREATE TABLE portable_parent (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, ' +
+      "label VARCHAR(24) NOT NULL DEFAULT '仓库', short_code VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin," +
+      'KEY ix_short(short_code))' + tableOptions + " COMMENT='父表'");
+    await source.query('CREATE TABLE portable_child (id INT PRIMARY KEY, parent_id BIGINT UNSIGNED NOT NULL, external_id INT, ' +
+      'qty SMALLINT NOT NULL DEFAULT 1, doubled SMALLINT GENERATED ALWAYS AS (qty * 2) STORED, detail VARBINARY(8) DEFAULT NULL, ' +
+      "seen TIMESTAMP(3) NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), KEY ix_qty(qty) COMMENT '按数量', " +
+      'CONSTRAINT portable_fk_parent FOREIGN KEY (parent_id) REFERENCES portable_parent (id) ON DELETE CASCADE, ' +
+      'CONSTRAINT portable_fk_external FOREIGN KEY (external_id) REFERENCES portable_external (id) ON UPDATE CASCADE, ' +
+      'CONSTRAINT portable_ck_positive CHECK (qty > 0))' + tableOptions);
+    await source.query("INSERT INTO portable_parent (id,short_code) VALUES (6,'P01')");
+    await source.query('ALTER TABLE portable_parent AUTO_INCREMENT = 60');
+    await source.query("SET SESSION time_zone = '+00:00'");
+    await source.query(`INSERT INTO portable_child (id,parent_id,external_id,qty,detail,seen)
+      VALUES (1,6,42,3,X'00FF','2026-11-30 18:00:00.123')`);
+    const copy = { ...config, tables: ['portable_child', 'portable_parent'], tableNames: [
+      { source: 'portable_child', target: 'portable_child_copy' }, { source: 'portable_parent', target: 'portable_parent_copy' },
+    ], parentMappings: [{
+      source: { database: sourceDb, table: 'portable_external' }, target: { database: targetDb, table: 'portable_external_copy' },
+    }] };
+    const schema = await transfer({ ...copy, content: 'schema' }, false);
+    expect(schema.preview.tables.map(item => item.name)).toEqual(['portable_parent_copy', 'portable_child_copy']);
+    expect(schema.preview.tables[0].sql).toMatch(/COLLATE\s*=\s*utf8mb4_bin/);
+    expect(schema.preview.tables[1].sql).toContain('ON DELETE CASCADE');
+    expect((await target.query("SHOW TABLES LIKE 'portable_parent_copy'"))[0]).toEqual([]);
+    expect((await transfer({ ...copy, content: 'schema' })).result).toMatchObject({ status: 'completed' });
+    expect((await target.query('SELECT * FROM portable_child_copy'))[0]).toEqual([]);
+    await target.query('DROP TABLE portable_child_copy, portable_parent_copy');
+
+    expect((await transfer({ ...copy, content: 'all' })).result).toMatchObject({ status: 'completed', tables: [
+      { name: 'portable_parent_copy', rows: 1 }, { name: 'portable_child_copy', rows: 1 },
+    ] });
+    expect((await target.query('SELECT id,label,short_code FROM portable_parent_copy'))[0]).toEqual([{ id: '6', label: '仓库', short_code: 'P01' }]);
+    await target.query("SET SESSION time_zone = '+00:00'");
+    expect((await target.query('SELECT id,parent_id,external_id,qty,doubled,HEX(detail) AS detail,CAST(seen AS CHAR) AS seen FROM portable_child_copy'))[0])
+      .toEqual([{ id: 1, parent_id: '6', external_id: 42, qty: 3, doubled: 6, detail: '00FF', seen: '2026-11-30 18:00:00.123' }]);
+    const added = (await target.query("INSERT INTO portable_parent_copy (short_code) VALUES ('P02')"))[0];
+    expect(added).toMatchObject({ insertId: 60 });
+    await expect(target.query('INSERT INTO portable_child_copy (id,parent_id,external_id,qty) VALUES (2,6,42,0)')).rejects.toThrow();
+    await expect(target.query('INSERT INTO portable_child_copy (id,parent_id,external_id,qty) VALUES (2,6,100,2)')).rejects.toThrow();
+    await target.query('UPDATE portable_external_copy SET id=43 WHERE id=42');
+    expect((await target.query('SELECT external_id FROM portable_child_copy'))[0]).toEqual([{ external_id: 43 }]);
+    await target.query('DELETE FROM portable_parent_copy WHERE id=6');
+    expect((await target.query('SELECT * FROM portable_child_copy'))[0]).toEqual([]);
+
+    // 循环父子表只能先建空表，再安装约束，最后在同一事务写入并复核两侧引用。
+    await source.query('CREATE TABLE portable_left (id INT PRIMARY KEY, peer INT NOT NULL, KEY ix_peer(peer))' + tableOptions);
+    await source.query('CREATE TABLE portable_right (id INT PRIMARY KEY, peer INT NOT NULL, KEY ix_peer(peer))' + tableOptions);
+    await source.query('ALTER TABLE portable_left ADD CONSTRAINT fk_portable_left FOREIGN KEY (peer) REFERENCES portable_right(id)');
+    await source.query('ALTER TABLE portable_right ADD CONSTRAINT fk_portable_right FOREIGN KEY (peer) REFERENCES portable_left(id)');
+    await source.query('SET SESSION FOREIGN_KEY_CHECKS=0');
+    try {
+      await source.query('INSERT INTO portable_left VALUES (1,2)');
+      await source.query('INSERT INTO portable_right VALUES (2,1)');
+    } finally { await source.query('SET SESSION FOREIGN_KEY_CHECKS=1'); }
+    const cycle = await transfer({ ...config, content: 'all', tables: ['portable_left', 'portable_right'] });
+    expect(cycle.result?.status, cycle.result?.message).toBe('completed');
+    expect(cycle).toMatchObject({ preview: { verifyForeignKeysBeforeCommit: true }, result: { status: 'completed', tables: [
+      { name: 'portable_left', rows: 1, foreignKeys: 'verified' }, { name: 'portable_right', rows: 1, foreignKeys: 'verified' },
+    ] } });
+    expect(cycle.preview.foreignKeyStatements).toHaveLength(2);
+    expect((await target.query('SELECT id,peer FROM portable_left'))[0]).toEqual([{ id: 1, peer: 2 }]);
+    expect((await target.query('SELECT id,peer FROM portable_right'))[0]).toEqual([{ id: 2, peer: 1 }]);
+    await expect(target.query('INSERT INTO portable_left VALUES (3,99)')).rejects.toThrow();
+
+    await source.query('CREATE TABLE portable_unknown_order (id INT PRIMARY KEY, label VARCHAR(20)) ' +
+      'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci');
+    await source.query('CREATE TABLE portable_plain (id INT PRIMARY KEY)' + tableOptions);
+    await expect(transfer({ ...config, content: 'schema', tables: ['portable_plain', 'portable_unknown_order'] }, false))
+      .rejects.toThrow('排序规则「utf8mb4_general_ci」');
+    expect((await target.query("SHOW TABLES LIKE 'portable_plain'"))[0]).toEqual([]);
+
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

@@ -116,6 +116,9 @@ export const mysqlDataTransferApplySchema = z.object({
 export const mysqlDataTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 export type MysqlDataTransferEndpoint = z.infer<typeof mysqlDataTransferEndpointSchema>;
 export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferConfigurationSchema>;
+export function allowsMysqlCrossFamilyTransfer(config: MysqlDataTransferConfiguration): boolean {
+  return config.content !== 'syncViews' && !config.views?.length && !config.includeTriggers;
+}
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
 export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views'> & { synchronizeViews?: true };
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;

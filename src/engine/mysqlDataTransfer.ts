@@ -13,7 +13,7 @@ import { transferNumericValue, transferUsesUnsignedInteger } from './mysqlDataTr
 import { isPortableMariaExpression, readVerifiedGeneratedColumns } from './tableGeneratedColumnCatalog';
 import { readExistingTransferParents, type TransferParentProof } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability } from './schemaCompare';
-import { identifier, mysqlUnsignedDecimalParameter, qualified } from './sql';
+import { identifier, mysqlUnsignedDecimalParameter, qualified, stringLiteral } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { readTableAutoIncrementNativeCounter } from './tableAutoIncrementCapabilities';
 import { tableCheckVersionCapabilities } from './tableCheckDefinition';
@@ -26,11 +26,15 @@ import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 import { assertInnoDbCompressionCatalog, assertInnoDbRowFormatSupported, readInnoDbStorageSettings, sameSchemaRowStorage,
   schemaRowStorageClause, schemaRowStorageOptions, type SchemaRowStorage } from './schemaCompareRowFormat';
 import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths, type InnoDbIndexColumn } from './innodbIndexCapacity';
+import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
+import { portableTransferColumn, portableTransferEncoding, portableTransferExpression, portableTransferIndexes,
+  portableTransferInteger, portableTransferType } from './mysqlTransferPortableTable';
 
 interface TransferForeignKey {
   name: string; parent: MysqlDataTransferTableReference; sourceParent?: MysqlDataTransferTableReference;
   childColumns: string[]; parentColumns: string[]; beforeReference: string; afterReference: string;
   definitionKey: string;
+  onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction;
 }
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
@@ -39,6 +43,8 @@ export interface TransferTable {
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   requiredEncodings?: TableEncodingPair[];
+  portableDefinition?: { key: string } | { reason: string };
+  portableSql?: true;
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
   serverIdentity: string; context: TableDefinitionContext; safeDefaults: boolean; legacyFloatingWarnings: number;
 }
@@ -54,9 +60,7 @@ const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
 const floatingType = (type: string) => type === 'FLOAT' || type === 'DOUBLE';
 const floatingBytes = 8;
 export const mysqlDataTransferServerSeries = (version: string) => version.replace(/^5\.5\.5-/, '').match(/^\d+\.\d+(?=\.)/)?.[0];
-const crossFamilyInteger = /^(TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT)(?:\s*\(\s*\d+\s*\))?(?:\s+(UNSIGNED))?$/i;
-const crossFamilyCharsets = new Set([null, 'ascii', 'utf8mb4']);
-export const crossFamilyTransferStructureError = 'MySQL 与 MariaDB 之间仅支持写入已有 InnoDB 表，请选择现有表写入模式';
+export const crossFamilyTransferStructureError = 'MySQL 与 MariaDB 之间可迁移普通 InnoDB 表，视图和触发器须使用同系列连接';
 
 /** 两端保留自己的严格模式。CHAR 的读取填充必须相同，避免对同一值生成不同的回读摘要。 */
 export function compatibleMysqlTransferModes(source: string, target: string, crossFamily: boolean): boolean {
@@ -65,21 +69,12 @@ export function compatibleMysqlTransferModes(source: string, target: string, cro
   return sourceModes.includes('PAD_CHAR_TO_FULL_LENGTH') === targetModes.includes('PAD_CHAR_TO_FULL_LENGTH');
 }
 
-/** 忽略整数显示宽度和文本排序规则，保留实际值域、字符集、精度及 ENUM／SET 存储编号。 */
-function crossFamilyColumnType(raw: string, typeName: string, tokens: ReturnType<typeof tableDefinitionTokens>, charset: string | null): string | undefined {
-  if (typeName === 'JSON' || !crossFamilyCharsets.has(charset) || tokens.some(token => word(token) === 'ZEROFILL')) return;
-  const integer = crossFamilyInteger.exec(raw);
-  if (integer) return (integer[1].toUpperCase() === 'INTEGER' ? 'INT' : integer[1].toUpperCase()) + (integer[2] ? ' UNSIGNED' : '');
-  if (floatingType(typeName) && tokens.length !== 1) return;
-  if (typeName === 'YEAR') return /^YEAR(?:\s*\(\s*4\s*\))?$/i.test(raw) ? 'YEAR' : undefined;
-  return JSON.stringify([tokens.map(token => [token.kind, token.kind === 'word' ? word(token) : token.value]), charset, typeName]);
-}
-
 function supportedTransferServer(dialect: string, version: string): boolean {
   const series = mysqlDataTransferServerSeries(version);
   return dialect === 'mysql' ? series === '8.0' || series === '8.4' : dialect === 'mariadb' && (series === '10.11' || series === '11.4');
 }
-const strictTransferMode = (value: string) => value.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES');
+const strictTransferMode = (value: unknown) => typeof value === 'string' &&
+  value.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES');
 export function transferColumnExpression(field: string, typeName: string, binary: boolean): string {
   if (floatingType(typeName)) return field;
   const value = transferNumericValue(field, typeName);
@@ -103,7 +98,9 @@ export async function readTransferAutoIncrement(context: StructureTaskContext, e
 
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
 export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string,
-  { preserveTableOptions = false, explicitEncoding = false }: { preserveTableOptions?: boolean; explicitEncoding?: boolean } = {}): Promise<TransferTable> {
+  { preserveTableOptions = false, explicitEncoding = false, portableSql = false }: {
+    preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean;
+  } = {}): Promise<TransferTable> {
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }, { storage: preserveTableOptions }), doc = structureDocumentOf(read);
   const indexes = readSchemaCompareIndexes(doc);
   const verified = await readTransferChecks(context, { ...endpoint, table: name }, doc, read.serverVersion);
@@ -128,15 +125,16 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
         !verified.some(({ parsed }) => parsed.enforced === false && parsed.range.start <= token.start && token.end <= parsed.range.end)))
     throw Error('表 ' + name + ' 含当前数据传输不支持的字段、索引或约束');
   assertTableStructureExportable(doc, read.normalizedMode);
-  const generated = new Set((await readVerifiedGeneratedColumns(context, { ...endpoint, table: name }, doc, read.columnExtras)).map(column => {
+  const generated = new Map((await readVerifiedGeneratedColumns(context, { ...endpoint, table: name }, doc, read.columnExtras)).map(column => {
     if (doc.context.dialect === 'mariadb' && !isPortableMariaExpression(tableDefinitionTokens(column.expression, doc.context)))
       throw Error('生成列「' + column.name + '」依赖无法验证可重复计算的表达式');
-    return column.name;
+    return [column.name, column] as const;
   }));
   const keysByOffset = new Map(foreign.foreignKeys.map(key => {
-    if (!key.name || !key.referenceRange || !key.parentTarget)
+    if (!key.name || !key.referenceRange || !key.parentTarget || !key.onDelete || !key.onUpdate)
       throw Error('表 ' + name + ' 有无法核对的外键父表');
     const reference = { name: key.name, parent: key.parentTarget, childColumns: key.childColumnNames, parentColumns: key.parentColumnNames,
+      onDelete: key.onDelete, onUpdate: key.onUpdate,
       beforeReference: key.rawSql.slice(0, key.referenceRange.start), afterReference: key.rawSql.slice(key.referenceRange.end) };
     const definitionKey = transferForeignKeyDefinitionKey(reference, read.context);
     return [key.range.start, { ...reference, definitionKey }] as const;
@@ -202,7 +200,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     const computed = generated.has(column.name);
     const onUpdate = column.attributes.some(attribute => attribute.kind === 'on-update');
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
-      crossFamilyType: crossFamilyColumnType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
+      crossFamilyType: portableTransferType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
       ...(onUpdate ? { onUpdate: true as const } : {}),
       allowsOmission: computed || column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
@@ -233,11 +231,38 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       const encoding = encodings.get(column.name);
       return [column.name, { rawType: column.type.raw, charset: encoding?.charset ?? null, parsed: editableColumnType(column, read.context, encoding) }];
     }) : undefined;
-  return { name, items: baseItems.map(({ item, raw }) => explicitEncoding && item.kind === 'column' ? schemaColumnWithExplicitEncoding(item, read) : raw.trim()),
+  const checks = verified.map(({ check }) => check);
+  const items = baseItems.map(({ item, raw }) => {
+    if (!explicitEncoding || item.kind !== 'column') return raw.trim();
+    const integer = portableSql && portableTransferInteger(item.type.raw);
+    if (!integer) return schemaColumnWithExplicitEncoding(item, read);
+    // 字段定义已解析边界，替换类型自身，避免改动注释、默认值或字段名。
+    const start = item.type.range.start - item.range.start;
+    return (raw.slice(0, start) + integer + raw.slice(start + item.type.raw.length)).trim();
+  });
+  let portableDefinition: TransferTable['portableDefinition'];
+  if (preserveTableOptions) {
+    const columnDefinitions = doc.columns.map((column, i) => {
+      const field = columns[i], computed = generated.get(column.name);
+      if (field.crossFamilyType === undefined || computed && !portableTransferExpression(computed.expression, read.context)) return;
+      return portableTransferColumn(column, field.crossFamilyType, field.typeName, computed);
+    });
+    const unsupportedColumn = columnDefinitions.findIndex(value => value === undefined);
+    const unsupportedCheck = checks.find(check => !check.enforced || !portableTransferExpression(check.sql, read.context));
+    const unsupportedEncoding = [read.tableEncoding, ...read.encodings.filter(item => item.charset !== null || item.collation !== null)
+      .map(item => ({ charset: item.charset ?? '', collation: item.collation ?? '' }))]
+      .find(pair => !portableTransferEncoding(pair));
+    portableDefinition = unsupportedColumn !== -1 ? { reason: '字段「' + columns[unsupportedColumn].name + '」的定义不支持跨系列建表' } :
+      unsupportedCheck ? { reason: 'CHECK 约束「' + unsupportedCheck.name + '」不支持跨系列建表' } :
+        unsupportedEncoding ? { reason: '排序规则「' + unsupportedEncoding.collation + '」的跨系列语义未确认' } :
+          { key: digest([columnDefinitions, portableTransferIndexes(indexes.indexes), read.encodings, read.tableEncoding, nonEncodingOptions.map(sql =>
+            tableDefinitionTokens(sql, read.context).map(token => [token.kind, word(token) || token.value]))]) };
+  }
+  return { name, items, ...(portableDefinition ? { portableDefinition } : {}),
     options: creationOptions, ...(requiredEncodings ? { requiredEncodings } : {}), ...(autoIncrement !== undefined ? { autoIncrement } : {}),
     ...(read.rowStorage ? { storage: read.rowStorage, indexColumns,
       ...(usesDefaultRowFormat && read.rowStorage.format !== 'COMPRESSED' ? { usesDefaultRowFormat: true as const } : {}) } : {}),
-    indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], checks: verified.map(({ check }) => check), columns,
+    indexes: indexes.indexes, foreignKeys: [...keysByOffset.values()], checks, columns,
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
     safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' || !!readControlledTimestampDefault(column.default.sql)),
@@ -246,6 +271,14 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
 
 function transferReference(key: Pick<TransferForeignKey, 'parent' | 'beforeReference' | 'afterReference'>): string {
   return key.beforeReference + qualified(key.parent.database, key.parent.table) + key.afterReference;
+}
+
+/** MySQL 和 MariaDB 的缺省外键动作不同。跨系列 SQL 明确写出源端动作。 */
+function transferForeignKeySql(table: TransferTable, key: TransferForeignKey): string {
+  if (!table.portableSql) return transferReference(key).trim();
+  const names = (columns: string[]) => columns.map(identifier).join(', ');
+  return 'CONSTRAINT ' + identifier(key.name) + ' FOREIGN KEY (' + names(key.childColumns) + ') REFERENCES ' +
+    qualified(key.parent.database, key.parent.table) + ' (' + names(key.parentColumns) + ') ON DELETE ' + key.onDelete + ' ON UPDATE ' + key.onUpdate;
 }
 
 function transferForeignKeyDefinitionKey(key: Pick<TransferForeignKey, 'parent' | 'beforeReference' | 'afterReference'>, context: TableDefinitionContext): string {
@@ -283,20 +316,23 @@ export function relocateTransferTables(tables: readonly TransferTable[], names: 
 export function transferCreateSql(target: MysqlDataTransferEndpoint, table: TransferTable, deferred: ReadonlySet<string> = new Set()): string {
   const checks = table.checks.filter(check => check.column === undefined).map(check =>
     'CONSTRAINT ' + identifier(check.name) + ' CHECK (\n    ' + check.sql + '\n  )' + (check.enforced ? '' : ' NOT ENFORCED'));
-  const items = [...table.items, ...table.foreignKeys.filter(key => !deferred.has(key.name)).map(key => transferReference(key).trim()), ...checks];
+  const items = [...table.items, ...table.foreignKeys.filter(key => !deferred.has(key.name)).map(key => transferForeignKeySql(table, key)), ...checks];
   const options = [...table.options, ...(table.storage && !table.usesDefaultRowFormat ? [schemaRowStorageClause(table.storage, false, ' ')] : []),
     ...(table.autoIncrement ? ['AUTO_INCREMENT=' + table.autoIncrement] : [])];
   return 'CREATE TABLE ' + qualified(target.database, table.name) + ' (\n  ' + items.join(',\n  ') + '\n) ' + options.join(' ');
 }
 
 export function transferAddForeignKeysSql(target: MysqlDataTransferEndpoint, table: TransferTable, deferred: ReadonlySet<string>): string {
-  const clauses = table.foreignKeys.filter(key => deferred.has(key.name)).map(key => 'ADD ' + transferReference(key).trim());
+  const clauses = table.foreignKeys.filter(key => deferred.has(key.name)).map(key => 'ADD ' + transferForeignKeySql(table, key));
   return 'ALTER TABLE ' + qualified(target.database, table.name) + ' ' + clauses.join(',\n  ');
 }
 
 /** 外键补齐前后都核对其余定义，外键和 CHECK 的展示顺序可能随创建和命名变化。 */
 export function matchesTransferDefinition(expected: TransferTable, actual: TransferTable, deferred: ReadonlySet<string> = new Set()): boolean {
-  if (actual.definitionKey !== expected.definitionKey || actual.autoIncrement !== expected.autoIncrement ||
+  const expectedDefinition = expected.portableDefinition, actualDefinition = actual.portableDefinition;
+  const sameDefinition = expected.portableSql ? expectedDefinition && 'key' in expectedDefinition &&
+    actualDefinition && 'key' in actualDefinition && expectedDefinition.key === actualDefinition.key : actual.definitionKey === expected.definitionKey;
+  if (!sameDefinition || actual.autoIncrement !== expected.autoIncrement ||
       expected.storage && (!actual.storage || !sameSchemaRowStorage(expected.storage, actual.storage)) || actual.checks.length !== expected.checks.length ||
       actual.foreignKeys.length !== expected.foreignKeys.length - deferred.size) return false;
   const checks = new Map(actual.checks.map(check => [check.name, check]));
@@ -304,8 +340,10 @@ export function matchesTransferDefinition(expected: TransferTable, actual: Trans
     const observed = checks.get(check.name);
     return !observed || observed.key !== check.key || observed.column !== check.column || observed.enforced !== check.enforced;
   })) return false;
-  const keys = new Map(actual.foreignKeys.map(key => [key.name, key.definitionKey]));
-  return expected.foreignKeys.every(key => deferred.has(key.name) || keys.get(key.name) === key.definitionKey);
+  const foreignKey = (key: TransferForeignKey) => expected.portableSql ?
+    JSON.stringify([key.parent, key.childColumns, key.parentColumns, key.onDelete, key.onUpdate]) : key.definitionKey;
+  const keys = new Map(actual.foreignKeys.map(key => [key.name, foreignKey(key)]));
+  return expected.foreignKeys.every(key => deferred.has(key.name) || keys.get(key.name) === foreignKey(key));
 }
 
 /** 循环中的边留到建表后，非循环边继续按父子顺序内联创建。 */
@@ -341,7 +379,8 @@ export function orderTransferTables(tables: TransferTable[], database: string): 
 /** 对目标的建表能力做预检。跨版本新表固定实际编码，并按目标版本核对父键。 */
 export async function transferDestination(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: TransferTable[],
   source: { definitions: readonly TransferTable[]; parents: readonly TransferParentProof[]; viewSession?: { dialect: string; version: string; mode: string } },
-  operation: 'create' | 'writeExisting' | 'syncViews', sourceDatabase?: string, viewNames: string[] = []) {
+  operation: 'create' | 'writeExisting' | 'syncViews', sourceDatabase?: string, viewNames: string[] = [],
+  deferred: ReadonlyMap<string, ReadonlySet<string>> = new Map()) {
   const existing = operation !== 'create';
   const dialect = context.managed.status.dialect, version = context.managed.status.version;
   if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('数据传输需要 MySQL 或 MariaDB');
@@ -350,8 +389,8 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     (dialect === 'mysql' ? ', @@server_uuid AS uuid' : ''))).rows;
   const targetSeries = mysqlDataTransferServerSeries(version) ?? '';
   const sourceSessions = [...source.definitions, ...source.viewSession ? [source.viewSession] : []];
-  if (operation !== 'writeExisting' && sourceSessions.some(object => object.dialect !== dialect))
-    throw Error(crossFamilyTransferStructureError);
+  const crossFamily = sourceSessions.some(object => object.dialect !== dialect);
+  if (crossFamily && (source.viewSession || viewNames.length)) throw Error(crossFamilyTransferStructureError);
   const targetMode = facts?.mode;
   if (!facts || ![0, '0'].includes(facts.readOnly as 0 | '0') || typeof targetMode !== 'string' ||
       !strictTransferMode(targetMode) || !supportedTransferServer(dialect, version) || sourceSessions.some(object =>
@@ -385,6 +424,21 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     if (occupied.length) throw Error('目标库已有同名表或视图：' + String(occupied[0].name));
   }
   if (!existing && tables.length) {
+    if (crossFamily) {
+      const ddlModes = ['ANSI_QUOTES', 'NO_BACKSLASH_ESCAPES', 'PIPES_AS_CONCAT', 'HIGH_NOT_PRECEDENCE', 'NO_UNSIGNED_SUBTRACTION', 'IGNORE_SPACE'];
+      const targetFlags = new Set(targetMode.split(','));
+      const incompatible = source.definitions.some(table => {
+        const flags = new Set(table.mode.split(','));
+        return ddlModes.some(mode => flags.has(mode) !== targetFlags.has(mode));
+      });
+      if (incompatible)
+        throw Error('两端的 SQL 模式对建表语句的解析规则不同，未发送建表');
+      for (const table of tables) {
+        const definition = table.portableDefinition;
+        if (!definition || 'reason' in definition)
+          throw Error('表「' + table.name + '」' + (definition && 'reason' in definition ? '的' + definition.reason : '缺少可核对的跨系列定义'));
+      }
+    }
     if (crossVersion) {
       const catalog = await readTableDefaultEncodingCatalog(context);
       const supportedEncodings = new Set(catalog.candidates.map(pair => pair.charset + '/' + pair.collation));
@@ -421,6 +475,9 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     // 源表沿用默认格式且目标的实际默认值一致时保留省略形式；否则明确写入已观测到的格式。
     destinations = tables.map(table => table.usesDefaultRowFormat && table.storage!.format !== storageSettings.defaultFormat ?
       { ...table, usesDefaultRowFormat: undefined } : table);
+    if (crossFamily) destinations = destinations.map(table => ({
+      ...table, portableSql: true, mode: targetMode, dialect, version, context: { ...table.context, dialect },
+    }));
     if (dialect === 'mysql') {
       const sameDatabase = facts.identifierCase === 0 || facts.identifierCase === '0' ? sourceDatabase === endpoint.database :
         sourceDatabase?.toLowerCase() === endpoint.database.toLowerCase();
@@ -430,6 +487,8 @@ export async function transferDestination(context: StructureTaskContext, endpoin
         destinations = destinations.map(table => ({ ...table, checks: table.checks.map(check => ({ ...check,
           name: 'tabrelio_chk_' + digest([table.name, check.name]).slice(0, 48) })) }));
       const checkNames = destinations.flatMap(table => table.checks.map(check => check.name));
+      if (crossFamily && new Set(checkNames.map(name => name.toLowerCase())).size !== checkNames.length)
+        throw Error('本批 CHECK 约束名称在目标 MySQL 中冲突，未发送建表');
       // 分块沿用服务端的名称排序规则，覆盖大小写等价的占名。账号看不到的冲突仍由原生 CREATE 拒绝。
       for (let start = 0; start < checkNames.length; start += 128) {
         const batch = checkNames.slice(start, start + 128);
@@ -450,7 +509,26 @@ export async function transferDestination(context: StructureTaskContext, endpoin
       if (keys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送数据传输');
     }
   }
-  const parents = await readExistingTransferParents(context, endpoint, tables, existing ? undefined : source.parents, existing);
+  const parents = await readExistingTransferParents(context, endpoint, tables, existing ? undefined : source.parents, existing, crossFamily && !existing);
+  if (crossFamily && !existing) {
+    // 预览只编译目标 SQL，不执行建表。实际执行后继续从目标目录回读并核验定义。
+    await structureTaskQuery(context, 'SET NAMES utf8mb4 COLLATE utf8mb4_bin');
+    await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
+    const noBackslashEscapes = targetMode.split(',').includes('NO_BACKSLASH_ESCAPES');
+    for (const table of destinations) {
+      const sql = transferCreateSql(endpoint, table, deferred.get(table.name));
+      try {
+        await structureTaskQuery(context, 'PREPARE tabrelio_transfer_create FROM ' + stringLiteral(sql, noBackslashEscapes));
+      } catch (cause) {
+        context.checkCancelled();
+        // 驱动按 MySQL 表解释错误名，MariaDB 的同号错误可能有不同含义。
+        const code = (cause as { errno?: unknown })?.errno;
+        const detail = typeof code === 'number' && Number.isSafeInteger(code) ? '（数据库错误 ' + code + '）' : '';
+        throw Error('目标服务器无法预编译表「' + table.name + '」的建表语句' + detail, { cause });
+      }
+      await structureTaskQuery(context, 'DEALLOCATE PREPARE tabrelio_transfer_create');
+    }
+  }
   return { stamp: digest([facts, schemas[0], dialect, version, parents, storageSettings, encodingStamp]), version, parents, tables: destinations };
 }
 
