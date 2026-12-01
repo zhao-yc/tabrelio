@@ -38,6 +38,21 @@ describe('结构比较的保守 SQL 审查稿', () => {
     const result = preview(snapshot("`a` datetime(6) DEFAULT '2026-10-15 12:34:56.123456' COMMENT '原值'"), snapshot('`a` datetime(6) DEFAULT NULL'));
     expect(result.sql).toContain("MODIFY COLUMN `a` datetime(6) DEFAULT '2026-10-15 12:34:56.123456' COMMENT '原值'");
   });
+  it('在一条锁定复制的 ALTER 中同步普通字段的两种可空性变化', () => {
+    const source = snapshot("`optional` int DEFAULT NULL, `required` int NOT NULL DEFAULT 17 COMMENT '新注释'", 'source');
+    const target = snapshot('`optional` int NOT NULL, `required` int DEFAULT NULL', 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    expect(result.statements.map(statement => statement.nullability)).toEqual(['nullable', 'required']);
+    const sql = schemaSynchronizationSql(target, { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt }, result);
+    expect(sql).toBe("ALTER TABLE `db`.`target` MODIFY COLUMN `optional` int DEFAULT NULL,\n  MODIFY COLUMN `required` int NOT NULL DEFAULT 17 COMMENT '新注释',\n  ALGORITHM=COPY,\n  LOCK=SHARED;");
+    expect(result.sql).toContain(sql);
+  });
+  it('目标主键仍存在时不能把键字段变为可空', () => {
+    const result = preview(snapshot('`id` int DEFAULT NULL'), snapshot('`id` int NOT NULL, PRIMARY KEY (`id`)'), ['id']);
+    expect(result.statements).toEqual([]);
+    expect(result.blocked[0].reasons).toContain('目标字段仍属于主键，不能改为允许 NULL');
+  });
   it('删除字段、类型变化和索引重建明确阻止，不从投影猜测破坏性 SQL', () => {
     const result = preview(snapshot('`id` bigint, KEY `i` (`id`)'), snapshot('`id` int, `extra` int, UNIQUE KEY `i` (`id`)'));
     expect(result.statements).toEqual([]); expect(result.blocked.map(item => item.name)).toEqual(expect.arrayContaining(['id', 'extra', 'i']));

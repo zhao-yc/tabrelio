@@ -48,7 +48,8 @@ export type SchemaComparePreviewInput = z.infer<typeof schemaComparePreviewSchem
 export interface SchemaCompareResult extends SchemaCompareReport { snapshotId: string; expiresAt: string; }
 export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
-  statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean }[];
+  statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
+    nullability?: 'nullable' | 'required' }[];
   blocked: { category: SchemaCompareCategory; name: string; reasons: string[] }[];
   warnings: string[]; executable: false;
   synchronization?: { previewId: string; sql: string };

@@ -13,7 +13,7 @@ const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
 test('跨实例传输多表并对另一个目标表应用选中结构差异', async ({}, info) => {
-  test.setTimeout(75000);
+  test.setTimeout(120000);
   const database = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const sourcePort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), targetPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
@@ -41,6 +41,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await source.query('CREATE TABLE catalogue_blocked (id INT PRIMARY KEY) ENGINE=InnoDB');
       for (const table of ['batch_alpha', 'batch_beta'])
         await source.query('CREATE TABLE ' + table + ' (id INT PRIMARY KEY, added INT DEFAULT 17) ENGINE=InnoDB');
+      await source.query('CREATE TABLE nullability_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, `required` INT NOT NULL DEFAULT 42, ' +
+        '`optional` INT DEFAULT NULL, payload VARBINARY(8)) ENGINE=InnoDB');
     } finally { await source.end(); }
     await observer.query('CREATE VIEW catalogue_blocked AS SELECT 10 AS id');
     await observer.query('CREATE TABLE catalogue_target_only (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -48,6 +50,10 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await observer.query('CREATE TABLE ' + table + ' (id INT PRIMARY KEY) ENGINE=InnoDB');
       await observer.query('INSERT INTO ' + table + ' VALUES (1)');
     }
+    await observer.query('CREATE TABLE nullability_sync (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, `required` INT DEFAULT NULL, ' +
+      '`optional` INT NOT NULL DEFAULT 11, payload VARBINARY(8)) ENGINE=InnoDB');
+    await observer.query("SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode,''), 'NO_AUTO_VALUE_ON_ZERO')");
+    await observer.query("INSERT INTO nullability_sync VALUES (0,NULL,9,X'00FF'),(5,81,12,X'FF00')");
 
     const ids = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -277,6 +283,40 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     for (const table of ['batch_alpha', 'batch_beta'])
       expect((await observer.query('SELECT id, added FROM ' + table))[0]).toEqual([{ id: 1, added: 17 }]);
     await batchReceipt.screenshot({ path: info.outputPath('批量结构同步回执.png') });
+
+    await batch.getByRole('button', { name: batchText.single, exact: true }).click();
+    for (const [i, side] of [structure.source, structure.target].entries()) {
+      await comparison.getByLabel(side + ' ' + structure.connection, { exact: true }).selectOption(ids[i]);
+      await comparison.getByLabel(side + ' ' + structure.table, { exact: true }).fill('nullability_sync');
+    }
+    const compareNullability = async () => {
+      await compare.click();
+      for (const column of ['required', 'optional'])
+        await comparison.getByRole('checkbox', { name: '选择 字段 ' + column, exact: true }).check();
+      await preview.click();
+      await confirmed.fill(database + '.nullability_sync');
+      await comparison.getByRole('checkbox', { name: structure.syncRisk, exact: true }).check();
+    };
+    const nullability = async () => (await observer.query(
+      "SELECT COLUMN_NAME AS name, IS_NULLABLE AS allowsNull FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'nullability_sync' " +
+      "AND COLUMN_NAME IN ('required','optional') ORDER BY COLUMN_NAME"))[0];
+    const readRows = async () => (await observer.query('SELECT id, `required`, `optional`, HEX(payload) AS payload FROM nullability_sync ORDER BY id'))[0];
+    await compareNullability();
+    await expect(comparison.getByText(/ALGORITHM=COPY,\s*LOCK=SHARED/).first()).toBeVisible();
+    await applyStructure.click();
+    await expect(comparison.getByRole('alert')).toContainText('目标字段「required」存在 NULL');
+    expect(await nullability()).toEqual([{ name: 'optional', allowsNull: 'NO' }, { name: 'required', allowsNull: 'YES' }]);
+    expect(await readRows()).toEqual([{ id: 0, required: null, optional: 9, payload: '00FF' }, { id: 5, required: 81, optional: 12, payload: 'FF00' }]);
+
+    await observer.query('UPDATE nullability_sync SET `required` = 80 WHERE id = 0');
+    await compareNullability();
+    await applyStructure.click();
+    await expect(comparison.getByText(structure.syncSuccess(2), { exact: true })).toBeVisible();
+    expect(await nullability()).toEqual([{ name: 'optional', allowsNull: 'YES' }, { name: 'required', allowsNull: 'NO' }]);
+    expect(await readRows()).toEqual([{ id: 0, required: 80, optional: 9, payload: '00FF' }, { id: 5, required: 81, optional: 12, payload: 'FF00' }]);
+    await observer.query('INSERT INTO nullability_sync (`optional`) VALUES (NULL)');
+    expect((await observer.query('SELECT id, `required`, `optional` FROM nullability_sync WHERE id > 5'))[0]).toEqual([{ id: 6, required: 42, optional: null }]);
+    await comparison.screenshot({ path: info.outputPath('字段可空性同步回执.png') });
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {

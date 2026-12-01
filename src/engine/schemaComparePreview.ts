@@ -8,12 +8,19 @@ import { identifier, qualified } from './sql';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { compareNamespaceConflicts, comparisonRowKey } from './schemaCompareNamespace';
 
-/** 不同名称的外键增删必须一起提交。COPY 保留已有记录校验，SHARED 阻止复制期间的并发写入。 */
-export function mixedForeignKeyAlterOptions(target: SchemaComparisonSnapshot, statements: SchemaComparePreview['statements']): string[] | undefined {
+export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference): boolean {
+  return row.changedProperties.every(property => ['nullable', 'default', 'comment'].includes(property));
+}
+
+/** 需要复制的变更共用一条 ALTER。SHARED 在服务器校验现有记录时阻止并发写入。 */
+export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, statements: SchemaComparePreview['statements']): string[] | undefined {
   const foreignKeys = statements.filter(statement => statement.category === 'foreignKeys');
-  if (!foreignKeys.some(statement => statement.destructive) || !foreignKeys.some(statement => !statement.destructive)) return [];
-  const supported = target.context.dialect === 'mysql' ? /^8\.4\./ : /^11\.4\./;
-  if (supported.test(target.serverVersion)) return ['ALGORITHM=COPY', 'LOCK=SHARED'];
+  const mixedForeignKeys = foreignKeys.some(statement => statement.destructive) && foreignKeys.some(statement => !statement.destructive);
+  const nullability = statements.some(statement => statement.nullability);
+  const mysql = target.context.dialect === 'mysql';
+  if (mixedForeignKeys && !(mysql ? /^8\.4\./ : /^11\.4\./).test(target.serverVersion)) return;
+  if (nullability && !(mysql ? /^8\.[04]\./ : /^(?:10\.11|11\.4)\./).test(target.serverVersion)) return;
+  return mixedForeignKeys || nullability ? ['ALGORITHM=COPY', 'LOCK=SHARED'] : [];
 }
 
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
@@ -57,7 +64,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   selected.sort((a, b) => rank(a) - rank(b) || (a.source?.ordinal ?? 0) - (b.source?.ordinal ?? 0));
   for (const row of selected) {
     const reasons = [...global, ...row.reasons, ...(namespaceConflicts.get(comparisonRowKey(row)) ?? [])];
-    let clause: string | undefined, destructive = false;
+    let clause: string | undefined, destructive = false, nullability: SchemaComparePreview['statements'][number]['nullability'];
     if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
       if (row.status === 'removed') reasons.push('删除字段需要完整入向外键、生成表达式及数据损失核验，本轮不生成');
@@ -65,7 +72,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         const access = columnRestateAccess(column, target.context.dialect);
         if (!access.editable) reasons.push(access.reason ?? '字段不能可靠重述');
         if (column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind))) reasons.push('自增、生成、更新表达式或其它属性需要额外依赖核验');
-        if (row.status === 'changed' && row.changedProperties.some(property => !['default', 'comment'].includes(property))) reasons.push('类型、可空性、顺序及其它字段变化需要完整依赖和数据核验，本轮不生成');
+        if (row.status === 'changed') {
+          if (!schemaCompareSupportsColumnChange(row)) reasons.push('类型、顺序及其它字段变化需要完整依赖和数据核验，本轮不生成');
+          if (row.changedProperties.includes('nullable')) {
+            nullability = column.nullable === true ? 'nullable' : 'required';
+            if (nullability === 'nullable' && targetIndexes.indexes.some(index => index.kind === 'primary' && index.parts.some(part => part.columnName === row.name)))
+              reasons.push('目标字段仍属于主键，不能改为允许 NULL');
+          }
+        }
         if (row.status === 'added') {
           const previous = sourceDoc.columns[column.ordinal - 1];
           if (previous && !availableColumns.has(previous.name)) reasons.push('源字段的前置字段未存在于目标或本次选择中');
@@ -103,13 +117,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       // 不能依赖刚才被阻止的新增字段继续生成后续索引或外键。
       if (row.category === 'columns' && row.status === 'added') availableColumns.delete(row.name);
     } else {
-      statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive });
+      statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive, ...(nullability ? { nullability } : {}) });
       if (row.category === 'indexes') addedIndexes.add(row.name);
     }
   }
-  const options = mixedForeignKeyAlterOptions(target, statements);
+  const options = schemaCompareAlterOptions(target, statements);
   if (!options) {
     for (const statement of statements) {
+      if (statement.nullability) blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本不支持本批所需的可空性变更与复制算法'] });
       if (statement.category === 'foreignKeys') blocked.push({ category: statement.category, name: statement.name, reasons: ['目标版本尚未验证同一条 ALTER 内的外键增删；请先新增并核验，再单独选择删除'] });
     }
   }
@@ -122,9 +137,12 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', '未验证入向外键、父表键、已有数据的唯一性或兼容性；表选项、分区、触发器与 CHECK 未同步。', `原片段要求目标会话 SQL 模式为 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (blocked.length) warnings.push('所选差异包含冲突或不支持项，已阻止整批预览；未生成任何 SQL，不会提供先删除后失败的部分脚本。');
   if (statements.some(item => item.destructive)) warnings.push('本审查稿包含删除外键，会移除目标的引用完整性约束；必须人工复核。');
+  const copiesForNullability = statements.some(statement => statement.nullability);
+  if (copiesForNullability) warnings.push('可空性变更需要复制表。执行会话须同时启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO 和外键检查。字段改为 NOT NULL 时，有存量 NULL 会拒绝整条 ALTER。');
   let reviewSql = statements.map(item => item.sql);
   if (reviewSql.length && options?.length) {
-    warnings.push('外键新增与删除合并为一条 ALTER；请保持目标会话外键检查开启，整条核验，勿拆开执行。');
+    if (statements.some(statement => statement.category === 'foreignKeys'))
+      warnings.push('本批外键差异合并为一条 ALTER；请保持目标会话外键检查开启，整条核验，勿拆开执行。');
     reviewSql = [alter + [...reviewSql.map(sql => sql.slice(alter.length, -1)), ...options].join(',\n  ') + ';'];
   }
   return { target: { ...target.target }, direction: 'source-to-target', expiresAt: report.expiresAt, executable: false, statements, blocked, warnings, sql: ['-- DBArk 结构比较 SQL 审查稿；尚未同步', `-- 源：${JSON.stringify(source.target)} → 目标：${JSON.stringify(target.target)}`, `-- 快照有效期至 ${report.expiresAt}，过期后必须重新比较。`, ...warnings.map(value => `-- ${value}`), ...reviewSql].join('\n') };

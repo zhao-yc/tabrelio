@@ -132,3 +132,11 @@ node node_modules/@playwright/test/cli.js test tests/e2e/schema-compare.spec.ts
 仍未在 200 隔离实库执行本次新增查询或 DDL，未验证真实内核命名冲突、不同操作系统/Unicode 名称比较、SSH/TLS 与最终安装包；不以离线版本参数化用例声称实库矩阵通过。
 
 规则依据：[MySQL 外键名称](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html)、[MySQL 标识符大小写](https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html)、[MariaDB 外键名称范围](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/optimization-and-indexes/foreign-keys)、[MariaDB 标识符大小写](https://mariadb.com/docs/server/reference/sql-structure/sql-language-structure/identifier-case-sensitivity)。
+
+## 同步字段可空性
+
+在「结构比较」勾选普通 InnoDB 字段的「可空性」差异，生成 SQL 预览并输入目标「库名.表名」确认。可以将字段设为允许 NULL 或改为 NOT NULL，同行的默认值和注释也可按来源定义同步。字段类型、顺序、编码及其他属性有额外差异时停止，目标主键字段保持非空。
+
+改为 NOT NULL 时，执行连接先检查目标原有记录。发现 NULL 会指出对应字段，并停止发送 ALTER。预览和执行使用一条 `ALTER TABLE`，指定 `ALGORITHM=COPY, LOCK=SHARED`。任务连接保留原会话模式，并为复制启用严格模式、零值自增保护及外键检查。服务器在锁定复制时复核存量记录，预检之后新增的 NULL 也会使整条 ALTER 失败。完成后回读所选定义和约束。 [MySQL InnoDB DDL](https://dev.mysql.com/doc/refman/8.0/en/innodb-online-ddl-operations.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+
+macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 分别通过整条操作链路，覆盖存量 NULL 拦截且两项差异均未生效、重新比较后的双向修改、原有自增零值和二进制数据、新记录的默认值和可空性。独立内核探针还确认了锁定复制自身会拒绝存量 NULL，并保留预设的下一自增值。用例见 `mysql-transfer-structure-sync-native.spec.ts`。MySQL 8.0、MariaDB 10.11、Windows 和安装包尚无本轮实测。

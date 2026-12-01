@@ -1,10 +1,11 @@
 import type { ResultSetHeader } from 'mysql2';
 import type { SchemaCompareApplyResult, SchemaComparePreview, SchemaCompareResult } from '../shared/schemaCompare';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
-import { mixedForeignKeyAlterOptions } from './schemaComparePreview';
+import { schemaCompareAlterOptions, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
-import { identifier, qualified } from './sql';
+import { identifier, qualified, stringLiteral } from './sql';
 import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 
 /** 仅用引擎已生成的变更，合并成一条 InnoDB 原子 ALTER；新增外键须经过目标库名称目录核验。 */
@@ -24,19 +25,19 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       const clause = `DROP FOREIGN KEY ${identifier(statement.name)}`;
       return statement.category === 'foreignKeys' && row?.status === 'removed' && statement.sql === prefix + clause + ';' ? clause : undefined;
     }
-    // 现有行的列类型和约束保持；索引仅新增，保留服务器对唯一键的原子检查。
+    // 保持现有列类型。新增索引和收紧可空性时保留服务器对存量数据的原子检查。
     if (statement.category === 'columns' && row?.status === 'added' && row.source) {
       const tokens = tableDefinitionTokens(row.source.rawSql, target.context);
       const notNull = tokens.some((token, index) => token.kind === 'word' && token.value.toUpperCase() === 'NOT' &&
         tokens[index + 1]?.kind === 'word' && tokens[index + 1].value.toUpperCase() === 'NULL');
       if (notNull && !tokens.some(token => token.kind === 'word' && token.value.toUpperCase() === 'DEFAULT')) return;
     } else if (!(statement.category === 'columns' && row?.status === 'changed' &&
-        row.changedProperties.every(property => property === 'default' || property === 'comment')) &&
+        schemaCompareSupportsColumnChange(row) && row.changedProperties.includes('nullable') === !!statement.nullability) &&
         !(statement.category === 'indexes' && row?.status === 'added') &&
         !(statement.category === 'foreignKeys' && row?.status === 'added' && target.foreignKeyAvailability?.[statement.name] === 'available')) return;
     return statement.sql.slice(prefix.length, -1);
   });
-  const options = mixedForeignKeyAlterOptions(target, preview.statements);
+  const options = schemaCompareAlterOptions(target, preview.statements);
   if (!options || clauses.some(clause => !clause)) return;
   return prefix + [...clauses, ...options].join(',\n  ') + ';';
 }
@@ -51,6 +52,21 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
     const availability = await readSchemaForeignKeyAvailability(context, target.target.database, addedKeys);
     if (addedKeys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送结构同步');
   }
+  const required = preview.statements.filter(statement => statement.nullability === 'required').map(statement => statement.name);
+  if (required.length) {
+    // 一次读取返回第一个不满足的字段序号，不读取或传回目标记录。
+    const predicates = required.map(name => identifier(name) + ' IS NULL');
+    const match = predicates.map((predicate, i) => 'WHEN ' + predicate + ' THEN ' + (i + 1)).join(' ');
+    const { rows, fields } = await structureTaskQuery<{ matched: unknown }[]>(context, 'SELECT CASE ' + match + ' END AS matched FROM ' +
+      qualified(target.target.database, target.target.table) + ' WHERE ' + predicates.join(' OR ') + ' LIMIT 1');
+    if (fields.length !== 1 || fields[0].name !== 'matched' || rows.length > 1) throw Error('无法确认目标字段的 NULL 核对结果');
+    if (rows.length) {
+      const ordinal = rows[0].matched;
+      const index = typeof ordinal === 'number' || typeof ordinal === 'string' ? Number(ordinal) : 0;
+      if (!Number.isInteger(index) || index < 1 || index > required.length) throw Error('无法确认目标字段的 NULL 核对结果');
+      throw Error('目标字段「' + required[index - 1] + '」存在 NULL，请处理后重新比较，未发送 ALTER');
+    }
+  }
 }
 
 /** 用执行连接复核完整目标定义，提交后从同一服务器回读所选结构。 */
@@ -58,7 +74,16 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   await checkSchemaSynchronizationTarget(context, target, preview);
-  if (preview.statements.some(statement => statement.category === 'foreignKeys' && !statement.destructive)) {
+  const changeNullability = preview.statements.some(statement => statement.nullability);
+  if (changeNullability) {
+    // COPY 期间以严格模式重新检查所有记录，包括预检后的并发写入；保留自增字段原有的零值。
+    const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
+    await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(mode));
+    const { rows } = await structureTaskQuery<{ sqlMode: unknown }[]>(context, 'SELECT @@SESSION.sql_mode AS sqlMode');
+    if (rows.length !== 1 || typeof rows[0].sqlMode !== 'string' || !sameTableColumnAutoIncrementMode(rows[0].sqlMode, mode))
+      throw Error('未能确认可空性变更所需的严格 SQL 模式，未发送 ALTER');
+  }
+  if (changeNullability || preview.statements.some(statement => statement.category === 'foreignKeys' && !statement.destructive)) {
     // 只调整独立执行连接，确保服务器检查父键和目标表已有记录。
     await structureTaskQuery(context, 'SET SESSION foreign_key_checks = 1');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');
@@ -69,6 +94,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   const warningCount = Number.isSafeInteger(rows?.warningStatus) ? rows.warningStatus : null;
   const result: SchemaCompareApplyResult = { status: 'unverified', target: { ...target.target }, changed: 0, warningCount };
   try {
+    if (changeNullability) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target), report = compareSchemaSnapshots(source, after);
     result.changed = preview.statements.filter(statement => {
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
