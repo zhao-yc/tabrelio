@@ -70,19 +70,29 @@ export function assertColumnEncodingIndexBudget(facts: ColumnEncodingFacts, ref:
     if (!Number.isSafeInteger(bytes) || bytes > options.capabilities.maxKeyBytes) throw Error(text.index);
   }
 }
+export const textColumnByteLimit = (type: string): number | undefined =>
+  ({ TINYTEXT: 255, TEXT: 65535, MEDIUMTEXT: 16777215, LONGTEXT: 4294967295 } as Record<string, number>)[type.trim().toUpperCase()];
+
+/** 两个编码名称均须先经目录和词法核验。比较往返原字节，避免排序规则掩盖替换或尾空格变化。 */
+export function columnEncodingRoundTrip(original: string, current: string, next: string, utf8Upgrade: boolean) {
+  const converted = `CONVERT(${original} USING ${next})`;
+  const roundTrip = utf8Upgrade ? converted : `CONVERT(${converted} USING ${current})`;
+  return { converted, mismatch: `NOT(CAST(${original} AS BINARY)<=>CAST(${roundTrip} AS BINARY))` };
+}
+
 /** 文本全列在服务器聚合比较往返原字节；只返回四个十进制计数，不把整列传到客户端。 */
 function preflight(facts: ColumnEncodingFacts, ref: string, next: TableEncodingPair): string {
   const { column, current, trusted, document } = target(facts, ref), original = identifier(column.name), maxlen = new Map(facts.maxlen);
   // 官方定义BMP的UTF8编码逐字节相同；只对真实目录证明的3→4升级省去弃用的旧USING名称，不能按utf8别名猜测。
   // https://dev.mysql.com/doc/refman/8.4/en/charset-unicode-utf8mb4.html
   const utf8Upgrade = columnOnUpdateVersionSupported(document.context.dialect, facts.base.serverVersion) && facts.core.physical.dialect === document.context.dialect && facts.core.physical.version === facts.base.serverVersion && ['utf8', 'utf8mb3'].includes(current.charset) && next.charset === 'utf8mb4' && maxlen.get(current.charset) === 3 && trusted.charsetMaxBytes === 3 && maxlen.get(next.charset) === 4;
-  const roundtrip = utf8Upgrade ? `CONVERT(${original} USING utf8mb4)` : `CONVERT(CONVERT(${original} USING ${next.charset}) USING ${current.charset})`;
+  const { converted, mismatch } = columnEncodingRoundTrip(original, current.charset, next.charset, utf8Upgrade);
   const defaultHex = column.default.kind === 'literal' ? `X'${Buffer.from(column.default.value, 'utf8').toString('hex')}'` : 'NULL';
   const defaultSql = utf8Upgrade ? defaultHex : column.default.kind === 'literal' ? `CONVERT(CONVERT(${defaultHex} USING utf8mb4) USING ${current.charset})` : 'NULL';
   const returnedDefault = utf8Upgrade ? `CONVERT(${defaultHex} USING utf8mb4)` : `CONVERT(CONVERT(${defaultSql} USING ${next.charset}) USING ${current.charset})`;
-  const sizes: Record<string, number> = { TINYTEXT: 255, TEXT: 65535, MEDIUMTEXT: 16777215, LONGTEXT: 4294967295 }, limit = sizes[column.type.raw.trim().toUpperCase()];
-  const oversized = limit === undefined ? '' : ` OR OCTET_LENGTH(CONVERT(${original} USING ${next.charset}))>${limit}`;
-  return `SELECT CAST(COUNT(*) AS CHAR) AS rowCount,CAST(COALESCE(SUM(CASE WHEN NOT(CAST(${original} AS BINARY)<=>CAST(${roundtrip} AS BINARY))${oversized} THEN 1 ELSE 0 END),0) AS CHAR) AS lossy,CAST(NOT(CAST(${defaultSql} AS BINARY)<=>CAST(${returnedDefault} AS BINARY)) AS CHAR) AS defaultLossy,CAST(COALESCE(MAX(OCTET_LENGTH(CONVERT(${original} USING ${next.charset}))),0) AS CHAR) AS maxConvertedBytes FROM ${qualified(facts.core.indexes.options!.database, facts.core.indexes.model.definition.table)}`;
+  const limit = textColumnByteLimit(column.type.raw);
+  const oversized = limit === undefined ? '' : ` OR OCTET_LENGTH(${converted})>${limit}`;
+  return `SELECT CAST(COUNT(*) AS CHAR) AS rowCount,CAST(COALESCE(SUM(CASE WHEN ${mismatch}${oversized} THEN 1 ELSE 0 END),0) AS CHAR) AS lossy,CAST(NOT(CAST(${defaultSql} AS BINARY)<=>CAST(${returnedDefault} AS BINARY)) AS CHAR) AS defaultLossy,CAST(COALESCE(MAX(OCTET_LENGTH(${converted})),0) AS CHAR) AS maxConvertedBytes FROM ${qualified(facts.core.indexes.options!.database, facts.core.indexes.model.definition.table)}`;
 }
 /** 模式只追加完整严格检查及保零位，原ANSI/NBE/PAD等位均保留并读回确认。 */
 export function columnEncodingExecutionMode(original: string): string {

@@ -74,9 +74,9 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
         tokens[index + 1]?.kind === 'word' && tokens[index + 1].value.toUpperCase() === 'NULL');
       if (notNull && !tokens.some(token => token.kind === 'word' && token.value.toUpperCase() === 'DEFAULT')) return;
     } else if (!(statement.category === 'columns' && row?.status === 'changed' &&
-        schemaCompareSupportsColumnChange(row, !!statement.increasesCapacity, !!statement.columnCollation) &&
+        schemaCompareSupportsColumnChange(row, !!statement.increasesCapacity, !!statement.columnCollation, !!statement.columnCharset) &&
         row.changedProperties.includes('type') === !!statement.increasesCapacity && row.changedProperties.includes('collation') === !!statement.columnCollation &&
-        row.changedProperties.includes('position') === !!statement.movesColumn &&
+        row.changedProperties.includes('charset') === !!statement.columnCharset && row.changedProperties.includes('position') === !!statement.movesColumn &&
         row.changedProperties.includes('nullable') === !!statement.nullability) &&
         !(statement.category === 'indexes' && row?.status === 'added') &&
         !(statement.category === 'foreignKeys' && row?.status === 'added' && target.foreignKeyAvailability?.[statement.name] === 'available')) return;
@@ -118,7 +118,7 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
     const { sql } = planTableDefaultEncoding(current.target.database, current.target.table, current.tableEncoding, source.tableEncoding, candidates);
     if (encoding.sql !== sql) throw Error('表默认编码与已确认的预览不一致，未发送 ALTER');
   }
-  if (columnCollation) assertSchemaColumnCollationPlans(source, current, preview.statements, candidates,
+  if (columnCollation) await assertSchemaColumnCollationPlans(context, source, current, preview.statements, candidates,
     'ALTER TABLE ' + qualified(current.target.database, current.target.table) + ' ');
   if (preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) {
     const before = readTableCommentTail(structureDocumentOf(current).tail.raw, current.context);

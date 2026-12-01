@@ -86,7 +86,19 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(schemaSynchronizationSql(target, report, result)).toBe("ALTER TABLE `db`.`target` MODIFY COLUMN `tag` varchar(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci  DEFAULT '新值',\n  ALGORITHM=COPY,\n  LOCK=SHARED;");
 
     source.encodings[0] = { name: 'tag', charset: 'latin1', collation: 'latin1_bin' };
-    expect(preview(source, target, ['tag']).blocked[0].reasons).toContain('跨字符集字段需要独立转换及数据核验');
+    expect(preview(source, target, ['tag']).blocked[0].reasons.join('')).toContain('目录');
+  });
+  it('跨字符集同步精确标记字符集变化并使用复制 ALTER', () => {
+    const source = snapshot("`value` varchar(48) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT 'été'", 'source');
+    const target = snapshot('`value` varchar(48)', 'target');
+    source.encodings[0] = { name: 'value', charset: 'latin1', collation: 'latin1_bin' };
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target, ['value']);
+    expect(result.blocked).toEqual([]);
+    expect(result.statements[0]).toMatchObject({ columnCollation: true, columnCharset: true });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toContain('CHARACTER SET latin1 COLLATE latin1_bin');
+    expect(schemaSynchronizationSql(target, report, { ...result, statements: result.statements.map(item => ({ ...item, columnCharset: undefined })) })).toBeUndefined();
   });
   it('未选但受排序规则变化影响的全文索引阻止预览', () => {
     const source = snapshot('`value` varchar(40) COLLATE utf8mb4_general_ci, FULLTEXT KEY `ft` (`value`)', 'source');

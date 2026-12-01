@@ -7,21 +7,22 @@ import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths } from './innod
 import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
 import { isSchemaRowFormat } from './schemaCompareRowFormat';
 
-/** 扩容可能让 MariaDB 自动截短普通索引或将唯一索引改为 HASH。按执行端的实际能力核对完整键。 */
+/** 扩容和转码都可能使 MariaDB 缩短普通索引或改用 HASH。按执行端的实际能力核对完整键。 */
 export async function assertSchemaCapacityIndexes(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
   const widening = new Set(preview.statements.filter(statement => statement.increasesCapacity).map(statement => statement.name));
+  const converting = new Set(preview.statements.filter(statement => statement.columnCharset).map(statement => statement.name));
   const rebuilt = new Set(preview.statements.filter(statement => statement.indexChange === 'replace').map(statement => statement.name));
   const generated = new Set(preview.statements.filter(statement => statement.generatedColumn === 'add').map(statement => statement.name));
   const changesFormat = preview.statements.some(isSchemaRowFormat);
-  if (!widening.size && !rebuilt.size && !generated.size && !changesFormat) return;
+  if (!widening.size && !converting.size && !rebuilt.size && !generated.size && !changesFormat) return;
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
   const indexes = schemaCompareFinalIndexes(readSchemaCompareIndexes(targetDoc).indexes,
     readSchemaCompareIndexes(sourceDoc).indexes, preview.statements);
   if (changesFormat && indexes.some(index => index.method === 'HASH'))
     throw Error('存在无法证明在新行格式下保留定义的 HASH 索引，未发送 ALTER');
   const affected = indexes.filter(index => index.method === 'BTREE' && (changesFormat || rebuilt.has(index.name) ||
-    index.parts.some(part => part.columnName && (widening.has(part.columnName) || generated.has(part.columnName)))));
+    index.parts.some(part => part.columnName && (widening.has(part.columnName) || converting.has(part.columnName) || generated.has(part.columnName)))));
   if (!affected.length) return;
   const literal = (value: string) => stringLiteral(value, target.context.mode.noBackslashEscapes);
   const { rows } = await structureTaskQuery<{ rowFormat: unknown; pageSize: unknown }[]>(context,
@@ -37,7 +38,7 @@ export async function assertSchemaCapacityIndexes(context: StructureTaskContext,
   const addedColumns = new Set(preview.statements.filter(statement => statement.category === 'columns' &&
     !targetDoc.columnsByName.has(statement.name)).map(statement => statement.name));
   assertInnoDbIndexCapacity(affected, name => {
-    const useSource = widening.has(name) || addedColumns.has(name);
+    const useSource = widening.has(name) || converting.has(name) || addedColumns.has(name);
     const snapshot = useSource ? source : target;
     const column = (useSource ? sourceDoc : targetDoc).columnsByName.get(name);
     const encoding = snapshot.encodings.find(value => value.name === name);

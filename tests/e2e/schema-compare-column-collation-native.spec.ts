@@ -9,8 +9,8 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
-test('同字符集同步字段排序规则，回读文本字节并保护唯一键、CHECK 和跨库外键', async ({}, info) => {
-  test.setTimeout(100000);
+test('同步字段字符集与排序规则，核对文本、索引、CHECK 和跨库外键', async ({}, info) => {
+  test.setTimeout(125000);
   const database = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const related = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE;
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
@@ -44,6 +44,21 @@ test('同字符集同步字段排序规则，回读文本字节并保护唯一�
     await target.query('CREATE TABLE ?? . collation_child (id INT PRIMARY KEY, code VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, ' +
       'KEY(code), CONSTRAINT fk_column_collation FOREIGN KEY(code) REFERENCES ?? . collation_parent(code)) ENGINE=InnoDB', [related, database]);
     await target.query("INSERT INTO ?? . collation_child VALUES (1,'p')", [related]);
+    const charsetValues = (code: string, body: string) => 'CREATE TABLE charset_values (id INT PRIMARY KEY, ' +
+      "code VARCHAR(40) COLLATE " + code + " DEFAULT 'café', body TINYTEXT COLLATE " + body + ', kept VARBINARY(8), ' +
+      'KEY ix_body(body(10))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
+    await source.query(charsetValues('latin1_bin', 'utf8mb4_bin'));
+    await target.query(charsetValues('utf8mb4_bin', 'latin1_bin'));
+    await target.execute('INSERT INTO charset_values VALUES (1,?,?,?),(2,NULL,NULL,?)', ['café  ', 'é'.repeat(128), Buffer.from('00FF20', 'hex'), Buffer.alloc(0)]);
+    const charsetKey = (collation: string, prefix: string) => 'CREATE TABLE charset_key (id INT PRIMARY KEY, ' +
+      'code VARCHAR(240) COLLATE ' + collation + ', KEY ix_code(code' + prefix + ')) ' +
+      'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ROW_FORMAT=COMPACT';
+    await source.query(charsetKey('utf8mb4_bin', '(96)'));
+    await target.query(charsetKey('latin1_bin', ''));
+    await target.query("INSERT INTO charset_key VALUES (1,'déjà  ')");
+    await source.query('CREATE TABLE charset_unicode (id INT PRIMARY KEY, code VARCHAR(40) COLLATE utf8mb4_bin) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin');
+    await target.query('CREATE TABLE charset_unicode (id INT PRIMARY KEY, code VARCHAR(40) COLLATE utf8mb3_bin) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin');
+    await target.query("INSERT INTO charset_unicode VALUES (1,'旧编码é  ')");
 
     const profile = (port: number, name: string): NetworkConnectionProfile => ({
       id: '', dialect, name, group: '', color: '#123456', host: '127.0.0.1', port, database, user: database, password, rememberPassword: false,
@@ -130,6 +145,57 @@ test('同字符集同步字段排序规则，回读文本字节并保护唯一�
     await expect(comparison.getByRole('alert')).toContainText('入向外键「fk_column_collation」受字段排序规则变更影响');
     expect(await encodings('collation_parent')).toEqual([{ name: 'code', collation: 'utf8mb4_bin' }]);
     expect((await target.query('SELECT code FROM ?? . collation_child', [related]))[0]).toEqual([{ code: 'p' }]);
+
+    await select('charset_values');
+    const conversions = await preview('charset_values', ['code', 'body']);
+    expect(conversions).toContain('CHARACTER SET latin1 COLLATE latin1_bin');
+    expect(conversions).toContain('CHARACTER SET utf8mb4 COLLATE utf8mb4_bin');
+    // 预览后的新增值也必须在执行时的锁内被发现。
+    await target.query("UPDATE charset_values SET code='🚢' WHERE id=1");
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('目标字段「code」含无法在新字符集中无损存放的值');
+    expect(await encodings('charset_values')).toEqual([{ name: 'code', collation: 'utf8mb4_bin' }, { name: 'body', collation: 'latin1_bin' }]);
+    expect((await target.query('SELECT HEX(code) AS code FROM charset_values WHERE id=1'))[0]).toEqual([{ code: 'F09F9AA2' }]);
+    await target.query("UPDATE charset_values SET code='café  ' WHERE id=1");
+    await compare.click();
+    await preview('charset_values', ['code', 'body']);
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('目标字段「body」含无法在新字符集中无损存放的值');
+    expect((await target.query('SELECT OCTET_LENGTH(body) AS bytes FROM charset_values WHERE id=1'))[0]).toEqual([{ bytes: 128 }]);
+    await target.execute('UPDATE charset_values SET body=? WHERE id=1', ['é'.repeat(127)]);
+    await compare.click();
+    await preview('charset_values', ['code', 'body']);
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(2), { exact: true })).toBeVisible();
+    await target.query('INSERT INTO charset_values(id) VALUES (3)');
+    expect(await encodings('charset_values')).toEqual([{ name: 'code', collation: 'latin1_bin' }, { name: 'body', collation: 'utf8mb4_bin' }]);
+    expect((await target.query('SELECT id,HEX(code) AS code,HEX(body) AS body,HEX(kept) AS kept FROM charset_values ORDER BY id'))[0]).toEqual([
+      { id: 1, code: '636166E92020', body: 'C3A9'.repeat(127), kept: '00FF20' },
+      { id: 2, code: null, body: null, kept: '' },
+      { id: 3, code: '636166E9', body: null, kept: null },
+    ]);
+
+    await select('charset_key');
+    await preview('charset_key', ['code']);
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('索引「ix_code」超过目标键长度上限');
+    expect(await encodings('charset_key')).toEqual([{ name: 'code', collation: 'latin1_bin' }]);
+    await compare.click();
+    await comparison.getByRole('checkbox', { name: '选择 ' + text.categories.indexes + ' ix_code', exact: true }).check();
+    const withIndex = await preview('charset_key', ['code']);
+    expect(withIndex).toContain('DROP INDEX `ix_code`');
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(2), { exact: true })).toBeVisible();
+    expect((await target.query('SELECT HEX(code) AS code FROM charset_key'))[0]).toEqual([{ code: '64C3A96AC3A02020' }]);
+    expect((await target.query("SELECT SUB_PART AS prefix FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='charset_key' AND INDEX_NAME='ix_code'"))[0]).toEqual([{ prefix: 96 }]);
+
+    await select('charset_unicode');
+    await preview('charset_unicode', ['code']);
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(1), { exact: true })).toBeVisible();
+    expect(await encodings('charset_unicode')).toEqual([{ name: 'code', collation: 'utf8mb4_bin' }]);
+    await target.query("INSERT INTO charset_unicode VALUES (2,'🚢')");
+    expect((await target.query('SELECT code FROM charset_unicode ORDER BY id'))[0]).toEqual([{ code: '旧编码é  ' }, { code: '🚢' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

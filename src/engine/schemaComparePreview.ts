@@ -20,9 +20,9 @@ import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schem
 
 const tableOptions = ['COMMENT', schemaCompareDefaultEncoding, schemaCompareRowFormat];
 
-export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean, columnCollation = false): boolean {
+export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, increasesCapacity: boolean, columnCollation = false, columnCharset = false): boolean {
   return row.changedProperties.every(property => ['nullable', 'default', 'comment', 'position'].includes(property) ||
-    increasesCapacity && property === 'type' || columnCollation && property === 'collation');
+    increasesCapacity && property === 'type' || columnCollation && property === 'collation' || columnCharset && property === 'charset');
 }
 
 const integerCapacity = ['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT'] as const;
@@ -120,6 +120,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let foreignKeyReplacement: SchemaComparePreview['statements'][number]['foreignKeyReplacement'];
     let generatedColumn: SchemaComparePreview['statements'][number]['generatedColumn'];
     let explicitCollation: string | undefined;
+    let convertsCharset = false;
     if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
       if (row.status === 'removed' && targetDoc.columnsByName.has(row.name)) {
@@ -143,15 +144,20 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         } else if (column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)))
           reasons.push('自增、更新表达式或其它属性需要额外依赖核验');
         if (row.status === 'changed' && !generatedColumn) {
-          if (current && row.changedProperties.includes('collation')) {
-            try { explicitCollation = planSchemaColumnCollation(source, target, column, current).definition; }
+          if (current && row.changedProperties.some(property => property === 'charset' || property === 'collation')) {
+            try {
+              const plan = planSchemaColumnCollation(source, target, column, current);
+              explicitCollation = plan.definition;
+              convertsCharset = plan.before.charset !== plan.next.charset;
+            }
             catch (error) { reasons.push(error instanceof Error ? error.message : '无法核对字段排序规则'); }
           }
           if (row.changedProperties.includes('type')) {
             increasesCapacity = !!current && increasesColumnCapacity(editableColumnType(current, target.context), editableColumnType(column, source.context));
             if (!increasesCapacity) reasons.push('类型变化不属于受支持的字段扩容');
           }
-          if (!schemaCompareSupportsColumnChange(row, true, !!explicitCollation)) reasons.push('编码及其它属性变化需要完整依赖和数据核验，本轮不生成');
+          if (!schemaCompareSupportsColumnChange(row, true, !!explicitCollation, convertsCharset))
+            reasons.push('编码及其它属性变化需要完整依赖和数据核验，本轮不生成');
           if (row.changedProperties.includes('nullable')) {
             nullability = column.nullable === true ? 'nullable' : 'required';
             if (nullability === 'nullable' && targetIndexes.indexes.some(index => index.kind === 'primary' && index.parts.some(part => part.columnName === row.name)))
@@ -256,6 +262,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive,
         ...(nullability ? { nullability } : {}), ...(increasesCapacity ? { increasesCapacity: true } : {}), ...(movesColumn ? { movesColumn: true } : {}),
         ...(generatedColumn ? { generatedColumn } : {}), ...(explicitCollation ? { columnCollation: true as const } : {}),
+        ...(convertsCharset ? { columnCharset: true as const } : {}),
         ...(indexChange ? { indexChange } : {}), ...(checkChange ? { checkChange } : {}), ...(foreignKeyReplacement ? { foreignKeyReplacement } : {}) });
     }
   }
@@ -310,6 +317,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (statements.some(item => item.indexChange)) warnings.push('重建或移除索引会改变目标的键定义，可能改变唯一性约束。执行前须核对外键、自增依赖及键长度。');
   if (statements.some(item => item.generatedColumn)) warnings.push('新增或修改生成列时，目标按自身记录重算列值和相关索引。公式变化也会影响下游生成列。');
   if (statements.some(item => item.columnCollation)) warnings.push('字段排序规则会改变文本比较。服务器按新规则检查存量唯一键及 CHECK，并重算依赖的生成列。');
+  if (statements.some(item => item.columnCharset)) warnings.push('跨字符集同步会在目标表锁内逐行核对文本往返字节及新编码容量，也会核对最终索引的长度。');
   if (statements.some(isSchemaRowFormat)) warnings.push('同步行格式会重建目标表。应用按新格式检查最终索引，执行会话启用 InnoDB 严格模式，完成后回读有效格式及压缩块大小。');
   if (statements.some(isSchemaColumnDrop)) warnings.push('删除所选目标字段会永久删除其数据。应用内执行会锁定目标表并复核外键和触发器；请同时核对视图、存储程序等表外引用。');
   if (statements.some(schemaCompareNeedsCheckedCopy)) warnings.push('本批变更需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');

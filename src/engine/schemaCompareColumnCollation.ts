@@ -5,14 +5,16 @@ import { sameTableEncodingPair, validateTableEncodingPair, type TableEncodingPai
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaGeneratedDependents } from './schemaCompareGenerated';
 import { schemaColumnWithExplicitEncoding } from './schemaCompareTableOptions';
-import { structureDocumentOf } from './structureDefinition';
+import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
+import { columnEncodingRoundTrip, textColumnByteLimit } from './tableColumnEncodingSql';
+import { identifier, qualified } from './sql';
 
 export function schemaColumnCollationNames(statements: SchemaComparePreview['statements']): Set<string> {
   return new Set(statements.filter(statement => statement.columnCollation).map(statement => statement.name.toLowerCase()));
 }
 
-/** 只改同字符集的普通文本列；源码和目录各自证明完整配对，避免从排序规则名称推断字符集。 */
+/** 只处理普通文本列。原定义和目录须证明完整配对，避免从排序规则名称推断字符集。 */
 export function planSchemaColumnCollation(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
   column: TableColumnDefinition, current: TableColumnDefinition): { before: TableEncodingPair; next: TableEncodingPair; definition: string } {
   const pair = (snapshot: SchemaComparisonSnapshot, name: string) => {
@@ -21,13 +23,15 @@ export function planSchemaColumnCollation(source: SchemaComparisonSnapshot, targ
     return validateTableEncodingPair({ charset: value.charset, collation: value.collation });
   };
   const before = pair(target, current.name), next = pair(source, column.name);
-  if (before.charset !== next.charset) throw Error('跨字符集字段需要独立转换及数据核验');
   if (sameTableEncodingPair(before, next)) throw Error('字段排序规则没有实际差异');
   const text = /^(?:(?:CHAR|VARCHAR)\s*\(\s*\d+\s*\)|(?:TINY|MEDIUM|LONG)?TEXT)$/i;
   if ([column, current].some(item => !text.test(item.type.raw) || item.default.kind === 'expression' ||
       item.default.kind === 'literal' && item.default.introducer !== undefined ||
       item.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind))))
-    throw Error('字段排序规则同步需要普通 CHAR、VARCHAR 或 TEXT 列和可保真重述的默认值');
+    throw Error('字段编码同步需要普通 CHAR、VARCHAR 或 TEXT 列和可保真重述的默认值');
+  if (before.charset !== next.charset && ([before.charset, next.charset].includes('binary') ||
+      column.default.kind === 'literal' && column.default.valueType !== 'text'))
+    throw Error('跨字符集同步需要普通文本列及文本默认值');
   schemaColumnWithExplicitEncoding(current, target);
   return { before, next, definition: schemaColumnWithExplicitEncoding(column, source) };
 }
@@ -49,9 +53,9 @@ export function schemaColumnCollationIndexBlocks(target: SchemaComparisonSnapsho
   })) : [];
 }
 
-/** 使用目标执行连接读取的编译目录，重新核对排序规则配对和预览的明确列定义。 */
-export function assertSchemaColumnCollationPlans(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
-  statements: SchemaComparePreview['statements'], candidates: readonly TableEncodingPair[], prefix: string): void {
+/** 使用目标编译目录复核编码配对和预览列定义，跨字符集时同时检查目标值。 */
+export async function assertSchemaColumnCollationPlans(context: StructureTaskContext, source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
+  statements: SchemaComparePreview['statements'], candidates: readonly TableEncodingPair[], prefix: string): Promise<void> {
   const edits = statements.filter(statement => statement.columnCollation);
   if (!edits.length) return;
   const before = structureDocumentOf(target), next = structureDocumentOf(source);
@@ -62,7 +66,28 @@ export function assertSchemaColumnCollationPlans(source: SchemaComparisonSnapsho
     if (![plan.before, plan.next].every(pair => candidates.some(candidate => sameTableEncodingPair(candidate, pair))))
       throw Error('字段「' + statement.name + '」的排序规则不在目标编译目录中，未发送 ALTER');
     const expected = prefix + 'MODIFY COLUMN ' + plan.definition;
-    if (statement.movesColumn ? !statement.sql.startsWith(expected + ' ') : statement.sql !== expected + ';')
+    const convertsCharset = plan.before.charset !== plan.next.charset;
+    if (convertsCharset !== !!statement.columnCharset || (statement.movesColumn ? !statement.sql.startsWith(expected + ' ') : statement.sql !== expected + ';'))
       throw Error('字段排序规则与已确认的预览不一致，未发送 ALTER');
+    if (convertsCharset) await assertSchemaColumnConversion(context, target, column, plan.before, plan.next);
   }
+}
+
+/** 扫描实际值并只返回首个不兼容标记。应用时在目标表锁内复核，覆盖批量预检后的并发写入。 */
+async function assertSchemaColumnConversion(context: StructureTaskContext, target: SchemaComparisonSnapshot,
+  column: TableColumnDefinition, before: TableEncodingPair, next: TableEncodingPair): Promise<void> {
+  // 目录已确认标准 UTF-8 名称。BMP 字节表示相同，避免在 MySQL 中使用弃用的回转换表达式。
+  const utf8Upgrade = before.charset === 'utf8mb3' && next.charset === 'utf8mb4';
+  const { converted, mismatch } = columnEncodingRoundTrip(identifier(column.name), before.charset, next.charset, utf8Upgrade);
+  const byteLimit = textColumnByteLimit(column.type.raw);
+  const charLimit = Number(/^(?:VAR)?CHAR\s*\(\s*(\d+)\s*\)$/i.exec(column.type.raw.trim())?.[1]);
+  if (byteLimit === undefined && !Number.isSafeInteger(charLimit)) throw Error('无法核对目标字段的字符数上限，未发送 ALTER');
+  const overflow = byteLimit === undefined ? `CHAR_LENGTH(${converted}) > ${charLimit}` : `OCTET_LENGTH(${converted}) > ${byteLimit}`;
+  const table = qualified(target.target.database, target.target.table);
+  const { rows, fields } = await structureTaskQuery<{ matched: unknown }[]>(context,
+    `SELECT 1 AS matched FROM ${table} WHERE ${mismatch} OR ${overflow} LIMIT 1`);
+  if (fields.length !== 1 || fields[0].name !== 'matched' || rows.length > 1 ||
+      rows.some(row => typeof row.matched !== 'number' && typeof row.matched !== 'string' || Number(row.matched) !== 1))
+    throw Error('无法确认目标字符集转换预检结果，未发送 ALTER');
+  if (rows.length) throw Error('目标字段「' + column.name + '」含无法在新字符集中无损存放的值，未发送 ALTER');
 }
