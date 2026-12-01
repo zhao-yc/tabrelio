@@ -1,4 +1,4 @@
-import { isSchemaPrimaryKeyChange, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaCompareDefaultEncoding, schemaCompareRowFormat, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult } from '../shared/schemaCompare';
 import { assertTableStructureExportable, columnRestateAccess } from '../shared/tableColumnPatches';
 import { editableColumnType } from './tableColumnDefinition';
 import { structureDocumentOf } from './structureDefinition';
@@ -17,7 +17,7 @@ import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalS
 import { isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
 import { planSchemaColumnCollation, schemaColumnCollationIndexBlocks } from './schemaCompareColumnCollation';
 import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
-import { schemaColumnCapacityChange, schemaReducedColumnBlocks } from './schemaCompareCapacity';
+import { schemaCapacityValueBlocks, schemaColumnCapacityChange } from './schemaCompareCapacity';
 
 const tableOptions = ['COMMENT', schemaCompareDefaultEncoding, schemaCompareRowFormat];
 
@@ -27,7 +27,7 @@ export function schemaCompareSupportsColumnChange(row: SchemaCompareDifference, 
 }
 
 export function schemaCompareNeedsCheckedCopy(statement: SchemaComparePreview['statements'][number]): boolean {
-  return !!(statement.nullability || statement.increasesCapacity || statement.reducesCapacity || statement.movesColumn || statement.indexChange ||
+  return !!(statement.nullability || statement.increasesCapacity || needsSchemaCapacityValueCheck(statement) || statement.movesColumn || statement.indexChange ||
     statement.checkChange || statement.generatedColumn || statement.columnCollation || isSchemaColumnDrop(statement) || isSchemaRowFormat(statement));
 }
 
@@ -146,7 +146,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           }
           if (row.changedProperties.includes('type')) {
             capacityChange = schemaColumnCapacityChange(current && editableColumnType(current, target.context), editableColumnType(column, source.context));
-            if (!capacityChange) reasons.push('类型变化不属于受支持的同族字段容量调整');
+            if (!capacityChange) reasons.push('该类型变化无法使用受支持的字段容量或精确数值转换');
           }
           if (!schemaCompareSupportsColumnChange(row, true, !!explicitCollation, convertsCharset))
             reasons.push('编码及其它属性变化需要完整依赖和数据核验，本轮不生成');
@@ -280,13 +280,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       statements.push({ category: row.category, name: row.name, sql: `${alter}${clause};`, destructive,
         ...(nullability ? { nullability } : {}), ...(capacityChange === 'increase' ? { increasesCapacity: true } : {}),
         ...(capacityChange === 'reduce' ? { reducesCapacity: true } : {}), ...(movesColumn ? { movesColumn: true } : {}),
+        ...(capacityChange === 'convert' ? { numericConversion: true } : {}),
         ...(generatedColumn ? { generatedColumn } : {}), ...(explicitCollation ? { columnCollation: true as const } : {}),
         ...(convertsCharset ? { columnCharset: true as const } : {}),
         ...(indexChange ? { indexChange } : {}), ...(checkChange ? { checkChange } : {}), ...(foreignKeyReplacement ? { foreignKeyReplacement } : {}) });
     }
   }
   if (!blocked.length) blocked.push(...schemaGeneratedDependencyBlocks(source, target, sourceDoc, targetDoc, statements, columnOrder, targetDefinitions));
-  if (!blocked.length) blocked.push(...schemaReducedColumnBlocks(target, statements));
+  if (!blocked.length) blocked.push(...schemaCapacityValueBlocks(target, statements));
   if (!blocked.length && (droppingColumns.size || statements.some(statement => statement.columnCollation))) {
     const finalIndexes = schemaCompareFinalIndexes(targetIndexes.indexes, sourceIndexes.indexes, statements);
     if (droppingColumns.size && checks)
@@ -344,6 +345,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   if (statements.some(schemaCompareNeedsCheckedCopy)) warnings.push('本批变更需要复制表。执行会话须启用 STRICT_ALL_TABLES、NO_AUTO_VALUE_ON_ZERO、外键检查和唯一性检查。');
   if (statements.some(statement => statement.increasesCapacity)) warnings.push('字段扩容前须核对索引键长度和外键兼容性。直接执行审查稿前请先核对目标实例的实际限制。');
   if (statements.some(statement => statement.reducesCapacity)) warnings.push('字段缩容须在应用内锁定目标表并校验实际值。SQL 审查稿只显示 ALTER，直接执行可能截断文本或舍入数值。');
+  if (statements.some(statement => statement.numericConversion)) warnings.push('转换整数与 DECIMAL 或改变数值符号属性时，应用会在目标表锁内检查范围和小数位。直接执行审查稿可能舍入小数或使数值溢出。');
   if (statements.some(statement => statement.nullability === 'required')) warnings.push('字段改为 NOT NULL 时，有存量 NULL 会拒绝整条 ALTER。');
   let reviewSql = statements.map(item => item.sql);
   if (reviewSql.length && options && (options.length || syncEncoding)) {

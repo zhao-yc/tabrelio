@@ -39,6 +39,7 @@ function synchronizationWarnings(statements: SchemaComparePreview['statements'])
   if (statements.some(isSchemaPrimaryKeyChange)) warnings.push(text.syncPrimaryKeyRisk);
   if (statements.some(item => item.indexChange && !isSchemaPrimaryKeyChange(item))) warnings.push(text.syncIndexChangeRisk);
   if (statements.some(item => item.reducesCapacity)) warnings.push(text.syncReduceCapacityRisk);
+  if (statements.some(item => item.numericConversion)) warnings.push(text.syncNumericConversionRisk);
   if (statements.some(item => item.checkChange)) warnings.push(text.syncCheckChangeRisk);
   return warnings;
 }

@@ -175,6 +175,16 @@ MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖四种字段�
 
 macOS 源码客户端在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了预览后写入的超界值拦截、原表定义和数据保留，以及缩容成功后的字符字节、整数边界、高精度小数、NULL 与索引回读。用例见 `schema-compare-column-reduction-native.spec.ts`。Windows、安装包及其他数据库版本待验。
 
+## 同步精确数值类型
+
+可同步普通字段的有符号属性，也可在整数与 `DECIMAL` 之间转换。应用持有目标表锁时，使用数据库的定点数比较实际值与新类型的上下界。减少小数位或转为整数时，还会检查必需保留的小数位。检查覆盖 `BIGINT UNSIGNED` 上界及超过 JavaScript 安全整数范围的值。 [MySQL 精确数值计算](https://dev.mysql.com/doc/refman/8.4/en/precision-math-expressions.html) · [MariaDB 比较类型转换](https://mariadb.com/docs/server/reference/sql-functions/string-functions/type-conversion)
+
+有超界值或需要舍入时，应用会指出字段并停止该表的 ALTER。执行前按最终字段类型复核索引长度，转换后回读类型、索引和未选定义。存在可能改变求值的未选生成列时停止预览。
+
+MySQL 把有符号 DECIMAL 转为 BIGINT UNSIGNED 时，复制步骤先使用有符号 64 位整数，因此单条 ALTER 的无损上限为 `9223372036854775807`。MySQL 由无符号 DECIMAL 转换时，以及 MariaDB 11.4.13 的同类转换，均可使用完整无符号范围。MySQL 添加 `DECIMAL UNSIGNED` 会返回弃用警告，应用精确核对这条警告，再按实际定义报告同步结果。 [MySQL 字段复制](https://github.com/mysql/mysql-server/blob/mysql-8.0.46/sql/field_conv.cc#L316-L320) · [MySQL DECIMAL 转整数](https://github.com/mysql/mysql-server/blob/mysql-8.4.11/sql/field.cc#L2838-L2844) · [MySQL 数值类型语法](https://dev.mysql.com/doc/refman/8.4/en/numeric-type-syntax.html)
+
+MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面通过了实库验收，覆盖符号与整数边界、小数位拦截、无符号上界、NULL 保留、索引回读以及 MySQL 弃用提示。用例见 `schema-compare-column-reduction-native.spec.ts`。Windows、安装包及其它数据库版本待验。
+
 ## 同步字段字符集与排序规则
 
 在「字段」勾选字符集或排序规则存在差异的普通 `CHAR`、`VARCHAR` 或 `TEXT` 列。可以单独执行，也可与受支持的字段属性合并。列定义写明有效字符集和排序规则，执行前由目标编译目录复核配对。只勾选字段时，目标表默认设置和其他字段保持原样。

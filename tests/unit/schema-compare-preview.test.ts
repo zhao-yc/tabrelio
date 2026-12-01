@@ -233,11 +233,22 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(preview(source, target, ['amount']).blocked[0].reasons).toContain('字段缩容可能改变未选生成列「fraction」的求值结果');
   });
   it.each([
-    ['binary(8)', 'binary(20)'], ['int unsigned', 'bigint'], ['int', 'decimal(17,2)'],
+    ['int unsigned', 'bigint'], ['bigint', 'bigint unsigned'], ['int', 'decimal(17,2)'],
+    ['decimal(24,4)', 'bigint unsigned'], ['decimal(17,2) unsigned', 'decimal(17,2)'],
+  ])('允许从 %s 精确转换为 %s，执行时核对值域', (before, after) => {
+    const source = snapshot('`value` ' + after, 'source'), target = snapshot('`value` ' + before, 'target');
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target);
+    expect(result.statements[0]).toMatchObject({ numericConversion: true, name: 'value' });
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `value` ' + after + ',\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it.each([
+    ['binary(8)', 'binary(20)'], ['double', 'decimal(17,2)'], ['varchar(40)', 'bigint'],
   ])('拒绝从 %s 变为 %s', (before, after) => {
     const result = preview(snapshot('`value` ' + after), snapshot('`value` ' + before));
     expect(result.statements).toEqual([]);
-    expect(result.blocked[0].reasons).toContain('类型变化不属于受支持的同族字段容量调整');
+    expect(result.blocked[0].reasons).toContain('该类型变化无法使用受支持的字段容量或精确数值转换');
   });
   it('删除字段与所选索引重建及 CHECK 删除合并，生成最终字段顺序', () => {
     const source = snapshot('`id` int, `bonus` int DEFAULT 7, `keep` int, KEY `i` (`keep`)', 'source');

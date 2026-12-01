@@ -4,7 +4,9 @@ import { readSchemaCompareCatalogue, readSchemaComparisonTarget, readSchemaForei
 import { applySchemaSynchronization, schemaSynchronizationSql } from '../../src/engine/schemaCompareApply';
 import { buildSchemaComparePreview } from '../../src/engine/schemaComparePreview';
 import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection';
+import { schemaCapacityWarningsVerified } from '../../src/engine/schemaCompareCapacity';
 import type { StructureTaskContext } from '../../src/engine/structureDefinition';
+import { comparisonSnapshot } from './schema-compare-fixtures';
 
 const target = { connectionId: 'c', database: 'db.with`quote', table: 'table.with`quote' };
 const createSql = 'CREATE TABLE `table.with``quote` (`id` int NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB';
@@ -12,7 +14,7 @@ const createSql = 'CREATE TABLE `table.with``quote` (`id` int NOT NULL, PRIMARY 
 /** mysql2 回调协议的只读测试连接；真实 SQL 构造、回调终态和监听器清理由生产读取器承担。 */
 function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === 'mysql' ? '8.4.11' : '11.4.13-MariaDB') {
   const sent: string[] = [], controller = new AbortController();
-  const writes: { alter?: (sql: string) => Error | { warningStatus: number } } = {};
+  const writes: { alter?: (sql: string) => Error | { warningStatus: number }; warnings?: unknown[] } = {};
   const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', definition: createSql, ddlEffective: true, incompleteNamespace: false, reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
   const connection = new EventEmitter();
   const catalogue: { rows: unknown[] } = { rows: [] };
@@ -43,6 +45,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       } else if (sql.startsWith('LOCK TABLES ') || sql === 'UNLOCK TABLES' || sql === 'SET SESSION lock_wait_timeout = 10' ||
         sql === 'SET SESSION foreign_key_checks = 1, unique_checks = 1') rows = {};
       else if (sql === 'SELECT @@SESSION.foreign_key_checks AS fk, @@SESSION.unique_checks AS uniqueKeys') rows = [{ fk: 1, uniqueKeys: 1 }];
+      else if (sql.startsWith('SHOW WARNINGS LIMIT ')) rows = writes.warnings;
       else if (sql.startsWith('ALTER TABLE') && writes.alter) {
         const receipt = writes.alter(sql);
         if (receipt instanceof Error) return callback(receipt);
@@ -64,6 +67,23 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
 }
 
 describe('比较专用结构读取', () => {
+  it('只认可精确匹配的 MySQL DECIMAL UNSIGNED 弃用警告，保留数据及其它警告的未知状态', async () => {
+    const h = harness(), source = comparisonSnapshot('`amount` decimal(12,2) unsigned'),
+      before = comparisonSnapshot('`amount` decimal(12,2)', 'other');
+    const report = { ...compareSchemaSnapshots(source, before), snapshotId: 'snapshot', expiresAt: '' };
+    const preview = buildSchemaComparePreview(source, before, report, [{ category: 'columns', name: 'amount' }]);
+    const deprecated = {
+      Level: 'Warning', Code: 1681,
+      Message: 'UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release.',
+    };
+    h.writes.warnings = [deprecated];
+    await expect(schemaCapacityWarningsVerified(h.context, source, preview, 1)).resolves.toBe(true);
+    await expect(schemaCapacityWarningsVerified(h.context, source, preview, 2)).resolves.toBe(false);
+    h.writes.warnings = [{ ...deprecated, Message: '其它弃用提示' }];
+    await expect(schemaCapacityWarningsVerified(h.context, source, preview, 1)).resolves.toBe(false);
+    h.writes.warnings = [{ Level: 'Warning', Code: 1265, Message: '发生截断' }];
+    await expect(schemaCapacityWarningsVerified(h.context, source, preview, 1)).resolves.toBe(false);
+  });
   it('可见对象保留原名及 InnoDB 分类，空库与不可见库分别处理', async () => {
     const h = harness(), scope = { connectionId: target.connectionId, database: target.database };
     await expect(readSchemaCompareCatalogue(h.context, scope)).rejects.toThrow('当前账号无法读取');
