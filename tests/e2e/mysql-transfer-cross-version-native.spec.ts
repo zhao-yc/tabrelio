@@ -7,7 +7,7 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(process.env.DBARK_TRANSFER_CROSS_VERSION !== '1', '需要两套不同版本的独占回环数据库');
 
-test('同系列跨版本向已有表传输，核对原值并拦截跨版本 DDL', async ({}, info) => {
+test('同系列跨版本建表及传输记录，核对编码、约束及回读结果', async ({}, info) => {
   test.setTimeout(150000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -77,15 +77,58 @@ test('同系列跨版本向已有表传输，核对原值并拦截跨版本 DDL'
     expect((await transfer({ ...config, content: 'replace' })).result).toMatchObject({ status: 'completed' });
     expect(await inspect(target)).toEqual(originals);
 
-    for (const content of ['schema', 'all'] as const)
-      await expect(transfer({ ...config, content, tableNames: [{ source: 'version_orders', target: 'version_copy' }] }, false))
-        .rejects.toThrow('要求两端主次版本相同');
+    // 目标数据库默认编码不同，迁移仍沿用表和列的真实编码，且不同名的父表随批次绑定。
+    await target.query('ALTER DATABASE ?? DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci', [targetDb]);
+    await source.query('CREATE TABLE version_lines (id INT AUTO_INCREMENT PRIMARY KEY, order_id BIGINT NOT NULL, ' +
+      'qty INT NOT NULL, doubled INT GENERATED ALWAYS AS (qty * 2) STORED, ' +
+      "note VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_general_ci DEFAULT 'café', " +
+      'CONSTRAINT chk_qty CHECK (qty > 0), CONSTRAINT fk_version_order FOREIGN KEY (order_id) REFERENCES version_orders (id)' +
+      ') ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin');
+    await source.query('INSERT INTO version_lines (id,order_id,qty) VALUES (5,1,3)');
+    await source.query('ALTER TABLE version_lines AUTO_INCREMENT = 50');
+    const copies = { ...config, tables: ['version_lines', 'version_orders'], tableNames: [
+      { source: 'version_lines', target: 'version_lines_copy' }, { source: 'version_orders', target: 'version_orders_copy' },
+    ] };
+    const structure = await transfer({ ...copies, content: 'schema' });
+    expect(structure).toMatchObject({ preview: { sourceVersion: versions[0], targetVersion: versions[1] }, result: { status: 'completed' } });
+    expect((await target.query('SELECT * FROM version_lines_copy'))[0]).toEqual([]);
+    await target.query('DROP TABLE version_lines_copy,version_orders_copy');
+
+    const copied = await transfer({ ...copies, content: 'all' });
+    expect(copied.result).toMatchObject({ status: 'completed', tables: [{ name: 'version_orders_copy', rows: 2 }, { name: 'version_lines_copy', rows: 1 }] });
+    expect((await target.query('SELECT id,order_id,qty,doubled,note FROM version_lines_copy'))[0]).toEqual([
+      { id: 5, order_id: '1', qty: 3, doubled: 6, note: 'café' },
+    ]);
+    expect((await target.query<RowDataPacket[]>("SELECT TABLE_COLLATION AS collation FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='version_lines_copy'"))[0][0].collation).toBe('utf8mb4_bin');
+    expect((await target.query<RowDataPacket[]>("SELECT COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='version_lines_copy' AND COLUMN_NAME='note'"))[0][0].collation).toBe('latin1_general_ci');
+    const copiedDdl = (await target.query<RowDataPacket[]>('SHOW CREATE TABLE version_lines_copy'))[0][0]['Create Table'];
+    expect(copiedDdl).toContain('`version_orders_copy`');
+    expect(copiedDdl).toContain('AUTO_INCREMENT=50');
+    await expect(target.query('INSERT INTO version_lines_copy (order_id,qty) VALUES (1,0)')).rejects.toThrow();
+    await expect(target.query('INSERT INTO version_lines_copy (order_id,qty) VALUES (999,1)')).rejects.toThrow();
+
     for (const connection of [source, target]) await connection.query('CREATE VIEW version_view AS SELECT id FROM version_orders');
     await expect(transfer({ ...config, content: 'syncViews', tables: [], views: ['version_view'] }, false)).rejects.toThrow('要求两端主次版本相同');
-    expect((await target.query("SHOW TABLES LIKE 'version_copy'"))[0]).toEqual([]);
+    await expect(transfer({ ...config, content: 'schema', tables: [], views: ['version_view'],
+      tableNames: [{ source: 'version_view', target: 'version_view_copy' }] }, false)).rejects.toThrow('要求两端主次版本相同');
+    await source.query('CREATE TRIGGER version_balance BEFORE INSERT ON version_orders FOR EACH ROW SET NEW.balance = NEW.balance');
+    await expect(transfer({ ...config, content: 'schema', includeTriggers: true,
+      tableNames: [{ source: 'version_orders', target: 'version_trigger_copy' }] }, false)).rejects.toThrow('要求两端主次版本相同');
+    expect((await target.query("SHOW TABLES LIKE 'version_view_copy'"))[0]).toEqual([]);
+    expect((await target.query("SHOW TABLES LIKE 'version_trigger_copy'"))[0]).toEqual([]);
+
+    if (dialect === 'mysql' && versions[0].startsWith('8.0.')) {
+      // 旧版可用的非唯一父索引不能在目标 8.4 上创建，整批在预览时停止。
+      await source.query('CREATE TABLE weak_parent (id INT PRIMARY KEY, code INT NOT NULL, KEY ix_code(code)) ENGINE=InnoDB');
+      await source.query('CREATE TABLE weak_child (id INT PRIMARY KEY, parent_code INT, ' +
+        'CONSTRAINT fk_weak FOREIGN KEY (parent_code) REFERENCES weak_parent (code)) ENGINE=InnoDB');
+      await expect(transfer({ ...config, content: 'schema', tables: ['weak_parent', 'weak_child'] }, false))
+        .rejects.toThrow('找不到目标版本可用的父键');
+      expect((await target.query("SHOW TABLES LIKE 'weak_%'"))[0]).toEqual([]);
+    }
 
     await target.query('ALTER TABLE version_orders ADD UNIQUE INDEX uq_version_code (code)');
-    await target.query('CREATE TABLE version_child (id INT PRIMARY KEY, ref VARCHAR(32) COLLATE utf8mb4_bin, ' +
+    await target.query('CREATE TABLE version_child (id INT PRIMARY KEY, ref VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, ' +
       'CONSTRAINT fk_version_child FOREIGN KEY (ref) REFERENCES version_orders (code) ON UPDATE CASCADE ON DELETE CASCADE) ENGINE=InnoDB');
     await target.query("INSERT INTO version_child VALUES (1,'仓库甲')");
     await expect(transfer({ ...config, content: 'merge' }, false)).rejects.toThrow('合并会更新外键「fk_version_child」引用的目标字段');

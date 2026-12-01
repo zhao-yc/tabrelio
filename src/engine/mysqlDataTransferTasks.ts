@@ -3,7 +3,7 @@ import type { ResultSetHeader } from 'mysql2';
 import { isMysqlDataTransferPrimaryMode, mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
-import { assertTransferJsonVersion, matchesTransferDefinition, orderTransferTables, readTransferAutoIncrement, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
+import { assertTransferJsonVersion, matchesTransferDefinition, mysqlDataTransferServerSeries, orderTransferTables, readTransferAutoIncrement, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
   transferInsertSql, transferRowsWhere, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readExistingTransferTargets, selectTransferSourceColumns, type ExistingTransferTarget } from './mysqlDataTransferExisting';
@@ -206,6 +206,7 @@ export class MysqlDataTransferTasks {
       const context: TransferContext = { ...connection, checkCancelled: () => { parent.checkCancelled(); connection.checkCancelled(); } };
       const mysql = context.managed.status.dialect === 'mysql';
       const creating = request.content === 'schema' || request.content === 'all';
+      const explicitEncoding = creating && mysqlDataTransferServerSeries(context.managed.status.version) !== mysqlDataTransferServerSeries(parent.managed.status.version);
       const seconds = stage?.staging || stage?.previewKey ? 120 : 15;
       await structureTaskQuery(context, mysql ? 'SET SESSION max_execution_time = ' + seconds * 1000 : 'SET SESSION max_statement_time = ' + seconds);
       await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
@@ -227,7 +228,7 @@ export class MysqlDataTransferTasks {
         // 先获取读取元数据锁，防止 SHOW CREATE 与本快照中的 SELECT 观察到不同定义。
         const source = qualified(request.source.database, name);
         await structureTaskQuery(context, 'SELECT 1 FROM ' + source + ' LIMIT 0');
-        const table = await readTransferTable(context, request.source, name, { preserveTableOptions: creating });
+        const table = await readTransferTable(context, request.source, name, { preserveTableOptions: creating, explicitEncoding });
         definitionsBytes += Buffer.byteLength(transferCreateSql(request.target, table));
         if (definitionsBytes > limits.definitionBytes) throw Error('所选表定义超过传输上限');
         if (stage?.expected) {
