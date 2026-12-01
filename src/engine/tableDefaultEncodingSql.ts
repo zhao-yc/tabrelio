@@ -7,7 +7,7 @@ import type { StructureDefinitionRead } from './structureDefinition';
 
 export interface TableDefaultEncodingDefinition { preserved: string; charset?: string; collation?: string; reasons: string[]; }
 /** 编码属性的名称必须来自已确认单个属性，不能从表达式或可执行片段中猜。 */
-function columnEncodingAttributes(column: TableColumnDefinition, context: TableDefinitionContext): { charset?: string; collation?: string } {
+export function columnEncodingAttributes(column: TableColumnDefinition, context: TableDefinitionContext): { charset?: string; collation?: string } {
   const result: { charset?: string; collation?: string } = {};
   for (const attribute of column.attributes) if (attribute.kind === 'charset' || attribute.kind === 'collation') {
     const tokens = tableDefinitionTokens(attribute.raw, context), token = tokens.at(-1);
@@ -38,11 +38,12 @@ export function onlyAddedColumnEncodingAttributes(before: StructureDefinitionRea
     return (['charset', 'collation'] as const).every(key => old[key] !== undefined ? now[key] === old[key] : now[key] === undefined || now[key] === actual[key]);
   });
 }
-/** 只允许已识别的顶层默认编码选项变化；列的显式编码交给目录真值独立核对。 */
-export function readTableDefaultEncodingDefinition(source: string, context: TableDefinitionContext): TableDefaultEncodingDefinition {
-  const document = parseTableColumnDefinition(source, context), tokens = tableDefinitionTokens(document.tail.raw, context);
+/** 只分离顶层默认编码选项，注释和其它表选项继续使用原区间。 */
+export function readTableDefaultEncodingTail(sql: string, context: TableDefinitionContext) {
+  const tokens = tableDefinitionTokens(sql, context);
   const keys = new Set(['ENGINE', 'AUTO_INCREMENT', 'CHARSET', 'COLLATE', 'COMMENT', 'ROW_FORMAT', 'KEY_BLOCK_SIZE', 'STATS_PERSISTENT', 'STATS_AUTO_RECALC', 'STATS_SAMPLE_PAGES', 'PACK_KEYS', 'CHECKSUM', 'DELAY_KEY_WRITE', 'COMPRESSION', 'ENCRYPTION', 'AUTOEXTEND_SIZE']);
   let cursor = 1, charset: string | undefined, collation: string | undefined; const tail = [tokens[0]], reasons: string[] = [], seen = new Set<string>();
+  const ranges: [number, number][] = [];
   while (cursor < tokens.length) {
     const start = cursor;
     if (tokens[cursor].value === ';' && cursor === tokens.length - 1) { cursor++; break; }
@@ -56,8 +57,18 @@ export function readTableDefaultEncodingDefinition(source: string, context: Tabl
     if (key === 'CHARSET' || key === 'COLLATE') {
       if (!['word', 'identifier'].includes(value.kind)) { reasons.push('表默认编码选项不是可证明的名称'); break; }
       if (key === 'CHARSET') charset = value.value; else collation = value.value;
+      ranges.push([tokens[start].start, value.end]);
     } else tail.push(...tokens.slice(start, cursor));
   }
+  let withoutEncoding = sql;
+  if (!reasons.length) for (const [start, end] of ranges.reverse()) withoutEncoding = withoutEncoding.slice(0, start) + ' ' + withoutEncoding.slice(end);
+  return { charset, collation, reasons, tail, withoutEncoding };
+}
+
+/** 只允许已识别的顶层默认编码选项变化；列的显式编码交给目录真值独立核对。 */
+export function readTableDefaultEncodingDefinition(source: string, context: TableDefinitionContext): TableDefaultEncodingDefinition {
+  const document = parseTableColumnDefinition(source, context);
+  const { charset, collation, reasons, tail } = readTableDefaultEncodingTail(document.tail.raw, context);
   const canonical = (text: string) => tableDefinitionTokens(text, context).map(token => [token.kind, token.kind === 'word' ? token.value.toUpperCase() : token.value]);
   const items = document.items.map(item => {
     if (item.kind !== 'column') return canonical(item.raw);
@@ -73,5 +84,10 @@ export function planTableDefaultEncoding(database: string, table: string, before
   const selection = validateTableEncodingPair(next);
   if (!candidates.some(candidate => sameTableEncodingPair(candidate, selection))) throw new Error('字符集与排序规则不属于同一真实候选，请重新读取');
   if (sameTableEncodingPair(before, selection)) throw new Error('表默认编码没有实际变更');
-  return { sql: `ALTER TABLE ${qualified(database, table)} DEFAULT CHARACTER SET = ${selection.charset} COLLATE = ${selection.collation};`, selection };
+  return { sql: `ALTER TABLE ${qualified(database, table)} ${tableDefaultEncodingClause(selection)};`, selection };
+}
+
+export function tableDefaultEncodingClause(pair: TableEncodingPair): string {
+  const { charset, collation } = validateTableEncodingPair(pair);
+  return `DEFAULT CHARACTER SET = ${charset} COLLATE = ${collation}`;
 }

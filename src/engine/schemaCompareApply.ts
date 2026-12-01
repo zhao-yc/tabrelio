@@ -1,5 +1,5 @@
 import type { ResultSetHeader } from 'mysql2';
-import type { SchemaCompareApplyResult, SchemaComparePreview, SchemaCompareResult } from '../shared/schemaCompare';
+import { schemaCompareDefaultEncoding, type SchemaCompareApplyResult, type SchemaComparePreview, type SchemaCompareResult } from '../shared/schemaCompare';
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaCompareAlterOptions, schemaCompareNeedsCheckedCopy, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
@@ -15,8 +15,11 @@ import { addsSchemaForeignKey, assertSchemaForeignKeySwaps, schemaForeignKeyFina
 import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { readTableCommentBudget } from './tableCommentRead';
 import { validateTableComment } from '../shared/tableComment';
-import { schemaTableCommentValue, schemaTableOptionsSignature } from './schemaCompareTableOptions';
+import { schemaTableCommentValue, schemaTableDefaultEncoding, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { assertSchemaCheckPlans, readSchemaChecks } from './schemaCompareChecks';
+import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
+import { planTableDefaultEncoding, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
+import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 
 /** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
@@ -31,7 +34,8 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
     if (!statement.sql.startsWith(prefix) || !statement.sql.endsWith(';')) return;
     const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
     if (statement.category === 'tableOptions') {
-      if (row?.status !== 'changed' || row.name !== 'COMMENT' || !row.source || statement.sql !== prefix + row.source.rawSql + ';') return;
+      if (row?.status !== 'changed' || !['COMMENT', schemaCompareDefaultEncoding].includes(row.name) ||
+          !row.source || statement.sql !== prefix + row.source.rawSql + ';') return;
       return row.source.rawSql;
     }
     if (statement.category === 'checks') {
@@ -81,7 +85,17 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
   const current = await readSchemaComparisonTarget(context, target.target);
   assertStructureDefinitionUnchanged(target, current);
   if (JSON.stringify(current.namespace) !== JSON.stringify(target.namespace)) throw Error('目标实例或名称规则已变化，未发送结构同步');
-  if (preview.statements.some(statement => statement.category === 'tableOptions')) {
+  const encoding = preview.statements.find(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
+  if (encoding) {
+    const actual = schemaTableDefaultEncoding(structureDocumentOf(current).tail.raw, current);
+    const expected = schemaTableDefaultEncoding(structureDocumentOf(source).tail.raw, source);
+    const reasons = [...actual.reasons, ...expected.reasons, ...tableDefaultEncodingColumnReasons(current)];
+    if (reasons.length) throw Error('表默认编码未通过执行前核对。' + reasons[0]);
+    const { candidates } = await readTableDefaultEncodingCatalog(context);
+    const { sql } = planTableDefaultEncoding(current.target.database, current.target.table, current.tableEncoding, source.tableEncoding, candidates);
+    if (encoding.sql !== sql) throw Error('表默认编码与已确认的预览不一致，未发送 ALTER');
+  }
+  if (preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) {
     const before = readTableCommentTail(structureDocumentOf(current).tail.raw, current.context);
     const next = readTableCommentTail(structureDocumentOf(source).tail.raw, source.context);
     if (before.reasons.length || next.reasons.length || await schemaTableCommentValue(context, current) !== before.comment)
@@ -140,9 +154,10 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   target: SchemaComparisonSnapshot, preview: SchemaComparePreview, sql: string, finalSql: string | undefined,
   submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
   await checkSchemaSynchronizationTarget(context, source, target, preview);
-  const changesTableComment = preview.statements.some(statement => statement.category === 'tableOptions');
+  const changesTableComment = preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT');
+  const changesTableEncoding = preview.statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
   const changesChecks = preview.statements.some(statement => statement.checkChange);
-  const keepDataChecks = !!finalSql || changesTableComment || preview.statements.some(schemaCompareNeedsCheckedCopy);
+  const keepDataChecks = !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
     const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
@@ -200,19 +215,28 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     if (changesChecks) await readSchemaChecks(context, after);
     const orderVerified = !preview.columnOrder ||
       JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(preview.columnOrder);
-    let commentVerified = true;
-    if (changesTableComment) {
-      const beforeTail = structureDocumentOf(target).tail.raw, afterTail = structureDocumentOf(after).tail.raw;
-      const before = readTableCommentTail(beforeTail, target.context), current = readTableCommentTail(afterTail, after.context);
-      const expected = readTableCommentTail(structureDocumentOf(source).tail.raw, source.context);
-      commentVerified = !current.reasons.length && current.comment === expected.comment &&
-        await schemaTableCommentValue(context, after) === expected.comment &&
-        schemaTableOptionsSignature(tableTailWithoutComment(beforeTail, before), target.context).signature ===
-          schemaTableOptionsSignature(tableTailWithoutComment(afterTail, current), after.context).signature;
+    let commentVerified = true, encodingVerified = true, keptTableOptions = true;
+    if (changesTableComment || changesTableEncoding) {
+      let beforeTail = structureDocumentOf(target).tail.raw, afterTail = structureDocumentOf(after).tail.raw;
+      if (changesTableComment) {
+        const before = readTableCommentTail(beforeTail, target.context), current = readTableCommentTail(afterTail, after.context);
+        const expected = readTableCommentTail(structureDocumentOf(source).tail.raw, source.context);
+        commentVerified = !current.reasons.length && current.comment === expected.comment &&
+          await schemaTableCommentValue(context, after) === expected.comment;
+        beforeTail = tableTailWithoutComment(beforeTail, before);
+        afterTail = tableTailWithoutComment(afterTail, current);
+      }
+      if (changesTableEncoding) {
+        const before = schemaTableDefaultEncoding(beforeTail, target), current = schemaTableDefaultEncoding(afterTail, after);
+        encodingVerified = !current.reasons.length && sameTableEncodingPair(after.tableEncoding, source.tableEncoding);
+        beforeTail = before.withoutEncoding;
+        afterTail = current.withoutEncoding;
+      }
+      keptTableOptions = schemaTableOptionsSignature(beforeTail, target.context).signature === schemaTableOptionsSignature(afterTail, after.context).signature;
     }
     result.changed = preview.statements.filter(statement => {
       if (statement.movesColumn && !orderVerified) return false;
-      if (statement.category === 'tableOptions') return commentVerified;
+      if (statement.category === 'tableOptions') return statement.name === schemaCompareDefaultEncoding ? encodingVerified : commentVerified;
       const row = report.rows.find(item => item.category === statement.category && item.name === statement.name);
       // 两侧均无该名称时不会生成差异行。完整回读才能把缺席视为删除已验证。
       if (isSchemaColumnDrop(statement) || statement.category === 'foreignKeys' && statement.destructive && !statement.foreignKeyReplacement ||
@@ -226,7 +250,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     }).length;
     const movedColumns = preview.statements.some(statement => statement.movesColumn);
     let keptDefinitions = true;
-    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesChecks ||
+    const checkOtherDefinitions = !!finalSql || movedColumns || changesExistingIndex || changesTableComment || changesTableEncoding || changesChecks ||
       preview.statements.some(isSchemaColumnDrop);
     if (checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Set(preview.statements.map(comparisonRowKey));
@@ -239,7 +263,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       });
     }
     if (result.warningCount === 0 && result.changed === preview.statements.length && after.identity === target.identity &&
-        orderVerified && keptDefinitions && commentVerified) result.status = 'verified';
+        orderVerified && keptDefinitions && keptTableOptions && commentVerified && encodingVerified) result.status = 'verified';
   } catch { /* DDL 已返回，回读失败须保留需核对状态。 */ }
   return result;
 }

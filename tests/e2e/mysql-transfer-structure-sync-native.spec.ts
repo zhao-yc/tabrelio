@@ -489,7 +489,7 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
 
     const tableNote = async (table: string) => (await observer.query('SELECT TABLE_COMMENT AS comment, ROW_FORMAT AS rowFormat ' +
       'FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?', [table]))[0];
-    const commentChoice = comparison.getByRole('checkbox', { name: '选择 表备注 COMMENT', exact: true });
+    const commentChoice = comparison.getByRole('checkbox', { name: '选择 ' + structure.categories.tableOptions + ' COMMENT', exact: true });
     const confirmationFor = async (table: string) => {
       await preview.click();
       await confirmed.fill(database + '.' + table);

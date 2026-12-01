@@ -1,8 +1,39 @@
-import type { TableDefinitionContext } from '../shared/tableColumnPatches';
+import type { TableColumnDefinition, TableDefinitionContext } from '../shared/tableColumnPatches';
+import { validateTableEncodingPair } from '../shared/tableDefaultEncoding';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { stringLiteral } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
+import { columnEncodingAttributes, readTableDefaultEncodingTail, tableDefaultEncodingClause } from './tableDefaultEncodingSql';
+
+/** SHOW 的名字与实际目录一致后，才把该组选项从表尾分离并生成明确的完整配对。 */
+export function schemaTableDefaultEncoding(tail: string, snapshot: SchemaComparisonSnapshot) {
+  const read = readTableDefaultEncodingTail(tail, snapshot.context);
+  const reasons = [...read.reasons];
+  if (!read.charset || read.charset !== snapshot.tableEncoding.charset ||
+      read.collation !== undefined && read.collation !== snapshot.tableEncoding.collation)
+    reasons.push('表默认字符集或排序规则的原定义与目录不一致');
+  let clause: string | undefined;
+  try { clause = tableDefaultEncodingClause(snapshot.tableEncoding); }
+  catch { reasons.push('缺少可确认的表默认字符集及排序规则'); }
+  return { clause, reasons, withoutEncoding: reasons.length ? tail : read.withoutEncoding };
+}
+
+/** 与表默认编码同批重述字段时，显式固定该列的真实编码，避免 DDL 把它解释为新的表默认值。 */
+export function schemaColumnWithExplicitEncoding(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot): string {
+  const found = snapshot.encodings.find(item => item.name === column.name);
+  if (!found) throw Error('缺少字段实际编码，不能与表默认编码同批同步');
+  if (found.charset === null && found.collation === null || snapshot.context.dialect === 'mysql' && /^JSON\b/i.test(column.type.raw)) return column.raw.trim();
+  const pair = validateTableEncodingPair({ charset: found.charset ?? '', collation: found.collation ?? '' });
+  const explicit = columnEncodingAttributes(column, snapshot.context);
+  if (explicit.charset !== undefined && explicit.charset !== pair.charset || explicit.collation !== undefined && explicit.collation !== pair.collation)
+    throw Error('字段编码原文与目录不一致');
+  let raw = column.raw;
+  for (const item of column.attributes.filter(item => item.kind === 'charset' || item.kind === 'collation').reverse())
+    raw = raw.slice(0, item.range.start - column.range.start) + raw.slice(item.range.end - column.range.start);
+  const end = column.type.range.end - column.range.start;
+  return (raw.slice(0, end) + ' CHARACTER SET ' + pair.charset + ' COLLATE ' + pair.collation + raw.slice(end)).trim();
+}
 
 /** 运行中的自增计数不作为结构选项；其它原始值和专用 DDL 边界继续保留。 */
 export function schemaTableOptionsSignature(tail: string, context: TableDefinitionContext): { signature: string; unsupported: boolean } {

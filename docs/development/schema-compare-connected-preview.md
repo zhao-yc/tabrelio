@@ -179,6 +179,14 @@ MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖同名复合�
 
 macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了只同步字段时保留目标旧备注、备注与字段同批提交、中文引号和反斜杠及换行的精确回读，以及清空备注后保留目标数据和原行格式。用例见 `mysql-transfer-structure-sync-native.spec.ts`。Windows、安装包及其它版本未纳入本轮实测。
 
+## 同步表默认字符集与排序规则
+
+在「表选项」勾选 `DEFAULT CHARACTER SET`，可将来源的默认字符集与排序规则同步到目标。预览列出完整配对，执行前会核对 `SHOW CREATE TABLE`、目标当前目录及目标支持的排序规则。该选项影响以后未显式指定编码的新字段，已有字段继续使用各自实际的编码。
+
+可单独同步，也可与表备注、受支持的新增或修改字段一起提交。只变更表级设置时使用 `ALGORITHM=INPLACE, LOCK=NONE`。同批新增或重述字段时，SQL 显式写出该字段的实际字符集及排序规则。提交后回读表默认编码、所选对象和未选字段定义。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+
+macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了字符集切换、同字符集下切换排序规则、预览后目标变化时拒绝执行，以及字段、备注与默认编码同条提交。独立连接核对原文本和二进制字节、原列编码、未选表选项及后续新增字段继承情况。用例见 `schema-compare-default-encoding-native.spec.ts`。Windows 和安装包尚待验收。
+
 ## 同步表级 CHECK
 
 「检查约束」类别按准确名称列出表级 CHECK 的表达式和生效状态差异。可选中新增、重建或移除，也可与受支持的字段、索引等差异合并为同一条 ALTER。MySQL 可单独同步生效状态。列内检查和无法准确定位的约束保留原定义供查看。
