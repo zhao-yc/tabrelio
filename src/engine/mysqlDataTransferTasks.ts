@@ -223,9 +223,18 @@ export class MysqlDataTransferTasks {
           });
           protectedCommand = false;
           receipt.structure = 'created';
+          if (rows.warningStatus !== 0) {
+            // MySQL 对原有精度/小数位、UNSIGNED 和 ZEROFILL 报 1681。先确认终包和完整诊断，再原样回读定义。
+            const count = rows.warningStatus;
+            if (table.dialect !== 'mysql' || !Number.isSafeInteger(count) || count < 1 || count > table.legacyFloatingWarnings)
+              throw Error('目标创建表返回未识别的警告');
+            const warnings = (await structureTaskQuery<{ Level: string; Code: number }[]>(context, 'SHOW WARNINGS LIMIT ' + (count + 1))).rows;
+            if (warnings.length !== count || warnings.some(warning => warning.Level !== 'Warning' || warning.Code !== 1681))
+              throw Error('目标创建表返回未识别的警告');
+          }
           const actual = await readTransferTable(context, target, table.name);
-          if (rows.warningStatus !== 0 || !matchesTransferDefinition(table, actual, deferred) || actual.mode !== table.mode)
-            throw Error('目标返回警告或建表回读与来源不一致');
+          if (!matchesTransferDefinition(table, actual, deferred) || actual.mode !== table.mode)
+            throw Error('目标建表回读与来源不一致');
           if (deferred) cycleTables.set(table.name, { table, id: await readTransferTableId(context, target, table.name), pending: deferred });
         }
         for (const [index, table] of creations.entries()) {

@@ -25,7 +25,7 @@ export interface TransferTable {
   columns: { name: string; typeName: string; binary: boolean; expression: string; typeSignature: string; allowsOmission: boolean }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[];
   mode: string; version: string; dialect: 'mysql' | 'mariadb'; identity: string; definitionKey: string;
-  serverIdentity: string; context: TableDefinitionContext; safeDefaults: boolean;
+  serverIdentity: string; context: TableDefinitionContext; safeDefaults: boolean; legacyFloatingWarnings: number;
 }
 export type TransferRowTable = Pick<TransferTable, 'name' | 'columns' | 'dialect'>;
 export type TransferValues = (string | null)[];
@@ -34,9 +34,11 @@ export interface TransferContext extends StructureTaskContext { stopRead(): Prom
 type Row = Record<string, unknown>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const word = (token: { kind: string; value: string } | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';
-const supportedType = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|CHAR|VARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|ENUM|SET|JSON)\b/i;
+const supportedType = /^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|CHAR|VARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|DATE|TIME|DATETIME|TIMESTAMP|YEAR|BIT|ENUM|SET|JSON)\b/i;
 const binaryType = /^(?:BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b/i;
-const query = <T>(context: StructureTaskContext, sql: string, values: (string | Buffer | null)[] = []) =>
+const floatingType = (type: string) => type === 'FLOAT' || type === 'DOUBLE';
+const floatingBytes = 8;
+const query = <T>(context: StructureTaskContext, sql: string, values: (string | number | Buffer | null)[] = []) =>
   completionQuery<T>(context.managed, context, sql, values);
 
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
@@ -86,10 +88,13 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     if (key !== 'AUTO_INCREMENT') options.push(doc.tail.raw.slice(start, value.end));
   }
   if (!engine) throw Error('数据传输仅支持普通 InnoDB 表');
+  let legacyFloatingWarnings = 0;
   const columns = doc.columns.map(column => {
     const binary = binaryType.test(column.type.raw), field = identifier(column.name);
     const tokens = tableDefinitionTokens(column.type.raw, read.context);
     const typeName = jsonAliases.has(column.name) ? 'JSON' : word(tokens[0]);
+    if (floatingType(typeName)) legacyFloatingWarnings += tokens.filter(token =>
+      token.kind === 'symbol' && token.value === ',' || ['UNSIGNED', 'ZEROFILL'].includes(word(token))).length;
     const value = transferNumericValue(field, typeName);
     const encoding = encodings.get(column.name);
     if (!encoding) throw Error('表 ' + name + ' 缺少字段编码目录');
@@ -98,7 +103,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     return { name: column.name, typeName, binary, typeSignature,
       allowsOmission: column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
-      expression: 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
+      expression: floatingType(typeName) ? field : 'HEX(' + (binary ? value : 'CAST(' + value + ' AS CHAR CHARACTER SET utf8mb4)') + ')' };
   });
   // SHOW CREATE 可能在目标展开可推导的 CHARACTER SET；用目录中的实际编码判断语义，
   // 其余属性与约束继续使用定义词法，不把隐式编码差异当作可忽略。
@@ -118,7 +123,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     mode: read.normalizedMode, version: read.serverVersion, dialect: read.context.dialect, identity: read.identity,
     serverIdentity: read.namespace?.serverIdentity ?? '', context: read.context,
     safeDefaults: doc.columns.every(column => column.default.kind !== 'expression' || !!readControlledTimestampDefault(column.default.sql)),
-    definitionKey: digest([canonical, options, read.encodings, read.tableEncoding, read.nullability]) };
+    legacyFloatingWarnings, definitionKey: digest([canonical, options, read.encodings, read.tableEncoding, read.nullability]) };
 }
 
 function transferReference(key: Pick<TransferForeignKey, 'parent' | 'beforeReference' | 'afterReference'>): string {
@@ -278,8 +283,11 @@ function transferJsonExpression(field: string, expression: string, dialect: Tran
 export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable,
   remaining: { rows: number; bytes: number }, digestKey: Buffer,
   options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update' } = {}): Promise<TransferRows> {
-  const from = qualified(endpoint.database, table.name), expressions = table.columns.map(column => column.expression);
-  const length = expressions.map(expression => 'COALESCE(OCTET_LENGTH(' + expression + '), 0) + 8').join(' + ');
+  const from = qualified(endpoint.database, table.name);
+  const floating = table.columns.map(column => floatingType(column.typeName));
+  const length = table.columns.map(({ expression }, i) => floating[i]
+    ? 'IF(' + expression + ' IS NULL, 0, ' + floatingBytes * 2 + ') + 8'
+    : 'COALESCE(OCTET_LENGTH(' + expression + '), 0) + 8').join(' + ');
   // 现有表写入以锁定当前读保护目标原值以及键范围；源端仍使用只读事务快照。
   const lock = options.lock === 'update' ? ' FOR UPDATE' : options.lock === 'share' ? table.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE' : '';
   const [size] = (await structureTaskQuery<Row[]>(context, 'SELECT COUNT(*) AS records, COALESCE(SUM(' + length + '),0) AS bytes, ' +
@@ -288,24 +296,32 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
   if (![records, bytes, largest].every(value => Number.isSafeInteger(value) && value >= 0) ||
       records > remaining.rows || bytes > remaining.bytes || largest > limits.rowBytes)
     throw Error('所选表超过本次数据传输的行数或字节上限');
-  const sql = 'SELECT ' + expressions.map((expression, index) => {
-    const column = table.columns[index];
+  const sql = 'SELECT ' + table.columns.map((column, index) => {
+    const { expression } = column;
     const value = column.typeName === 'JSON' ? transferJsonExpression(from + '.' + identifier(column.name), expression, table.dialect) : expression;
     return value + ' AS v' + index;
   }).join(', ') +
     ' FROM ' + from + ' LIMIT ' + (records + 1) + lock;
   let count = 0, actualBytes = 0, sum = 0n, started = false, ended = false;
-  await consumeQueryFrames(context.managed, sql, 'text', {
+  await consumeQueryFrames(context.managed, sql, floating.includes(true) ? 'binary' : 'text', {
     statementOrdinal: 1, ordinals: { results: 0, rows: 0 }, checkCancelled: context.checkCancelled,
     commandStarted: context.commandStarted, stop: context.stopRead,
     async consume(frame) {
       if (frame.resultOrdinal !== 1 || ended) throw Error('数据传输收到多余的结果集');
       if (frame.kind === 'rows-start' && !started) {
-        if (frame.columns.length !== expressions.length || frame.columns.some((column, i) => column.name !== 'v' + i))
+        if (frame.columns.length !== table.columns.length || frame.columns.some((column, i) =>
+          column.name !== 'v' + i || floating[i] && column.type !== table.columns[i].typeName))
           throw Error('数据传输的字段目录已变化');
         started = true;
       } else if (frame.kind === 'row' && started) {
         const values = frame.values.map((value, index) => {
+          if (value !== null && floating[index]) {
+            if (typeof value !== 'number' || !Number.isFinite(value)) throw Error('服务器返回无法精确保留的浮点数');
+            // FLOAT 的二进制值可精确扩展到 DOUBLE。用固定字节编码，避免 JSON 把负零改成正零。
+            const bits = Buffer.alloc(floatingBytes);
+            bits.writeDoubleBE(value);
+            return bits.toString('hex').toUpperCase();
+          }
           if (value === '!JSON' && table.columns[index]?.typeName === 'JSON')
             throw Error('字段「' + table.columns[index].name + (table.dialect === 'mysql'
               ? '」含无法通过文本保真的 MySQL JSON 原生值' : '」含无效 JSON'));
@@ -338,17 +354,27 @@ export function transferInsertSql(target: MysqlDataTransferEndpoint, table: Tran
   return head + Array<string>(rows).fill(group).join(', ');
 }
 
+/** 加密暂存的浮点字节恢复为原数值，再按驱动 DOUBLE 参数绑定。 */
+function transferParameter(column: TransferRowTable['columns'][number], raw: string | null): string | number | null {
+  if (raw === null || column.binary) return raw;
+  const bytes = Buffer.from(raw, 'hex');
+  if (!floatingType(column.typeName)) return bytes.toString('utf8');
+  if (bytes.length !== floatingBytes) throw Error('数据传输暂存的浮点字节长度无效');
+  const value = bytes.readDoubleBE();
+  if (!Number.isFinite(value)) throw Error('数据传输暂存的浮点值无效');
+  return value;
+}
+
 /** 参数传输不拼接记录值，按包限制分批；有警告或写入行数不符时由调用方回滚。 */
 export async function writeTransferRows(context: StructureTaskContext, target: MysqlDataTransferEndpoint, table: TransferRowTable, values: TransferValues[]) {
   let index = 0;
   while (index < values.length) {
-    const params: (string | null)[] = [];
+    const params: (string | number | null)[] = [];
     let chunks = 0, bytes = 0;
     while (index < values.length && chunks < 100 && bytes < 512 * 1024) {
       for (let i = 0; i < table.columns.length; i++) {
-        const raw = values[index][i];
-        const value = raw === null || table.columns[i].binary ? raw : Buffer.from(raw, 'hex').toString('utf8');
-        bytes += (value === null ? 0 : Buffer.byteLength(value)) + 8;
+        const value = transferParameter(table.columns[i], values[index][i]);
+        bytes += (value === null ? 0 : typeof value === 'number' ? floatingBytes : Buffer.byteLength(value)) + 8;
         params.push(value);
       }
       index++; chunks++;
