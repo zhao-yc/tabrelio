@@ -215,6 +215,34 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(sql).toBe("ALTER TABLE `db`.`target` MODIFY COLUMN `optional` int DEFAULT NULL,\n  MODIFY COLUMN `required` int NOT NULL DEFAULT 17 COMMENT '新注释',\n  ALGORITHM=COPY,\n  LOCK=SHARED;");
     expect(result.sql).toContain(sql);
   });
+  it('跨系列同步可空性和相关二级索引，保留目标列宽及未选备注', () => {
+    const source = snapshot("`optional` int DEFAULT NULL COMMENT '保留', `required` int NOT NULL DEFAULT 17 COMMENT '新注释', KEY `ix` (`required`)", 'source');
+    const target = snapshot("`optional` int(5) NOT NULL COMMENT '保留', `required` int(9) DEFAULT NULL COMMENT '旧注释'", 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    expect(preview(source, target, ['ix']).blocked[0].reasons.join('')).toContain('已核对的目标字段');
+    const plan = preview(source, target);
+    expect(plan.statements.map(statement => statement.nullability)).toEqual(['nullable', 'required', undefined]);
+    expect(plan.sql).toContain('MODIFY COLUMN `optional` int(5) NULL');
+    expect(plan.statements[0].sql).toContain("COMMENT '保留'");
+    expect(plan.sql).toContain("MODIFY COLUMN `required` int(9) NOT NULL DEFAULT 17 COMMENT '新注释'");
+    expect(plan.sql).toContain('ADD KEY `ix` (`required`),\n  ALGORITHM=COPY,\n  LOCK=SHARED;');
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: plan.expiresAt };
+    expect(schemaSynchronizationSql(target, report, plan)).toContain('LOCK=SHARED;');
+  });
+  it('跨系列可空性同步保护目标现有主键和外键 SET NULL 动作', () => {
+    const source = snapshot('`id` int DEFAULT NULL, `ref` int NOT NULL', 'source');
+    const target = snapshot('`id` int(11) NOT NULL, `ref` int(11) DEFAULT NULL, PRIMARY KEY (`id`), ' +
+      'CONSTRAINT `fk_ref` FOREIGN KEY (`ref`) REFERENCES `parents` (`id`) ON DELETE SET NULL', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    const plan = preview(source, target, ['id', 'ref']);
+    expect(plan.statements).toEqual([]);
+    expect(plan.blocked.map(row => row.reasons.join(''))).toEqual([
+      expect.stringContaining('目标字段仍属于主键'), expect.stringContaining('目标外键「fk_ref」使用 SET NULL'),
+    ]);
+  });
   it('目标主键仍存在时不能把键字段变为可空', () => {
     const result = preview(snapshot('`id` int DEFAULT NULL'), snapshot('`id` int NOT NULL, PRIMARY KEY (`id`)'), ['id']);
     expect(result.statements).toEqual([]);

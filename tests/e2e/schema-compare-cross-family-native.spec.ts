@@ -8,7 +8,7 @@ import { navigationMenuItem } from './navigation-menu';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_TRANSFER_CROSS_FAMILY !== '1', '需要 MySQL 和 MariaDB 的独占回环实例');
 
-test('跨系列同步缺列、索引和字段属性，核对原数据及新记录默认值', async ({}, info) => {
+test('跨系列同步字段、索引和可空性，核对原数据及约束', async ({}, info) => {
   test.setTimeout(90000);
   const user = process.env.DBARK_TRANSFER_DATABASE ?? '', dest = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -35,7 +35,9 @@ test('跨系列同步缺列、索引和字段属性，核对原数据及新记�
       const existing = 'code ' + (mariaTarget ? 'INT(4)' : 'INT') + ' NOT NULL COMMENT ?, ' +
         'threshold DECIMAL(24,4) NOT NULL DEFAULT ' + (isSource ? '9007199254740993.1250' : '1.2500') + ' COMMENT ?, ' +
         'marker VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT ?, ' +
-        'required_code INT NOT NULL' + (isSource ? '' : ' DEFAULT 17') + ', ';
+        'required_code INT NOT NULL' + (isSource ? '' : ' DEFAULT 17') + ', ' +
+        'kept_required INT ' + (isSource ? 'NOT NULL DEFAULT 31' : 'DEFAULT NULL') + ', ' +
+        'kept_optional INT ' + (isSource ? 'DEFAULT NULL' : 'NOT NULL DEFAULT 19') + ', ';
       const fields = existing + (isSource ? 'label VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ?, ' +
         'metric DECIMAL(24,4) DEFAULT 9007199254740993.2500, payload JSON, ' +
         'KEY ix_label (label(8)) COMMENT ?, UNIQUE KEY uq_code (code)' : 'keep_bytes VARBINARY(4) NOT NULL');
@@ -45,7 +47,11 @@ test('跨系列同步缺列、索引和字段属性，核对原数据及新记�
     };
     await setup(source, 'source');
     await setup(target, 'target');
-    await target.query("INSERT INTO portable_catalogue (id,code,keep_bytes) VALUES (1,42,X'00FF'),(2,42,X'BEEF')");
+    await target.query("INSERT INTO portable_catalogue (id,code,kept_required,keep_bytes) VALUES (1,42,7,X'00FF'),(2,42,8,X'BEEF')");
+    await source.query('CREATE TABLE portable_child (id INT PRIMARY KEY, related_id INT NOT NULL) ENGINE=InnoDB');
+    await target.query('CREATE TABLE portable_parent (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('CREATE TABLE portable_child (id INT PRIMARY KEY, related_id INT DEFAULT NULL, ' +
+      'CONSTRAINT fk_portable_related FOREIGN KEY (related_id) REFERENCES portable_parent (id) ON DELETE SET NULL) ENGINE=InnoDB');
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
       id: '', dialect: dialects[index], name: '结构比较 ' + dialects[index], group: '', color: '#123456',
       host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
@@ -90,7 +96,7 @@ test('跨系列同步缺列、索引和字段属性，核对原数据及新记�
 
     const selectAdditions = async () => {
       await compare.click();
-      for (const name of ['code', 'threshold', 'marker', 'required_code']) await choice('columns', name).check();
+      for (const name of ['code', 'threshold', 'marker', 'required_code', 'kept_required', 'kept_optional']) await choice('columns', name).check();
       await choice('columns', 'label').check();
       await choice('columns', 'metric').check();
       await choice('indexes', 'ix_label').check();
@@ -104,6 +110,8 @@ test('跨系列同步缺列、索引和字段属性，核对原数据及新记�
     expect(sql).toContain('ADD KEY `ix_label` (`label`(8))');
     expect(sql).toContain('ALTER COLUMN `marker` SET DEFAULT NULL');
     expect(sql).toContain('ALTER COLUMN `required_code` DROP DEFAULT');
+    expect(sql).toMatch(/MODIFY COLUMN `kept_required` int(?:\(11\))? NOT NULL DEFAULT 31/i);
+    expect(sql).toMatch(/MODIFY COLUMN `kept_optional` int(?:\(11\))? NULL DEFAULT NULL/i);
     await target.query("ALTER TABLE portable_catalogue COMMENT='预览后更新'");
     await apply.click();
     await expect(comparison.getByRole('alert')).toContainText('已变化');
@@ -111,19 +119,29 @@ test('跨系列同步缺列、索引和字段属性，核对原数据及新记�
     expect((await target.query('SHOW CREATE TABLE portable_catalogue'))[0]).not.toEqual(before);
 
     expect(await selectAdditions()).toEqual(sql);
+    const beforeNullCheck = (await target.query('SHOW CREATE TABLE portable_catalogue'))[0];
+    await target.query('UPDATE portable_catalogue SET kept_required=NULL WHERE id=2');
     await apply.click();
-    await expect(comparison.getByText(text.syncSuccess(8), { exact: true })).toBeVisible();
+    await expect(comparison.getByRole('alert')).toContainText('目标字段「kept_required」存在 NULL');
+    expect((await target.query('SHOW CREATE TABLE portable_catalogue'))[0]).toEqual(beforeNullCheck);
+    expect((await target.query('SELECT kept_required AS value FROM portable_catalogue WHERE id=2'))[0]).toEqual([{ value: null }]);
+    await target.query('UPDATE portable_catalogue SET kept_required=8 WHERE id=2');
+
+    expect(await selectAdditions()).toEqual(sql);
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(10), { exact: true })).toBeVisible();
     expect(await tableInfo()).toEqual([{ collation: 'latin1_bin', comment: '新版\\备注' }]);
     expect((await target.query('SELECT id,label,CAST(metric AS CHAR) AS metric,code,HEX(keep_bytes) AS hex, ' +
-      'CAST(threshold AS CHAR) AS threshold,marker,required_code FROM portable_catalogue ORDER BY id'))[0]).toEqual([
-      { id: 1, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: '00FF', threshold: '1.2500', marker: '保留过往\\记录', required_code: 17 },
-      { id: 2, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: 'BEEF', threshold: '1.2500', marker: '保留过往\\记录', required_code: 17 },
+      'CAST(threshold AS CHAR) AS threshold,marker,required_code,kept_required,kept_optional FROM portable_catalogue ORDER BY id'))[0]).toEqual([
+      { id: 1, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: '00FF', threshold: '1.2500', marker: '保留过往\\记录', required_code: 17, kept_required: 7, kept_optional: 19 },
+      { id: 2, label: '仓库\\甲', metric: '9007199254740993.2500', code: 42, hex: 'BEEF', threshold: '1.2500', marker: '保留过往\\记录', required_code: 17, kept_required: 8, kept_optional: 19 },
     ]);
     await expect(target.query("INSERT INTO portable_catalogue (id,code,keep_bytes) VALUES (3,1,X'01')"))
       .rejects.toMatchObject({ code: 'ER_NO_DEFAULT_FOR_FIELD' });
     await target.query("INSERT INTO portable_catalogue (id,code,required_code,keep_bytes) VALUES (3,1,8,X'01')");
-    expect((await target.query('SELECT CAST(threshold AS CHAR) AS threshold,marker FROM portable_catalogue WHERE id=3'))[0])
-      .toEqual([{ threshold: '9007199254740993.1250', marker: null }]);
+    expect((await target.query('SELECT CAST(threshold AS CHAR) AS threshold,marker,kept_required,kept_optional FROM portable_catalogue WHERE id=3'))[0])
+      .toEqual([{ threshold: '9007199254740993.1250', marker: null, kept_required: 31, kept_optional: null }]);
+    await expect(target.query('UPDATE portable_catalogue SET kept_required=NULL WHERE id=3')).rejects.toMatchObject({ code: 'ER_BAD_NULL_ERROR' });
     expect((await target.query('SELECT COLUMN_TYPE AS type, COLUMN_COMMENT AS comment FROM information_schema.COLUMNS ' +
       "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue' AND COLUMN_NAME IN ('code','threshold') ORDER BY ORDINAL_POSITION"))[0])
       .toEqual([{ type: dialects[1] === 'mariadb' ? 'int(4)' : 'int', comment: '业务\\键' },
@@ -131,6 +149,13 @@ test('跨系列同步缺列、索引和字段属性，核对原数据及新记�
     expect((await target.query("SELECT INDEX_NAME AS name,SUB_PART AS prefix,INDEX_COMMENT AS comment FROM information_schema.STATISTICS " +
       "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue' ORDER BY INDEX_NAME"))[0])
       .toEqual([{ name: 'ix_label', prefix: 8, comment: '标签\\索引' }, { name: 'PRIMARY', prefix: null, comment: '' }]);
+
+    for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_child');
+    await compare.click();
+    await choice('columns', 'related_id').check();
+    await comparison.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(comparison.getByText(/目标外键「fk_portable_related」使用 SET NULL/)).toBeVisible();
+    await expect(apply).toHaveCount(0);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

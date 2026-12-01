@@ -108,6 +108,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const originalOrder = targetDoc.columns.map(column => column.name), columnOrder = originalOrder.filter(name => !droppingColumns.has(name));
   const availableColumns = new Set([...columnOrder, ...selectedColumns]);
   const targetDefinitions = new Set<string>();
+  const compatibleColumns = new Map<string, NonNullable<ReturnType<typeof crossFamilySchemaColumn>>>();
   const portableColumns = new Set<string>();
   if (crossFamily) {
     const sourceEncodings = new Map(source.encodings.map(item => [item.name, item]));
@@ -117,9 +118,12 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       if (!current) continue;
       const left = crossFamilySchemaColumn(column, source, sourceEncodings.get(column.name));
       const right = crossFamilySchemaColumn(current, target, targetEncodings.get(column.name));
-      // 现有字段的值域、编码和可空性共同决定索引行为。默认值及备注可以不同。
-      if (left && right && JSON.stringify([left.properties.type, left.properties.nullable, left.properties.charset, left.properties.collation]) ===
-          JSON.stringify([right.properties.type, right.properties.nullable, right.properties.charset, right.properties.collation])) portableColumns.add(column.name);
+      if (left && right && JSON.stringify([left.properties.type, left.properties.charset, left.properties.collation]) ===
+          JSON.stringify([right.properties.type, right.properties.charset, right.properties.collation])) {
+        compatibleColumns.set(column.name, left);
+        // 索引使用目标当前定义，或使用本批先行核准的可空性变更。
+        if (left.properties.nullable === right.properties.nullable) portableColumns.add(column.name);
+      }
     }
   }
   /** 顺序固定为删除旧外键、字段、索引、增加外键，避免依赖未就绪。 */
@@ -128,7 +132,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   for (const row of selected) {
     const reasons = [...global, ...row.reasons, ...(namespaceConflicts.get(comparisonRowKey(row)) ?? [])];
     const columnMetadata = crossFamily && row.category === 'columns' && row.status === 'changed' &&
-      row.changedProperties.length > 0 && row.changedProperties.every(property => property === 'default' || property === 'comment');
+      row.changedProperties.length > 0 && row.changedProperties.every(property => ['default', 'comment', 'nullable'].includes(property));
     let clause: string | undefined, destructive = false, movesColumn = false;
     let capacityChange: ReturnType<typeof schemaColumnCapacityChange>;
     let nullability: SchemaComparePreview['statements'][number]['nullability'];
@@ -140,16 +144,30 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let convertsCharset = false;
     if (crossFamily && !(columnMetadata || row.status === 'added' && (row.category === 'columns' || row.category === 'indexes') ||
         row.category === 'tableOptions' && row.name === 'COMMENT'))
-      reasons.push('跨系列支持补建兼容字段和二级索引，以及同步字段默认值、字段备注和表备注');
+      reasons.push('跨系列支持补建兼容字段和二级索引，以及同步字段可空性、默认值、字段备注和表备注');
     if (columnMetadata) {
-      const column = sourceDoc.columnsByName.get(row.name);
       const current = targetDoc.columnsByName.get(row.name);
-      const portable = column && crossFamilySchemaColumn(column, source);
-      if (!current || !portable || portable.properties.autoIncrement || !portableColumns.has(row.name))
-        reasons.push('跨系列同步字段默认值和备注需要类型、可空性及编码相容的普通字段');
+      const portable = compatibleColumns.get(row.name);
+      if (!current || !portable || portable.properties.autoIncrement)
+        reasons.push('跨系列同步字段可空性、默认值和备注需要类型及编码相容的普通字段');
       else {
-        try { clause = crossFamilySchemaColumnMetadataSql(portable, current, targetDoc, row.changedProperties, target.normalizedMode); }
-        catch (error) { reasons.push(error instanceof Error ? error.message : '无法生成跨系列字段属性变更'); }
+        if (row.changedProperties.includes('nullable')) {
+          nullability = portable.properties.nullable ? 'nullable' : 'required';
+          if (nullability === 'nullable' && currentPrimary?.parts.some(part => part.columnName === row.name))
+            reasons.push('目标字段仍属于主键，不能改为允许 NULL');
+          if (nullability === 'required') {
+            if (!targetKeys.complete) reasons.push('无法核对目标出向外键的引用动作');
+            const conflict = targetKeys.foreignKeys.find(key => key.childColumnNames.includes(row.name) &&
+              (key.onDelete === 'SET NULL' || key.onUpdate === 'SET NULL'));
+            if (conflict) reasons.push('目标外键「' + conflict.name + '」使用 SET NULL，引用字段须允许 NULL');
+          }
+        }
+        if (!reasons.length) {
+          try {
+            clause = crossFamilySchemaColumnMetadataSql(portable, current, targetDoc, row.changedProperties, target.normalizedMode);
+            portableColumns.add(row.name);
+          } catch (error) { reasons.push(error instanceof Error ? error.message : '无法生成跨系列字段属性变更'); }
+        }
       }
     } else if (row.category === 'columns') {
       const column = sourceDoc.columnsByName.get(row.name);
@@ -379,7 +397,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     for (const row of selected) if (!withheld.has(comparisonRowKey(row))) blocked.push({ category: row.category, name: row.name, reasons: ['本批所选差异含冲突或不支持项，已一并阻止；未生成任何删除或新增 SQL，请处理映射后重新预览'] });
     statements.length = 0;
   }
-  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成新增字段、字段默认值与备注、二级索引和表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成新增字段、字段可空性、默认值与备注、二级索引和表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (statements.some(statement => statement.checkChange)) warnings.push('生效的 CHECK 由服务器核对存量数据，违反约束会拒绝整条 ALTER。MariaDB 执行会话须开启 check_constraint_checks。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) warnings.push('表注释执行前按目标字符编码和长度复核，完成后从目标目录精确回读。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding))

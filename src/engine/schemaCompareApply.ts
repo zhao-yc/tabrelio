@@ -187,10 +187,11 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   const table = qualified(target.target.database, target.target.table);
   const finalSql = schemaForeignKeyFinalSql('ALTER TABLE ' + table + ' ', preview.statements);
-  // COPY 添加主键时可能隐式处理 NULL。在同批收紧可空性的情况下锁定目标，保持预检至 ALTER 之间的数据一致。
-  const checksPrimaryNull = preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange !== 'drop') &&
+  // 跨系列收紧可空性和添加主键时，将存量 NULL 核对与 ALTER 放在同一目标写锁内。
+  const addsPrimaryKey = preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange !== 'drop');
+  const checksLockedNulls = (addsPrimaryKey || supportsCrossFamilySchemaComparison(source, target)) &&
     preview.statements.some(statement => statement.nullability === 'required');
-  const checksLockedValues = checksPrimaryNull || preview.statements.some(needsSchemaCapacityValueCheck);
+  const checksLockedValues = checksLockedNulls || preview.statements.some(needsSchemaCapacityValueCheck);
   if (!finalSql && !checksLockedValues && !preview.statements.some(statement =>
     isSchemaColumnDrop(statement) || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
@@ -341,13 +342,15 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const checkOtherDefinitions = !!finalSql || movedColumns || changesIndexes || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues ||
       preview.statements.some(isSchemaColumnDrop);
     if (crossFamily || checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
-      const selected = new Set(preview.statements.map(comparisonRowKey));
+      const selected = new Map(preview.statements.map(statement => [comparisonRowKey(statement), statement]));
       keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {
         // 扩容时所有已有索引保留。删列或移位时另外核对未选对象，字段仅允许因相邻列变化而顺移。
-        if (selected.has(comparisonRowKey(row))) {
+        const statement = selected.get(comparisonRowKey(row));
+        if (statement) {
           // 跨系列回读还要保留被修改字段的目标原类型，包括跨系列比较会归一化的整数显示宽度。
           return !crossFamily || row.category !== 'columns' || !row.source || row.status === 'same' ||
-            row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment');
+            row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment' ||
+              property === 'nullable' && !!statement.nullability);
         }
         if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
         return !(crossFamily || checkOtherDefinitions) || row.status === 'same' ||
