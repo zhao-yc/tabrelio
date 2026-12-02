@@ -1,24 +1,27 @@
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
+import { schemaCompareDefaultEncoding } from '../../src/shared/schemaCompare';
 import { schemaCompareZh as text } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
-test.skip(process.env.DBARK_TRANSFER_CROSS_FAMILY !== '1', '需要 MySQL 和 MariaDB 的独占回环实例');
+const crossFamily = process.env.DBARK_TRANSFER_CROSS_FAMILY === '1';
+const crossVersion = process.env.DBARK_TRANSFER_CROSS_VERSION === '1';
+test.skip(!crossFamily && !crossVersion, '需要跨系列或跨版本的两套独占回环实例');
 
-test('跨系列同步字段、索引和可空性，核对原数据及约束', async ({}, info) => {
+test('跨版本或跨系列同步字段、索引和约束，核对原数据', async ({}, info) => {
   test.setTimeout(90000);
   const user = process.env.DBARK_TRANSFER_DATABASE ?? '', dest = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
-  const dialect = process.env.DBARK_TRANSFER_SOURCE_DIALECT;
+  const dialect = crossFamily ? process.env.DBARK_TRANSFER_SOURCE_DIALECT : process.env.DBARK_TRANSFER_DIALECT;
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
-      dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(user) || dest !== user + '_copy' ||
+      crossFamily === crossVersion || dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(user) || dest !== user + '_copy' ||
       !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
     throw Error('本例只允许两套独占回环数据库');
-  const dialects = [dialect, dialect === 'mysql' ? 'mariadb' : 'mysql'] as const;
+  const dialects = [dialect, crossFamily ? dialect === 'mysql' ? 'mariadb' : 'mysql' : dialect] as const;
   const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user, database, password, charset: 'utf8mb4_bin' });
   const source = await connect(ports[0], user);
   let target: Awaited<ReturnType<typeof connect>> | undefined;
@@ -28,6 +31,7 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
       (await connection.query<(RowDataPacket & { version: string })[]>('SELECT VERSION() AS version'))[0][0].version));
     for (const [index, version] of versions.entries())
       expect(version).toMatch(dialects[index] === 'mysql' ? /^8\.(?:0|4)\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\..*MariaDB/);
+    if (crossVersion) expect(new Set(versions.map(version => version.replace(/^5\.5\.5-/, '').split('.').slice(0, 2).join('.'))).size).toBe(2);
     console.log('实库版本', versions.join(' → '));
     const setup = async (connection: typeof source, role: 'source' | 'target') => {
       const isSource = role === 'source';
@@ -81,8 +85,18 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
     await target.query('CREATE TABLE portable_order (id ' + idType + ' PRIMARY KEY AUTO_INCREMENT, label VARCHAR(16), qty ' + qtyType +
       ' DEFAULT 7, extra INT, payload VARBINARY(8), KEY ix_qty (qty, label)) ENGINE=InnoDB AUTO_INCREMENT=500');
     await target.query("INSERT INTO portable_order (id,label,qty,extra,payload) VALUES (0,'仓库🚢',2,99,X'00FF'),(5,NULL,NULL,NULL,X'')");
+    const nextCollation = dialect === 'mysql' ? 'utf8mb4_0900_ai_ci' : 'utf8mb4_unicode_ci';
+    if (crossVersion) {
+      for (const connection of [source, target]) await connection.query('CREATE TABLE portable_parent_key (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await source.query('CREATE TABLE portable_version (id INT PRIMARY KEY, parent_id INT, code VARCHAR(32), ' +
+        'KEY ix_parent (parent_id), CONSTRAINT fk_portable_version FOREIGN KEY (parent_id) REFERENCES portable_parent_key (id), ' +
+        'CONSTRAINT ck_portable_version CHECK (id >= 0)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=' + nextCollation);
+      await target.query('CREATE TABLE portable_version (id INT PRIMARY KEY, parent_id INT, code VARCHAR(32), ' +
+        'KEY ix_parent (parent_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin');
+      await target.query("INSERT INTO portable_version VALUES (7,3,'保留🚢  ')");
+    }
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
-      id: '', dialect: dialects[index], name: '结构比较 ' + dialects[index], group: '', color: '#123456',
+      id: '', dialect: dialects[index], name: '结构比较 ' + versions[index], group: '', color: '#123456',
       host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
     });
     const ids = await page.evaluate(async profiles => {
@@ -327,6 +341,36 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
       "AND TABLE_NAME='portable_order' AND INDEX_NAME='ix_qty' ORDER BY SEQ_IN_INDEX"))[0]).toEqual([{ name: 'qty' }, { name: 'label' }]);
     await target.query("INSERT INTO portable_order (label) VALUES ('新增')");
     expect((await target.query("SELECT id,qty,bonus FROM portable_order WHERE label='新增'"))[0]).toEqual([{ id: 500, qty: 17, bonus: 9 }]);
+
+    if (crossVersion) {
+      for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_version');
+      const prepareVersion = async () => {
+        await compare.click();
+        await choice('tableOptions', schemaCompareDefaultEncoding).check();
+        await choice('columns', 'code').check();
+        await choice('checks', 'ck_portable_version').check();
+        await choice('foreignKeys', 'fk_portable_version').check();
+        const sql = await preview('portable_version');
+        expect(sql).toContain('COLLATE = ' + nextCollation);
+        expect(sql).toContain('COLLATE ' + nextCollation);
+        expect(sql).toContain('REFERENCES `' + dest + '`.`portable_parent_key`');
+        expect(sql).toContain('ADD CONSTRAINT `ck_portable_version` CHECK');
+      };
+      await prepareVersion();
+      const original = (await target.query('SHOW CREATE TABLE portable_version'))[0];
+      await apply.click();
+      await expect(comparison.getByText('目标数据未通过外键检查，服务器已拒绝整条 ALTER。', { exact: true })).toBeVisible();
+      expect((await target.query('SHOW CREATE TABLE portable_version'))[0]).toEqual(original);
+      await target.query('INSERT INTO portable_parent_key VALUES (3)');
+      await prepareVersion();
+      await apply.click();
+      await expect(comparison.getByText(text.syncSuccess(4), { exact: true })).toBeVisible();
+      expect((await target.query('SELECT id,parent_id,code FROM portable_version'))[0]).toEqual([{ id: 7, parent_id: 3, code: '保留🚢  ' }]);
+      expect((await target.query("SELECT COLLATION_NAME AS collation FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() " +
+        "AND TABLE_NAME='portable_version' AND COLUMN_NAME='code'"))[0]).toEqual([{ collation: nextCollation }]);
+      await expect(target.query('INSERT INTO portable_version (id,parent_id) VALUES (8,4)')).rejects.toHaveProperty('errno', 1452);
+      await expect(target.query('INSERT INTO portable_version (id,parent_id) VALUES (-1,3)')).rejects.toHaveProperty('errno', dialect === 'mysql' ? 3819 : 4025);
+    }
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

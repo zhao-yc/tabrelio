@@ -5,7 +5,7 @@ import { sameTableEncodingPair, validateTableEncodingPair, type TableEncodingPai
 import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaGeneratedDependents } from './schemaCompareGenerated';
 import { planSchemaEncoding, schemaCollationChoices, schemaCollationsForCharset, schemaColumnWithExplicitEncoding, schemaNativeCollations } from './schemaCompareTableOptions';
-import { crossFamilySchemaColumn, isSchemaCollationText, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { portableSchemaColumn, isSchemaCollationText, usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { columnEncodingRoundTrip, textColumnByteLimit } from './tableColumnEncodingSql';
@@ -22,6 +22,7 @@ export function schemaColumnCollationChoices(source: SchemaComparisonSnapshot, t
   const leftDoc = structureDocumentOf(source), rightDoc = structureDocumentOf(target);
   const left = new Map(source.encodings.map(item => [item.name, item]));
   const right = new Map(target.encodings.map(item => [item.name, item]));
+  const crossFamily = source.context.dialect !== target.context.dialect;
   const targetsByCharset = new Map<string, string[]>();
   for (const pair of target.columnCollations) {
     const group = targetsByCharset.get(pair.charset);
@@ -36,7 +37,7 @@ export function schemaColumnCollationChoices(source: SchemaComparisonSnapshot, t
     const expected = { charset: next.charset, collation: next.collation };
     const current = { charset: before.charset, collation: before.collation };
     const candidates = targetsByCharset.get(expected.charset)?.filter(name => current.charset !== expected.charset || name !== current.collation);
-    return schemaCollationChoices(expected, candidates) ? [{ name: row.name, source: expected, current }] : [];
+    return schemaCollationChoices(expected, candidates, crossFamily) ? [{ name: row.name, source: expected, current }] : [];
   });
   return output.length ? { columns: output, targetsByCharset: Object.fromEntries([...new Set(output.map(item => item.source.charset))]
     .map(charset => [charset, targetsByCharset.get(charset)!])) } : undefined;
@@ -51,9 +52,11 @@ export function planSchemaColumnCollation(source: SchemaComparisonSnapshot, targ
     return validateTableEncodingPair({ charset: value.charset, collation: value.collation });
   };
   const before = pair(target, current.name), expected = pair(source, column.name);
-  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   const candidates = target.columnCollations && schemaCollationsForCharset(target.columnCollations, expected, before);
-  const next = planSchemaEncoding(expected, candidates, crossFamily, selected);
+  const next = planSchemaEncoding(expected, candidates, {
+    requireCatalog: portableDefinitions, crossFamily: source.context.dialect !== target.context.dialect,
+  }, selected);
   if (sameTableEncodingPair(before, next)) throw Error('字段排序规则没有实际差异');
   if ([column, current].some(item => !isSchemaCollationText(item) || item.default.kind === 'expression' ||
       item.default.kind === 'literal' && item.default.introducer !== undefined ||
@@ -63,10 +66,10 @@ export function planSchemaColumnCollation(source: SchemaComparisonSnapshot, targ
     throw Error('跨字符集同步需要普通文本列及文本默认值');
   schemaColumnWithExplicitEncoding(current, target);
   const sourceDefinition = schemaColumnWithExplicitEncoding(column, source);
-  if (!crossFamily) return { before, next, definition: sourceDefinition };
-  const portable = crossFamilySchemaColumn(column, source, undefined, true);
-  if (!portable || !crossFamilySchemaColumn(current, target, undefined, true))
-    throw Error('两端字段类型或默认值无法跨系列重建');
+  if (!portableDefinitions) return { before, next, definition: sourceDefinition };
+  const portable = portableSchemaColumn(column, source, undefined, true);
+  if (!portable || !portableSchemaColumn(current, target, undefined, true))
+    throw Error('无法按两端已核对的类型或默认值重建字段');
   if (column.default.kind === 'literal' && column.default.value === '' && target.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'))
     throw Error('目标 SQL 模式会把空字符串默认值解释为 NULL');
   return { before, next, definition: portable.definition(target.context.mode.noBackslashEscapes, next.collation) };

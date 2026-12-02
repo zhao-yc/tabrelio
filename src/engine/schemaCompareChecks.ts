@@ -7,7 +7,7 @@ import { assertTableCheckExpression, readTableCheckDefinition, tableCheckVersion
 import { readTableChecks } from './tableCheckRead';
 import { planTableCheckChange, tableCheckAddClause, tableCheckDropClause, tableCheckEnforcementClause } from './tableCheckPlan';
 import { portableTransferExpression } from './mysqlTransferPortableTable';
-import { supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { identifier, stringLiteral } from './sql';
 
@@ -19,7 +19,7 @@ function selectedCheck(read: TableCheckDefinitionRead, name: string) {
 }
 
 /** 保留运算结构，按目标会话重新编码字段名和字面量。只接受已有的跨系列表达式范围。 */
-export function crossFamilySchemaCheckExpression(expression: string, source: TableColumnDefinitionDocument,
+export function portableSchemaCheckExpression(expression: string, source: TableColumnDefinitionDocument,
   encodings: readonly StructureColumnEncoding[], target: TableDefinitionContext, targetMode = '') {
   assertTableCheckExpression(expression, source.context);
   if (!portableTransferExpression(expression, source.context)) throw Error('CHECK 表达式使用了无法跨系列核对的语法或函数');
@@ -107,11 +107,11 @@ export async function assertSchemaCheckPlans(context: StructureTaskContext, sour
   const sourceDoc = structureDocumentOf(source);
   const draft = readTableCheckDefinition(sourceDoc, source.serverVersion);
   const read = await readSchemaChecks(context, target);
-  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   for (const statement of statements) {
     const selected = selectedCheck(draft, statement.name);
-    const next = selected && crossFamily ? { ...selected,
-      expression: crossFamilySchemaCheckExpression(selected.expression, sourceDoc, source.encodings, target.context, target.normalizedMode).sql } : selected;
+    const next = selected && portableDefinitions ? { ...selected,
+      expression: portableSchemaCheckExpression(selected.expression, sourceDoc, source.encodings, target.context, target.normalizedMode).sql } : selected;
     const old = [...read.checks.values()].find(({ view, parsed }) => view.name === statement.name && parsed.location === 'table')?.view;
     const op = statement.checkChange;
     let change: TableCheckChange;

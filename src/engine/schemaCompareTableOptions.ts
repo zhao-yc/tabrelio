@@ -19,17 +19,18 @@ export function schemaCollationsForCharset(candidates: readonly TableEncodingPai
 }
 
 /** 同名的 0900 跨系列不能视为等价，要求明确确认目标原生排序规则。 */
-export function schemaCollationChoices(source: TableEncodingPair, candidates: string[] | undefined) {
-  return candidates?.length && (isMysql0900Collation(source.collation) || !candidates.includes(source.collation)) ?
+export function schemaCollationChoices(source: TableEncodingPair, candidates: string[] | undefined, crossFamily: boolean) {
+  return candidates?.length && (crossFamily && isMysql0900Collation(source.collation) || !candidates.includes(source.collation)) ?
     { source, targets: candidates } : undefined;
 }
 
 /** 只接受快照目录证明的原生候选。选择替代项时始终保持源字符集。 */
-export function planSchemaEncoding(source: TableEncodingPair, candidates: string[] | undefined, crossFamily: boolean, selected?: string): TableEncodingPair {
-  const choices = crossFamily ? schemaCollationChoices(source, candidates) : undefined;
+export function planSchemaEncoding(source: TableEncodingPair, candidates: string[] | undefined,
+  { requireCatalog, crossFamily }: { requireCatalog: boolean; crossFamily: boolean }, selected?: string): TableEncodingPair {
+  const choices = requireCatalog ? schemaCollationChoices(source, candidates, crossFamily) : undefined;
   if (choices && (!selected || !choices.targets.includes(selected))) throw Error('请选择目标服务器同字符集下的已核对排序规则');
   if (!choices && selected) throw Error('当前比较没有可选的排序规则替代项，请重新比较');
-  if (crossFamily && !candidates?.includes(selected ?? source.collation)) throw Error('目标目录未确认源字符集及可用排序规则');
+  if (requireCatalog && !candidates?.includes(selected ?? source.collation)) throw Error('目标目录未确认源字符集及可用排序规则');
   return { charset: source.charset, collation: selected ?? source.collation };
 }
 

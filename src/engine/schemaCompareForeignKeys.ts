@@ -4,7 +4,7 @@ import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type Sche
 import { identifier, qualified } from './sql';
 import { structureDocumentOf, type StructureTaskContext } from './structureDefinition';
 import { readTableForeignKeyDefinition, type ParsedForeignKey } from './tableForeignKeyDefinition';
-import { supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 
 type Statement = SchemaComparePreview['statements'][number];
 export const addsSchemaForeignKey = (statement: Statement): boolean =>
@@ -28,10 +28,10 @@ export function schemaForeignKeyFinalSql(prefix: string, statements: readonly St
 export const readSchemaCompareForeignKeys = (snapshot: SchemaComparisonSnapshot) =>
   readTableForeignKeyDefinition(structureDocumentOf(snapshot), snapshot.target.database, snapshot.serverVersion);
 
-/** 跨系列比较只替换已明确配对的根库和自引用。不得将其它父表误配到目标子表自身。 */
+/** 跨版本或跨系列比较只替换已明确配对的根库和自引用。不得将其它父表误配到目标子表自身。 */
 export function schemaForeignKeyParentForTarget(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
   parent: ParsedForeignKey['parentTarget']): ParsedForeignKey['parentTarget'] {
-  if (!parent || !supportsCrossFamilySchemaComparison(source, target)) return parent;
+  if (!parent || !usesPortableSchemaDefinitions(source, target)) return parent;
   const equal = (snapshot: SchemaComparisonSnapshot, left: string, right: string) => left === right ||
     !!snapshot.namespace?.identifierCase && left.toLowerCase() === right.toLowerCase();
   const inSource = equal(source, parent.database, source.target.database);
@@ -42,9 +42,9 @@ export function schemaForeignKeyParentForTarget(source: SchemaComparisonSnapshot
 }
 
 /** InnoDB 中隐含或显式的 NO ACTION 与 RESTRICT 都立即拒绝违反引用的操作。 */
-export const crossFamilyForeignKeyAction = (action: ParsedForeignKey['onDelete']) => action === 'NO ACTION' ? 'RESTRICT' : action;
+export const portableForeignKeyAction = (action: ParsedForeignKey['onDelete']) => action === 'NO ACTION' ? 'RESTRICT' : action;
 
-export function crossFamilyForeignKeyParentKey(snapshot: SchemaComparisonSnapshot, parent: ParsedForeignKey['parentTarget']) {
+export function portableForeignKeyParentKey(snapshot: SchemaComparisonSnapshot, parent: ParsedForeignKey['parentTarget']) {
   return parent && snapshot.namespace?.identifierCase ? { database: parent.database.toLowerCase(), table: parent.table.toLowerCase() } : parent;
 }
 
@@ -63,24 +63,24 @@ export function schemaForeignKeyLockTables(source: SchemaComparisonSnapshot, tar
   return [child + ' WRITE', ...[...parents].sort().map(parent => parent + ' READ')].join(', ');
 }
 
-const semantics = (key: ParsedForeignKey, target: SchemaComparisonSnapshot, crossFamily: boolean) =>
-  JSON.stringify([key.childColumnNames, crossFamily ? crossFamilyForeignKeyParentKey(target, key.parentTarget) : key.parentTarget, key.parentColumnNames,
-    crossFamily ? crossFamilyForeignKeyAction(key.onDelete) : key.onDelete,
-    crossFamily ? crossFamilyForeignKeyAction(key.onUpdate) : key.onUpdate]);
+const semantics = (key: ParsedForeignKey, target: SchemaComparisonSnapshot, portableDefinitions: boolean) =>
+  JSON.stringify([key.childColumnNames, portableDefinitions ? portableForeignKeyParentKey(target, key.parentTarget) : key.parentTarget, key.parentColumnNames,
+    portableDefinitions ? portableForeignKeyAction(key.onDelete) : key.onDelete,
+    portableDefinitions ? portableForeignKeyAction(key.onUpdate) : key.onUpdate]);
 
 /** 原名已释放、临时名的真实引用和动作全部一致后，才可发送第二条 ALTER。 */
 export async function assertSchemaForeignKeySwaps(context: StructureTaskContext, source: SchemaComparisonSnapshot,
   target: SchemaComparisonSnapshot, statements: readonly Statement[]): Promise<void> {
   const actual = await readSchemaComparisonTarget(context, target.target);
   const current = readSchemaCompareForeignKeys(actual), expected = readSchemaCompareForeignKeys(source);
-  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   const swaps = statements.filter(statement => statement.foreignKeyReplacement);
   if (actual.identity !== target.identity || !current.complete || !expected.complete || swaps.some(statement => {
     const before = expected.foreignKeys.find(key => key.name === statement.name);
     const after = current.foreignKeys.find(key => key.name === statement.foreignKeyReplacement!.temporaryName);
     const parentTarget = before && schemaForeignKeyParentForTarget(source, target, before.parentTarget);
     return !before || !after || !parentTarget || before.opaqueReasons.length || after.opaqueReasons.length ||
-      semantics({ ...before, parentTarget }, target, crossFamily) !== semantics(after, target, crossFamily);
+      semantics({ ...before, parentTarget }, target, portableDefinitions) !== semantics(after, target, portableDefinitions);
   })) throw Error('临时外键定义未能完整回读');
   const names = swaps.map(statement => statement.name);
   const availability = await readSchemaForeignKeyAvailability(context, target.target.database, names);

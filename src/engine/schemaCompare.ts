@@ -7,7 +7,7 @@ import { foreignKeyNamespaceLimits, type ForeignKeyNameAvailability } from './ta
 import { readVerifiedGeneratedColumns, type VerifiedGeneratedColumn } from './tableGeneratedColumnCatalog';
 import { readSchemaRowStorage, type SchemaRowStorage } from './schemaCompareRowFormat';
 import { isMysql0900Collation, schemaCollationsForCharset, schemaNativeCollations } from './schemaCompareTableOptions';
-import { supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { sameTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 
@@ -86,14 +86,16 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   }
   let defaultCollations: string[] | undefined;
   let columnCollations: TableEncodingPair[] | undefined;
-  if (encodingSource && supportsCrossFamilySchemaComparison(encodingSource, read)) {
-    const defaultChanges = !sameTableEncodingPair(encodingSource.tableEncoding, read.tableEncoding) || isMysql0900Collation(read.tableEncoding.collation);
+  if (encodingSource && usesPortableSchemaDefinitions(encodingSource, read)) {
+    const crossFamily = encodingSource.context.dialect !== read.context.dialect;
+    const defaultChanges = !sameTableEncodingPair(encodingSource.tableEncoding, read.tableEncoding) ||
+      crossFamily && isMysql0900Collation(encodingSource.tableEncoding.collation);
     const currentEncodings = new Map(read.encodings.map(item => [item.name, item]));
     const charsets = new Set<string>();
     for (const { name, charset, collation } of encodingSource.encodings) {
       const current = currentEncodings.get(name);
       if (charset && collation && current?.charset && current.collation &&
-          (charset !== current.charset || collation !== current.collation || isMysql0900Collation(collation))) charsets.add(charset);
+          (charset !== current.charset || collation !== current.collation || crossFamily && isMysql0900Collation(collation))) charsets.add(charset);
     }
     if (defaultChanges || charsets.size) {
       try {

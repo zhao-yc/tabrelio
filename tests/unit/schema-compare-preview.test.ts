@@ -93,6 +93,26 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(accepted.blocked).toEqual([]);
     expect(accepted.sql).toContain('DEFAULT CHARACTER SET = latin1 COLLATE = latin1_bin,\n  ALGORITHM=INPLACE,\n  LOCK=NONE');
   });
+  it('MySQL 跨主次版本共用目标目录已确认的 0900 规则，相同规则不产生差异', () => {
+    const source = snapshot('`code` varchar(32)', 'source');
+    const target = snapshot('`code` varchar(32)', 'target');
+    source.serverVersion = '8.0.46';
+    source.tableEncoding.collation = source.encodings[0].collation = 'utf8mb4_0900_ai_ci';
+    source.source = source.source.replace('COLLATE=utf8mb4_bin', 'COLLATE=utf8mb4_0900_ai_ci');
+    const report = compareSchemaSnapshots(source, target);
+    expect(report.rows.find(row => row.name === 'code')).toMatchObject({ changedProperties: ['collation'] });
+    expect(preview(source, target).statements).toEqual([]);
+    target.defaultCollations = ['utf8mb4_0900_ai_ci'];
+    target.columnCollations = [{ charset: 'utf8mb4', collation: 'utf8mb4_0900_ai_ci' }];
+    expect(schemaColumnCollationChoices(source, target, report)).toBeUndefined();
+    const accepted = preview(source, target);
+    expect(accepted.blocked).toEqual([]);
+    expect(accepted.statements).toHaveLength(2);
+    expect(accepted.sql).toContain('CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
+    target.source = target.source.replace('COLLATE=utf8mb4_bin', 'COLLATE=utf8mb4_0900_ai_ci');
+    target.tableEncoding.collation = target.encodings[0].collation = 'utf8mb4_0900_ai_ci';
+    expect(compareSchemaSnapshots(source, target).counts).toMatchObject({ changed: 0, unknown: 0 });
+  });
   it('MySQL 与 MariaDB 的同名 0900 默认规则仍需要明确替代', () => {
     const source = snapshot('`id` int', 'source');
     const target = snapshot('`id` int(11)', 'target');
@@ -647,7 +667,7 @@ describe('结构比较的保守 SQL 审查稿', () => {
   it.each(['方言', '版本', '模式', '字符集', '未知约束'])('%s 不明确时不搬运原始 DDL', kind => {
     const a = snapshot('`id` int, `a` int'), b = snapshot('`id` int');
     if (kind === '方言') b.context.dialect = 'mariadb' as 'mysql';
-    if (kind === '版本') b.serverVersion = '8.0.40';
+    if (kind === '版本') b.serverVersion = '5.7.44';
     if (kind === '模式') b.normalizedMode = 'NO_BACKSLASH_ESCAPES';
     if (kind === '字符集') b.tableEncoding.collation = 'utf8mb4_general_ci';
     if (kind === '未知约束') a.source = a.source.replace('`a` int', '`a` int, CHECK (`id` > 0)');

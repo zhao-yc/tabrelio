@@ -8,6 +8,8 @@ import { navigationMenuItem } from './navigation-menu';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 const crossFamily = process.env.DBARK_TRANSFER_CROSS_FAMILY === '1';
+const crossVersion = process.env.DBARK_TRANSFER_CROSS_VERSION === '1';
+const portableDefinitions = crossFamily || crossVersion;
 const dialect = crossFamily ? process.env.DBARK_TRANSFER_SOURCE_DIALECT : process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
@@ -15,11 +17,11 @@ test('同步实际 InnoDB 行格式和压缩块，按最终索引及行容量校
   test.setTimeout(115000);
   const database = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
-  const destination = crossFamily ? process.env.DBARK_TRANSFER_FK_TARGET_DATABASE : database;
+  const destination = portableDefinitions ? process.env.DBARK_TRANSFER_FK_TARGET_DATABASE : database;
   const compressionPreflight = process.env.DBARK_SCHEMA_COMPRESSION_PREFLIGHT;
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
       dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) ||
-      crossFamily && destination !== database + '_copy' ||
+      crossFamily && crossVersion || portableDefinitions && destination !== database + '_copy' ||
       ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
     throw Error('本例只允许两套独占回环数据库');
   if (compressionPreflight && (!crossFamily || !['catalog-permission', 'mariadb-read-only'].includes(compressionPreflight) ||
@@ -32,11 +34,12 @@ test('同步实际 InnoDB 行格式和压缩块，按最终索引及行容量校
   let target: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     target = await connect(1);
-    if (crossFamily) {
+    if (portableDefinitions) {
       const versions = await Promise.all([source, target].map(async connection =>
         (await connection.query<(RowDataPacket & { version: string })[]>('SELECT VERSION() AS version'))[0][0].version));
       for (const [index, version] of versions.entries())
         expect(version).toMatch(dialects[index] === 'mysql' ? /^8\.(?:0|4)\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\..*MariaDB/);
+      if (crossVersion) expect(new Set(versions.map(version => version.replace(/^5\.5\.5-/, '').split('.').slice(0, 2).join('.'))).size).toBe(2);
       console.log('实库版本', versions.join(' → '), compressionPreflight ?? '');
     }
     if (dialects[1] === 'mysql') await target.query('SET SESSION information_schema_stats_expiry = 0');
@@ -51,7 +54,7 @@ test('同步实际 InnoDB 行格式和压缩块，按最终索引及行容量校
     await target.query('CREATE TABLE rf_limit (id INT PRIMARY KEY, label VARCHAR(300), KEY ix_label (label)) ENGINE=InnoDB ROW_FORMAT=DYNAMIC');
     await target.query("INSERT INTO rf_limit VALUES (1,'长索引')");
     await source.query('CREATE TABLE rf_mixed (id INT PRIMARY KEY, label VARCHAR(20) COLLATE utf8mb4_bin, tag VARCHAR(20)' +
-      (crossFamily ? ' COLLATE utf8mb4_bin' : '') + " DEFAULT '新值') " +
+      (portableDefinitions ? ' COLLATE utf8mb4_bin' : '') + " DEFAULT '新值') " +
       'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=REDUNDANT');
     await target.query('CREATE TABLE rf_mixed (id INT PRIMARY KEY, label VARCHAR(20)) ENGINE=InnoDB ROW_FORMAT=DYNAMIC');
     await target.query("INSERT INTO rf_mixed VALUES (1,'原文🚢')");

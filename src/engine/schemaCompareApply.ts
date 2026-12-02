@@ -3,7 +3,7 @@ import { isSchemaPrimaryKeyChange, needsSchemaCapacityValueCheck, schemaCompareD
 import { readSchemaComparisonTarget, readSchemaForeignKeyAvailability, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaCompareAlterOptions, schemaCompareNeedsCheckedCopy, schemaCompareSupportsColumnChange } from './schemaComparePreview';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
-import { supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { identifier, qualified, stringLiteral } from './sql';
 import { assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
@@ -72,7 +72,7 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
       if (row?.status !== 'changed' || !row.source) return;
       const start = prefix + drop + ',\n  ADD ';
       const name = identifier(statement.name);
-      // 跨系列索引的注释及方向按目标方言生成，不能与源原片段作字符串等值比较。
+      // 重建索引的注释及方向按目标方言生成，不能与源原片段作字符串等值比较。
       const projected = primary ? statement.sql.startsWith(start + 'PRIMARY KEY (') :
         statement.sql.startsWith(start + 'KEY ' + name + ' (') || statement.sql.startsWith(start + 'UNIQUE KEY ' + name + ' (');
       if (statement.sql === start + row.source.rawSql.trim() + ';' || projected)
@@ -204,20 +204,21 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   const table = qualified(target.target.database, target.target.table);
   const finalSql = schemaForeignKeyFinalSql('ALTER TABLE ' + table + ' ', preview.statements);
-  // 跨系列收紧可空性和添加主键时，将存量 NULL 核对与 ALTER 放在同一目标写锁内。
+  // 按目标重建定义并收紧可空性或添加主键时，将存量 NULL 核对与 ALTER 放在同一目标写锁内。
   const addsPrimaryKey = preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange !== 'drop');
-  const checksLockedNulls = (addsPrimaryKey || supportsCrossFamilySchemaComparison(source, target)) &&
+  const checksLockedNulls = (addsPrimaryKey || usesPortableSchemaDefinitions(source, target)) &&
     preview.statements.some(statement => statement.nullability === 'required');
   const checksLockedValues = checksLockedNulls || preview.statements.some(needsSchemaCapacityValueCheck);
-  const locksColumnOrder = supportsCrossFamilySchemaComparison(source, target) && preview.statements.some(statement => statement.movesColumn);
+  const locksColumnOrder = usesPortableSchemaDefinitions(source, target) && preview.statements.some(statement => statement.movesColumn);
   if (!finalSql && !checksLockedValues && !locksColumnOrder && !preview.statements.some(statement =>
     isSchemaColumnDrop(statement) || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
-  // 删列、行格式及跨系列移位前锁定目标，避免重核后依赖或待重述的列定义变化。
-  // 移位和外键在同一批时同时锁定所选外键的父表。
-  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql || checksLockedValues || locksColumnOrder ?
+  // 删列、行格式及跨版本或跨系列移位前锁定目标，避免重核后依赖或待重述的列定义变化。
+  // 表已加显式锁时，任何所选外键还需要锁定其父表，否则添加外键的复制 ALTER 无法读取新父表。
+  const locksParents = preview.statements.some(statement => statement.category === 'foreignKeys');
+  await structureTaskQuery(context, 'LOCK TABLES ' + (locksParents ?
     schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
     return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check);
@@ -237,9 +238,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   const changesColumnCollation = preview.statements.some(statement => statement.columnCollation);
   const checksCapacityValues = preview.statements.some(needsSchemaCapacityValueCheck);
   const changesStorage = preview.statements.some(isSchemaRowFormat);
-  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   const verifyGenerated = changesGenerated || changesColumnCollation && !!target.generatedColumns?.length;
-  const keepDataChecks = crossFamily || !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
+  const keepDataChecks = portableDefinitions || !!finalSql || changesTableComment || changesTableEncoding || preview.statements.some(schemaCompareNeedsCheckedCopy);
   if (keepDataChecks) {
     // 服务器复制表时以严格模式重新检查记录，包括预检后的并发写入，并保留自增字段原有的零值。
     const mode = [...new Set([...target.normalizedMode.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
@@ -261,13 +262,13 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
       if (rows.length !== 1 || ![1, '1'].includes(rows[0].enabled as number | string)) throw Error('目标外键检查未启用，未发送结构同步');
     }
   }
-  if ((crossFamily || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
+  if ((portableDefinitions || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues) && target.context.dialect === 'mariadb') {
     await structureTaskQuery(context, 'SET SESSION check_constraint_checks = ON');
     const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.check_constraint_checks AS enabled');
     if (rows.length !== 1 || ![1, '1', 'ON'].some(value => value === rows[0].enabled))
       throw Error('目标 CHECK 约束检查未启用，未发送结构同步');
   }
-  if (crossFamily || changesStorage) await requireInnoDbStrictMode(context);
+  if (portableDefinitions || changesStorage) await requireInnoDbStrictMode(context);
   check();
   const changesIndexes = preview.statements.some(statement => statement.indexChange);
   let rows: ResultSetHeader;
@@ -315,7 +316,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const remainingForeignKeys = preview.statements.some(removesForeignKey) ? readSchemaCompareForeignKeys(after) : undefined;
     let primaryAbsent = false;
     if (preview.statements.some(statement => isSchemaPrimaryKeyChange(statement) && statement.indexChange === 'drop')) {
-      // 直接核对目标键目录，避免其它跨系列未分类项掩盖已经确认的主键移除。
+      // 直接核对目标键目录，避免其它未分类项掩盖已经确认的主键移除。
       const literal = (value: string) => stringLiteral(value, after.context.mode.noBackslashEscapes);
       const { rows } = await structureTaskQuery(context,
         "SELECT 1 FROM information_schema.STATISTICS WHERE INDEX_NAME = 'PRIMARY' AND BINARY TABLE_SCHEMA = BINARY " +
@@ -328,7 +329,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const orderVerified = !expectedOrder ||
       JSON.stringify(structureDocumentOf(after).columns.map(column => column.name)) === JSON.stringify(expectedOrder);
     let commentVerified = true, encodingVerified = true, storageVerified = true, keptTableOptions = true;
-    if (crossFamily || changesTableComment || changesTableEncoding || changesGenerated || changesColumnCollation || changesStorage) {
+    if (portableDefinitions || changesTableComment || changesTableEncoding || changesGenerated || changesColumnCollation || changesStorage) {
       let beforeTail = structureDocumentOf(target).tail.raw, afterTail = structureDocumentOf(after).tail.raw;
       if (changesTableComment) {
         const before = readTableCommentTail(beforeTail, target.context), current = readTableCommentTail(afterTail, after.context);
@@ -364,9 +365,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
         key.name?.toLowerCase() === statement.name.toLowerCase());
       if (statement.checkChange === 'drop') return !!verifiedChecks && ![...verifiedChecks.checks.values()].some(({ view }) =>
         view.name.toLowerCase() === statement.name.toLowerCase());
-      // 跨系列的未选来源项可能无法移植。已选删除由目标定义回读和同服务器差异核对，不受来源其它项影响。
+      // 跨版本或跨系列的未选来源项可能无法重建。已选删除由目标定义回读和同服务器差异核对，不受来源其它项影响。
       if (isSchemaColumnDrop(statement) || statement.indexChange === 'drop')
-        return !row && (crossFamily || report.comparable);
+        return !row && (portableDefinitions || report.comparable);
       if (statement.targetColumnCollation) {
         const current = after.encodings.find(item => item.name === statement.name);
         const expected = source.encodings.find(item => item.name === statement.name);
@@ -384,7 +385,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     let keptDefinitions = true;
     const checkOtherDefinitions = !!finalSql || movedColumns || changesIndexes || changesTableComment || changesTableEncoding || changesChecks || changesGenerated || changesColumnCollation || changesStorage || checksCapacityValues ||
       preview.statements.some(isSchemaColumnDrop);
-    if (crossFamily || checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
+    if (portableDefinitions || checkOtherDefinitions || preview.statements.some(statement => statement.increasesCapacity)) {
       const selected = new Map(preview.statements.map(statement => [comparisonRowKey(statement), statement]));
       keptDefinitions = compareSchemaSnapshots(target, after).rows.every(row => {
         // 扩容时所有已有索引保留。删列或移位时另外核对未选对象，字段仅允许因相邻列变化而顺移。
@@ -392,8 +393,8 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
         if (statement) {
           // 此处比较目标的旧定义与新定义。旧列在新定义缺席时，比较结果会标为“需新增”。
           if (isSchemaColumnDrop(statement)) return row.status === 'added';
-          // 未确认类型变更时保留目标原类型，包括跨系列比较会归一化的整数显示宽度。
-          return !crossFamily || row.category !== 'columns' || !row.source || row.status === 'same' ||
+          // 未确认类型变更时保留目标原类型，包括兼容性比较会归一化的整数显示宽度。
+          return !portableDefinitions || row.category !== 'columns' || !row.source || row.status === 'same' ||
             row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment' ||
               property === 'generation' && !!statement.generatedColumn || property === 'position' && !!statement.movesColumn ||
               property === 'collation' && !!statement.columnCollation || property === 'charset' && !!statement.columnCharset ||
@@ -401,7 +402,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
               property === 'type' && (!!statement.increasesCapacity || needsSchemaCapacityValueCheck(statement)));
         }
         if (row.category === 'indexes' && row.source && row.status !== 'same') return false;
-        return !(crossFamily || checkOtherDefinitions) || row.status === 'same' ||
+        return !(portableDefinitions || checkOtherDefinitions) || row.status === 'same' ||
           row.category === 'columns' && row.changedProperties.length === 1 && row.changedProperties[0] === 'position';
       });
     }
@@ -409,10 +410,10 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     const generatedNames = new Set(preview.statements.filter(statement => statement.generatedColumn).map(statement => statement.name));
     const expectedGenerated = [...target.generatedColumns?.filter(column => !selectedColumns.has(column.name)) ?? [],
       ...source.generatedColumns?.filter(column => generatedNames.has(column.name)) ?? []];
-    // 已选跨系列公式由差异回读核对公共表达式键，目录检查还须确认每列及其存储方式。
+    // 已选的重建公式由差异回读核对公共表达式键，目录检查还须确认每列及其存储方式。
     const generatedVerified = !verifyGenerated || after.generatedColumns && after.generatedColumns.length === expectedGenerated.length &&
       expectedGenerated.every(expected => after.generatedColumns!.some(actual => actual.name === expected.name &&
-        actual.storage === expected.storage && (crossFamily && generatedNames.has(expected.name) || actual.key === expected.key)));
+        actual.storage === expected.storage && (portableDefinitions && generatedNames.has(expected.name) || actual.key === expected.key)));
     if (warningsVerified && result.changed === preview.statements.length && after.identity === target.identity && generatedVerified &&
         orderVerified && keptDefinitions && keptTableOptions && commentVerified && encodingVerified && storageVerified) result.status = 'verified';
   } catch { /* DDL 已返回，回读失败须保留需核对状态。 */ }

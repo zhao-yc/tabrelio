@@ -12,6 +12,16 @@
 
 2026-11-30 在 macOS arm64 源码 Electron 中，分别连接 Server-200 上的 MySQL 和 MariaDB 双实例，验证两侧目录选表、跨实例多表传输、仅结构传输、目标定义变化拦截和结构同步回读。内存 ReactDOM 专项另覆盖换库后旧目录晚到及手填撤销旧快照。Windows 和安装包待验。
 
+## 同系列跨主次版本同步现有表
+
+MySQL 8.0 与 8.4、MariaDB 10.11 与 11.4 可双向比较并同步已配对的普通 InnoDB 表。应用按目标服务器生成已核对的普通字段、生成列、主键、二级索引、出向外键、表级 CHECK 和表选项。预览提示超出范围的定义。可按目标库配对源库内的同名父表，自引用指向已选目标表，执行后回读实际引用。
+
+表默认编码和普通文本列排序规则都以目标目录为准。MySQL 两个版本均支持的原生 0900 排序规则可直接采用。目标缺少所选排序规则时，从同字符集的已核对候选中明确选择替代项。跨 MySQL 与 MariaDB 时，0900 同名规则仍须明确确认目标原生规则。[MySQL Unicode 字符集](https://dev.mysql.com/doc/refman/8.4/en/charset-unicode-sets.html) · [MariaDB 排序规则](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations)
+
+macOS 源码桌面在 MySQL 8.0.46 与 8.4.11、MariaDB 10.11.19 与 11.4.13 的四个方向实测通过。实测覆盖字段类型、默认值、可空性、删列、字段顺序、普通和唯一二级索引，以及编码与 CHECK、外键在同一批次执行。缺少目标父记录时服务器拒绝整条 ALTER。补齐父记录后，约束按目标库回读，文本及空值保持。用例见 `schema-compare-cross-family-native.spec.ts`。
+
+同一组版本也双向验证了生成列及索引重建、生成表达式重算、InnoDB 行格式和压缩块切换，以及超出目标索引或行容量时保留原定义和数据。用例见 `schema-compare-generated-native.spec.ts` 和 `schema-compare-row-format-native.spec.ts`。Windows 和安装包待验。
+
 ## MySQL 与 MariaDB 同步现有表
 
 在「结构比较与同步」分别选定 MySQL 8.0／8.4 与 MariaDB 10.11／11.4 的已有普通 InnoDB 表。比较会识别兼容字段、生成列、普通 BTREE 索引、出向外键和命名表级 CHECK，整数的显示宽度差异不会误报。复杂字段及其它未核对的定义继续展示原文及原因。

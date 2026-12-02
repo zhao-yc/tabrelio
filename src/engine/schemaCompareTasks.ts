@@ -55,7 +55,7 @@ export class SchemaCompareTasks {
         .foreignKeys.flatMap(key => key.name && !key.opaqueReasons.length ? [key.name] : []);
       const target = await read(input.target, foreignKeyCandidates, source); check();
       const comparison = compareSchemaSnapshots(source, target);
-      const defaultCollationChoices = schemaCollationChoices(source.tableEncoding, target.defaultCollations);
+      const defaultCollationChoices = schemaCollationChoices(source.tableEncoding, target.defaultCollations, source.context.dialect !== target.context.dialect);
       const columnCollationChoices = schemaColumnCollationChoices(source, target, comparison);
       const report: SchemaCompareResult = { ...comparison, snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString(),
         ...(defaultCollationChoices ? { defaultCollationChoices } : {}), ...(columnCollationChoices ? { columnCollationChoices } : {}) };

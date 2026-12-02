@@ -1,7 +1,7 @@
 import type { SchemaCompareDifference, SchemaComparePreview } from '../shared/schemaCompare';
 import type { TableColumnDefinition, TableColumnDefinitionDocument } from '../shared/tableColumnPatches';
 import type { SchemaComparisonSnapshot } from './schemaCompare';
-import { crossFamilySchemaColumn, crossFamilySchemaColumnType, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { portableSchemaColumn, portableSchemaColumnType, usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { portableTransferExpression } from './mysqlTransferPortableTable';
 import { identifier, stringLiteral } from './sql';
 import { assertTableCheckExpression } from './tableCheckDefinition';
@@ -14,16 +14,16 @@ export const isSchemaGeneratedColumn = (column: TableColumnDefinition | undefine
   !!column?.attributes.some(attribute => attribute.kind === 'generated');
 
 /** 目录与 SHOW 已互证。目标定义只重建公共表达式及实际字段编码，避免重放方言专有片段。 */
-export function crossFamilySchemaGeneratedColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
+export function portableSchemaGeneratedColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
   document: TableColumnDefinitionDocument) {
   const generation = snapshot.generatedColumns?.find(item => item.name === column.name);
-  const columnType = crossFamilySchemaColumnType(column, snapshot);
+  const columnType = portableSchemaColumnType(column, snapshot);
   if (!generation || !columnType || column.comment?.includes('\0') || column.attributes.some(attribute =>
     !['generated', 'charset', 'collation', 'nullable', 'comment'].includes(attribute.kind))) return;
   const { expression, storage } = generation;
   if (!portableTransferExpression(expression, snapshot.context)) return;
   const tokens = tableDefinitionTokens(expression, snapshot.context);
-  // 跨系列计算不重放带字符集的字面量或依赖 div_precision_increment 的除法。
+  // 按目标重建生成式时不重放带字符集的字面量或依赖 div_precision_increment 的除法。
   if (tokens.some(token => token.kind === 'string' || token.kind === 'symbol' && token.value === '/' ||
     token.kind === 'word' && token.value.toUpperCase() === 'DIV')) return;
   const names = new Map(document.columns.map(item => [item.name.toLowerCase(), item.name]));
@@ -73,7 +73,7 @@ export function schemaGeneratedColumnReasons(source: SchemaComparisonSnapshot, t
   if (!isSchemaGeneratedColumn(column) || current && !isSchemaGeneratedColumn(current))
     return ['普通字段与生成字段之间的转换无法保留原存储语义'];
   if (!next || !target.generatedColumns || current && !before) return ['无法用生成列表达式及存储方式目录核对定义'];
-  if (supportsCrossFamilySchemaComparison(source, target)) {
+  if (usesPortableSchemaDefinitions(source, target)) {
     const left = source.normalizedMode.split(','), right = target.normalizedMode.split(',');
     if ([...left, ...right].some(mode => ['ORACLE', 'MSSQL', 'DB2', 'MAXDB', 'POSTGRESQL'].includes(mode)) ||
         ['NO_UNSIGNED_SUBTRACTION', 'PAD_CHAR_TO_FULL_LENGTH', 'HIGH_NOT_PRECEDENCE', 'ERROR_FOR_DIVISION_BY_ZERO']
@@ -113,7 +113,7 @@ export function schemaGeneratedDependencyBlocks(source: SchemaComparisonSnapshot
   if (!generated.length) return [];
   const selected = new Set(statements.filter(statement => statement.category === 'columns').map(statement => statement.name));
   const positions = new Map(order.map((name, i) => [name, i]));
-  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   const fromSource = (name: string) => selected.has(name) && !targetDefinitions.has(name);
   const verified = new Set<string>();
   const active = new Set<string>();
@@ -134,18 +134,18 @@ export function schemaGeneratedDependencyBlocks(source: SchemaComparisonSnapshot
       const sourceEncoding = source.encodings.find(column => column.name === reference);
       const resolvedEncoding = resolved.encodings.find(column => column.name === reference);
       const computed = isSchemaGeneratedColumn(before);
-      const sourceType = crossFamily ? crossFamilySchemaColumnType(before, source, sourceEncoding) : undefined;
-      const targetType = crossFamily ? crossFamilySchemaColumnType(actual, resolved, resolvedEncoding) : undefined;
-      const compatibleType = crossFamily ? sourceType && targetType && JSON.stringify(sourceType) === JSON.stringify(targetType) :
+      const sourceType = portableDefinitions ? portableSchemaColumnType(before, source, sourceEncoding) : undefined;
+      const targetType = portableDefinitions ? portableSchemaColumnType(actual, resolved, resolvedEncoding) : undefined;
+      const compatibleType = portableDefinitions ? sourceType && targetType && JSON.stringify(sourceType) === JSON.stringify(targetType) :
         sameStructureFragment(before.type.raw, actual.type.raw, source.context) && JSON.stringify(sourceEncoding) === JSON.stringify(resolvedEncoding);
-      if (!compatibleType || computed !== isSchemaGeneratedColumn(actual) || crossFamily && !computed &&
-          (!crossFamilySchemaColumn(before, source, sourceEncoding) || !crossFamilySchemaColumn(actual, resolved, resolvedEncoding)))
+      if (!compatibleType || computed !== isSchemaGeneratedColumn(actual) || portableDefinitions && !computed &&
+          (!portableSchemaColumn(before, source, sourceEncoding) || !portableSchemaColumn(actual, resolved, resolvedEncoding)))
         return '生成列依赖「' + reference + '」的类型、编码或生成属性不同，请先同步该字段';
       if (isSchemaGeneratedColumn(before)) {
         const sourceGeneration = source.generatedColumns?.find(column => column.name === reference);
         const resolvedGeneration = resolved.generatedColumns?.find(column => column.name === reference);
-        const sourceKey = crossFamily ? crossFamilySchemaGeneratedColumn(before, source, sourceDoc)?.properties.generation.key : sourceGeneration?.key;
-        const resolvedKey = crossFamily ? crossFamilySchemaGeneratedColumn(actual, resolved, resolvedDoc)?.properties.generation.key : resolvedGeneration?.key;
+        const sourceKey = portableDefinitions ? portableSchemaGeneratedColumn(before, source, sourceDoc)?.properties.generation.key : sourceGeneration?.key;
+        const resolvedKey = portableDefinitions ? portableSchemaGeneratedColumn(actual, resolved, resolvedDoc)?.properties.generation.key : resolvedGeneration?.key;
         if (!sourceGeneration || !resolvedGeneration || !sourceKey || sourceKey !== resolvedKey ||
             sourceGeneration.storage !== resolvedGeneration.storage)
           return '生成列依赖「' + reference + '」的表达式或存储方式不同，请一并选择该字段';

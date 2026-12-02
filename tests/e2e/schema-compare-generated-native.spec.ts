@@ -7,6 +7,8 @@ import { navigationMenuItem } from './navigation-menu';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 const crossFamily = process.env.DBARK_TRANSFER_CROSS_FAMILY === '1';
+const crossVersion = process.env.DBARK_TRANSFER_CROSS_VERSION === '1';
+const portableDefinitions = crossFamily || crossVersion;
 const dialect = crossFamily ? process.env.DBARK_TRANSFER_SOURCE_DIALECT : process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
@@ -14,10 +16,10 @@ test('新增生成链和索引，重算已有的虚拟列与存储列并保护�
   test.setTimeout(105000);
   const database = process.env.DBARK_TRANSFER_DATABASE ?? '', password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
-  const destination = crossFamily ? process.env.DBARK_TRANSFER_FK_TARGET_DATABASE : database;
+  const destination = portableDefinitions ? process.env.DBARK_TRANSFER_FK_TARGET_DATABASE : database;
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
       dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) ||
-      crossFamily && destination !== database + '_copy' ||
+      crossFamily && crossVersion || portableDefinitions && destination !== database + '_copy' ||
       ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
     throw Error('本例只允许两套独占回环数据库');
 
@@ -29,25 +31,26 @@ test('新增生成链和索引，重算已有的虚拟列与存储列并保护�
   let target: Awaited<ReturnType<typeof connect>> | undefined;
   try {
     target = await connect(1);
-    if (crossFamily) {
+    if (portableDefinitions) {
       const versions = await Promise.all([source, target].map(async connection =>
         (await connection.query<(RowDataPacket & { version: string })[]>('SELECT VERSION() AS version'))[0][0].version));
       for (const [index, version] of versions.entries())
         expect(version).toMatch(dialects[index] === 'mysql' ? /^8\.(?:0|4)\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\..*MariaDB/);
+      if (crossVersion) expect(new Set(versions.map(version => version.replace(/^5\.5\.5-/, '').split('.').slice(0, 2).join('.'))).size).toBe(2);
       console.log('实库版本', versions.join(' → '));
     }
-    const base = crossFamily ? 'code VARCHAR(25), suffix VARCHAR(25)' : 'payload JSON';
-    const label = crossFamily ? 'CONCAT(code,suffix)' : "CONCAT(UPPER(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.label'))),'归档')";
+    const base = portableDefinitions ? 'code VARCHAR(25), suffix VARCHAR(25)' : 'payload JSON';
+    const label = portableDefinitions ? 'CONCAT(code,suffix)' : "CONCAT(UPPER(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.label'))),'归档')";
     const common = 'CREATE TABLE generated_chain (id INT PRIMARY KEY, amount INT, ' + base;
     const engine = ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
     await source.query(common + ', scale INT NOT NULL DEFAULT 3, ' +
       'computed INT AS (amount*scale) VIRTUAL, derived INT AS (computed+1) STORED, ' +
       'label VARCHAR(50) AS (' + label + ') VIRTUAL, KEY ix_label(label))' + engine);
     await target.query(common + ')' + engine);
-    if (crossFamily) await target.execute('INSERT INTO generated_chain VALUES (1,5,?,?),(2,NULL,NULL,NULL)', ['仓库a🚢', '归档']);
+    if (portableDefinitions) await target.execute('INSERT INTO generated_chain VALUES (1,5,?,?),(2,NULL,NULL,NULL)', ['仓库a🚢', '归档']);
     else await target.execute('INSERT INTO generated_chain VALUES (1,5,?),(2,NULL,NULL)', ['{"label":"仓库a🚢"}']);
 
-    const targetType = crossFamily && dialects[1] === 'mariadb' ? 'INT(7)' : 'INT';
+    const targetType = portableDefinitions && dialects[1] === 'mariadb' ? 'INT(7)' : 'INT';
     const recompute = (v: string, s: string, type = 'INT') => "CREATE TABLE generated_recompute (id INT PRIMARY KEY, amount INT, raw VARBINARY(4), " +
       'v ' + type + ' AS (' + v + ') VIRTUAL, s ' + type + ' AS (' + s + ') STORED, downstream INT AS (s+1) STORED, UNIQUE KEY uk_v(v), ' +
       "CONSTRAINT ck_s CHECK (s >= 0)) ENGINE=InnoDB COMMENT='原有备注'";
@@ -57,7 +60,7 @@ test('新增生成链和索引，重算已有的虚拟列与存储列并保护�
     await source.query('CREATE TABLE generated_storage (id INT PRIMARY KEY, v INT AS (id+1) STORED) ENGINE=InnoDB');
     await target.query('CREATE TABLE generated_storage (id INT PRIMARY KEY, v INT AS (id+1) VIRTUAL) ENGINE=InnoDB');
     const columnComment = '输入\\来源';
-    if (crossFamily) {
+    if (portableDefinitions) {
       await source.query('CREATE TABLE generated_layout (id INT PRIMARY KEY, qty INT, tag TINYINT, ' +
         'v INT AS (qty+1) STORED COMMENT ?)' + engine, [columnComment]);
       await target.query("CREATE TABLE generated_layout (id INT PRIMARY KEY, qty INT, v INT AS (qty+1) STORED COMMENT '原备注', tag TINYINT)" + engine);
@@ -104,7 +107,7 @@ test('新增生成链和索引，重算已有的虚拟列与存储列并保护�
     const verifyCatalog = async (table: string) => {
       const facts = (await catalog(target!, table));
       const expected = await catalog(source, table);
-      if (crossFamily) expect(facts.map(({ name, extra, expression }) => [name, extra, !!expression])).toEqual(
+      if (portableDefinitions) expect(facts.map(({ name, extra, expression }) => [name, extra, !!expression])).toEqual(
         expected.map(({ name, extra, expression }) => [name, extra, !!expression]));
       else expect(facts).toEqual(expected);
     };
@@ -132,7 +135,7 @@ test('新增生成链和索引，重算已有的虚拟列与存储列并保护�
     await expect(comparison.getByText(text.syncSuccess(5), { exact: true })).toBeVisible();
     await verifyCatalog('generated_chain');
     expect((await target.query('SELECT id,amount,scale,computed,derived,label FROM generated_chain ORDER BY id'))[0]).toEqual([
-      { id: 1, amount: 5, scale: 3, computed: 15, derived: 16, label: crossFamily ? '仓库a🚢归档' : '仓库A🚢归档' },
+      { id: 1, amount: 5, scale: 3, computed: 15, derived: 16, label: portableDefinitions ? '仓库a🚢归档' : '仓库A🚢归档' },
       { id: 2, amount: null, scale: 3, computed: null, derived: null, label: null },
     ]);
 
@@ -170,7 +173,7 @@ test('新增生成链和索引，重算已有的虚拟列与存储列并保护�
       { id: 2, amount: 18, bytes: '', v: 8, s: 108, downstream: 109 },
     ]);
 
-    if (crossFamily) {
+    if (portableDefinitions) {
       await selectTable('generated_layout');
       await choice('v').check();
       await preview.click();

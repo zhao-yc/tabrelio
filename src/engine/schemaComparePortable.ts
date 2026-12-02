@@ -9,14 +9,16 @@ import { columnDefaultSql, modifiedColumnDefinitionSql, typeSql } from './tableC
 type SchemaCompareServer = Pick<SchemaComparisonSnapshot, 'context' | 'serverVersion'>;
 export const isSchemaCollationText = (column: TableColumnDefinition): boolean =>
   /^(?:(?:CHAR|VARCHAR)\s*\(\s*\d+\s*\)|(?:TINY|MEDIUM|LONG)?TEXT)$/i.test(column.type.raw);
-export function supportsCrossFamilySchemaComparison(source: SchemaCompareServer, target: SchemaCompareServer): boolean {
-  const supported = (snapshot: SchemaCompareServer) =>
-    (snapshot.context.dialect === 'mysql' ? /^8\.[04]\./ : /^(?:5\.5\.5-)?(?:10\.11|11\.4)\./).test(snapshot.serverVersion);
-  return source.context.dialect !== target.context.dialect && supported(source) && supported(target);
+/** 已核对的系列和主次版本组合使用按目标生成的定义。同系列同主次版本沿用原路径。 */
+export function usesPortableSchemaDefinitions(source: SchemaCompareServer, target: SchemaCompareServer): boolean {
+  const series = (snapshot: SchemaCompareServer) =>
+    (snapshot.context.dialect === 'mysql' ? /^(8\.[04])\./ : /^(?:5\.5\.5-)?(10\.11|11\.4)\./).exec(snapshot.serverVersion)?.[1];
+  const before = series(source), after = series(target);
+  return !!before && !!after && (source.context.dialect !== target.context.dialect || before !== after);
 }
 
 /** 普通列和生成列共用类型与编码投影，字段存储属性由各自的定义规划核对。 */
-export function crossFamilySchemaColumnType(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
+export function portableSchemaColumnType(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
   encoding = snapshot.encodings.find(item => item.name === column.name), allowTextEncoding = false) {
   if (!encoding || column.nullable === undefined || !column.type.known) return;
   if (encoding.charset !== null || encoding.collation !== null) {
@@ -31,9 +33,9 @@ export function crossFamilySchemaColumnType(column: TableColumnDefinition, snaps
 }
 
 /** 仅将两端有共同值域、字面量和已知列编码的原定义投影成可重建字段。 */
-export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
+export function portableSchemaColumn(column: TableColumnDefinition, snapshot: SchemaComparisonSnapshot,
   encoding = snapshot.encodings.find(item => item.name === column.name), allowTextEncoding = false) {
-  const projected = crossFamilySchemaColumnType(column, snapshot, encoding, allowTextEncoding);
+  const projected = portableSchemaColumnType(column, snapshot, encoding, allowTextEncoding);
   if (!projected || column.attributes.some(item => !['nullable', 'default', 'comment', 'charset', 'collation', 'auto-increment'].includes(item.kind))) return;
   const { type, charset, collation } = projected;
   const name = /^[A-Z]+/i.exec(column.type.raw)?.[0].toUpperCase() ?? '';
@@ -61,7 +63,7 @@ export function crossFamilySchemaColumn(column: TableColumnDefinition, snapshot:
 }
 
 /** 在目标原定义上替换选定属性。仅在确认了类型差异时重新生成类型。 */
-export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnType<typeof crossFamilySchemaColumn>>, current: TableColumnDefinition,
+export function portableSchemaColumnMetadataSql(source: NonNullable<ReturnType<typeof portableSchemaColumn>>, current: TableColumnDefinition,
   targetDoc: TableColumnDefinitionDocument, changedProperties: readonly string[], targetMode: string, syncEncoding = false): string {
   const type = changedProperties.includes('type') ? source.properties.type : undefined;
   const defaultValue = type || changedProperties.includes('default') ? source.defaultPatch : undefined;
@@ -86,14 +88,14 @@ export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnTyp
 }
 
 /** 索引比较和重建只使用目录已能解析的普通 BTREE 属性，方向及前缀参与回读。 */
-export function isCrossFamilySchemaIndex(index: ParsedIndex): boolean {
+export function isPortableSchemaIndex(index: ParsedIndex): boolean {
   return ['ordinary', 'unique', 'primary'].includes(index.kind) && index.method === 'BTREE' && !index.opaqueReasons.length &&
     index.attributes.every(item => ['method', 'comment', 'ignored-block-size'].includes(item.kind)) &&
     !index.comment?.includes('\0') && index.parts.length > 0 &&
     index.parts.every(part => part.columnName && !part.expressionSql && !part.opaqueReasons.length);
 }
 
-export function crossFamilySchemaIndexSql(index: ParsedIndex, noBackslashEscapes: boolean): string {
+export function portableSchemaIndexSql(index: ParsedIndex, noBackslashEscapes: boolean): string {
   const parts = index.parts.map(part => identifier(part.columnName!) + (part.prefixLength === undefined ? '' : `(${part.prefixLength})`) +
     (part.direction === 'desc' ? ' DESC' : ''));
   const subject = index.kind === 'primary' ? 'PRIMARY KEY' : (index.kind === 'unique' ? 'UNIQUE KEY ' : 'KEY ') + identifier(index.name);

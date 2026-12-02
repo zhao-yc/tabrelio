@@ -13,14 +13,14 @@ import { tableDefaultEncodingClause, tableDefaultEncodingColumnReasons } from '.
 import type { TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { tableCheckLimits } from '../shared/tableChecks';
 import { readTableCheckDefinition } from './tableCheckDefinition';
-import { crossFamilySchemaCheckExpression, planSchemaCheck } from './schemaCompareChecks';
+import { portableSchemaCheckExpression, planSchemaCheck } from './schemaCompareChecks';
 import { isSchemaColumnDrop, schemaColumnDropBlocks } from './schemaCompareColumnDrops';
 import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalSql, schemaForeignKeyParentForTarget, schemaForeignKeyTemporaryName } from './schemaCompareForeignKeys';
-import { crossFamilySchemaGeneratedColumn, isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
+import { portableSchemaGeneratedColumn, isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
 import { planSchemaColumnCollation, schemaColumnCollationIndexBlocks } from './schemaCompareColumnCollation';
 import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
 import { schemaCapacityValueBlocks, schemaColumnCapacityChange } from './schemaCompareCapacity';
-import { crossFamilySchemaColumn, crossFamilySchemaColumnMetadataSql, crossFamilySchemaIndexSql, isCrossFamilySchemaIndex, supportsCrossFamilySchemaComparison } from './schemaCompareCrossFamily';
+import { portableSchemaColumn, portableSchemaColumnMetadataSql, portableSchemaIndexSql, isPortableSchemaIndex, usesPortableSchemaDefinitions } from './schemaComparePortable';
 
 const tableOptions = ['COMMENT', schemaCompareDefaultEncoding, schemaCompareRowFormat];
 
@@ -51,7 +51,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   selections: SchemaComparePreviewInput['selections'], targetDefaultCollation?: string,
   targetColumnCollations: SchemaComparePreviewInput['targetColumnCollations'] = []): SchemaComparePreview {
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);
-  const crossFamily = supportsCrossFamilySchemaComparison(source, target);
+  const portableDefinitions = usesPortableSchemaDefinitions(source, target);
   const sourceIndexes = readSchemaCompareIndexes(sourceDoc), targetIndexes = readSchemaCompareIndexes(targetDoc);
   const sourceKeys = readTableForeignKeyDefinition(sourceDoc, source.target.database, source.serverVersion);
   const targetKeys = readTableForeignKeyDefinition(targetDoc, target.target.database, target.serverVersion);
@@ -83,18 +83,18 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const independentCollations = selected.every(row => row.category === 'columns' && row.status === 'changed' &&
     row.changedProperties.includes('collation') || row.category === 'tableOptions' && tableOptions.includes(row.name));
   // 独立的表选项及显式列编码从已核对的来源片段生成，无须搬运原表默认设置。
-  if (!crossFamily && !onlyTableOptions && !independentCollations && sourceTail.signature !== targetTail.signature) global.push('其它表尾选项不同，不能从未覆盖属性推断可安全同步');
+  if (!portableDefinitions && !onlyTableOptions && !independentCollations && sourceTail.signature !== targetTail.signature) global.push('其它表尾选项不同，不能从未覆盖属性推断可安全同步');
   if (sourceTail.unsupported || targetTail.unsupported) global.push('分区、版本表或可执行表选项需要专门核验，本轮不生成 SQL');
   try { assertTableStructureExportable(targetDoc, target.normalizedMode); } catch { global.push('目标含不能保真重述的默认值或 SQL 模式，本轮不生成 ALTER'); }
   const sourceVersion = source.serverVersion.match(/^\d+\.\d+(?=\.)/)?.[0], targetVersion = target.serverVersion.match(/^\d+\.\d+(?=\.)/)?.[0];
   const supportedVersions = source.context.dialect === 'mysql' ? ['5.7', '8.0', '8.4'] : ['10.11', '11.4'];
-  if (crossFamily) {
+  if (portableDefinitions) {
     const innoDB = (document: typeof sourceDoc) => tableDefinitionTokens(document.tail.raw, document.context)
       .some((token, index, tokens) => token.kind === 'word' && token.value.toUpperCase() === 'ENGINE' &&
         tokens[index + 1]?.value === '=' && tokens[index + 2]?.value.toUpperCase() === 'INNODB');
-    if (!ordinaryComments || !innoDB(sourceDoc) || !innoDB(targetDoc)) global.push('跨系列同步需要两端均为已核对表选项的普通 InnoDB 表');
+    if (!ordinaryComments || !innoDB(sourceDoc) || !innoDB(targetDoc)) global.push('按目标重建定义需要两端均为已核对表选项的普通 InnoDB 表');
   } else {
-    if (!sourceVersion || !targetVersion || !supportedVersions.includes(sourceVersion) || source.context.dialect !== target.context.dialect || sourceVersion !== targetVersion) global.push('跨方言或跨主次版本仅展示差异，不搬运原始 DDL');
+    if (!sourceVersion || !targetVersion || !supportedVersions.includes(sourceVersion) || source.context.dialect !== target.context.dialect || sourceVersion !== targetVersion) global.push('未核对的方言或版本组合仅展示差异');
     if (source.normalizedMode !== target.normalizedMode || JSON.stringify(source.context.mode) !== JSON.stringify(target.context.mode)) global.push('两侧 SQL 模式不同，原片段的字面量语义不能直接搬运');
     if (!onlyTableOptions && !independentCollations && !syncEncoding && JSON.stringify(source.tableEncoding) !== JSON.stringify(target.tableEncoding)) global.push('表默认字符集或排序规则不同，不能依赖隐含字符集重述字段');
     if (report.counts.unknown > 0) global.push('快照存在不可可靠比较项，不能证明依赖完整');
@@ -112,27 +112,27 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
   const originalOrder = targetDoc.columns.map(column => column.name), columnOrder = originalOrder.filter(name => !droppingColumns.has(name));
   const availableColumns = new Set([...columnOrder, ...selectedColumns]);
   const targetDefinitions = new Set<string>();
-  type PortableColumn = NonNullable<ReturnType<typeof crossFamilySchemaColumn>>;
+  type PortableColumn = NonNullable<ReturnType<typeof portableSchemaColumn>>;
   const compatibleColumns = new Map<string, { source: PortableColumn; target: PortableColumn }>();
   const portableColumns = new Set<string>();
   const portableGeneratedColumns = new Set<string>();
   const collatedColumns = new Set<string>();
   const mappedCollations = new Map(targetColumnCollations.map(item => [item.name, item.collation]));
-  if (crossFamily) {
+  if (portableDefinitions) {
     const sourceEncodings = new Map(source.encodings.map(item => [item.name, item]));
     const targetEncodings = new Map(target.encodings.map(item => [item.name, item]));
     for (const column of sourceDoc.columns) {
       const current = targetDoc.columnsByName.get(column.name);
       if (!current) continue;
       if (isSchemaGeneratedColumn(column) && isSchemaGeneratedColumn(current)) {
-        const left = crossFamilySchemaGeneratedColumn(column, source, sourceDoc)?.properties;
-        const right = crossFamilySchemaGeneratedColumn(current, target, targetDoc)?.properties;
+        const left = portableSchemaGeneratedColumn(column, source, sourceDoc)?.properties;
+        const right = portableSchemaGeneratedColumn(current, target, targetDoc)?.properties;
         if (left && right && JSON.stringify({ ...left, comment: undefined }) === JSON.stringify({ ...right, comment: undefined }))
           portableGeneratedColumns.add(column.name);
         continue;
       }
-      const left = crossFamilySchemaColumn(column, source, sourceEncodings.get(column.name));
-      const right = crossFamilySchemaColumn(current, target, targetEncodings.get(column.name));
+      const left = portableSchemaColumn(column, source, sourceEncodings.get(column.name));
+      const right = portableSchemaColumn(current, target, targetEncodings.get(column.name));
       if (left && right && left.properties.charset === right.properties.charset && left.properties.collation === right.properties.collation) {
         compatibleColumns.set(column.name, { source: left, target: right });
         // 索引使用已匹配的目标字段，或使用本批先行核准的类型及可空性变更。
@@ -153,10 +153,10 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     const selectedCollation = row.category === 'columns' ? mappedCollations.get(row.name) : undefined;
     const movesColumn = row.category === 'columns' && row.status === 'changed' && row.changedProperties.includes('position');
     const positionOnly = movesColumn && row.changedProperties.length === 1 ? current : undefined;
-    const columnMetadata = crossFamily && !generated && row.category === 'columns' && row.status === 'changed' &&
+    const columnMetadata = portableDefinitions && !generated && row.category === 'columns' && row.status === 'changed' &&
       !positionOnly && row.changedProperties.length > 0 &&
       row.changedProperties.every(property => ['default', 'comment', 'nullable', 'type', 'position'].includes(property));
-    const crossFamilyIndex = crossFamily && row.category === 'indexes' &&
+    const portableIndex = portableDefinitions && row.category === 'indexes' &&
       (row.name === 'PRIMARY' || row.status === 'added' || row.status === 'changed');
     // 移除目标独有对象只引用目标名称，复用现有删列及删索引的依赖核对，无须移植源定义。
     const removesTargetObject = row.status === 'removed' && (row.category === 'columns' || row.category === 'indexes');
@@ -170,14 +170,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let explicitCollation: string | undefined;
     let convertsCharset = false;
     if (selectedCollation && !columnEncoding) reasons.push('替代排序规则必须用于已选字段的编码差异');
-    if (crossFamily && !(columnMetadata || columnEncoding || positionOnly || crossFamilyIndex || removesTargetObject || row.category === 'foreignKeys' || row.category === 'checks' ||
+    if (portableDefinitions && !(columnMetadata || columnEncoding || positionOnly || portableIndex || removesTargetObject || row.category === 'foreignKeys' || row.category === 'checks' ||
         row.category === 'columns' && (row.status === 'added' || generated && row.status === 'changed') ||
         row.category === 'tableOptions' && tableOptions.includes(row.name)))
-      reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注、表默认编码及 InnoDB 行格式');
+      reasons.push('按目标重建支持普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注、表默认编码及 InnoDB 行格式');
     if (columnMetadata) {
       const pair = compatibleColumns.get(row.name);
       if (!current || !pair || pair.source.properties.autoIncrement || pair.target.properties.autoIncrement)
-        reasons.push('跨系列字段同步需要编码一致且定义可核对的普通字段');
+        reasons.push('按目标同步字段需要编码一致且定义可核对的普通字段');
       else {
         const portable = pair.source;
         if (row.changedProperties.includes('type')) {
@@ -200,9 +200,9 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         }
         if (!reasons.length) {
           try {
-            clause = crossFamilySchemaColumnMetadataSql(portable, current, targetDoc, row.changedProperties, target.normalizedMode, syncEncoding);
+            clause = portableSchemaColumnMetadataSql(portable, current, targetDoc, row.changedProperties, target.normalizedMode, syncEncoding);
             portableColumns.add(row.name);
-          } catch (error) { reasons.push(error instanceof Error ? error.message : '无法生成跨系列字段属性变更'); }
+          } catch (error) { reasons.push(error instanceof Error ? error.message : '无法按目标生成字段属性变更'); }
         }
       }
     } else if (row.category === 'columns') {
@@ -248,8 +248,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           }
         }
         let definitionSql = explicitCollation ?? definition.raw.trim();
-        if (crossFamily && generatedColumn) {
-          const portable = crossFamilySchemaGeneratedColumn(definition, positionOnly ? target : source, positionOnly ? targetDoc : sourceDoc);
+        if (portableDefinitions && generatedColumn) {
+          const portable = portableSchemaGeneratedColumn(definition, positionOnly ? target : source, positionOnly ? targetDoc : sourceDoc);
           if (!portable || target.context.dialect === 'mariadb' && !portable.properties.nullable ||
               target.context.dialect === 'mysql' && portable.properties.type.kind === 'decimal' && portable.properties.type.scale > 30)
             reasons.push('目标方言不支持该生成列定义、可空性或精度');
@@ -257,10 +257,10 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
             definitionSql = portable.definition(target.context.mode.noBackslashEscapes, current?.type.raw);
             if (!reasons.length) portableGeneratedColumns.add(column.name);
           }
-        } else if (crossFamily && row.status === 'added') {
-          const portable = crossFamilySchemaColumn(column, source);
+        } else if (portableDefinitions && row.status === 'added') {
+          const portable = portableSchemaColumn(column, source);
           if (!portable || portable.properties.autoIncrement || !column.nullable && column.default.kind !== 'literal')
-            reasons.push('跨系列新增字段需要可移植定义，并为目标现有记录明确提供 NULL 或固定默认值');
+            reasons.push('新增字段需要可按目标重建的定义，并为目标现有记录明确提供 NULL 或固定默认值');
           else {
             definitionSql = portable.definition(target.context.mode.noBackslashEscapes);
             if (!reasons.length) portableColumns.add(column.name);
@@ -280,7 +280,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         item.method === 'BTREE' && !item.opaqueReasons.length;
       if (primary) {
         const supportedPrimary = (item: typeof index, document: typeof sourceDoc) => item?.kind === 'primary' && item.method === 'BTREE' &&
-          !item.opaqueReasons.length && (!crossFamily || isCrossFamilySchemaIndex(item)) && item.parts.length > 0 && item.parts.every(part => {
+          !item.opaqueReasons.length && (!portableDefinitions || isPortableSchemaIndex(item)) && item.parts.length > 0 && item.parts.every(part => {
             const column = part.columnName ? document.columnsByName.get(part.columnName) : undefined;
             return part.prefixLength === undefined && !part.expressionSql && column && column.nullable === false &&
               !column.attributes.some(attribute => attribute.kind === 'generated' || attribute.kind === 'visibility');
@@ -298,7 +298,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           for (const part of index!.parts) {
             const name = part.columnName!;
             const column = (changedColumns.has(name) ? sourceDoc : targetDoc).columnsByName.get(name);
-            if (!availableColumns.has(name) || crossFamily && !portableColumns.has(name) && !collatedColumns.has(name) || !column || column.nullable !== false ||
+            if (!availableColumns.has(name) || portableDefinitions && !portableColumns.has(name) && !collatedColumns.has(name) || !column || column.nullable !== false ||
                 column.attributes.some(attribute => attribute.kind === 'generated' || attribute.kind === 'visibility'))
               reasons.push('目标主键字段「' + name + '」须为完整普通 NOT NULL 字段且类型与编码相容，请一并选择所需字段变更');
           }
@@ -307,14 +307,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         if (!secondary(current) || row.status === 'changed' && !secondary(index)) reasons.push('仅支持重建或移除可核对的普通及唯一 BTREE 索引');
         else { indexChange = row.status === 'changed' ? 'replace' : 'drop'; destructive = true; }
       }
-      if (crossFamilyIndex && !primary) {
-        if (!index || !isCrossFamilySchemaIndex(index) ||
-            row.status === 'changed' && (!current || !isCrossFamilySchemaIndex(current)) ||
+      if (portableIndex && !primary) {
+        if (!index || !isPortableSchemaIndex(index) ||
+            row.status === 'changed' && (!current || !isPortableSchemaIndex(current)) ||
             index.parts.some(part => !portableColumns.has(part.columnName!) && !portableGeneratedColumns.has(part.columnName!) && !collatedColumns.has(part.columnName!)))
-          reasons.push('跨系列同步索引需要普通或唯一 BTREE，以及已核对的目标字段类型、可空性和编码');
+          reasons.push('按目标重建索引需要普通或唯一 BTREE，以及已核对的目标字段类型、可空性和编码');
         else {
           indexChange = row.status === 'added' ? 'add' : 'replace';
-          clause = (indexChange === 'replace' ? drop + ',\n  ' : '') + crossFamilySchemaIndexSql(index, target.context.mode.noBackslashEscapes);
+          clause = (indexChange === 'replace' ? drop + ',\n  ' : '') + portableSchemaIndexSql(index, target.context.mode.noBackslashEscapes);
         }
       } else if (indexChange === 'drop') clause = drop;
       else if (row.status === 'added' || indexChange === 'replace') {
@@ -322,7 +322,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
             index.parts.some(part => !part.columnName || !availableColumns.has(part.columnName))) reasons.push('索引属性或字段依赖不完整');
         else if (index.kind === 'primary' && currentPrimary && indexChange !== 'replace') reasons.push('目标已存在主键，不能隐式重建');
         else clause = (indexChange === 'replace' ? drop + ',\n  ' : '') +
-          (crossFamily ? crossFamilySchemaIndexSql(index, target.context.mode.noBackslashEscapes) : `ADD ${index.rawSql.trim()}`);
+          (portableDefinitions ? portableSchemaIndexSql(index, target.context.mode.noBackslashEscapes) : `ADD ${index.rawSql.trim()}`);
       }
     } else if (row.category === 'foreignKeys') {
       if (row.status === 'removed') { clause = `DROP FOREIGN KEY ${identifier(row.name)}`; destructive = true; }
@@ -331,10 +331,10 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         const parentTarget = schemaForeignKeyParentForTarget(source, target, original?.parentTarget);
         const key = original && { ...original, parentTarget };
         if (!key?.parentTarget || !key.onDelete || !key.onUpdate || key.opaqueReasons.length || key.childColumnNames.some(name =>
-          !availableColumns.has(name) || crossFamily && !portableColumns.has(name))) reasons.push('外键定义或字段依赖不完整');
-        else if (!crossFamily && source.target.database !== target.target.database) reasons.push('跨库外键不能自动映射父库或父表，请单独核对引用');
+          !availableColumns.has(name) || portableDefinitions && !portableColumns.has(name))) reasons.push('外键定义或字段依赖不完整');
+        else if (!portableDefinitions && source.target.database !== target.target.database) reasons.push('跨库外键不能自动映射父库或父表，请单独核对引用');
         else if (row.status === 'changed' && !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(row.name)) reasons.push('原外键名称不在可完整核验范围');
-        else if (!crossFamily && row.status === 'changed' && key.parentTarget.database === source.target.database &&
+        else if (!portableDefinitions && row.status === 'changed' && key.parentTarget.database === source.target.database &&
             key.parentTarget.table === source.target.table && source.target.table !== target.target.table)
           reasons.push('异名表之间的自引用外键请先明确父表映射');
         else {
@@ -354,8 +354,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       }
     } else if (row.category === 'checks' && checks) {
       try {
-        const check = planSchemaCheck(row, checks.source, checks.target, target.context.dialect, target.serverVersion, crossFamily ? expression => {
-          const projected = crossFamilySchemaCheckExpression(expression, sourceDoc, source.encodings, target.context, target.normalizedMode);
+        const check = planSchemaCheck(row, checks.source, checks.target, target.context.dialect, target.serverVersion, portableDefinitions ? expression => {
+          const projected = portableSchemaCheckExpression(expression, sourceDoc, source.encodings, target.context, target.normalizedMode);
           const missing = projected.references.find(name => !portableColumns.has(name));
           if (missing) throw Error('CHECK 引用的目标字段「' + missing + '」尚未配对兼容定义，请一并选择所需字段变更');
           return projected.sql;
@@ -381,9 +381,11 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       reasons.push(...sourceEncoding.reasons, ...targetEncoding.reasons);
       if (row.status === 'changed' && !reasons.length) {
         try {
-          if (crossFamily) reasons.push(...tableDefaultEncodingColumnReasons(target));
+          if (portableDefinitions) reasons.push(...tableDefaultEncodingColumnReasons(target));
           if (!reasons.length) {
-            const pair = planSchemaEncoding(source.tableEncoding, target.defaultCollations, crossFamily, targetDefaultCollation);
+            const pair = planSchemaEncoding(source.tableEncoding, target.defaultCollations, {
+              requireCatalog: portableDefinitions, crossFamily: source.context.dialect !== target.context.dialect,
+            }, targetDefaultCollation);
             clause = tableDefaultEncodingClause(pair);
             plannedEncoding = pair;
           }
@@ -462,7 +464,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     for (const row of selected) if (!withheld.has(comparisonRowKey(row))) blocked.push({ category: row.category, name: row.name, reasons: ['本批所选差异含冲突或不支持项，已一并阻止；未生成任何删除或新增 SQL，请处理映射后重新预览'] });
     statements.length = 0;
   }
-  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', crossFamily ? '跨系列同步按目标会话生成所选字段、生成列、主键、二级索引、出向外键、表级 CHECK 和表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
+  const warnings = ['这是基于短期快照的审查稿，未执行同步；执行前必须重新读取目标及关联父表并核对权限、数据和完整依赖。', 'ALTER TABLE 会隐式提交，可能锁表或重建表；多条语句不构成可回滚事务。', portableDefinitions ? '跨版本或跨系列同步按目标会话生成所选字段、生成列、主键、二级索引、出向外键、表级 CHECK 和表备注。' : '审查稿不验证入向外键、父表键及已有数据的兼容性。本次表选项支持普通表注释、表默认编码和 InnoDB 行格式。', `审查稿使用目标会话 SQL 模式 ${JSON.stringify(target.normalizedMode)}；不能在其它模式直接执行。`];
   if (statements.some(statement => statement.checkChange)) warnings.push('生效的 CHECK 由服务器核对存量数据，违反约束会拒绝整条 ALTER。MariaDB 执行会话须开启 check_constraint_checks。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === 'COMMENT')) warnings.push('表注释执行前按目标字符编码和长度复核，完成后从目标目录精确回读。');
   if (statements.some(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding))
