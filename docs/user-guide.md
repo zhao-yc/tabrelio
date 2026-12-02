@@ -42,7 +42,7 @@ MySQL 和 MariaDB 的单表和多表同步都支持异名字段与联合业务�
 
 从「工具」选择「比较 PostgreSQL 表数据」，可对两张普通表或分区表按主键比较，查看精确值及分页差异。[PostgreSQL 表数据比较](development/postgres-data-compare-20261107.md)
 
-从「工具 → PostgreSQL 数据传输」选择来源和已有目标表，按同名字段跨库或跨连接追加整表。预览并输入准确目标名后执行，提交前核对实际写入的行数和原值。[PostgreSQL 整表数据传输](development/postgres-table-transfer-20261202.md)
+从「工具 → PostgreSQL 数据传输」选择来源和已有目标表，可跨库或跨连接追加、按主键或业务唯一键合并。字段可按同名配对，也可手动映射异名字段。预览并输入准确目标名后执行，提交前核对实际写入的行数和原值。[PostgreSQL 整表数据传输](development/postgres-table-transfer-20261202.md)
 
 从「工具」选择「比较 SQLite 表数据」，可按主键核对同库或跨文件普通表，按差异类型翻页并查看左右字段原值。[SQLite 数据比较](development/sqlite-data-compare-20261106.md)
 

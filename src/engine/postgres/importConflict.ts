@@ -11,7 +11,7 @@ interface ImportRelation {
   columns: PostgresTableColumn[];
 }
 
-const budget = { rows: 257, bytes: 2 * 1024 * 1024 };
+const budget = () => ({ rows: 257, bytes: 2 * 1024 * 1024 });
 const keyTypes = ['16', '17', '20', '21', '23', '25', '26', '1042', '1043', '1082', '1083', '1114', '1184', '1186', '1266', '1700', '2950'];
 
 /** 只公布非空、立即生效的完整唯一索引，确保临时键的比较规则与目标键一致。 */
@@ -42,7 +42,7 @@ export async function readPostgresImportKeys(connection: PostgresConnection, rel
       AND pg_catalog.bool_and(a.attnotnull AND a.attgenerated = '' AND a.atttypid = ANY($3::oid[])
         AND op.opcdefault AND op.opcnamespace = 'pg_catalog'::regnamespace AND i.indcollation[(k.position - 1)::int] = a.attcollation)
     ORDER BY i.indisprimary DESC, index_class.relname LIMIT 257
-  `, [relation.oid, relation.kind === 'p', keyTypes], budget);
+  `, [relation.oid, relation.kind === 'p', keyTypes], budget());
   if (catalogue.truncated || catalogue.rows.length > 256) return [];
   const columns = new Map(relation.columns.map(column => [column.name, column.key]));
   return catalogue.rows.flatMap(row => {
@@ -56,13 +56,13 @@ export async function readPostgresImportKeys(connection: PostgresConnection, rel
 /** 按列直接投影保留 PostgreSQL 类型和排序规则，COPY 的数据解释与普通导入一致。 */
 export async function createPostgresImportStage(connection: PostgresConnection, target: string, columns: PostgresTableColumn[]): Promise<string> {
   const name = quote('tabrelio_import_' + randomUUID().replaceAll('-', ''));
-  await connection.query(`CREATE TEMP TABLE ${name} ON COMMIT DROP AS SELECT ${columns.map(column => quote(column.name)).join(', ')} FROM ${target} WITH NO DATA`, undefined, budget);
+  await connection.query(`CREATE TEMP TABLE ${name} ON COMMIT DROP AS SELECT ${columns.map(column => quote(column.name)).join(', ')} FROM ${target} WITH NO DATA`, undefined, budget());
   return 'pg_temp.' + name;
 }
 
 /** 给源键建立实际唯一约束，NULL 或数据库等价的重复键会在写目标表前失败。 */
 export async function indexPostgresImportStage(connection: PostgresConnection, stage: string, keys: string[]): Promise<void> {
-  await connection.query(`ALTER TABLE ${stage} ADD PRIMARY KEY (${keys.map(quote).join(', ')})`, undefined, budget);
+  await connection.query(`ALTER TABLE ${stage} ADD PRIMARY KEY (${keys.map(quote).join(', ')})`, undefined, budget());
 }
 
 /** 目标在排他写锁下不发生并发变更。匹配数与每条命令的真实回执必须一致。 */
@@ -72,7 +72,7 @@ export async function writePostgresImportConflict(connection: PostgresConnection
 }): Promise<FileImportConflictCounts> {
   const { target, insertTarget, stage, columns, key, keys, mode, rows, check } = input;
   const match = keys.map(name => `destination.${quote(name)} OPERATOR(pg_catalog.=) source.${quote(name)}`).join(' AND ');
-  const found = await connection.query(`SELECT count(*) FROM ${stage} AS source JOIN ${target} AS destination ON ${match}`, undefined, budget);
+  const found = await connection.query(`SELECT count(*) FROM ${stage} AS source JOIN ${target} AS destination ON ${match}`, undefined, budget());
   const matched = Number(found.rows[0]?.c0);
   if (!Number.isSafeInteger(matched) || matched < 0 || matched > rows) throw Error('PostgreSQL 匹配行数与源文件不一致');
   const counts = { inserted: 0, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 };
@@ -80,7 +80,7 @@ export async function writePostgresImportConflict(connection: PostgresConnection
     const assignments = columns.filter(column => isPostgresImportUpdateColumn(column, key))
       .map(column => `${quote(column.name)} = source.${quote(column.name)}`).join(', ');
     check();
-    const result = await connection.query(`UPDATE ${target} AS destination SET ${assignments} FROM ${stage} AS source WHERE ${match}`, undefined, budget);
+    const result = await connection.query(`UPDATE ${target} AS destination SET ${assignments} FROM ${stage} AS source WHERE ${match}`, undefined, budget());
     if (result.postgresCommand !== 'UPDATE' || result.affectedRows !== matched) throw Error('PostgreSQL 更新回执与匹配行数不一致');
     counts.matchedUpdates = matched;
   }
@@ -90,7 +90,7 @@ export async function writePostgresImportConflict(connection: PostgresConnection
     check();
     const result = await connection.query(`INSERT INTO ${insertTarget} (${projection.join(', ')})${identity}
       SELECT ${projection.map(name => 'source.' + name).join(', ')} FROM ${stage} AS source
-      WHERE NOT EXISTS (SELECT 1 FROM ${target} AS destination WHERE ${match})`, undefined, budget);
+      WHERE NOT EXISTS (SELECT 1 FROM ${target} AS destination WHERE ${match})`, undefined, budget());
     if (result.postgresCommand !== 'INSERT' || result.affectedRows !== rows - matched) throw Error('PostgreSQL 新增回执与未匹配行数不一致');
     counts.inserted = result.affectedRows;
   }

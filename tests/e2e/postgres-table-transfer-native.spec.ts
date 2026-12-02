@@ -2,6 +2,7 @@ import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresTableTransferZh as text } from '../../src/shared/postgresTableTransfer';
+import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -44,10 +45,19 @@ test('跨 PostgreSQL 数据库追加整表，原值核对、冲突和取消保�
     await left.query('CREATE TABLE public."外键子表"(id integer); INSERT INTO public."外键子表" VALUES (1),(2)');
     await right.query('CREATE TABLE public."外键父表"(id integer PRIMARY KEY); INSERT INTO public."外键父表" VALUES (1); ' +
       'CREATE TABLE public."外键子表"(id integer REFERENCES public."外键父表"(id) DEFERRABLE INITIALLY DEFERRED)');
+    await left.query(`CREATE TABLE public."供货记录"(item_id bigint, region text, sku text, price numeric(30,6), ignored text);
+      INSERT INTO public."供货记录" VALUES (1,'东区','A-1',9007199254740993.000018,'不参与传输'),(2,'东区','B-2',0.250000,'不参与传输')`);
+    await right.query(`CREATE TABLE public."映射追加"(id bigint, amount numeric(30,6), local_note text DEFAULT '默认补齐');
+      CREATE TABLE public."合并台账"(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        tenant text COLLATE "C" NOT NULL, sku text NOT NULL, amount numeric(30,6), local_note text DEFAULT '新增默认',
+        CONSTRAINT business_key UNIQUE(tenant,sku));
+      INSERT INTO public."合并台账"(id,tenant,sku,amount,local_note) OVERRIDING SYSTEM VALUE
+      VALUES (901,'东区','A-1',1,'保留原值'),(700,'西区','Z-9',9,'范围外')`);
 
     const writer = user + '_writer';
     await left.query('GRANT SELECT, INSERT ON TABLE ' + qualified + ' TO ' + writer);
     await right.query('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO ' + writer);
+    await right.query('GRANT UPDATE ON TABLE public."合并台账" TO ' + writer);
     const profile = (name: string, db: string, dbPort: number, login: string): PostgresConnectionProfile => ({
       id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort, database: db, user: login, password, rememberPassword: false,
     });
@@ -144,6 +154,95 @@ test('跨 PostgreSQL 数据库追加整表，原值核对、冲突和取消保�
     await apply.click();
     await expect(modal.getByRole('alert')).toContainText(/目标事务未提交.*foreign key/i);
     expect((await right.query('SELECT count(*)::int AS n FROM ' + child)).rows[0].n).toBe(0);
+
+    const transferMode = modal.getByLabel(text.mode, { exact: true });
+    const applyMerge = modal.getByRole('button', { name: text.applyMerge, exact: true });
+    const mergePlan = async (table: string, inserted: number, updated: number, skipped = 0) => {
+      const summary = text.counts({ inserted, matchedUpdates: updated, skippedExisting: skipped, skippedMissing: 0 });
+      await preview.click();
+      await expect(modal.getByText(new RegExp(summary))).toBeVisible();
+      await confirmation.fill(targetDatabase + '.' + table);
+      await expect(applyMerge).toBeEnabled();
+    };
+    await choose(text.source, '传输来源连接', database, qualified);
+    await choose(text.target, '传输目标连接', targetDatabase!, qualified);
+    await right.query('GRANT UPDATE ON TABLE ' + qualified + ' TO ' + writer);
+    await transferMode.selectOption('merge');
+    await mergePlan(qualified, 0, 2);
+    await applyMerge.click();
+    await expect(modal.getByRole('status')).toContainText('已确认合并');
+    expect(await contents(right)).toEqual(expected);
+
+    const appendTable = '"public"."映射追加"', supplier = '"public"."供货记录"', ledger = '"public"."合并台账"';
+    const mapField = async (source: string, target: string, key = false) => {
+      await modal.getByLabel(mappingText.source, { exact: true }).selectOption(source);
+      await modal.getByLabel(mappingText.target, { exact: true }).selectOption(target);
+      await modal.getByRole('button', { name: mappingText.add, exact: true }).click();
+      if (key) await modal.getByRole('checkbox', { name: mappingText.key + ' ' + source, exact: true }).check();
+    };
+    await choose(text.source, '传输来源连接', database, supplier);
+    await choose(text.target, '传输目标连接', targetDatabase!, appendTable);
+    await transferMode.selectOption('append');
+    await modal.getByText(text.mapping, { exact: true }).click();
+    await mapField('item_id', 'id');
+    await mapField('price', 'amount');
+    await plan(2, appendTable);
+    await apply.click();
+    await expect(modal.getByRole('status')).toContainText('已确认追加并核对 2 行');
+    expect((await right.query('SELECT id::text,amount::text,local_note FROM ' + appendTable + ' ORDER BY id')).rows).toEqual([
+      { id: '1', amount: '9007199254740993.000018', local_note: '默认补齐' }, { id: '2', amount: '0.250000', local_note: '默认补齐' },
+    ]);
+
+    await choose(text.target, '传输目标连接', targetDatabase!, ledger);
+    await transferMode.selectOption('merge');
+    await modal.getByText(text.mapping, { exact: true }).click();
+    await mapField('item_id', 'id');
+    await mapField('region', 'tenant', true);
+    await mapField('sku', 'sku', true);
+    await mapField('price', 'amount');
+    const mergedRows = async () => (await right.query('SELECT id::text,tenant,sku,amount::text,local_note FROM ' + ledger + ' ORDER BY id')).rows;
+    const originalLedger = await mergedRows();
+    await mergePlan(ledger, 1, 1);
+    await expect(modal.getByText(text.matchKey + ' business_key（tenant，sku）', { exact: true })).toBeVisible();
+    const insertTarget = `INSERT INTO ${ledger}(id,tenant,sku) OVERRIDING SYSTEM VALUE VALUES`;
+    await right.query(insertTarget + "(902,'东区','B-2')");
+    await applyMerge.click();
+    await expect(modal.getByRole('alert')).toContainText('预计新增或匹配行数已变化');
+    await right.query('DELETE FROM ' + ledger + ' WHERE id=902');
+    expect(await mergedRows()).toEqual(originalLedger);
+    await mergePlan(ledger, 1, 1);
+    await right.query(insertTarget + "(2,'西区','冲突键')");
+    const conflicting = await mergedRows();
+    await applyMerge.click();
+    await expect(modal.getByRole('alert')).toContainText(/duplicate key/i);
+    expect(await mergedRows()).toEqual(conflicting);
+    await right.query('DELETE FROM ' + ledger + ' WHERE id=2');
+    await mergePlan(ledger, 1, 1);
+    await applyMerge.click();
+    await expect(modal.getByRole('status')).toContainText('新增 1 行 · 更新 1 行');
+    expect(await mergedRows()).toEqual([
+      { id: '2', tenant: '东区', sku: 'B-2', amount: '0.250000', local_note: '新增默认' },
+      originalLedger[0],
+      { id: '901', tenant: '东区', sku: 'A-1', amount: '9007199254740993.000018', local_note: '保留原值' },
+    ]);
+    await left.query(`INSERT INTO ${supplier} VALUES (30,'东区','A-1',3,NULL)`);
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText(/duplicate key|unique index/i);
+    await left.query('DELETE FROM ' + supplier + ' WHERE item_id=30');
+    await left.query(`UPDATE ${supplier} SET sku=NULL WHERE item_id=2`);
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText(/contains null values/i);
+    await expect(applyMerge).toBeDisabled();
+    await left.query(`UPDATE ${supplier} SET sku='B-2' WHERE item_id=2`);
+    const currentLedger = await mergedRows();
+    for (const source of ['item_id', 'price']) {
+      await modal.getByRole('row').filter({ has: page.getByRole('cell', { name: source, exact: true }) })
+        .getByRole('button', { name: mappingText.remove, exact: true }).click();
+    }
+    await mergePlan(ledger, 0, 0, 2);
+    await applyMerge.click();
+    await expect(modal.getByRole('status')).toContainText('保留已有 2 行');
+    expect(await mergedRows()).toEqual(currentLedger);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

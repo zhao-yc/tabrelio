@@ -4,12 +4,14 @@ const name = z.string().min(1).max(512).refine(value =>
   !value.includes('\0') && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value));
 export const dataCompareMappingLimit = 64;
 
-/** 映射按显式配对及顺序投影，任意一侧的字段均不得被重复领取。 */
-export const dataCompareMappingSchema = z.array(z.object({ source: name, target: name, key: z.boolean() }).strict())
-  .min(1).max(dataCompareMappingLimit).refine(items =>
-    items.some(item => item.key) &&
+const fieldPairs = z.array(z.object({ source: name, target: name, key: z.boolean() }).strict()).min(1).max(dataCompareMappingLimit);
+const uniquePairs = (items: z.infer<typeof fieldPairs>) =>
     new Set(items.map(item => item.source)).size === items.length &&
-    new Set(items.map(item => item.target)).size === items.length,
+    new Set(items.map(item => item.target)).size === items.length;
+
+/** 映射按显式配对及顺序投影，任意一侧的字段均不得被重复领取。 */
+export const dataFieldMappingSchema = fieldPairs.refine(uniquePairs, '同一字段不能重复映射');
+export const dataCompareMappingSchema = fieldPairs.refine(items => items.some(item => item.key) && uniquePairs(items),
   '至少标记一对匹配键，且同一字段不能重复映射');
 export type DataCompareMapping = z.infer<typeof dataCompareMappingSchema>;
 export type CompareSide = 'source' | 'target';
