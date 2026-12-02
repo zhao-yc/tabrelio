@@ -710,14 +710,14 @@ export class PostgresEngine {
   /** 所选差异及两端目录摘要共同绑定一次性同步预览。 */
   private async compareStructure(raw: Input, operation: 'read' | 'preview' | 'apply'):
     Promise<PostgresStructureComparison | PostgresStructureSyncPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
-    const request = { source: raw.source, target: raw.target, taskId: raw.taskId };
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tablePairs: raw.tablePairs };
     const selected = { ...request, comparison: raw.comparison, selected: raw.selected };
     const writing = operation === 'apply';
     const sync = writing ? postgresStructureSyncApplySchema.parse({ ...selected, token: raw.token, confirmation: raw.confirmation })
       : operation === 'preview' ? postgresStructureSyncPreviewSchema.parse(selected) : undefined;
     const draft = sync ?? postgresStructureCompareSchema.parse(request);
     const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 结构同步');
-    const pair = JSON.stringify([draft.source, draft.target, sync?.comparison, sync?.selected]);
+    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, sync?.comparison, sync?.selected]);
     const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
@@ -746,12 +746,12 @@ export class PostgresEngine {
   }
 
   private async syncStructureBatch(raw: Input, writing: boolean): Promise<PostgresStructureBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
-    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tables: raw.tables };
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tables: raw.tables, tablePairs: raw.tablePairs };
     const draft = writing ? postgresStructureBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresStructureBatchPreviewSchema.parse(request);
     const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 批量结构同步');
     const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
-    const pair = JSON.stringify([draft.source, draft.target, draft.tables]);
+    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, draft.tables]);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision || previous.pair !== pair ||
         previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
       return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 批量结构同步预览已失效，请重新预览' };

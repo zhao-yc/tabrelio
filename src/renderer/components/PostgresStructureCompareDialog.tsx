@@ -9,7 +9,7 @@ import { ErrorBox, Field, Modal } from './ui';
 
 const pageSize = 25;
 type Endpoint = PostgresStructureCompareInput['source'];
-type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
+type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs'>;
 type Props = {
   connections: readonly { id: string; name: string }[];
   onClose(): void;
@@ -76,7 +76,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     const taskId = uid();
     active.current = taskId;
     setRunning(operation); clearPreview();
-    const pair = { source, target, taskId };
+    const pair = { source, target, taskId, tablePairs: sides?.tablePairs };
     const input = { ...pair, comparison: report?.stamp ?? '', selected };
     try {
       if (operation === 'read') {
@@ -142,6 +142,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
                 <div className="form-grid"><div><strong>{text.source}</strong><pre className="pg-create-sql">{row.source ?? text.missing}</pre></div>
                   <div><strong>{text.target}</strong><pre className="pg-create-sql">{row.target ?? text.missing}</pre></div></div>
                 {row.removal && <ColumnDropEffects drop={row.removal}/>}
+                {row.foreignBinding && <p>{text.foreignBinding} · {row.foreignBinding.source} → {row.foreignBinding.target}</p>}
               </details></td>
             </tr>;
           })}</tbody>

@@ -3,7 +3,11 @@ import { postgresTableTargetSchema } from './postgresTable';
 import { batchPairLimit } from './dataCompareBatch';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
-const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid() });
+const tablePair = z.object({ source: endpoint.shape.table, target: endpoint.shape.table }).strict();
+const distinctTables = (tables: readonly z.infer<typeof tablePair>[]) =>
+  new Set(tables.map(table => table.source)).size === tables.length && new Set(tables.map(table => table.target)).size === tables.length;
+const tablePairs = z.array(tablePair).min(1).max(batchPairLimit).refine(distinctTables, '结构同步含重复表配对');
+const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid(), tablePairs: tablePairs.optional() });
 const distinct = ({ source, target }: z.infer<typeof pair>) => source.connectionId !== target.connectionId ||
   source.database !== target.database || source.table !== target.table;
 const distinctMessage = '请选择不同的 PostgreSQL 结构比较目标';
@@ -18,15 +22,16 @@ export const postgresStructureSyncApplySchema = pair.extend({ ...selection, toke
 const scope = endpoint.omit({ table: true });
 export const postgresStructureBatchPreviewSchema = z.object({
   taskId: z.uuid(), source: scope, target: scope,
-  tables: z.array(z.object({ source: endpoint.shape.table, target: endpoint.shape.table, ...selection }).strict()).min(2).max(batchPairLimit),
-}).strict().refine(({ tables }) => new Set(tables.map(table => table.source)).size === tables.length &&
-  new Set(tables.map(table => table.target)).size === tables.length, '批量结构同步含重复表配对');
+  tables: z.array(tablePair.extend(selection)).min(2).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
+  tablePairs: tablePairs.optional(),
+}).strict();
 export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: scope.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
 export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructureSyncPreviewSchema>;
 export type PostgresStructureSyncApplyInput = z.infer<typeof postgresStructureSyncApplySchema>;
 export type PostgresStructureBatchPreviewInput = z.infer<typeof postgresStructureBatchPreviewSchema>;
 export type PostgresStructureBatchApplyInput = z.infer<typeof postgresStructureBatchApplySchema>;
+export type PostgresStructureTablePair = z.infer<typeof tablePair>;
 export type PostgresStructureDifferenceCategory = 'column' | 'default' | 'nullability' | 'column-comment' | 'column-order' |
   'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy';
 export interface PostgresStructureColumnDrop {
@@ -42,6 +47,7 @@ export interface PostgresStructureDifference {
   target?: string;
   blocked?: string;
   removal?: PostgresStructureColumnDrop;
+  foreignBinding?: { source: string; target: string };
 }
 export interface PostgresStructureComparison {
   stamp: string;
@@ -77,6 +83,7 @@ export const postgresStructureCompareZh = {
   generationEffects: { stored: '重算已有记录', virtual: '读取时按新公式计算', detach: '保留现有值并转为普通字段' },
   dropColumn: '删除字段', dropStoredValues: '以下字段及其存量值将被删除',
   dropRequired: '须一并选择的差异', dropImplicit: '字段移除时一并删除',
+  foreignBinding: '按表配对引用目标父表',
   select: '选择', category: '类别', name: '名称', operation: '同步范围', review: '查看定义', blocked: '仅供核对',
   missing: '无', noDiff: '两侧表结构没有差异', selected: (n: number) => `已选 ${n} 项`,
   stale: '两侧结构已变化，请重新比较',

@@ -3,7 +3,7 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableOutcome } from '../../shared/postgresTable';
 import type { PostgresStructureCompareInput, PostgresStructureComparison, PostgresStructureDifference,
-  PostgresStructureDifferenceCategory } from '../../shared/postgresStructureCompare';
+  PostgresStructureDifferenceCategory, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
@@ -37,13 +37,26 @@ const phase = { dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, base
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
 type Column = Facts['output']['columns'][number];
 type Definitions = Awaited<ReturnType<typeof readPostgresStructureDefinitions>>;
+type Constraint = Definitions['constraints'][number];
 type Entry = { category: PostgresStructureDifferenceCategory; name: string; value: string; signature: string };
+type RedirectedParent = { source: string; target: string; original: string; blocked?: string };
 
-const constraintDefinition = (constraint: Definitions['constraints'][number]) =>
-  constraint.self ? constraint.self.prefix + '当前表' + constraint.self.tail : constraint.definition;
+const constraintDefinition = (constraint: Constraint) => {
+  if (constraint.self) return constraint.self.prefix + '当前表' + constraint.self.tail;
+  const reference = constraint.reference;
+  return reference ? reference.prefix + qualified(reference.schema, reference.name) + reference.tail : constraint.definition;
+};
 
 function addEntry(items: Map<string, Entry>, category: PostgresStructureDifferenceCategory, name: string, value: string, shape: unknown = value) {
   items.set(id(category, name), { category, name, value, signature: JSON.stringify(shape) });
+}
+
+function addConstraintEntry(entries: Map<string, Entry>, constraint: Constraint, indexes: Iterable<Definitions['indexes'][number]>) {
+  const definition = constraintDefinition(constraint);
+  const backing = [...indexes].find(index => index.constraint === constraint.name);
+  const value = [definition, backing?.definition, constraint.comment, backing?.comment].filter(value => value !== null && value !== undefined).join('\n');
+  addEntry(entries, 'constraint', constraint.name, value, [definition, constraint.validated, constraint.foreignTypes,
+    constraint.comment, backing?.definition, backing?.comment]);
 }
 
 function declaration(column: Column) {
@@ -113,13 +126,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
     addEntry(entries, 'nullability', column.name, column.nullable ? '允许 NULL' : 'NOT NULL');
     if (column.comment !== null) addEntry(entries, 'column-comment', column.name, column.comment);
   }
-  for (const constraint of constraints.values()) {
-    const definition = constraintDefinition(constraint);
-    const backing = definitions.indexes.find(index => index.constraint === constraint.name);
-    const value = [definition, backing?.definition, constraint.comment, backing?.comment].filter(value => value !== null && value !== undefined).join('\n');
-    addEntry(entries, 'constraint', constraint.name, value, [definition, constraint.validated, constraint.foreignTypes,
-      constraint.comment, backing?.definition, backing?.comment]);
-  }
+  for (const constraint of constraints.values()) addConstraintEntry(entries, constraint, definitions.indexes);
   for (const index of output.indexes) {
     const definition = indexes.get(index.name)!;
     if (!definition.constraint) addEntry(entries, 'index', index.name, [definition.definition, definition.comment].filter(value => value !== null).join('\n'),
@@ -144,6 +151,32 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
+
+export function postgresStructurePairBindings(pairs: readonly PostgresStructureTablePair[]) {
+  const bindings = new Map(pairs.map(pair => [tableName(pair.source), tableName(pair.target)]));
+  if (bindings.size !== pairs.length || new Set(bindings.values()).size !== pairs.length) throw Error('结构同步含重复表配对');
+  return bindings;
+}
+
+/** 以来源外键的目录身份选择目标父表。只替换目录确认的引用位置，保留字段列表、动作和验证状态。 */
+function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string, string>) {
+  const redirected = new Map<string, RedirectedParent>();
+  if (!bindings?.size) return { snapshot, redirected };
+  const constraints = new Map(snapshot.constraints), entries = new Map(snapshot.entries);
+  for (const item of snapshot.facts.output.constraints) {
+    const constraint = constraints.get(item.name);
+    if (!item.foreign || !constraint || constraint.self) continue;
+    const source = qualified(item.foreign.schema, item.foreign.table), target = bindings.get(source);
+    if (!target || target === source) continue;
+    redirected.set(item.name, { source, target, original: entries.get(id('constraint', item.name))!.value,
+      blocked: constraint.reference ? undefined : '无法核对外键父表在来源定义中的引用位置' });
+    if (!constraint.reference) continue;
+    const projected = { ...constraint, reference: { ...constraint.reference, ...postgresRelationName(target) } };
+    constraints.set(item.name, projected);
+    addConstraintEntry(entries, projected, snapshot.indexes.values());
+  }
+  return { snapshot: redirected.size ? { ...snapshot, constraints, entries, stamp: digest([snapshot.stamp, [...redirected]]) } : snapshot, redirected };
+}
 
 const dropDependencyLabel = ({ category, name }: PostgresColumnDropEffects['required'][number]) =>
   ({ column: '生成列', constraint: '约束', index: '索引' })[category] + ' ' + name;
@@ -204,11 +237,13 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
   return ['column', 'default', 'nullability', 'column-comment', 'constraint', 'index', 'table-comment'].includes(category) ? undefined : browseOnly;
 }
 
-function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<string, PostgresColumnDropEffects>): PostgresStructureComparison {
+function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<string, PostgresColumnDropEffects>,
+  redirected: ReadonlyMap<string, RedirectedParent>): PostgresStructureComparison {
   const differences: PostgresStructureDifference[] = [];
   for (const key of new Set([...source.entries.keys(), ...target.entries.keys()])) {
     const left = source.entries.get(key), right = target.entries.get(key), entry = (left ?? right)!;
-    if (left?.signature === right?.signature) continue;
+    const reference = entry.category === 'constraint' ? redirected.get(entry.name) : undefined;
+    if (left?.signature === right?.signature && !reference?.blocked) continue;
     if (columnCategories.has(entry.category) && (!source.columns.has(entry.name) || !target.columns.has(entry.name))) continue;
     const drop = entry.category === 'column' && !left ? drops.get(entry.name) : undefined;
     const detail = (side: Snapshot, item?: Entry) => item && entry.category === 'column' && (!left || !right)
@@ -216,8 +251,9 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
         const property = side.entries.get(JSON.stringify([category, entry.name]));
         return property ? [property.category === 'default' ? 'DEFAULT ' + property.value : property.value] : [];
       })].join('\n') : item?.value;
-    differences.push({ id: key, category: entry.category, name: entry.name, source: detail(source, left), target: detail(target, right),
-      blocked: blocked(entry, source, target, drop), removal: drop && {
+    differences.push({ id: key, category: entry.category, name: entry.name, source: reference?.original ?? detail(source, left), target: detail(target, right),
+      foreignBinding: reference && { source: reference.source, target: reference.target },
+      blocked: reference?.blocked ?? blocked(entry, source, target, drop), removal: drop && {
         name: entry.name, required: drop.required.map(dropDependencyLabel), implicit: drop.implicit,
       } });
   }
@@ -240,6 +276,9 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
 /** 同步执行在目标锁内重读目录。来源保持独立读快照，两个连接别名不能同步同一物理表。 */
 export async function readPostgresStructurePair(source: PostgresConnection, target: PostgresConnection,
   input: PostgresStructureCompareInput, writing: boolean, check: () => void) {
+  const bindings = input.tablePairs && postgresStructurePairBindings(input.tablePairs);
+  if (bindings && bindings.get(tableName(input.source.table)) !== tableName(input.target.table))
+    throw Error('当前表配对与多表清单不一致');
   await startPostgresStructureTransactions(source, target, writing);
   if (writing) await source.query('LOCK TABLE ONLY ' + tableName(input.source.table) + ' IN ACCESS SHARE MODE', undefined, small());
   if (source.database === target.database && tableName(input.source.table) === tableName(input.target.table))
@@ -249,7 +288,7 @@ export async function readPostgresStructurePair(source: PostgresConnection, targ
     await target.query('LOCK TABLE ONLY ' + tableName(input.target.table) + ' IN ACCESS EXCLUSIVE MODE', undefined, small());
     await target.query("SET LOCAL statement_timeout = '120s'", undefined, small());
   }
-  return readPostgresStructureSnapshots(source, target, input.source.table, input.target.table, check);
+  return readPostgresStructureSnapshots(source, target, input.source.table, input.target.table, check, bindings);
 }
 
 export async function startPostgresStructureTransactions(source: PostgresConnection, target: PostgresConnection, writing: boolean) {
@@ -261,21 +300,20 @@ export async function startPostgresStructureTransactions(source: PostgresConnect
 }
 
 export async function readPostgresStructureSnapshots(source: PostgresConnection, target: PostgresConnection,
-  leftTable: string, rightTable: string, check: () => void) {
-  const left = await readSnapshot(source, leftTable);
+  leftTable: string, rightTable: string, check: () => void, bindings?: ReadonlyMap<string, string>) {
+  const { snapshot: left, redirected } = projectForeignTargets(await readSnapshot(source, leftTable), bindings);
   check();
   const right = await readSnapshot(target, rightTable);
   const drops = await readPostgresColumnDropEffects(target, right.facts.oid,
     right.facts.output.editStamp ? right.order.filter(name => !left.columns.has(name)) : []);
   check();
-  return { left, right, drops, report: comparison(left, right, drops) };
+  return { left, right, drops, report: comparison(left, right, drops, redirected) };
 }
 
 const comment = (object: string, value: string | null) => 'COMMENT ON ' + object + ' IS ' + (value === null ? 'NULL' : postgresDdlLiteral(value));
 type ForeignSignature = { schema: string; name: string; fields: string[] };
 type ForeignParent = { oid: string; indexes: string[]; stamp?: string; afterKeys?: ForeignSignature };
 export type PostgresStructureBatchParents = {
-  moved: ReadonlySet<string>;
   keys(table: string): Promise<{ oid: string; keys: string[][] } | undefined>;
 };
 const matchesForeignFields = (key: string[], fields: string[]) => key.length === fields.length && key.every(name => fields.includes(name));
@@ -404,10 +442,9 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       if (after.kind === 'p' && details.keyColumns?.some(column => expected.get(id('nullability', column))?.value !== 'NOT NULL'))
         throw Error('请一并选择主键所用字段及非空设置 ' + name);
       if (details.foreign && !after.self) {
-        const { schema, table, pairs } = details.foreign;
-        const qualifier = qualified(schema, table);
+        const { schema, name: table } = after.reference ?? { schema: details.foreign.schema, name: details.foreign.table };
+        const qualifier = qualified(schema, table), { pairs } = details.foreign;
         const fields = [...new Set(pairs.map(pair => pair.remote))];
-        if (batch?.moved.has(qualifier)) throw Error('外键父表配对须使用原限定名：' + qualifier);
         const projected = await batch?.keys(qualifier);
         if (projected) {
           if (!projected.keys.some(key => matchesForeignFields(key, fields))) throw Error('请一并选择外键父表可引用的唯一键 ' + qualifier);
@@ -421,7 +458,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         check();
       }
       add(after.kind === 'f' ? phase.addForeignKey : phase.addConstraint, alter + 'ADD CONSTRAINT ' + identifier + ' ' +
-        (after.self ? after.self.prefix + right.sql + after.self.tail : after.definition), after.kind === 'f' ? name : undefined);
+        (after.self ? after.self.prefix + right.sql + after.self.tail : constraintDefinition(after)), after.kind === 'f' ? name : undefined);
       if (typeof after.comment === 'string') add(phase.comment, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
       if (typeof backing?.comment === 'string') add(phase.comment, comment('INDEX ' + qualified(right.facts.output.schema, backing.name), backing.comment));
     } else if (category === 'index') {

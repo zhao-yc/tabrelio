@@ -3,7 +3,7 @@ import { postgresStructureCompareZh, type PostgresStructureBatchPreviewInput } f
 import { postgresTableTransferLimits } from '../../shared/postgresTableTransfer';
 import type { PostgresConnection } from './connection';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
-import { commitPostgresStructureSync, postgresStructureTableName, preparePostgresStructureSync, readPostgresStructureSnapshots,
+import { commitPostgresStructureSync, postgresStructurePairBindings, postgresStructureTableName, preparePostgresStructureSync, readPostgresStructureSnapshots,
   startPostgresStructureTransactions } from './structureCompare';
 import { assertDistinctPostgresRelations } from './tableTransfer';
 
@@ -37,6 +37,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const tables = input.tables.map(table => ({ ...table, source: postgresStructureTableName(table.source), target: postgresStructureTableName(table.target) }));
   const leftNames = new Set(tables.map(table => table.source)), rightNames = new Set(tables.map(table => table.target));
   if (leftNames.size !== tables.length || rightNames.size !== tables.length) throw Error('批量结构同步含重复表配对');
+  const bindings = postgresStructurePairBindings(input.tablePairs ?? tables);
+  if (tables.some(table => bindings.get(table.source) !== table.target)) throw Error('所选表与多表清单配对不一致');
   await startPostgresStructureTransactions(source, target, writing);
   for (const connection of [source, target]) {
     // 批次的总时限仍由原双端任务管理，来源持锁时允许等待另一端完成目录核对和 DDL。
@@ -61,15 +63,14 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
 
   const snapshots = new Map<string, { snapshot: Snapshots; selected: string[] }>();
   for (const table of tables) {
-    const snapshot = await readPostgresStructureSnapshots(source, target, table.source, table.target, check);
+    const snapshot = await readPostgresStructureSnapshots(source, target, table.source, table.target, check, bindings);
     if (snapshot.report.stamp !== table.comparison) throw Error(postgresStructureCompareZh.stale + '：' + table.target);
     snapshots.set(table.target, { snapshot, selected: table.selected });
   }
   const projected = new Map<string, Awaited<ReturnType<typeof projectedKeys>>>();
   const parents = {
-    moved: new Set(tables.filter(table => table.source !== table.target).map(table => table.source)),
     async keys(name: string) {
-      const entry = snapshots.get(postgresStructureTableName(name));
+      const entry = snapshots.get(name);
       if (!entry) return;
       const keys = projected.get(name) ?? await projectedKeys(source, target, entry.snapshot, entry.selected);
       projected.set(name, keys);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
-  type PostgresStructureCompareInput } from '../../shared/postgresStructureCompare';
+  type PostgresStructureCompareInput, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
@@ -33,7 +33,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   onSingle(sides: Sides): void;
   onDirtyChange(value: boolean): void;
   onRefresh(id: string): void;
-  renderPair(sides: Sides, back: () => void, invalidate: () => void, stage: (comparison: string, selected: string[]) => void,
+  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[] }, back: () => void, invalidate: () => void, stage: (comparison: string, selected: string[]) => void,
     staged?: Staged): ReactNode;
 }) {
   const [sides, setSides] = useState(initial);
@@ -42,6 +42,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const hasScopes = !!(source.connectionId && source.database && target.connectionId && target.database);
   const [catalogue, setCatalogue] = useState<Catalogue>();
   const [pairs, setPairs] = useState<ComparePair[]>([]);
+  const tablePairs = pairs.map(({ source, target }) => ({ source, target }));
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
   const [results, setResults] = useState<ReadonlyMap<string, Result>>(() => new Map());
@@ -103,14 +104,14 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     if (active.current) return;
     if (!additions.length) { setNotice(text.noMatches); return; }
     if (pairs.length + additions.length > batchPairLimit) { setNotice(text.limit(batchPairLimit)); return; }
-    setPairs([...pairs, ...additions]); setDraft(emptyPair); setNotice('');
+    setPairs([...pairs, ...additions]); setDraft(emptyPair); setResults(new Map()); setNotice(''); clearPreview();
   }
 
   function remove(pair: ComparePair) {
     if (active.current) return;
     setPairs(pairs.filter(item => item !== pair));
     removeStage(pair.source);
-    setResults(previous => { const next = new Map(previous); next.delete(pair.source); return next; });
+    setResults(new Map());
     setNotice('');
   }
 
@@ -134,7 +135,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         work.taskId = uid();
         let result: Result;
         try {
-          const { differences } = await invoke('postgres.structureCompare.read', { ...endpoints(pair), taskId: work.taskId });
+          const { differences } = await invoke('postgres.structureCompare.read', { ...endpoints(pair), tablePairs, taskId: work.taskId });
           result = { total: differences.length, selectable: differences.filter(item => !item.blocked).length };
         } catch (reason) { result = { error: errorMessage(reason) }; }
         if (!work.stopped) setResults(previous => new Map(previous).set(pair.source, result));
@@ -155,7 +156,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   async function sync(write: boolean) {
     if (active.current || unknown || staged.length < 2 || write && (!preview || confirmation !== preview.confirmation)) return;
     const taskId = uid(), work = { taskId, stopped: false };
-    const request = { taskId, source: scope(source), target: scope(target), tables: staged };
+    const request = { taskId, source: scope(source), target: scope(target), tables: staged, tablePairs };
     active.current = work;
     setRunning(write ? 'apply' : 'preview'); setNotice(''); setError(''); clearPreview();
     try {
@@ -177,7 +178,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     } finally { active.current = undefined; setRunning(undefined); setStopping(false); }
   }
 
-  if (review) return renderPair(review, () => setReview(undefined), invalidate, (comparison, selected) => {
+  if (review) return renderPair({ ...review, tablePairs }, () => setReview(undefined), invalidate, (comparison, selected) => {
     const value = { source: review.source.table, target: review.target.table, comparison, selected };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
     setNotice(text.staged); setReview(undefined); clearPreview();

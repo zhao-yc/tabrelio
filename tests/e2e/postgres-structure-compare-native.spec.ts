@@ -513,15 +513,29 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await expect(batchRow(crossSource)).toContainText(batchText.counts(1, 1));
 
     const parentTable = '"public"."联动父"', childTable = '"public"."联动子"';
-    await left.query(`CREATE TABLE ${parentTable}(id int PRIMARY KEY, code int CONSTRAINT "联动唯一" UNIQUE);
+    const pairedParent = '"对照 区"."联动汇总"', parentKey = '"对照 区"."联动唯一"';
+    const oldSource = '"public"."联动既有源"', oldTarget = '"对照 区"."联动既有目标"';
+    await left.query(`CREATE TABLE ${parentTable}(id int CONSTRAINT "联动主键" PRIMARY KEY, code int CONSTRAINT "联动唯一" UNIQUE);
+      CREATE TABLE ${oldSource}(code int CONSTRAINT "联动既有唯一" UNIQUE);
       CREATE TABLE ${childTable}(id int PRIMARY KEY, parent_code int CONSTRAINT "联动外键" REFERENCES ${parentTable}(code),
+        existing_code int CONSTRAINT "联动既有外键" REFERENCES ${oldSource}(code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED,
         marker text NOT NULL DEFAULT '批量标记')`);
-    await right.query(`CREATE TABLE ${parentTable}(id int PRIMARY KEY, code int);
-      CREATE TABLE ${childTable}(id int PRIMARY KEY, parent_code int);
-      INSERT INTO ${parentTable} VALUES (1,20); INSERT INTO ${childTable} VALUES (1,99)`);
+    await right.query(`CREATE TABLE ${pairedParent}(id int CONSTRAINT "联动主键" PRIMARY KEY, code int);
+      CREATE TABLE ${parentTable}(id int PRIMARY KEY, code int UNIQUE);
+      CREATE TABLE ${oldTarget}(code int CONSTRAINT "联动既有唯一" UNIQUE);
+      CREATE TABLE ${childTable}(id int PRIMARY KEY, parent_code int, existing_code int);
+      INSERT INTO ${pairedParent} VALUES (1,20); INSERT INTO ${parentTable} VALUES (1,99),(2,20);
+      INSERT INTO ${oldTarget} VALUES(25); INSERT INTO ${childTable} VALUES (1,99,25)`);
     await batch.getByRole('button', { name: batchText.load, exact: true }).click();
     await expect(batch.getByRole('button', { name: batchText.load, exact: true })).toBeEnabled();
     await batch.getByLabel(batchText.filter, { exact: true }).fill('联动');
+    const addPair = async (source: string, target: string) => {
+      await batch.getByLabel(batchText.sourceTable, { exact: true }).selectOption(source);
+      await batch.getByLabel(batchText.targetTable, { exact: true }).selectOption(target);
+      await batch.getByRole('button', { name: batchText.add, exact: true }).click();
+    };
+    await addPair(parentTable, pairedParent);
+    await addPair(oldSource, oldTarget);
     await batch.getByRole('button', { name: batchText.pairSame, exact: true }).click();
     const stage = async (table: string, changes: string[]) => {
       await batchRow(table).getByRole('button', { name: batchText.inspect, exact: true }).click();
@@ -529,7 +543,7 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
       for (const change of changes) await modal.getByRole('checkbox', { name: change, exact: true }).check();
       await modal.getByRole('button', { name: batchText.stage, exact: true }).click();
     };
-    await stage(childTable, ['字段定义 marker', '约束 联动外键']);
+    await stage(childTable, ['字段定义 marker', '约束 联动外键', '约束 联动既有外键']);
     await stage(parentTable, ['约束 联动唯一']);
     const batchPreview = batch.getByRole('group', { name: batchText.batchSql });
     const applyBatch = batch.getByRole('button', { name: batchText.batchApply, exact: true });
@@ -539,21 +553,30 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
       const parent = sql.indexOf('ADD CONSTRAINT "联动唯一" UNIQUE');
       expect(parent).toBeGreaterThanOrEqual(0);
       expect(sql.indexOf('ADD CONSTRAINT "联动外键" FOREIGN KEY')).toBeGreaterThan(parent);
+      expect(sql).toContain(`REFERENCES ${pairedParent}(code)`);
+      expect(sql).toContain(`REFERENCES ${oldTarget}(code) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED`);
+      expect(sql).not.toContain(`REFERENCES ${parentTable}(code)`);
       await expect(applyBatch).toBeDisabled();
       await batchPreview.getByLabel(batchText.batchConfirm, { exact: true }).fill(targetDatabase);
       await expect(applyBatch).toBeEnabled();
     };
     const untouched = async () => {
-      expect((await right.query(`SELECT * FROM ${childTable}`)).rows).toEqual([{ id: 1, parent_code: 99 }]);
-      expect((await right.query('SELECT to_regclass($1) AS ref', ['"public"."联动唯一"'])).rows[0].ref).toBeNull();
+      expect((await right.query(`SELECT * FROM ${childTable}`)).rows).toEqual([{ id: 1, parent_code: 99, existing_code: 25 }]);
+      expect((await right.query('SELECT to_regclass($1) AS ref', [parentKey])).rows[0].ref).toBeNull();
     };
     await batchPlan();
+    await batchRow(oldSource).getByRole('button', { name: batchText.remove, exact: true }).click();
+    await expect(batchPreview).toHaveCount(0);
+    await batch.getByRole('button', { name: batchText.batchPlan, exact: true }).click();
+    await expect(batch.getByRole('alert')).toContainText(text.stale);
+    await addPair(oldSource, oldTarget);
+    await batchPlan();
     await untouched();
-    await right.query(`COMMENT ON TABLE ${parentTable} IS '预览后新增注释'`);
+    await right.query(`COMMENT ON TABLE ${pairedParent} IS '预览后新增注释'`);
     await applyBatch.click();
     await expect(batch.getByRole('alert')).toContainText(text.stale);
     await untouched();
-    await right.query(`COMMENT ON TABLE ${parentTable} IS NULL`);
+    await right.query(`COMMENT ON TABLE ${pairedParent} IS NULL`);
     await batchPlan();
     await applyBatch.click();
     await expect(batch.getByRole('alert')).toContainText(/foreign key constraint/i);
@@ -561,12 +584,19 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await right.query(`UPDATE ${childTable} SET parent_code=20 WHERE id=1`);
     await batchPlan();
     await applyBatch.click();
-    await expect(batch.getByRole('status')).toContainText('已同步并核对 3 项');
-    expect((await right.query(`SELECT * FROM ${childTable}`)).rows).toEqual([{ id: 1, parent_code: 20, marker: '批量标记' }]);
+    await expect(batch.getByRole('status')).toContainText('已同步并核对 4 项');
+    expect((await right.query(`SELECT * FROM ${childTable}`)).rows).toEqual([{ id: 1, parent_code: 20, existing_code: 25, marker: '批量标记' }]);
     expect((await right.query(`SELECT confrelid=$1::regclass AS parent_matches, conindid=$2::regclass AS key_matches
       FROM pg_constraint WHERE conrelid=$3::regclass AND conname='联动外键'`,
-    [parentTable, '"public"."联动唯一"', childTable])).rows).toEqual([{ parent_matches: true, key_matches: true }]);
+    [pairedParent, parentKey, childTable])).rows).toEqual([{ parent_matches: true, key_matches: true }]);
+    expect((await right.query(`SELECT confrelid=$1::regclass AS parent_matches, condeferrable, condeferred, confupdtype
+      FROM pg_constraint WHERE conrelid=$2::regclass AND conname='联动既有外键'`, [oldTarget, childTable])).rows)
+      .toEqual([{ parent_matches: true, condeferrable: true, condeferred: true, confupdtype: 'c' }]);
     await expect(batch.getByRole('group', { name: batchText.batchTitle })).toHaveCount(0);
+    await runBatch.click();
+    await expect(batch.getByRole('status')).toHaveText(batchText.finished);
+    await expect(batchRow(childTable)).toContainText(batchText.same);
+    await expect(batchRow(parentTable)).toContainText(batchText.same);
     await batch.getByRole('button', { name: batchText.single, exact: true }).click();
     await expect(modal.getByLabel(text.source + endpoint.database, { exact: true })).toHaveValue(database);
     expect(pageErrors).toEqual([]);
