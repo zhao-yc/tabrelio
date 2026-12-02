@@ -87,7 +87,7 @@ export interface PostgresStructureBatchPreview {
   statements: PostgresStructureBatchSql[];
   tables: (Pick<PostgresStructureSyncPreview, 'checkedColumns' | 'generationEdits' | 'columnDrops'> & { target: string })[];
   createTables?: PostgresStructureTablePair[];
-  views?: { source: string; target: string; create: boolean }[];
+  views?: { source: string; target: string; create: boolean; mappedRelations: PostgresStructureTablePair[] }[];
 }
 
 export const postgresStructureCompareZh = {

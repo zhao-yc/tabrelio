@@ -98,7 +98,7 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
     onBack={() => setBatch(false)} onClose={onClose} onRefresh={onRefresh}/>;
   return <Modal title={text.title} wide onClose={() => { if (!active.current) onClose(); }}>
     <div className="modal-content" aria-busy={busy}>
-      <p>{text.direction}</p>
+      <p>{onStage ? text.stagedDirection : text.direction}</p>
       <Field label={text.mode}><select aria-label={text.mode} value={create ? 'create' : 'existing'} disabled={disabled} onChange={event => edit(() => {
         const creating = event.target.value === 'create';
         setCreate(creating);

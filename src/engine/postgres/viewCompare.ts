@@ -9,6 +9,7 @@ import { preflightPostgresNewRelation } from './createTable';
 import { startPostgresStructureTransactions } from './structureCompare';
 import { assertDistinctPostgresRelations } from './tableTransfer';
 import { postgresViewLockSql, readPostgresViewFacts } from './viewDefinition';
+import { postgresViewQueryShape, remapPostgresViewRelations } from './viewRelationRemap';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const text = z.string();
@@ -60,7 +61,7 @@ export async function readPostgresViewSnapshot(connection: PostgresConnection, r
 type Snapshot = Awaited<ReturnType<typeof readPostgresViewSnapshot>>;
 const namedDependencies = (view: Snapshot) => view.deps.map(item => item.address);
 export type PostgresViewDependency = Snapshot['deps'][number];
-export type PostgresViewDependencyProjection = { target: string; oid?: string };
+export type PostgresViewDependencyProjection = { source: string; target: string; oid?: string; pending: boolean; address?: Address };
 
 /** 只解析目录地址，预览不会执行源视图的查询或 DDL。锁定后再核对实际重写规则绑定。 */
 export async function resolvePostgresViewDependencies(target: PostgresConnection, deps: Address[], original?: string) {
@@ -135,20 +136,31 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
   const comment = !right || selected.includes('comment') ? left.detail.comment : right.detail.comment;
   const namespace = right?.facts.namespace ?? await preflightPostgresNewRelation(target, { database: target.database, schema: targetName.schema },
     targetName.name, left.facts.columns, '视图');
-  const dependencies = namedDependencies(definition);
-  const projections = replaceDefinition && project ? definition.deps.map(project) : [];
-  const external = <T>(items: T[]) => items.filter((_item, index) => !projections[index]);
+  const projected = definition.deps.map(dep => {
+    const projection = replaceDefinition ? project?.(dep) : undefined;
+    return { dep, projection, address: projection?.address ?? dep.address };
+  }).sort((a, b) => order(a.address) < order(b.address) ? -1 : order(a.address) > order(b.address) ? 1 : 0);
+  const dependencies = projected.map(item => item.address);
+  const projections = projected.map(item => item.projection);
+  const external = <T>(items: T[]) => items.filter((_item, index) => !projections[index]?.pending);
   const bindings = replaceDefinition ? await resolvePostgresViewDependencies(target, external(dependencies), project ? undefined : right?.facts.oid)
-    : definition.deps.map(item => item.binding);
+    : projected.map(item => item.dep.binding);
   check();
+  const mapping = new Map(projections.flatMap(item => item?.address ? [[item.source, item.target] as const] : []));
   const sql: string[] = [];
+  let queryShape: string | undefined;
   if (replaceDefinition || selected.includes('options')) {
+    const original = postgresViewQuery(definition.detail.definition);
+    const query = mapping.size ? await remapPostgresViewRelations(original, mapping) : original;
+    queryShape = mapping.size ? await postgresViewQueryShape(query) : undefined;
+    check();
     sql.push((right ? 'CREATE OR REPLACE VIEW ' : 'CREATE VIEW ') + table + postgresViewColumnsSql(definition.facts.columns) +
-      postgresViewOptionsSql(options) + ' AS\n' + postgresViewQuery(definition.detail.definition));
+      postgresViewOptionsSql(options) + ' AS\n' + query);
   }
   if (selected.includes('comment') || !right && comment !== null)
     sql.push('COMMENT ON VIEW ' + table + ' IS ' + (comment === null ? 'NULL' : postgresDdlLiteral(comment)));
-  return { sql, stamp: stamp([report.stamp, sql, namespace, bindings, projections]), async apply() {
+  return { sql, mappedRelations: Array.from(mapping, ([source, target]) => ({ source, target })),
+    stamp: stamp([report.stamp, sql, namespace, bindings, projections]), async apply() {
     // 同批关系就绪后解析完整地址，再核对预览时已有的依赖和目标实际绑定。
     const resolved = replaceDefinition && project ? await resolvePostgresViewDependencies(target, dependencies, right?.facts.oid) : bindings;
     if (json(external(resolved)) !== json(bindings)) throw Error('目标视图依赖已变化，请重新预览');
@@ -165,7 +177,8 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
       check();
     }
     const actual = await readPostgresViewSnapshot(target, table);
-    if (actual.facts.namespace !== namespace || actual.detail.definition !== definition.detail.definition ||
+    const matchesQuery = queryShape ? await postgresViewQueryShape(actual.detail.definition) === queryShape : actual.detail.definition === definition.detail.definition;
+    if (actual.facts.namespace !== namespace || !matchesQuery ||
       json(actual.shape) !== json(definition.shape) || json(actual.detail.options) !== json(options) || actual.detail.comment !== comment ||
       json(namedDependencies(actual)) !== json(dependencies) || json(actual.deps.map(item => item.binding)) !== json(resolved) ||
       projections.some((entry, index) => entry && actual.deps[index]?.relation !== planned.get(entry.target)))

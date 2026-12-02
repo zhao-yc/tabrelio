@@ -143,10 +143,11 @@ test('从多表比较批量补建，既有父表和同批父表按各自配对�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
-test('表和普通视图同批同步，按新表和父视图的依赖排序并整批回滚', async ({}, info) => {
+test('表和普通视图按异名配对同步，按实际依赖排序并整批回滚', async ({}, info) => {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
-  const base = '"public"."联动基表"', missing = '"public"."联动缺表"', alias = '"public"."联动异名"';
+  const base = '"public"."联动基表"', missing = '"public"."联动缺表"', alias = '"迁移 区"."联动异名"';
   const parent = '"public"."联动父视图"', child = '"public"."联动子视图"', external = '"public"."联动外部"';
+  const parentTarget = '"迁移 区"."父视图副本"', lookup = '"public"."联动查找"', lookupTarget = '"迁移 区"."联动查找"';
   const downstream = '"public"."原有下游"';
   const main = page.getByRole('dialog', { name: structure.title, exact: true });
   const comparison = page.getByRole('dialog', { name: compare.title, exact: true });
@@ -156,26 +157,31 @@ test('表和普通视图同批同步，按新表和父视图的依赖排序并�
   const apply = review.getByRole('button', { name: compare.batchApply, exact: true });
   const alert = comparison.getByRole('alert');
   const viewIdentity = async () => (await right.query(
-    "SELECT oid::text,relacl::text,pg_catalog.obj_description(oid,'pg_class') AS note FROM pg_class WHERE oid=to_regclass($1)", [parent])).rows[0];
+    "SELECT oid::text,relacl::text,pg_catalog.obj_description(oid,'pg_class') AS note FROM pg_class WHERE oid=to_regclass($1)", [parentTarget])).rows[0];
   try {
     await left.connect(); await right.connect();
     await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL);
       CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
       CREATE TABLE ${missing}(id int PRIMARY KEY);
+      CREATE TABLE ${lookup}(code int);
       CREATE VIEW ${parent} AS SELECT id,amount FROM ${base};
       COMMENT ON VIEW ${parent} IS '同步备注';
       CREATE VIEW ${child} AS SELECT id,amount,(SELECT count(*) FROM ${missing}) AS empty_count,
-        (SELECT extra FROM ${external} LIMIT 1) AS extra FROM ${parent};`);
-    await right.query(`CREATE TABLE ${base}(id int PRIMARY KEY); INSERT INTO ${base} VALUES (2);
+        (SELECT extra FROM ${external} LIMIT 1) AS extra, (SELECT code FROM ${lookup} LIMIT 1) AS mapped_code,
+        'public."联动缺表"'::text AS original_literal FROM ${parent};`);
+    await right.query(`CREATE SCHEMA "迁移 区"; CREATE TABLE ${base}(id int PRIMARY KEY); INSERT INTO ${base} VALUES (2);
       CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);
-      CREATE VIEW ${parent} AS SELECT id FROM ${base}; GRANT SELECT ON ${parent} TO PUBLIC;
-      CREATE VIEW ${downstream} AS SELECT id FROM ${parent};`);
+      CREATE TABLE ${lookup}(code int); INSERT INTO ${lookup} VALUES (999);
+      CREATE TABLE ${lookupTarget}(code int); INSERT INTO ${lookupTarget} VALUES (21);
+      CREATE VIEW ${parent} AS SELECT 999 AS id,555 AS amount;
+      CREATE VIEW ${parentTarget} AS SELECT id FROM ${base}; GRANT SELECT ON ${parentTarget} TO PUBLIC;
+      CREATE VIEW ${downstream} AS SELECT id FROM ${parentTarget};`);
     const before = await viewIdentity();
     const unchanged = async () => {
       expect(await viewIdentity()).toEqual(before);
       expect((await right.query(`SELECT * FROM ${base}`)).rows).toEqual([{ id: 2 }]);
-      expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 2 }]);
-      expect((await right.query('SELECT to_regclass($1) AS created_table,to_regclass($2) AS created_view', [missing, child])).rows)
+      expect((await right.query(`SELECT * FROM ${parentTarget}`)).rows).toEqual([{ id: 2 }]);
+      expect((await right.query('SELECT to_regclass($1) AS created_table,to_regclass($2) AS created_view', [alias, child])).rows)
         .toEqual([{ created_table: null, created_view: null }]);
     };
     const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
@@ -194,9 +200,11 @@ test('表和普通视图同批同步，按新表和父视图的依赖排序并�
       await comparison.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
     }
     await comparison.getByRole('button', { name: compare.load, exact: true }).click();
-    await comparison.getByLabel(compare.sourceTable, { exact: true }).selectOption(base);
-    await comparison.getByLabel(compare.targetTable, { exact: true }).selectOption(base);
-    await comparison.getByRole('button', { name: compare.add, exact: true }).click();
+    for (const [source, target] of [[base, base], [lookup, lookupTarget]]) {
+      await comparison.getByLabel(compare.sourceTable, { exact: true }).selectOption(source);
+      await comparison.getByLabel(compare.targetTable, { exact: true }).selectOption(target);
+      await comparison.getByRole('button', { name: compare.add, exact: true }).click();
+    }
     const baseRow = comparison.getByRole('row').filter({ has: page.getByRole('cell', { name: base, exact: true }) });
     await baseRow.getByRole('button', { name: compare.inspect, exact: true }).click();
     await main.getByRole('button', { name: structure.run, exact: true }).click();
@@ -211,7 +219,7 @@ test('表和普通视图同批同步，按新表和父视图的依赖排序并�
       if (createMissing) {
         await dialog.getByLabel(viewText.mode, { exact: true }).selectOption('create');
         await dialog.getByLabel(viewText.schema, { exact: true }).selectOption('public');
-      } else await dialog.getByLabel(viewText.target + viewText.view, { exact: true }).selectOption(source);
+      } else await dialog.getByLabel(viewText.target + viewText.view, { exact: true }).selectOption(parentTarget);
       await dialog.getByRole('button', { name: viewText.run, exact: true }).click();
       for (const action of createMissing ? ['create'] as const : ['definition', 'comment'] as const)
         await dialog.getByRole('checkbox', { name: viewText.actions[action], exact: true }).check();
@@ -226,18 +234,12 @@ test('表和普通视图同批同步，按新表和父视图的依赖排序并�
       if (await list.getAttribute('open') === null) await list.getByText(compare.sourceOnly(1), { exact: true }).click();
       await list.getByRole('button', { name: compare.createMissingFor(missing), exact: true }).click();
       const dialog = page.getByRole('dialog', { name: transfer.createFromComparison, exact: true });
-      await dialog.getByLabel(transfer.createSchema, { exact: true }).selectOption('public');
+      await dialog.getByLabel(transfer.createSchema, { exact: true }).selectOption('迁移 区');
       await dialog.getByLabel(transfer.createName, { exact: true }).fill(name);
       await dialog.getByRole('button', { name: transfer.stageCreation, exact: true }).click();
     };
     await stageMissing('联动异名');
     await right.query(`CREATE TABLE ${missing}(id int PRIMARY KEY); INSERT INTO ${missing} VALUES (999);`);
-    await prepare.click();
-    await expect(alert).toContainText('原限定名与目标配对不一致');
-    expect((await right.query(`SELECT * FROM ${missing}`)).rows).toEqual([{ id: 999 }]);
-    await queue.getByRole('listitem').filter({ hasText: alias }).getByRole('button', { name: compare.removePlan, exact: true }).click();
-    await right.query(`DROP TABLE ${missing}`);
-    await stageMissing('联动缺表');
 
     const plan = async () => {
       await prepare.click();
@@ -248,11 +250,17 @@ test('表和普通视图同批同步，按新表和父视图的依赖排序并�
     };
     await plan();
     const sql = await review.locator('pre').innerText();
-    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', 'CREATE TABLE ' + missing,
-      'CREATE OR REPLACE VIEW ' + parent, 'CREATE VIEW ' + child];
+    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', 'CREATE TABLE ' + alias,
+      'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
     const positions = names.map(name => sql.indexOf(name));
     expect(positions.every(position => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    expect(sql).toContain('FROM ' + alias);
+    expect(sql).toContain('FROM ' + parentTarget);
+    expect(sql).toContain('FROM ' + lookupTarget);
+    const mappings = review.getByRole('list', { name: compare.viewDependencies, exact: true });
+    for (const [source, target] of [[missing, alias], [parent, parentTarget], [lookup, lookupTarget]])
+      await expect(mappings.getByText(source + ' → ' + target, { exact: true })).toBeVisible();
     await unchanged();
     await right.query(`DROP TABLE ${external}; CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);`);
     await apply.click();
@@ -269,12 +277,17 @@ test('表和普通视图同批同步，按新表和父视图的依赖排序并�
     await expect(comparison.getByRole('status')).toContainText('已同步并核对 5 项结构差异');
     await expect(queue).toHaveCount(0);
     expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
-    expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{ id: 2, amount: 7, empty_count: '0', extra: 42 }]);
+    expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{
+      id: 2, amount: 7, empty_count: '0', extra: 42, mapped_code: 21, original_literal: 'public."联动缺表"',
+    }]);
     expect((await right.query(`SELECT * FROM ${downstream}`)).rows).toEqual([{ id: 2 }]);
+    expect((await right.query(`SELECT * FROM ${missing}`)).rows).toEqual([{ id: 999 }]);
+    expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 999, amount: 555 }]);
+    expect((await right.query(`SELECT * FROM ${lookup}`)).rows).toEqual([{ code: 999 }]);
     const dependencies = await right.query("SELECT count(DISTINCT d.refobjid)::int AS bound FROM pg_rewrite r JOIN pg_depend d ON " +
       "d.classid='pg_rewrite'::regclass AND d.objid=r.oid WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass " +
-      'AND d.refobjid=ANY($2::regclass[])', [child, [parent, missing, external]]);
-    expect(dependencies.rows).toEqual([{ bound: 3 }]);
+      'AND d.refobjid=ANY($2::regclass[])', [child, [parentTarget, alias, external, lookupTarget]]);
+    expect(dependencies.rows).toEqual([{ bound: 4 }]);
     expect(pageErrors).toEqual([]);
     await comparison.getByRole('button', { name: structure.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

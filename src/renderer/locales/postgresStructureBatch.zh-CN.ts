@@ -24,6 +24,7 @@ export const postgresStructureBatchZh = {
   creationLimit: (limit: number) => `一个结构同步清单最多暂存 ${limit} 张待建表`,
   creationConflict: '待建表的来源已配对或目标名称已使用，请调整后重试',
   addView: '比较或补建视图', reviewView: '核对视图差异', plannedView: '待建视图', alterView: '同步视图',
+  viewDependencies: '视图依赖配对',
   viewLimit: (limit: number) => `一个结构同步清单最多暂存 ${limit} 个视图`,
   viewConflict: '视图的来源或目标已使用，请核对名称后重试',
   same: '结构一致',

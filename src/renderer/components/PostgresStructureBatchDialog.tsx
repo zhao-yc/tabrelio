@@ -372,7 +372,12 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <p>{connections.find(item => item.id === target.connectionId)?.name ?? target.connectionId} / <strong>{preview.confirmation}</strong></p>
         <p>{text.batchRisk}</p>
         {preview.createTables?.map(table => <p key={table.source}>{table.target} · {text.plannedCreation}</p>)}
-        {preview.views?.map(view => <p key={view.source}>{view.target} · {view.create ? text.plannedView : text.alterView}</p>)}
+        {preview.views?.map(view => <div key={view.source}>
+          <p>{view.target} · {view.create ? text.plannedView : text.alterView}</p>
+          {view.mappedRelations.length > 0 && <ul aria-label={text.viewDependencies}>
+            {view.mappedRelations.map(pair => <li key={pair.source}>{pair.source} → {pair.target}</li>)}
+          </ul>}
+        </div>)}
         {preview.tables.map(table => <div key={table.target}>
           {!!table.checkedColumns.length && <p>{table.target} · {postgresStructureCompareZh.checkedColumns} · {table.checkedColumns.join('、')}</p>}
           {table.generationEdits.map(edit => <p key={edit.name}>{table.target}.{edit.name} · {postgresStructureCompareZh.generationEffects[edit.effect]}</p>)}

@@ -9,7 +9,7 @@ type Relation = { sourceOid: string; target: string; oid?: string };
 type Snapshots = Awaited<ReturnType<typeof readPostgresViewComparison>>;
 const small = { rows: 2, bytes: 8192 };
 
-/** 表和父视图就绪后安装视图。目录身份决定依赖，不按名称猜测配对或改写查询。 */
+/** 表和父视图就绪后安装视图。只对源目录确认且清单明确配对的依赖改写查询。 */
 export async function preparePostgresStructureViews(source: PostgresConnection, target: PostgresConnection, input: PostgresStructureBatchPreviewInput,
   bindings: ReadonlyMap<string, string>, tables: Relation[], reserved: ReadonlySet<string>, writing: boolean, check: () => void) {
   const views = input.views ?? [];
@@ -62,9 +62,15 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
       if (!dep.relation) return;
       const name = names.get(dep.relation)!;
       const destination = paired.get(name), owner = targetPairs.get(name);
-      if ((destination && destination !== name) || (owner && owner !== name))
-        throw Error('视图查询依赖 ' + name + ' 的原限定名与目标配对不一致：' + view.target);
-      return relations.get(dep.relation);
+      if (!destination && owner && owner !== name) throw Error('视图未配对的依赖名称已被其他目标占用：' + name);
+      const planned = relations.get(dep.relation);
+      if (!destination || destination === name) return planned && { source: name, target: planned.target, oid: planned.oid, pending: true };
+      const original = postgresRelationName(name), mapped = postgresRelationName(destination);
+      const { kind, names: addressNames } = dep.address;
+      if (!/^(?:table|view)(?: column)?$/.test(kind) || addressNames[0] !== original.schema || addressNames[1] !== original.name)
+        throw Error('异名依赖需要普通表或视图的目录地址：' + name);
+      return { source: name, target: destination, oid: planned?.oid, pending: !!planned,
+        address: { ...dep.address, names: [mapped.schema, mapped.name, ...addressNames.slice(2)] } };
     });
     plans.push({ view, plan });
   }

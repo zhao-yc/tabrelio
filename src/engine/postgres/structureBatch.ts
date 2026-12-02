@@ -141,7 +141,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   if (Buffer.byteLength(JSON.stringify([statements, effects])) > 4 * 1024 * 1024) throw Error('批量结构同步预览超过 4 MiB，请减少所选差异');
   const stamp = createHash('sha256').update(JSON.stringify([plans.map(({ name, plan }) => [name, plan.stamp]),
     newPlans.map(({ name, sourceOid, plan }) => [name, sourceOid, plan.stamp]), viewPlans.map(({ view, plan }) => [view.target, plan.stamp])])).digest('hex');
-  return { stamp, statements, tables: effects, views: viewPlans.map(({ view: { source, target, create } }) => ({ source, target, create })),
+  return { stamp, statements, tables: effects, views: viewPlans.map(({ view: { source, target, create }, plan }) =>
+    ({ source, target, create, mappedRelations: plan.mappedRelations })),
     async apply(committing: () => void) {
       for (const step of early) await step.execute();
       if (newPlans.length) await target.query("SET LOCAL default_tablespace = ''", undefined, small);
