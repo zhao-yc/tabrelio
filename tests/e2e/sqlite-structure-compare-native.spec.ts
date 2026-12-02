@@ -1,0 +1,111 @@
+import { readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+import { sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+
+test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
+test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
+
+test('SQLite 对照原表和触发器，原子同步所选的普通、表达式和部分索引', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '结构来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '结构目标.sqlite');
+  const source = new DatabaseSync(sourcePath);
+  try {
+    source.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, note TEXT COLLATE NOCASE);
+      CREATE INDEX idx_note ON original(note DESC);
+      CREATE UNIQUE INDEX idx_partial ON original(trim(note) COLLATE NOCASE) WHERE note <> '';
+      CREATE TRIGGER original_trigger AFTER INSERT ON original BEGIN SELECT NEW.id; END;`);
+  } finally { source.close(); }
+  const target = new DatabaseSync(targetPath);
+  try {
+    target.exec(`CREATE TABLE clone(id INTEGER PRIMARY KEY, note TEXT);
+      CREATE INDEX idx_note ON clone(note);
+      CREATE INDEX idx_old ON clone(id);
+      INSERT INTO clone VALUES(37,' sample '),(38,'sample');`);
+  } finally { target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  function inspect() {
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      return {
+        schema: db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").all(),
+        note: db.prepare(`SELECT name, "desc" AS descending, coll FROM pragma_index_xinfo('idx_note') WHERE "key"=1`).all(),
+        partial: db.prepare(`SELECT cid,coll FROM pragma_index_xinfo('idx_partial') WHERE "key"=1`).all(),
+        rows: db.prepare('SELECT * FROM clone').all(),
+      };
+    } finally { db.close(); }
+  }
+  const before = inspect();
+  try {
+    await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
+      const original = dialog.showOpenDialog;
+      // 仅为本例两次选择指向独占文件，后续仍由真实文件能力和 Main 打开。
+      dialog.showOpenDialog = (async (...args: unknown[]) => {
+        if (args[0] !== BrowserWindow.getAllWindows()[0] || !paths.length || !(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite'))
+          throw Error('只允许选择本例两个合成 SQLite 文件');
+        const path = paths.shift()!;
+        if (!paths.length) dialog.showOpenDialog = original;
+        return { canceled: false, filePaths: [path] };
+      }) as typeof original;
+    }, [sourcePath, targetPath]);
+    await page.evaluate(async () => {
+      for (const [id, readOnly] of [['compare-source', true], ['compare-target', false]] as const) {
+        const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+        if (!file) throw Error('本例文件未获授权');
+        await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
+          sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
+      }
+    });
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+    await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('compare-source');
+    await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('compare-target');
+    await dialog.getByLabel(text.source + text.table, { exact: true }).selectOption('original');
+    await dialog.getByLabel(text.target + text.table, { exact: true }).selectOption('clone');
+    const compare = dialog.getByRole('button', { name: text.compare, exact: true });
+    const apply = dialog.getByRole('button', { name: text.apply, exact: true });
+    async function submitReviewedIndexes() {
+      const diskBefore = inspect();
+      await compare.click();
+      await expect(dialog.getByText(text.tableChanged)).toBeVisible();
+      await expect(dialog.getByText(text.triggersChanged)).toBeVisible();
+      for (const name of ['idx_note', 'idx_partial', 'idx_old']) await dialog.getByRole('checkbox', { name: text.select(name), exact: true }).check();
+      await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText('CREATE UNIQUE INDEX main."idx_partial" ON "clone"');
+      await expect(sql).toContainText('DROP INDEX main."idx_old"');
+      expect(inspect()).toEqual(diskBefore);
+      await expect(apply).toBeDisabled();
+      await dialog.getByLabel(text.confirmation, { exact: true }).fill('main.clone');
+      await apply.click();
+    }
+    await submitReviewedIndexes();
+    await expect(dialog.getByText('SQLite原生索引约束拒绝本批修改，原整批事务已确认回滚。', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual(before);
+    const independent = new DatabaseSync(targetPath);
+    try { independent.exec('DELETE FROM clone WHERE id=38'); } finally { independent.close(); }
+    const validRows = inspect().rows;
+    await submitReviewedIndexes();
+    await expect(dialog.getByText('SQLite索引事务已确认提交。', { exact: true })).toBeVisible();
+    const after = inspect();
+    expect(after.schema.map(row => row.name)).toEqual(['idx_note', 'idx_partial', 'clone']);
+    expect(after.schema.at(-1)).toEqual(before.schema.at(-1));
+    expect(after.note).toEqual([{ name: 'note', descending: 1, coll: 'NOCASE' }]);
+    expect(after.partial).toEqual([{ cid: -2, coll: 'NOCASE' }]);
+    expect(after.rows).toEqual(validRows);
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    await compare.click();
+    await expect(dialog.getByText(text.indexesSame, { exact: true })).toBeVisible();
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});

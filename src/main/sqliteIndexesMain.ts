@@ -116,7 +116,7 @@ export class SqliteIndexesMain {
       const received = await this.ports.request('sqlite.indexes.inspect', { ...input, assertCurrent: operation.check }), id = (received as { catalogueId?: unknown } | undefined)?.catalogueId;
       if (typeof id === 'string' && id.length > 0 && id.length <= 200) receivedId = id;
       const output = sqliteIndexesInspectionSchema.parse(received); operation.check(); const expires = Date.parse(output.expiresAt);
-      if (!sameTarget(source.target, output.target) || output.readOnly !== this.ports.profile(source.target.connectionId)?.sqlite.readOnly || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.catalogues.has(output.catalogueId) || this.catalogues.size >= limits.previews) throw Error(text.stale);
+      if (!sameTarget(source.target, output.target) || !!output.structure !== !!input.includeStructure || output.readOnly !== this.ports.profile(source.target.connectionId)?.sqlite.readOnly || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.catalogues.has(output.catalogueId) || this.catalogues.size >= limits.previews) throw Error(text.stale);
       accepted = { ...source, id: output.catalogueId, expires }; this.catalogues.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteIndexesTaskMessage('sqlite.indexes.inspect', 'completed') }); return output;
     } catch (reason) {

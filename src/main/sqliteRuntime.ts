@@ -1143,7 +1143,7 @@ export class SqliteRuntime {
   private indexesInspect(source: unknown): Promise<SqliteIndexesInspectOutput> {
     const raw = source as SqliteIndexesInspectRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite索引检查缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteIndexesInspectSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent();
     const profile = this.profile(this.options.resolveProfile(input.connectionId), input.connectionId), connection = this.connection(profile.id); this.assertTarget(connection, profile);
-    return this.startIndexes({ taskId: input.taskId, assertCurrent }, connection, 'inspect', async task => { await this.openIndexesDriver(task, profile, true); const snapshot = await inspectSqliteIndexes(task.driver!, profile, input.table, this.indexControl(task)); await this.closeImportDriver(task); this.importCheck(task); return this.indexes.publish(snapshot); });
+    return this.startIndexes({ taskId: input.taskId, assertCurrent }, connection, 'inspect', async task => { await this.openIndexesDriver(task, profile, true); const snapshot = await inspectSqliteIndexes(task.driver!, profile, input.table, this.indexControl(task)); await this.closeImportDriver(task); this.importCheck(task); return this.indexes.publish(snapshot, input.includeStructure); });
   }
   /** 预览保留准确RO引用直到Promise结束；自然TTL与显式撤权互不混淆。 */
   private indexesPreview(source: unknown): Promise<SqliteIndexesPreviewOutput> {

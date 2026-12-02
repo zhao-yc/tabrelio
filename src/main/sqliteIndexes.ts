@@ -125,10 +125,17 @@ export class SqliteIndexes {
   private prune(): void { for (const value of this.previews.values()) if (value.expires <= Date.now()) this.dropPreview(value.id); for (const value of this.catalogues.values()) if (value.expires <= Date.now()) this.dropCatalogue(value.id, false); }
   private count(): number { let count = this.catalogues.size; for (const pin of this.pins.keys()) if (this.catalogues.get(pin.id) !== pin) count++; return count; }
   /** 公共目录只复制真实展示字段，私有依赖及文件身份不传到Renderer。 */
-  publish(snapshot: SqliteIndexesSnapshot): SqliteIndexesInspectOutput {
+  publish(snapshot: SqliteIndexesSnapshot, includeStructure = false): SqliteIndexesInspectOutput {
+    const structure = includeStructure ? {
+      tableSql: snapshot.facts.catalogue.schemaSql,
+      triggers: snapshot.facts.objects.filter(row => row[0] === 'trigger' && row[2] === snapshot.target.table).map(([, name, , sql]) => {
+        if (typeof name !== 'string' || typeof sql !== 'string') throw Error('SQLite触发器定义无法确认');
+        return { name, sql };
+      }),
+    } : undefined;
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify(snapshot)); if (this.count() >= limits.catalogues || this.catalogueBytes + bytes > limits.catalogueBytes) throw Error('SQLite索引目录能力预算已满');
     const value: SqliteIndexesCatalogue = { ...snapshot, id: randomUUID(), expires: Date.now() + limits.catalogueLifetimeMs, bytes }; this.catalogues.set(value.id, value); this.catalogueBytes += bytes;
-    return { catalogueId: value.id, target: { ...value.target }, columns: value.facts.catalogue.columns.map(column => ({ name: column.name, declaredType: column.declaredType })), indexes: value.facts.indexes.map(index => ({ name: index.name, unique: index.unique, origin: index.origin as 'c' | 'u' | 'pk', partial: index.partial, sql: index.sql, keys: index.xinfo.map(row => ({ seqno: Number(integer(row[0])), cid: Number(integer(row[1])), name: row[2] as string | null, desc: integer(row[3]) === '1', collation: row[4] as string | null, key: integer(row[5]) === '1' })) })), collations: [...value.facts.collations], readOnly: value.profile.sqlite.readOnly, expiresAt: new Date(value.expires).toISOString() };
+    return { catalogueId: value.id, target: { ...value.target }, ...(structure ? { structure } : {}), columns: value.facts.catalogue.columns.map(column => ({ name: column.name, declaredType: column.declaredType })), indexes: value.facts.indexes.map(index => ({ name: index.name, unique: index.unique, origin: index.origin as 'c' | 'u' | 'pk', partial: index.partial, sql: index.sql, keys: index.xinfo.map(row => ({ seqno: Number(integer(row[0])), cid: Number(integer(row[1])), name: row[2] as string | null, desc: integer(row[3]) === '1', collation: row[4] as string | null, key: integer(row[5]) === '1' })) })), collations: [...value.facts.collations], readOnly: value.profile.sqlite.readOnly, expiresAt: new Date(value.expires).toISOString() };
   }
   /** TTL仅控制新领取；不把过期自动当作对原任务的取消授权。 */
   catalogue(id: string): SqliteIndexesCatalogue { this.prune(); const value = this.catalogues.get(id); if (!value) throw Error(stale); return value; }

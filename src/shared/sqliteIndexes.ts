@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+export const sqliteStructureCompareTitle = 'SQLite 结构比较与同步';
+
 /** 查看原目录与DDL预览独立限额；128个动作也包含替换所需的DROP与CREATE两条。 */
 export const sqliteIndexesLimits = { catalogues: 64, previews: 64, catalogueBytes: 64 * 1024 * 1024, previewBytes: 64 * 1024 * 1024, catalogueLifetimeMs: 5 * 60 * 1000, previewLifetimeMs: 5 * 60 * 1000, indexes: 128, keys: 64, actions: 128, statements: 128, columns: 1024, xinfo: 1088, collations: 256, ddlBytes: 2 * 1024 * 1024, expressionBytes: 64 * 1024 } as const;
 const encoder = new TextEncoder(), fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
@@ -79,10 +81,15 @@ export const sqliteIndexesActionsSchema = budget.pipe(z.array(z.discriminatedUni
   for (const action of actions) { const name = fold(action.kind === 'create' ? action.design.name : action.name), own = action.kind === 'create' ? created : removed; if (own.has(name) || action.kind === 'drop' && created.has(name)) context.addIssue({ code: 'custom', message: 'SQLite索引动作按ASCII大小写重复或顺序无效；替换须先删后建' }); own.add(name); }
 }));
 export type SqliteIndexesAction = z.infer<typeof sqliteIndexesActionsSchema>[number];
-export const sqliteIndexesInspectSchema = budget.pipe(z.object({ ...sqliteIndexesTargetSchema.shape, taskId: id }).strict());
+export const sqliteIndexesInspectSchema = budget.pipe(z.object({ ...sqliteIndexesTargetSchema.shape, taskId: id, includeStructure: z.literal(true).optional() }).strict());
+const structureSql = z.string().min(1).max(sqliteIndexesLimits.ddlBytes).refine(value => unicode(value) && !value.includes('\0'));
 export const sqliteIndexesInspectionSchema = budget.pipe(z.object({ catalogueId: id, target: sqliteIndexesTargetSchema,
   columns: z.array(z.object({ name, declaredType: z.string().max(4096).refine(unicode) }).strict()).min(1).max(sqliteIndexesLimits.columns),
   indexes: z.array(z.object({ name, unique: z.boolean(), origin: z.enum(['c', 'u', 'pk']), partial: z.boolean(), sql: z.string().max(sqliteIndexesLimits.ddlBytes).refine(value => unicode(value) && !value.includes('\0')).nullable(), keys: z.array(z.object({ seqno: z.number().int().min(0).max(sqliteIndexesLimits.xinfo), cid: z.number().int().min(-2).max(2147483647), name: name.nullable(), desc: z.boolean(), collation: name.nullable(), key: z.boolean() }).strict()).max(sqliteIndexesLimits.xinfo) }).strict()).max(sqliteIndexesLimits.indexes),
+  structure: z.object({
+    tableSql: structureSql,
+    triggers: z.array(z.object({ name, sql: structureSql }).strict()).max(sqliteIndexesLimits.xinfo),
+  }).strict().optional(),
   collations: z.array(name).min(1).max(sqliteIndexesLimits.collations), readOnly: z.boolean(), expiresAt: z.string().datetime(),
 }).strict().superRefine((value, context) => {
   if (new Set(value.columns.map(column => fold(column.name))).size !== value.columns.length || new Set(value.indexes.map(index => fold(index.name))).size !== value.indexes.length || new Set(value.collations.map(fold)).size !== value.collations.length || value.indexes.some(index => new Set(index.keys.map(key => key.seqno)).size !== index.keys.length || index.origin !== 'c' && index.sql !== null)) context.addIssue({ code: 'custom', message: 'SQLite索引目录名称、键顺序或约束来源矛盾' });
@@ -154,5 +161,16 @@ export function parseSqliteIndexDesign(sql: string, columns: readonly { name: st
     let where: string | undefined; if (word('WHERE')) { at++; if (!tokens[at]) return; where = sql.slice(tokens[at].start, tokens.at(-1)!.end); at = tokens.length; } if (at !== tokens.length) return;
     return sqliteIndexDesignSchema.parse({ name: index, unique, keys, ...(where === undefined ? {} : { where }) });
   } catch { return; }
+}
+
+/** 忽略说明注释和编译器添加的最外层括号，保留其余表达式词法，以便提交后复比。 */
+export function sqliteIndexExpressionKey(sql: string): readonly (readonly [Token['kind'], string])[] {
+  const parts = lex(sql);
+  let start = 0, end = parts.length;
+  while (parts[start]?.kind === 'symbol' && parts[start].value === '(' && parts[end - 1]?.kind === 'symbol' &&
+    parts[end - 1].value === ')' && parts.slice(start + 1, end - 1).every(token => token.depth > parts[start].depth)) {
+    start++; end--;
+  }
+  return parts.slice(start, end).map(token => [token.kind, token.value] as const);
 }
 export const sqliteIndexesMessages = { stale: 'SQLite原索引目录、连接或预览已失效，请重新检查，不会自动重放。', readonly: 'SQLite连接为只读，不能提交索引修改。', running: '正在处理SQLite索引事务；概要不保存表达式、SQL、原值或路径。', committed: 'SQLite索引事务已确认提交。', rolledBack: 'SQLite索引事务已确认整批回滚；不会自动重试。', unknown: 'SQLite索引提交结果未知，请核对原表，禁止重复提交。', notSent: 'SQLite索引修改尚未发送；原设计保留。' } as const;
