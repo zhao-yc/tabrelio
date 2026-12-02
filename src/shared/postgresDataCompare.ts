@@ -25,6 +25,7 @@ export interface PostgresDataCompareRow {
 export interface PostgresDataCompareOutput {
   sharedSnapshot: boolean;
   syncSnapshotId?: string;
+  filterScope?: 'either-side' | 'independent';
   columns: { name: string; type: string }[];
   keyColumns: string[];
   sourceRows: number;

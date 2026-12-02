@@ -1,0 +1,122 @@
+import mysql, { type RowDataPacket } from 'mysql2/promise';
+import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { mysqlDataCompareZh as text } from '../../src/shared/mysqlDataCompare';
+import { postgresDataSyncZh as sync } from '../../src/shared/postgresDataCompare';
+import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.skip(process.env.DBARK_MYSQL_DATA_SYNC_NATIVE !== '1', '仅运行隔离 MySQL／MariaDB 数据同步');
+test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
+test.describe.configure({ timeout: 120000, retries: 0 });
+
+test('按任一侧命中的键同步筛选差异，保留范围外行和未映射值', async ({}, info) => {
+  const owner = process.env.DBARK_COMPARE_USER ?? '', password = process.env.DBARK_COMPARE_PASSWORD ?? '';
+  const ports = [process.env.DBARK_COMPARE_MYSQL_PORT, process.env.DBARK_COMPARE_MARIA_PORT].map(Number);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
+      !/^tabrelio_cmp_[a-f0-9]{12}$/.test(owner) || !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] ||
+      ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535) ||
+      ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key])) throw Error('只允许隔离源码和双端回环实库');
+  const database = owner + '_a', overflow = owner + '_b', user = owner + '_writer';
+  const connect = (port: number) => mysql.createConnection({ host: '127.0.0.1', port, user, password });
+  const left = await connect(ports[0]);
+  const right = await connect(ports[1]);
+  const { page } = ownedDesktopResources(info);
+  try {
+    const versions = await Promise.all([left, right].map(async client => (await client.query<RowDataPacket[]>('SELECT VERSION() AS version'))[0][0].version));
+    expect(versions[0]).toMatch(/^8\.(0|4)\./);
+    expect(versions[1]).toMatch(/^(10\.11|11\.4)\..*MariaDB/);
+    console.log('实库版本', versions.join(' / '));
+    const rows = async (client: typeof left) => (await client.query<RowDataPacket[]>(
+      'SELECT CAST(id AS CHAR) AS id,note,HEX(raw) AS bytes,conflict_value AS spare FROM ' + database + '.ledger ORDER BY id'))[0];
+    for (const client of [left, right]) await client.query('DELETE FROM ' + database + '.ledger');
+    await left.query('INSERT INTO ' + database + '.ledger (id,note,raw,conflict_value) VALUES ' +
+      "(1,'命中-左',X'00FF',NULL),(2,'左未中',X'AA',NULL),(3,'命中-仅左',NULL,NULL),(5,'范围外-左',NULL,NULL),(7,'范围外-仅左',NULL,NULL)");
+    await right.query('INSERT INTO ' + database + '.ledger (id,note,raw,conflict_value) VALUES ' +
+      "(1,'右未中',X'FF00',NULL),(2,'命中-右',X'BB',NULL),(4,'命中-仅右',NULL,NULL),(5,'范围外-右',NULL,NULL),(6,'范围外-仅右',NULL,NULL)");
+    const profiles: NetworkConnectionProfile[] = (['mysql', 'mariadb'] as const).map((dialect, index) => ({
+      id: '', dialect, name: dialect, group: '', color: '#123456', host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
+    }));
+    await page.evaluate(async profiles => {
+      for (const profile of profiles) await window.dbark.invoke('connections.save', profile);
+    }, profiles);
+    await page.reload();
+    const own = () => { if (ownedDesktopResources(info).page !== page) throw Error('测试窗口归属已变化'); };
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true }, own)).click();
+    const modal = page.getByRole('dialog', { name: text.title, exact: true });
+    const choose = async (side: string, connection: string, db: string, table: string) => {
+      await modal.getByLabel(side + text.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + text.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + text.table, { exact: true }).selectOption(table);
+    };
+    const run = modal.getByRole('button', { name: text.run, exact: true });
+    const preview = modal.getByRole('button', { name: sync.preview, exact: true });
+    const column = modal.getByLabel(text.filterColumn, { exact: true });
+    const filter = modal.getByLabel(text.filterValue, { exact: true });
+    const commit = async () => {
+      await modal.getByLabel(sync.confirm, { exact: true }).fill('`' + database + '`.`ledger`');
+      await modal.getByRole('button', { name: sync.apply, exact: true }).click();
+    };
+    const markAll = async (count: number) => {
+      const choices = modal.getByRole('checkbox', { name: new RegExp('^' + sync.select) });
+      await expect(choices).toHaveCount(count);
+      for (const checkbox of await choices.all()) await checkbox.check();
+    };
+    await choose(text.source, 'mysql', database, 'ledger');
+    await choose(text.target, 'mariadb', database, 'ledger');
+    await column.fill('note');
+    await filter.fill('命中');
+    const originalLeft = await rows(left);
+    await run.click();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
+    await expect(modal.getByRole('status').filter({ hasText: text.key })).toContainText('左侧行数 3 · 右侧行数 3 · 相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 2');
+    await markAll(4);
+    await preview.click();
+    await expect(modal.getByRole('group', { name: sync.preview, exact: true })).toContainText('插入 1 · 更新 2 · 删除 1');
+    await commit();
+    await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
+    expect(await rows(right)).toEqual([
+      { id: '1', note: '命中-左', bytes: '00FF', spare: null }, { id: '2', note: '左未中', bytes: 'AA', spare: null },
+      { id: '3', note: '命中-仅左', bytes: null, spare: null }, { id: '5', note: '范围外-右', bytes: null, spare: null },
+      { id: '6', note: '范围外-仅右', bytes: null, spare: null },
+    ]);
+    expect(await rows(left)).toEqual(originalLeft);
+
+    // 换向使用映射规则。只在右侧命中的行也必须在左侧找到同键原值，且映射外字段保留。
+    await right.query('UPDATE ' + database + ".ledger SET note='范围外-新原值',conflict_value=17 WHERE id=1");
+    await left.query('UPDATE ' + database + '.ledger SET conflict_value=42 WHERE id=1');
+    await choose(text.source, 'mariadb', database, 'ledger');
+    await choose(text.target, 'mysql', database, 'ledger');
+    await modal.getByText(mapping.title, { exact: true }).click();
+    for (const name of ['id', 'note']) {
+      await modal.getByLabel(mapping.source, { exact: true }).selectOption(name);
+      await modal.getByLabel(mapping.target, { exact: true }).selectOption(name);
+      await modal.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await modal.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    await run.click();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
+    await expect(modal.getByRole('status').filter({ hasText: mapping.keyLabel })).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await markAll(1);
+    await preview.click();
+    await right.query('UPDATE ' + database + ".ledger SET note='预览之后变化' WHERE id=1");
+    await commit();
+    await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
+    expect((await rows(left))[0]).toEqual({ id: '1', note: '范围外-新原值', bytes: '00FF', spare: 42 });
+    expect((await rows(right))[0]).toEqual({ id: '1', note: '预览之后变化', bytes: '00FF', spare: 17 });
+
+    await choose(text.source, 'mysql', overflow, 'overflow_rows');
+    await choose(text.target, 'mariadb', overflow, 'overflow_rows');
+    await right.query('UPDATE ' + overflow + ".overflow_rows SET note='超限目标值' WHERE id=10001");
+    await column.fill('id');
+    await filter.fill('10001');
+    await run.click();
+    await expect(modal.getByText(text.independentScope, { exact: true })).toBeVisible();
+    await expect(modal.getByRole('status').filter({ hasText: text.key })).toContainText('左侧行数 1 · 右侧行数 1 · 相同 0 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
+    await expect(modal.getByRole('checkbox', { name: new RegExp('^' + sync.select) })).toHaveCount(0);
+    await expect(preview).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await Promise.allSettled([left.end(), right.end()]); }
+});

@@ -9,6 +9,8 @@ export const mysqlDataCompareZh = {
   title: '比较 MySQL／MariaDB 表数据',
   intro: '按同名主键比较 InnoDB 表。每侧最多 10,000 行及 8 MiB，可用同一文本筛选缩小范围。',
   shared: '两张表使用同一个 InnoDB 只读快照。',
+  matchedScope: '任一侧命中筛选的键均已核对两侧原始记录。',
+  independentScope: '未能核对完整范围。以下是两侧各自的筛选结果，仅供查看。',
   running: '正在读取 MySQL／MariaDB 表快照',
   cancelled: 'MySQL／MariaDB 数据比较已取消',
   timeout: 'MySQL／MariaDB 数据比较超时，请缩小筛选范围',

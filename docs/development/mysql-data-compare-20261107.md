@@ -4,7 +4,9 @@
 
 同一连接中的两张 InnoDB 表使用一个只读可重复读快照。跨连接逐侧读取并显示快照可能处于不同时间点。读取使用原生协议保留整数、DECIMAL、浮点、微秒和字节。时间戳以 UTC 对照，NULL、空字符串和整行缺失分别显示。[MySQL 一致性读取](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html) · [MariaDB 一致性快照](https://mariadb.com/docs/server/ha-and-performance/standard-replication/enhancements-for-start-transaction-with-consistent-snapshot)
 
-比较要求两侧为有完整主键的 InnoDB 普通表，字段名和声明类型一致，列物理顺序可不同。忽略非 ZEROFILL 整数声明的显示宽度。文本键按精确值匹配，排序规则认定等价的不同字串仍可能分别显示。每侧最多 10,000 行和 8 MiB，超限需缩小范围。当前提供只读比较。
+比较默认要求两侧为有完整主键的 InnoDB 普通表，字段名和声明类型一致，列物理顺序可不同。忽略非 ZEROFILL 整数声明的显示宽度。文本键按精确值匹配，排序规则认定等价的不同字串仍可能分别显示。每侧最多 10,000 行和 8 MiB，超限需缩小范围。亦可选择[自定义匹配键和字段映射](data-compare-column-mapping-20261108.md)。
+
+使用文本筛选时，如果能在各侧原有快照和读取预算内核对完整记录，任一侧命中的键都会取两侧原行。即使另一侧的筛选列值不同，同键记录仍作为两侧已有记录对照。满足右侧写入条件时，可在该范围内选中差异同步。完整范围超出预算或无法读取时，窗口明确提示两侧独立筛选的结果仅供查看。[按差异同步](mysql-data-sync-20261107.md)
 
 ## 验收
 

@@ -8,7 +8,7 @@ import { postgresDataCompareLimits as limits, postgresDataSyncLimits as syncLimi
   postgresDataSyncPreviewSchema, postgresDataSyncApplySchema, type PostgresDataSyncPreview, type PostgresDataCompareEndpoint as Endpoint, type PostgresDataCompareInput as Input } from '../shared/postgresDataCompare';
 import { execute, type ManagedConnection } from './connection';
 import { identifier, qualified } from './sql';
-import { compareMappedTableData, compareTableData, type TableDataSnapshot } from './tableDataDifferences';
+import { compareMappedTableData, compareTableData, tableDataKey, type TableDataSnapshot } from './tableDataDifferences';
 import { applyMysqlDataSyncGroups, mysqlMappedSyncSupported, mysqlSyncSupported, readMysqlCompareRows, readMysqlSyncTarget,
   type MysqlSyncContext, type MysqlSyncEvidence, type MysqlSyncGroup, type MysqlSyncRow, type MysqlSyncTarget } from './mysqlDataSync';
 
@@ -20,6 +20,10 @@ interface QueryContext {
 type Context = MysqlSyncContext;
 interface CompareSnapshot extends TableDataSnapshot {
   originals?: { columns: TableDataSnapshot['columns']; rows: TableDataSnapshot['rows'] };
+}
+interface ReadSnapshot {
+  filtered: CompareSnapshot;
+  complete?: CompareSnapshot;
 }
 type Scope = { owner: string; connectionRevision: number };
 interface SyncRecord extends Scope {
@@ -81,7 +85,7 @@ async function describe(context: QueryContext, target: Pick<Endpoint, 'database'
 
 /** 先验目录，实际读取持有元数据锁，再复核原目录，防止混入并发 DDL。 */
 async function readTable(context: Context, target: Endpoint, filter: Input['filter'], mapping: Input['mapping'], side: CompareSide,
-  captureOriginals: boolean): Promise<CompareSnapshot> {
+  captureOriginals: boolean, verifyFilterScope: boolean): Promise<ReadSnapshot> {
   const before = await describe(context, target, !!mapping);
   const columns = mapping ? mappedColumns(before.columns, mapping, side) : before.columns;
   const keys = mapping ? mappedKeyNames(mapping, side) : before.keys;
@@ -93,19 +97,44 @@ async function readTable(context: Context, target: Endpoint, filter: Input['filt
     where = ' WHERE LOCATE(CAST(? AS BINARY), CAST(CONVERT(' + identifier(column.name) + ' USING utf8mb4) AS BINARY)) > 0';
     params.push(filter.text);
   }
-  // 比较只显示映射列。完整右侧旧值超出预算时仍可返回原有只读结果。
-  let originalRows: Awaited<ReturnType<typeof readMysqlCompareRows>> | undefined;
-  if (captureOriginals) {
-    try { originalRows = await readMysqlCompareRows(context, target, before.columns); }
+  // 只在原快照取得完整凭据。超出已有预算时保留两侧独立筛选结果，避免把过滤掉的匹配行当作缺行。
+  let allRows: Awaited<ReturnType<typeof readMysqlCompareRows>> | undefined;
+  if (captureOriginals || verifyFilterScope) {
+    try { allRows = await readMysqlCompareRows(context, target, captureOriginals ? before.columns : columns); }
     catch { context.checkCancelled(); }
   }
-  const values = originalRows ?? await readMysqlCompareRows(context, target, columns, where, params);
+  const values = (!where ? allRows : undefined) ?? await readMysqlCompareRows(context, target, columns, where, params);
   const after = await describe(context, target, !!mapping);
   if (JSON.stringify(before) !== JSON.stringify(after)) throw Error('读取期间表结构已变化，请重新比较');
-  return { keys, columns: columns.map(({ name, type }) => ({ name, type: declaration(type) })),
-    rows: values.map(row => columns.map(column => row[column.name])),
-    ...(originalRows ? { originals: { columns: before.columns.map(({ name, type }) => ({ name, type })),
-      rows: originalRows.map(row => before.columns.map(column => row[column.name])) } } : {}) };
+  const project = (rows: typeof values, originals: boolean): CompareSnapshot => ({ keys,
+    columns: columns.map(({ name, type }) => ({ name, type: declaration(type) })),
+    rows: rows.map(row => columns.map(column => row[column.name])),
+    ...(originals ? { originals: { columns: before.columns.map(({ name, type }) => ({ name, type })),
+      rows: rows.map(row => before.columns.map(column => row[column.name])) } } : {}) });
+  return { filtered: project(values, !where && captureOriginals && !!allRows),
+    ...(where && allRows ? { complete: project(allRows, captureOriginals) } : {}) };
+}
+
+/** 任一侧命中的键取并集。比较与写入证据仍来自各侧同一个原生读快照。 */
+function matchedSnapshots(source: ReadSnapshot, target: ReadSnapshot, mapping: Input['mapping']): [CompareSnapshot, CompareSnapshot] | undefined {
+  if (!source.complete || !target.complete) return;
+  const sourceKeys = source.filtered.keys, targetKeys = mapping ? target.filtered.keys : sourceKeys;
+  const key = (snapshot: CompareSnapshot, keys: string[]) => {
+    const indexes = keys.map(name => snapshot.columns.findIndex(column => column.name === name));
+    if (indexes.some(index => index < 0)) return;
+    const types = indexes.map(index => snapshot.columns[index].type);
+    return (row: CellValue[]) => tableDataKey(indexes.map(index => row[index]), types);
+  };
+  const sourceKey = key(source.filtered, sourceKeys), targetKey = key(target.filtered, targetKeys);
+  if (!sourceKey || !targetKey) return;
+  const scope = new Set([...source.filtered.rows.map(sourceKey), ...target.filtered.rows.map(targetKey)]);
+  const narrow = (snapshot: CompareSnapshot, identify: (row: CellValue[]) => string): CompareSnapshot => {
+    const positions = snapshot.rows.flatMap((row, index) => scope.has(identify(row)) ? [index] : []);
+    const { originals } = snapshot;
+    return { ...snapshot, rows: positions.map(index => snapshot.rows[index]),
+      ...(originals ? { originals: { ...originals, rows: positions.map(index => originals.rows[index]) } } : {}) };
+  };
+  return [narrow(source.complete, sourceKey), narrow(target.complete, targetKey)];
 }
 
 /** 每个配置使用独占读连接。同一配置的两库可共享一个 InnoDB 读视图。 */
@@ -144,6 +173,8 @@ export class MysqlDataCompareTasks {
   /** 每张表对沿用原生只读快照。批次在一个可取消任务中依次读取，各表对分别建立快照。 */
   private async readPair(input: Input, work: Work, check: () => void, capture: boolean) {
     let metadata: MysqlSyncTarget | undefined;
+    const filtered = !!input.filter?.text;
+    const verifyFilterScope = capture && filtered && !input.summaryOnly;
     const read = async (targets: Endpoint[]) => {
       check();
       work.childId = randomUUID();
@@ -152,20 +183,21 @@ export class MysqlDataCompareTasks {
           await query(context, "SET SESSION time_zone = '+00:00'");
           await query(context, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
           await query(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
-          const snapshots: CompareSnapshot[] = [];
+          const snapshots: ReadSnapshot[] = [];
           for (const target of targets) {
             check();
             const right = target === input.target;
-            const captureRight = capture && right && !input.filter?.text && !input.summaryOnly;
+            const captureRight = capture && right && !input.summaryOnly;
             const snapshot = await readTable(context, target, input.filter, input.mapping, right ? 'target' : 'source',
-              captureRight && !!input.mapping);
+              captureRight && !!input.mapping, verifyFilterScope);
             snapshots.push(snapshot);
-            if (captureRight && (!input.mapping || snapshot.originals)) {
+            const writable = filtered ? snapshot.complete : snapshot.filtered;
+            if (captureRight && writable && (!input.mapping || writable.originals)) {
               // 无法证明写入权限或结构时仍保留只读比较。取消不得从这个分支降级成成功。
               try {
                 const candidate = await readMysqlSyncTarget(context, target);
-                const names = snapshot.columns.map(column => column.name);
-                if (input.mapping ? mysqlMappedSyncSupported(candidate.source, names) : mysqlSyncSupported(candidate.source, names, snapshot.keys))
+                const names = writable.columns.map(column => column.name);
+                if (input.mapping ? mysqlMappedSyncSupported(candidate.source, names) : mysqlSyncSupported(candidate.source, names, writable.keys))
                   metadata = candidate;
               } catch { context.checkCancelled(); }
             }
@@ -176,15 +208,19 @@ export class MysqlDataCompareTasks {
       } finally { work.childId = undefined; }
     };
     const shared = input.source.connectionId === input.target.connectionId;
-    const [left, right] = shared ? await read([input.source, input.target]) :
+    const [source, target] = shared ? await read([input.source, input.target]) :
       [(await read([input.source]))[0], (await read([input.target]))[0]];
     check();
+    const matched = filtered ? matchedSnapshots(source, target, input.mapping) : undefined;
+    const [left, right] = matched ?? [source.filtered, target.filtered];
+    if (filtered && !matched) metadata = undefined;
     const rows: MysqlSyncRow[] = [];
     const collect: Parameters<typeof compareTableData>[4] = metadata ? (after, before, position) => {
       rows.push({ before: position === undefined ? undefined : right.originals?.rows[position] ?? before, after });
     } : undefined;
     const result = input.mapping ? compareMappedTableData(left, right, shared, 'MySQL／MariaDB', input.mapping, collect) :
       compareTableData(left, right, shared, 'MySQL／MariaDB', collect);
+    if (filtered) result.filterScope = matched ? 'either-side' : 'independent';
     const evidence = metadata && rows.length ? { metadata, columns: right.columns.map(column => column.name), rows,
       ...(right.originals ? { mapped: { keys: right.keys, originals: right.originals.columns } } : {}) } : undefined;
     return { result, evidence };

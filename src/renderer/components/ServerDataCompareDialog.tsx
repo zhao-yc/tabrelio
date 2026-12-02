@@ -203,6 +203,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       {syncStatus && <p role="status">{syncStatus}</p>}
       {report && <>
         <p>{report.sharedSnapshot ? text.shared : text.split}</p>
+        {!postgres && report.filterScope && <p>{report.filterScope === 'either-side' ? mysqlDataCompareZh.matchedScope : mysqlDataCompareZh.independentScope}</p>}
         <p role="status">{keyTitle}　{report.keyColumns.join('，')}　{[[text.sourceRows, report.sourceRows], [text.targetRows, report.targetRows], [text.equal, report.equal], ...kinds.map(item => [text[item], report.counts[item]])].map(([label, count]) => label + ' ' + count).join(' · ')}</p>
         {report.syncSnapshotId ? <p>{mapping.length ? mappingText.sync : postgres ? sync.scope : mysqlDataSyncZh.scope}　{sync.count(marked.size)}</p> :
           report.differences.length > 0 && <p>{mapping.length ? (postgres ? mappingText.postgresSyncUnavailable : mappingText.mysqlSyncUnavailable) :
