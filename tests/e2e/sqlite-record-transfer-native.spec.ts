@@ -22,7 +22,7 @@ test.skip(!enabled, '需显式启用，仅使用临时 SQLite 文件');
 test.use({ trace: 'off', video: 'off', screenshot: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('只读 SQLite 查询逐格保留存储类型并跨文件追加', async ({}, info) => {
+test('SQLite 跨文件追加和整表复制保留存储类型及所选触发器', async ({}, info) => {
   const runtime = require('./desktop-fixture') as Runtime;
   const { DatabaseSync } = await import('node:sqlite');
   const { page, application } = runtime.ownedDesktopResources(info), directory = runtime.dataDir;
@@ -44,7 +44,9 @@ test('只读 SQLite 查询逐格保留存储类型并跨文件追加', async ({}
         INSERT INTO records VALUES
           ('源甲', 9223372036854775807, '0007', -0.0, 2.0, 1e999, NULL),
           ('源乙', -9223372036854775808, X'', 0.0, 0.25, NULL, ''),
-          ('未选记录', 0, X'00FF', 0.0, 4.0, NULL, '源记录保留')`);
+          ('未选记录', 0, X'00FF', 0.0, 4.0, NULL, '源记录保留');
+        CREATE TRIGGER records_memo_guard BEFORE INSERT ON RECORDS WHEN NEW.memo IN ('源甲','禁止新增')
+        BEGIN SELECT RAISE(ABORT, '来源触发器拒绝'); END;`);
       target.exec(`CREATE TABLE records(id INTEGER PRIMARY KEY, memo TEXT, exact INTEGER, mixed ANY, signed_zero ANY, amount REAL,
         exceptional ANY DEFAULT '目标默认值', note TEXT, lossy_integer INTEGER, lossy_real REAL) STRICT`);
     } finally { source.close(); target.close(); }
@@ -146,7 +148,13 @@ test('只读 SQLite 查询逐格保留存储类型并跨文件追加', async ({}
     expect(runtime.pageErrors).toEqual([]);
     await writeFile(info.outputPath('SQLite独立读回.json'), JSON.stringify(readTarget(), null, 2));
     await mark('暂存和预览零写入，提交后逐格独立读回，源文件保持');
+    const guarded = new DatabaseSync(targetFile);
+    try {
+      guarded.exec(`CREATE TRIGGER target_memo_guard BEFORE INSERT ON records WHEN NEW.memo IN ('源甲','禁止新增')
+        BEGIN SELECT RAISE(ABORT, '本文件触发器拒绝'); END;`);
+    } finally { guarded.close(); }
     const copy = page.getByRole('dialog', { name: copyText.copyTitle, exact: true });
+    const triggers = copy.getByRole('checkbox', { name: copyText.includeTriggers, exact: true });
     const copied = () => {
       const db = new DatabaseSync(targetFile, { readOnly: true });
       try {
@@ -160,17 +168,33 @@ test('只读 SQLite 查询逐格保留存储类型并跨文件追加', async ({}
     await copy.getByLabel(copyText.copyMode, { exact: true }).selectOption('data');
     await copy.getByRole('button', { name: copyText.copyPreview, exact: true }).click();
     await expect(copy).toContainText('INSERT OR ABORT INTO main."整表副本"');
+    await expect(triggers).not.toBeChecked();
+    await expect(copy.locator('pre')).not.toContainText('CREATE TRIGGER');
+    await triggers.check();
+    await expect(copy.getByLabel(copyText.confirmation, { exact: true })).toHaveCount(0);
+    await copy.getByRole('button', { name: copyText.copyPreview, exact: true }).click();
+    await expect(copy.locator('pre')).toContainText(/CREATE TRIGGER "trg_copy_[0-9a-f]{20}" BEFORE INSERT ON "整表副本"/);
     expect(copied()).toBeNull();
     await expect(page.locator('.toast')).toBeHidden({ timeout: 10000 });
     await page.screenshot({ path: info.outputPath('SQLite整表复制预览.png') });
     await copy.getByLabel(copyText.confirmation, { exact: true }).fill('main.整表副本');
     await copy.getByRole('button', { name: copyText.copyApply, exact: true }).click();
-    await expect(copy.getByRole('status')).toContainText('已复制 2 行');
+    await expect(copy.getByRole('status')).toContainText('已复制 2 行，已复制 1 个触发器');
     expect(copied()).toEqual([
       { id: 1, memo: '源甲', exact: '9223372036854775807', kind: 'text', bytes: '30303037', signed_zero: '-0', note: null },
       { id: 2, memo: '源乙', exact: '-9223372036854775808', kind: 'blob', bytes: '', signed_zero: '0', note: '' },
     ]);
     expect(readTarget()).toHaveLength(2);
+    function assertTriggers(table: string, name: string | RegExp, rejection: string) {
+      const db = new DatabaseSync(targetFile);
+      try {
+        const matched = db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE BINARY").all(table);
+        expect(matched).toEqual([{ name: typeof name === 'string' ? name : expect.stringMatching(name) }]);
+        expect(() => db.prepare(`INSERT INTO "${table}"(memo) VALUES(?)`).run('禁止新增')).toThrow(rejection);
+      } finally { db.close(); }
+    }
+    assertTriggers('records', 'target_memo_guard', '本文件触发器拒绝');
+    assertTriggers('整表副本', /^trg_copy_[0-9a-f]{20}$/, '本文件触发器拒绝');
     await writeFile(info.outputPath('SQLite整表独立读回.json'), JSON.stringify(copied(), null, 2));
     await copy.getByRole('button', { name: copyText.close, exact: true }).click();
     await expect(copy).toBeHidden();
@@ -187,8 +211,11 @@ test('只读 SQLite 查询逐格保留存储类型并跨文件追加', async ({}
     await expect(copy).toContainText('跨文件 SQLite 只读源');
     await copy.getByLabel(copyText.name, { exact: true }).fill('跨文件整表副本');
     await copy.getByLabel(copyText.copyMode, { exact: true }).selectOption('data');
+    await expect(triggers).not.toBeChecked();
+    await triggers.check();
     await copy.getByRole('button', { name: copyText.copyPreview, exact: true }).click();
     await expect(copy).toContainText('FROM dbark_copy_source."records"');
+    await expect(copy.locator('pre')).toContainText('CREATE TRIGGER "records_memo_guard" BEFORE INSERT ON "跨文件整表副本"');
     const inspectCopy = (file: string, name: 'records' | '跨文件整表副本') => {
       const db = new DatabaseSync(file, { readOnly: true });
       try {
@@ -207,10 +234,11 @@ test('只读 SQLite 查询逐格保留存储类型并跨文件追加', async ({}
     await page.screenshot({ path: info.outputPath('SQLite跨文件整表复制预览.png') });
     await copy.getByLabel(copyText.confirmation, { exact: true }).fill('main.跨文件整表副本');
     await copy.getByRole('button', { name: copyText.copyApply, exact: true }).click();
-    await expect(copy.getByRole('status')).toContainText('已复制 3 行');
+    await expect(copy.getByRole('status')).toContainText('已复制 3 行，已复制 1 个触发器');
     const targetRows = inspectCopy(targetFile, '跨文件整表副本');
     expect(targetRows).toEqual(originalRows);
     expect(inspectCopy(sourceFile, 'records')).toEqual(originalRows);
+    assertTriggers('跨文件整表副本', 'records_memo_guard', '来源触发器拒绝');
     expect(readTarget()).toHaveLength(2);
     await writeFile(info.outputPath('SQLite跨文件整表独立读回.json'), JSON.stringify(targetRows, null, 2));
     await copy.getByRole('button', { name: copyText.close, exact: true }).click();

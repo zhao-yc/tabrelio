@@ -42,6 +42,7 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   const seed = useRef(initialDesign === undefined ? undefined : sqliteTableCreateDesignSchema.safeParse(initialDesign)).current;
   const [design, setDesign] = useState(() => seed?.success ? seed.data : emptyDesign()), live = useRef(design); live.current = design;
   const [copyMode, setCopyMode] = useState<'structure' | 'data'>('structure');
+  const [includeTriggers, setIncludeTriggers] = useState(false);
   const initial = useRef(JSON.stringify(design)).current;
   const [preview, setPreview] = useState<SqliteTableCreatePreviewOutput>(), accepted = useRef<SqliteTableCreatePreviewOutput | undefined>(undefined);
   const [confirmation, setConfirmation] = useState(''), confirmationRef = useRef(confirmation); confirmationRef.current = confirmation;
@@ -112,7 +113,8 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   function prepare(): void {
     if (!editable()) return;
     const sourceConnectionId = fixed.copySourceId === fixed.connectionId ? undefined : fixed.copySourceId;
-    const intent = fixed.copySource === undefined ? { design } : { copy: { source: fixed.copySource, name: design.name, mode: copyMode, ...(sourceConnectionId ? { sourceConnectionId } : {}) } };
+    const intent = fixed.copySource === undefined ? { design } : { copy: { source: fixed.copySource, name: design.name, mode: copyMode,
+      ...(sourceConnectionId ? { sourceConnectionId } : {}), ...(includeTriggers ? { includeTriggers: true as const } : {}) } };
     const scope = { connectionId: fixed.connectionId, database: 'main' as const };
     const parsed = sqliteTableCreatePreviewSchema.safeParse({ ...scope, ...intent, taskId: 'validate' });
     if (!parsed.success) { setError(fixed.copySource === undefined ? text.designInvalid : parsed.error.issues[0]?.message ?? text.designInvalid); return; }
@@ -161,7 +163,7 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   /** 关闭草稿需要明确放弃；运行中不关闭，释放失败仍保留原窗口及能力责任。 */
   function close(discard = false): void {
     if (!localCurrent() || operation.current || closingRef.current) return;
-    if (!discard && !completed.current && (JSON.stringify(live.current) !== initial || copyMode !== 'structure' || preview || locked.current)) { setClosing(true); return; }
+    if (!discard && !completed.current && (JSON.stringify(live.current) !== initial || copyMode !== 'structure' || includeTriggers || preview || locked.current)) { setClosing(true); return; }
     const token = lifetime.current, epoch = sourceEpoch.current, draft = live.current;
     closingRef.current = true; setBusy(true);
     void releaseAll().then(() => { if (lifetime.current === token && closeSourceRef.current === closeSource && sourceEpoch.current === epoch && live.current === draft) { fixed.onDirtyChange?.(false); fixed.onClose(); } }).catch(report).finally(() => { closingRef.current = false; if (lifetime.current === token) setBusy(false); });
@@ -177,7 +179,7 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
     return () => { unsubscribe(); if (lifetime.current === token) lifetime.current = null; const op = operation.current; if (op?.lifetime === token) cancel(op); else void releaseAll().catch(report); fixed.onDirtyChange?.(false); };
   }, []);
   useEffect(() => { if (!sourceCurrent()) { if (accepted.current) revokePreview(); cancel(); } });
-  useEffect(() => { fixed.onDirtyChange?.(!complete && (busy || !!preview || unknown || copyMode !== 'structure' || JSON.stringify(design) !== initial)); }, [design, copyMode, preview, busy, complete, unknown]);
+  useEffect(() => { fixed.onDirtyChange?.(!complete && (busy || !!preview || unknown || copyMode !== 'structure' || includeTriggers || JSON.stringify(design) !== initial)); }, [design, copyMode, includeTriggers, preview, busy, complete, unknown]);
   useEffect(() => { if (!preview) return; const timer = setTimeout(() => tick(value => value + 1), Math.max(1, Date.parse(preview.expiresAt) - Date.now() + 1)); return () => clearTimeout(timer); }, [preview]);
   const valid = sourceCurrent(), canEdit = !busy && !closing && valid && !complete && !unknown && !locked.current;
   const expired = !!preview && Date.parse(preview.expiresAt) <= Date.now(), readOnly = fixed.profile?.dialect === 'sqlite' && fixed.profile.sqlite.readOnly;
@@ -192,9 +194,12 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
       {copyDestination.choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
     </select><span className="muted small">{text.copyDestinationHint}</span></Field>}
     <Field label={text.name}><input aria-label={text.name} value={design.name} disabled={!canEdit} onChange={event => change({ ...design, name: event.target.value })}/></Field>
-    {copying ? <Field label={text.copyMode}><select aria-label={text.copyMode} disabled={!canEdit} value={copyMode} onChange={event => {
+    {copying ? <><Field label={text.copyMode}><select aria-label={text.copyMode} disabled={!canEdit} value={copyMode} onChange={event => {
       if (editable()) { setCopyMode(event.target.value === 'data' ? 'data' : 'structure'); change({ ...design }); }
-    }}><option value="structure">{text.structureOnly}</option><option value="data">{text.structureAndData}</option></select></Field> : <>
+    }}><option value="structure">{text.structureOnly}</option><option value="data">{text.structureAndData}</option></select></Field>
+      <label><input type="checkbox" checked={includeTriggers} disabled={!canEdit} onChange={event => {
+        if (editable()) { setIncludeTriggers(event.target.checked); change({ ...design }); }
+      }}/>{text.includeTriggers}</label></> : <>
     <section aria-label={text.columns}><h3>{text.columns}</h3>{fieldFind.controls}<div className="sqlite-create-fields">{design.columns.map((column, index) => <fieldset className="sqlite-create-column" key={index} {...fieldFind.rowProps(index)}><legend>{text.columns} {index + 1}</legend>
       <Field label={text.columnName(index + 1)}><input data-designer-field-name aria-label={text.columnName(index + 1)} value={column.name} disabled={!canEdit} onChange={event => columnAt(column, { name: event.target.value })}/></Field>
       <Field label={text.declaredType(index + 1)}><input aria-label={text.declaredType(index + 1)} value={column.declaredType} disabled={!canEdit} onChange={event => columnAt(column, { declaredType: event.target.value })}/></Field>

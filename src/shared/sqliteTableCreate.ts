@@ -6,6 +6,7 @@ export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys:
 export const sqliteTableCopyBatchLimit = 16;
 export const sqliteTableCopyParentLimit = 128;
 export const sqliteTableCopyTriggerLimit = 32;
+export const sqliteTableCopySingleStatements = sqliteTableCreateLimits.statements + sqliteTableCopyTriggerLimit;
 export const sqliteTableCopyBatchStatements = sqliteTableCopyBatchLimit * sqliteTableCreateLimits.statements + 1 + sqliteTableCopyTriggerLimit;
 export const sqliteTableExistingTransferLimits = { columns: 128, rows: 100000, resultBytes: 16 * 1024 * 1024 } as const;
 export const sqliteTableCopyBatchTitle = 'SQLite 批量数据传输';
@@ -110,7 +111,7 @@ const uniquePairs = (pairs: readonly { source: string; name: string }[]) =>
 const distinctBindings = (copies: readonly { source: string; name: string }[], parents: readonly SqliteTableCopyParentPair[] = []) =>
   uniquePairs([...copies, ...parents.map(({ source, target }) => ({ source, name: target }))]);
 export const sqliteTableCopyDraftSchema = z.object({ source: objectName, name: objectName, mode: z.enum(['structure', 'data']),
-  sourceConnectionId: id.optional(), parentTables,
+  sourceConnectionId: id.optional(), parentTables, includeTriggers: z.literal(true).optional(),
 }).strict().refine(value => value.sourceConnectionId !== undefined || fold(value.source) !== fold(value.name), 'SQLite来源和副本名称必须不同')
   .refine(value => !value.parentTables || value.sourceConnectionId !== undefined, '已有父表配对仅用于跨文件复制')
   .refine(value => !value.parentTables || distinctBindings([value], value.parentTables), 'SQLite 新表与已有父表的来源和目标分别不能重复');

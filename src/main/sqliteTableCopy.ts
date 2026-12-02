@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
 import { bindSqliteTriggerDefinition } from '../shared/sqliteObjects';
-import { sqliteTableCopyBatchStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft, type SqliteTransferSourceFilter } from '../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchStatements, sqliteTableCopySingleStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft, type SqliteTransferSourceFilter } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read, rewriteSqliteCopyDefinition, sqliteSchemaExportLimits } from './sqliteSchemaExport';
 import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
@@ -81,21 +81,25 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
 }
 
 /** 保留目录中的安装顺序。只重绑 ON，正文引用交给目标库在事务中编译。 */
-async function prepareSqliteCopyTriggers(driver: SqliteDriverSession, tables: SqliteTableCopyBatchDraft['tables'], control: SqliteTableBrowseControl) {
+async function prepareSqliteCopyTriggers(driver: SqliteDriverSession, tables: readonly SqliteCopyDraft[], control: SqliteTableBrowseControl) {
   // sqlite_schema.tbl_name 保留 CREATE TRIGGER 的 ON 拼写，SQLite 匹配表名时折叠 ASCII。
+  const schema = sourceSchema(tables[0]);
   const targets = new Map(tables.map(({ source, name }) => [fold(source), name]));
   const sources = [...targets.keys()];
   const maximum = sqliteTableCopyTriggerLimit + 1;
   const rows = await read(driver, `SELECT ${sqliteExactTextProjection('name')},${sqliteExactTextProjection('tbl_name')},${sqliteExactTextProjection('sql')}
-    FROM ${sqliteCopySourceSchema}.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN (${sources.map(() => '?').join(',')})
+    FROM ${schema}.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN (${sources.map(() => '?').join(',')})
     ORDER BY rowid LIMIT ${maximum}`, sources, maximum, control);
-  if (rows.length >= maximum) throw Error(`SQLite 批量复制最多支持 ${sqliteTableCopyTriggerLimit} 个触发器`);
+  if (rows.length >= maximum) throw Error(`SQLite 一次复制最多支持 ${sqliteTableCopyTriggerLimit} 个触发器`);
   return rows.map(([name, source, definition]) => {
     const table = typeof source === 'string' ? targets.get(fold(source)) : undefined;
     if (typeof name !== 'string' || typeof source !== 'string' || typeof definition !== 'string' || table === undefined)
       throw Error('SQLite 来源触发器目录不完整');
-    const sql = bindSqliteTriggerDefinition(definition, { name, table: source }, { name, table }).trimEnd().replace(/;$/, '');
-    return { type: 'trigger' as const, name, table, sql };
+    // 同文件的触发器共享命名空间，按目标表和原触发器名称生成稳定的新名称。
+    const target = schema === 'main'
+      ? 'trg_copy_' + createHash('sha256').update(JSON.stringify([fold(table), fold(name)])).digest('hex').slice(0, 20) : name;
+    const sql = bindSqliteTriggerDefinition(definition, { name, table: source }, { name: target, table }).trimEnd().replace(/;$/, '');
+    return { type: 'trigger' as const, name: target, table, sql };
   });
 }
 
@@ -120,11 +124,12 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
   }
   const firstInsert = sql.length;
   sql.push(...inserts);
-  const triggers = batch && input.includeTriggers ? await prepareSqliteCopyTriggers(driver, input.tables, control) : [];
+  const triggers = input.includeTriggers ? await prepareSqliteCopyTriggers(driver, drafts, control) : [];
   sql.push(...triggers.map(trigger => trigger.sql));
   const definitions = [...storedSql, ...triggers];
-  if (batch && (sql.length > sqliteTableCopyBatchStatements || Buffer.byteLength(JSON.stringify(definitions)) > sqliteSchemaExportLimits.definitionBytes))
-    throw Error('SQLite 批量复制定义超过预览预算');
+  const maxStatements = batch ? sqliteTableCopyBatchStatements : sqliteTableCopySingleStatements;
+  if ((batch || input.includeTriggers) && (sql.length > maxStatements || Buffer.byteLength(JSON.stringify(definitions)) > sqliteSchemaExportLimits.definitionBytes))
+    throw Error('SQLite 复制定义超过预览预算');
   const parameters: Record<number, SqliteValue[]> = {};
   scopes.forEach(({ predicate }, index) => { if (predicate?.parameters.length) parameters[firstInsert + index] = predicate.parameters; });
   const parents = input.parentTables ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];

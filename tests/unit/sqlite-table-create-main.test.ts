@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { SqliteTableCreateMain } from '../../src/main/sqliteTableCreateMain';
 import type { ColumnsInvocation } from '../../src/main/columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../../src/shared/contracts';
-import { buildSqliteTableCreate, type SqliteTableCreateDesign, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../src/shared/sqliteTableCreate';
+import { buildSqliteTableCreate, sqliteTableCopySingleStatements, sqliteTableCreateLimits, type SqliteTableCreateDesign, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../src/shared/sqliteTableCreate';
 import { recoverSqliteTableCreateTask } from '../../src/shared/sqliteTableCreateFact';
 import { persistedTaskMessage } from '../../src/main/taskPrivacy';
 import { taskCancelSnapshot } from '../../src/main/taskCancelState';
@@ -50,6 +50,19 @@ it('预览只传原Main guard、生成SQL仅在回包内，任务持久值没有
   expect(f.request.mock.calls.map(call => call[0])).toEqual(['sqlite.tableCreate.preview']);
   expect(f.request.mock.calls[0][1].assertCurrent).toBeTypeOf('function'); expect(preview.sql.join()).toContain('PRIVATE_CREATE_DEFAULT_7328');
   const records = JSON.stringify([...f.saved.values()]); for (const marker of ['PRIVATE_CREATE_DEFAULT_7328', 'CREATE TABLE', 'private.sqlite']) expect(records).not.toContain(marker);
+});
+
+it('只有选中触发器的单表复制可使用追加的语句预算', async () => {
+  const f = fixture();
+  const preview = (count: number, includeTriggers = false) => {
+    f.request.mockResolvedValueOnce({ previewId: '单表测试' + count, target: { connectionId: f.profile.id, database: 'main', table: '目标' },
+      confirmation: 'main.目标', expiresAt: new Date(Date.now() + 300000).toISOString(), sql: Array.from({ length: count }, () => 'CREATE TRIGGER 合成定义'), warnings: [] });
+    return f.main.request(f.owner, 'sqlite.tableCreate.preview', { connectionId: f.profile.id, database: 'main', taskId: '单表' + count + includeTriggers,
+      copy: { source: '来源', name: '目标', mode: 'data', ...(includeTriggers ? { includeTriggers: true } : {}) } });
+  };
+  await expect(preview(sqliteTableCreateLimits.statements + 1)).rejects.toThrow();
+  await expect(preview(sqliteTableCopySingleStatements, true)).resolves.toMatchObject({ confirmation: 'main.目标' });
+  await expect(preview(sqliteTableCopySingleStatements + 1, true)).rejects.toThrow();
 });
 it.each(['revision', 'epoch', 'document', 'closing'] as const)('来源%s变化后预览永久撤销，不把旧预览交给新目标', async reason => {
   const f = fixture(), preview = await f.preview();

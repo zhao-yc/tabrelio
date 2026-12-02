@@ -416,6 +416,30 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(readFileSync(source.sqlite.filePath!)).toEqual(updatedSource);
   });
 
+  it('同文件单表仅复制结构及触发器，为副本分配稳定名称并保留源触发器', async () => {
+    const profile = fixture();
+    disk(profile, db => db.exec(`
+      INSERT INTO base VALUES(1,'历史值');
+      CREATE TRIGGER base_guard BEFORE INSERT ON BASE WHEN NEW.note='历史值' BEGIN SELECT RAISE(ABORT,'拒绝重复'); END;
+    `));
+    const { app } = runtime(profile);
+    const preview = () => app.request('sqlite.tableCreate.preview', { connectionId: profile.id, database: 'main', taskId: '单表复制' + ++serial,
+      copy: { source: 'base', name: 'empty_copy', mode: 'structure', includeTriggers: true }, assertCurrent: () => {} }) as Promise<SqliteTableCreatePreviewOutput>;
+    const [first, second] = [await preview(), await preview()];
+    expect(second.sql).toEqual(first.sql);
+    expect(second.sql).toEqual([
+      expect.stringContaining('CREATE TABLE main."empty_copy"'),
+      expect.stringMatching(/^CREATE TRIGGER "trg_copy_[0-9a-f]{20}" BEFORE INSERT ON "empty_copy"/),
+    ]);
+    expect(await apply(app, second).result).toMatchObject({ outcome: 'committed', definitionVerified: true, message: expect.stringContaining('已复制 1 个触发器') });
+    disk(profile, db => {
+      expect(db.prepare('SELECT * FROM empty_copy').all()).toEqual([]);
+      expect(db.prepare('SELECT * FROM base').all()).toEqual([{ id: 1, note: '历史值' }]);
+      expect(db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='BASE' COLLATE BINARY").get()?.name).toBe('base_guard');
+      expect(() => db.exec("INSERT INTO empty_copy (note) VALUES ('历史值')")).toThrow('拒绝重复');
+    });
+  });
+
   it('拒绝未选择的外键依赖，原始孤儿数据使目标整批回滚', async () => {
     const target = fixture(), source = fixture(); source.id = '批量外键来源';
     disk(source, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY);
