@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { buildSqliteWorker as build } from '../helpers/buildSqliteWorker';
 import type { SqliteConnectionProfile, TaskEvent } from '../../src/shared/contracts';
 import type { SqliteTableCreateDesign, SqliteTableCreatePreviewOutput, SqliteTableCreateOutcome, SqliteTableCreateFact } from '../../src/shared/sqliteTableCreate';
+import type { SqliteTableAppendDraft } from '../../src/shared/sqliteTableCreate';
 import type { SqliteProcessExit, SqliteProcessTransport, SqliteWorkerRequest, SqliteWorkerResponse } from '../../src/engine/sqlite/protocol';
 import type { SqliteTableCreateApplyRequest } from '../../src/main/sqliteTableCreate';
 
@@ -43,7 +44,58 @@ function copyPreview(app: SqliteRuntime, profile: SqliteConnectionProfile, sourc
 function apply(app: SqliteRuntime, value: SqliteTableCreatePreviewOutput, record?: (fact: SqliteTableCreateFact) => void) { const facts: SqliteTableCreateFact[] = [], input: SqliteTableCreateApplyRequest = { previewId: value.previewId, taskId: '建表提交' + ++serial, confirmation: value.confirmation, operationId: '操作' + serial, assertCurrent: () => {}, recordCreateFact: fact => { record?.(fact); facts.push(structuredClone(fact)); } }; return { input, facts, result: app.request('sqlite.tableCreate.apply', input) as Promise<SqliteTableCreateOutcome> }; }
 function exists(profile: SqliteConnectionProfile, name: string): number { return disk(profile, db => Number(db.prepare('SELECT count(*) AS n FROM sqlite_schema WHERE name=?').get(name)!.n)); }
 
+function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, source: SqliteConnectionProfile, tables: SqliteTableAppendDraft['tables']) {
+  return app.request('sqlite.tableCreate.preview', { connectionId: target.id, database: 'main', taskId: '追加预览' + ++serial, assertCurrent: () => {},
+    copy: { sourceConnectionId: source.id, mode: 'append', tables } }) as Promise<SqliteTableCreatePreviewOutput>;
+}
+
 describe('SQLite可视化建表真实只读预览、准确原子提交与一次性能力', () => {
+  it('跨文件批量追加已有父子表，保留准确字节、类型、旧记录及目标默认值', async () => {
+    const target = fixture(), source = fixture(); source.id = '原生追加只读源'; source.sqlite.readOnly = true;
+    disk(source, db => db.exec(`CREATE TABLE original_parent(id INTEGER PRIMARY KEY);
+      INSERT INTO original_parent VALUES(7);
+      CREATE TABLE original_child(id INTEGER PRIMARY KEY, parent INTEGER, label TEXT, raw BLOB, amount ANY) STRICT;
+      INSERT INTO original_child VALUES(9223372036854775807,7,CAST(X'610062' AS TEXT),X'00FF',-0.0);`));
+    disk(target, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY);
+      INSERT INTO parent VALUES(1);
+      CREATE TABLE child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES parent(id),note TEXT,raw BLOB,amount ANY,tag TEXT DEFAULT '旧规则') STRICT;
+      INSERT INTO child VALUES(1,1,'保留',X'',NULL,'旧记录');`));
+    const { app } = runtime(target, transport, [source]);
+    const sourceBytes = readFileSync(source.sqlite.filePath!);
+    const plan = await appendPreview(app, target, source, [
+      { source: 'original_child', name: 'child', columns: ['id', 'parent', 'label', 'raw', 'amount'].map(key => ({ source: key, name: key === 'label' ? 'note' : key })) },
+      { source: 'original_parent', name: 'parent' },
+    ]);
+    expect(plan).toMatchObject({ confirmation: 'main', tables: ['child', 'parent'] });
+    expect(plan.sql[1]).toContain('RETURNING');
+    expect(disk(target, db => db.prepare('SELECT count(*) AS n FROM child').get()?.n)).toBe(1);
+    const outcome = await apply(app, plan).result;
+    expect(outcome).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { action: 'append' }, message: '已向 2 张 SQLite 表追加 2 行' });
+    const result = disk(target, db => db.prepare('SELECT CAST(id AS TEXT) AS id,parent,hex(note) AS note,hex(raw) AS raw,amount,tag FROM child ORDER BY id').all());
+    expect(result).toEqual([{ id: '1', parent: 1, note: 'E4BF9DE79599', raw: '', amount: null, tag: '旧记录' },
+      { id: '9223372036854775807', parent: 7, note: '610062', raw: '00FF', amount: -0, tag: '旧规则' }]);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
+  });
+
+  it('整批追加在主键冲突、类型转换或目标触发器时保护已有记录', async () => {
+    const target = fixture(), source = fixture(); source.id = '原生追加校验源';
+    disk(source, db => db.exec(`INSERT INTO base VALUES(3,'未提交'); CREATE TABLE data(id INTEGER PRIMARY KEY,value TEXT); INSERT INTO data VALUES(2,'0007');`));
+    disk(target, db => db.exec(`CREATE TABLE data(id INTEGER PRIMARY KEY,value INTEGER); INSERT INTO data VALUES(2,42);`));
+    const { app } = runtime(target, transport, [source]);
+    const batch = () => appendPreview(app, target, source, [{ source: 'base', name: 'base' }, { source: 'data', name: 'data' }]);
+    expect(await apply(app, await batch()).result).toMatchObject({ outcome: 'rolled-back', fact: { rollbackAcknowledged: true } });
+    expect(disk(target, db => db.prepare('SELECT count(*) AS n FROM base').get()?.n)).toBe(0);
+    disk(target, db => db.exec('UPDATE data SET id=4'));
+    expect(await apply(app, await batch()).result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('目标写入值与来源不同') });
+    expect(disk(target, db => db.prepare('SELECT * FROM data').all())).toEqual([{ id: 4, value: 42 }]);
+    expect(disk(target, db => db.prepare('SELECT count(*) AS n FROM base').get()?.n)).toBe(0);
+    const stale = await batch();
+    disk(source, db => db.exec("INSERT INTO base VALUES(5,'预览后新增')"));
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 }, message: expect.stringContaining('来源记录数') });
+    disk(target, db => db.exec('CREATE TRIGGER data_log AFTER INSERT ON data BEGIN SELECT NEW.value; END'));
+    await expect(batch()).rejects.toThrow('目标表存在触发器');
+  });
+
   it('跨文件批量复制互相引用的普通表，保留原生值并重绑父表', async () => {
     const target = fixture(), source = fixture(); source.id = '批量只读来源'; source.sqlite.readOnly = true;
     disk(source, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY, child INTEGER REFERENCES child(id));

@@ -1,0 +1,47 @@
+import { useEffect, useState } from 'react';
+import { errorMessage, invoke } from '../lib';
+import { sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
+import { ErrorBox, Field } from './ui';
+
+export type SqliteAppendColumns = { source: string; name: string }[];
+const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+
+/** 只有用户编辑映射才提交字段清单。同名默认规则由Main依据原生目录独立编译。 */
+export function SqliteAppendMapping({ source, target, sourceTable, targetTable, columns, onChange }: {
+  source: string; target: string; sourceTable: string; targetTable: string;
+  columns?: SqliteAppendColumns; onChange(value: SqliteAppendColumns | undefined): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [fields, setFields] = useState<{ key: string; source: string[]; defaults: string[]; target: string[] }>();
+  const [error, setError] = useState('');
+  const key = JSON.stringify([source, sourceTable, target, targetTable]);
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    setError('');
+    void Promise.all([
+      invoke('metadata.tableElements', { connectionId: source, database: 'main', table: sourceTable }),
+      invoke('metadata.tableElements', { connectionId: target, database: 'main', table: targetTable }),
+    ]).then(([left, right]) => {
+      if (current) setFields({ key, source: left.columns.map(column => column.name), defaults: left.columns.filter(column => !column.generated).map(column => column.name),
+        target: right.columns.filter(column => !column.generated).map(column => column.name) });
+    }).catch(reason => { if (current) setError(errorMessage(reason)); });
+    return () => { current = false; };
+  }, [key, open]);
+  const visible = fields?.key === key ? fields : undefined;
+  const selected = new Map(columns?.map(pair => [pair.name, pair.source]) ?? visible?.target.flatMap(name => {
+    const matched = visible.defaults.find(column => fold(column) === fold(name));
+    return matched ? [[name, matched] as const] : [];
+  }));
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{text.mapping(sourceTable)}</summary>
+    {error ? <ErrorBox message={error}/> : !visible ? open && <p role="status">{text.mappingLoading}</p> : <>
+      {visible.target.map(name => <Field key={name} label={name}><select aria-label={text.mapColumn(sourceTable, name)} value={selected.get(name) ?? ''} onChange={event => {
+        if (event.target.value) selected.set(name, event.target.value); else selected.delete(name);
+        onChange([...selected].map(([name, source]) => ({ source, name })));
+      }}><option value="">{text.skipColumn}</option>{visible.source.map(column => <option key={column} value={column}>{column}</option>)}</select></Field>)}
+      {columns?.length === 0 && <p role="alert">{text.mappingRequired}</p>}
+      {columns && <button type="button" onClick={() => onChange(undefined)}>{text.resetMapping}</button>}
+    </>}
+  </details>;
+}

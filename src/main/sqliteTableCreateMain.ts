@@ -13,7 +13,7 @@ interface Ports {
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void;
   event(event: TaskEvent): void;
 }
-interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
+interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; action?: 'append'; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
 interface Preview extends Source { id: string; statements: number; }
 interface Operation { owner: ColumnsInvocation; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** 摘要只比较来源，不把路径或完整SQL复制到Main预览表。 */
@@ -72,7 +72,7 @@ export class SqliteTableCreateMain {
       attachment = { id: sourceId, epoch: this.ports.epoch(sourceId), profile: profileKey(original) };
     }
     const source: Source = { owner, revision: this.ports.revision(), epoch: this.ports.epoch(input.connectionId), profile: profileKey(profile), target: { connectionId: input.connectionId, database: 'main', table: names[0] }, names, expires: Date.now() + limits.previewLifetimeMs,
-      attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
+      action: 'copy' in input && input.copy.mode === 'append' ? 'append' : undefined, attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
     this.valid(source); return source;
   }
   /** 首个await之前占住任务编号，取消和退出始终指向原操作。 */
@@ -152,7 +152,7 @@ export class SqliteTableCreateMain {
   /** 真实随机operationId和同步持久化回调仅Main注入，公开IPC不能自带这些能力。 */
   private record(taskId: string, operationId: string, source: Preview, value: SqliteTableCreateFact): void {
     const fact = sqliteTableCreateFactSchema.parse(value), current = this.ports.task(taskId);
-    if (!current || current.kind !== 'sqlite.tableCreate.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements) throw Error('SQLite建表回执不属于原操作');
+    if (!current || current.kind !== 'sqlite.tableCreate.apply' || fact.operationId !== operationId || fact.action !== source.action || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements) throw Error('SQLite建表回执不属于原操作');
     if (current.sqliteCreate) assertSqliteTableCreateFactTransition(current.sqliteCreate, fact);
     const next: TaskRecord = { ...current, sqliteCreate: fact, message: sqliteCreateFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
     this.ports.replace(next);
@@ -176,8 +176,8 @@ export class SqliteTableCreateMain {
     let result: SqliteTableCreateOutcome | undefined;
     try {
       this.startTask(input.taskId, 'sqlite.tableCreate.apply');
-      this.record(input.taskId, operationId, source, { operationId, target: source.target, phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
-      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error('SQLite连接为只读，不能创建表；原设计保留');
+      this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.action ? { action: source.action } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
+      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(source.action === 'append' ? 'SQLite 目标连接为只读，不能追加记录' : 'SQLite连接为只读，不能创建表；原设计保留');
       if (input.confirmation !== sqliteTableCreateConfirmation(source.names)) throw Error('SQLite 目标确认不匹配，原预览已消费，请重新预览');
       operation.check(); operation.sent = true;
       const value = await this.ports.request('sqlite.tableCreate.apply', { ...input, operationId, recordCreateFact: (fact: SqliteTableCreateFact) => this.record(input.taskId, operationId, source, fact), assertCurrent: operation.check });

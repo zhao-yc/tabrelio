@@ -4,6 +4,7 @@ import { z } from 'zod';
 export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys: 32, parts: 32, nameCharacters: 255, typeCharacters: 128, valueBytes: 64 * 1024, designBytes: 2 * 1024 * 1024, inputBytes: 2 * 1024 * 1024, statements: 34, previews: 64, previewBytes: 64 * 1024 * 1024, previewLifetimeMs: 5 * 60 * 1000 } as const;
 export const sqliteTableCopyBatchLimit = 16;
 export const sqliteTableCopyBatchStatements = sqliteTableCopyBatchLimit * sqliteTableCreateLimits.statements + 1;
+export const sqliteTableAppendLimits = { columns: 128, rows: 100000, resultBytes: 16 * 1024 * 1024 } as const;
 export const sqliteTableCopyBatchTitle = 'SQLite 批量数据传输';
 export const sqliteTableCreateActions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE'] as const;
 const encoder = new TextEncoder();
@@ -100,18 +101,24 @@ export type SqliteTableCreateTarget = z.infer<typeof target>;
 const previewScope = { connectionId: id, database: z.literal('main'), taskId: id };
 export const sqliteTableCopyDraftSchema = z.object({ source: objectName, name: objectName, mode: z.enum(['structure', 'data']), sourceConnectionId: id.optional() }).strict()
   .refine(value => value.sourceConnectionId !== undefined || fold(value.source) !== fold(value.name), 'SQLite来源和副本名称必须不同');
-const copyPair = sqliteTableCopyDraftSchema.shape;
+const copyPair = z.object({ source: objectName, name: objectName }).strict();
+const uniquePairs = (pairs: readonly { source: string; name: string }[]) =>
+  (['source', 'name'] as const).every(key => new Set(pairs.map(pair => fold(pair[key]))).size === pairs.length);
 export const sqliteTableCopyBatchDraftSchema = z.object({
-  sourceConnectionId: id, mode: copyPair.mode,
-  tables: z.array(z.object({ source: objectName, name: objectName }).strict()).min(2).max(sqliteTableCopyBatchLimit),
-}).strict().refine(value => (['source', 'name'] as const).every(key =>
-  new Set(value.tables.map(pair => fold(pair[key]))).size === value.tables.length),
-'批量复制的来源与目标表名分别不能重复');
+  sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode,
+  tables: z.array(copyPair).min(2).max(sqliteTableCopyBatchLimit),
+}).strict().refine(value => uniquePairs(value.tables), '批量复制的来源与目标表名分别不能重复');
+const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).min(1).max(sqliteTableAppendLimits.columns)
+  .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, '目标字段不能重复');
+export const sqliteTableAppendDraftSchema = z.object({ sourceConnectionId: id, mode: z.literal('append'),
+  tables: z.array(copyPair.extend({ columns: appendColumns.optional() })).min(1).max(sqliteTableCopyBatchLimit),
+}).strict().refine(value => uniquePairs(value.tables), '批量追加的来源和目标表分别不能重复');
 export type SqliteTableCopyDraft = z.infer<typeof sqliteTableCopyDraftSchema>;
 export type SqliteTableCopyBatchDraft = z.infer<typeof sqliteTableCopyBatchDraftSchema>;
+export type SqliteTableAppendDraft = z.infer<typeof sqliteTableAppendDraftSchema>;
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
-  z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, sqliteTableCopyBatchDraftSchema]) }).strict()
+  z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, sqliteTableCopyBatchDraftSchema, sqliteTableAppendDraftSchema]) }).strict()
     .refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
 ]));
 export const sqliteTableCreateApplySchema = z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict();
@@ -131,7 +138,7 @@ export function sqliteTableCreateConfirmation(names: readonly string[]): string 
   return names.length > 1 ? 'main' : 'main.' + names[0];
 }
 export const sqliteTableCreateFactSchema = z.object({
-  operationId: id, target, phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
+  operationId: id, target, action: z.literal('append').optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
   requestedStatements: z.number().int().min(1).max(sqliteTableCopyBatchStatements), completedStatements: z.number().int().min(0).max(sqliteTableCopyBatchStatements),
   commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean(),
 }).strict().superRefine((fact, context) => {
@@ -150,7 +157,7 @@ export type SqliteTableCreateOutcome = z.infer<typeof sqliteTableCreateOutcomeSc
 export function assertSqliteTableCreateFactTransition(previous: SqliteTableCreateFact, next: SqliteTableCreateFact): void {
   const before = sqliteTableCreateFactSchema.parse(previous), after = sqliteTableCreateFactSchema.parse(next);
   const transitions: Record<SqliteTableCreateFact['phase'], readonly SqliteTableCreateFact['phase'][]> = { 'not-sent': ['not-sent', 'writing', 'rolled-back', 'unknown'], writing: ['writing', 'commit-pending', 'rolled-back', 'unknown'], 'commit-pending': ['commit-pending', 'committed', 'rolled-back', 'unknown'], committed: ['committed'], 'rolled-back': ['rolled-back'], unknown: ['unknown', 'committed', 'rolled-back'] };
-  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || before.commitAcknowledged && !after.commitAcknowledged || before.rollbackAcknowledged && !after.rollbackAcknowledged || !transitions[before.phase].includes(after.phase)) throw Error('SQLite新建表事实身份变化或发生倒退');
+  if (before.operationId !== after.operationId || before.action !== after.action || JSON.stringify(before.target) !== JSON.stringify(after.target) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || before.commitAcknowledged && !after.commitAcknowledged || before.rollbackAcknowledged && !after.rollbackAcknowledged || !transitions[before.phase].includes(after.phase)) throw Error('SQLite新建表事实身份变化或发生倒退');
 }
 
 /** 双引号整体引用名称和声明类型，类型字符串永远不能扩展为DEFAULT/约束/第二条语句。 */

@@ -3,6 +3,8 @@ import { sqliteTableCreateFactSchema, sqliteTableCreateMessages as text, type Sq
 
 /** 持久化只使用最小事务事实，不保存设计、SQL、默认值、驱动原错或文件路径。 */
 export function sqliteCreateFactMessage(fact: SqliteTableCreateFact): string {
+  if (fact.action === 'append') return fact.commitAcknowledged ? 'SQLite 追加已确认提交' : fact.rollbackAcknowledged ? 'SQLite 追加已确认整批回滚' :
+    fact.phase === 'not-sent' ? 'SQLite 追加尚未发送' : fact.phase === 'unknown' || fact.commitMayHaveBeenSent ? 'SQLite 追加结果待核对' : '正在核对并追加 SQLite 记录';
   return fact.commitAcknowledged ? text.committed : fact.rollbackAcknowledged ? text.rolledBack : fact.phase === 'not-sent' ? text.notSent : fact.phase === 'unknown' || fact.commitMayHaveBeenSent ? text.unknown : text.running;
 }
 
