@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { dataCompareMappingLimit, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import type { PostgresDataCompareEndpoint as Endpoint } from '../../shared/postgresDataCompare';
-import { postgresTableTransferZh as transferText, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
+import { postgresTableTransferUsesKey, postgresTableTransferZh as transferText, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
 import { errorMessage } from '../lib';
 import { readDataCompareFields } from '../dataCompareFields';
 import { dataCompareMappingZh as text } from '../locales/dataCompareMapping.zh-CN';
@@ -12,6 +12,7 @@ export function DataCompareMapping({ family, source, target, disabled, mapping, 
   family: DataCompareProfileFamily; source: Endpoint; target: Endpoint; disabled: boolean;
   mapping: Mapping; change(next: Mapping): void; inline?: boolean; transferMode?: PostgresTableTransferMode;
 }) {
+  const showKey = !transferMode || postgresTableTransferUsesKey(transferMode);
   const [opened, setOpened] = useState(inline);
   const [columns, setColumns] = useState<[string[], string[]]>();
   const [error, setError] = useState('');
@@ -31,8 +32,8 @@ export function DataCompareMapping({ family, source, target, disabled, mapping, 
   }, [opened, family, leftId, leftDb, leftTable, rightId, rightDb, rightTable]);
 
   const content = <>
-    <p className="muted small">{transferMode ? transferText.mappingHint : text.hint}{transferMode !== 'append' && ' '}
-      {!transferMode ? text.keyRequirement : transferMode !== 'append' ? transferText.keyHint : null}</p>
+    <p className="muted small">{transferMode ? transferText.mappingHint : text.hint}{showKey && ' '}
+      {showKey && (transferMode ? transferText.keyHint : text.keyRequirement)}</p>
     {!columns && !error && <p>{text.loading}</p>}
     <fieldset className="sqlite-data-compare-endpoint" disabled={disabled}>
       {columns && <div className="sqlite-data-compare-pair">
@@ -48,10 +49,10 @@ export function DataCompareMapping({ family, source, target, disabled, mapping, 
         }}>{text.add}</button>
       </div>}
       {!!mapping.length && <>
-        <table><thead><tr><th>{text.source}</th><th>{text.target}</th>{transferMode !== 'append' && <th>{text.key}</th>}<th>{text.remove}</th></tr></thead>
+        <table><thead><tr><th>{text.source}</th><th>{text.target}</th>{showKey && <th>{text.key}</th>}<th>{text.remove}</th></tr></thead>
           <tbody>{mapping.map((item, index) => <tr key={item.source}>
             <td>{item.source}</td><td>{item.target}</td>
-            {transferMode !== 'append' && <td><input type="checkbox" aria-label={text.key + ' ' + item.source} checked={item.key}
+            {showKey && <td><input type="checkbox" aria-label={text.key + ' ' + item.source} checked={item.key}
               onChange={event => change(mapping.map((pair, i) => i === index ? { ...pair, key: event.target.checked } : pair))}/></td>}
             <td><button onClick={() => change(mapping.filter((_, i) => i !== index))}>{text.remove}</button></td>
           </tr>)}</tbody>

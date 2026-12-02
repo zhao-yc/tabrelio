@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  postgresTableTransferPreviewSchema, postgresTableTransferZh as text,
+  postgresTableTransferPreviewSchema, postgresTableTransferUsesKey, postgresTableTransferZh as text,
   type PostgresTableTransferEndpoint, type PostgresTableTransferMode, type PostgresTableTransferPreview,
 } from '../../shared/postgresTableTransfer';
 import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompareMapping';
@@ -16,7 +16,34 @@ const modes: Record<PostgresTableTransferMode, { title: string; confirm: string 
   append: { title: text.append, confirm: text.apply }, merge: { title: text.merge, confirm: text.applyMerge },
   'update-existing': { title: text.updateExisting, confirm: text.applyUpdate },
   'skip-existing': { title: text.skipExisting, confirm: text.applyMissing },
+  replace: { title: text.replace, confirm: text.applyReplace },
 };
+
+function TransferFilter({ endpoint, label, loading, filters, mode, disabled, onFiltersChange, onModeChange }: {
+  endpoint: PostgresTableTransferEndpoint; label: string; loading: string; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
+  onFiltersChange(value: FilterRule[]): boolean; onModeChange(value: FilterMode): boolean;
+}) {
+  const [opened, setOpened] = useState(false);
+  const [columns, setColumns] = useState<string[]>();
+  const [error, setError] = useState('');
+  // 展开时才读取字段。切换端点会卸载旧目录并忽略迟到的响应。
+  useEffect(() => {
+    if (!opened || columns) return;
+    let current = true;
+    setError('');
+    void readDataCompareFields('postgresql', endpoint).then(value => {
+      if (current) setColumns(value);
+    }).catch(reason => { if (current) setError(errorMessage(reason)); });
+    return () => { current = false; };
+  }, [endpoint, opened, columns]);
+  return <details onToggle={event => setOpened(event.currentTarget.open)}>
+    <summary>{label}</summary>
+    {opened && !columns && !error && <p>{loading}</p>}
+    {columns && <TableFilterPanel columns={columns} filters={filters} mode={mode} disabled={disabled}
+      applyOnInputEnter onFiltersChange={onFiltersChange} onModeChange={onModeChange}/>}
+    <ErrorBox message={error}/>
+  </details>;
+}
 
 /** 预览跟随两端选择。执行过程中保留原任务并等待目标的提交回执。 */
 export function PostgresTableTransferDialog({ connections, onDirtyChange, onClose }: {
@@ -29,11 +56,11 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
   const [target, setTarget] = useState<PostgresTableTransferEndpoint>(initial);
   const [mode, setMode] = useState<PostgresTableTransferMode>('append');
   const [mapping, setMapping] = useState<FieldMapping>([]);
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [filterColumns, setFilterColumns] = useState<string[]>();
-  const [filterError, setFilterError] = useState('');
   const [rules, setRules] = useState<FilterRule[]>([]);
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [targetScope, setTargetScope] = useState<'' | 'all' | 'filtered'>('');
+  const [targetRules, setTargetRules] = useState<FilterRule[]>([]);
+  const [targetFilterMode, setTargetFilterMode] = useState<FilterMode>('all');
   const [preview, setPreview] = useState<PostgresTableTransferPreview>();
   const [busy, setBusy] = useState(false), [cancelling, setCancelling] = useState(false);
   const [confirmation, setConfirmation] = useState('');
@@ -41,17 +68,6 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
   const [unknown, setUnknown] = useState(false);
   const active = useRef<string | undefined>(undefined);
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
-
-  // 来源切换后只接受新表的目录回包，目标切换时保留来源条件。
-  useEffect(() => {
-    if (!source.table || !filterOpen) return;
-    let current = true;
-    setFilterError('');
-    void readDataCompareFields('postgresql', source).then(columns => {
-      if (current) setFilterColumns(columns);
-    }).catch(reason => { if (current) setFilterError(errorMessage(reason)); });
-    return () => { current = false; };
-  }, [source, filterOpen]);
 
   const enabledRules = rules.filter(rule => rule.enabled !== false).length;
   const edit = (change: () => void) => {
@@ -61,8 +77,10 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
   };
   async function run(write: boolean) {
     if (active.current || unknown || (write && (!preview || preview.confirmation !== confirmation))) return;
+    const replacement = mode !== 'replace' || !targetScope ? undefined : targetScope === 'all'
+      ? { scope: 'all' } : { scope: 'filtered', filter: { rules: targetRules, mode: targetFilterMode } };
     const parsed = postgresTableTransferPreviewSchema.safeParse({ source, target, mode, ...(mapping.length ? { mapping } : {}),
-      ...(enabledRules ? { sourceFilter: { rules, mode: filterMode } } : {}), taskId: uid() });
+      ...(enabledRules ? { sourceFilter: { rules, mode: filterMode } } : {}), replacement, taskId: uid() });
     if (!parsed.success) { setError(parsed.error.issues[0].message); return; }
     const request = parsed.data;
     active.current = request.taskId;
@@ -96,27 +114,41 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
       <div className="form-grid">
         <CompareEndpoint label={text.source} connections={connections} disabled={busy || unknown} dialect="postgres" value={source}
           change={value => edit(() => {
-            setSource(value); setMapping([]); setRules([]); setFilterMode('all'); setFilterOpen(false); setFilterColumns(undefined); setFilterError('');
+            setSource(value); setMapping([]); setRules([]); setFilterMode('all');
           })}/>
         <CompareEndpoint label={text.target} connections={connections} disabled={busy || unknown} dialect="postgres" value={target}
-          change={value => edit(() => { setTarget(value); setMapping([]); })}/>
+          change={value => edit(() => { setTarget(value); setMapping([]); setTargetScope(''); setTargetRules([]); setTargetFilterMode('all'); })}/>
       </div>
       <Field label={text.mode}><select aria-label={text.mode} value={mode} disabled={busy || unknown} onChange={event => {
         const next = event.target.value as PostgresTableTransferMode;
-        edit(() => { setMode(next); if (next === 'append') setMapping(current => current.map(pair => ({ ...pair, key: false }))); });
+        edit(() => {
+          setMode(next);
+          setTargetScope('');
+          if (!postgresTableTransferUsesKey(next)) setMapping(current => current.map(pair => ({ ...pair, key: false })));
+        });
       }}>{Object.entries(modes).map(([value, item]) => <option key={value} value={value}>{item.title}</option>)}</select></Field>
-      {source.table && <details key={JSON.stringify(source)} onToggle={event => setFilterOpen(event.currentTarget.open)}>
-        <summary>{text.sourceFilter}</summary>
-        {filterOpen && !filterColumns && !filterError && <p>{text.filterLoading}</p>}
-        {filterColumns && <TableFilterPanel columns={filterColumns} filters={rules} mode={filterMode} disabled={busy || unknown}
-          applyOnInputEnter onFiltersChange={value => edit(() => setRules(value))} onModeChange={value => edit(() => setFilterMode(value))}/>}
-        <ErrorBox message={filterError}/>
-      </details>}
+      {source.table && <TransferFilter key={'source' + JSON.stringify(source)} endpoint={source} label={text.sourceFilter}
+        loading={text.filterLoading} filters={rules} mode={filterMode} disabled={busy || unknown}
+        onFiltersChange={value => edit(() => setRules(value))} onModeChange={value => edit(() => setFilterMode(value))}/>}
+      {mode === 'replace' && <>
+        <Field label={text.targetScope}><select aria-label={text.targetScope} value={targetScope} disabled={busy || unknown}
+          onChange={event => { const value = event.target.value as typeof targetScope; edit(() => setTargetScope(value)); }}>
+          <option value="">{text.chooseScope}</option><option value="all">{text.allTarget}</option>
+          <option value="filtered">{text.filteredTarget}</option>
+        </select></Field>
+        <p>{text.replaceHint}{targetScope === 'filtered' && ' ' + text.filteredReplaceHint}</p>
+        {targetScope === 'filtered' && target.table && <TransferFilter key={'target' + JSON.stringify(target)}
+          endpoint={target} label={text.targetFilter} loading={text.targetFilterLoading} filters={targetRules}
+          mode={targetFilterMode} disabled={busy || unknown}
+          onFiltersChange={value => edit(() => setTargetRules(value))} onModeChange={value => edit(() => setTargetFilterMode(value))}/>}
+      </>}
       {source.table && target.table && <DataCompareMapping key={JSON.stringify([source, target])} family="postgresql"
         transferMode={mode} source={source} target={target} disabled={busy || unknown} mapping={mapping} change={value => edit(() => setMapping(value))}/>}
       {preview && <fieldset><legend>{text.preview}</legend>
-        <p>{preview.merge ? text.counts(preview.merge.counts) : text.rows(preview.rows)} · <strong>{preview.confirmation}</strong></p>
+        <p>{preview.replacement ? text.replacementRows(preview.replacement.deleted, preview.rows)
+          : preview.merge ? text.counts(preview.merge.counts) : text.rows(preview.rows)} · <strong>{preview.confirmation}</strong></p>
         <p>{enabledRules ? text.filteredRows(enabledRules) : text.wholeSource}</p>
+        {preview.replacement && <p>{text.targetScope} · {targetScope === 'all' ? text.allTarget : text.filteredTarget}</p>}
         {preview.merge && <p>{text.matchKey} {preview.merge.key}（{preview.merge.columns.join('，')}）</p>}
         <details><summary>{text.sql}</summary><pre className="pg-create-sql">{preview.sql}</pre>
           <table><thead><tr><th>{text.source}{text.field}</th><th>{text.target}{text.field}</th><th>{text.type}</th></tr></thead>
@@ -132,8 +164,8 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{text.close}</button>
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
-      <button disabled={busy || unknown || !source.table || !target.table} onClick={() => void run(false)}>{text.preview}</button>
-      <button className="primary" disabled={busy || !preview || !preview.rows || confirmation !== preview.confirmation || unknown} onClick={() => void run(true)}>
+      <button disabled={busy || unknown || !source.table || !target.table || (mode === 'replace' && !targetScope)} onClick={() => void run(false)}>{text.preview}</button>
+      <button className="primary" disabled={busy || !preview || (!preview.rows && !preview.replacement?.deleted) || confirmation !== preview.confirmation || unknown} onClick={() => void run(true)}>
         {modes[mode].confirm}</button>
     </footer>
   </Modal>;

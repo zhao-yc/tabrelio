@@ -210,6 +210,7 @@ export class PostgresEngine {
   private readonly tableTransferPreviews = new Map<string, {
     token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; rows: number; confirmation: string;
     counts?: NonNullable<PostgresTableTransferPreview['merge']>['counts'];
+    sourceVersion?: string; replacementStamp?: string;
   }>();
   private readonly completedTasks = new Set<string>();
   private readonly leases = new Set<Lease>();
@@ -604,7 +605,8 @@ export class PostgresEngine {
 
   /** 两条独占连接共担超时。预览只允许原文档凭一次性令牌提交到同一目标。 */
   private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
-    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping, sourceFilter: raw.sourceFilter };
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping,
+      sourceFilter: raw.sourceFilter, replacement: raw.replacement };
     const draft = writing ? postgresTableTransferApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresTableTransferPreviewSchema.parse(request);
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
@@ -612,7 +614,8 @@ export class PostgresEngine {
         typeof raw.owner !== 'string' || !Number.isSafeInteger(raw.connectionRevision)) throw Error('传输需要两条可信的 PostgreSQL 连接');
     if (this.stopping || this.closing.has(left.id) || this.closing.has(right.id) || this.ownsTask(draft.taskId) || this.transfers.size >= 32)
       throw Error('PostgreSQL 数据传输任务繁忙或编号重复');
-    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping, draft.sourceFilter]), previous = this.tableTransferPreviews.get(raw.owner);
+    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping, draft.sourceFilter, draft.replacement]);
+    const previous = this.tableTransferPreviews.get(raw.owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
       return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 数据传输预览已失效，请重新预览' };
@@ -639,13 +642,17 @@ export class PostgresEngine {
           if (this.tableTransferPreviews.size >= 32 && !this.tableTransferPreviews.has(raw.owner)) throw Error('PostgreSQL 数据传输预览过多，请稍后重试');
           const token = randomUUID(), owner = raw.owner;
           this.tableTransferPreviews.set(owner, { token, ids: [left.id, right.id], revision: raw.connectionRevision, pair,
-            expires: Date.now() + postgresTableTransferLimits.lifetimeMs, stamp: plan.stamp, rows: plan.rows, confirmation: plan.confirmation, counts });
+            expires: Date.now() + postgresTableTransferLimits.lifetimeMs, stamp: plan.stamp, rows: plan.rows, confirmation: plan.confirmation, counts,
+            sourceVersion: plan.sourceVersion, replacementStamp: plan.replacement?.stamp });
           setTimeout(() => { if (this.tableTransferPreviews.get(owner)?.token === token) this.tableTransferPreviews.delete(owner); },
             postgresTableTransferLimits.lifetimeMs).unref();
           return { token, rows: plan.rows, columns: plan.columns, confirmation: plan.confirmation, sql: plan.sql,
-            ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}) };
+            ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
+            ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}) };
         }
         if (plan.stamp !== previous!.stamp || plan.rows !== previous!.rows) throw Error('来源行数或表结构已变化，请重新预览');
+        if (plan.sourceVersion !== previous!.sourceVersion) throw Error('来源记录已变化，请重新预览');
+        if (plan.replacement?.stamp !== previous!.replacementStamp) throw Error('待替换的目标记录已变化，请重新预览');
         result = await applyPostgresTransfer(source, target, plan, previous!.counts, check, () => { task.publishing = true; });
         return result;
       });

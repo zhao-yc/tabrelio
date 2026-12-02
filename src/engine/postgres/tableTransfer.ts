@@ -4,7 +4,7 @@ import { postgresIdentifier as quote } from '../../shared/postgresSql';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import { isPostgresImportUpdateColumn, type PostgresTableOutcome } from '../../shared/postgresTable';
-import { postgresTableTransferLimits as limits, postgresTableTransferZh as text,
+import { postgresTableTransferLimits as limits, postgresTableTransferUsesKey, postgresTableTransferZh as text,
   type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mappedColumns, mappedKeyNames } from '../../shared/dataCompareMapping';
@@ -15,7 +15,7 @@ import { indexPostgresImportStage, readPostgresImportKeys } from './importConfli
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
-type TransferWrites = { insert: boolean; update: boolean };
+type TransferWrites = { insert: boolean; update: boolean; delete: boolean };
 
 async function start(connection: PostgresConnection, sql: string, check: () => void) {
   await connection.query(sql, undefined, budget());
@@ -30,7 +30,8 @@ async function relation(connection: PostgresConnection, table: string, writes: T
   lock?: 'ACCESS SHARE' | 'ROW EXCLUSIVE' | 'SHARE ROW EXCLUSIVE') {
   const current = await readRelation(connection, table);
   if (current.kind !== 'r') throw Error('数据传输需要可读取的 PostgreSQL 普通表');
-  if (writes && ((writes.insert && !current.syncCapabilities.insert) || (writes.update && !current.syncCapabilities.update)))
+  if (writes && ((writes.insert && !current.syncCapabilities.insert) || (writes.update && !current.syncCapabilities.update) ||
+      (writes.delete && !current.syncCapabilities.delete)))
     throw Error('目标表需要当前传输方式对应的读取和写入权限');
   if (lock) await connection.query('LOCK TABLE ONLY ' + current.sql + ' IN ' + lock + ' MODE', undefined, budget());
   const locked = lock ? await readRelation(connection, table) : current;
@@ -91,10 +92,52 @@ async function prepareKeyed(connection: PostgresConnection, target: Awaited<Retu
   return { id: key.id, name: key.name, keys, match, update };
 }
 
+function transferCondition(table: Awaited<ReturnType<typeof relation>>, filter: PostgresTableTransferInput['sourceFilter'], side: '来源' | '目标') {
+  const fields = new Set(table.columns.map(column => column.name));
+  for (const rule of filter?.rules ?? []) {
+    if (!fields.has(rule.column)) throw Error(side + '筛选字段不存在：' + rule.column);
+  }
+  // COPY 无法绑定参数，计数、读取和写入共用经过标识符检查和字面量转义的条件。
+  return postgresTableCondition(filter, quote, postgresDdlLiteral);
+}
+
+function transferRowCount(value: unknown, side: '来源' | '目标') {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) throw Error('无法核对' + side + '行数');
+  const rows = Number(value);
+  if (!Number.isSafeInteger(rows) || rows > limits.rows) throw Error(side + '范围每批最多 100,000 行');
+  return rows;
+}
+
+/** 替换绑定范围内每条可见记录的版本。排序后计算摘要，物理读取顺序变化不会使预览失效。 */
+async function readTransferScopeVersion(connection: PostgresConnection, scope: string, side: '来源' | '目标') {
+  const result = await connection.query(`
+    SELECT pg_catalog.count(*)::text,
+      pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE(
+        pg_catalog.string_agg(ctid::text || '/' || xmin::text, ',' ORDER BY ctid), ''), 'UTF8')), 'hex')
+    FROM (SELECT ctid, xmin ${scope} LIMIT ${limits.rows + 1}) AS scoped
+  `, undefined, budget());
+  const row = result.rows[0];
+  if (result.truncated || typeof row?.c1 !== 'string' || !/^[a-f0-9]{64}$/.test(row.c1)) throw Error('无法复核' + side + '记录版本');
+  return { rows: transferRowCount(row.c0, side), stamp: row.c1 };
+}
+
+/** 删除前拦截会改写其它记录的外键动作，普通约束仍由目标数据库验证。 */
+async function prepareReplacement(connection: PostgresConnection, target: Awaited<ReturnType<typeof relation>>,
+  replacement: NonNullable<PostgresTableTransferInput['replacement']>) {
+  const guard = await connection.query(`SELECT EXISTS (
+    SELECT FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = $1::oid AND confdeltype IN ('c', 'n', 'd')
+  )`, [target.oid], budget());
+  if (guard.truncated || guard.rows[0]?.c0 !== 'f') throw Error('目标存在可能级联删除、清空或重设引用列的外键');
+  const condition = transferCondition(target, replacement.scope === 'filtered' ? replacement.filter : undefined, '目标');
+  const scope = `FROM ONLY ${target.sql}` + (condition ? ' WHERE ' + condition : '');
+  const snapshot = await readTransferScopeVersion(connection, scope, '目标');
+  return { deleted: snapshot.rows, stamp: snapshot.stamp, deleteSql: 'DELETE ' + scope, condition };
+}
+
 /** 检查两端声明后按映射顺序投影。目标可有额外字段，由目标默认规则和约束处理。 */
 export async function preparePostgresTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput, check: () => void, writing: boolean) {
-  const mode = input.mode ?? 'append', keyed = mode !== 'append';
-  const writes = { insert: mode !== 'update-existing', update: mode === 'merge' || mode === 'update-existing' };
+  const mode = input.mode ?? 'append', keyed = postgresTableTransferUsesKey(mode);
+  const writes = { insert: mode !== 'update-existing', update: mode === 'merge' || mode === 'update-existing', delete: mode === 'replace' };
   await start(source, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', check);
   // 仅补入账号可以只有 INSERT。固定目标快照，普通写锁配合唯一约束保护并发插入。
   const targetBegin = !writing || mode === 'skip-existing' ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN';
@@ -103,7 +146,8 @@ export async function preparePostgresTransfer(source: PostgresConnection, target
   check();
   const right = await relation(target, input.target.table, writes);
   if (source.database === target.database && left.sql === right.sql) await rejectSelfTransfer(source, target);
-  const destination = writing ? await relation(target, input.target.table, writes, writes.update ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
+  const destination = writing ? await relation(target, input.target.table, writes,
+    writes.update || writes.delete ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
   check();
   const mapping = input.mapping ?? left.columns.map(({ name }) => ({ source: name, target: name, key: false }));
   const sourceColumns = mappedColumns(left.columns, mapping, 'source'), targetColumns = mappedColumns(destination.columns, mapping, 'target');
@@ -119,25 +163,25 @@ export async function preparePostgresTransfer(source: PostgresConnection, target
   const writable = columns.filter(column => !column.generated).map(column => quote(column.name)).join(', ');
   if (writes.insert && !writable) throw Error('目标表没有可写入的对应字段');
   const merge = keyed ? await prepareKeyed(target, destination, targetColumns, mappedKeyNames(mapping, 'target'), mode, writes) : undefined;
-  const sourceFields = new Set(left.columns.map(column => column.name));
-  for (const rule of input.sourceFilter?.rules ?? []) {
-    if (!sourceFields.has(rule.column)) throw Error('来源筛选字段不存在：' + rule.column);
-  }
-  // COPY 不能绑定参数。计数和传输共用同一个按真实字段生成、显式转义的筛选范围。
-  const condition = postgresTableCondition(input.sourceFilter, quote, postgresDdlLiteral);
+  const condition = transferCondition(left, input.sourceFilter, '来源');
   const sourceScope = `FROM ONLY ${left.sql}` + (condition ? ' WHERE ' + condition : '');
-  const count = await source.query(`SELECT pg_catalog.count(*)::text FROM (SELECT 1 ${sourceScope} LIMIT ${limits.rows + 1}) AS bounded`, undefined, budget());
+  const replacement = input.replacement ? await prepareReplacement(target, destination, input.replacement) : undefined;
   check();
-  const value = count.rows[0]?.c0;
-  if (count.truncated || typeof value !== 'string' || !/^\d+$/.test(value)) throw Error('无法核对来源行数');
-  const rows = Number(value);
-  if (!Number.isSafeInteger(rows) || rows < 0 || rows > limits.rows) throw Error('数据传输每批最多 100,000 行');
+  const sourceVersion = replacement ? await readTransferScopeVersion(source, sourceScope, '来源') : undefined;
+  const count = sourceVersion ? undefined : await source.query(`
+    SELECT pg_catalog.count(*)::text FROM (SELECT 1 ${sourceScope} LIMIT ${limits.rows + 1}) AS bounded
+  `, undefined, budget());
+  check();
+  if (count?.truncated) throw Error('无法核对来源行数');
+  const rows = sourceVersion?.rows ?? transferRowCount(count?.rows[0]?.c0, '来源');
   const incoming = writes.insert && merge ? `SELECT source.* FROM ${stage} AS source
   WHERE NOT EXISTS (SELECT 1 FROM ONLY ${destination.sql} AS destination WHERE ${merge.match})` : undefined;
   const insert = writes.insert ? `INSERT INTO ${destination.sql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
-  const sql = [merge?.update, insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert].filter(Boolean).join(';\n\n');
+  const sql = [merge?.update, replacement?.deleteSql, insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert]
+    .filter(Boolean).join(';\n\n');
   return { columns, rows, names, sourceNames, sourceScope, target: destination.sql, confirmation: input.target.database + '.' + destination.sql,
-    stamp: JSON.stringify([left.stamp, destination.stamp, merge?.id]), sql, insert, incoming, merge, mode };
+    stamp: JSON.stringify([left.stamp, destination.stamp, merge?.id]), sourceVersion: sourceVersion?.stamp,
+    sql, insert, incoming, merge, mode, replacement };
 }
 
 /** 流按目标接收速度加背压，先确认两条 COPY 命令退出，再决定目标事务是否提交。 */
@@ -188,22 +232,31 @@ async function verifyInsert(target: PostgresConnection, plan: Awaited<ReturnType
   if (!plan.insert) throw Error('传输方式不允许新增行');
   const fields = plan.columns.map(column => exactText(quote(column.name))).join(', ');
   const expected = plan.incoming ? 'incoming' : stage;
+  const condition = plan.replacement?.condition;
+  const matchedScope = condition ? `, NOT EXISTS (SELECT 1 FROM written WHERE (${condition}) IS NOT TRUE)` : '';
   const actual = await target.query(`
     WITH ${plan.incoming ? 'incoming AS MATERIALIZED (' + plan.incoming + '), ' : ''}
-      written AS (${plan.insert} RETURNING ${plan.names})
+      written AS (${plan.insert} RETURNING ${condition ? '*' : plan.names})
     SELECT (SELECT pg_catalog.count(*)::text FROM written), NOT EXISTS (
       (SELECT ${fields} FROM written EXCEPT ALL SELECT ${fields} FROM ${expected})
       UNION ALL
       (SELECT ${fields} FROM ${expected} EXCEPT ALL SELECT ${fields} FROM written)
-    )
+    )${matchedScope}
   `, undefined, budget());
   if (actual.rows[0]?.c0 !== String(rows) || actual.rows[0]?.c1 !== 't') throw Error('目标回读的字段值或行数与来源不同，整批未提交');
+  if (condition && actual.rows[0]?.c2 !== 't') throw Error('有写入记录不满足目标筛选条件，整批未提交');
 }
 
 export async function applyPostgresTransfer(source: PostgresConnection, target: PostgresConnection,
   plan: Awaited<ReturnType<typeof preparePostgresTransfer>>, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
   const counts = await stagePostgresTransfer(source, target, plan, check);
   if (JSON.stringify(counts) !== JSON.stringify(expected)) throw Error('预计新增或匹配行数已变化，请重新预览');
+  if (plan.replacement) {
+    const removed = await target.query(`WITH deleted AS (${plan.replacement.deleteSql} RETURNING 1)
+      SELECT pg_catalog.count(*)::text FROM deleted`, undefined, budget());
+    if (removed.truncated || removed.rows[0]?.c0 !== String(plan.replacement.deleted)) throw Error('实际删除量与预览不同，整批未提交');
+    check();
+  }
   if (counts?.matchedUpdates && plan.merge?.update) {
     const updated = await target.query(`
       WITH written AS (${plan.merge.update})
@@ -225,10 +278,13 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
     const committed = await target.query('COMMIT', undefined, budget());
     const status = target.state();
     if (status.transactionKnown && !status.transactionOpen) {
-      if (committed.postgresCommand === 'COMMIT') return counts
-        ? { outcome: 'committed', affected: counts.inserted + counts.matchedUpdates, conflictCounts: counts,
-          message: (plan.mode === 'merge' ? '已确认合并。' : '已确认传输。') + text.counts(counts) }
-        : { outcome: 'committed', affected: plan.rows, message: '已确认追加并核对 ' + plan.rows + ' 行' };
+      if (committed.postgresCommand === 'COMMIT') {
+        if (plan.replacement) return { outcome: 'committed', affected: plan.replacement.deleted + plan.rows,
+          message: '已确认替换。' + text.replacementRows(plan.replacement.deleted, plan.rows) };
+        if (counts) return { outcome: 'committed', affected: counts.inserted + counts.matchedUpdates, conflictCounts: counts,
+          message: (plan.mode === 'merge' ? '已确认合并。' : '已确认传输。') + text.counts(counts) };
+        return { outcome: 'committed', affected: plan.rows, message: '已确认追加并核对 ' + plan.rows + ' 行' };
+      }
       if (committed.postgresCommand === 'ROLLBACK') return { outcome: 'rolledBack', affected: 0, message: '目标事务已回滚' };
     }
   } catch { /* COMMIT 已发送。连接异常时由目标回读确定最终状态。 */ }

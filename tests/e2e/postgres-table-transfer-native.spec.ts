@@ -11,7 +11,7 @@ test.skip(process.env.DBARK_POSTGRES_TABLE_TRANSFER_NATIVE !== '1', '仅运行�
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、冲突和取消', async ({}, info) => {
+test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、替换、冲突和取消', async ({}, info) => {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET;
   const user = process.env.DBARK_POSTGRES_TEST_USER ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
   const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
@@ -56,6 +56,7 @@ test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、�
       VALUES (901,'东区','A-1',1,'保留原值'),(700,'西区','Z-9',9,'范围外')`);
     const batch = '"public"."筛选批次"', updateTable = '"public"."限定更新"', missingTable = '"public"."限定补入"';
     const filteredAppend = '"public"."筛选追加"', marker = "北区\\O'Reilly";
+    const replaceTable = '"public"."待替换台账"', guardedTable = '"public"."级联父表"';
     await left.query(`CREATE TABLE ${batch}(id integer PRIMARY KEY, amount numeric(9,2), selector text)`);
     await left.query(`INSERT INTO ${batch} VALUES
       (101,1.25,$1),(102,2.50,$1),(103,3.75,'外区'),(104,4.00,NULL),(105,5.50,$1)`, [marker]);
@@ -65,12 +66,20 @@ test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、�
     for (const name of [updateTable, missingTable]) {
       await right.query(`INSERT INTO ${name} VALUES (101,8.00,'已有'),(103,9.00,'范围外')`);
     }
+    await right.query(`CREATE TABLE ${replaceTable}(id integer PRIMARY KEY, amount numeric(9,2) CHECK (amount >= 0),
+      local_note text DEFAULT '目标默认');
+      INSERT INTO ${replaceTable} VALUES (100,8.00,'已过期'),(101,8.50,'待替换'),(103,9.00,'范围外');
+      CREATE TABLE ${guardedTable}(id integer PRIMARY KEY, amount numeric(9,2));
+      CREATE TABLE public."级联子表"(parent integer REFERENCES ${guardedTable}(id) ON DELETE CASCADE);
+      INSERT INTO ${guardedTable} VALUES (100,8.00);
+      INSERT INTO public."级联子表" VALUES (100)`);
 
     const writer = user + '_writer';
     await left.query('GRANT SELECT, INSERT ON TABLE ' + qualified + ' TO ' + writer);
     await right.query('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO ' + writer);
     await right.query('GRANT UPDATE ON TABLE public."合并台账" TO ' + writer);
     await right.query(`GRANT UPDATE ON TABLE ${updateTable} TO ${writer}; REVOKE INSERT ON TABLE ${updateTable} FROM ${writer}`);
+    await right.query(`GRANT DELETE ON TABLE ${replaceTable}, ${guardedTable} TO ${writer}`);
     const privileges = async (name: string) => (await right.query(
       "SELECT has_table_privilege($1,$2,'INSERT') AS insert, has_table_privilege($1,$2,'UPDATE') AS update", [writer, name])).rows[0];
     expect(await privileges(updateTable)).toEqual({ insert: false, update: true });
@@ -272,12 +281,13 @@ test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、�
     await transferMode.selectOption('update-existing');
     await mapBatch(true);
     await modal.getByText(text.sourceFilter, { exact: true }).click();
-    const filterForm = modal.locator('form.filter-rule-form');
-    const addRule = async (field: string, operator: string, value: string) => {
-      await filterForm.getByLabel(zh.table.text009).selectOption(field);
-      await filterForm.getByLabel(zh.table.filterOperatorLabel).selectOption(operator);
-      await filterForm.getByLabel(zh.table.text011).fill(value);
-      await filterForm.locator('button[type="submit"]').click();
+    const filterPanel = modal.getByText(text.sourceFilter, { exact: true }).locator('..');
+    const filterForm = filterPanel.locator('form.filter-rule-form');
+    const addRule = async (field: string, operator: string, value: string, form = filterForm) => {
+      await form.getByLabel(zh.table.text009).selectOption(field);
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption(operator);
+      await form.getByLabel(zh.table.text011).fill(value);
+      await form.locator('button[type="submit"]').click();
     };
     // 筛选字段不参与写入。引号和反斜杠经由来源条件匹配原值。
     await addRule('selector', '=', marker);
@@ -331,6 +341,82 @@ test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、�
     expect(await readBatch(filteredAppend)).toEqual([
       { id: 101, amount: '1.25', local_note: '目标默认' }, { id: 102, amount: '2.50', local_note: '目标默认' },
     ]);
+
+    await transferMode.selectOption('replace');
+    const replacementScope = modal.getByLabel(text.targetScope, { exact: true });
+    const applyReplace = modal.getByRole('button', { name: text.applyReplace, exact: true });
+    await expect(preview).toBeDisabled();
+    await replacementScope.selectOption('all');
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('目标表需要当前传输方式对应的读取和写入权限');
+    await choose(text.target, '传输目标连接', targetDatabase!, replaceTable);
+    await expect(preview).toBeDisabled();
+    await mapBatch(false);
+    await replacementScope.selectOption('filtered');
+    await modal.getByText(text.targetFilter, { exact: true }).click();
+    const targetFilterPanel = modal.getByText(text.targetFilter, { exact: true }).locator('..');
+    const targetFilterForm = targetFilterPanel.locator('form.filter-rule-form');
+    await addRule('id', '<', '102', targetFilterForm);
+    const replacementPlan = async (name: string, deleted: number, written: number) => {
+      await preview.click();
+      await expect(modal.getByText(text.replacementRows(deleted, written), { exact: false })).toBeVisible();
+      await expect(applyReplace).toBeDisabled();
+      await confirmation.fill(targetDatabase + '.' + name);
+      await expect(applyReplace).toBeEnabled();
+    };
+    const originalReplacement = await readBatch(replaceTable);
+    await replacementPlan(replaceTable, 2, 2);
+    await applyReplace.click();
+    await expect(modal.getByRole('alert')).toContainText('有写入记录不满足目标筛选条件');
+    expect(await readBatch(replaceTable)).toEqual(originalReplacement);
+
+    await targetFilterPanel.locator('button.filter-chip-edit').click();
+    await targetFilterForm.getByLabel(zh.table.text011).fill('103');
+    await targetFilterForm.locator('button[type="submit"]').click();
+    await replacementPlan(replaceTable, 2, 2);
+    // 行数相同但任一侧范围内的行版本变化，旧预览仍须失效。
+    await right.query(`UPDATE ${replaceTable} SET amount=8.75 WHERE id=101`);
+    const updatedReplacement = await readBatch(replaceTable);
+    await applyReplace.click();
+    await expect(modal.getByRole('alert')).toContainText('待替换的目标记录已变化');
+    expect(await readBatch(replaceTable)).toEqual(updatedReplacement);
+    await replacementPlan(replaceTable, 2, 2);
+    await left.query(`UPDATE ${batch} SET amount=-1 WHERE id=101`);
+    await applyReplace.click();
+    await expect(modal.getByRole('alert')).toContainText('来源记录已变化');
+    expect(await readBatch(replaceTable)).toEqual(updatedReplacement);
+    await replacementPlan(replaceTable, 2, 2);
+    await applyReplace.click();
+    await expect(modal.getByRole('alert')).toContainText(/check constraint/i);
+    expect(await readBatch(replaceTable)).toEqual(updatedReplacement);
+    await left.query(`UPDATE ${batch} SET amount=1.25 WHERE id=101`);
+    await replacementPlan(replaceTable, 2, 2);
+    await right.query(`UPDATE ${replaceTable} SET local_note='范围外已改' WHERE id=103`);
+    await applyReplace.click();
+    const replaced = modal.getByRole('status').filter({ hasText: '已确认替换' });
+    await expect(replaced).toContainText(text.replacementRows(2, 2));
+    const transferredRows = await readBatch(filteredAppend);
+    expect(await readBatch(replaceTable)).toEqual([
+      ...transferredRows, { id: 103, amount: '9.00', local_note: '范围外已改' },
+    ]);
+
+    await replacementScope.selectOption('all');
+    await replacementPlan(replaceTable, 3, 2);
+    await applyReplace.click();
+    await expect(replaced).toContainText(text.replacementRows(3, 2));
+    expect(await readBatch(replaceTable)).toEqual(transferredRows);
+    await addRule('id', '<', '101');
+    await replacementPlan(replaceTable, 2, 0);
+    await applyReplace.click();
+    await expect(replaced).toContainText(text.replacementRows(2, 0));
+    expect(await readBatch(replaceTable)).toEqual([]);
+
+    await choose(text.target, '传输目标连接', targetDatabase!, guardedTable);
+    await replacementScope.selectOption('all');
+    await mapBatch(false);
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('目标存在可能级联删除');
+    expect((await right.query('SELECT parent FROM public."级联子表"')).rows).toEqual([{ parent: 100 }]);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
