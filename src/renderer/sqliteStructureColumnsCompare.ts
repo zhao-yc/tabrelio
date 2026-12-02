@@ -81,6 +81,8 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
     if (donor && !current) {
       const intended = plain(donor.column, donor.declaration);
       if (intended && compatibleType(intended.declaredType, source, target)) action = { kind: 'add', column: intended };
+    } else if (!donor && current?.declaration?.simple && current.column.primaryKey === 0) {
+      action = { kind: 'drop', name: current.column.name };
     }
     const display = (value: typeof donor) => value?.declaration?.sql ?? (value && value.column.name + ' ' + value.column.declaredType +
       (value.column.notNull ? ' NOT NULL' : '') + (value.column.defaultSql === null ? '' : ' DEFAULT ' + value.column.defaultSql));

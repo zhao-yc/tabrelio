@@ -10,6 +10,7 @@ import { compareSqliteIndexes } from '../sqliteStructureCompare';
 import { compareSqliteColumns } from '../sqliteStructureColumnsCompare';
 import { compareSqliteTriggers, foldSqliteTriggerName, sameSqliteTriggerCatalogue } from '../sqliteTriggerCompare';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
+import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { useWorkspace } from '../store';
 import { sqliteStructureBatchZh as batchText, sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
@@ -119,12 +120,13 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const columnActions = chosenColumns.flatMap(item => item.action ? [item.action] : []);
   const rebuildChanges = chosenColumns.flatMap(item => item.rebuild ? [item.rebuild] : []);
   const needsRebuild = chosenColumns.some(item => item.rebuild && !item.action);
-  const mixed = needsRebuild && columnActions.some(action => action.kind === 'add');
+  const dropsColumns = columnActions.some(action => action.kind === 'drop');
+  const mixed = needsRebuild && columnActions.some(action => action.kind === 'add' || action.kind === 'drop');
   const hasActions = !mixed && !!(indexActions.length || columnActions.length || rebuildChanges.length || selectedTrigger?.action && validTriggerName);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
     name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild),
-    summary: item.action?.kind === 'add' ? text.create : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
+    summary: item.action?.kind === 'add' ? text.create : item.action?.kind === 'drop' ? text.dropColumn : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
   })) : scope === 'triggers' ? triggers.map(item => ({
     name: item.name, source: item.source?.sql, target: item.target?.sql, selectable: !!item.action,
     summary: !item.action ? text.unavailable : item.action === 'replace' ? text.replace : item.action === 'create' ? text.create : text.drop,
@@ -135,6 +137,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const locked = busy || unknown;
   const reviewed = report ? preview : undefined, plan = reviewed?.data;
   const objectPlan = reviewed?.scope === 'objects' ? reviewed.data : undefined;
+  const dropPlan = reviewed?.scope === 'columns' && 'confirmDrop' in reviewed.data && reviewed.data.confirmDrop ? reviewed.data : undefined;
   const acknowledged = !objectPlan || objectPlan.requiredAcknowledgements.every(item => acknowledgements.includes(item));
 
   function clearPlan() {
@@ -220,8 +223,16 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           job.taskId = uid();
           output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: rebuildChanges, taskId: job.taskId });
         } else {
+          if (report.scope === 'columns' && dropsColumns) {
+            const fresh = await invoke('sqlite.columns.inspect', { ...report.source.target, taskId: job.taskId });
+            await release({ scope: 'columns', catalogueId: fresh.catalogueId });
+            if (!current()) return;
+            const latest = new Map(compareSqliteColumns(fresh, report.target).map(item => [item.name, item]));
+            if (chosenColumns.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.name)))) throw Error(text.sourceChanged);
+            job.taskId = uid();
+          }
           const input = { catalogueId: report.target.catalogueId, taskId: job.taskId };
-          output = await (report.scope === 'columns' ? invoke('sqlite.columns.preview', { ...input, actions: columnActions }) :
+          output = await (report.scope === 'columns' ? invoke('sqlite.columns.preview', { ...input, actions: columnActions, ...(dropsColumns ? { confirmDrop: true as const } : {}) }) :
             invoke('sqlite.indexes.preview', { ...input, actions: indexActions }));
         }
         releaseAfter = { ...releaseAfter, scope: writer, previewId: output.previewId };
@@ -231,6 +242,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         releaseAfter = undefined;
       } else if (reviewed && plan) {
         if (objectPlan) assertSqliteObjectsTargetAvailable(objectPlan.target, useWorkspace.getState());
+        if (dropPlan) assertSqliteColumnsTargetAvailable(dropPlan.target, useWorkspace.getState());
         releaseAfter = owned.current.plan;
         delete owned.current.plan;
         setPreview(undefined); setConfirmation('');
@@ -318,6 +330,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         onChange={event => { clearPlan(); setTriggerName(event.target.value); }}/></Field>}
       {plan && <fieldset disabled={locked}>
         <p>{objectPlan ? text.triggerSnapshot : reviewed?.scope === 'rebuild' ? text.rebuildSnapshot : scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
+        {dropPlan && <p>{text.dropColumnWarning(dropPlan.removed)}</p>}
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
         {reviewed?.scope === 'rebuild' && <p className="muted small">{text.rebuildExportHint}</p>}

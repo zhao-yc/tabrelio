@@ -1171,8 +1171,8 @@ async function exportSqliteStructureSql(previewId: string, owner: MainInvocation
     return sqliteStructureScripts.read(document, previewId);
   };
   return saveStructureScript(owner!, '另存 SQLite 结构同步 SQL', assertCurrent, () => {
-    const { kind, sql } = assertCurrent();
-    return sqliteStructureScript(kind, sql);
+    const { kind, sql, reviewOnly } = assertCurrent();
+    return sqliteStructureScript(kind, sql, reviewOnly);
   }, path => assertSqliteExportDestination(path, store.connections()));
 }
 
@@ -4278,7 +4278,7 @@ else {
           if (sqlitePreviewGuard && Object.hasOwn(sqliteStructurePreviewKinds, payload.command)) {
             const kind = sqliteStructurePreviewKinds[payload.command as keyof typeof sqliteStructurePreviewKinds];
             if (kind !== 'create' || (input as { copy?: { mode: string } }).copy?.mode === 'structure')
-              sqliteStructureScripts.remember(columns!.owner.document, kind, result as { previewId: string; sql: string[] }, sqlitePreviewGuard);
+              sqliteStructureScripts.remember(columns!.owner.document, kind, result as { previewId: string; sql: string[]; confirmDrop?: true }, sqlitePreviewGuard);
           }
           return { ok: true, result };
         } finally { columns?.presetPublication?.release();if(local)localSearchOperations.delete(operation);if(trackedFileOperation)queryFileOperations.delete(operation); }

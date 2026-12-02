@@ -11,6 +11,7 @@ import { errorMessage, invoke, uid } from '../lib';
 import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
 import { compareSqliteColumns, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
+import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
@@ -352,7 +353,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         clearPlan();
         const selected = await previewSelected(columnGroups, 'columns', nextTask, {
           inspect: input => invoke('sqlite.columns.inspect', input), compare: compareSqliteColumns,
-          actions: change => change.action ? [change.action] : [], preview: input => invoke('sqlite.columns.preview', input), changed: text.columnChanged,
+          actions: change => change.action ? [change.action] : [], preview: input => invoke('sqlite.columns.preview', {
+            ...input, ...(columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')) ? { confirmDrop: true as const } : {}),
+          }), changed: text.columnChanged,
         });
         await publish({ kind: 'columns', ...selected });
       } else if (kind === 'preview-triggers') {
@@ -362,6 +365,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         const { data } = reviewed;
         if (Date.parse(data.expiresAt) <= Date.now()) { clearPlan(); throw Error(text.changed); }
         if (reviewed.kind === 'triggers') assertSqliteObjectsTargetAvailable(reviewed.data.target, useWorkspace.getState());
+        if (reviewed.kind === 'columns' && reviewed.data.confirmDrop)
+          for (const table of reviewed.data.tables ?? [reviewed.data.target.table])
+            assertSqliteColumnsTargetAvailable({ ...reviewed.data.target, table }, useWorkspace.getState());
         ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); setAcknowledgements([]);
         try {
           const input = { previewId: data.previewId, confirmation, taskId: nextTask() };
@@ -470,7 +476,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <label key={column.name} className="inline-field">
                 <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
                   disabled={locked || !selected.has(row.source) || !column.action} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
-                {column.name} · {column.action?.kind === 'add' ? common.create : column.action?.kind === 'nullable' ? text.nullableColumn : text.columnDetail}
+                {column.name} · {column.action?.kind === 'add' ? common.create : column.action?.kind === 'drop' ? common.dropColumn : column.action?.kind === 'nullable' ? text.nullableColumn : text.columnDetail}
               </label>)}</details>}
               {!!difference.indexes.length && <details><summary>{text.indexChanges}</summary>{difference.indexes.map(index => <label key={index.name} className="inline-field">
                 <input type="checkbox" aria-label={text.selectIndex(row.source, index.name)} checked={picked.indexes?.get(row.source)?.has(index.name) ?? false}
@@ -496,6 +502,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       </>}
       {reviewed && plan && <fieldset disabled={locked}>
         <p>{reviewText.hint}</p>
+        {reviewed.kind === 'columns' && reviewed.data.confirmDrop && <p>{common.dropColumnWarning(reviewed.data.removed)}</p>}
         {reviewed.kind === 'triggers' ? <ol>{reviewed.data.triggers?.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>) ??
           <li>{reviewed.data.target.name} · {actionLabels[reviewed.data.action]}</li>}</ol> :
           <ol>{(reviewed.data.tables ?? [reviewed.data.target.table]).map(name => <li key={name}>{name}</li>)}</ol>}

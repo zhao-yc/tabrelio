@@ -48,6 +48,12 @@ describe('SQLite普通表原生字段管理合同', () => {
     expect(validateCommand('sqlite.columns.preview', input)).toEqual(input);
     expect(() => validateCommand('sqlite.columns.preview', { ...input, additional: [{ ...input.additional[0], catalogueId: 'first' }] })).toThrow();
     expect(() => validateCommand('sqlite.columns.preview', { ...input, additional: [{ catalogueId: 'second', actions: [{ kind: 'rename', name: 'a', newName: 'b' }] }] })).toThrow();
+    const drops = { ...input, additional: [{ catalogueId: 'second', actions: [{ kind: 'drop', name: 'extra' }] }] };
+    expect(() => validateCommand('sqlite.columns.preview', drops)).toThrow();
+    expect(validateCommand('sqlite.columns.preview', { ...drops, confirmDrop: true })).toEqual({ ...drops, confirmDrop: true });
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...preview, nullabilityChanged: 0, removed: 1,
+      confirmDrop: true, confirmation: '删除 main' }).success).toBe(true);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...preview, nullabilityChanged: 0, removed: 1 }).success).toBe(false);
   });
   it.each(['current-date', 'current-time', 'current-timestamp'] as const)('ADD明确拒绝%s及额外value，不把原生限制改成重建或替换默认值', kind => {
     expect(() => buildSqliteColumnsPlan(target, [{ kind: 'add', column: column('clock', { kind }) }])).toThrow(/原生ADD COLUMN/);

@@ -1220,7 +1220,7 @@ export class SqliteRuntime {
       for (const catalogue of catalogues) pins.push(this.columns.pin(catalogue));
       return this.startColumns({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
         await this.openColumnsDriver(task, profile, true); await verifySqliteColumns(task.driver!, catalogues, this.columnControl(task));
-        await this.closeImportDriver(task); this.importCheck(task); return this.columns.preview(changes);
+        await this.closeImportDriver(task); this.importCheck(task); return this.columns.preview(changes, input.confirmDrop);
       }).finally(release);
     } catch (reason) { release(); throw reason; }
   }

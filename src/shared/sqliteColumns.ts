@@ -68,19 +68,27 @@ export const sqliteColumnsInspectionSchema = budget.pipe(z.object({ catalogueId:
 const columnSelection = z.object({ catalogueId: id, actions: sqliteColumnsActionsSchema }).strict();
 export type SqliteColumnsSelection = z.infer<typeof columnSelection>;
 export const sqliteColumnsPreviewSchema = budget.pipe(columnSelection.extend({
-  taskId: id, additional: z.array(columnSelection).min(1).max(sqliteTableCopyBatchLimit - 1).optional(),
+  taskId: id, additional: z.array(columnSelection).min(1).max(sqliteTableCopyBatchLimit - 1).optional(), confirmDrop: z.literal(true).optional(),
 }).strict().superRefine((input, context) => {
   const selections = sqliteColumnsSelections(input);
+  const actions = selections.flatMap(selection => selection.actions);
   if (new Set(selections.map(selection => selection.catalogueId)).size !== selections.length ||
-    selections.reduce((count, selection) => count + selection.actions.length, 0) > sqliteColumnsLimits.actions)
+    actions.length > sqliteColumnsLimits.actions)
     context.addIssue({ code: 'custom', message: 'SQLite字段批次目录重复或超过128项操作' });
-  if (input.additional && selections.some(selection => selection.actions.some(action => action.kind !== 'add' && action.kind !== 'nullable')))
-    context.addIssue({ code: 'custom', message: 'SQLite多表字段批次仅支持新增和修改可空性' });
+  if (!validColumnGroup(actions, !!input.additional, input.confirmDrop))
+    context.addIssue({ code: 'custom', message: 'SQLite字段批次仅支持新增、修改可空性及明确确认的删除，重命名使用单表管理' });
 }));
+function validColumnGroup(actions: readonly SqliteColumnsAction[], batch: boolean, confirmDrop?: true): boolean {
+  const drops = actions.some(action => action.kind === 'drop');
+  return (!confirmDrop || drops) && (!batch || !drops || confirmDrop === true) &&
+    (!(batch || confirmDrop) || actions.every(action => action.kind !== 'rename'));
+}
 const batchTables = z.array(name).min(2).max(sqliteTableCopyBatchLimit)
   .refine(tables => new Set(tables.map(fold)).size === tables.length).optional();
-export function sqliteColumnsConfirmation(target: SqliteColumnsTarget, tables?: readonly string[]): string { return tables ? 'main' : 'main.' + target.table; }
-export const sqliteColumnsPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteColumnsTargetSchema, tables: batchTables, sql: z.array(sqlText.min(1)).min(1).max(sqliteColumnsLimits.statements), confirmation: z.string().min(1).max(1024), added: z.number().int().min(0).max(sqliteColumnsLimits.actions), renamed: z.number().int().min(0).max(sqliteColumnsLimits.actions), removed: z.number().int().min(0).max(sqliteColumnsLimits.actions), nullabilityChanged: z.number().int().min(0).max(sqliteColumnsLimits.actions), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => { if (value.sql.length !== value.added + value.renamed + value.removed + value.nullabilityChanged || value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables) || value.tables && value.tables[0] !== value.target.table) context.addIssue({ code: 'custom', message: 'SQLite字段预览数量或准确确认目标矛盾' }); }));
+export function sqliteColumnsConfirmation(target: SqliteColumnsTarget, tables?: readonly string[], confirmDrop?: true): string {
+  return (confirmDrop ? '删除 ' : '') + (tables ? 'main' : 'main.' + target.table);
+}
+export const sqliteColumnsPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteColumnsTargetSchema, tables: batchTables, confirmDrop: z.literal(true).optional(), sql: z.array(sqlText.min(1)).min(1).max(sqliteColumnsLimits.statements), confirmation: z.string().min(1).max(1024), added: z.number().int().min(0).max(sqliteColumnsLimits.actions), renamed: z.number().int().min(0).max(sqliteColumnsLimits.actions), removed: z.number().int().min(0).max(sqliteColumnsLimits.actions), nullabilityChanged: z.number().int().min(0).max(sqliteColumnsLimits.actions), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => { if (value.sql.length !== value.added + value.renamed + value.removed + value.nullabilityChanged || value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.confirmDrop) || value.tables && value.tables[0] !== value.target.table || value.confirmDrop && (!value.removed || value.renamed) || value.tables && (value.renamed || value.removed && !value.confirmDrop)) context.addIssue({ code: 'custom', message: 'SQLite字段预览数量或准确确认目标矛盾' }); }));
 export const sqliteColumnsApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict());
 export const sqliteColumnsReleaseSchema = budget.pipe(z.object({ catalogueId: id.optional(), previewId: id.optional() }).strict().refine(value => !!value.catalogueId || !!value.previewId, '缺少要释放的SQLite字段能力'));
 export type SqliteColumnsInspectInput = z.infer<typeof sqliteColumnsInspectSchema>;
@@ -123,13 +131,13 @@ export function buildSqliteColumnsPlan(rawTarget: SqliteColumnsTarget, rawAction
 }
 
 /** 批量入口只允许修改目标表本身的字段属性，原生跨对象重命名仍使用单表流程。 */
-export function buildSqliteColumnsGroupPlan(selections: readonly { target: SqliteColumnsTarget; actions: readonly SqliteColumnsAction[] }[]) {
+export function buildSqliteColumnsGroupPlan(selections: readonly { target: SqliteColumnsTarget; actions: readonly SqliteColumnsAction[] }[], confirmDrop?: true) {
   if (!selections.length || selections.length > sqliteTableCopyBatchLimit) throw Error('SQLite字段批次表数量超出范围');
   const names = selections.map(selection => selection.target.table), actions = selections.flatMap(selection => selection.actions);
   if (new Set(names.map(fold)).size !== names.length || selections.some(selection => selection.target.connectionId !== selections[0].target.connectionId))
     throw Error('SQLite字段批次必须使用同一目标连接上的不同表');
-  if (selections.length > 1 && actions.some(action => action.kind !== 'add' && action.kind !== 'nullable'))
-    throw Error('SQLite多表字段批次仅支持新增和修改可空性');
+  if (!validColumnGroup(actions, selections.length > 1, confirmDrop))
+    throw Error('SQLite字段批次仅支持新增、修改可空性及明确确认的删除，重命名使用单表管理');
   const sql = selections.flatMap(selection => buildSqliteColumnsPlan(selection.target, selection.actions).sql);
   if (sql.length > sqliteColumnsLimits.statements || sql.reduce((sum, value) => sum + encoder.encode(value).length, 0) > sqliteColumnsLimits.ddlBytes)
     throw Error('SQLite字段批次超过128条DDL或2MiB预算');

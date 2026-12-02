@@ -1,9 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { readSqliteTableCatalogue, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
+import { inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
+import { compileTriggerEvents, readViewColumns } from './sqliteObjects';
 import { buildSqliteColumnsGroupPlan, sqliteColumnsConfirmation, sqliteColumnsDefaultSql, sqliteColumnsInspectionSchema, sqliteColumnsLimits as limits, sqliteColumnsMessages as text, type SqliteColumnsInspectInput, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewInput, type SqliteColumnsPreviewOutput, type SqliteColumnsApplyInput, type SqliteColumnsReleaseInput, type SqliteColumnsFact, type SqliteColumnsOutcome, type SqliteColumnsAction } from '../shared/sqliteColumns';
 
 export interface SqliteColumnsInspectRequest extends SqliteColumnsInspectInput { assertCurrent(): void; }
@@ -14,6 +16,7 @@ type Compiled = ReturnType<typeof buildSqliteColumnsGroupPlan>;
 
 interface ForeignCheck { unavailable: boolean; rows: string[]; }
 class ColumnForeignKeyFailure extends Error {}
+class ColumnDropDependencyFailure extends Error {}
 type ColumnFact = SqliteColumnsInspectOutput['columns'][number];
 interface FileFacts { schemaVersion: string; objects: SqliteColumnsInspectOutput['relatedObjects']; foreignKeys: SqliteValue[][]; foreign: ForeignCheck; }
 interface ColumnFacts extends FileFacts { catalogue: SqliteTableCatalogue; columns: ColumnFact[]; strict: boolean; withoutRowid: boolean; }
@@ -116,13 +119,44 @@ function expectedFacts(snapshot: SqliteColumnsSnapshot, actions: readonly Sqlite
 }
 export interface SqliteColumnsCatalogue extends SqliteColumnsSnapshot { id: string; expires: number; bytes: number; }
 interface ColumnChanges { catalogue: SqliteColumnsCatalogue; actions: SqliteColumnsAction[]; }
-export interface SqliteColumnsClaim { id: string; catalogue: SqliteColumnsCatalogue; changes: ColumnChanges[]; compiled: Compiled; expires: number; bytes: number; confirmed: boolean; }
+export interface SqliteColumnsClaim { id: string; catalogue: SqliteColumnsCatalogue; changes: ColumnChanges[]; compiled: Compiled; confirmDrop?: true; expires: number; bytes: number; confirmed: boolean; }
 
 /** 每个动作恰好一条受控ALTER，预览和执行使用相同编译结果。 */
-function compile(changes: readonly ColumnChanges[]): Compiled {
-  const plan = buildSqliteColumnsGroupPlan(changes.map(({ catalogue, actions }) => ({ target: catalogue.target, actions })));
-  for (const { catalogue, actions } of changes) expectedFacts(catalogue, actions);
+function compile(changes: readonly ColumnChanges[], confirmDrop?: true): Compiled {
+  const plan = buildSqliteColumnsGroupPlan(changes.map(({ catalogue, actions }) => ({ target: catalogue.target, actions })), confirmDrop);
+  for (const { catalogue, actions } of changes) {
+    const drops = confirmDrop ? actions.filter(action => action.kind === 'drop') : [];
+    if (drops.length) {
+      const { columns, catalogue: { schemaSql } } = catalogue.facts;
+      const plain = new Set(inspectSqliteTableColumnDefinitions({ table: catalogue.target.table, tableSql: schemaSql, columns })
+        .filter(definition => definition.simple).map(definition => fold(definition.name)));
+      if (drops.some(action => !plain.has(fold(action.name)))) throw Error('结构同步只能删除明确选中的普通字段，请先处理字段约束');
+    }
+    expectedFacts(catalogue, actions);
+  }
   return plan;
+}
+
+/** 视图通配符可能在SQL定义原样时改变输出，读取原生目录而不运行视图查询。 */
+async function dropViewShapeKey(driver: SqliteDriverSession, objects: FileFacts['objects'], control: SqliteTableBrowseControl) {
+  const key = createHash('sha256');
+  for (const object of objects) if (object.type === 'view')
+    key.update(JSON.stringify([object.name, await readViewColumns(driver, object.name, control)]) + '\n');
+  return key.digest('hex');
+}
+
+/** EXPLAIN覆盖包含位置式INSERT和UPDATE OF的既有触发器，验证期间不执行其正文。 */
+async function verifyDropTriggers(driver: SqliteDriverSession, objects: FileFacts['objects'], control: SqliteTableBrowseControl) {
+  const groups = new Map<string, string[]>();
+  for (const object of objects) if (object.type === 'trigger' && object.sql) {
+    const group = groups.get(object.table);
+    if (group) group.push(object.sql);
+    else groups.set(object.table, [object.sql]);
+  }
+  for (const [table, sql] of groups) {
+    try { await compileTriggerEvents(driver, sql, table, control); }
+    catch { control.check(); throw new ColumnDropDependencyFailure(); }
+  }
 }
 
 /** TTL仅阻新领取；在途RO pin继续计预算，显式release能命中已从领取Map过期的准确对象。 */
@@ -152,18 +186,18 @@ export class SqliteColumns {
     return { check: () => { if (released || this.revoked.has(value)) throw Error(stale); }, release: () => { if (released) return; released = true; const count = this.pins.get(value)!; if (count > 1) this.pins.set(value, count - 1); else { this.pins.delete(value); if (this.catalogues.get(value.id) !== value) this.catalogueBytes -= value.bytes; } } };
   }
   /** 编译计划不执行用户表达式；预览与父目录各有独立期限。 */
-  preview(changes: ColumnChanges[]): SqliteColumnsPreviewOutput {
+  preview(changes: ColumnChanges[], confirmDrop?: true): SqliteColumnsPreviewOutput {
     if (changes.some(change => this.revoked.has(change.catalogue))) throw Error(stale);
-    const compiled = compile(changes), catalogue = changes[0].catalogue;
+    const compiled = compile(changes, confirmDrop), catalogue = changes[0].catalogue;
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ changes, compiled })); if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite字段预览能力预算已满');
-    const value: SqliteColumnsClaim = { id: randomUUID(), catalogue, compiled, changes: changes.map(change => ({ ...change, actions: structuredClone(change.actions) })), expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false };
+    const value: SqliteColumnsClaim = { id: randomUUID(), catalogue, compiled, changes: changes.map(change => ({ ...change, actions: structuredClone(change.actions) })), confirmDrop, expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false };
     this.previews.set(value.id, value); this.previewBytes += bytes;
     const { tables, sql, ...counts } = compiled;
     return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, ...(tables ? { tables: [...tables] } : {}),
-      sql: [...sql], ...counts, confirmation: sqliteColumnsConfirmation(catalogue.target, tables), expiresAt: new Date(value.expires).toISOString() };
+      sql: [...sql], ...counts, ...(confirmDrop ? { confirmDrop } : {}), confirmation: sqliteColumnsConfirmation(catalogue.target, tables, confirmDrop), expiresAt: new Date(value.expires).toISOString() };
   }
   /** 确认错误也消费准确编号，防止同一次明确操作被自动重放。 */
-  claim(input: SqliteColumnsApplyInput): SqliteColumnsClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === sqliteColumnsConfirmation(value.catalogue.target, value.compiled.tables) }; }
+  claim(input: SqliteColumnsApplyInput): SqliteColumnsClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === sqliteColumnsConfirmation(value.catalogue.target, value.compiled.tables, value.confirmDrop) }; }
   release(input: SqliteColumnsReleaseInput): void { if (input.previewId) this.dropPreview(input.previewId); if (input.catalogueId) this.dropCatalogue(input.catalogueId, true); }
   releaseConnection(id: string): void { for (const value of new Set([...this.catalogues.values(), ...this.pins.keys()])) if (value.target.connectionId === id) this.dropCatalogue(value.id, true); for (const value of this.previews.values()) if (value.catalogue.target.connectionId === id) this.dropPreview(value.id); }
   settle(claim: SqliteColumnsClaim, outcome: SqliteColumnsOutcome['outcome']): void { if (outcome === 'committed' || outcome === 'unknown') for (const { catalogue } of claim.changes) this.dropCatalogue(catalogue.id, true); }
@@ -201,7 +235,8 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     control.check(); await assertFile(snapshot, control);
     const before = await readFileFacts(driver, control);
     for (const { catalogue } of claim.changes) if (!sameFacts(catalogue.facts, await readFacts(driver, catalogue.target.table, control, before))) throw Error(stale);
-    if (!equal(compile(claim.changes), claim.compiled)) throw Error(stale);
+    if (!equal(compile(claim.changes, claim.confirmDrop), claim.compiled)) throw Error(stale);
+    const originalViews = claim.confirmDrop ? await dropViewShapeKey(driver, before.objects, control) : undefined;
     record('writing');
     for (const sql of claim.compiled.sql) {
       control.check();
@@ -223,12 +258,18 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
       const untouched = (objects: FileFacts['objects']) => objects.filter(object => object.type !== 'table' || !targets.has(object.name));
       if (!equal(untouched(before.objects), untouched(after.objects))) throw Error('SQLite非目标目录定义发生非计划变化');
     }
+    if (originalViews) {
+      if (originalViews !== await dropViewShapeKey(driver, after.objects, control)) throw new ColumnDropDependencyFailure();
+      await verifyDropTriggers(driver, after.objects, control);
+    }
     const invalidForeignKeys = before.foreign.unavailable ? after.foreign.unavailable || after.foreign.rows.length !== 0 : after.foreign.unavailable || !equal(before.foreign.rows, after.foreign.rows);
     if (invalidForeignKeys) throw new ColumnForeignKeyFailure('SQLite字段修改使外键失效、出现新增违规或原mismatch未修复');
     verified = true; await assertFile(snapshot, control); record('commit-pending'); control.check(); control.beginCommit(); sent = true; await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 原COMMIT ACK不能被末回包/通知失败抹去。 */ } }
     else if (reason instanceof ColumnForeignKeyFailure) rollbackMessage = 'SQLite字段修改未通过外键保护，原整批事务已确认回滚。';
+    else if (claim.confirmDrop && (reason instanceof ColumnDropDependencyFailure || reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_1'))
+      rollbackMessage = '删除字段会使视图输出或依赖对象无法保持，原整批事务已确认回滚。';
     else if (reason instanceof SqliteDriverError && /^SQLITE_NATIVE_\d+$/.test(reason.code) && Number(reason.code.slice('SQLITE_NATIVE_'.length)) % 256 === 19) rollbackMessage = 'SQLite原生字段约束拒绝本批修改，原整批事务已确认回滚。';
   }
   if (!committed) { control.beginCleanup(); if (driver.isUsable && driver.transaction === true) try { await driver.execute('ROLLBACK'); rollback = true; } catch (reason) { control.cleanupFailed(reason); } else if (begun) control.cleanupFailed(Error('SQLite字段原写事务回滚未确认')); }

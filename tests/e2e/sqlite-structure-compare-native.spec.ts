@@ -266,6 +266,49 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await compare.click();
     await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toHaveCount(2);
 
+    const addObsolete = new DatabaseSync(targetPath);
+    try {
+      addObsolete.exec(`ALTER TABLE lookup_ready ADD COLUMN old_lookup TEXT DEFAULT '旧值';
+        ALTER TABLE SKU ADD COLUMN old_sku BLOB DEFAULT X'00FF';
+        CREATE VIEW listing AS SELECT * FROM SKU;`);
+    } finally { addObsolete.close(); }
+    const beforeDrop = inspect();
+    await compare.click();
+    await expect(dialog.getByText(batch.counts(1, 0, 0), { exact: true })).toHaveCount(2);
+    for (const [table, column] of [['lookup', 'old_lookup'], ['sku', 'old_sku']]) {
+      await row(table).getByText(batch.columnChanges, { exact: true }).click();
+      await row(table).getByRole('checkbox', { name: batch.selectColumn(table, column), exact: true }).check();
+    }
+    await previewColumns.click();
+    await expect(dialog.getByText(text.dropColumnWarning(2), { exact: true })).toBeVisible();
+    await expect(sql).toContainText('ALTER TABLE main."SKU" DROP COLUMN "old_sku"');
+    const dropReview = await saveSqliteStructureScript(dialog, info, '删除字段审阅稿.sql');
+    expect(dropReview).toContain('-- ALTER TABLE main."lookup_ready" DROP COLUMN "old_lookup"');
+    expect(dropReview.trim().split('\n').every(line => !line || line.startsWith('-- '))).toBe(true);
+    expect(inspect()).toEqual(beforeDrop);
+    await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main');
+    await expect(applyColumns).toBeDisabled();
+    await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('删除 main');
+    await applyColumns.click();
+    await expect(dialog.getByText(/删除字段会使视图输出.*原整批事务已确认回滚/)).toBeVisible();
+    expect(await lastColumnTask()).toMatchObject({ phase: 'rolled-back', completedStatements: 2, rollbackAcknowledged: true });
+    expect(inspect()).toEqual(beforeDrop);
+
+    const settleView = new DatabaseSync(targetPath);
+    try { settleView.exec('DROP VIEW listing; CREATE VIEW listing AS SELECT id,code,note FROM SKU'); } finally { settleView.close(); }
+    await previewColumns.click();
+    await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('删除 main');
+    await applyColumns.click();
+    await expect(dialog.getByText('SQLite字段事务已确认提交。', { exact: true })).toBeVisible();
+    const afterDrop = inspect();
+    expect(afterDrop.objects.find(item => item.name === 'SKU')?.sql).not.toContain('old_sku');
+    expect(afterDrop.objects.find(item => item.name === 'lookup_ready')?.sql).not.toContain('old_lookup');
+    expect(afterDrop.rows).toEqual(beforeDrop.rows);
+    expect(afterDrop.objects.filter(item => item.type === 'index' || item.type === 'trigger'))
+      .toEqual(beforeDrop.objects.filter(item => item.type === 'index' || item.type === 'trigger'));
+    await compare.click();
+    await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toHaveCount(2);
+
     await select('child').check();
     const preview = dialog.getByRole('button', { name: batch.preview, exact: true });
     const apply = dialog.getByRole('button', { name: batch.apply, exact: true });
@@ -551,6 +594,18 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
       verifyTrigger.exec("UPDATE clone SET note='next' WHERE id=37");
       expect(verifyTrigger.prepare('SELECT message FROM audit').all()).toEqual([{ message: 'synced:next' }]);
     } finally { verifyTrigger.close(); }
+    const withExtra = new DatabaseSync(targetPath);
+    try { withExtra.exec("ALTER TABLE clone ADD COLUMN old_value TEXT DEFAULT '待清理'"); } finally { withExtra.close(); }
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('columns');
+    await compare.click();
+    await field('old_value').check();
+    await previewFields.click();
+    await expect(dialog.getByText(text.dropColumnWarning(1), { exact: true })).toBeVisible();
+    await dialog.getByLabel(text.confirmation, { exact: true }).fill('删除 main.clone');
+    await syncFields.click();
+    await expect(dialog.getByText('SQLite字段事务已确认提交。', { exact: true })).toBeVisible();
+    expect(inspect().rows).toMatchObject([{ id: 37n, note: 'next', exact: 9223372036854775807n }]);
+    expect(inspect().rows[0]).not.toHaveProperty('old_value');
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
     expect(pageErrors).toEqual([]);

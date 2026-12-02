@@ -137,7 +137,7 @@ export class SqliteColumnsMain {
       return { catalogue, target: catalogue.target, actions };
     });
     const catalogues = selections.map(selection => selection.catalogue), source = catalogues[0];
-    const plan = buildSqliteColumnsGroupPlan(selections);
+    const plan = buildSqliteColumnsGroupPlan(selections, input.confirmDrop);
     const operation = this.operation(owner, input.taskId, () => { for (const catalogue of catalogues) this.valid(catalogue, true); });
     operation.catalogues = catalogues;
     let accepted: Preview | undefined, receivedId: string | undefined;
@@ -146,7 +146,7 @@ export class SqliteColumnsMain {
       const received = await this.ports.request('sqlite.columns.preview', { ...input, assertCurrent: operation.check }), id = (received as { previewId?: unknown } | undefined)?.previewId;
       if (typeof id === 'string' && id.length > 0 && id.length <= 200) receivedId = id;
       const output = sqliteColumnsPreviewOutputSchema.parse(received); operation.check(); const expires = Date.parse(output.expiresAt);
-      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || JSON.stringify(output.tables) !== JSON.stringify(plan.tables) || digest(output.sql) !== digest(plan.sql) || output.added !== plan.added || output.removed !== plan.removed || output.renamed !== plan.renamed || output.nullabilityChanged !== plan.nullabilityChanged || output.confirmation !== sqliteColumnsConfirmation(source.target, plan.tables) || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
+      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || JSON.stringify(output.tables) !== JSON.stringify(plan.tables) || digest(output.sql) !== digest(plan.sql) || output.added !== plan.added || output.removed !== plan.removed || output.renamed !== plan.renamed || output.nullabilityChanged !== plan.nullabilityChanged || output.confirmDrop !== input.confirmDrop || output.confirmation !== sqliteColumnsConfirmation(source.target, plan.tables, input.confirmDrop) || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
       accepted = { ...source, id: output.previewId, catalogueIds: catalogues.map(catalogue => catalogue.id), tables: plan.tables, statements: plan.sql.length, confirmation: output.confirmation, expires, cancelled: () => operation.cancelled }; this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteColumnsTaskMessage('sqlite.columns.preview', 'completed') }); return output;
     } catch (reason) {
@@ -169,7 +169,7 @@ export class SqliteColumnsMain {
     const operation = this.operation(owner, input.taskId, () => this.valid(source, true)), operationId = randomUUID(); this.previews.delete(source.id); let result: SqliteColumnsOutcome | undefined;
     try {
       this.start(input.taskId, 'sqlite.columns.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
-      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error(source.tables ? '请确认准确的main库名；原字段预览已消费，DDL尚未发送' : '请确认准确的main.表名；原字段预览已消费，DDL尚未发送');
+      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error('请核对预览中的准确确认文字；原字段预览已消费，DDL尚未发送');
       operation.check(); operation.sent = true;
       const request: SqliteColumnsApplyRequest = { ...input, operationId, assertCurrent: operation.check,
         recordColumnsFact: fact => this.record(input.taskId, operationId, source, fact) };

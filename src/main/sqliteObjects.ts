@@ -70,7 +70,7 @@ async function snapshotRead<T>(driver: SqliteDriverSession, control: SqliteTable
 }
 
 /** SQLite原生解析视图列名，保留通配符展开、命名及列顺序，不读取任何数据行。 */
-async function readViewColumns(driver: SqliteDriverSession, view: string, control: SqliteTableBrowseControl): Promise<string[]> {
+export async function readViewColumns(driver: SqliteDriverSession, view: string, control: SqliteTableBrowseControl): Promise<string[]> {
   const columns = await read(driver, 'SELECT ' + exact('name') + ' FROM pragma_table_xinfo(?,\'main\') ORDER BY cid LIMIT ' + (sqliteViewColumnLimit + 1), [view], sqliteViewColumnLimit + 1, control);
   if (!columns.length || columns.length > sqliteViewColumnLimit || columns.some(([name]) => typeof name !== 'string' || !name)) throw Error('SQLite 无法核对完整视图输出列');
   return columns.map(([name]) => name as string);
@@ -230,7 +230,7 @@ function verifySynchronizedTrigger(raw: string, after: ObjectFacts, table: strin
 }
 
 /** 每种事件仅编译一次。UPDATE覆盖各触发器实际监听的字段，验证过程不执行DML。 */
-async function compileTriggerEvents(driver: SqliteDriverSession, definitions: readonly string[], table: string, control: SqliteObjectsControl): Promise<void> {
+export async function compileTriggerEvents(driver: SqliteDriverSession, definitions: readonly string[], table: string, control: SqliteTableBrowseControl): Promise<void> {
   try {
     const target = 'main.' + quoteSqliteIdentifier(table), bindings = definitions.map(parseSqliteTriggerBinding);
     if (bindings.some(binding => fold(binding.table) !== fold(table))) throw Error('触发器事件表与核对目标不一致');
