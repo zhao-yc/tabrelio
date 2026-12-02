@@ -608,6 +608,10 @@ export class Engine {
         return this.schemaComparisons.preview({ snapshotId, selections, targetDefaultCollation, targetColumnCollations }, connectionRevision, owner);
       }
       case 'schema.compareRelease': return this.schemaComparisons.release(input.snapshotId, input.owner);
+      case 'schema.compareScript': {
+        const { connectionRevision, owner, ...request } = input;
+        return this.schemaComparisons.script(request, connectionRevision, owner);
+      }
       case 'schema.compareApply': {
         const { connectionRevision, owner, ...request } = input;
         return this.schemaComparisons.apply(request, connectionRevision, owner);

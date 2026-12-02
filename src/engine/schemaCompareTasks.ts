@@ -11,6 +11,10 @@ import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
 import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
 import { schemaCollationChoices } from './schemaCompareTableOptions';
 import { schemaColumnCollationChoices } from './schemaCompareColumnCollation';
+import { schemaCompareExportSqlSchema, type SchemaCompareScript } from '../shared/schemaCompare';
+import { mysqlStructureScript } from './schemaCompareScript';
+import { usesPortableSchemaDefinitions } from './schemaComparePortable';
+import { isSchemaRowFormat } from './schemaCompareRowFormat';
 
 interface Host {
   read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[], encodingSource?: SchemaEncodingSource): Promise<SchemaComparisonSnapshot>;
@@ -85,13 +89,19 @@ export class SchemaCompareTasks {
     snapshot.plan = { id, preview, sql };
     return { ...preview, synchronization: { previewId: id, sql } };
   }
+  private resolvePreview(checked: { snapshotId: string; previewId: string }, revision: number, owner: string) {
+    this.prune();
+    const snapshot = this.snapshots.get(checked.snapshotId), plan = snapshot?.plan;
+    if (!owner || !snapshot || !plan || plan.id !== checked.previewId || snapshot.owner !== owner ||
+        snapshot.revision !== revision) throw Error('同步预览已失效，请重新比较');
+    return { snapshot, plan };
+  }
+
   /** 消费一次性预览，SQL 与目标均来自引擎；从发送起保留真实回执，禁止重复执行。 */
   async apply(input: unknown, revision: number, owner: string) {
     const checked = schemaCompareApplySchema.parse(input);
-    this.prune();
-    const snapshot = this.snapshots.get(checked.snapshotId), plan = snapshot?.plan;
-    if (!this.host.write || !owner || !snapshot || !plan || plan.id !== checked.previewId || snapshot.owner !== owner ||
-        snapshot.revision !== revision) throw Error('同步预览已失效，请重新比较');
+    if (!this.host.write) throw Error('同步预览已失效，请重新比较');
+    const { snapshot, plan } = this.resolvePreview(checked, revision, owner);
     const target = snapshot.target.target;
     if (target.connectionId !== checked.target.connectionId || target.database !== checked.target.database ||
         target.table !== checked.target.table || checked.confirmation !== target.database + '.' + target.table)
@@ -136,6 +146,24 @@ export class SchemaCompareTasks {
     const checked = schemaCompareBatchPlanSchema.parse(input);
     const { order, dependencies } = this.resolveBatch(checked, revision, owner);
     return { plans: order.map(index => checked.plans[index]), dependencies };
+  }
+
+  /** 只读复用一次性计划，批量文件按当前已展示的父键依赖顺序保存。 */
+  script(input: unknown, revision: number, owner: string): SchemaCompareScript {
+    const checked = schemaCompareExportSqlSchema.parse(input);
+    let entries;
+    if ('plans' in checked) {
+      const batch = this.resolveBatch(checked, revision, owner);
+      if (batch.order.some((index, position) => index !== position)) throw Error('批量顺序与父键依赖不符，请重新生成批量预览');
+      entries = batch.entries;
+    } else entries = [this.resolvePreview(checked, revision, owner)];
+    return {
+      sql: mysqlStructureScript(entries[0].snapshot.target, entries.map(({ plan }) => plan.sql),
+        entries.some(({ snapshot, plan }) => usesPortableSchemaDefinitions(snapshot.source, snapshot.target) ||
+          plan.preview.statements.some(isSchemaRowFormat))),
+      connectionIds: [...new Set(entries.flatMap(({ snapshot }) => [snapshot.source.target.connectionId, snapshot.target.target.connectionId]))],
+      expires: Math.min(...entries.map(({ snapshot }) => Date.parse(snapshot.report.expiresAt))),
+    };
   }
 
   /** 同库批量同步先同步消费所有令牌，再用占有全部目标的连接预检；逐表提交，未确认即停止。 */

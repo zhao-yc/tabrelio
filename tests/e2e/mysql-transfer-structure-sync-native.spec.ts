@@ -1,3 +1,4 @@
+import { readFile, writeFile } from 'node:fs/promises';
 import mysql from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
@@ -7,6 +8,8 @@ import { schemaCompareBatchZh as batchText } from '../../src/renderer/locales/sc
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { selectScriptPath } from './structure-script-fixture';
+import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
@@ -25,6 +28,11 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
   });
   const observer = await mysql.createConnection({ host: '127.0.0.1', port: targetPort, user: database, database, password,
     supportBigNumbers: true, bigNumberStrings: true });
+  const runScript = async (sql: string) => {
+    const connection = await mysql.createConnection({ host: '127.0.0.1', port: targetPort, user: database, password,
+      charset: 'utf8mb4_bin', multipleStatements: true });
+    try { await connection.query(sql); } finally { await connection.end(); }
+  };
   const nextComment = "仓库管理员的 '备注'\n路径 C:\\记录";
   try {
     const source = await mysql.createConnection({ host: '127.0.0.1', port: sourcePort, user: database, database, password });
@@ -240,6 +248,24 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
       await comparison.getByRole('checkbox', { name: structure.syncRisk, exact: true }).check();
     };
     await choose();
+    const single = comparison.getByRole('group', { name: structure.sync, exact: true });
+    const singleExport = single.getByRole('button', { name: scriptText.exportSql, exact: true });
+    const singleName = '表结构同步.sql', singlePath = await selectScriptPath(info, singleName, true);
+    await writeFile(singlePath, '原文件', 'utf8');
+    await singleExport.click();
+    await expect(singleExport).toBeEnabled();
+    expect(await readFile(singlePath, 'utf8')).toBe('原文件');
+    await singleExport.click();
+    await expect(single.getByRole('status')).toHaveText(scriptText.exportedSql(singleName));
+    const singleSql = await readFile(singlePath, 'utf8');
+    expect(singleSql).toContain(await single.locator('textarea').inputValue());
+    expect(singleSql).toContain(`USE \`${database}\`;`);
+    expect(singleSql.includes('check_constraint_checks')).toBe(dialect === 'mariadb');
+    expect((await observer.query("SHOW COLUMNS FROM sync_subject LIKE 'label'"))[0]).toEqual([]);
+    await runScript(singleSql);
+    expect((await observer.query('SELECT id, label FROM sync_subject'))[0]).toEqual([{ id: '1', label: 'default' }]);
+    await observer.query('ALTER TABLE sync_subject DROP INDEX ix_label, DROP COLUMN label');
+    await choose();
     expect((await observer.query("SHOW COLUMNS FROM sync_subject LIKE 'label'"))[0]).toEqual([]);
     await observer.query('ALTER TABLE sync_subject COMMENT = \'模拟外部变更\'');
     await applyStructure.click();
@@ -353,6 +379,23 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     for (const table of ['batch_alpha', 'batch_beta'])
       expect((await observer.query('SELECT id, added FROM ' + table))[0]).toEqual([{ id: 1, added: 17 }]);
     await batchReceipt.screenshot({ path: info.outputPath('批量结构同步回执.png') });
+
+    for (const table of ['batch_alpha', 'batch_beta']) await observer.query('ALTER TABLE ' + table + ' DROP COLUMN added');
+    await stageBatch();
+    await confirmBatch();
+    const batchReview = batch.getByRole('group', { name: batchText.batchTitle });
+    const batchName = '批量结构同步.sql', batchPath = await selectScriptPath(info, batchName);
+    await batchReview.getByRole('button', { name: scriptText.exportSql, exact: true }).click();
+    await expect(batchReview.getByRole('status')).toHaveText(scriptText.exportedSql(batchName));
+    const batchSql = await readFile(batchPath, 'utf8');
+    const reviewed = await batchReview.locator('pre').allInnerTexts();
+    expect(reviewed).toHaveLength(2);
+    expect(batchSql).toContain(reviewed.join('\n\n'));
+    expect((await observer.query("SHOW COLUMNS FROM batch_alpha LIKE 'added'"))[0]).toEqual([]);
+    await observer.query('ALTER TABLE batch_beta ADD COLUMN added INT DEFAULT 99');
+    await expect(runScript(batchSql)).rejects.toThrow(/Duplicate column name/i);
+    expect((await observer.query('SELECT added FROM batch_alpha'))[0]).toEqual([{ added: 17 }]);
+    expect((await observer.query('SELECT added FROM batch_beta'))[0]).toEqual([{ added: 99 }]);
 
     await batch.getByRole('button', { name: batchText.single, exact: true }).click();
     for (const [i, side] of [structure.source, structure.target].entries()) {

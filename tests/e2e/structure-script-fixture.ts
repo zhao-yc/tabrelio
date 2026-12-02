@@ -1,6 +1,6 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import type { Locator, TestInfo } from '@playwright/test';
-import { postgresStructureCompareZh as text } from '../../src/shared/postgresStructureCompare';
+import { structureScriptExportZh as text } from '../../src/shared/structureScriptExport';
 import { expect, ownedDesktopResources } from './desktop-fixture';
 
 // 仅替换本例应用的系统文件选择，仍走按钮、IPC 和实际文件写入。

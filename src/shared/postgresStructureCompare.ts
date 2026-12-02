@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { structureScriptExportZh } from './structureScriptExport';
 import { postgresTableTargetSchema } from './postgresTable';
 import { batchPairLimit } from './dataCompareBatch';
 import { postgresNewIdentifier } from './postgresCreateTable';
@@ -96,8 +97,7 @@ export const postgresStructureCompareZh = {
   run: '比较结构', preview: '预览所选同步', apply: '确认同步结构', cancel: '取消', close: '关闭',
   comparing: '正在核对 PostgreSQL 结构', applying: '正在同步 PostgreSQL 结构',
   confirmation: '输入准确的目标名', statements: '同步 SQL',
-  exportSql: '另存同步 SQL', exportingSql: '正在另存同步 SQL',
-  exportedSql: (name: string) => '已另存同步 SQL：' + name,
+  ...structureScriptExportZh,
   checkedColumns: '执行前会在目标表锁内重新核对存量值',
   generationEffects: { stored: '重算已有记录', virtual: '读取时按新公式计算', detach: '保留现有值并转为普通字段' },
   dropColumn: '删除字段', dropStoredValues: '以下字段及其存量值将被删除',

@@ -8,7 +8,7 @@ import { PostgresStructureBatchDialog } from './PostgresStructureBatchDialog';
 import { PostgresViewCompareDialog } from './PostgresViewCompareDialog';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
-import { PostgresStructureScriptExport } from './PostgresStructureScriptExport';
+import { StructureScriptExport } from './StructureScriptExport';
 
 const pageSize = 25;
 type Endpoint = PostgresStructureCompareInput['source'];
@@ -171,7 +171,8 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
           <ul>{preview.columnDrops.map(drop => <li key={drop.name}>{drop.name}<ColumnDropEffects drop={drop}/></li>)}</ul>
         </>}
         <pre className="pg-create-sql">{preview.statements.join(';\n\n') + ';'}</pre>
-        <PostgresStructureScriptExport key={preview.token} token={preview.token} disabled={disabled}/>
+        <StructureScriptExport key={preview.token} disabled={disabled}
+          save={() => invoke('postgres.structureCompare.exportSql', { token: preview.token })}/>
         <Field label={text.confirmation}><input aria-label={text.confirmation} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {busy && <p role="status">{running === 'apply' ? text.applying : text.comparing}</p>}

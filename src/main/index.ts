@@ -132,6 +132,8 @@ import { ExportReservations } from './exportReservations';
 import { persistedQueryError, persistedTaskMessage } from './taskPrivacy';
 import { decodeQueryFile, encodeQueryFile, importedQueryName, readQueryFile, writeQueryFile, writeQueryFileBytes } from './queryFiles';
 import { PostgresStructureScripts, postgresStructureScript } from './postgresStructureScripts';
+import type { SchemaCompareExportSqlInput, SchemaCompareScript } from '../shared/schemaCompare';
+import type { StructureScriptExportResult } from '../shared/structureScriptExport';
 import { writeQuerySqlArchive } from './querySqlArchive';
 import { readQuerySqlArchive } from './querySqlArchiveImport';
 import { readQueryFileSnapshot } from './queryFileSourceFiles';
@@ -1085,7 +1087,8 @@ const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
 const postgresPairOwners = new Map<string, MainInvocation>();
 const postgresStructureScripts = new PostgresStructureScripts();
-const postgresStructureScriptChoosing = new WeakSet<object>();
+const structureScriptChoosing = new WeakSet<object>();
+const mysqlStructureScriptExports = new WeakMap<object, { invalidated: boolean }>();
 
 function networkCompareOwner(owner: MainInvocation): string {
   const document = owner.owner.document;
@@ -1131,36 +1134,68 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
   } finally { postgresPairOwners.delete(input.taskId); }
 }
 
-/** 文件选择、写入及替换都绑定原预览。渲染进程只传令牌，无法指定 SQL 或目标路径。 */
-async function exportPostgresStructureSql(token: string, owner: MainInvocation | undefined) {
-  columnsMain.assertCapturedOwner(owner);
-  const { document, window } = owner!.owner;
-  const preview = postgresStructureScripts.read(document, token, store.connectionRevision());
-  const assertCurrent = () => {
-    columnsMain.assertCapturedOwner(owner);
-    if (shuttingDown) throw Error('客户端正在退出，不能另存同步 SQL');
-    postgresStructureScripts.read(document, token, store.connectionRevision());
-    connectionConfig.assertAvailable(preview.sourceConnectionId);
-    connectionConfig.assertAvailable(preview.targetConnectionId);
-  };
+/** 文件位置只来自原窗口的原生对话框，前置校验与原子替换使用同一份预览约束。 */
+async function saveStructureScript(owner: MainInvocation, title: string,
+  assertCurrent: () => void, readSql: () => string | Promise<string>): Promise<StructureScriptExportResult> {
+  const { document, window } = owner.owner;
   assertCurrent();
-  if (postgresStructureScriptChoosing.has(document)) throw Error('正在另存同步 SQL');
-  postgresStructureScriptChoosing.add(document);
+  if (structureScriptChoosing.has(document)) throw Error('正在另存同步 SQL');
+  structureScriptChoosing.add(document);
   try {
     return await queryFileOperation(async () => {
       const { canceled, filePath } = await dialog.showSaveDialog(window, {
-        title: '另存 PostgreSQL 结构同步 SQL', defaultPath: '结构同步.sql', filters: [{ name: 'SQL 文件', extensions: ['sql'] }],
+        title, defaultPath: '结构同步.sql', filters: [{ name: 'SQL 文件', extensions: ['sql'] }],
       });
       if (canceled || !filePath) return { status: 'cancelled' } as const;
       assertCurrent();
       const release = await exportReservations.acquire(filePath);
       try {
-        const sql = postgresStructureScript(preview.database, preview.statements);
+        assertCurrent();
+        const sql = await readSql();
         await writeQueryFileBytes(filePath, encodeQueryFile(sql, 'utf8'), assertCurrent);
         return { status: 'saved', name: basename(filePath) } as const;
       } finally { release(); }
     });
-  } finally { postgresStructureScriptChoosing.delete(document); }
+  } finally { structureScriptChoosing.delete(document); }
+}
+
+async function exportPostgresStructureSql(token: string, owner: MainInvocation | undefined) {
+  columnsMain.assertCapturedOwner(owner);
+  const document = owner!.owner.document;
+  const preview = postgresStructureScripts.read(document, token, store.connectionRevision());
+  return saveStructureScript(owner!, '另存 PostgreSQL 结构同步 SQL', () => {
+    columnsMain.assertCapturedOwner(owner);
+    if (shuttingDown) throw Error('客户端正在退出，不能另存同步 SQL');
+    postgresStructureScripts.read(document, token, store.connectionRevision());
+    connectionConfig.assertAvailable(preview.sourceConnectionId);
+    connectionConfig.assertAvailable(preview.targetConnectionId);
+  }, () => postgresStructureScript(preview.database, preview.statements));
+}
+
+/** 两次从引擎取得可执行计划，文件选择期间的释放或重新预览不能发布旧脚本。 */
+async function exportMysqlStructureSql(input: SchemaCompareExportSqlInput, owner: MainInvocation | undefined) {
+  columnsMain.assertCapturedOwner(owner);
+  const document = owner!.owner.document;
+  if (mysqlStructureScriptExports.has(document)) throw Error('正在另存同步 SQL');
+  const state = { invalidated: false }, revision = store.connectionRevision();
+  mysqlStructureScriptExports.set(document, state);
+  let script: SchemaCompareScript | undefined;
+  const assertCurrent = () => {
+    columnsMain.assertCapturedOwner(owner);
+    if (shuttingDown || state.invalidated || store.connectionRevision() !== revision || script && script.expires <= Date.now())
+      throw Error('结构同步预览已过期或变更，请重新预览');
+    script?.connectionIds.forEach(id => connectionConfig.assertAvailable(id));
+  };
+  const request = async () => {
+    assertCurrent();
+    script = await broker.request('schema.compareScript', { ...input, owner: networkCompareOwner(owner!), connectionRevision: revision }) as SchemaCompareScript;
+    assertCurrent();
+    return script.sql;
+  };
+  try {
+    await request();
+    return await saveStructureScript(owner!, '另存 MySQL / MariaDB 结构同步 SQL', assertCurrent, request);
+  } finally { mysqlStructureScriptExports.delete(document); }
 }
 
 async function cancelPostgresPair(taskId: string, owner: MainInvocation | undefined) {
@@ -2481,6 +2516,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'schema.compare') { connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId); }
   if (command === 'schema.compareApply') connectionConfig.assertAvailable(input.target.connectionId);
   switch (command) {
+    case 'schema.compareExportSql': return exportMysqlStructureSql(input, columns);
     case 'joinDesigns.list':
     case 'joinDesigns.read':
     case 'joinDesigns.save':
@@ -3580,6 +3616,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     }
     if (command.startsWith('schema.compare')) {
       columnsMain.assertCapturedOwner(columns);
+      const exportState = mysqlStructureScriptExports.get(columns!.owner.document);
+      if (exportState) exportState.invalidated = true;
       input = { ...input, connectionRevision: store.connectionRevision(), owner: networkCompareOwner(columns!) };
       if (command === 'schema.compareApply') connectionConfig.assertAvailable(input.target.connectionId);
       if (command === 'schema.compare') { connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId); }

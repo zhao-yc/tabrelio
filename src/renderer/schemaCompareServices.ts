@@ -10,6 +10,7 @@ export const schemaCompareServices: SchemaCompareServices = {
   preview: input => invoke('schema.comparePreview', input),
   apply: input => invoke('schema.compareApply', input),
   planBatch: input => invoke('schema.compareBatchPlan', input),
+  exportSql: input => invoke('schema.compareExportSql', input),
   applyBatch: input => invoke('schema.compareBatchApply', input),
   release: snapshotId => invoke('schema.compareRelease', { snapshotId }),
   async save(sql) {

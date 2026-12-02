@@ -92,7 +92,7 @@ export type ConnectionProfile = NetworkConnectionProfile | PostgresConnectionPro
 export interface NetworkConnectionStatus { version: string; dialect: 'mysql' | 'mariadb'; connectionId?: number; }
 export type ConnectionStatus = NetworkConnectionStatus | { version: string; dialect: 'postgresql'; connectionId?: number } | { version: string; dialect: 'sqlite' };
 /** 内部配置检查仅由主进程调用，不加入渲染进程可访问的 CommandMap/参数白名单。 */
-export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' | 'postgres.table.importKeys';
+export type EngineCommand = Command | '__connections.prepareSave' | 'postgres.table.draft.capture' | 'postgres.table.draft.restoreVerified' | 'postgres.table.importKeys' | 'schema.compareScript';
 export interface DatabaseObjectDetails {
   storage?: string;
   schema?: string;
@@ -585,7 +585,7 @@ export interface CommandMap {
   'postgres.structureCompare.view.apply': { input: import('./postgresViewCompare').PostgresViewSyncApplyInput; output: import('./postgresTable').PostgresTableOutcome };
   'postgres.structureCompare.view.batch.preview': { input: import('./postgresViewCompare').PostgresViewBatchInput; output: import('./postgresViewCompare').PostgresViewBatchPreview };
   'postgres.structureCompare.view.batch.apply': { input: import('./postgresViewCompare').PostgresViewBatchApplyInput; output: import('./postgresTable').PostgresTableOutcome };
-  'postgres.structureCompare.exportSql': { input: { token: string }; output: { status: 'cancelled' } | { status: 'saved'; name: string } };
+  'postgres.structureCompare.exportSql': { input: { token: string }; output: import('./structureScriptExport').StructureScriptExportResult };
   'postgres.compareData.cancel': { input: { taskId: string }; output: void };
   'sqlite.compareData': { input: import('./sqliteDataCompare').SqliteDataCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
   'sqlite.compareData.cancel': { input: { taskId: string }; output: void };
@@ -669,6 +669,7 @@ export interface CommandMap {
   'schema.compareApply': { input: import('./schemaCompare').SchemaCompareApplyInput; output: import('./schemaCompare').SchemaCompareApplyResult };
   'schema.compareBatchApply': { input: import('./schemaCompare').SchemaCompareBatchApplyInput; output: import('./schemaCompare').SchemaCompareBatchApplyResult };
   'schema.compareBatchPlan': { input: import('./schemaCompare').SchemaCompareBatchPlanInput; output: import('./schemaCompare').SchemaCompareBatchPlan };
+  'schema.compareExportSql': { input: import('./schemaCompare').SchemaCompareExportSqlInput; output: import('./structureScriptExport').StructureScriptExportResult };
   'schema.compareRelease': { input: { snapshotId: string }; output: void };
   'schema.columns.get': { input: TableColumnGetInput; output: TableColumnGetOutput };
   'schema.columns.preview': { input: TableColumnPreviewInput; output: TableColumnPreviewOutput };

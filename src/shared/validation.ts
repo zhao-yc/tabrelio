@@ -153,7 +153,7 @@ import { taskCancelInputSchema } from './taskCancelState';
 import { tableApplyReceiptListSchema } from './tableApplyReceipt';
 import { tlsPassphraseMaxLength, tlsCredentialMessages, validTlsPassphrase } from './tlsCredentials';
 import { workbenchSaveSchema, workbenchTargetSchema } from './workbench';
-import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareCatalogueSchema, schemaCompareInputSchema, schemaComparePreviewSchema, schemaCompareReleaseSchema } from './schemaCompare';
+import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareCatalogueSchema, schemaCompareExportSqlSchema, schemaCompareInputSchema, schemaComparePreviewSchema, schemaCompareReleaseSchema } from './schemaCompare';
 import { queryCreateSchema, queryUpdateSourceSchema, querySourceBindingSchema } from './queryBinding';
 import{savedQueryPageInputSchema,savedQueryPageNextSchema,savedQueryPageReleaseSchema,savedQueryDeleteCheckedSchema,savedQueryFavoriteSchema,savedQueryRememberOpenSchema,savedQueryExportSqlArchiveSchema}from'./savedQueryPages';
 import { savedQueryRenameSchema } from './savedQueryRename';
@@ -595,6 +595,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'table.preferences.get': tablePreferenceTargetSchema, 'table.preferences.save': tablePreferenceSaveSchema, 'table.preferences.reset': tablePreferenceTargetSchema,
   'schema.compare': schemaCompareInputSchema, 'schema.comparePreview': schemaComparePreviewSchema, 'schema.compareRelease': schemaCompareReleaseSchema, 'schema.compareApply': schemaCompareApplySchema,
   'schema.compareBatchPlan': schemaCompareBatchPlanSchema, 'schema.compareBatchApply': schemaCompareBatchApplySchema,
+  'schema.compareExportSql': schemaCompareExportSqlSchema,
   'app.runtimeInfo': empty, 'app.info': empty,
   'app.setDirty': z.object({ dirty: z.boolean() }).strict(),
   'connections.export': z.object({ connectionIds: z.array(id).min(1).max(connectionTransferLimits.connections), fileToken: id }).strict(),

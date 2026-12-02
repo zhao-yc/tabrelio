@@ -11,7 +11,7 @@ import { postgresViewCompareZh as viewText } from '../../src/renderer/locales/po
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
-import { saveStructureScript, selectScriptPath } from './postgres-structure-script-fixture';
+import { saveStructureScript, selectScriptPath } from './structure-script-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行隔离 PostgreSQL 缺表批量补建');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });

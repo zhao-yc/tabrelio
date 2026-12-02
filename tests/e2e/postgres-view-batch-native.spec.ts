@@ -5,7 +5,7 @@ import { postgresStructureCompareZh as structure } from '../../src/shared/postgr
 import { postgresViewBatchZh as text, postgresViewCompareZh as single } from '../../src/renderer/locales/postgresViewCompare.zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
-import { saveStructureScript } from './postgres-structure-script-fixture';
+import { saveStructureScript } from './structure-script-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行隔离 PostgreSQL 批量视图');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });

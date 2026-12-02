@@ -1,22 +1,22 @@
 import { useRef, useState } from 'react';
-import { postgresStructureCompareZh as text } from '../../shared/postgresStructureCompare';
-import { errorMessage, invoke } from '../lib';
+import { structureScriptExportZh as text, type StructureScriptExportResult } from '../../shared/structureScriptExport';
+import { errorMessage } from '../lib';
 import { ErrorBox } from './ui';
 
-export function PostgresStructureScriptExport({ token, disabled }: { token: string; disabled: boolean }) {
+export function StructureScriptExport({ save, disabled }: { save(): Promise<StructureScriptExportResult>; disabled: boolean }) {
   const active = useRef(false);
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState('');
   const [error, setError] = useState('');
 
-  async function save() {
+  async function exportSql() {
     if (disabled || active.current) return;
     active.current = true;
     setSaving(true);
     setName('');
     setError('');
     try {
-      const result = await invoke('postgres.structureCompare.exportSql', { token });
+      const result = await save();
       if (result.status === 'saved') setName(result.name);
     } catch (failure) {
       setError(errorMessage(failure));
@@ -27,7 +27,7 @@ export function PostgresStructureScriptExport({ token, disabled }: { token: stri
   }
 
   return <>
-    <button type="button" disabled={disabled || saving} onClick={() => void save()}>{saving ? text.exportingSql : text.exportSql}</button>
+    <button type="button" disabled={disabled || saving} onClick={() => void exportSql()}>{saving ? text.exportingSql : text.exportSql}</button>
     {name && !disabled && <p role="status">{text.exportedSql(name)}</p>}
     <ErrorBox message={error}/>
   </>;

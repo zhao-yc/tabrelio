@@ -226,6 +226,7 @@ export const publicCommands: Record<Command, true> = {
   'table.preferences.get': true, 'table.preferences.save': true, 'table.preferences.reset': true,
   'schema.compare': true, 'schema.comparePreview': true, 'schema.compareRelease': true, 'schema.compareApply': true,
   'schema.compareBatchPlan': true, 'schema.compareBatchApply': true,
+  'schema.compareExportSql': true,
   'app.runtimeInfo': true, 'app.info': true, 'app.setDirty': true,
   'connections.export': true, 'connections.importPreview': true, 'connections.importReview': true, 'connections.importReviewRelease': true, 'connections.importApply': true,
   'connections.list': true, 'connections.opened': true, 'connections.save': true, 'connections.delete': true, 'connections.test': true, 'connections.open': true, 'connections.close': true,

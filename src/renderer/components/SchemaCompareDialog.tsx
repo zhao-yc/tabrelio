@@ -5,6 +5,9 @@ import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import { SchemaCompareResults } from './SchemaCompareResults';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
+import { StructureScriptExport } from './StructureScriptExport';
+import type { SchemaCompareExportSqlInput } from '../../shared/schemaCompare';
+import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 import { applySchemaCompareResultsSelection } from '../schemaCompareResults';
 import '../schemaCompare.css';
 
@@ -16,6 +19,7 @@ export interface SchemaCompareServices {
   preview(input: SchemaComparePreviewInput): Promise<SchemaComparePreview>;
   apply?(input: SchemaCompareApplyInput): Promise<SchemaCompareApplyResult>;
   planBatch?(input: SchemaCompareBatchPlanInput): Promise<SchemaCompareBatchPlan>;
+  exportSql?(input: SchemaCompareExportSqlInput): Promise<StructureScriptExportResult>;
   applyBatch?(input: SchemaCompareBatchApplyInput): Promise<SchemaCompareBatchApplyResult>;
   release(snapshotId: string): Promise<unknown>;
   save(sql: string): Promise<boolean>;
@@ -59,7 +63,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
   const [confirmation, setConfirmation] = useState(''), [acknowledge, setAcknowledge] = useState(false), [syncMessage, setSyncMessage] = useState('');
   const [defaultCollation, setDefaultCollation] = useState('');
   const [columnCollations, setColumnCollations] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const snapshot = useRef<string | null>(null), previewWork = useRef<Promise<void> | null>(null);
+  const snapshot = useRef<string | null>(null), previewWork = useRef<Promise<unknown> | null>(null);
   const active = useRef<string | null>(null), work = useRef<Promise<void> | null>(null), cancellation = useRef<{ taskId: string; promise: Promise<unknown> } | null>(null), stopRequested = useRef(false), alive = useRef(true), closeRequested = useRef(false), service = useRef(services);
   const activeService = useRef(services), cancelFailure = useRef<string | null>(null);
   const previewOwner = useRef<object | null>(null), currentEpoch = useRef<object | null>(null), epoch = {};
@@ -168,20 +172,29 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     previewWork.current = operation;
     void operation.finally(() => { if (previewWork.current === operation) previewWork.current = null; });
   }
-  /** 保存期间固定审查稿并等待原生文件操作，关闭不会抢先卸载窗口。 */
-  async function savePreview(): Promise<void> {
+  /** 审查稿和执行脚本共用保存门，关闭等待文件选择与写入结束。 */
+  async function savePreview(kind: 'review' | 'script' = 'review'): Promise<StructureScriptExportResult> {
     const draft = acceptedPreview.current;
-    if (!preview || !report || !draft || draft.value !== preview || draft.selection !== acceptedSelection.current || draft.selection.report !== report || !alive.current || currentEpoch.current !== epoch || snapshot.current !== report.snapshotId || selectionBlocked.current || active.current || closeRequested.current) return;
+    if (!preview || !report || !draft || draft.value !== preview || draft.selection !== acceptedSelection.current || draft.selection.report !== report || !alive.current || currentEpoch.current !== epoch || snapshot.current !== report.snapshotId || selectionBlocked.current || active.current || closeRequested.current) return { status: 'cancelled' };
     // 保存同样先同步封锁，固定本次 SQL 与快照，防止原生文件对话框返回前选择改变。
     const owner = {}, id = report.snapshotId, sql = draft.value.sql; previewOwner.current = owner; selectionBlocked.current = true;
     setPreviewBusy(true); setError('');
-    const operation = (async () => {
-      try { const saved = await service.current.save(sql); if (saved && previewOwner.current === owner && acceptedPreview.current === draft && acceptedSelection.current === draft.selection && alive.current && !closeRequested.current && snapshot.current === id) setSaved(true); }
+    const operation = (async (): Promise<StructureScriptExportResult> => {
+      try {
+        if (kind === 'script') {
+          const exportSql = service.current.exportSql, plan = draft.value.synchronization;
+          if (exportSql && plan) return await exportSql({ snapshotId: id, previewId: plan.previewId });
+        } else {
+          const saved = await service.current.save(sql);
+          if (saved && previewOwner.current === owner && acceptedPreview.current === draft && acceptedSelection.current === draft.selection && alive.current && !closeRequested.current && snapshot.current === id) setSaved(true);
+        }
+      }
       catch (reason) { if (previewOwner.current === owner && alive.current && snapshot.current === id) setError(reason instanceof Error ? reason.message : text.failed); }
       finally { if (previewOwner.current === owner) { previewOwner.current = null; selectionBlocked.current = !!active.current || closeRequested.current; if (alive.current) setPreviewBusy(false); } }
+      return { status: 'cancelled' };
     })();
     previewWork.current = operation;
-    try { await operation; } finally { if (previewWork.current === operation) previewWork.current = null; }
+    try { return await operation; } finally { if (previewWork.current === operation) previewWork.current = null; }
   }
   /** 同步固定已预览的选择，关闭窗口时等待 ALTER 的真实回执。 */
   function synchronize(): void {
@@ -271,6 +284,8 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         {preview.blocked.length > 0 && <div><strong>{text.blocked}</strong><ul>{preview.blocked.map(item => <li key={JSON.stringify([item.category, item.name])}>{text.categories[item.category]} {JSON.stringify(item.name)}：{item.reasons.join('；')}</li>)}</ul></div>}{saved && <p role="status">{text.saved}</p>}</section>}
       {preview?.synchronization && services.apply && <fieldset disabled={closing || previewBusy} className="schema-compare-preview">
         <legend>{text.sync}</legend><Field label={text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
+        {services.exportSql && <StructureScriptExport key={preview.synchronization.previewId} disabled={closing || previewBusy}
+          save={() => savePreview('script')}/>}
         {synchronizationWarnings(preview.statements).map(warning => <p key={warning} className="warning-text">{warning}</p>)}
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>
         <label><input type="checkbox" aria-label={text.syncRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.syncRisk}</label>

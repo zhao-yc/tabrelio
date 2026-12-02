@@ -47,6 +47,14 @@ const batchPlanShape = {
 const uniquePlans = ({ plans }: { plans: { snapshotId: string }[] }) => new Set(plans.map(plan => plan.snapshotId)).size === plans.length;
 export const schemaCompareBatchPlanSchema = z.object(batchPlanShape).strict().refine(uniquePlans);
 export type SchemaCompareBatchPlanInput = z.infer<typeof schemaCompareBatchPlanSchema>;
+export const schemaCompareExportSqlSchema = z.union([
+  schemaCompareApplySchema.pick({ snapshotId: true, previewId: true }),
+  schemaCompareBatchPlanSchema,
+]);
+export type SchemaCompareExportSqlInput = z.infer<typeof schemaCompareExportSqlSchema>;
+export interface SchemaCompareScript {
+  sql: string; connectionIds: string[]; expires: number;
+}
 export interface SchemaCompareBatchPlan {
   plans: SchemaCompareBatchPlanInput['plans'];
   dependencies: { table: string; parentTable: string; foreignKey: string }[];

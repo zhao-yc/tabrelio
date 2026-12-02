@@ -13,6 +13,8 @@ import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
+import { StructureScriptExport } from './StructureScriptExport';
+import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
 type Result = { counts: SchemaCompareResult['counts'] } | { error: string } | { stale: true };
@@ -66,6 +68,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [staged, setStaged] = useState<SchemaCompareStagedPlan[]>([]);
   const [applying, setApplying] = useState(false);
   const [planning, setPlanning] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [batchPreview, setBatchPreview] = useState<BatchPreview>();
   const [confirmation, setConfirmation] = useState('');
   const [acknowledge, setAcknowledge] = useState(false);
@@ -79,7 +82,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const sourceScope = schemaCompareScopeSchema.safeParse({ connectionId: source.connectionId, database: source.database });
   const targetScope = schemaCompareScopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
   const sameScope = sameCompareScope(source, target);
-  const busy = loading || running || applying || planning;
+  const busy = loading || running || applying || planning || exporting;
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
     source: sourceScope.data, target: targetScope.data, pairs });
   const readNames = services.catalogue;
@@ -329,6 +332,22 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     }
   }
 
+  /** 文件选择期间固定已排序批次，沿用批次的交互锁。 */
+  async function exportBatchScript(): Promise<StructureScriptExportResult> {
+    const save = services.exportSql, ready = approvedBatch.current;
+    if (!save || !ready || ready !== batchPreview || active.current || directoryOwner.current || writeOwner.current || !targetScope.success)
+      return { status: 'cancelled' };
+    writeOwner.current = {};
+    setExporting(true);
+    try {
+      const plans = ready.ordered.map(({ snapshotId, previewId }) => ({ snapshotId, previewId }));
+      return await save({ target: targetScope.data, plans });
+    } finally {
+      writeOwner.current = null;
+      if (alive.current) setExporting(false);
+    }
+  }
+
   if (creation) return renderCreate(creation, () => setCreation(undefined), () => {
     setCatalogue(undefined); setResults(new Map()); setDraft(emptyPair);
     discardStages(); setNotice(text.reloadAfterCreate);
@@ -394,6 +413,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         </li>)}</ol>
         <button disabled={staged.length < 2 || busy} onClick={() => void previewBatch()}>{planning ? text.planning : text.batchPlan}</button>
         {batchPreview && <>
+          {services.exportSql && targetScope.success && <StructureScriptExport
+            key={batchPreview.ordered.map(item => item.previewId).join(':')} disabled={busy}
+            save={exportBatchScript}/>}
           <Field label={text.batchConfirm}><input type="text" aria-label={text.batchConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
           <label><input type="checkbox" aria-label={text.batchRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.batchRisk}</label>
           <button className="primary" disabled={!acknowledge || confirmation !== target.database} onClick={() => void synchronizeBatch()}>{text.batchApply}</button>

@@ -1,9 +1,12 @@
+import { readFile } from 'node:fs/promises';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { schemaCompareZh as text } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { selectScriptPath } from './structure-script-fixture';
+import { structureScriptExportZh as scriptText } from '../../src/shared/structureScriptExport';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_TRANSFER_CROSS_FAMILY !== '1', '需要 MySQL 和 MariaDB 的独占回环实例');
@@ -18,8 +21,8 @@ test('跨系列外键增删、同名替换和自引用配对，保留失败前�
       !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
     throw Error('本例只允许两套独占回环数据库');
   const databases = [user, dest], dialects = [dialect, dialect === 'mysql' ? 'mariadb' : 'mysql'] as const;
-  const connect = (index: number) => mysql.createConnection({ host: '127.0.0.1', port: ports[index], user,
-    database: databases[index], password, charset: 'utf8mb4_bin' });
+  const connect = (index: number, multipleStatements = false) => mysql.createConnection({ host: '127.0.0.1', port: ports[index], user,
+    database: databases[index], password, charset: 'utf8mb4_bin', multipleStatements });
   const source = await connect(0);
   let target: Awaited<ReturnType<typeof connect>> | undefined;
   try {
@@ -128,6 +131,28 @@ test('跨系列外键增删、同名替换和自引用配对，保留失败前�
     await expect(comparison.getByText('目标数据未通过外键检查，服务器已拒绝第一条 ALTER，原外键定义保留。', { exact: true })).toBeVisible();
     expect((await target.query('SHOW CREATE TABLE fk_swap_child'))[0]).toEqual(swapBefore);
     await target.query('INSERT INTO modern_parent VALUES (7,2)');
+    const reviewedSwap = await chooseSwap();
+    const group = comparison.getByRole('group', { name: text.sync, exact: true });
+    const filename = '同名外键同步.sql', filePath = await selectScriptPath(info, filename);
+    await group.getByRole('button', { name: scriptText.exportSql, exact: true }).click();
+    await expect(group.getByRole('status')).toHaveText(scriptText.exportedSql(filename));
+    const exported = await readFile(filePath, 'utf8');
+    expect(exported).toContain(reviewedSwap);
+    expect(exported).toContain('tabrelio_require_innodb_strict_mode');
+    expect((await target.query('SHOW CREATE TABLE fk_swap_child'))[0]).toEqual(swapBefore);
+    const scriptConnection = await connect(1, true);
+    try {
+      if (dialects[1] === 'mariadb') {
+        await scriptConnection.query('SET SESSION innodb_strict_mode = OFF');
+        await expect(scriptConnection.query(exported)).rejects.toMatchObject({ errno: 1242 });
+        expect((await target.query('SHOW CREATE TABLE fk_swap_child'))[0]).toEqual(swapBefore);
+        await scriptConnection.query('SET SESSION innodb_strict_mode = ON');
+      }
+      await scriptConnection.query(exported);
+    } finally { await scriptConnection.end(); }
+    expect(await keys('fk_swap_child')).toEqual([{ name: 'fk_swap_ref', db: dest, parent: 'modern_parent' }]);
+    await target.query('ALTER TABLE fk_swap_child DROP FOREIGN KEY fk_swap_ref, DROP COLUMN stage_flag');
+    await target.query('ALTER TABLE fk_swap_child ADD CONSTRAINT fk_swap_ref FOREIGN KEY (legacy) REFERENCES legacy_parent(id)');
     await chooseSwap();
     await apply.click();
     await expect(comparison.getByText(text.syncSuccess(2), { exact: true })).toBeVisible();

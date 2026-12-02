@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+2026-12-02 源码增量。MySQL 和 MariaDB 可将单表同步计划或已按父键依赖排序的批量计划另存为 UTF-8 SQL。脚本保存完整 ALTER 和目标会话设置，可用于审阅或在目标实例执行。M02 继续为部分覆盖。[另存同步 SQL](development/schema-compare-connected-preview.md#另存同步-sql)
+
 2026-12-02 源码增量。PostgreSQL 结构同步预览可按原顺序另存为 UTF-8 SQL，覆盖单表、混合批次、单视图和批量补建视图。脚本先核对目标数据库名，再在一个事务内执行。M02 继续为部分覆盖。[另存同步 SQL](development/postgres-structure-compare-20261202.md#另存同步-sql)
 
 2026-12-02 源码增量。PostgreSQL 批量结构同步中的普通视图可按显式配对引用异名或跨 schema 的目标表与视图。预览列出配对，提交前核对编译后的查询和实际依赖。M02 继续为部分覆盖。[同批同步表和普通视图](development/postgres-structure-compare-20261202.md#同批同步表和普通视图)
