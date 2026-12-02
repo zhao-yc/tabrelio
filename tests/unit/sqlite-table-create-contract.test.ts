@@ -18,6 +18,22 @@ const target = { connectionId: 'owned-sqlite', database: 'main' as const, table:
 function fact(patch: Partial<SqliteTableCreateFact> = {}): SqliteTableCreateFact { return { operationId: 'operation-owned', target, phase: 'not-sent', requestedStatements: 2, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false, ...structuredClone(patch) }; }
 
 describe('SQLite新建表的严格设计及纯浏览器DDL构造', () => {
+  it('来源筛选仅接受启用的类型条件和数据模式', () => {
+    const filter = { column: 'id', operator: 'eq', value: { kind: 'integer', value: '9223372036854775807' } };
+    const preview = (mode: string, sourceFilter: unknown) => sqliteTableCreatePreviewSchema.safeParse({
+      connectionId: 'target', database: 'main', taskId: 'filtered', copy: { mode, sourceConnectionId: 'source', tables: [
+        { source: 'a', name: 'a_copy', sourceFilter }, { source: 'b', name: 'b_copy' },
+      ] },
+    });
+    const enabled = { mode: 'and', filters: [filter] };
+    expect(preview('data', enabled).success).toBe(true);
+    expect(preview('append', enabled).success).toBe(true);
+    expect(preview('merge', enabled).success).toBe(true);
+    expect(preview('structure', enabled).success).toBe(false);
+    expect(preview('data', { ...enabled, filters: [{ ...filter, enabled: false }] }).success).toBe(false);
+    expect(preview('data', { ...enabled, sql: '1=1' }).success).toBe(false);
+  });
+
   it('字段/默认值均严格判别；未知SQL、生成列、表达式和跨分支value不能混入', () => {
     expect(sqliteTableCreateDesignSchema.parse(design())).toEqual(design());
     for (const invalid of [{ ...design(), sql: 'DROP TABLE main.x' }, { ...design(), columns: [{ ...design().columns[0], generated: '1+1' }] }, { ...design(), indexes: [{ name: 'idx', unique: false, columns: [{ name: 'id', order: 'asc', expression: 'id+1' }] }] }]) expect(sqliteTableCreateDesignSchema.safeParse(invalid).success).toBe(false);

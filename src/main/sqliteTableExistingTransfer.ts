@@ -3,7 +3,7 @@ import type { SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
 import { sqliteTableExistingTransferLimits as limits, type SqliteTableExistingTransferDraft } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read } from './sqliteSchemaExport';
-import { quoteSqliteIdentifier as quote, readSqliteTableCatalogue, type SqliteTableBrowseControl, type SqliteTableCatalogue } from './sqliteTableBrowse';
+import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, type SqliteTableBrowseControl, type SqliteTableCatalogue } from './sqliteTableBrowse';
 
 export class SqliteExistingTransferMismatch extends Error {}
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
@@ -25,6 +25,7 @@ interface TransferWrite {
   select: string;
   sql: string;
   rows: number;
+  parameters: SqliteValue[];
 }
 type Mapping = { left: string; right: string }[];
 
@@ -53,9 +54,10 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
   if (!driver.copySourceIdentity) throw Error('SQLite 数据传输缺少已核验的只读来源');
   const sql = ['PRAGMA defer_foreign_keys = ON'];
   const tables: TransferTable[] = [], writes: Record<number, TransferWrite> = {}, keyChecks: number[] = [];
+  const bound: Record<number, SqliteValue[]> = {};
   const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sqliteCopySourceSchema + '.schema_version', [], 1, control)];
-  function write(statement: string, select: string, rows: number) {
-    writes[sql.length] = { sql: statement, select, rows };
+  function write(statement: string, select: string, rows: number, parameters: SqliteValue[]) {
+    writes[sql.length] = { sql: statement, select, rows, parameters };
     sql.push(statement);
   }
   let total = 0;
@@ -68,6 +70,13 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       throw Error('目标表存在触发器，无法核对仅写入所选记录的结果');
     const source = await readSqliteTableCatalogue(driver, pair.source, control, sqliteCopySourceSchema);
     const target = await readSqliteTableCatalogue(driver, pair.name, control);
+    const filter = pair.sourceFilter && buildSqliteTransferPredicate(pair.sourceFilter, source.columns);
+    const parameters = filter ? filter.parameters : [];
+    /** 计数、临时键、对照与写入共用同一个受限范围。 */
+    const where = (extra?: string) => {
+      const conditions = [filter ? filter.sql : '', extra].filter(Boolean).join(' AND ');
+      return conditions ? ' WHERE ' + conditions : '';
+    };
     const sourceNames = new Map(source.columns.map(column => [fold(column.name), column.name]));
     const targetNames = new Map(target.columns.filter(column => !column.generated).map(column => [fold(column.name), column.name]));
     const mapping = pair.columns ?? source.columns.filter(column => !column.generated).map(column => ({ source: column.name, name: column.name }));
@@ -77,19 +86,19 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       if (!left || !right) throw Error(`字段映射不可用：${source} → ${name}。请核对来源字段和可写目标字段`);
       return { left, right };
     });
-    const count = (await read(driver, 'SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ' + from + ' LIMIT ' + (limits.rows + 1) + ')', [], 1, control))[0]?.[0];
+    const count = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ${from} AS s${where()} LIMIT ${limits.rows + 1})`, parameters, 1, control))[0]?.[0];
     if (typeof count !== 'string' || !/^\d+$/.test(count) || (total += Number(count)) > limits.rows)
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
     const rows = Number(count), left = mapped.map(column => `s.${quote(column.left)}`), right = mapped.map(column => quote(column.right));
     const insert = (filter = '') => `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${from} AS s${filter} RETURNING ${project(right)}`;
     let matched = 0, updated = 0;
-    if (input.mode === 'append') write(insert(), `SELECT ${project(left)} FROM ${from} AS s`, rows);
+    if (input.mode === 'append') write(insert(where()), `SELECT ${project(left)} FROM ${from} AS s${where()}`, rows, parameters);
     else {
       const keys = await primaryKey(driver, pair.name, target, mapped, control);
       const keyNames = new Set(keys.map(column => column.right));
       const byKey = keys.map(column => `d.${quote(column.right)} COLLATE ${quote(column.collation)} = +s.${quote(column.left)}`).join(' AND ');
       const targetMatch = `EXISTS (SELECT 1 FROM ${into} AS d WHERE ${byKey})`;
-      const match = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM ${from} AS s WHERE ${targetMatch}`, [], 1, control))[0]?.[0];
+      const match = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM ${from} AS s${where(targetMatch)}`, parameters, 1, control))[0]?.[0];
       if (typeof match !== 'string' || !/^\d+$/.test(match) || Number(match) > rows) throw Error('SQLite 目标主键匹配数量无效');
       matched = Number(match);
 
@@ -100,7 +109,8 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const strict = relation.some(([schema, value]) => schema === 'main' && value === '1');
       sql.push(`CREATE TEMP TABLE ${keyTable} (${definitions.join(', ')}, PRIMARY KEY (${keyColumns.join(', ')})) WITHOUT ROWID${strict ? ', STRICT' : ''}`);
       keyChecks.push(sql.length);
-      sql.push(`INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => 's.' + quote(key.left)).join(', ')} FROM ${from} AS s`);
+      if (parameters.length) bound[sql.length] = parameters;
+      sql.push(`INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => 's.' + quote(key.left)).join(', ')} FROM ${from} AS s${where()}`);
       sql.push(`DROP TABLE ${keyTable}`);
 
       const nonKey = mapped.filter(column => !keyNames.has(column.right));
@@ -108,17 +118,17 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
         updated = matched;
         const expected = mapped.map(column => keyNames.has(column.right) ? `d.${quote(column.right)}` : `s.${quote(column.left)}`);
         const assignments = nonKey.map(column => `${quote(column.right)} = s.${quote(column.left)}`).join(', ');
-        write(`UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s WHERE ${byKey} RETURNING ${project(right)}`,
-          `SELECT ${project(expected)} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}`, updated);
+        write(`UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s${where(byKey)} RETURNING ${project(right)}`,
+          `SELECT ${project(expected)} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`, updated, parameters);
       }
-      const missing = ` WHERE NOT ${targetMatch}`;
-      write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, rows - matched);
+      const missing = where(`NOT ${targetMatch}`);
+      write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, rows - matched, parameters);
       fingerprints.push([keys, matched]);
     }
     tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted: rows - matched });
     fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
   }
-  return { compiled: { sql, storedSql: [] }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'), tables, writes, keyChecks };
+  return { compiled: { sql, storedSql: [], parameters: bound }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'), tables, writes, keyChecks };
 }
 
 /** RETURNING顺序无约定，按精确原生值以多重集合核对当前语句写入的全部记录。 */
@@ -126,7 +136,7 @@ export async function runSqliteVerifiedTransfer(driver: SqliteDriverSession, wri
   const rows = new Map<string, number>();
   const key = (values: SqliteValue[]) => JSON.stringify(values);
   const capture = (values: SqliteValue[]) => { const identity = key(values); rows.set(identity, (rows.get(identity) ?? 0) + 1); };
-  const options = { parameters: [], maxRows: Math.max(1, write.rows), maxBytes: limits.resultBytes };
+  const options = { parameters: write.parameters, maxRows: Math.max(1, write.rows), maxBytes: limits.resultBytes };
   const source = await driver.execute(write.select, { ...options, onBatch: ({ rows }) => { control.check(); rows.forEach(capture); } });
   if (source.statements.length !== 1 || source.statements[0].truncated || source.statements[0].rows !== write.rows)
     throw new SqliteExistingTransferMismatch('SQLite 来源记录已变化或超过传输校验预算');

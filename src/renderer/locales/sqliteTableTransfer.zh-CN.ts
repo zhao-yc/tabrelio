@@ -3,6 +3,8 @@ import { sqliteTableCopyBatchLimit, sqliteTableCopyBatchTitle } from '../../shar
 export const sqliteTableTransferZh = {
   title: sqliteTableCopyBatchTitle,
   source: '来源 SQLite 连接', target: '目标 SQLite 连接', tables: '来源表', filter: '筛选来源表',
+  sourceFilter: (table: string) => '来源记录筛选 ' + table, filterCount: (count: number) => `启用 ${count} 项`,
+  sourceFilterLoading: '正在读取来源表字段', sourceFilterHint: '此表没有启用的条件时，会选取全部来源记录。',
   add: '加入传输清单', remove: (name: string) => '移除 ' + name, name: (source: string) => '目标表名 ' + source,
   scope: '复制范围', schema: '仅结构', data: '结构和数据',
   append: '向已有表追加', appendHint: '选择已有目标表。默认逐个匹配来源普通字段，可手动映射异名字段或跳过。',

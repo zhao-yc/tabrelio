@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { buildSqliteWorker as build } from '../helpers/buildSqliteWorker';
 import type { SqliteConnectionProfile, TaskEvent } from '../../src/shared/contracts';
 import type { SqliteTableCreateDesign, SqliteTableCreatePreviewOutput, SqliteTableCreateOutcome, SqliteTableCreateFact } from '../../src/shared/sqliteTableCreate';
-import type { SqliteTableExistingTransferDraft } from '../../src/shared/sqliteTableCreate';
+import type { SqliteTableExistingTransferDraft, SqliteTransferSourceFilter } from '../../src/shared/sqliteTableCreate';
 import type { SqliteProcessExit, SqliteProcessTransport, SqliteWorkerRequest, SqliteWorkerResponse } from '../../src/engine/sqlite/protocol';
 import type { SqliteTableCreateApplyRequest } from '../../src/main/sqliteTableCreate';
 
@@ -50,6 +50,55 @@ function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, sour
 }
 
 describe('SQLite可视化建表真实只读预览、准确原子提交与一次性能力', () => {
+  it('按原生文本和整数筛选复制，所选行数变化时拒绝整个计划', async () => {
+    const target = fixture(), source = fixture(); source.id = '筛选复制来源';
+    const value = "字面'\0文本";
+    disk(source, db => {
+      db.exec("CREATE TABLE extra(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO extra VALUES (1,'留在来源'); INSERT INTO base VALUES (2,'按整数'),(3,'排除')");
+      db.prepare('INSERT INTO base VALUES (?,?)').run(1, value);
+    });
+    const filter: SqliteTransferSourceFilter = { mode: 'or', filters: [
+      { column: 'note', operator: 'textEquals', value: { kind: 'text', value } },
+      { column: 'id', operator: 'eq', value: { kind: 'integer', value: '2' } },
+    ] };
+    const { app } = runtime(target, transport, [source]);
+    const plan = () => app.request('sqlite.tableCreate.preview', {
+      connectionId: target.id, database: 'main', taskId: '筛选复制' + ++serial, assertCurrent: () => {},
+      copy: { sourceConnectionId: source.id, mode: 'data', tables: [
+        { source: 'base', name: 'base_copy', sourceFilter: filter },
+        { source: 'extra', name: 'extra_copy', sourceFilter: { mode: 'and', filters: [{ column: 'note', operator: 'isNull' }] } },
+      ] },
+    }) as Promise<SqliteTableCreatePreviewOutput>;
+    const original = await plan();
+    expect(original.warnings).toContain('base → base_copy · 筛选后 2 行');
+    expect(original.warnings).toContain('extra → extra_copy · 筛选后 0 行');
+    expect(original.sql.join()).not.toContain(value);
+    expect(exists(target, 'base_copy')).toBe(0);
+    disk(source, db => db.exec('DELETE FROM base WHERE id=2'));
+    expect(await apply(app, original).result).toMatchObject({ outcome: 'rolled-back' });
+    expect(exists(target, 'extra_copy')).toBe(0);
+    expect(await apply(app, await plan()).result).toMatchObject({ outcome: 'committed', message: '已确认创建 2 张 SQLite 表，已复制 1 行' });
+    expect(disk(target, db => db.prepare('SELECT id, hex(note) AS hex FROM base_copy').all())).toEqual([{ id: 1, hex: Buffer.from(value).toString('hex').toUpperCase() }]);
+    expect(disk(target, db => db.prepare('SELECT id FROM extra_copy').all())).toEqual([]);
+  });
+
+  it('按 OR 条件合并时只在筛选范围内匹配、判重和写入', async () => {
+    const target = fixture(), source = fixture(); source.id = '筛选合并来源';
+    disk(source, db => db.exec("CREATE TABLE feed(id INTEGER, note TEXT, zone TEXT); INSERT INTO feed VALUES (1,'更新','a'),(2,'插入','b'),(1,'重复键','其他'),(NULL,'空键','其他'),(9,'不改目标','其他')"));
+    disk(target, db => db.exec("INSERT INTO base VALUES (1,'原有'),(9,'保留')"));
+    const sourceFilter: SqliteTransferSourceFilter = { mode: 'or', filters: ['a', 'b'].map(value =>
+      ({ column: 'zone', operator: 'eq', value: { kind: 'text', value } })) };
+    const { app } = runtime(target, transport, [source]);
+    const plan = await appendPreview(app, target, source, [{ source: 'feed', name: 'base', sourceFilter, columns: [
+      { source: 'id', name: 'id' }, { source: 'note', name: 'note' },
+    ] }], 'merge');
+    expect(plan.warnings).toContain('feed → base · 匹配 1 行，更新 1 行，插入 1 行');
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', message: '已合并 1 张 SQLite 表，更新 1 行，插入 1 行' });
+    expect(disk(target, db => db.prepare('SELECT id,note FROM base ORDER BY id').all())).toEqual([
+      { id: 1, note: '更新' }, { id: 2, note: '插入' }, { id: 9, note: '保留' },
+    ]);
+  });
+
   it('批量合并按目标复合主键的排序规则匹配，保留目标原键与未映射字段', async () => {
     const target = fixture(), source = fixture(); source.id = '原生合并只读源'; source.sqlite.readOnly = true;
     disk(source, db => db.exec(`CREATE TABLE incoming(region TEXT, code TEXT, value TEXT);

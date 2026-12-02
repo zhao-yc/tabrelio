@@ -29,7 +29,7 @@ type SqliteQuerySummary = QueryBuilderSummary & { having?: SqliteFilterSet & { g
 interface SqliteJoinProjection { from: string; field(name: string): string }
 
 /** WHERE 和 HAVING 复用存储类型、NULL 与字面量语义；列或聚合表达式由调用方核对。 */
-function sqliteFilterCondition(input: SqliteFilterSet, field: (name: string) => string,
+export function sqliteFilterCondition(input: SqliteFilterSet, field: (name: string) => string,
   render: (parameter: SqliteReadParameter) => string, group?: FilterGroup): string {
   const operators = { eq: '=', ne: '<>', gt: '>', gte: '>=', lt: '<', lte: '<=' } as const;
   function compile(filter: SqliteTableFilter): string {

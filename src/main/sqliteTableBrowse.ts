@@ -6,7 +6,7 @@ import { sqliteCopySourceSchema, sqliteExportTextFunction, type SqliteColumn, ty
 import { sqliteWorkspaceValue } from './sqliteQuerySession';
 import type { SqliteQueryRecordPredicate } from './sqliteQueryRecord';
 import type { SqliteTableEditPage } from '../shared/sqliteTableEdit';
-import { buildSqliteReadPlan, buildSqliteRelationPredicate, quoteSqliteIdentifier } from '../shared/sqliteReadSql';
+import { buildSqliteReadPlan, buildSqliteRelationPredicate, quoteSqliteIdentifier, sqliteFilterCondition } from '../shared/sqliteReadSql';
 import { tableReadStatements } from '../shared/tableReadStatements';
 export { quoteSqliteIdentifier } from '../shared/sqliteReadSql';
 
@@ -49,6 +49,21 @@ function operand(value: NonNullable<SqliteTableFilter['value']>): SqliteValue {
 export function buildSqliteTableSelect(source: SqliteTablePageInput, columns: readonly SqliteTableColumn[], selected?: readonly string[], complete = false, project?: (qualifiedColumn: string) => string): { sql: string; parameters: SqliteValue[] } {
   const plan = buildSqliteReadPlan(source, columns, selected, complete, project);
   return { sql: plan.sql, parameters: plan.parameters.map(parameter => parameter.kind === 'storage-type' ? parameter.value : parameter.kind === 'count' ? { type: 'integer' as const, value: String(parameter.value) } : operand(parameter.value)) };
+}
+
+/** 传输复用浏览的类型筛选。绑定值留在主进程，列必须属于已核验的来源目录。 */
+export function buildSqliteTransferPredicate(filter: import('../shared/sqliteTableCreate').SqliteTransferSourceFilter, columns: readonly SqliteTableColumn[]) {
+  const names = new Set(columns.map(column => column.name)), parameters: SqliteValue[] = [];
+  const sql = sqliteFilterCondition(filter, name => {
+    if (!names.has(name)) throw Error('SQLite 来源筛选列已不存在，请刷新表结构');
+    return 's.' + quoteSqliteIdentifier(name);
+  }, parameter => {
+    if (parameter.kind === 'count') throw Error('SQLite 来源筛选不接受分页参数');
+    parameters.push(parameter.kind === 'operand' ? operand(parameter.value) : parameter.value);
+    return '?';
+  });
+  if (!sql) throw Error('SQLite 来源筛选没有启用的条件');
+  return { sql: '(' + sql + ')', parameters };
 }
 
 /** 编辑旧行校验复用同一固定谓词，不解析或截取已生成SQL。 */

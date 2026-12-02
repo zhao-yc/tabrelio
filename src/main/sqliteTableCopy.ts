@@ -1,15 +1,18 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
-import { sqliteCopySourceSchema } from '../engine/sqlite/protocol';
-import { sqliteTableCopyBatchStatements, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft } from '../shared/sqliteTableCreate';
+import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
+import { sqliteTableCopyBatchStatements, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft, type SqliteTransferSourceFilter } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read, rewriteSqliteCopyDefinition, sqliteSchemaExportLimits } from './sqliteSchemaExport';
-import { quoteSqliteIdentifier as quote, readSqliteTableCatalogue, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
+import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
-type SqliteCopyDraft = SqliteTableCopyDraft;
+type SqliteCopyDraft = SqliteTableCopyDraft & { sourceFilter?: SqliteTransferSourceFilter };
+type SourceScope = ReturnType<typeof buildSqliteTransferPredicate>;
 export type SqliteCopyInput = SqliteTableCopyDraft | SqliteTableCopyBatchDraft;
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const sourceSchema = (copy: SqliteCopyDraft) => copy.sourceConnectionId ? sqliteCopySourceSchema : 'main';
 const qualified = (name: string, schema = 'main') => schema + '.' + quote(name);
+const sourceFrom = (copy: SqliteCopyDraft, predicate?: SourceScope) => qualified(copy.source, sourceSchema(copy)) +
+  (predicate ? ' AS s WHERE ' + predicate.sql : '');
 
 /** 从当前事务的原生目录生成复制计划，普通列及可访问的隐式 rowid 始终在 SQLite 内传递。 */
 export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: SqliteCopyDraft, control: SqliteTableBrowseControl, bindings?: ReadonlyMap<string, string>) {
@@ -47,6 +50,8 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
     return rewriteSqliteCopyDefinition(sql, 'index', original, source, name, 'idx_copy_' + suffix);
   })];
   const sql = definitions.map(definition => definition.sql);
+  const predicate = copy.sourceFilter && buildSqliteTransferPredicate(copy.sourceFilter, catalogue.columns);
+  let sourceRows: string | undefined;
   if (mode === 'data') {
     const columns = catalogue.columns.filter(column => !column.generated).map(column => column.name);
     const primary = catalogue.xinfo.filter(column => typeof column[5] === 'object' && column[5]?.type === 'integer' && column[5].value !== '0');
@@ -58,11 +63,17 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
       columns.unshift(rowid);
     }
     const fields = columns.map(quote).join(', ');
-    sql.push(`INSERT OR ABORT INTO ${qualified(name)} (${fields}) SELECT ${fields} FROM ${qualified(source, schema)}`);
+    sql.push(`INSERT OR ABORT INTO ${qualified(name)} (${fields}) SELECT ${fields} FROM ${sourceFrom(copy, predicate)}`);
+    if (predicate) {
+      const [[count] = []] = await read(driver, 'SELECT CAST(count(*) AS TEXT) FROM ' + sourceFrom(copy, predicate), predicate.parameters, 1, control);
+      if (typeof count !== 'string' || !/^\d+$/.test(count)) throw Error('SQLite 筛选来源行数无法确认');
+      sourceRows = count;
+    }
   }
   return {
-    sql, storedSql: definitions.map(definition => definition.stored),
+    sql, storedSql: definitions.map(definition => definition.stored), predicate, sourceRows,
     sourceKey: createHash('sha256').update(JSON.stringify([catalogue.schemaKey, detail[1], info[0][1], indexes,
+      sourceRows,
       ...(copy.sourceConnectionId ? await read(driver, `PRAGMA ${schema}.schema_version`, [], 1, control) : [])])).digest('hex'),
   };
 }
@@ -75,9 +86,11 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
   const sql: string[] = batch && data ? ['PRAGMA defer_foreign_keys = ON'] : [];
   const storedSql: ({ type: 'table' | 'index'; name: string; sql: string; table?: string })[] = [];
   const inserts: string[] = [], fingerprints: string[] = [];
+  const scopes: { predicate?: SourceScope; sourceRows?: string }[] = [];
   for (const draft of drafts) {
     const plan = await prepareSqliteTableCopy(driver, draft, control, bindings);
     if (data) inserts.push(plan.sql.at(-1)!);
+    scopes.push({ predicate: plan.predicate, sourceRows: plan.sourceRows });
     sql.push(...plan.sql.slice(0, plan.storedSql.length));
     storedSql.push(...plan.storedSql.map(item => batch ? { ...item, table: draft.name } : item));
     fingerprints.push(plan.sourceKey);
@@ -86,14 +99,16 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
   sql.push(...inserts);
   if (batch && (sql.length > sqliteTableCopyBatchStatements || Buffer.byteLength(JSON.stringify(storedSql)) > sqliteSchemaExportLimits.definitionBytes))
     throw Error('SQLite 批量复制定义超过预览预算');
-  return { compiled: { sql, storedSql }, sourceKey: JSON.stringify(fingerprints),
-    tables: drafts.map((draft, index) => ({ draft, insertAt: data ? firstInsert + index : undefined })) };
+  const parameters: Record<number, SqliteValue[]> = {};
+  scopes.forEach(({ predicate }, index) => { if (predicate?.parameters.length) parameters[firstInsert + index] = predicate.parameters; });
+  return { compiled: { sql, storedSql, parameters }, sourceKey: JSON.stringify(fingerprints),
+    tables: drafts.map((draft, index) => ({ draft, insertAt: data ? firstInsert + index : undefined, ...scopes[index] })) };
 }
 
 /** 复核两端行数以及本批原生写入回执，避免约束策略或异常表定义留下部分副本。 */
-export async function verifySqliteTableCopy(driver: SqliteDriverSession, copy: SqliteCopyDraft, copiedRows: string | undefined, control: SqliteTableBrowseControl): Promise<void> {
-  const select = (table: string, schema?: string) => '(SELECT CAST(count(*) AS TEXT) FROM ' + qualified(table, schema) + ')';
-  const rows = await read(driver, 'SELECT ' + select(copy.name) + (copy.mode === 'data' ? ', ' + select(copy.source, sourceSchema(copy)) : ''), [], 1, control);
+export async function verifySqliteTableCopy(driver: SqliteDriverSession, copy: SqliteCopyDraft, copiedRows: string | undefined, control: SqliteTableBrowseControl, predicate?: SourceScope): Promise<void> {
+  const select = (from: string) => '(SELECT CAST(count(*) AS TEXT) FROM ' + from + ')';
+  const rows = await read(driver, 'SELECT ' + select(qualified(copy.name)) + (copy.mode === 'data' ? ', ' + select(sourceFrom(copy, predicate)) : ''), predicate?.parameters ?? [], 1, control);
   if (rows.length !== 1 || (copy.mode === 'data' ? copiedRows === undefined || rows[0][0] !== copiedRows || rows[0][1] !== copiedRows : rows[0][0] !== '0'))
     throw Error('SQLite实际副本行数与本次复制回执不同，未提交');
 }

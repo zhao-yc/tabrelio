@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sqliteTablePageSchema, type SqliteTablePageInput } from './sqliteTableBrowse';
 
 /** 可视化新建只生成有界DDL；不接收表达式、查询正文、文件路径或任意SQLite选项。 */
 export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys: 32, parts: 32, nameCharacters: 255, typeCharacters: 128, valueBytes: 64 * 1024, designBytes: 2 * 1024 * 1024, inputBytes: 2 * 1024 * 1024, statements: 34, previews: 64, previewBytes: 64 * 1024 * 1024, previewLifetimeMs: 5 * 60 * 1000 } as const;
@@ -101,13 +102,20 @@ export type SqliteTableCreateTarget = z.infer<typeof target>;
 const previewScope = { connectionId: id, database: z.literal('main'), taskId: id };
 export const sqliteTableCopyDraftSchema = z.object({ source: objectName, name: objectName, mode: z.enum(['structure', 'data']), sourceConnectionId: id.optional() }).strict()
   .refine(value => value.sourceConnectionId !== undefined || fold(value.source) !== fold(value.name), 'SQLite来源和副本名称必须不同');
-const copyPair = z.object({ source: objectName, name: objectName }).strict();
+// 沿用表浏览的原类型、筛选值和参数预算。显式条件必须实际启用，避免意外传输整表。
+export type SqliteTransferSourceFilter = Pick<SqliteTablePageInput, 'mode' | 'filters'>;
+const sourceFilter: z.ZodType<SqliteTransferSourceFilter> = z.object({ mode: sqliteTablePageSchema.shape.mode, filters: sqliteTablePageSchema.shape.filters.min(1) }).strict()
+  .refine(value => value.filters.some(filter => filter.enabled !== false) && sqliteTablePageSchema.safeParse({
+    ...value, connectionId: 'transfer', taskId: 'transfer', database: 'main', table: 'transfer', sort: [], limit: 1, offset: 0,
+  }).success, '来源筛选必须包含启用的条件，并符合 SQLite 筛选预算');
+const copyPair = z.object({ source: objectName, name: objectName, sourceFilter: sourceFilter.optional() }).strict();
 const uniquePairs = (pairs: readonly { source: string; name: string }[]) =>
   (['source', 'name'] as const).every(key => new Set(pairs.map(pair => fold(pair[key]))).size === pairs.length);
 export const sqliteTableCopyBatchDraftSchema = z.object({
   sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode,
   tables: z.array(copyPair).min(2).max(sqliteTableCopyBatchLimit),
-}).strict().refine(value => uniquePairs(value.tables), '批量复制的来源与目标表名分别不能重复');
+}).strict().refine(value => uniquePairs(value.tables), '批量复制的来源与目标表名分别不能重复')
+  .refine(value => value.mode === 'data' || value.tables.every(table => !table.sourceFilter), '仅结构传输不能指定来源筛选');
 const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).min(1).max(sqliteTableExistingTransferLimits.columns)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, '目标字段不能重复');
 export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: z.enum(['append', 'merge']),

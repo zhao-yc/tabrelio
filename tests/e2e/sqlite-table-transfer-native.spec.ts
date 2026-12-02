@@ -4,11 +4,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
+import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
 
-test('从数据库工具跨文件批量复制、追加和合并 SQLite 表', async ({}, info) => {
+test('从数据库工具筛选来源记录并跨文件批量复制、追加和合并 SQLite 表', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '批量传输来源.sqlite');
@@ -18,7 +19,7 @@ test('从数据库工具跨文件批量复制、追加和合并 SQLite 表', asy
     source.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY);
       CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent(id), value BLOB);
       CREATE VIEW child_view AS SELECT * FROM child;
-      INSERT INTO parent VALUES(7); INSERT INTO child VALUES(9223372036854775807,7,X'00FF');`);
+      INSERT INTO parent VALUES(7),(12); INSERT INTO child VALUES(9223372036854775807,7,X'00FF'),(12,12,X'12');`);
   } finally { source.close(); }
   new DatabaseSync(targetPath).close();
   const sourceBytes = readFileSync(sourcePath);
@@ -61,10 +62,20 @@ test('从数据库工具跨文件批量复制、追加和合并 SQLite 表', asy
     await expect(list.locator('option')).toHaveText(['child', 'parent']);
     await list.selectOption(['child', 'parent']);
     await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    for (const [table, value] of [['child', '9223372036854775807'], ['parent', '7']]) {
+      await dialog.getByText(text.sourceFilter(table), { exact: true }).click();
+      const editor = dialog.getByRole('group', { name: text.sourceFilter(table), exact: true });
+      await editor.getByRole('button', { name: filters.addFilter, exact: true }).click();
+      await editor.getByLabel(filters.filterColumn(1), { exact: true }).selectOption('id');
+      await editor.getByLabel(filters.filterKind(1), { exact: true }).selectOption('integer');
+      await editor.getByLabel(filters.filterValue(1), { exact: true }).fill(value);
+    }
     await dialog.getByLabel(text.name('child'), { exact: true }).fill('child_copy');
     await dialog.getByLabel(text.name('parent'), { exact: true }).fill('parent_copy');
     await dialog.getByRole('button', { name: text.preview, exact: true }).click();
     await expect(dialog.locator('pre')).toContainText('REFERENCES "parent_copy"');
+    await expect(dialog.getByText('child → child_copy · 筛选后 1 行', { exact: true })).toBeVisible();
+    await expect(dialog.locator('pre')).not.toContainText('9223372036854775807');
     expect(inspect().names).toEqual([]);
     const apply = dialog.getByRole('button', { name: text.apply, exact: true });
     await expect(apply).toBeDisabled();

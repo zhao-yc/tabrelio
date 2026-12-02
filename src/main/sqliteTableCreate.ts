@@ -14,7 +14,7 @@ export interface SqliteTableCreateControl extends SqliteTableBrowseControl { beg
 type CopyGroup = Awaited<ReturnType<typeof prepareSqliteCopyGroup>>;
 type ExistingGroup = Awaited<ReturnType<typeof prepareSqliteExistingTransfer>>;
 type ExistingWrites = Pick<ExistingGroup, 'tables' | 'writes' | 'keyChecks'> & { mode: SqliteTableExistingTransferDraft['mode'] };
-type Compiled = CopyGroup['compiled'];
+type Compiled = Omit<CopyGroup['compiled'], 'parameters'> & { parameters?: Record<number, SqliteValue[]> };
 type TransferDraft = SqliteCopyInput | SqliteTableExistingTransferDraft;
 const writesExisting = (input: TransferDraft): input is SqliteTableExistingTransferDraft => input.mode === 'append' || input.mode === 'merge';
 export interface SqliteCreateSnapshot {
@@ -109,7 +109,15 @@ export class SqliteTableCreates {
       ...existing.tables.map(table => `${table.source} → ${table.target} · ` + (existing.mode === 'merge' ?
         `匹配 ${table.matched} 行，更新 ${table.updated} 行，插入 ${table.inserted} 行` : `${table.rows} 行`))] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。触发器需单独配置。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称，触发器需单独配置。' : '外键保留原引用，自引用改为副本。显式索引生成新名称，触发器需单独配置。'] : [];
-    if (value.copy?.draft.mode === 'data') warnings.push('确认时读取完整来源。生成列重新计算，AUTOINCREMENT 按副本现有行重新建立高水位。');
+    const draft = value.copy?.draft;
+    const filtered = draft && 'tables' in draft && draft.tables.some(table => table.sourceFilter);
+    if (filtered) warnings.push('来源筛选条件使用类型绑定。确认后读取本次事务的筛选结果，所选行数变化时需要重新预览。');
+    if (draft?.mode === 'data') {
+      if (!filtered) warnings.push('确认时读取完整来源。');
+      warnings.push('生成列重新计算，AUTOINCREMENT 按副本现有行重新建立高水位。');
+      for (const table of value.copy?.tables ?? []) if (table.sourceRows !== undefined)
+        warnings.push(`${table.draft.source} → ${table.draft.name} · 筛选后 ${table.sourceRows} 行`);
+    }
     if (value.profile.sqlite.readOnly) warnings.push('当前 SQLite 连接为只读，仅可预览');
     return { previewId: value.id, target: { ...value.target }, expiresAt: new Date(value.expires).toISOString(), confirmation: value.confirmation, sql: [...value.compiled.sql], warnings, ...(batch ? { tables: names } : {}) };
   }
@@ -150,7 +158,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       const current = writesExisting(copy.draft) ? await prepareSqliteExistingTransfer(driver, copy.draft, control) : await prepareSqliteCopyGroup(driver, copy.draft, control);
       if (current.sourceKey !== copy.sourceKey) {
         if (existing) throw new SqliteExistingTransferMismatch('来源记录数、匹配数量、字段映射或两端定义已变化');
-        throw Error('SQLite复制来源定义已变化');
+        throw Error('SQLite复制来源定义或筛选行数已变化');
       }
     }
     await assertNamesAvailable(driver, claim.compiled, control); record('writing');
@@ -159,7 +167,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       try {
         const write = existing?.writes[index];
         const checked = write ? await runSqliteVerifiedTransfer(driver, write, control) : undefined;
-        const result = checked?.result ?? await driver.execute(sql, { parameters: [] });
+        const result = checked?.result ?? await driver.execute(sql, { parameters: claim.compiled.parameters?.[index] ?? [] });
         if (result.statements.length !== 1 || result.statements[0].truncated) throw Error('SQLite建表缺少完整原生事实');
         completedStatements++;
         if (write || copy?.tables.some(table => table.insertAt === index)) changes.set(index, result.statements[0].changes);
@@ -186,8 +194,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       const rows = await read(driver, 'SELECT type,name,tbl_name,' + value + ' FROM main.sqlite_schema WHERE name=? COLLATE BINARY AND type=? LIMIT 2', [expected.name, expected.type], 2, control);
       if (rows.length !== 1 || rows[0][0] !== expected.type || rows[0][1] !== expected.name || rows[0][2] !== (expected.table ?? claim.target.table) || rows[0][3] !== expected.sql) throw Error('SQLite真实storedSql与原预览定义不一致');
     }
-    for (const { draft, insertAt } of copy?.tables ?? [])
-      await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control);
+    for (const { draft, insertAt, predicate } of copy?.tables ?? [])
+      await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, predicate);
     if (changes.size) copiedRows = [...changes.values()].reduce((total, rows) => total + BigInt(rows), 0n).toString();
     verified = true; await assertFile(claim, control); if (attachment) await assertFile(attachment, control);
     record('commit-pending'); control.check(); control.beginCommit(); commitSent = true;
