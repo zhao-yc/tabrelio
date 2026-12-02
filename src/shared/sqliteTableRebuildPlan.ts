@@ -20,7 +20,7 @@ export interface SqliteTableRebuildDefinition {
 interface Token { kind: 'word' | 'quoted' | 'string' | 'number' | 'symbol'; value: string; start: number; end: number; }
 interface Span { start: number; end: number; }
 interface DefinitionSegment extends Span { column?: string; parts: Token[]; }
-interface ColumnDefinition { name: string; type?: Span; insertion: number; end: number; defaults: Span[]; hidden: number; collation?: string; notNull: boolean; notNulls: Span[]; references: (Span & { parts: Token[] })[]; primaryKeys: (Span & { parts: Token[] })[]; uniques: (Span & { parts: Token[] })[]; checks: (Span & { parts: Token[] })[]; names: { name: string; start: number }[]; }
+interface ColumnDefinition { name: string; type?: Span; insertion: number; end: number; defaults: Span[]; hidden: number; collation?: string; simpleConstraints: boolean; notNull: boolean; notNulls: Span[]; references: (Span & { parts: Token[] })[]; primaryKeys: (Span & { parts: Token[] })[]; uniques: (Span & { parts: Token[] })[]; checks: (Span & { parts: Token[] })[]; names: { name: string; start: number }[]; }
 const limits = sqliteTableRebuildPlanLimits, encoder = new TextEncoder();
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const word = (token: Token | undefined, value: string) => token?.kind === 'word' && fold(token.value) === value.toLowerCase();
@@ -117,7 +117,7 @@ function columnDefinition(parts: Token[]): ColumnDefinition {
     if (symbol(parts[index], '(')) index = groupEnd(parts, index);
     else { if (parts[index].kind === 'symbol' || parts[index].kind === 'number') throw invalid(); index++; }
   }
-  const result: ColumnDefinition = { name, type: index > 1 ? { start: parts[1].start, end: parts[index - 1].end } : undefined, insertion: parts[0].end, end: parts.at(-1)!.end, defaults: [], hidden: 0, notNull: false, notNulls: [], references: [], primaryKeys: [], uniques: [], checks: [], names: [] };
+  const result: ColumnDefinition = { name, type: index > 1 ? { start: parts[1].start, end: parts[index - 1].end } : undefined, insertion: parts[0].end, end: parts.at(-1)!.end, defaults: [], hidden: 0, simpleConstraints: true, notNull: false, notNulls: [], references: [], primaryKeys: [], uniques: [], checks: [], names: [] };
   while (index < parts.length) {
     const start = index;
     while (word(parts[index], 'CONSTRAINT')) { const marker = parts[index].start; if (identifier(parts[++index]) === undefined) throw invalid(); result.names.push({ name: identifier(parts[index])!, start: marker }); index++; }
@@ -127,7 +127,9 @@ function columnDefinition(parts: Token[]): ColumnDefinition {
     if (word(token, 'DEFAULT')) { index = defaultEnd(parts, index); result.defaults.push({ start: parts[start].start, end: parts[index - 1].end }); }
     else if (word(token, 'CHECK')) { index = groupEnd(parts, index); result.checks.push({ start: parts[start].start, end: parts[index - 1].end, parts: parts.slice(start, index) }); }
     else if (word(token, 'COLLATE')) {
-      const collation = identifier(parts[index++]); if (collation === undefined) throw invalid(); result.collation = collation;
+      const collation = identifier(parts[index++]); if (collation === undefined) throw invalid();
+      if (result.collation !== undefined) result.simpleConstraints = false;
+      result.collation = collation;
     }
     else if (word(token, 'REFERENCES')) { index = foreignEnd(parts, index); result.references.push({ start: parts[start].start, end: parts[index - 1].end, parts: parts.slice(start, index) }); }
     else if (word(token, 'PRIMARY')) {
@@ -135,8 +137,11 @@ function columnDefinition(parts: Token[]): ColumnDefinition {
       if (word(parts[index], 'ASC') || word(parts[index], 'DESC')) index++;
       index = conflictEnd(parts, index); if (word(parts[index], 'AUTOINCREMENT')) index++;
       result.primaryKeys.push({ start: parts[start].start, end: parts[index - 1].end, parts: parts.slice(start, index) });
-    } else if (word(token, 'NOT')) { if (!word(parts[index++], 'NULL')) throw invalid(); result.notNull = true; index = conflictEnd(parts, index); result.notNulls.push({ start: parts[start].start, end: parts[index - 1].end }); }
-    else if (word(token, 'NULL')) index = conflictEnd(parts, index);
+    } else if (word(token, 'NOT')) {
+      if (!word(parts[index++], 'NULL')) throw invalid(); result.notNull = true;
+      if (word(parts[index], 'ON')) result.simpleConstraints = false;
+      index = conflictEnd(parts, index); result.notNulls.push({ start: parts[start].start, end: parts[index - 1].end });
+    } else if (word(token, 'NULL')) { if (word(parts[index], 'ON')) result.simpleConstraints = false; index = conflictEnd(parts, index); }
     else if (word(token, 'UNIQUE')) { index = conflictEnd(parts, index); result.uniques.push({ start: parts[start].start, end: parts[index - 1].end, parts: parts.slice(start, index) }); }
     else if (word(token, 'GENERATED') || word(token, 'AS')) {
       if (result.hidden !== 0) throw invalid();
@@ -196,6 +201,44 @@ export function normalizeSqliteTableRebuildDefinitionName(input: Pick<SqliteTabl
 }
 
 type ForeignKeyInput = Pick<SqliteTableRebuildDefinitionInput, 'table' | 'tableSql' | 'columns'>;
+
+/** 按原生列顺序取定义片段。含命名、检查、引用或冲突策略的定义不能降级为普通ADD。 */
+export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput) {
+  const parsed = definition({ ...input, candidateName: '', changes: [] });
+  const segments = parsed.segments.filter(segment => segment.column !== undefined);
+  const constrained = new Set(parsed.segments.filter(segment => segment.column === undefined).flatMap(segment =>
+    segment.parts.flatMap(token => { const name = identifier(token); return name === undefined ? [] : [fold(name)]; })));
+  return parsed.columns.map((column, index) => ({ name: column.name,
+    sql: input.tableSql.slice(segments[index].parts[0].start, segments[index].parts.at(-1)!.end), collation: (column.collation ?? 'BINARY').toUpperCase(),
+    simple: column.simpleConstraints && column.hidden === 0 && column.notNulls.length <= 1 && column.defaults.length <= 1 &&
+      !column.names.length && !column.primaryKeys.length && !column.uniques.length && !column.checks.length && !column.references.length &&
+      !constrained.has(fold(column.name)),
+  }));
+}
+
+/** 只读取常量的原生词法，数值保持十进制文本，防止整数默认值经过JS浮点舍入。 */
+export function inspectSqliteColumnLiteral(sql: string | null): SqliteTableCreateDefault | undefined {
+  if (sql === null) return { kind: 'none' };
+  let parts = tokenize(sql);
+  while (symbol(parts[0], '(') && groupEnd(parts, 0) === parts.length) parts = parts.slice(1, -1);
+  if (parts.length === 1) {
+    if (word(parts[0], 'NULL')) return { kind: 'null' };
+    if (parts[0].kind === 'string') return { kind: 'text', value: parts[0].value };
+  }
+  if (parts.length === 2 && word(parts[0], 'X') && parts[1].kind === 'string' && parts[0].end === parts[1].start && /^[0-9a-f]*$/i.test(parts[1].value))
+    return { kind: 'blob', value: parts[1].value.toUpperCase() };
+  const number = parts.at(-1);
+  if (number?.kind !== 'number' || !(parts.length === 1 || parts.length === 2 && (symbol(parts[0], '+') || symbol(parts[0], '-')))) return;
+  const sign = parts.length === 2 ? parts[0].value : '', digits = number.value.replaceAll('_', '');
+  if (digits.length > 128) return;
+  if (/^0x/i.test(digits)) {
+    // SQLite的十六进制字面量先读取为有符号64位，再应用一元符号。
+    const integer = BigInt.asIntN(64, BigInt(digits));
+    return { kind: 'integer', value: (sign === '-' ? -integer : integer).toString() };
+  }
+  if (/[.eE]/.test(digits)) return { kind: 'real', value: sign + digits };
+  return { kind: 'integer', value: BigInt(sign + digits).toString() };
+}
 /** 只解析原生目录返回的单个 CREATE，按实际默认排序规则判断外键索引；未声明时是 BINARY。 */
 export function inspectSqliteTableColumnCollations(input: ForeignKeyInput): ReadonlyMap<string, string> {
   const source = definition({ ...input, candidateName: '', changes: [] });

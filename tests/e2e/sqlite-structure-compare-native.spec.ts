@@ -8,24 +8,27 @@ import { sqliteStructureCompareZh as text } from '../../src/renderer/locales/sql
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
 
-test('SQLite 对照原表和触发器，原子同步所选的普通、表达式和部分索引', async ({}, info) => {
+test('SQLite 对照原表和触发器，原子同步所选索引和字段', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '结构来源.sqlite');
   const targetPath = join(realpathSync(dataDir), '结构目标.sqlite');
   const source = new DatabaseSync(sourcePath);
   try {
-    source.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, note TEXT COLLATE NOCASE);
+    source.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, note TEXT COLLATE NOCASE,
+      exact INTEGER DEFAULT 9223372036854775807, raw BLOB DEFAULT x'00ff',
+      display TEXT COLLATE RTRIM DEFAULT 'O''Reilly', required TEXT NOT NULL,
+      guarded TEXT CHECK(length(guarded) < 10), unique_text TEXT, UNIQUE(unique_text));
       CREATE INDEX idx_note ON original(note DESC);
       CREATE UNIQUE INDEX idx_partial ON original(trim(note) COLLATE NOCASE) WHERE note <> '';
       CREATE TRIGGER original_trigger AFTER INSERT ON original BEGIN SELECT NEW.id; END;`);
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
-    target.exec(`CREATE TABLE clone(id INTEGER PRIMARY KEY, note TEXT);
+    target.exec(`CREATE TABLE clone(id INTEGER PRIMARY KEY, note TEXT, required TEXT);
       CREATE INDEX idx_note ON clone(note);
       CREATE INDEX idx_old ON clone(id);
-      INSERT INTO clone VALUES(37,' sample '),(38,'sample');`);
+      INSERT INTO clone(id,note) VALUES(37,' sample '),(38,'sample');`);
   } finally { target.close(); }
   const sourceBytes = readFileSync(sourcePath);
   function inspect() {
@@ -101,6 +104,45 @@ test('SQLite 对照原表和触发器，原子同步所选的普通、表达式�
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     await compare.click();
     await expect(dialog.getByText(text.indexesSame, { exact: true })).toBeVisible();
+
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('columns');
+    const previewFields = dialog.getByRole('button', { name: text.previewColumns, exact: true });
+    const syncFields = dialog.getByRole('button', { name: text.applyColumns, exact: true });
+    const field = (name: string) => dialog.getByRole('checkbox', { name: text.selectColumn(name), exact: true });
+    async function submitFields() {
+      const diskBefore = inspect();
+      await compare.click();
+      await expect(field('guarded')).toBeDisabled();
+      await expect(field('unique_text')).toBeDisabled();
+      for (const name of ['exact', 'raw', 'display', 'required']) await field(name).check();
+      await previewFields.click();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText('DEFAULT 9223372036854775807');
+      await expect(sql).toContainText("COLLATE RTRIM DEFAULT 'O''Reilly'");
+      await expect(sql).toContainText('ALTER COLUMN "required" SET NOT NULL');
+      expect(inspect()).toEqual(diskBefore);
+      await expect(syncFields).toBeDisabled();
+      await dialog.getByLabel(text.confirmation, { exact: true }).fill('main.clone');
+      await syncFields.click();
+    }
+    await submitFields();
+    await expect(dialog.getByText('SQLite原生字段约束拒绝本批修改，原整批事务已确认回滚。', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual(after);
+    const fill = new DatabaseSync(targetPath);
+    try { fill.exec("UPDATE clone SET required='source' WHERE id=37"); } finally { fill.close(); }
+    await submitFields();
+    await expect(dialog.getByText('SQLite字段事务已确认提交。', { exact: true })).toBeVisible();
+    const final = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(final.prepare('SELECT id,note,required,CAST(exact AS TEXT) AS exact,hex(raw) AS raw,display FROM clone').all()).toEqual([
+        { id: 37, note: ' sample ', required: 'source', exact: '9223372036854775807', raw: '00FF', display: "O'Reilly" },
+      ]);
+      expect(final.prepare("SELECT \"notnull\" AS required FROM pragma_table_xinfo('clone') WHERE name='required'").get()?.required).toBe(1);
+    } finally { final.close(); }
+    await compare.click();
+    await expect(field('guarded')).toBeDisabled();
+    for (const name of ['exact', 'raw', 'display', 'required']) await expect(field(name)).toHaveCount(0);
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

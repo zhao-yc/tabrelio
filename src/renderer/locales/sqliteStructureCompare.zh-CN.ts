@@ -6,9 +6,12 @@ export const sqliteStructureCompareZh = {
   tableSame: '建表定义文本相同', tableChanged: '建表定义文本有差异',
   trigger: '触发器', triggersSame: '触发器定义相同', triggersChanged: '触发器定义有差异',
   indexes: '显式索引', indexesSame: '显式索引定义相同', select: (name: string) => '同步索引 ' + name,
+  scope: '比较内容', columns: '字段', columnsSame: '字段定义相同', selectColumn: (name: string) => '同步字段 ' + name,
+  nullability: '同步可空性', columnSnapshot: '新增字段追加到末尾。收紧可空性时会核对目标存量记录。',
+  previewColumns: '预览所选字段', applyColumns: '确认同步字段',
   create: '新增', replace: '重建', drop: '删除', unavailable: '需手动核对',
   sourceSnapshot: '按本次读取的来源定义生成。表达式和部分索引的条件按目标表计算。',
   preview: '预览所选索引', apply: '确认同步索引', confirmation: '输入目标库和表名',
   pending: '正在处理 SQLite 结构比较', stop: '停止任务', stopping: '正在等待取消结果', close: '关闭',
-  unknown: '索引提交结果待确认，请核对目标表。',
+  unknown: '结构同步结果待确认，请核对目标表。',
 };

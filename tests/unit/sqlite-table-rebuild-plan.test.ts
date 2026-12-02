@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { compileSqliteTableRebuildDefinition as compile, sqliteTableRebuildPlanLimits as limits, type SqliteRebuildColumnChange, type SqliteTableRebuildDefinitionInput } from '../../src/shared/sqliteTableRebuildPlan';
+import { compileSqliteTableRebuildDefinition as compile, inspectSqliteColumnLiteral, inspectSqliteTableColumnDefinitions,
+  sqliteTableRebuildPlanLimits as limits, type SqliteRebuildColumnChange, type SqliteTableRebuildDefinitionInput } from '../../src/shared/sqliteTableRebuildPlan';
 
 const candidate = '__dbark_rebuild_0123456789abcdef0123456789abcdef';
 const q = (name: string) => '"' + name.replaceAll('"', '""') + '"';
@@ -23,6 +24,31 @@ function create(db: DatabaseSync, input: SqliteTableRebuildDefinitionInput, chan
 }
 
 describe('SQLite重建声明跨度编译与真实native候选CREATE', () => {
+  it('同步字段只提供简单声明，保留原生常量的类型和64位值', () => {
+    fixture(`CREATE TABLE target (
+      exact INTEGER DEFAULT 0xffffffffffffffff,
+      text_value TEXT COLLATE RTRIM DEFAULT ('O''Reilly'),
+      named TEXT CONSTRAINT named_not_null NOT NULL DEFAULT 'x',
+      replaced TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 'y',
+      dynamic INTEGER DEFAULT (abs(-4)),
+      independent TEXT,
+      table_unique TEXT,
+      UNIQUE(table_unique)
+    )`, (db, input) => {
+      const columns = inspectSqliteTableColumnDefinitions(input);
+      expect(columns.map(column => [column.name, column.simple])).toEqual([
+        ['exact', true], ['text_value', true], ['named', false], ['replaced', false],
+        ['dynamic', true], ['independent', true], ['table_unique', false],
+      ]);
+      expect(columns[1].collation).toBe('RTRIM');
+      const defaults = xinfo(db, input.table).map(column => inspectSqliteColumnLiteral(column.dflt_value as string | null));
+      expect(defaults.slice(0, 2)).toEqual([{ kind: 'integer', value: '-1' }, { kind: 'text', value: "O'Reilly" }]);
+      expect(defaults[4]).toBeUndefined();
+      db.exec('INSERT INTO target DEFAULT VALUES');
+      expect(db.prepare('SELECT CAST(exact AS TEXT) AS exact FROM target').get()?.exact).toBe('-1');
+    });
+  });
+
   it('只改目标类型/default，原CHECK、生成列、命名约束、外键动作和其它定义保留', () => {
     fixture(`CREATE TABLE target (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

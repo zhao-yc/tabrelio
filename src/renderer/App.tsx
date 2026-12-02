@@ -1553,7 +1553,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {sqliteDataCompare && <SqliteDataCompareDialog connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
     {sqliteStructureCompare && <SqliteStructureCompareDialog
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
-      versions={state.connectionVersions} onApplied={refreshSqliteIndexesTarget} onClose={() => setSqliteStructureCompare(false)}/>}
+      versions={state.connectionVersions} onApplied={(target, version, confirmed, scope) =>
+        (scope === 'columns' ? refreshSqliteColumnsTarget : refreshSqliteIndexesTarget)(target, version, confirmed)} onClose={() => setSqliteStructureCompare(false)}/>}
     {sqliteTableTransfer && <SqliteTableTransferDialog
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
