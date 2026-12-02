@@ -18,6 +18,7 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
     source.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, note TEXT COLLATE NOCASE,
       exact INTEGER DEFAULT 9223372036854775807, raw BLOB DEFAULT x'00ff',
       display TEXT COLLATE RTRIM DEFAULT 'O''Reilly', required TEXT NOT NULL,
+      measured REAL DEFAULT 0.5, created_at TEXT DEFAULT CURRENT_TIMESTAMP, retired INTEGER,
       guarded TEXT CHECK(length(guarded) < 10), unique_text TEXT, UNIQUE(unique_text));
       CREATE INDEX idx_note ON original(note DESC);
       CREATE UNIQUE INDEX idx_partial ON original(trim(note) COLLATE NOCASE) WHERE note <> '';
@@ -25,7 +26,8 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
-    target.exec(`CREATE TABLE clone(id INTEGER PRIMARY KEY, note TEXT, required TEXT);
+    target.exec(`CREATE TABLE clone(id INTEGER PRIMARY KEY, note TEXT, required TEXT,
+      measured TEXT DEFAULT '0.1', created_at TEXT DEFAULT 'old', retired INTEGER DEFAULT 3);
       CREATE INDEX idx_note ON clone(note);
       CREATE INDEX idx_old ON clone(id);
       INSERT INTO clone(id,note) VALUES(37,' sample '),(38,'sample');`);
@@ -34,11 +36,13 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
   function inspect() {
     const db = new DatabaseSync(targetPath, { readOnly: true });
     try {
+      const rows = db.prepare('SELECT * FROM clone');
+      rows.setReadBigInts(true);
       return {
         schema: db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").all(),
         note: db.prepare(`SELECT name, "desc" AS descending, coll FROM pragma_index_xinfo('idx_note') WHERE "key"=1`).all(),
         partial: db.prepare(`SELECT cid,coll FROM pragma_index_xinfo('idx_partial') WHERE "key"=1`).all(),
-        rows: db.prepare('SELECT * FROM clone').all(),
+        rows: rows.all(),
       };
     } finally { db.close(); }
   }
@@ -115,6 +119,10 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
       await expect(field('guarded')).toBeDisabled();
       await expect(field('unique_text')).toBeDisabled();
       for (const name of ['exact', 'raw', 'display', 'required']) await field(name).check();
+      await field('measured').check();
+      await expect(dialog.getByText(text.mixedColumns, { exact: true })).toBeVisible();
+      await expect(previewFields).toBeDisabled();
+      await field('measured').uncheck();
       await previewFields.click();
       const sql = dialog.locator('.pg-create-sql');
       await expect(sql).toContainText('DEFAULT 9223372036854775807');
@@ -142,6 +150,48 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
     await compare.click();
     await expect(field('guarded')).toBeDisabled();
     for (const name of ['exact', 'raw', 'display', 'required']) await expect(field(name)).toHaveCount(0);
+
+    await field('measured').check();
+    const drift = new DatabaseSync(targetPath);
+    try { drift.exec('CREATE INDEX external_index ON clone(created_at)'); } finally { drift.close(); }
+    await previewFields.click();
+    await expect(dialog.getByRole('alert')).toHaveText(text.targetChanged);
+    await expect(syncFields).toBeDisabled();
+
+    async function submitRebuild() {
+      const diskBefore = inspect();
+      await compare.click();
+      for (const name of ['measured', 'created_at', 'retired']) await field(name).check();
+      await previewFields.click();
+      await expect(dialog.getByText(text.rebuildSnapshot, { exact: true })).toBeVisible();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText('CURRENT_TIMESTAMP');
+      await expect(sql).toContainText('DEFAULT 0.5');
+      expect(inspect()).toEqual(diskBefore);
+      await expect(syncFields).toBeDisabled();
+      await dialog.getByLabel(text.confirmation, { exact: true }).fill('main.clone');
+      await syncFields.click();
+    }
+    const beforeRebuild = inspect();
+    await submitRebuild();
+    await expect(dialog.getByText('SQLite重建事务已确认整批回滚，草稿保留，未自动重试。', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual(beforeRebuild);
+    const prepareExactRow = new DatabaseSync(targetPath);
+    try { prepareExactRow.exec("UPDATE clone SET measured='0.5' WHERE id=37"); } finally { prepareExactRow.close(); }
+    await submitRebuild();
+    await expect(dialog.getByText('SQLite重建事务已确认提交。', { exact: true })).toBeVisible();
+    const verifyRebuild = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const definitions = verifyRebuild.prepare("SELECT name,type,dflt_value FROM pragma_table_xinfo('clone') WHERE name IN ('measured','created_at','retired') ORDER BY name").all();
+      expect(definitions).toEqual([{ name: 'created_at', type: 'TEXT', dflt_value: 'CURRENT_TIMESTAMP' },
+        { name: 'measured', type: 'REAL', dflt_value: '0.5' }, { name: 'retired', type: 'INTEGER', dflt_value: null }]);
+      expect(verifyRebuild.prepare('SELECT id,measured,typeof(measured) AS storage,created_at,retired FROM clone').get()).toEqual(
+        { id: 37, measured: 0.5, storage: 'real', created_at: 'old', retired: 3 });
+    } finally { verifyRebuild.close(); }
+    expect(inspect().schema.filter(row => row.type === 'index')).toEqual(beforeRebuild.schema.filter(row => row.type === 'index'));
+    await compare.click();
+    await expect(field('guarded')).toBeDisabled();
+    for (const name of ['measured', 'created_at', 'retired']) await expect(field(name)).toHaveCount(0);
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
     expect(pageErrors).toEqual([]);

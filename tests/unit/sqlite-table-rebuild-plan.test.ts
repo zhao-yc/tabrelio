@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { compileSqliteTableRebuildDefinition as compile, inspectSqliteColumnLiteral, inspectSqliteTableColumnDefinitions,
+import { compileSqliteTableRebuildDefinition as compile, inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions,
   sqliteTableRebuildPlanLimits as limits, type SqliteRebuildColumnChange, type SqliteTableRebuildDefinitionInput } from '../../src/shared/sqliteTableRebuildPlan';
 
 const candidate = '__dbark_rebuild_0123456789abcdef0123456789abcdef';
@@ -41,7 +41,7 @@ describe('SQLite重建声明跨度编译与真实native候选CREATE', () => {
         ['dynamic', true], ['independent', true], ['table_unique', false],
       ]);
       expect(columns[1].collation).toBe('RTRIM');
-      const defaults = xinfo(db, input.table).map(column => inspectSqliteColumnLiteral(column.dflt_value as string | null));
+      const defaults = xinfo(db, input.table).map(column => inspectSqliteColumnDefault(column.dflt_value as string | null));
       expect(defaults.slice(0, 2)).toEqual([{ kind: 'integer', value: '-1' }, { kind: 'text', value: "O'Reilly" }]);
       expect(defaults[4]).toBeUndefined();
       db.exec('INSERT INTO target DEFAULT VALUES');

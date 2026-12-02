@@ -1,6 +1,7 @@
 import { sqliteColumnsActionsSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
-import type { SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
-import { inspectSqliteColumnLiteral, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
+import { sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
+import { sqliteTableRebuildChangesSchema, type SqliteTableRebuildChange } from '../shared/sqliteTableRebuild';
+import { inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
 
 type Catalogue = SqliteColumnsInspectOutput;
 type Column = Catalogue['columns'][number];
@@ -11,6 +12,7 @@ export interface SqliteColumnDifference {
   source?: string;
   target?: string;
   action?: SqliteColumnsAction;
+  rebuild?: SqliteTableRebuildChange;
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
@@ -27,18 +29,36 @@ function plain(column: Column, declaration: Declaration | undefined): SqliteTabl
   if (!declaration?.simple || column.primaryKey !== 0 || column.hidden !== 0) return;
   const collation = declaration.collation;
   if (collation !== 'BINARY' && collation !== 'NOCASE' && collation !== 'RTRIM') return;
-  const value = inspectSqliteColumnLiteral(column.defaultSql);
+  const value = inspectSqliteColumnDefault(column.defaultSql);
   if (!value) return;
   const definition: SqliteTableCreateColumn = { name: column.name, declaredType: column.declaredType, nullable: !column.notNull, default: value, collation };
   if (sqliteColumnsActionsSchema.safeParse([{ kind: 'add', column: definition }]).success) return definition;
 }
 
-function shape(column: SqliteTableCreateColumn) {
-  return JSON.stringify([fold(column.declaredType), column.default, column.collation]);
-}
-
 function attributes(column: Column) {
   return JSON.stringify([column.declaredType, column.notNull, column.defaultSql, column.primaryKey, column.hidden]);
+}
+
+function compatibleType(type: string, source: Catalogue, target: Catalogue): boolean {
+  const upper = type.toUpperCase();
+  // STRICT的ANY保持存储类型，普通表的ANY具有NUMERIC亲和性。
+  return (!target.strict || ['INT', 'INTEGER', 'REAL', 'TEXT', 'BLOB', 'ANY'].includes(upper)) &&
+    (upper !== 'ANY' || source.strict === target.strict);
+}
+
+/** 只生成有意义的字段补丁，原目标约束、排序规则及数据由同一个重建事务保留。 */
+function existingColumnChange(donor: Column, current: Column, source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
+  if (donor.primaryKey !== 0 || current.primaryKey !== 0 || donor.hidden !== 0 || current.hidden !== 0 ||
+    !compatibleType(donor.declaredType, source, target)) return;
+  const intended = inspectSqliteColumnDefault(donor.defaultSql), present = inspectSqliteColumnDefault(current.defaultSql);
+  const defaultChanged = donor.defaultSql !== current.defaultSql && (!intended || !present || JSON.stringify(intended) !== JSON.stringify(present));
+  const fallback = defaultChanged ? sqliteTableCreateDefaultSchema.safeParse(intended) : undefined;
+  if (fallback && !fallback.success) return;
+  const change: SqliteTableRebuildChange = { column: current.name };
+  if (fold(donor.declaredType) !== fold(current.declaredType)) change.declaredType = donor.declaredType;
+  if (fallback?.success) change.default = fallback.data;
+  if (donor.notNull !== current.notNull) change.notNull = donor.notNull;
+  if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
 }
 
 export function compareSqliteColumns(source: Catalogue, target: Catalogue): SqliteColumnDifference[] {
@@ -46,24 +66,26 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
   const differences: SqliteColumnDifference[] = [];
   for (const name of new Set([...left.keys(), ...right.keys()])) {
     const donor = left.get(name), current = right.get(name);
-    const intended = donor && plain(donor.column, donor.declaration), present = current && plain(current.column, current.declaration);
     let action: SqliteColumnsAction | undefined;
-    if (intended && present && shape(intended) === shape(present)) {
-      if (intended.nullable === present.nullable) continue;
-      if (target.capabilities.alterNullability) action = { kind: 'nullable', name: present.name, nullable: intended.nullable };
+    let rebuild: SqliteTableRebuildChange | undefined;
+    if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
+      rebuild = existingColumnChange(donor.column, current.column, source, target);
+      if (rebuild?.declaredType === undefined && rebuild?.default === undefined && rebuild?.notNull !== undefined && target.capabilities.alterNullability)
+        action = { kind: 'nullable', name: current.column.name, nullable: !rebuild.notNull };
+      if (!rebuild && fold(donor.column.declaredType) === fold(current.column.declaredType) && donor.column.notNull === current.column.notNull) {
+        const leftDefault = inspectSqliteColumnDefault(donor.column.defaultSql), rightDefault = inspectSqliteColumnDefault(current.column.defaultSql);
+        if (donor.column.defaultSql === current.column.defaultSql || leftDefault && rightDefault && JSON.stringify(leftDefault) === JSON.stringify(rightDefault)) continue;
+      }
     }
     if (donor && current && donor.declaration?.sql === current.declaration?.sql && attributes(donor.column) === attributes(current.column)) continue;
-    // STRICT目标的原生类型集合与普通SQLite表不同，比较界面只提供可编译的目标动作。
-    if (!current && intended) {
-      const type = intended.declaredType.toUpperCase();
-      // STRICT的ANY保持存储类型，普通表的ANY具有NUMERIC亲和性，不能按相同类型迁移。
-      if ((!target.strict || ['INT', 'INTEGER', 'REAL', 'TEXT', 'BLOB', 'ANY'].includes(type)) &&
-        (type !== 'ANY' || source.strict === target.strict)) action = { kind: 'add', column: intended };
+    if (donor && !current) {
+      const intended = plain(donor.column, donor.declaration);
+      if (intended && compatibleType(intended.declaredType, source, target)) action = { kind: 'add', column: intended };
     }
     const display = (value: typeof donor) => value?.declaration?.sql ?? (value && value.column.name + ' ' + value.column.declaredType +
       (value.column.notNull ? ' NOT NULL' : '') + (value.column.defaultSql === null ? '' : ' DEFAULT ' + value.column.defaultSql));
     differences.push({ name: donor?.column.name ?? current!.column.name, source: display(donor), target: display(current),
-      action: target.readOnly ? undefined : action });
+      action: target.readOnly ? undefined : action, rebuild: target.readOnly ? undefined : rebuild });
   }
   return differences;
 }

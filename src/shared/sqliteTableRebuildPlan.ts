@@ -216,13 +216,16 @@ export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput) {
   }));
 }
 
-/** 只读取常量的原生词法，数值保持十进制文本，防止整数默认值经过JS浮点舍入。 */
-export function inspectSqliteColumnLiteral(sql: string | null): SqliteTableCreateDefault | undefined {
+/** 只读取受支持的常量及SQLite时钟关键字。整数不经过JS浮点舍入。 */
+export function inspectSqliteColumnDefault(sql: string | null): SqliteTableCreateDefault | undefined {
   if (sql === null) return { kind: 'none' };
   let parts = tokenize(sql);
   while (symbol(parts[0], '(') && groupEnd(parts, 0) === parts.length) parts = parts.slice(1, -1);
   if (parts.length === 1) {
     if (word(parts[0], 'NULL')) return { kind: 'null' };
+    if (word(parts[0], 'CURRENT_DATE')) return { kind: 'current-date' };
+    if (word(parts[0], 'CURRENT_TIME')) return { kind: 'current-time' };
+    if (word(parts[0], 'CURRENT_TIMESTAMP')) return { kind: 'current-timestamp' };
     if (parts[0].kind === 'string') return { kind: 'text', value: parts[0].value };
   }
   if (parts.length === 2 && word(parts[0], 'X') && parts[1].kind === 'string' && parts[0].end === parts[1].start && /^[0-9a-f]*$/i.test(parts[1].value))

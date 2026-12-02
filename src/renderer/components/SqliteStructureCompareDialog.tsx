@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsPreviewOutput } from '../../shared/sqliteColumns';
 import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
+import type { SqliteTableRebuildInspectOutput, SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
 import { compareSqliteColumns } from '../sqliteStructureColumnsCompare';
 import { sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
@@ -11,12 +12,20 @@ import '../schemaCompare.css';
 
 type Selection = Pick<SqliteIndexesTarget, 'connectionId' | 'table'>;
 type Scope = 'indexes' | 'columns';
+type WriteScope = Scope | 'rebuild';
 type Comparison = ({ scope: 'indexes'; source: SqliteIndexesInspectOutput; target: SqliteIndexesInspectOutput } |
   { scope: 'columns'; source: SqliteColumnsInspectOutput; target: SqliteColumnsInspectOutput }) & { sourceVersion: number; targetVersion: number };
 type Operation = { taskId: string; cancelled: boolean };
-type Capability = { scope: Scope; catalogueId?: string; previewId?: string };
-const release = ({ scope, catalogueId, previewId }: Capability) => invoke(
-  scope === 'columns' ? 'sqlite.columns.release' : 'sqlite.indexes.release', { catalogueId, previewId }).catch(() => {});
+type Capability = { scope: WriteScope; catalogueId?: string; previewId?: string };
+type Preview = { scope: WriteScope; data: SqliteIndexesPreviewOutput | SqliteColumnsPreviewOutput | SqliteTableRebuildPreviewOutput };
+const releaseCommands = { indexes: 'sqlite.indexes.release', columns: 'sqlite.columns.release', rebuild: 'sqlite.tableRebuild.release' } as const;
+const applyCommands = { indexes: 'sqlite.indexes.apply', columns: 'sqlite.columns.apply', rebuild: 'sqlite.tableRebuild.apply' } as const;
+const release = ({ scope, catalogueId, previewId }: Capability) => invoke(releaseCommands[scope], { catalogueId, previewId }).catch(() => {});
+
+/** 改走重建时核对两次读取的定义与依赖，防止把已比较的字段补丁用于变动后的表。 */
+function structureKey(value: SqliteColumnsInspectOutput | SqliteTableRebuildInspectOutput): string {
+  return JSON.stringify([value.target, value.columns, value.tableSql, value.relatedObjects, value.strict, value.withoutRowid, value.readOnly]);
+}
 
 function tableStructure(catalogue: SqliteIndexesInspectOutput | SqliteColumnsInspectOutput) {
   if ('tableSql' in catalogue) return { tableSql: catalogue.tableSql, triggers: catalogue.relatedObjects.flatMap(object =>
@@ -55,17 +64,17 @@ function Endpoint({ label, selection, connections, version, disabled, change }: 
 
 export function SqliteStructureCompareDialog({ connections, versions, onApplied, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
-  onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: Scope): void; onClose(): void;
+  onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope): void; onClose(): void;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState(initial), [target, setTarget] = useState(initial);
   const [scope, setScope] = useState<Scope>('indexes');
   const [comparison, setComparison] = useState<Comparison>();
-  const [preview, setPreview] = useState<SqliteIndexesPreviewOutput | SqliteColumnsPreviewOutput>();
+  const [preview, setPreview] = useState<Preview>();
   const [selected, setSelected] = useState<Set<string>>(() => new Set()), [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
-  const owned = useRef<Capability>({ scope: 'indexes' }), running = useRef<Operation | undefined>(undefined);
+  const owned = useRef<{ catalogue?: Capability; plan?: Capability }>({}), running = useRef<Operation | undefined>(undefined);
   const live = useRef(true);
 
   useEffect(() => {
@@ -76,8 +85,9 @@ export function SqliteStructureCompareDialog({ connections, versions, onApplied,
         running.current.cancelled = true;
         void invoke('query.cancel', { taskId: running.current.taskId }).catch(() => {});
       }
-      if (owned.current.catalogueId || owned.current.previewId) void release(owned.current);
-      owned.current = { scope: 'indexes' };
+      if (owned.current.catalogue) void release(owned.current.catalogue);
+      if (owned.current.plan) void release(owned.current.plan);
+      owned.current = {};
     };
   }, []);
 
@@ -89,50 +99,56 @@ export function SqliteStructureCompareDialog({ connections, versions, onApplied,
   const indexes = useMemo(() => report?.scope === 'indexes' ? compareSqliteIndexes(report.source, report.target) : [], [report]);
   const columns = useMemo(() => report?.scope === 'columns' ? compareSqliteColumns(report.source, report.target) : [], [report]);
   const indexActions = indexes.filter(item => selected.has(item.name)).flatMap(item => item.actions);
-  const columnActions = columns.flatMap(item => item.action && selected.has(item.name) ? [item.action] : []);
-  const hasActions = !!(indexActions.length || columnActions.length);
+  const chosenColumns = columns.filter(item => selected.has(item.name));
+  const columnActions = chosenColumns.flatMap(item => item.action ? [item.action] : []);
+  const rebuildChanges = chosenColumns.flatMap(item => item.rebuild ? [item.rebuild] : []);
+  const needsRebuild = chosenColumns.some(item => item.rebuild && !item.action);
+  const mixed = needsRebuild && columnActions.some(action => action.kind === 'add');
+  const hasActions = !mixed && !!(indexActions.length || columnActions.length || rebuildChanges.length);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
-    name: item.name, source: item.source, target: item.target, selectable: !!item.action,
-    summary: item.action?.kind === 'add' ? text.create : item.action?.kind === 'nullable' ? text.nullability : text.unavailable,
+    name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild),
+    summary: item.action?.kind === 'add' ? text.create : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
   })) : indexes.map(item => ({
     name: item.name, source: item.source?.sql, target: item.target?.sql, selectable: !!item.actions.length,
     summary: !item.actions.length ? text.unavailable : item.source && item.target ? text.replace : item.source ? text.create : text.drop,
   }));
   const locked = busy || unknown;
-  const plan = report ? preview : undefined;
+  const reviewed = report ? preview : undefined, plan = reviewed?.data;
 
   function clearPlan() {
-    const previewId = owned.current.previewId;
-    delete owned.current.previewId;
+    const previous = owned.current.plan;
+    delete owned.current.plan;
     setPreview(undefined); setConfirmation('');
-    if (previewId) void release({ scope: owned.current.scope, previewId });
+    if (previous) void release(previous);
   }
   function clearReport() {
     const previous = owned.current;
-    owned.current = { scope };
+    owned.current = {};
     setComparison(undefined); setSelected(new Set()); setPreview(undefined); setConfirmation('');
-    if (previous.catalogueId || previous.previewId) void release(previous);
+    if (previous.catalogue) void release(previous.catalogue);
+    if (previous.plan) void release(previous.plan);
   }
   function change(action: () => void) {
     if (running.current || unknown) return;
     clearReport(); setError(''); setReceipt(''); action();
   }
-  function committed(result: SqliteIndexesOutcome | SqliteColumnsOutcome, version: number) {
+  function committed(result: SqliteIndexesOutcome | SqliteColumnsOutcome | SqliteTableRebuildOutcome, version: number, writer: WriteScope) {
     setReceipt(result.message);
     setUnknown(result.outcome === 'unknown');
     if (result.outcome === 'committed' || result.outcome === 'unknown')
-      onApplied(result.target, version, result.fact.commitAcknowledged && result.definitionVerified === true, scope);
+      onApplied(result.target, version, result.fact.commitAcknowledged && result.definitionVerified === true, writer);
   }
 
   /** 预览由目标的原生目录令牌编译。逐个读取两端，切换范围后不交付迟到结果。 */
   async function run(kind: 'compare' | 'preview' | 'apply') {
     if (running.current || !available || unknown || kind === 'preview' && (!report || !hasActions || targetProfile?.sqlite.readOnly) ||
-      kind === 'apply' && (!plan || plan.confirmation !== confirmation || plan.previewId !== owned.current.previewId)) return;
+      kind === 'apply' && (!plan || plan.confirmation !== confirmation || plan.previewId !== owned.current.plan?.previewId)) return;
     const job: Operation = { taskId: uid(), cancelled: false };
     const current = () => live.current && !job.cancelled;
     running.current = job;
     setBusy(true); setError(''); setReceipt('');
+    let releaseAfter: Capability | undefined;
     try {
       if (kind === 'compare') {
         clearReport();
@@ -145,36 +161,51 @@ export function SqliteStructureCompareDialog({ connections, versions, onApplied,
         job.taskId = uid();
         const right = await inspect(target);
         if (!current()) { await release({ scope, catalogueId: right.catalogueId }); return; }
-        owned.current = { scope, catalogueId: right.catalogueId };
+        owned.current.catalogue = { scope, catalogueId: right.catalogueId };
         if ('tableSql' in left && 'tableSql' in right)
           setComparison({ scope: 'columns', source: left, target: right, sourceVersion, targetVersion });
         else if (!('tableSql' in left) && !('tableSql' in right))
           setComparison({ scope: 'indexes', source: left, target: right, sourceVersion, targetVersion });
       } else if (kind === 'preview' && report) {
         clearPlan();
-        const input = { catalogueId: report.target.catalogueId, taskId: job.taskId };
-        const result = await (report.scope === 'columns'
-          ? invoke('sqlite.columns.preview', { ...input, actions: columnActions })
-          : invoke('sqlite.indexes.preview', { ...input, actions: indexActions }));
-        if (!current()) { await release({ scope, previewId: result.previewId }); return; }
-        owned.current.previewId = result.previewId;
-        setPreview(result);
-      } else if (plan) {
-        delete owned.current.previewId;
+        let output: Preview['data'];
+        if (report.scope === 'columns' && needsRebuild) {
+          const fresh = await invoke('sqlite.tableRebuild.inspect', { ...report.target.target, taskId: job.taskId });
+          releaseAfter = { scope: 'rebuild', catalogueId: fresh.catalogueId };
+          if (!current()) return;
+          if (structureKey(report.target) !== structureKey(fresh)) throw Error(text.targetChanged);
+          job.taskId = uid();
+          output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: rebuildChanges, taskId: job.taskId });
+        } else {
+          const input = { catalogueId: report.target.catalogueId, taskId: job.taskId };
+          output = await (report.scope === 'columns' ? invoke('sqlite.columns.preview', { ...input, actions: columnActions }) :
+            invoke('sqlite.indexes.preview', { ...input, actions: indexActions }));
+        }
+        releaseAfter = { ...releaseAfter, scope: releaseAfter?.scope ?? report.scope, previewId: output.previewId };
+        if (!current()) return;
+        owned.current.plan = releaseAfter;
+        setPreview({ scope: releaseAfter.scope, data: output });
+        releaseAfter = undefined;
+      } else if (reviewed && plan) {
+        releaseAfter = owned.current.plan;
+        delete owned.current.plan;
         setPreview(undefined); setConfirmation('');
-        const result = await invoke(scope === 'columns' ? 'sqlite.columns.apply' : 'sqlite.indexes.apply',
+        const result = await invoke(applyCommands[reviewed.scope],
           { previewId: plan.previewId, confirmation, taskId: job.taskId });
-        if (live.current) { clearReport(); committed(result, targetVersion); }
+        if (live.current) {
+          if (result.outcome === 'committed' || result.outcome === 'unknown') clearReport();
+          committed(result, targetVersion, reviewed.scope);
+        }
       }
     } catch (reason) {
       if (live.current && (kind === 'apply' || current())) setError(errorMessage(reason));
-      if (live.current && kind === 'apply' && plan) {
+      if (live.current && kind === 'apply' && reviewed && plan) {
         clearReport();
         setUnknown(true);
-        onApplied(plan.target, targetVersion, false, scope);
+        onApplied(plan.target, targetVersion, false, reviewed.scope);
       }
     } finally {
-      if (kind === 'apply' && plan) await release({ scope, previewId: plan.previewId });
+      if (releaseAfter) await release(releaseAfter);
       running.current = undefined;
       if (live.current) { setBusy(false); setStopping(false); }
     }
@@ -219,8 +250,11 @@ export function SqliteStructureCompareDialog({ connections, versions, onApplied,
           <td>{item.source ? <pre>{item.source}</pre> : '—'}</td><td>{item.target ? <pre>{item.target}</pre> : '—'}</td></tr>)}
         {!rows.length && <tr><td colSpan={3}>{scope === 'columns' ? text.columnsSame : text.indexesSame}</td></tr>}
       </tbody></table></div>}
+      {mixed && <p>{text.mixedColumns}</p>}
       {plan && <fieldset disabled={locked}>
-        <p>{scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p><pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
+        <p>{reviewed?.scope === 'rebuild' ? text.rebuildSnapshot : scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
+        {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
+        <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
         <Field label={text.confirmation}><input value={confirmation} placeholder={plan.confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {busy && <p role="status">{stopping ? text.stopping : text.pending}</p>}
