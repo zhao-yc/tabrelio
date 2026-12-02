@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import { bindSqliteViewDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsInspectOutput, type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget } from '../../shared/sqliteObjects';
-import { sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureCompareZh as text, sqliteViewBatchZh } from '../locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { useWorkspace } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { SqliteStructureEndpoint, type SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { ErrorBox, Field, Modal } from './ui';
+import { SqliteViewBatchCreateDialog } from './SqliteViewBatchCreateDialog';
 import { StructureScriptExport } from './StructureScriptExport';
 
 type Endpoint = SqliteStructureSelection;
@@ -17,12 +18,20 @@ type Operation = { id: string; cancelled: boolean };
 const release = (input: { catalogueId?: string; previewId?: string }) => invoke('sqlite.objects.release', input).catch(() => {});
 const sqliteViewTarget = (connectionId: string, name: string): SqliteObjectsTarget => ({ connectionId, database: 'main', kind: 'view', name });
 
-export function SqliteViewStructureCompareDialog({ connections, versions, onApplied, onUncertain, onTables, onClose }: {
+type Props = {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
   onApplied(result: SqliteObjectsOutcome, version: number): void;
-  onUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
+  onUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number, views?: readonly string[]): void;
   onTables(): void; onClose(): void;
-}) {
+};
+
+export function SqliteViewStructureCompareDialog(props: Props) {
+  const [batch, setBatch] = useState(false);
+  return batch ? <SqliteViewBatchCreateDialog {...props} onBack={() => setBatch(false)}/>
+    : <SqliteSingleViewStructureCompareDialog {...props} onBatch={() => setBatch(true)}/>;
+}
+
+function SqliteSingleViewStructureCompareDialog({ connections, versions, onApplied, onUncertain, onTables, onClose, onBatch }: Props & { onBatch(): void }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Endpoint>(initial), [target, setTarget] = useState<Endpoint>(initial);
   const [action, setAction] = useState<SqliteObjectsAction>('replace'), [newName, setNewName] = useState<string>();
@@ -145,6 +154,7 @@ export function SqliteViewStructureCompareDialog({ connections, versions, onAppl
         }}><option value="replace">{text.viewReplace}</option><option value="create">{text.viewCreate}</option><option value="drop">{text.viewDrop}</option></select></Field>
         <button disabled={locked || !ready} onClick={() => void run('compare')}>{text.compare}</button>
         <button disabled={locked} onClick={onTables}>{text.compareTables}</button>
+        <button disabled={locked} onClick={onBatch}>{sqliteViewBatchZh.open}</button>
       </div>
       <div className="schema-compare-endpoints">
         {action !== 'drop' && <SqliteStructureEndpoint label={text.source} selection={source} connections={connections} version={sourceVersion} kind="view" disabled={locked} change={value => change(() => setSource(value))}/>}

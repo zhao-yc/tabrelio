@@ -8,7 +8,7 @@ export function SqliteObjectsFactSummary({ fact }: { fact?: unknown }) {
   const value = parsed.data;
   return <details aria-label={text.title}><summary>{text.phases[value.phase]}</summary><dl>
     <dt>{text.operation}</dt><dd>{value.operationId}</dd>
-    <dt>{text.target}</dt><dd>{value.target.connectionId} / {value.target.database} / {value.triggers?.map(item => `${item.table}.${item.name}`).join('、') ?? value.target.name}</dd>
+    <dt>{text.target}</dt><dd>{value.target.connectionId} / {value.target.database} / {value.triggers?.map(item => `${item.table}.${item.name}`).join('、') ?? value.views?.join('、') ?? value.target.name}</dd>
     <dt>{text.kind}</dt><dd>{text.kinds[value.target.kind]}</dd>
     <dt>{text.action}</dt><dd>{value.triggers?.map(item => text.actions[item.action]).join('、') ?? text.actions[value.action]}</dd>
     <dt>{text.requested}</dt><dd>{value.requestedStatements}</dd>

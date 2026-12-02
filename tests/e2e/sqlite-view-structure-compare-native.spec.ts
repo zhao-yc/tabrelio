@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript } from './structure-script-fixture';
-import { sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureCompareZh as text, sqliteViewBatchZh as batch } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
@@ -19,7 +19,9 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     source.exec(`CREATE TABLE items(id INTEGER PRIMARY KEY, note TEXT);
       CREATE VIEW incompatible(id,value) AS SELECT id,upper(note) FROM items;
       CREATE VIEW formatted(id,note) AS SELECT id,upper(note) FROM items;
-      CREATE VIEW wildcard AS SELECT * FROM items;`);
+      CREATE VIEW wildcard AS SELECT * FROM items;
+      CREATE VIEW a_summary AS SELECT note FROM z_detail;
+      CREATE VIEW z_detail AS SELECT upper(note) AS note FROM items;`);
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
@@ -131,7 +133,52 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     expect(inspect().audit).toEqual([{ message: 'checked' }]);
     expect(readFileSync(sourcePath)).toEqual(originalSource);
     expect(pageErrors).toEqual([]);
-    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await dialog.getByRole('button', { name: batch.open, exact: true }).click();
+    const batchDialog = page.getByRole('dialog', { name: batch.title, exact: true });
+    await batchDialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('view-source');
+    await batchDialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('view-target');
+    await batchDialog.getByRole('button', { name: batch.read, exact: true }).click();
+    const previewBatch = batchDialog.getByRole('button', { name: batch.preview, exact: true });
+    const applyBatch = batchDialog.getByRole('button', { name: batch.apply, exact: true });
+    const diskBeforeBatch = inspect();
+    async function submitBatch() {
+      await batchDialog.getByLabel(batch.confirmation, { exact: true }).fill('main');
+      await expect(applyBatch).toBeDisabled();
+      for (const item of ['definition-effects', 'native-validation'] as const)
+        await batchDialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[item], exact: true }).check();
+      expect(inspect()).toEqual(diskBeforeBatch);
+      await applyBatch.click();
+    }
+    await batchDialog.getByRole('checkbox', { name: 'a_summary', exact: true }).check();
+    const wildcard = batchDialog.getByRole('checkbox', { name: 'wildcard', exact: true });
+    await wildcard.check();
+    await previewBatch.click();
+    await submitBatch();
+    await expect(batchDialog.getByText(/目标视图「a_summary」的依赖无法解析.*已确认整批回滚/)).toBeVisible();
+    expect(inspect()).toEqual(diskBeforeBatch);
+
+    await wildcard.uncheck();
+    await batchDialog.getByRole('checkbox', { name: 'z_detail', exact: true }).check();
+    await previewBatch.click();
+    await expect(batchDialog.locator('.pg-create-sql')).toContainText('CREATE VIEW main."z_detail"');
+    const review = await saveSqliteStructureScript(batchDialog, info, '批量补建视图审阅稿.sql');
+    expect(review).toContain('SQLite 结构同步 SQL 审阅稿');
+    expect(review).toContain('CREATE VIEW main."a_summary"');
+    const reviewDb = new DatabaseSync(':memory:');
+    try {
+      reviewDb.exec(review);
+      expect(reviewDb.prepare("SELECT name FROM sqlite_schema WHERE type='view'").all()).toEqual([]);
+    } finally { reviewDb.close(); }
+    await submitBatch();
+    await expect(batchDialog.getByText('已补建 2 个视图，并核对其依赖与输出列。', { exact: true })).toBeVisible();
+    const batchDb = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(batchDb.prepare('SELECT * FROM a_summary').all()).toEqual([{ note: 'ALPHA' }]);
+      expect(batchDb.prepare('SELECT * FROM z_detail').all()).toEqual([{ note: 'ALPHA' }]);
+    } finally { batchDb.close(); }
+    expect(readFileSync(sourcePath)).toEqual(originalSource);
+    expect(pageErrors).toEqual([]);
+    await batchDialog.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

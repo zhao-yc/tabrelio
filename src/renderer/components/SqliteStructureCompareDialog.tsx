@@ -50,7 +50,7 @@ interface Props {
   versions: Readonly<Record<string, number>>;
   onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope): void;
   onObjectApplied(result: SqliteObjectsOutcome, version: number): void;
-  onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
+  onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number, views?: readonly string[]): void;
   onCombinedTriggersApplied(target: SqliteIndexesTarget, changes: readonly SqliteTriggerBatchItem[], version: number, verified: boolean): void;
   onCreated(result: SqliteTableCreateOutcome, version: number): void;
   onClose(): void;

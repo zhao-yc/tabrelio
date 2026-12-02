@@ -4,13 +4,13 @@ import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteCreateGuard, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier, type SqliteTableBrowseControl } from './sqliteTableBrowse';
-import { buildSqliteObjectsPlan, buildSqliteTriggerBatchPlan, parseSqliteTriggerBinding, sqliteObjectsConfirmation, sqliteObjectsInspectionSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, sqliteSynchronizedTriggerDefinition, sqliteViewColumnLimit, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome, type SqliteTriggerBatchItem } from '../shared/sqliteObjects';
+import { buildSqliteObjectsPlan, buildSqliteObjectsBatchPlan, parseSqliteTriggerBinding, sqliteObjectsConfirmation, sqliteObjectsInspectionSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, sqliteSynchronizedTriggerDefinition, sqliteViewColumnLimit, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome } from '../shared/sqliteObjects';
 
 export interface SqliteObjectsInspectRequest extends SqliteObjectsInspectInput { assertCurrent(): void; }
 export interface SqliteObjectsPreviewRequest extends SqliteObjectsPreviewInput { assertCurrent(): void; }
 export interface SqliteObjectsApplyRequest extends SqliteObjectsApplyInput { operationId: string; recordObjectsFact(fact: SqliteObjectsFact): void; assertCurrent(): void; }
 export interface SqliteObjectsControl extends SqliteTableBrowseControl { beginCommit(): void; }
-type Compiled = ReturnType<typeof buildSqliteObjectsPlan> & { triggers?: SqliteTriggerBatchItem[]; steps: { sql: string; createGuard?: Pick<SqliteCreateGuard, 'kind' | 'name'> }[] };
+type Compiled = ReturnType<typeof buildSqliteObjectsBatchPlan> & { steps: { sql: string; createGuard?: Pick<SqliteCreateGuard, 'kind' | 'name'> }[] };
 interface ObjectFacts { schemaVersion: string; objects: SqliteObjectsInspectOutput['relatedObjects']; roots: { type: string; name: string; table: string; root: string }[]; eligibleRelations: SqliteObjectsInspectOutput['eligibleRelations']; }
 export interface SqliteObjectsSnapshot { target: SqliteObjectsInspectOutput['target']; action: SqliteObjectsInspectInput['action']; profile: SqliteConnectionProfile; identity: SqliteFileIdentity; version: string; sourceSql: string | null; attachedTriggers: SqliteObjectsInspectOutput['attachedTriggers']; facts: ObjectFacts; expectedTriggerTable?: string; viewColumns?: string[]; expectedViewColumns?: string[]; }
 const stale = 'SQLite对象目录、文件或预览已失效，请重新检查并明确预览';
@@ -115,8 +115,8 @@ function compile(snapshot: SqliteObjectsSnapshot, sql?: string): Compiled {
 function compileGroup(changes: readonly ObjectChange[]): Compiled {
   const first = changes[0];
   if (changes.length === 1) return compile(first.catalogue, first.sql);
-  const plan = buildSqliteTriggerBatchPlan(changes.map(({ catalogue, sql }) => ({ target: catalogue.target,
-    action: catalogue.action, expectedTriggerTable: catalogue.expectedTriggerTable, sql })));
+  const plan = buildSqliteObjectsBatchPlan(changes.map(({ catalogue, sql }) => ({ target: catalogue.target,
+    action: catalogue.action, expectedTriggerTable: catalogue.expectedTriggerTable, expectedViewColumns: catalogue.expectedViewColumns, sql })));
   const steps = changes.flatMap(({ catalogue, sql }) => compile(catalogue, sql).steps);
   return { ...plan, steps };
 }
@@ -190,12 +190,12 @@ export class SqliteObjects {
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ changes, compiled })); if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite对象预览能力预算已满');
     const value: SqliteObjectsClaim = { id: randomUUID(), catalogue, compiled, changes, expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false }; this.previews.set(value.id, value); this.previewBytes += bytes;
     return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, sql: [...compiled.sql],
-      confirmation: sqliteObjectsConfirmation(catalogue.target, compiled.triggers), action: catalogue.action,
-      ...(compiled.triggers ? { triggers: structuredClone(compiled.triggers) } : {}), requiredAcknowledgements: [...compiled.requiredAcknowledgements],
+      confirmation: sqliteObjectsConfirmation(catalogue.target, compiled.triggers, compiled.views), action: catalogue.action,
+      ...(compiled.triggers ? { triggers: structuredClone(compiled.triggers) } : {}), ...(compiled.views ? { views: [...compiled.views] } : {}), requiredAcknowledgements: [...compiled.requiredAcknowledgements],
       attachedTriggerCount: compiled.attachedTriggerCount, expiresAt: new Date(value.expires).toISOString() };
   }
   /** 确认错误也消费准确编号，防止同一次明确操作被自动重放。 */
-  claim(input: SqliteObjectsApplyInput): SqliteObjectsClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === sqliteObjectsConfirmation(value.catalogue.target, value.compiled.triggers) && input.acknowledgements.length === value.compiled.requiredAcknowledgements.length && value.compiled.requiredAcknowledgements.every(item => input.acknowledgements.includes(item)) }; }
+  claim(input: SqliteObjectsApplyInput): SqliteObjectsClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === sqliteObjectsConfirmation(value.catalogue.target, value.compiled.triggers, value.compiled.views) && input.acknowledgements.length === value.compiled.requiredAcknowledgements.length && value.compiled.requiredAcknowledgements.every(item => input.acknowledgements.includes(item)) }; }
   release(input: SqliteObjectsReleaseInput): void { if (input.previewId) this.dropPreview(input.previewId); if (input.catalogueId) this.dropCatalogue(input.catalogueId, true); }
   releaseConnection(id: string): void { for (const value of new Set([...this.catalogues.values(), ...this.pins.keys()])) if (value.target.connectionId === id) this.dropCatalogue(value.id, true); for (const value of this.previews.values()) if (value.catalogue.target.connectionId === id) this.dropPreview(value.id); }
   settle(claim: SqliteObjectsClaim, outcome: SqliteObjectsOutcome['outcome']): void { if (outcome === 'committed' || outcome === 'unknown') for (const { catalogue } of claim.changes) this.dropCatalogue(catalogue.id, true); }
@@ -214,7 +214,7 @@ export async function verifySqliteObjects(driver: SqliteDriverSession, snapshots
 /** 写操作尚未发送时也给准确结构化事实，不借错误回包猜测已执行DDL。 */
 export function sqliteObjectsNotSent(claim: SqliteObjectsClaim, input: SqliteObjectsApplyRequest): SqliteObjectsOutcome {
   const fact: SqliteObjectsFact = { operationId: input.operationId, target: { ...claim.catalogue.target }, action: claim.catalogue.action,
-    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
+    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), ...(claim.compiled.views ? { views: claim.compiled.views } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
   try { const result: unknown = input.recordObjectsFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite对象事实必须同步持久化'); } catch { warning = true; }
   return { operationId: input.operationId, target: { ...fact.target }, action: claim.catalogue.action, outcome: 'not-sent', fact, definitionVerified: false, message: text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }
@@ -260,7 +260,7 @@ export async function compileTriggerEvents(driver: SqliteDriverSession, definiti
 export async function applySqliteObjects(driver: SqliteDriverSession, claim: SqliteObjectsClaim, input: SqliteObjectsApplyRequest, control: SqliteObjectsControl): Promise<SqliteObjectsOutcome> {
   const snapshot = claim.catalogue; let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
   const fact = (phase: SqliteObjectsFact['phase']): SqliteObjectsFact => ({ operationId: input.operationId, target: { ...snapshot.target }, action: snapshot.action,
-    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
+    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), ...(claim.compiled.views ? { views: claim.compiled.views } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteObjectsFact['phase']) => { const result: unknown = input.recordObjectsFact(fact(phase)); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite对象事实必须同步持久化'); };
   try {
     control.check();
@@ -290,13 +290,23 @@ export async function applySqliteObjects(driver: SqliteDriverSession, claim: Sql
       definitions.push(sql); eventsByTable.set(table, definitions);
     }
     for (const [table, definitions] of eventsByTable) await compileTriggerEvents(driver, definitions, table, control);
-    if (snapshot.action !== 'drop' && snapshot.target.kind === 'view') {
-      const rows = await read(driver, 'SELECT * FROM main.' + quoteSqliteIdentifier(snapshot.target.name) + ' LIMIT 0', [], 1, control); if (rows.length !== 0) throw Error('SQLite新视图LIMIT 0验证出现非计划数据');
-      if (snapshot.expectedViewColumns) {
-        if (!equal(await readViewColumns(driver, snapshot.target.name, control), snapshot.expectedViewColumns))
-          throw new SqliteObjectSyncError('目标视图输出列与来源不一致。');
-        await compileTriggerEvents(driver, snapshot.attachedTriggers.map(trigger => trigger.sql), snapshot.target.name, control);
+    // SQLite 允许先登记尚未解析的视图定义。全部补建后再编译查询，任何依赖或输出列异常都回滚整组。
+    for (const { catalogue } of claim.changes) {
+      const { target, action, expectedViewColumns, attachedTriggers } = catalogue;
+      if (action === 'drop' || target.kind !== 'view') continue;
+      try {
+        const rows = await read(driver, 'SELECT * FROM main.' + quoteSqliteIdentifier(target.name) + ' LIMIT 0', [], 1, control);
+        if (rows.length !== 0) throw Error('SQLite新视图LIMIT 0验证出现非计划数据');
+        if (expectedViewColumns && !equal(await readViewColumns(driver, target.name, control), expectedViewColumns))
+          throw new SqliteObjectSyncError(claim.compiled.views ? `目标视图「${target.name}」输出列与来源不一致。` : '目标视图输出列与来源不一致。');
+      } catch (reason) {
+        control.check();
+        if (claim.compiled.views && reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_1')
+          throw new SqliteObjectSyncError(`目标视图「${target.name}」的依赖无法解析。`);
+        throw reason;
       }
+      if (expectedViewColumns && attachedTriggers.length)
+        await compileTriggerEvents(driver, attachedTriggers.map(trigger => trigger.sql), target.name, control);
     }
     verified = true; await assertFile(snapshot, control); record('commit-pending'); control.check(); control.beginCommit(); sent = true; await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
@@ -307,5 +317,5 @@ export async function applySqliteObjects(driver: SqliteDriverSession, claim: Sql
   }
   if (!committed) { control.beginCleanup(); if (driver.isUsable && driver.transaction === true) try { await driver.execute('ROLLBACK'); rollback = true; } catch (reason) { control.cleanupFailed(reason); } else if (begun) control.cleanupFailed(Error('SQLite对象原写事务回滚未确认')); }
   const outcome: SqliteObjectsOutcome['outcome'] = committed ? 'committed' : rollback ? 'rolled-back' : begun || sent ? 'unknown' : 'not-sent'; if (!committed) try { record(outcome); } catch { warning = true; }
-  return { operationId: input.operationId, target: { ...snapshot.target }, action: snapshot.action, outcome, fact: fact(outcome), definitionVerified: committed && verified, message: committed ? text.committed : outcome === 'unknown' ? text.unknown : outcome === 'rolled-back' ? rollbackMessage : text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
+  return { operationId: input.operationId, target: { ...snapshot.target }, action: snapshot.action, outcome, fact: fact(outcome), definitionVerified: committed && verified, message: committed ? claim.compiled.views ? `已补建 ${claim.compiled.views.length} 个视图，并核对其依赖与输出列。` : text.committed : outcome === 'unknown' ? text.unknown : outcome === 'rolled-back' ? rollbackMessage : text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }

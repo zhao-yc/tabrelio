@@ -88,3 +88,14 @@ export const sqliteStructureBatchProfilesZh = {
   targetMissing: (name: string) => `方案中的目标表 ${name} 不存在或不是普通表。`,
   occupied: (name: string) => `方案待补建的目标名称 ${name} 已被占用。请核对后更新方案。`,
 };
+
+export const sqliteViewBatchZh = {
+  open: '批量补建视图', title: 'SQLite 批量补建视图', back: '返回单视图比较',
+  read: '读取两端视图目录', selection: '选择待补建视图', empty: '目标库中没有可补建的同名视图。',
+  range: (limit: number) => `选择 2 至 ${limit} 个视图，目标沿用来源名称。`,
+  preview: '预览批量补建', apply: '确认批量补建', confirmation: '输入目标库名',
+  guard: '在同一个目标事务中创建所选视图，再核对每个视图的依赖和输出列。校验失败会整批回滚。',
+  exportHint: '另存的 SQL 可用于审阅。执行补建请在此窗口确认。',
+  unavailable: (name: string) => `无法读取来源视图「${name}」的定义及输出列。`,
+  unknown: '批量补建结果待确认，请重新打开并核对目标视图目录。',
+};

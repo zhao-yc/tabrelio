@@ -1057,11 +1057,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   }
   /** 对象DDL使同库数据快照失效；未知结果绝不自动读或重放，旧名称链接继续退役。 */
   function invalidateSqliteObjects(target: SqliteObjectsTarget, version: number, action: SqliteObjectsAction, automatic = false,
-    triggers?: readonly SqliteTriggerBatchItem[]): boolean {
+    triggers?: readonly SqliteTriggerBatchItem[], views?: readonly string[]): boolean {
     const workspace = useWorkspace.getState();
     if (workspace.connections.find(profile => profile.id === target.connectionId)?.dialect !== 'sqlite' || (workspace.connectionVersions[target.connectionId] ?? 0) !== version) { workspace.notify(sqliteObjectsZh.invalid, true); return false; }
     refreshRenameDatabase({ connectionId: target.connectionId, database: 'main', table: target.name }); workbenchNavigation.invalidate();
-    for (const item of triggers ?? [{ name: target.name, action }]) {
+    for (const item of triggers ?? (views ?? [target.name]).map(name => ({ name, action }))) {
       if (item.action === 'drop' || !automatic) workbenchNavigation.retireObject({ ...target, name: item.name });
     }
     const fold = (name: string) => name.replace(/[A-Z]/g, character => character.toLowerCase());
@@ -1071,11 +1071,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   /** 只有准确COMMIT、后置验证及同库草稿保护均通过，才刷新或关闭准确视图；查询正文保持原样。 */
   function finishSqliteObjects(result: SqliteObjectsOutcome, version: number) {
     const workspace = useWorkspace.getState(), verified = result.outcome === 'committed' && result.fact.commitAcknowledged && result.definitionVerified === true && result.fact.operationId === result.operationId && result.fact.action === result.action && JSON.stringify(result.fact.target) === JSON.stringify(result.target);
-    if (!verified) { invalidateSqliteObjects(result.target, version, result.action, false, result.fact.triggers); return; }
+    if (!verified) { invalidateSqliteObjects(result.target, version, result.action, false, result.fact.triggers, result.fact.views); return; }
     if (workspace.connections.find(profile => profile.id === result.target.connectionId)?.dialect !== 'sqlite' || (workspace.connectionVersions[result.target.connectionId] ?? 0) !== version) { workspace.notify(sqliteObjectsZh.invalid, true); return; }
     try { assertSqliteObjectsTargetAvailable(result.target, workspace); }
-    catch (reason) { invalidateSqliteObjects(result.target, version, result.action, false, result.fact.triggers); workspace.notify(errorMessage(reason), true); return; }
-    if (!invalidateSqliteObjects(result.target, version, result.action, true, result.fact.triggers)) return;
+    catch (reason) { invalidateSqliteObjects(result.target, version, result.action, false, result.fact.triggers, result.fact.views); workspace.notify(errorMessage(reason), true); return; }
+    if (!invalidateSqliteObjects(result.target, version, result.action, true, result.fact.triggers, result.fact.views)) return;
     if (result.action === 'drop') for (const tab of [...workspace.settings.tabs]) if (sqliteObjectsTabMatches(tab, result.target)) workspace.closeTab(tab.id);
   }
   /** 只刷新同一个 PostgreSQL 关系的干净表页，正在编辑的原草稿保持。 */
@@ -1559,7 +1559,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onApplied={(target, version, confirmed, scope) =>
         (scope === 'rebuild' ? refreshSqliteRebuildTarget : scope === 'columns' ? refreshSqliteColumnsTarget : refreshSqliteIndexesTarget)(target, version, confirmed)}
-      onObjectApplied={finishSqliteObjects} onObjectUncertain={(target, action, version) => invalidateSqliteObjects(target, version, action)}
+      onObjectApplied={finishSqliteObjects} onObjectUncertain={(target, action, version, views) => invalidateSqliteObjects(target, version, action, false, undefined, views)}
       onCombinedTriggersApplied={(target, changes, version, verified) => {
         const first = changes[0];
         if (first) invalidateSqliteObjects({ connectionId: target.connectionId, database: 'main', kind: 'trigger', name: first.name },
