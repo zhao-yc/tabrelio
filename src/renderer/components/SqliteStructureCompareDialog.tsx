@@ -14,9 +14,10 @@ import { sqliteStructureCompareZh as text } from '../locales/sqliteStructureComp
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
+import { SqliteStructureEndpoint as Endpoint, type SqliteStructureSelection as Selection } from './SqliteStructureEndpoint';
+import { SqliteViewStructureCompareDialog } from './SqliteViewStructureCompareDialog';
 import '../schemaCompare.css';
 
-type Selection = Pick<SqliteIndexesTarget, 'connectionId' | 'table'>;
 type Scope = 'indexes' | 'columns' | 'triggers';
 type WriteScope = Exclude<Scope, 'triggers'> | 'rebuild';
 type Comparison = ({ scope: 'indexes' | 'triggers'; source: SqliteIndexesInspectOutput; target: SqliteIndexesInspectOutput } |
@@ -40,42 +41,24 @@ function tableStructure(catalogue: SqliteIndexesInspectOutput | SqliteColumnsIns
   return catalogue.structure;
 }
 
-function Endpoint({ label, selection, connections, version, disabled, change }: {
-  label: string; selection: Selection; connections: readonly SqliteConnectionProfile[];
-  version: number; disabled: boolean; change(value: Selection): void;
-}) {
-  const [catalogue, setCatalogue] = useState<{ connectionId: string; version: number; names: string[]; error?: string }>();
-  const { connectionId, table } = selection;
-  useEffect(() => {
-    if (!connectionId) return;
-    let live = true;
-    void invoke('metadata.objects', { connectionId, database: 'main', tableDetails: true }).then(items => {
-      if (live) setCatalogue({ connectionId, version, names: items.filter(item => item.kind === 'table' &&
-        (item.details?.relation === 'rowid' || item.details?.relation === 'withoutRowid')).map(item => item.name) });
-    }).catch(reason => { if (live) setCatalogue({ connectionId, version, names: [], error: errorMessage(reason) }); });
-    return () => { live = false; };
-  }, [connectionId, version]);
-  const current = catalogue?.connectionId === connectionId && catalogue.version === version ? catalogue : undefined;
-  return <fieldset disabled={disabled}>
-    <legend>{label}</legend>
-    <Field label={text.connection}><select aria-label={label + text.connection} value={connectionId} onChange={event => {
-      setCatalogue(undefined); change({ connectionId: event.target.value, table: '' });
-    }}><option value="">—</option>{connections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
-    <Field label={text.table}><select aria-label={label + text.table} value={table} disabled={!current} onChange={event => change({ connectionId, table: event.target.value })}>
-      <option value="">—</option>{table && !current?.names.includes(table) && <option value={table}>{table}</option>}
-      {current?.names.map(name => <option key={name} value={name}>{name}</option>)}
-    </select></Field>
-    <ErrorBox message={current?.error}/>
-  </fieldset>;
+interface Props {
+  connections: readonly SqliteConnectionProfile[];
+  versions: Readonly<Record<string, number>>;
+  onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope): void;
+  onObjectApplied(result: SqliteObjectsOutcome, version: number): void;
+  onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
+  onClose(): void;
 }
 
-export function SqliteStructureCompareDialog({ connections, versions, onApplied, onTriggerApplied, onTriggerUncertain, onClose }: {
-  connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
-  onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope): void;
-  onTriggerApplied(result: SqliteObjectsOutcome, version: number): void;
-  onTriggerUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
-  onClose(): void;
-}) {
+export function SqliteStructureCompareDialog(props: Props) {
+  const [views, setViews] = useState(false);
+  return views ? <SqliteViewStructureCompareDialog connections={props.connections} versions={props.versions}
+    onApplied={props.onObjectApplied} onUncertain={props.onObjectUncertain} onTables={() => setViews(false)} onClose={props.onClose}/> :
+    <SqliteTableStructureCompareDialog {...props} onViews={() => setViews(true)}/>;
+}
+
+function SqliteTableStructureCompareDialog({ connections, versions, onApplied, onObjectApplied, onObjectUncertain, onClose, onViews }:
+  Props & { onViews(): void }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState(initial), [target, setTarget] = useState(initial);
   const [scope, setScope] = useState<Scope>('indexes');
@@ -239,7 +222,7 @@ export function SqliteStructureCompareDialog({ connections, versions, onApplied,
           const result = await invoke('sqlite.objects.apply', { ...input, acknowledgements });
           if (live.current) {
             if (result.outcome === 'committed' || result.outcome === 'unknown') {
-              clearReport(); setUnknown(result.outcome === 'unknown'); onTriggerApplied(result, targetVersion);
+              clearReport(); setUnknown(result.outcome === 'unknown'); onObjectApplied(result, targetVersion);
             }
             setReceipt(result.message);
           }
@@ -256,7 +239,7 @@ export function SqliteStructureCompareDialog({ connections, versions, onApplied,
       if (live.current && kind === 'apply' && sent && reviewed && plan) {
         clearReport();
         setUnknown(true);
-        if (reviewed.scope === 'objects') onTriggerUncertain(reviewed.data.target, reviewed.data.action, targetVersion);
+        if (reviewed.scope === 'objects') onObjectUncertain(reviewed.data.target, reviewed.data.action, targetVersion);
         else onApplied(reviewed.data.target, targetVersion, false, reviewed.scope);
       }
     } finally {
@@ -291,6 +274,7 @@ export function SqliteStructureCompareDialog({ connections, versions, onApplied,
         </select></Field>
         <button disabled={locked || !available} onClick={() => void run('compare')}>{text.compare}</button>
         <button disabled={locked || !available} onClick={() => change(() => { setSource(target); setTarget(source); })}>{text.swap}</button>
+        <button disabled={locked} onClick={onViews}>{text.compareViews}</button>
       </div>
       {comparison && !report && <p role="alert">{text.changed}</p>}
       {inspected && inspected.every(item => item !== undefined) && <div className="schema-compare-results"><table><thead><tr><th>{text.table}</th><th>{text.source}</th><th>{text.target}</th></tr></thead><tbody>

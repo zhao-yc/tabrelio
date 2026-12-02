@@ -3,6 +3,12 @@ import type { SqliteTableRebuildChange } from '../../shared/sqliteTableRebuild';
 
 export const sqliteStructureCompareZh = {
   title: sqliteStructureCompareTitle, source: '来源', target: '目标', connection: '连接', table: '表',
+  view: '视图', compareViews: '比较视图', compareTables: '比较表结构', viewAction: '目标视图操作',
+  viewCreate: '创建缺失视图', viewReplace: '替换已有视图', viewDrop: '删除目标视图', targetViewName: '新目标视图名',
+  viewSame: '视图定义和输出列相同', viewDifferent: '视图定义或输出列有差异', outputColumns: '输出列', viewUnavailable: '无法解析原输出列',
+  previewView: '预览视图同步', applyView: '确认视图同步', viewTriggerCount: (count: number) => '目标附属触发器 ' + count + ' 个',
+  viewSnapshot: '查询正文按目标库解析。提交前核对来源输出列及目标保留的触发器。',
+  viewDropSnapshot: '删除视图会同时删除其附属触发器。',
   compare: '比较结构', swap: '交换方向', changed: '连接已变化，请重新比较结构。',
   tableSame: '建表定义文本相同', tableChanged: '建表定义文本有差异',
   trigger: '触发器', triggersSame: '触发器定义相同', triggersChanged: '触发器定义有差异',

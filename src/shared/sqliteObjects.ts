@@ -4,7 +4,7 @@ import { scanSqliteStatementPositions, sqliteLeadingKeyword } from './sqliteStat
 /** 视图和触发器定义只在原会话短期保存；完整目录超限不截断。 */
 export const sqliteObjectsLimits = { catalogues: 64, previews: 64, catalogueBytes: 64 * 1024 * 1024, previewBytes: 64 * 1024 * 1024, catalogueLifetimeMs: 5 * 60 * 1000, previewLifetimeMs: 5 * 60 * 1000, statements: 4098, attachedTriggers: 4096, relatedObjects: 4096, eligibleRelations: 4096, ddlBytes: 2 * 1024 * 1024 } as const;
 export const sqliteViewColumnNameLimit = 512;
-const sqliteViewColumnLimit = 1024;
+export const sqliteViewColumnLimit = 1024;
 const encoder = new TextEncoder(), fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
 const unicode = (value: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
 const id = z.string().min(1).max(200).refine(value => unicode(value) && !value.includes('\0'));
@@ -26,6 +26,7 @@ export const sqliteObjectsAcknowledgementSchema = z.enum(['definition-effects', 
 export type SqliteObjectsAcknowledgement = z.infer<typeof sqliteObjectsAcknowledgementSchema>;
 const acknowledgements = z.array(sqliteObjectsAcknowledgementSchema).min(1).max(5).refine(value => new Set(value).size === value.length, 'SQLite对象风险确认不能重复');
 const attachedTriggerSchema = z.object({ name, sql: sqlText.min(1) }).strict();
+const viewColumns = z.array(name).min(1).max(sqliteViewColumnLimit).refine(names => new Set(names.map(fold)).size === names.length);
 
 /** 深解析前计实际UTF8预算，拒访问器、循环及稀疏数组，避免先复制巨大目录。 */
 function withinBudget(input: unknown): boolean {
@@ -56,16 +57,21 @@ function withinBudget(input: unknown): boolean {
 const budget = z.unknown().superRefine((value, context) => { if (!withinBudget(value)) context.addIssue({ code: 'custom', message: 'SQLite对象定义合同无效或超过2MiB UTF8预算' }); });
 export const sqliteObjectsInspectSchema = budget.pipe(z.object({ ...sqliteObjectsTargetSchema.shape, action: sqliteObjectsActionSchema, taskId: id,
   expectedTriggerTable: name.optional(),
-}).strict().refine(value => value.expectedTriggerTable === undefined || value.kind === 'trigger', '只允许触发器绑定准确目标表'));
+  readViewColumns: z.enum(['required', 'if-valid']).optional(), expectedViewColumns: viewColumns.optional(),
+}).strict().refine(value => value.expectedTriggerTable === undefined || value.kind === 'trigger', '只允许触发器绑定准确目标表')
+  .refine(value => !value.readViewColumns || value.kind === 'view' && value.action === 'replace', '只允许读取已有视图的原生输出列')
+  .refine(value => !value.expectedViewColumns || value.kind === 'view' && value.action !== 'drop', '只允许核对创建或替换后的视图输出列'));
 export const sqliteObjectsInspectionSchema = budget.pipe(z.object({ catalogueId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, exists: z.boolean(), sourceSql: sqlText.nullable(),
   relatedObjects: z.array(z.object({ type: z.enum(['table', 'index', 'view', 'trigger']), name, table: name, sql: sqlText.nullable() }).strict()).max(sqliteObjectsLimits.relatedObjects),
   attachedTriggers: z.array(attachedTriggerSchema).max(sqliteObjectsLimits.attachedTriggers),
   eligibleRelations: z.array(z.object({ name, kind: z.enum(['table', 'view']) }).strict()).max(sqliteObjectsLimits.eligibleRelations),
   expectedTriggerTable: name.optional(),
+  viewColumns: viewColumns.optional(), expectedViewColumns: viewColumns.optional(),
   readOnly: z.boolean(), expiresAt: z.string().datetime(),
 }).strict().superRefine((value, context) => {
   if (value.exists !== (value.action !== 'create') || value.exists !== (value.sourceSql !== null) || value.sourceSql !== null && !value.sourceSql.trim() || (value.target.kind !== 'view' || !value.exists) && value.attachedTriggers.length > 0 || new Set(value.attachedTriggers.map(trigger => fold(trigger.name))).size !== value.attachedTriggers.length || new Set(value.relatedObjects.map(object => object.type + ':' + fold(object.name))).size !== value.relatedObjects.length || new Set(value.eligibleRelations.map(relation => fold(relation.name))).size !== value.eligibleRelations.length) context.addIssue({ code: 'custom', message: 'SQLite对象目录的动作、原定义或关联对象重复/缺失' });
   if (value.expectedTriggerTable !== undefined && (value.target.kind !== 'trigger' || !value.eligibleRelations.some(relation => relation.kind === 'table' && relation.name === value.expectedTriggerTable))) context.addIssue({ code: 'custom', message: 'SQLite触发器目录缺少准确ON目标表' });
+  if (value.viewColumns && (value.target.kind !== 'view' || !value.exists) || value.expectedViewColumns && (value.target.kind !== 'view' || value.action === 'drop')) context.addIssue({ code: 'custom', message: 'SQLite视图输出列与对象用途不匹配' });
 }));
 export const sqliteObjectsPreviewSchema = budget.pipe(z.object({ catalogueId: id, sql: sqlText.min(1).optional(), taskId: id }).strict());
 export const sqliteObjectsPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, attachedTriggerCount: z.number().int().min(0).max(sqliteObjectsLimits.attachedTriggers), sql: z.array(sqlText.min(1)).min(1).max(sqliteObjectsLimits.statements), confirmation: z.string().min(1).max(1024), requiredAcknowledgements: acknowledgements, expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
@@ -220,14 +226,18 @@ export function sqliteViewDraftQuery(raw: string, expectedName: string): { query
 }
 
 const quote = (value: string) => '"' + value.replaceAll('"', '""') + '"';
-/** 保留列清单和查询原文，只改写单条 CREATE VIEW 的准确目标。 */
-export function copySqliteViewDefinition(sql: string, sourceName: string, targetName: string): string {
+/** 保留列清单和查询原文，只改写单条 CREATE VIEW 的准确目标。允许跨文件沿用原名。 */
+export function bindSqliteViewDefinition(sql: string, sourceName: string, targetName: string): string {
   sqliteObjectsTargetSchema.shape.name.parse(targetName);
-  if (fold(sourceName) === fold(targetName)) throw Error('SQLite 新视图须使用不同的名称');
   const { nameStart, nameEnd } = sqliteViewDraftParts(sql, sourceName);
   const next = sql.slice(0, nameStart) + 'main.' + quote(targetName) + sql.slice(nameEnd);
   if (encoder.encode(next).length > sqliteObjectsLimits.ddlBytes) throw Error('SQLite 视图定义超过 2 MiB');
   return next;
+}
+
+export function copySqliteViewDefinition(sql: string, sourceName: string, targetName: string): string {
+  if (fold(sourceName) === fold(targetName)) throw Error('SQLite 新视图须使用不同的名称');
+  return bindSqliteViewDefinition(sql, sourceName, targetName);
 }
 
 /** 仅替换同名视图的显式列清单，保留查询、标识符拼写和相同位置的列间注释。 */

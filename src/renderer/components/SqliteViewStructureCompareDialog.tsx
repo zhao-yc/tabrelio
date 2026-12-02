@@ -1,0 +1,185 @@
+import { useEffect, useRef, useState } from 'react';
+import type { SqliteConnectionProfile } from '../../shared/contracts';
+import { bindSqliteViewDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
+  type SqliteObjectsInspectOutput, type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget } from '../../shared/sqliteObjects';
+import { sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
+import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
+import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
+import { useWorkspace } from '../store';
+import { errorMessage, invoke, uid } from '../lib';
+import { SqliteStructureEndpoint, type SqliteStructureSelection } from './SqliteStructureEndpoint';
+import { ErrorBox, Field, Modal } from './ui';
+
+type Endpoint = SqliteStructureSelection;
+type Read = { source?: SqliteObjectsInspectOutput; target: SqliteObjectsInspectOutput; sourceVersion: number; targetVersion: number; sql?: string; equal: boolean };
+type Operation = { id: string; cancelled: boolean };
+const release = (input: { catalogueId?: string; previewId?: string }) => invoke('sqlite.objects.release', input).catch(() => {});
+const sqliteViewTarget = (connectionId: string, name: string): SqliteObjectsTarget => ({ connectionId, database: 'main', kind: 'view', name });
+
+export function SqliteViewStructureCompareDialog({ connections, versions, onApplied, onUncertain, onTables, onClose }: {
+  connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
+  onApplied(result: SqliteObjectsOutcome, version: number): void;
+  onUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
+  onTables(): void; onClose(): void;
+}) {
+  const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
+  const [source, setSource] = useState<Endpoint>(initial), [target, setTarget] = useState<Endpoint>(initial);
+  const [action, setAction] = useState<SqliteObjectsAction>('replace'), [newName, setNewName] = useState<string>();
+  const [comparison, setComparison] = useState<Read>(), [preview, setPreview] = useState<SqliteObjectsPreviewOutput>();
+  const [checks, setChecks] = useState<SqliteObjectsAcknowledgement[]>([]), [confirmation, setConfirmation] = useState('');
+  const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
+  const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
+  const running = useRef<Operation | undefined>(undefined), owned = useRef<{ catalogueId?: string; previewId?: string }>({});
+  const live = useRef(true);
+
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+      if (running.current) { running.current.cancelled = true; void invoke('query.cancel', { taskId: running.current.id }).catch(() => {}); }
+      if (owned.current.catalogueId || owned.current.previewId) void release(owned.current);
+      owned.current = {};
+    };
+  }, []);
+
+  const sourceVersion = versions[source.connectionId] ?? 0, targetVersion = versions[target.connectionId] ?? 0;
+  const targetView = sqliteViewTarget(target.connectionId, action === 'create' ? newName ?? source.table : target.table);
+  const sourceReady = action === 'drop' || !!source.table && connections.some(input => input.id === source.connectionId);
+  const ready = sourceReady && connections.some(input => input.id === target.connectionId) && sqliteObjectsTargetSchema.safeParse(targetView).success &&
+    (action === 'drop' || source.connectionId !== target.connectionId || source.table !== targetView.name);
+  const report = ready && comparison?.targetVersion === targetVersion && (action === 'drop' || comparison.sourceVersion === sourceVersion) ? comparison : undefined;
+  const plan = report ? preview : undefined;
+  const applyReady = plan && confirmation === plan.confirmation && plan.requiredAcknowledgements.every(item => checks.includes(item));
+  const locked = busy || unknown;
+
+  function clearPlan() {
+    const previewId = owned.current.previewId;
+    delete owned.current.previewId;
+    setPreview(undefined); setChecks([]); setConfirmation('');
+    if (previewId) void release({ previewId });
+  }
+  function clearComparison() {
+    const capability = owned.current;
+    owned.current = {};
+    setComparison(undefined); setPreview(undefined); setChecks([]); setConfirmation('');
+    if (capability.catalogueId || capability.previewId) void release(capability);
+  }
+  function change(update: () => void) {
+    if (running.current || unknown) return;
+    clearComparison(); setReceipt(''); setError(''); update();
+  }
+
+  /** 两端只读对照。写入预览只消费已核准的目标目录，来源原生列作为提交后的准确预期。 */
+  async function run(operation: 'compare' | 'preview' | 'apply') {
+    if (running.current || unknown || !ready || operation === 'preview' && (!report || report.equal || report.target.readOnly) ||
+      operation === 'apply' && (!applyReady || plan.previewId !== owned.current.previewId)) return;
+    const job = { id: uid(), cancelled: false };
+    const active = () => live.current && !job.cancelled;
+    running.current = job;
+    setBusy(true); setError(''); setReceipt('');
+    let consumed: string | undefined;
+    try {
+      if (operation === 'compare') {
+        clearComparison();
+        let left: SqliteObjectsInspectOutput | undefined;
+        if (action !== 'drop') {
+          left = await invoke('sqlite.objects.inspect', { ...sqliteViewTarget(source.connectionId, source.table), action: 'replace', readViewColumns: 'required', taskId: job.id });
+          await release({ catalogueId: left.catalogueId });
+          if (!active()) return;
+          if (!left.sourceSql || !left.viewColumns?.length) throw Error(text.viewUnavailable);
+          job.id = uid();
+        }
+        const sql = left?.sourceSql ? bindSqliteViewDefinition(left.sourceSql, left.target.name, targetView.name) : undefined;
+        const right = await invoke('sqlite.objects.inspect', { ...targetView, action, taskId: job.id,
+          ...(left?.viewColumns ? { expectedViewColumns: left.viewColumns } : {}), ...(action === 'replace' ? { readViewColumns: 'if-valid' as const } : {}) });
+        if (!active()) { await release({ catalogueId: right.catalogueId }); return; }
+        owned.current.catalogueId = right.catalogueId;
+        let equal = false;
+        if (left && right.sourceSql && right.viewColumns && JSON.stringify(left.viewColumns) === JSON.stringify(right.viewColumns)) {
+          try { equal = sql === bindSqliteViewDefinition(right.sourceSql, right.target.name, right.target.name); }
+          catch { /* 原目标定义无法规范化时仍可预览来源替换。 */ }
+        }
+        setComparison({ source: left, target: right, sourceVersion, targetVersion, sql, equal });
+      } else if (operation === 'preview' && report) {
+        assertSqliteObjectsTargetAvailable(report.target.target, useWorkspace.getState());
+        clearPlan();
+        const output = await invoke('sqlite.objects.preview', { catalogueId: report.target.catalogueId, ...(report.sql ? { sql: report.sql } : {}), taskId: job.id });
+        if (!active()) { await release({ previewId: output.previewId }); return; }
+        owned.current.previewId = output.previewId; setPreview(output);
+      } else if (plan) {
+        assertSqliteObjectsTargetAvailable(plan.target, useWorkspace.getState());
+        consumed = plan.previewId;
+        delete owned.current.previewId;
+        setPreview(undefined); setChecks([]); setConfirmation('');
+        const result = await invoke('sqlite.objects.apply', { previewId: plan.previewId, taskId: job.id, confirmation, acknowledgements: checks });
+        if (live.current) {
+          if (result.outcome === 'committed' || result.outcome === 'unknown') { clearComparison(); setUnknown(result.outcome === 'unknown'); onApplied(result, targetVersion); }
+          setReceipt(result.message);
+        }
+      }
+    } catch (reason) {
+      if (active() || live.current && consumed) setError(errorMessage(reason));
+      if (live.current && consumed && plan) { clearComparison(); setUnknown(true); onUncertain(plan.target, plan.action, targetVersion); }
+    } finally {
+      if (consumed) await release({ previewId: consumed });
+      running.current = undefined;
+      if (live.current) { setBusy(false); setStopping(false); }
+    }
+  }
+
+  function stop() {
+    const job = running.current;
+    if (!job || stopping) return;
+    job.cancelled = true; setStopping(true);
+    void invoke('query.cancel', { taskId: job.id }).catch(reason => { if (live.current && running.current === job) setError(errorMessage(reason)); });
+  }
+
+  const close = () => { if (!running.current) onClose(); };
+  return <Modal title={text.title} wide onClose={close}>
+    <div className="modal-content schema-compare-content">
+      <div className="schema-compare-pair-actions">
+        <Field label={text.viewAction}><select aria-label={text.viewAction} value={action} disabled={locked} onChange={event => {
+          const value = event.target.value;
+          change(() => { setAction(value === 'create' || value === 'drop' ? value : 'replace'); setNewName(undefined); });
+        }}><option value="replace">{text.viewReplace}</option><option value="create">{text.viewCreate}</option><option value="drop">{text.viewDrop}</option></select></Field>
+        <button disabled={locked || !ready} onClick={() => void run('compare')}>{text.compare}</button>
+        <button disabled={locked} onClick={onTables}>{text.compareTables}</button>
+      </div>
+      <div className="schema-compare-endpoints">
+        {action !== 'drop' && <SqliteStructureEndpoint label={text.source} selection={source} connections={connections} version={sourceVersion} kind="view" disabled={locked} change={value => change(() => setSource(value))}/>}
+        <SqliteStructureEndpoint label={text.target} selection={target} connections={connections} version={targetVersion} kind="view" disabled={locked} change={value => change(() => setTarget(value))}
+          nameInput={action === 'create' ? <Field label={text.targetViewName}><input aria-label={text.targetViewName} value={targetView.name} onChange={event => change(() => setNewName(event.target.value))}/></Field> : undefined}/>
+      </div>
+      {comparison && !report && <p role="alert">{text.changed}</p>}
+      {report && <>
+        {action === 'replace' && <p>{report.equal ? text.viewSame : text.viewDifferent}</p>}
+        <div className="schema-compare-results"><table><thead><tr><th>{text.view}</th><th>{text.source}</th><th>{text.target}</th></tr></thead><tbody>
+          <tr><th scope="row">{text.view}</th><td>{report.source?.sourceSql && <pre>{report.source.sourceSql}</pre>}</td><td>{report.target.sourceSql && <pre>{report.target.sourceSql}</pre>}</td></tr>
+          <tr><th scope="row">{text.outputColumns}</th><td>{report.source?.viewColumns?.join('、')}</td><td>{report.target.viewColumns?.join('、') ?? (action === 'replace' ? text.viewUnavailable : '')}</td></tr>
+        </tbody></table></div>
+        {report.target.attachedTriggers.length > 0 && <details><summary>{text.viewTriggerCount(report.target.attachedTriggers.length)}</summary>
+          {report.target.attachedTriggers.map(trigger => <pre key={trigger.name}>{trigger.sql}</pre>)}</details>}
+      </>}
+      {plan && <fieldset disabled={locked}>
+        <p>{plan.action === 'drop' ? text.viewDropSnapshot : text.viewSnapshot}</p>
+        <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
+        {plan.requiredAcknowledgements.map(item => <label className="inline-field" key={item}>
+          <input type="checkbox" checked={checks.includes(item)} onChange={event => {
+            const checked = event.target.checked;
+            setChecks(previous => checked ? [...previous, item] : previous.filter(value => value !== item));
+          }}/>{sqliteObjectsZh.acknowledgementLabels[item]}
+        </label>)}
+        <Field label={sqliteObjectsZh.confirmation}><input value={confirmation} placeholder={plan.confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
+      </fieldset>}
+      {busy && <p role="status">{stopping ? text.stopping : text.pending}</p>}
+      {receipt && <p role="status">{receipt}</p>}
+      <ErrorBox message={unknown ? [text.unknown, error].filter(Boolean).join(' ') : error}/>
+    </div>
+    <footer className="modal-footer">
+      <button disabled={busy} onClick={close}>{text.close}</button>
+      {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
+      <button disabled={locked || !report || report.equal || report.target.readOnly} onClick={() => void run('preview')}>{text.previewView}</button>
+      <button className="primary" disabled={locked || !applyReady} onClick={() => void run('apply')}>{text.applyView}</button>
+    </footer>
+  </Modal>;
+}
