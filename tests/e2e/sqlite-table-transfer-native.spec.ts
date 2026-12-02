@@ -19,7 +19,9 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加、�
     source.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY);
       CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent(id), value BLOB);
       CREATE VIEW child_view AS SELECT * FROM child;
-      INSERT INTO parent VALUES(7),(12); INSERT INTO child VALUES(9223372036854775807,7,X'00FF'),(12,12,X'12');`);
+      INSERT INTO parent VALUES(7),(12); INSERT INTO child VALUES(9223372036854775807,7,X'00FF'),(12,12,X'12');
+      CREATE TRIGGER child_value_guard BEFORE INSERT ON CHILD WHEN length(NEW.value) > 1
+        BEGIN SELECT RAISE(ABORT, '只接受一字节值'); END;`);
   } finally { source.close(); }
   new DatabaseSync(targetPath).close();
   const sourceBytes = readFileSync(sourcePath);
@@ -72,8 +74,21 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加、�
     }
     await dialog.getByLabel(text.name('child'), { exact: true }).fill('child_copy');
     await dialog.getByLabel(text.name('parent'), { exact: true }).fill('parent_copy');
+    const copyTriggers = dialog.getByRole('checkbox', { name: text.includeTriggers, exact: true });
+    await expect(copyTriggers).not.toBeChecked();
+    await copyTriggers.check();
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('带触发器的副本');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await copyTriggers.uncheck();
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('带触发器的副本');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(copyTriggers).toBeChecked();
+    await dialog.getByText(profileText.title, { exact: true }).click();
     await dialog.getByRole('button', { name: text.preview, exact: true }).click();
     await expect(dialog.locator('pre')).toContainText('REFERENCES "parent_copy"');
+    await expect(dialog.locator('pre')).toContainText('CREATE TRIGGER "child_value_guard" BEFORE INSERT ON "child_copy"');
     await expect(dialog.getByText('child → child_copy · 筛选后 1 行', { exact: true })).toBeVisible();
     await expect(dialog.locator('pre')).not.toContainText('9223372036854775807');
     expect(inspect().names).toEqual([]);
@@ -81,9 +96,14 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加、�
     await expect(apply).toBeDisabled();
     await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
     await apply.click();
-    await expect(dialog.getByText('已确认创建 2 张 SQLite 表，已复制 2 行', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('已确认创建 2 张 SQLite 表，已复制 2 行，已复制 1 个触发器', { exact: true })).toBeVisible();
     expect(inspect()).toEqual({ names: ['child_copy', 'parent_copy'], rows: [{ id: '9223372036854775807', parent: 7, value: '00FF' }],
       references: [{ table: 'parent_copy' }], violations: [] });
+    const copy = new DatabaseSync(targetPath);
+    try {
+      expect(copy.prepare("SELECT tbl_name FROM sqlite_schema WHERE type='trigger' AND name='child_value_guard'").get()?.tbl_name).toBe('child_copy');
+      expect(() => copy.exec("INSERT INTO child_copy VALUES(8,7,X'AABB')")).toThrow('只接受一字节值');
+    } finally { copy.close(); }
 
     const existing = new DatabaseSync(targetPath);
     try {
@@ -98,6 +118,7 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加、�
       finally { db.close(); }
     }
     await dialog.getByLabel(text.scope, { exact: true }).selectOption('append');
+    await expect(copyTriggers).toHaveCount(0);
     await dialog.getByLabel(text.name('child'), { exact: true }).selectOption('child_ready');
     await dialog.getByLabel(text.name('parent'), { exact: true }).selectOption('parent_ready');
     await dialog.getByText(text.mapping('child'), { exact: true }).click();

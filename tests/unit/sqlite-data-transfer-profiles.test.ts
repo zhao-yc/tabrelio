@@ -56,7 +56,7 @@ it('更换文件或目标改为只读后拒绝载入，更新方案后过期修�
   expect(() => store.readSqliteDataTransferProfile({ selected })).toThrow('只读连接');
   expect(() => store.mutateSqliteDataTransferProfiles(add)).toThrow('同名');
   store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(directory, 'another.sqlite') } });
-  const replacement: SqliteTableTransferConfiguration = { ...configuration, copy: { ...configuration.copy, mode: 'structure',
+  const replacement: SqliteTableTransferConfiguration = { ...configuration, copy: { ...configuration.copy, mode: 'structure', includeTriggers: true,
     tables: [{ source: '明细', name: '新副本' }, { source: '来源父表', name: '新父表' }] } };
   const update = { kind: 'update', selected, profile: { name: '补建结构', configuration: replacement } };
   const [fresh] = store.mutateSqliteDataTransferProfiles(update);
@@ -73,6 +73,7 @@ it('IPC 和存储拒绝文件路径、任务确认、目标同端或仅结构的
     { ...configuration, taskId: '运行编号', previewId: '旧能力', confirmation: 'main' },
     { ...configuration, targetConnectionId: source.id },
     { ...configuration, copy: { ...configuration.copy, mode: 'structure' } },
+    { ...configuration, copy: { ...configuration.copy, includeTriggers: true } },
   ]) {
     const input = { ...add, profile: { ...add.profile, configuration: invalid } };
     expect(() => validateCommand('sqliteDataTransferProfiles.mutate', input)).toThrow();

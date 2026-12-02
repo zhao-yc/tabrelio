@@ -353,6 +353,69 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(readFileSync(source.sqlite.filePath!)).toEqual(original);
   });
 
+  it('可选复制跨文件触发器，历史行不执行正文，无法编译时全批回滚', async () => {
+    const target = fixture(), source = fixture(); source.id = '触发器只读来源'; source.sqlite.readOnly = true;
+    disk(source, db => db.exec(`
+      CREATE TABLE Entry(id INTEGER PRIMARY KEY, amount INTEGER);
+      CREATE TABLE register(id INTEGER PRIMARY KEY, value INTEGER);
+      CREATE TABLE history(note TEXT);
+      INSERT INTO Entry VALUES(7,12); INSERT INTO register VALUES(3,2);
+      CREATE TRIGGER z_archive AFTER INSERT ON ENTRY WHEN NEW.amount > 0 BEGIN
+        INSERT INTO history VALUES('先安装');
+      END;
+      CREATE TRIGGER a_archive AFTER INSERT ON entry BEGIN SELECT 1; END;
+      CREATE TRIGGER update_archive AFTER UPDATE OF value ON register BEGIN
+        INSERT INTO history VALUES(NEW.value);
+      END;
+    `));
+    const original = readFileSync(source.sqlite.filePath!);
+    const { app } = runtime(target, transport, [source]);
+    const batch = (includeTriggers = true, mode: 'data' | 'structure' = 'data') => app.request('sqlite.tableCreate.preview', {
+      connectionId: target.id, database: 'main', taskId: '触发器复制预览' + ++serial, assertCurrent: () => {},
+      copy: { mode, sourceConnectionId: source.id, tables: [
+        { source: 'Entry', name: 'entry_copy' }, { source: 'register', name: 'z_archive' },
+      ], ...(includeTriggers ? { includeTriggers: true } : {}) },
+    }) as Promise<SqliteTableCreatePreviewOutput>;
+    const unselected = await batch(false);
+    expect(unselected.sql.some(sql => sql.startsWith('CREATE TRIGGER'))).toBe(false);
+    const missing = await batch();
+    expect(missing.sql.slice(-3)).toEqual([
+      expect.stringContaining('CREATE TRIGGER "z_archive" AFTER INSERT ON "entry_copy" WHEN'),
+      expect.stringContaining('CREATE TRIGGER "a_archive" AFTER INSERT ON "entry_copy"'),
+      expect.stringContaining('CREATE TRIGGER "update_archive" AFTER UPDATE OF value ON "z_archive"'),
+    ]);
+    expect(exists(target, 'entry_copy')).toBe(0);
+    expect(await apply(app, missing).result).toMatchObject({ outcome: 'rolled-back',
+      message: expect.stringContaining('复制的触发器无法编译'),
+      fact: { completedStatements: missing.sql.length, rollbackAcknowledged: true } });
+    expect(exists(target, 'z_archive')).toBe(0);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(original);
+
+    disk(target, db => db.exec('CREATE TABLE history(note TEXT); CREATE TRIGGER Z_ARCHIVE AFTER INSERT ON base BEGIN SELECT 1; END;'));
+    await expect(batch()).rejects.toThrow('目标触发器名称已被占用：Z_ARCHIVE');
+    disk(target, db => db.exec('DROP TRIGGER Z_ARCHIVE'));
+    const stale = await batch();
+    disk(source, db => db.exec("DROP TRIGGER a_archive; CREATE TRIGGER a_archive AFTER INSERT ON entry BEGIN INSERT INTO history VALUES('后安装'); END"));
+    const updatedSource = readFileSync(source.sqlite.filePath!);
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 } });
+    expect(await apply(app, await batch()).result).toMatchObject({ outcome: 'committed', definitionVerified: true,
+      message: expect.stringContaining('已复制 2 行') });
+    disk(target, db => {
+      expect(db.prepare('SELECT * FROM entry_copy').all()).toEqual([{ id: 7, amount: 12 }]);
+      expect(db.prepare('SELECT * FROM z_archive').all()).toEqual([{ id: 3, value: 2 }]);
+      expect(db.prepare('SELECT * FROM history').all()).toEqual([]);
+      db.exec('INSERT INTO entry_copy VALUES(8,23); UPDATE z_archive SET value=5 WHERE id=3;');
+      expect(db.prepare('SELECT note FROM history ORDER BY rowid').all()).toEqual([{ note: '后安装' }, { note: '先安装' }, { note: '5' }]);
+      db.exec('DROP TABLE entry_copy; DROP TABLE z_archive;');
+    });
+    expect(await apply(app, await batch(true, 'structure')).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+    disk(target, db => {
+      expect(db.prepare('SELECT * FROM entry_copy').all()).toEqual([]);
+      expect(db.prepare("SELECT tbl_name FROM sqlite_schema WHERE type='trigger' AND name='z_archive'").get()?.tbl_name).toBe('entry_copy');
+    });
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(updatedSource);
+  });
+
   it('拒绝未选择的外键依赖，原始孤儿数据使目标整批回滚', async () => {
     const target = fixture(), source = fixture(); source.id = '批量外键来源';
     disk(source, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY);

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
-import { sqliteTableCopyBatchStatements, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft, type SqliteTransferSourceFilter } from '../shared/sqliteTableCreate';
+import { bindSqliteTriggerDefinition } from '../shared/sqliteObjects';
+import { sqliteTableCopyBatchStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft, type SqliteTransferSourceFilter } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read, rewriteSqliteCopyDefinition, sqliteSchemaExportLimits } from './sqliteSchemaExport';
 import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
@@ -79,7 +80,26 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
   };
 }
 
-/** 先建立全部表和索引，再传递原生行。循环引用在目标事务末尾一并检查。 */
+/** 保留目录中的安装顺序。只重绑 ON，正文引用交给目标库在事务中编译。 */
+async function prepareSqliteCopyTriggers(driver: SqliteDriverSession, tables: SqliteTableCopyBatchDraft['tables'], control: SqliteTableBrowseControl) {
+  // sqlite_schema.tbl_name 保留 CREATE TRIGGER 的 ON 拼写，SQLite 匹配表名时折叠 ASCII。
+  const targets = new Map(tables.map(({ source, name }) => [fold(source), name]));
+  const sources = [...targets.keys()];
+  const maximum = sqliteTableCopyTriggerLimit + 1;
+  const rows = await read(driver, `SELECT ${sqliteExactTextProjection('name')},${sqliteExactTextProjection('tbl_name')},${sqliteExactTextProjection('sql')}
+    FROM ${sqliteCopySourceSchema}.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN (${sources.map(() => '?').join(',')})
+    ORDER BY rowid LIMIT ${maximum}`, sources, maximum, control);
+  if (rows.length >= maximum) throw Error(`SQLite 批量复制最多支持 ${sqliteTableCopyTriggerLimit} 个触发器`);
+  return rows.map(([name, source, definition]) => {
+    const table = typeof source === 'string' ? targets.get(fold(source)) : undefined;
+    if (typeof name !== 'string' || typeof source !== 'string' || typeof definition !== 'string' || table === undefined)
+      throw Error('SQLite 来源触发器目录不完整');
+    const sql = bindSqliteTriggerDefinition(definition, { name, table: source }, { name, table }).trimEnd().replace(/;$/, '');
+    return { type: 'trigger' as const, name, table, sql };
+  });
+}
+
+/** 先建表和索引，再传递原生行，最后安装触发器，避免历史数据触发目标端业务逻辑。 */
 export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteCopyInput, control: SqliteTableBrowseControl) {
   const batch = 'tables' in input;
   const drafts: SqliteCopyDraft[] = batch ? input.tables.map(pair => ({ ...pair, sourceConnectionId: input.sourceConnectionId, mode: input.mode })) : [input];
@@ -100,12 +120,15 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
   }
   const firstInsert = sql.length;
   sql.push(...inserts);
-  if (batch && (sql.length > sqliteTableCopyBatchStatements || Buffer.byteLength(JSON.stringify(storedSql)) > sqliteSchemaExportLimits.definitionBytes))
+  const triggers = batch && input.includeTriggers ? await prepareSqliteCopyTriggers(driver, input.tables, control) : [];
+  sql.push(...triggers.map(trigger => trigger.sql));
+  const definitions = [...storedSql, ...triggers];
+  if (batch && (sql.length > sqliteTableCopyBatchStatements || Buffer.byteLength(JSON.stringify(definitions)) > sqliteSchemaExportLimits.definitionBytes))
     throw Error('SQLite 批量复制定义超过预览预算');
   const parameters: Record<number, SqliteValue[]> = {};
   scopes.forEach(({ predicate }, index) => { if (predicate?.parameters.length) parameters[firstInsert + index] = predicate.parameters; });
   const parents = input.parentTables ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];
-  return { compiled: { sql, storedSql, parameters }, sourceKey: JSON.stringify([fingerprints, parents]), parents,
+  return { compiled: { sql, storedSql: definitions, parameters }, sourceKey: createHash('sha256').update(JSON.stringify([fingerprints, parents, triggers])).digest('hex'), parents,
     tables: drafts.map((draft, index) => ({ draft, insertAt: data ? firstInsert + index : undefined, ...scopes[index] })) };
 }
 

@@ -38,6 +38,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const [objects, setObjects] = useState<Catalogue>();
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
   const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<SqliteTableTransferConfiguration['copy']['mode']>('data');
+  const [includeTriggers, setIncludeTriggers] = useState(false);
   const writesExisting = writesExistingSqliteTables(mode), replacing = mode === 'replace';
   const [targets, setTargets] = useState<Catalogue>();
   const [preview, setPreview] = useState<Preview>();
@@ -101,10 +102,11 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         return { source: table, name, ...(writesExisting && columns ? { columns } : {}),
           ...(selected ? { sourceFilter: { mode: selected.mode, filters: selected.filters } } : {}) };
       });
-      const parsed = sqliteTableTransferConfigurationSchema.safeParse({ targetConnectionId: target, copy: { sourceConnectionId: source, mode, tables: pairs } });
+      const parsed = sqliteTableTransferConfigurationSchema.safeParse({ targetConnectionId: target, copy: { sourceConnectionId: source, mode, tables: pairs,
+        ...(!writesExisting && includeTriggers ? { includeTriggers: true } : {}) } });
       return parsed.success ? { value: parsed.data } : { error: parsed.error.issues[0]?.message ?? text.hint };
     } catch (reason) { return { error: errorMessage(reason) }; }
-  }, [validEndpoints, tableReady, tables, mode, source, target, writesExisting]);
+  }, [validEndpoints, tableReady, tables, mode, source, target, writesExisting, includeTriggers]);
 
   function clearPreview() {
     const previous = ownedPreview.current;
@@ -145,6 +147,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       if (leftVersion !== version(left) || rightVersion !== version(right)) throw Error(text.changed);
       clearPreview(); setError(''); setReceipt('');
       setSource(left); setTarget(right); setMode(saved.copy.mode); setTables(restored);
+      setIncludeTriggers('includeTriggers' in saved.copy && saved.copy.includeTriggers === true);
       setObjects(foundSource); setTargets(existing ? foundTarget : undefined); setSelected([]); setFilter(''); setLoading(false);
       return true;
     } finally {
@@ -231,6 +234,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           <option value="structure">{text.schema}</option><option value="data">{text.data}</option><option value="append">{text.append}</option><option value="merge">{text.merge}</option><option value="replace">{text.replace}</option>
         </select></Field>
         <p>{replacing ? text.replaceHint : mode === 'merge' ? text.mergeHint : mode === 'append' ? text.appendHint : text.hint}</p>
+        {!writesExisting && <label className="inline-field"><input type="checkbox" checked={includeTriggers}
+          onChange={event => edit(() => setIncludeTriggers(event.target.checked))}/>{text.includeTriggers}</label>}
         <Field label={text.filter}><input disabled={!source || loading} value={filter} onChange={event => { setFilter(event.target.value); setSelected([]); }}/></Field>
         <Field label={text.tables}><select aria-label={text.tables} multiple size={6} value={selected} disabled={loading || !available.length}
           onChange={event => setSelected(Array.from(event.target.selectedOptions, option => option.value))}>

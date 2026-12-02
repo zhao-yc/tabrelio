@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { SqliteConnectionProfile } from '../shared/contracts';
+import { sqliteSynchronizedTriggerDefinition } from '../shared/sqliteObjects';
 import { buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateConfirmation, sqliteTableCreateNames, sqliteTableCreateLimits as limits, writesExistingSqliteTables, type SqliteTableExistingTransferDraft, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier as quote, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { prepareSqliteCopyGroup, verifySqliteTableCopy, type SqliteCopyInput } from './sqliteTableCopy';
 import { prepareSqliteExistingTransfer, runSqliteVerifiedTransfer, SqliteExistingTransferMismatch } from './sqliteTableExistingTransfer';
+import { compileTriggerEvents } from './sqliteObjects';
 
 export type SqliteTableCreatePreviewRequest = SqliteTableCreatePreviewInput & { assertCurrent(): void };
 export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInput { operationId: string; assertCurrent(): void; recordCreateFact(fact: SqliteTableCreateFact): void; }
@@ -46,12 +48,16 @@ async function read(driver: SqliteDriverSession, sql: string, parameters: Sqlite
 }
 /** table/view/index共用SQLite ASCII NOCASE命名空间，trigger名称不占该空间。 */
 async function assertNamesAvailable(driver: SqliteDriverSession, compiled: Compiled, control: Pick<SqliteTableBrowseControl, 'check'>): Promise<void> {
-  const names = compiled.storedSql.map(value => value.name);
-  if (!names.length) return;
-  if (new Set(names.map(name => name.replace(/[A-Z]/g, letter => letter.toLowerCase()))).size !== names.length)
-    throw Error('本次 SQLite 计划中的新表或索引名称重复');
-  const occupied = await read(driver, "SELECT name,type FROM main.sqlite_schema WHERE type IN ('table','view','index') AND (" + names.map(() => 'name=? COLLATE NOCASE').join(' OR ') + ') LIMIT ?', [...names, { type: 'integer', value: String(names.length + 1) }], names.length + 1, control);
-  if (occupied.length) throw Error('SQLite计划的表或索引名称已被占用，请修改设计并重新预览');
+  for (const trigger of [false, true]) {
+    const names = compiled.storedSql.filter(value => (value.type === 'trigger') === trigger).map(value => value.name);
+    if (!names.length) continue;
+    if (new Set(names.map(name => name.replace(/[A-Z]/g, letter => letter.toLowerCase()))).size !== names.length)
+      throw Error(trigger ? 'SQLite 计划中的触发器名称重复' : '本次 SQLite 计划中的新表或索引名称重复');
+    const kinds = trigger ? "type='trigger'" : "type IN ('table','view','index')";
+    const occupied = await read(driver, 'SELECT name FROM main.sqlite_schema WHERE ' + kinds +
+      ' AND name COLLATE NOCASE IN (' + names.map(() => '?').join(',') + ') LIMIT 1', names, 1, control);
+    if (occupied.length) throw Error(trigger ? `SQLite 目标触发器名称已被占用：${occupied[0][0]}` : 'SQLite计划的表或索引名称已被占用，请修改设计并重新预览');
+  }
 }
 
 /** 原只读连接BEGIN取目录快照；不执行任何CREATE，也不借用用户标签事务。 */
@@ -109,9 +115,14 @@ export class SqliteTableCreates {
           '仅追加记录。核对映射后的原生存储值，发生冲突或值变化时整批回滚。',
       ...existing.tables.map(table => `${table.source} → ${table.target} · ` + (existing.mode === 'merge' ?
         `匹配 ${table.matched} 行，更新 ${table.updated} 行，插入 ${table.inserted} 行` : existing.mode === 'replace' ?
-          `删除 ${table.deleted} 行，写入 ${table.rows} 行` + (table.rows === 0 ? '（目标表将为空）' : '') : `${table.rows} 行`))] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。触发器需单独配置。'] :
+          `删除 ${table.deleted} 行，写入 ${table.rows} 行` + (table.rows === 0 ? '（目标表将为空）' : '') : `${table.rows} 行`))] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称，触发器需单独配置。' : '外键保留原引用，自引用改为副本。显式索引生成新名称，触发器需单独配置。'] : [];
     const draft = value.copy?.draft;
+    if (batch && !existing) {
+      const triggerCount = value.compiled.storedSql.filter(item => item.type === 'trigger').length;
+      warnings.push(triggerCount ? `将复制 ${triggerCount} 个触发器。数据写入后安装，ON 绑定到新表，WHEN 和正文引用在目标库解析。` :
+        draft && 'includeTriggers' in draft && draft.includeTriggers ? '所选来源表没有触发器。' : '本次不复制触发器。');
+    }
     for (const parent of value.copy?.parents ?? []) warnings.push(`使用已有父表 ${parent.source} → ${parent.target}`);
     const filtered = draft && 'tables' in draft && draft.tables.some(table => table.sourceFilter);
     if (existing?.mode === 'replace') warnings.push('重新核对选中来源值与目标原记录。任一端变化、约束冲突或删除波及其它记录时须重新预览或修正配对。');
@@ -140,12 +151,15 @@ export function sqliteCreateNotSent(claim: SqliteCreateClaim, input: SqliteTable
   return { operationId: input.operationId, target: { ...claim.target }, outcome: 'not-sent', definitionVerified: false, fact, message: 'SQLite新建表未发送，连接或预览事实已变化，请重新明确预览', ...(warning ? { cleanupWarning: true } : {}) };
 }
 
-/** 独立写事务锁内重核全部来源，CREATE/index全批与FK编译检查成功后才唯一COMMIT。 */
+/** 独立写事务锁内核对来源和全部目标定义，外键及触发器编译通过后才提交。 */
 export async function applySqliteTableCreate(driver: SqliteDriverSession, claim: SqliteCreateClaim, input: SqliteTableCreateApplyRequest, control: SqliteTableCreateControl): Promise<SqliteTableCreateOutcome> {
   let begun = false, commitSent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false;
   let copiedRows: string | undefined, writeError: string | undefined;
   const changes = new Map<number, string>();
   const copy = claim.copy, existing = copy?.existing, batch = (copy?.tables.length ?? 0) > 1;
+  // 复制计划把触发器集中在末尾，仅为对应的 CREATE 语句授予对象创建能力。
+  const triggers = claim.compiled.storedSql.filter(item => item.type === 'trigger');
+  const firstTrigger = claim.compiled.sql.length - triggers.length;
   const fact = (phase: SqliteTableCreateFact['phase']): SqliteTableCreateFact => ({ operationId: input.operationId, target: { ...claim.target }, ...(existing ? { action: existing.mode } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: commitSent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteTableCreateFact['phase']) => { const value: unknown = input.recordCreateFact(fact(phase)); if (value && typeof (value as { then?: unknown }).then === 'function') throw Error('SQLite建表事实必须同步持久化'); };
   try {
@@ -173,7 +187,9 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       try {
         const write = existing?.writes[index];
         const checked = write ? await runSqliteVerifiedTransfer(driver, write, control) : undefined;
-        const result = checked?.result ?? await driver.execute(sql, { parameters: claim.compiled.parameters?.[index] ?? [] });
+        const trigger = triggers[index - firstTrigger];
+        const result = checked?.result ?? await driver.execute(sql, { parameters: claim.compiled.parameters?.[index] ?? [],
+          ...(trigger ? { createGuard: { kind: 'trigger', name: trigger.name, allowedRelations: [trigger.table] } } : {}) });
         if (result.statements.length !== 1 || result.statements[0].truncated) throw Error('SQLite建表缺少完整原生事实');
         completedStatements++;
         if (write || copy?.tables.some(table => table.insertAt === index)) changes.set(index, result.statements[0].changes);
@@ -188,6 +204,19 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       }
       record('writing'); control.check();
     }
+    const triggerDefinitions = new Map<string, string[]>();
+    for (const trigger of triggers) {
+      const definitions = triggerDefinitions.get(trigger.table) ?? [];
+      definitions.push(trigger.sql); triggerDefinitions.set(trigger.table, definitions);
+    }
+    for (const [table, definitions] of triggerDefinitions) {
+      try { await compileTriggerEvents(driver, definitions, table, control); }
+      catch (reason) {
+        control.check();
+        writeError = '复制的触发器无法编译，请核对事件字段及正文引用的目标对象';
+        throw reason;
+      }
+    }
     // 只编译被解释的INSERT检查FK；EXPLAIN输出可截断为一行，但绝不执行原INSERT/默认值。
     for (const table of existing?.tables.map(item => item.target) ?? copy?.tables.map(({ draft }) => draft.name) ?? [claim.target.table]) {
       const foreignKeys = await driver.execute('EXPLAIN INSERT INTO "main".' + quote(table) + ' DEFAULT VALUES', { parameters: [], maxRows: 1 }); control.check();
@@ -200,7 +229,10 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     for (const expected of claim.compiled.storedSql) {
       const value = 'CASE WHEN typeof(sql)=\'text\' THEN ' + sqliteExportTextFunction + '(sql,CAST(sql AS BLOB)) ELSE sql END';
       const rows = await read(driver, 'SELECT type,name,tbl_name,' + value + ' FROM main.sqlite_schema WHERE name=? COLLATE BINARY AND type=? LIMIT 2', [expected.name, expected.type], 2, control);
-      if (rows.length !== 1 || rows[0][0] !== expected.type || rows[0][1] !== expected.name || rows[0][2] !== (expected.table ?? claim.target.table) || rows[0][3] !== expected.sql) throw Error('SQLite真实storedSql与原预览定义不一致');
+      const definition = rows[0]?.[3];
+      if (rows.length !== 1 || rows[0][0] !== expected.type || rows[0][1] !== expected.name || rows[0][2] !== (expected.table ?? claim.target.table) ||
+        (expected.type === 'trigger' && typeof definition === 'string' ? sqliteSynchronizedTriggerDefinition(definition, expected.name, expected.table) : definition) !== expected.sql)
+        throw Error('SQLite真实storedSql与原预览定义不一致');
     }
     for (const { draft, insertAt, predicate } of copy?.tables ?? [])
       await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, predicate);
@@ -224,10 +256,12 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
   const success = existing?.mode === 'merge' ? `已合并 ${existing.tables.length} 张 SQLite 表，更新 ${existing.tables.reduce((sum, table) => sum + table.updated, 0)} 行，插入 ${existing.tables.reduce((sum, table) => sum + table.inserted, 0)} 行` :
     existing?.mode === 'replace' ? `已替换 ${existing.tables.length} 张 SQLite 表的数据，删除 ${existing.tables.reduce((sum, table) => sum + table.deleted, 0)} 行，写入 ${existing.tables.reduce((sum, table) => sum + table.inserted, 0)} 行` :
     existing ? `已向 ${existing.tables.length} 张 SQLite 表追加 ${copiedRows ?? '0'} 行` : copy ? (batch ? `已确认创建 ${copy.tables.length} 张 SQLite 表` : 'SQLite表副本已确认创建') +
-      (copiedRows === undefined ? '' : `，已复制 ${copiedRows} 行`) : 'SQLite表和索引已确认创建';
+      (copiedRows === undefined ? '' : `，已复制 ${copiedRows} 行`) +
+      (triggers.length ? `，已复制 ${triggers.length} 个触发器` : '') : 'SQLite表和索引已确认创建';
   const action = existing?.mode === 'merge' ? '合并' : existing?.mode === 'replace' ? '替换' : '追加';
   const failure = existing ? outcome === 'unknown' ? `SQLite ${action}结果未知，请独立核对目标表` : outcome === 'rolled-back' ?
     `${writeError ? writeError + '。' : ''}SQLite ${action}未提交，整批已回滚` : `SQLite ${action}未发送，请重新预览` :
-    outcome === 'unknown' ? 'SQLite建表结果未知，禁止重放，请独立核对原数据库' : outcome === 'rolled-back' ? 'SQLite建表未提交，原整批事务已确认回滚，请重新明确预览' : 'SQLite建表未发送，请重新明确预览';
+    outcome === 'unknown' ? 'SQLite建表结果未知，禁止重放，请独立核对原数据库' : outcome === 'rolled-back' ?
+      `${writeError ? writeError + '。' : ''}SQLite建表未提交，原整批事务已确认回滚，请重新明确预览` : 'SQLite建表未发送，请重新明确预览';
   return { operationId: input.operationId, target: { ...claim.target }, outcome, definitionVerified: committed && verified, fact: fact(outcome), message: committed ? success : failure, ...(warning ? { cleanupWarning: true } : {}) };
 }

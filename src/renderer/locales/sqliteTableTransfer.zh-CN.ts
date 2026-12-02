@@ -8,6 +8,7 @@ export const sqliteTableTransferZh = {
   sourceFilterLoading: '正在读取来源表字段', sourceFilterHint: '此表没有启用的条件时，会选取全部来源记录。',
   add: '加入传输清单', remove: (name: string) => '移除 ' + name, name: (source: string) => '目标表名 ' + source,
   scope: '复制范围', schema: '仅结构', data: '结构和数据',
+  includeTriggers: '复制所选表的触发器',
   append: '向已有表追加', appendHint: '选择已有目标表。默认逐个匹配来源普通字段，可手动映射异名字段或跳过。',
   merge: '按主键合并', mergeHint: '映射全部目标主键字段。更新匹配记录的已映射字段，并插入缺失记录。',
   replace: '替换现有表数据', replaceHint: '删除所选目标表的全部原有记录，再写入筛选后的来源记录。',
@@ -26,7 +27,7 @@ export const sqliteTableTransferZh = {
 export const sqliteDataTransferProfilesZh = {
   ...common,
   title: 'SQLite 批量传输方案',
-  hint: '在本机保存两端连接、表配对、字段映射和筛选条件值。载入后请重新预览。',
+  hint: '在本机保存两端连接、表配对、字段映射、筛选条件和触发器选项。载入后请重新预览。',
   applied: '已载入 SQLite 传输方案，请重新预览',
   sourceMissing: (table: string) => '来源文件缺少方案中的表 ' + table,
   targetMissing: (table: string) => '目标文件缺少方案中的表 ' + table,

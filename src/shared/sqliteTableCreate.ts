@@ -5,7 +5,8 @@ import { sqliteTablePageSchema, type SqliteTablePageInput } from './sqliteTableB
 export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys: 32, parts: 32, nameCharacters: 255, typeCharacters: 128, valueBytes: 64 * 1024, designBytes: 2 * 1024 * 1024, inputBytes: 2 * 1024 * 1024, statements: 34, previews: 64, previewBytes: 64 * 1024 * 1024, previewLifetimeMs: 5 * 60 * 1000 } as const;
 export const sqliteTableCopyBatchLimit = 16;
 export const sqliteTableCopyParentLimit = 128;
-export const sqliteTableCopyBatchStatements = sqliteTableCopyBatchLimit * sqliteTableCreateLimits.statements + 1;
+export const sqliteTableCopyTriggerLimit = 32;
+export const sqliteTableCopyBatchStatements = sqliteTableCopyBatchLimit * sqliteTableCreateLimits.statements + 1 + sqliteTableCopyTriggerLimit;
 export const sqliteTableExistingTransferLimits = { columns: 128, rows: 100000, resultBytes: 16 * 1024 * 1024 } as const;
 export const sqliteTableCopyBatchTitle = 'SQLite 批量数据传输';
 export const sqliteTableCreateActions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE'] as const;
@@ -123,7 +124,7 @@ const copyPair = z.object({ source: objectName, name: objectName, sourceFilter: 
 export const sqliteTableCopyBatchDraftSchema = z.object({
   sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode,
   tables: z.array(copyPair).min(2).max(sqliteTableCopyBatchLimit),
-  parentTables,
+  parentTables, includeTriggers: z.literal(true).optional(),
 }).strict().refine(value => uniquePairs(value.tables), '批量复制的来源与目标表名分别不能重复')
   .refine(value => !value.parentTables || distinctBindings(value.tables, value.parentTables), 'SQLite 新表与已有父表的来源和目标分别不能重复')
   .refine(value => value.mode === 'data' || value.tables.every(table => !table.sourceFilter), '仅结构传输不能指定来源筛选');
