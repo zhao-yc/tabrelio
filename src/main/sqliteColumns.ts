@@ -8,7 +8,8 @@ import { inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuil
 import { compileTriggerEvents, readViewColumns } from './sqliteObjects';
 import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import type { SqliteIndexesAction } from '../shared/sqliteIndexes';
-import { buildSqliteColumnsGroupPlan, sqliteColumnsConfirmation, sqliteColumnsDefaultSql, sqliteColumnsInspectionSchema, sqliteColumnsLimits as limits, sqliteColumnsMessages as text, type SqliteColumnsInspectInput, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewInput, type SqliteColumnsPreviewOutput, type SqliteColumnsApplyInput, type SqliteColumnsReleaseInput, type SqliteColumnsFact, type SqliteColumnsOutcome, type SqliteColumnsAction } from '../shared/sqliteColumns';
+import { sqliteSynchronizedTriggerDefinition, type SqliteTriggerSyncAction } from '../shared/sqliteObjects';
+import { assertSqliteColumnsAcknowledgements, buildSqliteColumnsGroupPlan, sqliteColumnsConfirmation, sqliteColumnsDefaultSql, sqliteColumnsInspectionSchema, sqliteColumnsLimits as limits, sqliteColumnsMessages as text, type SqliteColumnsInspectInput, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewInput, type SqliteColumnsPreviewOutput, type SqliteColumnsApplyInput, type SqliteColumnsReleaseInput, type SqliteColumnsFact, type SqliteColumnsOutcome, type SqliteColumnsAction } from '../shared/sqliteColumns';
 
 export interface SqliteColumnsInspectRequest extends SqliteColumnsInspectInput { assertCurrent(): void; }
 export interface SqliteColumnsPreviewRequest extends SqliteColumnsPreviewInput { assertCurrent(): void; }
@@ -19,6 +20,7 @@ type Compiled = ReturnType<typeof buildSqliteColumnsGroupPlan>;
 interface ForeignCheck { unavailable: boolean; rows: string[]; }
 class ColumnForeignKeyFailure extends Error {}
 class ColumnDropDependencyFailure extends Error {}
+class ColumnTriggerSyncFailure extends Error {}
 type ColumnFact = SqliteColumnsInspectOutput['columns'][number];
 interface FileFacts { schemaVersion: string; objects: SqliteColumnsInspectOutput['relatedObjects']; foreignKeys: SqliteValue[][]; foreign: ForeignCheck; }
 interface ColumnFacts extends FileFacts { catalogue: SqliteTableCatalogue; columns: ColumnFact[]; strict: boolean; withoutRowid: boolean; }
@@ -120,12 +122,22 @@ function expectedFacts(snapshot: SqliteColumnsSnapshot, actions: readonly Sqlite
   return { columns, foreignKeys };
 }
 export interface SqliteColumnsCatalogue extends SqliteColumnsSnapshot { id: string; expires: number; bytes: number; }
-interface ColumnChanges { catalogue: SqliteColumnsCatalogue; actions: SqliteColumnsAction[]; indexActions?: SqliteIndexesAction[]; }
+interface ColumnChanges { catalogue: SqliteColumnsCatalogue; actions: SqliteColumnsAction[]; indexActions?: SqliteIndexesAction[]; triggerActions?: SqliteTriggerSyncAction[]; }
 export interface SqliteColumnsClaim { id: string; catalogue: SqliteColumnsCatalogue; changes: ColumnChanges[]; compiled: Compiled; confirmDrop?: true; expires: number; bytes: number; confirmed: boolean; }
 
-/** 每个动作恰好一条受控ALTER，预览和执行使用相同编译结果。 */
+/** 预览和执行共用同一份受限 DDL 计划，核对字段和触发器归属。 */
 function compile(changes: readonly ColumnChanges[], confirmDrop?: true): Compiled {
-  const plan = buildSqliteColumnsGroupPlan(changes.map(({ catalogue, actions, indexActions }) => ({ target: catalogue.target, actions, indexActions })), confirmDrop);
+  const plan = buildSqliteColumnsGroupPlan(changes.map(({ catalogue, actions, indexActions, triggerActions }) =>
+    ({ target: catalogue.target, actions, indexActions, triggerActions })), confirmDrop);
+  if (plan.triggers) {
+    const originalTriggers = new Map(changes[0].catalogue.facts.objects.filter(object => object.type === 'trigger')
+      .map(object => [fold(object.name), object]));
+    for (const trigger of plan.triggers) {
+      const original = originalTriggers.get(fold(trigger.name));
+      if (trigger.action === 'create' ? original !== undefined : !original?.sql || original.name !== trigger.name || fold(original.table) !== fold(trigger.table))
+        throw Error('SQLite触发器的原名称或所属表与联合预览不一致');
+    }
+  }
   for (const { catalogue, actions } of changes) {
     const drops = confirmDrop ? actions.filter(action => action.kind === 'drop') : [];
     if (drops.length) {
@@ -154,17 +166,15 @@ async function dropViewShapeKey(driver: SqliteDriverSession, objects: FileFacts[
 }
 
 /** EXPLAIN覆盖包含位置式INSERT和UPDATE OF的既有触发器，验证期间不执行其正文。 */
-async function verifyDropTriggers(driver: SqliteDriverSession, objects: FileFacts['objects'], control: SqliteTableBrowseControl) {
-  const groups = new Map<string, string[]>();
+async function verifyStructureTriggers(driver: SqliteDriverSession, objects: FileFacts['objects'], control: SqliteTableBrowseControl) {
+  const groups = new Map<string, { table: string; definitions: string[] }>();
   for (const object of objects) if (object.type === 'trigger' && object.sql) {
-    const group = groups.get(object.table);
-    if (group) group.push(object.sql);
-    else groups.set(object.table, [object.sql]);
+    const key = fold(object.table);
+    const group = groups.get(key);
+    if (group) group.definitions.push(object.sql);
+    else groups.set(key, { table: object.table, definitions: [object.sql] });
   }
-  for (const [table, sql] of groups) {
-    try { await compileTriggerEvents(driver, sql, table, control); }
-    catch { control.check(); throw new ColumnDropDependencyFailure(); }
-  }
+  for (const { table, definitions } of groups.values()) await compileTriggerEvents(driver, definitions, table, control);
 }
 
 /** TTL仅阻新领取；在途RO pin继续计预算，显式release能命中已从领取Map过期的准确对象。 */
@@ -199,16 +209,25 @@ export class SqliteColumns {
     const compiled = compile(changes, confirmDrop), catalogue = changes[0].catalogue;
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ changes, compiled })); if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite字段预览能力预算已满');
     const value: SqliteColumnsClaim = { id: randomUUID(), catalogue, compiled, changes: changes.map(change => ({ catalogue: change.catalogue,
-      actions: structuredClone(change.actions), ...(change.indexActions ? { indexActions: structuredClone(change.indexActions) } : {}) })),
+      actions: structuredClone(change.actions), ...(change.indexActions ? { indexActions: structuredClone(change.indexActions) } : {}),
+      ...(change.triggerActions ? { triggerActions: structuredClone(change.triggerActions) } : {}) })),
       confirmDrop, expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false };
     this.previews.set(value.id, value); this.previewBytes += bytes;
-    const { tables, sql, added, renamed, removed, nullabilityChanged, indexes } = compiled;
+    const { tables, sql, added, renamed, removed, nullabilityChanged, indexes, triggers, requiredAcknowledgements } = compiled;
     return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, ...(tables ? { tables: [...tables] } : {}),
-      sql: [...sql], added, renamed, removed, nullabilityChanged, ...(indexes ? { indexes: { ...indexes } } : {}), ...(confirmDrop ? { confirmDrop } : {}),
+      sql: [...sql], added, renamed, removed, nullabilityChanged, ...(indexes ? { indexes: { ...indexes } } : {}),
+      ...(triggers && requiredAcknowledgements ? { triggers: structuredClone(triggers), requiredAcknowledgements: [...requiredAcknowledgements] } : {}),
+      ...(confirmDrop ? { confirmDrop } : {}),
       confirmation: sqliteColumnsConfirmation(catalogue.target, tables, confirmDrop), expiresAt: new Date(value.expires).toISOString() };
   }
   /** 确认错误也消费准确编号，防止同一次明确操作被自动重放。 */
-  claim(input: SqliteColumnsApplyInput): SqliteColumnsClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === sqliteColumnsConfirmation(value.catalogue.target, value.compiled.tables, value.confirmDrop) }; }
+  claim(input: SqliteColumnsApplyInput): SqliteColumnsClaim {
+    this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id);
+    let confirmed = input.confirmation === sqliteColumnsConfirmation(value.catalogue.target, value.compiled.tables, value.confirmDrop);
+    try { assertSqliteColumnsAcknowledgements(value.compiled.requiredAcknowledgements, input.acknowledgements); }
+    catch { confirmed = false; }
+    return { ...value, confirmed };
+  }
   release(input: SqliteColumnsReleaseInput): void { if (input.previewId) this.dropPreview(input.previewId); if (input.catalogueId) this.dropCatalogue(input.catalogueId, true); }
   releaseConnection(id: string): void { for (const value of new Set([...this.catalogues.values(), ...this.pins.keys()])) if (value.target.connectionId === id) this.dropCatalogue(value.id, true); for (const value of this.previews.values()) if (value.catalogue.target.connectionId === id) this.dropPreview(value.id); }
   settle(claim: SqliteColumnsClaim, outcome: SqliteColumnsOutcome['outcome']): void { if (outcome === 'committed' || outcome === 'unknown') for (const { catalogue } of claim.changes) this.dropCatalogue(catalogue.id, true); }
@@ -228,19 +247,21 @@ export async function verifySqliteColumns(driver: SqliteDriverSession, changes: 
 }
 /** 写操作尚未发送时也给准确结构化事实，不借错误回包猜测已执行DDL。 */
 export function sqliteColumnsNotSent(claim: SqliteColumnsClaim, input: SqliteColumnsApplyRequest): SqliteColumnsOutcome {
-  const { tables, indexes } = claim.compiled;
+  const { tables, indexes, triggers } = claim.compiled;
   const fact: SqliteColumnsFact = { operationId: input.operationId, target: { ...claim.catalogue.target }, ...(tables ? { tables: [...tables] } : {}),
-    ...(indexes ? { indexes: { ...indexes } } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
+    ...(indexes ? { indexes: { ...indexes } } : {}), ...(triggers ? { triggers: structuredClone(triggers) } : {}),
+    phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
   try { const result: unknown = input.recordColumnsFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite字段事实必须同步持久化'); } catch { warning = true; }
   return { operationId: input.operationId, target: { ...fact.target }, outcome: 'not-sent', fact, definitionVerified: false, message: text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }
 
 /** 全部原DDL在一个独立写事务内，FK前后及完整目录后验成功才发送唯一COMMIT。 */
 export async function applySqliteColumns(driver: SqliteDriverSession, claim: SqliteColumnsClaim, input: SqliteColumnsApplyRequest, control: SqliteColumnsControl): Promise<SqliteColumnsOutcome> {
-  const snapshot = claim.catalogue, { tables, indexes } = claim.compiled;
+  const snapshot = claim.catalogue, { tables, indexes, triggers, sql, storedTriggers = [] } = claim.compiled;
   let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
   const fact = (phase: SqliteColumnsFact['phase']): SqliteColumnsFact => ({ operationId: input.operationId, target: { ...snapshot.target }, ...(tables ? { tables: [...tables] } : {}),
-    ...(indexes ? { indexes: { ...indexes } } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
+    ...(indexes ? { indexes: { ...indexes } } : {}), ...(triggers ? { triggers: structuredClone(triggers) } : {}),
+    phase, requestedStatements: sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteColumnsFact['phase']) => { const result: unknown = input.recordColumnsFact(fact(phase)); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite字段事实必须同步持久化'); };
   try {
     control.check();
@@ -254,10 +275,21 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     await verifyCombinedIndexes(driver, claim.changes, control);
     const originalViews = claim.confirmDrop ? await dropViewShapeKey(driver, before.objects, control) : undefined;
     record('writing');
-    for (const sql of claim.compiled.sql) {
+    for (const [index, statement] of sql.entries()) {
       control.check();
-      try { const result = await driver.execute(sql, { parameters: [] }); if (result.statements.length !== 1 || result.statements[0].truncated) throw Error('SQLite原字段DDL缺少完整回执'); completedStatements++; }
-      catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++; throw reason; }
+      const trigger = storedTriggers[index - (sql.length - storedTriggers.length)];
+      try {
+        const result = await driver.execute(statement, { parameters: [], ...(trigger ? { createGuard: {
+          kind: 'trigger', name: trigger.name, allowedRelations: [trigger.table],
+        } } : {}) });
+        if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== 0) throw Error('SQLite原结构DDL缺少完整回执');
+        completedStatements++;
+      } catch (reason) {
+        if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++;
+        control.check();
+        if (trigger) throw new ColumnTriggerSyncFailure();
+        throw reason;
+      }
       record('writing'); control.check();
     }
     const after = await readFileFacts(driver, control);
@@ -267,8 +299,17 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
         catalogue.facts.withoutRowid !== actual.withoutRowid) throw Error('SQLite字段批次后验xinfo、外键定义或原表选项不一致');
     }
     const removedIndexes = new Set(claim.compiled.removedIndexes?.map(fold));
-    const expected = before.objects.filter(object => object.type !== 'index' || !removedIndexes.has(fold(object.name)));
+    const removedTriggers = new Set(triggers?.filter(trigger => trigger.action !== 'create').map(trigger => fold(trigger.name)));
+    const expected = before.objects.filter(object => !(object.type === 'index' && removedIndexes.has(fold(object.name)) ||
+      object.type === 'trigger' && removedTriggers.has(fold(object.name))));
     for (const item of claim.compiled.storedIndexes ?? []) expected.push({ type: 'index', ...item });
+    for (const trigger of storedTriggers) {
+      const actual = after.objects.find(object => object.type === 'trigger' && object.name === trigger.name);
+      const normalized = (text: string) => sqliteSynchronizedTriggerDefinition(text, trigger.name, trigger.table);
+      if (!actual?.sql || fold(actual.table) !== fold(trigger.table) || normalized(actual.sql) !== normalized(trigger.sql))
+        throw new ColumnTriggerSyncFailure();
+      expected.push(actual);
+    }
     const identities = (objects: FileFacts['objects']) => objects.map(({ type, name, table }) => JSON.stringify({ type, name, table })).sort();
     if (!equal(identities(expected), identities(after.objects))) throw Error('SQLite结构修改后出现非计划目录对象增删或改名');
     // 单表重命名允许 SQLite 重写依赖正文。批次只允许变更已确认目标表的定义。
@@ -278,9 +319,16 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
         .map(({ type, name, table, sql }) => JSON.stringify([type, name, table, sql])).sort();
       if (!equal(untouched(expected), untouched(after.objects))) throw Error('SQLite非目标目录定义或所选索引与原计划不同');
     }
-    if (originalViews) {
-      if (originalViews !== await dropViewShapeKey(driver, after.objects, control)) throw new ColumnDropDependencyFailure();
-      await verifyDropTriggers(driver, after.objects, control);
+    if (originalViews && originalViews !== await dropViewShapeKey(driver, after.objects, control)) throw new ColumnDropDependencyFailure();
+    if (originalViews || triggers) {
+      try {
+        const targetTables = new Set(triggers?.map(trigger => fold(trigger.table)));
+        const needAll = originalViews || claim.changes.some(change => change.actions.length);
+        await verifyStructureTriggers(driver, needAll ? after.objects : after.objects.filter(object => targetTables.has(fold(object.table))), control);
+      } catch {
+        control.check();
+        throw triggers ? new ColumnTriggerSyncFailure() : new ColumnDropDependencyFailure();
+      }
     }
     const invalidForeignKeys = before.foreign.unavailable ? after.foreign.unavailable || after.foreign.rows.length !== 0 : after.foreign.unavailable || !equal(before.foreign.rows, after.foreign.rows);
     if (invalidForeignKeys) throw new ColumnForeignKeyFailure('SQLite字段修改使外键失效、出现新增违规或原mismatch未修复');
@@ -288,12 +336,14 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
   } catch (reason) {
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 原COMMIT ACK不能被末回包/通知失败抹去。 */ } }
     else if (reason instanceof ColumnForeignKeyFailure) rollbackMessage = 'SQLite字段修改未通过外键保护，原整批事务已确认回滚。';
+    else if (reason instanceof ColumnTriggerSyncFailure) rollbackMessage = text.triggerRollback;
     else if (claim.confirmDrop && (reason instanceof ColumnDropDependencyFailure || reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_1'))
       rollbackMessage = '删除字段会使视图输出或依赖对象无法保持，原整批事务已确认回滚。';
     else if (reason instanceof SqliteDriverError && /^SQLITE_NATIVE_\d+$/.test(reason.code) && Number(reason.code.slice('SQLITE_NATIVE_'.length)) % 256 === 19)
-      rollbackMessage = indexes ? text.combinedConstraint : 'SQLite原生字段约束拒绝本批修改，原整批事务已确认回滚。';
+      rollbackMessage = indexes || triggers ? text.combinedConstraint : 'SQLite原生字段约束拒绝本批修改，原整批事务已确认回滚。';
   }
   if (!committed) { control.beginCleanup(); if (driver.isUsable && driver.transaction === true) try { await driver.execute('ROLLBACK'); rollback = true; } catch (reason) { control.cleanupFailed(reason); } else if (begun) control.cleanupFailed(Error('SQLite字段原写事务回滚未确认')); }
   const outcome: SqliteColumnsOutcome['outcome'] = committed ? 'committed' : rollback ? 'rolled-back' : begun || sent ? 'unknown' : 'not-sent'; if (!committed) try { record(outcome); } catch { warning = true; }
-  return { operationId: input.operationId, target: { ...snapshot.target }, outcome, fact: fact(outcome), definitionVerified: committed && verified, message: committed ? indexes ? text.combinedCommitted : text.committed : outcome === 'unknown' ? text.unknown : outcome === 'rolled-back' ? rollbackMessage : text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
+  const committedMessage = triggers ? text.structureCommitted : indexes ? text.combinedCommitted : text.committed;
+  return { operationId: input.operationId, target: { ...snapshot.target }, outcome, fact: fact(outcome), definitionVerified: committed && verified, message: committed ? committedMessage : outcome === 'unknown' ? text.unknown : outcome === 'rolled-back' ? rollbackMessage : text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }

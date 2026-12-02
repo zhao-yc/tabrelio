@@ -4,7 +4,7 @@ import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteCreateGuard, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier, type SqliteTableBrowseControl } from './sqliteTableBrowse';
-import { bindSqliteTriggerDefinition, buildSqliteObjectsPlan, buildSqliteTriggerBatchPlan, parseSqliteTriggerBinding, sqliteObjectsConfirmation, sqliteObjectsInspectionSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, sqliteViewColumnLimit, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome, type SqliteTriggerBatchItem } from '../shared/sqliteObjects';
+import { buildSqliteObjectsPlan, buildSqliteTriggerBatchPlan, parseSqliteTriggerBinding, sqliteObjectsConfirmation, sqliteObjectsInspectionSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, sqliteSynchronizedTriggerDefinition, sqliteViewColumnLimit, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome, type SqliteTriggerBatchItem } from '../shared/sqliteObjects';
 
 export interface SqliteObjectsInspectRequest extends SqliteObjectsInspectInput { assertCurrent(): void; }
 export interface SqliteObjectsPreviewRequest extends SqliteObjectsPreviewInput { assertCurrent(): void; }
@@ -224,8 +224,7 @@ class SqliteObjectSyncError extends Error {}
 /** 触发器同步回读准确的 ON 表及 CREATE 定义。 */
 function verifySynchronizedTrigger(raw: string, after: ObjectFacts, table: string, trigger: string): void {
   const stored = after.objects.find(object => object.type === 'trigger' && object.name === trigger);
-  const binding = { name: trigger, table };
-  const normalized = (sql: string) => bindSqliteTriggerDefinition(sql, binding, binding).trimEnd().replace(/;$/, '');
+  const normalized = (sql: string) => sqliteSynchronizedTriggerDefinition(sql, trigger, table);
   if (!stored?.sql || fold(stored.table) !== fold(table) || normalized(raw) !== normalized(stored.sql)) throw new SqliteObjectSyncError('SQLite 同步后的触发器归属或定义与预览不一致。');
 }
 

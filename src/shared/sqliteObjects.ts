@@ -26,7 +26,9 @@ export const sqliteViewSampleRows = 100;
 export type SqliteViewQueryInspectInput = z.infer<typeof sqliteViewQueryInspectSchema>;
 export const sqliteObjectsAcknowledgementSchema = z.enum(['definition-effects', 'native-validation', 'dependent-objects', 'attached-view-triggers', 'drop-object']);
 export type SqliteObjectsAcknowledgement = z.infer<typeof sqliteObjectsAcknowledgementSchema>;
-const acknowledgements = z.array(sqliteObjectsAcknowledgementSchema).min(1).max(5).refine(value => new Set(value).size === value.length, 'SQLite对象风险确认不能重复');
+export const sqliteObjectsAcknowledgementsSchema = z.array(sqliteObjectsAcknowledgementSchema).min(1).max(5)
+  .refine(value => new Set(value).size === value.length, 'SQLite对象风险确认不能重复');
+const acknowledgements = sqliteObjectsAcknowledgementsSchema;
 const attachedTriggerSchema = z.object({ name, sql: sqlText.min(1) }).strict();
 const viewColumns = z.array(name).min(1).max(sqliteViewColumnLimit).refine(names => new Set(names.map(fold)).size === names.length);
 
@@ -84,16 +86,22 @@ export const sqliteObjectsPreviewSchema = budget.pipe(objectSelection.extend({ t
   additional: z.array(objectSelection).min(1).max(sqliteTriggerBatchLimit - 1).optional(),
 }).strict().refine(input => new Set(sqliteObjectsSelections(input).map(selection => selection.catalogueId)).size === (input.additional?.length ?? 0) + 1,
   'SQLite批量触发器目录不能重复'));
-const triggerChanges = z.array(z.object({ name: sqliteObjectsTargetSchema.shape.name, table: name, action: sqliteObjectsActionSchema }).strict())
-  .min(2).max(sqliteTriggerBatchLimit).refine(items => new Set(items.map(item => fold(item.name))).size === items.length &&
+export const sqliteSynchronizedTriggersSchema = z.array(z.object({ name: sqliteObjectsTargetSchema.shape.name, table: name, action: sqliteObjectsActionSchema }).strict())
+  .min(1).max(sqliteTriggerBatchLimit).refine(items => new Set(items.map(item => fold(item.name))).size === items.length &&
     new Set(items.map(item => fold(item.table))).size <= sqliteTableCopyBatchLimit, 'SQLite批量触发器名称重复或目标表数量超限');
+const triggerChanges = sqliteSynchronizedTriggersSchema.refine(value => value.length >= 2);
 export type SqliteTriggerBatchItem = z.infer<typeof triggerChanges>[number];
+export const sqliteTriggerSyncActionsSchema = z.array(z.object({ name: sqliteObjectsTargetSchema.shape.name,
+  action: sqliteObjectsActionSchema, sql: sqlText.min(1).optional() }).strict().refine(value =>
+  value.action === 'drop' ? value.sql === undefined : value.sql !== undefined, 'SQLite触发器动作与定义不一致'))
+  .min(1).max(sqliteTriggerBatchLimit);
+export type SqliteTriggerSyncAction = z.infer<typeof sqliteTriggerSyncActionsSchema>[number];
 
 function validTriggerBatch(target: SqliteObjectsTarget, action: SqliteObjectsAction, triggers: SqliteTriggerBatchItem[], statements: number): boolean {
   return target.kind === 'trigger' && target.name === triggers[0]?.name && action === triggers[0]?.action &&
     statements === triggers.reduce((count, trigger) => count + (trigger.action === 'replace' ? 2 : 1), 0);
 }
-function batchAcknowledgements(triggers: readonly SqliteTriggerBatchItem[]): SqliteObjectsAcknowledgement[] {
+export function sqliteTriggerBatchAcknowledgements(triggers: readonly SqliteTriggerBatchItem[]): SqliteObjectsAcknowledgement[] {
   const all = new Set(triggers.flatMap(trigger => expectedAcknowledgements('trigger', trigger.action, 0)));
   return sqliteObjectsAcknowledgementSchema.options.filter(item => all.has(item));
 }
@@ -103,7 +111,7 @@ export function sqliteObjectsConfirmation(target: SqliteObjectsTarget, triggers?
 
 export const sqliteObjectsPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, triggers: triggerChanges.optional(), attachedTriggerCount: z.number().int().min(0).max(sqliteObjectsLimits.attachedTriggers), sql: z.array(sqlText.min(1)).min(1).max(sqliteObjectsLimits.statements), confirmation: z.string().min(1).max(1024), requiredAcknowledgements: acknowledgements, expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
   const invalidAttached = (value.target.kind !== 'view' || value.action === 'create') && value.attachedTriggerCount > 0, expected = value.action === 'replace' ? 2 + (value.target.kind === 'view' ? value.attachedTriggerCount : 0) : 1;
-  const required = value.triggers ? batchAcknowledgements(value.triggers) : expectedAcknowledgements(value.target.kind, value.action, value.attachedTriggerCount);
+  const required = value.triggers ? sqliteTriggerBatchAcknowledgements(value.triggers) : expectedAcknowledgements(value.target.kind, value.action, value.attachedTriggerCount);
   const validStatements = value.triggers ? validTriggerBatch(value.target, value.action, value.triggers, value.sql.length) : value.sql.length === expected;
   if (invalidAttached || value.confirmation !== sqliteObjectsConfirmation(value.target, value.triggers) || !validStatements ||
     JSON.stringify(value.requiredAcknowledgements) !== JSON.stringify(required)) context.addIssue({ code: 'custom', message: 'SQLite对象预览用途、准确目标、语句数或风险确认矛盾' });
@@ -212,6 +220,11 @@ function triggerPrefix(raw: string) {
 export function parseSqliteTriggerBinding(raw: string) {
   const { target, table, event, columns } = triggerPrefix(raw);
   return { name: target.name, table, event, columns };
+}
+
+/** 规范化目录回读中的名称和 ON 表拼写，正文仍按原文核对。 */
+export function sqliteSynchronizedTriggerDefinition(sql: string, name: string, table: string): string {
+  return bindSqliteTriggerDefinition(sql, { name, table }, { name, table }).trimEnd().replace(/;$/, '');
 }
 
 /** 仅替换触发器名称和 ON 表名。WHEN 和 BEGIN/END 正文继续由目标原生解析。 */
@@ -336,8 +349,9 @@ export function buildSqliteObjectsPlan(rawTarget: SqliteObjectsTarget, rawAction
 }
 
 /** 批次由准确拥有的触发器目录组成。每个名称在同一 SQLite 文件只允许操作一次。 */
-export function buildSqliteTriggerBatchPlan(changes: readonly { target: SqliteObjectsTarget; action: SqliteObjectsAction; expectedTriggerTable?: string; sql?: string }[]) {
-  const triggers = triggerChanges.parse(changes.map(({ target, action, expectedTriggerTable }) => ({ name: target.name, table: expectedTriggerTable, action })));
+export function buildSqliteTriggerBatchPlan(changes: readonly { target: SqliteObjectsTarget; action: SqliteObjectsAction; expectedTriggerTable?: string; sql?: string }[], allowSingle = false) {
+  const triggers = (allowSingle ? sqliteSynchronizedTriggersSchema : triggerChanges)
+    .parse(changes.map(({ target, action, expectedTriggerTable }) => ({ name: target.name, table: expectedTriggerTable, action })));
   if (changes.some(change => change.target.kind !== 'trigger' || change.target.connectionId !== changes[0].target.connectionId))
     throw Error('SQLite触发器批次必须绑定同一目标连接上的普通表');
   const sql = changes.flatMap((change, position) => {
@@ -347,6 +361,6 @@ export function buildSqliteTriggerBatchPlan(changes: readonly { target: SqliteOb
     return plan.sql;
   });
   if (encoder.encode(JSON.stringify(sql)).length > sqliteObjectsLimits.ddlBytes) throw Error('SQLite批量触发器DDL超过2MiB预算');
-  return { triggers, sql, requiredAcknowledgements: batchAcknowledgements(triggers), attachedTriggerCount: 0 };
+  return { triggers, sql, requiredAcknowledgements: sqliteTriggerBatchAcknowledgements(triggers), attachedTriggerCount: 0 };
 }
 export const sqliteObjectsMessages = { stale: 'SQLite原对象目录、连接或预览已失效，请重新检查；不会自动重放。', readonly: 'SQLite连接为只读，不能创建、修改或删除视图及触发器。', unknown: 'SQLite对象事务结果未知，请核对原对象和依赖，禁止重复提交。', notSent: 'SQLite对象定义尚未发送，原草稿保留。', running: '正在修改SQLite对象；任务概要不保存SQL、关联定义或路径。', committed: 'SQLite对象事务已确认提交；请核对保留依赖，不代表所有引用均有效。', rolledBack: 'SQLite对象事务已确认整批回滚，草稿保留，未自动重试。', invalid: '请先保存并授权准确main的SQLite文件连接及对象用途。', busyTarget: '同一SQLite文件的表页存在未提交数据、布局草稿或运行任务，请先处理。' } as const;

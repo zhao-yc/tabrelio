@@ -3,7 +3,7 @@ import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsPreviewOutput } from '../../shared/sqliteColumns';
 import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
-  type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget } from '../../shared/sqliteObjects';
+  type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
 import type { SqliteTableRebuildInspectOutput, SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
@@ -51,6 +51,7 @@ interface Props {
   onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope): void;
   onObjectApplied(result: SqliteObjectsOutcome, version: number): void;
   onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
+  onCombinedTriggersApplied(target: SqliteIndexesTarget, changes: readonly SqliteTriggerBatchItem[], version: number, verified: boolean): void;
   onCreated(result: SqliteTableCreateOutcome, version: number): void;
   onClose(): void;
 }
@@ -64,6 +65,7 @@ export function SqliteStructureCompareDialog(props: Props) {
     <SqliteStructureBatchDialog connections={props.connections} versions={props.versions} initial={initial} visible={!detail}
       revision={revision} onDetail={setDetail} onCreated={props.onCreated}
       onStructureApplied={props.onApplied} onObjectApplied={props.onObjectApplied} onObjectUncertain={props.onObjectUncertain}
+      onCombinedTriggersApplied={props.onCombinedTriggersApplied}
       onBack={() => setMode('single')} onClose={props.onClose}/>
     {detail && <SqliteTableStructureCompareDialog {...props} initial={detail} onBack={() => setDetail(undefined)}
       onApplied={(...args) => { invalidateBatch(); props.onApplied(...args); }}

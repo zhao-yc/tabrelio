@@ -59,6 +59,19 @@ describe('SQLite普通表原生字段管理合同', () => {
     expect(() => buildSqliteColumnsPlan(target, [{ kind: 'add', column: column('clock', { kind }) }])).toThrow(/原生ADD COLUMN/);
     expect(sqliteColumnsActionsSchema.safeParse([{ kind: 'add', column: { ...column('clock', { kind }), default: { kind, value: 'PRIVATE' } } }]).success).toBe(false);
   });
+  it('可联合索引和触发器，拒绝不属于本批表的触发器及缺少风险项的预览', () => {
+    const input = { catalogueId: 'owned', taskId: 'mixed', actions: [],
+      indexActions: [{ kind: 'drop', name: 'idx' }], triggerActions: [{ action: 'drop', name: 'watcher' }] };
+    expect(validateCommand('sqlite.columns.preview', input)).toEqual(input);
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, indexActions: undefined })).toThrow();
+    const raw = { previewId: 'preview', catalogueId: 'owned', target, confirmation: 'main.' + target.table, expiresAt: '2030-01-01T00:00:00Z',
+      sql: ['DROP TRIGGER main."watcher"', 'DROP INDEX main."idx"'], added: 0, removed: 0, renamed: 0, nullabilityChanged: 0,
+      indexes: { added: 0, removed: 1 }, triggers: [{ action: 'drop', name: 'watcher', table: target.table }],
+      requiredAcknowledgements: ['definition-effects', 'dependent-objects', 'drop-object'] };
+    expect(sqliteColumnsPreviewOutputSchema.safeParse(raw).success).toBe(true);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...raw, requiredAcknowledgements: ['definition-effects'] }).success).toBe(false);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...raw, triggers: [{ ...raw.triggers[0], table: '其他表' }] }).success).toBe(false);
+  });
   it('ADD NUL文本原值明确拒绝；新建表复用构造仍保留精确NUL及全部既有时钟默认', () => {
     expect(() => buildSqliteColumnsPlan(target, [{ kind: 'add', column: column('nul', { kind: 'text', value: '\0首🚢\0\0尾\0' }) }])).toThrow(/NUL/);
     const value = { kind: 'text', value: '\0首🚢\0\0尾\0' } as const; expect(sqliteColumnsDefaultSql(value)).toBe(buildSqliteTableCreateDefault(value));

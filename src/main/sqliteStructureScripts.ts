@@ -5,7 +5,7 @@ export const sqliteStructurePreviewKinds = {
   'sqlite.tableCreate.preview': 'create', 'sqlite.tableRebuild.preview': 'rebuild',
 } as const;
 type Kind = typeof sqliteStructurePreviewKinds[keyof typeof sqliteStructurePreviewKinds];
-type PublishedPlan = { previewId: string; sql: readonly string[]; confirmDrop?: true };
+type PublishedPlan = { previewId: string; sql: readonly string[]; confirmDrop?: true; triggers?: readonly unknown[] };
 type Entry = { previewId: string; sql: readonly string[]; reviewOnly?: true; assertCurrent(): void };
 const stale = 'SQLite 结构同步预览已过期或变更，请重新预览。';
 
@@ -18,7 +18,7 @@ export class SqliteStructureScripts {
     entries.delete(kind);
     if (plan.sql.reduce((total, statement) => total + Buffer.byteLength(statement), 0) >= queryFileLimit) return;
     entries.set(kind, { previewId: plan.previewId, sql: [...plan.sql],
-      ...(kind === 'columns' && plan.confirmDrop ? { reviewOnly: true } : {}), assertCurrent });
+      ...(kind === 'columns' && (plan.confirmDrop || plan.triggers?.length) ? { reviewOnly: true } : {}), assertCurrent });
     this.documents.set(document, entries);
   }
 
@@ -40,7 +40,7 @@ export function sqliteStructureScript(kind: Kind, statements: readonly string[],
   if (kind === 'rebuild' || reviewOnly) return [
     '-- tabrelio SQLite 结构同步 SQL 审阅稿',
     kind === 'rebuild' ? '-- 重建由应用绑定运行时参数并核对数据。请在 tabrelio 中确认该重建。'
-      : '-- 删除字段将在应用事务内核对视图输出和触发器。请在 tabrelio 中确认该删除。',
+      : '-- 此批次依赖应用内目录和依赖对象校验。请在 tabrelio 中确认结构同步。',
     '', ...statements.map(statement => comments(statement) + '\n-- ;\n'), '',
   ].join('\n');
   return [

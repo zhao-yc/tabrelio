@@ -2,6 +2,9 @@ import { z } from 'zod';
 import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTableCopyBatchLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
 import type { SqliteTableCreateDefault } from './sqliteTableCreate';
 import { buildSqliteIndexesGroupPlan, sqliteIndexesActionsSchema, type SqliteIndexesAction } from './sqliteIndexes';
+import { assertSqliteObjectPlanAcknowledgements, buildSqliteTriggerBatchPlan, sqliteObjectsAcknowledgementsSchema,
+  sqliteSynchronizedTriggersSchema, sqliteTriggerBatchAcknowledgements, sqliteTriggerBatchLimit, sqliteTriggerSyncActionsSchema,
+  type SqliteObjectsAcknowledgement, type SqliteTriggerBatchItem, type SqliteTriggerSyncAction } from './sqliteObjects';
 
 /** 原生ALTER能力独立限额；目录全量超限即拒绝，不截断影响检查所需的定义。 */
 export const sqliteColumnsLimits = { catalogues: 64, previews: 64, catalogueBytes: 64 * 1024 * 1024, previewBytes: 64 * 1024 * 1024, catalogueLifetimeMs: 5 * 60 * 1000, previewLifetimeMs: 5 * 60 * 1000, actions: 128, statements: 128, columns: 1024, relatedObjects: 4096, ddlBytes: 2 * 1024 * 1024 } as const;
@@ -67,7 +70,7 @@ export const sqliteColumnsInspectionSchema = budget.pipe(z.object({ catalogueId:
   if (!value.tableSql.trim() || new Set(value.columns.map(column => fold(column.name))).size !== value.columns.length || new Set(value.columns.map(column => column.cid)).size !== value.columns.length || new Set(value.relatedObjects.map(object => object.type + ':' + fold(object.name))).size !== value.relatedObjects.length) context.addIssue({ code: 'custom', message: 'SQLite字段目录名称、编号或定义重复/缺失' });
 }));
 const columnSelection = z.object({ catalogueId: id, actions: z.union([sqliteColumnsActionsSchema, z.tuple([])]),
-  indexActions: sqliteIndexesActionsSchema.optional() }).strict();
+  indexActions: sqliteIndexesActionsSchema.optional(), triggerActions: sqliteTriggerSyncActionsSchema.optional() }).strict();
 export type SqliteColumnsSelection = z.infer<typeof columnSelection>;
 export const sqliteColumnsPreviewSchema = budget.pipe(columnSelection.extend({
   taskId: id, additional: z.array(columnSelection).min(1).max(sqliteTableCopyBatchLimit - 1).optional(), confirmDrop: z.literal(true).optional(),
@@ -75,13 +78,21 @@ export const sqliteColumnsPreviewSchema = budget.pipe(columnSelection.extend({
   const selections = sqliteColumnsSelections(input);
   const actions = selections.flatMap(selection => selection.actions);
   const indexes = selections.reduce((count, selection) => count + (selection.indexActions?.length ?? 0), 0);
+  const triggers = selections.flatMap(selection => selection.triggerActions ?? []);
   if (new Set(selections.map(selection => selection.catalogueId)).size !== selections.length ||
-    actions.length + indexes > sqliteColumnsLimits.actions || !actions.length ||
-    selections.some(selection => !selection.actions.length && !selection.indexActions))
+    actions.length + indexes + triggerStatements(triggers) > sqliteColumnsLimits.actions ||
+    triggers.length > sqliteTriggerBatchLimit || !hasStructureChanges(actions.length, indexes, triggers.length) ||
+    selections.some(selection => !selection.actions.length && !selection.indexActions && !selection.triggerActions))
     context.addIssue({ code: 'custom', message: 'SQLite字段批次目录重复、缺少动作或超过128项操作' });
-  if (!validColumnGroup(actions, !!input.additional || indexes > 0, input.confirmDrop))
+  if (!validColumnGroup(actions, !!input.additional || indexes > 0 || triggers.length > 0, input.confirmDrop))
     context.addIssue({ code: 'custom', message: 'SQLite字段批次仅支持新增、修改可空性及明确确认的删除，重命名使用单表管理' });
 }));
+function triggerStatements(actions: readonly Pick<SqliteTriggerBatchItem, 'action'>[]): number {
+  return actions.reduce((sum, value) => sum + (value.action === 'replace' ? 2 : 1), 0);
+}
+function hasStructureChanges(columns: number, indexes: number, triggers: number): boolean {
+  return columns > 0 || indexes > 0 && triggers > 0;
+}
 function validColumnGroup(actions: readonly SqliteColumnsAction[], batch: boolean, confirmDrop?: true): boolean {
   const drops = actions.some(action => action.kind === 'drop');
   return (!confirmDrop || drops) && (!batch || !drops || confirmDrop === true) &&
@@ -95,40 +106,61 @@ export function sqliteColumnsConfirmation(target: SqliteColumnsTarget, tables?: 
 const indexCounts = z.object({ added: z.number().int().min(0).max(sqliteColumnsLimits.actions),
   removed: z.number().int().min(0).max(sqliteColumnsLimits.actions) }).strict()
   .refine(value => value.added + value.removed > 0);
+function triggerTablesMatch(target: SqliteColumnsTarget, tables: readonly string[] | undefined, triggers: readonly SqliteTriggerBatchItem[]) {
+  const names = new Set(tables ?? [target.table]);
+  return triggers.every(trigger => names.has(trigger.table));
+}
 export const sqliteColumnsPreviewOutputSchema = budget.pipe(z.object({
   previewId: id, catalogueId: id, target: sqliteColumnsTargetSchema, tables: batchTables, confirmDrop: z.literal(true).optional(),
   sql: z.array(sqlText.min(1)).min(1).max(sqliteColumnsLimits.statements), confirmation: z.string().min(1).max(1024),
   added: z.number().int().min(0).max(sqliteColumnsLimits.actions), renamed: z.number().int().min(0).max(sqliteColumnsLimits.actions),
   removed: z.number().int().min(0).max(sqliteColumnsLimits.actions), nullabilityChanged: z.number().int().min(0).max(sqliteColumnsLimits.actions),
-  indexes: indexCounts.optional(), expiresAt: z.string().datetime(),
+  indexes: indexCounts.optional(), triggers: sqliteSynchronizedTriggersSchema.optional(),
+  requiredAcknowledgements: sqliteObjectsAcknowledgementsSchema.optional(), expiresAt: z.string().datetime(),
 }).strict().superRefine((value, context) => {
   const fields = value.added + value.renamed + value.removed + value.nullabilityChanged;
   const indexes = (value.indexes?.added ?? 0) + (value.indexes?.removed ?? 0);
-  if (!fields || value.sql.length !== fields + indexes || value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.confirmDrop) ||
+  const triggers = value.triggers ?? [];
+  const required = value.triggers && sqliteTriggerBatchAcknowledgements(triggers);
+  if (!hasStructureChanges(fields, indexes, triggers.length) || value.sql.length !== fields + indexes + triggerStatements(triggers) ||
+    !triggerTablesMatch(value.target, value.tables, triggers) || JSON.stringify(required) !== JSON.stringify(value.requiredAcknowledgements) ||
+    value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.confirmDrop) ||
     value.tables && value.tables[0] !== value.target.table || value.confirmDrop && (!value.removed || value.renamed) ||
-    (value.tables || indexes) && (value.renamed || value.removed && !value.confirmDrop))
+    (value.tables || indexes || triggers.length) && (value.renamed || value.removed && !value.confirmDrop))
     context.addIssue({ code: 'custom', message: 'SQLite字段预览数量或准确确认目标矛盾' });
 }));
-export const sqliteColumnsApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict());
+export const sqliteColumnsApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024),
+  acknowledgements: sqliteObjectsAcknowledgementsSchema.optional() }).strict());
+export function assertSqliteColumnsAcknowledgements(required?: readonly SqliteObjectsAcknowledgement[], supplied?: readonly SqliteObjectsAcknowledgement[]): void {
+  if (required) {
+    if (!supplied) throw Error('请完成原SQLite对象预览中的全部风险确认；定义尚未发送');
+    assertSqliteObjectPlanAcknowledgements(required, supplied);
+  }
+  else if (supplied) throw Error('原SQLite预览没有待确认的触发器动作');
+}
 export const sqliteColumnsReleaseSchema = budget.pipe(z.object({ catalogueId: id.optional(), previewId: id.optional() }).strict().refine(value => !!value.catalogueId || !!value.previewId, '缺少要释放的SQLite字段能力'));
 export type SqliteColumnsInspectInput = z.infer<typeof sqliteColumnsInspectSchema>;
 export type SqliteColumnsInspectOutput = z.infer<typeof sqliteColumnsInspectionSchema>;
 export type SqliteColumnsPreviewInput = z.infer<typeof sqliteColumnsPreviewSchema>;
-export function sqliteColumnsSelections({ catalogueId, actions, indexActions, additional }: SqliteColumnsSelection & {
+export function sqliteColumnsSelections({ catalogueId, actions, indexActions, triggerActions, additional }: SqliteColumnsSelection & {
   additional?: SqliteColumnsSelection[];
-}): SqliteColumnsSelection[] { return [{ catalogueId, actions, ...(indexActions ? { indexActions } : {}) }, ...(additional ?? [])]; }
+}): SqliteColumnsSelection[] { return [{ catalogueId, actions, ...(indexActions ? { indexActions } : {}), ...(triggerActions ? { triggerActions } : {}) }, ...(additional ?? [])]; }
 export type SqliteColumnsPreviewOutput = z.infer<typeof sqliteColumnsPreviewOutputSchema>;
 export type SqliteColumnsApplyInput = z.infer<typeof sqliteColumnsApplySchema>;
 export type SqliteColumnsReleaseInput = z.infer<typeof sqliteColumnsReleaseSchema>;
-export const sqliteColumnsFactSchema = z.object({ operationId: id, target: sqliteColumnsTargetSchema, tables: batchTables, indexes: indexCounts.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteColumnsLimits.statements), completedStatements: z.number().int().min(0).max(sqliteColumnsLimits.statements), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
-  if (fact.tables && (fact.tables[0] !== fact.target.table || fact.tables.length > fact.requestedStatements) || fact.indexes && fact.indexes.added + fact.indexes.removed >= fact.requestedStatements || fact.completedStatements > fact.requestedStatements || fact.commitAcknowledged !== (fact.phase === 'committed') || fact.rollbackAcknowledged !== (fact.phase === 'rolled-back') || fact.commitAcknowledged && !fact.commitMayHaveBeenSent || ['commit-pending', 'committed'].includes(fact.phase) && (!fact.commitMayHaveBeenSent || fact.completedStatements !== fact.requestedStatements) || ['not-sent', 'writing'].includes(fact.phase) && fact.commitMayHaveBeenSent || fact.phase === 'not-sent' && fact.completedStatements !== 0) context.addIssue({ code: 'custom', message: 'SQLite字段事务阶段、数量或确认事实矛盾' });
+export const sqliteColumnsFactSchema = z.object({ operationId: id, target: sqliteColumnsTargetSchema, tables: batchTables, indexes: indexCounts.optional(),
+  triggers: sqliteSynchronizedTriggersSchema.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteColumnsLimits.statements), completedStatements: z.number().int().min(0).max(sqliteColumnsLimits.statements), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
+  const triggers = fact.triggers ?? [], indexStatements = (fact.indexes?.added ?? 0) + (fact.indexes?.removed ?? 0);
+  const fields = fact.requestedStatements - indexStatements - triggerStatements(triggers);
+  if (fields < 0 || !hasStructureChanges(fields, indexStatements, triggers.length) || !triggerTablesMatch(fact.target, fact.tables, triggers) ||
+    fact.tables && (fact.tables[0] !== fact.target.table || fact.tables.length > fact.requestedStatements) || fact.completedStatements > fact.requestedStatements || fact.commitAcknowledged !== (fact.phase === 'committed') || fact.rollbackAcknowledged !== (fact.phase === 'rolled-back') || fact.commitAcknowledged && !fact.commitMayHaveBeenSent || ['commit-pending', 'committed'].includes(fact.phase) && (!fact.commitMayHaveBeenSent || fact.completedStatements !== fact.requestedStatements) || ['not-sent', 'writing'].includes(fact.phase) && fact.commitMayHaveBeenSent || fact.phase === 'not-sent' && fact.completedStatements !== 0) context.addIssue({ code: 'custom', message: 'SQLite字段事务阶段、数量或确认事实矛盾' });
 });
 export type SqliteColumnsFact = z.infer<typeof sqliteColumnsFactSchema>;
 /** 持久化COMMIT前失败后的真实rollbackACK可收束maySent；已确认终态及计数不能倒退。 */
 export function assertSqliteColumnsFactTransition(previous: SqliteColumnsFact, next: SqliteColumnsFact): void {
   const before = sqliteColumnsFactSchema.parse(previous), after = sqliteColumnsFactSchema.parse(next);
   const phases: Record<SqliteColumnsFact['phase'], readonly SqliteColumnsFact['phase'][]> = { 'not-sent': ['not-sent', 'writing', 'rolled-back', 'unknown'], writing: ['writing', 'commit-pending', 'rolled-back', 'unknown'], 'commit-pending': ['commit-pending', 'committed', 'rolled-back', 'unknown'], committed: ['committed'], 'rolled-back': ['rolled-back'], unknown: ['unknown', 'committed', 'rolled-back'] };
-  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || JSON.stringify(before.tables) !== JSON.stringify(after.tables) || JSON.stringify(before.indexes) !== JSON.stringify(after.indexes) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite字段事务事实身份变化或倒退');
+  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || JSON.stringify(before.tables) !== JSON.stringify(after.tables) || JSON.stringify(before.indexes) !== JSON.stringify(after.indexes) || JSON.stringify(before.triggers) !== JSON.stringify(after.triggers) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite字段事务事实身份变化或倒退');
 }
 export const sqliteColumnsOutcomeSchema = budget.pipe(z.object({ operationId: id, target: sqliteColumnsTargetSchema, outcome: z.enum(['committed', 'rolled-back', 'not-sent', 'unknown']), fact: sqliteColumnsFactSchema, message: z.string().min(1).max(4096).refine(unicode), definitionVerified: z.boolean().optional(), cleanupWarning: z.boolean().optional() }).strict().superRefine((value, context) => { if (value.operationId !== value.fact.operationId || JSON.stringify(value.target) !== JSON.stringify(value.fact.target) || value.outcome !== value.fact.phase || value.definitionVerified && value.outcome !== 'committed') context.addIssue({ code: 'custom', message: 'SQLite字段结果与原操作或确认事实矛盾' }); }));
 export type SqliteColumnsOutcome = z.infer<typeof sqliteColumnsOutcomeSchema>;
@@ -150,8 +182,9 @@ export function buildSqliteColumnsPlan(rawTarget: SqliteColumnsTarget, rawAction
   return { sql };
 }
 
-/** 联合计划先移除显式索引，再变更字段，最后为变更后的字段创建所选索引。 */
-export function buildSqliteColumnsGroupPlan(selections: readonly { target: SqliteColumnsTarget; actions: readonly SqliteColumnsAction[]; indexActions?: readonly SqliteIndexesAction[] }[], confirmDrop?: true) {
+/** 先移除依赖对象，再修改字段。创建索引后安装触发器，后续编译读取最终目录。 */
+export function buildSqliteColumnsGroupPlan(selections: readonly { target: SqliteColumnsTarget; actions: readonly SqliteColumnsAction[];
+  indexActions?: readonly SqliteIndexesAction[]; triggerActions?: readonly SqliteTriggerSyncAction[] }[], confirmDrop?: true) {
   if (!selections.length || selections.length > sqliteTableCopyBatchLimit) throw Error('SQLite字段批次表数量超出范围');
   const names = selections.map(selection => selection.target.table), actions = selections.flatMap(selection => selection.actions);
   if (new Set(names.map(fold)).size !== names.length || selections.some(selection => selection.target.connectionId !== selections[0].target.connectionId))
@@ -163,12 +196,24 @@ export function buildSqliteColumnsGroupPlan(selections: readonly { target: Sqlit
       ...indexes.filter(action => action.kind === 'drop'), ...indexes.filter(action => action.kind === 'create'),
     ] }];
   });
-  if (!actions.length || selections.some(entry => !entry.actions.length && !entry.indexActions?.length) ||
-    !validColumnGroup(actions, selections.length > 1 || indexed.length > 0, confirmDrop))
+  const triggerActions = selections.flatMap(selection => selection.triggerActions ? sqliteTriggerSyncActionsSchema.parse(selection.triggerActions)
+    .map(({ name, action, sql }) => ({ target: { connectionId: selection.target.connectionId, database: 'main' as const, kind: 'trigger' as const, name },
+      expectedTriggerTable: selection.target.table, action, sql })) : []);
+  if (!hasStructureChanges(actions.length, indexed.length, triggerActions.length) ||
+    selections.some(entry => !entry.actions.length && !entry.indexActions?.length && !entry.triggerActions?.length) ||
+    !validColumnGroup(actions, selections.length > 1 || indexed.length > 0 || triggerActions.length > 0, confirmDrop))
     throw Error('SQLite字段批次仅支持新增、修改可空性及明确确认的删除，重命名使用单表管理');
   const columns = selections.flatMap(selection => selection.actions.length ? buildSqliteColumnsPlan(selection.target, selection.actions).sql : []);
   const indexes = indexed.length ? buildSqliteIndexesGroupPlan(indexed) : undefined;
-  const sql = indexes ? [...indexes.sql.slice(0, indexes.removed), ...columns, ...indexes.sql.slice(indexes.removed)] : columns;
+  const triggerPlan = triggerActions.length ? buildSqliteTriggerBatchPlan(triggerActions, true) : undefined;
+  const dropTriggers: string[] = [], storedTriggers: { name: string; table: string; sql: string }[] = [];
+  let triggerStep = 0;
+  for (const trigger of triggerPlan?.triggers ?? []) {
+    if (trigger.action !== 'create') dropTriggers.push(triggerPlan!.sql[triggerStep++]);
+    if (trigger.action !== 'drop') storedTriggers.push({ name: trigger.name, table: trigger.table, sql: triggerPlan!.sql[triggerStep++] });
+  }
+  const sql = [...dropTriggers, ...(indexes?.sql.slice(0, indexes.removed) ?? []), ...columns,
+    ...(indexes?.sql.slice(indexes.removed) ?? []), ...storedTriggers.map(trigger => trigger.sql)];
   if (sql.length > sqliteColumnsLimits.statements || sql.reduce((sum, value) => sum + encoder.encode(value).length, 0) > sqliteColumnsLimits.ddlBytes)
     throw Error('SQLite字段批次超过128条DDL或2MiB预算');
   return { sql, tables: names.length > 1 ? names : undefined, added: actions.filter(action => action.kind === 'add').length,
@@ -176,9 +221,12 @@ export function buildSqliteColumnsGroupPlan(selections: readonly { target: Sqlit
     nullabilityChanged: actions.filter(action => action.kind === 'nullable').length,
     ...(indexes ? { indexes: { added: indexes.added, removed: indexes.removed },
       removedIndexes: indexes.plans.flatMap(plan => plan.removed),
-      storedIndexes: indexes.plans.flatMap((plan, index) => plan.storedSql.map(item => ({ ...item, table: indexed[index].target.table }))) } : {}) };
+      storedIndexes: indexes.plans.flatMap((plan, index) => plan.storedSql.map(item => ({ ...item, table: indexed[index].target.table }))) } : {}),
+    ...(triggerPlan ? { triggers: triggerPlan.triggers, requiredAcknowledgements: triggerPlan.requiredAcknowledgements, storedTriggers } : {}) };
 }
 export const sqliteColumnsMessages = { stale: 'SQLite原字段目录、连接或预览已失效，请重新检查；不会自动重放。', readonly: 'SQLite连接为只读，不能修改字段。', unknown: 'SQLite字段事务结果未知，请核对原表，禁止重复提交。', notSent: 'SQLite字段修改尚未发送，原草稿保留。', running: '正在修改SQLite字段；任务概要不保存字段名、默认值、SQL或路径。', committed: 'SQLite字段事务已确认提交。', rolledBack: 'SQLite字段事务已确认整批回滚，草稿保留，未自动重试。',
   combinedCommitted: 'SQLite字段与索引事务已确认提交。',
+  structureCommitted: 'SQLite结构同步事务已确认提交。',
+  triggerRollback: 'SQLite触发器定义或引用无法通过原生校验，原整批结构变更已确认回滚。',
   combinedConstraint: 'SQLite字段或索引约束拒绝本批修改，原整批事务已确认回滚。',
 } as const;

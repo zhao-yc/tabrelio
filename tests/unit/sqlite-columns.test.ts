@@ -40,7 +40,7 @@ function runtime(profile: SqliteConnectionProfile, createTransport: () => Sqlite
 async function inspect(app: SqliteRuntime, profile: SqliteConnectionProfile, table = 'target'): Promise<SqliteColumnsInspectOutput> { return sqliteColumnsInspectionSchema.parse(await app.request('sqlite.columns.inspect', { connectionId: profile.id, database: 'main', table, taskId: '字段目录' + ++serial, assertCurrent: () => {} })); }
 function create(name = '新增字段中文"🚢', declaredType = 'TEXT', value: SqliteTableCreateDefault = { kind: 'none' }): SqliteColumnsAction { return { kind: 'add', column: { name, declaredType, nullable: true, default: value } }; }
 async function preview(app: SqliteRuntime, catalogue: SqliteColumnsInspectOutput, actions: SqliteColumnsAction[] = [create()], confirmDrop?: true): Promise<SqliteColumnsPreviewOutput> { return sqliteColumnsPreviewOutputSchema.parse(await app.request('sqlite.columns.preview', { catalogueId: catalogue.catalogueId, actions, ...(confirmDrop ? { confirmDrop } : {}), taskId: '字段预览' + ++serial, assertCurrent: () => {} })); }
-function apply(app: SqliteRuntime, value: SqliteColumnsPreviewOutput, record?: (fact: SqliteColumnsFact) => void) { const facts: SqliteColumnsFact[] = [], input = { previewId: value.previewId, confirmation: value.confirmation, taskId: '字段提交' + ++serial, operationId: randomUUID(), assertCurrent: () => {}, recordColumnsFact: (fact: SqliteColumnsFact) => { sqliteColumnsFactSchema.parse(fact); if (facts.length) assertSqliteColumnsFactTransition(facts.at(-1)!, fact); record?.(fact); facts.push(structuredClone(fact)); } }; return { input, facts, result: (app.request('sqlite.columns.apply', input) as Promise<SqliteColumnsOutcome>).then(value => sqliteColumnsOutcomeSchema.parse(value)) }; }
+function apply(app: SqliteRuntime, value: SqliteColumnsPreviewOutput, record?: (fact: SqliteColumnsFact) => void) { const facts: SqliteColumnsFact[] = [], input = { previewId: value.previewId, confirmation: value.confirmation, taskId: '字段提交' + ++serial, operationId: randomUUID(), ...(value.requiredAcknowledgements ? { acknowledgements: value.requiredAcknowledgements } : {}), assertCurrent: () => {}, recordColumnsFact: (fact: SqliteColumnsFact) => { sqliteColumnsFactSchema.parse(fact); if (facts.length) assertSqliteColumnsFactTransition(facts.at(-1)!, fact); record?.(fact); facts.push(structuredClone(fact)); } }; return { input, facts, result: (app.request('sqlite.columns.apply', input) as Promise<SqliteColumnsOutcome>).then(value => sqliteColumnsOutcomeSchema.parse(value)) }; }
 
 describe('SQLite字段原生ALTER真实目录、依赖重写及准确事务生命周期', () => {
   it('真实版本能力只按SQLite版本判断，新旧及未知边界不依赖OS或伪造driver', () => {
@@ -131,6 +131,67 @@ describe('SQLite字段原生ALTER真实目录、依赖重写及准确事务生�
     expect(exists(profile, 'archive_unique')).toBe(1);
     expect(exists(profile, 'archive_keep')).toBe(1);
     expect(exists(profile, 'obsolete_key')).toBe(0);
+  });
+
+  it('联合同步先移除依赖触发器，安装后在同一事务编译，失败恢复所有旧定义', async () => {
+    const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, obsolete TEXT, payload BLOB);
+      CREATE INDEX last_key ON target(obsolete);
+      CREATE TRIGGER record_flag AFTER UPDATE OF obsolete ON target BEGIN SELECT NEW.obsolete; END;
+      CREATE TABLE extra(id INTEGER PRIMARY KEY);
+      CREATE TRIGGER discard AFTER INSERT ON extra BEGIN SELECT NEW.id; END;
+      INSERT INTO target VALUES(1,'旧数据',X'00FF');`);
+    const { app } = runtime(profile);
+    const readback = () => disk(profile, db => ({
+      objects: db.prepare('SELECT name,sql FROM sqlite_schema ORDER BY name').all(),
+      rows: db.prepare('SELECT * FROM target').all(),
+    }));
+    const prepare = async () => {
+      const target = await inspect(app, profile), extra = await inspect(app, profile, 'extra');
+      return sqliteColumnsPreviewOutputSchema.parse(await app.request('sqlite.columns.preview', {
+        catalogueId: target.catalogueId, taskId: '联合触发器预览' + ++serial, assertCurrent: () => {}, confirmDrop: true,
+        actions: [create('flag', 'TEXT', { kind: 'text', value: '新值' }), { kind: 'drop', name: 'obsolete' }],
+        indexActions: [{ kind: 'drop', name: 'last_key' }, { kind: 'create', design: { name: 'flag_key', unique: false,
+          keys: [{ kind: 'column', name: 'flag', order: 'asc' }] } }],
+        triggerActions: [{ name: 'record_flag', action: 'replace', sql: 'CREATE TRIGGER record_flag AFTER UPDATE OF flag ON target BEGIN INSERT INTO trace VALUES(NEW.flag); END' }],
+        additional: [{ catalogueId: extra.catalogueId, actions: [], triggerActions: [{ name: 'discard', action: 'drop' }] }],
+      }));
+    };
+    const before = readback(), plan = await prepare();
+    expect(plan).toMatchObject({ tables: ['target', 'extra'], confirmation: '删除 main',
+      triggers: [{ name: 'record_flag', table: 'target', action: 'replace' }, { name: 'discard', table: 'extra', action: 'drop' }] });
+    expect(plan.sql.map(sql => sql.split(' ').slice(0, 2).join(' ')))
+      .toEqual(['DROP TRIGGER', 'DROP TRIGGER', 'DROP INDEX', 'ALTER TABLE', 'ALTER TABLE', 'CREATE INDEX', 'CREATE TRIGGER']);
+    expect(await apply(app, { ...plan, requiredAcknowledgements: undefined }).result).toMatchObject({ outcome: 'not-sent', fact: { completedStatements: 0 } });
+    expect(readback()).toEqual(before);
+    expect(await apply(app, await prepare()).result).toMatchObject({ outcome: 'rolled-back',
+      fact: { completedStatements: 7, rollbackAcknowledged: true }, message: expect.stringContaining('触发器定义或引用') });
+    expect(readback()).toEqual(before);
+    disk(profile, db => db.exec('CREATE TABLE trace(value TEXT)'));
+    expect(await apply(app, await prepare()).result).toMatchObject({ outcome: 'committed',
+      fact: { completedStatements: 7, commitAcknowledged: true, triggers: plan.triggers } });
+    expect(exists(profile, 'discard')).toBe(0);
+    disk(profile, db => {
+      expect(db.prepare('SELECT id,flag,hex(payload) AS payload FROM target').get()).toEqual({ id: 1, flag: '新值', payload: '00FF' });
+      expect(db.prepare('SELECT value FROM trace').all()).toEqual([]);
+      db.exec("UPDATE target SET flag='后续业务更新'");
+      expect(db.prepare('SELECT value FROM trace').all()).toEqual([{ value: '后续业务更新' }]);
+    });
+
+    const withoutFields = sqliteColumnsPreviewOutputSchema.parse(await app.request('sqlite.columns.preview', {
+      catalogueId: (await inspect(app, profile)).catalogueId, taskId: '联合索引与触发器' + ++serial, assertCurrent: () => {},
+      actions: [], indexActions: [{ kind: 'drop', name: 'flag_key' }], triggerActions: [{ name: 'record_flag', action: 'replace',
+        sql: "CREATE TRIGGER record_flag AFTER UPDATE OF flag ON target BEGIN INSERT INTO trace VALUES('更新:' || NEW.flag); END" }],
+    }));
+    expect(await apply(app, withoutFields).result).toMatchObject({ outcome: 'committed', fact: { completedStatements: 3 } });
+    expect(exists(profile, 'flag_key')).toBe(0);
+
+    const withoutIndexes = sqliteColumnsPreviewOutputSchema.parse(await app.request('sqlite.columns.preview', {
+      catalogueId: (await inspect(app, profile)).catalogueId, taskId: '联合字段与触发器' + ++serial, assertCurrent: () => {},
+      actions: [{ kind: 'drop', name: 'flag' }], triggerActions: [{ name: 'record_flag', action: 'drop' }], confirmDrop: true,
+    }));
+    expect(await apply(app, withoutIndexes).result).toMatchObject({ outcome: 'committed', fact: { completedStatements: 2 } });
+    expect(exists(profile, 'record_flag')).toBe(0);
+    expect(disk(profile, db => db.prepare('SELECT id,hex(payload) AS payload FROM target').get())).toEqual({ id: 1, payload: '00FF' });
   });
 
   it('STRICT WITHOUT ROWID与复合PK、生成列flags在原生ADD/rename后保持，非法STRICT类型只读预检拒绝', async () => {

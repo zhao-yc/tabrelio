@@ -1560,6 +1560,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       versions={state.connectionVersions} onApplied={(target, version, confirmed, scope) =>
         (scope === 'rebuild' ? refreshSqliteRebuildTarget : scope === 'columns' ? refreshSqliteColumnsTarget : refreshSqliteIndexesTarget)(target, version, confirmed)}
       onObjectApplied={finishSqliteObjects} onObjectUncertain={(target, action, version) => invalidateSqliteObjects(target, version, action)}
+      onCombinedTriggersApplied={(target, changes, version, verified) => {
+        const first = changes[0];
+        if (first) invalidateSqliteObjects({ connectionId: target.connectionId, database: 'main', kind: 'trigger', name: first.name },
+          version, first.action, verified, changes);
+      }}
       onCreated={finishSqliteImportNewTableCreate}
       onClose={() => setSqliteStructureCompare(false)}/>}
     {sqliteTableTransfer && <SqliteTableTransferDialog
