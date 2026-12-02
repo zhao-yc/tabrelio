@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { publicCommands } from '../../src/shared/commands';
 import { validateCommand } from '../../src/shared/validation';
-import { bindSqliteTriggerDefinition, bindSqliteViewDefinition, changeSqliteViewDraftColumns, copySqliteViewDefinition, parseSqliteTriggerBinding, sqliteViewDraftQuery, parseSqliteObjectsCreateHeader, buildSqliteObjectsPlan, getSqliteObjectsAcknowledgements, assertSqliteObjectsAcknowledgements, sqliteObjectsInspectSchema, sqliteObjectsInspectionSchema, sqliteObjectsPreviewSchema, sqliteObjectsPreviewOutputSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsFactSchema, sqliteObjectsOutcomeSchema, sqliteObjectsLimits, type SqliteObjectsInspectOutput } from '../../src/shared/sqliteObjects';
+import { bindSqliteTriggerDefinition, bindSqliteViewDefinition, changeSqliteViewDraftColumns, copySqliteViewDefinition, parseSqliteTriggerBinding, sqliteViewDraftQuery, parseSqliteObjectsCreateHeader, buildSqliteObjectsPlan, buildSqliteTriggerBatchPlan, getSqliteObjectsAcknowledgements, assertSqliteObjectsAcknowledgements, sqliteObjectsInspectSchema, sqliteObjectsInspectionSchema, sqliteObjectsPreviewSchema, sqliteObjectsPreviewOutputSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsFactSchema, sqliteObjectsOutcomeSchema, sqliteObjectsLimits, type SqliteObjectsInspectOutput } from '../../src/shared/sqliteObjects';
 
 const target = { connectionId: 'owned', database: 'main' as const, kind: 'view' as const, name: 'owned_view' };
 /** 只验证固定构造的原生语义，不冒称utility授权门或真实文件验收。 */
@@ -30,6 +30,24 @@ describe('SQLite视图与触发器公开合同和前缀词法', () => {
     expect(validateCommand('sqlite.objects.inspect', { ...target, kind: 'trigger', action: 'create', taskId: 'inspect', expectedTriggerTable: '目标 表' }))
       .toHaveProperty('expectedTriggerTable', '目标 表');
     expect(sqliteObjectsInspectSchema.safeParse({ ...target, action: 'create', taskId: 'inspect', expectedTriggerTable: '目标 表' }).success).toBe(false);
+  });
+  it('触发器批次按原清单推导语句及完整风险确认，拒绝其它连接、视图和重复名称', () => {
+    const first = { target: { ...target, kind: 'trigger', name: 'trace' }, action: 'create', expectedTriggerTable: 'left_table',
+      sql: 'CREATE TRIGGER trace AFTER INSERT ON left_table BEGIN SELECT 1; END' } as const;
+    const second = { target: { ...first.target, name: 'old_trace' }, action: 'drop', expectedTriggerTable: 'right_table' } as const;
+    const plan = buildSqliteTriggerBatchPlan([first, second]);
+    expect(plan.sql).toEqual([first.sql, 'DROP TRIGGER main."old_trace"']);
+    expect(plan.requiredAcknowledgements).toEqual(['definition-effects', 'native-validation', 'dependent-objects', 'drop-object']);
+    const output = { ...plan, previewId: 'preview', catalogueId: 'first', target: first.target, action: first.action,
+      confirmation: 'main', expiresAt: '2030-01-01T00:00:00Z' };
+    expect(sqliteObjectsPreviewOutputSchema.parse(output)).toEqual(output);
+    expect(sqliteObjectsPreviewOutputSchema.safeParse({ ...output, requiredAcknowledgements: ['definition-effects'] }).success).toBe(false);
+    expect(sqliteObjectsPreviewOutputSchema.safeParse({ ...output, triggers: [...plan.triggers].reverse() }).success).toBe(false);
+    expect(() => buildSqliteTriggerBatchPlan([first, { ...second, target: { ...second.target, name: 'TRACE' } }])).toThrow();
+    expect(() => buildSqliteTriggerBatchPlan([first, { ...second, target }])).toThrow();
+    expect(() => buildSqliteTriggerBatchPlan([first, { ...second, target: { ...second.target, connectionId: 'other' } }])).toThrow();
+    expect(() => buildSqliteTriggerBatchPlan([{ ...first, expectedTriggerTable: 'wrong_table' }, second])).toThrow();
+    expect(sqliteObjectsPreviewSchema.safeParse({ taskId: 'preview', catalogueId: 'same', additional: [{ catalogueId: 'same' }] }).success).toBe(false);
   });
   it('视图样本从单条同名定义取原查询，保留显式列名及字符串中的分号', () => {
     const sql = 'CREATE VIEW main.owned_view ("列""名", [显示 AS]) /* AS */ AS\nSELECT 1, \';\'; -- 尾注释';

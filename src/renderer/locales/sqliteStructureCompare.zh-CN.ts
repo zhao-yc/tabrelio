@@ -54,6 +54,10 @@ export const sqliteStructureBatchZh = {
   nullableColumn: '修改可空性', columnDetail: '在单表详情核对',
   previewColumns: '预览所选表字段同步', applyColumns: '确认所选表字段同步', columnConfirmation: '输入字段同步确认名称',
   columnChanged: '所选字段或表配对已变化，请重新比较。', columnTarget: '在同一个目标事务中执行这些字段变更。',
+  triggerChanges: '选择触发器差异', selectTrigger: (table: string, trigger: string) => `同步 ${table} 的触发器 ${trigger}`,
+  triggerMaximum: (count: number) => `一次最多同步 ${count} 个触发器。`,
+  previewTriggers: '预览所选触发器同步', applyTriggers: '确认所选触发器同步', triggerConfirmation: '输入触发器同步确认名称',
+  triggerChanged: '所选触发器或表配对已变化，请重新比较。',
 };
 
 export const sqliteStructureBatchProfilesZh = {

@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { scanSqliteStatementPositions, sqliteLeadingKeyword } from './sqliteStatementScanner';
+import { sqliteTableCopyBatchLimit } from './sqliteTableCreate';
 
 /** 视图和触发器定义只在原会话短期保存；完整目录超限不截断。 */
 export const sqliteObjectsLimits = { catalogues: 64, previews: 64, catalogueBytes: 64 * 1024 * 1024, previewBytes: 64 * 1024 * 1024, catalogueLifetimeMs: 5 * 60 * 1000, previewLifetimeMs: 5 * 60 * 1000, statements: 4098, attachedTriggers: 4096, relatedObjects: 4096, eligibleRelations: 4096, ddlBytes: 2 * 1024 * 1024 } as const;
 export const sqliteViewColumnNameLimit = 512;
 export const sqliteViewColumnLimit = 1024;
+export const sqliteTriggerBatchLimit = 32;
 const encoder = new TextEncoder(), fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
 const unicode = (value: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
 const id = z.string().min(1).max(200).refine(value => unicode(value) && !value.includes('\0'));
@@ -73,10 +75,38 @@ export const sqliteObjectsInspectionSchema = budget.pipe(z.object({ catalogueId:
   if (value.expectedTriggerTable !== undefined && (value.target.kind !== 'trigger' || !value.eligibleRelations.some(relation => relation.kind === 'table' && relation.name === value.expectedTriggerTable))) context.addIssue({ code: 'custom', message: 'SQLite触发器目录缺少准确ON目标表' });
   if (value.viewColumns && (value.target.kind !== 'view' || !value.exists) || value.expectedViewColumns && (value.target.kind !== 'view' || value.action === 'drop')) context.addIssue({ code: 'custom', message: 'SQLite视图输出列与对象用途不匹配' });
 }));
-export const sqliteObjectsPreviewSchema = budget.pipe(z.object({ catalogueId: id, sql: sqlText.min(1).optional(), taskId: id }).strict());
-export const sqliteObjectsPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, attachedTriggerCount: z.number().int().min(0).max(sqliteObjectsLimits.attachedTriggers), sql: z.array(sqlText.min(1)).min(1).max(sqliteObjectsLimits.statements), confirmation: z.string().min(1).max(1024), requiredAcknowledgements: acknowledgements, expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
+const objectSelection = z.object({ catalogueId: id, sql: sqlText.min(1).optional() }).strict();
+type ObjectSelection = z.infer<typeof objectSelection>;
+export function sqliteObjectsSelections({ catalogueId, sql, additional }: ObjectSelection & { additional?: ObjectSelection[] }): ObjectSelection[] {
+  return [{ catalogueId, sql }, ...(additional ?? [])];
+}
+export const sqliteObjectsPreviewSchema = budget.pipe(objectSelection.extend({ taskId: id,
+  additional: z.array(objectSelection).min(1).max(sqliteTriggerBatchLimit - 1).optional(),
+}).strict().refine(input => new Set(sqliteObjectsSelections(input).map(selection => selection.catalogueId)).size === (input.additional?.length ?? 0) + 1,
+  'SQLite批量触发器目录不能重复'));
+const triggerChanges = z.array(z.object({ name: sqliteObjectsTargetSchema.shape.name, table: name, action: sqliteObjectsActionSchema }).strict())
+  .min(2).max(sqliteTriggerBatchLimit).refine(items => new Set(items.map(item => fold(item.name))).size === items.length &&
+    new Set(items.map(item => fold(item.table))).size <= sqliteTableCopyBatchLimit, 'SQLite批量触发器名称重复或目标表数量超限');
+export type SqliteTriggerBatchItem = z.infer<typeof triggerChanges>[number];
+
+function validTriggerBatch(target: SqliteObjectsTarget, action: SqliteObjectsAction, triggers: SqliteTriggerBatchItem[], statements: number): boolean {
+  return target.kind === 'trigger' && target.name === triggers[0]?.name && action === triggers[0]?.action &&
+    statements === triggers.reduce((count, trigger) => count + (trigger.action === 'replace' ? 2 : 1), 0);
+}
+function batchAcknowledgements(triggers: readonly SqliteTriggerBatchItem[]): SqliteObjectsAcknowledgement[] {
+  const all = new Set(triggers.flatMap(trigger => expectedAcknowledgements('trigger', trigger.action, 0)));
+  return sqliteObjectsAcknowledgementSchema.options.filter(item => all.has(item));
+}
+export function sqliteObjectsConfirmation(target: SqliteObjectsTarget, triggers?: readonly SqliteTriggerBatchItem[]): string {
+  return triggers ? 'main' : 'main.' + target.name;
+}
+
+export const sqliteObjectsPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, triggers: triggerChanges.optional(), attachedTriggerCount: z.number().int().min(0).max(sqliteObjectsLimits.attachedTriggers), sql: z.array(sqlText.min(1)).min(1).max(sqliteObjectsLimits.statements), confirmation: z.string().min(1).max(1024), requiredAcknowledgements: acknowledgements, expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
   const invalidAttached = (value.target.kind !== 'view' || value.action === 'create') && value.attachedTriggerCount > 0, expected = value.action === 'replace' ? 2 + (value.target.kind === 'view' ? value.attachedTriggerCount : 0) : 1;
-  if (invalidAttached || value.confirmation !== 'main.' + value.target.name || value.sql.length !== expected || JSON.stringify(value.requiredAcknowledgements) !== JSON.stringify(expectedAcknowledgements(value.target.kind, value.action, value.attachedTriggerCount))) context.addIssue({ code: 'custom', message: 'SQLite对象预览用途、准确目标、语句数或风险确认矛盾' });
+  const required = value.triggers ? batchAcknowledgements(value.triggers) : expectedAcknowledgements(value.target.kind, value.action, value.attachedTriggerCount);
+  const validStatements = value.triggers ? validTriggerBatch(value.target, value.action, value.triggers, value.sql.length) : value.sql.length === expected;
+  if (invalidAttached || value.confirmation !== sqliteObjectsConfirmation(value.target, value.triggers) || !validStatements ||
+    JSON.stringify(value.requiredAcknowledgements) !== JSON.stringify(required)) context.addIssue({ code: 'custom', message: 'SQLite对象预览用途、准确目标、语句数或风险确认矛盾' });
 }));
 export const sqliteObjectsApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024), acknowledgements }).strict());
 export const sqliteObjectsReleaseSchema = budget.pipe(z.object({ catalogueId: id.optional(), previewId: id.optional() }).strict().refine(value => !!value.catalogueId || !!value.previewId, '缺少要释放的SQLite对象能力'));
@@ -86,15 +116,17 @@ export type SqliteObjectsPreviewInput = z.infer<typeof sqliteObjectsPreviewSchem
 export type SqliteObjectsPreviewOutput = z.infer<typeof sqliteObjectsPreviewOutputSchema>;
 export type SqliteObjectsApplyInput = z.infer<typeof sqliteObjectsApplySchema>;
 export type SqliteObjectsReleaseInput = z.infer<typeof sqliteObjectsReleaseSchema>;
-export const sqliteObjectsFactSchema = z.object({ operationId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteObjectsLimits.statements), completedStatements: z.number().int().min(0).max(sqliteObjectsLimits.statements), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
-  if (fact.completedStatements > fact.requestedStatements || fact.action !== 'replace' && fact.requestedStatements !== 1 || fact.action === 'replace' && (fact.requestedStatements < 2 || fact.target.kind === 'trigger' && fact.requestedStatements !== 2) || fact.commitAcknowledged !== (fact.phase === 'committed') || fact.rollbackAcknowledged !== (fact.phase === 'rolled-back') || fact.commitAcknowledged && !fact.commitMayHaveBeenSent || ['commit-pending', 'committed'].includes(fact.phase) && (!fact.commitMayHaveBeenSent || fact.completedStatements !== fact.requestedStatements) || ['not-sent', 'writing'].includes(fact.phase) && fact.commitMayHaveBeenSent || fact.phase === 'not-sent' && fact.completedStatements !== 0) context.addIssue({ code: 'custom', message: 'SQLite对象事务阶段、动作、数量或确认事实矛盾' });
+export const sqliteObjectsFactSchema = z.object({ operationId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, triggers: triggerChanges.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteObjectsLimits.statements), completedStatements: z.number().int().min(0).max(sqliteObjectsLimits.statements), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
+  const validStatements = fact.triggers ? validTriggerBatch(fact.target, fact.action, fact.triggers, fact.requestedStatements) :
+    fact.action !== 'replace' ? fact.requestedStatements === 1 : fact.target.kind === 'trigger' ? fact.requestedStatements === 2 : fact.requestedStatements >= 2;
+  if (fact.completedStatements > fact.requestedStatements || !validStatements || fact.commitAcknowledged !== (fact.phase === 'committed') || fact.rollbackAcknowledged !== (fact.phase === 'rolled-back') || fact.commitAcknowledged && !fact.commitMayHaveBeenSent || ['commit-pending', 'committed'].includes(fact.phase) && (!fact.commitMayHaveBeenSent || fact.completedStatements !== fact.requestedStatements) || ['not-sent', 'writing'].includes(fact.phase) && fact.commitMayHaveBeenSent || fact.phase === 'not-sent' && fact.completedStatements !== 0) context.addIssue({ code: 'custom', message: 'SQLite对象事务阶段、动作、数量或确认事实矛盾' });
 });
 export type SqliteObjectsFact = z.infer<typeof sqliteObjectsFactSchema>;
 /** 原目标、用途和语句计数不可偷换；只有真实ACK可收束原操作终态。 */
 export function assertSqliteObjectsFactTransition(previous: SqliteObjectsFact, next: SqliteObjectsFact): void {
   const before = sqliteObjectsFactSchema.parse(previous), after = sqliteObjectsFactSchema.parse(next);
   const phases: Record<SqliteObjectsFact['phase'], readonly SqliteObjectsFact['phase'][]> = { 'not-sent': ['not-sent', 'writing', 'rolled-back', 'unknown'], writing: ['writing', 'commit-pending', 'rolled-back', 'unknown'], 'commit-pending': ['commit-pending', 'committed', 'rolled-back', 'unknown'], committed: ['committed'], 'rolled-back': ['rolled-back'], unknown: ['unknown', 'committed', 'rolled-back'] };
-  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || before.action !== after.action || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite对象事务事实身份、用途变化或阶段倒退');
+  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || before.action !== after.action || JSON.stringify(before.triggers) !== JSON.stringify(after.triggers) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite对象事务事实身份、用途变化或阶段倒退');
 }
 export const sqliteObjectsOutcomeSchema = budget.pipe(z.object({ operationId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, outcome: z.enum(['committed', 'rolled-back', 'not-sent', 'unknown']), fact: sqliteObjectsFactSchema, message: z.string().min(1).max(4096).refine(unicode), definitionVerified: z.boolean().optional(), cleanupWarning: z.boolean().optional() }).strict().superRefine((value, context) => { if (value.operationId !== value.fact.operationId || JSON.stringify(value.target) !== JSON.stringify(value.fact.target) || value.action !== value.fact.action || value.outcome !== value.fact.phase || value.definitionVerified && value.outcome !== 'committed') context.addIssue({ code: 'custom', message: 'SQLite对象结果与原用途或确认事实矛盾' }); }));
 export type SqliteObjectsOutcome = z.infer<typeof sqliteObjectsOutcomeSchema>;
@@ -283,7 +315,11 @@ export function getSqliteObjectsAcknowledgements(rawTarget: SqliteObjectsTarget,
 }
 /** 勾选顺序可变，但必须包含原预览的全部、唯一、已知确认项。 */
 export function assertSqliteObjectsAcknowledgements(target: SqliteObjectsTarget, action: SqliteObjectsAction, attachedTriggerCount: number, raw: readonly SqliteObjectsAcknowledgement[]): void {
-  const supplied = acknowledgements.parse(raw), required = getSqliteObjectsAcknowledgements(target, action, attachedTriggerCount);
+  const required = getSqliteObjectsAcknowledgements(target, action, attachedTriggerCount);
+  assertSqliteObjectPlanAcknowledgements(required, raw);
+}
+export function assertSqliteObjectPlanAcknowledgements(required: readonly SqliteObjectsAcknowledgement[], raw: readonly SqliteObjectsAcknowledgement[]): void {
+  const supplied = acknowledgements.parse(raw);
   if (supplied.length !== required.length || required.some(value => !supplied.includes(value))) throw Error('请完成原SQLite对象预览中的全部风险确认；定义尚未发送');
 }
 /** CREATE原文保持逐字节；VIEW替换显式重建原触发器，正文仅在apply由native解析和原生授权核验。 */
@@ -297,5 +333,20 @@ export function buildSqliteObjectsPlan(rawTarget: SqliteObjectsTarget, rawAction
   if (header.kind !== target.kind || header.name !== target.name) throw Error('SQLite CREATE头与原对象种类或准确名称不一致');
   if (action === 'replace') for (const trigger of attached) { const header = parseSqliteObjectsCreateHeader(trigger.sql); if (header.kind !== 'trigger' || header.name !== trigger.name) throw Error('SQLite原view附属触发器头与目录身份不一致'); }
   return { sql: action === 'create' ? [sql] : [drop, sql, ...attached.map(value => value.sql)], requiredAcknowledgements, attachedTriggerCount: attached.length };
+}
+
+/** 批次由准确拥有的触发器目录组成。每个名称在同一 SQLite 文件只允许操作一次。 */
+export function buildSqliteTriggerBatchPlan(changes: readonly { target: SqliteObjectsTarget; action: SqliteObjectsAction; expectedTriggerTable?: string; sql?: string }[]) {
+  const triggers = triggerChanges.parse(changes.map(({ target, action, expectedTriggerTable }) => ({ name: target.name, table: expectedTriggerTable, action })));
+  if (changes.some(change => change.target.kind !== 'trigger' || change.target.connectionId !== changes[0].target.connectionId))
+    throw Error('SQLite触发器批次必须绑定同一目标连接上的普通表');
+  const sql = changes.flatMap((change, position) => {
+    const plan = buildSqliteObjectsPlan(change.target, change.action, change.sql);
+    if (change.sql && fold(parseSqliteTriggerBinding(change.sql).table) !== fold(triggers[position].table))
+      throw Error('SQLite 触发器 ON 表与已比较的目标表不一致');
+    return plan.sql;
+  });
+  if (encoder.encode(JSON.stringify(sql)).length > sqliteObjectsLimits.ddlBytes) throw Error('SQLite批量触发器DDL超过2MiB预算');
+  return { triggers, sql, requiredAcknowledgements: batchAcknowledgements(triggers), attachedTriggerCount: 0 };
 }
 export const sqliteObjectsMessages = { stale: 'SQLite原对象目录、连接或预览已失效，请重新检查；不会自动重放。', readonly: 'SQLite连接为只读，不能创建、修改或删除视图及触发器。', unknown: 'SQLite对象事务结果未知，请核对原对象和依赖，禁止重复提交。', notSent: 'SQLite对象定义尚未发送，原草稿保留。', running: '正在修改SQLite对象；任务概要不保存SQL、关联定义或路径。', committed: 'SQLite对象事务已确认提交；请核对保留依赖，不代表所有引用均有效。', rolledBack: 'SQLite对象事务已确认整批回滚，草稿保留，未自动重试。', invalid: '请先保存并授权准确main的SQLite文件连接及对象用途。', busyTarget: '同一SQLite文件的表页存在未提交数据、布局草稿或运行任务，请先处理。' } as const;

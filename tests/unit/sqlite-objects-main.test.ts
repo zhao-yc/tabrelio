@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { SqliteObjectsMain } from '../../src/main/sqliteObjectsMain';
 import type { ColumnsInvocation } from '../../src/main/columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../../src/shared/contracts';
-import { buildSqliteObjectsPlan, getSqliteObjectsAcknowledgements, type SqliteObjectsAction, type SqliteObjectsKind, type SqliteObjectsFact, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewOutput, type SqliteObjectsOutcome } from '../../src/shared/sqliteObjects';
+import { buildSqliteObjectsPlan, buildSqliteTriggerBatchPlan, getSqliteObjectsAcknowledgements, type SqliteObjectsAction, type SqliteObjectsKind, type SqliteObjectsFact, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewOutput, type SqliteObjectsOutcome } from '../../src/shared/sqliteObjects';
 import { sqliteObjectsFactMessage } from '../../src/shared/sqliteObjectsFact';
 import { persistedTaskMessage } from '../../src/main/taskPrivacy';
 import { taskCancelSnapshot } from '../../src/main/taskCancelState';
@@ -59,6 +59,37 @@ it.each(['rotate', 'revise', 'disconnect'] as const)('原来源%s后即使名称
 });
 it('另一文档不能预览/释放原目录；释放双编号必须整组核归属', async () => {
   const f = fixture(), catalogue = await f.inspect(), foreign = f.foreign(); await expect(f.main.request(foreign, 'sqlite.objects.release', { catalogueId: catalogue.catalogueId })).rejects.toThrow(); await expect(f.main.request(foreign, 'sqlite.objects.preview', { catalogueId: catalogue.catalogueId, sql: f.sql, taskId: 'foreign' })).rejects.toThrow(); expect((await f.preview(catalogue.catalogueId)).target).toEqual(f.target);
+});
+it('释放第二个触发器的目录会同时撤销批量提交和 SQL 导出', async () => {
+  const f = fixture(false, 'trigger');
+  const secondTarget = { ...f.target, name: 'old_trace' }, original = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (command, input) => {
+    const output = await original(command, input);
+    if (command === 'sqlite.objects.inspect') {
+      const owned = { ...output, expectedTriggerTable: 'subject' };
+      return input.name === secondTarget.name ? { ...owned, target: secondTarget, action: 'drop', exists: true,
+        sourceSql: 'CREATE TRIGGER old_trace AFTER INSERT ON subject BEGIN SELECT 1; END' } : owned;
+    }
+    if (command === 'sqlite.objects.preview' && input.additional) {
+      const plan = buildSqliteTriggerBatchPlan([{ target: f.target, action: 'create', expectedTriggerTable: 'subject', sql: f.sql },
+        { target: secondTarget, action: 'drop', expectedTriggerTable: 'subject' }]);
+      return { ...output, ...plan, confirmation: 'main' };
+    }
+    return output;
+  });
+  const inspect = (target: typeof f.target, action: SqliteObjectsAction, taskId: string) => f.main.request(f.owner, 'sqlite.objects.inspect', {
+    ...target, action, taskId, expectedTriggerTable: 'subject',
+  }) as Promise<SqliteObjectsInspectOutput>;
+  const first = await inspect(f.target, 'create', 'one'), second = await inspect(secondTarget, 'drop', 'two');
+  const plan = await f.main.request(f.owner, 'sqlite.objects.preview', { catalogueId: first.catalogueId, sql: f.sql,
+    additional: [{ catalogueId: second.catalogueId }], taskId: 'batch' }) as SqliteObjectsPreviewOutput;
+  expect(plan.triggers?.map(item => item.name)).toEqual([first.target.name, second.target.name]);
+  const assertExport = f.main.assertPublication(f.owner, plan, 'sqlite.objects.preview');
+  expect(assertExport).not.toThrow();
+  await f.main.request(f.owner, 'sqlite.objects.release', { catalogueId: second.catalogueId });
+  expect(assertExport).toThrow();
+  await expect(f.apply(plan.previewId, 'apply-batch', 'main', plan.requiredAcknowledgements)).rejects.toThrow();
+  expect(f.request.mock.calls.some(([command]) => command === 'sqlite.objects.apply')).toBe(false);
 });
 it.each([false, true])('错误确认/只读在投递前阻止对象DDL且单次消费预览（只读=%s）', async readOnly => {
   const f = fixture(readOnly), preview = await f.ready(), result = await f.apply(preview.previewId, 'apply-task', readOnly ? preview.confirmation : 'main.其它表'); expect(result.outcome).toBe('not-sent'); expect(result.fact.commitMayHaveBeenSent).toBe(false); expect(f.request.mock.calls.some(([command]) => command === 'sqlite.objects.apply')).toBe(false); await expect(f.apply(preview.previewId, 'again')).rejects.toThrow();

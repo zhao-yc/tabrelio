@@ -11,7 +11,7 @@ import { structureScriptExportZh } from '../../src/shared/structureScriptExport'
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
 
-test('SQLite 多表核对支持字段与索引原子同步、单表详情和批量补建', async ({}, info) => {
+test('SQLite 多表核对支持字段、索引与触发器原子同步及批量补建', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '多表结构来源.sqlite'), targetPath = join(realpathSync(dataDir), '多表结构目标.sqlite');
@@ -19,7 +19,10 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
   try {
     source.exec(`CREATE TABLE sku(id INTEGER PRIMARY KEY, code TEXT NOT NULL, note TEXT);
       CREATE INDEX by_code ON sku(code DESC); CREATE TRIGGER sku_note AFTER UPDATE OF note ON sku BEGIN SELECT NEW.note; END;
+      CREATE TRIGGER sku_existing AFTER DELETE ON sku BEGIN SELECT OLD.id; END;
       CREATE TABLE lookup(id INTEGER PRIMARY KEY, value TEXT, memo TEXT DEFAULT '批次');
+      CREATE TABLE trigger_log(value TEXT);
+      CREATE TRIGGER lookup_trace AFTER INSERT ON lookup BEGIN INSERT INTO trigger_log VALUES (NEW.value); END;
       CREATE INDEX moved_lookup ON lookup(value); CREATE UNIQUE INDEX required_unique ON lookup(value);
       CREATE TABLE parent(id INTEGER PRIMARY KEY);
       CREATE TABLE history(id INTEGER PRIMARY KEY, lookup_id INTEGER REFERENCES lookup(id));
@@ -27,7 +30,9 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
       CREATE INDEX child_parent ON child(parent_id); INSERT INTO parent VALUES(7); INSERT INTO child VALUES(1,7);`);
     target.exec(`CREATE TABLE SKU(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX by_code ON SKU(code ASC);
       CREATE INDEX moved_lookup ON SKU(code);
+      CREATE TRIGGER sku_existing AFTER DELETE ON SKU BEGIN SELECT OLD.id+1; END;
       CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY, value TEXT);
+      CREATE TRIGGER lookup_old AFTER DELETE ON lookup_ready BEGIN SELECT OLD.id; END;
       INSERT INTO lookup_ready VALUES(9,'相同'),(10,'相同'); CREATE TABLE extra(id INTEGER PRIMARY KEY);
       INSERT INTO SKU VALUES(5,'保留');`);
   } finally { source.close(); target.close(); }
@@ -79,8 +84,8 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     const beforeComparison = inspect();
     const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
     await compare.click();
-    await expect(dialog.getByText(batch.counts(2, 2, 1), { exact: true })).toBeVisible();
-    await expect(dialog.getByText(batch.counts(1, 2, 0), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(2, 2, 2), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(1, 2, 2), { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeComparison);
     await dialog.getByText(profiles.title, { exact: true }).click();
     await dialog.getByLabel(profiles.name, { exact: true }).fill('阶段结构核对');
@@ -94,7 +99,7 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     await expect(dialog.getByText(profiles.occupied('history'), { exact: true })).toBeVisible();
     await expect(select('sku')).not.toBeChecked();
     await expect(select('history')).not.toBeChecked();
-    await expect(dialog.getByText(batch.counts(2, 2, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(2, 2, 2), { exact: true })).toBeVisible();
     const free = new DatabaseSync(targetPath);
     try { free.exec('DROP VIEW History'); } finally { free.close(); }
     await loadProfile.click();
@@ -102,10 +107,10 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     await expect(select('sku')).toBeChecked();
     await expect(select('history')).toBeChecked();
     await expect(pair('lookup')).toHaveText('lookup_ready');
-    await expect(dialog.getByText(batch.counts(2, 2, 1), { exact: true })).toHaveCount(0);
+    await expect(dialog.getByText(batch.counts(2, 2, 2), { exact: true })).toHaveCount(0);
     await select('history').uncheck();
     await compare.click();
-    await expect(dialog.getByText(batch.counts(1, 2, 0), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(1, 2, 2), { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeComparison);
     const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('button', { name: batch.pair(name), exact: true }) });
     for (const [table, names] of [['sku', ['by_code', 'moved_lookup']], ['lookup', ['moved_lookup', 'required_unique']]] as const) {
@@ -148,8 +153,8 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     expect(inspect().objects.find(item => item.name === 'moved_lookup')?.tbl_name).toBe('lookup_ready');
     expect(inspect().objects.find(item => item.name === 'by_code')?.sql).toContain('DESC');
     await compare.click();
-    await expect(dialog.getByText(batch.counts(2, 0, 1), { exact: true })).toBeVisible();
-    await expect(dialog.getByText(batch.counts(1, 0, 0), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(2, 0, 2), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(1, 0, 2), { exact: true })).toBeVisible();
 
     const rejectedRow = new DatabaseSync(targetPath);
     try { rejectedRow.exec('UPDATE SKU SET code=NULL WHERE id=5'); } finally { rejectedRow.close(); }
@@ -193,8 +198,8 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
       expect(storedColumns.prepare(`SELECT "notnull" AS flag FROM pragma_table_xinfo('SKU') WHERE name='code'`).get()?.flag).toBe(1);
     } finally { storedColumns.close(); }
     await compare.click();
-    await expect(dialog.getByText(batch.counts(1, 0, 1), { exact: true })).toBeVisible();
-    await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(1, 0, 2), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(0, 0, 2), { exact: true })).toBeVisible();
     await row('sku').getByRole('button', { name: batch.detail, exact: true }).click();
     await expect(single.getByLabel(text.source + text.table, { exact: true })).toHaveValue('sku');
     await expect(single.getByLabel(text.target + text.table, { exact: true })).toHaveValue('SKU');
@@ -207,7 +212,59 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     await expect(single.getByText('SQLite字段事务已确认提交。', { exact: true })).toBeVisible();
     await single.getByRole('button', { name: batch.back, exact: true }).click();
     await expect(pair('lookup')).toHaveText('lookup_ready');
-    await expect(dialog.getByText(batch.counts(1, 0, 1), { exact: true })).toHaveCount(0);
+    await expect(dialog.getByText(batch.counts(1, 0, 2), { exact: true })).toHaveCount(0);
+
+    await compare.click();
+    await expect(dialog.getByText(batch.counts(0, 0, 2), { exact: true })).toHaveCount(2);
+    for (const [table, names] of [['lookup', ['lookup_trace', 'lookup_old']], ['sku', ['sku_note', 'sku_existing']]] as const) {
+      await row(table).getByText(batch.triggerChanges, { exact: true }).click();
+      for (const name of names) await row(table).getByRole('checkbox', { name: batch.selectTrigger(table, name), exact: true }).check();
+    }
+    const previewTriggers = dialog.getByRole('button', { name: batch.previewTriggers, exact: true });
+    const applyTriggers = dialog.getByRole('button', { name: batch.applyTriggers, exact: true });
+    async function acceptTriggerBatch() {
+      await dialog.getByLabel(batch.triggerConfirmation, { exact: true }).fill('main');
+      await expect(applyTriggers).toBeDisabled();
+      for (const risk of ['definition-effects', 'native-validation', 'dependent-objects', 'drop-object'] as const)
+        await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[risk], exact: true }).check();
+      await applyTriggers.click();
+    }
+    const beforeTriggers = inspect();
+    await previewTriggers.click();
+    await expect(dialog.locator('pre')).toContainText('DROP TRIGGER main."lookup_old"');
+    await expect(dialog.locator('pre')).toContainText('CREATE TRIGGER "sku_note"');
+    await expect(dialog.locator('pre')).toContainText('ON "lookup_ready"');
+    const triggerScript = await saveSqliteStructureScript(dialog, info, '触发器批次.sql');
+    expect(triggerScript).toContain('DROP TRIGGER main."sku_existing"');
+    expect(triggerScript).toContain('ON "lookup_ready"');
+    expect(inspect()).toEqual(beforeTriggers);
+    await acceptTriggerBatch();
+    await expect(dialog.getByText(/目标触发器无法编译.*已确认整批回滚/)).toBeVisible();
+    const lastTriggerTask = () => page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.objects.apply')?.sqliteObjects);
+    const triggerActions = [
+      { name: 'lookup_trace', table: 'lookup_ready', action: 'create' }, { name: 'lookup_old', table: 'lookup_ready', action: 'drop' },
+      { name: 'sku_existing', table: 'SKU', action: 'replace' }, { name: 'sku_note', table: 'SKU', action: 'create' },
+    ];
+    const rollback = await lastTriggerTask();
+    expect(rollback).toMatchObject({ phase: 'rolled-back', requestedStatements: 5, completedStatements: 5, rollbackAcknowledged: true });
+    expect(rollback?.triggers).toEqual(expect.arrayContaining(triggerActions));
+    expect(inspect()).toEqual(beforeTriggers);
+
+    const repairTrigger = new DatabaseSync(targetPath);
+    try { repairTrigger.exec('CREATE TABLE trigger_log(value TEXT)'); } finally { repairTrigger.close(); }
+    await previewTriggers.click();
+    await acceptTriggerBatch();
+    await expect(dialog.getByText(/SQLite对象事务已确认提交/)).toBeVisible();
+    expect(await lastTriggerTask()).toMatchObject({ phase: 'committed', requestedStatements: 5, completedStatements: 5, commitAcknowledged: true });
+    const triggerCatalogue = inspect().objects;
+    expect(triggerCatalogue.find(item => item.name === 'lookup_trace')?.tbl_name).toBe('lookup_ready');
+    expect(triggerCatalogue.find(item => item.name === 'lookup_old')).toBeUndefined();
+    expect(triggerCatalogue.find(item => item.name === 'sku_existing')?.sql).not.toContain('OLD.id+1');
+    const log = new DatabaseSync(targetPath, { readOnly: true });
+    try { expect(log.prepare('SELECT count(*) AS count FROM trigger_log').get()?.count).toBe(0); } finally { log.close(); }
+    await compare.click();
+    await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toHaveCount(2);
 
     await select('child').check();
     const preview = dialog.getByRole('button', { name: batch.preview, exact: true });

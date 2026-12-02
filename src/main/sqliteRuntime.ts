@@ -70,7 +70,7 @@ import { sqliteTableRenameInspectSchema, sqliteTableRenamePreviewSchema, sqliteT
 import { SqliteTableRenames, inspectSqliteTableRename, verifySqliteTableRename, applySqliteTableRename, sqliteTableRenameNotSent, type SqliteTableRenameInspectRequest, type SqliteTableRenamePreviewRequest, type SqliteTableRenameApplyRequest } from './sqliteTableRename';
 import { sqliteTableMaintenanceInspectSchema, sqliteTableMaintenancePreviewSchema, sqliteTableMaintenanceApplySchema, sqliteTableMaintenanceReleaseSchema, sqliteTableMaintenanceMessages, type SqliteTableMaintenanceInspectOutput, type SqliteTableMaintenancePreviewOutput, type SqliteTableMaintenanceOutcome } from '../shared/sqliteTableMaintenance';
 import { SqliteTableMaintenance, inspectSqliteTableMaintenance, verifySqliteTableMaintenance, applySqliteTableMaintenance, sqliteTableMaintenanceNotSent, type SqliteTableMaintenanceInspectRequest, type SqliteTableMaintenancePreviewRequest, type SqliteTableMaintenanceApplyRequest } from './sqliteTableMaintenance';
-import { sqliteViewQueryInspectSchema, sqliteObjectsInspectSchema, sqliteObjectsPreviewSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsMessages, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewOutput, type SqliteObjectsOutcome } from '../shared/sqliteObjects';
+import { sqliteViewQueryInspectSchema, sqliteObjectsInspectSchema, sqliteObjectsPreviewSchema, sqliteObjectsSelections, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsMessages, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewOutput, type SqliteObjectsOutcome } from '../shared/sqliteObjects';
 import { SqliteObjects, inspectSqliteObjects, verifySqliteObjects, applySqliteObjects, sqliteObjectsNotSent, type SqliteObjectsInspectRequest, type SqliteObjectsPreviewRequest, type SqliteObjectsApplyRequest } from './sqliteObjects';
 
 /** SQLite文件导入独立并发上限；原任务settled之后才归还槽位。 */
@@ -1425,9 +1425,20 @@ export class SqliteRuntime {
   }
   /** 预览保留准确RO引用直到Promise结束；自然TTL与显式撤权互不混淆。 */
   private objectsPreview(source: unknown): Promise<SqliteObjectsPreviewOutput> {
-    const raw = source as SqliteObjectsPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite对象预览缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteObjectsPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent(); const catalogue = this.objects.catalogue(input.catalogueId);
-    const profile = this.profile(this.options.resolveProfile(catalogue.target.connectionId)); if (!sameTarget(profile, catalogue.profile)) throw Error(sqliteObjectsMessages.stale); const connection = this.connection(profile.id); this.assertTarget(connection, profile); const pin = this.objects.pin(catalogue), checkOwner = () => { assertCurrent(); pin.check(); };
-    try { return this.startObjects({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => { await this.openObjectsDriver(task, profile, true); await verifySqliteObjects(task.driver!, catalogue, this.objectsControl(task)); await this.closeImportDriver(task); this.importCheck(task); return this.objects.preview(catalogue, input.sql); }).finally(pin.release); } catch (reason) { pin.release(); throw reason; }
+    const raw = source as SqliteObjectsPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite对象预览缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteObjectsPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent();
+    const changes = sqliteObjectsSelections(input).map(({ catalogueId, sql }) => ({ catalogue: this.objects.catalogue(catalogueId), sql }));
+    const catalogues = changes.map(change => change.catalogue), profile = this.profile(this.options.resolveProfile(catalogues[0].target.connectionId));
+    if (catalogues.some(catalogue => catalogue.target.connectionId !== profile.id || !sameTarget(profile, catalogue.profile))) throw Error(sqliteObjectsMessages.stale);
+    const connection = this.connection(profile.id); this.assertTarget(connection, profile);
+    const pins: ReturnType<SqliteObjects['pin']>[] = [], release = () => { for (const pin of pins) pin.release(); };
+    const checkOwner = () => { assertCurrent(); for (const pin of pins) pin.check(); };
+    try {
+      for (const catalogue of catalogues) pins.push(this.objects.pin(catalogue));
+      return this.startObjects({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
+        await this.openObjectsDriver(task, profile, true); await verifySqliteObjects(task.driver!, catalogues, this.objectsControl(task));
+        await this.closeImportDriver(task); this.importCheck(task); return this.objects.preview(changes);
+      }).finally(release);
+    } catch (reason) { release(); throw reason; }
   }
   /** 单次领取预览并注入Main同步回执，原写事务不借用任何用户标签会话。 */
   private objectsApply(source: unknown): Promise<SqliteObjectsOutcome> {

@@ -5,11 +5,16 @@ import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type
   type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
 import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
+import { bindSqliteTriggerDefinition, sqliteTriggerBatchLimit, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
+  type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget } from '../../shared/sqliteObjects';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
 import { compareSqliteColumns, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
-import { compareSqliteTriggers } from '../sqliteTriggerCompare';
+import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
+import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
+import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
+import { useWorkspace } from '../store';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
@@ -18,15 +23,17 @@ import { ErrorBox, Field, Modal } from './ui';
 export type SqliteStructurePair = { source: SqliteStructureSelection; target: SqliteStructureSelection };
 type Directory = { scope: string; source: string[]; target: string[]; occupied: Set<string> };
 type Row = { source: string; target: string; missing: boolean };
-type Difference = { tableChanged: boolean; columns: SqliteColumnDifference[]; indexes: SqliteIndexDifference[]; triggers: number };
-type Writer = 'indexes' | 'columns';
+type Difference = { tableChanged: boolean; columns: SqliteColumnDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
+type TableWriter = 'indexes' | 'columns';
+type Writer = TableWriter | 'triggers';
 type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
-  { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[] };
+  { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[] } |
+  { kind: 'triggers'; data: SqliteObjectsPreviewOutput; catalogues: string[] };
 type Job = { scope: string; taskId?: string; cancelled: boolean };
 const pageSize = 40;
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
-const releaseCommand = { indexes: 'sqlite.indexes.release', columns: 'sqlite.columns.release' } as const;
+const releaseCommand = { indexes: 'sqlite.indexes.release', columns: 'sqlite.columns.release', triggers: 'sqlite.objects.release' } as const;
 const releaseCatalogue = (writer: Writer, catalogueId: string) => invoke(releaseCommand[writer], { catalogueId }).catch(() => {});
 const profileScope = { family: 'sqlite', area: 'structure' } as const;
 const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
@@ -78,7 +85,7 @@ async function comparePair(pair: SqliteStructurePair, nextTask: () => string): P
   const rightIndexes = await indexes(pair.target), rightColumns = await columns(pair.target);
   if (leftIndexes.structure?.tableSql !== leftColumns.tableSql || rightIndexes.structure?.tableSql !== rightColumns.tableSql) throw Error(text.changed);
   return { tableChanged: leftColumns.tableSql !== rightColumns.tableSql, columns: compareSqliteColumns(leftColumns, rightColumns),
-    indexes: compareSqliteIndexes(leftIndexes, rightIndexes), triggers: compareSqliteTriggers(leftIndexes, rightIndexes).length };
+    indexes: compareSqliteIndexes(leftIndexes, rightIndexes), triggers: compareSqliteTriggers(leftIndexes, rightIndexes) };
 }
 
 type Selection<Action> = { catalogueId: string; actions: Action[] };
@@ -112,11 +119,45 @@ async function previewSelected<Catalogue extends { catalogueId: string }, Change
   } finally { if (!transferred) await Promise.all(catalogues.map(id => releaseCatalogue(writer, id))); }
 }
 
-export function SqliteStructureBatchDialog({ connections, versions, initial, visible, revision, onDetail, onCreated, onStructureApplied, onBack, onClose }: {
+/** 重新对照所选触发器并绑定准确 ON 表，只有成功预览才转移对象目录能力。 */
+async function previewSelectedTriggers(groups: { pair: SqliteStructurePair; changes: SqliteTriggerDifference[] }[], nextTask: () => string) {
+  const catalogues: string[] = [], selections: { catalogueId: string; sql?: string }[] = [];
+  let transferred = false;
+  const inspect = async (endpoint: SqliteStructureSelection) => {
+    const output = await invoke('sqlite.indexes.inspect', { ...endpoint, database: 'main', taskId: nextTask(), includeStructure: true });
+    await releaseCatalogue('indexes', output.catalogueId);
+    return output;
+  };
+  try {
+    for (const { pair, changes } of groups) {
+      const left = await inspect(pair.source), right = await inspect(pair.target);
+      const fresh = new Map(compareSqliteTriggers(left, right).map(change => [change.name, change]));
+      for (const change of changes) {
+        if (!change.action || JSON.stringify(change) !== JSON.stringify(fresh.get(change.name))) throw Error(text.triggerChanged);
+        const target = { connectionId: pair.target.connectionId, database: 'main', kind: 'trigger', name: change.name } as const;
+        assertSqliteObjectsTargetAvailable(target, useWorkspace.getState());
+        const catalogue = await invoke('sqlite.objects.inspect', { ...target, expectedTriggerTable: pair.target.table, action: change.action, taskId: nextTask() });
+        catalogues.push(catalogue.catalogueId);
+        if (!sameSqliteTriggerCatalogue(right, catalogue)) throw Error(text.triggerChanged);
+        const sql = change.source && bindSqliteTriggerDefinition(change.source.sql,
+          { name: change.source.name, table: pair.source.table }, { name: change.name, table: pair.target.table });
+        selections.push({ catalogueId: catalogue.catalogueId, ...(sql ? { sql } : {}) });
+      }
+    }
+    const [first, ...additional] = selections;
+    const data = await invoke('sqlite.objects.preview', { ...first, ...(additional.length ? { additional } : {}), taskId: nextTask() });
+    transferred = true;
+    return { data, catalogues };
+  } finally { if (!transferred) await Promise.all(catalogues.map(id => releaseCatalogue('triggers', id))); }
+}
+
+export function SqliteStructureBatchDialog({ connections, versions, initial, visible, revision, onDetail, onCreated, onStructureApplied, onObjectApplied, onObjectUncertain, onBack, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>; initial?: SqliteStructurePair;
   visible: boolean; revision: number; onDetail(pair: SqliteStructurePair): void;
   onCreated(result: SqliteTableCreateOutcome, version: number): void;
-  onStructureApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, writer: Writer): void;
+  onStructureApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, writer: TableWriter): void;
+  onObjectApplied(outcome: SqliteObjectsOutcome, version: number): void;
+  onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
   onBack(): void; onClose(): void;
 }) {
   const [source, setSource] = useState(initial?.source.connectionId ?? ''), [target, setTarget] = useState(initial?.target.connectionId ?? '');
@@ -126,6 +167,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [page, setPage] = useState(0), [editingPair, setEditingPair] = useState('');
   const [measured, setMeasured] = useState<{ revision: number; scope: string; counts: Map<string, Difference> }>();
   const [picked, setPicked] = useState<Partial<Record<Writer, Map<string, Set<string>>>>>({});
+  const [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
   const [preview, setPreview] = useState<Preview>(), [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
@@ -174,7 +216,15 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     const changes = differences?.get(row.source)?.columns.filter(column => column.action && picked.columns?.get(row.source)?.has(column.name));
     return changes?.length ? [{ pair: pairFor(row), changes }] : [];
   });
+  const triggerGroups = comparable.flatMap(row => {
+    const changes = differences?.get(row.source)?.triggers.filter(trigger => trigger.action && picked.triggers?.get(row.source)?.has(trigger.name));
+    return changes?.length ? [{ pair: pairFor(row), changes }] : [];
+  });
+  const triggerCount = triggerGroups.reduce((count, group) => count + group.changes.length, 0);
+  const canPreviewTriggers = triggerCount > 0 && triggerCount <= sqliteTriggerBatchLimit && !targetProfile?.sqlite.readOnly;
   const reviewed = directory ? preview : undefined, plan = reviewed?.data;
+  const triggerPlan = reviewed?.kind === 'triggers' ? reviewed.data : undefined;
+  const acknowledged = triggerPlan?.requiredAcknowledgements.every(item => acknowledgements.includes(item)) ?? true;
   const locked = busy || unknown;
   const profileOptions = directory && chosen.length === selected.size && chosen.every(row => row.target || row.missing)
     ? sqliteStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
@@ -183,7 +233,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
 
   function clearPlan() {
     const previous = ownedPreview.current;
-    ownedPreview.current = undefined; setPreview(undefined); setConfirmation('');
+    ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); setAcknowledgements([]);
     if (previous) void releasePreview(previous);
   }
   function clearComparison() {
@@ -243,13 +293,14 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     } finally { running.current = undefined; if (live.current) { setBusy(false); setStopping(false); } }
   }
 
-  /** 补建、字段和索引同步各自取得一次性事务预览，取消或切换会释放整批能力。 */
-  async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'apply') {
+  /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
+  async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-triggers' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
       kind === 'compare' && !comparable.length || kind === 'preview' && (!missing.length || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-indexes' && (!indexGroups.length || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-columns' && (!columnGroups.length || targetProfile?.sqlite.readOnly) ||
-      kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || confirmation !== reviewed.data.confirmation)) return;
+      kind === 'preview-triggers' && !canPreviewTriggers ||
+      kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || !acknowledged || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
     running.current = job; setBusy(true); setError(''); setReceipt('');
     const current = () => live.current && !job.cancelled && currentState.current.scope === job.scope;
@@ -258,6 +309,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       if (!current()) await releasePreview(candidate);
       else { ownedPreview.current = candidate; setPreview(candidate); }
     };
+    let sentTriggers: SqliteObjectsPreviewOutput | undefined;
     try {
       if (kind === 'directory') {
         clearPlan(); clearComparison(); setDirectory(undefined); setSelected(new Set()); setPage(0); setEditingPair('');
@@ -303,12 +355,27 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           actions: change => change.action ? [change.action] : [], preview: input => invoke('sqlite.columns.preview', input), changed: text.columnChanged,
         });
         await publish({ kind: 'columns', ...selected });
+      } else if (kind === 'preview-triggers') {
+        clearPlan();
+        await publish({ kind: 'triggers', ...await previewSelectedTriggers(triggerGroups, nextTask) });
       } else if (reviewed) {
         const { data } = reviewed;
         if (Date.parse(data.expiresAt) <= Date.now()) { clearPlan(); throw Error(text.changed); }
-        ownedPreview.current = undefined; setPreview(undefined); setConfirmation('');
+        if (reviewed.kind === 'triggers') assertSqliteObjectsTargetAvailable(reviewed.data.target, useWorkspace.getState());
+        ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); setAcknowledgements([]);
         try {
           const input = { previewId: data.previewId, confirmation, taskId: nextTask() };
+          if (reviewed.kind === 'triggers') {
+            sentTriggers = reviewed.data;
+            const result = await invoke('sqlite.objects.apply', { ...input, acknowledgements });
+            sentTriggers = undefined;
+            if (!live.current) return;
+            setReceipt(result.message); setUnknown(result.outcome === 'unknown');
+            if (result.outcome === 'committed' || result.outcome === 'unknown') {
+              clearComparison(); onObjectApplied(result, targetVersion);
+            }
+            return;
+          }
           if (reviewed.kind !== 'create') {
             const command = reviewed.kind === 'indexes' ? 'sqlite.indexes.apply' : 'sqlite.columns.apply';
             const result = await invoke(command, input);
@@ -332,7 +399,14 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           }
         } finally { await releasePreview(reviewed); }
       }
-    } catch (reason) { if (current() || kind === 'apply' && live.current) setError(errorMessage(reason)); }
+    } catch (reason) {
+      if (current() || kind === 'apply' && live.current) setError(errorMessage(reason));
+      if (live.current && sentTriggers) {
+        clearComparison(); setUnknown(true);
+        for (const item of sentTriggers.triggers ?? [{ name: sentTriggers.target.name, action: sentTriggers.action }])
+          onObjectUncertain({ ...sentTriggers.target, name: item.name }, item.action, targetVersion);
+      }
+    }
     finally { running.current = undefined; if (live.current) { setBusy(false); setStopping(false); } }
   }
 
@@ -346,8 +420,13 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
   const close = () => { if (!running.current) onClose(); };
   if (!visible) return null;
-  const confirmationLabel = reviewed?.kind === 'indexes' ? text.indexConfirmation : reviewed?.kind === 'columns' ? text.columnConfirmation : text.confirmation;
-  const applyLabel = reviewed?.kind === 'indexes' ? text.applyIndexes : reviewed?.kind === 'columns' ? text.applyColumns : text.apply;
+  const reviewText = {
+    create: { confirmation: text.confirmation, apply: text.apply, hint: text.missingHint },
+    indexes: { confirmation: text.indexConfirmation, apply: text.applyIndexes, hint: text.indexTarget },
+    columns: { confirmation: text.columnConfirmation, apply: text.applyColumns, hint: text.columnTarget },
+    triggers: { confirmation: text.triggerConfirmation, apply: text.applyTriggers, hint: common.triggerSnapshot },
+  }[reviewed?.kind ?? 'create'];
+  const actionLabels = { create: common.create, replace: common.replace, drop: common.drop };
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content schema-compare-content">
       <div className="form-grid">
@@ -369,7 +448,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         <button disabled={locked || !missing.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview')}>{text.preview}</button>
         <button disabled={locked || !indexGroups.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
         <button disabled={locked || !columnGroups.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-columns')}>{text.previewColumns}</button>
+        <button disabled={locked || !canPreviewTriggers} onClick={() => void run('preview-triggers')}>{text.previewTriggers}</button>
       </div>
+      {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
       {loaded && !directory && <p role="alert">{text.changed}</p>}
       {directory && <>
         <div className="schema-compare-results"><table><thead><tr><th>{common.source + common.table}</th><th>{common.target + common.table}</th><th>{common.compare}</th></tr></thead><tbody>
@@ -385,7 +466,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               setEditingPair('');
             }}><option value="">{status}</option>{directory.target.filter(name => source !== target || name !== row.source).map(name =>
               <option key={name} value={name} disabled={name !== row.target && pairedTargets.has(name)}>{name}</option>)}</select>}</td>
-            <td>{difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers)}</p>
+            <td>{difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers.length)}</p>
               {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <label key={column.name} className="inline-field">
                 <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
                   disabled={locked || !selected.has(row.source) || !column.action} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
@@ -395,6 +476,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                 <input type="checkbox" aria-label={text.selectIndex(row.source, index.name)} checked={picked.indexes?.get(row.source)?.has(index.name) ?? false}
                   disabled={locked || !selected.has(row.source) || !index.actions.length} onChange={event => toggleDifference('indexes', row.source, index.name, event.target.checked)}/>
                 {index.name} · {!index.actions.length ? common.unavailable : index.source && index.target ? common.replace : index.source ? common.create : common.drop}
+              </label>)}</details>}
+              {!!difference.triggers.length && <details><summary>{text.triggerChanges}</summary>{difference.triggers.map(trigger => <label key={trigger.name} className="inline-field">
+                <input type="checkbox" aria-label={text.selectTrigger(row.source, trigger.name)} checked={picked.triggers?.get(row.source)?.has(trigger.name) ?? false}
+                  disabled={locked || !selected.has(row.source) || !trigger.action} onChange={event => toggleDifference('triggers', row.source, trigger.name, event.target.checked)}/>
+                {trigger.name} · {trigger.action ? actionLabels[trigger.action] : common.unavailable}
               </label>)}</details>}</>}
               {row.target && <button disabled={locked} onClick={() => { clearPlan(); onDetail(pairFor(row)); }}>{text.detail}</button>}</td></tr>;
           })}
@@ -409,14 +495,22 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           <div className="schema-compare-catalogue-fields"><ul>{targetOnly.map(name => <li key={name}>{name}</li>)}</ul></div></details>}
       </>}
       {reviewed && plan && <fieldset disabled={locked}>
-        <p>{reviewed.kind === 'indexes' ? text.indexTarget : reviewed.kind === 'columns' ? text.columnTarget : text.missingHint}</p>
-        <ol>{(plan.tables ?? [plan.target.table]).map(name => <li key={name}>{name}</li>)}</ol>
+        <p>{reviewText.hint}</p>
+        {reviewed.kind === 'triggers' ? <ol>{reviewed.data.triggers?.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>) ??
+          <li>{reviewed.data.target.name} · {actionLabels[reviewed.data.action]}</li>}</ol> :
+          <ol>{(reviewed.data.tables ?? [reviewed.data.target.table]).map(name => <li key={name}>{name}</li>)}</ol>}
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
         <StructureScriptExport key={plan.previewId} disabled={locked}
           save={() => invoke('sqlite.structureCompare.exportSql', { previewId: plan.previewId })}/>
-        <Field label={confirmationLabel}><input value={confirmation} placeholder={plan.confirmation}
-          aria-label={confirmationLabel}
+        {triggerPlan?.requiredAcknowledgements.map(item => <label className="inline-field" key={item}>
+          <input type="checkbox" checked={acknowledgements.includes(item)} onChange={event => {
+            const checked = event.target.checked;
+            setAcknowledgements(previous => checked ? [...previous, item] : previous.filter(value => value !== item));
+          }}/>{sqliteObjectsZh.acknowledgementLabels[item]}
+        </label>)}
+        <Field label={reviewText.confirmation}><input value={confirmation} placeholder={plan.confirmation}
+          aria-label={reviewText.confirmation}
           onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {busy && <p role="status">{stopping ? common.stopping : common.pending}</p>}
@@ -427,7 +521,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       <button disabled={locked} onClick={onBack}>{common.compareTables}</button>
       <button disabled={busy} onClick={close}>{common.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{common.stop}</button>}
-      <button className="primary" disabled={locked || !plan || confirmation !== plan.confirmation} onClick={() => void run('apply')}>{applyLabel}</button>
+      <button className="primary" disabled={locked || !plan || !acknowledged || confirmation !== plan.confirmation} onClick={() => void run('apply')}>{reviewText.apply}</button>
     </footer>
   </Modal>;
 }

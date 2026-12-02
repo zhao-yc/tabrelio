@@ -52,7 +52,7 @@ import { productName } from '../shared/productName';
 import { SqliteObjectsDialog, type SqliteObjectsScope } from './components/SqliteObjectsDialog';
 import { assertSqliteObjectsScopeAvailable, assertSqliteObjectsTargetAvailable, sqliteObjectsTabMatches } from './sqliteObjectsAvailability';
 import { sqliteObjectsZh } from './locales/sqliteObjects.zh-CN';
-import type { SqliteObjectsAction, SqliteObjectsTarget, SqliteObjectsOutcome } from '../shared/sqliteObjects';
+import type { SqliteObjectsAction, SqliteObjectsTarget, SqliteObjectsOutcome, SqliteTriggerBatchItem } from '../shared/sqliteObjects';
 import { SqliteTableMaintenanceDialog } from './components/SqliteTableMaintenanceDialog';
 import { assertSqliteTableMaintenanceTargetAvailable, sqliteTableMaintenanceTabMatches } from './sqliteTableMaintenanceAvailability';
 import { sqliteTableMaintenanceZh } from './locales/sqliteTableMaintenance.zh-CN';
@@ -1056,11 +1056,14 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     if (result.action === 'drop') for (const tab of [...workspace.settings.tabs]) if (sqliteTableMaintenanceTabMatches(tab, result.target)) workspace.closeTab(tab.id);
   }
   /** 对象DDL使同库数据快照失效；未知结果绝不自动读或重放，旧名称链接继续退役。 */
-  function invalidateSqliteObjects(target: SqliteObjectsTarget, version: number, action: SqliteObjectsAction, automatic = false): boolean {
+  function invalidateSqliteObjects(target: SqliteObjectsTarget, version: number, action: SqliteObjectsAction, automatic = false,
+    triggers?: readonly SqliteTriggerBatchItem[]): boolean {
     const workspace = useWorkspace.getState();
     if (workspace.connections.find(profile => profile.id === target.connectionId)?.dialect !== 'sqlite' || (workspace.connectionVersions[target.connectionId] ?? 0) !== version) { workspace.notify(sqliteObjectsZh.invalid, true); return false; }
     refreshRenameDatabase({ connectionId: target.connectionId, database: 'main', table: target.name }); workbenchNavigation.invalidate();
-    if (action === 'drop' || !automatic) workbenchNavigation.retireObject(target);
+    for (const item of triggers ?? [{ name: target.name, action }]) {
+      if (item.action === 'drop' || !automatic) workbenchNavigation.retireObject({ ...target, name: item.name });
+    }
     const fold = (name: string) => name.replace(/[A-Z]/g, character => character.toLowerCase());
     for (const tab of workspace.settings.tabs) if (tab.kind === 'table' && tab.connectionId === target.connectionId && tab.database === 'main' && tab.table) markStructureTarget({ connectionId: target.connectionId, database: 'main', table: tab.table }, automatic && action === 'replace' && target.kind === 'view' && fold(tab.table) === fold(target.name));
     return true;
@@ -1068,11 +1071,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   /** 只有准确COMMIT、后置验证及同库草稿保护均通过，才刷新或关闭准确视图；查询正文保持原样。 */
   function finishSqliteObjects(result: SqliteObjectsOutcome, version: number) {
     const workspace = useWorkspace.getState(), verified = result.outcome === 'committed' && result.fact.commitAcknowledged && result.definitionVerified === true && result.fact.operationId === result.operationId && result.fact.action === result.action && JSON.stringify(result.fact.target) === JSON.stringify(result.target);
-    if (!verified) { invalidateSqliteObjects(result.target, version, result.action); return; }
+    if (!verified) { invalidateSqliteObjects(result.target, version, result.action, false, result.fact.triggers); return; }
     if (workspace.connections.find(profile => profile.id === result.target.connectionId)?.dialect !== 'sqlite' || (workspace.connectionVersions[result.target.connectionId] ?? 0) !== version) { workspace.notify(sqliteObjectsZh.invalid, true); return; }
     try { assertSqliteObjectsTargetAvailable(result.target, workspace); }
-    catch (reason) { invalidateSqliteObjects(result.target, version, result.action); workspace.notify(errorMessage(reason), true); return; }
-    if (!invalidateSqliteObjects(result.target, version, result.action, true)) return;
+    catch (reason) { invalidateSqliteObjects(result.target, version, result.action, false, result.fact.triggers); workspace.notify(errorMessage(reason), true); return; }
+    if (!invalidateSqliteObjects(result.target, version, result.action, true, result.fact.triggers)) return;
     if (result.action === 'drop') for (const tab of [...workspace.settings.tabs]) if (sqliteObjectsTabMatches(tab, result.target)) workspace.closeTab(tab.id);
   }
   /** 只刷新同一个 PostgreSQL 关系的干净表页，正在编辑的原草稿保持。 */
