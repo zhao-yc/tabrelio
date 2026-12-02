@@ -241,6 +241,7 @@ describe('PostgreSQL 多表结构比较方案', () => {
 describe('SQLite 多表结构比较方案', () => {
   const scope = { ...sqlite, area: 'structure' } as const;
   const configuration = { ...scope, source: { connectionId: 'left', database: 'main' }, target: { connectionId: 'right', database: 'main' },
+    includeMissingTriggers: true as const,
     pairs: [{ source: '台账', target: '目标台账', selected: true }, { source: '明细', target: null, selected: true },
       { source: '父表', target: '归档父表', selected: false }] };
   const input = { ...scope, kind: 'add', profile: { name: profile.name, configuration } };
@@ -267,6 +268,7 @@ describe('SQLite 多表结构比较方案', () => {
       { ...configuration, target: configuration.source, pairs: [entry('a', 'A')] },
       { ...configuration, target: configuration.source, pairs: [entry('a', null)] },
       { ...configuration, pairs: [entry('a', 'b', false)] },
+      { ...configuration, pairs: [entry('a', 'b')] },
       { ...configuration, pairs: Array.from({ length: 17 }, (_, index) => entry(`table${index}`, null)) },
       { ...configuration, pairs: [{ ...entry('a', 'b'), previewId: '旧预览' }] },
     ]) {

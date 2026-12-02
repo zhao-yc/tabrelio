@@ -48,6 +48,7 @@ export const sqliteStructureBatchZh = {
   targetOnly: (count: number) => `未配对目标表（${count}）`, noSource: '当前筛选没有来源表。',
   changed: '目录或连接已变化，请重新读取和比较。',
   missingHint: '补建时同步表结构和显式索引。缺失的父表需一并选入，已有父表沿用目录配对。',
+  includeMissingTriggers: '补建时同步触发器',
   preview: '预览补建缺表', apply: '确认补建缺表', confirmation: '输入补建目标名称',
   indexChanges: '选择索引差异', selectIndex: (table: string, index: string) => `同步 ${table} 的索引 ${index}`,
   previewIndexes: '预览所选表索引同步', applyIndexes: '确认所选表索引同步', indexConfirmation: '输入索引同步确认名称',
@@ -73,7 +74,7 @@ export const sqliteStructureBatchZh = {
 
 export const sqliteStructureBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '选择已配对或等待补建的来源表，即可保存两端连接和表配对。载入后请重新比较或预览。',
+  hint: '保存两端连接、选表、表配对和补建触发器选项。载入后请重新比较或预览。',
   sourceMissing: (name: string) => `方案中的来源表 ${name} 不存在或不是普通表。`,
   targetMissing: (name: string) => `方案中的目标表 ${name} 不存在或不是普通表。`,
   occupied: (name: string) => `方案待补建的目标名称 ${name} 已被占用。请核对后更新方案。`,

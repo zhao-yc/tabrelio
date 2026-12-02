@@ -118,9 +118,9 @@ export class SqliteTableCreates {
           `删除 ${table.deleted} 行，写入 ${table.rows} 行` + (table.rows === 0 ? '（目标表将为空）' : '') : `${table.rows} 行`))] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称。' : '外键保留原引用，自引用改为副本。显式索引生成新名称。'] : [];
     const draft = value.copy?.draft;
+    const triggerCount = value.compiled.storedSql.filter(item => item.type === 'trigger').length;
     if (value.copy && !existing) {
-      const triggerCount = value.compiled.storedSql.filter(item => item.type === 'trigger').length;
-      warnings.push(triggerCount ? `将复制 ${triggerCount} 个触发器。数据写入后安装，ON 绑定到新表，WHEN 和正文引用在目标库解析。` :
+      warnings.push(triggerCount ? `将复制 ${triggerCount} 个触发器。${draft?.mode === 'data' ? '数据写入后安装，' : ''}ON 绑定到新表，WHEN 和正文引用在目标库解析。` :
         draft && 'includeTriggers' in draft && draft.includeTriggers ? '所选来源表没有触发器。' : '本次不复制触发器。');
       if (triggerCount && !value.copy.attachment) warnings.push('本文件使用新触发器名称。请核对正文中仍指向来源表的引用。');
     }
@@ -135,7 +135,8 @@ export class SqliteTableCreates {
         warnings.push(`${table.draft.source} → ${table.draft.name} · 筛选后 ${table.sourceRows} 行`);
     }
     if (value.profile.sqlite.readOnly) warnings.push('当前 SQLite 连接为只读，仅可预览');
-    return { previewId: value.id, target: { ...value.target }, expiresAt: new Date(value.expires).toISOString(), confirmation: value.confirmation, sql: [...value.compiled.sql], warnings, ...(batch ? { tables: names } : {}) };
+    return { previewId: value.id, target: { ...value.target }, expiresAt: new Date(value.expires).toISOString(), confirmation: value.confirmation,
+      sql: [...value.compiled.sql], warnings, ...(batch ? { tables: names } : {}), ...(triggerCount ? { triggerCount } : {}) };
   }
   release(id: string): void { this.drop(id); }
   releaseConnection(id: string): void { for (const value of this.previews.values()) if (value.target.connectionId === id || value.copy?.draft.sourceConnectionId === id) this.drop(value.id); }

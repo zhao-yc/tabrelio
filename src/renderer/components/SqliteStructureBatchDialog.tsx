@@ -213,6 +213,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [loaded, setDirectory] = useState<Directory>();
   const [overrides, setOverrides] = useState(() => new Map(initial?.source.table && initial.target.table ? [[initial.source.table, initial.target.table]] : []));
   const [selected, setSelected] = useState<Set<string>>(() => new Set()), [search, setSearch] = useState('');
+  const [includeMissingTriggers, setIncludeMissingTriggers] = useState(false);
   const [page, setPage] = useState(0), [editingPair, setEditingPair] = useState('');
   const [measured, setMeasured] = useState<{ revision: number; scope: string; counts: Map<string, Difference> }>();
   const [picked, setPicked] = useState<Partial<Record<Writer, Map<string, Set<string>>>>>({});
@@ -282,7 +283,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const locked = busy || unknown;
   const profileOptions = directory && chosen.length === selected.size && chosen.every(row => row.target || row.missing)
     ? sqliteStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
-      target: { connectionId: target, database: 'main' }, pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source))
+      target: { connectionId: target, database: 'main' }, ...(missing.length && includeMissingTriggers ? { includeMissingTriggers: true } : {}),
+      pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source))
         .map(row => ({ source: row.source, target: row.target || null, selected: selected.has(row.source) })) }) : undefined;
 
   function clearPlan() {
@@ -310,7 +312,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   function changeEndpoint(update: () => void) {
     if (running.current || unknown) return;
     clearPlan(); update(); setDirectory(undefined); clearComparison(); setOverrides(new Map()); setSelected(new Set()); setError(''); setReceipt('');
-    setPage(0); setEditingPair('');
+    setPage(0); setEditingPair(''); setIncludeMissingTriggers(false);
   }
 
   /** 在替换现有表单之前核对目录和方案修订。失败或取消时保留当前比较与预览。 */
@@ -340,6 +342,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         ![left, right].every(id => latest.connections.some(connection => connection.id === id))) throw Error(text.changed);
       clearPlan(); clearComparison(); setError(''); setReceipt(''); setPage(0); setEditingPair(''); setSearch('');
       setSource(left); setTarget(right); setDirectory(result);
+      setIncludeMissingTriggers(saved.includeMissingTriggers === true);
       // 待补建行保留自动配对，建表回读后可立即打开新目标表。
       setOverrides(new Map(saved.pairs.filter(pair => pair.target !== null || !pair.selected).map(pair => [pair.source, pair.target ?? ''])));
       setSelected(new Set(saved.pairs.filter(pair => pair.selected).map(pair => pair.source)));
@@ -393,6 +396,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         }
         if (parents.size > sqliteTableCopyParentLimit) throw Error(text.maximumParents(sqliteTableCopyParentLimit));
         const base = { sourceConnectionId: source, mode: 'structure' as const,
+          ...(includeMissingTriggers ? { includeTriggers: true as const } : {}),
           ...(parents.size ? { parentTables: [...parents.values()] } : {}) };
         const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(),
           copy: tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables } });
@@ -526,6 +530,12 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
+        {directory && <label className="inline-field"><input type="checkbox" checked={includeMissingTriggers}
+          disabled={locked || !missing.length || targetProfile?.sqlite.readOnly} onChange={event => {
+            if (running.current || unknown) return;
+            if (ownedPreview.current?.kind === 'create') clearPlan();
+            setError(''); setReceipt(''); setIncludeMissingTriggers(event.target.checked);
+          }}/>{text.includeMissingTriggers}</label>}
         <button disabled={locked || !missing.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview')}>{text.preview}</button>
         <button disabled={locked || !indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
         <button disabled={locked || !columnGroups.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-columns')}>{text.previewColumns}</button>

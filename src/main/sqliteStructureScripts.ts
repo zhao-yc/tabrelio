@@ -5,7 +5,7 @@ export const sqliteStructurePreviewKinds = {
   'sqlite.tableCreate.preview': 'create', 'sqlite.tableRebuild.preview': 'rebuild',
 } as const;
 type Kind = typeof sqliteStructurePreviewKinds[keyof typeof sqliteStructurePreviewKinds];
-type PublishedPlan = { previewId: string; sql: readonly string[]; confirmDrop?: true; triggers?: readonly unknown[] };
+type PublishedPlan = { previewId: string; sql: readonly string[]; confirmDrop?: true; triggers?: readonly unknown[]; triggerCount?: number };
 type Entry = { previewId: string; sql: readonly string[]; reviewOnly?: true; assertCurrent(): void };
 const stale = 'SQLite 结构同步预览已过期或变更，请重新预览。';
 
@@ -18,7 +18,8 @@ export class SqliteStructureScripts {
     entries.delete(kind);
     if (plan.sql.reduce((total, statement) => total + Buffer.byteLength(statement), 0) >= queryFileLimit) return;
     entries.set(kind, { previewId: plan.previewId, sql: [...plan.sql],
-      ...(kind === 'columns' && (plan.confirmDrop || plan.triggers?.length) ? { reviewOnly: true } : {}), assertCurrent });
+      ...(kind === 'columns' && (plan.confirmDrop || plan.triggers?.length) || kind === 'create' && plan.triggerCount
+        ? { reviewOnly: true } : {}), assertCurrent });
     this.documents.set(document, entries);
   }
 
@@ -34,9 +35,9 @@ export class SqliteStructureScripts {
   }
 }
 
-/** 重建与结构同步删除依赖应用内校验，保存为注释审阅稿。 */
+/** 依赖应用内重建、删除或补建触发器校验的操作保存为注释审阅稿。 */
 export function sqliteStructureScript(kind: Kind, statements: readonly string[], reviewOnly?: true): string {
-  const comments = (statement: string) => '-- ' + statement.replace(/\n/g, '\n-- ');
+  const comments = (statement: string) => '-- ' + statement.replace(/(\r\n|\r|\n)/g, '$1-- ');
   if (kind === 'rebuild' || reviewOnly) return [
     '-- tabrelio SQLite 结构同步 SQL 审阅稿',
     kind === 'rebuild' ? '-- 重建由应用绑定运行时参数并核对数据。请在 tabrelio 中确认该重建。'

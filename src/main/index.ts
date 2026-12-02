@@ -4278,7 +4278,7 @@ else {
           if (sqlitePreviewGuard && Object.hasOwn(sqliteStructurePreviewKinds, payload.command)) {
             const kind = sqliteStructurePreviewKinds[payload.command as keyof typeof sqliteStructurePreviewKinds];
             if (kind !== 'create' || (input as { copy?: { mode: string } }).copy?.mode === 'structure')
-              sqliteStructureScripts.remember(columns!.owner.document, kind, result as { previewId: string; sql: string[]; confirmDrop?: true; triggers?: unknown[] }, sqlitePreviewGuard);
+              sqliteStructureScripts.remember(columns!.owner.document, kind, result as { previewId: string; sql: string[]; confirmDrop?: true; triggers?: unknown[]; triggerCount?: number }, sqlitePreviewGuard);
           }
           return { ok: true, result };
         } finally { columns?.presetPublication?.release();if(local)localSearchOperations.delete(operation);if(trackedFileOperation)queryFileOperations.delete(operation); }

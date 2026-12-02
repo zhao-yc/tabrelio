@@ -3,7 +3,7 @@ import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
 import { assertSqliteTableCreateFactTransition, buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateFactSchema, sqliteTableCreateLimits as limits, sqliteTableCreateMessages as text, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, sqliteTableCreateReleaseSchema, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateTarget } from '../shared/sqliteTableCreate';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
-import { sqliteTableCopyBatchStatements, sqliteTableCopySingleStatements, sqliteTableCreateConfirmation, sqliteTableCreateNames, writesExistingSqliteTables } from '../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchStatements, sqliteTableCopySingleStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateConfirmation, sqliteTableCreateNames, writesExistingSqliteTables } from '../shared/sqliteTableCreate';
 
 interface Ports {
   assert(owner: ColumnsInvocation): void; same(left: ColumnsInvocation, right: ColumnsInvocation): boolean;
@@ -13,7 +13,7 @@ interface Ports {
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void;
   event(event: TaskEvent): void;
 }
-interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; maxStatements: number; action?: SqliteTableCreateFact['action']; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
+interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; maxStatements: number; includeTriggers: boolean; action?: SqliteTableCreateFact['action']; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
 interface Preview extends Source { id: string; statements: number; }
 interface Operation { owner: ColumnsInvocation; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** 摘要只比较来源，不把路径或完整SQL复制到Main预览表。 */
@@ -64,8 +64,9 @@ export class SqliteTableCreateMain {
     const plan = 'design' in input ? buildSqliteTableCreate(input.design) : undefined;
     const names = sqliteTableCreateNames(input);
     const copy = 'copy' in input ? input.copy : undefined;
+    const includeTriggers = !!copy && 'includeTriggers' in copy && copy.includeTriggers === true;
     const maxStatements = names.length > 1 ? sqliteTableCopyBatchStatements :
-      copy && 'includeTriggers' in copy && copy.includeTriggers ? sqliteTableCopySingleStatements : limits.statements;
+      includeTriggers ? sqliteTableCopySingleStatements : limits.statements;
     const sourceId = copy?.sourceConnectionId;
     let attachment: Source['attachment'];
     if (sourceId) {
@@ -75,7 +76,7 @@ export class SqliteTableCreateMain {
       attachment = { id: sourceId, epoch: this.ports.epoch(sourceId), profile: profileKey(original) };
     }
     const source: Source = { owner, revision: this.ports.revision(), epoch: this.ports.epoch(input.connectionId), profile: profileKey(profile), target: { connectionId: input.connectionId, database: 'main', table: names[0] }, names, maxStatements, expires: Date.now() + limits.previewLifetimeMs,
-      action: copy && writesExistingSqliteTables(copy.mode) ? copy.mode : undefined, attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
+      includeTriggers, action: copy && writesExistingSqliteTables(copy.mode) ? copy.mode : undefined, attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
     this.valid(source); return source;
   }
   /** 首个await之前占住任务编号，取消和退出始终指向原操作。 */
@@ -130,6 +131,8 @@ export class SqliteTableCreateMain {
     const batch = source.names.length > 1, { maxStatements } = source;
     if (!preview || typeof preview.previewId !== 'string' || !preview.previewId || preview.previewId.length > 200 || this.previews.has(preview.previewId) || this.previews.size >= limits.previews || !preview.target || !sameTarget(preview.target, source.target) || !Number.isFinite(expires) || expires <= Date.now() || expires > source.expires + 5000 || preview.confirmation !== sqliteTableCreateConfirmation(source.names, source.action) || !Array.isArray(preview.sql) || preview.sql.length < 1 || preview.sql.length > maxStatements || preview.sql.some(statement => typeof statement !== 'string' || !statement || statement.includes('\0')) || !Array.isArray(preview.warnings) || preview.warnings.length > 64 || preview.warnings.some(item => typeof item !== 'string' || item.length > 4096)) throw Error(text.stale);
     if (batch ? JSON.stringify(preview.tables) !== JSON.stringify(source.names) : preview.tables !== undefined) throw Error(text.stale);
+    if (preview.triggerCount !== undefined && (!source.includeTriggers || !Number.isInteger(preview.triggerCount) ||
+      preview.triggerCount < 1 || preview.triggerCount > sqliteTableCopyTriggerLimit || preview.triggerCount >= preview.sql.length)) throw Error(text.stale);
     // 复制 SQL 来自同一 Main 内的运行时目录，表单创建仍需与预编译摘要逐字匹配。
     if (source.expected && (preview.sql.length !== source.expected.statements || fingerprint(preview.sql) !== source.expected.fingerprint)) throw Error(text.stale);
     const binding: Preview = { ...source, id: preview.previewId, statements: preview.sql.length, expires: Math.min(source.expires, expires) }; this.previews.set(binding.id, binding);

@@ -54,13 +54,16 @@ const sqliteNameKey = (value: string) => value.replace(/[A-Z]/g, letter => lette
 export const sqliteStructureBatchConfigurationSchema = z.object({
   family: z.literal('sqlite'), area: z.literal('structure'), source: sqliteStructureScope, target: sqliteStructureScope,
   pairs: z.array(sqliteStructurePair).min(1).max(sqliteTableCopyBatchLimit + sqliteTableCopyParentLimit),
-}).strict().superRefine(({ source, target, pairs }, context) => {
+  includeMissingTriggers: z.literal(true).optional(),
+}).strict().superRefine(({ source, target, pairs, includeMissingTriggers }, context) => {
   const selected = pairs.filter(pair => pair.selected), targets = pairs.flatMap(pair => pair.target === null ? [] : [sqliteNameKey(pair.target)]);
   if (!selected.length || selected.length > sqliteTableCopyBatchLimit || pairs.length - selected.length > sqliteTableCopyParentLimit)
     context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案的选表或额外配对超出范围' });
   if (new Set(pairs.map(pair => sqliteNameKey(pair.source))).size !== pairs.length || new Set(targets).size !== targets.length ||
     sameCompareScope(source, target) && pairs.some(pair => pair.target === null ? pair.selected : sqliteNameKey(pair.source) === sqliteNameKey(pair.target)))
     context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案含重复配对、同表比较或同库缺表' });
+  if (includeMissingTriggers && !selected.some(pair => pair.target === null))
+    context.addIssue({ code: 'custom', path: ['includeMissingTriggers'], message: '请先选择需要补建的来源表' });
 });
 export type SqliteStructureBatchConfiguration = z.infer<typeof sqliteStructureBatchConfigurationSchema>;
 const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema,

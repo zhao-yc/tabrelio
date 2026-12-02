@@ -31,7 +31,10 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE TABLE parent(id INTEGER PRIMARY KEY);
       CREATE TABLE history(id INTEGER PRIMARY KEY, lookup_id INTEGER REFERENCES lookup(id));
       CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
-      CREATE INDEX child_parent ON child(parent_id); INSERT INTO parent VALUES(7); INSERT INTO child VALUES(1,7);`);
+      CREATE INDEX child_parent ON child(parent_id); INSERT INTO parent VALUES(7); INSERT INTO child VALUES(1,7);
+      CREATE TRIGGER child_guard BEFORE INSERT ON CHILD WHEN NEW.id<0 BEGIN SELECT RAISE(ABORT,'拒绝负数'); END;
+      CREATE TABLE history_log(value INTEGER);
+      CREATE TRIGGER history_track AFTER INSERT ON history BEGIN INSERT INTO history_log VALUES(NEW.lookup_id); END;`);
     target.exec(`CREATE TABLE SKU(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX by_code ON SKU(code ASC);
       CREATE INDEX moved_lookup ON SKU(code);
       CREATE TRIGGER sku_existing AFTER DELETE ON SKU BEGIN SELECT OLD.id+1; END;
@@ -94,10 +97,14 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await expect(dialog.getByText(batch.counts(2, 2, 2), { exact: true })).toBeVisible();
     await expect(dialog.getByText(batch.counts(1, 2, 2), { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeComparison);
+    const includeMissingTriggers = dialog.getByRole('checkbox', { name: batch.includeMissingTriggers, exact: true });
+    await expect(includeMissingTriggers).not.toBeChecked();
+    await includeMissingTriggers.check();
     await dialog.getByText(profiles.title, { exact: true }).click();
     await dialog.getByLabel(profiles.name, { exact: true }).fill('阶段结构核对');
     await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
     await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    await includeMissingTriggers.uncheck();
     await select('sku').uncheck(); await select('history').uncheck();
     const occupied = new DatabaseSync(targetPath);
     try { occupied.exec('CREATE VIEW History AS SELECT id FROM lookup_ready'); } finally { occupied.close(); }
@@ -106,6 +113,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await expect(dialog.getByText(profiles.occupied('history'), { exact: true })).toBeVisible();
     await expect(select('sku')).not.toBeChecked();
     await expect(select('history')).not.toBeChecked();
+    await expect(includeMissingTriggers).not.toBeChecked();
     await expect(dialog.getByText(batch.counts(2, 2, 2), { exact: true })).toBeVisible();
     const free = new DatabaseSync(targetPath);
     try { free.exec('DROP VIEW History'); } finally { free.close(); }
@@ -113,6 +121,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
     await expect(select('sku')).toBeChecked();
     await expect(select('history')).toBeChecked();
+    await expect(includeMissingTriggers).toBeChecked();
     await expect(pair('lookup')).toHaveText('lookup_ready');
     await expect(dialog.getByText(batch.counts(2, 2, 2), { exact: true })).toHaveCount(0);
     await select('history').uncheck();
@@ -325,22 +334,44 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await select('parent').check();
     await preview.click();
     await expect(dialog.locator('pre')).toContainText('REFERENCES "parent"');
+    await expect(dialog.locator('pre')).toContainText('CREATE TRIGGER "child_guard" BEFORE INSERT ON "child"');
+    await includeMissingTriggers.uncheck();
+    await expect(dialog.locator('pre')).toHaveCount(0);
+    await expect(apply).toBeDisabled();
+    await includeMissingTriggers.check();
+    await preview.click();
+    await expect(dialog.locator('pre')).toContainText('CREATE TRIGGER "child_guard" BEFORE INSERT ON "child"');
     expect(inspect().objects.some(item => item.name === 'child' || item.name === 'parent')).toBe(false);
     await dialog.getByLabel(batch.confirmation, { exact: true }).fill('main');
     await apply.click();
-    await expect(dialog.getByText('已确认创建 2 张 SQLite 表', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('已确认创建 2 张 SQLite 表，已复制 1 个触发器', { exact: true })).toBeVisible();
     await expect(pair('child')).toHaveText('child');
     await expect(pair('parent')).toHaveText('parent');
     await select('history').check();
     await preview.click();
     await expect(dialog.getByText('使用已有父表 lookup → lookup_ready', { exact: true })).toBeVisible();
     await expect(dialog.locator('pre')).toContainText('REFERENCES "lookup_ready"(id)');
+    await expect(dialog.locator('pre')).toContainText('CREATE TRIGGER "history_track" AFTER INSERT ON "history"');
     const createScript = await saveSqliteStructureScript(dialog, info, '补建缺表.sql');
     expect(createScript).toContain('REFERENCES "lookup_ready"(id)');
-    expect(inspect().objects.some(item => item.name === 'history')).toBe(false);
+    expect(createScript).toContain('-- CREATE TRIGGER "history_track" AFTER INSERT ON "history"');
+    const reviewDb = new DatabaseSync(':memory:');
+    try {
+      reviewDb.exec(createScript);
+      expect(reviewDb.prepare('SELECT name FROM sqlite_schema').all()).toEqual([]);
+    } finally { reviewDb.close(); }
+    const beforeHistory = inspect();
+    expect(beforeHistory.objects.some(item => item.name === 'history')).toBe(false);
     await dialog.getByLabel(batch.confirmation, { exact: true }).fill('main.history');
     await apply.click();
-    await expect(dialog.getByText('SQLite表副本已确认创建', { exact: true })).toBeVisible();
+    await expect(dialog.getByText(/复制的触发器无法编译.*整批事务已确认回滚/)).toBeVisible();
+    expect(inspect()).toEqual(beforeHistory);
+    const historyLog = new DatabaseSync(targetPath);
+    try { historyLog.exec('CREATE TABLE history_log(value INTEGER)'); } finally { historyLog.close(); }
+    await preview.click();
+    await dialog.getByLabel(batch.confirmation, { exact: true }).fill('main.history');
+    await apply.click();
+    await expect(dialog.getByText('SQLite表副本已确认创建，已复制 1 个触发器', { exact: true })).toBeVisible();
     await expect(pair('history')).toHaveText('history');
     const verified = new DatabaseSync(targetPath, { readOnly: true });
     try {
@@ -348,11 +379,18 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       expect(verified.prepare('SELECT id FROM parent').all()).toEqual([]);
       expect(verified.prepare('SELECT "table" AS parent FROM pragma_foreign_key_list(\'child\')').get()?.parent).toBe('parent');
       expect(verified.prepare("SELECT count(*) AS n FROM pragma_index_list('child') WHERE origin='c'").get()?.n).toBe(1);
+      expect(verified.prepare("SELECT tbl_name FROM sqlite_schema WHERE name='child_guard' AND type='trigger'").get()?.tbl_name).toBe('child');
+      expect(verified.prepare("SELECT tbl_name FROM sqlite_schema WHERE name='history_track' AND type='trigger'").get()?.tbl_name).toBe('history');
       expect(verified.prepare("SELECT count(*) AS n FROM pragma_table_info('SKU') WHERE name='note'").get()?.n).toBe(1);
       expect(verified.prepare('SELECT "table" AS parent FROM pragma_foreign_key_list(\'history\')').get()?.parent).toBe('lookup_ready');
       expect(verified.prepare('SELECT id, value FROM lookup_ready ORDER BY id').all()).toEqual([{ id: 9, value: '相同' }, { id: 10, value: '不同' }]);
       expect(inspect().rows).toEqual(beforeComparison.rows);
     } finally { verified.close(); }
+    const fireHistory = new DatabaseSync(targetPath);
+    try {
+      fireHistory.exec('INSERT INTO history VALUES(1,9)');
+      expect(fireHistory.prepare('SELECT * FROM history_log').all()).toEqual([{ value: 9 }]);
+    } finally { fireHistory.close(); }
     await select('united').check();
     await compare.click();
     const united = row('united');

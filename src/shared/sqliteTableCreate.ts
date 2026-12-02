@@ -161,7 +161,7 @@ export const sqliteTableCreateReleaseSchema = z.object({ previewId: id }).strict
 export type SqliteTableCreatePreviewInput = z.infer<typeof sqliteTableCreatePreviewSchema>;
 export type SqliteTableCreateApplyInput = z.infer<typeof sqliteTableCreateApplySchema>;
 export type SqliteTableCreateReleaseInput = z.infer<typeof sqliteTableCreateReleaseSchema>;
-export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; }
+export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; triggerCount?: number; }
 
 /** 批量结果仍将第一张表用于关联原操作，完整目标名单独交付确认界面。 */
 export function sqliteTableCreateNames(input: SqliteTableCreatePreviewInput): string[] {

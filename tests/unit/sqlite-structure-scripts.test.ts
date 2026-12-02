@@ -51,3 +51,19 @@ it('重建审阅稿逐行保留计划，包括有换行的原值及参数占位�
     expect(db.prepare('SELECT count(*) AS total FROM stock').get()).toEqual({ total: 0 });
   } finally { db.close(); }
 });
+
+it('含触发器的补建预览导出为审阅稿，保留多种换行的正文', () => {
+  const scripts = new SqliteStructureScripts(), document = {};
+  const sql = ['CREATE TABLE main.stock(id INTEGER PRIMARY KEY)',
+    'CREATE TRIGGER stock_create AFTER INSERT ON stock BEGIN\r\nSELECT NEW.id;\rEND'];
+  scripts.remember(document, 'create', { previewId: 'copy', sql, triggerCount: 1 }, () => {});
+  const plan = scripts.read(document, 'copy');
+  expect(plan.reviewOnly).toBe(true);
+  const script = sqliteStructureScript(plan.kind, plan.sql, plan.reviewOnly);
+  expect(script).toContain('-- CREATE TRIGGER stock_create AFTER INSERT ON stock BEGIN\r\n-- SELECT NEW.id;\r-- END');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(script);
+    expect(db.prepare('SELECT name FROM sqlite_schema').all()).toEqual([]);
+  } finally { db.close(); }
+});
