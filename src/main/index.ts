@@ -1096,7 +1096,8 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
   'postgres.tableTransfer.batch.preview' | 'postgres.tableTransfer.batch.apply' |
   'postgres.structureCompare.read' | 'postgres.structureCompare.preview' | 'postgres.structureCompare.apply' |
   'postgres.structureCompare.batch.preview' | 'postgres.structureCompare.batch.apply' |
-  'postgres.structureCompare.view.read' | 'postgres.structureCompare.view.preview' | 'postgres.structureCompare.view.apply',
+  'postgres.structureCompare.view.read' | 'postgres.structureCompare.view.preview' | 'postgres.structureCompare.view.apply' |
+  'postgres.structureCompare.view.batch.preview' | 'postgres.structureCompare.view.batch.apply',
   input: Pick<import('../shared/postgresStructureCompare').PostgresStructureBatchPreviewInput, 'source' | 'target' | 'taskId'>,
   owner: MainInvocation | undefined) {
   columnsMain.assertCapturedOwner(owner);
@@ -3060,6 +3061,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.structureCompare.view.read':
     case 'postgres.structureCompare.view.preview':
     case 'postgres.structureCompare.view.apply':
+    case 'postgres.structureCompare.view.batch.preview':
+    case 'postgres.structureCompare.view.batch.apply':
     case 'postgres.structureCompare.apply': return runPostgresPair(command, input, columns);
     case 'postgres.tableTransfer.cancel': return cancelPostgresPair(input.taskId, columns);
     case 'mysql.compareData.syncPreview': return previewNetworkSync('mysql', input, columns);

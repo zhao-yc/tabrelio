@@ -3,7 +3,8 @@ import { postgresIdentifier, postgresRelationName } from '../../shared/postgresS
 import { postgresViewCompareSchema, type PostgresViewCompareDetail, type PostgresViewCompareInput,
   type PostgresViewComparison, type PostgresViewSyncAction, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
 import { errorMessage, invoke, uid } from '../lib';
-import { postgresViewCompareZh as text } from '../locales/postgresViewCompare.zh-CN';
+import { postgresViewBatchZh as batchText, postgresViewCompareZh as text } from '../locales/postgresViewCompare.zh-CN';
+import { PostgresViewBatchDialog } from './PostgresViewBatchDialog';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
@@ -32,6 +33,7 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
   const [preview, setPreview] = useState<PostgresViewSyncPreview>(), [confirmation, setConfirmation] = useState('');
   const [running, setRunning] = useState<'read' | 'preview' | 'apply'>(), [cancelling, setCancelling] = useState(false);
   const [unknown, setUnknown] = useState(false), [error, setError] = useState(''), [message, setMessage] = useState('');
+  const [batch, setBatch] = useState(false);
   const active = useRef<string | undefined>(undefined);
   const busy = !!running, disabled = busy || unknown;
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
@@ -88,6 +90,8 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
     catch (reason) { if (active.current === taskId) { setError(errorMessage(reason)); setCancelling(false); } }
   }
 
+  if (batch) return <PostgresViewBatchDialog connections={connections} initial={{ source, target }} onDirtyChange={onDirtyChange}
+    onBack={() => setBatch(false)} onClose={onClose} onRefresh={onRefresh}/>;
   return <Modal title={text.title} wide onClose={() => { if (!active.current) onClose(); }}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.direction}</p>
@@ -135,6 +139,7 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
     <footer className="modal-footer">
       <button disabled={busy} onClick={onClose}>{text.close}</button>
       <button disabled={busy} onClick={onBack}>{text.back}</button>
+      <button disabled={disabled} onClick={() => edit(() => setBatch(true))}>{batchText.open}</button>
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
       <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>

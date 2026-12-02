@@ -31,3 +31,18 @@ export type PostgresViewComparison = {
   differences: { action: PostgresViewSyncAction; blocked?: string }[];
 };
 export type PostgresViewSyncPreview = { token: string; confirmation: string; sql: string[] };
+
+export const postgresViewBatchLimits = { views: 16, sqlBytes: 2 * 1024 * 1024 };
+const newViewName = viewName.refine(value => postgresNewIdentifier.safeParse(parsePostgresCatalogName(value)?.name).success, '请输入有效的新视图名');
+export const postgresViewBatchConfigurationSchema = z.object({
+  source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
+  views: z.array(z.object({ source: viewName, target: newViewName }).strict()).min(2).max(postgresViewBatchLimits.views),
+}).strict().refine(({ source, target, views }) => new Set(views.map(pair => pair.source)).size === views.length &&
+  new Set(views.map(pair => pair.target)).size === views.length &&
+  (source.connectionId !== target.connectionId || source.database !== target.database || views.every(pair => pair.source !== pair.target)),
+  '批量补建含重复视图，或目标与来源是同一视图');
+export const postgresViewBatchPreviewSchema = postgresViewBatchConfigurationSchema.safeExtend({ taskId: z.uuid() });
+export const postgresViewBatchApplySchema = postgresViewBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database });
+export type PostgresViewBatchInput = z.infer<typeof postgresViewBatchPreviewSchema>;
+export type PostgresViewBatchApplyInput = z.infer<typeof postgresViewBatchApplySchema>;
+export type PostgresViewBatchPreview = PostgresViewSyncPreview & { views: { source: string; target: string; dependencies: string[] }[] };

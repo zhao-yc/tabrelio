@@ -36,6 +36,25 @@ it('视图同步请求限定对象类别、比较方向和所选差异', () => {
   expect(() => validateCommand('postgres.compareData.catalogue', { ...pair.source, views: true })).toThrow();
 });
 
+it('批量补建视图限定两端库、不重复的表名和写入确认', () => {
+  const taskId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const request = { taskId, source: { connectionId: '左', database: '来源库' }, target: { connectionId: '右', database: '目标库' }, views: [
+    { source: '"来源 区"."父"', target: '"目标 区"."父副本"' },
+    { source: '"来源 区"."子"', target: '"目标 区"."子副本"' },
+  ] };
+  expect(validateCommand('postgres.structureCompare.view.batch.preview', request)).toEqual(request);
+  const approval = { ...request, token: taskId, confirmation: '目标库' };
+  expect(validateCommand('postgres.structureCompare.view.batch.apply', approval)).toEqual(approval);
+  const [parent, child] = request.views;
+  for (const invalid of [
+    { views: [parent] }, { views: [parent, { ...child, target: parent.target }] },
+    { views: [parent, { ...child, source: parent.source }] }, { views: [parent, { ...child, target: '"pg_catalog"."系统对象"' }] },
+    { views: [parent, { ...child, definition: '用户传入 SQL' }] },
+    { target: request.source, views: [{ ...parent, target: parent.source }, child] },
+  ]) expect(() => validateCommand('postgres.structureCompare.view.batch.preview', { ...request, ...invalid })).toThrow();
+  expect(() => validateCommand('postgres.structureCompare.view.batch.apply', { ...approval, confirmation: '' })).toThrow();
+});
+
 it('PostgreSQL 空间报告限制排序和分页，字节显示保留 BigInt 精度', () => {
   const input = { connectionId: '连接', database: '库', query: '%_中文', sort: 'total', direction: 'desc', page: 80 };
   expect(postgresStorageReadSchema.parse(input)).toEqual(input);

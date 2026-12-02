@@ -2107,6 +2107,8 @@ Hex每页4096字节；只有符合原表编辑资格且完整值在预算内时�
 
 点击「比较视图」可同步两端普通视图的定义、备注和选项，也可补建目标视图。预览会检查目标依赖并显示 SQL，供确认后写入。[普通视图比较与同步](development/postgres-structure-compare-20261202.md#普通视图比较与同步)
 
+迁移多个相互依赖的 PostgreSQL 普通视图时，可在「比较视图」里打开「批量补建视图」。填写各视图的目标位置，核对依赖顺序及 SQL，再确认目标库。[批量补建普通视图](development/postgres-structure-compare-20261202.md#批量补建普通视图)
+
 比较多张 PostgreSQL 表时，打开「多表比较」读取两端目录，可按名称配对或手动指定，批量查看差异数。从配对行进入单表详情，重新比较后可预览和同步。[多表结构比较](development/postgres-structure-compare-20261202.md#多表结构比较)
 
 经常比较同一组 PostgreSQL 表时，可在「结构比较方案」另存配对。载入或点击「交换源库与目标库」后，核对两端并开始新的比较。[结构比较方案和换向](development/postgres-structure-compare-20261202.md#结构比较方案和换向)

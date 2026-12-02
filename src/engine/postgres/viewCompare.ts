@@ -14,7 +14,8 @@ const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const text = z.string();
 const address = z.object({ kind: text, names: z.array(text), args: z.array(text) }).strict();
 type Address = z.infer<typeof address>;
-const column = z.object({ name: text, type: text, collation: text.nullable(), acl: text.nullable(), comment: text.nullable() }).strict();
+const column = z.object({ name: text, type: text, collation: text.nullable(), acl: text.nullable(), comment: text.nullable(),
+  typeId: text, typeModifier: text, collationId: text }).strict();
 const objectId = z.string().regex(/^\d+$/);
 const binding = z.tuple([objectId, objectId, objectId]);
 const json = (value: unknown) => JSON.stringify(value);
@@ -22,14 +23,15 @@ const stamp = (value: unknown) => createHash('sha256').update(json(value)).diges
 const order = (key: unknown) => json(key);
 
 /** 同一目录快照读取视图、输出列及重写规则的真实对象地址。 */
-async function snapshot(connection: PostgresConnection, relation: string) {
+export async function readPostgresViewSnapshot(connection: PostgresConnection, relation: string) {
   const { schema, name } = postgresRelationName(relation);
   const facts = await readPostgresViewFacts(connection, schema, name, 'v', true);
   const attributes = await connection.query(`
     SELECT pg_catalog.jsonb_build_object(
       'name', a.attname::text, 'type', pg_catalog.format_type(a.atttypid, a.atttypmod),
       'collation', CASE WHEN c.oid IS NOT NULL THEN pg_catalog.format('%I.%I', ns.nspname, c.collname) END,
-      'acl', a.attacl::text, 'comment', pg_catalog.col_description(a.attrelid, a.attnum))::text
+      'acl', a.attacl::text, 'comment', pg_catalog.col_description(a.attrelid, a.attnum),
+      'typeId', a.atttypid::text, 'typeModifier', a.atttypmod::text, 'collationId', a.attcollation::text)::text
     FROM pg_catalog.pg_attribute a
     LEFT JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation
     LEFT JOIN pg_catalog.pg_namespace ns ON ns.oid = c.collnamespace
@@ -37,7 +39,9 @@ async function snapshot(connection: PostgresConnection, relation: string) {
   const refs = await connection.query(`
     SELECT pg_catalog.jsonb_build_object('kind', identified.type, 'names', identified.object_names,
       'args', COALESCE(identified.object_args, ARRAY[]::text[]))::text,
-      d.refclassid::text, d.refobjid::text, d.refobjsubid::text
+      d.refclassid::text, d.refobjid::text, d.refobjsubid::text,
+      CASE WHEN d.refclassid = 'pg_catalog.pg_class'::regclass THEN d.refobjid::text
+        WHEN d.refclassid = 'pg_catalog.pg_type'::regclass THEN (SELECT NULLIF(t.typrelid, 0)::text FROM pg_catalog.pg_type t WHERE t.oid = d.refobjid) END
     FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_depend d
       ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND d.objid = r.oid
     CROSS JOIN LATERAL pg_catalog.pg_identify_object_as_address(d.refclassid, d.refobjid, d.refobjsubid) identified
@@ -46,17 +50,18 @@ async function snapshot(connection: PostgresConnection, relation: string) {
   if (attributes.truncated || refs.truncated || attributes.rows.length !== facts.columns.length) throw Error('视图输出列或依赖目录超出预算');
   const columns = attributes.rows.map(row => column.parse(JSON.parse(String(row.c0))));
   const shape = columns.map(({ name, type, collation }) => ({ name, type, collation }));
-  const deps = refs.rows.map(row => ({ address: address.parse(JSON.parse(String(row.c0))), binding: binding.parse([row.c1, row.c2, row.c3]) }))
+  const deps = refs.rows.map(row => ({ address: address.parse(JSON.parse(String(row.c0))), binding: binding.parse([row.c1, row.c2, row.c3]),
+    relation: objectId.nullable().parse(row.c4) }))
     .sort((a, b) => order(a.address) < order(b.address) ? -1 : order(a.address) > order(b.address) ? 1 : 0);
   return { facts, columns, shape, deps, detail: { definition: facts.definition.trim(), columns: shape,
     options: [...facts.options].sort(), comment: facts.comment } };
 }
 
-type Snapshot = Awaited<ReturnType<typeof snapshot>>;
+type Snapshot = Awaited<ReturnType<typeof readPostgresViewSnapshot>>;
 const namedDependencies = (view: Snapshot) => view.deps.map(item => item.address);
 
 /** 只解析目录地址，预览不会执行源视图的查询或 DDL。锁定后再核对实际重写规则绑定。 */
-async function resolveDependencies(target: PostgresConnection, deps: Address[], original: string | undefined) {
+export async function resolvePostgresViewDependencies(target: PostgresConnection, deps: Address[], original?: string) {
   if (!deps.length) return [];
   const reply = await target.query(`
     WITH RECURSIVE resolved AS MATERIALIZED (
@@ -90,9 +95,9 @@ export async function comparePostgresViews(source: PostgresConnection, target: P
   const targetName = postgresRelationName(input.target.table);
   if (writing && !input.create) await target.query(postgresViewLockSql(input.target.table, targetName.schema), undefined, budget(), undefined, 'extended');
   check();
-  const left = await snapshot(source, input.source.table);
+  const left = await readPostgresViewSnapshot(source, input.source.table);
   check();
-  const right = input.create ? undefined : await snapshot(target, input.target.table);
+  const right = input.create ? undefined : await readPostgresViewSnapshot(target, input.target.table);
   const differences: PostgresViewComparison['differences'] = [];
   const permission = right && !right.facts.editable ? '当前账号需要目标视图的所有者权限和 schema 建表权限' : undefined;
   if (!right) differences.push({ action: 'create' });
@@ -121,7 +126,7 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
   const namespace = right?.facts.namespace ?? await preflightPostgresNewRelation(target, { database: target.database, schema: targetName.schema },
     targetName.name, left.facts.columns, '视图');
   const dependencies = namedDependencies(definition);
-  const bindings = replaceDefinition ? await resolveDependencies(target, dependencies, right?.facts.oid) : definition.deps.map(item => item.binding);
+  const bindings = replaceDefinition ? await resolvePostgresViewDependencies(target, dependencies, right?.facts.oid) : definition.deps.map(item => item.binding);
   check();
   const sql: string[] = [];
   if (replaceDefinition || selected.includes('options')) {
@@ -135,7 +140,7 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
       await target.query(statement, undefined, budget(), undefined, 'extended');
       check();
     }
-    const actual = await snapshot(target, table);
+    const actual = await readPostgresViewSnapshot(target, table);
     if (actual.facts.namespace !== namespace || actual.detail.definition !== definition.detail.definition ||
       json(actual.shape) !== json(definition.shape) || json(actual.detail.options) !== json(options) || actual.detail.comment !== comment ||
       json(namedDependencies(actual)) !== json(dependencies) || json(actual.deps.map(item => item.binding)) !== json(bindings))

@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+2026-12-02 源码增量。PostgreSQL 普通视图可按依赖顺序批量补建，为每个视图指定目标 schema 和名称。全批在一个事务提交，改名后回读实际绑定。M02 继续为部分覆盖。[批量补建普通视图](development/postgres-structure-compare-20261202.md#批量补建普通视图)
+
 2026-12-02 源码增量。PostgreSQL 结构比较可对照普通视图，并按所选项同步定义、备注或选项，也可补建目标视图。预览核对目标依赖，提交前回读视图。M02 继续为部分覆盖。[普通视图比较与同步](development/postgres-structure-compare-20261202.md#普通视图比较与同步)
 
 2026-12-02 源码增量。PostgreSQL 批量新建传输可保存和复用逐表目标与筛选。载入核对两端目录，换目标后保留表清单并重新确认。M01 继续为部分覆盖。[保存和复用批量传输方案](development/postgres-table-transfer-20261202.md#保存和复用批量传输方案)

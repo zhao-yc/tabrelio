@@ -81,8 +81,9 @@ import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema
   type PostgresTableTransferPreview } from '../../shared/postgresTableTransfer';
 import { applyPostgresStructureSync, commitPostgresStructureSync, finishPostgresStructurePair, preparePostgresStructureSync, readPostgresStructurePair } from './structureCompare';
 import { comparePostgresViews, preparePostgresViewSync } from './viewCompare';
-import { postgresViewCompareSchema, postgresViewSyncApplySchema, postgresViewSyncPreviewSchema,
-  type PostgresViewComparison, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
+import { preparePostgresViewBatch } from './viewBatch';
+import { postgresViewBatchApplySchema, postgresViewBatchPreviewSchema, postgresViewCompareSchema, postgresViewSyncApplySchema,
+  postgresViewSyncPreviewSchema, type PostgresViewBatchPreview, type PostgresViewComparison, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
 import { preparePostgresStructureBatch } from './structureBatch';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema, postgresStructureSyncApplySchema,
   postgresStructureSyncPreviewSchema, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
@@ -840,6 +841,32 @@ export class PostgresEngine {
       const confirmation = draft.target.database + '.' + draft.target.table;
       const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
       return { token, confirmation, sql: plan.sql };
+    });
+  }
+
+  private async createViewBatch(raw: Input, writing: boolean): Promise<PostgresViewBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, views: raw.views };
+    const draft = writing ? postgresViewBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation }) :
+      postgresViewBatchPreviewSchema.parse(request);
+    const label = 'PostgreSQL 批量补建视图', profiles = this.postgresPairProfiles(raw, draft, label);
+    const pair = JSON.stringify([label, draft.source, draft.target, draft.views]);
+    const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
+    if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
+        previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
+      return { outcome: 'notSent', affected: 0, message: '批量视图预览已失效，请重新预览' };
+    this.structureSyncPreviews.delete(owner);
+    return this.withPostgresPair(draft, profiles, label, writing, async (source, target, check, committing, remember) => {
+      const plan = await preparePostgresViewBatch(source, target, draft, writing, check);
+      if (writing) {
+        if (plan.stamp !== previous!.stamp) throw Error('视图、目标 schema 或依赖已变化，请重新预览');
+        await plan.apply();
+        return remember(await commitPostgresStructureSync(source, target, draft.views.length, check, committing));
+      }
+      await finishPostgresStructurePair(source, target);
+      check();
+      const confirmation = draft.target.database;
+      const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
+      return { token, confirmation, views: plan.views, sql: plan.sql };
     });
   }
 
@@ -1957,6 +1984,8 @@ export class PostgresEngine {
       case 'postgres.structureCompare.view.read': return this.compareView(input, 'read');
       case 'postgres.structureCompare.view.preview': return this.compareView(input, 'preview');
       case 'postgres.structureCompare.view.apply': return this.compareView(input, 'apply');
+      case 'postgres.structureCompare.view.batch.preview':
+      case 'postgres.structureCompare.view.batch.apply': return this.createViewBatch(input, command.endsWith('.apply'));
       case 'postgres.workbookExport': {
         const profile = input.profile as PostgresConnectionProfile | undefined;
         if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId || !Number.isSafeInteger(input.connectionRevision))
