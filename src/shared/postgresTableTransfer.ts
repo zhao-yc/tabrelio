@@ -70,6 +70,7 @@ export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatc
 export const postgresTableTransferBatchApplySchema = postgresTableTransferBatchPreviewSchema.safeExtend({
   token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database,
 });
+export type PostgresTableTransferBatchConfiguration = z.infer<typeof postgresTableTransferBatchConfigurationSchema>;
 export type PostgresTableTransferBatchInput = z.infer<typeof postgresTableTransferBatchPreviewSchema>;
 export type PostgresTableTransferBatchApplyInput = z.infer<typeof postgresTableTransferBatchApplySchema>;
 export interface PostgresTableTransferBatchPreview {

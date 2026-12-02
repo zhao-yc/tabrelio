@@ -2,11 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import {
   postgresTableTransferBatchConfigurationSchema, postgresTableTransferBatchLimits,
-  type PostgresTableTransferBatchInput, type PostgresTableTransferBatchPreview, type PostgresTableTransferEndpoint,
+  type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchPreview, type PostgresTableTransferEndpoint,
 } from '../../shared/postgresTableTransfer';
+import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import { errorMessage, invoke, uid } from '../lib';
+import { postgresBatchDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../locales/postgresTableTransferBatch.zh-CN';
+import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { PostgresTransferFilter } from './PostgresTransferFilter';
 import { ErrorBox, Field, Modal } from './ui';
@@ -15,9 +18,23 @@ type Endpoint = PostgresTableTransferEndpoint;
 type Sides = { source: Endpoint; target: Endpoint };
 type Entry = { table: string; schema: string; name: string; filters: FilterRule[]; filterMode: FilterMode };
 type Catalogue = { tables: string[]; schemas: string[] };
-type Mode = PostgresTableTransferBatchInput['mode'];
+type Mode = PostgresTableTransferBatchConfiguration['mode'];
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 const limit = postgresTableTransferBatchLimits.tables;
+const listProfiles = () => invoke('postgresBatchDataTransferProfiles.list', {});
+
+function mutateProfiles(input: NamedProfileChange<PostgresTableTransferBatchConfiguration>) {
+  if (input.kind === 'delete') return invoke('postgresBatchDataTransferProfiles.mutate', input);
+  const { profile: { name, options: configuration }, ...change } = input;
+  return invoke('postgresBatchDataTransferProfiles.mutate', { ...change, profile: { name, configuration } });
+}
+
+async function readCatalogue(source: PostgresTableTransferBatchConfiguration['source'], target: PostgresTableTransferBatchConfiguration['target']): Promise<Catalogue> {
+  const [tables, schemas] = await Promise.all([
+    invoke('postgres.compareData.catalogue', source), invoke('postgres.createTable.schemas', target),
+  ]);
+  return { tables, schemas };
+}
 
 /** 一份预览绑定整个清单和目标库。未取得提交回执时保留现场供核对。 */
 export function PostgresTableTransferBatchDialog({ connections, initial, onDirtyChange, onCreated, onClose, onBack }: {
@@ -43,6 +60,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const active = useRef<string | undefined>(undefined);
   const busy = !!running, disabled = busy || unknown || !!message;
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
+  useEffect(() => () => { active.current = undefined; }, []);
 
   const names = new Set(entries.map(entry => entry.table));
   const search = query.trim().toLowerCase();
@@ -67,22 +85,49 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   function changeScope(side: keyof Sides, value: Endpoint) {
     edit(() => {
       setSides(previous => ({ ...previous, [side]: value }));
-      setDirectory(undefined); setEntries([]); setSelection([]); setQuery('');
+      // 改目标只撤销目录与预览，逐表映射和来源筛选可直接用于新目标。
+      setDirectory(undefined); setSelection([]); setQuery('');
+      if (side === 'source') setEntries([]);
     });
   }
 
   async function load() {
     if (active.current || disabled || !hasScopes) return;
-    active.current = uid(); setRunning('catalogue'); clearPreview();
+    const taskId = uid();
+    active.current = taskId; setRunning('catalogue'); clearPreview();
     try {
-      const [tables, schemas] = await Promise.all([
-        invoke('postgres.compareData.catalogue', scope(source)), invoke('postgres.createTable.schemas', scope(target)),
-      ]);
-      setDirectory({ tables, schemas });
-      setEntries(previous => previous.filter(entry => tables.includes(entry.table)));
+      const next = await readCatalogue(scope(source), scope(target));
+      if (active.current !== taskId) return;
+      setDirectory(next);
+      setEntries(previous => previous.filter(entry => next.tables.includes(entry.table)));
       setSelection([]);
-    } catch (reason) { setError(errorMessage(reason)); }
-    finally { active.current = undefined; setRunning(undefined); }
+    } catch (reason) { if (active.current === taskId) setError(errorMessage(reason)); }
+    finally { if (active.current === taskId) { active.current = undefined; setRunning(undefined); } }
+  }
+
+  /** 目标同名表由正式预览检查，载入后仍可改名或换库。方案与目录同时有效时才替换当前配置。 */
+  async function applyProfile(selected: DataTransferProfileSummary) {
+    if (active.current || unknown) return false;
+    const taskId = uid(), request = { selected };
+    active.current = taskId; setRunning('catalogue');
+    try {
+      const saved = await invoke('postgresBatchDataTransferProfiles.read', request);
+      if (active.current !== taskId) return false;
+      const next = await readCatalogue(saved.source, saved.target);
+      if (active.current !== taskId) return false;
+      const restored = saved.tables.map(table => {
+        const { schema, name } = postgresRelationName(table.target);
+        if (!next.tables.includes(table.source)) throw Error(profileText.sourceMissing + ' ' + table.source);
+        if (!next.schemas.includes(schema)) throw Error(profileText.schemaMissing + ' ' + schema);
+        return { table: table.source, schema, name, filters: table.sourceFilter?.rules ?? [], filterMode: table.sourceFilter?.mode ?? 'all' };
+      });
+      await invoke('postgresBatchDataTransferProfiles.read', request);
+      if (active.current !== taskId) return false;
+      setSides({ source: { ...saved.source, table: '' }, target: { ...saved.target, table: '' } });
+      setDirectory(next); setEntries(restored); setMode(saved.mode);
+      setMessage(''); setQuery(''); setSelection([]); clearPreview();
+      return true;
+    } finally { if (active.current === taskId) { active.current = undefined; setRunning(undefined); } }
   }
 
   function add() {
@@ -133,6 +178,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.atomic}</p>
+      <NamedProfiles options={ready ? configuration.data : undefined} disabled={busy || unknown}
+        limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <div className="form-grid">
         <CompareEndpoint label={text.source} connections={connections} disabled={disabled} dialect="postgres" value={source} showTable={false}
           change={value => changeScope('source', value)}/>

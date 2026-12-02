@@ -57,10 +57,11 @@ import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCom
   type DataCompareProfileConfiguration, type DataCompareProfileScope, type DataCompareProfileSummary, type StoredDataCompareProfile } from '../shared/dataCompareProfiles';
 import type { MysqlDataTransferConfiguration } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileMutationSchema, readMysqlDataTransferProfiles } from '../shared/mysqlDataTransferProfiles';
-import { postgresDataTransferProfileMutationSchema, readPostgresDataTransferProfiles } from '../shared/postgresDataTransferProfiles';
+import { postgresBatchDataTransferProfileMutationSchema, postgresDataTransferProfileMutationSchema,
+  readPostgresBatchDataTransferProfiles, readPostgresDataTransferProfiles } from '../shared/postgresDataTransferProfiles';
 import { dataTransferProfileReadSchema, type DataTransferProfileMutation, type DataTransferProfileSummary,
   type StoredDataTransferProfile } from '../shared/dataTransferProfiles';
-import type { PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
+import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
 import { tablePresetDocumentSchema, tablePresetListSchema, tablePresetSaveSchema, tablePresetSelectSchema, validateTablePresetBudget, type TablePresetTarget, type TablePresetSource, type TablePresetStoredSnapshot as TablePresetSnapshot, type TablePresetSelect } from '../shared/tablePresets';
 import { mysqlPresetLayoutsSchema, postgresPresetLayoutsSchema, postgresTablePresetDocumentSchema, postgresTablePresetListSchema, postgresTablePresetSaveSchema, postgresTablePresetSelectSchema, type TablePresetSave } from '../shared/tablePresets';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
@@ -94,6 +95,7 @@ const historyDurationKey = `CASE WHEN length(CAST(data AS BLOB)) <= ${savedQuery
     THEN ${historyDurationValue} ELSE 0.0 END ELSE 0.0 END`;
 
 type QueryDesignLocation = { table: 'manual_join_designs' | 'single_table_query_designs' | 'single_relation_query_designs'; args: string[] };
+type DataTransferProfileStore = 'mysql' | 'postgres' | 'postgres_batch';
 
 /** 小型配置库在内存中运行 SQLite，写入时原子替换文件；无需打包本机 ABI 模块。 */
 export class LocalStore {
@@ -1639,7 +1641,7 @@ export class LocalStore {
     });
     return current.map(({ name, revision }) => ({ name, revision }));
   }
-  private savedDataTransferProfiles<Configuration>(family: 'mysql' | 'postgres', read: (data: string) => StoredDataTransferProfile<Configuration>[]) {
+  private savedDataTransferProfiles<Configuration>(family: DataTransferProfileStore, read: (data: string) => StoredDataTransferProfile<Configuration>[]) {
     const table = family + '_data_transfer_profiles';
     if (!this.db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [table]).length) return [];
     const data = this.db.exec(`SELECT data FROM ${table} WHERE id=1`)[0]?.values[0]?.[0];
@@ -1650,6 +1652,9 @@ export class LocalStore {
   }
   listPostgresDataTransferProfiles(): DataTransferProfileSummary[] {
     return this.savedDataTransferProfiles('postgres', readPostgresDataTransferProfiles).map(({ name, revision }) => ({ name, revision }));
+  }
+  listPostgresBatchDataTransferProfiles(): DataTransferProfileSummary[] {
+    return this.savedDataTransferProfiles('postgres_batch', readPostgresBatchDataTransferProfiles).map(({ name, revision }) => ({ name, revision }));
   }
   /** 只对公开的连接路由绑定。改名或轮换密码仍可使用，改到另一个数据库服务需重新保存。 */
   private mysqlDataTransferBindings(configuration: MysqlDataTransferConfiguration): [string, string] {
@@ -1665,7 +1670,7 @@ export class LocalStore {
       throw Error('排序规则映射只用于 MySQL 与 MariaDB 之间的结构迁移');
     return [queryConnectionDigest(source), queryConnectionDigest(target)];
   }
-  private postgresDataTransferBindings(configuration: PostgresTableTransferConfiguration): [string, string] {
+  private postgresDataTransferBindings(configuration: Pick<PostgresTableTransferBatchConfiguration, 'source' | 'target'>): [string, string] {
     const connections = this.connections();
     const bind = (id: string) => {
       const profile = connections.find(connection => connection.id === id);
@@ -1675,7 +1680,7 @@ export class LocalStore {
     };
     return [bind(configuration.source.connectionId), bind(configuration.target.connectionId)];
   }
-  private readBoundDataTransferProfile<Configuration>(raw: unknown, family: 'mysql' | 'postgres',
+  private readBoundDataTransferProfile<Configuration>(raw: unknown, family: DataTransferProfileStore,
     read: (data: string) => StoredDataTransferProfile<Configuration>[], bind: (configuration: Configuration) => [string, string]): Configuration {
     const { selected } = dataTransferProfileReadSchema.parse(raw);
     const profile = this.savedDataTransferProfiles(family, read).find(item => item.name === selected.name && item.revision === selected.revision);
@@ -1690,8 +1695,11 @@ export class LocalStore {
   readPostgresDataTransferProfile(raw: unknown): PostgresTableTransferConfiguration {
     return this.readBoundDataTransferProfile(raw, 'postgres', readPostgresDataTransferProfiles, value => this.postgresDataTransferBindings(value));
   }
+  readPostgresBatchDataTransferProfile(raw: unknown): PostgresTableTransferBatchConfiguration {
+    return this.readBoundDataTransferProfile(raw, 'postgres_batch', readPostgresBatchDataTransferProfiles, value => this.postgresDataTransferBindings(value));
+  }
   /** 与配置库一起原子写盘，过期修订不能覆盖另一个窗口刚保存的方案。 */
-  private mutateDataTransferProfiles<Configuration>(input: DataTransferProfileMutation<Configuration>, family: 'mysql' | 'postgres',
+  private mutateDataTransferProfiles<Configuration>(input: DataTransferProfileMutation<Configuration>, family: DataTransferProfileStore,
     read: (data: string) => StoredDataTransferProfile<Configuration>[], bind: (configuration: Configuration) => [string, string]): DataTransferProfileSummary[] {
     const profiles = this.savedDataTransferProfiles(family, read);
     const index = input.kind === 'add' ? -1 : profiles.findIndex(item => item.name === input.selected.name && item.revision === input.selected.revision);
@@ -1718,6 +1726,10 @@ export class LocalStore {
   }
   mutatePostgresDataTransferProfiles(raw: unknown): DataTransferProfileSummary[] {
     return this.mutateDataTransferProfiles(postgresDataTransferProfileMutationSchema.parse(raw), 'postgres', readPostgresDataTransferProfiles,
+      value => this.postgresDataTransferBindings(value));
+  }
+  mutatePostgresBatchDataTransferProfiles(raw: unknown): DataTransferProfileSummary[] {
+    return this.mutateDataTransferProfiles(postgresBatchDataTransferProfileMutationSchema.parse(raw), 'postgres_batch', readPostgresBatchDataTransferProfiles,
       value => this.postgresDataTransferBindings(value));
   }
   /** 外部应用授权属于本机配置库，工作区设置、连接导出与标签持久化均不携带它。 */

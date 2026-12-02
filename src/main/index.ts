@@ -2644,6 +2644,9 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgresDataTransferProfiles.list': return store.listPostgresDataTransferProfiles();
     case 'postgresDataTransferProfiles.read': return store.readPostgresDataTransferProfile(input);
     case 'postgresDataTransferProfiles.mutate': return store.mutatePostgresDataTransferProfiles(input);
+    case 'postgresBatchDataTransferProfiles.list': return store.listPostgresBatchDataTransferProfiles();
+    case 'postgresBatchDataTransferProfiles.read': return store.readPostgresBatchDataTransferProfile(input);
+    case 'postgresBatchDataTransferProfiles.mutate': return store.mutatePostgresBatchDataTransferProfiles(input);
     case 'workbench.protocolReady': return externalObjectUris.ready(columns!);
     case 'workbench.protocolTake': return shuttingDown ? null : externalObjectUris.take(columns!);
     case 'workbench.protocolResolve': return externalObjectUris.resolve(columns!, input.id);

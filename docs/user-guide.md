@@ -48,6 +48,8 @@ MySQL 和 MariaDB 的单表和多表同步都支持异名字段与联合业务�
 
 迁移多张 PostgreSQL 表时，可打开「批量新建表」，为各表填写新表名、目标 schema 和筛选。预览并确认目标库后，整批在一个事务中执行。[批量新建目标表](development/postgres-table-transfer-20261202.md#批量新建目标表)
 
+重复迁移时可保存「批量传输方案」。载入后可沿用表清单和筛选更换目标，重读目录并重新预览。[保存和复用批量传输方案](development/postgres-table-transfer-20261202.md#保存和复用批量传输方案)
+
 经常重复的 PostgreSQL 数据传输可以另存为本机方案，保留两端、映射、匹配键、筛选和写入方式。载入后重新预览，再确认目标。[保存和复用传输方案](development/postgres-table-transfer-20261202.md#保存和复用传输方案)
 
 从「工具」选择「比较 SQLite 表数据」，可按主键核对同库或跨文件普通表，按差异类型翻页并查看左右字段原值。[SQLite 数据比较](development/sqlite-data-compare-20261106.md)

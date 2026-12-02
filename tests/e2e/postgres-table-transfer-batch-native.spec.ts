@@ -2,6 +2,7 @@ import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresTableTransferZh as single } from '../../src/shared/postgresTableTransfer';
+import { postgresBatchDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
@@ -129,6 +130,56 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     expect((await right.query(foreignBinding, [parentCopy, childCopy, '组合循环'])).rows).toEqual([{ bound: true }]);
     expect((await right.query('INSERT INTO ' + parentCopy + ' DEFAULT VALUES RETURNING id::text')).rows).toEqual([{ id: '12' }]);
     expect((await left.query('SELECT count(*)::int AS rows FROM ' + child)).rows).toEqual([{ rows: 2 }]);
+
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    const openProfiles = () => profiles.getByText(profileText.title, { exact: true }).click();
+    const savedName = '月末两表传输';
+    await openProfiles();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill(savedName);
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await batch.getByRole('button', { name: text.back, exact: true }).click();
+    await modal.getByRole('button', { name: text.open, exact: true }).click();
+    await openProfiles();
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption(savedName);
+    const loadProfile = profiles.getByRole('button', { name: profileText.apply, exact: true });
+    await loadProfile.click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(batch.getByLabel(text.nameFor(parent), { exact: true })).toHaveValue('父副本');
+    await expect(batch.getByLabel(text.schemaFor(parent), { exact: true })).toHaveValue('目的 区');
+
+    await batch.getByLabel(text.nameFor(parent), { exact: true }).fill('父备用');
+    await batch.getByLabel(text.nameFor(child), { exact: true }).fill('子备用');
+    await plan([[child, '"public"."子备用"', 1], [parent, '"目的 区"."父备用"', 1]]);
+    await left.query('ALTER TABLE ' + child + ' RENAME TO "暂不在目录"');
+    await loadProfile.click();
+    await expect(profiles.getByRole('alert')).toContainText(profileText.sourceMissing + ' ' + child);
+    await expect(batch.getByLabel(text.nameFor(parent), { exact: true })).toHaveValue('父备用');
+    await expect(batch.getByLabel(text.confirm, { exact: true })).toHaveValue(target);
+    await left.query('ALTER TABLE "源 区"."暂不在目录" RENAME TO "组合子"');
+    await loadProfile.click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(batch.getByLabel(text.confirm, { exact: true })).toHaveCount(0);
+
+    // 原目标已占名，改用另一条保存连接后沿用两个映射和筛选，重新确认并实际写入。
+    await left.query('CREATE SCHEMA "目的 区"');
+    await batch.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption({ label: '批传来源' });
+    await batch.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(database);
+    await batch.getByRole('button', { name: text.load, exact: true }).click();
+    await expect(batch.getByRole('button', { name: text.preview, exact: true })).toBeEnabled();
+    await expect(batch.getByLabel(text.nameFor(parent), { exact: true })).toHaveValue('父副本');
+    await expect(batch.getByLabel(text.schemaFor(parent), { exact: true })).toHaveValue('目的 区');
+    await batch.getByRole('button', { name: text.preview, exact: true }).click();
+    const retargeted = batch.getByRole('group', { name: text.preview, exact: true });
+    await expect(retargeted.getByText(child + ' → ' + childCopy + ' · ' + text.rows(1), { exact: true })).toBeVisible();
+    await expect(retargeted.getByText(parent + ' → ' + parentCopy + ' · ' + text.rows(1), { exact: true })).toBeVisible();
+    await expect(apply).toBeDisabled();
+    await retargeted.getByLabel(text.confirm, { exact: true }).fill(database);
+    await apply.click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表并核对 2 行' })).toBeVisible();
+    expect((await left.query('SELECT id::text, parent_id::text FROM ' + childCopy)).rows).toEqual([{ id: '21', parent_id: '11' }]);
+    expect((await left.query(foreignBinding, [childCopy, parentCopy, '组合父引用'])).rows).toEqual([{ bound: true }]);
+    expect((await right.query('SELECT count(*)::int AS rows FROM ' + parentCopy)).rows).toEqual([{ rows: 2 }]);
 
     await batch.getByRole('button', { name: text.back, exact: true }).click();
     await start('父空表', '子空表');

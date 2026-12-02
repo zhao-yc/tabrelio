@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { LocalStore } from '../../src/main/storage';
-import type { PostgresTableTransferConfiguration } from '../../src/shared/postgresTableTransfer';
+import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferConfiguration } from '../../src/shared/postgresTableTransfer';
 import { validateCommand } from '../../src/shared/validation';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
@@ -20,6 +20,14 @@ const configuration: PostgresTableTransferConfiguration = {
   replacement: { scope: 'filtered', filter: { mode: 'all', rules: [{ column: 'id', operator: '<', value: '90' }] } },
 };
 const add = { kind: 'add' as const, profile: { name: '仓库补录', configuration } };
+const batchConfiguration: PostgresTableTransferBatchConfiguration = {
+  source: { connectionId: source.id, database: '库存' }, target: { connectionId: target.id, database: 'warehouse' },
+  mode: 'create-data', tables: [
+    { source: configuration.source.table, target: '"归档 区"."批次"', sourceFilter: configuration.sourceFilter },
+    { source: '"来源 区"."批次"', target: '"归档 区"."批次明细"' },
+  ],
+};
+const addBatch = { ...add, profile: { ...add.profile, configuration: batchConfiguration } };
 let dir: string, file: string, store: LocalStore;
 
 beforeEach(async () => {
@@ -105,11 +113,7 @@ it('只允许新建表的传输请求从比较清单携带父表配对', () => {
 });
 
 it('批量传输仅接收不同的限定表、新建模式及逐表筛选，执行绑定确认和令牌', () => {
-  const request = { source: { connectionId: source.id, database: '库存' }, target: { connectionId: target.id, database: 'warehouse' },
-    mode: 'create-data', taskId: randomUUID(), tables: [
-      { source: configuration.source.table, target: '"归档 区"."批次"', sourceFilter: configuration.sourceFilter },
-      { source: '"来源 区"."批次"', target: '"归档 区"."批次明细"' },
-    ] };
+  const request = { ...batchConfiguration, taskId: randomUUID() };
   expect(validateCommand('postgres.tableTransfer.batch.preview', request)).toEqual(request);
   const approval = { ...request, token: randomUUID(), confirmation: 'warehouse' };
   expect(validateCommand('postgres.tableTransfer.batch.apply', approval)).toEqual(approval);
@@ -125,4 +129,48 @@ it('批量传输仅接收不同的限定表、新建模式及逐表筛选，执�
   ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', invalid)).toThrow();
   expect(() => validateCommand('postgres.tableTransfer.batch.apply', { ...approval, token: undefined })).toThrow();
   expect(() => validateCommand('postgres.tableTransfer.batch.apply', { ...approval, confirmation: '' })).toThrow();
+});
+
+it('重开配置库后按原顺序载入批次及筛选，与同名单表方案独立', async () => {
+  const [single] = store.mutatePostgresDataTransferProfiles(add);
+  const before = readFileSync(file);
+  expect(store.listPostgresBatchDataTransferProfiles()).toEqual([]);
+  expect(readFileSync(file)).toEqual(before);
+  const [selected] = store.mutatePostgresBatchDataTransferProfiles(validateCommand('postgresBatchDataTransferProfiles.mutate', addBatch));
+  store.saveConnection({ ...target, name: '目标新名称' });
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.listPostgresBatchDataTransferProfiles()).toEqual([selected]);
+  expect(store.listPostgresDataTransferProfiles()).toEqual([single]);
+  expect(store.readPostgresDataTransferProfile({ selected: single })).toEqual(configuration);
+  expect(store.readPostgresBatchDataTransferProfile({ selected })).toEqual(batchConfiguration);
+  store.saveConnection({ ...target, port: 5433 });
+  expect(() => store.readPostgresBatchDataTransferProfile({ selected })).toThrow('连接配置已变化');
+  const [rebound] = store.mutatePostgresBatchDataTransferProfiles({ ...addBatch, kind: 'update', selected });
+  expect(() => store.readPostgresBatchDataTransferProfile({ selected })).toThrow('方案已变化');
+  expect(store.readPostgresBatchDataTransferProfile({ selected: rebound })).toEqual(batchConfiguration);
+});
+
+it('批量方案拒绝嵌套筛选、执行状态和凭据，写盘失败保留旧修订', () => {
+  const [selected] = store.mutatePostgresBatchDataTransferProfiles(addBatch);
+  const [first, second] = batchConfiguration.tables;
+  for (const invalid of [
+    { ...batchConfiguration, taskId: randomUUID() }, { ...batchConfiguration, confirmation: 'warehouse', token: randomUUID() },
+    { ...batchConfiguration, target: { ...batchConfiguration.target, password: '凭据' } },
+    { ...batchConfiguration, tables: [{ ...first, sourceFilter: { ...first.sourceFilter, group: { mode: 'any', children: [0] } } }, second] },
+  ]) {
+    const request = { ...addBatch, profile: { ...addBatch.profile, configuration: invalid } };
+    expect(() => validateCommand('postgresBatchDataTransferProfiles.mutate', request)).toThrow();
+    expect(() => store.mutatePostgresBatchDataTransferProfiles(request)).toThrow();
+  }
+  const before = readFileSync(file);
+  const update = { ...addBatch, kind: 'update', selected, profile: { ...addBatch.profile, name: '月末批次' } };
+  mkdirSync(file + '.tmp');
+  expect(() => store.mutatePostgresBatchDataTransferProfiles(update)).toThrow('修改未保存');
+  expect(readFileSync(file)).toEqual(before);
+  expect(store.readPostgresBatchDataTransferProfile({ selected })).toEqual(batchConfiguration);
+  rmdirSync(file + '.tmp');
+  const [next] = store.mutatePostgresBatchDataTransferProfiles(update);
+  expect(() => store.mutatePostgresBatchDataTransferProfiles({ kind: 'delete', selected })).toThrow('方案已变化');
+  expect(store.mutatePostgresBatchDataTransferProfiles({ kind: 'delete', selected: next })).toEqual([]);
 });

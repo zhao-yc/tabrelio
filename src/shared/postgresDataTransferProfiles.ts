@@ -1,5 +1,6 @@
 import { dataTransferProfileSchemas, type DataTransferProfileMutation } from './dataTransferProfiles';
-import { postgresTableTransferConfigurationSchema, type PostgresTableTransferConfiguration } from './postgresTableTransfer';
+import { postgresTableTransferBatchConfigurationSchema, postgresTableTransferConfigurationSchema,
+  type PostgresTableTransferBatchConfiguration, type PostgresTableTransferConfiguration } from './postgresTableTransfer';
 
 // 传输对话框使用平面条件列表，载入时不能丢失已保存条件的组合语义。
 const profiles = dataTransferProfileSchemas(postgresTableTransferConfigurationSchema.refine(value =>
@@ -8,3 +9,9 @@ const profiles = dataTransferProfileSchemas(postgresTableTransferConfigurationSc
 export const postgresDataTransferProfileMutationSchema = profiles.mutation;
 export const readPostgresDataTransferProfiles = profiles.read;
 export type PostgresDataTransferProfileMutation = DataTransferProfileMutation<PostgresTableTransferConfiguration>;
+
+const batchProfiles = dataTransferProfileSchemas(postgresTableTransferBatchConfigurationSchema.refine(value =>
+  value.tables.every(table => !table.sourceFilter?.group), '批量传输方案仅支持“全部”或“任一”条件组合'));
+export const postgresBatchDataTransferProfileMutationSchema = batchProfiles.mutation;
+export const readPostgresBatchDataTransferProfiles = batchProfiles.read;
+export type PostgresBatchDataTransferProfileMutation = DataTransferProfileMutation<PostgresTableTransferBatchConfiguration>;
