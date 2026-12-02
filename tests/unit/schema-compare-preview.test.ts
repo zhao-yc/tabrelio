@@ -593,6 +593,33 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(result.statements.map(statement => statement.name)).toEqual(['a', 'c']);
     expect(result.columnOrder).toEqual(['a', 'b', 'c']);
   });
+  it('跨系列移位保留目标定义，默认值变化和缺列可使用同批位置', () => {
+    const source = snapshot('`qty` int DEFAULT 17, `missing` int, `label` varchar(16), `bonus` int DEFAULT 9, ' +
+      '`id` int NOT NULL AUTO_INCREMENT, `payload` varbinary(8), PRIMARY KEY (`id`)', 'source');
+    const target = snapshot('`id` int(11) NOT NULL AUTO_INCREMENT, `label` varchar(16), `qty` int(4) DEFAULT 7, ' +
+      '`extra` int, `payload` varbinary(8), PRIMARY KEY (`id`)', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const result = preview(source, target, ['id', 'qty', 'bonus']);
+    expect(result.blocked).toEqual([]);
+    expect(result.columnOrder).toEqual(['qty', 'label', 'bonus', 'id', 'extra', 'payload']);
+    expect(result.statements.filter(item => item.movesColumn).map(item => item.name)).toEqual(['qty', 'id']);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt };
+    expect(schemaSynchronizationSql(target, report, result)).toBe('ALTER TABLE `db`.`target` MODIFY COLUMN `qty` int(4) DEFAULT 17 FIRST,\n' +
+      '  ADD COLUMN `bonus` INT NULL DEFAULT 9 AFTER `label`,\n  MODIFY COLUMN `id` int(11) NOT NULL AUTO_INCREMENT AFTER `bonus`,\n' +
+      '  ALGORITHM=COPY,\n  LOCK=SHARED;');
+  });
+  it('跨系列移位时拦截会被目标模式重解释的空字符串默认值', () => {
+    const source = snapshot("`label` varchar(16) NOT NULL DEFAULT '', `id` int", 'source');
+    const target = snapshot("`id` int, `label` varchar(16) NOT NULL DEFAULT ''", 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.normalizedMode = 'EMPTY_STRING_IS_NULL,STRICT_TRANS_TABLES';
+    const result = preview(source, target, ['label']);
+    expect(result.statements).toEqual([]);
+    expect(result.blocked[0].reasons).toContain('目标 SQL 模式会把空字符串默认值解释为 NULL');
+  });
   it('部分选择若无法产生实际字段顺序变化，给出原因并省略 ALTER', () => {
     const result = preview(snapshot('`a` int, `b` int, `c` int, `d` int'), snapshot('`c` int, `d` int, `a` int, `b` int'), ['b']);
     expect(result.statements).toEqual([]);

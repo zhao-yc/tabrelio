@@ -267,7 +267,11 @@ macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了 `utf8mb4` �
 
 既有字段移位可和新增字段合并为一条锁定复制的 ALTER。纯移位复用目标字段的原定义，执行连接启用严格模式、零值自增保护、外键及唯一性检查。完成后核对预览中的整表字段序列和未选对象的定义。
 
+MySQL 与 MariaDB 也可双向同步已核对字段的顺序。普通字段可在同一条 ALTER 内移动，同时同步受支持的类型、默认值、可空性或备注。应用锁定目标表后复核现有定义，执行后回读字段顺序及其它对象。目标账号需要 `LOCK TABLES` 权限。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html#alter-table-redefine-column) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table#modify-column)
+
 macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 通过 `mysql-transfer-structure-sync-native.spec.ts`。验证了部分选择、跳过未选的缺列、预览与实际序列一致、原文本和二进制值、复合索引、自增值 0 及预设的下一自增值 900。Windows、安装包及其它版本未纳入本轮实测。
+
+跨系列实测覆盖 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。核对了预览后目标定义变化的拦截、独立移动自增列、移动同时同步默认值和补建字段、预览顺序回读，以及原有空值、二进制和下一自增值。用例见 `schema-compare-cross-family-native.spec.ts`。
 
 ## 同步生成列
 

@@ -151,13 +151,16 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     const generated = isSchemaGeneratedColumn(column) || isSchemaGeneratedColumn(current);
     const columnEncoding = row.status === 'changed' && !!column && !!current && !generated && row.changedProperties.includes('collation');
     const selectedCollation = row.category === 'columns' ? mappedCollations.get(row.name) : undefined;
+    const movesColumn = row.category === 'columns' && row.status === 'changed' && row.changedProperties.includes('position');
+    const positionOnly = movesColumn && row.changedProperties.length === 1 ? current : undefined;
     const columnMetadata = crossFamily && !generated && row.category === 'columns' && row.status === 'changed' &&
-      row.changedProperties.length > 0 && row.changedProperties.every(property => ['default', 'comment', 'nullable', 'type'].includes(property));
+      !positionOnly && row.changedProperties.length > 0 &&
+      row.changedProperties.every(property => ['default', 'comment', 'nullable', 'type', 'position'].includes(property));
     const crossFamilyIndex = crossFamily && row.category === 'indexes' &&
       (row.name === 'PRIMARY' || row.status === 'added' || row.status === 'changed');
     // 移除目标独有对象只引用目标名称，复用现有删列及删索引的依赖核对，无须移植源定义。
     const removesTargetObject = row.status === 'removed' && (row.category === 'columns' || row.category === 'indexes');
-    let clause: string | undefined, destructive = false, movesColumn = false;
+    let clause: string | undefined, destructive = false;
     let capacityChange: ReturnType<typeof schemaColumnCapacityChange>;
     let nullability: SchemaComparePreview['statements'][number]['nullability'];
     let indexChange: SchemaComparePreview['statements'][number]['indexChange'];
@@ -167,7 +170,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let explicitCollation: string | undefined;
     let convertsCharset = false;
     if (selectedCollation && !columnEncoding) reasons.push('替代排序规则必须用于已选字段的编码差异');
-    if (crossFamily && !(columnMetadata || columnEncoding || crossFamilyIndex || removesTargetObject || row.category === 'foreignKeys' || row.category === 'checks' ||
+    if (crossFamily && !(columnMetadata || columnEncoding || positionOnly || crossFamilyIndex || removesTargetObject || row.category === 'foreignKeys' || row.category === 'checks' ||
         row.category === 'columns' && (row.status === 'added' || generated && row.status === 'changed') ||
         row.category === 'tableOptions' && tableOptions.includes(row.name)))
       reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注、表默认编码及 InnoDB 行格式');
@@ -209,9 +212,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         destructive = true;
       }
       else if (column) {
-        movesColumn = row.status === 'changed' && row.changedProperties.includes('position');
         // 只移位时重述目标原定义，保留目标的自增、自动更新时间等既有属性。
-        const positionOnly = movesColumn && row.changedProperties.length === 1 && current;
         const definition = positionOnly || column;
         if (positionOnly) targetDefinitions.add(row.name);
         const access = columnRestateAccess(definition, target.context.dialect);
@@ -221,6 +222,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           generatedColumn = row.status === 'added' ? 'add' : 'modify';
         } else if (positionOnly) {
           if (!definition.access.position.editable) reasons.push(definition.access.position.reason ?? '字段顺序不能安全修改');
+          if (definition.default.kind === 'literal' && definition.default.value === '' && target.normalizedMode.split(',').includes('EMPTY_STRING_IS_NULL'))
+            reasons.push('目标 SQL 模式会把空字符串默认值解释为 NULL');
         } else if (column.attributes.some(attribute => !['nullable', 'default', 'comment', 'charset', 'collation'].includes(attribute.kind)))
           reasons.push('自增、更新表达式或其它属性需要额外依赖核验');
         if (row.status === 'changed' && !generatedColumn) {
@@ -266,17 +269,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
           try { definitionSql = schemaColumnWithExplicitEncoding(definition, positionOnly ? target : source); }
           catch (error) { reasons.push(error instanceof Error ? error.message : '无法确认字段实际编码'); }
         }
-        let placement = '';
-        if (!reasons.length && (row.status === 'added' || movesColumn)) {
-          // 按来源顺序处理。跳过未选择的缺列，锚定当前计划中最近的来源前置列。
-          const previous = sourceDoc.columns.slice(0, column.ordinal).filter(item => availableColumns.has(item.name)).at(-1);
-          const oldIndex = columnOrder.indexOf(column.name);
-          if (oldIndex >= 0) columnOrder.splice(oldIndex, 1);
-          const newIndex = previous ? columnOrder.indexOf(previous.name) + 1 : 0;
-          columnOrder.splice(newIndex, 0, column.name);
-          placement = previous ? ` AFTER ${identifier(previous.name)}` : ' FIRST';
-        }
-        clause = `${row.status === 'added' ? 'ADD' : 'MODIFY'} COLUMN ${definitionSql}${placement}`;
+        clause = `${row.status === 'added' ? 'ADD' : 'MODIFY'} COLUMN ${definitionSql}`;
       }
     } else if (row.category === 'indexes') {
       const index = sourceIndexes.indexes.find(item => item.name === row.name);
@@ -403,6 +396,15 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
         catch (error) { reasons.push(error instanceof Error ? error.message : '无法确认目标支持的行格式'); }
       }
     } else reasons.push('未分类约束不生成 SQL');
+    if (clause && column && !reasons.length && (row.status === 'added' || movesColumn)) {
+      // 普通属性、编码和生成列共用定位。同批缺列须已计划，跳过未选或被阻止的缺列。
+      const previous = sourceDoc.columns.slice(0, column.ordinal).filter(item => availableColumns.has(item.name)).at(-1);
+      const oldIndex = columnOrder.indexOf(column.name);
+      if (oldIndex >= 0) columnOrder.splice(oldIndex, 1);
+      const newIndex = previous ? columnOrder.indexOf(previous.name) + 1 : 0;
+      columnOrder.splice(newIndex, 0, column.name);
+      clause += previous ? ` AFTER ${identifier(previous.name)}` : ' FIRST';
+    }
     if (!clause && reasons.length === 0) reasons.push('该差异暂不支持 SQL 生成');
     if (reasons.length) {
       blocked.push({ category: row.category, name: row.name, reasons: [...new Set(reasons)] });

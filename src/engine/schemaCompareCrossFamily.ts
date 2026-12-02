@@ -67,7 +67,8 @@ export function crossFamilySchemaColumnMetadataSql(source: NonNullable<ReturnTyp
   const defaultValue = type || changedProperties.includes('default') ? source.defaultPatch : undefined;
   const comment = changedProperties.includes('comment') ? source.properties.comment : undefined;
   const nullable = changedProperties.includes('nullable') ? source.properties.nullable : undefined;
-  const restate = !!type || comment !== undefined || nullable !== undefined;
+  // 服务器仅在完整 MODIFY 定义后接受位置。默认值与移位同批时也必须重述目标列。
+  const restate = !!type || comment !== undefined || nullable !== undefined || changedProperties.includes('position');
   // MODIFY 也会重新解析目标保留的默认值，须在生成前排除空串转 NULL。
   const replayedDefault = defaultValue ?? (restate ? current.default : undefined);
   if (replayedDefault?.kind === 'literal' && replayedDefault.value === '' && targetMode.split(',').includes('EMPTY_STRING_IS_NULL'))

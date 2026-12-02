@@ -209,14 +209,15 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   const checksLockedNulls = (addsPrimaryKey || supportsCrossFamilySchemaComparison(source, target)) &&
     preview.statements.some(statement => statement.nullability === 'required');
   const checksLockedValues = checksLockedNulls || preview.statements.some(needsSchemaCapacityValueCheck);
-  if (!finalSql && !checksLockedValues && !preview.statements.some(statement =>
+  const locksColumnOrder = supportsCrossFamilySchemaComparison(source, target) && preview.statements.some(statement => statement.movesColumn);
+  if (!finalSql && !checksLockedValues && !locksColumnOrder && !preview.statements.some(statement =>
     isSchemaColumnDrop(statement) || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
-  // 删列及行格式或字段语义变更前锁定目标，避免重核与复制之间出现新的依赖。
-  // 同名外键替换还会锁定参与检查的父表。
-  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql || checksLockedValues ?
+  // 删列、行格式及跨系列移位前锁定目标，避免重核后依赖或待重述的列定义变化。
+  // 移位和外键在同一批时同时锁定所选外键的父表。
+  await structureTaskQuery(context, 'LOCK TABLES ' + (finalSql || checksLockedValues || locksColumnOrder ?
     schemaForeignKeyLockTables(source, target, preview.statements) : table + ' WRITE'));
   try {
     return await executeSchemaSynchronization(context, source, target, preview, first, finalSql, submitting, check);

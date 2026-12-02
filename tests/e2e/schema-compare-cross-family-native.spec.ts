@@ -74,6 +74,13 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
     const referencing = '`' + user + '`.`portable_drop_ref`';
     await target.query('CREATE TABLE ' + referencing + ' (id INT PRIMARY KEY, legacy INT NOT NULL, ' +
       'CONSTRAINT fk_portable_legacy FOREIGN KEY (legacy) REFERENCES `' + dest + '`.`portable_drop` (legacy)) ENGINE=InnoDB');
+    await source.query('CREATE TABLE portable_order (qty INT DEFAULT 17, missing INT, label VARCHAR(16), bonus INT NOT NULL DEFAULT 9, ' +
+      'id INT PRIMARY KEY AUTO_INCREMENT, payload VARBINARY(8), KEY ix_qty (qty, label)) ENGINE=InnoDB');
+    const idType = dialects[1] === 'mariadb' ? 'INT(11)' : 'INT';
+    const qtyType = dialects[1] === 'mariadb' ? 'INT(5)' : 'INT';
+    await target.query('CREATE TABLE portable_order (id ' + idType + ' PRIMARY KEY AUTO_INCREMENT, label VARCHAR(16), qty ' + qtyType +
+      ' DEFAULT 7, extra INT, payload VARBINARY(8), KEY ix_qty (qty, label)) ENGINE=InnoDB AUTO_INCREMENT=500');
+    await target.query("INSERT INTO portable_order (id,label,qty,extra,payload) VALUES (0,'仓库🚢',2,99,X'00FF'),(5,NULL,NULL,NULL,X'')");
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
       id: '', dialect: dialects[index], name: '结构比较 ' + dialects[index], group: '', color: '#123456',
       host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
@@ -279,6 +286,47 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
     ]);
     await target.query("INSERT INTO portable_drop (payload) VALUES (X'9A')");
     expect((await target.query("SELECT id FROM portable_drop WHERE payload=X'9A'"))[0]).toEqual([{ id: 100 }]);
+
+    for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_order');
+    const namesInOrder = async () => (await target!.query<RowDataPacket[]>("SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_order' ORDER BY ORDINAL_POSITION"))[0].map(row => row.name);
+    const beforeMove = await namesInOrder();
+    const previewIdMove = async () => {
+      await compare.click();
+      await choice('columns', 'id').check();
+      const sql = await preview('portable_order');
+      expect(sql).toMatch(new RegExp('MODIFY COLUMN `id` ' + idType.replace(/[()]/g, '\\$&') + ' NOT NULL AUTO_INCREMENT AFTER `label`', 'i'));
+      expect(sql).toContain('ALGORITHM=COPY,\n  LOCK=SHARED;');
+    };
+    await previewIdMove();
+    await target.query("ALTER TABLE portable_order MODIFY COLUMN payload VARBINARY(8) COMMENT '预览后修改'");
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('已变化');
+    expect(await namesInOrder()).toEqual(beforeMove);
+    await previewIdMove();
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(1), { exact: true })).toBeVisible();
+    expect(await namesInOrder()).toEqual(['label', 'id', 'qty', 'extra', 'payload']);
+
+    await compare.click();
+    await choice('columns', 'qty').check();
+    await choice('columns', 'bonus').check();
+    const orderSql = await preview('portable_order');
+    expect(orderSql).toMatch(new RegExp('MODIFY COLUMN `qty` ' + qtyType.replace(/[()]/g, '\\$&') + ' DEFAULT 17 FIRST', 'i'));
+    expect(orderSql).toContain('ADD COLUMN `bonus` INT NOT NULL DEFAULT 9 AFTER `label`');
+    await comparison.getByText(text.columnOrder, { exact: true }).click();
+    await expect(comparison.getByText('"qty" → "label" → "bonus" → "id" → "extra" → "payload"', { exact: true })).toBeVisible();
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(2), { exact: true })).toBeVisible();
+    expect(await namesInOrder()).toEqual(['qty', 'label', 'bonus', 'id', 'extra', 'payload']);
+    expect((await target.query('SELECT id,qty,label,bonus,extra,HEX(payload) AS payload FROM portable_order ORDER BY id'))[0]).toEqual([
+      { id: 0, qty: 2, label: '仓库🚢', bonus: 9, extra: 99, payload: '00FF' },
+      { id: 5, qty: null, label: null, bonus: 9, extra: null, payload: '' },
+    ]);
+    expect((await target.query("SELECT COLUMN_NAME AS name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() " +
+      "AND TABLE_NAME='portable_order' AND INDEX_NAME='ix_qty' ORDER BY SEQ_IN_INDEX"))[0]).toEqual([{ name: 'qty' }, { name: 'label' }]);
+    await target.query("INSERT INTO portable_order (label) VALUES ('新增')");
+    expect((await target.query("SELECT id,qty,bonus FROM portable_order WHERE label='新增'"))[0]).toEqual([{ id: 500, qty: 17, bonus: 9 }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
