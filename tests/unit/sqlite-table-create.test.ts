@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { buildSqliteWorker as build } from '../helpers/buildSqliteWorker';
 import type { SqliteConnectionProfile, TaskEvent } from '../../src/shared/contracts';
 import type { SqliteTableCreateDesign, SqliteTableCreatePreviewOutput, SqliteTableCreateOutcome, SqliteTableCreateFact } from '../../src/shared/sqliteTableCreate';
-import type { SqliteTableAppendDraft } from '../../src/shared/sqliteTableCreate';
+import type { SqliteTableExistingTransferDraft } from '../../src/shared/sqliteTableCreate';
 import type { SqliteProcessExit, SqliteProcessTransport, SqliteWorkerRequest, SqliteWorkerResponse } from '../../src/engine/sqlite/protocol';
 import type { SqliteTableCreateApplyRequest } from '../../src/main/sqliteTableCreate';
 
@@ -44,12 +44,66 @@ function copyPreview(app: SqliteRuntime, profile: SqliteConnectionProfile, sourc
 function apply(app: SqliteRuntime, value: SqliteTableCreatePreviewOutput, record?: (fact: SqliteTableCreateFact) => void) { const facts: SqliteTableCreateFact[] = [], input: SqliteTableCreateApplyRequest = { previewId: value.previewId, taskId: '建表提交' + ++serial, confirmation: value.confirmation, operationId: '操作' + serial, assertCurrent: () => {}, recordCreateFact: fact => { record?.(fact); facts.push(structuredClone(fact)); } }; return { input, facts, result: app.request('sqlite.tableCreate.apply', input) as Promise<SqliteTableCreateOutcome> }; }
 function exists(profile: SqliteConnectionProfile, name: string): number { return disk(profile, db => Number(db.prepare('SELECT count(*) AS n FROM sqlite_schema WHERE name=?').get(name)!.n)); }
 
-function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, source: SqliteConnectionProfile, tables: SqliteTableAppendDraft['tables']) {
+function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, source: SqliteConnectionProfile, tables: SqliteTableExistingTransferDraft['tables'], mode: 'append' | 'merge' = 'append') {
   return app.request('sqlite.tableCreate.preview', { connectionId: target.id, database: 'main', taskId: '追加预览' + ++serial, assertCurrent: () => {},
-    copy: { sourceConnectionId: source.id, mode: 'append', tables } }) as Promise<SqliteTableCreatePreviewOutput>;
+    copy: { sourceConnectionId: source.id, mode, tables } }) as Promise<SqliteTableCreatePreviewOutput>;
 }
 
 describe('SQLite可视化建表真实只读预览、准确原子提交与一次性能力', () => {
+  it('批量合并按目标复合主键的排序规则匹配，保留目标原键与未映射字段', async () => {
+    const target = fixture(), source = fixture(); source.id = '原生合并只读源'; source.sqlite.readOnly = true;
+    disk(source, db => db.exec(`CREATE TABLE incoming(region TEXT, code TEXT, value TEXT);
+      INSERT INTO incoming VALUES('west','A','0007'),('East','B','新值');
+      INSERT INTO base VALUES(7,'更新内容');`));
+    disk(target, db => db.exec(`CREATE TABLE actual(zone TEXT, code TEXT, note TEXT, preserved TEXT NOT NULL DEFAULT '新默认',
+        PRIMARY KEY(zone COLLATE NOCASE,code COLLATE RTRIM)) WITHOUT ROWID;
+      INSERT INTO actual VALUES('West','A ','旧值','保留'),('North','C','独有','保留');
+      CREATE TABLE matched(id INTEGER PRIMARY KEY,note TEXT,required TEXT NOT NULL); INSERT INTO matched VALUES(7,'旧记录','必须保留');`));
+    const { app } = runtime(target, transport, [source]);
+    const original = readFileSync(source.sqlite.filePath!);
+    const tables = [
+      { source: 'incoming', name: 'actual', columns: [{ source: 'region', name: 'zone' }, { source: 'code', name: 'code' }, { source: 'value', name: 'note' }] },
+      { source: 'base', name: 'matched' },
+    ];
+    await expect(appendPreview(app, target, source, [{ ...tables[0], columns: tables[0].columns!.slice(1) }], 'merge')).rejects.toThrow('映射全部目标主键');
+    const plan = await appendPreview(app, target, source, tables, 'merge');
+    expect(plan.warnings).toContain('incoming → actual · 匹配 1 行，更新 1 行，插入 1 行');
+    expect(plan.sql.join('\n')).toContain('COLLATE "NOCASE"');
+    const outcome = await apply(app, plan).result;
+    expect(outcome).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { action: 'merge' }, message: '已合并 2 张 SQLite 表，更新 2 行，插入 1 行' });
+    expect(disk(target, db => db.prepare('SELECT * FROM actual ORDER BY zone COLLATE BINARY').all())).toEqual([
+      { zone: 'East', code: 'B', note: '新值', preserved: '新默认' },
+      { zone: 'North', code: 'C', note: '独有', preserved: '保留' },
+      { zone: 'West', code: 'A ', note: '0007', preserved: '保留' },
+    ]);
+    expect(disk(target, db => db.prepare('SELECT * FROM matched').all())).toEqual([{ id: 7, note: '更新内容', required: '必须保留' }]);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(original);
+  });
+
+  it('主键合并拒绝重复键、空键和外键级联副作用，回滚同批已完成的写入', async () => {
+    const target = fixture(), source = fixture(); source.id = '合并拒绝来源';
+    disk(source, db => db.exec(`INSERT INTO base VALUES(1,'更新不应留下');
+      CREATE TABLE data(id TEXT,token TEXT); INSERT INTO data VALUES('key','new'),('KEY ','duplicate');`));
+    disk(target, db => db.exec(`INSERT INTO base VALUES(1,'初始');
+      CREATE TABLE data(id TEXT PRIMARY KEY COLLATE NOCASE,token TEXT UNIQUE);
+      INSERT INTO data VALUES('Key','old');
+      CREATE TABLE child(token TEXT REFERENCES data(token) ON UPDATE CASCADE); INSERT INTO child VALUES('old');`));
+    const { app } = runtime(target, transport, [source]);
+    const plan = () => appendPreview(app, target, source, [{ source: 'base', name: 'base' }, { source: 'data', name: 'data' }], 'merge');
+    const state = () => disk(target, db => ({ base: db.prepare('SELECT note FROM base').get()?.note,
+      data: db.prepare('SELECT token FROM data').get()?.token, child: db.prepare('SELECT token FROM child').get()?.token }));
+    const before = state();
+    disk(source, db => db.exec("UPDATE data SET id='KEY' WHERE token='duplicate'"));
+    expect(await apply(app, await plan()).result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('来源主键含空值、重复值') });
+    expect(state()).toEqual(before);
+    disk(source, db => db.exec("UPDATE data SET id=NULL WHERE token='duplicate'"));
+    expect(await apply(app, await plan()).result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('来源主键含空值、重复值') });
+    expect(state()).toEqual(before);
+    disk(source, db => db.exec("DELETE FROM data WHERE token='duplicate'"));
+    expect(await apply(app, await plan()).result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('引发了关联记录变更') });
+    expect(state()).toEqual(before);
+  });
+
   it('跨文件批量追加已有父子表，保留准确字节、类型、旧记录及目标默认值', async () => {
     const target = fixture(), source = fixture(); source.id = '原生追加只读源'; source.sqlite.readOnly = true;
     disk(source, db => db.exec(`CREATE TABLE original_parent(id INTEGER PRIMARY KEY);

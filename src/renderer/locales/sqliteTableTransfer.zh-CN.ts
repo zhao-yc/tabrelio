@@ -6,6 +6,7 @@ export const sqliteTableTransferZh = {
   add: '加入传输清单', remove: (name: string) => '移除 ' + name, name: (source: string) => '目标表名 ' + source,
   scope: '复制范围', schema: '仅结构', data: '结构和数据',
   append: '向已有表追加', appendHint: '选择已有目标表。默认逐个匹配来源普通字段，可手动映射异名字段或跳过。',
+  merge: '按主键合并', mergeHint: '映射全部目标主键字段。更新匹配记录的已映射字段，并插入缺失记录。',
   mapping: (name: string) => '字段映射 ' + name, mappingLoading: '正在读取字段',
   mapColumn: (table: string, column: string) => table + ' 映射到 ' + column, mappingRequired: '至少选择一个字段。',
   skipColumn: '跳过此目标字段', resetMapping: '恢复同名映射',

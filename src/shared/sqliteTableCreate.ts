@@ -4,7 +4,7 @@ import { z } from 'zod';
 export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys: 32, parts: 32, nameCharacters: 255, typeCharacters: 128, valueBytes: 64 * 1024, designBytes: 2 * 1024 * 1024, inputBytes: 2 * 1024 * 1024, statements: 34, previews: 64, previewBytes: 64 * 1024 * 1024, previewLifetimeMs: 5 * 60 * 1000 } as const;
 export const sqliteTableCopyBatchLimit = 16;
 export const sqliteTableCopyBatchStatements = sqliteTableCopyBatchLimit * sqliteTableCreateLimits.statements + 1;
-export const sqliteTableAppendLimits = { columns: 128, rows: 100000, resultBytes: 16 * 1024 * 1024 } as const;
+export const sqliteTableExistingTransferLimits = { columns: 128, rows: 100000, resultBytes: 16 * 1024 * 1024 } as const;
 export const sqliteTableCopyBatchTitle = 'SQLite 批量数据传输';
 export const sqliteTableCreateActions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE'] as const;
 const encoder = new TextEncoder();
@@ -108,17 +108,17 @@ export const sqliteTableCopyBatchDraftSchema = z.object({
   sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode,
   tables: z.array(copyPair).min(2).max(sqliteTableCopyBatchLimit),
 }).strict().refine(value => uniquePairs(value.tables), '批量复制的来源与目标表名分别不能重复');
-const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).min(1).max(sqliteTableAppendLimits.columns)
+const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).min(1).max(sqliteTableExistingTransferLimits.columns)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, '目标字段不能重复');
-export const sqliteTableAppendDraftSchema = z.object({ sourceConnectionId: id, mode: z.literal('append'),
+export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: z.enum(['append', 'merge']),
   tables: z.array(copyPair.extend({ columns: appendColumns.optional() })).min(1).max(sqliteTableCopyBatchLimit),
-}).strict().refine(value => uniquePairs(value.tables), '批量追加的来源和目标表分别不能重复');
+}).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复');
 export type SqliteTableCopyDraft = z.infer<typeof sqliteTableCopyDraftSchema>;
 export type SqliteTableCopyBatchDraft = z.infer<typeof sqliteTableCopyBatchDraftSchema>;
-export type SqliteTableAppendDraft = z.infer<typeof sqliteTableAppendDraftSchema>;
+export type SqliteTableExistingTransferDraft = z.infer<typeof sqliteTableExistingTransferDraftSchema>;
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
-  z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, sqliteTableCopyBatchDraftSchema, sqliteTableAppendDraftSchema]) }).strict()
+  z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, sqliteTableCopyBatchDraftSchema, sqliteTableExistingTransferDraftSchema]) }).strict()
     .refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
 ]));
 export const sqliteTableCreateApplySchema = z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict();
@@ -138,7 +138,7 @@ export function sqliteTableCreateConfirmation(names: readonly string[]): string 
   return names.length > 1 ? 'main' : 'main.' + names[0];
 }
 export const sqliteTableCreateFactSchema = z.object({
-  operationId: id, target, action: z.literal('append').optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
+  operationId: id, target, action: z.enum(['append', 'merge']).optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
   requestedStatements: z.number().int().min(1).max(sqliteTableCopyBatchStatements), completedStatements: z.number().int().min(0).max(sqliteTableCopyBatchStatements),
   commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean(),
 }).strict().superRefine((fact, context) => {

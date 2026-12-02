@@ -8,7 +8,7 @@ import { sqliteTableTransferZh as text } from '../../src/renderer/locales/sqlite
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
 
-test('从数据库工具跨文件批量复制和追加 SQLite 表并回读原始数据', async ({}, info) => {
+test('从数据库工具跨文件批量复制、追加和合并 SQLite 表', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '批量传输来源.sqlite');
@@ -102,6 +102,23 @@ test('从数据库工具跨文件批量复制和追加 SQLite 表并回读原始
     await expect(dialog.getByText('已向 2 张 SQLite 表追加 2 行', { exact: true })).toBeVisible();
     expect(readAppend()).toEqual({ rows: [{ id: '1', parent: 1, payload: 'AB', tag: 'old' },
       { id: '9223372036854775807', parent: 7, payload: '00FF', tag: 'new' }], parents: [{ id: 1 }, { id: 7 }], violations: [] });
+
+    const changed = new DatabaseSync(targetPath);
+    try {
+      changed.exec("UPDATE child_ready SET parent=1,payload=X'FF',tag='keep' WHERE id=9223372036854775807; DELETE FROM parent_ready WHERE id=7");
+    } finally { changed.close(); }
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('merge');
+    const beforeMerge = readAppend();
+    await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(dialog.locator('pre')).toContainText('UPDATE OR ABORT main."child_ready" AS d');
+    await expect(dialog.getByText('child → child_ready · 匹配 1 行，更新 1 行，插入 0 行', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('parent → parent_ready · 匹配 0 行，更新 0 行，插入 1 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual(beforeMerge);
+    await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
+    await apply.click();
+    await expect(dialog.getByText('已合并 2 张 SQLite 表，更新 1 行，插入 1 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual({ rows: [{ id: '1', parent: 1, payload: 'AB', tag: 'old' },
+      { id: '9223372036854775807', parent: 7, payload: '00FF', tag: 'keep' }], parents: [{ id: 1 }, { id: 7 }], violations: [] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

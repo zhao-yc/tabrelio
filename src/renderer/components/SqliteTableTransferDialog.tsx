@@ -4,20 +4,21 @@ import { sqliteTableCopyBatchLimit, sqliteTableCreatePreviewSchema, type SqliteT
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
 import { ErrorBox, Field, Modal } from './ui';
-import { SqliteAppendMapping, type SqliteAppendColumns } from './SqliteAppendMapping';
+import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 
-type Pair = { source: string; name: string; columns?: SqliteAppendColumns };
+type Pair = { source: string; name: string; columns?: SqliteTransferColumns };
 type Preview = { plan: SqliteTableCreatePreviewOutput; sourceVersion: number; targetVersion: number };
 const release = (previewId: string) => invoke('sqlite.tableCreate.release', { previewId }).catch(() => {});
 
 export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
-  onCommitted(result: SqliteTableCreateOutcome, version: number, appended?: readonly string[]): void; onClose(): void;
+  onCommitted(result: SqliteTableCreateOutcome, version: number, writtenTables?: readonly string[]): void; onClose(): void;
 }) {
   const [source, setSource] = useState(''), [target, setTarget] = useState('');
   const [objects, setObjects] = useState<{ id: string; names: string[] }>();
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
-  const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<'structure' | 'data' | 'append'>('data');
+  const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<'structure' | 'data' | 'append' | 'merge'>('data');
+  const writesExisting = mode === 'append' || mode === 'merge';
   const [targets, setTargets] = useState<{ id: string; version: number; names: string[] }>();
   const [preview, setPreview] = useState<Preview>();
   const [confirmation, setConfirmation] = useState('');
@@ -46,14 +47,14 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   }, [source, versions[source]]);
 
   useEffect(() => {
-    if (mode !== 'append' || !target) return;
+    if (!writesExisting || !target) return;
     let current = true;
     void invoke('metadata.objects', { connectionId: target, database: 'main', tableDetails: true }).then(result => {
       if (current) setTargets({ id: target, version: versions[target] ?? 0, names: result.filter(item => item.kind === 'table' &&
         (item.details?.relation === 'rowid' || item.details?.relation === 'withoutRowid')).map(item => item.name) });
     }).catch(reason => { if (current) setError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [target, mode, versions[target]]);
+  }, [target, writesExisting, versions[target]]);
 
   const validEndpoints = source && target && source !== target && connections.some(item => item.id === source) &&
     connections.some(item => item.id === target && !item.sqlite.readOnly);
@@ -64,7 +65,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const available = names.filter(name => name.toLowerCase().includes(filter.trim().toLowerCase()) && !tables.some(pair => pair.source === name));
   const disabled = busy || unknown;
   const targetNames = targets?.id === target && targets.version === (versions[target] ?? 0) ? targets.names : undefined;
-  const tableReady = mode === 'append' ? tables.length > 0 && !!targetNames &&
+  const tableReady = writesExisting ? tables.length > 0 && !!targetNames &&
     tables.every(pair => targetNames.includes(pair.name) && pair.columns?.length !== 0) : tables.length >= 2;
 
   function clearPreview() {
@@ -98,7 +99,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         setUnknown(result.outcome === 'unknown');
         setReceipt(result.message);
         if (result.outcome === 'committed' && result.fact.commitAcknowledged) onCommitted(result, reviewed.targetVersion,
-          mode === 'append' ? reviewed.plan.tables ?? [reviewed.plan.target.table] : undefined);
+          writesExisting ? reviewed.plan.tables ?? [reviewed.plan.target.table] : undefined);
       } else if (request.success) {
         const plan = await invoke('sqlite.tableCreate.preview', request.data);
         if (!alive.current) { await release(plan.previewId); return; }
@@ -143,12 +144,12 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         <Field label={text.scope}><select aria-label={text.scope} value={mode}
           onChange={event => edit(() => {
             const value = event.target.value;
-            setMode(value === 'structure' || value === 'append' ? value : 'data');
-            setTables(tables.map(({ source, name }) => ({ source, name })));
+            setMode(value === 'structure' || value === 'append' || value === 'merge' ? value : 'data');
+            if (!writesExisting || value === 'data' || value === 'structure') setTables(tables.map(({ source, name }) => ({ source, name })));
           })}>
-          <option value="structure">{text.schema}</option><option value="data">{text.data}</option><option value="append">{text.append}</option>
+          <option value="structure">{text.schema}</option><option value="data">{text.data}</option><option value="append">{text.append}</option><option value="merge">{text.merge}</option>
         </select></Field>
-        <p>{mode === 'append' ? text.appendHint : text.hint}</p>
+        <p>{mode === 'merge' ? text.mergeHint : mode === 'append' ? text.appendHint : text.hint}</p>
         <Field label={text.filter}><input disabled={!source || loading} value={filter} onChange={event => { setFilter(event.target.value); setSelected([]); }}/></Field>
         <Field label={text.tables}><select aria-label={text.tables} multiple size={6} value={selected} disabled={loading || !available.length}
           onChange={event => setSelected(Array.from(event.target.selectedOptions, option => option.value))}>
@@ -159,14 +160,14 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           setTables([...tables, ...selected.filter(name => available.includes(name)).map(name => ({ source: name, name }))]); setSelected([]);
         })}>{text.add}</button>
         {tables.map(pair => <div key={pair.source} className="inline-field">
-          <Field label={text.name(pair.source)}>{mode === 'append' ? <select aria-label={text.name(pair.source)}
+          <Field label={text.name(pair.source)}>{writesExisting ? <select aria-label={text.name(pair.source)}
             value={targetNames?.includes(pair.name) ? pair.name : ''} disabled={!targetNames?.length} onChange={event => edit(() =>
               setTables(tables.map(item => item === pair ? { source: item.source, name: event.target.value } : item)))}>
             <option value="">—</option>{targetNames?.map(name => <option key={name} value={name}>{name}</option>)}
           </select> : <input aria-label={text.name(pair.source)} value={pair.name} maxLength={510}
             onChange={event => edit(() => setTables(tables.map(item => item === pair ? { ...item, name: event.target.value } : item)))}/>}</Field>
           <button type="button" onClick={() => edit(() => setTables(tables.filter(item => item !== pair)))}>{text.remove(pair.source)}</button>
-          {mode === 'append' && targetNames?.includes(pair.name) && <SqliteAppendMapping key={JSON.stringify([source, target, pair.name, versions[source], versions[target]])}
+          {writesExisting && targetNames?.includes(pair.name) && <SqliteTransferMapping key={JSON.stringify([source, target, pair.name, versions[source], versions[target]])}
             source={source} target={target} sourceTable={pair.source} targetTable={pair.name} columns={pair.columns}
             onChange={columns => edit(() => setTables(tables.map(item => item === pair ? { ...item, columns } : item)))}/>}
         </div>)}

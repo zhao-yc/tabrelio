@@ -978,12 +978,12 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     workspace.openTab({ kind: 'table', title: result.target.table, connectionId: result.target.connectionId, database: 'main', table: result.target.table });
   }
   /** 新表导入保持两阶段窗口，仅刷新原库目录，不切换活动查询或制造网络DDL回执。 */
-  function finishSqliteImportNewTableCreate(result: SqliteTableCreateOutcome, version: number, appended?: readonly string[]) {
+  function finishSqliteImportNewTableCreate(result: SqliteTableCreateOutcome, version: number, writtenTables?: readonly string[]) {
     const workspace = useWorkspace.getState(), profile = workspace.connections.find(value => value.id === result.target.connectionId);
     if (profile?.dialect !== 'sqlite' || (workspace.connectionVersions[result.target.connectionId] ?? 0) !== version || result.target.database !== 'main') { workspace.notify(sqliteTableCreateZh.invalid, true); return; }
     if (result.outcome !== 'committed' || !result.fact.commitAcknowledged || result.fact.operationId !== result.operationId || JSON.stringify(result.fact.target) !== JSON.stringify(result.target)) return;
     refreshRenameDatabase(result.target);
-    for (const table of appended ?? []) markStructureTarget({ ...result.target, table }, true);
+    for (const table of writtenTables ?? []) markStructureTarget({ ...result.target, table }, true);
   }
   /** 仅刷新准确原SQLite表，结构未知保原草稿并禁旧快照，不改用户查询会话。 */
   function refreshSqliteIndexesTarget(target: SqliteIndexesTarget, version: number, automatic: boolean) {

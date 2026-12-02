@@ -13,7 +13,7 @@ interface Ports {
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void;
   event(event: TaskEvent): void;
 }
-interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; action?: 'append'; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
+interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; action?: SqliteTableCreateFact['action']; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
 interface Preview extends Source { id: string; statements: number; }
 interface Operation { owner: ColumnsInvocation; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** 摘要只比较来源，不把路径或完整SQL复制到Main预览表。 */
@@ -72,7 +72,7 @@ export class SqliteTableCreateMain {
       attachment = { id: sourceId, epoch: this.ports.epoch(sourceId), profile: profileKey(original) };
     }
     const source: Source = { owner, revision: this.ports.revision(), epoch: this.ports.epoch(input.connectionId), profile: profileKey(profile), target: { connectionId: input.connectionId, database: 'main', table: names[0] }, names, expires: Date.now() + limits.previewLifetimeMs,
-      action: 'copy' in input && input.copy.mode === 'append' ? 'append' : undefined, attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
+      action: 'copy' in input && (input.copy.mode === 'append' || input.copy.mode === 'merge') ? input.copy.mode : undefined, attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
     this.valid(source); return source;
   }
   /** 首个await之前占住任务编号，取消和退出始终指向原操作。 */
@@ -177,7 +177,7 @@ export class SqliteTableCreateMain {
     try {
       this.startTask(input.taskId, 'sqlite.tableCreate.apply');
       this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.action ? { action: source.action } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
-      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(source.action === 'append' ? 'SQLite 目标连接为只读，不能追加记录' : 'SQLite连接为只读，不能创建表；原设计保留');
+      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(source.action ? 'SQLite 目标连接为只读，不能写入记录' : 'SQLite连接为只读，不能创建表；原设计保留');
       if (input.confirmation !== sqliteTableCreateConfirmation(source.names)) throw Error('SQLite 目标确认不匹配，原预览已消费，请重新预览');
       operation.check(); operation.sent = true;
       const value = await this.ports.request('sqlite.tableCreate.apply', { ...input, operationId, recordCreateFact: (fact: SqliteTableCreateFact) => this.record(input.taskId, operationId, source, fact), assertCurrent: operation.check });

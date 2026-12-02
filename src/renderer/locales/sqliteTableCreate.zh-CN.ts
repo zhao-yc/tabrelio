@@ -33,7 +33,7 @@ export const sqliteTableCreateZh = {
   committed: 'SQLite 表已确认创建。', committedStale: 'SQLite 表已确认创建，但原界面来源已失效；请在原连接中核对，不会重放。',
   discard: '草稿尚未提交。关闭会放弃当前字段、索引和外键设计。', keep: '继续设计', discardClose: '放弃草稿并关闭',
   unsupportedSeed: 'SQLite 新建表不能使用 MySQL 导入结构草稿；请在此独立设计，不会转换或执行原草稿。',
-  previewTask: 'SQLite 新建表只读预览', applyTask: 'SQLite 新建表事务', appendTask: 'SQLite 记录追加事务',
+  previewTask: 'SQLite 新建表只读预览', applyTask: 'SQLite 新建表事务', appendTask: 'SQLite 记录追加事务', mergeTask: 'SQLite 主键合并事务',
   previewTaskMessages: { running: '正在只读准备 SQLite 建表预览，尚未执行 DDL。', completed: 'SQLite 建表只读预览已完成，尚未执行 DDL。', cancelled: 'SQLite 建表预览已取消，未执行 DDL。', failed: 'SQLite 建表预览未交付，未执行 DDL。' },
   factTitle: 'SQLite 新建表事务回执', factOperation: '操作编号', factTarget: '准确目标', factRequested: '请求的写入语句数', factCompleted: '已处理的写入语句数',
   factHint: '已处理语句数不代表已提交。只有 COMMIT 确认才表示本批操作已提交。回执不包含设计、SQL、默认值或文件路径。',

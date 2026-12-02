@@ -1,0 +1,157 @@
+import { createHash } from 'node:crypto';
+import type { SqliteDriverSession } from '../engine/sqlite/session';
+import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
+import { sqliteTableExistingTransferLimits as limits, type SqliteTableExistingTransferDraft } from '../shared/sqliteTableCreate';
+import { readSqliteSchemaRows as read } from './sqliteSchemaExport';
+import { quoteSqliteIdentifier as quote, readSqliteTableCatalogue, type SqliteTableBrowseControl, type SqliteTableCatalogue } from './sqliteTableBrowse';
+
+export class SqliteExistingTransferMismatch extends Error {}
+const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+const qualify = (schema: string, table: string) => schema + '.' + quote(table);
+/** 文本按数据库编码字节比较，显式类型用于区分相同字节的TEXT与BLOB。 */
+const project = (fields: string[]) => fields.flatMap(column => [
+  `typeof(${column})`, `CASE WHEN typeof(${column})='text' THEN CAST(${column} AS BLOB) ELSE ${column} END`,
+]).join(', ');
+
+interface TransferTable {
+  source: string;
+  target: string;
+  rows: number;
+  matched: number;
+  updated: number;
+  inserted: number;
+}
+interface TransferWrite {
+  select: string;
+  sql: string;
+  rows: number;
+}
+type Mapping = { left: string; right: string }[];
+
+/** 行号主键和索引主键分别读取真实定义，避免按字段名称猜测复合键及排序规则。 */
+async function primaryKey(driver: SqliteDriverSession, table: string, catalogue: SqliteTableCatalogue, mapped: Mapping, control: SqliteTableBrowseControl) {
+  const columns = catalogue.xinfo.filter(row => typeof row[5] === 'object' && row[5]?.type === 'integer' && row[5].value !== '0')
+    .sort((left, right) => Number((left[5] as { value: string }).value) - Number((right[5] as { value: string }).value));
+  if (!columns.length) throw Error('按主键合并需要目标表声明主键');
+  const indexes = await read(driver, 'SELECT name FROM pragma_index_list(?,\'main\') WHERE origin=\'pk\' LIMIT 2', [table], 2, control);
+  if (indexes.length > 1 || !indexes.length && (columns.length !== 1 || typeof columns[0][2] !== 'string' || fold(columns[0][2]) !== 'integer'))
+    throw Error('SQLite 目标主键定义无法确认');
+  const index = indexes[0]?.[0];
+  const keyParts = typeof index === 'string' ? await read(driver, 'SELECT name,coll FROM pragma_index_xinfo(?,\'main\') WHERE "key"=1 ORDER BY seqno', [index], limits.columns + 1, control) : undefined;
+  if (keyParts && keyParts.length !== columns.length) throw Error('SQLite 目标主键索引范围无法确认');
+  return columns.map((column, position) => {
+    const [keyName, collation] = keyParts?.[position] ?? [column[1], 'BINARY'];
+    const pair = mapped.find(item => item.right === keyName);
+    if (!pair || keyName !== column[1] || typeof collation !== 'string' || typeof column[2] !== 'string')
+      throw Error('按主键合并需要映射全部目标主键字段');
+    return { ...pair, collation, type: column[2] };
+  });
+}
+
+/** 编译已有普通表的列配对。已有记录的写入和新记录的插入分开，保留已有列及原主键。 */
+export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession, input: SqliteTableExistingTransferDraft, control: SqliteTableBrowseControl) {
+  if (!driver.copySourceIdentity) throw Error('SQLite 数据传输缺少已核验的只读来源');
+  const sql = ['PRAGMA defer_foreign_keys = ON'];
+  const tables: TransferTable[] = [], writes: Record<number, TransferWrite> = {}, keyChecks: number[] = [];
+  const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sqliteCopySourceSchema + '.schema_version', [], 1, control)];
+  function write(statement: string, select: string, rows: number) {
+    writes[sql.length] = { sql: statement, select, rows };
+    sql.push(statement);
+  }
+  let total = 0;
+  for (const [position, pair] of input.tables.entries()) {
+    const from = qualify(sqliteCopySourceSchema, pair.source), into = qualify('main', pair.name);
+    const relation = await read(driver, `SELECT schema,CAST(strict AS TEXT) FROM pragma_table_list WHERE type='table' AND
+      (schema='${sqliteCopySourceSchema}' AND name=? COLLATE BINARY OR schema='main' AND name=? COLLATE BINARY)`, [pair.source, pair.name], 2, control);
+    if (relation.length !== 2) throw Error('SQLite 传输的来源和目标必须是普通表');
+    if ((await read(driver, "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1", [pair.name], 1, control)).length)
+      throw Error('目标表存在触发器，无法核对仅写入所选记录的结果');
+    const source = await readSqliteTableCatalogue(driver, pair.source, control, sqliteCopySourceSchema);
+    const target = await readSqliteTableCatalogue(driver, pair.name, control);
+    const sourceNames = new Map(source.columns.map(column => [fold(column.name), column.name]));
+    const targetNames = new Map(target.columns.filter(column => !column.generated).map(column => [fold(column.name), column.name]));
+    const mapping = pair.columns ?? source.columns.filter(column => !column.generated).map(column => ({ source: column.name, name: column.name }));
+    if (!mapping.length || mapping.length > limits.columns) throw Error(`每张 SQLite 表须映射 1 至 ${limits.columns} 个字段`);
+    const mapped = mapping.map(({ source, name }) => {
+      const left = sourceNames.get(fold(source)), right = targetNames.get(fold(name));
+      if (!left || !right) throw Error(`字段映射不可用：${source} → ${name}。请核对来源字段和可写目标字段`);
+      return { left, right };
+    });
+    const count = (await read(driver, 'SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ' + from + ' LIMIT ' + (limits.rows + 1) + ')', [], 1, control))[0]?.[0];
+    if (typeof count !== 'string' || !/^\d+$/.test(count) || (total += Number(count)) > limits.rows)
+      throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
+    const rows = Number(count), left = mapped.map(column => `s.${quote(column.left)}`), right = mapped.map(column => quote(column.right));
+    const insert = (filter = '') => `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${from} AS s${filter} RETURNING ${project(right)}`;
+    let matched = 0, updated = 0;
+    if (input.mode === 'append') write(insert(), `SELECT ${project(left)} FROM ${from} AS s`, rows);
+    else {
+      const keys = await primaryKey(driver, pair.name, target, mapped, control);
+      const keyNames = new Set(keys.map(column => column.right));
+      const byKey = keys.map(column => `d.${quote(column.right)} COLLATE ${quote(column.collation)} = +s.${quote(column.left)}`).join(' AND ');
+      const targetMatch = `EXISTS (SELECT 1 FROM ${into} AS d WHERE ${byKey})`;
+      const match = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM ${from} AS s WHERE ${targetMatch}`, [], 1, control))[0]?.[0];
+      if (typeof match !== 'string' || !/^\d+$/.test(match) || Number(match) > rows) throw Error('SQLite 目标主键匹配数量无效');
+      matched = Number(match);
+
+      // 临时键表只用于按目标亲和性及排序规则判重，NULL和重复键会在目标写入前被拒绝。
+      const keyTable = qualify('temp', `dbark_merge_keys_${position + 1}`);
+      const keyColumns = keys.map((_, index) => quote(`key_${index + 1}`));
+      const definitions = keys.map((key, index) => keyColumns[index] + (key.type ? ' ' + quote(key.type) : '') + ' COLLATE ' + quote(key.collation) + ' NOT NULL');
+      const strict = relation.some(([schema, value]) => schema === 'main' && value === '1');
+      sql.push(`CREATE TEMP TABLE ${keyTable} (${definitions.join(', ')}, PRIMARY KEY (${keyColumns.join(', ')})) WITHOUT ROWID${strict ? ', STRICT' : ''}`);
+      keyChecks.push(sql.length);
+      sql.push(`INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => 's.' + quote(key.left)).join(', ')} FROM ${from} AS s`);
+      sql.push(`DROP TABLE ${keyTable}`);
+
+      const nonKey = mapped.filter(column => !keyNames.has(column.right));
+      if (nonKey.length) {
+        updated = matched;
+        const expected = mapped.map(column => keyNames.has(column.right) ? `d.${quote(column.right)}` : `s.${quote(column.left)}`);
+        const assignments = nonKey.map(column => `${quote(column.right)} = s.${quote(column.left)}`).join(', ');
+        write(`UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s WHERE ${byKey} RETURNING ${project(right)}`,
+          `SELECT ${project(expected)} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}`, updated);
+      }
+      const missing = ` WHERE NOT ${targetMatch}`;
+      write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, rows - matched);
+      fingerprints.push([keys, matched]);
+    }
+    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted: rows - matched });
+    fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
+  }
+  return { compiled: { sql, storedSql: [] }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'), tables, writes, keyChecks };
+}
+
+/** RETURNING顺序无约定，按精确原生值以多重集合核对当前语句写入的全部记录。 */
+export async function runSqliteVerifiedTransfer(driver: SqliteDriverSession, write: TransferWrite, control: SqliteTableBrowseControl) {
+  const rows = new Map<string, number>();
+  const key = (values: SqliteValue[]) => JSON.stringify(values);
+  const capture = (values: SqliteValue[]) => { const identity = key(values); rows.set(identity, (rows.get(identity) ?? 0) + 1); };
+  const options = { parameters: [], maxRows: Math.max(1, write.rows), maxBytes: limits.resultBytes };
+  const source = await driver.execute(write.select, { ...options, onBatch: ({ rows }) => { control.check(); rows.forEach(capture); } });
+  if (source.statements.length !== 1 || source.statements[0].truncated || source.statements[0].rows !== write.rows)
+    throw new SqliteExistingTransferMismatch('SQLite 来源记录已变化或超过传输校验预算');
+  control.check();
+  const before = await changeCounts(driver, control);
+  let matches = true;
+  const result = await driver.execute(write.sql, { ...options, onBatch: batch => {
+    control.check();
+    for (const row of batch.rows) {
+      const identity = key(row), count = rows.get(identity);
+      if (!count) matches = false;
+      else if (count === 1) rows.delete(identity);
+      else rows.set(identity, count - 1);
+    }
+  } });
+  const facts = result.statements[0], after = await changeCounts(driver, control);
+  const unintended = after.total - before.total !== after.direct;
+  return { result, unintended, matches: matches && rows.size === 0 && facts?.rows === write.rows &&
+    after.direct === BigInt(write.rows) && facts.changes === String(write.rows) };
+}
+
+/** 累计变化包含外键级联，changes()只统计当前语句直接修改的记录。 */
+async function changeCounts(driver: SqliteDriverSession, control: SqliteTableBrowseControl) {
+  const [row] = await read(driver, 'SELECT CAST(total_changes() AS TEXT), CAST(changes() AS TEXT)', [], 1, control);
+  const [total, direct] = row ?? [];
+  if (typeof total !== 'string' || !/^\d+$/.test(total) || typeof direct !== 'string' || !/^\d+$/.test(direct)) throw Error('SQLite 累计写入事实无效');
+  return { total: BigInt(total), direct: BigInt(direct) };
+}

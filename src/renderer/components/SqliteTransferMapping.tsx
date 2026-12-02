@@ -3,13 +3,13 @@ import { errorMessage, invoke } from '../lib';
 import { sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
 import { ErrorBox, Field } from './ui';
 
-export type SqliteAppendColumns = { source: string; name: string }[];
+export type SqliteTransferColumns = { source: string; name: string }[];
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
 /** 只有用户编辑映射才提交字段清单。同名默认规则由Main依据原生目录独立编译。 */
-export function SqliteAppendMapping({ source, target, sourceTable, targetTable, columns, onChange }: {
+export function SqliteTransferMapping({ source, target, sourceTable, targetTable, columns, onChange }: {
   source: string; target: string; sourceTable: string; targetTable: string;
-  columns?: SqliteAppendColumns; onChange(value: SqliteAppendColumns | undefined): void;
+  columns?: SqliteTransferColumns; onChange(value: SqliteTransferColumns | undefined): void;
 }) {
   const [open, setOpen] = useState(false);
   const [fields, setFields] = useState<{ key: string; source: string[]; defaults: string[]; target: string[] }>();
