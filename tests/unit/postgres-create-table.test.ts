@@ -11,12 +11,30 @@ import { postgresSchemaApplySchema, postgresSchemaPreviewSchema } from '../../sr
 import { postgresDatabaseManageApplySchema, postgresDatabaseManagePreviewSchema } from '../../src/shared/postgresDatabaseManage';
 import { postgresRelationMaintenanceApplySchema, postgresRelationMaintenancePreviewSchema, postgresRelationMaintenanceSql } from '../../src/shared/postgresRelationMaintenance';
 import { formatPostgresStorageBytes, postgresStorageDetailSchema, postgresStorageReadSchema } from '../../src/shared/postgresStorage';
+import { validateCommand } from '../../src/shared/validation';
 
 const draft: PostgresCreateTableInput = {
   connectionId: '原连接', database: '原库', schema: '业务"区', table: '新"表', comment: "注释'；\\",
   columns: [{ name: '原"列', type: 'text', nullable: false, primary: true, unique: false, identity: 'none',
     default: { mode: 'literal', value: "a\\'; DROP TABLE 其他; --" }, comment: '多行\n注释' }],
 };
+
+it('视图同步请求限定对象类别、比较方向和所选差异', () => {
+  const taskId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const pair = { taskId, source: { connectionId: '左', database: '库', table: '"public"."报表"' },
+    target: { connectionId: '右', database: '库', table: '"报告 区"."新报表"' } };
+  const preview = { ...pair, create: false, comparison: 'a'.repeat(64), selected: ['definition', 'comment'] };
+  expect(validateCommand('postgres.structureCompare.view.preview', preview)).toEqual(preview);
+  const create = { ...preview, create: true, selected: ['create'], token: taskId, confirmation: '库.' + pair.target.table };
+  expect(validateCommand('postgres.structureCompare.view.apply', create)).toEqual(create);
+  for (const value of [
+    { ...preview, target: pair.source }, { ...preview, create: true }, { ...preview, selected: ['create'] },
+    { ...preview, selected: ['comment', 'comment'] }, { ...preview, target: { ...pair.target, table: '"pg_catalog"."对象"' } },
+    { ...preview, definition: '任意传入的 SQL' },
+  ]) expect(() => validateCommand('postgres.structureCompare.view.preview', value)).toThrow();
+  expect(() => validateCommand('postgres.compareData.catalogue', { connectionId: '左', views: true })).toThrow();
+  expect(() => validateCommand('postgres.compareData.catalogue', { ...pair.source, views: true })).toThrow();
+});
 
 it('PostgreSQL 空间报告限制排序和分页，字节显示保留 BigInt 精度', () => {
   const input = { connectionId: '连接', database: '库', query: '%_中文', sort: 'total', direction: 'desc', page: 80 };

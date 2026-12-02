@@ -24,10 +24,12 @@ const compareLabels = { mysql: mysqlDataCompareZh, postgres: postgresDataCompare
 const kinds = ['source-only', 'target-only', 'different'] as const;
 const syncActions = { 'source-only': sync.insert, 'target-only': sync.delete, different: sync.update };
 
-export function CompareEndpoint({ label, connections, disabled, value, change, dialect, showTable = true }: {
+export function CompareEndpoint({ label, connections, disabled, value, change, dialect, showTable = true, viewLabel }: {
   label: string; connections: readonly Connection[]; disabled: boolean; dialect: Dialect; value: Endpoint; change(next: Endpoint): void; showTable?: boolean;
+  viewLabel?: string;
 }) {
   const text = compareLabels[dialect], command = dialect === 'postgres' ? 'postgres.compareData.catalogue' : 'mysql.compareData.catalogue';
+  const relationLabel = viewLabel ?? text.table;
   const { connectionId, database, table } = value;
   const [databases, setDatabases] = useState<{ id: string; items: string[] }>();
   const [tables, setTables] = useState<{ id: string; database: string; items: string[] }>();
@@ -46,11 +48,13 @@ export function CompareEndpoint({ label, connections, disabled, value, change, d
     setTableError('');
     if (!connectionId || !database || !showTable) return;
     let current = true;
-    void invoke(command, { connectionId, database }).then(items => {
+    const catalogue = dialect === 'postgres' && viewLabel
+      ? invoke('postgres.compareData.catalogue', { connectionId, database, views: true }) : invoke(command, { connectionId, database });
+    void catalogue.then(items => {
       if (current) setTables({ id: connectionId, database, items });
     }).catch(reason => { if (current) setTableError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [connectionId, database, command, showTable]);
+  }, [connectionId, database, command, dialect, viewLabel, showTable]);
   const databaseItems = databases?.id === connectionId ? databases.items : [];
   const tableItems = tables?.id === connectionId && tables.database === database ? tables.items : [];
   return <fieldset disabled={disabled} className="sqlite-data-compare-endpoint">
@@ -64,7 +68,7 @@ export function CompareEndpoint({ label, connections, disabled, value, change, d
       if (event.target.value === database) return;
       setTables(undefined); setTableError(''); change({ ...value, database: event.target.value, table: '' });
     }}><option value="">—</option>{database && !databaseItems.includes(database) && <option>{database}</option>}{databaseItems.map(name => <option key={name}>{name}</option>)}</select></Field>
-    {showTable && <Field label={text.table}><select aria-label={label + text.table} value={table} disabled={!tableItems.length} onChange={event => change({ ...value, table: event.target.value })}>
+    {showTable && <Field label={relationLabel}><select aria-label={label + relationLabel} value={table} disabled={!tableItems.length} onChange={event => change({ ...value, table: event.target.value })}>
       <option value="">—</option>{table && !tableItems.includes(table) && <option>{table}</option>}{tableItems.map(name => <option key={name}>{name}</option>)}
     </select></Field>}
     {databaseError && <ErrorBox message={databaseError}/>}

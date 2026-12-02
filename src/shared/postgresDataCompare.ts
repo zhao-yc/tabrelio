@@ -12,7 +12,9 @@ export const postgresDataCompareSchema = tableDataCompareRequestSchema.refine(({
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table,
 '请选择不同的 PostgreSQL 比较目标');
 
-export const postgresDataCompareCatalogueSchema = endpoint.partial({ database: true, table: true }).refine(value => !value.table || !!value.database, '读取字段目录须指定数据库');
+export const postgresDataCompareCatalogueSchema = endpoint.partial({ database: true, table: true }).extend({ views: z.literal(true).optional() })
+  .refine(value => !value.table || !!value.database, '读取字段目录须指定数据库')
+  .refine(value => !value.views || (!!value.database && !value.table), '读取视图目录须指定数据库');
 export type PostgresDataCompareCatalogueInput = z.infer<typeof postgresDataCompareCatalogueSchema>;
 
 export type PostgresDataCompareInput = z.infer<typeof postgresDataCompareSchema>;

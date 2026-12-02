@@ -39,6 +39,7 @@ import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCom
 import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema } from './mysqlDataTransferProfiles';
 import { dataTransferProfileReadSchema } from './dataTransferProfiles';
 import { postgresBatchDataTransferProfileMutationSchema, postgresDataTransferProfileMutationSchema } from './postgresDataTransferProfiles';
+import { postgresViewCompareSchema, postgresViewSyncPreviewSchema, postgresViewSyncApplySchema } from './postgresViewCompare';
 import { postgresTransactionReadSchema, postgresTransactionApplySchema } from './postgresTransactionSettings';
 import { postgresSearchPathReadSchema, postgresSearchPathApplySchema } from './postgresSearchPath';
 import { postgresQueryTimeoutRead, postgresQueryTimeoutApply } from './postgresQueryTimeouts';
@@ -497,6 +498,9 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.structureCompare.apply': postgresStructureSyncApplySchema,
   'postgres.structureCompare.batch.preview': postgresStructureBatchPreviewSchema,
   'postgres.structureCompare.batch.apply': postgresStructureBatchApplySchema,
+  'postgres.structureCompare.view.read': postgresViewCompareSchema,
+  'postgres.structureCompare.view.preview': postgresViewSyncPreviewSchema,
+  'postgres.structureCompare.view.apply': postgresViewSyncApplySchema,
   'postgres.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'sqlite.compareData': sqliteDataCompareSchema,
   'sqlite.compareData.cancel': z.object({ taskId: id }).strict(),

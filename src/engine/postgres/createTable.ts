@@ -13,7 +13,7 @@ import { postgresCreateViewPlan, postgresEditViewPreviewSchema, postgresViewMana
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import { postgresMaterializedRefreshSchema, type PostgresMaterializedRefreshInput } from '../../shared/postgresMaterializedView';
 import { readPostgresMaterializedFacts } from './materializedView';
-import { readPostgresViewFacts, postgresViewColumnRenames } from './viewDefinition';
+import { readPostgresViewFacts, postgresViewColumnRenames, postgresViewLockSql } from './viewDefinition';
 import { compilePostgresRoutine } from './createRoutine';
 import { postgresRoutineCreateSchema, postgresRoutineManageSchema, type PostgresRoutineCreateInput,
   type PostgresRoutineManageInput } from '../../shared/postgresRoutine';
@@ -126,8 +126,7 @@ export { preflight as preflightPostgresNewRelation };
 /** 同 schema 的操作仅锁原视图，避免 LOCK TABLE 递归锁底层关系。 */
 function viewGuard(schema: string, name: string, table: string, stamp: string, kind: 'v' | 'm' = 'v'): Pick<Plan, 'guard' | 'preflight' | 'protocol'> {
   return {
-    guard: { sql: 'ALTER ' + (kind === 'm' ? 'MATERIALIZED VIEW ' : 'VIEW ') + table +
-      ' SET SCHEMA ' + postgresIdentifier(schema), stamp },
+    guard: { sql: postgresViewLockSql(table, schema, kind), stamp },
     preflight: async connection => (await readPostgresViewFacts(connection, schema, name, kind)).stamp,
     protocol: 'extended',
   };

@@ -3,7 +3,9 @@ import { postgresStructureCompareZh as text, type PostgresStructureCompareInput,
   type PostgresStructureColumnDrop, type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchZh as batchText } from '../locales/postgresStructureBatch.zh-CN';
+import { postgresViewCompareZh as viewText } from '../locales/postgresViewCompare.zh-CN';
 import { PostgresStructureBatchDialog } from './PostgresStructureBatchDialog';
+import { PostgresViewCompareDialog } from './PostgresViewCompareDialog';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
@@ -27,17 +29,20 @@ function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop }) {
 export function PostgresStructureCompareDialog(props: Props) {
   const [batch, setBatch] = useState<Sides>();
   const [single, setSingle] = useState<Sides>();
+  const [views, setViews] = useState<Sides>();
+  if (views) return <PostgresViewCompareDialog {...props} initial={views} onBack={() => { setSingle(views); setViews(undefined); }}/>;
   if (batch) return <PostgresStructureBatchDialog {...props} initial={batch} onSingle={sides => { setSingle(sides); setBatch(undefined); }}
   renderPair={(sides, back, invalidate, stage, staged) => <PostgresStructurePairDialog {...props} initial={sides} fixedPair onStage={stage} staged={staged}
       onClose={back} onUncertain={invalidate} onRefresh={connectionId => { invalidate(); props.onRefresh(connectionId); }}/>}/>;
-  return <PostgresStructurePairDialog {...props} initial={single} onBatch={setBatch}/>;
+  return <PostgresStructurePairDialog {...props} initial={single} onBatch={setBatch} onViews={setViews}/>;
 }
 
 /** 编辑两端或同步选择会清除旧确认。提交期间保留原任务直至取得回执。 */
-function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRefresh, initial: sides, fixedPair, onBatch, onUncertain, onStage, staged }: Props & {
+function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRefresh, initial: sides, fixedPair, onBatch, onViews, onUncertain, onStage, staged }: Props & {
   initial?: Sides;
   fixedPair?: boolean;
   onBatch?(sides: Sides): void;
+  onViews?(sides: Sides): void;
   onUncertain?(): void;
   onStage?(comparison: string, selected: string[]): void;
   staged?: { comparison: string; selected: string[] };
@@ -174,6 +179,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     <footer className="modal-footer">
       <button disabled={busy} onClick={onClose}>{fixedPair ? batchText.back : text.close}</button>
       {onBatch && <button disabled={disabled} onClick={() => onBatch({ source, target })}>{batchText.open}</button>}
+      {onViews && <button disabled={disabled} onClick={() => onViews({ source, target })}>{viewText.open}</button>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
       <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>

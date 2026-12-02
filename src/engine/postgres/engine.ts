@@ -79,7 +79,10 @@ import { applyPostgresTransfer, preparePostgresTransfer, preparePostgresTransfer
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
   postgresTableTransferLimits, postgresTableTransferPreviewSchema, type PostgresTableTransferBatchPreview,
   type PostgresTableTransferPreview } from '../../shared/postgresTableTransfer';
-import { applyPostgresStructureSync, finishPostgresStructurePair, preparePostgresStructureSync, readPostgresStructurePair } from './structureCompare';
+import { applyPostgresStructureSync, commitPostgresStructureSync, finishPostgresStructurePair, preparePostgresStructureSync, readPostgresStructurePair } from './structureCompare';
+import { comparePostgresViews, preparePostgresViewSync } from './viewCompare';
+import { postgresViewCompareSchema, postgresViewSyncApplySchema, postgresViewSyncPreviewSchema,
+  type PostgresViewComparison, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
 import { preparePostgresStructureBatch } from './structureBatch';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema, postgresStructureSyncApplySchema,
   postgresStructureSyncPreviewSchema, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
@@ -800,6 +803,43 @@ export class PostgresEngine {
       const confirmation = draft.target.database;
       const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
       return { token, confirmation, statements: plan.statements, tables: plan.tables };
+    });
+  }
+
+  private async compareView(raw: Input, operation: 'read' | 'preview' | 'apply'):
+    Promise<PostgresViewComparison | PostgresViewSyncPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, create: raw.create };
+    const selection = { ...request, comparison: raw.comparison, selected: raw.selected };
+    const writing = operation === 'apply';
+    const sync = writing ? postgresViewSyncApplySchema.parse({ ...selection, token: raw.token, confirmation: raw.confirmation }) :
+      operation === 'preview' ? postgresViewSyncPreviewSchema.parse(selection) : undefined;
+    const draft = sync ?? postgresViewCompareSchema.parse(request);
+    const label = 'PostgreSQL 视图结构同步', profiles = this.postgresPairProfiles(raw, draft, label);
+    const pair = JSON.stringify([label, draft.source, draft.target, draft.create, sync?.comparison, sync?.selected]);
+    const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
+    if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
+        previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
+      return { outcome: 'notSent', affected: 0, message: '视图同步预览已失效，请重新比较' };
+    this.structureSyncPreviews.delete(owner);
+    return this.withPostgresPair(draft, profiles, label, writing, async (source, target, check, committing, remember) => {
+      const snapshots = await comparePostgresViews(source, target, draft, writing, check);
+      if (!sync) {
+        await finishPostgresStructurePair(source, target);
+        check();
+        return snapshots.report;
+      }
+      if (sync.comparison !== snapshots.report.stamp) throw Error('视图结构已变化，请重新比较');
+      const plan = await preparePostgresViewSync(target, draft.target.table, snapshots, sync.selected, check);
+      if (writing) {
+        if (plan.stamp !== previous!.stamp) throw Error('视图结构或依赖已变化，请重新预览');
+        await plan.apply();
+        return remember(await commitPostgresStructureSync(source, target, sync.selected.length, check, committing));
+      }
+      await finishPostgresStructurePair(source, target);
+      check();
+      const confirmation = draft.target.database + '.' + draft.target.table;
+      const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
+      return { token, confirmation, sql: plan.sql };
     });
   }
 
@@ -1890,8 +1930,10 @@ export class PostgresEngine {
           const sql = input.database ? `
             SELECT n.nspname, c.relname
             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
-            WHERE c.relkind IN ('r','p') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-              AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+            WHERE ${input.views === true ? "c.relkind = 'v' AND c.relpersistence = 'p'" : "c.relkind IN ('r','p')"}
+              AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+              AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+              AND (pg_catalog.has_table_privilege(c.oid, 'SELECT') ${input.views === true ? "OR pg_catalog.pg_has_role(c.relowner, 'USAGE')" : ''})
             ORDER BY n.nspname, c.relname LIMIT 10001
           ` : `
             SELECT datname FROM pg_catalog.pg_database
@@ -1912,6 +1954,9 @@ export class PostgresEngine {
       case 'postgres.structureCompare.apply': return this.compareStructure(input, 'apply');
       case 'postgres.structureCompare.batch.preview':
       case 'postgres.structureCompare.batch.apply': return this.syncStructureBatch(input, command.endsWith('.apply'));
+      case 'postgres.structureCompare.view.read': return this.compareView(input, 'read');
+      case 'postgres.structureCompare.view.preview': return this.compareView(input, 'preview');
+      case 'postgres.structureCompare.view.apply': return this.compareView(input, 'apply');
       case 'postgres.workbookExport': {
         const profile = input.profile as PostgresConnectionProfile | undefined;
         if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId || !Number.isSafeInteger(input.connectionRevision))

@@ -39,19 +39,27 @@ export function postgresViewStamp(raw: string): string {
 }
 
 /** 读取指定类别的永久视图的真实身份、定义及必须保留的属性。 */
-export async function readPostgresViewFacts(connection: PostgresConnection, schema: string, name: string, kind: 'v' | 'm' = 'v') {
-  const result = await connection.query(`SELECT (${postgresViewFactsSql})::text
+export async function readPostgresViewFacts(connection: PostgresConnection, schema: string, name: string, kind: 'v' | 'm' = 'v', readable = false) {
+  const editable = kind === 'm' ? postgresManageableMaterializedSql : postgresEditableViewSql;
+  const available = readable ? `c.relkind = 'v' AND c.relpersistence = 'p'
+    AND (pg_catalog.pg_has_role(c.relowner, 'USAGE') OR pg_catalog.has_table_privilege(c.oid, 'SELECT'))` : editable;
+  const result = await connection.query(`SELECT (${postgresViewFactsSql})::text, (${editable})
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname::text = $1 AND c.relname::text = $2
       AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND ${kind === 'm' ? postgresManageableMaterializedSql : postgresEditableViewSql}`,
+      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND ${available}`,
   [schema, name], { rows: 2, bytes: 1024 * 1024 });
   const raw = result.rows[0]?.c0;
   if (result.truncated || result.rows.length !== 1 || typeof raw !== 'string')
     throw Error('视图不存在、权限已变化或目录超出预算');
   const { definition, revision, options, catalogRevision, columns, ...identity } = factsSchema.parse(JSON.parse(raw));
-  return { oid: identity.oid, namespace: identity.namespace, revision, definition, columns, stamp: postgresViewStamp(raw), preserved: JSON.stringify({ ...identity, options: [...options].sort() }), options };
+  return { ...identity, revision, definition, columns, stamp: postgresViewStamp(raw), editable: result.rows[0]?.c1 === 't',
+    preserved: JSON.stringify({ ...identity, options: [...options].sort() }), options };
 }
+
+/** 同 schema 的 ALTER 只锁视图，避免 LOCK TABLE 连带锁住底层表。 */
+export const postgresViewLockSql = (table: string, schema: string, kind: 'v' | 'm' = 'v') =>
+  'ALTER ' + (kind === 'm' ? 'MATERIALIZED VIEW ' : 'VIEW ') + table + ' SET SCHEMA ' + postgresIdentifier(schema);
 
 /** 先释放冲突名称，再分配最终名称，交换列名也不会改变列号或依赖。 */
 export function postgresViewColumnRenames(table: string, original: readonly string[], names: readonly string[], kind: 'v' | 'm' = 'v'): string[] {
