@@ -18,10 +18,11 @@ test('SQLite 多表核对支持异名配对、返回单表详情并一次补建�
     source.exec(`CREATE TABLE sku(id INTEGER PRIMARY KEY, code TEXT, note TEXT);
       CREATE INDEX by_code ON sku(code DESC); CREATE TRIGGER sku_note AFTER UPDATE OF note ON sku BEGIN SELECT NEW.note; END;
       CREATE TABLE lookup(id INTEGER PRIMARY KEY); CREATE TABLE parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE history(id INTEGER PRIMARY KEY, lookup_id INTEGER REFERENCES lookup(id));
       CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
       CREATE INDEX child_parent ON child(parent_id); INSERT INTO parent VALUES(7); INSERT INTO child VALUES(1,7);`);
     target.exec(`CREATE TABLE SKU(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX by_code ON SKU(code ASC);
-      CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY); CREATE TABLE extra(id INTEGER PRIMARY KEY);
+      CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY); INSERT INTO lookup_ready VALUES(9); CREATE TABLE extra(id INTEGER PRIMARY KEY);
       INSERT INTO SKU VALUES(5,'保留');`);
   } finally { source.close(); target.close(); }
   const sourceBytes = readFileSync(sourcePath);
@@ -104,6 +105,15 @@ test('SQLite 多表核对支持异名配对、返回单表详情并一次补建�
     await expect(dialog.getByText('已确认创建 2 张 SQLite 表', { exact: true })).toBeVisible();
     await expect(pair('child')).toHaveText('child');
     await expect(pair('parent')).toHaveText('parent');
+    await select('history').check();
+    await preview.click();
+    await expect(dialog.getByText('使用已有父表 lookup → lookup_ready', { exact: true })).toBeVisible();
+    await expect(dialog.locator('pre')).toContainText('REFERENCES "lookup_ready"(id)');
+    expect(inspect().objects.some(item => item.name === 'history')).toBe(false);
+    await dialog.getByLabel(batch.confirmation, { exact: true }).fill('main.history');
+    await apply.click();
+    await expect(dialog.getByText('SQLite表副本已确认创建', { exact: true })).toBeVisible();
+    await expect(pair('history')).toHaveText('history');
     const verified = new DatabaseSync(targetPath, { readOnly: true });
     try {
       expect(verified.prepare('SELECT id FROM child').all()).toEqual([]);
@@ -111,6 +121,8 @@ test('SQLite 多表核对支持异名配对、返回单表详情并一次补建�
       expect(verified.prepare('SELECT "table" AS parent FROM pragma_foreign_key_list(\'child\')').get()?.parent).toBe('parent');
       expect(verified.prepare("SELECT count(*) AS n FROM pragma_index_list('child') WHERE origin='c'").get()?.n).toBe(1);
       expect(verified.prepare("SELECT count(*) AS n FROM pragma_table_info('SKU') WHERE name='note'").get()?.n).toBe(1);
+      expect(verified.prepare('SELECT "table" AS parent FROM pragma_foreign_key_list(\'history\')').get()?.parent).toBe('lookup_ready');
+      expect(verified.prepare('SELECT id FROM lookup_ready').all()).toEqual([{ id: 9 }]);
       expect(inspect().rows).toEqual(beforeComparison.rows);
     } finally { verified.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);

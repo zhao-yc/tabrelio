@@ -18,6 +18,20 @@ const target = { connectionId: 'owned-sqlite', database: 'main' as const, table:
 function fact(patch: Partial<SqliteTableCreateFact> = {}): SqliteTableCreateFact { return { operationId: 'operation-owned', target, phase: 'not-sent', requestedStatements: 2, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false, ...structuredClone(patch) }; }
 
 describe('SQLite新建表的严格设计及纯浏览器DDL构造', () => {
+  it('已有父表配对只用于跨文件新建且不能覆盖本批新表', () => {
+    const copy = { source: 'detail', name: 'detail_copy', sourceConnectionId: 'source', mode: 'structure',
+      parentTables: [{ source: 'parent', target: 'archive' }] };
+    const validate = (draft: unknown) => sqliteTableCreatePreviewSchema.safeParse({ connectionId: 'target', database: 'main', taskId: 'parent-copy', copy: draft });
+    expect(validate(copy).success).toBe(true);
+    for (const invalid of [
+      { ...copy, sourceConnectionId: undefined },
+      { ...copy, parentTables: [{ source: 'DETAIL', target: 'archive' }] },
+      { ...copy, parentTables: [{ source: 'parent', target: 'DETAIL_COPY' }] },
+      { ...copy, parentTables: [...copy.parentTables, { source: 'other', target: 'ARCHIVE' }] },
+      { sourceConnectionId: 'source', mode: 'merge', tables: [{ source: 'detail', name: 'detail_copy' }], parentTables: copy.parentTables },
+    ]) expect(validate(invalid).success).toBe(false);
+  });
+
   it('来源筛选仅接受启用的类型条件和数据模式', () => {
     const filter = { column: 'id', operator: 'eq', value: { kind: 'integer', value: '9223372036854775807' } };
     const preview = (mode: string, sourceFilter: unknown) => sqliteTableCreatePreviewSchema.safeParse({

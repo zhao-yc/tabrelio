@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
-import { sqliteTableCopyBatchLimit as limit, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
@@ -140,7 +140,21 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       } else if (kind === 'preview') {
         clearPlan();
         const tables = missing.map(row => ({ source: row.source, name: row.source }));
-        const base = { sourceConnectionId: source, mode: 'structure' as const };
+        // 目录可能包含数千张表，只提交本批新表引用到的实际配对。Main 在原快照内重新读取外键与父键。
+        const pairs = new Map(rows.filter(row => row.target).map(row => [fold(row.source), { source: row.source, target: row.target }]));
+        const parents = new Map<string, SqliteTableCopyParentPair>();
+        for (const table of pairs.size ? tables : []) {
+          if (!current()) return;
+          const metadata = await invoke('metadata.tableElements', { connectionId: source, database: 'main', table: table.source });
+          for (const key of metadata.foreignKeys) {
+            if (!key.reference) continue;
+            const name = fold(key.reference.table), pair = pairs.get(name);
+            if (pair) parents.set(name, pair);
+          }
+        }
+        if (parents.size > sqliteTableCopyParentLimit) throw Error(text.maximumParents(sqliteTableCopyParentLimit));
+        const base = { sourceConnectionId: source, mode: 'structure' as const,
+          ...(parents.size ? { parentTables: [...parents.values()] } : {}) };
         const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(),
           copy: tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables } });
         if (!current()) { await releasePreview(output.previewId); return; }
@@ -223,6 +237,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       {plan && <fieldset disabled={locked}>
         <p>{text.missingHint}</p>
         <ol>{(plan.tables ?? [plan.target.table]).map(name => <li key={name}>{name}</li>)}</ol>
+        {plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
         <Field label={text.confirmation}><input aria-label={text.confirmation} value={confirmation} placeholder={plan.confirmation}
           onChange={event => setConfirmation(event.target.value)}/></Field>

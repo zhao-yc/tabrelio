@@ -20,7 +20,7 @@ const writesExisting = (input: TransferDraft): input is SqliteTableExistingTrans
 export interface SqliteCreateSnapshot {
   target: SqliteTableCreatePreviewOutput['target']; profile: SqliteConnectionProfile; identity: SqliteFileIdentity;
   schemaVersion: string; version: string; compiled: Compiled;
-  copy?: { draft: TransferDraft; sourceKey: string; tables: CopyGroup['tables']; existing?: ExistingWrites; attachment?: { profile: SqliteConnectionProfile; identity: SqliteFileIdentity } };
+  copy?: { draft: TransferDraft; sourceKey: string; tables: CopyGroup['tables']; parents?: CopyGroup['parents']; existing?: ExistingWrites; attachment?: { profile: SqliteConnectionProfile; identity: SqliteFileIdentity } };
 }
 export interface SqliteCreateClaim extends SqliteCreateSnapshot { id: string; expires: number; confirmation: string; bytes: number; }
 const stale = 'SQLite建表预览已失效，请重新读取并明确预览';
@@ -79,7 +79,7 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
     } else {
       const plan = await prepareSqliteCopyGroup(driver, input.copy, control);
       compiled = plan.compiled;
-      copy = { draft: structuredClone(input.copy), sourceKey: plan.sourceKey, tables: plan.tables, attachment };
+      copy = { draft: structuredClone(input.copy), sourceKey: plan.sourceKey, tables: plan.tables, parents: plan.parents, attachment };
     }
     snapshot = { ...context, target: { connectionId: profile.id, database: 'main', table }, schemaVersion, version: driver.version, compiled: immutable(compiled), copy: immutable(copy) };
     await assertNamesAvailable(driver, snapshot.compiled, control); await assertFile(snapshot, control);
@@ -110,6 +110,7 @@ export class SqliteTableCreates {
         `匹配 ${table.matched} 行，更新 ${table.updated} 行，插入 ${table.inserted} 行` : `${table.rows} 行`))] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。触发器需单独配置。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称，触发器需单独配置。' : '外键保留原引用，自引用改为副本。显式索引生成新名称，触发器需单独配置。'] : [];
     const draft = value.copy?.draft;
+    for (const parent of value.copy?.parents ?? []) warnings.push(`使用已有父表 ${parent.source} → ${parent.target}`);
     const filtered = draft && 'tables' in draft && draft.tables.some(table => table.sourceFilter);
     if (filtered) warnings.push('来源筛选条件使用类型绑定。确认后读取本次事务的筛选结果，所选行数变化时需要重新预览。');
     if (draft?.mode === 'data') {
@@ -186,7 +187,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     for (const table of existing?.tables.map(item => item.target) ?? copy?.tables.map(({ draft }) => draft.name) ?? [claim.target.table]) {
       const foreignKeys = await driver.execute('EXPLAIN INSERT INTO "main".' + quote(table) + ' DEFAULT VALUES', { parameters: [], maxRows: 1 }); control.check();
       if (foreignKeys.statements.length !== 1 || !foreignKeys.transaction) throw Error('SQLite外键编译检查未确认');
-      if ((batch || existing) && (await read(driver, 'PRAGMA main.foreign_key_check(' + quote(table) + ')', [], 1, control)).length)
+      if ((batch || existing || copy?.parents?.length) && (await read(driver, 'PRAGMA main.foreign_key_check(' + quote(table) + ')', [], 1, control)).length)
         throw Error('SQLite 批量复制的目标数据违反外键约束');
     }
     for (const expected of claim.compiled.storedSql) {

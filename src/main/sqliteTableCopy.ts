@@ -4,6 +4,7 @@ import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/proto
 import { sqliteTableCopyBatchStatements, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft, type SqliteTransferSourceFilter } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read, rewriteSqliteCopyDefinition, sqliteSchemaExportLimits } from './sqliteSchemaExport';
 import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
+import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 
 type SqliteCopyDraft = SqliteTableCopyDraft & { sourceFilter?: SqliteTransferSourceFilter };
 type SourceScope = ReturnType<typeof buildSqliteTransferPredicate>;
@@ -36,7 +37,7 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
     const keys = await read(driver, 'SELECT "table" FROM pragma_foreign_key_list(?, ?) GROUP BY id, "table"',
       [source, schema], sqliteSchemaExportLimits.objects, control);
     const names = keys.map(([key]) => {
-      if (typeof key !== 'string' || !bindings.has(fold(key))) throw Error('请将外键引用的来源表加入本批 SQLite 传输');
+      if (typeof key !== 'string' || !bindings.has(fold(key))) throw Error('请将外键引用的来源表加入本批 SQLite 传输，或配对已有目标父表');
       return fold(key);
     });
     if (JSON.stringify(names.sort()) !== JSON.stringify([...table.references].sort())) throw Error('无法核对 SQLite 批内全部外键引用');
@@ -80,8 +81,10 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
 
 /** 先建立全部表和索引，再传递原生行。循环引用在目标事务末尾一并检查。 */
 export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteCopyInput, control: SqliteTableBrowseControl) {
-  const batch = 'tables' in input, bindings = batch ? new Map(input.tables.map(({ source, name }) => [fold(source), name])) : undefined;
+  const batch = 'tables' in input;
   const drafts: SqliteCopyDraft[] = batch ? input.tables.map(pair => ({ ...pair, sourceConnectionId: input.sourceConnectionId, mode: input.mode })) : [input];
+  const bindings = batch || input.parentTables ? new Map(drafts.map(({ source, name }) => [fold(source), name])) : undefined;
+  for (const pair of input.parentTables ?? []) bindings!.set(fold(pair.source), pair.target);
   const data = input.mode === 'data';
   const sql: string[] = batch && data ? ['PRAGMA defer_foreign_keys = ON'] : [];
   const storedSql: ({ type: 'table' | 'index'; name: string; sql: string; table?: string })[] = [];
@@ -101,7 +104,8 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
     throw Error('SQLite 批量复制定义超过预览预算');
   const parameters: Record<number, SqliteValue[]> = {};
   scopes.forEach(({ predicate }, index) => { if (predicate?.parameters.length) parameters[firstInsert + index] = predicate.parameters; });
-  return { compiled: { sql, storedSql, parameters }, sourceKey: JSON.stringify(fingerprints),
+  const parents = input.parentTables ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];
+  return { compiled: { sql, storedSql, parameters }, sourceKey: JSON.stringify([fingerprints, parents]), parents,
     tables: drafts.map((draft, index) => ({ draft, insertAt: data ? firstInsert + index : undefined, ...scopes[index] })) };
 }
 

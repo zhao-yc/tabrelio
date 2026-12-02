@@ -50,6 +50,64 @@ function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, sour
 }
 
 describe('SQLite可视化建表真实只读预览、准确原子提交与一次性能力', () => {
+  it('批量复制保留有序外键，复用已有异名父表并验证孤儿数据整批回滚', async () => {
+    const target = fixture(), source = fixture(); source.id = '父表配对来源';
+    disk(source, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE, zone TEXT COLLATE RTRIM, UNIQUE(code,zone));
+      CREATE TABLE bridge(id INTEGER PRIMARY KEY); CREATE TABLE detail(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent,
+        code TEXT, zone TEXT, bridge_id INTEGER REFERENCES bridge(id), FOREIGN KEY(code,zone) REFERENCES parent(code,zone));
+      INSERT INTO parent VALUES (7,'Ab','north '); INSERT INTO bridge VALUES(4); INSERT INTO detail VALUES(3,7,'ab','north',4);`));
+    disk(target, db => db.exec(`CREATE TABLE archive(id INTEGER PRIMARY KEY, code VARCHAR COLLATE NOCASE, zone TEXT COLLATE RTRIM, UNIQUE(zone,code));
+      CREATE TABLE wrong_collation(id INTEGER PRIMARY KEY, code TEXT, zone TEXT COLLATE RTRIM, UNIQUE(zone,code));
+      CREATE TABLE partial_key(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE, zone TEXT COLLATE RTRIM);
+      CREATE UNIQUE INDEX partial_only ON partial_key(zone,code) WHERE code IS NOT NULL;`));
+    const before = readFileSync(source.sqlite.filePath!);
+    const { app } = runtime(target, transport, [source]);
+    const plan = (father: string) => app.request('sqlite.tableCreate.preview', {
+      connectionId: target.id, database: 'main', taskId: '配对预览' + ++serial, assertCurrent: () => {},
+      copy: { mode: 'data', sourceConnectionId: source.id, parentTables: [{ source: 'parent', target: father }], tables: [
+        { source: 'detail', name: 'detail_copy' }, { source: 'bridge', name: 'bridge_copy' },
+      ] },
+    }) as Promise<SqliteTableCreatePreviewOutput>;
+    for (const unsuitable of ['wrong_collation', 'partial_key'])
+      await expect(plan(unsuitable)).rejects.toThrow('已有父表的引用列、唯一键、亲和性或排序规则不一致');
+    const preview = await plan('archive');
+    expect(preview.warnings).toContain('使用已有父表 parent → archive');
+    expect(preview.sql.join()).toContain('REFERENCES "archive"(code,zone)');
+    expect(preview.sql.join()).toContain('REFERENCES "bridge_copy"(id)');
+    expect(await apply(app, preview).result).toMatchObject({ outcome: 'rolled-back' });
+    expect(exists(target, 'bridge_copy')).toBe(0);
+    expect(exists(target, 'detail_copy')).toBe(0);
+
+    disk(target, db => db.exec("INSERT INTO archive VALUES (7,'AB','north ');"));
+    const stale = await plan('archive');
+    disk(target, db => db.exec('CREATE INDEX archive_search ON archive(code)'));
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back' });
+    expect(exists(target, 'detail_copy')).toBe(0);
+    expect(await apply(app, await plan('archive')).result).toMatchObject({ outcome: 'committed' });
+    expect(disk(target, db => db.prepare('SELECT * FROM detail_copy').all())).toEqual([{ id: 3, parent_id: 7, code: 'ab', zone: 'north', bridge_id: 4 }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM archive').all())).toEqual([{ id: 7, code: 'AB', zone: 'north ' }]);
+    expect(disk(target, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(before);
+  });
+
+  it('补建引用隐式复合主键的表时，核对已有父表的主键顺序', async () => {
+    const target = fixture(), source = fixture(); source.id = '复合父表来源';
+    disk(source, db => db.exec(`CREATE TABLE parent(a TEXT, b INTEGER, PRIMARY KEY(a,b)) WITHOUT ROWID;
+      CREATE TABLE detail(a TEXT,b INTEGER, FOREIGN KEY(a,b) REFERENCES parent);`));
+    disk(target, db => db.exec(`CREATE TABLE reversed(a TEXT, b INTEGER, PRIMARY KEY(b,a)) WITHOUT ROWID;
+      CREATE TABLE archive(b INTEGER, a TEXT, PRIMARY KEY(a,b)) WITHOUT ROWID;`));
+    const { app } = runtime(target, transport, [source]);
+    const plan = (father: string) => app.request('sqlite.tableCreate.preview', {
+      connectionId: target.id, database: 'main', taskId: '复合主键预览' + ++serial, assertCurrent: () => {},
+      copy: { source: 'detail', name: 'detail_copy', mode: 'structure', sourceConnectionId: source.id,
+        parentTables: [{ source: 'parent', target: father }] },
+    }) as Promise<SqliteTableCreatePreviewOutput>;
+    await expect(plan('reversed')).rejects.toThrow('已有父表的引用列、唯一键、亲和性或排序规则不一致');
+    expect(await apply(app, await plan('archive')).result).toMatchObject({ outcome: 'committed' });
+    disk(target, db => db.exec("INSERT INTO archive VALUES (7,'zone'); INSERT INTO detail_copy VALUES('zone',7)"));
+    expect(disk(target, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
+  });
+
   it('按原生文本和整数筛选复制，所选行数变化时拒绝整个计划', async () => {
     const target = fixture(), source = fixture(); source.id = '筛选复制来源';
     const value = "字面'\0文本";

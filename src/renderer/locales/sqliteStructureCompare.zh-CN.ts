@@ -37,10 +37,11 @@ export const sqliteStructureBatchZh = {
   unpaired: '未配对', missing: '目标缺表', different: '定义文本有差异', same: '定义文本相同',
   counts: (columns: number, indexes: number, triggers: number) => `${columns} 项字段、${indexes} 项索引、${triggers} 项触发器差异`,
   maximum: (count: number) => `一次最多选择 ${count} 张来源表。`,
+  maximumParents: (count: number) => `一次最多引用 ${count} 张已有父表，请缩小本批范围。`,
   selected: (count: number) => `已选择 ${count} 张来源表`,
   previous: '上一页', next: '下一页', page: (index: number, count: number) => `第 ${index} / ${count} 页`,
   targetOnly: (count: number) => `未配对目标表（${count}）`, noSource: '当前筛选没有来源表。',
   changed: '目录或连接已变化，请重新读取和比较。',
-  missingHint: '补建时同步表结构和显式索引。将新表引用的父表一并选入。',
+  missingHint: '补建时同步表结构和显式索引。缺失的父表需一并选入，已有父表沿用目录配对。',
   preview: '预览补建缺表', apply: '确认补建缺表', confirmation: '输入补建目标名称',
 };
