@@ -3,11 +3,125 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
-import { sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
+
+test('SQLite 多表核对支持异名配对、返回单表详情并一次补建父子表', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '多表结构来源.sqlite'), targetPath = join(realpathSync(dataDir), '多表结构目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE sku(id INTEGER PRIMARY KEY, code TEXT, note TEXT);
+      CREATE INDEX by_code ON sku(code DESC); CREATE TRIGGER sku_note AFTER UPDATE OF note ON sku BEGIN SELECT NEW.note; END;
+      CREATE TABLE lookup(id INTEGER PRIMARY KEY); CREATE TABLE parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+      CREATE INDEX child_parent ON child(parent_id); INSERT INTO parent VALUES(7); INSERT INTO child VALUES(1,7);`);
+    target.exec(`CREATE TABLE SKU(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX by_code ON SKU(code ASC);
+      CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY); CREATE TABLE extra(id INTEGER PRIMARY KEY);
+      INSERT INTO SKU VALUES(5,'保留');`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  const inspect = () => {
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      return { objects: db.prepare("SELECT type,name,tbl_name FROM sqlite_schema ORDER BY type,name").all(),
+        rows: db.prepare('SELECT id,code FROM SKU').all() };
+    } finally { db.close(); }
+  };
+  try {
+    await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
+      const original = dialog.showOpenDialog;
+      // 只返回本例的两份独占文件，正常执行授权和保存连接。
+      dialog.showOpenDialog = (async (...args: unknown[]) => {
+        if (args[0] !== BrowserWindow.getAllWindows()[0] || !paths.length || !(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite'))
+          throw Error('只允许选择本例两个合成 SQLite 文件');
+        const path = paths.shift()!;
+        if (!paths.length) dialog.showOpenDialog = original;
+        return { canceled: false, filePaths: [path] };
+      }) as typeof original;
+    }, [sourcePath, targetPath]);
+    await page.evaluate(async () => {
+      for (const [id, readOnly] of [['batch-source', true], ['batch-target', false]] as const) {
+        const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+        if (!file) throw Error('本例文件未获授权');
+        await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
+          sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
+      }
+    });
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    await single.getByRole('button', { name: batch.open, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: batch.title, exact: true });
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('batch-source');
+    await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('batch-target');
+    await dialog.getByRole('button', { name: batch.read, exact: true }).click();
+    const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
+    const select = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
+    await expect(pair('sku')).toHaveText('SKU');
+    await expect(pair('parent')).toHaveText(batch.missing);
+    await pair('lookup').click();
+    await dialog.getByLabel(batch.targetChoice, { exact: true }).selectOption('lookup_ready');
+    await expect(dialog.getByText(batch.targetOnly(1), { exact: true })).toBeVisible();
+    await select('sku').check(); await select('lookup').check();
+    const beforeComparison = inspect();
+    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+    await expect(dialog.getByText(batch.counts(1, 1, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toBeVisible();
+    expect(inspect()).toEqual(beforeComparison);
+    await dialog.getByRole('row').filter({ has: page.getByRole('button', { name: batch.pair('sku'), exact: true }) })
+      .getByRole('button', { name: batch.detail, exact: true }).click();
+    await expect(single.getByLabel(text.source + text.table, { exact: true })).toHaveValue('sku');
+    await expect(single.getByLabel(text.target + text.table, { exact: true })).toHaveValue('SKU');
+    await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
+    await single.getByRole('button', { name: text.compare, exact: true }).click();
+    await single.getByRole('checkbox', { name: text.selectColumn('note'), exact: true }).check();
+    await single.getByRole('button', { name: text.previewColumns, exact: true }).click();
+    await single.getByLabel(text.confirmation, { exact: true }).fill('main.SKU');
+    await single.getByRole('button', { name: text.applyColumns, exact: true }).click();
+    await expect(single.getByText('SQLite字段事务已确认提交。', { exact: true })).toBeVisible();
+    await single.getByRole('button', { name: batch.back, exact: true }).click();
+    await expect(pair('lookup')).toHaveText('lookup_ready');
+    await expect(dialog.getByText(batch.counts(1, 1, 1), { exact: true })).toHaveCount(0);
+
+    await select('child').check();
+    const preview = dialog.getByRole('button', { name: batch.preview, exact: true });
+    const apply = dialog.getByRole('button', { name: batch.apply, exact: true });
+    await preview.click();
+    await expect(dialog.getByText('SQLite 跨文件单表复制不能自动重新绑定外部表的外键', { exact: false })).toBeVisible();
+    await expect(apply).toBeDisabled();
+    await select('parent').check();
+    await preview.click();
+    await expect(dialog.locator('pre')).toContainText('REFERENCES "parent"');
+    expect(inspect().objects.some(item => item.name === 'child' || item.name === 'parent')).toBe(false);
+    await dialog.getByLabel(batch.confirmation, { exact: true }).fill('main');
+    await apply.click();
+    await expect(dialog.getByText('已确认创建 2 张 SQLite 表', { exact: true })).toBeVisible();
+    await expect(pair('child')).toHaveText('child');
+    await expect(pair('parent')).toHaveText('parent');
+    const verified = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(verified.prepare('SELECT id FROM child').all()).toEqual([]);
+      expect(verified.prepare('SELECT id FROM parent').all()).toEqual([]);
+      expect(verified.prepare('SELECT "table" AS parent FROM pragma_foreign_key_list(\'child\')').get()?.parent).toBe('parent');
+      expect(verified.prepare("SELECT count(*) AS n FROM pragma_index_list('child') WHERE origin='c'").get()?.n).toBe(1);
+      expect(verified.prepare("SELECT count(*) AS n FROM pragma_table_info('SKU') WHERE name='note'").get()?.n).toBe(1);
+      expect(inspect().rows).toEqual(beforeComparison.rows);
+    } finally { verified.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
 
 test('SQLite 对照普通表，事务同步所选索引、字段和触发器', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)

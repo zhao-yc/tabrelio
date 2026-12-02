@@ -5,17 +5,19 @@ import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPre
 import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget } from '../../shared/sqliteObjects';
 import type { SqliteTableRebuildInspectOutput, SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
+import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
 import { compareSqliteColumns } from '../sqliteStructureColumnsCompare';
 import { compareSqliteTriggers, foldSqliteTriggerName, sameSqliteTriggerCatalogue } from '../sqliteTriggerCompare';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { useWorkspace } from '../store';
-import { sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureBatchZh as batchText, sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteStructureEndpoint as Endpoint, type SqliteStructureSelection as Selection } from './SqliteStructureEndpoint';
 import { SqliteViewStructureCompareDialog } from './SqliteViewStructureCompareDialog';
+import { SqliteStructureBatchDialog, type SqliteStructurePair } from './SqliteStructureBatchDialog';
 import '../schemaCompare.css';
 
 type Scope = 'indexes' | 'columns' | 'triggers';
@@ -47,20 +49,33 @@ interface Props {
   onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope): void;
   onObjectApplied(result: SqliteObjectsOutcome, version: number): void;
   onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
+  onCreated(result: SqliteTableCreateOutcome, version: number): void;
   onClose(): void;
 }
 
 export function SqliteStructureCompareDialog(props: Props) {
-  const [views, setViews] = useState(false);
-  return views ? <SqliteViewStructureCompareDialog connections={props.connections} versions={props.versions}
-    onApplied={props.onObjectApplied} onUncertain={props.onObjectUncertain} onTables={() => setViews(false)} onClose={props.onClose}/> :
-    <SqliteTableStructureCompareDialog {...props} onViews={() => setViews(true)}/>;
+  const [mode, setMode] = useState<'single' | 'batch' | 'views'>('single');
+  const [initial, setInitial] = useState<SqliteStructurePair>(), [detail, setDetail] = useState<SqliteStructurePair>();
+  const [revision, setRevision] = useState(0);
+  const invalidateBatch = () => setRevision(value => value + 1);
+  if (mode === 'batch') return <>
+    <SqliteStructureBatchDialog connections={props.connections} versions={props.versions} initial={initial} visible={!detail}
+      revision={revision} onDetail={setDetail} onCreated={props.onCreated} onBack={() => setMode('single')} onClose={props.onClose}/>
+    {detail && <SqliteTableStructureCompareDialog {...props} initial={detail} onBack={() => setDetail(undefined)}
+      onApplied={(...args) => { invalidateBatch(); props.onApplied(...args); }}
+      onObjectApplied={(...args) => { invalidateBatch(); props.onObjectApplied(...args); }}
+      onObjectUncertain={(...args) => { invalidateBatch(); props.onObjectUncertain(...args); }}/>}
+  </>;
+  if (mode === 'views') return <SqliteViewStructureCompareDialog connections={props.connections} versions={props.versions}
+    onApplied={props.onObjectApplied} onUncertain={props.onObjectUncertain} onTables={() => setMode('single')} onClose={props.onClose}/>;
+  return <SqliteTableStructureCompareDialog {...props} initial={initial} onViews={() => setMode('views')}
+    onBatch={pair => { setInitial(pair); setDetail(undefined); setMode('batch'); }}/>;
 }
 
-function SqliteTableStructureCompareDialog({ connections, versions, onApplied, onObjectApplied, onObjectUncertain, onClose, onViews }:
-  Props & { onViews(): void }) {
-  const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
-  const [source, setSource] = useState(initial), [target, setTarget] = useState(initial);
+function SqliteTableStructureCompareDialog({ connections, versions, onApplied, onObjectApplied, onObjectUncertain, onClose, initial, onViews, onBatch, onBack }:
+  Props & { initial?: SqliteStructurePair; onViews?(): void; onBatch?(pair: SqliteStructurePair): void; onBack?(): void }) {
+  const empty = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
+  const [source, setSource] = useState(initial?.source ?? empty), [target, setTarget] = useState(initial?.target ?? empty);
   const [scope, setScope] = useState<Scope>('indexes');
   const [comparison, setComparison] = useState<Comparison>();
   const [preview, setPreview] = useState<Preview>();
@@ -274,7 +289,9 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         </select></Field>
         <button disabled={locked || !available} onClick={() => void run('compare')}>{text.compare}</button>
         <button disabled={locked || !available} onClick={() => change(() => { setSource(target); setTarget(source); })}>{text.swap}</button>
-        <button disabled={locked} onClick={onViews}>{text.compareViews}</button>
+        {onViews && <button disabled={locked} onClick={onViews}>{text.compareViews}</button>}
+        {onBatch && <button disabled={locked} onClick={() => onBatch({ source, target })}>{batchText.open}</button>}
+        {onBack && <button disabled={locked} onClick={onBack}>{batchText.back}</button>}
       </div>
       {comparison && !report && <p role="alert">{text.changed}</p>}
       {inspected && inspected.every(item => item !== undefined) && <div className="schema-compare-results"><table><thead><tr><th>{text.table}</th><th>{text.source}</th><th>{text.target}</th></tr></thead><tbody>

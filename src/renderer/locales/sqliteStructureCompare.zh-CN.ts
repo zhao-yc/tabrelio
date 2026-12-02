@@ -29,3 +29,18 @@ export const sqliteStructureCompareZh = {
   pending: '正在处理 SQLite 结构比较', stop: '停止任务', stopping: '正在等待取消结果', close: '关闭',
   unknown: '结构同步结果待确认，请核对目标表。',
 };
+
+export const sqliteStructureBatchZh = {
+  title: 'SQLite 多表结构比较与同步', open: '多表比较', detail: '查看单表详情', back: '返回多表比较',
+  read: '读取两端表目录', compare: '比较所选表', search: '筛选来源表',
+  select: (name: string) => '选择来源表 ' + name, pair: (name: string) => '编辑目标配对 ' + name, targetChoice: '选择配对目标表',
+  unpaired: '未配对', missing: '目标缺表', different: '定义文本有差异', same: '定义文本相同',
+  counts: (columns: number, indexes: number, triggers: number) => `${columns} 项字段、${indexes} 项索引、${triggers} 项触发器差异`,
+  maximum: (count: number) => `一次最多选择 ${count} 张来源表。`,
+  selected: (count: number) => `已选择 ${count} 张来源表`,
+  previous: '上一页', next: '下一页', page: (index: number, count: number) => `第 ${index} / ${count} 页`,
+  targetOnly: (count: number) => `未配对目标表（${count}）`, noSource: '当前筛选没有来源表。',
+  changed: '目录或连接已变化，请重新读取和比较。',
+  missingHint: '补建时同步表结构和显式索引。将新表引用的父表一并选入。',
+  preview: '预览补建缺表', apply: '确认补建缺表', confirmation: '输入补建目标名称',
+};
