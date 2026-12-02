@@ -3,6 +3,7 @@ import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresTableTransferZh as text } from '../../src/shared/postgresTableTransfer';
 import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { postgresDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -114,9 +115,25 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
       for (const profile of profiles) await window.dbark.invoke('connections.save', profile);
     }, [profile('传输来源连接', database, port, user), profile('传输目标连接', targetDatabase!, targetPort, writer), profile('来源物理别名', database, port, writer)]);
     await page.reload();
-    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true },
+    const openTransfer = async () => (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true },
       () => { if (ownedDesktopResources(info).page !== page) throw Error('传输窗口归属已变化'); })).click();
+    await openTransfer();
     const modal = page.getByRole('dialog', { name: text.title, exact: true });
+    const profiles = modal.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    const openProfiles = async () => {
+      if (await profiles.getAttribute('open') === null) await profiles.getByText(profileText.title, { exact: true }).click();
+    };
+    const saveProfile = async (name: string) => {
+      await openProfiles();
+      await profiles.getByLabel(profileText.name, { exact: true }).fill(name);
+      await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+      await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    };
+    const loadProfile = async (name: string) => {
+      await openProfiles();
+      await profiles.getByLabel(profileText.select, { exact: true }).selectOption(name);
+      await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    };
     const choose = async (side: string, connection: string, db: string, table: string) => {
       await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
       await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
@@ -397,6 +414,16 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await targetFilterForm.getByLabel(zh.table.text011).fill('103');
     await targetFilterForm.locator('button[type="submit"]').click();
     await replacementPlan(replaceTable, 2, 2);
+    await saveProfile('按条件回补');
+    await transferMode.selectOption('append');
+    await loadProfile('按条件回补');
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(transferMode).toHaveValue('replace');
+    await expect(replacementScope).toHaveValue('filtered');
+    await expect(confirmation).toHaveCount(0);
+    await expect(applyReplace).toBeDisabled();
+    expect(await readBatch(replaceTable)).toEqual(originalReplacement);
+    await replacementPlan(replaceTable, 2, 2);
     // 行数相同但任一侧范围内的行版本变化，旧预览仍须失效。
     await right.query(`UPDATE ${replaceTable} SET amount=8.75 WHERE id=101`);
     const updatedReplacement = await readBatch(replaceTable);
@@ -428,6 +455,7 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await applyReplace.click();
     await expect(replaced).toContainText(text.replacementRows(3, 2));
     expect(await readBatch(replaceTable)).toEqual(transferredRows);
+    await modal.getByText(text.sourceFilter, { exact: true }).click();
     await addRule('id', '<', '101');
     await replacementPlan(replaceTable, 2, 0);
     await applyReplace.click();
@@ -479,6 +507,17 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
       'SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 ORDER BY c.relname', [receiveSchema])).rows;
     const emptyObjects = await targetObjects();
     await creationPlan(dataCopy, 2);
+    await saveProfile('筛选后新建副本');
+    await modal.getByRole('button', { name: text.close, exact: true }).click();
+    await openTransfer();
+    await loadProfile('筛选后新建副本');
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(transferMode).toHaveValue('create-data');
+    await expect(schemaSelect).toHaveValue(receiveSchema);
+    await expect(newName).toHaveValue('数据副本');
+    await expect(applyCreate).toBeDisabled();
+    expect(await relationExists(dataCopy)).toBe(false);
+    await creationPlan(dataCopy, 2);
     await applyCreate.click();
     await expect(modal.getByRole('alert')).toContainText(/foreign key constraint/i);
     expect(await targetObjects()).toEqual(emptyObjects);
@@ -498,6 +537,11 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await preview.click();
     await expect(modal.getByRole('alert')).toContainText('来源定义依赖自定义类型、排序规则、函数或其他数据库对象');
     expect(await relationExists('"接收 区"."不可移植"')).toBe(false);
+    await left.query(`ALTER TABLE ${portable} RENAME TO "方案来源异名"`);
+    await loadProfile('筛选后新建副本');
+    await expect(profiles.getByRole('alert')).toContainText(profileText.sourceMissing);
+    await expect(newName).toHaveValue('不可移植');
+    await expect(applyCreate).toBeDisabled();
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

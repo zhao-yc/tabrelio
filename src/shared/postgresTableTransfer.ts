@@ -12,13 +12,13 @@ const replacement = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('all') }).strict(),
   z.object({ scope: z.literal('filtered'), filter: activeFilter }).strict(),
 ]);
-const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid(), mode: mode.optional(),
+const configuration = z.object({ source: endpoint, target: endpoint, mode: mode.optional(),
   mapping: dataFieldMappingSchema.optional(), sourceFilter: activeFilter.optional(), replacement: replacement.optional() });
-const distinct = ({ source, target }: z.infer<typeof pair>) =>
+const distinct = ({ source, target }: z.infer<typeof configuration>) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table;
-const validKeys = (input: z.infer<typeof pair>) => postgresTableTransferUsesKey(input.mode) || !input.mapping?.some(field => field.key);
-const validReplacement = (input: z.infer<typeof pair>) => (input.mode === 'replace') === !!input.replacement;
-const validCreation = (input: z.infer<typeof pair>) => {
+const validKeys = (input: z.infer<typeof configuration>) => postgresTableTransferUsesKey(input.mode) || !input.mapping?.some(field => field.key);
+const validReplacement = (input: z.infer<typeof configuration>) => (input.mode === 'replace') === !!input.replacement;
+const validCreation = (input: z.infer<typeof configuration>) => {
   if (!postgresTableTransferCreatesTable(input.mode)) return true;
   const target = parsePostgresCatalogName(input.target.table);
   return !!target && postgresNewIdentifier.safeParse(target.schema).success && postgresNewIdentifier.safeParse(target.name).success &&
@@ -26,13 +26,12 @@ const validCreation = (input: z.infer<typeof pair>) => {
     (input.mode !== 'create-structure' || !input.sourceFilter);
 };
 
-export const postgresTableTransferPreviewSchema = pair.strict().refine(distinct, '请选择不同的来源和目标表')
+export const postgresTableTransferConfigurationSchema = configuration.strict().refine(distinct, '请选择不同的来源和目标表')
   .refine(validKeys, '匹配键适用于合并、仅更新和仅补入').refine(validReplacement, '请选择替换的目标范围')
   .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义');
-export const postgresTableTransferApplySchema = pair.extend({ token: z.uuid(), confirmation: z.string().min(1).max(1024) })
-  .strict().refine(distinct, '请选择不同的来源和目标表').refine(validKeys, '匹配键适用于合并、仅更新和仅补入')
-  .refine(validReplacement, '请选择替换的目标范围')
-  .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义');
+export const postgresTableTransferPreviewSchema = postgresTableTransferConfigurationSchema.safeExtend({ taskId: z.uuid() });
+export const postgresTableTransferApplySchema = postgresTableTransferPreviewSchema.safeExtend({ token: z.uuid(), confirmation: z.string().min(1).max(1024) });
+export type PostgresTableTransferConfiguration = z.infer<typeof postgresTableTransferConfigurationSchema>;
 export type PostgresTableTransferMode = z.infer<typeof mode>;
 export function postgresTableTransferUsesKey(mode: PostgresTableTransferMode | undefined): boolean {
   return mode === 'merge' || mode === 'update-existing' || mode === 'skip-existing';

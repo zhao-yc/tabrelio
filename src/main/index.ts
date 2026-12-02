@@ -2638,6 +2638,9 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'mysqlDataTransferProfiles.list': return store.listMysqlDataTransferProfiles();
     case 'mysqlDataTransferProfiles.read': return store.readMysqlDataTransferProfile(input);
     case 'mysqlDataTransferProfiles.mutate': return store.mutateMysqlDataTransferProfiles(input);
+    case 'postgresDataTransferProfiles.list': return store.listPostgresDataTransferProfiles();
+    case 'postgresDataTransferProfiles.read': return store.readPostgresDataTransferProfile(input);
+    case 'postgresDataTransferProfiles.mutate': return store.mutatePostgresDataTransferProfiles(input);
     case 'workbench.protocolReady': return externalObjectUris.ready(columns!);
     case 'workbench.protocolTake': return shuttingDown ? null : externalObjectUris.take(columns!);
     case 'workbench.protocolResolve': return externalObjectUris.resolve(columns!, input.id);

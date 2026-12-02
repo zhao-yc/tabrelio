@@ -1,0 +1,92 @@
+import { createRequire } from 'node:module';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { LocalStore } from '../../src/main/storage';
+import type { PostgresTableTransferConfiguration } from '../../src/shared/postgresTableTransfer';
+import { validateCommand } from '../../src/shared/validation';
+
+const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
+const protector = { available: () => false, encrypt() { throw Error('方案不得写入凭据'); }, decrypt() { throw Error('方案不得读取凭据'); } };
+const source = { id: 'source', name: '来源连接', group: '', color: '', dialect: 'postgresql' as const, host: 'source.invalid', port: 5432, user: 'operator' };
+const target = { ...source, id: 'target', name: '目标连接', host: 'target.invalid' };
+const configuration: PostgresTableTransferConfiguration = {
+  source: { connectionId: source.id, database: '库存', table: '"public"."批次"' },
+  target: { connectionId: target.id, database: 'warehouse', table: '"public"."归档"' },
+  mode: 'replace', mapping: [{ source: '批次号', target: 'id', key: false }],
+  sourceFilter: { mode: 'any', rules: [{ column: '批次号', operator: '>=', value: '33' }] },
+  replacement: { scope: 'filtered', filter: { mode: 'all', rules: [{ column: 'id', operator: '<', value: '90' }] } },
+};
+const add = { kind: 'add' as const, profile: { name: '仓库补录', configuration } };
+let dir: string, file: string, store: LocalStore;
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'tabrelio-postgres-transfer-profiles-'));
+  file = join(dir, 'local.sqlite');
+  store = await LocalStore.open(file, wasm, protector);
+  store.saveConnection(source);
+  store.saveConnection(target);
+});
+afterEach(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+it('重开配置库后恢复两端表、异名映射与替换筛选，连接改名可继续使用', async () => {
+  const before = readFileSync(file);
+  expect(store.listPostgresDataTransferProfiles()).toEqual([]);
+  expect(readFileSync(file)).toEqual(before);
+  const [selected] = store.mutatePostgresDataTransferProfiles(validateCommand('postgresDataTransferProfiles.mutate', add));
+  expect(Object.keys(selected).sort()).toEqual(['name', 'revision']);
+  store.saveConnection({ ...source, name: '改名后的来源' });
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.listPostgresDataTransferProfiles()).toEqual([selected]);
+  expect(store.readPostgresDataTransferProfile({ selected })).toEqual(configuration);
+  expect(store.listMysqlDataTransferProfiles()).toEqual([]);
+});
+
+it('路由变更时阻止还原，可更新为新建表方案，过期修订不能覆盖或删除', () => {
+  const [selected] = store.mutatePostgresDataTransferProfiles(add);
+  store.saveConnection({ ...target, host: 'moved.invalid' });
+  expect(() => store.readPostgresDataTransferProfile({ selected })).toThrow('连接配置已变化');
+  const replacement: PostgresTableTransferConfiguration = { source: configuration.source,
+    target: { ...configuration.target, table: '"接收 区"."数据副本"' }, mode: 'create-data', sourceFilter: configuration.sourceFilter };
+  const update = { kind: 'update', selected, profile: { name: '新建副本', configuration: replacement } };
+  const [next] = store.mutatePostgresDataTransferProfiles(update);
+  expect(store.readPostgresDataTransferProfile({ selected: next })).toEqual(replacement);
+  expect(() => store.mutatePostgresDataTransferProfiles(update)).toThrow('方案已变化');
+  expect(() => store.mutatePostgresDataTransferProfiles({ kind: 'delete', selected })).toThrow('方案已变化');
+  expect(store.mutatePostgresDataTransferProfiles({ kind: 'delete', selected: next })).toEqual([]);
+});
+
+it('重名及写盘失败保留原方案，失败后可继续使用原修订', () => {
+  const [selected] = store.mutatePostgresDataTransferProfiles(add);
+  const before = readFileSync(file);
+  const update = { kind: 'update', selected, profile: { ...add.profile, name: '月末补录' } };
+  expect(() => store.mutatePostgresDataTransferProfiles({ ...add, profile: { ...add.profile, name: ' 仓库补录 ' } })).toThrow('同名');
+  mkdirSync(file + '.tmp');
+  expect(() => store.mutatePostgresDataTransferProfiles(update)).toThrow('修改未保存');
+  expect(readFileSync(file)).toEqual(before);
+  expect(store.readPostgresDataTransferProfile({ selected })).toEqual(configuration);
+  rmdirSync(file + '.tmp');
+  const [next] = store.mutatePostgresDataTransferProfiles(update);
+  expect(next).toMatchObject({ name: '月末补录' });
+  expect(next.revision).not.toBe(selected.revision);
+});
+
+it('IPC 和存储拒绝凭据、确认回执、同端、缺失替换范围和失效的新表配置', () => {
+  const before = readFileSync(file);
+  for (const invalid of [
+    { ...configuration, taskId: '运行编号' },
+    { ...configuration, token: '旧预览', confirmation: '旧目标' },
+    { ...configuration, source: { ...configuration.source, password: '任意输入' } },
+    { ...configuration, target: configuration.source },
+    { ...configuration, replacement: undefined },
+    { ...configuration, replacement: undefined, mode: 'create-data' },
+    { ...configuration, sourceFilter: { ...configuration.sourceFilter, group: { mode: 'any', children: [0] } } },
+  ]) {
+    const input = { ...add, profile: { ...add.profile, configuration: invalid } };
+    expect(() => validateCommand('postgresDataTransferProfiles.mutate', input)).toThrow();
+    expect(() => store.mutatePostgresDataTransferProfiles(input)).toThrow();
+  }
+  expect(readFileSync(file)).toEqual(before);
+});

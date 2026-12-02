@@ -37,6 +37,8 @@ import { dataFileFormats, dataMarkupText } from './dataMarkupExport';
 import { fullQueryExportProfileMutation, fullQueryExportProfileScope } from './fullQueryExportProfiles';
 import { dataCompareProfileMutationSchema, dataCompareProfileReadSchema, dataCompareProfileScope } from './dataCompareProfiles';
 import { mysqlDataTransferProfileMutationSchema, mysqlDataTransferProfileReadSchema } from './mysqlDataTransferProfiles';
+import { dataTransferProfileReadSchema } from './dataTransferProfiles';
+import { postgresDataTransferProfileMutationSchema } from './postgresDataTransferProfiles';
 import { postgresTransactionReadSchema, postgresTransactionApplySchema } from './postgresTransactionSettings';
 import { postgresSearchPathReadSchema, postgresSearchPathApplySchema } from './postgresSearchPath';
 import { postgresQueryTimeoutRead, postgresQueryTimeoutApply } from './postgresQueryTimeouts';
@@ -568,6 +570,8 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'dataCompareProfiles.mutate': dataCompareProfileMutationSchema,
   'mysqlDataTransferProfiles.list': empty, 'mysqlDataTransferProfiles.read': mysqlDataTransferProfileReadSchema,
   'mysqlDataTransferProfiles.mutate': mysqlDataTransferProfileMutationSchema,
+  'postgresDataTransferProfiles.list': empty, 'postgresDataTransferProfiles.read': dataTransferProfileReadSchema,
+  'postgresDataTransferProfiles.mutate': postgresDataTransferProfileMutationSchema,
   'workbench.protocolReady': externalObjectUriEmptySchema, 'workbench.protocolTake': externalObjectUriEmptySchema,
   'workbench.protocolResolve': externalObjectUriIdSchema, 'workbench.protocolCommit': externalObjectUriIdSchema, 'workbench.protocolFinish': externalObjectUriIdSchema,
   'queries.create': queryCreateSchema, 'queries.updateSource': queryUpdateSourceSchema,

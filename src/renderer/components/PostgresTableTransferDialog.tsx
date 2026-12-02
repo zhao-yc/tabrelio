@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  postgresTableTransferCreatesTable, postgresTableTransferPreviewSchema, postgresTableTransferUsesKey, postgresTableTransferZh as text,
-  type PostgresTableTransferEndpoint, type PostgresTableTransferMode, type PostgresTableTransferPreview,
+  postgresTableTransferConfigurationSchema, postgresTableTransferCreatesTable, postgresTableTransferUsesKey, postgresTableTransferZh as text,
+  type PostgresTableTransferConfiguration, type PostgresTableTransferEndpoint, type PostgresTableTransferMode, type PostgresTableTransferPreview,
 } from '../../shared/postgresTableTransfer';
+import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompareMapping';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import { readDataCompareFields } from '../dataCompareFields';
 import { errorMessage, invoke, uid } from '../lib';
+import { postgresDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
+import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal } from './ui';
 
@@ -21,6 +24,13 @@ const modes: Record<PostgresTableTransferMode, { title: string; confirm: string 
   'create-structure': { title: text.createStructure, confirm: text.applyCreate },
   'create-data': { title: text.createData, confirm: text.applyCreate },
 };
+
+const listProfiles = () => invoke('postgresDataTransferProfiles.list', {});
+function mutateProfiles(input: NamedProfileChange<PostgresTableTransferConfiguration>) {
+  if (input.kind === 'delete') return invoke('postgresDataTransferProfiles.mutate', input);
+  const { profile: { name, options: configuration }, ...change } = input;
+  return invoke('postgresDataTransferProfiles.mutate', { ...change, profile: { name, configuration } });
+}
 
 function TransferFilter({ endpoint, label, loading, filters, mode, disabled, onFiltersChange, onModeChange }: {
   endpoint: PostgresTableTransferEndpoint; label: string; loading: string; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
@@ -73,8 +83,11 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const [confirmation, setConfirmation] = useState('');
   const [error, setError] = useState(''), [message, setMessage] = useState('');
   const [unknown, setUnknown] = useState(false);
+  const [formVersion, setFormVersion] = useState(0);
   const active = useRef<string | undefined>(undefined);
+  const revision = useRef(0);
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
+  useEffect(() => () => { revision.current++; }, []);
 
   const creating = postgresTableTransferCreatesTable(mode), structureOnly = mode === 'create-structure';
   const { connectionId: targetConnection, database: targetDatabase } = target;
@@ -85,28 +98,64 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     void invoke('postgres.createTable.schemas', { connectionId: targetConnection, database: targetDatabase }).then(items => {
       if (!current) return;
       setSchemas(items);
-      setSchema(previous => items.includes(previous) ? previous : items[0] ?? '');
+      // 目录刷新时保留明确选择的目标。失去权限的 schema 须重新选择。
+      setSchema(previous => previous || items[0] || '');
     }).catch(reason => { if (current) setSchemaError(errorMessage(reason)); });
     return () => { current = false; };
   }, [creating, targetConnection, targetDatabase]);
 
   const targetReady = creating ? !!schemas?.includes(schema) && !!tableName : !!target.table;
   const enabledRules = rules.filter(rule => rule.enabled !== false).length;
+  const replacement = mode !== 'replace' || !targetScope ? undefined : targetScope === 'all'
+    ? { scope: 'all' } : { scope: 'filtered', filter: { rules: targetRules, mode: targetFilterMode } };
+  const newTableSql = schema && tableName && !tableName.includes('\0') ? postgresIdentifier(schema) + '.' + postgresIdentifier(tableName) : '';
+  const requestTarget = creating ? { ...target, table: newTableSql } : target;
+  const configuration = postgresTableTransferConfigurationSchema.safeParse({ source, target: requestTarget, mode,
+    ...(!creating && mapping.length ? { mapping } : {}),
+    ...(!structureOnly && enabledRules ? { sourceFilter: { rules, mode: filterMode } } : {}), replacement });
   const edit = (change: () => void) => {
     if (active.current || unknown) return false;
+    revision.current++;
     change(); setPreview(undefined); setConfirmation(''); setError(''); setMessage('');
     return true;
   };
+  /** 目录和方案修订均有效时一次性载入。异步读回不能覆盖后来编辑、预览或重开的窗口。 */
+  async function applyProfile(selected: DataTransferProfileSummary) {
+    const started = revision.current;
+    const input = { selected };
+    const saved = await invoke('postgresDataTransferProfiles.read', input);
+    if (revision.current !== started) return false;
+    const savedMode = saved.mode ?? 'append';
+    const newTable = postgresTableTransferCreatesTable(savedMode) ? postgresRelationName(saved.target.table) : undefined;
+    const sourceCatalogue = { connectionId: saved.source.connectionId, database: saved.source.database };
+    const targetCatalogue = { connectionId: saved.target.connectionId, database: saved.target.database };
+    const [sourceTables, targets] = await Promise.all([
+      invoke('postgres.compareData.catalogue', sourceCatalogue),
+      newTable ? invoke('postgres.createTable.schemas', targetCatalogue) : invoke('postgres.compareData.catalogue', targetCatalogue),
+    ]);
+    if (revision.current !== started) return false;
+    if (!sourceTables.includes(saved.source.table)) throw Error(profileText.sourceMissing + ' ' + saved.source.table);
+    if (!targets.includes(newTable?.schema ?? saved.target.table))
+      throw Error((newTable ? profileText.schemaMissing : profileText.targetMissing) + ' ' + (newTable?.schema ?? saved.target.table));
+    await invoke('postgresDataTransferProfiles.read', input);
+    if (revision.current !== started) return false;
+    return edit(() => {
+      setSource(saved.source); setTarget(newTable ? { ...saved.target, table: '' } : saved.target);
+      setMode(savedMode); setMapping(saved.mapping ?? []);
+      setRules(saved.sourceFilter?.rules ?? []); setFilterMode(saved.sourceFilter?.mode ?? 'all');
+      setTargetScope(saved.replacement?.scope ?? '');
+      const targetFilter = saved.replacement?.scope === 'filtered' ? saved.replacement.filter : undefined;
+      setTargetRules(targetFilter?.rules ?? []); setTargetFilterMode(targetFilter?.mode ?? 'all');
+      setSchema(newTable?.schema ?? ''); setTableName(newTable?.name ?? '');
+      setSchemas(newTable ? targets : undefined); setSchemaError('');
+      setFormVersion(value => value + 1);
+    });
+  }
   async function run(write: boolean) {
     if (active.current || unknown || (write && (!preview || preview.confirmation !== confirmation))) return;
-    const replacement = mode !== 'replace' || !targetScope ? undefined : targetScope === 'all'
-      ? { scope: 'all' } : { scope: 'filtered', filter: { rules: targetRules, mode: targetFilterMode } };
-    const requestTarget = creating ? { ...target, table: postgresIdentifier(schema) + '.' + postgresIdentifier(tableName) } : target;
-    const parsed = postgresTableTransferPreviewSchema.safeParse({ source, target: requestTarget, mode,
-      ...(!creating && mapping.length ? { mapping } : {}),
-      ...(!structureOnly && enabledRules ? { sourceFilter: { rules, mode: filterMode } } : {}), replacement, taskId: uid() });
-    if (!parsed.success) { setError(parsed.error.issues[0].message); return; }
-    const request = parsed.data;
+    if (!configuration.success) { setError(configuration.error.issues[0].message); return; }
+    const request = { ...configuration.data, taskId: uid() };
+    revision.current++;
     active.current = request.taskId;
     setBusy(true); setError(''); setMessage(''); setPreview(undefined);
     try {
@@ -138,6 +187,8 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
+      <NamedProfiles options={configuration.success && targetReady ? configuration.data : undefined} disabled={busy || unknown}
+        limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <div className="form-grid">
         <CompareEndpoint label={text.source} connections={connections} disabled={busy || unknown} dialect="postgres" value={source}
           change={value => edit(() => {
@@ -166,15 +217,17 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
       {creating && <div className="form-grid">
         <Field label={text.createSchema}><select aria-label={text.createSchema} value={schema} disabled={busy || unknown || !schemas?.length}
           onChange={event => edit(() => setSchema(event.target.value))}>
-          <option value="">—</option>{schemas?.map(value => <option key={value}>{value}</option>)}
+          <option value="">—</option>{schema && !schemas?.includes(schema) && <option disabled>{schema}</option>}
+          {schemas?.map(value => <option key={value}>{value}</option>)}
         </select></Field>
         <Field label={text.createName}><input aria-label={text.createName} value={tableName} disabled={busy || unknown}
           maxLength={63} onChange={event => edit(() => setTableName(event.target.value))}/></Field>
         {targetDatabase && !schemas && !schemaError && <p>{text.schemaLoading}</p>}
         {schemas?.length === 0 && <p>{text.noWritableSchema}</p>}
+        {schemas && schema && !schemas.includes(schema) && <p>{profileText.schemaMissing}</p>}
         <ErrorBox message={schemaError}/>
       </div>}
-      {!structureOnly && source.table && <TransferFilter key={'source' + JSON.stringify(source)} endpoint={source} label={text.sourceFilter}
+      {!structureOnly && source.table && <TransferFilter key={JSON.stringify([formVersion, source])} endpoint={source} label={text.sourceFilter}
         loading={text.filterLoading} filters={rules} mode={filterMode} disabled={busy || unknown}
         onFiltersChange={value => edit(() => setRules(value))} onModeChange={value => edit(() => setFilterMode(value))}/>}
       {mode === 'replace' && <>
@@ -184,12 +237,12 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
           <option value="filtered">{text.filteredTarget}</option>
         </select></Field>
         <p>{text.replaceHint}{targetScope === 'filtered' && ' ' + text.filteredReplaceHint}</p>
-        {targetScope === 'filtered' && target.table && <TransferFilter key={'target' + JSON.stringify(target)}
+        {targetScope === 'filtered' && target.table && <TransferFilter key={JSON.stringify([formVersion, target])}
           endpoint={target} label={text.targetFilter} loading={text.targetFilterLoading} filters={targetRules}
           mode={targetFilterMode} disabled={busy || unknown}
           onFiltersChange={value => edit(() => setTargetRules(value))} onModeChange={value => edit(() => setTargetFilterMode(value))}/>}
       </>}
-      {!creating && source.table && target.table && <DataCompareMapping key={JSON.stringify([source, target])} family="postgresql"
+      {!creating && source.table && target.table && <DataCompareMapping key={JSON.stringify([formVersion, source, target])} family="postgresql"
         transferMode={mode} source={source} target={target} disabled={busy || unknown} mapping={mapping} change={value => edit(() => setMapping(value))}/>}
       {preview && <fieldset><legend>{text.preview}</legend>
         <p>{creating ? text.creationRows(preview.rows, structureOnly) : preview.replacement ? text.replacementRows(preview.replacement.deleted, preview.rows)

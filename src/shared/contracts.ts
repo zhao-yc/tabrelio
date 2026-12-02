@@ -256,6 +256,9 @@ export interface CommandMap {
   'mysqlDataTransferProfiles.list': { input: Record<string, never>; output: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary[] };
   'mysqlDataTransferProfiles.read': { input: { selected: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary }; output: import('./mysqlDataTransfer').MysqlDataTransferConfiguration };
   'mysqlDataTransferProfiles.mutate': { input: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileMutation; output: import('./mysqlDataTransferProfiles').MysqlDataTransferProfileSummary[] };
+  'postgresDataTransferProfiles.list': { input: Record<string, never>; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
+  'postgresDataTransferProfiles.read': { input: { selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: import('./postgresTableTransfer').PostgresTableTransferConfiguration };
+  'postgresDataTransferProfiles.mutate': { input: import('./postgresDataTransferProfiles').PostgresDataTransferProfileMutation; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
   'workbench.save': { input: WorkbenchSnapshot; output: WorkbenchSnapshot };
   'workbench.resolve': { input: WorkbenchTarget; output: WorkbenchTarget };
   'workbench.protocolReady': { input: Record<string, never>; output: import('./externalObjectUris').ExternalObjectUriState };
