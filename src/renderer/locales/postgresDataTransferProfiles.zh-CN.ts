@@ -13,6 +13,6 @@ export const postgresDataTransferProfilesZh = {
 export const postgresBatchDataTransferProfilesZh = {
   ...postgresDataTransferProfilesZh,
   title: '批量传输方案',
-  hint: '在本机保存两端库、表清单和逐表筛选。载入后可调整目标，再重新预览。',
+  hint: '在本机保存两端库、表顺序、字段映射和筛选。载入后可调整目标，再重新预览。',
   applied: '已载入批量传输方案，请重新预览',
 };

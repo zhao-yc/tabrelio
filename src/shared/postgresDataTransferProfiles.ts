@@ -11,7 +11,8 @@ export const readPostgresDataTransferProfiles = profiles.read;
 export type PostgresDataTransferProfileMutation = DataTransferProfileMutation<PostgresTableTransferConfiguration>;
 
 const batchProfiles = dataTransferProfileSchemas(postgresTableTransferBatchConfigurationSchema.refine(value =>
-  value.tables.every(table => !table.sourceFilter?.group), '批量传输方案仅支持“全部”或“任一”条件组合'));
+  value.tables.every(table => !table.sourceFilter?.group && (table.replacement?.scope !== 'filtered' || !table.replacement.filter.group)),
+  '批量传输方案仅支持“全部”或“任一”条件组合'));
 export const postgresBatchDataTransferProfileMutationSchema = batchProfiles.mutation;
 export const readPostgresBatchDataTransferProfiles = batchProfiles.read;
 export type PostgresBatchDataTransferProfileMutation = DataTransferProfileMutation<PostgresTableTransferBatchConfiguration>;

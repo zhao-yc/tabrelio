@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import type { Locator, TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { postgresTableTransferZh as single } from '../../src/shared/postgresTableTransfer';
+import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfiguration } from '../../src/shared/postgresTableTransfer';
+import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { postgresBatchDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -12,7 +15,7 @@ test.skip(process.env.DBARK_POSTGRES_TABLE_TRANSFER_NATIVE !== '1', '仅运行�
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回滚', async ({}, info) => {
+function transferFixture(info: TestInfo) {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', target = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
   const user = process.env.DBARK_POSTGRES_TEST_USER ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
   const port = Number(process.env.DBARK_POSTGRES_TEST_PORT), targetPort = Number(process.env.DBARK_POSTGRES_TARGET_PORT ?? port);
@@ -24,6 +27,11 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
   const options = { host: '127.0.0.1', user, password, connectionTimeoutMillis: 2000 };
   const left = new Client({ ...options, port, database });
   const right = new Client({ ...options, port: targetPort, database: target });
+  return { page, left, right, database, target, port, targetPort, user, password };
+}
+
+test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回滚', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const parent = '"public"."组合父"', child = '"源 区"."组合子"', external = '"public"."批外父"';
   const parentCopy = '"目的 区"."父副本"', childCopy = '"public"."子副本"';
   try {
@@ -191,6 +199,161 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     expect((await right.query('SELECT * FROM ' + emptyParent)).rows).toEqual([]);
     expect((await right.query('SELECT * FROM ' + emptyChild)).rows).toEqual([]);
     expect((await right.query(foreignBinding, [emptyChild, emptyParent, '组合父引用'])).rows).toEqual([{ bound: true }]);
+    expect(pageErrors).toEqual([]);
+    await batch.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
+test('批量写入已有表，核对逐表映射、按键策略、替换顺序及整批回滚', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const parent = '"public"."z 来源父表"', child = '"public"."a 来源子表"';
+  const parentCopy = '"写入 区"."父目标"', childCopy = '"写入 区"."子目标"';
+  const map = [{ source: 'id', target: 'id', key: false }, { source: 'source_label', target: 'label', key: false }];
+  const modal = page.getByRole('dialog', { name: single.title, exact: true });
+  const batch = page.getByRole('dialog', { name: text.title, exact: true });
+  const review = batch.getByRole('group', { name: text.preview, exact: true });
+  const alert = batch.getByRole('alert');
+  const parentEntry = batch.getByRole('group', { name: parent, exact: true });
+  const childEntry = batch.getByRole('group', { name: child, exact: true });
+  const plan = async () => {
+    await batch.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(review.or(alert).first()).toBeVisible();
+    await expect(alert).toHaveCount(0);
+    await expect(review.getByRole('listitem').first()).toContainText(parent + ' → ' + parentCopy);
+    await review.getByLabel(text.confirm, { exact: true }).fill(target);
+  };
+  const readTarget = async () => ({
+    parents: (await right.query('SELECT * FROM ' + parentCopy + ' ORDER BY id')).rows.map(row => [row.id, row.label]),
+    children: (await right.query('SELECT * FROM ' + childCopy + ' ORDER BY id')).rows.map(row => [row.id, row.parent_id, row.body]),
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query('CREATE TABLE ' + parent + '(id int PRIMARY KEY, source_label text); CREATE TABLE ' + child +
+      "(id int PRIMARY KEY, parent_id int, body text); INSERT INTO " + parent + " VALUES (2,'父-追加'); INSERT INTO " + child + " VALUES (21,2,'违反约束')");
+    await right.query('CREATE SCHEMA "写入 区"; CREATE TABLE ' + parentCopy + '(id int PRIMARY KEY, label text); CREATE TABLE ' + childCopy +
+      '(id int PRIMARY KEY, parent_id int REFERENCES ' + parentCopy + "(id), body text CHECK(body <> '违反约束')); INSERT INTO " +
+      parentCopy + " VALUES (1,'范围外'); INSERT INTO " + childCopy + " VALUES (11,1,'范围外')");
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('批量写入来源', database, port), profile('批量写入目标', target, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('批量写入窗口归属已变化'); })).click();
+
+    async function setUp(mode: 'append' | 'replace') {
+      await modal.getByRole('button', { name: text.open, exact: true }).click();
+      for (const [side, connection, db] of [[text.source, '批量写入来源', database], [text.target, '批量写入目标', target]]) {
+        await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+        await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      }
+      await batch.getByLabel(text.mode, { exact: true }).selectOption(mode);
+      await batch.getByRole('button', { name: text.load, exact: true }).click();
+      const available = batch.getByLabel(text.tables, { exact: true });
+      for (const table of [child, parent]) {
+        await available.selectOption(table);
+        await batch.getByRole('button', { name: text.add, exact: true }).click();
+      }
+      await batch.getByLabel(text.targetFor(parent), { exact: true }).selectOption(parentCopy);
+      await batch.getByLabel(text.targetFor(child), { exact: true }).selectOption(childCopy);
+      await batch.getByRole('button', { name: text.moveUpFor(parent), exact: true }).click();
+      await parentEntry.getByText(single.mapping, { exact: true }).click();
+      for (const pair of map) {
+        await parentEntry.getByLabel(mappingText.source, { exact: true }).selectOption(pair.source);
+        await parentEntry.getByLabel(mappingText.target, { exact: true }).selectOption(pair.target);
+        await parentEntry.getByRole('button', { name: mappingText.add, exact: true }).click();
+      }
+    }
+    await setUp('append');
+    await plan();
+    await review.getByRole('button', { name: text.applyBatchWrite, exact: true }).click();
+    await expect(alert).toContainText(/check constraint/i);
+    expect(await readTarget()).toEqual({ parents: [[1, '范围外']], children: [[11, 1, '范围外']] });
+
+    await left.query('UPDATE ' + child + " SET body='子-追加'");
+    await plan();
+    await review.getByRole('button', { name: text.applyBatchWrite, exact: true }).click();
+    await expect(batch.getByRole('status')).toHaveText('已确认传输 2 张目标表，写入 2 行');
+    expect(await readTarget()).toEqual({ parents: [[1, '范围外'], [2, '父-追加']], children: [[11, 1, '范围外'], [21, 2, '子-追加']] });
+
+    const savedConnections = await page.evaluate(() => window.dbark.invoke('connections.list', {}));
+    const base: PostgresTableTransferBatchConfiguration = {
+      source: { connectionId: savedConnections.find(item => item.name === '批量写入来源')!.id, database },
+      target: { connectionId: savedConnections.find(item => item.name === '批量写入目标')!.id, database: target },
+      mode: 'update-existing', tables: [{ source: parent, target: parentCopy, mapping: map }, { source: child, target: childCopy }],
+    };
+    const preview = (mode: PostgresTableTransferBatchConfiguration['mode']) => page.evaluate(input =>
+      window.dbark.invoke('postgres.tableTransfer.batch.preview', input), { ...base, mode, taskId: randomUUID() });
+    const apply = (mode: PostgresTableTransferBatchConfiguration['mode'], token: string) => page.evaluate(input =>
+      window.dbark.invoke('postgres.tableTransfer.batch.apply', input), { ...base, mode, taskId: randomUUID(), token, confirmation: target });
+    await left.query('UPDATE ' + parent + " SET source_label='父-更新'; INSERT INTO " + parent +
+      " VALUES(3,'父-补入'); UPDATE " + child + " SET body='子-更新'; INSERT INTO " + child + " VALUES (31,3,'子-补入')");
+    const update = await preview('update-existing');
+    expect(update.tables.map(table => table.merge?.counts)).toEqual(Array(2).fill({ inserted: 0, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 1 }));
+    expect(await apply('update-existing', update.token)).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect(await readTarget()).toEqual({ parents: [[1, '范围外'], [2, '父-更新']], children: [[11, 1, '范围外'], [21, 2, '子-更新']] });
+    const insert = await preview('skip-existing');
+    expect(insert.tables.map(table => table.merge?.counts)).toEqual(Array(2).fill({ inserted: 1, matchedUpdates: 0, skippedExisting: 1, skippedMissing: 0 }));
+    expect(await apply('skip-existing', insert.token)).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect(await readTarget()).toEqual({ parents: [[1, '范围外'], [2, '父-更新'], [3, '父-补入']],
+      children: [[11, 1, '范围外'], [21, 2, '子-更新'], [31, 3, '子-补入']] });
+
+    await left.query('UPDATE ' + parent + " SET source_label='父-合并' WHERE id=3; INSERT INTO " + parent +
+      " VALUES(4,'父-新行'); UPDATE " + child + " SET body='子-合并' WHERE id=31; INSERT INTO " + child + " VALUES(41,4,'子-新行')");
+    const merge = await preview('merge');
+    expect(merge.tables.map(table => table.merge?.counts)).toEqual(Array(2).fill({ inserted: 1, matchedUpdates: 2, skippedExisting: 0, skippedMissing: 0 }));
+    await right.query('DELETE FROM ' + childCopy + ' WHERE id=31');
+    const beforeDrift = await readTarget();
+    expect(await apply('merge', merge.token)).toMatchObject({ outcome: 'notSent', affected: 0, message: expect.stringContaining('匹配行数已变化') });
+    expect(await readTarget()).toEqual(beforeDrift);
+    await right.query('INSERT INTO ' + childCopy + " VALUES (31,3,'子-补入')");
+    expect(await apply('merge', (await preview('merge')).token)).toMatchObject({ outcome: 'committed', affected: 6 });
+    const merged = await readTarget();
+    expect(merged.parents.slice(-2)).toEqual([[3, '父-合并'], [4, '父-新行']]);
+    expect(merged.children.slice(-2)).toEqual([[31, 3, '子-合并'], [41, 4, '子-新行']]);
+
+    await batch.getByRole('button', { name: text.back, exact: true }).click();
+    await setUp('replace');
+    const rule = async (entry: Locator, label: string, value: string) => {
+      const filter = entry.locator('details').filter({ has: page.getByText(label, { exact: true }) });
+      await filter.getByText(label, { exact: true }).click();
+      const form = filter.locator('form.filter-rule-form');
+      await form.getByLabel(zh.table.text009).selectOption('id');
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+      await form.getByLabel(zh.table.text011).fill(value);
+      await form.locator('button[type="submit"]').click();
+    };
+    for (const [entry, id] of [[parentEntry, '2'], [childEntry, '21']] as const) {
+      await entry.getByLabel(text.targetScope, { exact: true }).selectOption('filtered');
+      await rule(entry, text.sourceFilter, id);
+      await rule(entry, text.targetFilter, id);
+    }
+    await left.query('UPDATE ' + parent + " SET source_label='父-替换' WHERE id=2; UPDATE " + child + " SET body='子-替换' WHERE id=21");
+    await plan();
+    await review.getByText(text.sql, { exact: true }).click();
+    const sql = await review.locator('pre').innerText();
+    expect(sql.indexOf('DELETE FROM ONLY ' + childCopy)).toBeGreaterThanOrEqual(0);
+    expect(sql.indexOf('DELETE FROM ONLY ' + childCopy)).toBeLessThan(sql.indexOf('DELETE FROM ONLY ' + parentCopy));
+    await right.query('UPDATE ' + parentCopy + " SET label='同一范围并发修改' WHERE id=2");
+    const beforeReplace = await readTarget();
+    await review.getByRole('button', { name: text.applyBatchReplace, exact: true }).click();
+    await expect(alert).toContainText('记录范围已变化');
+    expect(await readTarget()).toEqual(beforeReplace);
+
+    await plan();
+    await right.query('UPDATE ' + parentCopy + " SET label='范围外变更保留' WHERE id=1");
+    await review.getByRole('button', { name: text.applyBatchReplace, exact: true }).click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认传输 2 张目标表，写入 2 行，删除 2 行' })).toBeVisible();
+    expect(await readTarget()).toEqual({ parents: [[1, '范围外变更保留'], [2, '父-替换'], ...merged.parents.slice(-2)],
+      children: [[11, 1, '范围外'], [21, 2, '子-替换'], ...merged.children.slice(-2)] });
+    expect((await left.query('SELECT count(*)::int AS rows FROM ' + child)).rows).toEqual([{ rows: 3 }]);
     expect(pageErrors).toEqual([]);
     await batch.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

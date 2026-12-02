@@ -156,9 +156,10 @@ interface TransferTask {
 }
 type Input = Record<string, any>;
 type PairedTask = Pick<PostgresStructureBatchPreviewInput, 'source' | 'target' | 'taskId'>;
+type TransferCounts = NonNullable<PostgresTableTransferPreview['merge']>['counts'];
 type TableTransferPreviewRecord = {
   token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; rows: number; confirmation: string;
-  counts?: NonNullable<PostgresTableTransferPreview['merge']>['counts']; sourceVersion?: string; replacementStamp?: string;
+  counts?: TransferCounts; batchCounts?: (TransferCounts | undefined)[]; sourceVersion?: string; replacementStamp?: string;
 };
 /** PostgreSQL独立网络执行账本，共用utility隔离进程及TaskEvent，不进入mysql2或其SQL生成器。 */
 export class PostgresEngine {
@@ -711,7 +712,7 @@ export class PostgresEngine {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, tables: raw.tables };
     const draft = writing ? postgresTableTransferBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresTableTransferBatchPreviewSchema.parse(request);
-    const label = 'PostgreSQL 批量新建传输', profiles = this.postgresPairProfiles(raw, draft, label);
+    const label = 'PostgreSQL 批量数据传输', profiles = this.postgresPairProfiles(raw, draft, label);
     const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables]);
     const previous = this.tableTransferPreviews.get(raw.owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
@@ -721,14 +722,14 @@ export class PostgresEngine {
     return this.withPostgresPair(draft, profiles, label, writing, async (source, target, check, committing, remember) => {
       const plan = await preparePostgresTransferBatch(source, target, draft, check, writing);
       if (writing) {
-        if (plan.stamp !== previous!.stamp) throw Error('批内来源行数或两端定义已变化，请重新预览');
-        return remember(await plan.apply(committing));
+        if (plan.stamp !== previous!.stamp) throw Error('批内两端定义或记录范围已变化，请重新预览');
+        return remember(await plan.apply(committing, previous!.batchCounts));
       }
       await finishPostgresStructurePair(source, target);
       check();
       const confirmation = draft.target.database;
       const token = this.rememberTransferPreview(raw.owner, { ids: profiles.map(profile => profile.id), revision: raw.connectionRevision, pair,
-        stamp: plan.stamp, rows: plan.rows, confirmation });
+        stamp: plan.stamp, rows: plan.rows, confirmation, batchCounts: plan.tables.map(table => table.merge?.counts) });
       return { token, confirmation, tables: plan.tables, sql: plan.sql };
     });
   }

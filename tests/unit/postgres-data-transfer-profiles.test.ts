@@ -112,23 +112,46 @@ it('只允许新建表的传输请求从比较清单携带父表配对', () => {
   expect(() => store.mutatePostgresDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: options } })).toThrow();
 });
 
-it('批量传输仅接收不同的限定表、新建模式及逐表筛选，执行绑定确认和令牌', () => {
+it('批量传输校验限定表、逐表选项、目标确认和令牌', () => {
   const request = { ...batchConfiguration, taskId: randomUUID() };
   expect(validateCommand('postgres.tableTransfer.batch.preview', request)).toEqual(request);
   const approval = { ...request, token: randomUUID(), confirmation: 'warehouse' };
   expect(validateCommand('postgres.tableTransfer.batch.apply', approval)).toEqual(approval);
   const [first, second] = request.tables;
+  for (const mode of ['append', 'merge', 'update-existing', 'skip-existing'] as const)
+    expect(validateCommand('postgres.tableTransfer.batch.preview', { ...request, mode })).toEqual({ ...request, mode });
   for (const invalid of [
-    { ...request, mode: 'append' }, { ...request, mode: 'create-structure' },
+    { ...request, mode: 'replace' }, { ...request, mode: 'create-structure' },
     { ...request, tables: [first] }, { ...request, tables: [first, { ...second, target: first.target }] },
     { ...request, tables: [first, { ...second, source: first.source }] },
     { ...request, tables: [first, { ...second, source: '未限定表' }] },
+    { ...request, mode: 'append', tables: [first, { ...second, target: '未限定表' }] },
     { ...request, tables: [first, { ...second, target: '"pg_catalog"."系统表"' }] },
+    { ...request, tables: [{ ...first, mapping: configuration.mapping }, second] },
+    { ...request, mode: 'append', tables: [{ ...first, mapping: [{ source: '批次号', target: 'id', key: true }] }, second] },
     { ...request, target: request.source, tables: [{ ...first, target: first.source }, second] },
     { ...request, source: { ...request.source, password: '凭据' } },
   ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', invalid)).toThrow();
   expect(() => validateCommand('postgres.tableTransfer.batch.apply', { ...approval, token: undefined })).toThrow();
   expect(() => validateCommand('postgres.tableTransfer.batch.apply', { ...approval, confirmation: '' })).toThrow();
+});
+
+it('已有表方案保留逐表映射和替换范围，拒绝嵌套目标条件', async () => {
+  const [first, second] = batchConfiguration.tables;
+  const options: PostgresTableTransferBatchConfiguration = { ...batchConfiguration, mode: 'replace', tables: [
+    { ...first, mapping: configuration.mapping, replacement: configuration.replacement }, { ...second, replacement: { scope: 'all' } },
+  ] };
+  const request = { ...addBatch, profile: { ...addBatch.profile, configuration: options } };
+  const [saved] = store.mutatePostgresBatchDataTransferProfiles(validateCommand('postgresBatchDataTransferProfiles.mutate', request));
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.readPostgresBatchDataTransferProfile({ selected: saved })).toEqual(options);
+  const replacement = configuration.replacement!;
+  if (replacement.scope !== 'filtered') throw Error('需要筛选替换夹具');
+  const nested = { scope: 'filtered', filter: { ...replacement.filter, group: { mode: 'any', children: [0] } } };
+  expect(() => store.mutatePostgresBatchDataTransferProfiles({ ...request, profile: { ...request.profile,
+    configuration: { ...options, tables: [{ ...options.tables[0], replacement: nested }, options.tables[1]] },
+  } })).toThrow();
 });
 
 it('重开配置库后按原顺序载入批次及筛选，与同名单表方案独立', async () => {

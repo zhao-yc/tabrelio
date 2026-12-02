@@ -15,7 +15,7 @@ import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
-import { PostgresTransferFilter } from './PostgresTransferFilter';
+import { PostgresTransferFilter, PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
 import { ErrorBox, Field, Modal } from './ui';
 
 const modes: Record<PostgresTableTransferMode, { title: string; confirm: string }> = {
@@ -52,7 +52,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const [mapping, setMapping] = useState<FieldMapping>([]);
   const [rules, setRules] = useState<FilterRule[]>([]);
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
-  const [targetScope, setTargetScope] = useState<'' | 'all' | 'filtered'>('');
+  const [targetScope, setTargetScope] = useState<PostgresReplacementScope>('');
   const [targetRules, setTargetRules] = useState<FilterRule[]>([]);
   const [targetFilterMode, setTargetFilterMode] = useState<FilterMode>('all');
   const [schema, setSchema] = useState(initialRelation?.schema ?? ''), [tableName, setTableName] = useState(initialRelation?.name ?? '');
@@ -225,18 +225,10 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
       {!structureOnly && source.table && <PostgresTransferFilter key={JSON.stringify([formVersion, source])} endpoint={source} label={text.sourceFilter}
         loading={text.filterLoading} filters={rules} mode={filterMode} disabled={disabled}
         onFiltersChange={value => edit(() => setRules(value))} onModeChange={value => edit(() => setFilterMode(value))}/>}
-      {mode === 'replace' && <>
-        <Field label={text.targetScope}><select aria-label={text.targetScope} value={targetScope} disabled={disabled}
-          onChange={event => { const value = event.target.value as typeof targetScope; edit(() => setTargetScope(value)); }}>
-          <option value="">{text.chooseScope}</option><option value="all">{text.allTarget}</option>
-          <option value="filtered">{text.filteredTarget}</option>
-        </select></Field>
-        <p>{text.replaceHint}{targetScope === 'filtered' && ' ' + text.filteredReplaceHint}</p>
-        {targetScope === 'filtered' && target.table && <PostgresTransferFilter key={JSON.stringify([formVersion, target])}
-          endpoint={target} label={text.targetFilter} loading={text.targetFilterLoading} filters={targetRules}
-          mode={targetFilterMode} disabled={disabled}
-          onFiltersChange={value => edit(() => setTargetRules(value))} onModeChange={value => edit(() => setTargetFilterMode(value))}/>}
-      </>}
+      {mode === 'replace' && <PostgresTransferReplacement key={JSON.stringify([formVersion, target])} endpoint={target}
+        scope={targetScope} filters={targetRules} mode={targetFilterMode} disabled={disabled}
+        onScopeChange={value => edit(() => setTargetScope(value))}
+        onFiltersChange={value => edit(() => setTargetRules(value))} onModeChange={value => edit(() => setTargetFilterMode(value))}/>}
       {!creating && source.table && target.table && <DataCompareMapping key={JSON.stringify([formVersion, source, target])} family="postgresql"
         transferMode={mode} source={source} target={target} disabled={disabled} mapping={mapping} change={value => edit(() => setMapping(value))}/>}
       {preview && <fieldset><legend>{text.preview}</legend>

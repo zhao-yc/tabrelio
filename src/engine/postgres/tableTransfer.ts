@@ -6,7 +6,7 @@ import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import { isPostgresImportUpdateColumn, type PostgresTableOutcome } from '../../shared/postgresTable';
 import { postgresTableTransferBatchLimits, postgresTableTransferCreatesTable, postgresTableTransferLimits as limits,
   postgresTableTransferUsesKey, postgresTableTransferZh as text, type PostgresTableTransferBatchInput,
-  type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
+  type PostgresTableTransferBatchPreview, type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mappedColumns, mappedKeyNames } from '../../shared/dataCompareMapping';
 import type { PostgresConnection } from './connection';
@@ -212,6 +212,10 @@ const createStageSql = (plan: TransferPlan) => `CREATE TEMP TABLE "dbark_transfe
 const receiveStageSql = (plan: TransferPlan) => `COPY ${stage} (${plan.names}) FROM STDIN WITH (FORMAT text, ENCODING 'UTF8')`;
 const sendStageSql = (plan: TransferPlan) => `COPY (SELECT ${plan.sourceNames} ${plan.sourceScope}) TO STDOUT WITH (FORMAT text, ENCODING 'UTF8')`;
 const dropStageSql = `DROP TABLE ${stage}`;
+const stagedTransferSql = (plan: TransferPlan) => [createStageSql(plan), '-- 来源会话读取\n' + sendStageSql(plan),
+  '-- 目标会话接收\n' + receiveStageSql(plan), plan.merge?.update,
+  plan.insert && (plan.incoming ? `WITH incoming AS MATERIALIZED (${plan.incoming})\n` : '') + plan.insert, dropStageSql,
+].filter((sql): sql is string => sql !== undefined);
 
 /** 流按目标接收速度加背压，先确认两条 COPY 命令退出，再决定目标事务是否提交。 */
 async function relay(source: PostgresConnection, target: PostgresConnection, plan: TransferPlan, check: () => void, bytes: StreamBudget) {
@@ -290,21 +294,22 @@ async function advanceTransferSequences(target: PostgresConnection, plan: Transf
   }
 }
 
-export async function applyPostgresTransfer(source: PostgresConnection, target: PostgresConnection,
-  plan: TransferPlan, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
-  if (plan.creation) {
-    await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
-    await executeTransferDdl(target, plan.creation.beforeData, check);
-  }
+async function stageExpectedTransfer(source: PostgresConnection, target: PostgresConnection, plan: TransferPlan,
+  expected: FileImportConflictCounts | undefined, check: () => void, bytes?: StreamBudget) {
   const counts = plan.mode === 'create-structure' || (plan.creation && !plan.rows)
-    ? undefined : await stagePostgresTransfer(source, target, plan, check);
+    ? undefined : await stagePostgresTransfer(source, target, plan, check, bytes);
   if (JSON.stringify(counts) !== JSON.stringify(expected)) throw Error('预计新增或匹配行数已变化，请重新预览');
-  if (plan.replacement) {
-    const removed = await target.query(`WITH deleted AS (${plan.replacement.deleteSql} RETURNING 1)
-      SELECT pg_catalog.count(*)::text FROM deleted`, undefined, budget());
-    if (removed.truncated || removed.rows[0]?.c0 !== String(plan.replacement.deleted)) throw Error('实际删除量与预览不同，整批未提交');
-    check();
-  }
+  return counts;
+}
+
+async function deleteTransferRows(target: PostgresConnection, replacement: NonNullable<TransferPlan['replacement']>, check: () => void) {
+  const removed = await target.query(`WITH deleted AS (${replacement.deleteSql} RETURNING 1)
+    SELECT pg_catalog.count(*)::text FROM deleted`, undefined, budget());
+  if (removed.truncated || removed.rows[0]?.c0 !== String(replacement.deleted)) throw Error('实际删除量与预览不同，整批未提交');
+  check();
+}
+
+async function writeTransferRows(target: PostgresConnection, plan: TransferPlan, counts: FileImportConflictCounts | undefined, check: () => void) {
   if (counts?.matchedUpdates && plan.merge?.update) {
     const updated = await target.query(`
       WITH written AS (${plan.merge.update})
@@ -315,6 +320,17 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
   }
   await verifyInsert(target, plan, counts?.inserted ?? plan.rows);
   check();
+}
+
+export async function applyPostgresTransfer(source: PostgresConnection, target: PostgresConnection,
+  plan: TransferPlan, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
+  if (plan.creation) {
+    await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
+    await executeTransferDdl(target, plan.creation.beforeData, check);
+  }
+  const counts = await stageExpectedTransfer(source, target, plan, expected, check);
+  if (plan.replacement) await deleteTransferRows(target, plan.replacement, check);
+  await writeTransferRows(target, plan, counts, check);
   if (plan.creation) {
     await executeTransferDdl(target, [...plan.creation.afterData, ...plan.creation.foreignSql], check);
     await plan.creation.verify();
@@ -351,10 +367,18 @@ async function commitTransfer(source: PostgresConnection, target: PostgresConnec
   return { outcome: 'unknown', affected: 0, message: '未取得完整提交回执，请先核对目标数据' };
 }
 
-/** 全批使用同一个来源快照和目标事务。先核对目标关系命名空间，再按建表、数据、键和外键分段。 */
+type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'sql'> & {
+  rows: number; stamp: string;
+  apply(committing: () => void, counts?: readonly (FileImportConflictCounts | undefined)[]): Promise<PostgresTableOutcome>;
+};
+
+/** 全批使用同一个来源快照和目标事务。已有表共用单表暂存、写入和核对逻辑。 */
 export async function preparePostgresTransferBatch(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferBatchInput,
-  check: () => void, writing: boolean) {
+  check: () => void, writing: boolean): Promise<BatchPlan> {
   await beginTransfer(source, target, input.mode, check, writing);
+  if (!postgresTableTransferCreatesTable(input.mode)) return prepareExistingTransferBatch(source, target, input, check, writing);
+
+  // 先核对目标关系命名空间，再按建表、数据、键和外键分段。
   const tablePairs = input.tables.map(({ source, target }) => ({ source, target }));
   const batchTargets = new Set(tablePairs.map(pair => pair.target));
   const occupied = new Set<string>();
@@ -374,8 +398,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     plans.push({ ...plan, creation: plan.creation });
   }
   const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql') => plans.flatMap(plan => plan.creation[phase]);
-  const sql = [...ddl('beforeData'), ...plans.flatMap(plan => plan.rows
-    ? [createStageSql(plan), '-- 来源会话读取\n' + sendStageSql(plan), '-- 目标会话接收\n' + receiveStageSql(plan), plan.insert!, dropStageSql] : []),
+  const sql = [...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
   ...ddl('afterData'), ...ddl('foreignSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : [])].join(';\n\n');
   if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
   return { rows, stamp: JSON.stringify(plans.map(plan => [plan.stamp, plan.rows])), sql,
@@ -400,6 +423,56 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
       }
       return commitTransfer(source, target, check, committing, { outcome: 'committed', affected: rows,
         message: input.mode === 'create-structure' ? `已确认新建 ${plans.length} 张目标空表` : `已确认新建 ${plans.length} 张目标表并核对 ${rows} 行` });
+    },
+  };
+}
+
+async function prepareExistingTransferBatch(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferBatchInput,
+  check: () => void, writing: boolean): Promise<BatchPlan> {
+  const plans: TransferPlan[] = [];
+  let rows = 0, deleted = 0;
+  // 按目标限定名固定锁顺序。数据仍按用户在预览中看到的表顺序写入。
+  for (const [index, entry] of [...input.tables.entries()].sort(([, a], [, b]) => a.target < b.target ? -1 : 1)) {
+    const plan = await planTransfer(source, target, { taskId: input.taskId, mode: input.mode,
+      source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target },
+      sourceFilter: entry.sourceFilter, mapping: entry.mapping, replacement: entry.replacement,
+    }, check, writing);
+    rows += plan.rows;
+    deleted += plan.replacement?.deleted ?? 0;
+    if (rows > limits.rows || deleted > limits.rows) throw Error('同一批次最多读取 100,000 行、删除 100,000 行');
+    plans[index] = plan;
+  }
+  const deletions = [...plans].reverse().flatMap(plan => plan.replacement ? [plan.replacement] : []);
+  const sql = [...deletions.map(replacement => replacement.deleteSql), ...plans.flatMap(stagedTransferSql)].join(';\n\n');
+  if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
+  const tables: BatchPlan['tables'] = [];
+  const previewBytes = { remaining: limits.bytes };
+  for (const [index, plan] of plans.entries()) {
+    const counts = !writing && plan.merge ? await stagePostgresTransfer(source, target, plan, check, previewBytes) : undefined;
+    if (counts) {
+      await target.query(dropStageSql, undefined, budget());
+      check();
+    }
+    tables.push({ source: input.tables[index].source, target: plan.target, rows: plan.rows,
+      ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
+      ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}),
+    });
+  }
+  return { rows, stamp: JSON.stringify(plans.map(plan => [plan.stamp, plan.rows, plan.sourceVersion, plan.replacement?.stamp])), sql, tables,
+    async apply(committing, expected) {
+      // 先逆序移除子表范围，再按清单写入父表和子表。提交前由 PostgreSQL 核对延迟约束。
+      for (const replacement of deletions) await deleteTransferRows(target, replacement, check);
+      const bytes = { remaining: limits.bytes };
+      let affected = deleted;
+      for (const [index, plan] of plans.entries()) {
+        const counts = await stageExpectedTransfer(source, target, plan, expected?.[index], check, bytes);
+        await writeTransferRows(target, plan, counts, check);
+        await target.query(dropStageSql, undefined, budget());
+        check();
+        affected += counts ? counts.inserted + counts.matchedUpdates : plan.rows;
+      }
+      return commitTransfer(source, target, check, committing, { outcome: 'committed', affected,
+        message: `已确认传输 ${plans.length} 张目标表，写入 ${affected - deleted} 行` + (deleted ? `，删除 ${deleted} 行` : '') });
     },
   };
 }

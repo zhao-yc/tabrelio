@@ -46,7 +46,7 @@ MySQL 和 MariaDB 的单表和多表同步都支持异名字段与联合业务�
 
 迁移到新表时，选择「新建表 · 仅结构」或「新建表 · 结构和数据」，指定目标库、schema 和新表名。应用会在同一事务创建并核对表结构与数据。[跨库新建目标表](development/postgres-table-transfer-20261202.md#跨库新建目标表)
 
-迁移多张 PostgreSQL 表时，可打开「批量新建表」，为各表填写新表名、目标 schema 和筛选。预览并确认目标库后，整批在一个事务中执行。[批量新建目标表](development/postgres-table-transfer-20261202.md#批量新建目标表)
+迁移多张 PostgreSQL 表时，可打开「批量传输」同时新建目标表，或向已有表追加、按键合并、更新、补入和替换。可逐表配对、设置筛选并调整顺序。预览并确认目标库后，整批在一个事务中执行。[批量新建目标表](development/postgres-table-transfer-20261202.md#批量新建目标表) · [批量写入已有表](development/postgres-table-transfer-20261202.md#批量写入已有表)
 
 重复迁移时可保存「批量传输方案」。载入后可沿用表清单和筛选更换目标，重读目录并重新预览。[保存和复用批量传输方案](development/postgres-table-transfer-20261202.md#保存和复用批量传输方案)
 

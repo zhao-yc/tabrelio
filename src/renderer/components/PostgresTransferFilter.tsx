@@ -1,10 +1,31 @@
 import { useEffect, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
-import type { PostgresTableTransferEndpoint } from '../../shared/postgresTableTransfer';
+import { postgresTableTransferZh as text, type PostgresTableTransferEndpoint } from '../../shared/postgresTableTransfer';
 import { readDataCompareFields } from '../dataCompareFields';
 import { errorMessage } from '../lib';
 import { TableFilterPanel } from './TableFilterPanel';
-import { ErrorBox } from './ui';
+import { ErrorBox, Field } from './ui';
+
+export type PostgresReplacementScope = '' | 'all' | 'filtered';
+
+/** 需要逐表明确选择替换范围，只有筛选替换读目标字段。 */
+export function PostgresTransferReplacement({ endpoint, scope, filters, mode, disabled, onScopeChange, onFiltersChange, onModeChange }: {
+  endpoint: PostgresTableTransferEndpoint; scope: PostgresReplacementScope; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
+  onScopeChange(value: PostgresReplacementScope): void;
+  onFiltersChange(value: FilterRule[]): boolean; onModeChange(value: FilterMode): boolean;
+}) {
+  return <>
+    <Field label={text.targetScope}><select aria-label={text.targetScope} value={scope} disabled={disabled}
+      onChange={event => onScopeChange(event.target.value as PostgresReplacementScope)}>
+      <option value="">{text.chooseScope}</option><option value="all">{text.allTarget}</option>
+      <option value="filtered">{text.filteredTarget}</option>
+    </select></Field>
+    <p>{text.replaceHint}{scope === 'filtered' && ' ' + text.filteredReplaceHint}</p>
+    {scope === 'filtered' && endpoint.table && <PostgresTransferFilter endpoint={endpoint} label={text.targetFilter}
+      loading={text.targetFilterLoading} filters={filters} mode={mode} disabled={disabled}
+      onFiltersChange={onFiltersChange} onModeChange={onModeChange}/>}
+  </>;
+}
 
 export function PostgresTransferFilter({ endpoint, label, loading, filters, mode, disabled, onFiltersChange, onModeChange }: {
   endpoint: PostgresTableTransferEndpoint; label: string; loading: string; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
