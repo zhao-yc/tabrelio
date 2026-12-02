@@ -19,6 +19,11 @@ export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructure
 export type PostgresStructureSyncApplyInput = z.infer<typeof postgresStructureSyncApplySchema>;
 export type PostgresStructureDifferenceCategory = 'column' | 'default' | 'nullability' | 'column-comment' | 'column-order' |
   'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy';
+export interface PostgresStructureColumnDrop {
+  name: string;
+  required: string[];
+  implicit: string[];
+}
 export interface PostgresStructureDifference {
   id: string;
   category: PostgresStructureDifferenceCategory;
@@ -26,6 +31,7 @@ export interface PostgresStructureDifference {
   source?: string;
   target?: string;
   blocked?: string;
+  removal?: PostgresStructureColumnDrop;
 }
 export interface PostgresStructureComparison {
   stamp: string;
@@ -41,6 +47,7 @@ export interface PostgresStructureSyncPreview {
   statements: string[];
   checkedColumns: string[];
   generationEdits: PostgresStructureGenerationEdit[];
+  columnDrops: PostgresStructureColumnDrop[];
 }
 
 export const postgresStructureCompareZh = {
@@ -51,6 +58,8 @@ export const postgresStructureCompareZh = {
   confirmation: '输入准确的目标名', statements: '同步 SQL',
   checkedColumns: '执行前会在目标表锁内重新核对存量值',
   generationEffects: { stored: '重算已有记录', virtual: '读取时按新公式计算', detach: '保留现有值并转为普通字段' },
+  dropColumn: '删除字段', dropStoredValues: '以下字段及其存量值将被删除',
+  dropRequired: '须一并选择的差异', dropImplicit: '字段移除时一并删除',
   select: '选择', category: '类别', name: '名称', operation: '同步范围', review: '查看定义', blocked: '仅供核对',
   missing: '无', noDiff: '两侧表结构没有差异', selected: (n: number) => `已选 ${n} 项`,
   stale: '两侧结构已变化，请重新比较',

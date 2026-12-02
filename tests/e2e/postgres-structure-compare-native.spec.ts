@@ -362,6 +362,95 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await compare.click();
     await expect(customFormula).toContainText('依赖目标库尚未核对');
     await expect(modal.getByRole('checkbox', { name: '字段定义 total', exact: true })).toHaveCount(0);
+
+    const dropTable = '"public"."删列范围"';
+    await left.query(`CREATE TABLE ${dropTable}(id int PRIMARY KEY, keep text NOT NULL,
+      retained_formula int GENERATED ALWAYS AS (id * 3) STORED);
+      CREATE INDEX "删列索引" ON ${dropTable}(id)`);
+    await right.query(`CREATE TABLE ${dropTable}(id int PRIMARY KEY, keep text,
+      retained_formula int GENERATED ALWAYS AS (retire + 2) STORED,
+      retire int CONSTRAINT "删列非空" NOT NULL DEFAULT 7,
+      dependent int GENERATED ALWAYS AS (retire * 2) STORED,
+      serial_cut serial, identity_cut int GENERATED ALWAYS AS IDENTITY,
+      protected int UNIQUE, stats_extra int, shared_owner int, shared_reference int,
+      CONSTRAINT "删列检查" CHECK (retire > 0));
+      COMMENT ON COLUMN ${dropTable}.retire IS '待删备注';
+      CREATE INDEX "删列索引" ON ${dropTable}((retire + 1)) WHERE retire > 1;
+      CREATE VIEW public."保留视图" AS SELECT protected FROM ${dropTable};
+      CREATE TABLE public."引用表"(parent_id int REFERENCES ${dropTable}(protected));
+      CREATE STATISTICS public."保留统计" (dependencies) ON stats_extra, keep FROM ${dropTable};
+      CREATE SEQUENCE public."共用序列" OWNED BY ${dropTable}.shared_owner;
+      ALTER TABLE ${dropTable} ALTER COLUMN shared_owner SET DEFAULT nextval('public."共用序列"'),
+        ALTER COLUMN shared_reference SET DEFAULT nextval('public."共用序列"');
+      INSERT INTO ${dropTable}(id, protected, stats_extra) VALUES (1,31,12);
+      INSERT INTO public."引用表" VALUES (31)`);
+    const sequence = async (field: string) => (await right.query('SELECT pg_get_serial_sequence($1,$2) AS name', [dropTable, field])).rows[0].name;
+    const removedSequences = [await sequence('serial_cut'), await sequence('identity_cut')];
+    expect(removedSequences.every(name => typeof name === 'string')).toBe(true);
+    const readDropFixture = () => right.query(`SELECT * FROM ${dropTable} ORDER BY id`).then(result => result.rows);
+    const beforeDrop = await readDropFixture();
+    const row = (name: string) => modal.getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) });
+    const checkDrop = (name: string) => modal.getByRole('checkbox', { name, exact: true }).check();
+    const dropSelection = ['字段定义 retire', '字段定义 dependent', '字段定义 retained_formula', '字段定义 serial_cut',
+      '字段定义 identity_cut', '索引 删列索引', '约束 删列检查', '可空性 keep'];
+    await modal.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption('');
+    await modal.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption('');
+    await choose(text.source, '比较来源', database, dropTable);
+    await choose(text.target, '同步目标', targetDatabase, dropTable);
+    await compare.click();
+    await expect(row('protected')).toContainText('保留视图');
+    await expect(row('protected')).toContainText('引用表');
+    await expect(row('stats_extra')).toContainText('保留统计');
+    await expect(row('shared_owner')).toContainText('共用序列');
+    for (const name of ['protected', 'stats_extra', 'shared_owner']) await expect(row(name).getByRole('checkbox')).toHaveCount(0);
+    await checkDrop(dropSelection[0]);
+    await preview.click();
+    await expect(alert).toContainText(/删除字段 retire 前请一并选择/);
+    for (const name of ['dependent', 'retained_formula', '删列索引', '删列检查']) await expect(alert).toContainText(name);
+    for (const name of dropSelection.slice(1)) await checkDrop(name);
+    const dropPlan = async () => {
+      await preview.click();
+      await expect(modal.getByText(text.dropStoredValues, { exact: true })).toBeVisible();
+      await expect(modal.getByText(/所属序列.*serial_cut/).last()).toBeVisible();
+      await expect(modal.getByText(/所属序列.*identity_cut/).last()).toBeVisible();
+      const sql = await modal.getByRole('group', { name: text.statements }).locator('pre').innerText();
+      const drop = sql.indexOf('DROP COLUMN "retire" RESTRICT');
+      expect(drop).toBeGreaterThan(0);
+      for (const prefix of ['DROP COLUMN "dependent" RESTRICT', 'DROP CONSTRAINT "删列检查" RESTRICT',
+        'DROP INDEX "public"."删列索引" RESTRICT', 'ALTER COLUMN "retained_formula" SET EXPRESSION']) {
+        expect(sql.indexOf(prefix)).toBeGreaterThanOrEqual(0);
+        expect(sql.indexOf(prefix)).toBeLessThan(drop);
+      }
+      await expect(apply).toBeDisabled();
+      await confirmation.fill(targetDatabase + '.' + dropTable);
+      await expect(apply).toBeEnabled();
+    };
+    await dropPlan();
+    expect(await readDropFixture()).toEqual(beforeDrop);
+    await right.query(`CREATE VIEW public."新依赖" AS SELECT retire FROM ${dropTable}`);
+    await apply.click();
+    await expect(alert).toContainText(text.stale);
+    expect(await readDropFixture()).toEqual(beforeDrop);
+    await right.query('DROP VIEW public."新依赖"');
+    await compare.click();
+    for (const name of dropSelection) await checkDrop(name);
+    await dropPlan();
+    await apply.click();
+    await expect(alert).toContainText(/contains null values/i);
+    expect(await readDropFixture()).toEqual(beforeDrop);
+    for (const field of ['serial_cut', 'identity_cut']) expect(await sequence(field)).toBe(removedSequences[field === 'serial_cut' ? 0 : 1]);
+    await right.query(`UPDATE ${dropTable} SET keep='仍在' WHERE id=1`);
+    await dropPlan();
+    await apply.click();
+    await expect(modal.getByRole('status').filter({ hasText: '已同步并核对' })).toContainText('8 项');
+    expect(await readDropFixture()).toEqual([{ id: 1, keep: '仍在', retained_formula: 3, protected: 31, stats_extra: 12, shared_owner: 1, shared_reference: 2 }]);
+    for (const name of removedSequences) {
+      expect((await right.query('SELECT to_regclass($1) AS ref', [name])).rows[0].ref).toBeNull();
+    }
+    expect((await right.query('SELECT * FROM public."保留视图"')).rows).toEqual([{ protected: 31 }]);
+    expect((await right.query('SELECT * FROM public."引用表"')).rows).toEqual([{ parent_id: 31 }]);
+    expect((await right.query('SELECT pg_get_indexdef(\'public."删列索引"\'::regclass) AS definition')).rows[0].definition).toContain('(id)');
+    expect((await right.query('SELECT stxname FROM pg_statistic_ext WHERE stxrelid=$1::regclass', [dropTable])).rows).toEqual([{ stxname: '保留统计' }]);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

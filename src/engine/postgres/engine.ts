@@ -730,7 +730,8 @@ export class PostgresEngine {
         expires: Date.now() + postgresTableTransferLimits.lifetimeMs, pair, stamp: plan.stamp, confirmation });
       setTimeout(() => { if (this.structureSyncPreviews.get(owner)?.token === token) this.structureSyncPreviews.delete(owner); },
         postgresTableTransferLimits.lifetimeMs).unref();
-      return { token, confirmation, statements: plan.statements, checkedColumns: plan.checkedColumns, generationEdits: plan.generationEdits };
+      return { token, confirmation, statements: plan.statements, checkedColumns: plan.checkedColumns,
+        generationEdits: plan.generationEdits, columnDrops: plan.columnDrops };
     });
   }
 

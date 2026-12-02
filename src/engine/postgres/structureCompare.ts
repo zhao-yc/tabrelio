@@ -8,6 +8,7 @@ import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
+import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { readPostgresStructureDefinitions } from './structureDefinitions';
 import { assertDistinctPostgresRelations } from './tableTransfer';
 import { containsPostgresSequenceCall, readPostgresDatabaseCollation } from './tableTransferCreate';
@@ -30,7 +31,7 @@ const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment']);
 const phase = { dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
-  columnAttribute: 6, addConstraint: 7, addIndex: 8, addForeignKey: 9, comment: 10 };
+  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, addConstraint: 9, addIndex: 10, addForeignKey: 11, comment: 12 };
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
 type Column = Facts['output']['columns'][number];
@@ -143,12 +144,21 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 
-function blocked(entry: Entry, source: Snapshot, target: Snapshot) {
+const dropDependencyLabel = ({ category, name }: PostgresColumnDropEffects['required'][number]) =>
+  ({ column: '生成列', constraint: '约束', index: '索引' })[category] + ' ' + name;
+
+function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: PostgresColumnDropEffects) {
   const { category, name } = entry;
   if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
   const left = source.columns.get(name), right = target.columns.get(name);
   if (category === 'column') {
-    if (!left) return '删除字段及其依赖需单独核对';
+    if (!left) {
+      if (!removal) return '删除字段及其依赖需单独核对';
+      if (removal.blocked.length) return '删除字段依赖范围外对象：' + removal.blocked.join('、');
+      // 用户触发器可以在函数体动态读取 NEW 或 OLD，依赖目录无法证明删列后仍能运行。
+      if (target.facts.output.triggers?.some(trigger => !trigger.internal)) return '删除字段前需核对目标用户触发器';
+      return undefined;
+    }
     if (left.generation || right?.generation) {
       const generation = postgresStructureGenerationChange(left, right);
       if (!generation) return '此生成方式、类型或排序规则变更需单独核对';
@@ -193,25 +203,37 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot) {
   return ['column', 'default', 'nullability', 'column-comment', 'constraint', 'index', 'table-comment'].includes(category) ? undefined : browseOnly;
 }
 
-function comparison(source: Snapshot, target: Snapshot): PostgresStructureComparison {
+function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<string, PostgresColumnDropEffects>): PostgresStructureComparison {
   const differences: PostgresStructureDifference[] = [];
   for (const key of new Set([...source.entries.keys(), ...target.entries.keys()])) {
     const left = source.entries.get(key), right = target.entries.get(key), entry = (left ?? right)!;
     if (left?.signature === right?.signature) continue;
     if (columnCategories.has(entry.category) && (!source.columns.has(entry.name) || !target.columns.has(entry.name))) continue;
+    const drop = entry.category === 'column' && !left ? drops.get(entry.name) : undefined;
     const detail = (side: Snapshot, item?: Entry) => item && entry.category === 'column' && (!left || !right)
       ? [item.value, ...[...columnCategories].flatMap(category => {
         const property = side.entries.get(JSON.stringify([category, entry.name]));
         return property ? [property.category === 'default' ? 'DEFAULT ' + property.value : property.value] : [];
       })].join('\n') : item?.value;
     differences.push({ id: key, category: entry.category, name: entry.name, source: detail(source, left), target: detail(target, right),
-      blocked: blocked(entry, source, target) });
+      blocked: blocked(entry, source, target, drop), removal: drop && {
+        name: entry.name, required: drop.required.map(dropDependencyLabel), implicit: drop.implicit,
+      } });
+  }
+  const byId = new Map(differences.map(diff => [diff.id, diff]));
+  for (const difference of differences) {
+    if (!difference.removal || difference.blocked) continue;
+    const unavailable = drops.get(difference.name)!.required.filter(item => {
+      const dependency = byId.get(id(item.category, item.name));
+      return !dependency || dependency.blocked;
+    });
+    if (unavailable.length) difference.blocked = '删除字段依赖当前不可同步的对象：' + unavailable.map(dropDependencyLabel).join('、');
   }
   const shared = (a: Snapshot, b: Snapshot) => a.order.filter(name => b.columns.has(name));
   if (JSON.stringify(shared(source, target)) !== JSON.stringify(shared(target, source)))
     differences.push({ id: id('column-order', ''), category: 'column-order', name: '',
       source: source.order.join('、'), target: target.order.join('、'), blocked: '字段顺序需单独核对' });
-  return { stamp: digest([source.stamp, target.stamp]), differences };
+  return { stamp: digest([source.stamp, target.stamp, [...drops]]), differences };
 }
 
 /** 同步执行在目标锁内重读目录。来源保持独立读快照，两个连接别名不能同步同一物理表。 */
@@ -233,8 +255,10 @@ export async function readPostgresStructurePair(source: PostgresConnection, targ
   const left = await readSnapshot(source, input.source.table);
   check();
   const right = await readSnapshot(target, input.target.table);
+  const drops = await readPostgresColumnDropEffects(target, right.facts.oid,
+    right.facts.output.editStamp ? right.order.filter(name => !left.columns.has(name)) : []);
   check();
-  return { left, right, report: comparison(left, right) };
+  return { left, right, drops, report: comparison(left, right, drops) };
 }
 
 const comment = (object: string, value: string | null) => 'COMMENT ON ' + object + ' IS ' + (value === null ? 'NULL' : postgresDdlLiteral(value));
@@ -242,7 +266,7 @@ const comment = (object: string, value: string | null) => 'COMMENT ON ' + object
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
 export async function preparePostgresStructureSync(target: PostgresConnection, pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
   selected: readonly string[], check: () => void) {
-  const { left, right, report } = pair;
+  const { left, right, drops, report } = pair;
   const diffs = new Map(report.differences.map(item => [item.id, item]));
   const entries = selected.map(key => {
     const diff = diffs.get(key);
@@ -278,11 +302,24 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const droppedDefaults = new Set<string>();
   const recomputed: Column[] = [];
   const generationEdits: PostgresStructureGenerationEdit[] = [];
+  const columnDrops = entries.flatMap(entry => entry.removal ? [entry.removal] : []);
+  const selectedIds = new Set(selected);
+  const releasedSequences = new Set<string>();
+  for (const { name } of columnDrops) {
+    const removal = drops.get(name)!;
+    const missing = removal.required.filter(item => !selectedIds.has(id(item.category, item.name)));
+    if (missing.length) throw Error('删除字段 ' + name + ' 前请一并选择 ' + missing.map(dropDependencyLabel).join('、'));
+    for (const sequence of removal.sequences) releasedSequences.add(sequence);
+  }
   for (const { category, name, id: key } of entries) {
     const identifier = name ? quote(name) : '';
     const source = left.columns.get(name), destination = right.columns.get(name);
     desired(key);
-    if (category === 'column' && source) {
+    if (category === 'column' && !source) {
+      add(destination?.generation ? phase.dropGenerated : phase.dropColumn, alter + 'DROP COLUMN ' + identifier + ' RESTRICT');
+      order.splice(order.indexOf(name), 1);
+      for (const property of columnCategories) expected.delete(JSON.stringify([property, name]));
+    } else if (category === 'column' && source) {
       const generation = postgresStructureGenerationChange(source, destination);
       const formula = generation && generation.operation !== 'detach' ? postgresGenerationFormula(source) : undefined;
       if (generation) {
@@ -389,8 +426,19 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
   if (!statements.length) throw Error('没有可执行的结构变更');
   await validatePostgresStructureConversions(target, right.sql, conversions, check);
-  return { statements, generationEdits, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
+  const firstDrop = updates.findIndex(item => item.phase === phase.dropGenerated || item.phase === phase.dropColumn);
+  return { statements, generationEdits, columnDrops, firstDrop, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
     stamp: digest([report.stamp, statements, [...foreignParents]]),
+    async verifyDropDependencies() {
+      // 先解除索引、约束及保留生成列的依赖，再检查 PostgreSQL 即将自动处理的对象。
+      const current = await readPostgresColumnDropEffects(target, right.facts.oid, columnDrops.map(item => item.name));
+      const selectedGenerated = new Set(columnDrops.filter(item => right.columns.get(item.name)?.generation).map(item => item.name));
+      for (const [name, removal] of current) {
+        if (removal.blocked.length || removal.required.some(item => item.category !== 'column' || !selectedGenerated.has(item.name)) ||
+            JSON.stringify(removal.sequences) !== JSON.stringify(drops.get(name)!.sequences))
+          throw Error('删除字段前仍有未解除的依赖，事务未提交：' + name);
+      }
+    },
     async verify() {
       const final = await readSnapshot(target, right.sql);
       if (final.facts.oid !== right.facts.oid || JSON.stringify(final.order) !== JSON.stringify(order) ||
@@ -411,6 +459,11 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         if (actual?.reference !== parent.oid || !parent.indexes.includes(actual.index))
           throw Error('目标外键父表身份已变化，事务未提交');
       }
+      if (releasedSequences.size) {
+        const result = await target.query('SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid=ANY($1::oid[]))',
+          [[...releasedSequences]], small());
+        if (result.truncated || result.rows[0]?.c0 !== 't') throw Error('字段所属序列仍存在，事务未提交');
+      }
       await verifyPostgresGenerationValues(target, right.sql, recomputed);
     } };
 }
@@ -424,7 +477,8 @@ export async function finishPostgresStructurePair(source: PostgresConnection, ta
 
 export async function applyPostgresStructureSync(source: PostgresConnection, target: PostgresConnection,
   plan: Awaited<ReturnType<typeof preparePostgresStructureSync>>, changed: number, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
-  for (const sql of plan.statements) {
+  for (const [index, sql] of plan.statements.entries()) {
+    if (index === plan.firstDrop) { await plan.verifyDropDependencies(); check(); }
     if ((await target.query(sql, undefined, small(), undefined, 'extended')).postgresCommand !== sql.split(' ', 1)[0])
       throw Error('目标结构修改回执不符');
     check();

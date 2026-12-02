@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { postgresStructureCompareZh as text, type PostgresStructureCompareInput,
-  type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
+  type PostgresStructureColumnDrop, type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { errorMessage, invoke, uid } from '../lib';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
 const pageSize = 25;
 type Endpoint = PostgresStructureCompareInput['source'];
+
+function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop }) {
+  return <>
+    {!!drop.required.length && <p>{text.dropRequired} · {drop.required.join('、')}</p>}
+    {!!drop.implicit.length && <p>{text.dropImplicit} · {drop.implicit.join('、')}</p>}
+  </>;
+}
 
 /** 编辑两端或同步选择会清除旧确认。提交期间保留原任务直至取得回执。 */
 export function PostgresStructureCompareDialog({ connections, onClose, onDirtyChange, onRefresh }: {
@@ -100,9 +107,10 @@ export function PostgresStructureCompareDialog({ connections, onClose, onDirtyCh
                 checked={selected.includes(row.id)} disabled={disabled || (selected.length >= 128 && !selected.includes(row.id))}
                 onChange={event => pick(row.id, event.target.checked)}/>}</td>
               <td>{category}</td><td>{row.name || '—'}</td>
-              <td><details><summary>{row.blocked ?? text.review}</summary>
+              <td><details><summary>{row.blocked ?? (row.removal ? text.dropColumn : text.review)}</summary>
                 <div className="form-grid"><div><strong>{text.source}</strong><pre className="pg-create-sql">{row.source ?? text.missing}</pre></div>
                   <div><strong>{text.target}</strong><pre className="pg-create-sql">{row.target ?? text.missing}</pre></div></div>
+                {row.removal && <ColumnDropEffects drop={row.removal}/>}
               </details></td>
             </tr>;
           })}</tbody>
@@ -120,6 +128,10 @@ export function PostgresStructureCompareDialog({ connections, onClose, onDirtyCh
         {!!preview.generationEdits.length && <ul>
           {preview.generationEdits.map(edit => <li key={edit.name}>{edit.name} · {text.generationEffects[edit.effect]}</li>)}
         </ul>}
+        {!!preview.columnDrops.length && <>
+          <strong>{text.dropStoredValues}</strong>
+          <ul>{preview.columnDrops.map(drop => <li key={drop.name}>{drop.name}<ColumnDropEffects drop={drop}/></li>)}</ul>
+        </>}
         <pre className="pg-create-sql">{preview.statements.join(';\n\n') + ';'}</pre>
         <Field label={text.confirmation}><input aria-label={text.confirmation} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
