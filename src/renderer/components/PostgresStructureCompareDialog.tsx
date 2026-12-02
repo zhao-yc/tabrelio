@@ -2,11 +2,20 @@ import { useEffect, useRef, useState } from 'react';
 import { postgresStructureCompareZh as text, type PostgresStructureCompareInput,
   type PostgresStructureColumnDrop, type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { errorMessage, invoke, uid } from '../lib';
+import { postgresStructureBatchZh as batchText } from '../locales/postgresStructureBatch.zh-CN';
+import { PostgresStructureBatchDialog } from './PostgresStructureBatchDialog';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
 const pageSize = 25;
 type Endpoint = PostgresStructureCompareInput['source'];
+type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
+type Props = {
+  connections: readonly { id: string; name: string }[];
+  onClose(): void;
+  onDirtyChange(value: boolean): void;
+  onRefresh(id: string): void;
+};
 
 function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop }) {
   return <>
@@ -15,15 +24,24 @@ function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop }) {
   </>;
 }
 
+export function PostgresStructureCompareDialog(props: Props) {
+  const [batch, setBatch] = useState<Sides>();
+  const [single, setSingle] = useState<Sides>();
+  if (batch) return <PostgresStructureBatchDialog {...props} initial={batch} onSingle={sides => { setSingle(sides); setBatch(undefined); }}
+    renderPair={(sides, back, invalidate) => <PostgresStructurePairDialog {...props} initial={sides} fixedPair
+      onClose={back} onUncertain={invalidate} onRefresh={connectionId => { invalidate(); props.onRefresh(connectionId); }}/>}/>;
+  return <PostgresStructurePairDialog {...props} initial={single} onBatch={setBatch}/>;
+}
+
 /** 编辑两端或同步选择会清除旧确认。提交期间保留原任务直至取得回执。 */
-export function PostgresStructureCompareDialog({ connections, onClose, onDirtyChange, onRefresh }: {
-  connections: readonly { id: string; name: string }[];
-  onClose(): void;
-  onDirtyChange(value: boolean): void;
-  onRefresh(id: string): void;
+function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRefresh, initial: sides, fixedPair, onBatch, onUncertain }: Props & {
+  initial?: Sides;
+  fixedPair?: boolean;
+  onBatch?(sides: Sides): void;
+  onUncertain?(): void;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
-  const [source, setSource] = useState<Endpoint>(initial), [target, setTarget] = useState<Endpoint>(initial);
+  const [source, setSource] = useState<Endpoint>(sides?.source ?? initial), [target, setTarget] = useState<Endpoint>(sides?.target ?? initial);
   const [report, setReport] = useState<PostgresStructureComparison>();
   const [selected, setSelected] = useState<string[]>([]);
   const [page, setPage] = useState(0);
@@ -68,10 +86,14 @@ export function PostgresStructureCompareDialog({ connections, onClose, onDirtyCh
         if (outcome.outcome === 'committed') {
           setMessage(outcome.message); setReport(undefined); setSelected([]);
           onRefresh(target.connectionId);
-        } else { setUnknown(outcome.outcome === 'unknown'); setError(outcome.message); }
+        } else {
+          setUnknown(outcome.outcome === 'unknown'); setError(outcome.message);
+          if (outcome.outcome === 'unknown') onUncertain?.();
+        }
       }
     } catch (reason) {
       setUnknown(operation === 'apply');
+      if (operation === 'apply') onUncertain?.();
       setError((operation === 'apply' ? '请先核对目标结构。' : '') + errorMessage(reason));
     } finally {
       active.current = undefined; setRunning(undefined); setCancelling(false);
@@ -89,12 +111,17 @@ export function PostgresStructureCompareDialog({ connections, onClose, onDirtyCh
   return <Modal title={text.title} wide onClose={() => { if (!active.current) onClose(); }}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.direction}</p>
-      <div className="form-grid">
+      {fixedPair ? <div className="form-grid">
+        {([['source', source], ['target', target]] as const).map(([side, endpoint]) => <div key={side}>
+          <strong>{text[side]}</strong><p>{connections.find(item => item.id === endpoint.connectionId)?.name ?? endpoint.connectionId}
+            {' / '}{endpoint.database}{'.'}{endpoint.table}</p>
+        </div>)}
+      </div> : <div className="form-grid">
         <CompareEndpoint label={text.source} connections={connections} disabled={disabled} dialect="postgres" value={source}
           change={value => changeEndpoint(setSource, value)}/>
         <CompareEndpoint label={text.target} connections={connections} disabled={disabled} dialect="postgres" value={target}
           change={value => changeEndpoint(setTarget, value)}/>
-      </div>
+      </div>}
       {report && !differences.length && <p>{text.noDiff}</p>}
       {!!differences.length && <>
         <p>{text.selected(selected.length)} · {differences.length} 项差异</p>
@@ -140,7 +167,8 @@ export function PostgresStructureCompareDialog({ connections, onClose, onDirtyCh
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
-      <button disabled={busy} onClick={onClose}>{text.close}</button>
+      <button disabled={busy} onClick={onClose}>{fixedPair ? batchText.back : text.close}</button>
+      {onBatch && <button disabled={disabled} onClick={() => onBatch({ source, target })}>{batchText.open}</button>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
       <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>

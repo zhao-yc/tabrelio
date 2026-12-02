@@ -2101,6 +2101,8 @@ Hex每页4096字节；只有符合原表编辑资格且完整值在预算内时�
 
 从「工具 → PostgreSQL 结构比较与同步」选择两张表，查看字段、默认值、约束和索引等差异。勾选受支持的差异后预览 SQL，输入准确目标全名即可在同一事务同步。执行时重读两端目录，提交前核对所选变更和未选定义。[PostgreSQL 结构比较与同步](development/postgres-structure-compare-20261202.md)
 
+比较多张 PostgreSQL 表时，打开「多表比较」读取两端目录，可按名称配对或手动指定，批量查看差异数。从配对行进入单表详情，重新比较后可预览和同步。[多表结构比较](development/postgres-structure-compare-20261202.md#多表结构比较)
+
 PostgreSQL 的 `varchar` 缩容以及整数和 `numeric` 的精确转换，可在预览和执行时核对目标原值。超长、越界或需要舍入的记录会阻止同步。类型与默认值可同批选择。[同步字段缩容和精确数值类型](development/postgres-structure-compare-20261202.md#同步字段缩容和精确数值类型)
 
 同步 PostgreSQL 生成列公式时，可一并选择它依赖的字段。存储列按新公式重算，虚拟列按新公式读取。将存储生成列转为普通字段时保留已有值。[同步生成列公式](development/postgres-structure-compare-20261202.md#同步生成列公式)
