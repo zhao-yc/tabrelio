@@ -207,7 +207,7 @@ export class PostgresEngine {
     sourceId: string; target: Omit<PostgresDataCompareEndpoint, 'table'>; owner: string; revision: number; expires: number;
   };
   private readonly transfers = new Map<string, TransferTask>();
-  private readonly appendPreviews = new Map<string, {
+  private readonly tableTransferPreviews = new Map<string, {
     token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; rows: number; confirmation: string;
     counts?: NonNullable<PostgresTableTransferPreview['merge']>['counts'];
   }>();
@@ -604,7 +604,7 @@ export class PostgresEngine {
 
   /** 两条独占连接共担超时。预览只允许原文档凭一次性令牌提交到同一目标。 */
   private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
-    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping };
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping, sourceFilter: raw.sourceFilter };
     const draft = writing ? postgresTableTransferApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresTableTransferPreviewSchema.parse(request);
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
@@ -612,11 +612,11 @@ export class PostgresEngine {
         typeof raw.owner !== 'string' || !Number.isSafeInteger(raw.connectionRevision)) throw Error('传输需要两条可信的 PostgreSQL 连接');
     if (this.stopping || this.closing.has(left.id) || this.closing.has(right.id) || this.ownsTask(draft.taskId) || this.transfers.size >= 32)
       throw Error('PostgreSQL 数据传输任务繁忙或编号重复');
-    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping]), previous = this.appendPreviews.get(raw.owner);
+    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping, draft.sourceFilter]), previous = this.tableTransferPreviews.get(raw.owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
       return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 数据传输预览已失效，请重新预览' };
-    this.appendPreviews.delete(raw.owner);
+    this.tableTransferPreviews.delete(raw.owner);
     const connections = new Set<PostgresConnection>();
     const task: TransferTask = { connectionId: left.id, otherConnectionId: right.id, cancelled: false, publishing: false,
       processAbort: () => connections.forEach(connection => connection.abort()) };
@@ -636,11 +636,11 @@ export class PostgresEngine {
         const plan = await preparePostgresTransfer(source, target, draft, check, writing);
         if (!writing) {
           const counts = plan.merge ? await stagePostgresTransfer(source, target, plan, check) : undefined;
-          if (this.appendPreviews.size >= 32 && !this.appendPreviews.has(raw.owner)) throw Error('PostgreSQL 数据传输预览过多，请稍后重试');
+          if (this.tableTransferPreviews.size >= 32 && !this.tableTransferPreviews.has(raw.owner)) throw Error('PostgreSQL 数据传输预览过多，请稍后重试');
           const token = randomUUID(), owner = raw.owner;
-          this.appendPreviews.set(owner, { token, ids: [left.id, right.id], revision: raw.connectionRevision, pair,
+          this.tableTransferPreviews.set(owner, { token, ids: [left.id, right.id], revision: raw.connectionRevision, pair,
             expires: Date.now() + postgresTableTransferLimits.lifetimeMs, stamp: plan.stamp, rows: plan.rows, confirmation: plan.confirmation, counts });
-          setTimeout(() => { if (this.appendPreviews.get(owner)?.token === token) this.appendPreviews.delete(owner); },
+          setTimeout(() => { if (this.tableTransferPreviews.get(owner)?.token === token) this.tableTransferPreviews.delete(owner); },
             postgresTableTransferLimits.lifetimeMs).unref();
           return { token, rows: plan.rows, columns: plan.columns, confirmation: plan.confirmation, sql: plan.sql,
             ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}) };
@@ -940,7 +940,7 @@ export class PostgresEngine {
     this.closing.add(id);
     this.structureSearches.releaseConnection(id);
     this.invalidateSync(id);
-    for (const [owner, preview] of this.appendPreviews) if (preview.ids.includes(id)) this.appendPreviews.delete(owner);
+    for (const [owner, preview] of this.tableTransferPreviews) if (preview.ids.includes(id)) this.tableTransferPreviews.delete(owner);
     try {
       const transfers = [...this.transfers.values()].filter(task => (task.connectionId === id || task.otherConnectionId === id));
       for (const task of transfers) this.cancelTransfer(task);

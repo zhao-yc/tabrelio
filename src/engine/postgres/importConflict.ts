@@ -15,7 +15,8 @@ const budget = () => ({ rows: 257, bytes: 2 * 1024 * 1024 });
 const keyTypes = ['16', '17', '20', '21', '23', '25', '26', '1042', '1043', '1082', '1083', '1114', '1184', '1186', '1266', '1700', '2950'];
 
 /** 只公布非空、立即生效的完整唯一索引，确保临时键的比较规则与目标键一致。 */
-export async function readPostgresImportKeys(connection: PostgresConnection, relation: ImportRelation): Promise<PostgresImportKey[]> {
+export async function readPostgresImportKeys(connection: PostgresConnection, relation: ImportRelation,
+  privilege: 'UPDATE' | 'INSERT' = 'UPDATE'): Promise<PostgresImportKey[]> {
   const catalogue = await connection.query(`
     WITH RECURSIVE targets(oid) AS (
       SELECT $1::oid
@@ -31,18 +32,18 @@ export async function readPostgresImportKeys(connection: PostgresConnection, rel
     JOIN pg_catalog.pg_opclass op ON op.oid = i.indclass[(k.position - 1)::int]
     WHERE i.indrelid = $1::oid AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
       AND i.indpred IS NULL AND i.indexprs IS NULL AND k.position <= i.indnkeyatts
-      AND pg_catalog.has_table_privilege($1::oid, 'SELECT') AND pg_catalog.has_table_privilege($1::oid, 'UPDATE')
+      AND pg_catalog.has_table_privilege($1::oid, 'SELECT') AND pg_catalog.has_table_privilege($1::oid, $4::text)
       AND pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMP')
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger tr JOIN targets t ON t.oid = tr.tgrelid
         WHERE NOT tr.tgisinternal AND tr.tgenabled <> 'D')
-      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint co JOIN targets t ON t.oid = co.confrelid
-        WHERE co.contype = 'f' AND co.confupdtype IN ('c','n','d'))
+      AND ($4::text = 'INSERT' OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint co JOIN targets t ON t.oid = co.confrelid
+        WHERE co.contype = 'f' AND co.confupdtype IN ('c','n','d')))
     GROUP BY i.indexrelid, index_class.relname, i.indisprimary, i.indnkeyatts
     HAVING count(*) = i.indnkeyatts AND count(DISTINCT a.attnum) = i.indnkeyatts
       AND pg_catalog.bool_and(a.attnotnull AND a.attgenerated = '' AND a.atttypid = ANY($3::oid[])
         AND op.opcdefault AND op.opcnamespace = 'pg_catalog'::regnamespace AND i.indcollation[(k.position - 1)::int] = a.attcollation)
     ORDER BY i.indisprimary DESC, index_class.relname LIMIT 257
-  `, [relation.oid, relation.kind === 'p', keyTypes], budget());
+  `, [relation.oid, relation.kind === 'p', keyTypes, privilege], budget());
   if (catalogue.truncated || catalogue.rows.length > 256) return [];
   const columns = new Map(relation.columns.map(column => [column.name, column.key]));
   return catalogue.rows.flatMap(row => {

@@ -3,6 +3,7 @@ import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresTableTransferZh as text } from '../../src/shared/postgresTableTransfer';
 import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -10,7 +11,7 @@ test.skip(process.env.DBARK_POSTGRES_TABLE_TRANSFER_NATIVE !== '1', '仅运行�
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('跨 PostgreSQL 数据库追加整表，原值核对、冲突和取消保持目标事务一致', async ({}, info) => {
+test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、冲突和取消', async ({}, info) => {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET;
   const user = process.env.DBARK_POSTGRES_TEST_USER ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
   const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
@@ -53,11 +54,27 @@ test('跨 PostgreSQL 数据库追加整表，原值核对、冲突和取消保�
         CONSTRAINT business_key UNIQUE(tenant,sku));
       INSERT INTO public."合并台账"(id,tenant,sku,amount,local_note) OVERRIDING SYSTEM VALUE
       VALUES (901,'东区','A-1',1,'保留原值'),(700,'西区','Z-9',9,'范围外')`);
+    const batch = '"public"."筛选批次"', updateTable = '"public"."限定更新"', missingTable = '"public"."限定补入"';
+    const filteredAppend = '"public"."筛选追加"', marker = "北区\\O'Reilly";
+    await left.query(`CREATE TABLE ${batch}(id integer PRIMARY KEY, amount numeric(9,2), selector text)`);
+    await left.query(`INSERT INTO ${batch} VALUES
+      (101,1.25,$1),(102,2.50,$1),(103,3.75,'外区'),(104,4.00,NULL),(105,5.50,$1)`, [marker]);
+    for (const name of [updateTable, missingTable, filteredAppend]) {
+      await right.query(`CREATE TABLE ${name}(id integer PRIMARY KEY, amount numeric(9,2), local_note text DEFAULT '目标默认')`);
+    }
+    for (const name of [updateTable, missingTable]) {
+      await right.query(`INSERT INTO ${name} VALUES (101,8.00,'已有'),(103,9.00,'范围外')`);
+    }
 
     const writer = user + '_writer';
     await left.query('GRANT SELECT, INSERT ON TABLE ' + qualified + ' TO ' + writer);
     await right.query('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO ' + writer);
     await right.query('GRANT UPDATE ON TABLE public."合并台账" TO ' + writer);
+    await right.query(`GRANT UPDATE ON TABLE ${updateTable} TO ${writer}; REVOKE INSERT ON TABLE ${updateTable} FROM ${writer}`);
+    const privileges = async (name: string) => (await right.query(
+      "SELECT has_table_privilege($1,$2,'INSERT') AS insert, has_table_privilege($1,$2,'UPDATE') AS update", [writer, name])).rows[0];
+    expect(await privileges(updateTable)).toEqual({ insert: false, update: true });
+    expect(await privileges(missingTable)).toEqual({ insert: true, update: false });
     const profile = (name: string, db: string, dbPort: number, login: string): PostgresConnectionProfile => ({
       id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort, database: db, user: login, password, rememberPassword: false,
     });
@@ -243,6 +260,77 @@ test('跨 PostgreSQL 数据库追加整表，原值核对、冲突和取消保�
     await applyMerge.click();
     await expect(modal.getByRole('status')).toContainText('保留已有 2 行');
     expect(await mergedRows()).toEqual(currentLedger);
+
+    const readBatch = async (name: string) => (await right.query(`SELECT id, amount::text, local_note FROM ${name} ORDER BY id`)).rows;
+    const mapBatch = async (key: boolean) => {
+      await modal.getByText(text.mapping, { exact: true }).click();
+      await mapField('id', 'id', key);
+      await mapField('amount', 'amount');
+    };
+    await choose(text.source, '传输来源连接', database, batch);
+    await choose(text.target, '传输目标连接', targetDatabase!, updateTable);
+    await transferMode.selectOption('update-existing');
+    await mapBatch(true);
+    await modal.getByText(text.sourceFilter, { exact: true }).click();
+    const filterForm = modal.locator('form.filter-rule-form');
+    const addRule = async (field: string, operator: string, value: string) => {
+      await filterForm.getByLabel(zh.table.text009).selectOption(field);
+      await filterForm.getByLabel(zh.table.filterOperatorLabel).selectOption(operator);
+      await filterForm.getByLabel(zh.table.text011).fill(value);
+      await filterForm.locator('button[type="submit"]').click();
+    };
+    // 筛选字段不参与写入。引号和反斜杠经由来源条件匹配原值。
+    await addRule('selector', '=', marker);
+    await addRule('id', '<', '103');
+    const scopedPlan = async (name: string, button: typeof apply, counts: Parameters<typeof text.counts>[0]) => {
+      await preview.click();
+      await expect(modal.getByText(text.filteredRows(2), { exact: true })).toBeVisible();
+      await expect(modal.getByText(text.counts(counts), { exact: false })).toBeVisible();
+      await expect(button).toBeDisabled();
+      await confirmation.fill(targetDatabase + '.' + name);
+      await expect(button).toBeEnabled();
+    };
+    const applyUpdate = modal.getByRole('button', { name: text.applyUpdate, exact: true });
+    const updatedCounts = { inserted: 0, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 1 };
+    const updateBefore = await readBatch(updateTable);
+    await scopedPlan(updateTable, applyUpdate, updatedCounts);
+    await left.query(`UPDATE ${batch} SET selector='变化' WHERE id=102`);
+    await applyUpdate.click();
+    await expect(modal.getByRole('alert')).toContainText('来源行数或表结构已变化');
+    expect(await readBatch(updateTable)).toEqual(updateBefore);
+    await left.query(`UPDATE ${batch} SET selector=$1 WHERE id=102`, [marker]);
+    await scopedPlan(updateTable, applyUpdate, updatedCounts);
+    await applyUpdate.click();
+    const transferResult = modal.getByRole('status').filter({ hasText: '已确认传输' });
+    await expect(transferResult).toContainText(text.counts(updatedCounts));
+    expect(await readBatch(updateTable)).toEqual([
+      { id: 101, amount: '1.25', local_note: '已有' }, { id: 103, amount: '9.00', local_note: '范围外' },
+    ]);
+
+    await choose(text.target, '传输目标连接', targetDatabase!, missingTable);
+    await transferMode.selectOption('skip-existing');
+    await mapBatch(true);
+    const applyMissing = modal.getByRole('button', { name: text.applyMissing, exact: true });
+    const supplementedCounts = { inserted: 1, matchedUpdates: 0, skippedExisting: 1, skippedMissing: 0 };
+    await scopedPlan(missingTable, applyMissing, supplementedCounts);
+    await applyMissing.click();
+    await expect(transferResult).toContainText(text.counts(supplementedCounts));
+    expect(await readBatch(missingTable)).toEqual([
+      { id: 101, amount: '8.00', local_note: '已有' },
+      { id: 102, amount: '2.50', local_note: '目标默认' },
+      { id: 103, amount: '9.00', local_note: '范围外' },
+    ]);
+
+    await choose(text.target, '传输目标连接', targetDatabase!, filteredAppend);
+    await transferMode.selectOption('append');
+    await mapBatch(false);
+    await plan(2, filteredAppend);
+    await expect(modal.getByText(text.filteredRows(2), { exact: true })).toBeVisible();
+    await apply.click();
+    await expect(modal.getByRole('status').filter({ hasText: '已确认追加' })).toContainText('已确认追加并核对 2 行');
+    expect(await readBatch(filteredAppend)).toEqual([
+      { id: 101, amount: '1.25', local_note: '目标默认' }, { id: 102, amount: '2.50', local_note: '目标默认' },
+    ]);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

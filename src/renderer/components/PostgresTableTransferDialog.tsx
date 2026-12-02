@@ -4,10 +4,19 @@ import {
   type PostgresTableTransferEndpoint, type PostgresTableTransferMode, type PostgresTableTransferPreview,
 } from '../../shared/postgresTableTransfer';
 import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompareMapping';
+import type { FilterMode, FilterRule } from '../../shared/contracts';
+import { readDataCompareFields } from '../dataCompareFields';
 import { errorMessage, invoke, uid } from '../lib';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
+import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal } from './ui';
+
+const modes: Record<PostgresTableTransferMode, { title: string; confirm: string }> = {
+  append: { title: text.append, confirm: text.apply }, merge: { title: text.merge, confirm: text.applyMerge },
+  'update-existing': { title: text.updateExisting, confirm: text.applyUpdate },
+  'skip-existing': { title: text.skipExisting, confirm: text.applyMissing },
+};
 
 /** 预览跟随两端选择。执行过程中保留原任务并等待目标的提交回执。 */
 export function PostgresTableTransferDialog({ connections, onDirtyChange, onClose }: {
@@ -20,6 +29,11 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
   const [target, setTarget] = useState<PostgresTableTransferEndpoint>(initial);
   const [mode, setMode] = useState<PostgresTableTransferMode>('append');
   const [mapping, setMapping] = useState<FieldMapping>([]);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterColumns, setFilterColumns] = useState<string[]>();
+  const [filterError, setFilterError] = useState('');
+  const [rules, setRules] = useState<FilterRule[]>([]);
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [preview, setPreview] = useState<PostgresTableTransferPreview>();
   const [busy, setBusy] = useState(false), [cancelling, setCancelling] = useState(false);
   const [confirmation, setConfirmation] = useState('');
@@ -28,13 +42,27 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
   const active = useRef<string | undefined>(undefined);
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
 
+  // 来源切换后只接受新表的目录回包，目标切换时保留来源条件。
+  useEffect(() => {
+    if (!source.table || !filterOpen) return;
+    let current = true;
+    setFilterError('');
+    void readDataCompareFields('postgresql', source).then(columns => {
+      if (current) setFilterColumns(columns);
+    }).catch(reason => { if (current) setFilterError(errorMessage(reason)); });
+    return () => { current = false; };
+  }, [source, filterOpen]);
+
+  const enabledRules = rules.filter(rule => rule.enabled !== false).length;
   const edit = (change: () => void) => {
-    if (active.current || unknown) return;
+    if (active.current || unknown) return false;
     change(); setPreview(undefined); setConfirmation(''); setError(''); setMessage('');
+    return true;
   };
   async function run(write: boolean) {
     if (active.current || unknown || (write && (!preview || preview.confirmation !== confirmation))) return;
-    const parsed = postgresTableTransferPreviewSchema.safeParse({ source, target, mode, ...(mapping.length ? { mapping } : {}), taskId: uid() });
+    const parsed = postgresTableTransferPreviewSchema.safeParse({ source, target, mode, ...(mapping.length ? { mapping } : {}),
+      ...(enabledRules ? { sourceFilter: { rules, mode: filterMode } } : {}), taskId: uid() });
     if (!parsed.success) { setError(parsed.error.issues[0].message); return; }
     const request = parsed.data;
     active.current = request.taskId;
@@ -67,18 +95,28 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
       <p>{text.scope}</p>
       <div className="form-grid">
         <CompareEndpoint label={text.source} connections={connections} disabled={busy || unknown} dialect="postgres" value={source}
-          change={value => edit(() => { setSource(value); setMapping([]); })}/>
+          change={value => edit(() => {
+            setSource(value); setMapping([]); setRules([]); setFilterMode('all'); setFilterOpen(false); setFilterColumns(undefined); setFilterError('');
+          })}/>
         <CompareEndpoint label={text.target} connections={connections} disabled={busy || unknown} dialect="postgres" value={target}
           change={value => edit(() => { setTarget(value); setMapping([]); })}/>
       </div>
       <Field label={text.mode}><select aria-label={text.mode} value={mode} disabled={busy || unknown} onChange={event => {
-        const next = event.target.value === 'merge' ? 'merge' : 'append';
+        const next = event.target.value as PostgresTableTransferMode;
         edit(() => { setMode(next); if (next === 'append') setMapping(current => current.map(pair => ({ ...pair, key: false }))); });
-      }}><option value="append">{text.append}</option><option value="merge">{text.merge}</option></select></Field>
+      }}>{Object.entries(modes).map(([value, item]) => <option key={value} value={value}>{item.title}</option>)}</select></Field>
+      {source.table && <details key={JSON.stringify(source)} onToggle={event => setFilterOpen(event.currentTarget.open)}>
+        <summary>{text.sourceFilter}</summary>
+        {filterOpen && !filterColumns && !filterError && <p>{text.filterLoading}</p>}
+        {filterColumns && <TableFilterPanel columns={filterColumns} filters={rules} mode={filterMode} disabled={busy || unknown}
+          applyOnInputEnter onFiltersChange={value => edit(() => setRules(value))} onModeChange={value => edit(() => setFilterMode(value))}/>}
+        <ErrorBox message={filterError}/>
+      </details>}
       {source.table && target.table && <DataCompareMapping key={JSON.stringify([source, target])} family="postgresql"
         transferMode={mode} source={source} target={target} disabled={busy || unknown} mapping={mapping} change={value => edit(() => setMapping(value))}/>}
       {preview && <fieldset><legend>{text.preview}</legend>
         <p>{preview.merge ? text.counts(preview.merge.counts) : text.rows(preview.rows)} · <strong>{preview.confirmation}</strong></p>
+        <p>{enabledRules ? text.filteredRows(enabledRules) : text.wholeSource}</p>
         {preview.merge && <p>{text.matchKey} {preview.merge.key}（{preview.merge.columns.join('，')}）</p>}
         <details><summary>{text.sql}</summary><pre className="pg-create-sql">{preview.sql}</pre>
           <table><thead><tr><th>{text.source}{text.field}</th><th>{text.target}{text.field}</th><th>{text.type}</th></tr></thead>
@@ -96,7 +134,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onClos
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={busy || unknown || !source.table || !target.table} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={busy || !preview || !preview.rows || confirmation !== preview.confirmation || unknown} onClick={() => void run(true)}>
-        {mode === 'merge' ? text.applyMerge : text.apply}</button>
+        {modes[mode].confirm}</button>
     </footer>
   </Modal>;
 }

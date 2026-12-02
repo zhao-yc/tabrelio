@@ -32,7 +32,7 @@ export function DataCompareMapping({ family, source, target, disabled, mapping, 
 
   const content = <>
     <p className="muted small">{transferMode ? transferText.mappingHint : text.hint}{transferMode !== 'append' && ' '}
-      {transferMode === 'merge' ? transferText.keyHint : !transferMode ? text.keyRequirement : null}</p>
+      {!transferMode ? text.keyRequirement : transferMode !== 'append' ? transferText.keyHint : null}</p>
     {!columns && !error && <p>{text.loading}</p>}
     <fieldset className="sqlite-data-compare-endpoint" disabled={disabled}>
       {columns && <div className="sqlite-data-compare-pair">
