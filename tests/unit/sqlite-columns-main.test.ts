@@ -76,7 +76,10 @@ it('释放任一目标的原目录会撤销整个多表预览', async () => {
   const preview = await f.main.request(f.owner, 'sqlite.columns.preview', { catalogueId: first.catalogueId, actions,
     additional: [{ catalogueId: second.catalogueId, actions }], taskId: 'batch-preview' }) as SqliteColumnsPreviewOutput;
   expect(preview.tables).toEqual([first.target.table, second.target.table]);
+  const assertExport = f.main.assertPublication(f.owner, preview, 'sqlite.columns.preview');
+  expect(assertExport).not.toThrow();
   await f.main.request(f.owner, 'sqlite.columns.release', { catalogueId: second.catalogueId });
+  expect(assertExport).toThrow();
   await expect(f.apply(preview.previewId, 'apply-batch', 'main')).rejects.toThrow();
   expect(f.request.mock.calls.some(([command]) => command === 'sqlite.columns.apply')).toBe(false);
 });

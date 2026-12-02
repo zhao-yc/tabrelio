@@ -1,4 +1,4 @@
-import { mkdir, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile } from 'node:fs/promises';
 import type { Locator, TestInfo } from '@playwright/test';
 import { structureScriptExportZh as text } from '../../src/shared/structureScriptExport';
 import { expect, ownedDesktopResources } from './desktop-fixture';
@@ -7,6 +7,11 @@ import { expect, ownedDesktopResources } from './desktop-fixture';
 export async function selectScriptPath(info: TestInfo, filename: string, cancelFirst = false) {
   const filePath = info.outputPath(filename);
   await mkdir(info.outputDir, { recursive: true });
+  await setStructureScriptPath(info, filePath, cancelFirst);
+  return filePath;
+}
+
+export async function setStructureScriptPath(info: TestInfo, filePath: string, cancelFirst = false) {
   await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
     const original = dialog.showSaveDialog;
     let cancel = input.cancelFirst;
@@ -18,7 +23,19 @@ export async function selectScriptPath(info: TestInfo, filename: string, cancelF
       return { canceled: false, filePath: input.filePath };
     }) as typeof original;
   }, { filePath, cancelFirst });
-  return filePath;
+}
+
+export async function saveSqliteStructureScript(review: Locator, info: TestInfo, filename: string, cancelFirst = false): Promise<string> {
+  const path = await selectScriptPath(info, filename, cancelFirst);
+  const save = review.getByRole('button', { name: text.exportSql, exact: true });
+  if (cancelFirst) {
+    await save.click();
+    await expect(save).toBeEnabled();
+    await expect(access(path)).rejects.toMatchObject({ code: 'ENOENT' });
+  }
+  await save.click();
+  await expect(review.getByText(text.exportedSql(filename), { exact: true })).toBeVisible();
+  return readFile(path, 'utf8');
 }
 
 export async function saveStructureScript(review: Locator, info: TestInfo, filename: string): Promise<string> {

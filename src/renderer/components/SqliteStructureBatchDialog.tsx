@@ -12,6 +12,7 @@ import { compareSqliteColumns, type SqliteColumnDifference } from '../sqliteStru
 import { compareSqliteTriggers } from '../sqliteTriggerCompare';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
+import { StructureScriptExport } from './StructureScriptExport';
 import { ErrorBox, Field, Modal } from './ui';
 
 export type SqliteStructurePair = { source: SqliteStructureSelection; target: SqliteStructureSelection };
@@ -412,6 +413,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         <ol>{(plan.tables ?? [plan.target.table]).map(name => <li key={name}>{name}</li>)}</ol>
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
+        <StructureScriptExport key={plan.previewId} disabled={locked}
+          save={() => invoke('sqlite.structureCompare.exportSql', { previewId: plan.previewId })}/>
         <Field label={confirmationLabel}><input value={confirmation} placeholder={plan.confirmation}
           aria-label={confirmationLabel}
           onChange={event => setConfirmation(event.target.value)}/></Field>

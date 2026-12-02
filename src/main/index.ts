@@ -132,6 +132,7 @@ import { ExportReservations } from './exportReservations';
 import { persistedQueryError, persistedTaskMessage } from './taskPrivacy';
 import { decodeQueryFile, encodeQueryFile, importedQueryName, readQueryFile, writeQueryFile, writeQueryFileBytes } from './queryFiles';
 import { PostgresStructureScripts, postgresStructureScript } from './postgresStructureScripts';
+import { SqliteStructureScripts, sqliteStructurePreviewKinds, sqliteStructureScript } from './sqliteStructureScripts';
 import type { SchemaCompareExportSqlInput, SchemaCompareScript } from '../shared/schemaCompare';
 import type { StructureScriptExportResult } from '../shared/structureScriptExport';
 import { writeQuerySqlArchive } from './querySqlArchive';
@@ -1087,6 +1088,7 @@ const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
 const postgresPairOwners = new Map<string, MainInvocation>();
 const postgresStructureScripts = new PostgresStructureScripts();
+const sqliteStructureScripts = new SqliteStructureScripts();
 const structureScriptChoosing = new WeakSet<object>();
 const mysqlStructureScriptExports = new WeakMap<object, { invalidated: boolean }>();
 
@@ -1136,7 +1138,7 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
 
 /** 文件位置只来自原窗口的原生对话框，前置校验与原子替换使用同一份预览约束。 */
 async function saveStructureScript(owner: MainInvocation, title: string,
-  assertCurrent: () => void, readSql: () => string | Promise<string>): Promise<StructureScriptExportResult> {
+  assertCurrent: () => void, readSql: () => string | Promise<string>, validateDestination?: (path: string) => Promise<void>): Promise<StructureScriptExportResult> {
   const { document, window } = owner.owner;
   assertCurrent();
   if (structureScriptChoosing.has(document)) throw Error('正在另存同步 SQL');
@@ -1150,6 +1152,7 @@ async function saveStructureScript(owner: MainInvocation, title: string,
       assertCurrent();
       const release = await exportReservations.acquire(filePath);
       try {
+        if (validateDestination) await validateDestination(filePath);
         assertCurrent();
         const sql = await readSql();
         await writeQueryFileBytes(filePath, encodeQueryFile(sql, 'utf8'), assertCurrent);
@@ -1157,6 +1160,20 @@ async function saveStructureScript(owner: MainInvocation, title: string,
       } finally { release(); }
     });
   } finally { structureScriptChoosing.delete(document); }
+}
+
+async function exportSqliteStructureSql(previewId: string, owner: MainInvocation | undefined) {
+  columnsMain.assertCapturedOwner(owner);
+  const document = owner!.owner.document;
+  const assertCurrent = () => {
+    columnsMain.assertCapturedOwner(owner);
+    if (shuttingDown) throw Error('客户端正在退出，不能另存同步 SQL');
+    return sqliteStructureScripts.read(document, previewId);
+  };
+  return saveStructureScript(owner!, '另存 SQLite 结构同步 SQL', assertCurrent, () => {
+    const { kind, sql } = assertCurrent();
+    return sqliteStructureScript(kind, sql);
+  }, path => assertSqliteExportDestination(path, store.connections()));
 }
 
 async function exportPostgresStructureSql(token: string, owner: MainInvocation | undefined) {
@@ -3145,6 +3162,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.structureCompare.view.batch.apply':
     case 'postgres.structureCompare.apply': return runPostgresPair(command, input, columns);
     case 'postgres.structureCompare.exportSql': return exportPostgresStructureSql(input.token, columns);
+    case 'sqlite.structureCompare.exportSql': return exportSqliteStructureSql(input.previewId, columns);
     case 'postgres.tableTransfer.cancel': return cancelPostgresPair(input.taskId, columns);
     case 'mysql.compareData.syncPreview': return previewNetworkSync('mysql', input, columns);
     case 'mysql.compareData.syncApply': return applyNetworkSync('mysql', input, columns);
@@ -4142,7 +4160,7 @@ else {
         if ((payload.command === 'connections.save' || payload.command === 'connections.test') && (input as ConnectionProfile).dialect === 'sqlite' || payload.command === 'files.choose' && (input as { purpose?: string }).purpose === 'sqlite-database' || payload.command === 'files.createSqlite') columns = columnsMain.capture(event);
         if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
-        if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') ||
+        if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') || payload.command === 'sqlite.structureCompare.exportSql' ||
             payload.command === 'query.cancel' && postgresPairOwners.has((input as { taskId: string }).taskId)) columns = columnsMain.capture(event);
         if (payload.command === 'app.menuState' || payload.command.startsWith('postgres.backup.') || payload.command.startsWith('mysql.backup.') ||
             payload.command === 'query.cancel' && (postgresImportChecks.has((input as { taskId: string }).taskId) || ['postgres.table.import', 'postgres.compareData', 'mysql.compareData', 'postgres.compareData.batchPreview', 'mysql.compareData.batchPreview'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') ||
@@ -4249,13 +4267,19 @@ else {
             catch (error) { await resultInserts.rejectPublication(result, columns!); throw error; }
           }
           if (sqliteImportRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableImport.inspect' || payload.command === 'sqlite.tableImport.preview' || payload.command === 'sqlite.importSource.inspect') sqliteTableImports.assertPublication(columns!, result, payload.command); }
-          if (sqliteObjectsRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.objects.inspect' || payload.command === 'sqlite.objects.preview') sqliteObjects.assertPublication(columns!, result, payload.command); }
+          let sqlitePreviewGuard: (() => void) | undefined;
+          if (sqliteObjectsRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.objects.inspect' || payload.command === 'sqlite.objects.preview') sqlitePreviewGuard = sqliteObjects.assertPublication(columns!, result, payload.command); }
           if (sqliteTableMaintenanceRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableMaintenance.inspect' || payload.command === 'sqlite.tableMaintenance.preview') sqliteTableMaintenance.assertPublication(columns!, result, payload.command); }
           if (sqliteTableRenameRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableRename.inspect' || payload.command === 'sqlite.tableRename.preview') sqliteTableRename.assertPublication(columns!, result, payload.command); }
-          if (sqliteTableRebuildRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableRebuild.inspect' || payload.command === 'sqlite.tableRebuild.preview') sqliteTableRebuild.assertPublication(columns!, result, payload.command); }
-          if (sqliteColumnsRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.columns.inspect' || payload.command === 'sqlite.columns.preview') sqliteColumns.assertPublication(columns!, result, payload.command); }
-          if (sqliteIndexesRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.indexes.inspect' || payload.command === 'sqlite.indexes.preview') sqliteIndexes.assertPublication(columns!, result, payload.command); }
-          if (sqliteCreateRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableCreate.preview') sqliteTableCreates.assertPublication(columns!, result); }
+          if (sqliteTableRebuildRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableRebuild.inspect' || payload.command === 'sqlite.tableRebuild.preview') sqlitePreviewGuard = sqliteTableRebuild.assertPublication(columns!, result, payload.command); }
+          if (sqliteColumnsRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.columns.inspect' || payload.command === 'sqlite.columns.preview') sqlitePreviewGuard = sqliteColumns.assertPublication(columns!, result, payload.command); }
+          if (sqliteIndexesRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.indexes.inspect' || payload.command === 'sqlite.indexes.preview') sqlitePreviewGuard = sqliteIndexes.assertPublication(columns!, result, payload.command); }
+          if (sqliteCreateRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableCreate.preview') sqlitePreviewGuard = sqliteTableCreates.assertPublication(columns!, result); }
+          if (sqlitePreviewGuard && Object.hasOwn(sqliteStructurePreviewKinds, payload.command)) {
+            const kind = sqliteStructurePreviewKinds[payload.command as keyof typeof sqliteStructurePreviewKinds];
+            if (kind !== 'create' || (input as { copy?: { mode: string } }).copy?.mode === 'structure')
+              sqliteStructureScripts.remember(columns!.owner.document, kind, result as { previewId: string; sql: string[] }, sqlitePreviewGuard);
+          }
           return { ok: true, result };
         } finally { columns?.presetPublication?.release();if(local)localSearchOperations.delete(operation);if(trackedFileOperation)queryFileOperations.delete(operation); }
       } catch (error) {

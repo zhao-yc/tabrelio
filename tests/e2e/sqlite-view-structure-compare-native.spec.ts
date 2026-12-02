@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveSqliteStructureScript } from './structure-script-fixture';
 import { sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 
@@ -70,11 +71,17 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     const preview = dialog.getByRole('button', { name: text.previewView, exact: true });
     const apply = dialog.getByRole('button', { name: text.applyView, exact: true });
     const committed = 'SQLite对象事务已确认提交；请核对保留依赖，不代表所有引用均有效。';
-    async function submit(name: string, expectedSql: string, mode: 'replace' | 'create' | 'drop') {
+    async function submit(name: string, expectedSql: string, mode: 'replace' | 'create' | 'drop', exportSql = false) {
       const diskBefore = inspect();
       await compare.click();
       await preview.click();
       await expect(dialog.locator('.pg-create-sql')).toContainText(expectedSql);
+      if (exportSql) {
+        const script = await saveSqliteStructureScript(dialog, info, '视图同步.sql');
+        expect(script).toContain(expectedSql);
+        expect(script).toContain('CREATE TRIGGER');
+        expect(script.indexOf('DROP VIEW')).toBeLessThan(script.indexOf('CREATE VIEW'));
+      }
       expect(inspect()).toEqual(diskBefore);
       await dialog.getByLabel(sqliteObjectsZh.confirmation, { exact: true }).fill('main.' + name);
       await expect(apply).toBeDisabled();
@@ -91,7 +98,7 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     expect(inspect()).toEqual(before);
 
     await sourceView.selectOption('formatted');
-    await submit('existing', 'CREATE VIEW main."existing"(id,note)', 'replace');
+    await submit('existing', 'CREATE VIEW main."existing"(id,note)', 'replace', true);
     await expect(dialog.getByText(committed, { exact: true })).toBeVisible();
     const updated = inspect();
     expect(updated.rows).toEqual([{ id: 7, note: 'ALPHA' }]);

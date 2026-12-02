@@ -506,6 +506,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.structureCompare.view.batch.preview': postgresViewBatchPreviewSchema,
   'postgres.structureCompare.view.batch.apply': postgresViewBatchApplySchema,
   'postgres.structureCompare.exportSql': z.object({ token: z.uuid() }).strict(),
+  'sqlite.structureCompare.exportSql': z.object({ previewId: z.uuid() }).strict(),
   'postgres.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'sqlite.compareData': sqliteDataCompareSchema,
   'sqlite.compareData.cancel': z.object({ taskId: id }).strict(),

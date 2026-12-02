@@ -38,6 +38,7 @@ export const publicCommands: Record<Command, true> = {
   'postgres.structureCompare.view.read': true, 'postgres.structureCompare.view.preview': true, 'postgres.structureCompare.view.apply': true,
   'postgres.structureCompare.view.batch.preview': true, 'postgres.structureCompare.view.batch.apply': true,
   'postgres.structureCompare.exportSql': true,
+  'sqlite.structureCompare.exportSql': true,
   'postgres.explain': true,
   'postgres.transactionSettings.read': true, 'postgres.transactionSettings.apply': true,
   'postgres.searchPath.read': true, 'postgres.searchPath.apply': true,

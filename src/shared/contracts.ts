@@ -589,6 +589,7 @@ export interface CommandMap {
   'postgres.structureCompare.view.batch.preview': { input: import('./postgresViewCompare').PostgresViewBatchInput; output: import('./postgresViewCompare').PostgresViewBatchPreview };
   'postgres.structureCompare.view.batch.apply': { input: import('./postgresViewCompare').PostgresViewBatchApplyInput; output: import('./postgresTable').PostgresTableOutcome };
   'postgres.structureCompare.exportSql': { input: { token: string }; output: import('./structureScriptExport').StructureScriptExportResult };
+  'sqlite.structureCompare.exportSql': { input: { previewId: string }; output: import('./structureScriptExport').StructureScriptExportResult };
   'postgres.compareData.cancel': { input: { taskId: string }; output: void };
   'sqlite.compareData': { input: import('./sqliteDataCompare').SqliteDataCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
   'sqlite.compareData.cancel': { input: { taskId: string }; output: void };

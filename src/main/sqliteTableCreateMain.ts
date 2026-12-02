@@ -199,11 +199,15 @@ export class SqliteTableCreateMain {
     return result;
   }
   /** 真正发送IPC回包前再同步核原能力，封住取消和连接换代的最后窗口。 */
-  assertPublication(owner: ColumnsInvocation, value: unknown): void {
+  assertPublication(owner: ColumnsInvocation, value: unknown): () => void {
     const id = (value as SqliteTableCreatePreviewOutput | undefined)?.previewId, preview = typeof id === 'string' ? this.previews.get(id) : undefined;
     if (!preview || !this.ports.same(preview.owner, owner)) throw Error(text.stale);
     try { this.valid(preview); }
     catch (reason) { void this.discard(preview).catch(() => {}); throw reason; }
+    return () => {
+      if (this.previews.get(preview.id) !== preview) throw Error(text.stale);
+      this.valid(preview);
+    };
   }
   /** 公共参数重验，防止内部调用者绕开原IPC门。 */
   async request(owner: ColumnsInvocation, command: string, input: unknown): Promise<unknown> {

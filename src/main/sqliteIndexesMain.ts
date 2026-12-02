@@ -189,11 +189,16 @@ export class SqliteIndexesMain {
     this.ports.event({ taskId: input.taskId, status: result.fact.commitAcknowledged ? 'completed' : operation.cancelled && result.outcome !== 'unknown' ? 'cancelled' : 'failed', progress: result.fact.commitAcknowledged ? 100 : 0, message: sqliteIndexesFactMessage(result.fact) }); return result;
   }
   /** IPC发布前最后一门仍核同一原文档及能力，迟到回包只释放不重新签发。 */
-  assertPublication(owner: ColumnsInvocation, value: unknown, command: string): void {
+  assertPublication(owner: ColumnsInvocation, value: unknown, command: string): () => void {
     const publication = value && typeof value === 'object' ? this.publications.get(value) : undefined; if (!publication || !this.ports.same(owner, publication.owner)) throw Error(text.stale); this.publications.delete(value as object);
     const catalogue = command === 'sqlite.indexes.inspect', id = catalogue ? (value as SqliteIndexesInspectOutput).catalogueId : (value as SqliteIndexesPreviewOutput).previewId, source = catalogue ? this.catalogues.get(id) : this.previews.get(id);
     if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale);
     try { publication.check(); this.valid(source); } catch (reason) { void this.discard(catalogue ? 'catalogue' : 'preview', source).catch(() => {}); this.observe(); throw reason; }
+    return () => {
+      const current = catalogue ? this.catalogues.get(id) : this.previews.get(id);
+      if (current !== source) throw Error(text.stale);
+      this.valid(source);
+    };
   }
   /** 公开合同严格解析，原文档guard、operationId和回执回调只能在Main注入。 */
   async request(owner: ColumnsInvocation, command: string, input: unknown): Promise<unknown> {

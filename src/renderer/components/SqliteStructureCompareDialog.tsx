@@ -18,6 +18,7 @@ import { ErrorBox, Field, Modal } from './ui';
 import { SqliteStructureEndpoint as Endpoint, type SqliteStructureSelection as Selection } from './SqliteStructureEndpoint';
 import { SqliteViewStructureCompareDialog } from './SqliteViewStructureCompareDialog';
 import { SqliteStructureBatchDialog, type SqliteStructurePair } from './SqliteStructureBatchDialog';
+import { StructureScriptExport } from './StructureScriptExport';
 import '../schemaCompare.css';
 
 type Scope = 'indexes' | 'columns' | 'triggers';
@@ -319,6 +320,9 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         <p>{objectPlan ? text.triggerSnapshot : reviewed?.scope === 'rebuild' ? text.rebuildSnapshot : scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
+        {reviewed?.scope === 'rebuild' && <p className="muted small">{text.rebuildExportHint}</p>}
+        <StructureScriptExport key={plan.previewId} disabled={locked}
+          save={() => invoke('sqlite.structureCompare.exportSql', { previewId: plan.previewId })}/>
         {objectPlan?.requiredAcknowledgements.map(item => <label className="inline-field" key={item}>
           <input type="checkbox" checked={acknowledgements.includes(item)} onChange={event =>
             setAcknowledgements(previous => event.target.checked ? [...previous, item] : previous.filter(value => value !== item))}/>

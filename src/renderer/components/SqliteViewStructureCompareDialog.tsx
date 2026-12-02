@@ -9,6 +9,7 @@ import { useWorkspace } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { SqliteStructureEndpoint, type SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { ErrorBox, Field, Modal } from './ui';
+import { StructureScriptExport } from './StructureScriptExport';
 
 type Endpoint = SqliteStructureSelection;
 type Read = { source?: SqliteObjectsInspectOutput; target: SqliteObjectsInspectOutput; sourceVersion: number; targetVersion: number; sql?: string; equal: boolean };
@@ -163,6 +164,8 @@ export function SqliteViewStructureCompareDialog({ connections, versions, onAppl
       {plan && <fieldset disabled={locked}>
         <p>{plan.action === 'drop' ? text.viewDropSnapshot : text.viewSnapshot}</p>
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
+        <StructureScriptExport key={plan.previewId} disabled={locked}
+          save={() => invoke('sqlite.structureCompare.exportSql', { previewId: plan.previewId })}/>
         {plan.requiredAcknowledgements.map(item => <label className="inline-field" key={item}>
           <input type="checkbox" checked={checks.includes(item)} onChange={event => {
             const checked = event.target.checked;

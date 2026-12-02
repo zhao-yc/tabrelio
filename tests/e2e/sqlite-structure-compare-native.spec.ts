@@ -3,8 +3,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveSqliteStructureScript, setStructureScriptPath } from './structure-script-fixture';
 import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
+import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
@@ -118,6 +120,18 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     const plan = await sql.innerText();
     expect(plan.indexOf('DROP INDEX main."moved_lookup"')).toBeGreaterThanOrEqual(0);
     expect(plan.indexOf('DROP INDEX main."moved_lookup"')).toBeLessThan(plan.indexOf('CREATE INDEX main."moved_lookup"'));
+    await setStructureScriptPath(info, targetPath);
+    await dialog.getByRole('button', { name: structureScriptExportZh.exportSql, exact: true }).click();
+    await expect(dialog.getByRole('alert')).toHaveText('导出目标属于已保存的SQLite数据库或日志文件，请选择其他文件');
+    const indexScript = await saveSqliteStructureScript(dialog, info, '索引同步.sql', true);
+    const replay = new DatabaseSync(':memory:');
+    try {
+      replay.exec('CREATE TABLE SKU(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX by_code ON SKU(code ASC);' +
+        'CREATE INDEX moved_lookup ON SKU(code); CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY, value TEXT)');
+      replay.exec(indexScript);
+      expect(replay.prepare("SELECT tbl_name FROM sqlite_schema WHERE name='moved_lookup'").get()?.tbl_name).toBe('lookup_ready');
+      expect(replay.prepare("SELECT sql FROM sqlite_schema WHERE name='by_code'").get()?.sql).toContain('DESC');
+    } finally { replay.close(); }
     expect(inspect()).toEqual(beforeComparison);
     await expect(applyIndexes).toBeDisabled();
     await dialog.getByLabel(batch.indexConfirmation, { exact: true }).fill('main');
@@ -151,6 +165,9 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     const columnPlan = await sql.innerText();
     expect(columnPlan.indexOf('ALTER TABLE main."lookup_ready" ADD COLUMN "memo"')).toBeGreaterThanOrEqual(0);
     expect(columnPlan.indexOf('ALTER TABLE main."lookup_ready" ADD COLUMN "memo"')).toBeLessThan(columnPlan.indexOf('ALTER TABLE main."SKU"'));
+    const columnScript = await saveSqliteStructureScript(dialog, info, '字段同步.sql');
+    expect(columnScript).toContain('ALTER TABLE main."lookup_ready" ADD COLUMN "memo"');
+    expect(columnScript).toContain('ALTER TABLE main."SKU" ALTER COLUMN "code" SET NOT NULL');
     expect(inspect()).toEqual(beforeColumns);
     await expect(applyColumns).toBeDisabled();
     await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main');
@@ -211,6 +228,8 @@ test('SQLite 多表核对支持字段与索引原子同步、单表详情和批�
     await preview.click();
     await expect(dialog.getByText('使用已有父表 lookup → lookup_ready', { exact: true })).toBeVisible();
     await expect(dialog.locator('pre')).toContainText('REFERENCES "lookup_ready"(id)');
+    const createScript = await saveSqliteStructureScript(dialog, info, '补建缺表.sql');
+    expect(createScript).toContain('REFERENCES "lookup_ready"(id)');
     expect(inspect().objects.some(item => item.name === 'history')).toBe(false);
     await dialog.getByLabel(batch.confirmation, { exact: true }).fill('main.history');
     await apply.click();
@@ -392,7 +411,7 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
     await expect(dialog.getByRole('alert')).toHaveText(text.targetChanged);
     await expect(syncFields).toBeDisabled();
 
-    async function submitRebuild() {
+    async function submitRebuild(exportReview = false) {
       const diskBefore = inspect();
       await compare.click();
       for (const name of ['measured', 'created_at', 'retired']) await field(name).check();
@@ -401,13 +420,19 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
       const sql = dialog.locator('.pg-create-sql');
       await expect(sql).toContainText('CURRENT_TIMESTAMP');
       await expect(sql).toContainText('DEFAULT 0.5');
+      if (exportReview) {
+        const review = await saveSqliteStructureScript(dialog, info, '重建审阅稿.sql');
+        expect(review).toContain('SQLite 结构同步 SQL 审阅稿');
+        expect(review).toContain('DEFAULT 0.5');
+        expect(review.trim().split('\n').every(line => !line || line.startsWith('-- '))).toBe(true);
+      }
       expect(inspect()).toEqual(diskBefore);
       await expect(syncFields).toBeDisabled();
       await dialog.getByLabel(text.confirmation, { exact: true }).fill('main.clone');
       await syncFields.click();
     }
     const beforeRebuild = inspect();
-    await submitRebuild();
+    await submitRebuild(true);
     await expect(dialog.getByText('SQLite重建事务已确认整批回滚，草稿保留，未自动重试。', { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeRebuild);
     const prepareExactRow = new DatabaseSync(targetPath);
