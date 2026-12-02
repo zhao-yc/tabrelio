@@ -60,7 +60,7 @@ import { sqliteTableImportInspectSchema, sqliteTableImportPreviewSchema, sqliteT
 import { SqliteTableImports, assertSqliteImportSource, readSqliteImportTarget, verifySqliteImportTarget, inspectSqliteImportFile, previewSqliteImport, applySqliteImport, sqliteImportNotSent, type SqliteImportInspection, type SqliteTableImportInspectRequest, type SqliteTableImportPreviewRequest, type SqliteTableImportApplyRequest, type SqliteTableImportControl } from './sqliteTableImport';
 import { sqliteImportSourceInspectSchema, sqliteImportSourceReleaseSchema, sqliteImportSourceMessages, type SqliteImportSourceInspectOutput } from '../shared/sqliteImportSource';
 import { SqliteImportSources, inspectSqliteImportSource, type SqliteImportSourceRequest } from './sqliteImportSource';
-import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesMessages, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
+import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesMessages, sqliteIndexesSelections, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
 import { SqliteIndexes, inspectSqliteIndexes, verifySqliteIndexes, applySqliteIndexes, sqliteIndexesNotSent, type SqliteIndexesInspectRequest, type SqliteIndexesPreviewRequest, type SqliteIndexesApplyRequest } from './sqliteIndexes';
 import { sqliteColumnsInspectSchema, sqliteColumnsPreviewSchema, sqliteColumnsApplySchema, sqliteColumnsReleaseSchema, sqliteColumnsMessages, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../shared/sqliteColumns';
 import { sqliteTableRebuildInspectSchema, sqliteTableRebuildPreviewSchema, sqliteTableRebuildApplySchema, sqliteTableRebuildReleaseSchema, sqliteTableRebuildMessages, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
@@ -1147,9 +1147,20 @@ export class SqliteRuntime {
   }
   /** 预览保留准确RO引用直到Promise结束；自然TTL与显式撤权互不混淆。 */
   private indexesPreview(source: unknown): Promise<SqliteIndexesPreviewOutput> {
-    const raw = source as SqliteIndexesPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite索引预览缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteIndexesPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent(); const catalogue = this.indexes.catalogue(input.catalogueId);
-    const profile = this.profile(this.options.resolveProfile(catalogue.target.connectionId)); if (!sameTarget(profile, catalogue.profile)) throw Error(sqliteIndexesMessages.stale); const connection = this.connection(profile.id); this.assertTarget(connection, profile); const pin = this.indexes.pin(catalogue), checkOwner = () => { assertCurrent(); pin.check(); };
-    try { return this.startIndexes({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => { await this.openIndexesDriver(task, profile, true); await verifySqliteIndexes(task.driver!, catalogue, this.indexControl(task)); await this.closeImportDriver(task); this.importCheck(task); return this.indexes.preview(catalogue, input.actions); }).finally(pin.release); } catch (reason) { pin.release(); throw reason; }
+    const raw = source as SqliteIndexesPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite索引预览缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteIndexesPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent();
+    const changes = sqliteIndexesSelections(input).map(({ catalogueId, actions }) => ({ catalogue: this.indexes.catalogue(catalogueId), actions }));
+    const catalogues = changes.map(change => change.catalogue), profile = this.profile(this.options.resolveProfile(catalogues[0].target.connectionId));
+    if (catalogues.some(catalogue => catalogue.target.connectionId !== profile.id || !sameTarget(profile, catalogue.profile))) throw Error(sqliteIndexesMessages.stale);
+    const connection = this.connection(profile.id); this.assertTarget(connection, profile);
+    const pins: ReturnType<SqliteIndexes['pin']>[] = [], release = () => { for (const pin of pins) pin.release(); };
+    const checkOwner = () => { assertCurrent(); for (const pin of pins) pin.check(); };
+    try {
+      for (const catalogue of catalogues) pins.push(this.indexes.pin(catalogue));
+      return this.startIndexes({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
+        await this.openIndexesDriver(task, profile, true); await verifySqliteIndexes(task.driver!, catalogues, this.indexControl(task));
+        await this.closeImportDriver(task); this.importCheck(task); return this.indexes.preview(changes);
+      }).finally(release);
+    } catch (reason) { release(); throw reason; }
   }
   /** 单次领取预览并注入Main同步回执，原写事务不借用任何用户标签会话。 */
   private indexesApply(source: unknown): Promise<SqliteIndexesOutcome> {

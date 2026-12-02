@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { SqliteIndexesMain } from '../../src/main/sqliteIndexesMain';
 import type { ColumnsInvocation } from '../../src/main/columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../../src/shared/contracts';
-import { buildSqliteIndexesPlan, type SqliteIndexesAction, type SqliteIndexesFact, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../../src/shared/sqliteIndexes';
+import { buildSqliteIndexesGroupPlan, buildSqliteIndexesPlan, type SqliteIndexesAction, type SqliteIndexesFact, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../../src/shared/sqliteIndexes';
 import { sqliteIndexesFactMessage } from '../../src/shared/sqliteIndexesFact';
 import { persistedTaskMessage } from '../../src/main/taskPrivacy';
 import { taskCancelSnapshot } from '../../src/main/taskCancelState';
@@ -19,7 +19,7 @@ function fixture(readOnly = false) {
   const target = { connectionId: profile.id, database: 'main' as const, table: '对象"🚢' }, tasks = new Map<string, TaskRecord>(), saved = new Map<string, TaskRecord>(), events: TaskEvent[] = [];
   const catalogue = (): SqliteIndexesInspectOutput => ({ catalogueId: 'catalogue-' + ++next, target, columns: [{ name: 'id', declaredType: 'INTEGER' }, { name: 'note', declaredType: 'TEXT' }], indexes: [], collations: ['BINARY', 'NOCASE', 'RTRIM'], readOnly, expiresAt: new Date(Date.now() + 300000).toISOString() });
   const request = vi.fn(async (command: string, input: any): Promise<any> => {
-    if (command === 'sqlite.indexes.inspect') { input.assertCurrent(); return catalogue(); }
+    if (command === 'sqlite.indexes.inspect') { input.assertCurrent(); return { ...catalogue(), target: { ...target, table: input.table } }; }
     if (command === 'sqlite.indexes.preview') { input.assertCurrent(); return { previewId: 'preview-' + ++next, catalogueId: input.catalogueId, target, sql: buildSqliteIndexesPlan(target, input.actions).sql, added: input.actions.filter((action: SqliteIndexesAction) => action.kind === 'create').length, removed: input.actions.filter((action: SqliteIndexesAction) => action.kind === 'drop').length, confirmation: 'main.' + target.table, expiresAt: new Date(Date.now() + 300000).toISOString() }; }
     if (command === 'sqlite.indexes.apply') return acknowledged(input);
   });
@@ -46,6 +46,27 @@ function fixture(readOnly = false) {
 it('目录/SQL只交原文档，路径/表达式/WHERE与SQL不进入持久任务', async () => {
   const f = fixture(), catalogue = await f.inspect(); f.main.assertPublication(f.owner, catalogue, 'sqlite.indexes.inspect'); const preview = await f.preview(catalogue.catalogueId); f.main.assertPublication(f.owner, preview, 'sqlite.indexes.preview'); const result = await f.apply(preview.previewId); expect(result.fact.requestedStatements).toBe(1); expect(result.fact.commitAcknowledged).toBe(true);
   const bytes = JSON.stringify([...f.saved.values()]); for (const marker of ['PRIVATE_INDEX', 'filePath', 'length(', 'id > 0', 'CREATE INDEX']) expect(bytes).not.toContain(marker); expect(f.saved.get('apply-task')?.sqliteIndexes).toEqual(result.fact);
+});
+
+it('释放第二张表目录会撤销整批索引预览', async () => {
+  const f = fixture(), first = await f.inspect();
+  const other = { ...f.target, table: '第二张表' };
+  const second = await f.main.request(f.owner, 'sqlite.indexes.inspect', { ...other, taskId: '第二张表目录' }) as SqliteIndexesInspectOutput;
+  const additional: SqliteIndexesAction[] = [{ kind: 'drop', name: '第二个索引' }];
+  const plan = buildSqliteIndexesGroupPlan([{ target: f.target, actions }, { target: other, actions: additional }]);
+  const original = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (command, input) => {
+    if (command !== 'sqlite.indexes.preview') return original(command, input);
+    input.assertCurrent();
+    return { previewId: 'batch', catalogueId: first.catalogueId, target: f.target, tables: plan.tables, sql: plan.sql,
+      added: plan.added, removed: plan.removed, confirmation: 'main', expiresAt: new Date(Date.now() + 300000).toISOString() };
+  });
+  const output = await f.main.request(f.owner, 'sqlite.indexes.preview', { catalogueId: first.catalogueId, actions, taskId: '多表预览',
+    additional: [{ catalogueId: second.catalogueId, actions: additional }] });
+  f.main.assertPublication(f.owner, output, 'sqlite.indexes.preview');
+  await f.main.request(f.owner, 'sqlite.indexes.release', { catalogueId: second.catalogueId });
+  await expect(f.apply('batch', '多表提交', 'main')).rejects.toThrow();
+  expect(f.request.mock.calls.some(([command]) => command === 'sqlite.indexes.apply')).toBe(false);
 });
 it.each(['filePath', 'profile', 'assertCurrent', 'operationId', 'recordIndexesFact'])('公开输入拒绝私有能力%s，零runtime投递', async key => {
   const f = fixture(); await expect(f.main.request(f.owner, 'sqlite.indexes.inspect', { ...f.target, taskId: 'bad', [key]: '不允许' })).rejects.toThrow(); expect(f.request).not.toHaveBeenCalled();

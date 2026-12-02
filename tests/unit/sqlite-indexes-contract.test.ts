@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
-import { buildSqliteIndexesPlan, parseSqliteIndexDesign, sqliteIndexDesignSchema, sqliteIndexesActionsSchema, sqliteIndexesApplySchema, sqliteIndexesInspectSchema, sqliteIndexesInspectionSchema, sqliteIndexesLimits, sqliteIndexesPreviewOutputSchema, sqliteIndexesPreviewSchema, sqliteIndexesReleaseSchema, type SqliteIndexesDesign, type SqliteIndexesTarget } from '../../src/shared/sqliteIndexes';
+import { buildSqliteIndexesGroupPlan, buildSqliteIndexesPlan, parseSqliteIndexDesign, sqliteIndexDesignSchema, sqliteIndexesActionsSchema, sqliteIndexesApplySchema, sqliteIndexesInspectSchema, sqliteIndexesInspectionSchema, sqliteIndexesLimits, sqliteIndexesPreviewOutputSchema, sqliteIndexesPreviewSchema, sqliteIndexesReleaseSchema, type SqliteIndexesDesign, type SqliteIndexesTarget } from '../../src/shared/sqliteIndexes';
 import { publicCommands } from '../../src/shared/commands';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -11,6 +11,20 @@ function database(run: (db: DatabaseSync) => void): void { const db = new Databa
 const columns = [{ name: 'Name', declaredType: 'TEXT' }, { name: 'n', declaredType: 'INTEGER' }, { name: 'payload', declaredType: 'BLOB' }];
 
 describe('SQLite索引严格目录和DDL合同', () => {
+  it('多表索引同步在同一命名空间先删后建，拒绝重复目录与跨目标连接', () => {
+    const other = { ...target, table: '第二张表' };
+    const first = { target, actions: [{ kind: 'create' as const, design: design() }] };
+    const second = { target: other, actions: [{ kind: 'drop' as const, name: design().name }] };
+    const group = buildSqliteIndexesGroupPlan([first, second]);
+    expect(group.tables).toEqual([target.table, other.table]);
+    expect(group.sql).toEqual([...buildSqliteIndexesPlan(other, second.actions).sql, ...buildSqliteIndexesPlan(target, first.actions).sql]);
+    expect(() => buildSqliteIndexesGroupPlan([first, { ...second, target: { ...other, connectionId: '另一连接' } }])).toThrow();
+    expect(() => buildSqliteIndexesGroupPlan([first, { ...first, target: other }])).toThrow();
+    const input = { catalogueId: 'first', actions: first.actions, taskId: 'preview', additional: [{ catalogueId: 'second', actions: second.actions }] };
+    expect(sqliteIndexesPreviewSchema.safeParse(input).success).toBe(true);
+    expect(sqliteIndexesPreviewSchema.safeParse({ ...input, catalogueId: 'second' }).success).toBe(false);
+  });
+
   it('四命令各用独立白名单与严格schema，不接内部回调/路径/操作编号/任意SQL', () => {
     const inspect = { ...target, taskId: 'inspect' }, preview = { catalogueId: 'c', actions: [{ kind: 'create' as const, design: design() }], taskId: 'preview' }, apply = { previewId: 'p', taskId: 'apply', confirmation: 'main.' + target.table };
     for (const command of ['sqlite.indexes.inspect', 'sqlite.indexes.preview', 'sqlite.indexes.apply', 'sqlite.indexes.release'] as const) expect(publicCommands[command]).toBe(true);

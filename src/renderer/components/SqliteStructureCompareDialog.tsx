@@ -60,7 +60,9 @@ export function SqliteStructureCompareDialog(props: Props) {
   const invalidateBatch = () => setRevision(value => value + 1);
   if (mode === 'batch') return <>
     <SqliteStructureBatchDialog connections={props.connections} versions={props.versions} initial={initial} visible={!detail}
-      revision={revision} onDetail={setDetail} onCreated={props.onCreated} onBack={() => setMode('single')} onClose={props.onClose}/>
+      revision={revision} onDetail={setDetail} onCreated={props.onCreated}
+      onIndexesApplied={(target, version, confirmed) => props.onApplied(target, version, confirmed, 'indexes')}
+      onBack={() => setMode('single')} onClose={props.onClose}/>
     {detail && <SqliteTableStructureCompareDialog {...props} initial={detail} onBack={() => setDetail(undefined)}
       onApplied={(...args) => { invalidateBatch(); props.onApplied(...args); }}
       onObjectApplied={(...args) => { invalidateBatch(); props.onObjectApplied(...args); }}

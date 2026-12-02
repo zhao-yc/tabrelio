@@ -9,7 +9,7 @@ import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN'
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
 
-test('SQLite 多表核对支持异名配对、返回单表详情并一次补建父子表', async ({}, info) => {
+test('SQLite 多表核对支持索引原子同步、单表详情和批量补建', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '多表结构来源.sqlite'), targetPath = join(realpathSync(dataDir), '多表结构目标.sqlite');
@@ -17,19 +17,23 @@ test('SQLite 多表核对支持异名配对、返回单表详情并一次补建�
   try {
     source.exec(`CREATE TABLE sku(id INTEGER PRIMARY KEY, code TEXT, note TEXT);
       CREATE INDEX by_code ON sku(code DESC); CREATE TRIGGER sku_note AFTER UPDATE OF note ON sku BEGIN SELECT NEW.note; END;
-      CREATE TABLE lookup(id INTEGER PRIMARY KEY); CREATE TABLE parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE lookup(id INTEGER PRIMARY KEY, value TEXT);
+      CREATE INDEX moved_lookup ON lookup(value); CREATE UNIQUE INDEX required_unique ON lookup(value);
+      CREATE TABLE parent(id INTEGER PRIMARY KEY);
       CREATE TABLE history(id INTEGER PRIMARY KEY, lookup_id INTEGER REFERENCES lookup(id));
       CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
       CREATE INDEX child_parent ON child(parent_id); INSERT INTO parent VALUES(7); INSERT INTO child VALUES(1,7);`);
     target.exec(`CREATE TABLE SKU(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX by_code ON SKU(code ASC);
-      CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY); INSERT INTO lookup_ready VALUES(9); CREATE TABLE extra(id INTEGER PRIMARY KEY);
+      CREATE INDEX moved_lookup ON SKU(code);
+      CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY, value TEXT);
+      INSERT INTO lookup_ready VALUES(9,'相同'),(10,'相同'); CREATE TABLE extra(id INTEGER PRIMARY KEY);
       INSERT INTO SKU VALUES(5,'保留');`);
   } finally { source.close(); target.close(); }
   const sourceBytes = readFileSync(sourcePath);
   const inspect = () => {
     const db = new DatabaseSync(targetPath, { readOnly: true });
     try {
-      return { objects: db.prepare("SELECT type,name,tbl_name FROM sqlite_schema ORDER BY type,name").all(),
+      return { objects: db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all(),
         rows: db.prepare('SELECT id,code FROM SKU').all() };
     } finally { db.close(); }
   };
@@ -71,12 +75,43 @@ test('SQLite 多表核对支持异名配对、返回单表详情并一次补建�
     await expect(dialog.getByText(batch.targetOnly(1), { exact: true })).toBeVisible();
     await select('sku').check(); await select('lookup').check();
     const beforeComparison = inspect();
-    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
-    await expect(dialog.getByText(batch.counts(1, 1, 1), { exact: true })).toBeVisible();
-    await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toBeVisible();
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    await compare.click();
+    await expect(dialog.getByText(batch.counts(1, 2, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(0, 2, 0), { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeComparison);
-    await dialog.getByRole('row').filter({ has: page.getByRole('button', { name: batch.pair('sku'), exact: true }) })
-      .getByRole('button', { name: batch.detail, exact: true }).click();
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('button', { name: batch.pair(name), exact: true }) });
+    for (const [table, names] of [['sku', ['by_code', 'moved_lookup']], ['lookup', ['moved_lookup', 'required_unique']]] as const) {
+      await row(table).getByText(batch.indexChanges, { exact: true }).click();
+      for (const name of names) await row(table).getByRole('checkbox', { name: batch.selectIndex(table, name), exact: true }).check();
+    }
+    const previewIndexes = dialog.getByRole('button', { name: batch.previewIndexes, exact: true });
+    const applyIndexes = dialog.getByRole('button', { name: batch.applyIndexes, exact: true });
+    await previewIndexes.click();
+    const sql = dialog.locator('pre');
+    await expect(sql).toContainText('CREATE INDEX main."moved_lookup" ON "lookup_ready"');
+    const plan = await sql.innerText();
+    expect(plan.indexOf('DROP INDEX main."moved_lookup"')).toBeGreaterThanOrEqual(0);
+    expect(plan.indexOf('DROP INDEX main."moved_lookup"')).toBeLessThan(plan.indexOf('CREATE INDEX main."moved_lookup"'));
+    expect(inspect()).toEqual(beforeComparison);
+    await expect(applyIndexes).toBeDisabled();
+    await dialog.getByLabel(batch.indexConfirmation, { exact: true }).fill('main');
+    await applyIndexes.click();
+    await expect(dialog.getByText('SQLite原生索引约束拒绝本批修改，原整批事务已确认回滚。', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual(beforeComparison);
+
+    const repair = new DatabaseSync(targetPath);
+    try { repair.exec("UPDATE lookup_ready SET value='不同' WHERE id=10"); } finally { repair.close(); }
+    await previewIndexes.click();
+    await dialog.getByLabel(batch.indexConfirmation, { exact: true }).fill('main');
+    await applyIndexes.click();
+    await expect(dialog.getByText('SQLite索引事务已确认提交。', { exact: true })).toBeVisible();
+    expect(inspect().objects.find(item => item.name === 'moved_lookup')?.tbl_name).toBe('lookup_ready');
+    expect(inspect().objects.find(item => item.name === 'by_code')?.sql).toContain('DESC');
+    await compare.click();
+    await expect(dialog.getByText(batch.counts(1, 0, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toBeVisible();
+    await row('sku').getByRole('button', { name: batch.detail, exact: true }).click();
     await expect(single.getByLabel(text.source + text.table, { exact: true })).toHaveValue('sku');
     await expect(single.getByLabel(text.target + text.table, { exact: true })).toHaveValue('SKU');
     await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
@@ -88,7 +123,7 @@ test('SQLite 多表核对支持异名配对、返回单表详情并一次补建�
     await expect(single.getByText('SQLite字段事务已确认提交。', { exact: true })).toBeVisible();
     await single.getByRole('button', { name: batch.back, exact: true }).click();
     await expect(pair('lookup')).toHaveText('lookup_ready');
-    await expect(dialog.getByText(batch.counts(1, 1, 1), { exact: true })).toHaveCount(0);
+    await expect(dialog.getByText(batch.counts(1, 0, 1), { exact: true })).toHaveCount(0);
 
     await select('child').check();
     const preview = dialog.getByRole('button', { name: batch.preview, exact: true });
@@ -122,7 +157,7 @@ test('SQLite 多表核对支持异名配对、返回单表详情并一次补建�
       expect(verified.prepare("SELECT count(*) AS n FROM pragma_index_list('child') WHERE origin='c'").get()?.n).toBe(1);
       expect(verified.prepare("SELECT count(*) AS n FROM pragma_table_info('SKU') WHERE name='note'").get()?.n).toBe(1);
       expect(verified.prepare('SELECT "table" AS parent FROM pragma_foreign_key_list(\'history\')').get()?.parent).toBe('lookup_ready');
-      expect(verified.prepare('SELECT id FROM lookup_ready').all()).toEqual([{ id: 9 }]);
+      expect(verified.prepare('SELECT id, value FROM lookup_ready ORDER BY id').all()).toEqual([{ id: 9, value: '相同' }, { id: 10, value: '不同' }]);
       expect(inspect().rows).toEqual(beforeComparison.rows);
     } finally { verified.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);

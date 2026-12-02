@@ -4,18 +4,19 @@ import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { readSqliteTableCatalogue, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
-import { buildSqliteIndexesPlan, sqliteIndexesLimits as limits, sqliteIndexesMessages as text, type SqliteIndexesInspectInput, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewInput, type SqliteIndexesPreviewOutput, type SqliteIndexesApplyInput, type SqliteIndexesReleaseInput, type SqliteIndexesFact, type SqliteIndexesOutcome, type SqliteIndexesAction } from '../shared/sqliteIndexes';
+import { buildSqliteIndexesGroupPlan, sqliteIndexesConfirmation, sqliteIndexesLimits as limits, sqliteIndexesMessages as text, type SqliteIndexesInspectInput, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewInput, type SqliteIndexesPreviewOutput, type SqliteIndexesApplyInput, type SqliteIndexesReleaseInput, type SqliteIndexesFact, type SqliteIndexesOutcome, type SqliteIndexesAction } from '../shared/sqliteIndexes';
 
 export interface SqliteIndexesInspectRequest extends SqliteIndexesInspectInput { assertCurrent(): void; }
 export interface SqliteIndexesPreviewRequest extends SqliteIndexesPreviewInput { assertCurrent(): void; }
 export interface SqliteIndexesApplyRequest extends SqliteIndexesApplyInput { operationId: string; recordIndexesFact(fact: SqliteIndexesFact): void; assertCurrent(): void; }
 export interface SqliteIndexesControl extends SqliteTableBrowseControl { beginCommit(): void; }
-type Compiled = ReturnType<typeof buildSqliteIndexesPlan>;
+type Compiled = ReturnType<typeof buildSqliteIndexesGroupPlan>;
 
 interface ForeignCheck { unavailable: boolean; rows: string[]; }
 class IndexForeignKeyFailure extends Error {}
 interface IndexFact { name: string; unique: boolean; origin: string; partial: boolean; sql: string | null; xinfo: SqliteValue[][]; }
 interface IndexFacts { schemaVersion: string; catalogue: SqliteTableCatalogue; objects: SqliteValue[][]; indexes: IndexFact[]; collations: string[]; foreignKeys: SqliteValue[][]; foreign: ForeignCheck; }
+type FileFacts = Pick<IndexFacts, 'schemaVersion' | 'objects' | 'collations' | 'foreign'>;
 export interface SqliteIndexesSnapshot { target: { connectionId: string; database: 'main'; table: string }; profile: SqliteConnectionProfile; identity: SqliteFileIdentity; version: string; facts: IndexFacts; }
 const stale = 'SQLite索引目录、文件或预览已失效，请重新检查并明确预览';
 const equal = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
@@ -45,14 +46,23 @@ async function foreignCheck(driver: SqliteDriverSession, control: SqliteTableBro
     control.check(); if (reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_1' && reason.completedStatements === 0 && driver.isUsable && driver.transaction === true) return { unavailable: true, rows: [] }; throw reason;
   }
 }
-/** 同一独立事务完整读取目标和全库DDL依赖；不读取用户表整行，也不执行索引表达式。 */
-async function readFacts(driver: SqliteDriverSession, table: string, control: SqliteTableBrowseControl): Promise<IndexFacts> {
-  if (/^sqlite_/i.test(table)) throw Error('SQLite系统表不能管理索引');
-  const schemaVersion = integer((await read(driver, 'PRAGMA main.schema_version', [], 1, control))[0]?.[0]), catalogue = await readSqliteTableCatalogue(driver, table, control);
-  const flags = await read(driver, "SELECT type,wr FROM pragma_table_list WHERE schema='main' AND name=? COLLATE BINARY LIMIT 2", [table], 2, control);
-  if (catalogue.kind !== 'table' || flags.length !== 1 || flags[0][0] !== 'table') throw Error('SQLite索引管理仅支持main普通表，视图、虚拟表和影子表只读');
+/** 全库依赖和外键状态每个事务快照只读一次，由各目标表共享。 */
+async function readFileFacts(driver: SqliteDriverSession, control: SqliteTableBrowseControl): Promise<FileFacts> {
+  const schemaVersion = integer((await read(driver, 'PRAGMA main.schema_version', [], 1, control))[0]?.[0]);
   const objects = await read(driver, 'SELECT ' + ['type', 'name', 'tbl_name', 'sql'].map(exact).join(',') + ' FROM main.sqlite_schema ORDER BY type,name COLLATE BINARY LIMIT 10001', [], 10001, control);
   if (objects.length > 10000) throw Error('SQLite索引依赖目录超过10000项预算');
+  const collationRows = await read(driver, 'SELECT ' + exact('name') + ' FROM pragma_collation_list ORDER BY name COLLATE BINARY LIMIT ' + (limits.collations + 1), [], limits.collations + 1, control);
+  if (!collationRows.length || collationRows.length > limits.collations || collationRows.some(row => typeof row[0] !== 'string')) throw Error('SQLite排序规则目录超过预算或无效');
+  return { schemaVersion, objects, collations: collationRows.map(row => row[0] as string), foreign: await foreignCheck(driver, control) };
+}
+
+/** 同一独立事务完整读取目标目录，不执行索引表达式。 */
+async function readFacts(driver: SqliteDriverSession, table: string, control: SqliteTableBrowseControl, shared?: FileFacts): Promise<IndexFacts> {
+  if (/^sqlite_/i.test(table)) throw Error('SQLite系统表不能管理索引');
+  const catalogue = await readSqliteTableCatalogue(driver, table, control);
+  const flags = await read(driver, "SELECT type,wr FROM pragma_table_list WHERE schema='main' AND name=? COLLATE BINARY LIMIT 2", [table], 2, control);
+  if (catalogue.kind !== 'table' || flags.length !== 1 || flags[0][0] !== 'table') throw Error('SQLite索引管理仅支持main普通表，视图、虚拟表和影子表只读');
+  const file = shared ?? await readFileFacts(driver, control), { objects } = file;
   const own = objects.filter(row => row[2] === table), tableRow = own.find(row => row[0] === 'table' && row[1] === table);
   if (!tableRow || tableRow[3] !== catalogue.schemaSql) throw Error('SQLite目标表原定义无法无损确认');
   if (Buffer.byteLength(JSON.stringify(own)) > 2 * 1024 * 1024) throw Error('SQLite目标定义及索引超过2MiB预算');
@@ -66,10 +76,8 @@ async function readFacts(driver: SqliteDriverSession, table: string, control: Sq
     if (!xinfo.length || xinfo.length > limits.xinfo || xinfo.filter(row => integer(row[5]) === '1').length > limits.keys) throw Error('SQLite索引键目录超过预算');
     indexes.push({ name, unique: integer(entry[2]) === '1', origin: entry[3], partial: integer(entry[4]) === '1', sql: definition ? definition[3] as string | null : null, xinfo });
   }
-  const collationRows = await read(driver, 'SELECT ' + exact('name') + ' FROM pragma_collation_list ORDER BY name COLLATE BINARY LIMIT ' + (limits.collations + 1), [], limits.collations + 1, control);
-  if (collationRows.length > limits.collations || collationRows.some(row => typeof row[0] !== 'string')) throw Error('SQLite排序规则目录超过预算或无效');
   const foreignKeys = await read(driver, 'SELECT * FROM pragma_foreign_key_list(?,\'main\') ORDER BY id,seq LIMIT 1025', [table], 1025, control); if (foreignKeys.length > 1024) throw Error('SQLite目标外键目录超过预算');
-  return { schemaVersion, catalogue, objects, indexes, collations: collationRows.map(row => row[0] as string), foreignKeys, foreign: await foreignCheck(driver, control) };
+  return { ...file, catalogue, indexes, foreignKeys };
 }
 /** 只读事务始终显式ROLLBACK；准确close和exit由Runtime原资源账本统一确认。 */
 async function snapshotRead<T>(driver: SqliteDriverSession, control: SqliteTableBrowseControl, action: () => Promise<T>): Promise<T> {
@@ -92,8 +100,9 @@ function sameFacts(left: IndexFacts, right: IndexFacts): boolean {
   return left.schemaVersion === right.schemaVersion && equal(left.catalogue, right.catalogue) && equal(left.objects, right.objects) && equal(left.indexes, right.indexes) && equal(left.collations, right.collations) && equal(left.foreignKeys, right.foreignKeys);
 }
 /** 名称与列必须来自真实白名单；表达式仅由shared词法隔离，原生语义失败留到apply整批回滚。 */
-function compile(snapshot: SqliteIndexesSnapshot, actions: readonly SqliteIndexesAction[]): Compiled {
-  const names = new Map(snapshot.facts.objects.filter(row => ['table', 'view', 'index'].includes(String(row[0]))).map(row => [fold(String(row[1])), row]));
+function assertActions(snapshot: SqliteIndexesSnapshot, actions: readonly SqliteIndexesAction[], removed: Set<string>): void {
+  const names = new Map(snapshot.facts.objects.filter(row => ['table', 'view', 'index'].includes(String(row[0])) &&
+    !(row[0] === 'index' && row[2] !== snapshot.target.table && removed.has(fold(String(row[1]))))).map(row => [fold(String(row[1])), row]));
   const indexes = new Map(snapshot.facts.indexes.map(index => [fold(index.name), index])), columns = new Set(snapshot.facts.catalogue.columns.map(column => fold(column.name))), collations = new Set(snapshot.facts.collations.map(fold));
   let count = snapshot.facts.indexes.length;
   for (const action of actions) {
@@ -107,10 +116,17 @@ function compile(snapshot: SqliteIndexesSnapshot, actions: readonly SqliteIndexe
     }
   }
   if (count > limits.indexes) throw Error('SQLite索引修改后的完整目录将超过128项预算');
-  return buildSqliteIndexesPlan(snapshot.target, actions);
 }
 export interface SqliteIndexesCatalogue extends SqliteIndexesSnapshot { id: string; expires: number; bytes: number; }
-export interface SqliteIndexesClaim { id: string; catalogue: SqliteIndexesCatalogue; compiled: Compiled; actions: SqliteIndexesAction[]; expires: number; bytes: number; confirmed: boolean; }
+interface IndexChanges { catalogue: SqliteIndexesCatalogue; actions: SqliteIndexesAction[]; }
+export interface SqliteIndexesClaim { id: string; catalogue: SqliteIndexesCatalogue; changes: IndexChanges[]; compiled: Compiled; expires: number; bytes: number; confirmed: boolean; }
+
+function compile(changes: readonly IndexChanges[]): Compiled {
+  const plan = buildSqliteIndexesGroupPlan(changes.map(({ catalogue, actions }) => ({ target: catalogue.target, actions })));
+  const removed = new Set(plan.plans.flatMap(group => group.removed.map(fold)));
+  for (const change of changes) assertActions(change.catalogue, change.actions, removed);
+  return plan;
+}
 
 /** TTL仅阻新领取；在途RO pin继续计预算，显式release能命中已从领取Map过期的准确对象。 */
 export class SqliteIndexes {
@@ -119,7 +135,7 @@ export class SqliteIndexes {
   private dropPreview(id: string): void { const value = this.previews.get(id); if (value) { this.previewBytes -= value.bytes; this.previews.delete(id); } }
   private dropCatalogue(id: string, revoke: boolean): void {
     const value = this.catalogues.get(id);
-    if (revoke) { if (value) this.revoked.add(value); for (const pin of this.pins.keys()) if (pin.id === id) this.revoked.add(pin); for (const preview of this.previews.values()) if (preview.catalogue.id === id) this.dropPreview(preview.id); }
+    if (revoke) { if (value) this.revoked.add(value); for (const pin of this.pins.keys()) if (pin.id === id) this.revoked.add(pin); for (const preview of this.previews.values()) if (preview.changes.some(change => change.catalogue.id === id)) this.dropPreview(preview.id); }
     if (value) { if (!this.pins.has(value)) this.catalogueBytes -= value.bytes; this.catalogues.delete(id); }
   }
   private prune(): void { for (const value of this.previews.values()) if (value.expires <= Date.now()) this.dropPreview(value.id); for (const value of this.catalogues.values()) if (value.expires <= Date.now()) this.dropCatalogue(value.id, false); }
@@ -145,51 +161,73 @@ export class SqliteIndexes {
     return { check: () => { if (released || this.revoked.has(value)) throw Error(stale); }, release: () => { if (released) return; released = true; const count = this.pins.get(value)!; if (count > 1) this.pins.set(value, count - 1); else { this.pins.delete(value); if (this.catalogues.get(value.id) !== value) this.catalogueBytes -= value.bytes; } } };
   }
   /** 编译计划不执行用户表达式；预览与父目录各有独立期限。 */
-  preview(catalogue: SqliteIndexesCatalogue, actions: SqliteIndexesAction[]): SqliteIndexesPreviewOutput {
-    if (this.revoked.has(catalogue)) throw Error(stale); const compiled = compile(catalogue, actions); this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ catalogue, compiled, actions })); if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite索引预览能力预算已满');
-    const value: SqliteIndexesClaim = { id: randomUUID(), catalogue, compiled, actions: structuredClone(actions), expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false }; this.previews.set(value.id, value); this.previewBytes += bytes;
-    return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, sql: [...compiled.sql], confirmation: 'main.' + catalogue.target.table, added: compiled.storedSql.length, removed: compiled.removed.length, expiresAt: new Date(value.expires).toISOString() };
+  preview(changes: IndexChanges[]): SqliteIndexesPreviewOutput {
+    if (changes.some(change => this.revoked.has(change.catalogue))) throw Error(stale);
+    const compiled = compile(changes), catalogue = changes[0].catalogue;
+    this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ changes, compiled })); if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite索引预览能力预算已满');
+    const value: SqliteIndexesClaim = { id: randomUUID(), catalogue, compiled, changes: changes.map(change => ({ ...change, actions: structuredClone(change.actions) })), expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false }; this.previews.set(value.id, value); this.previewBytes += bytes;
+    return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, ...(compiled.tables ? { tables: [...compiled.tables] } : {}),
+      sql: [...compiled.sql], confirmation: sqliteIndexesConfirmation(catalogue.target, compiled.tables), added: compiled.added, removed: compiled.removed, expiresAt: new Date(value.expires).toISOString() };
   }
   /** 确认错误也消费准确编号，防止同一次明确操作被自动重放。 */
-  claim(input: SqliteIndexesApplyInput): SqliteIndexesClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === 'main.' + value.catalogue.target.table }; }
+  claim(input: SqliteIndexesApplyInput): SqliteIndexesClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === sqliteIndexesConfirmation(value.catalogue.target, value.compiled.tables) }; }
   release(input: SqliteIndexesReleaseInput): void { if (input.previewId) this.dropPreview(input.previewId); if (input.catalogueId) this.dropCatalogue(input.catalogueId, true); }
   releaseConnection(id: string): void { for (const value of new Set([...this.catalogues.values(), ...this.pins.keys()])) if (value.target.connectionId === id) this.dropCatalogue(value.id, true); for (const value of this.previews.values()) if (value.catalogue.target.connectionId === id) this.dropPreview(value.id); }
-  settle(claim: SqliteIndexesClaim, outcome: SqliteIndexesOutcome['outcome']): void { if (outcome === 'committed' || outcome === 'unknown') this.dropCatalogue(claim.catalogue.id, true); }
+  settle(claim: SqliteIndexesClaim, outcome: SqliteIndexesOutcome['outcome']): void { if (outcome === 'committed' || outcome === 'unknown') for (const change of claim.changes) this.dropCatalogue(change.catalogue.id, true); }
 }
 
 /** 每次预览重新取独立RO快照，原目录变化不能仍签发旧计划。 */
-export async function verifySqliteIndexes(driver: SqliteDriverSession, snapshot: SqliteIndexesSnapshot, control: SqliteTableBrowseControl): Promise<void> {
-  if (!driver.readOnly || !equal(driver.identity, snapshot.identity) || driver.version !== snapshot.version) throw Error(stale);
-  await snapshotRead(driver, control, async () => { await assertFile(snapshot, control); if (!sameFacts(snapshot.facts, await readFacts(driver, snapshot.target.table, control))) throw Error(stale); await assertFile(snapshot, control); });
+export async function verifySqliteIndexes(driver: SqliteDriverSession, snapshots: readonly SqliteIndexesSnapshot[], control: SqliteTableBrowseControl): Promise<void> {
+  if (!driver.readOnly || snapshots.some(snapshot => !equal(driver.identity, snapshot.identity) || driver.version !== snapshot.version)) throw Error(stale);
+  await snapshotRead(driver, control, async () => {
+    const first = snapshots[0]; await assertFile(first, control);
+    const file = await readFileFacts(driver, control);
+    for (const snapshot of snapshots) if (!sameFacts(snapshot.facts, await readFacts(driver, snapshot.target.table, control, file))) throw Error(stale);
+    await assertFile(first, control);
+  });
 }
 /** 写操作尚未发送时也给准确结构化事实，不借错误回包猜测已执行DDL。 */
 export function sqliteIndexesNotSent(claim: SqliteIndexesClaim, input: SqliteIndexesApplyRequest): SqliteIndexesOutcome {
-  const fact: SqliteIndexesFact = { operationId: input.operationId, target: { ...claim.catalogue.target }, phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
+  const fact: SqliteIndexesFact = { operationId: input.operationId, target: { ...claim.catalogue.target }, ...(claim.compiled.tables ? { tables: [...claim.compiled.tables] } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
   try { const result: unknown = input.recordIndexesFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite索引事实必须同步持久化'); } catch { warning = true; }
   return { operationId: input.operationId, target: { ...fact.target }, outcome: 'not-sent', fact, definitionVerified: false, message: text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }
 
 /** 全部原DDL在一个独立写事务内，FK前后及完整目录后验成功才发送唯一COMMIT。 */
 export async function applySqliteIndexes(driver: SqliteDriverSession, claim: SqliteIndexesClaim, input: SqliteIndexesApplyRequest, control: SqliteIndexesControl): Promise<SqliteIndexesOutcome> {
-  const snapshot = claim.catalogue; let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
-  const fact = (phase: SqliteIndexesFact['phase']): SqliteIndexesFact => ({ operationId: input.operationId, target: { ...snapshot.target }, phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
+  const snapshot = claim.catalogue, tables = claim.compiled.tables; let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
+  const fact = (phase: SqliteIndexesFact['phase']): SqliteIndexesFact => ({ operationId: input.operationId, target: { ...snapshot.target }, ...(tables ? { tables: [...tables] } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteIndexesFact['phase']) => { const result: unknown = input.recordIndexesFact(fact(phase)); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite索引事实必须同步持久化'); };
   try {
-    control.check(); if (!claim.confirmed || driver.readOnly || !equal(driver.identity, snapshot.identity) || driver.version !== snapshot.version) throw Error(stale); await assertFile(snapshot, control); record('not-sent');
+    control.check(); if (!claim.confirmed || driver.readOnly || claim.changes.some(({ catalogue }) => !equal(driver.identity, catalogue.identity) || driver.version !== catalogue.version)) throw Error(stale); await assertFile(snapshot, control); record('not-sent');
     try { await driver.execute('BEGIN IMMEDIATE'); begun = true; } catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults[0]?.transaction === true) begun = true; throw reason; }
-    control.check(); await assertFile(snapshot, control); const before = await readFacts(driver, snapshot.target.table, control); if (!sameFacts(snapshot.facts, before) || !equal(compile(snapshot, claim.actions), claim.compiled)) throw Error(stale); record('writing');
+    control.check(); await assertFile(snapshot, control);
+    const beforeFile = await readFileFacts(driver, control), before: IndexFacts[] = [];
+    for (const { catalogue } of claim.changes) {
+      const actual = await readFacts(driver, catalogue.target.table, control, beforeFile);
+      if (!sameFacts(catalogue.facts, actual)) throw Error(stale);
+      before.push(actual);
+    }
+    if (!equal(compile(claim.changes), claim.compiled)) throw Error(stale);
+    record('writing');
     for (const sql of claim.compiled.sql) {
       control.check();
       try { const result = await driver.execute(sql, { parameters: [] }); if (result.statements.length !== 1 || result.statements[0].truncated) throw Error('SQLite原索引DDL缺少完整回执'); completedStatements++; }
       catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++; throw reason; }
       record('writing'); control.check();
     }
-    const after = await readFacts(driver, snapshot.target.table, control), removed = new Set(claim.compiled.removed.map(fold));
-    const expected = before.objects.filter(row => !(row[0] === 'index' && removed.has(fold(String(row[1]))))); for (const index of claim.compiled.storedSql) expected.push(['index', index.name, snapshot.target.table, index.sql]);
+    const afterFile = await readFileFacts(driver, control), removed = new Set(claim.compiled.plans.flatMap(plan => plan.removed.map(fold)));
+    const expected = beforeFile.objects.filter(row => !(row[0] === 'index' && removed.has(fold(String(row[1])))));
+    for (const [position, plan] of claim.compiled.plans.entries()) for (const index of plan.storedSql)
+      expected.push(['index', index.name, claim.changes[position].catalogue.target.table, index.sql]);
     const normalize = (rows: SqliteValue[][]) => rows.map(row => JSON.stringify(row)).sort();
-    if (!equal(normalize(expected), normalize(after.objects)) || !equal(before.catalogue, after.catalogue) || !equal(before.foreignKeys, after.foreignKeys) || !equal(before.collations, after.collations)) throw Error('SQLite索引批次后验定义或原表/依赖结构不一致');
-    for (const index of before.indexes) if (!removed.has(fold(index.name)) && !equal(index, after.indexes.find(value => value.name === index.name))) throw Error('SQLite未修改索引的原键目录已变化');
-    const invalidForeignKeys = before.foreign.unavailable ? after.foreign.unavailable || after.foreign.rows.length !== 0 : after.foreign.unavailable || !equal(before.foreign.rows, after.foreign.rows);
+    if (!equal(normalize(expected), normalize(afterFile.objects)) || !equal(beforeFile.collations, afterFile.collations)) throw Error('SQLite索引批次后验定义或原表/依赖结构不一致');
+    for (const [position, { catalogue }] of claim.changes.entries()) {
+      const original = before[position], after = await readFacts(driver, catalogue.target.table, control, afterFile);
+      if (!equal(original.catalogue, after.catalogue) || !equal(original.foreignKeys, after.foreignKeys)) throw Error('SQLite索引批次后验原表或外键定义不一致');
+      for (const index of original.indexes) if (!removed.has(fold(index.name)) && !equal(index, after.indexes.find(value => value.name === index.name))) throw Error('SQLite未修改索引的原键目录已变化');
+    }
+    const invalidForeignKeys = beforeFile.foreign.unavailable ? afterFile.foreign.unavailable || afterFile.foreign.rows.length !== 0 : afterFile.foreign.unavailable || !equal(beforeFile.foreign.rows, afterFile.foreign.rows);
     if (invalidForeignKeys) throw new IndexForeignKeyFailure('SQLite索引修改使外键失效、出现新增违规或原mismatch未修复');
     verified = true; await assertFile(snapshot, control); record('commit-pending'); control.check(); control.beginCommit(); sent = true; await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
-import { assertSqliteIndexesFactTransition, buildSqliteIndexesPlan, sqliteIndexesInspectSchema, sqliteIndexesInspectionSchema, sqliteIndexesPreviewSchema, sqliteIndexesPreviewOutputSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesFactSchema, sqliteIndexesOutcomeSchema, sqliteIndexesLimits as limits, sqliteIndexesMessages as text, type SqliteIndexesTarget, type SqliteIndexesInspectInput, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewInput, type SqliteIndexesPreviewOutput, type SqliteIndexesApplyInput, type SqliteIndexesReleaseInput, type SqliteIndexesFact, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
+import { assertSqliteIndexesFactTransition, buildSqliteIndexesGroupPlan, sqliteIndexesConfirmation, sqliteIndexesSelections, sqliteIndexesInspectSchema, sqliteIndexesInspectionSchema, sqliteIndexesPreviewSchema, sqliteIndexesPreviewOutputSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesFactSchema, sqliteIndexesOutcomeSchema, sqliteIndexesLimits as limits, sqliteIndexesMessages as text, type SqliteIndexesTarget, type SqliteIndexesInspectInput, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewInput, type SqliteIndexesPreviewOutput, type SqliteIndexesApplyInput, type SqliteIndexesReleaseInput, type SqliteIndexesFact, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
 import { sqliteIndexesFactMessage, sqliteIndexesTaskMessage } from '../shared/sqliteIndexesFact';
 
 interface Ports {
@@ -12,8 +12,8 @@ interface Ports {
 }
 interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteIndexesTarget; expires: number; revoked: boolean; cancelled?(): boolean; }
 interface Catalogue extends Source { id: string; }
-interface Preview extends Source { id: string; catalogueId: string; statements: number; confirmation: string; }
-interface Operation { owner: ColumnsInvocation; catalogue?: Catalogue; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
+interface Preview extends Source { id: string; catalogueIds: string[]; tables?: string[]; statements: number; confirmation: string; }
+interface Operation { owner: ColumnsInvocation; catalogues?: Catalogue[]; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** Main只比较摘要和准确来源，不保存用户索引表达式、WHERE或原SQL。 */
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const profileKey = (profile: SqliteConnectionProfile) => digest([profile.id, profile.sqlite.filePath, profile.sqlite.readOnly, profile.sqlite.busyTimeoutMs, profile.pendingFiles]);
@@ -44,15 +44,15 @@ export class SqliteIndexesMain {
     const map = kind === 'catalogue' ? this.catalogues : this.previews;
     if (map.get(source.id) !== source) return Promise.resolve(); source.revoked = true; map.delete(source.id);
     if (kind === 'catalogue') {
-      for (const preview of this.previews.values()) if (preview.catalogueId === source.id) { preview.revoked = true; this.previews.delete(preview.id); }
-      for (const [id, operation] of this.operations) if (operation.catalogue === source) void this.stop(id, operation).catch(() => {});
+      for (const preview of this.previews.values()) if (preview.catalogueIds.includes(source.id)) { preview.revoked = true; this.previews.delete(preview.id); }
+      for (const [id, operation] of this.operations) if (operation.catalogues?.some(catalogue => catalogue === source)) void this.stop(id, operation).catch(() => {});
     }
     return this.ports.request('sqlite.indexes.release', { [kind === 'catalogue' ? 'catalogueId' : 'previewId']: source.id }).then(() => {});
   }
   /** 自然过期保在途parent归属至settle，已发表子预览拥有独立期限。 */
   observe(): void {
     for (const [kind, map] of [['catalogue', this.catalogues], ['preview', this.previews]] as const) for (const source of map.values()) {
-      if (source.expires <= Date.now()) { if (kind !== 'catalogue' || ![...this.operations.values()].some(operation => operation.catalogue === source)) map.delete(source.id); continue; }
+      if (source.expires <= Date.now()) { if (kind !== 'catalogue' || ![...this.operations.values()].some(operation => operation.catalogues?.some(catalogue => catalogue === source))) map.delete(source.id); continue; }
       try { this.valid(source); } catch { void this.discard(kind, source).catch(() => {}); }
     }
     for (const [id, operation] of this.operations) try { operation.check(); } catch { void this.stop(id, operation).catch(() => {}); }
@@ -83,8 +83,9 @@ export class SqliteIndexesMain {
   /** 原请求和取消应答结束后才解除占用及过期只读parent强引用。 */
   private async finish(id: string, operation: Operation): Promise<void> {
     try { await operation.stop; } finally {
-      if (this.operations.get(id) === operation) this.operations.delete(id); const catalogue = operation.catalogue;
-      if (catalogue && catalogue.expires <= Date.now() && this.catalogues.get(catalogue.id) === catalogue && ![...this.operations.values()].some(value => value.catalogue === catalogue)) this.catalogues.delete(catalogue.id);
+      if (this.operations.get(id) === operation) this.operations.delete(id);
+      for (const catalogue of operation.catalogues ?? []) if (catalogue.expires <= Date.now() && this.catalogues.get(catalogue.id) === catalogue &&
+        ![...this.operations.values()].some(value => value.catalogues?.includes(catalogue))) this.catalogues.delete(catalogue.id);
       operation.settle();
     }
   }
@@ -103,7 +104,8 @@ export class SqliteIndexesMain {
   /** 两个编号及全部子能力先整组核归属，避免半释放另一文档。 */
   private async release(owner: ColumnsInvocation, input: SqliteIndexesReleaseInput): Promise<void> {
     this.ports.assert(owner); const catalogue = input.catalogueId ? this.catalogues.get(input.catalogueId) : undefined, preview = input.previewId ? this.previews.get(input.previewId) : undefined;
-    const children = input.catalogueId ? [...this.previews.values()].filter(value => value.catalogueId === input.catalogueId) : [];
+    const catalogueId = input.catalogueId;
+    const children = catalogueId ? [...this.previews.values()].filter(value => value.catalogueIds.includes(catalogueId)) : [];
     for (const source of [catalogue, preview, ...children]) if (source && !this.ports.same(source.owner, owner)) throw Error(text.stale);
     await Promise.all([catalogue ? this.discard('catalogue', catalogue) : Promise.all(children.map(source => this.discard('preview', source))), preview ? this.discard('preview', preview) : undefined]);
   }
@@ -126,16 +128,25 @@ export class SqliteIndexesMain {
   }
   /** 只接受准确原目录及同一编译计划，DDL只返回当前文档，永不进入任务概要。 */
   private async preview(owner: ColumnsInvocation, input: SqliteIndexesPreviewInput): Promise<SqliteIndexesPreviewOutput> {
-    this.ports.assert(owner); const source = this.catalogues.get(input.catalogueId); if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale); this.valid(source);
-    const plan = buildSqliteIndexesPlan(source.target, input.actions), operation = this.operation(owner, input.taskId, () => this.valid(source, true)); operation.catalogue = source;
+    this.ports.assert(owner);
+    const selections = sqliteIndexesSelections(input).map(({ catalogueId, actions }) => {
+      const catalogue = this.catalogues.get(catalogueId);
+      if (!catalogue || !this.ports.same(catalogue.owner, owner)) throw Error(text.stale);
+      this.valid(catalogue);
+      return { catalogue, target: catalogue.target, actions };
+    });
+    const catalogues = selections.map(selection => selection.catalogue), source = catalogues[0];
+    const plan = buildSqliteIndexesGroupPlan(selections);
+    const operation = this.operation(owner, input.taskId, () => { for (const catalogue of catalogues) this.valid(catalogue, true); });
+    operation.catalogues = catalogues;
     let accepted: Preview | undefined, receivedId: string | undefined;
     try {
       this.start(input.taskId, 'sqlite.indexes.preview'); operation.check(); operation.sent = true;
       const received = await this.ports.request('sqlite.indexes.preview', { ...input, assertCurrent: operation.check }), id = (received as { previewId?: unknown } | undefined)?.previewId;
       if (typeof id === 'string' && id.length > 0 && id.length <= 200) receivedId = id;
       const output = sqliteIndexesPreviewOutputSchema.parse(received); operation.check(); const expires = Date.parse(output.expiresAt);
-      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || digest(output.sql) !== digest(plan.sql) || output.added !== input.actions.filter(action => action.kind === 'create').length || output.removed !== input.actions.filter(action => action.kind === 'drop').length || output.confirmation !== `main.${source.target.table}` || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
-      accepted = { ...source, id: output.previewId, catalogueId: source.id, statements: plan.sql.length, confirmation: output.confirmation, expires, cancelled: () => operation.cancelled }; this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
+      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || JSON.stringify(output.tables) !== JSON.stringify(plan.tables) || digest(output.sql) !== digest(plan.sql) || output.added !== plan.added || output.removed !== plan.removed || output.confirmation !== sqliteIndexesConfirmation(source.target, plan.tables) || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
+      accepted = { ...source, id: output.previewId, catalogueIds: catalogues.map(catalogue => catalogue.id), tables: plan.tables, statements: plan.sql.length, confirmation: output.confirmation, expires, cancelled: () => operation.cancelled }; this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteIndexesTaskMessage('sqlite.indexes.preview', 'completed') }); return output;
     } catch (reason) {
       if (accepted) await this.discard('preview', accepted).catch(() => {}); else if (receivedId && !this.previews.has(receivedId)) await this.ports.request('sqlite.indexes.release', { previewId: receivedId }).catch(() => {});
@@ -145,7 +156,7 @@ export class SqliteIndexesMain {
   /** 同步保存原随机操作的最小DDL事实，不能用回包补造COMMIT ACK。 */
   private record(id: string, operationId: string, source: Preview, value: SqliteIndexesFact): void {
     const fact = sqliteIndexesFactSchema.parse(value), current = this.ports.task(id);
-    if (!current || current.kind !== 'sqlite.indexes.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements) throw Error('SQLite索引回执不属于原操作');
+    if (!current || current.kind !== 'sqlite.indexes.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || JSON.stringify(fact.tables) !== JSON.stringify(source.tables) || fact.requestedStatements !== source.statements) throw Error('SQLite索引回执不属于原操作');
     if (current.sqliteIndexes) assertSqliteIndexesFactTransition(current.sqliteIndexes, fact);
     const next: TaskRecord = { ...current, sqliteIndexes: fact, message: sqliteIndexesFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
     this.ports.replace(next); if (current.sqliteIndexes?.phase !== 'writing' || fact.phase !== 'writing') this.ports.save(next);
@@ -156,8 +167,8 @@ export class SqliteIndexesMain {
     this.ports.assert(owner); const source = this.previews.get(input.previewId); if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale); this.valid(source);
     const operation = this.operation(owner, input.taskId, () => this.valid(source, true)), operationId = randomUUID(); this.previews.delete(source.id); let result: SqliteIndexesOutcome | undefined;
     try {
-      this.start(input.taskId, 'sqlite.indexes.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
-      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error('请确认准确的main.表名；原索引预览已消费，DDL尚未发送');
+      this.start(input.taskId, 'sqlite.indexes.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
+      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error(source.tables ? '请确认准确的main库名；原索引预览已消费，DDL尚未发送' : '请确认准确的main.表名；原索引预览已消费，DDL尚未发送');
       operation.check(); operation.sent = true;
       const output = sqliteIndexesOutcomeSchema.parse(await this.ports.request('sqlite.indexes.apply', { ...input, operationId, assertCurrent: operation.check, recordIndexesFact: (fact: SqliteIndexesFact) => this.record(input.taskId, operationId, source, fact) })), recorded = this.ports.task(input.taskId)?.sqliteIndexes;
       if (!recorded || output.operationId !== operationId || digest(recorded) !== digest(output.fact)) throw Error(text.unknown); result = output;
@@ -168,9 +179,9 @@ export class SqliteIndexesMain {
       result = { operationId, target: source.target, outcome: fact.commitAcknowledged ? 'committed' : fact.rollbackAcknowledged ? 'rolled-back' : operation.sent ? 'unknown' : 'not-sent', fact, message: !operation.sent && reason instanceof Error ? reason.message : sqliteIndexesFactMessage(fact), definitionVerified: false, cleanupWarning: true };
     } finally {
       await this.ports.request('sqlite.indexes.release', { previewId: source.id }).catch(() => {});
-      if (result?.outcome === 'committed' || result?.outcome === 'unknown') {
-        const catalogue = this.catalogues.get(source.catalogueId); if (catalogue) try { await this.discard('catalogue', catalogue); } catch { result = { ...result, cleanupWarning: true }; }
-        else for (const child of this.previews.values()) if (child.catalogueId === source.catalogueId) try { await this.discard('preview', child); } catch { result = { ...result, cleanupWarning: true }; }
+      if (result?.outcome === 'committed' || result?.outcome === 'unknown') for (const id of source.catalogueIds) {
+        const catalogue = this.catalogues.get(id); if (catalogue) try { await this.discard('catalogue', catalogue); } catch { result = { ...result, cleanupWarning: true }; }
+        else for (const child of this.previews.values()) if (child.catalogueIds.includes(id)) try { await this.discard('preview', child); } catch { result = { ...result, cleanupWarning: true }; }
       }
       try { await this.finish(input.taskId, operation); } catch { if (result) result = { ...result, cleanupWarning: true }; }
     }

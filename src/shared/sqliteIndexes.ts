@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const sqliteStructureCompareTitle = 'SQLite 结构比较与同步';
+export const sqliteIndexesBatchLimit = 16;
 
 /** 查看原目录与DDL预览独立限额；128个动作也包含替换所需的DROP与CREATE两条。 */
 export const sqliteIndexesLimits = { catalogues: 64, previews: 64, catalogueBytes: 64 * 1024 * 1024, previewBytes: 64 * 1024 * 1024, catalogueLifetimeMs: 5 * 60 * 1000, previewLifetimeMs: 5 * 60 * 1000, indexes: 128, keys: 64, actions: 128, statements: 128, columns: 1024, xinfo: 1088, collations: 256, ddlBytes: 2 * 1024 * 1024, expressionBytes: 64 * 1024 } as const;
@@ -94,17 +95,32 @@ export const sqliteIndexesInspectionSchema = budget.pipe(z.object({ catalogueId:
 }).strict().superRefine((value, context) => {
   if (new Set(value.columns.map(column => fold(column.name))).size !== value.columns.length || new Set(value.indexes.map(index => fold(index.name))).size !== value.indexes.length || new Set(value.collations.map(fold)).size !== value.collations.length || value.indexes.some(index => new Set(index.keys.map(key => key.seqno)).size !== index.keys.length || index.origin !== 'c' && index.sql !== null)) context.addIssue({ code: 'custom', message: 'SQLite索引目录名称、键顺序或约束来源矛盾' });
 }));
-export const sqliteIndexesPreviewSchema = budget.pipe(z.object({ catalogueId: id, actions: sqliteIndexesActionsSchema, taskId: id }).strict());
-export const sqliteIndexesPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteIndexesTargetSchema, sql: z.array(z.string().min(1).max(sqliteIndexesLimits.ddlBytes)).min(1).max(sqliteIndexesLimits.statements), confirmation: z.string().min(1).max(1024), added: z.number().int().min(0).max(sqliteIndexesLimits.actions), removed: z.number().int().min(0).max(sqliteIndexesLimits.actions), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => { if (value.sql.length !== value.added + value.removed || value.confirmation !== 'main.' + value.target.table) context.addIssue({ code: 'custom', message: 'SQLite索引预览数量或准确确认目标矛盾' }); }));
+const indexSelection = z.object({ catalogueId: id, actions: sqliteIndexesActionsSchema }).strict();
+export const sqliteIndexesPreviewSchema = budget.pipe(indexSelection.extend({
+  taskId: id, additional: z.array(indexSelection).min(1).max(sqliteIndexesBatchLimit - 1).optional(),
+}).strict().refine(value => {
+  const selections = sqliteIndexesSelections(value);
+  return new Set(selections.map(selection => selection.catalogueId)).size === selections.length &&
+    selections.reduce((total, selection) => total + selection.actions.length, 0) <= sqliteIndexesLimits.statements;
+}, 'SQLite多表索引目录不能重复且整批最多128条DDL'));
+const batchTables = z.array(name).min(2).max(sqliteIndexesBatchLimit)
+  .refine(tables => new Set(tables.map(fold)).size === tables.length).optional();
+export const sqliteIndexesConfirmation = (target: SqliteIndexesTarget, tables?: readonly string[]) => tables ? 'main' : 'main.' + target.table;
+export const sqliteIndexesPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteIndexesTargetSchema, tables: batchTables, sql: z.array(z.string().min(1).max(sqliteIndexesLimits.ddlBytes)).min(1).max(sqliteIndexesLimits.statements), confirmation: z.string().min(1).max(1024), added: z.number().int().min(0).max(sqliteIndexesLimits.actions), removed: z.number().int().min(0).max(sqliteIndexesLimits.actions), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => { if (value.sql.length !== value.added + value.removed || value.confirmation !== sqliteIndexesConfirmation(value.target, value.tables) || value.tables && value.tables[0] !== value.target.table) context.addIssue({ code: 'custom', message: 'SQLite索引预览数量或准确确认目标矛盾' }); }));
 export const sqliteIndexesApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict());
 export const sqliteIndexesReleaseSchema = budget.pipe(z.object({ catalogueId: id.optional(), previewId: id.optional() }).strict().refine(value => !!value.catalogueId || !!value.previewId, '缺少要释放的SQLite索引能力'));
 export type SqliteIndexesInspectInput = z.infer<typeof sqliteIndexesInspectSchema>;
 export type SqliteIndexesInspectOutput = z.infer<typeof sqliteIndexesInspectionSchema>;
 export type SqliteIndexesPreviewInput = z.infer<typeof sqliteIndexesPreviewSchema>;
+export type SqliteIndexesSelection = z.infer<typeof indexSelection>;
+export function sqliteIndexesSelections(input: { catalogueId: string; actions: SqliteIndexesAction[]; additional?: SqliteIndexesSelection[] }): SqliteIndexesSelection[] {
+  return [{ catalogueId: input.catalogueId, actions: input.actions }, ...input.additional ?? []];
+}
 export type SqliteIndexesPreviewOutput = z.infer<typeof sqliteIndexesPreviewOutputSchema>;
 export type SqliteIndexesApplyInput = z.infer<typeof sqliteIndexesApplySchema>;
 export type SqliteIndexesReleaseInput = z.infer<typeof sqliteIndexesReleaseSchema>;
-export const sqliteIndexesFactSchema = z.object({ operationId: id, target: sqliteIndexesTargetSchema, phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteIndexesLimits.statements), completedStatements: z.number().int().min(0).max(sqliteIndexesLimits.statements), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
+export const sqliteIndexesFactSchema = z.object({ operationId: id, target: sqliteIndexesTargetSchema, tables: batchTables, phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteIndexesLimits.statements), completedStatements: z.number().int().min(0).max(sqliteIndexesLimits.statements), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
+  if (fact.tables && fact.tables[0] !== fact.target.table) context.addIssue({ code: 'custom', message: 'SQLite索引事务表清单与原目标不一致' });
   if (fact.completedStatements > fact.requestedStatements || fact.commitAcknowledged !== (fact.phase === 'committed') || fact.rollbackAcknowledged !== (fact.phase === 'rolled-back') || fact.commitAcknowledged && !fact.commitMayHaveBeenSent || ['commit-pending', 'committed'].includes(fact.phase) && (!fact.commitMayHaveBeenSent || fact.completedStatements !== fact.requestedStatements) || ['not-sent', 'writing'].includes(fact.phase) && fact.commitMayHaveBeenSent || fact.phase === 'not-sent' && fact.completedStatements !== 0) context.addIssue({ code: 'custom', message: 'SQLite索引事务阶段、数量或确认事实矛盾' });
 });
 export type SqliteIndexesFact = z.infer<typeof sqliteIndexesFactSchema>;
@@ -112,7 +128,7 @@ export type SqliteIndexesFact = z.infer<typeof sqliteIndexesFactSchema>;
 export function assertSqliteIndexesFactTransition(previous: SqliteIndexesFact, next: SqliteIndexesFact): void {
   const before = sqliteIndexesFactSchema.parse(previous), after = sqliteIndexesFactSchema.parse(next);
   const phases: Record<SqliteIndexesFact['phase'], readonly SqliteIndexesFact['phase'][]> = { 'not-sent': ['not-sent', 'writing', 'rolled-back', 'unknown'], writing: ['writing', 'commit-pending', 'rolled-back', 'unknown'], 'commit-pending': ['commit-pending', 'committed', 'rolled-back', 'unknown'], committed: ['committed'], 'rolled-back': ['rolled-back'], unknown: ['unknown', 'committed', 'rolled-back'] };
-  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite索引事务事实身份变化或倒退');
+  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || JSON.stringify(before.tables) !== JSON.stringify(after.tables) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite索引事务事实身份变化或倒退');
 }
 export const sqliteIndexesOutcomeSchema = budget.pipe(z.object({ operationId: id, target: sqliteIndexesTargetSchema, outcome: z.enum(['committed', 'rolled-back', 'not-sent', 'unknown']), fact: sqliteIndexesFactSchema, message: z.string().min(1).max(4096).refine(unicode), definitionVerified: z.boolean().optional(), cleanupWarning: z.boolean().optional() }).strict().superRefine((value, context) => { if (value.operationId !== value.fact.operationId || JSON.stringify(value.target) !== JSON.stringify(value.fact.target) || value.outcome !== value.fact.phase || value.definitionVerified && value.outcome !== 'committed') context.addIssue({ code: 'custom', message: 'SQLite索引结果与原操作或确认事实矛盾' }); }));
 export type SqliteIndexesOutcome = z.infer<typeof sqliteIndexesOutcomeSchema>;
@@ -128,6 +144,22 @@ export function buildSqliteIndexesPlan(rawTarget: SqliteIndexesTarget, rawAction
     sql.push(prefix + 'main.' + body); storedSql.push({ name: design.name, sql: prefix + body });
   }
   if (sql.reduce((sum, value) => sum + encoder.encode(value).length, 0) > sqliteIndexesLimits.ddlBytes) throw Error('SQLite索引DDL超过2MiB预算'); return { sql, storedSql, removed };
+}
+
+/** 多表共用 main 索引命名空间。先执行所有删除，允许在同批把一个索引名迁到另一张表。 */
+export function buildSqliteIndexesGroupPlan(entries: readonly { target: SqliteIndexesTarget; actions: readonly SqliteIndexesAction[] }[]) {
+  const first = entries[0], names = entries.map(entry => entry.target.table);
+  if (!first || entries.length > sqliteIndexesBatchLimit || entries.some(entry => entry.target.connectionId !== first.target.connectionId) ||
+    new Set(names.map(fold)).size !== names.length) throw Error('SQLite多表索引同步须选择同一个目标连接上的不同普通表');
+  const plans = entries.map(entry => buildSqliteIndexesPlan(entry.target, entry.actions));
+  const removed = plans.flatMap(plan => plan.removed.map(fold)), created = plans.flatMap(plan => plan.storedSql.map(index => fold(index.name)));
+  if (new Set(removed).size !== removed.length || new Set(created).size !== created.length) throw Error('SQLite多表索引动作名称分别不能重复');
+  const statements = plans.flatMap((plan, index) => plan.sql.map((sql, position) => ({ sql, kind: entries[index].actions[position].kind })));
+  const sql = (entries.length === 1 ? statements : [...statements.filter(statement => statement.kind === 'drop'),
+    ...statements.filter(statement => statement.kind === 'create')]).map(statement => statement.sql);
+  if (sql.length > sqliteIndexesLimits.statements || sql.reduce((sum, value) => sum + encoder.encode(value).length, 0) > sqliteIndexesLimits.ddlBytes)
+    throw Error('SQLite多表索引同步超出DDL数量或大小上限');
+  return { sql, plans, tables: entries.length > 1 ? names : undefined, added: created.length, removed: removed.length };
 }
 
 /** 仅恢复已理解的原SQLite CREATE INDEX；无法无损识别时返回undefined，调用方必须保留原SQL。 */

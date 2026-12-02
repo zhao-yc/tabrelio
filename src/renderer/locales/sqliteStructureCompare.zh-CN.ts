@@ -44,4 +44,8 @@ export const sqliteStructureBatchZh = {
   changed: '目录或连接已变化，请重新读取和比较。',
   missingHint: '补建时同步表结构和显式索引。缺失的父表需一并选入，已有父表沿用目录配对。',
   preview: '预览补建缺表', apply: '确认补建缺表', confirmation: '输入补建目标名称',
+  indexChanges: '选择索引差异', selectIndex: (table: string, index: string) => `同步 ${table} 的索引 ${index}`,
+  previewIndexes: '预览所选表索引同步', applyIndexes: '确认所选表索引同步', indexConfirmation: '输入索引同步确认名称',
+  indexChanged: '所选索引或表配对已变化，请重新比较。',
+  indexTarget: '在同一个目标事务中执行这些索引变更。',
 };
