@@ -104,7 +104,7 @@ async function prepareSqliteCopyTriggers(driver: SqliteDriverSession, tables: re
 }
 
 /** 先建表和索引，再传递原生行，最后安装触发器，避免历史数据触发目标端业务逻辑。 */
-export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteCopyInput, control: SqliteTableBrowseControl) {
+export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteCopyInput, control: SqliteTableBrowseControl, deferParents = false) {
   const batch = 'tables' in input;
   const drafts: SqliteCopyDraft[] = batch ? input.tables.map(pair => ({ ...pair, sourceConnectionId: input.sourceConnectionId, mode: input.mode })) : [input];
   const bindings = batch || input.parentTables ? new Map(drafts.map(({ source, name }) => [fold(source), name])) : undefined;
@@ -132,7 +132,7 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
     throw Error('SQLite 复制定义超过预览预算');
   const parameters: Record<number, SqliteValue[]> = {};
   scopes.forEach(({ predicate }, index) => { if (predicate?.parameters.length) parameters[firstInsert + index] = predicate.parameters; });
-  const parents = input.parentTables ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];
+  const parents = input.parentTables && !deferParents ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];
   return { compiled: { sql, storedSql: definitions, parameters }, sourceKey: createHash('sha256').update(JSON.stringify([fingerprints, parents, triggers])).digest('hex'), parents,
     tables: drafts.map((draft, index) => ({ draft, insertAt: data ? firstInsert + index : undefined, ...scopes[index] })) };
 }

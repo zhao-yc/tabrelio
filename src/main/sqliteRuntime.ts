@@ -131,7 +131,7 @@ interface IndexesTask extends Omit<ImportTask, 'kind'> { kind: 'indexes'; }
 interface FinishedIndexesTask { kind: 'indexes-finished'; active?: undefined; }
 interface RebuildTask extends Omit<ImportTask, 'kind'> { kind: 'rebuild'; }
 interface FinishedRebuildTask { kind: 'rebuild-finished'; active?: undefined; }
-interface ColumnsTask extends Omit<ImportTask, 'kind'> { kind: 'columns'; }
+interface ColumnsTask extends Omit<ImportTask, 'kind'> { kind: 'columns'; attachment?: CreateAttachment; }
 interface FinishedColumnsTask { kind: 'columns-finished'; active?: undefined; }
 interface TableRenameTask extends Omit<ImportTask, 'kind'> { kind: 'table-rename'; }
 interface FinishedTableRenameTask { kind: 'table-rename-finished'; active?: undefined; }
@@ -926,19 +926,22 @@ export class SqliteRuntime {
     const sourceProfile = sourceId ? this.profile(this.options.resolveProfile(sourceId), sourceId) : undefined;
     const attachment = sourceProfile ? { connection: this.connection(sourceProfile.id), profile: structuredClone(sourceProfile) } : undefined;
     const task: CreatePreviewTask = { kind: 'create-preview', connection, input: { ...input, assertCurrent }, cancelled: false, boundaryCancelled: false, cleaning: false, attachment }; this.tasks.set(input.taskId, task);
-    const work = this.trackCreate(task, () => this.createPreview(task, profile)); task.active = work; const done = () => { task.active = undefined; this.retireCreate(input.taskId, task); }; void work.then(done, done); return work;
+    const work = this.trackWithAttachment(task, () => this.createPreview(task, profile)); task.active = work; const done = () => { task.active = undefined; this.retireCreate(input.taskId, task); }; void work.then(done, done); return work;
   }
   /** 终态不永久保留设计、回调与utility；未知exit仍由原连接强持有准确句柄。 */
   private retireCreate(id: string, task: CreatePreviewTask | CreateTask): void { if (!task.active && (!task.resource || !task.connection.resources.has(task.resource)) && this.tasks.get(id) === task) this.tasks.set(id, { kind: task.kind === 'create' ? 'create-finished' : 'create-preview-finished' }); }
   /** 附件进程由目标持有，来源连接也等待同一个任务结束，关闭任一端都撤销提交前操作。 */
-  private trackCreate<T>(task: CreatePreviewTask | CreateTask, action: () => Promise<T>): Promise<T> {
+  private trackWithAttachment<T>(task: Pick<CreatePreviewTask, 'connection' | 'attachment'>, action: () => Promise<T>): Promise<T> {
     return this.track(task.connection, () => task.attachment ? this.track(task.attachment.connection, action) : action());
   }
   private createCheck(task: CreatePreviewTask | CreateTask): void {
     if (task.kind === 'create' && task.committing) return;
     this.browseCheck(task); task.input.assertCurrent();
-    if (task.attachment) {
-      const { connection, profile } = task.attachment;
+    this.checkAttachment(task.attachment);
+  }
+  private checkAttachment(attachment?: CreateAttachment): void {
+    if (attachment) {
+      const { connection, profile } = attachment;
       if (connection.closing || connection.blocked || this.connections.get(profile.id) !== connection) throw Error('SQLite 复制来源连接正在关闭或不可用');
       const current = this.profile(this.options.resolveProfile(profile.id), profile.id);
       this.assertTarget(connection, current);
@@ -983,7 +986,7 @@ export class SqliteRuntime {
     if (!connection || sourceProfile && !sourceConnection) { const result = sqliteCreateNotSent(claim, input); this.tasks.set(input.taskId, { kind: 'create-finished' }); try { this.options.emit({ taskId: input.taskId, status: 'failed', progress: 0, message: 'SQLite建表未发送，原连接已关闭' }); } catch { /* 保留not-sent。 */ } return Promise.resolve(result); }
     const attachment = sourceProfile && sourceConnection ? { connection: sourceConnection, profile: sourceProfile } : undefined;
     const task: CreateTask = { kind: 'create', connection, input, claim, committing: false, cancelled: false, boundaryCancelled: false, cleaning: false, attachment }; this.tasks.set(input.taskId, task);
-    const work = this.trackCreate(task, () => this.createApply(task)); task.active = work; const done = () => { task.active = undefined; this.retireCreate(input.taskId, task); }; void work.then(done, done); return work;
+    const work = this.trackWithAttachment(task, () => this.createApply(task)); task.active = work; const done = () => { task.active = undefined; this.retireCreate(input.taskId, task); }; void work.then(done, done); return work;
   }
   /** 原COMMIT边界后的撤权/取消只等真实ACK，不强杀准确写进程或重放DDL。 */
   private async createApply(task: CreateTask): Promise<SqliteTableCreateOutcome> {
@@ -1008,7 +1011,9 @@ export class SqliteRuntime {
 
   /** 有效导入任务编号立即留SQLite墓碑，失败、过期或错误确认也不能被其它任务复用。 */
   private reserveImportTask(id: string): void { if (this.stopping || this.tasks.has(id)) throw Error('SQLite正在退出或任务编号已经使用'); this.tasks.set(id, { kind: 'import-finished' }); }
-  private importCheck(task: RebuildTask | ImportTask | IndexesTask | ColumnsTask | TableRenameTask | MaintenanceTask | ObjectsTask): void { if (!task.committing) { this.browseCheck(task); task.input.assertCurrent(); } }
+  private importCheck(task: RebuildTask | ImportTask | IndexesTask | ColumnsTask | TableRenameTask | MaintenanceTask | ObjectsTask): void {
+    if (!task.committing) { this.browseCheck(task); task.input.assertCurrent(); if (task.kind === 'columns') this.checkAttachment(task.attachment); }
+  }
   private importControl(task: ImportTask): SqliteTableImportControl { return { signal: task.abort.signal, check: () => this.importCheck(task), beginCleanup: () => { task.cleaning = true; }, cleanupFailed: reason => { task.cleanupFailure = reason; }, progress: records => { this.importCheck(task); this.options.emit({ taskId: task.input.taskId, status: 'running', progress: 0, message: '正在处理SQLite导入记录；概要不保存文件原值或路径', rows: records }); } }; }
   private retireImport(task: ImportTask): void { if (!task.active && (!task.resource || !task.connection.resources.has(task.resource)) && this.tasks.get(task.input.taskId) === task) this.tasks.set(task.input.taskId, { kind: 'import-finished' }); }
   /** 结束准确utility后释放重引用；流文件读取仍由同一任务/pending/AbortController持有。 */
@@ -1177,10 +1182,10 @@ export class SqliteRuntime {
   }
 
   /** 字段任务使用原准确连接/transport账本；终态且exit确认后只留下轻量编号墓碑。 */
-  private startColumns<T extends SqliteColumnsResult>(input: ColumnsTask['input'], connection: Connection, phase: 'inspect' | 'preview' | 'apply', action: (task: ColumnsTask) => Promise<T>): Promise<T> {
-    const task: ColumnsTask = { kind: 'columns', input, connection, abort: new AbortController(), committing: false, cancelled: false, boundaryCancelled: false, cleaning: false }; this.tasks.set(input.taskId, task);
+  private startColumns<T extends SqliteColumnsResult>(input: ColumnsTask['input'], connection: Connection, phase: 'inspect' | 'preview' | 'apply', action: (task: ColumnsTask) => Promise<T>, attachment?: CreateAttachment): Promise<T> {
+    const task: ColumnsTask = { kind: 'columns', input, connection, abort: new AbortController(), committing: false, cancelled: false, boundaryCancelled: false, cleaning: false, attachment }; this.tasks.set(input.taskId, task);
     const retire = () => { if (!task.active && (!task.resource || !connection.resources.has(task.resource)) && this.tasks.get(input.taskId) === task) this.tasks.set(input.taskId, { kind: 'columns-finished' }); };
-    const work = this.track(connection, async () => {
+    const work = this.trackWithAttachment(task, async () => {
       let value: T | undefined, failure: unknown, failed = false;
       try { this.options.emit({ taskId: input.taskId, status: 'running', progress: 0, message: sqliteColumnsMessages.running, sqliteColumnsOperation: phase }); this.importCheck(task); value = await action(task); }
       catch (reason) { failure = reason; failed = true; }
@@ -1199,7 +1204,7 @@ export class SqliteRuntime {
   private columnControl(task: ColumnsTask) { return { check: () => this.importCheck(task), beginCleanup: () => { task.cleaning = true; }, cleanupFailed: (reason: unknown) => { task.cleanupFailure = reason; } }; }
   /** 每个独立driver都先登记准确transport，直到真实exit才可回收。 */
   private async openColumnsDriver(task: ColumnsTask, profile: SqliteConnectionProfile, readOnly: boolean): Promise<void> {
-    task.driver = await this.driver(task.connection, profile, readOnly, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; }, () => {}); }); this.importCheck(task);
+    task.driver = await this.driver(task.connection, profile, readOnly, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; }, () => {}); }, false, task.attachment?.profile.sqlite.filePath); this.importCheck(task);
   }
   /** 原只读utility和快照均关闭确认后才发布目录能力。 */
   private columnsInspect(source: unknown): Promise<SqliteColumnsInspectOutput> {
@@ -1215,28 +1220,35 @@ export class SqliteRuntime {
     const catalogues = changes.map(change => change.catalogue), profile = this.profile(this.options.resolveProfile(catalogues[0].target.connectionId));
     if (catalogues.some(catalogue => catalogue.target.connectionId !== profile.id || !sameTarget(profile, catalogue.profile))) throw Error(sqliteColumnsMessages.stale);
     const connection = this.connection(profile.id); this.assertTarget(connection, profile);
+    const sourceId = input.create?.sourceConnectionId;
+    if (sourceId === profile.id) throw Error('联合结构同步需要不同的来源文件与目标文件');
+    const sourceProfile = sourceId ? this.profile(this.options.resolveProfile(sourceId), sourceId) : undefined;
+    const attachment = sourceProfile ? { connection: this.connection(sourceProfile.id), profile: structuredClone(sourceProfile) } : undefined;
     const pins: ReturnType<SqliteColumns['pin']>[] = [], release = () => { for (const pin of pins) pin.release(); };
     const checkOwner = () => { assertCurrent(); for (const pin of pins) pin.check(); };
     try {
       for (const catalogue of catalogues) pins.push(this.columns.pin(catalogue));
       return this.startColumns({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
-        await this.openColumnsDriver(task, profile, true); await verifySqliteColumns(task.driver!, changes, this.columnControl(task));
-        await this.closeImportDriver(task); this.importCheck(task); return this.columns.preview(changes, input.confirmDrop);
-      }).finally(release);
+        await this.openColumnsDriver(task, profile, true);
+        const copy = await verifySqliteColumns(task.driver!, changes, this.columnControl(task), input.create && sourceProfile ? { draft: input.create, profile: sourceProfile } : undefined);
+        await this.closeImportDriver(task); this.importCheck(task); return this.columns.preview(changes, input.confirmDrop, copy);
+      }, attachment).finally(release);
     } catch (reason) { release(); throw reason; }
   }
   /** 单次领取预览并注入Main同步回执，原写事务不借用任何用户标签会话。 */
   private columnsApply(source: unknown): Promise<SqliteColumnsOutcome> {
     const raw = source as SqliteColumnsApplyRequest; if (!raw || typeof raw.operationId !== 'string' || !raw.operationId || raw.operationId.length > 200 || typeof raw.assertCurrent !== 'function' || typeof raw.recordColumnsFact !== 'function') throw Error('SQLite字段提交缺少Main同步事实和原文档能力');
     const { operationId, assertCurrent, recordColumnsFact, ...publicInput } = raw, input = sqliteColumnsApplySchema.parse(publicInput); this.reserveImportTask(input.taskId); const claim = this.columns.claim(input), connection = this.connections.get(claim.catalogue.target.connectionId);
+    const sourceProfile = claim.copy?.profile, sourceConnection = sourceProfile ? this.connections.get(sourceProfile.id) : undefined;
     const request: SqliteColumnsApplyRequest = { ...input, operationId, assertCurrent, recordColumnsFact: fact => { const result: unknown = recordColumnsFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite字段事实必须同步持久化'); this.options.emit({ taskId: input.taskId, status: fact.commitAcknowledged ? 'completed' : 'running', progress: fact.commitAcknowledged ? 100 : 0, message: sqliteColumnsMessages.running, sqliteColumnsOperation: 'apply', sqliteColumns: structuredClone(fact) }); } };
-    if (!connection) { const value = sqliteColumnsNotSent(claim, request); try { this.options.emit({ taskId: input.taskId, status: 'failed', progress: 0, message: sqliteColumnsMessages.notSent, sqliteColumnsOperation: 'apply', sqliteColumns: structuredClone(value.fact) }); } catch { /* 未发送事实优先。 */ } return Promise.resolve(value); }
+    if (!connection || sourceProfile && !sourceConnection) { const value = sqliteColumnsNotSent(claim, request); try { this.options.emit({ taskId: input.taskId, status: 'failed', progress: 0, message: sqliteColumnsMessages.notSent, sqliteColumnsOperation: 'apply', sqliteColumns: structuredClone(value.fact) }); } catch { /* 未发送事实优先。 */ } return Promise.resolve(value); }
+    const attachment = sourceProfile && sourceConnection ? { connection: sourceConnection, profile: sourceProfile } : undefined;
     return this.startColumns({ taskId: input.taskId, assertCurrent }, connection, 'apply', async task => {
       let value: SqliteColumnsOutcome;
       try { this.importCheck(task); const profile = this.profile(this.options.resolveProfile(claim.catalogue.target.connectionId)); if (!claim.confirmed || profile.sqlite.readOnly || !sameTarget(profile, claim.catalogue.profile)) throw Error(sqliteColumnsMessages.stale); await this.openColumnsDriver(task, profile, false); value = await applySqliteColumns(task.driver!, claim, request, { ...this.columnControl(task), beginCommit: () => { this.importCheck(task); task.committing = true; } }); }
       catch { value = sqliteColumnsNotSent(claim, request); }
       this.columns.settle(claim, value.outcome); return value;
-    });
+    }, attachment);
   }
 
   /** 表重建任务使用原准确连接/transport账本；终态且exit确认后只留下轻量编号墓碑。 */
@@ -1698,7 +1710,7 @@ export class SqliteRuntime {
     this.indexes.releaseConnection(id);
     this.columns.releaseConnection(id);this.rebuilds.releaseConnection(id); this.objects.releaseConnection(id); this.tableMaintenance.releaseConnection(id); this.tableRenames.releaseConnection(id);
     const work = (async () => {
-      const browse = [...this.tasks.values()].filter((task): task is ReadTask => readTask(task) && !!task.active && (task.connection === connection || (task.kind === 'create' || task.kind === 'create-preview') && task.attachment?.connection === connection));
+      const browse = [...this.tasks.values()].filter((task): task is ReadTask => readTask(task) && !!task.active && (task.connection === connection || (task.kind === 'create' || task.kind === 'create-preview' || task.kind === 'columns') && task.attachment?.connection === connection));
       const completion = [...this.completionReads.values(), ...this.definitionReads.values()].filter(task => task.connection === connection && task.active);
       const browseDrivers = new Set([...browse.map(task => task.driver), ...completion.map(task => task.session?.driver ?? task.driver)]);
       const cancelled = await Promise.allSettled([...browse.map(task => this.cancelBrowse(task)), ...completion.map(task => this.cancelCompletion(task)), ...[...connection.resources].filter(resource => resource.driver?.isBusy && !browseDrivers.has(resource.driver)).map(resource => resource.driver!.cancel())]);

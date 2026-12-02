@@ -23,6 +23,8 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE TABLE lookup(id INTEGER PRIMARY KEY, value TEXT, memo TEXT DEFAULT '批次');
       CREATE TABLE united(id INTEGER PRIMARY KEY,flag TEXT DEFAULT '共同');
       CREATE UNIQUE INDEX united_flag ON united(flag);
+      CREATE TABLE united_details(id INTEGER PRIMARY KEY, flag TEXT REFERENCES united(flag));
+      CREATE TRIGGER united_details_trace AFTER INSERT ON united_details BEGIN SELECT NEW.flag; END;
       CREATE TABLE united_log(value TEXT);
       CREATE TRIGGER united_trace AFTER UPDATE OF flag ON united BEGIN INSERT INTO united_log VALUES(NEW.flag); END;
       CREATE TABLE trigger_log(value TEXT);
@@ -471,16 +473,32 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     expect(inspect()).toEqual(beforeCombined);
     const logTable = new DatabaseSync(targetPath);
     try { logTable.exec('CREATE TABLE united_log(value TEXT)'); } finally { logTable.close(); }
-    await previewCombined.click();
-    await confirmCombined();
+    await select('united_details').check();
+    await dialog.getByRole('button', { name: batch.previewMixed, exact: true }).click();
+    await expect(dialog.getByText(batch.mixedCreateNames(['united_details']), { exact: true })).toBeVisible();
+    const mixedSql = await sql.innerText();
+    expect(mixedSql.indexOf('CREATE UNIQUE INDEX main."united_flag"')).toBeLessThan(mixedSql.indexOf('CREATE TABLE main."united_details"'));
+    expect(mixedSql).toContain('REFERENCES "united"(flag)');
+    expect(mixedSql).toContain('CREATE TRIGGER "united_details_trace"');
+    const mixedReview = await saveSqliteStructureScript(dialog, info, '补建与已有表联合.sql');
+    expect(mixedReview).toContain('-- CREATE TABLE main."united_details"');
+    expect(inspect().objects.some(item => item.name === 'united_details')).toBe(false);
+    await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
+    for (const item of ['definition-effects', 'native-validation'] as const)
+      await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[item], exact: true }).check();
+    await dialog.getByRole('button', { name: batch.applyMixed, exact: true }).click();
     await expect(dialog.getByText('SQLite结构同步事务已确认提交。', { exact: true })).toBeVisible();
-    expect(await lastColumnTask()).toMatchObject({ phase: 'committed', completedStatements: 4, indexes: { added: 1, removed: 1 },
+    expect(await lastColumnTask()).toMatchObject({ phase: 'committed', createdTables: ['united_details'], createdStatements: 2,
+      completedStatements: 6, indexes: { added: 1, removed: 1 },
       triggers: [{ name: 'united_trace', table: 'united', action: 'create' }] });
+    await expect(pair('united_details')).toHaveText('united_details');
     const checkCombined = new DatabaseSync(targetPath, { readOnly: true });
     try {
       expect(checkCombined.prepare('SELECT id,flag FROM united').all()).toEqual([{ id: 1, flag: '共同' }]);
       expect(checkCombined.prepare('SELECT name FROM pragma_index_list(\'united\') WHERE origin=\'c\'').all()).toEqual([{ name: 'united_flag' }]);
       expect(checkCombined.prepare("SELECT tbl_name FROM sqlite_schema WHERE type='trigger' AND name='united_trace'").get()?.tbl_name).toBe('united');
+      expect(checkCombined.prepare("SELECT tbl_name FROM sqlite_schema WHERE type='trigger' AND name='united_details_trace'").get()?.tbl_name).toBe('united_details');
+      expect(checkCombined.prepare('SELECT "table" AS parent FROM pragma_foreign_key_list(\'united_details\')').get()?.parent).toBe('united');
       expect(checkCombined.prepare('SELECT value FROM united_log').all()).toEqual([]);
     } finally { checkCombined.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);

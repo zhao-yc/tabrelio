@@ -31,7 +31,7 @@ const integer = (value: SqliteValue | undefined): string => { if (!value || type
 /** 私有设计及编译计划不和公共输出共享引用，预览后不能改写DDL或默认值。 */
 function immutable<T>(value: T): T { if (value && typeof value === 'object') { for (const field of Object.values(value)) immutable(field); Object.freeze(value); } return value; }
 /** 不比较mtime/ctime；合法其它行写入不会被误认成路径替换。 */
-async function assertFile(snapshot: Pick<SqliteCreateSnapshot, 'profile' | 'identity'>, control: Pick<SqliteTableBrowseControl, 'check'>): Promise<void> {
+export async function assertSqliteCreateFile(snapshot: Pick<SqliteCreateSnapshot, 'profile' | 'identity'>, control: Pick<SqliteTableBrowseControl, 'check'>): Promise<void> {
   control.check();
   try {
     const canonical = await realpath(snapshot.profile.sqlite.filePath!); control.check();
@@ -47,7 +47,7 @@ async function read(driver: SqliteDriverSession, sql: string, parameters: Sqlite
   control.check(); if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== values.length) throw Error('SQLite建表元数据未完整返回'); return values;
 }
 /** table/view/index共用SQLite ASCII NOCASE命名空间，trigger名称不占该空间。 */
-async function assertNamesAvailable(driver: SqliteDriverSession, compiled: Compiled, control: Pick<SqliteTableBrowseControl, 'check'>): Promise<void> {
+export async function assertSqliteCreateNamesAvailable(driver: SqliteDriverSession, compiled: Compiled, control: Pick<SqliteTableBrowseControl, 'check'>): Promise<void> {
   for (const trigger of [false, true]) {
     const names = compiled.storedSql.filter(value => (value.type === 'trigger') === trigger).map(value => value.name);
     if (!names.length) continue;
@@ -72,7 +72,7 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
   let snapshot: SqliteCreateSnapshot | undefined;
   let failure: unknown, failed = false;
   try {
-    await assertFile(context, control); if (attachment) await assertFile(attachment, control);
+    await assertSqliteCreateFile(context, control); if (attachment) await assertSqliteCreateFile(attachment, control);
     await driver.execute('BEGIN'); control.check();
     const schemaVersion = integer((await read(driver, 'PRAGMA main.schema_version', [], 1, control))[0]?.[0]);
     const [table] = sqliteTableCreateNames(input);
@@ -88,8 +88,8 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
       copy = { draft: structuredClone(input.copy), sourceKey: plan.sourceKey, tables: plan.tables, parents: plan.parents, attachment };
     }
     snapshot = { ...context, target: { connectionId: profile.id, database: 'main', table }, schemaVersion, version: driver.version, compiled: immutable(compiled), copy: immutable(copy) };
-    await assertNamesAvailable(driver, snapshot.compiled, control); await assertFile(snapshot, control);
-    if (attachment) await assertFile(attachment, control);
+    await assertSqliteCreateNamesAvailable(driver, snapshot.compiled, control); await assertSqliteCreateFile(snapshot, control);
+    if (attachment) await assertSqliteCreateFile(attachment, control);
   } catch (reason) { failed = true; failure = reason; }
   control.beginCleanup();
   if (driver.isUsable && driver.transaction === true) try { await driver.execute('ROLLBACK'); } catch (reason) { control.cleanupFailed(reason); failure = failed ? new AggregateError([failure, reason], 'SQLite建表预览失败且读事务回滚未确认') : reason; failed = true; }
@@ -168,11 +168,11 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     control.check(); if (driver.readOnly || JSON.stringify(driver.identity) !== JSON.stringify(claim.identity) || driver.version !== claim.version) throw Error('SQLite建表实际连接或版本已变化');
     const attachment = claim.copy?.attachment;
     if (JSON.stringify(attachment?.identity) !== JSON.stringify(driver.copySourceIdentity)) throw Error('SQLite 复制源文件已变化');
-    await assertFile(claim, control); if (attachment) await assertFile(attachment, control);
+    await assertSqliteCreateFile(claim, control); if (attachment) await assertSqliteCreateFile(attachment, control);
     record('not-sent');
     try { await driver.execute('BEGIN IMMEDIATE'); begun = true; }
     catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults[0]?.transaction === true) begun = true; throw reason; }
-    control.check(); await assertFile(claim, control); if (attachment) await assertFile(attachment, control);
+    control.check(); await assertSqliteCreateFile(claim, control); if (attachment) await assertSqliteCreateFile(attachment, control);
     if (integer((await read(driver, 'PRAGMA main.schema_version', [], 1, control))[0]?.[0]) !== claim.schemaVersion) throw Error('SQLite目录版本已变化，请重新预览');
     if (copy) {
       const current = writesExisting(copy.draft) ? await prepareSqliteExistingTransfer(driver, copy.draft, control) : await prepareSqliteCopyGroup(driver, copy.draft, control);
@@ -183,7 +183,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
         throw Error('SQLite复制来源定义或筛选行数已变化');
       }
     }
-    await assertNamesAvailable(driver, claim.compiled, control); record('writing');
+    await assertSqliteCreateNamesAvailable(driver, claim.compiled, control); record('writing');
     for (const [index, sql] of claim.compiled.sql.entries()) {
       control.check();
       try {
@@ -239,7 +239,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     for (const { draft, insertAt, predicate } of copy?.tables ?? [])
       await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, predicate);
     if (changes.size) copiedRows = [...changes.values()].reduce((total, rows) => total + BigInt(rows), 0n).toString();
-    verified = true; await assertFile(claim, control); if (attachment) await assertFile(attachment, control);
+    verified = true; await assertSqliteCreateFile(claim, control); if (attachment) await assertSqliteCreateFile(attachment, control);
     record('commit-pending'); control.check(); control.beginCommit(); commitSent = true;
     await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {

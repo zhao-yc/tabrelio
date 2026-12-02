@@ -4,6 +4,7 @@ import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/c
 import type { SqliteColumnsApplyRequest } from './sqliteColumns';
 import { assertSqliteColumnsAcknowledgements, assertSqliteColumnsFactTransition, buildSqliteColumnsGroupPlan, sqliteColumnsConfirmation, sqliteColumnsSelections, sqliteColumnsInspectSchema, sqliteColumnsInspectionSchema, sqliteColumnsPreviewSchema, sqliteColumnsPreviewOutputSchema, sqliteColumnsApplySchema, sqliteColumnsReleaseSchema, sqliteColumnsFactSchema, sqliteColumnsOutcomeSchema, sqliteColumnsLimits as limits, sqliteColumnsMessages as text, type SqliteColumnsTarget, type SqliteColumnsInspectInput, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewInput, type SqliteColumnsPreviewOutput, type SqliteColumnsApplyInput, type SqliteColumnsReleaseInput, type SqliteColumnsFact, type SqliteColumnsOutcome } from '../shared/sqliteColumns';
 import { sqliteColumnsFactMessage, sqliteColumnsTaskMessage } from '../shared/sqliteColumnsFact';
+import { sqliteStructureCopyNames } from '../shared/sqliteColumns';
 
 interface Ports {
   assert(owner: ColumnsInvocation): void; same(left: ColumnsInvocation, right: ColumnsInvocation): boolean;
@@ -11,10 +12,10 @@ interface Ports {
   profile(id: string): SqliteConnectionProfile | undefined; request(command: string, input: unknown): Promise<unknown>;
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void; event(event: TaskEvent): void;
 }
-interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteColumnsTarget; expires: number; revoked: boolean; cancelled?(): boolean; }
+interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteColumnsTarget; expires: number; revoked: boolean; attachment?: Source; cancelled?(): boolean; }
 interface Catalogue extends Source { id: string; }
 interface Preview extends Source {
-  id: string; catalogueIds: string[]; tables?: string[]; indexes?: SqliteColumnsFact['indexes']; triggers?: SqliteColumnsFact['triggers'];
+  id: string; catalogueIds: string[]; tables?: string[]; createdTables?: string[]; createdStatements?: number; indexes?: SqliteColumnsFact['indexes']; triggers?: SqliteColumnsFact['triggers'];
   requiredAcknowledgements?: SqliteColumnsPreviewOutput['requiredAcknowledgements']; statements: number; confirmation: string;
 }
 interface Operation { owner: ColumnsInvocation; catalogues?: Catalogue[]; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
@@ -37,6 +38,7 @@ export class SqliteColumnsMain {
     this.ports.assert(source.owner); this.ports.available(source.target.connectionId);
     const profile = this.ports.profile(source.target.connectionId);
     if (this.ports.closing() || source.revoked || source.cancelled?.() || !claimed && source.expires <= Date.now() || source.revision !== this.ports.revision() || source.epoch !== this.ports.epoch(source.target.connectionId) || !profile || profile.pendingFiles?.length || !profile.sqlite.filePath || profileKey(profile) !== source.profile) throw Error(text.stale);
+    if (source.attachment) this.valid(source.attachment, claimed);
   }
   /** 同一窗口只监听一次；原文档导航、销毁均不移交旧字段权限。 */
   private watch(owner: ColumnsInvocation): void {
@@ -140,8 +142,15 @@ export class SqliteColumnsMain {
       return { catalogue, target: catalogue.target, actions, indexActions, triggerActions };
     });
     const catalogues = selections.map(selection => selection.catalogue), source = catalogues[0];
-    const plan = buildSqliteColumnsGroupPlan(selections, input.confirmDrop);
-    const operation = this.operation(owner, input.taskId, () => { for (const catalogue of catalogues) this.valid(catalogue, true); });
+    const create = input.create, createdTables = create && sqliteStructureCopyNames(create);
+    if (create?.sourceConnectionId === source.target.connectionId) throw Error('联合结构同步需要不同的来源文件与目标文件');
+    const attachment = create?.sourceConnectionId ? this.source(owner, { connectionId: create.sourceConnectionId, database: 'main',
+      table: 'tables' in create ? create.tables[0].source : create.source, taskId: input.taskId }) : undefined;
+    const plan = buildSqliteColumnsGroupPlan(selections, input.confirmDrop, createdTables);
+    const operation = this.operation(owner, input.taskId, () => {
+      for (const catalogue of catalogues) this.valid(catalogue, true);
+      if (attachment) this.valid(attachment, true);
+    });
     operation.catalogues = catalogues;
     let accepted: Preview | undefined, receivedId: string | undefined;
     try {
@@ -149,13 +158,18 @@ export class SqliteColumnsMain {
       const received = await this.ports.request('sqlite.columns.preview', { ...input, assertCurrent: operation.check }), id = (received as { previewId?: unknown } | undefined)?.previewId;
       if (typeof id === 'string' && id.length > 0 && id.length <= 200) receivedId = id;
       const output = sqliteColumnsPreviewOutputSchema.parse(received); operation.check(); const expires = Date.parse(output.expiresAt);
-      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || JSON.stringify(output.tables) !== JSON.stringify(plan.tables) || digest(output.sql) !== digest(plan.sql) || output.added !== plan.added || output.removed !== plan.removed || output.renamed !== plan.renamed || output.nullabilityChanged !== plan.nullabilityChanged || JSON.stringify(output.indexes) !== JSON.stringify(plan.indexes) ||
+      const beforeCreate = plan.sql.length - (plan.storedTriggers?.length ?? 0);
+      const existingSql = output.createdStatements ? [...output.sql.slice(0, beforeCreate), ...output.sql.slice(beforeCreate + output.createdStatements)] : output.sql;
+      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || JSON.stringify(output.tables) !== JSON.stringify(plan.tables) ||
+        JSON.stringify(output.createdTables) !== JSON.stringify(createdTables) || digest(existingSql) !== digest(plan.sql) ||
+        output.added !== plan.added || output.removed !== plan.removed || output.renamed !== plan.renamed || output.nullabilityChanged !== plan.nullabilityChanged || JSON.stringify(output.indexes) !== JSON.stringify(plan.indexes) ||
         JSON.stringify(output.triggers) !== JSON.stringify(plan.triggers) || JSON.stringify(output.requiredAcknowledgements) !== JSON.stringify(plan.requiredAcknowledgements) ||
-        output.confirmDrop !== input.confirmDrop || output.confirmation !== sqliteColumnsConfirmation(source.target, plan.tables, input.confirmDrop) ||
+        output.confirmDrop !== input.confirmDrop || output.confirmation !== sqliteColumnsConfirmation(source.target, plan.tables, input.confirmDrop, createdTables) ||
         !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
-      accepted = { ...source, id: output.previewId, catalogueIds: catalogues.map(catalogue => catalogue.id), tables: plan.tables, indexes: plan.indexes,
+      accepted = { ...source, attachment, id: output.previewId, catalogueIds: catalogues.map(catalogue => catalogue.id),
+        tables: plan.tables, createdTables, createdStatements: output.createdStatements, indexes: plan.indexes,
         triggers: plan.triggers, requiredAcknowledgements: plan.requiredAcknowledgements,
-        statements: plan.sql.length, confirmation: output.confirmation, expires, cancelled: () => operation.cancelled };
+        statements: output.sql.length, confirmation: output.confirmation, expires, cancelled: () => operation.cancelled };
       this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteColumnsTaskMessage('sqlite.columns.preview', 'completed') }); return output;
     } catch (reason) {
@@ -168,6 +182,7 @@ export class SqliteColumnsMain {
     const fact = sqliteColumnsFactSchema.parse(value), current = this.ports.task(id);
     if (!current || current.kind !== 'sqlite.columns.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) ||
       JSON.stringify(fact.tables) !== JSON.stringify(source.tables) || JSON.stringify(fact.indexes) !== JSON.stringify(source.indexes) ||
+      JSON.stringify(fact.createdTables) !== JSON.stringify(source.createdTables) || fact.createdStatements !== source.createdStatements ||
       JSON.stringify(fact.triggers) !== JSON.stringify(source.triggers) || fact.requestedStatements !== source.statements) throw Error('SQLite字段回执不属于原操作');
     if (current.sqliteColumns) assertSqliteColumnsFactTransition(current.sqliteColumns, fact);
     const next: TaskRecord = { ...current, sqliteColumns: fact, message: sqliteColumnsFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
@@ -180,6 +195,7 @@ export class SqliteColumnsMain {
     const operation = this.operation(owner, input.taskId, () => this.valid(source, true)), operationId = randomUUID(); this.previews.delete(source.id); let result: SqliteColumnsOutcome | undefined;
     try {
       this.start(input.taskId, 'sqlite.columns.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), ...(source.indexes ? { indexes: source.indexes } : {}),
+        ...(source.createdTables ? { createdTables: source.createdTables, createdStatements: source.createdStatements } : {}),
         ...(source.triggers ? { triggers: source.triggers } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error('请核对预览中的准确确认文字；原字段预览已消费，DDL尚未发送');
       assertSqliteColumnsAcknowledgements(source.requiredAcknowledgements, input.acknowledgements);

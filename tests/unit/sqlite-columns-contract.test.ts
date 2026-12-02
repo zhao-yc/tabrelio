@@ -13,6 +13,19 @@ function database(run: (db: DatabaseSync) => void): void { const db = new Databa
 function inspection(): SqliteColumnsInspectOutput { return { catalogueId: 'catalogue', target, columns: [{ cid: 0, name: 'id', declaredType: 'INTEGER', notNull: false, defaultSql: null, primaryKey: 1, hidden: 0 }, { cid: 1, name: 'note', declaredType: 'TEXT', notNull: true, defaultSql: "'原文'", primaryKey: 0, hidden: 0 }, { cid: 2, name: 'generated', declaredType: 'TEXT', notNull: false, defaultSql: null, primaryKey: 0, hidden: 3 }], tableSql: 'CREATE TABLE subject(id INTEGER PRIMARY KEY,note TEXT NOT NULL)', relatedObjects: [{ type: 'table', name: target.table, table: target.table, sql: 'CREATE TABLE subject(id,note)' }, { type: 'index', name: 'sqlite_autoindex_subject_1', table: target.table, sql: null }, { type: 'view', name: '依赖视图', table: '依赖视图', sql: 'CREATE VIEW v AS SELECT note FROM subject' }], strict: false, withoutRowid: false, capabilities: { alterNullability: false }, readOnly: false, expiresAt: '2030-01-01T00:00:00Z' }; }
 
 describe('SQLite普通表原生字段管理合同', () => {
+  it('联合补建可搭配仅索引的已有表动作，只接受结构及不同目标名', () => {
+    const create = { sourceConnectionId: 'source', source: 'child', name: 'new_child', mode: 'structure' };
+    const indexActions = [{ kind: 'drop' as const, name: 'old_index' }];
+    const input = { catalogueId: 'catalogue', taskId: 'preview', actions: [], indexActions };
+    expect(validateCommand('sqlite.columns.preview', { ...input, create })).toEqual({ ...input, create });
+    expect(() => validateCommand('sqlite.columns.preview', input)).toThrow();
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, mode: 'data' } })).toThrow();
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, filePath: '/foreign.sqlite' } })).toThrow();
+    const selected = [{ target, actions: [], indexActions }];
+    expect(buildSqliteColumnsGroupPlan(selected, undefined, ['new_child']).sql).toEqual(['DROP INDEX main."old_index"']);
+    expect(() => buildSqliteColumnsGroupPlan(selected, undefined, [target.table])).toThrow('不同表');
+  });
+
   it('四命令严格公开边界，不接受任意SQL、路径、profile或内部持久化回调', () => {
     const input = { ...target, taskId: 'inspect' }, preview = { catalogueId: 'c', taskId: 'preview', actions: [{ kind: 'add', column: column() }] }, apply = { previewId: 'p', taskId: 'apply', confirmation: 'main.' + target.table };
     for (const command of ['sqlite.columns.inspect', 'sqlite.columns.preview', 'sqlite.columns.apply', 'sqlite.columns.release'] as const) expect(publicCommands[command]).toBe(true);

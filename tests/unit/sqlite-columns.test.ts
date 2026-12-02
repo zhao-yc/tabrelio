@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -36,13 +36,55 @@ function transport(observe?: (message: SqliteWorkerResponse, forward: () => void
   const child = fork(worker, [], { env, execArgv: [], serialization: 'advanced', stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true }); child.stdout!.resume(); child.stderr!.resume(); const record: ProcessRecord = { child, sent: [], kills: 0, exited: new Promise<SqliteProcessExit>(yes => child.once('exit', (code, signal) => yes({ code, signal }))) }; processes.push(record);
   return { send: message => { record.sent.push(message); if (!intercept?.(message)) child.send(message, error => { if (error) child.kill(); }); }, onMessage(listener) { const receive = (message: SqliteWorkerResponse) => observe ? observe(message, () => listener(message), record) : listener(message); child.on('message', receive); return () => child.off('message', receive); }, terminate: () => { record.kills++; return child.kill(); }, exited: record.exited };
 }
-function runtime(profile: SqliteConnectionProfile, createTransport: () => SqliteProcessTransport = transport) { const events: TaskEvent[] = [], app = new SqliteRuntime({ resolveProfile: id => id === profile.id ? profile : undefined, createTransport, emit: event => events.push(structuredClone(event)) }); applications.add(app); return { app, events }; }
+function runtime(profile: SqliteConnectionProfile, createTransport: () => SqliteProcessTransport = transport, sources: SqliteConnectionProfile[] = []) { const events: TaskEvent[] = [], app = new SqliteRuntime({ resolveProfile: id => [profile, ...sources].find(value => value.id === id), createTransport, emit: event => events.push(structuredClone(event)) }); applications.add(app); return { app, events }; }
 async function inspect(app: SqliteRuntime, profile: SqliteConnectionProfile, table = 'target'): Promise<SqliteColumnsInspectOutput> { return sqliteColumnsInspectionSchema.parse(await app.request('sqlite.columns.inspect', { connectionId: profile.id, database: 'main', table, taskId: '字段目录' + ++serial, assertCurrent: () => {} })); }
 function create(name = '新增字段中文"🚢', declaredType = 'TEXT', value: SqliteTableCreateDefault = { kind: 'none' }): SqliteColumnsAction { return { kind: 'add', column: { name, declaredType, nullable: true, default: value } }; }
 async function preview(app: SqliteRuntime, catalogue: SqliteColumnsInspectOutput, actions: SqliteColumnsAction[] = [create()], confirmDrop?: true): Promise<SqliteColumnsPreviewOutput> { return sqliteColumnsPreviewOutputSchema.parse(await app.request('sqlite.columns.preview', { catalogueId: catalogue.catalogueId, actions, ...(confirmDrop ? { confirmDrop } : {}), taskId: '字段预览' + ++serial, assertCurrent: () => {} })); }
 function apply(app: SqliteRuntime, value: SqliteColumnsPreviewOutput, record?: (fact: SqliteColumnsFact) => void) { const facts: SqliteColumnsFact[] = [], input = { previewId: value.previewId, confirmation: value.confirmation, taskId: '字段提交' + ++serial, operationId: randomUUID(), ...(value.requiredAcknowledgements ? { acknowledgements: value.requiredAcknowledgements } : {}), assertCurrent: () => {}, recordColumnsFact: (fact: SqliteColumnsFact) => { sqliteColumnsFactSchema.parse(fact); if (facts.length) assertSqliteColumnsFactTransition(facts.at(-1)!, fact); record?.(fact); facts.push(structuredClone(fact)); } }; return { input, facts, result: (app.request('sqlite.columns.apply', input) as Promise<SqliteColumnsOutcome>).then(value => sqliteColumnsOutcomeSchema.parse(value)) }; }
 
 describe('SQLite字段原生ALTER真实目录、依赖重写及准确事务生命周期', () => {
+  it('补建子表可依赖同批新增的父表唯一键，最后的触发器检查失败会撤销双方全部DDL', async () => {
+    const profile = fixture("CREATE TABLE target(code TEXT); INSERT INTO target VALUES ('existing');");
+    const source = fixture(`CREATE TABLE stock(code TEXT UNIQUE);
+      CREATE TABLE child(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT REFERENCES stock(code));
+      CREATE TABLE child_log(code TEXT);
+      CREATE TRIGGER child_trace AFTER UPDATE OF code ON child BEGIN INSERT INTO child_log VALUES(NEW.code); END;`);
+    source.id = '联合补建来源'; source.sqlite.readOnly = true;
+    const sourceBytes = readFileSync(source.sqlite.filePath!);
+    const { app } = runtime(profile, transport, [source]);
+    const prepare = async () => sqliteColumnsPreviewOutputSchema.parse(await app.request('sqlite.columns.preview', {
+      catalogueId: (await inspect(app, profile)).catalogueId, taskId: '补建联合预览' + ++serial, assertCurrent: () => {},
+      actions: [create('memo')], indexActions: [{ kind: 'create', design: { name: 'code_key', unique: true,
+        keys: [{ kind: 'column', name: 'code', order: 'asc' }] } }],
+      triggerActions: [{ name: 'target_trace', action: 'create',
+        sql: 'CREATE TRIGGER target_trace AFTER UPDATE OF memo ON target BEGIN INSERT INTO child_new(code) VALUES(NEW.code); END' }],
+      create: { mode: 'structure', sourceConnectionId: source.id, source: 'child', name: 'child_new',
+        parentTables: [{ source: 'stock', target: 'target' }], includeTriggers: true },
+    }));
+    const definitions = () => disk(profile, db => db.prepare('SELECT name,sql FROM sqlite_schema ORDER BY name').all());
+    const before = definitions(), plan = await prepare();
+    expect(plan).toMatchObject({ createdTables: ['child_new'], createdStatements: 2, confirmation: 'main' });
+    expect(plan.sql.map(sql => sql.split(' ').slice(0, 2).join(' ')))
+      .toEqual(['ALTER TABLE', 'CREATE UNIQUE', 'CREATE TABLE', 'CREATE TRIGGER', 'CREATE TRIGGER']);
+    expect(definitions()).toEqual(before);
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back', fact: {
+      createdTables: ['child_new'], completedStatements: 5, rollbackAcknowledged: true,
+    } });
+    expect(definitions()).toEqual(before);
+    disk(profile, db => db.exec('CREATE TABLE child_log(code TEXT)'));
+    expect(await apply(app, await prepare()).result).toMatchObject({ outcome: 'committed', definitionVerified: true,
+      fact: { createdTables: ['child_new'], createdStatements: 2, completedStatements: 5 } });
+    disk(profile, db => {
+      expect(db.prepare('SELECT * FROM target').all()).toEqual([{ code: 'existing', memo: null }]);
+      expect(db.prepare('SELECT * FROM child_new').all()).toEqual([]);
+      expect(db.prepare("SELECT \"table\" AS parent FROM pragma_foreign_key_list('child_new')").get()?.parent).toBe('target');
+      db.exec("UPDATE target SET memo='调用触发器'; UPDATE child_new SET code='existing'");
+      expect(db.prepare('SELECT * FROM child_log').all()).toEqual([{ code: 'existing' }]);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    });
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
+  });
+
   it('真实版本能力只按SQLite版本判断，新旧及未知边界不依赖OS或伪造driver', () => {
     for (const version of ['3.52.9', '3.35.0', '', 'unknown', '3.53.0-custom']) expect(sqliteColumnsCapabilities(version).alterNullability).toBe(false);
     for (const version of ['3.53.0', '3.53.4', '3.54.0']) expect(sqliteColumnsCapabilities(version).alterNullability).toBe(true);
