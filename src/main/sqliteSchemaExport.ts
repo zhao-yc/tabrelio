@@ -83,21 +83,27 @@ function definition(sql: string, kind: 'table' | 'view' | 'index' | 'trigger', e
 export function sqliteTableHasAutoincrement(sql: string, table: string): boolean { return definition(sql, 'table', table, table).automatic; }
 
 /** 仅替换原目录中可证明的对象名和自引用外键，表达式、注释和约束正文按原位置保留。 */
-export function rewriteSqliteCopyDefinition(sql: string, type: 'table' | 'index', original: string, source: string, table: string, target: string) {
+export function rewriteSqliteCopyDefinition(sql: string, type: 'table' | 'index', original: string, source: string, table: string, target: string, bindings?: ReadonlyMap<string, string>) {
   const { parts, body, unique } = definition(sql, type, original, source);
   const first = parts[body];
   if (first?.kind !== 'symbol' || first.value !== '(') throw Error('SQLite复制只接受具有准确列定义的普通表和索引');
   const last = parts.at(-1)!;
   let suffix = '', cursor = first.start, selfReferences = 0;
+  const references: string[] = [];
   if (type === 'table') for (let index = body; index < parts.length - 1; index++) {
     const next = parts[index + 1];
-    if (!word(parts[index], 'REFERENCES') || next.kind === 'symbol' || fold(next.value) !== fold(source)) continue;
-    suffix += sql.slice(cursor, next.start) + quote(table); cursor = next.end; selfReferences++;
+    if (!word(parts[index], 'REFERENCES') || next.kind === 'symbol') continue;
+    const name = fold(next.value), self = name === fold(source);
+    references.push(name);
+    if (self) selfReferences++;
+    const replacement = self ? table : bindings?.get(name);
+    if (replacement === undefined) continue;
+    suffix += sql.slice(cursor, next.start) + quote(replacement); cursor = next.end;
   }
   suffix += sql.slice(cursor, last.kind === 'symbol' && last.value === ';' ? last.start : last.end).trimEnd();
   const prefix = type === 'table' ? 'CREATE TABLE ' : unique ? 'CREATE UNIQUE INDEX ' : 'CREATE INDEX ';
   const bodySql = quote(target) + (type === 'index' ? ' ON ' + quote(table) : '') + ' ' + suffix;
-  return { sql: prefix + 'main.' + bodySql, stored: { type, name: target, sql: prefix + bodySql }, selfReferences };
+  return { sql: prefix + 'main.' + bodySql, stored: { type, name: target, sql: prefix + bodySql }, selfReferences, references };
 }
 
 /** 元数据同样不允许截断；不会把有界目录不足当成完整结构。 */

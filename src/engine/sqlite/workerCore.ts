@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { constants, DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { copySqliteNamedParameters, copySqliteCreateGuard, copySqliteWorkerOpenOptions, sqliteCalendarDateFunction, sqliteCopySourceSchema, sqliteDriverLimits as limits, sqliteExportTextFunction, type SqliteCreateGuard, type SqliteColumn, type SqliteExecutionOptions, type SqliteWorkerOpenOptions, type SqliteStatementResult, type SqliteValue, type SqliteWorkerRequest, type SqliteWorkerResponse } from './protocol';
+import { copySqliteNamedParameters, copySqliteCreateGuard, copySqliteWorkerOpenOptions, sqliteCalendarDateFunction, sqliteCopySourceSchema, sqliteDriverLimits as limits, sqliteExportTextFunction, type SqliteFileIdentity, type SqliteCreateGuard, type SqliteColumn, type SqliteExecutionOptions, type SqliteWorkerOpenOptions, type SqliteStatementResult, type SqliteValue, type SqliteWorkerRequest, type SqliteWorkerResponse } from './protocol';
 import { calendarTextLength, readCalendarTextDate } from '../../shared/civilDate';
 import { queryResultTitle, queryResultTitlePrefixLimit } from '../../shared/queryResultTitle';
 import { copySqliteRebuildComparisonInput, copySqliteRebuildComparisonResult, compareSqliteRebuildTables, SqliteRebuildComparisonError } from './rebuildComparison';
@@ -202,7 +202,7 @@ export class SqliteWorkerCore {
       const schema = opened.prepare('PRAGMA main.schema_version').get(); if (!schema || typeof Object.values(schema)[0] !== 'number') throw invalid();
       const versionRow = opened.prepare('SELECT sqlite_version() AS version').get();
       if (!versionRow || typeof versionRow.version !== 'string' || versionRow.version.length > 100) throw invalid();
-      let copySourceIdentity;
+      let copySourceIdentity: SqliteFileIdentity | undefined;
       if (options.sourcePath) {
         if (!unicode(options.sourcePath) || !isAbsolute(options.sourcePath)) throw invalid();
         const sourcePath = realpathSync.native(options.sourcePath);
@@ -262,7 +262,9 @@ export class SqliteWorkerCore {
         if (action === constants.SQLITE_ATTACH || action === constants.SQLITE_DETACH) return constants.SQLITE_DENY;
         if (action === constants.SQLITE_PRAGMA) {
           const restoring = this.restoringRebuildFlags && rebuild && source === null && (first === 'foreign_keys' && second === 'ON' || first === 'legacy_alter_table' && second === 'OFF');
-          return restoring || readableSqlitePragma(first, second) ? constants.SQLITE_OK : constants.SQLITE_DENY;
+          // 附加来源只由私有复制会话打开。只允许在原目标事务内把当前外键检查延后到提交。
+          const deferCopy = !!copySourceIdentity && !options.readOnly && source === null && first === 'defer_foreign_keys' && second === 'ON' && this.transaction();
+          return restoring || deferCopy || readableSqlitePragma(first, second) ? constants.SQLITE_OK : constants.SQLITE_DENY;
         }
         if (database === sqliteCopySourceSchema && action !== constants.SQLITE_READ) return constants.SQLITE_DENY;
         if (options.readOnly && ![constants.SQLITE_READ, constants.SQLITE_SELECT, constants.SQLITE_FUNCTION, constants.SQLITE_RECURSIVE, constants.SQLITE_TRANSACTION, constants.SQLITE_SAVEPOINT].includes(action)) return constants.SQLITE_DENY;

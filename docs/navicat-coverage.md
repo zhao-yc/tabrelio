@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+2026-12-02 源码增量。SQLite 可向另一文件批量新建 2–16 张普通表，可逐表改名并选择仅结构或同时复制数据。同批外键随目标表名重绑，全部写入通过一个目标事务提交。M01 继续为部分覆盖。[SQLite 批量数据传输](development/sqlite-cross-file-table-copy-20261106.md#批量传输)
+
 2026-12-02 源码增量。MySQL 和 MariaDB 可将单表同步计划或已按父键依赖排序的批量计划另存为 UTF-8 SQL。脚本保存完整 ALTER 和目标会话设置，可用于审阅或在目标实例执行。M02 继续为部分覆盖。[另存同步 SQL](development/schema-compare-connected-preview.md#另存同步-sql)
 
 2026-12-02 源码增量。PostgreSQL 结构同步预览可按原顺序另存为 UTF-8 SQL，覆盖单表、混合批次、单视图和批量补建视图。脚本先核对目标数据库名，再在一个事务内执行。M02 继续为部分覆盖。[另存同步 SQL](development/postgres-structure-compare-20261202.md#另存同步-sql)

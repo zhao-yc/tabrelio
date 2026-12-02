@@ -12,6 +12,7 @@ import { MysqlDatabaseBackupDialog } from './components/MysqlDatabaseBackupDialo
 import { MysqlSqlFileDialog } from './components/MysqlSqlFileDialog';
 import { ServerDataCompareDialog } from './components/ServerDataCompareDialog';
 import { SqliteDataCompareDialog } from './components/SqliteDataCompareDialog';
+import { SqliteTableTransferDialog } from './components/SqliteTableTransferDialog';
 import { DatabaseBackupArchiveDialog } from './components/DatabaseBackupArchiveDialog';
 import { PostgresTableBackupDialog } from './components/PostgresTableBackupDialog';
 import { PostgresSqlFileDialog } from './components/PostgresSqlFileDialog';
@@ -137,7 +138,7 @@ import { useExternalObjectUris } from './useExternalObjectUris';
 import { EncryptionStatus } from './components/EncryptionStatus';
 import { version as bundledVersion } from '../../package.json';
 import { Activity, ArrowRight, CheckCircle2, CircleHelp, Database, FileCode2, History, Moon, Plus, Search, Settings2, Sun, Table2, TerminalSquare, X } from 'lucide-react';
-import type { ConnectionProfile, DatabaseObject, NetworkConnectionProfile } from '../shared/contracts';
+import type { ConnectionProfile, DatabaseObject, NetworkConnectionProfile, SqliteConnectionProfile } from '../shared/contracts';
 import { errorMessage, invoke,uid } from './lib';
 import { newQueryContext } from './connectionChanges';
 import { copyConnectionOverview } from './connectionsTransfer';
@@ -264,6 +265,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [postgresArchiveRestore, setPostgresArchiveRestore] = useState<PostgresArchiveRestoreChoice>();
   const [serverDataCompare, setServerDataCompare] = useState<'postgres' | 'mysql'>();
   const [sqliteDataCompare, setSqliteDataCompare] = useState(false);
+  const [sqliteTableTransfer, setSqliteTableTransfer] = useState(false);
   const [routineInvocationTarget, setRoutineInvocationTarget] = useState<RoutineInvocationTarget | null>(null);
   const routineInvocationTargetRef = useRef(routineInvocationTarget); routineInvocationTargetRef.current = routineInvocationTarget;
   const [tabSearch, setTabSearch] = useState<{ id: string; registry: OpenTabSearchRegistry } | null>(null);
@@ -1314,6 +1316,10 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       if (document.querySelector(appModalSelector)) return;
       workbenchNavigation.invalidate(); setSqliteDataCompare(true);
     }, connections.some(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)),
+    'sqlite-table-transfer': handler(() => {
+      if (document.querySelector(appModalSelector)) return;
+      workbenchNavigation.invalidate(); setSqliteTableTransfer(true);
+    }, connections.some(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.sqlite.readOnly && !profile.pendingFiles?.length)),
     'backup-archive': handler(() => {
       if (document.querySelector(appModalSelector)) return;
       workbenchNavigation.invalidate(); setBackupArchive(true);
@@ -1539,6 +1545,9 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {serverDataCompare && <ServerDataCompareDialog dialect={serverDataCompare} connections={connections.filter(profile => !profile.pendingFiles?.length &&
       (serverDataCompare === 'postgres' ? profile.dialect === 'postgresql' : profile.dialect === 'mysql' || profile.dialect === 'mariadb'))} onClose={() => setServerDataCompare(undefined)}/>}
     {sqliteDataCompare && <SqliteDataCompareDialog connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
+    {sqliteTableTransfer && <SqliteTableTransferDialog
+      connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
+      versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
     {postgresStructureCompare && <PostgresStructureCompareDialog connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}

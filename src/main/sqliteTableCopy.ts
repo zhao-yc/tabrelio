@@ -1,17 +1,18 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteCopySourceSchema } from '../engine/sqlite/protocol';
-import { sqliteTableCreateLimits as limits, type SqliteTableCreatePreviewInput } from '../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchStatements, sqliteTableCreateLimits as limits, type SqliteTableCopyBatchDraft, type SqliteTableCopyDraft } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read, rewriteSqliteCopyDefinition, sqliteSchemaExportLimits } from './sqliteSchemaExport';
 import { quoteSqliteIdentifier as quote, readSqliteTableCatalogue, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
-export type SqliteCopyDraft = Extract<SqliteTableCreatePreviewInput, { copy: unknown }>['copy'];
+type SqliteCopyDraft = SqliteTableCopyDraft;
+export type SqliteCopyInput = SqliteTableCopyDraft | SqliteTableCopyBatchDraft;
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const sourceSchema = (copy: SqliteCopyDraft) => copy.sourceConnectionId ? sqliteCopySourceSchema : 'main';
 const qualified = (name: string, schema = 'main') => schema + '.' + quote(name);
 
 /** 从当前事务的原生目录生成复制计划，普通列及可访问的隐式 rowid 始终在 SQLite 内传递。 */
-export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: SqliteCopyDraft, control: SqliteTableBrowseControl) {
+export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: SqliteCopyDraft, control: SqliteTableBrowseControl, bindings?: ReadonlyMap<string, string>) {
   const { source, name, mode } = copy, schema = sourceSchema(copy);
   if (copy.sourceConnectionId && !driver.copySourceIdentity) throw Error('SQLite 复制缺少已核验的只读来源');
   const info = await read(driver, `SELECT type,CAST(wr AS TEXT) FROM pragma_table_list WHERE schema='${schema}' AND name=? COLLATE BINARY LIMIT 2`, [source], 2, control);
@@ -26,9 +27,17 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
     FROM ${schema}.sqlite_schema WHERE name=? COLLATE BINARY AND type='table' LIMIT 2`, [source, source, source, source, source, source], 2, control);
   if (catalogue.kind !== 'table' || !detail || detail[0] !== catalogue.schemaSql || typeof detail[1] !== 'string' ||
       !['0', '1'].includes(String(detail[3])) || indexes.length > limits.indexes) throw Error('SQLite表和索引定义不完整或超过复制预算');
-  const table = rewriteSqliteCopyDefinition(catalogue.schemaSql, 'table', source, source, name, name);
+  const table = rewriteSqliteCopyDefinition(catalogue.schemaSql, 'table', source, source, name, name, bindings);
   if (String(table.selfReferences) !== detail[2]) throw Error('SQLite自引用外键无法准确改写');
-  if (copy.sourceConnectionId && detail[4] !== '0') throw Error('SQLite 跨文件单表复制不能自动重新绑定外部表的外键');
+  if (bindings) {
+    const keys = await read(driver, 'SELECT "table" FROM pragma_foreign_key_list(?, ?) GROUP BY id, "table"',
+      [source, schema], sqliteSchemaExportLimits.objects, control);
+    const names = keys.map(([key]) => {
+      if (typeof key !== 'string' || !bindings.has(fold(key))) throw Error('请将外键引用的来源表加入本批 SQLite 传输');
+      return fold(key);
+    });
+    if (JSON.stringify(names.sort()) !== JSON.stringify([...table.references].sort())) throw Error('无法核对 SQLite 批内全部外键引用');
+  } else if (copy.sourceConnectionId && detail[4] !== '0') throw Error('SQLite 跨文件单表复制不能自动重新绑定外部表的外键');
   let bytes = Buffer.byteLength(catalogue.schemaSql);
   const definitions = [table, ...indexes.map(([original, sql], index) => {
     if (typeof original !== 'string' || typeof sql !== 'string') throw Error('SQLite索引目录无效');
@@ -56,6 +65,29 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
     sourceKey: createHash('sha256').update(JSON.stringify([catalogue.schemaKey, detail[1], info[0][1], indexes,
       ...(copy.sourceConnectionId ? await read(driver, `PRAGMA ${schema}.schema_version`, [], 1, control) : [])])).digest('hex'),
   };
+}
+
+/** 先建立全部表和索引，再传递原生行。循环引用在目标事务末尾一并检查。 */
+export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteCopyInput, control: SqliteTableBrowseControl) {
+  const batch = 'tables' in input, bindings = batch ? new Map(input.tables.map(({ source, name }) => [fold(source), name])) : undefined;
+  const drafts: SqliteCopyDraft[] = batch ? input.tables.map(pair => ({ ...pair, sourceConnectionId: input.sourceConnectionId, mode: input.mode })) : [input];
+  const data = input.mode === 'data';
+  const sql: string[] = batch && data ? ['PRAGMA defer_foreign_keys = ON'] : [];
+  const storedSql: ({ type: 'table' | 'index'; name: string; sql: string; table?: string })[] = [];
+  const inserts: string[] = [], fingerprints: string[] = [];
+  for (const draft of drafts) {
+    const plan = await prepareSqliteTableCopy(driver, draft, control, bindings);
+    if (data) inserts.push(plan.sql.at(-1)!);
+    sql.push(...plan.sql.slice(0, plan.storedSql.length));
+    storedSql.push(...plan.storedSql.map(item => batch ? { ...item, table: draft.name } : item));
+    fingerprints.push(plan.sourceKey);
+  }
+  const firstInsert = sql.length;
+  sql.push(...inserts);
+  if (batch && (sql.length > sqliteTableCopyBatchStatements || Buffer.byteLength(JSON.stringify(storedSql)) > sqliteSchemaExportLimits.definitionBytes))
+    throw Error('SQLite 批量复制定义超过预览预算');
+  return { compiled: { sql, storedSql }, sourceKey: JSON.stringify(fingerprints),
+    tables: drafts.map((draft, index) => ({ draft, insertAt: data ? firstInsert + index : undefined })) };
 }
 
 /** 复核两端行数以及本批原生写入回执，避免约束策略或异常表定义留下部分副本。 */

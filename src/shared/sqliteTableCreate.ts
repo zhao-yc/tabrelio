@@ -2,6 +2,9 @@ import { z } from 'zod';
 
 /** 可视化新建只生成有界DDL；不接收表达式、查询正文、文件路径或任意SQLite选项。 */
 export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys: 32, parts: 32, nameCharacters: 255, typeCharacters: 128, valueBytes: 64 * 1024, designBytes: 2 * 1024 * 1024, inputBytes: 2 * 1024 * 1024, statements: 34, previews: 64, previewBytes: 64 * 1024 * 1024, previewLifetimeMs: 5 * 60 * 1000 } as const;
+export const sqliteTableCopyBatchLimit = 16;
+export const sqliteTableCopyBatchStatements = sqliteTableCopyBatchLimit * sqliteTableCreateLimits.statements + 1;
+export const sqliteTableCopyBatchTitle = 'SQLite 批量数据传输';
 export const sqliteTableCreateActions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE'] as const;
 const encoder = new TextEncoder();
 const unicode = (value: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
@@ -97,19 +100,39 @@ export type SqliteTableCreateTarget = z.infer<typeof target>;
 const previewScope = { connectionId: id, database: z.literal('main'), taskId: id };
 export const sqliteTableCopyDraftSchema = z.object({ source: objectName, name: objectName, mode: z.enum(['structure', 'data']), sourceConnectionId: id.optional() }).strict()
   .refine(value => value.sourceConnectionId !== undefined || fold(value.source) !== fold(value.name), 'SQLite来源和副本名称必须不同');
+const copyPair = sqliteTableCopyDraftSchema.shape;
+export const sqliteTableCopyBatchDraftSchema = z.object({
+  sourceConnectionId: id, mode: copyPair.mode,
+  tables: z.array(z.object({ source: objectName, name: objectName }).strict()).min(2).max(sqliteTableCopyBatchLimit),
+}).strict().refine(value => (['source', 'name'] as const).every(key =>
+  new Set(value.tables.map(pair => fold(pair[key]))).size === value.tables.length),
+'批量复制的来源与目标表名分别不能重复');
+export type SqliteTableCopyDraft = z.infer<typeof sqliteTableCopyDraftSchema>;
+export type SqliteTableCopyBatchDraft = z.infer<typeof sqliteTableCopyBatchDraftSchema>;
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
-  z.object({ ...previewScope, copy: sqliteTableCopyDraftSchema }).strict().refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
+  z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, sqliteTableCopyBatchDraftSchema]) }).strict()
+    .refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
 ]));
 export const sqliteTableCreateApplySchema = z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict();
 export const sqliteTableCreateReleaseSchema = z.object({ previewId: id }).strict();
 export type SqliteTableCreatePreviewInput = z.infer<typeof sqliteTableCreatePreviewSchema>;
 export type SqliteTableCreateApplyInput = z.infer<typeof sqliteTableCreateApplySchema>;
 export type SqliteTableCreateReleaseInput = z.infer<typeof sqliteTableCreateReleaseSchema>;
-export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; }
+export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; }
+
+/** 批量结果仍将第一张表用于关联原操作，完整目标名单独交付确认界面。 */
+export function sqliteTableCreateNames(input: SqliteTableCreatePreviewInput): string[] {
+  if ('design' in input) return [input.design.name];
+  return 'tables' in input.copy ? input.copy.tables.map(table => table.name) : [input.copy.name];
+}
+
+export function sqliteTableCreateConfirmation(names: readonly string[]): string {
+  return names.length > 1 ? 'main' : 'main.' + names[0];
+}
 export const sqliteTableCreateFactSchema = z.object({
   operationId: id, target, phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
-  requestedStatements: z.number().int().min(1).max(sqliteTableCreateLimits.statements), completedStatements: z.number().int().min(0).max(sqliteTableCreateLimits.statements),
+  requestedStatements: z.number().int().min(1).max(sqliteTableCopyBatchStatements), completedStatements: z.number().int().min(0).max(sqliteTableCopyBatchStatements),
   commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean(),
 }).strict().superRefine((fact, context) => {
   const issue = () => context.addIssue({ code: 'custom', message: 'SQLite新建表阶段、数量与提交/回滚确认事实矛盾' });

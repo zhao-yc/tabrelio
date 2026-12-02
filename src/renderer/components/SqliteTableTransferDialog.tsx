@@ -1,0 +1,167 @@
+import { useEffect, useRef, useState } from 'react';
+import type { SqliteConnectionProfile } from '../../shared/contracts';
+import { sqliteTableCopyBatchLimit, sqliteTableCreatePreviewSchema, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
+import { errorMessage, invoke, uid } from '../lib';
+import { sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
+import { ErrorBox, Field, Modal } from './ui';
+
+type Pair = { source: string; name: string };
+type Preview = { plan: SqliteTableCreatePreviewOutput; sourceVersion: number; targetVersion: number };
+const release = (previewId: string) => invoke('sqlite.tableCreate.release', { previewId }).catch(() => {});
+
+export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose }: {
+  connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
+  onCommitted(result: SqliteTableCreateOutcome, version: number): void; onClose(): void;
+}) {
+  const [source, setSource] = useState(''), [target, setTarget] = useState('');
+  const [objects, setObjects] = useState<{ id: string; names: string[] }>();
+  const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
+  const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<'structure' | 'data'>('data');
+  const [preview, setPreview] = useState<Preview>();
+  const [confirmation, setConfirmation] = useState('');
+  const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
+  const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
+  const active = useRef<string | undefined>(undefined), ownedPreview = useRef<Preview | undefined>(undefined), alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (active.current) void invoke('query.cancel', { taskId: active.current }).catch(() => {});
+      if (ownedPreview.current) void release(ownedPreview.current.plan.previewId);
+      ownedPreview.current = undefined;
+    };
+  }, []);
+  useEffect(() => {
+    if (!source) { setLoading(false); return; }
+    let current = true;
+    setLoading(true);
+    void invoke('metadata.objects', { connectionId: source, database: 'main', tableDetails: true }).then(result => {
+      if (current) setObjects({ id: source, names: result.filter(item => item.kind === 'table' &&
+        (item.details?.relation === 'rowid' || item.details?.relation === 'withoutRowid')).map(item => item.name) });
+    }).catch(reason => { if (current) setError(errorMessage(reason)); }).finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [source, versions[source]]);
+
+  const validEndpoints = source && target && source !== target && connections.some(item => item.id === source) &&
+    connections.some(item => item.id === target && !item.sqlite.readOnly);
+  const matches = (value: Preview) => validEndpoints && value.sourceVersion === (versions[source] ?? 0) &&
+    value.targetVersion === (versions[target] ?? 0) && value.plan.target.connectionId === target;
+  const currentPreview = preview && matches(preview) ? preview : undefined;
+  const names = objects?.id === source ? objects.names : [];
+  const available = names.filter(name => name.toLowerCase().includes(filter.trim().toLowerCase()) && !tables.some(pair => pair.source === name));
+  const disabled = busy || unknown;
+
+  function clearPreview() {
+    const previous = ownedPreview.current;
+    ownedPreview.current = undefined;
+    setPreview(undefined); setConfirmation('');
+    if (previous) void release(previous.plan.previewId);
+  }
+  function edit(action: () => void) {
+    if (active.current || unknown) return;
+    clearPreview(); setError(''); setReceipt(''); action();
+  }
+
+  /** 所有文件写入仍通过原建表应用令牌，迟到的只读预览必须释放。 */
+  async function run(apply: boolean) {
+    if (active.current || !validEndpoints || unknown) return;
+    const reviewed = currentPreview, taskId = uid();
+    if (apply && (!reviewed || reviewed !== ownedPreview.current || confirmation !== reviewed.plan.confirmation)) return;
+    if (apply && Date.parse(reviewed!.plan.expiresAt) <= Date.now()) { clearPreview(); setError(text.changed); return; }
+    const request = sqliteTableCreatePreviewSchema.safeParse({ connectionId: target, database: 'main', taskId,
+      copy: { sourceConnectionId: source, mode, tables } });
+    if (!apply && !request.success) { setError(request.error.issues[0]?.message ?? text.hint); return; }
+    active.current = taskId;
+    if (apply) { ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); }
+    else clearPreview();
+    setBusy(true); setError(''); setReceipt('');
+    try {
+      if (apply && reviewed) {
+        const result = await invoke('sqlite.tableCreate.apply', { previewId: reviewed.plan.previewId, confirmation, taskId });
+        if (!alive.current) return;
+        setUnknown(result.outcome === 'unknown');
+        setReceipt(result.message);
+        if (result.outcome === 'committed' && result.fact.commitAcknowledged) onCommitted(result, reviewed.targetVersion);
+      } else if (request.success) {
+        const plan = await invoke('sqlite.tableCreate.preview', request.data);
+        if (!alive.current) { await release(plan.previewId); return; }
+        const value = { plan, sourceVersion: versions[source] ?? 0, targetVersion: versions[target] ?? 0 };
+        ownedPreview.current = value; setPreview(value);
+      }
+    } catch (reason) {
+      if (alive.current) setError(errorMessage(reason));
+    } finally {
+      if (apply && reviewed) await release(reviewed.plan.previewId);
+      active.current = undefined;
+      if (alive.current) { setBusy(false); setStopping(false); }
+    }
+  }
+
+  function stop() {
+    const taskId = active.current;
+    if (!taskId || stopping) return;
+    setStopping(true);
+    void invoke('query.cancel', { taskId }).catch(reason => {
+      if (alive.current && active.current === taskId) { setError(errorMessage(reason)); setStopping(false); }
+    });
+  }
+
+  const close = () => { if (!active.current) onClose(); };
+  return <Modal title={text.title} wide onClose={close}>
+    <div className="modal-content">
+      <fieldset disabled={disabled}>
+        <div className="form-grid">
+          <Field label={text.source}><select aria-label={text.source} value={source} onChange={event => edit(() => {
+            const id = event.target.value;
+            setSource(id); setObjects(undefined); setSelected([]); setTables([]); setFilter('');
+            if (target === id) setTarget('');
+          })}><option value="">—</option>{connections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
+          <Field label={text.target}><select aria-label={text.target} value={target} onChange={event => edit(() => setTarget(event.target.value))}>
+            <option value="">—</option>{connections.filter(item => item.id !== source && !item.sqlite.readOnly)
+              .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select></Field>
+        </div>
+        <p>{text.hint}</p>
+        <Field label={text.filter}><input disabled={!source || loading} value={filter} onChange={event => { setFilter(event.target.value); setSelected([]); }}/></Field>
+        <Field label={text.tables}><select aria-label={text.tables} multiple size={6} value={selected} disabled={loading || !available.length}
+          onChange={event => setSelected(Array.from(event.target.selectedOptions, option => option.value))}>
+          {available.map(name => <option key={name} value={name}>{name}</option>)}
+        </select></Field>
+        {loading ? <p role="status">{text.catalogue}</p> : !!source && !available.length && <p>{text.noTables}</p>}
+        <button type="button" disabled={!selected.length || tables.length + selected.length > sqliteTableCopyBatchLimit} onClick={() => edit(() => {
+          setTables([...tables, ...selected.filter(name => available.includes(name)).map(name => ({ source: name, name }))]); setSelected([]);
+        })}>{text.add}</button>
+        {tables.map(pair => <div key={pair.source} className="inline-field">
+          <Field label={text.name(pair.source)}><input aria-label={text.name(pair.source)} value={pair.name} maxLength={510}
+            onChange={event => edit(() => setTables(tables.map(item => item === pair ? { ...item, name: event.target.value } : item)))}/></Field>
+          <button type="button" onClick={() => edit(() => setTables(tables.filter(item => item !== pair)))}>{text.remove(pair.source)}</button>
+        </div>)}
+        <Field label={text.scope}><select aria-label={text.scope} value={mode}
+          onChange={event => edit(() => setMode(event.target.value === 'structure' ? 'structure' : 'data'))}>
+          <option value="structure">{text.schema}</option><option value="data">{text.data}</option>
+        </select></Field>
+      </fieldset>
+      {currentPreview && <fieldset disabled={disabled}>
+        <legend>{text.preview}</legend>
+        <p>{connections.find(item => item.id === target)?.name} / main</p>
+        <ol>{currentPreview.plan.tables?.map(name => <li key={name}>{name}</li>)}</ol>
+        {currentPreview.plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
+        <pre className="pg-create-sql">{currentPreview.plan.sql.join(';\n\n') + ';'}</pre>
+        <Field label={text.confirm}><input aria-label={text.confirm} value={confirmation} placeholder={currentPreview.plan.confirmation}
+          onChange={event => setConfirmation(event.target.value)}/></Field>
+      </fieldset>}
+      {preview && !currentPreview && <p role="alert">{text.changed}</p>}
+      {busy && <p role="status">{stopping ? text.stopping : text.busy}</p>}
+      {receipt && <p role="status">{receipt}</p>}
+      <ErrorBox message={unknown ? text.unknown : error}/>
+    </div>
+    <footer className="modal-footer">
+      <button disabled={busy} onClick={close}>{text.close}</button>
+      {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
+      <button disabled={disabled || loading || !validEndpoints || tables.length < 2} onClick={() => void run(false)}>{text.preview}</button>
+      <button className="primary" disabled={disabled || !currentPreview || confirmation !== currentPreview.plan.confirmation}
+        onClick={() => void run(true)}>{text.apply}</button>
+    </footer>
+  </Modal>;
+}

@@ -44,6 +44,60 @@ function apply(app: SqliteRuntime, value: SqliteTableCreatePreviewOutput, record
 function exists(profile: SqliteConnectionProfile, name: string): number { return disk(profile, db => Number(db.prepare('SELECT count(*) AS n FROM sqlite_schema WHERE name=?').get(name)!.n)); }
 
 describe('SQLite可视化建表真实只读预览、准确原子提交与一次性能力', () => {
+  it('跨文件批量复制互相引用的普通表，保留原生值并重绑父表', async () => {
+    const target = fixture(), source = fixture(); source.id = '批量只读来源'; source.sqlite.readOnly = true;
+    disk(source, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY, child INTEGER REFERENCES child(id));
+      CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent(id), value ANY, generated TEXT AS (typeof(value))) STRICT;
+      CREATE INDEX child_parent ON child(parent);
+      BEGIN; PRAGMA defer_foreign_keys=ON;
+      INSERT INTO child VALUES(9223372036854775807,1,X'00FF');
+      INSERT INTO parent VALUES(1,9223372036854775807); COMMIT;`));
+    const { app } = runtime(target, transport, [source]);
+    const batch = (mode: 'structure' | 'data', suffix: string) => app.request('sqlite.tableCreate.preview', {
+      connectionId: target.id, database: 'main', taskId: '批量预览' + ++serial, assertCurrent: () => {},
+      copy: { sourceConnectionId: source.id, mode, tables: [{ source: 'child', name: '子表' + suffix }, { source: 'parent', name: '父表' + suffix }] },
+    }) as Promise<SqliteTableCreatePreviewOutput>;
+    const original = readFileSync(source.sqlite.filePath!);
+    const schema = await batch('structure', '空');
+    expect(schema.sql).toHaveLength(3);
+    expect(await apply(app, schema).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+    expect(disk(target, db => db.prepare('SELECT count(*) AS n FROM 子表空').get()?.n)).toBe(0);
+    const plan = await batch('data', '副本');
+    expect(plan).toMatchObject({ tables: ['子表副本', '父表副本'], confirmation: 'main' });
+    expect(plan.sql[1]).toContain('REFERENCES "父表副本"(id)');
+    expect(plan.sql[3]).toContain('REFERENCES "子表副本"(id)');
+    expect(exists(target, '子表副本')).toBe(0);
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true, message: expect.stringContaining('已复制 2 行') });
+    disk(target, db => {
+      expect(db.prepare('SELECT CAST(id AS TEXT) AS id,parent,hex(value) AS data,generated FROM 子表副本').all()).toEqual([
+        { id: '9223372036854775807', parent: 1, data: '00FF', generated: 'blob' },
+      ]);
+      expect(db.prepare('SELECT CAST(child AS TEXT) AS child FROM 父表副本').get()?.child).toBe('9223372036854775807');
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    });
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(original);
+  });
+
+  it('拒绝未选择的外键依赖，原始孤儿数据使目标整批回滚', async () => {
+    const target = fixture(), source = fixture(); source.id = '批量外键来源';
+    disk(source, db => db.exec(`CREATE TABLE parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE child(id INTEGER REFERENCES parent(id));
+      CREATE INDEX parent_index ON parent(id);
+      PRAGMA foreign_keys=OFF; INSERT INTO parent VALUES(1); INSERT INTO child VALUES(2);`));
+    const { app } = runtime(target, transport, [source]);
+    const batch = (second: string) => app.request('sqlite.tableCreate.preview', {
+      connectionId: target.id, database: 'main', taskId: '依赖预览' + ++serial, assertCurrent: () => {},
+      copy: { sourceConnectionId: source.id, mode: 'data', tables: [{ source: 'child', name: '子目标' }, { source: second, name: '父目标' }] },
+    }) as Promise<SqliteTableCreatePreviewOutput>;
+    await expect(batch('base')).rejects.toThrow('请将外键引用的来源表加入本批');
+    const before = disk(target, db => db.prepare('SELECT type,name,tbl_name FROM sqlite_schema').all());
+    const plan = await batch('parent');
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back', fact: {
+      completedStatements: plan.sql.length, commitMayHaveBeenSent: false, rollbackAcknowledged: true,
+    } });
+    expect(disk(target, db => db.prepare('SELECT type,name,tbl_name FROM sqlite_schema').all())).toEqual(before);
+  });
+
   it('从只读源跨文件创建同名副本，保留精确类型并确认来源文件无写入', async () => {
     const target = fixture(), source = fixture(); source.id = '已保存只读来源'; source.sqlite.readOnly = true;
     const original = source.sqlite.filePath!, special = join(dirname(original), '带#和%来源.sqlite');
