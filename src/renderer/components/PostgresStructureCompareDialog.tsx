@@ -1,0 +1,134 @@
+import { useEffect, useRef, useState } from 'react';
+import { postgresStructureCompareZh as text, type PostgresStructureCompareInput,
+  type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
+import { errorMessage, invoke, uid } from '../lib';
+import { CompareEndpoint } from './ServerDataCompareDialog';
+import { ErrorBox, Field, Modal } from './ui';
+
+const pageSize = 25;
+type Endpoint = PostgresStructureCompareInput['source'];
+
+/** 编辑两端或同步选择会清除旧确认。提交期间保留原任务直至取得回执。 */
+export function PostgresStructureCompareDialog({ connections, onClose, onDirtyChange, onRefresh }: {
+  connections: readonly { id: string; name: string }[];
+  onClose(): void;
+  onDirtyChange(value: boolean): void;
+  onRefresh(id: string): void;
+}) {
+  const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
+  const [source, setSource] = useState<Endpoint>(initial), [target, setTarget] = useState<Endpoint>(initial);
+  const [report, setReport] = useState<PostgresStructureComparison>();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [page, setPage] = useState(0);
+  const [preview, setPreview] = useState<PostgresStructureSyncPreview>();
+  const [confirmation, setConfirmation] = useState('');
+  const [running, setRunning] = useState<'read' | 'preview' | 'apply'>();
+  const [cancelling, setCancelling] = useState(false), [unknown, setUnknown] = useState(false);
+  const [error, setError] = useState(''), [message, setMessage] = useState('');
+  const active = useRef<string | undefined>(undefined);
+  const busy = !!running;
+  useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
+  const ready = !!source.table && !!target.table;
+  const disabled = busy || unknown;
+
+  function clearPreview() {
+    setPreview(undefined); setConfirmation(''); setMessage(''); setError('');
+  }
+  function changeEndpoint(set: (value: Endpoint) => void, value: Endpoint) {
+    if (active.current || unknown) return;
+    set(value); setReport(undefined); setSelected([]); setPage(0); clearPreview();
+  }
+  function pick(id: string, enabled: boolean) {
+    if (active.current || unknown || (enabled && selected.length >= 128)) return;
+    clearPreview();
+    setSelected(current => enabled ? [...current, id] : current.filter(key => key !== id));
+  }
+  async function run(operation: 'read' | 'preview' | 'apply') {
+    if (active.current || unknown || !ready || (operation !== 'read' && (!report || !selected.length)) ||
+        (operation === 'apply' && (!preview || preview.confirmation !== confirmation))) return;
+    const taskId = uid();
+    active.current = taskId;
+    setRunning(operation); clearPreview();
+    const pair = { source, target, taskId };
+    const input = { ...pair, comparison: report?.stamp ?? '', selected };
+    try {
+      if (operation === 'read') {
+        setReport(undefined); setSelected([]); setPage(0);
+        setReport(await invoke('postgres.structureCompare.read', pair));
+      } else if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.preview', input));
+      else {
+        const outcome = await invoke('postgres.structureCompare.apply', { ...input, token: preview!.token, confirmation });
+        if (outcome.outcome === 'committed') {
+          setMessage(outcome.message); setReport(undefined); setSelected([]);
+          onRefresh(target.connectionId);
+        } else { setUnknown(outcome.outcome === 'unknown'); setError(outcome.message); }
+      }
+    } catch (reason) {
+      setUnknown(operation === 'apply');
+      setError((operation === 'apply' ? '请先核对目标结构。' : '') + errorMessage(reason));
+    } finally {
+      active.current = undefined; setRunning(undefined); setCancelling(false);
+    }
+  }
+  async function cancel() {
+    const taskId = active.current;
+    if (!taskId || cancelling) return;
+    setCancelling(true);
+    try { await invoke('query.cancel', { taskId }); }
+    catch (reason) { if (active.current === taskId) { setError(errorMessage(reason)); setCancelling(false); } }
+  }
+
+  const differences = report?.differences ?? [];
+  return <Modal title={text.title} wide onClose={() => { if (!active.current) onClose(); }}>
+    <div className="modal-content" aria-busy={busy}>
+      <p>{text.direction}</p>
+      <div className="form-grid">
+        <CompareEndpoint label={text.source} connections={connections} disabled={disabled} dialect="postgres" value={source}
+          change={value => changeEndpoint(setSource, value)}/>
+        <CompareEndpoint label={text.target} connections={connections} disabled={disabled} dialect="postgres" value={target}
+          change={value => changeEndpoint(setTarget, value)}/>
+      </div>
+      {report && !differences.length && <p>{text.noDiff}</p>}
+      {!!differences.length && <>
+        <p>{text.selected(selected.length)} · {differences.length} 项差异</p>
+        <table>
+          <thead><tr><th>{text.select}</th><th>{text.category}</th><th>{text.name}</th><th>{text.operation}</th></tr></thead>
+          <tbody>{differences.slice(page * pageSize, (page + 1) * pageSize).map(row => {
+            const category = text.categories[row.category];
+            return <tr key={row.id}>
+              <td>{!row.blocked && <input type="checkbox" aria-label={[category, row.name].filter(Boolean).join(' ')}
+                checked={selected.includes(row.id)} disabled={disabled || (selected.length >= 128 && !selected.includes(row.id))}
+                onChange={event => pick(row.id, event.target.checked)}/>}</td>
+              <td>{category}</td><td>{row.name || '—'}</td>
+              <td><details><summary>{row.blocked ?? text.review}</summary>
+                <div className="form-grid"><div><strong>{text.source}</strong><pre className="pg-create-sql">{row.source ?? text.missing}</pre></div>
+                  <div><strong>{text.target}</strong><pre className="pg-create-sql">{row.target ?? text.missing}</pre></div></div>
+              </details></td>
+            </tr>;
+          })}</tbody>
+        </table>
+        {differences.length > pageSize && <div>
+          <button disabled={!page} onClick={() => setPage(page - 1)}>上一页</button>
+          <span>{page + 1} / {Math.ceil(differences.length / pageSize)}</span>
+          <button disabled={(page + 1) * pageSize >= differences.length} onClick={() => setPage(page + 1)}>下一页</button>
+        </div>}
+      </>}
+      {preview && <fieldset>
+        <legend>{text.statements}</legend>
+        <strong>{preview.confirmation}</strong>
+        <pre className="pg-create-sql">{preview.statements.join(';\n\n') + ';'}</pre>
+        <Field label={text.confirmation}><input aria-label={text.confirmation} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
+      </fieldset>}
+      {busy && <p role="status">{running === 'apply' ? text.applying : text.comparing}</p>}
+      {message && <p role="status">{message}</p>}
+      <ErrorBox message={error}/>
+    </div>
+    <footer className="modal-footer">
+      <button disabled={busy} onClick={onClose}>{text.close}</button>
+      {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
+      <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
+      <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>
+      <button className="primary" disabled={disabled || !preview || confirmation !== preview.confirmation} onClick={() => void run('apply')}>{text.apply}</button>
+    </footer>
+  </Modal>;
+}

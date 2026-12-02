@@ -1082,7 +1082,7 @@ const mysqlViewRenamePlans = new Map<string, {
 const postgresImportTaskOwners = new Map<string, ColumnsInvocation>();
 const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
-const postgresTransferOwners = new Map<string, MainInvocation>();
+const postgresPairOwners = new Map<string, MainInvocation>();
 
 function networkCompareOwner(owner: MainInvocation): string {
   const document = owner.owner.document;
@@ -1092,35 +1092,36 @@ function networkCompareOwner(owner: MainInvocation): string {
 }
 
 /** 预览和执行只接收已保存的两端连接。取消绑定原文档和当前任务。 */
-async function runPostgresTableTransfer(command: 'postgres.tableTransfer.preview' | 'postgres.tableTransfer.apply',
-  input: import('../shared/postgresTableTransfer').PostgresTableTransferInput, owner: MainInvocation | undefined) {
+async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'postgres.tableTransfer.apply' |
+  'postgres.structureCompare.read' | 'postgres.structureCompare.preview' | 'postgres.structureCompare.apply',
+  input: import('../shared/postgresStructureCompare').PostgresStructureCompareInput, owner: MainInvocation | undefined) {
   columnsMain.assertCapturedOwner(owner);
-  if (shuttingDown || tasks.has(input.taskId) || postgresTransferOwners.has(input.taskId) || postgresTransferOwners.size >= 32)
-    throw Error('PostgreSQL 数据传输任务繁忙或编号重复');
+  if (shuttingDown || tasks.has(input.taskId) || postgresPairOwners.has(input.taskId) || postgresPairOwners.size >= 32)
+    throw Error('PostgreSQL 双端任务繁忙或编号重复');
   const connectionRevision = store.connectionRevision();
   connectionConfig.assertAvailable(input.source.connectionId);
   connectionConfig.assertAvailable(input.target.connectionId);
   const sourceProfile = store.resolveConnection(input.source.connectionId), targetProfile = store.resolveConnection(input.target.connectionId);
-  if (sourceProfile.dialect !== 'postgresql' || targetProfile.dialect !== 'postgresql') throw Error('传输需要已保存的 PostgreSQL 两端连接');
-  postgresTransferOwners.set(input.taskId, owner!);
+  if (sourceProfile.dialect !== 'postgresql' || targetProfile.dialect !== 'postgresql') throw Error('双端任务需要已保存的 PostgreSQL 连接');
+  postgresPairOwners.set(input.taskId, owner!);
   try {
     const result = await broker.request(command, { ...input, sourceProfile, targetProfile, connectionRevision, owner: networkCompareOwner(owner!) });
     // 提交回执在原文档撤销后仍交付。读取计划须绑定当前连接修订及文档。
-    if (command === 'postgres.tableTransfer.preview') {
+    if (!command.endsWith('.apply')) {
       columnsMain.assertCapturedOwner(owner);
-      if (shuttingDown || store.connectionRevision() !== connectionRevision) throw Error('PostgreSQL 数据传输的连接已变化');
+      if (shuttingDown || store.connectionRevision() !== connectionRevision) throw Error('PostgreSQL 双端任务的连接已变化');
       connectionConfig.assertAvailable(input.source.connectionId);
       connectionConfig.assertAvailable(input.target.connectionId);
     }
     return result;
-  } finally { postgresTransferOwners.delete(input.taskId); }
+  } finally { postgresPairOwners.delete(input.taskId); }
 }
 
-async function cancelPostgresTableTransfer(taskId: string, owner: MainInvocation | undefined) {
-  const original = postgresTransferOwners.get(taskId);
+async function cancelPostgresPair(taskId: string, owner: MainInvocation | undefined) {
+  const original = postgresPairOwners.get(taskId);
   if (!original) return;
   columnsMain.assertCapturedOwner(owner);
-  if (!columnsMain.sharesDocumentOwner(original, owner!)) throw Error('取消请求与原数据传输窗口不符');
+  if (!columnsMain.sharesDocumentOwner(original, owner!)) throw Error('取消请求与原双端任务窗口不符');
   await broker.request('query.cancel', { taskId });
 }
 
@@ -2748,7 +2749,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       finally{completionTasks.delete(input.taskId);}
     }
     case 'query.cancel': {
-      if (postgresTransferOwners.has(input.taskId)) return cancelPostgresTableTransfer(input.taskId, columns);
+      if (postgresPairOwners.has(input.taskId)) return cancelPostgresPair(input.taskId, columns);
       const importCheck = postgresImportChecks.get(input.taskId);
       if (importCheck) {
         columnsMain.assertCapturedOwner(columns);
@@ -3039,8 +3040,11 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'mysql.compareData':
     case 'postgres.compareData': return compareNetworkData(command, input, columns);
     case 'postgres.tableTransfer.preview':
-    case 'postgres.tableTransfer.apply': return runPostgresTableTransfer(command, input, columns);
-    case 'postgres.tableTransfer.cancel': return cancelPostgresTableTransfer(input.taskId, columns);
+    case 'postgres.tableTransfer.apply':
+    case 'postgres.structureCompare.read':
+    case 'postgres.structureCompare.preview':
+    case 'postgres.structureCompare.apply': return runPostgresPair(command, input, columns);
+    case 'postgres.tableTransfer.cancel': return cancelPostgresPair(input.taskId, columns);
     case 'mysql.compareData.syncPreview': return previewNetworkSync('mysql', input, columns);
     case 'mysql.compareData.syncApply': return applyNetworkSync('mysql', input, columns);
     case 'postgres.compareData.batchPreview': return previewNetworkBatchSync('postgres', input, columns);
@@ -4035,8 +4039,8 @@ else {
         if ((payload.command === 'connections.save' || payload.command === 'connections.test') && (input as ConnectionProfile).dialect === 'sqlite' || payload.command === 'files.choose' && (input as { purpose?: string }).purpose === 'sqlite-database' || payload.command === 'files.createSqlite') columns = columnsMain.capture(event);
         if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
-        if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') ||
-            payload.command === 'query.cancel' && postgresTransferOwners.has((input as { taskId: string }).taskId)) columns = columnsMain.capture(event);
+        if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') ||
+            payload.command === 'query.cancel' && postgresPairOwners.has((input as { taskId: string }).taskId)) columns = columnsMain.capture(event);
         if (payload.command === 'app.menuState' || payload.command.startsWith('postgres.backup.') || payload.command.startsWith('mysql.backup.') ||
             payload.command === 'query.cancel' && (postgresImportChecks.has((input as { taskId: string }).taskId) || ['postgres.table.import', 'postgres.compareData', 'mysql.compareData', 'postgres.compareData.batchPreview', 'mysql.compareData.batchPreview'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') ||
               ['postgres.table.export', 'postgres.sqlFile.execute', 'postgres.backup.database', 'mysql.sqlFile.execute', 'mysql.backup.database'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') && sqlFileTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);

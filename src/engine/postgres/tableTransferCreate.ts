@@ -6,6 +6,7 @@ import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
+import { readPostgresStructureDefinitions } from './structureDefinitions';
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
 
@@ -13,7 +14,7 @@ const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
 const byName = (a: { name: string }, b: { name: string }) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 
-function containsSequenceCall(expression: string) {
+export function containsPostgresSequenceCall(expression: string) {
   const tokens = scanPostgresEditorTokens(expression, 16384, true);
   if (!tokens) throw Error('默认表达式超过新建传输的解析预算');
   return tokens.some((token, index) => (token.kind === 'word' || token.kind === 'identifier') &&
@@ -61,54 +62,11 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
       output.constraints.some(item => item.inherited || (item.kind === 'n' && (!item.validated || item.definition.endsWith('NO INHERIT')))))
     throw Error('新建传输遇到策略、用户触发器、未就绪索引或特殊非空约束');
 
-  const definitions = await connection.query(`
-    SELECT 'i', i.relname, pg_catalog.format('CREATE %sINDEX %I ON %I.%I ',
-      CASE WHEN x.indisunique THEN 'UNIQUE ' ELSE '' END, i.relname, n.nspname, t.relname),
-      pg_catalog.obj_description(i.oid, 'pg_class'), NULL::text, NULL::text
-    FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
-    JOIN pg_catalog.pg_class t ON t.oid = x.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-    WHERE x.indrelid = $1::oid
-    UNION ALL
-    SELECT 'c', c.conname, CASE WHEN c.contype = 'f' AND c.confrelid = $1::oid THEN
-      'FOREIGN KEY (' || (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY k.pos)
-        FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
-        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) ||
-        ') REFERENCES ' END,
-      pg_catalog.obj_description(c.oid, 'pg_constraint'), pg_catalog.format('%I.%I', n.nspname, t.relname),
-      CASE WHEN c.contype = 'f' THEN pg_catalog.jsonb_build_array(c.conpfeqop::text, c.conppeqop::text, c.conffeqop::text,
-        (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(pg_catalog.format_type(a.atttypid, a.atttypmod),
-          cns.nspname, cl.collname) ORDER BY k.pos)
-          FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY AS k(num, pos)
-          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.num
-          LEFT JOIN pg_catalog.pg_collation cl ON cl.oid = a.attcollation
-          LEFT JOIN pg_catalog.pg_namespace cns ON cns.oid = cl.collnamespace))::text END
-    FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
-    JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-    WHERE c.conrelid = $1::oid
-  `, [oid], { rows: 4001, bytes: 4 * 1024 * 1024 });
-  if (definitions.truncated) throw Error('新建传输的索引和约束目录超过预算');
-  const catalogue = new Map(definitions.rows.map(row => [String(row.c0) + String(row.c1), {
-    prefix: row.c2, comment: row.c3, relation: row.c4, foreignTypes: row.c5,
-  }]));
-  const indexes = output.indexes.map(index => {
-    const detail = catalogue.get('i' + index.name);
-    if (typeof detail?.prefix !== 'string' || !index.definition.startsWith(detail.prefix)) throw Error('无法完整重建索引 ' + index.name);
-    return { name: index.name, unique: index.unique, constraint: index.constraint, definition: index.definition.slice(detail.prefix.length),
-      comment: detail.comment };
-  });
-  const constraints = output.constraints.filter(item => item.kind !== 'n').map(item => {
-    const detail = catalogue.get('c' + item.name);
-    if (!detail) throw Error('无法完整重建约束 ' + item.name);
-    const prefix = typeof detail.prefix === 'string' && typeof detail.relation === 'string' ? detail.prefix + detail.relation : undefined;
-    if (prefix && !item.definition.startsWith(prefix + '(')) throw Error('无法重建自引用外键 ' + item.name);
-    return { name: item.name, kind: item.kind, definition: item.definition, validated: item.validated, comment: detail.comment,
-      foreignTypes: detail.foreignTypes,
-      self: prefix ? { prefix: String(detail.prefix), tail: item.definition.slice(prefix.length) } : undefined };
-  });
+  const { indexes, constraints } = await readPostgresStructureDefinitions(connection, oid, output);
   const columns = output.columns.map(column => {
     const sequence = sequences.get(column.name);
     if (sequence && (sequence.identity ? !column.identity || sequence.type !== column.type : column.defaultExpression !== sequence.defaultExpression) ||
-        !sequence && (column.identity || (column.defaultExpression && containsSequenceCall(column.defaultExpression))))
+        !sequence && (column.identity || (column.defaultExpression && containsPostgresSequenceCall(column.defaultExpression))))
       throw Error('无法重建字段的独立序列 ' + column.name);
     const { position: _position, ...shape } = column;
     return { ...shape, defaultExpression: sequence && !sequence.identity ? null : column.defaultExpression };
@@ -116,7 +74,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
   return { output, schemaOid, columns, sequences, indexes, constraints };
 }
 
-async function databaseCollation(connection: PostgresConnection) {
+export async function readPostgresDatabaseCollation(connection: PostgresConnection) {
   const result = await connection.query(`
     SELECT pg_catalog.jsonb_build_array(d.datcollate, d.datctype, ctx->>'datlocprovider',
       COALESCE(ctx->>'datlocale', ctx->>'daticulocale'), ctx->>'daticurules', ctx->>'datcollversion')::text
@@ -145,8 +103,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   const left = await readPortableStructure(source, sourceTable, sourceOid);
   check();
   const name = postgresRelationName(targetTable);
-  const sourceCollation = left.columns.some(column => column.collation === 'pg_catalog."default"') ? await databaseCollation(source) : undefined;
-  if (sourceCollation && sourceCollation !== await databaseCollation(target)) throw Error('两端数据库的默认排序规则不一致');
+  const sourceCollation = left.columns.some(column => column.collation === 'pg_catalog."default"') ? await readPostgresDatabaseCollation(source) : undefined;
+  if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('两端数据库的默认排序规则不一致');
   if (withData && [...left.sequences.values()].some(sequence => sequence.cycle)) throw Error('循环序列仅支持新建结构');
 
   const copySequences = new Map([...left.sequences].map(([column, sequence]) => {
@@ -234,6 +192,6 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
       if (!bound || bound.reference !== parent.oid || !parent.indexes.includes(bound.index))
         throw Error('目标外键父表身份或唯一键已变化，整批未提交');
     }
-    if (sourceCollation && sourceCollation !== await databaseCollation(target)) throw Error('目标默认排序规则已变化');
+    if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('目标默认排序规则已变化');
   } };
 }

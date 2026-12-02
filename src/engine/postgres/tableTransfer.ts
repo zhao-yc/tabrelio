@@ -55,7 +55,7 @@ async function relation(connection: PostgresConnection, table: string, writes: T
 }
 
 /** 两个保存连接可能指向同一实例。只有同名数据库和同名表需要核对原读取会话。 */
-async function rejectSelfTransfer(source: PostgresConnection, target: PostgresConnection) {
+export async function assertDistinctPostgresRelations(source: PostgresConnection, target: PostgresConnection) {
   const marker = 'tabrelio-transfer-' + randomUUID();
   const marked = await source.query("SELECT pg_catalog.pg_backend_pid()::text, pg_catalog.set_config('application_name', $1, true)", [marker], budget());
   const pid = marked.rows[0]?.c0;
@@ -152,7 +152,7 @@ export async function preparePostgresTransfer(source: PostgresConnection, target
     ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check) : undefined;
   if (!creation) {
     const right = await relation(target, input.target.table, writes);
-    if (source.database === target.database && left.sql === right.sql) await rejectSelfTransfer(source, target);
+    if (source.database === target.database && left.sql === right.sql) await assertDistinctPostgresRelations(source, target);
     destination = writing ? await relation(target, input.target.table, writes,
       writes.update || writes.delete ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
   }

@@ -1,0 +1,53 @@
+import { z } from 'zod';
+import { postgresTableTargetSchema } from './postgresTable';
+
+const endpoint = postgresTableTargetSchema.omit({ tabId: true });
+const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid() });
+const distinct = ({ source, target }: z.infer<typeof pair>) => source.connectionId !== target.connectionId ||
+  source.database !== target.database || source.table !== target.table;
+const distinctMessage = '请选择不同的 PostgreSQL 结构比较目标';
+const selection = {
+  comparison: z.string().regex(/^[a-f0-9]{64}$/),
+  selected: z.array(z.string().min(1).max(1200)).min(1).max(128).refine(items => new Set(items).size === items.length),
+};
+export const postgresStructureCompareSchema = pair.strict().refine(distinct, distinctMessage);
+export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict().refine(distinct, distinctMessage);
+export const postgresStructureSyncApplySchema = pair.extend({ ...selection, token: z.uuid(), confirmation: z.string().min(1).max(1024) })
+  .strict().refine(distinct, distinctMessage);
+export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
+export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructureSyncPreviewSchema>;
+export type PostgresStructureSyncApplyInput = z.infer<typeof postgresStructureSyncApplySchema>;
+export type PostgresStructureDifferenceCategory = 'column' | 'default' | 'nullability' | 'column-comment' | 'column-order' |
+  'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy';
+export interface PostgresStructureDifference {
+  id: string;
+  category: PostgresStructureDifferenceCategory;
+  name: string;
+  source?: string;
+  target?: string;
+  blocked?: string;
+}
+export interface PostgresStructureComparison {
+  stamp: string;
+  differences: PostgresStructureDifference[];
+}
+export interface PostgresStructureSyncPreview {
+  token: string;
+  confirmation: string;
+  statements: string[];
+}
+
+export const postgresStructureCompareZh = {
+  title: 'PostgreSQL 结构比较与同步', source: '来源', target: '目标',
+  direction: '同步方向为来源到目标。按名称比较字段、约束和索引。',
+  run: '比较结构', preview: '预览所选同步', apply: '确认同步结构', cancel: '取消', close: '关闭',
+  comparing: '正在核对 PostgreSQL 结构', applying: '正在同步 PostgreSQL 结构',
+  confirmation: '输入准确的目标名', statements: '同步 SQL',
+  select: '选择', category: '类别', name: '名称', operation: '同步范围', review: '查看定义', blocked: '仅供核对',
+  missing: '无', noDiff: '两侧表结构没有差异', selected: (n: number) => `已选 ${n} 项`,
+  stale: '两侧结构已变化，请重新比较',
+  categories: {
+    column: '字段定义', default: '默认值', nullability: '可空性', 'column-comment': '字段备注', 'column-order': '字段顺序',
+    constraint: '约束', index: '索引', 'table-comment': '表备注', 'table-options': '表选项', trigger: '触发器', policy: '行级策略',
+  } satisfies Record<PostgresStructureDifferenceCategory, string>,
+} as const;

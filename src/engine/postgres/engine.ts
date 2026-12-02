@@ -77,6 +77,9 @@ import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgre
 import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, readPostgresCompareTable, type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
 import { applyPostgresTransfer, preparePostgresTransfer, stagePostgresTransfer } from './tableTransfer';
 import { postgresTableTransferApplySchema, postgresTableTransferLimits, postgresTableTransferPreviewSchema, type PostgresTableTransferPreview } from '../../shared/postgresTableTransfer';
+import { applyPostgresStructureSync, finishPostgresStructurePair, preparePostgresStructureSync, readPostgresStructurePair } from './structureCompare';
+import { postgresStructureCompareSchema, postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema, postgresStructureCompareZh,
+  type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { postgresDataCompareLimits, postgresDataCompareSchema, postgresDataCompareZh,
   postgresDataSyncApplySchema, postgresDataSyncLimits, postgresDataSyncPreviewSchema, postgresDataSyncZh,
   type PostgresDataCompareEndpoint, type PostgresDataSyncPreview } from '../../shared/postgresDataCompare';
@@ -211,6 +214,9 @@ export class PostgresEngine {
     token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; rows: number; confirmation: string;
     counts?: NonNullable<PostgresTableTransferPreview['merge']>['counts'];
     sourceVersion?: string; replacementStamp?: string;
+  }>();
+  private readonly structureSyncPreviews = new Map<string, {
+    token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; confirmation: string;
   }>();
   private readonly completedTasks = new Set<string>();
   private readonly leases = new Set<Lease>();
@@ -603,32 +609,28 @@ export class PostgresEngine {
     }
   }
 
-  /** 两条独占连接共担超时。预览只允许原文档凭一次性令牌提交到同一目标。 */
-  private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
-    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping,
-      sourceFilter: raw.sourceFilter, replacement: raw.replacement };
-    const draft = writing ? postgresTableTransferApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
-      : postgresTableTransferPreviewSchema.parse(request);
+  private postgresPairProfiles(raw: Input, draft: PostgresStructureCompareInput, label: string) {
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== draft.source.connectionId || right.id !== draft.target.connectionId ||
-        typeof raw.owner !== 'string' || !Number.isSafeInteger(raw.connectionRevision)) throw Error('传输需要两条可信的 PostgreSQL 连接');
+        typeof raw.owner !== 'string' || !Number.isSafeInteger(raw.connectionRevision)) throw Error(label + '需要两条可信的 PostgreSQL 连接');
     if (this.stopping || this.closing.has(left.id) || this.closing.has(right.id) || this.ownsTask(draft.taskId) || this.transfers.size >= 32)
-      throw Error('PostgreSQL 数据传输任务繁忙或编号重复');
-    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping, draft.sourceFilter, draft.replacement]);
-    const previous = this.tableTransferPreviews.get(raw.owner);
-    if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
-        previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
-      return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 数据传输预览已失效，请重新预览' };
-    this.tableTransferPreviews.delete(raw.owner);
+      throw Error(label + '任务繁忙或编号重复');
+    return [left, right] as const;
+  }
+
+  /** 两条独占连接共担超时，取消只作用于原任务。提交回执优先于连接收尾。 */
+  private async withPostgresPair<T>(draft: PostgresStructureCompareInput, [left, right]: readonly [PostgresConnectionProfile, PostgresConnectionProfile],
+    label: string, writing: boolean,
+    run: (source: PostgresConnection, target: PostgresConnection, check: () => void, committing: () => void,
+      remember: (value: import('../../shared/postgresTable').PostgresTableOutcome) => import('../../shared/postgresTable').PostgresTableOutcome) => Promise<T>) {
     const connections = new Set<PostgresConnection>();
     const task: TransferTask = { connectionId: left.id, otherConnectionId: right.id, cancelled: false, publishing: false,
       processAbort: () => connections.forEach(connection => connection.abort()) };
     this.transfers.set(draft.taskId, task);
     let timedOut = false, result: import('../../shared/postgresTable').PostgresTableOutcome | undefined;
-    const check = () => {
-      if (task.cancelled) throw Error(timedOut ? 'PostgreSQL 数据传输超时' : 'PostgreSQL 数据传输已取消');
-    };
-    const open = <T>(profile: PostgresConnectionProfile, database: string, action: (managed: PostgresConnection) => Promise<T>) =>
+    const cancelMessage = () => label + (timedOut ? '超时' : '已取消');
+    const check = () => { if (task.cancelled) throw Error(cancelMessage()); };
+    const open = <R>(profile: PostgresConnectionProfile, database: string, action: (managed: PostgresConnection) => Promise<R>) =>
       this.use(profile, database, action, false, false, writing, managed => connections.add(managed));
     const timer = setTimeout(() => { timedOut = true; this.cancelTransfer(task); }, postgresTableTransferLimits.timeoutMs);
     timer.unref();
@@ -636,33 +638,15 @@ export class PostgresEngine {
       check();
       return open(right, draft.target.database, async target => {
         check();
-        const plan = await preparePostgresTransfer(source, target, draft, check, writing);
-        if (!writing) {
-          const counts = plan.merge ? await stagePostgresTransfer(source, target, plan, check) : undefined;
-          if (this.tableTransferPreviews.size >= 32 && !this.tableTransferPreviews.has(raw.owner)) throw Error('PostgreSQL 数据传输预览过多，请稍后重试');
-          const token = randomUUID(), owner = raw.owner;
-          this.tableTransferPreviews.set(owner, { token, ids: [left.id, right.id], revision: raw.connectionRevision, pair,
-            expires: Date.now() + postgresTableTransferLimits.lifetimeMs, stamp: plan.stamp, rows: plan.rows, confirmation: plan.confirmation, counts,
-            sourceVersion: plan.sourceVersion, replacementStamp: plan.replacement?.stamp });
-          setTimeout(() => { if (this.tableTransferPreviews.get(owner)?.token === token) this.tableTransferPreviews.delete(owner); },
-            postgresTableTransferLimits.lifetimeMs).unref();
-          return { token, rows: plan.rows, columns: plan.columns, confirmation: plan.confirmation, sql: plan.sql,
-            ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
-            ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}) };
-        }
-        if (plan.stamp !== previous!.stamp || plan.rows !== previous!.rows) throw Error('来源行数或表结构已变化，请重新预览');
-        if (plan.sourceVersion !== previous!.sourceVersion) throw Error('来源记录已变化，请重新预览');
-        if (plan.replacement?.stamp !== previous!.replacementStamp) throw Error('待替换的目标记录已变化，请重新预览');
-        result = await applyPostgresTransfer(source, target, plan, previous!.counts, check, () => { task.publishing = true; });
-        return result;
+        return run(source, target, check, () => { task.publishing = true; }, value => { result = value; return value; });
       });
     });
     task.done = done;
     try { return await done; }
     catch (reason) {
       if (result) return { ...result, message: result.message + '，连接收尾尚需核对' };
-      if (writing && !task.publishing) return { outcome: 'notSent', affected: 0, message: task.cancelled
-        ? (timedOut ? 'PostgreSQL 数据传输超时，目标事务未提交' : 'PostgreSQL 数据传输已取消，目标事务未提交')
+      if (writing && !task.publishing) return { outcome: 'notSent' as const, affected: 0, message: task.cancelled
+        ? cancelMessage() + '，目标事务未提交'
         : '目标事务未提交。' + (reason instanceof Error ? reason.message : String(reason)) };
       check();
       throw reason;
@@ -671,6 +655,83 @@ export class PostgresEngine {
       this.transfers.delete(draft.taskId);
       this.rememberCompleted(draft.taskId);
     }
+  }
+
+  /** 传输的预览只允许原文档凭一次性令牌提交到同一目标。 */
+  private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping,
+      sourceFilter: raw.sourceFilter, replacement: raw.replacement };
+    const draft = writing ? postgresTableTransferApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
+      : postgresTableTransferPreviewSchema.parse(request);
+    const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 数据传输');
+    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping, draft.sourceFilter, draft.replacement]);
+    const previous = this.tableTransferPreviews.get(raw.owner);
+    if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
+        previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
+      return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 数据传输预览已失效，请重新预览' };
+    this.tableTransferPreviews.delete(raw.owner);
+    const [left, right] = profiles;
+    return this.withPostgresPair(draft, profiles, 'PostgreSQL 数据传输', writing, async (source, target, check, committing, remember) => {
+      const plan = await preparePostgresTransfer(source, target, draft, check, writing);
+      if (!writing) {
+        const counts = plan.merge ? await stagePostgresTransfer(source, target, plan, check) : undefined;
+        if (this.tableTransferPreviews.size >= 32 && !this.tableTransferPreviews.has(raw.owner)) throw Error('PostgreSQL 数据传输预览过多，请稍后重试');
+        const token = randomUUID(), owner = raw.owner;
+        this.tableTransferPreviews.set(owner, { token, ids: [left.id, right.id], revision: raw.connectionRevision, pair,
+          expires: Date.now() + postgresTableTransferLimits.lifetimeMs, stamp: plan.stamp, rows: plan.rows, confirmation: plan.confirmation, counts,
+          sourceVersion: plan.sourceVersion, replacementStamp: plan.replacement?.stamp });
+        setTimeout(() => { if (this.tableTransferPreviews.get(owner)?.token === token) this.tableTransferPreviews.delete(owner); },
+          postgresTableTransferLimits.lifetimeMs).unref();
+        return { token, rows: plan.rows, columns: plan.columns, confirmation: plan.confirmation, sql: plan.sql,
+          ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
+          ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}) };
+      }
+      if (plan.stamp !== previous!.stamp || plan.rows !== previous!.rows) throw Error('来源行数或表结构已变化，请重新预览');
+      if (plan.sourceVersion !== previous!.sourceVersion) throw Error('来源记录已变化，请重新预览');
+      if (plan.replacement?.stamp !== previous!.replacementStamp) throw Error('待替换的目标记录已变化，请重新预览');
+      return remember(await applyPostgresTransfer(source, target, plan, previous!.counts, check, committing));
+    });
+  }
+
+  /** 所选差异及两端目录摘要共同绑定一次性同步预览。 */
+  private async compareStructure(raw: Input, operation: 'read' | 'preview' | 'apply'):
+    Promise<PostgresStructureComparison | PostgresStructureSyncPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId };
+    const selected = { ...request, comparison: raw.comparison, selected: raw.selected };
+    const writing = operation === 'apply';
+    const sync = writing ? postgresStructureSyncApplySchema.parse({ ...selected, token: raw.token, confirmation: raw.confirmation })
+      : operation === 'preview' ? postgresStructureSyncPreviewSchema.parse(selected) : undefined;
+    const draft = sync ?? postgresStructureCompareSchema.parse(request);
+    const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 结构同步');
+    const pair = JSON.stringify([draft.source, draft.target, sync?.comparison, sync?.selected]);
+    const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
+    if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
+        previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
+      return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 结构同步预览已失效，请重新预览' };
+    this.structureSyncPreviews.delete(owner);
+    return this.withPostgresPair(draft, profiles, 'PostgreSQL 结构同步', writing, async (source, target, check, committing, remember) => {
+      const snapshots = await readPostgresStructurePair(source, target, draft, writing, check);
+      if (!sync) {
+        await finishPostgresStructurePair(source, target);
+        check();
+        return snapshots.report;
+      }
+      if (snapshots.report.stamp !== sync.comparison) throw Error(postgresStructureCompareZh.stale);
+      const plan = await preparePostgresStructureSync(target, snapshots, sync.selected, check);
+      if (writing) {
+        if (previous!.stamp !== plan.stamp) throw Error(postgresStructureCompareZh.stale);
+        return remember(await applyPostgresStructureSync(source, target, plan, sync.selected.length, check, committing));
+      }
+      await finishPostgresStructurePair(source, target);
+      check();
+      if (this.structureSyncPreviews.size >= 32 && !this.structureSyncPreviews.has(owner)) throw Error('PostgreSQL 结构同步预览过多，请稍后重试');
+      const token = randomUUID(), confirmation = draft.target.database + '.' + snapshots.right.sql;
+      this.structureSyncPreviews.set(owner, { token, ids: profiles.map(profile => profile.id), revision: raw.connectionRevision,
+        expires: Date.now() + postgresTableTransferLimits.lifetimeMs, pair, stamp: plan.stamp, confirmation });
+      setTimeout(() => { if (this.structureSyncPreviews.get(owner)?.token === token) this.structureSyncPreviews.delete(owner); },
+        postgresTableTransferLimits.lifetimeMs).unref();
+      return { token, confirmation, statements: plan.statements };
+    });
   }
 
   /** 原文档的一次比较任务共享超时预算。取消只作用于本轮独占连接。 */
@@ -947,7 +1008,9 @@ export class PostgresEngine {
     this.closing.add(id);
     this.structureSearches.releaseConnection(id);
     this.invalidateSync(id);
-    for (const [owner, preview] of this.tableTransferPreviews) if (preview.ids.includes(id)) this.tableTransferPreviews.delete(owner);
+    for (const previews of [this.tableTransferPreviews, this.structureSyncPreviews]) {
+      for (const [owner, preview] of previews) if (preview.ids.includes(id)) previews.delete(owner);
+    }
     try {
       const transfers = [...this.transfers.values()].filter(task => (task.connectionId === id || task.otherConnectionId === id));
       for (const task of transfers) this.cancelTransfer(task);
@@ -1773,6 +1836,9 @@ export class PostgresEngine {
       }
       case 'postgres.tableTransfer.preview':
       case 'postgres.tableTransfer.apply': return this.transferTable(input, command.endsWith('.apply'));
+      case 'postgres.structureCompare.read': return this.compareStructure(input, 'read');
+      case 'postgres.structureCompare.preview': return this.compareStructure(input, 'preview');
+      case 'postgres.structureCompare.apply': return this.compareStructure(input, 'apply');
       case 'postgres.workbookExport': {
         const profile = input.profile as PostgresConnectionProfile | undefined;
         if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId || !Number.isSafeInteger(input.connectionRevision))

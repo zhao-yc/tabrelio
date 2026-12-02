@@ -1,0 +1,361 @@
+import { createHash } from 'node:crypto';
+import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
+import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
+import type { PostgresTableOutcome } from '../../shared/postgresTable';
+import type { PostgresStructureCompareInput, PostgresStructureComparison, PostgresStructureDifference,
+  PostgresStructureDifferenceCategory } from '../../shared/postgresStructureCompare';
+import type { PostgresConnection } from './connection';
+import { startPostgresDdl } from './createTable';
+import { readPostgresForeignTarget } from './foreignKeyEdit';
+import { readPostgresStructureFacts } from './relationStructure';
+import { readPostgresStructureDefinitions } from './structureDefinitions';
+import { assertDistinctPostgresRelations } from './tableTransfer';
+import { containsPostgresSequenceCall, readPostgresDatabaseCollation } from './tableTransferCreate';
+
+const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
+const small = () => ({ rows: 2, bytes: 8192 });
+const id = (category: PostgresStructureDifferenceCategory, name: string) => JSON.stringify([category, name]);
+const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
+const tableName = (table: string) => {
+  const { schema, name } = postgresRelationName(table);
+  return qualified(schema, name);
+};
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const browseOnly = '此差异可查看定义';
+const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
+const columnCategories = new Set(['default', 'nullability', 'column-comment']);
+
+type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
+type Column = Facts['output']['columns'][number];
+type Definitions = Awaited<ReturnType<typeof readPostgresStructureDefinitions>>;
+type Entry = { category: PostgresStructureDifferenceCategory; name: string; value: string; signature: string };
+
+const constraintDefinition = (constraint: Definitions['constraints'][number]) =>
+  constraint.self ? constraint.self.prefix + '当前表' + constraint.self.tail : constraint.definition;
+
+function addEntry(items: Map<string, Entry>, category: PostgresStructureDifferenceCategory, name: string, value: string, shape: unknown = value) {
+  items.set(id(category, name), { category, name, value, signature: JSON.stringify(shape) });
+}
+
+function declaration(column: Column) {
+  return column.type + (column.collation ? ' COLLATE ' + column.collation : '') +
+    (column.identity ? ` GENERATED ${column.identity === 'a' ? 'ALWAYS' : 'BY DEFAULT'} AS IDENTITY` : '') +
+    (column.generation ? ` GENERATED ALWAYS AS (${column.generationExpression}) ${column.generation === 's' ? 'STORED' : 'VIRTUAL'}` : '');
+}
+
+/** 依赖校验按单个字段、约束或索引处理，表中其它对象的依赖不影响本次所选差异。 */
+async function readDependencies(connection: PostgresConnection, oid: string) {
+  const result = await connection.query(`
+    WITH objects(kind, name, classid, objid, objsubid, parent, parent_index) AS (
+      SELECT 'column', a.attname, 'pg_catalog.pg_class'::regclass::oid, a.attrelid, a.attnum::int, 0::oid, 0::oid
+      FROM pg_catalog.pg_attribute a WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped
+      UNION ALL SELECT 'column', a.attname, 'pg_catalog.pg_attrdef'::regclass::oid, d.oid, 0, 0, 0
+      FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum WHERE d.adrelid=$1::oid
+      UNION ALL SELECT 'constraint', conname, 'pg_catalog.pg_constraint'::regclass::oid, oid, 0, confrelid, conindid
+      FROM pg_catalog.pg_constraint WHERE conrelid=$1::oid
+      UNION ALL SELECT 'index', c.relname, 'pg_catalog.pg_class'::regclass::oid, c.oid, 0, 0, 0
+      FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class c ON c.oid=x.indexrelid WHERE x.indrelid=$1::oid
+    )
+    SELECT o.kind, o.name, pg_catalog.bool_and(NOT EXISTS (
+      SELECT FROM pg_catalog.pg_depend d WHERE d.classid=o.classid AND d.objid=o.objid AND d.objsubid=o.objsubid
+        AND d.refobjid>=16384
+        AND NOT (d.refclassid='pg_catalog.pg_class'::regclass AND (
+          (d.refobjid=$1::oid AND (d.refobjsubid>0 OR d.deptype IN ('a','i'))) OR d.refobjid IN (o.parent,o.parent_index)))
+        AND NOT EXISTS (SELECT FROM objects local WHERE local.classid=d.refclassid AND local.objid=d.refobjid
+          AND local.objsubid=d.refobjsubid AND local.objid<>$1::oid)
+    ))
+    FROM objects o GROUP BY o.kind,o.name
+  `, [oid], budget());
+  if (result.truncated) throw Error('PostgreSQL 结构依赖目录超过预算');
+  return new Set(result.rows.flatMap(row => row.c2 === 't' ? [JSON.stringify([row.c0, row.c1])] : []));
+}
+
+function policyShape(policy: NonNullable<Facts['output']['policies']>[number]) {
+  const { oid: _oid, roles, rebuildBlocked: _blocked, ...shape } = policy;
+  return { ...shape, roles: roles.map(role => role.name).sort() };
+}
+
+/** 用服务器目录比较真实定义。全表字段顺序同时用于提交前的目标回读。 */
+async function readSnapshot(connection: PostgresConnection, table: string) {
+  const facts = await readPostgresStructureFacts(connection, table);
+  const output = facts.output;
+  if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
+  const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output);
+  const dependencies = await readDependencies(connection, facts.oid);
+  const databaseCollation = await readPostgresDatabaseCollation(connection);
+  const info = await connection.query(`SELECT c.xmin::text, pg_catalog.format('%I.%I', n.nspname, c.relname),
+    pg_catalog.jsonb_build_array(c.relpersistence, c.relreplident, c.reloptions, am.amname, sp.spcname)::text
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam LEFT JOIN pg_catalog.pg_tablespace sp ON sp.oid=c.reltablespace
+    WHERE c.oid=$1::oid`, [facts.oid], small());
+  const state = info.rows[0];
+  if (info.truncated || typeof state?.c0 !== 'string' || typeof state.c1 !== 'string') throw Error('PostgreSQL 表身份未完整返回');
+
+  const entries = new Map<string, Entry>();
+  const columns = new Map(output.columns.map(column => [column.name, column]));
+  const indexes = new Map(definitions.indexes.map(index => [index.name, index]));
+  const constraints = new Map(definitions.constraints.map(constraint => [constraint.name, constraint]));
+  for (const column of columns.values()) {
+    addEntry(entries, 'column', column.name, declaration(column));
+    if (column.defaultExpression !== null) addEntry(entries, 'default', column.name, column.defaultExpression);
+    addEntry(entries, 'nullability', column.name, column.nullable ? '允许 NULL' : 'NOT NULL');
+    if (column.comment !== null) addEntry(entries, 'column-comment', column.name, column.comment);
+  }
+  for (const constraint of constraints.values()) {
+    const definition = constraintDefinition(constraint);
+    const backing = definitions.indexes.find(index => index.constraint === constraint.name);
+    const value = [definition, backing?.definition, constraint.comment, backing?.comment].filter(value => value !== null && value !== undefined).join('\n');
+    addEntry(entries, 'constraint', constraint.name, value, [definition, constraint.validated, constraint.foreignTypes,
+      constraint.comment, backing?.definition, backing?.comment]);
+  }
+  for (const index of output.indexes) {
+    const definition = indexes.get(index.name)!;
+    if (!definition.constraint) addEntry(entries, 'index', index.name, [definition.definition, definition.comment].filter(value => value !== null).join('\n'),
+      [definition.definition, index.unique, index.valid, index.ready, index.replicaIdentity, definition.comment]);
+  }
+  if (output.comment !== null) addEntry(entries, 'table-comment', '', output.comment);
+  const options = [output.kind, output.partitionKey, output.partitionBound, output.rowSecurity, output.forceRowSecurity, state.c2];
+  addEntry(entries, 'table-options', '', JSON.stringify(options));
+  for (const trigger of output.triggers?.filter(item => !item.internal) ?? []) {
+    const definition = trigger.definition.replace(' ON ' + state.c1 + ' ', ' ON 当前表 ');
+    addEntry(entries, 'trigger', trigger.name, definition, [definition, trigger.mode, trigger.comment]);
+  }
+  for (const policy of output.policies ?? []) {
+    const normalized = policyShape(policy);
+    addEntry(entries, 'policy', policy.name, JSON.stringify(normalized, null, 2));
+  }
+  const order = [...columns.keys()];
+  const stamp = digest([facts.oid, state.c0, output.editStamp, order, [...entries], [...dependencies].sort(), databaseCollation,
+    [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds]]);
+  return { facts, sql: tableName(table), entries, columns, indexes, constraints, dependencies, order, stamp, databaseCollation };
+}
+
+type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
+
+function capacityWidening(source: Column, target: Column) {
+  if (source.generation || target.generation || source.identity || target.identity || source.collation !== target.collation) return false;
+  const char = /^character varying(?:\((\d+)\))?$/;
+  const a = char.exec(source.type), b = char.exec(target.type);
+  if (a && b) return Number(a[1] ?? Infinity) > Number(b[1] ?? Infinity);
+  const numeric = /^numeric\((\d+),(-?\d+)\)$/;
+  const x = numeric.exec(source.type), y = numeric.exec(target.type);
+  return !!x && !!y && x[2] === y[2] && Number(x[1]) > Number(y[1]);
+}
+
+function blocked(entry: Entry, source: Snapshot, target: Snapshot) {
+  const { category, name } = entry;
+  if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
+  const left = source.columns.get(name), right = target.columns.get(name);
+  if (category === 'column') {
+    if (!left) return '删除字段及其依赖需单独核对';
+    if (right && !capacityWidening(left, right)) return '此字段类型、生成方式或排序规则变更需单独核对';
+    if (left.identity || (left.defaultExpression && containsPostgresSequenceCall(left.defaultExpression)))
+      return '源字段依赖独立序列';
+    if (!source.dependencies.has(id('column', name))) return dependencyError;
+  }
+  if (category === 'default' || category === 'nullability') {
+    if (!left || !right) return browseOnly;
+    if (left.identity || right.identity || left.generation || right.generation ||
+        [left.defaultExpression, right.defaultExpression].some(expression => !!expression && containsPostgresSequenceCall(expression)))
+      return '字段由生成表达式或序列管理';
+    if (category === 'default' && left.defaultExpression !== null && !source.dependencies.has(id('column', name))) return dependencyError;
+  }
+  if (category === 'column' || category === 'default') {
+    if (left?.collation === 'pg_catalog."default"' && source.databaseCollation !== target.databaseCollation) return '两端数据库默认排序规则不同';
+  }
+  if (category === 'constraint' || category === 'index') {
+    if (source.entries.has(id(category, name)) && !source.dependencies.has(id(category, name))) return dependencyError;
+    if (category === 'index') {
+      const indexes = [source, target].flatMap(snapshot => snapshot.facts.output.indexes.filter(index => index.name === name));
+      if (indexes.some(index => index.constraint || !index.valid || !index.ready || index.replicaIdentity))
+        return '索引属于约束、复制标识或尚未就绪';
+    }
+    if (category === 'constraint' && [source, target].some(snapshot => snapshot.facts.output.constraints.some(item => item.name === name && item.inherited)))
+      return '继承约束需从所属父表修改';
+    if (category === 'constraint') {
+      if (source.facts.output.indexes.some(index => index.constraint === name && !source.dependencies.has(id('index', index.name))))
+        return dependencyError;
+      if ([source, target].some(snapshot => snapshot.facts.output.indexes.some(index =>
+        index.constraint === name && (!index.valid || !index.ready || index.replicaIdentity)))) return '约束关联复制标识或尚未就绪的索引';
+    }
+  }
+  return ['column', 'default', 'nullability', 'column-comment', 'constraint', 'index', 'table-comment'].includes(category) ? undefined : browseOnly;
+}
+
+function comparison(source: Snapshot, target: Snapshot): PostgresStructureComparison {
+  const differences: PostgresStructureDifference[] = [];
+  for (const key of new Set([...source.entries.keys(), ...target.entries.keys()])) {
+    const left = source.entries.get(key), right = target.entries.get(key), entry = (left ?? right)!;
+    if (left?.signature === right?.signature) continue;
+    if (columnCategories.has(entry.category) && (!source.columns.has(entry.name) || !target.columns.has(entry.name))) continue;
+    const detail = (side: Snapshot, item?: Entry) => item && entry.category === 'column' && (!left || !right)
+      ? [item.value, ...[...columnCategories].flatMap(category => {
+        const property = side.entries.get(JSON.stringify([category, entry.name]));
+        return property ? [property.category === 'default' ? 'DEFAULT ' + property.value : property.value] : [];
+      })].join('\n') : item?.value;
+    differences.push({ id: key, category: entry.category, name: entry.name, source: detail(source, left), target: detail(target, right),
+      blocked: blocked(entry, source, target) });
+  }
+  const shared = (a: Snapshot, b: Snapshot) => a.order.filter(name => b.columns.has(name));
+  if (JSON.stringify(shared(source, target)) !== JSON.stringify(shared(target, source)))
+    differences.push({ id: id('column-order', ''), category: 'column-order', name: '',
+      source: source.order.join('、'), target: target.order.join('、'), blocked: '字段顺序需单独核对' });
+  return { stamp: digest([source.stamp, target.stamp]), differences };
+}
+
+/** 同步执行在目标锁内重读目录。来源保持独立读快照，两个连接别名不能同步同一物理表。 */
+export async function readPostgresStructurePair(source: PostgresConnection, target: PostgresConnection,
+  input: PostgresStructureCompareInput, writing: boolean, check: () => void) {
+  await startPostgresDdl(source, true);
+  await source.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', undefined, small());
+  await startPostgresDdl(target, !writing);
+  await target.query('SET TRANSACTION ISOLATION LEVEL ' + (writing ? 'READ COMMITTED' : 'REPEATABLE READ'), undefined, small());
+  for (const connection of [source, target]) await connection.query('SET LOCAL quote_all_identifiers = off', undefined, small());
+  if (writing) await source.query('LOCK TABLE ONLY ' + tableName(input.source.table) + ' IN ACCESS SHARE MODE', undefined, small());
+  if (source.database === target.database && tableName(input.source.table) === tableName(input.target.table))
+    await assertDistinctPostgresRelations(source, target);
+  check();
+  if (writing) {
+    await target.query('LOCK TABLE ONLY ' + tableName(input.target.table) + ' IN ACCESS EXCLUSIVE MODE', undefined, small());
+    await target.query("SET LOCAL statement_timeout = '120s'", undefined, small());
+  }
+  const left = await readSnapshot(source, input.source.table);
+  check();
+  const right = await readSnapshot(target, input.target.table);
+  check();
+  return { left, right, report: comparison(left, right) };
+}
+
+const comment = (object: string, value: string | null) => 'COMMENT ON ' + object + ' IS ' + (value === null ? 'NULL' : postgresDdlLiteral(value));
+
+/** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
+export async function preparePostgresStructureSync(target: PostgresConnection, pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
+  selected: readonly string[], check: () => void) {
+  const { left, right, report } = pair;
+  const diffs = new Map(report.differences.map(item => [item.id, item]));
+  const entries = selected.map(key => {
+    const diff = diffs.get(key);
+    if (!diff || diff.blocked) throw Error('所选差异不可同步 ' + (diff?.name ?? ''));
+    return diff;
+  });
+  const expected = new Map(right.entries), order = [...right.order];
+  const updates: { phase: number; sql: string }[] = [];
+  const add = (phase: number, sql: string) => updates.push({ phase, sql });
+  const desired = (key: string) => {
+    const value = left.entries.get(key);
+    if (value) expected.set(key, value);
+    else expected.delete(key);
+  };
+  const alter = 'ALTER TABLE ONLY ' + right.sql + ' ';
+  const rank = (entry: PostgresStructureDifference) => entry.category === 'column' ? 0 : entry.category === 'nullability' ? 1 : 2;
+  entries.sort((a, b) => rank(a) - rank(b) || (a.category === 'column' && b.category === 'column'
+    ? left.order.indexOf(a.name) - left.order.indexOf(b.name) : 0));
+  const foreignParents = new Map<string, { oid: string; indexes: string[]; stamp: string }>();
+  for (const { category, name, id: key } of entries) {
+    const identifier = name ? quote(name) : '';
+    const source = left.columns.get(name), destination = right.columns.get(name);
+    desired(key);
+    if (category === 'column' && source) {
+      if (!destination) {
+        add(2, alter + 'ADD COLUMN ' + identifier + ' ' + declaration(source) +
+          (source.defaultExpression === null ? '' : ' DEFAULT (' + source.defaultExpression + ')') + (source.nullable ? '' : ' NOT NULL'));
+        for (const category of columnCategories) desired(JSON.stringify([category, name]));
+        order.push(name);
+        if (source.comment !== null) add(7, comment('COLUMN ' + right.sql + '.' + identifier, source.comment));
+      } else add(2, alter + 'ALTER COLUMN ' + identifier + ' TYPE ' + source.type + (source.collation ? ' COLLATE ' + source.collation : ''));
+    } else if (category === 'default' && source && destination) {
+      if (source.type !== destination.type && !selected.includes(id('column', name))) throw Error('同步默认值前请同步兼容的字段定义 ' + name);
+      add(3, alter + 'ALTER COLUMN ' + identifier + (source.defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + source.defaultExpression + ')'));
+    } else if (category === 'nullability' && source) {
+      add(3, alter + 'ALTER COLUMN ' + identifier + (source.nullable ? ' DROP NOT NULL' : ' SET NOT NULL'));
+    } else if (category === 'column-comment' && source) {
+      add(7, comment('COLUMN ' + right.sql + '.' + identifier, source.comment));
+    } else if (category === 'table-comment') {
+      add(7, comment('TABLE ' + right.sql, left.facts.output.comment));
+    } else if (category === 'constraint') {
+      const before = right.constraints.get(name), after = left.constraints.get(name);
+      const backing = [...left.indexes.values()].find(index => index.constraint === name);
+      const oldBacking = [...right.indexes.values()].find(index => index.constraint === name);
+      if (before && after && constraintDefinition(before) === constraintDefinition(after) && before.validated === after.validated &&
+          before.foreignTypes === after.foreignTypes && backing?.definition === oldBacking?.definition) {
+        if (before.comment !== after.comment) add(7, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
+        if (backing && backing.comment !== oldBacking?.comment)
+          add(7, comment('INDEX ' + qualified(right.facts.output.schema, backing.name), backing.comment));
+        continue;
+      }
+      if (before) add(before.kind === 'f' ? 0 : 1, alter + 'DROP CONSTRAINT ' + identifier + ' RESTRICT');
+      if (!after) continue;
+      const details = left.facts.output.constraints.find(item => item.name === name)!;
+      if (after.kind === 'p' && details.keyColumns?.some(column => expected.get(id('nullability', column))?.value !== 'NOT NULL'))
+        throw Error('请一并选择主键所用字段及非空设置 ' + name);
+      if (details.foreign && !after.self) {
+        const { schema, table, pairs } = details.foreign;
+        const parent = await readPostgresForeignTarget(target, { schema, name: table });
+        const fields = new Set(pairs.map(pair => pair.remote));
+        const supporting = parent?.keys.filter(key => key.columns.length === fields.size && key.columns.every(column => fields.has(column.name)));
+        if (!parent || parent.keys.length > 128 || !supporting?.length) throw Error('目标库缺少可引用的外键父表或唯一键 ' + qualified(schema, table));
+        foreignParents.set(name, { oid: parent.oid, indexes: supporting.map(index => index.oid), stamp: parent.stamp });
+        check();
+      }
+      add(after.kind === 'f' ? 6 : 4, alter + 'ADD CONSTRAINT ' + identifier + ' ' +
+        (after.self ? after.self.prefix + right.sql + after.self.tail : after.definition));
+      if (typeof after.comment === 'string') add(7, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
+      if (typeof backing?.comment === 'string') add(7, comment('INDEX ' + qualified(right.facts.output.schema, backing.name), backing.comment));
+    } else if (category === 'index') {
+      const before = right.indexes.get(name), after = left.indexes.get(name);
+      const schemaIndex = qualified(right.facts.output.schema, name);
+      if (before && after && before.unique === after.unique && before.definition === after.definition) {
+        add(7, comment('INDEX ' + schemaIndex, after.comment));
+        continue;
+      }
+      if (before) add(1, 'DROP INDEX ' + schemaIndex + ' RESTRICT');
+      if (after) {
+        add(5, 'CREATE ' + (after.unique ? 'UNIQUE ' : '') + 'INDEX ' + identifier + ' ON ' + right.sql + ' ' + after.definition);
+        if (typeof after.comment === 'string') add(7, comment('INDEX ' + schemaIndex, after.comment));
+      }
+    }
+  }
+  const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
+  if (!statements.length) throw Error('没有可执行的结构变更');
+  return { statements, stamp: digest([report.stamp, statements, [...foreignParents]]),
+    async verify() {
+      const final = await readSnapshot(target, right.sql);
+      if (final.facts.oid !== right.facts.oid || JSON.stringify(final.order) !== JSON.stringify(order) ||
+          final.entries.size !== expected.size || [...expected].some(([key, value]) => final.entries.get(key)?.signature !== value.signature))
+        throw Error('目标实际结构与所选变更不一致，事务未提交');
+      for (const [name, parent] of foreignParents) {
+        const actual = final.facts.foreignIds.get(name);
+        if (actual?.reference !== parent.oid || !parent.indexes.includes(actual.index))
+          throw Error('目标外键父表身份已变化，事务未提交');
+      }
+    } };
+}
+
+export async function finishPostgresStructurePair(source: PostgresConnection, target: PostgresConnection) {
+  for (const connection of [source, target]) {
+    if ((await connection.query('COMMIT', undefined, small())).postgresCommand !== 'COMMIT')
+      throw Error('PostgreSQL 结构读取事务未完成');
+  }
+}
+
+export async function applyPostgresStructureSync(source: PostgresConnection, target: PostgresConnection,
+  plan: Awaited<ReturnType<typeof preparePostgresStructureSync>>, changed: number, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
+  for (const sql of plan.statements) {
+    if ((await target.query(sql, undefined, small(), undefined, 'extended')).postgresCommand !== sql.split(' ', 1)[0])
+      throw Error('目标结构修改回执不符');
+    check();
+  }
+  await plan.verify();
+  check();
+  if ((await source.query('COMMIT', undefined, small())).postgresCommand !== 'COMMIT') throw Error('来源结构读取未结束');
+  check();
+  committing();
+  try {
+    const reply = await target.query('COMMIT', undefined, small());
+    if (target.state().transactionKnown && !target.state().transactionOpen) {
+      if (reply.postgresCommand === 'COMMIT') return { outcome: 'committed', affected: changed, message: `已同步并核对 ${changed} 项结构差异` };
+      if (reply.postgresCommand === 'ROLLBACK') return { outcome: 'rolledBack', affected: 0, message: '目标事务已回滚' };
+    }
+  } catch { /* COMMIT 已发送，原连接中断时必须先核对实际目标。 */ }
+  return { outcome: 'unknown', affected: 0, message: '未取得完整提交回执，请先核对目标结构' };
+}

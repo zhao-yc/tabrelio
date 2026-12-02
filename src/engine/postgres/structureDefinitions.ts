@@ -1,0 +1,53 @@
+import type { PostgresStructureResult } from '../../shared/postgresStructure';
+import type { PostgresConnection } from './connection';
+
+/** 从目录定义去掉原表限定名，同时保留约束原文、索引后缀和自引用的重绑位置。 */
+export async function readPostgresStructureDefinitions(connection: PostgresConnection, oid: string, output: PostgresStructureResult) {
+  const definitions = await connection.query(`
+    SELECT 'i', i.relname, pg_catalog.format('CREATE %sINDEX %I ON %s%I.%I ',
+      CASE WHEN x.indisunique THEN 'UNIQUE ' ELSE '' END, i.relname,
+      CASE WHEN t.relkind='p' THEN 'ONLY ' ELSE '' END, n.nspname, t.relname),
+      pg_catalog.obj_description(i.oid, 'pg_class'), NULL::text, NULL::text
+    FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+    JOIN pg_catalog.pg_class t ON t.oid = x.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+    WHERE x.indrelid = $1::oid
+    UNION ALL
+    SELECT 'c', c.conname, CASE WHEN c.contype = 'f' AND c.confrelid = $1::oid THEN
+      'FOREIGN KEY (' || (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY k.pos)
+        FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) ||
+        ') REFERENCES ' END,
+      pg_catalog.obj_description(c.oid, 'pg_constraint'), pg_catalog.format('%I.%I', n.nspname, t.relname),
+      CASE WHEN c.contype = 'f' THEN pg_catalog.jsonb_build_array(c.conpfeqop::text, c.conppeqop::text, c.conffeqop::text,
+        (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(pg_catalog.format_type(a.atttypid, a.atttypmod),
+          cns.nspname, cl.collname) ORDER BY k.pos)
+          FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY AS k(num, pos)
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.num
+          LEFT JOIN pg_catalog.pg_collation cl ON cl.oid = a.attcollation
+          LEFT JOIN pg_catalog.pg_namespace cns ON cns.oid = cl.collnamespace))::text END
+    FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+    WHERE c.conrelid = $1::oid
+  `, [oid], { rows: 4001, bytes: 4 * 1024 * 1024 });
+  if (definitions.truncated || definitions.rows.some(row => row.c3 !== null && typeof row.c3 !== 'string'))
+    throw Error('PostgreSQL 索引和约束目录不完整或超过预算');
+  const catalogue = new Map(definitions.rows.map(row => [String(row.c0) + String(row.c1), {
+    prefix: row.c2, comment: typeof row.c3 === 'string' ? row.c3 : null, relation: row.c4, foreignTypes: row.c5,
+  }]));
+  const indexes = output.indexes.map(index => {
+    const detail = catalogue.get('i' + index.name);
+    if (typeof detail?.prefix !== 'string' || !index.definition.startsWith(detail.prefix)) throw Error('无法完整重建索引 ' + index.name);
+    return { name: index.name, unique: index.unique, constraint: index.constraint, definition: index.definition.slice(detail.prefix.length),
+      comment: detail.comment };
+  });
+  const constraints = output.constraints.filter(item => item.kind !== 'n').map(item => {
+    const detail = catalogue.get('c' + item.name);
+    if (!detail) throw Error('无法完整重建约束 ' + item.name);
+    const prefix = typeof detail.prefix === 'string' && typeof detail.relation === 'string' ? detail.prefix + detail.relation : undefined;
+    if (prefix && !item.definition.startsWith(prefix + '(')) throw Error('无法重建自引用外键 ' + item.name);
+    return { name: item.name, kind: item.kind, definition: item.definition, validated: item.validated, comment: detail.comment,
+      foreignTypes: detail.foreignTypes,
+      self: prefix ? { prefix: String(detail.prefix), tail: item.definition.slice(prefix.length) } : undefined };
+  });
+  return { indexes, constraints };
+}
