@@ -182,6 +182,103 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await expect(left.query(`INSERT INTO ${keyTarget} VALUES (2,'保留')`)).rejects.toThrow(/duplicate key/i);
     await compare.click();
     await expect(modal.getByText(text.noDiff, { exact: true })).toBeVisible();
+
+    const typeTable = '"public"."列类型"';
+    await left.query(`CREATE TABLE ${typeTable} (id int PRIMARY KEY,
+      title varchar(4) COLLATE "C" DEFAULT '尾 ', price numeric(6,2) DEFAULT 10.25,
+      units smallint, whole numeric(3,-2), fraction numeric(3,5), finite numeric(6,2), maximal bigint,
+      wide bigint DEFAULT -2000, scaled numeric(8,4) DEFAULT 2.75)`);
+    await right.query(`CREATE TABLE ${typeTable} (id int PRIMARY KEY,
+      title text COLLATE "C" DEFAULT '尾 ', price numeric(20,6) DEFAULT 1234567.123456,
+      units numeric, whole bigint, fraction numeric, finite numeric, maximal numeric(22,0), wide smallint DEFAULT -2000,
+      scaled numeric(6,2) DEFAULT 1.234567);
+      INSERT INTO ${typeTable} VALUES
+        (1,'北🚢方 ',12.340000,-32768,-99900,0.00999,'NaN',9223372036854775807,-32768,98.76),
+        (2,'',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`);
+    await choose(text.target, '同步目标', targetDatabase, typeTable);
+    await modal.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption('');
+    await choose(text.source, '比较来源', database, typeTable);
+    const conversions = ['title', 'price', 'units', 'whole', 'fraction', 'finite', 'maximal', 'wide', 'scaled'];
+    const selectConversions = async (includeDefault: boolean) => {
+      await compare.click();
+      for (const field of conversions) await modal.getByRole('checkbox', { name: '字段定义 ' + field, exact: true }).check();
+      if (includeDefault) await modal.getByRole('checkbox', { name: '默认值 price', exact: true }).check();
+    };
+    await selectConversions(false);
+    const originalTypes = async () => (await right.query(`
+      SELECT attname, format_type(atttypid, atttypmod) AS type
+      FROM pg_attribute WHERE attrelid=$1::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum
+    `, [typeTable])).rows;
+    const beforeConversion = await originalTypes();
+    await preview.click();
+    await expect(alert).toContainText('目标原默认值无法无损转换，请同批同步默认值：price');
+    await modal.getByRole('checkbox', { name: '默认值 price', exact: true }).check();
+    const corrupt = async (assignment: string) => right.query(`UPDATE ${typeTable} SET ${assignment} WHERE id=1`);
+    // 包括超出长度的尾随空格、舍入、负小数位、极小有效范围和 64 位整数边界。
+    const violations = [
+      ["title='北🚢方  '", "title='北🚢方 '", '目标存量文本超出新长度：title'],
+      ['price=12.345678', 'price=12.340000', '目标存量数值超出新范围或需要舍入：price'],
+      ["units='NaN'", 'units=-32768', '目标存量数值超出新范围或需要舍入：units'],
+      ['whole=-99901', 'whole=-99900', '目标存量数值超出新范围或需要舍入：whole'],
+      ['fraction=0.01000', 'fraction=0.00999', '目标存量数值超出新范围或需要舍入：fraction'],
+      ["finite='Infinity'", "finite='NaN'", '目标存量数值超出新范围或需要舍入：finite'],
+      ['maximal=9223372036854775808', 'maximal=9223372036854775807', '目标存量数值超出新范围或需要舍入：maximal'],
+    ] as const;
+    for (const [invalid, repaired, message] of violations) {
+      await corrupt(invalid);
+      await preview.click();
+      await expect(alert).toContainText(message);
+      await expect(apply).toBeDisabled();
+      expect(await originalTypes()).toEqual(beforeConversion);
+      await corrupt(repaired);
+    }
+    const conversionPlan = async () => {
+      await preview.click();
+      await expect(modal.getByText(text.checkedColumns, { exact: false })).toContainText('title、price、units、whole、fraction、finite、maximal');
+      await confirmation.fill(targetDatabase + '.' + typeTable);
+      await expect(apply).toBeEnabled();
+    };
+    await conversionPlan();
+    await corrupt('units=0.25');
+    await apply.click();
+    await expect(alert).toContainText('目标存量数值超出新范围或需要舍入：units');
+    expect(await originalTypes()).toEqual(beforeConversion);
+    await corrupt('units=-32768');
+
+    // 表主也受 FORCE ROW LEVEL SECURITY 限制，隐藏不兼容行的预览必须失败。
+    await corrupt("title='北🚢方  '");
+    await right.query(`ALTER TABLE ${typeTable} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ${typeTable} FORCE ROW LEVEL SECURITY;
+      CREATE POLICY "可见范围" ON ${typeTable} FOR SELECT USING (id = 2)`);
+    expect((await right.query(`SELECT id FROM ${typeTable}`)).rows).toEqual([{ id: 2 }]);
+    await selectConversions(true);
+    await preview.click();
+    await expect(alert).toContainText(/row-level security policy/i);
+    await expect(apply).toBeDisabled();
+    expect(await originalTypes()).toEqual(beforeConversion);
+    await right.query(`DROP POLICY "可见范围" ON ${typeTable};
+      ALTER TABLE ${typeTable} NO FORCE ROW LEVEL SECURITY;
+      ALTER TABLE ${typeTable} DISABLE ROW LEVEL SECURITY`);
+    await corrupt("title='北🚢方 '");
+    await selectConversions(true);
+    await conversionPlan();
+    await apply.click();
+    await expect(modal.getByRole('status').filter({ hasText: '已同步并核对' })).toContainText('10 项');
+    expect((await right.query(`SELECT title,price::text,units,whole::text,fraction::text,finite::text,maximal::text,wide::text,scaled::text
+      FROM ${typeTable} ORDER BY id`)).rows).toEqual([
+      { title: '北🚢方 ', price: '12.34', units: -32768, whole: '-99900', fraction: '0.00999', finite: 'NaN',
+        maximal: '9223372036854775807', wide: '-32768', scaled: '98.7600' },
+      { title: '', price: null, units: null, whole: null, fraction: null, finite: null, maximal: null, wide: null, scaled: null },
+    ]);
+    expect(await originalTypes()).toEqual([
+      { attname: 'id', type: 'integer' }, { attname: 'title', type: 'character varying(4)' },
+      { attname: 'price', type: 'numeric(6,2)' }, { attname: 'units', type: 'smallint' },
+      { attname: 'whole', type: 'numeric(3,-2)' }, { attname: 'fraction', type: 'numeric(3,5)' },
+      { attname: 'finite', type: 'numeric(6,2)' }, { attname: 'maximal', type: 'bigint' }, { attname: 'wide', type: 'bigint' },
+      { attname: 'scaled', type: 'numeric(8,4)' },
+    ]);
+    expect((await right.query(`INSERT INTO ${typeTable}(id) VALUES (3) RETURNING title,price::text,wide::text,scaled::text`)).rows)
+      .toEqual([{ title: '尾 ', price: '10.25', wide: '-2000', scaled: '1.2300' }]);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

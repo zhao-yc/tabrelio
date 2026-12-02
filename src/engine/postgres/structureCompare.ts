@@ -11,6 +11,8 @@ import { readPostgresStructureFacts } from './relationStructure';
 import { readPostgresStructureDefinitions } from './structureDefinitions';
 import { assertDistinctPostgresRelations } from './tableTransfer';
 import { containsPostgresSequenceCall, readPostgresDatabaseCollation } from './tableTransferCreate';
+import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostgresStructureConversions,
+  verifyPostgresStructureConvertedDefault, type PostgresStructureConversionCheck } from './structureTypeChange';
 
 const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
 const small = () => ({ rows: 2, bytes: 8192 });
@@ -132,23 +134,13 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 
-function capacityWidening(source: Column, target: Column) {
-  if (source.generation || target.generation || source.identity || target.identity || source.collation !== target.collation) return false;
-  const char = /^character varying(?:\((\d+)\))?$/;
-  const a = char.exec(source.type), b = char.exec(target.type);
-  if (a && b) return Number(a[1] ?? Infinity) > Number(b[1] ?? Infinity);
-  const numeric = /^numeric\((\d+),(-?\d+)\)$/;
-  const x = numeric.exec(source.type), y = numeric.exec(target.type);
-  return !!x && !!y && x[2] === y[2] && Number(x[1]) > Number(y[1]);
-}
-
 function blocked(entry: Entry, source: Snapshot, target: Snapshot) {
   const { category, name } = entry;
   if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
   const left = source.columns.get(name), right = target.columns.get(name);
   if (category === 'column') {
     if (!left) return '删除字段及其依赖需单独核对';
-    if (right && !capacityWidening(left, right)) return '此字段类型、生成方式或排序规则变更需单独核对';
+    if (right && !postgresStructureTypeChange(left, right)) return '此字段类型、生成方式或排序规则变更需单独核对';
     if (left.identity || (left.defaultExpression && containsPostgresSequenceCall(left.defaultExpression)))
       return '源字段依赖独立序列';
     if (!source.dependencies.has(id('column', name))) return dependencyError;
@@ -251,6 +243,9 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   entries.sort((a, b) => rank(a) - rank(b) || (a.category === 'column' && b.category === 'column'
     ? left.order.indexOf(a.name) - left.order.indexOf(b.name) : 0));
   const foreignParents = new Map<string, { oid: string; indexes: string[]; stamp: string }>();
+  const conversions: PostgresStructureConversionCheck[] = [];
+  const retainedDefaults = new Map<string, PostgresStructureConversionCheck>();
+  const droppedDefaults = new Set<string>();
   for (const { category, name, id: key } of entries) {
     const identifier = name ? quote(name) : '';
     const source = left.columns.get(name), destination = right.columns.get(name);
@@ -262,10 +257,32 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         for (const category of columnCategories) desired(JSON.stringify([category, name]));
         order.push(name);
         if (source.comment !== null) add(7, comment('COLUMN ' + right.sql + '.' + identifier, source.comment));
-      } else add(2, alter + 'ALTER COLUMN ' + identifier + ' TYPE ' + source.type + (source.collation ? ' COLLATE ' + source.collation : ''));
+      } else {
+        const change = postgresStructureTypeChange(source, destination);
+        if (!change) throw Error('字段类型无法同步：' + name);
+        const conversion: PostgresStructureConversionCheck = { name, field: identifier, change };
+        const defaultKey = id('default', name);
+        if (destination.defaultExpression !== null) {
+          if (selected.includes(defaultKey)) {
+            // 当旧默认值与新声明不兼容时，同批选择的新默认值应直接使用新类型。
+            add(1, alter + 'ALTER COLUMN ' + identifier + ' DROP DEFAULT');
+            droppedDefaults.add(name);
+          } else if (isPostgresStructureConstant(destination.defaultExpression)) {
+            conversion.retainedDefault = destination.defaultExpression;
+            retainedDefaults.set(defaultKey, conversion);
+            // ALTER TYPE 会重新转换默认表达式。先按原声明求值，保留原精度和长度所形成的值。
+            add(1, alter + 'ALTER COLUMN ' + identifier + ' DROP DEFAULT');
+            add(3, alter + 'ALTER COLUMN ' + identifier + ` SET DEFAULT ((${destination.defaultExpression})::${change.current})`);
+          } else if (change.invalid) throw Error('目标原默认值为表达式，请同批同步默认值：' + name);
+        }
+        conversions.push(conversion);
+        add(2, alter + 'ALTER COLUMN ' + identifier + ' TYPE ' + change.desired +
+          (source.collation ? ' COLLATE ' + source.collation : '') + ` USING ${identifier}::${change.desired}`);
+      }
     } else if (category === 'default' && source && destination) {
       if (source.type !== destination.type && !selected.includes(id('column', name))) throw Error('同步默认值前请同步兼容的字段定义 ' + name);
-      add(3, alter + 'ALTER COLUMN ' + identifier + (source.defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + source.defaultExpression + ')'));
+      if (source.defaultExpression !== null || !droppedDefaults.has(name))
+        add(3, alter + 'ALTER COLUMN ' + identifier + (source.defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + source.defaultExpression + ')'));
     } else if (category === 'nullability' && source) {
       add(3, alter + 'ALTER COLUMN ' + identifier + (source.nullable ? ' DROP NOT NULL' : ' SET NOT NULL'));
     } else if (category === 'column-comment' && source) {
@@ -317,12 +334,24 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   }
   const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
   if (!statements.length) throw Error('没有可执行的结构变更');
-  return { statements, stamp: digest([report.stamp, statements, [...foreignParents]]),
+  await validatePostgresStructureConversions(target, right.sql, conversions, check);
+  return { statements, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
+    stamp: digest([report.stamp, statements, [...foreignParents]]),
     async verify() {
       const final = await readSnapshot(target, right.sql);
       if (final.facts.oid !== right.facts.oid || JSON.stringify(final.order) !== JSON.stringify(order) ||
-          final.entries.size !== expected.size || [...expected].some(([key, value]) => final.entries.get(key)?.signature !== value.signature))
+          final.entries.size !== expected.size)
         throw Error('目标实际结构与所选变更不一致，事务未提交');
+      for (const [key, value] of expected) {
+        const actual = final.entries.get(key);
+        const conversion = retainedDefaults.get(key);
+        const matches = conversion && actual
+          ? await verifyPostgresStructureConvertedDefault(target, conversion, actual.value)
+          : !conversion && actual?.signature === value.signature;
+        if (!matches)
+          throw Error('目标实际结构与所选变更不一致，事务未提交：' + value.name);
+        if (conversion) check();
+      }
       for (const [name, parent] of foreignParents) {
         const actual = final.facts.foreignIds.get(name);
         if (actual?.reference !== parent.oid || !parent.indexes.includes(actual.index))
