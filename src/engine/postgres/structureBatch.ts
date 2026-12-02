@@ -8,6 +8,7 @@ import { readPostgresStructureFacts } from './relationStructure';
 import { commitPostgresStructureSync, postgresStructureForeignPhase, preparePostgresStructureSync, readPostgresStructureSnapshots,
   startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
+import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './tableTransfer';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
 
@@ -41,7 +42,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const normalize = <T extends { source: string; target: string }>(table: T) =>
     ({ ...table, source: postgresStructureTableName(table.source), target: postgresStructureTableName(table.target) });
   const tables = input.tables.map(normalize), createTables = (input.createTables ?? []).map(normalize);
-  const operations = [...tables, ...createTables];
+  const tableOperations = [...tables, ...createTables], operations = [...tableOperations, ...(input.views ?? [])];
   const leftNames = new Set(operations.map(table => table.source)), rightNames = new Set(operations.map(table => table.target));
   if (leftNames.size !== operations.length || rightNames.size !== operations.length) throw Error('批量结构同步含重复表配对');
   const allPairs = [...(input.tablePairs ?? tables), ...createTables];
@@ -53,7 +54,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     await connection.query(`SET LOCAL idle_in_transaction_session_timeout = '${postgresTableTransferLimits.timeoutMs}ms'`, undefined, small);
   }
   if (writing) {
-    for (const table of [...leftNames].sort()) {
+    for (const table of tableOperations.map(pair => pair.source).sort()) {
       await source.query(`LOCK TABLE ONLY ${table} IN ACCESS SHARE MODE`, undefined, small);
       check();
     }
@@ -117,6 +118,10 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     plans.push({ name, plan });
     check();
   }
+  const viewPlans = await preparePostgresStructureViews(source, target, input, bindings, [
+    ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
+    ...Array.from(sources, ([target, origin]) => ({ sourceOid: origin.oid, target })),
+  ], reservedNames, writing, check);
   const existingSteps = plans.flatMap(({ name, plan }) => plan.steps.map(({ sql, phase }, index) => ({ name, sql, phase, execute: () => plan.execute(index) })))
     .sort((a, b) => a.phase - b.phase);
   const ddl = (stage: 'beforeData' | 'afterData' | 'foreignSql') => newPlans.flatMap(({ name, plan }) => plan[stage].map(sql => ({ name, sql, async execute() {
@@ -129,19 +134,22 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const early = existingSteps.filter(step => step.phase < postgresStructureForeignPhase);
   const remaining = [...ddl('beforeData'), ...ddl('afterData'),
     ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql')];
-  const statements = [...early, ...remaining].map(({ name, sql }) => ({ target: name, sql }));
+  const statements = [...[...early, ...remaining].map(({ name, sql }) => ({ target: name, sql })),
+    ...viewPlans.flatMap(({ view, plan }) => plan.sql.map(sql => ({ target: view.target, sql })))];
   const effects = plans.map(({ name, plan }) => ({ target: name, checkedColumns: plan.checkedColumns,
     generationEdits: plan.generationEdits, columnDrops: plan.columnDrops }));
   if (Buffer.byteLength(JSON.stringify([statements, effects])) > 4 * 1024 * 1024) throw Error('批量结构同步预览超过 4 MiB，请减少所选差异');
   const stamp = createHash('sha256').update(JSON.stringify([plans.map(({ name, plan }) => [name, plan.stamp]),
-    newPlans.map(({ name, sourceOid, plan }) => [name, sourceOid, plan.stamp])])).digest('hex');
-  return { stamp, statements, tables: effects,
+    newPlans.map(({ name, sourceOid, plan }) => [name, sourceOid, plan.stamp]), viewPlans.map(({ view, plan }) => [view.target, plan.stamp])])).digest('hex');
+  return { stamp, statements, tables: effects, views: viewPlans.map(({ view: { source, target, create } }) => ({ source, target, create })),
     async apply(committing: () => void) {
       for (const step of early) await step.execute();
       if (newPlans.length) await target.query("SET LOCAL default_tablespace = ''", undefined, small);
       for (const step of remaining) await step.execute();
       for (const { plan } of plans) { await plan.verify(); check(); }
       for (const { plan } of newPlans) { await plan.verify(); check(); }
-      return commitPostgresStructureSync(source, target, tables.reduce((count, table) => count + table.selected.length, newPlans.length), check, committing);
+      for (const { plan } of viewPlans) await plan.apply();
+      const selected = [...tables, ...viewPlans.map(({ view }) => view)];
+      return commitPostgresStructureSync(source, target, selected.reduce((count, item) => count + item.selected.length, newPlans.length), check, committing);
     } };
 }

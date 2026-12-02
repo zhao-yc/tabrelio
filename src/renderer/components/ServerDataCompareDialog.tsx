@@ -24,9 +24,9 @@ const compareLabels = { mysql: mysqlDataCompareZh, postgres: postgresDataCompare
 const kinds = ['source-only', 'target-only', 'different'] as const;
 const syncActions = { 'source-only': sync.insert, 'target-only': sync.delete, different: sync.update };
 
-export function CompareEndpoint({ label, connections, disabled, value, change, dialect, showTable = true, viewLabel }: {
+export function CompareEndpoint({ label, connections, disabled, value, change, dialect, showTable = true, viewLabel, fixedScope }: {
   label: string; connections: readonly Connection[]; disabled: boolean; dialect: Dialect; value: Endpoint; change(next: Endpoint): void; showTable?: boolean;
-  viewLabel?: string;
+  viewLabel?: string; fixedScope?: boolean;
 }) {
   const text = compareLabels[dialect], command = dialect === 'postgres' ? 'postgres.compareData.catalogue' : 'mysql.compareData.catalogue';
   const relationLabel = viewLabel ?? text.table;
@@ -37,13 +37,13 @@ export function CompareEndpoint({ label, connections, disabled, value, change, d
   // 目录请求不接管导航。换连接或数据库后，迟到的目录不能覆盖当前选择。
   useEffect(() => {
     setDatabaseError('');
-    if (!connectionId) return;
+    if (!connectionId || fixedScope) return;
     let current = true;
     void invoke(command, { connectionId }).then(items => {
       if (current) setDatabases({ id: connectionId, items });
     }).catch(reason => { if (current) setDatabaseError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [connectionId, command]);
+  }, [connectionId, command, fixedScope]);
   useEffect(() => {
     setTableError('');
     if (!connectionId || !database || !showTable) return;
@@ -59,12 +59,12 @@ export function CompareEndpoint({ label, connections, disabled, value, change, d
   const tableItems = tables?.id === connectionId && tables.database === database ? tables.items : [];
   return <fieldset disabled={disabled} className="sqlite-data-compare-endpoint">
     <legend>{label}</legend>
-    <Field label={text.connection}><select aria-label={label + text.connection} value={connectionId} onChange={event => {
+    <Field label={text.connection}><select aria-label={label + text.connection} value={connectionId} disabled={fixedScope} onChange={event => {
       if (event.target.value === connectionId) return;
       setDatabases(undefined); setTables(undefined); setDatabaseError(''); setTableError('');
       change({ connectionId: event.target.value, database: '', table: '' });
     }}><option value="">—</option>{connections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
-    <Field label={text.database}><select aria-label={label + text.database} value={database} disabled={!databaseItems.length} onChange={event => {
+    <Field label={text.database}><select aria-label={label + text.database} value={database} disabled={fixedScope || !databaseItems.length} onChange={event => {
       if (event.target.value === database) return;
       setTables(undefined); setTableError(''); change({ ...value, database: event.target.value, table: '' });
     }}><option value="">—</option>{database && !databaseItems.includes(database) && <option>{database}</option>}{databaseItems.map(name => <option key={name}>{name}</option>)}</select></Field>

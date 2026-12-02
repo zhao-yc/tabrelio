@@ -37,3 +37,17 @@ it('已有表与待建表共享批量请求，拒绝名称冲突和额外的数�
     { createTables: [{ ...newTable, target: '"pg_temp"."系统表"' }] }, { tablePairs: [newTable] },
   ]) expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, ...change })).toThrow();
 });
+
+it('视图差异与表共享批量请求，按目标方式校验动作并拒绝跨类别占名', () => {
+  const regular = request();
+  const view = { source: '"public"."源视图"', target: '"public"."目标视图"', create: false, comparison: 'b'.repeat(64), selected: ['definition'] };
+  const preview = { ...regular, tables: regular.tables.slice(0, 1), views: [view] };
+  expect(validateCommand('postgres.structureCompare.batch.preview', preview)).toEqual(preview);
+  expect(validateCommand('postgres.structureCompare.batch.apply', { ...preview, token: randomUUID(), confirmation: 'warehouse' })).toMatchObject(preview);
+  expect(validateCommand('postgres.structureCompare.batch.preview', { ...preview, views: [{ ...view, create: true, selected: ['create'] }] })).toBeTruthy();
+  for (const invalid of [
+    { ...view, create: true }, { ...view, selected: ['create'] }, { ...view, selected: ['comment', 'comment'] },
+    { ...view, source: preview.tables[0].source }, { ...view, target: preview.tables[0].target }, { ...view, sql: 'SELECT 1' },
+  ]) expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, views: [invalid] })).toThrow();
+  expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, views: [view, view] })).toThrow();
+});

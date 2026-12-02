@@ -1,0 +1,72 @@
+import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
+import type { PostgresStructureBatchPreviewInput } from '../../shared/postgresStructureCompare';
+import type { PostgresConnection } from './connection';
+import { orderPostgresViews } from './viewBatch';
+import { preparePostgresViewSync, readPostgresViewComparison, type PostgresViewDependency } from './viewCompare';
+import { postgresViewLockSql } from './viewDefinition';
+
+type Relation = { sourceOid: string; target: string; oid?: string };
+type Snapshots = Awaited<ReturnType<typeof readPostgresViewComparison>>;
+const small = { rows: 2, bytes: 8192 };
+
+/** 表和父视图就绪后安装视图。目录身份决定依赖，不按名称猜测配对或改写查询。 */
+export async function preparePostgresStructureViews(source: PostgresConnection, target: PostgresConnection, input: PostgresStructureBatchPreviewInput,
+  bindings: ReadonlyMap<string, string>, tables: Relation[], reserved: ReadonlySet<string>, writing: boolean, check: () => void) {
+  const views = input.views ?? [];
+  if (!views.length) return [];
+  if (writing) {
+    for (const name of views.filter(view => !view.create).map(view => view.target).sort()) {
+      await target.query(postgresViewLockSql(name, postgresRelationName(name).schema), undefined, small, undefined, 'extended');
+      check();
+    }
+  }
+  const entries: { view: typeof views[number]; snapshot: Snapshots; dependencies: PostgresViewDependency[] }[] = [];
+  for (const view of views) {
+    if (reserved.has(view.target)) throw Error('视图目标与同批待建表、索引或序列名称冲突 ' + view.target);
+    const snapshot = await readPostgresViewComparison(source, target, {
+      source: { ...input.source, table: view.source }, target: { ...input.target, table: view.target }, create: view.create,
+    }, check);
+    if (snapshot.report.stamp !== view.comparison) throw Error('视图定义或依赖已变化，请重新比较 ' + view.target);
+    entries.push({ view, snapshot, dependencies: view.create || view.selected.includes('definition') ? snapshot.left.deps : [] });
+  }
+  const relations = new Map(tables.map(table => [table.sourceOid, table]));
+  const sourcesByOid = new Map<string, string>();
+  const paired = new Map(bindings);
+  for (const { view, snapshot } of entries) {
+    const sourceOid = snapshot.left.facts.oid;
+    relations.set(sourceOid, { sourceOid, target: view.target, oid: snapshot.right?.facts.oid });
+    sourcesByOid.set(sourceOid, view.source);
+    paired.set(view.source, view.target);
+  }
+  const targetPairs = new Map([...paired].map(([sourceName, targetName]) => [targetName, sourceName]));
+  const referenced = new Set(entries.flatMap(entry => entry.dependencies.flatMap(dep => dep.relation ?? [])));
+  if (referenced.size > 8192) throw Error('批量结构同步的视图依赖超过目录预算');
+  const names = new Map<string, string>();
+  if (referenced.size) {
+    const result = await source.query(`SELECT c.oid::text, n.nspname::text, c.relname::text
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=ANY($1::oid[])`,
+    [[...referenced]], { rows: 8192, bytes: 4 * 1024 * 1024 });
+    if (result.truncated || result.rows.length !== referenced.size) throw Error('来源视图的依赖身份读取不完整');
+    for (const row of result.rows) {
+      if (typeof row.c0 !== 'string' || typeof row.c1 !== 'string' || typeof row.c2 !== 'string') throw Error('来源视图的依赖身份读取不完整');
+      names.set(row.c0, quote(row.c1) + '.' + quote(row.c2));
+    }
+    check();
+  }
+  const ordered = orderPostgresViews(entries.map(entry => ({ ...entry, source: entry.view.source,
+    dependencies: [...new Set(entry.dependencies.flatMap(dep => dep.relation ? sourcesByOid.get(dep.relation) ?? [] : []))],
+  })));
+  const plans: { view: typeof views[number]; plan: Awaited<ReturnType<typeof preparePostgresViewSync>> }[] = [];
+  for (const { view, snapshot } of ordered) {
+    const plan = await preparePostgresViewSync(target, view.target, snapshot, view.selected, check, dep => {
+      if (!dep.relation) return;
+      const name = names.get(dep.relation)!;
+      const destination = paired.get(name), owner = targetPairs.get(name);
+      if ((destination && destination !== name) || (owner && owner !== name))
+        throw Error('视图查询依赖 ' + name + ' 的原限定名与目标配对不一致：' + view.target);
+      return relations.get(dep.relation);
+    });
+    plans.push({ view, plan });
+  }
+  return plans;
+}

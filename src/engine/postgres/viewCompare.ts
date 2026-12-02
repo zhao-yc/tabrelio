@@ -59,6 +59,8 @@ export async function readPostgresViewSnapshot(connection: PostgresConnection, r
 
 type Snapshot = Awaited<ReturnType<typeof readPostgresViewSnapshot>>;
 const namedDependencies = (view: Snapshot) => view.deps.map(item => item.address);
+export type PostgresViewDependency = Snapshot['deps'][number];
+export type PostgresViewDependencyProjection = { target: string; oid?: string };
 
 /** 只解析目录地址，预览不会执行源视图的查询或 DDL。锁定后再核对实际重写规则绑定。 */
 export async function resolvePostgresViewDependencies(target: PostgresConnection, deps: Address[], original?: string) {
@@ -95,6 +97,13 @@ export async function comparePostgresViews(source: PostgresConnection, target: P
   const targetName = postgresRelationName(input.target.table);
   if (writing && !input.create) await target.query(postgresViewLockSql(input.target.table, targetName.schema), undefined, budget(), undefined, 'extended');
   check();
+  return readPostgresViewComparison(source, target, input, check);
+}
+
+/** 批量计划沿用同一快照读取单个视图的比较结果。 */
+export async function readPostgresViewComparison(source: PostgresConnection, target: PostgresConnection,
+  input: Pick<PostgresViewCompareInput, 'source' | 'target' | 'create'>, check: () => void) {
+  const targetName = postgresRelationName(input.target.table);
   const left = await readPostgresViewSnapshot(source, input.source.table);
   check();
   const right = input.create ? undefined : await readPostgresViewSnapshot(target, input.target.table);
@@ -116,7 +125,8 @@ export async function comparePostgresViews(source: PostgresConnection, target: P
 }
 
 export async function preparePostgresViewSync(target: PostgresConnection, table: string,
-  snapshots: Awaited<ReturnType<typeof comparePostgresViews>>, selected: PostgresViewSyncAction[], check: () => void) {
+  snapshots: Awaited<ReturnType<typeof readPostgresViewComparison>>, selected: PostgresViewSyncAction[], check: () => void,
+  project?: (dependency: PostgresViewDependency) => PostgresViewDependencyProjection | undefined) {
   const { left, right, report, targetName } = snapshots;
   if (selected.some(action => !report.differences.some(item => item.action === action && !item.blocked))) throw Error('所选视图差异已不可同步');
   const replaceDefinition = !right || selected.includes('definition');
@@ -126,7 +136,10 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
   const namespace = right?.facts.namespace ?? await preflightPostgresNewRelation(target, { database: target.database, schema: targetName.schema },
     targetName.name, left.facts.columns, '视图');
   const dependencies = namedDependencies(definition);
-  const bindings = replaceDefinition ? await resolvePostgresViewDependencies(target, dependencies, right?.facts.oid) : definition.deps.map(item => item.binding);
+  const projections = replaceDefinition && project ? definition.deps.map(project) : [];
+  const external = <T>(items: T[]) => items.filter((_item, index) => !projections[index]);
+  const bindings = replaceDefinition ? await resolvePostgresViewDependencies(target, external(dependencies), project ? undefined : right?.facts.oid)
+    : definition.deps.map(item => item.binding);
   check();
   const sql: string[] = [];
   if (replaceDefinition || selected.includes('options')) {
@@ -135,7 +148,18 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
   }
   if (selected.includes('comment') || !right && comment !== null)
     sql.push('COMMENT ON VIEW ' + table + ' IS ' + (comment === null ? 'NULL' : postgresDdlLiteral(comment)));
-  return { sql, stamp: stamp([report.stamp, sql, namespace, bindings]), async apply() {
+  return { sql, stamp: stamp([report.stamp, sql, namespace, bindings, projections]), async apply() {
+    // 同批关系就绪后解析完整地址，再核对预览时已有的依赖和目标实际绑定。
+    const resolved = replaceDefinition && project ? await resolvePostgresViewDependencies(target, dependencies, right?.facts.oid) : bindings;
+    if (json(external(resolved)) !== json(bindings)) throw Error('目标视图依赖已变化，请重新预览');
+    const planned = new Map<string, string>();
+    for (const entry of projections) {
+      if (!entry || planned.has(entry.target)) continue;
+      const oid = entry.oid ?? (await target.query('SELECT pg_catalog.to_regclass($1)::oid::text', [entry.target], budget())).rows[0]?.c0;
+      if (typeof oid !== 'string') throw Error('未能核对同批目标依赖 ' + entry.target);
+      planned.set(entry.target, oid);
+    }
+    check();
     for (const statement of sql) {
       await target.query(statement, undefined, budget(), undefined, 'extended');
       check();
@@ -143,7 +167,8 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
     const actual = await readPostgresViewSnapshot(target, table);
     if (actual.facts.namespace !== namespace || actual.detail.definition !== definition.detail.definition ||
       json(actual.shape) !== json(definition.shape) || json(actual.detail.options) !== json(options) || actual.detail.comment !== comment ||
-      json(namedDependencies(actual)) !== json(dependencies) || json(actual.deps.map(item => item.binding)) !== json(bindings))
+      json(namedDependencies(actual)) !== json(dependencies) || json(actual.deps.map(item => item.binding)) !== json(resolved) ||
+      projections.some((entry, index) => entry && actual.deps[index]?.relation !== planned.get(entry.target)))
       throw Error('目标视图定义、属性或实际依赖与预览不同，未提交');
     const preserved = (view: Snapshot) => [view.facts.oid, view.facts.owner, view.facts.acl, view.columns.slice(0, right?.columns.length)];
     if (right && json(preserved(actual)) !== json(preserved(right))) throw Error('目标视图身份、授权或原列属性已变化，未提交');

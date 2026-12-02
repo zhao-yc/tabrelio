@@ -6,6 +6,7 @@ import { postgresStructureCompareZh as structure } from '../../src/shared/postgr
 import { postgresTableTransferZh as transfer } from '../../src/shared/postgresTableTransfer';
 import { postgresStructureBatchZh as compare } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { postgresTableTransferBatchZh as create } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
+import { postgresViewCompareZh as viewText } from '../../src/renderer/locales/postgresViewCompare.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -133,6 +134,147 @@ test('从多表比较批量补建，既有父表和同批父表按各自配对�
     await comparison.getByRole('button', { name: compare.run, exact: true }).click();
     await expect(comparison.getByRole('status')).toHaveText(compare.finished);
     await expect(pairRow(detail)).toContainText(compare.same);
+    expect(pageErrors).toEqual([]);
+    await comparison.getByRole('button', { name: structure.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
+test('表和普通视图同批同步，按新表和父视图的依赖排序并整批回滚', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const base = '"public"."联动基表"', missing = '"public"."联动缺表"', alias = '"public"."联动异名"';
+  const parent = '"public"."联动父视图"', child = '"public"."联动子视图"', external = '"public"."联动外部"';
+  const downstream = '"public"."原有下游"';
+  const main = page.getByRole('dialog', { name: structure.title, exact: true });
+  const comparison = page.getByRole('dialog', { name: compare.title, exact: true });
+  const queue = comparison.getByRole('group', { name: compare.batchTitle, exact: true });
+  const review = comparison.getByRole('group', { name: compare.batchSql, exact: true });
+  const prepare = queue.getByRole('button', { name: compare.batchPlan, exact: true });
+  const apply = review.getByRole('button', { name: compare.batchApply, exact: true });
+  const alert = comparison.getByRole('alert');
+  const viewIdentity = async () => (await right.query(
+    "SELECT oid::text,relacl::text,pg_catalog.obj_description(oid,'pg_class') AS note FROM pg_class WHERE oid=to_regclass($1)", [parent])).rows[0];
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL);
+      CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
+      CREATE TABLE ${missing}(id int PRIMARY KEY);
+      CREATE VIEW ${parent} AS SELECT id,amount FROM ${base};
+      COMMENT ON VIEW ${parent} IS '同步备注';
+      CREATE VIEW ${child} AS SELECT id,amount,(SELECT count(*) FROM ${missing}) AS empty_count,
+        (SELECT extra FROM ${external} LIMIT 1) AS extra FROM ${parent};`);
+    await right.query(`CREATE TABLE ${base}(id int PRIMARY KEY); INSERT INTO ${base} VALUES (2);
+      CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);
+      CREATE VIEW ${parent} AS SELECT id FROM ${base}; GRANT SELECT ON ${parent} TO PUBLIC;
+      CREATE VIEW ${downstream} AS SELECT id FROM ${parent};`);
+    const before = await viewIdentity();
+    const unchanged = async () => {
+      expect(await viewIdentity()).toEqual(before);
+      expect((await right.query(`SELECT * FROM ${base}`)).rows).toEqual([{ id: 2 }]);
+      expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 2 }]);
+      expect((await right.query('SELECT to_regclass($1) AS created_table,to_regclass($2) AS created_view', [missing, child])).rows)
+        .toEqual([{ created_table: null, created_view: null }]);
+    };
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('视图联动来源', database, port), profile('视图联动目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('同步窗口归属已变化'); })).click();
+    await main.getByRole('button', { name: compare.open, exact: true }).click();
+    for (const [side, connection, db] of [[compare.source, '视图联动来源', database], [compare.target, '视图联动目标', destination]]) {
+      await comparison.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await comparison.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await comparison.getByRole('button', { name: compare.load, exact: true }).click();
+    await comparison.getByLabel(compare.sourceTable, { exact: true }).selectOption(base);
+    await comparison.getByLabel(compare.targetTable, { exact: true }).selectOption(base);
+    await comparison.getByRole('button', { name: compare.add, exact: true }).click();
+    const baseRow = comparison.getByRole('row').filter({ has: page.getByRole('cell', { name: base, exact: true }) });
+    await baseRow.getByRole('button', { name: compare.inspect, exact: true }).click();
+    await main.getByRole('button', { name: structure.run, exact: true }).click();
+    await main.getByRole('checkbox', { name: '字段定义 amount', exact: true }).check();
+    await main.getByRole('button', { name: compare.stage, exact: true }).click();
+
+    const stageView = async (source: string, createMissing: boolean) => {
+      await comparison.getByRole('button', { name: compare.addView, exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: viewText.title, exact: true });
+      await expect(dialog.getByLabel(viewText.source + endpoint.connection, { exact: true })).toBeDisabled();
+      await dialog.getByLabel(viewText.source + viewText.view, { exact: true }).selectOption(source);
+      if (createMissing) {
+        await dialog.getByLabel(viewText.mode, { exact: true }).selectOption('create');
+        await dialog.getByLabel(viewText.schema, { exact: true }).selectOption('public');
+      } else await dialog.getByLabel(viewText.target + viewText.view, { exact: true }).selectOption(source);
+      await dialog.getByRole('button', { name: viewText.run, exact: true }).click();
+      for (const action of createMissing ? ['create'] as const : ['definition', 'comment'] as const)
+        await dialog.getByRole('checkbox', { name: viewText.actions[action], exact: true }).check();
+      await dialog.getByRole('button', { name: viewText.stage, exact: true }).click();
+    };
+    await stageView(child, true);
+    await stageView(parent, false);
+
+    const stageMissing = async (name: string) => {
+      await comparison.getByLabel(compare.filter, { exact: true }).fill('联动缺表');
+      const list = comparison.locator('details').filter({ has: page.getByText(compare.sourceOnly(1), { exact: true }) });
+      if (await list.getAttribute('open') === null) await list.getByText(compare.sourceOnly(1), { exact: true }).click();
+      await list.getByRole('button', { name: compare.createMissingFor(missing), exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: transfer.createFromComparison, exact: true });
+      await dialog.getByLabel(transfer.createSchema, { exact: true }).selectOption('public');
+      await dialog.getByLabel(transfer.createName, { exact: true }).fill(name);
+      await dialog.getByRole('button', { name: transfer.stageCreation, exact: true }).click();
+    };
+    await stageMissing('联动异名');
+    await right.query(`CREATE TABLE ${missing}(id int PRIMARY KEY); INSERT INTO ${missing} VALUES (999);`);
+    await prepare.click();
+    await expect(alert).toContainText('原限定名与目标配对不一致');
+    expect((await right.query(`SELECT * FROM ${missing}`)).rows).toEqual([{ id: 999 }]);
+    await queue.getByRole('listitem').filter({ hasText: alias }).getByRole('button', { name: compare.removePlan, exact: true }).click();
+    await right.query(`DROP TABLE ${missing}`);
+    await stageMissing('联动缺表');
+
+    const plan = async () => {
+      await prepare.click();
+      await expect(review.or(alert).first()).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(apply).toBeDisabled();
+      await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
+    };
+    await plan();
+    const sql = await review.locator('pre').innerText();
+    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', 'CREATE TABLE ' + missing,
+      'CREATE OR REPLACE VIEW ' + parent, 'CREATE VIEW ' + child];
+    const positions = names.map(name => sql.indexOf(name));
+    expect(positions.every(position => position >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    await unchanged();
+    await right.query(`DROP TABLE ${external}; CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);`);
+    await apply.click();
+    await expect(alert).toContainText(structure.stale);
+    await unchanged();
+    await plan();
+    await apply.click();
+    await expect(alert).toContainText('目标视图定义、属性或实际依赖与预览不同');
+    await unchanged();
+
+    await right.query(`ALTER TABLE ${external} ALTER COLUMN extra TYPE integer`);
+    await plan();
+    await apply.click();
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 5 项结构差异');
+    await expect(queue).toHaveCount(0);
+    expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
+    expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{ id: 2, amount: 7, empty_count: '0', extra: 42 }]);
+    expect((await right.query(`SELECT * FROM ${downstream}`)).rows).toEqual([{ id: 2 }]);
+    const dependencies = await right.query("SELECT count(DISTINCT d.refobjid)::int AS bound FROM pg_rewrite r JOIN pg_depend d ON " +
+      "d.classid='pg_rewrite'::regclass AND d.objid=r.oid WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass " +
+      'AND d.refobjid=ANY($2::regclass[])', [child, [parent, missing, external]]);
+    expect(dependencies.rows).toEqual([{ bound: 3 }]);
     expect(pageErrors).toEqual([]);
     await comparison.getByRole('button', { name: structure.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

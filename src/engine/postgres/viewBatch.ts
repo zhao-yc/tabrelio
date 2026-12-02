@@ -22,8 +22,8 @@ const digest = (value: unknown) => createHash('sha256').update(json(value)).dige
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
 
 /** 保持用户清单中无依赖视图的顺序，有父视图时先创建父项。 */
-function orderedViews(entries: ViewEntry[]) {
-  const pending = [...entries], available = new Set<string>(), ordered: ViewEntry[] = [];
+export function orderPostgresViews<T extends { source: string; dependencies: readonly string[] }>(entries: readonly T[]) {
+  const pending = [...entries], available = new Set<string>(), ordered: T[] = [];
   while (pending.length) {
     const index = pending.findIndex(entry => entry.dependencies.every(name => available.has(name)));
     if (index < 0) throw Error('所选来源视图中存在循环依赖');
@@ -56,7 +56,7 @@ export async function preparePostgresViewBatch(source: PostgresConnection, targe
   }
   const sources = new Map(snapshots.map(item => [item.view.facts.oid, item.source]));
   const dependencySource = (dep: View['deps'][number]) => dep.relation ? sources.get(dep.relation) : undefined;
-  const ordered = orderedViews(snapshots.map(entry => ({
+  const ordered = orderPostgresViews(snapshots.map(entry => ({
     ...entry, dependencies: [...new Set(entry.view.deps.flatMap(dep => dependencySource(dep) ?? []))],
   })));
   const pinned = new Set(ordered.flatMap(entry => entry.dependencies));

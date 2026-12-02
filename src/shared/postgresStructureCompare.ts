@@ -3,6 +3,7 @@ import { postgresTableTargetSchema } from './postgresTable';
 import { batchPairLimit } from './dataCompareBatch';
 import { postgresNewIdentifier } from './postgresCreateTable';
 import { parsePostgresCatalogName } from './postgresSql';
+import { postgresViewBatchLimits, postgresViewStagedSchema } from './postgresViewCompare';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
 const tablePair = z.object({ source: endpoint.shape.table, target: endpoint.shape.table }).strict();
@@ -32,11 +33,13 @@ export const postgresStructureBatchPreviewSchema = z.object({
   taskId: z.uuid(), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
   tables: z.array(tablePair.extend(selection)).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
   createTables: z.array(creationPair).min(1).max(postgresStructureBatchCreateLimit).optional(),
+  views: z.array(postgresViewStagedSchema).min(1).max(postgresViewBatchLimits.views).optional(),
   tablePairs: postgresStructureTablePairsSchema.optional(),
 }).strict().refine(input => {
   const created = input.createTables ?? [], pairs = [...(input.tablePairs ?? input.tables), ...created];
-  return input.tables.length + created.length >= 2 && pairs.length <= batchPairLimit && distinctTables([...input.tables, ...created]) && distinctTables(pairs);
-}, '批量结构同步需要至少两张不同的表，且配对不能超过 32 对');
+  const views = input.views ?? [], staged = [...input.tables, ...created, ...views];
+  return staged.length >= 2 && staged.length <= batchPairLimit && pairs.length <= batchPairLimit && distinctTables(staged) && distinctTables([...pairs, ...views]);
+}, '批量结构同步需要 2 至 32 个不同的表或视图，表配对不能超过 32 对');
 export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
 export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructureSyncPreviewSchema>;
@@ -84,6 +87,7 @@ export interface PostgresStructureBatchPreview {
   statements: PostgresStructureBatchSql[];
   tables: (Pick<PostgresStructureSyncPreview, 'checkedColumns' | 'generationEdits' | 'columnDrops'> & { target: string })[];
   createTables?: PostgresStructureTablePair[];
+  views?: { source: string; target: string; create: boolean }[];
 }
 
 export const postgresStructureCompareZh = {

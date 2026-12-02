@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import { postgresViewCompareSchema, type PostgresViewCompareDetail, type PostgresViewCompareInput,
-  type PostgresViewComparison, type PostgresViewSyncAction, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
+  type PostgresViewComparison, type PostgresViewStaged, type PostgresViewSyncAction, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresViewBatchZh as batchText, postgresViewCompareZh as text } from '../locales/postgresViewCompare.zh-CN';
 import { PostgresViewBatchDialog } from './PostgresViewBatchDialog';
@@ -21,13 +21,15 @@ function Definition({ label, view }: { label: string; view?: PostgresViewCompare
 }
 
 /** 选择和确认跟随比较快照。提交回执不明时保留现场供核对。 */
-export function PostgresViewCompareDialog({ connections, initial, onBack, onClose, onDirtyChange, onRefresh }: {
+export function PostgresViewCompareDialog({ connections, initial, onBack, onClose, onDirtyChange, onRefresh, onStage, staged }: {
   connections: readonly { id: string; name: string }[]; initial: Sides;
   onBack(): void; onClose(): void; onDirtyChange(value: boolean): void; onRefresh(connectionId: string): void;
+  onStage?(view: PostgresViewStaged): string | undefined; staged?: PostgresViewStaged;
 }) {
-  const [source, setSource] = useState<Endpoint>({ ...initial.source, table: '' });
-  const [target, setTarget] = useState<Endpoint>({ ...initial.target, table: '' });
-  const [create, setCreate] = useState(false), [schema, setSchema] = useState(''), [name, setName] = useState('');
+  const initialName = staged?.create ? postgresRelationName(staged.target) : undefined;
+  const [source, setSource] = useState<Endpoint>({ ...initial.source, table: staged?.source ?? '' });
+  const [target, setTarget] = useState<Endpoint>({ ...initial.target, table: staged && !staged.create ? staged.target : '' });
+  const [create, setCreate] = useState(staged?.create ?? false), [schema, setSchema] = useState(initialName?.schema ?? ''), [name, setName] = useState(initialName?.name ?? '');
   const [schemas, setSchemas] = useState<string[]>(), [schemaError, setSchemaError] = useState('');
   const [report, setReport] = useState<PostgresViewComparison>(), [selected, setSelected] = useState<PostgresViewSyncAction[]>([]);
   const [preview, setPreview] = useState<PostgresViewSyncPreview>(), [confirmation, setConfirmation] = useState('');
@@ -67,7 +69,9 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
     try {
       if (operation === 'read') {
         setReport(undefined); setSelected([]);
-        setReport(await invoke('postgres.structureCompare.view.read', request.data));
+        const next = await invoke('postgres.structureCompare.view.read', request.data);
+        setReport(next);
+        if (staged?.comparison === next.stamp) setSelected(staged.selected);
       } else {
         const input = { ...request.data, comparison: report!.stamp, selected };
         if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.view.preview', input));
@@ -101,9 +105,9 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
         if (creating && !name && source.table) setName(postgresRelationName(source.table).name);
       })}><option value="existing">{text.existing}</option><option value="create">{text.create}</option></select></Field>
       <div className="form-grid">
-        <CompareEndpoint label={text.source} connections={connections} disabled={disabled} value={source} dialect="postgres" viewLabel={text.view}
+        <CompareEndpoint label={text.source} connections={connections} disabled={disabled} value={source} dialect="postgres" viewLabel={text.view} fixedScope={!!onStage}
           change={value => edit(() => setSource(value))}/>
-        <CompareEndpoint label={text.target} connections={connections} disabled={disabled} value={target} dialect="postgres" viewLabel={text.view}
+        <CompareEndpoint label={text.target} connections={connections} disabled={disabled} value={target} dialect="postgres" viewLabel={text.view} fixedScope={!!onStage}
           showTable={!create} change={value => edit(() => setTarget(value))}/>
       </div>
       {create && <div className="form-grid">
@@ -137,13 +141,19 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
-      <button disabled={busy} onClick={onClose}>{text.close}</button>
-      <button disabled={busy} onClick={onBack}>{text.back}</button>
-      <button disabled={disabled} onClick={() => edit(() => setBatch(true))}>{batchText.open}</button>
+      {onStage ? <button disabled={busy} onClick={onBack}>{text.backToQueue}</button> : <>
+        <button disabled={busy} onClick={onClose}>{text.close}</button>
+        <button disabled={busy} onClick={onBack}>{text.back}</button>
+        <button disabled={disabled} onClick={() => edit(() => setBatch(true))}>{batchText.open}</button>
+      </>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
-      <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>
-      <button className="primary" disabled={disabled || !preview || confirmation !== preview.confirmation} onClick={() => void run('apply')}>{text.apply}</button>
+      {onStage ? <button className="primary" disabled={disabled || !report || !selected.length} onClick={() => {
+        if (!active.current && report) setError(onStage({ source: source.table, target: destination.table, create, selected, comparison: report.stamp }) ?? '');
+      }}>{text.stage}</button> : <>
+        <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>
+        <button className="primary" disabled={disabled || !preview || confirmation !== preview.confirmation} onClick={() => void run('apply')}>{text.apply}</button>
+      </>}
     </footer>
   </Modal>;
 }
