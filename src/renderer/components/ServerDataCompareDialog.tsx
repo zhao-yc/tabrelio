@@ -24,8 +24,8 @@ const compareLabels = { mysql: mysqlDataCompareZh, postgres: postgresDataCompare
 const kinds = ['source-only', 'target-only', 'different'] as const;
 const syncActions = { 'source-only': sync.insert, 'target-only': sync.delete, different: sync.update };
 
-export function CompareEndpoint({ label, connections, disabled, value, change, dialect }: {
-  label: string; connections: readonly Connection[]; disabled: boolean; dialect: Dialect; value: Endpoint; change(next: Endpoint): void;
+export function CompareEndpoint({ label, connections, disabled, value, change, dialect, showTable = true }: {
+  label: string; connections: readonly Connection[]; disabled: boolean; dialect: Dialect; value: Endpoint; change(next: Endpoint): void; showTable?: boolean;
 }) {
   const text = compareLabels[dialect], command = dialect === 'postgres' ? 'postgres.compareData.catalogue' : 'mysql.compareData.catalogue';
   const { connectionId, database, table } = value;
@@ -44,13 +44,13 @@ export function CompareEndpoint({ label, connections, disabled, value, change, d
   }, [connectionId, command]);
   useEffect(() => {
     setTableError('');
-    if (!connectionId || !database) return;
+    if (!connectionId || !database || !showTable) return;
     let current = true;
     void invoke(command, { connectionId, database }).then(items => {
       if (current) setTables({ id: connectionId, database, items });
     }).catch(reason => { if (current) setTableError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [connectionId, database, command]);
+  }, [connectionId, database, command, showTable]);
   const databaseItems = databases?.id === connectionId ? databases.items : [];
   const tableItems = tables?.id === connectionId && tables.database === database ? tables.items : [];
   return <fieldset disabled={disabled} className="sqlite-data-compare-endpoint">
@@ -64,9 +64,9 @@ export function CompareEndpoint({ label, connections, disabled, value, change, d
       if (event.target.value === database) return;
       setTables(undefined); setTableError(''); change({ ...value, database: event.target.value, table: '' });
     }}><option value="">—</option>{database && !databaseItems.includes(database) && <option>{database}</option>}{databaseItems.map(name => <option key={name}>{name}</option>)}</select></Field>
-    <Field label={text.table}><select aria-label={label + text.table} value={table} disabled={!tableItems.length} onChange={event => change({ ...value, table: event.target.value })}>
+    {showTable && <Field label={text.table}><select aria-label={label + text.table} value={table} disabled={!tableItems.length} onChange={event => change({ ...value, table: event.target.value })}>
       <option value="">—</option>{table && !tableItems.includes(table) && <option>{table}</option>}{tableItems.map(name => <option key={name}>{name}</option>)}
-    </select></Field>
+    </select></Field>}
     {databaseError && <ErrorBox message={databaseError}/>}
     {tableError && <ErrorBox message={tableError}/>}
   </fieldset>;

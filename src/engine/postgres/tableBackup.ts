@@ -4,7 +4,7 @@ import type { PostgresConnection } from './connection';
 import { readPostgresStructureFacts } from './relationStructure';
 import type { PostgresTableBackupSql } from './sqlExport';
 
-const budget = { rows: 2048, bytes: 2 * 1024 * 1024 };
+const budget = () => ({ rows: 2048, bytes: 2 * 1024 * 1024 });
 const integer = /^-?\d{1,19}$/;
 const qualify = (schema: string, name: string) => postgresIdentifier(schema) + '.' + postgresIdentifier(name);
 const eligibleTable = `c.relkind = 'r' AND c.relpersistence = 'p'
@@ -25,11 +25,12 @@ export async function readPostgresBackupCatalogue(connection: PostgresConnection
   return result.rows.map(row => qualify(String(row.c0), String(row.c1)));
 }
 
-/** 只重建由当前表拥有的序列。其它默认值依赖目标库现有对象，不由备份改写。 */
-async function ownedSequences(connection: PostgresConnection, oid: string) {
+/** 读取表自身序列的声明。备份另外读取状态，跨库复制则按新表数据推进。 */
+export async function readPostgresOwnedSequences(connection: PostgresConnection, oid: string) {
   const result = await connection.query(`
     SELECT a.attname, n.nspname, c.relname, pg_catalog.format_type(s.seqtypid, NULL),
-      s.seqstart::text, s.seqincrement::text, s.seqmax::text, s.seqmin::text, s.seqcache::text, s.seqcycle, d.deptype
+      s.seqstart::text, s.seqincrement::text, s.seqmax::text, s.seqmin::text, s.seqcache::text, s.seqcycle, d.deptype,
+      c.oid::text, pg_catalog.format('nextval(%L::regclass)', c.oid::regclass::text)
     FROM pg_catalog.pg_depend d
     JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
     JOIN pg_catalog.pg_sequence s ON s.seqrelid = d.objid
@@ -38,23 +39,37 @@ async function ownedSequences(connection: PostgresConnection, oid: string) {
     WHERE d.refobjid = $1::oid AND d.classid = 'pg_catalog.pg_class'::regclass
       AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype IN ('a', 'i')
     ORDER BY a.attnum, s.seqrelid
-  `, [oid], budget);
+  `, [oid], budget());
   if (result.truncated) throw Error('PostgreSQL 备份序列目录超出预算');
-  const sequences = new Map<string, { name: string; identity: boolean; type: string; options: string; state: string }>();
+  const sequences = new Map<string, { name: string; relationName: string; identity: boolean; type: string; options: string;
+    oid: string; cycle: boolean; defaultExpression: string }>();
   for (const row of result.rows) {
-    const { c0: column, c1: schema, c2: sequence, c3: type, c4: start, c5: increment, c6: max, c7: min, c8: cache, c9: cycle, c10: dependency } = row;
+    const { c0: column, c1: schema, c2: sequence, c3: type, c4: start, c5: increment, c6: max, c7: min, c8: cache,
+      c9: cycle, c10: dependency, c11: sequenceOid, c12: defaultExpression } = row;
     if (typeof column !== 'string' || typeof schema !== 'string' || typeof sequence !== 'string' ||
       typeof type !== 'string' || !['smallint', 'integer', 'bigint'].includes(type) || !['t', 'f'].includes(String(cycle)) ||
-      ![start, increment, max, min, cache].every(value => typeof value === 'string' && integer.test(value)) || sequences.has(column))
+      ![start, increment, max, min, cache].every(value => typeof value === 'string' && integer.test(value)) ||
+      typeof sequenceOid !== 'string' || !/^\d+$/.test(sequenceOid) || typeof defaultExpression !== 'string' || sequences.has(column))
       throw Error('PostgreSQL 备份无法完整辨认字段所属序列');
     const name = qualify(schema, sequence);
     const options = `START WITH ${start} INCREMENT BY ${increment} MINVALUE ${min} MAXVALUE ${max} CACHE ${cache} ${cycle === 't' ? 'CYCLE' : 'NO CYCLE'}`;
-    const state = await connection.query('SELECT last_value::text, is_called FROM ' + name, undefined, budget);
+    sequences.set(column, { name, relationName: sequence, identity: dependency === 'i', type, options, oid: sequenceOid,
+      cycle: cycle === 't', defaultExpression });
+  }
+  return sequences;
+}
+
+/** SQL 备份保留当前值。其它默认值依赖目标库现有对象，不由备份改写。 */
+async function ownedSequences(connection: PostgresConnection, oid: string) {
+  const definitions = await readPostgresOwnedSequences(connection, oid);
+  const sequences = new Map<string, { name: string; identity: boolean; type: string; options: string; state: string }>();
+  for (const [column, spec] of definitions) {
+    const state = await connection.query('SELECT last_value::text, is_called FROM ' + spec.name, undefined, budget());
     const current = state.rows[0];
     if (state.truncated || state.rows.length !== 1 || typeof current?.c0 !== 'string' || !integer.test(current.c0) ||
       (current.c1 !== 't' && current.c1 !== 'f')) throw Error('PostgreSQL 序列当前值未完整返回');
-    sequences.set(column, { name, identity: dependency === 'i', type, options,
-      state: `SELECT pg_catalog.setval(${postgresDdlLiteral(name)}::pg_catalog.regclass, ${current.c0}, ${current.c1 === 't' ? 'true' : 'false'})` });
+    sequences.set(column, { ...spec,
+      state: `SELECT pg_catalog.setval(${postgresDdlLiteral(spec.name)}::pg_catalog.regclass, ${current.c0}, ${current.c1 === 't' ? 'true' : 'false'})` });
   }
   return sequences;
 }
@@ -65,12 +80,12 @@ export async function readPostgresTableBackup(connection: PostgresConnection, ta
     SELECT am.amname
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am am ON am.oid = c.relam
     WHERE c.oid = $1::oid AND ${eligibleTable}
-  `, [expectedOid], budget);
+  `, [expectedOid], budget());
   const method = guard.rows[0]?.c0;
   if (guard.truncated || guard.rows.length !== 1 || typeof method !== 'string')
     throw Error('整表 SQL 备份需要可读取的普通持久表，分区、继承表、行级安全和重写规则暂不支持');
   // 让服务器反编译时补齐用户 schema；回放采用同一搜索路径，避免在目标上解析成同名对象。
-  await connection.query('SET LOCAL search_path = pg_catalog', undefined, budget);
+  await connection.query('SET LOCAL search_path = pg_catalog', undefined, budget());
   const { output, oid } = await readPostgresStructureFacts(connection, table);
   if (oid !== expectedOid || output.kind !== 'r' || output.rowSecurity || output.forceRowSecurity)
     throw Error('PostgreSQL 备份的原表结构已变化');
@@ -120,7 +135,7 @@ export async function readPostgresTableBackup(connection: PostgresConnection, ta
   const triggers = await connection.query(`
     SELECT tgname, pg_catalog.pg_get_triggerdef(oid, false), tgenabled
     FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND NOT tgisinternal ORDER BY tgname
-  `, [oid], budget);
+  `, [oid], budget());
   if (triggers.truncated) throw Error('PostgreSQL 用户触发器目录超出备份预算');
   const states = new Map([['O', ''], ['D', 'DISABLE'], ['A', 'ENABLE ALWAYS'], ['R', 'ENABLE REPLICA']]);
   for (const row of triggers.rows) {

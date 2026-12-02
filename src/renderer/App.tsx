@@ -1536,6 +1536,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
     {postgresTableTransfer && <PostgresTableTransferDialog connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
+      onCreated={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}
       onDirtyChange={setPostgresTableTransferBusy} onClose={() => setPostgresTableTransfer(false)}/>}
     {mysqlDatabaseBackup && <MysqlDatabaseBackupDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onClose={() => setMysqlDatabaseBackup(false)}/>}

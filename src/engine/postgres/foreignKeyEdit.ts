@@ -51,7 +51,7 @@ const targetSql = `
 `;
 
 /** 读取允许 REFERENCES 的实际唯一键，无需读取被引用表的数据行。 */
-async function queryTargets(connection: PostgresConnection, search: string, exact?: PostgresForeignReference): Promise<Target[]> {
+async function queryTargets(connection: PostgresConnection, search: string, exact?: Pick<PostgresForeignReference, 'schema' | 'name'>): Promise<Target[]> {
   const result = await connection.query(targetSql, [search, exact?.schema ?? null, exact?.name ?? null, exact ? 1 : limit + 1],
     { rows: limit + 1, bytes: 4 * 1024 * 1024 });
   if (result.truncated) throw Error('外键候选目录超过预算，请缩小搜索范围');
@@ -59,6 +59,10 @@ async function queryTargets(connection: PostgresConnection, search: string, exac
     const raw = String(row.c0);
     return { ...targetRecord.parse(JSON.parse(raw)), stamp: createHash('sha256').update(raw).digest('hex') };
   });
+}
+
+export async function readPostgresForeignTarget(connection: PostgresConnection, reference: Pick<PostgresForeignReference, 'schema' | 'name'>) {
+  return (await queryTargets(connection, '', reference))[0];
 }
 
 /** 返回首批候选并明确告知截断，用户可按 schema 或关系名称继续搜索。 */

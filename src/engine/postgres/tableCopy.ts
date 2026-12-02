@@ -74,7 +74,7 @@ export async function readPostgresCopyColumns(connection: PostgresConnection, oi
 }
 
 /** 新序列按实际副本极值推进，方向与步长不变，使用 numeric 避免 int64 中间运算溢出。 */
-function advanceIdentity(target: string, column: string): string {
+export function advancePostgresCopySequence(target: string, column: string): string {
   const name = postgresIdentifier(column);
   return `WITH seq AS (SELECT pg_catalog.pg_get_serial_sequence(${postgresDdlLiteral(target)}, ${postgresDdlLiteral(column)})::regclass AS oid),
 extreme AS (SELECT pg_catalog.max(${name})::numeric AS hi, pg_catalog.min(${name})::numeric AS lo FROM ONLY ${target}),
@@ -106,7 +106,7 @@ export function postgresTableCopySql(input: PostgresTableCopyInput, columns: Cop
       'INSERT INTO ' + target + ' (' + writable.join(', ') + ')' +
       (columns.some(column => column.identity) ? ' OVERRIDING SYSTEM VALUE' : '') +
       ' SELECT ' + writable.join(', ') + ' FROM ONLY ' + source);
-    statements.push(...columns.filter(column => column.identity).map(column => advanceIdentity(target, column.name)));
+    statements.push(...columns.filter(column => column.identity).map(column => advancePostgresCopySequence(target, column.name)));
   }
   return { table: target, lock, statements };
 }

@@ -99,7 +99,7 @@ export async function startPostgresDdl(connection: PostgresConnection, readOnly:
 }
 
 /** 通过服务器真实目录验证 schema、权限及名称，保留 OID 识别同名替换。 */
-async function preflight(connection: PostgresConnection, input: PostgresCreateTableTarget & { schema: string }, name: string,
+async function preflight(connection: PostgresConnection, input: { database: string; schema: string }, name: string,
   fields: string[], label: string, children: string[] = []): Promise<string> {
   if (connection.database !== input.database) throw Error('PostgreSQL 原数据库已变化');
   const result = await connection.query(`
@@ -121,6 +121,7 @@ async function preflight(connection: PostgresConnection, input: PostgresCreateTa
   }
   return schema.c0;
 }
+export { preflight as preflightPostgresNewRelation };
 
 /** 同 schema 的操作仅锁原视图，避免 LOCK TABLE 递归锁底层关系。 */
 function viewGuard(schema: string, name: string, table: string, stamp: string, kind: 'v' | 'm' = 'v'): Pick<Plan, 'guard' | 'preflight' | 'protocol'> {
@@ -629,7 +630,7 @@ export class PostgresCreateTableWorkspace {
         const guard = viewGuard(schema, name, qualified, original.stamp, kind);
         if (draft.action === 'rename') {
           if (draft.name === name) throw Error('请输入不同的视图名称');
-          await preflight(connection, { connectionId, database, schema }, draft.name, [], label);
+          await preflight(connection, { database, schema }, draft.name, [], label);
           const identifier = postgresIdentifier(draft.name);
           return {
             ...guard, table: prefix + identifier, success: 'PostgreSQL ' + label + '已确认重命名',

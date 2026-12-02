@@ -11,7 +11,7 @@ test.skip(process.env.DBARK_POSTGRES_TABLE_TRANSFER_NATIVE !== '1', '仅运行�
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、替换、冲突和取消', async ({}, info) => {
+test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、筛选、替换和取消', async ({}, info) => {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET;
   const user = process.env.DBARK_POSTGRES_TEST_USER ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
   const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
@@ -24,10 +24,12 @@ test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、�
   const options = { host: '127.0.0.1', user, password, connectionTimeoutMillis: 2000 };
   const left = new Client({ ...options, port, database });
   const right = new Client({ ...options, port: targetPort, database: targetDatabase });
+  const writer = user + '_writer';
+  const rightWriter = new Client({ ...options, user: writer, port: targetPort, database: targetDatabase });
   const blocker = new Client({ ...options, port: targetPort, database: targetDatabase });
   const qualified = '"public"."台账"';
   try {
-    await left.connect(); await right.connect(); await blocker.connect();
+    await left.connect(); await right.connect(); await rightWriter.connect(); await blocker.connect();
     const createTarget = (table: string, extra: string) => `CREATE TABLE ${table} (
       raw bytea, id bigint GENERATED ALWAYS AS IDENTITY (START WITH 17) PRIMARY KEY,
       note text, amount numeric(40,18), derived integer GENERATED ALWAYS AS (length(note)${extra}) STORED,
@@ -74,7 +76,28 @@ test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、�
       INSERT INTO ${guardedTable} VALUES (100,8.00);
       INSERT INTO public."级联子表" VALUES (100)`);
 
-    const writer = user + '_writer';
+    const portable = '"public"."便携\'明细"', parent = '"public"."便携父项"';
+    const receiveSchema = '接收 区', emptyCopy = '"接收 区"."空结构"', dataCopy = '"接收 区"."数据副本"';
+    await left.query(`CREATE TABLE ${parent}(code integer PRIMARY KEY);
+      INSERT INTO ${parent} VALUES (7);
+      CREATE TABLE ${portable}(id bigint GENERATED ALWAYS AS IDENTITY (START WITH 7 INCREMENT BY 3) PRIMARY KEY,
+        ticket bigserial UNIQUE, amount numeric(30,8) NOT NULL DEFAULT 0, raw bytea, note text COLLATE "C",
+        calculated integer GENERATED ALWAYS AS (length(note)) STORED, local_note text DEFAULT '原默认 nextval(',
+        parent_id bigint REFERENCES ${portable}(id), parent_code integer REFERENCES ${parent}(code),
+        CONSTRAINT positive_amount CHECK (amount >= 0));
+      CREATE INDEX "便携索引" ON ${portable}(lower(note)) WHERE note IS NOT NULL;
+      COMMENT ON INDEX public."便携索引" IS '索引注释';
+      COMMENT ON CONSTRAINT positive_amount ON ${portable} IS '金额条件';
+      COMMENT ON COLUMN ${portable}.amount IS '金额';
+      COMMENT ON TABLE ${portable} IS '整表说明';
+      INSERT INTO ${portable}(amount,raw,note,parent_id,parent_code) VALUES
+        (9007199254740993.00000001,decode('00ff','hex'),'北',NULL,7),(0,NULL,'南',7,7),(3,NULL,NULL,NULL,7);
+      CREATE FUNCTION public.transfer_local_default() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+      CREATE TABLE public."本地定义"(value integer DEFAULT public.transfer_local_default())`);
+    await right.query(`CREATE TABLE ${parent}(code integer PRIMARY KEY);
+      CREATE SCHEMA "接收 区";
+      GRANT USAGE, CREATE ON SCHEMA "接收 区" TO ${writer};
+      GRANT REFERENCES ON TABLE ${parent} TO ${writer}`);
     await left.query('GRANT SELECT, INSERT ON TABLE ' + qualified + ' TO ' + writer);
     await right.query('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO ' + writer);
     await right.query('GRANT UPDATE ON TABLE public."合并台账" TO ' + writer);
@@ -417,11 +440,69 @@ test('跨 PostgreSQL 数据库传输，核对映射、按键写入、筛选、�
     await preview.click();
     await expect(modal.getByRole('alert')).toContainText('目标存在可能级联删除');
     expect((await right.query('SELECT parent FROM public."级联子表"')).rows).toEqual([{ parent: 100 }]);
+
+    await choose(text.source, '传输来源连接', database, portable);
+    await transferMode.selectOption('create-structure');
+    const schemaSelect = modal.getByLabel(text.createSchema, { exact: true });
+    const newName = modal.getByLabel(text.createName, { exact: true });
+    const applyCreate = modal.getByRole('button', { name: text.applyCreate, exact: true });
+    const creationPlan = async (table: string, rows: number, structureOnly = false) => {
+      await preview.click();
+      await expect(modal.getByText(text.creationRows(rows, structureOnly), { exact: false })).toBeVisible();
+      await expect(applyCreate).toBeDisabled();
+      await confirmation.fill(targetDatabase + '.' + table);
+      await expect(applyCreate).toBeEnabled();
+    };
+    const relationExists = async (table: string) =>
+      (await rightWriter.query('SELECT to_regclass($1) IS NOT NULL AS present', [table])).rows[0].present;
+    await schemaSelect.selectOption(receiveSchema);
+    await newName.fill('空结构');
+    await creationPlan(emptyCopy, 0, true);
+    expect(await relationExists(emptyCopy)).toBe(false);
+    await left.query(`COMMENT ON TABLE ${portable} IS '更改预览定义'`);
+    await applyCreate.click();
+    await expect(modal.getByRole('alert')).toContainText('来源行数或表结构已变化');
+    expect(await relationExists(emptyCopy)).toBe(false);
+    await left.query(`COMMENT ON TABLE ${portable} IS '整表说明'`);
+    await creationPlan(emptyCopy, 0, true);
+    await applyCreate.click();
+    await expect(modal.getByRole('status')).toContainText('已确认新建目标空表');
+    expect((await rightWriter.query(`SELECT count(*)::int AS n FROM ${emptyCopy}`)).rows[0].n).toBe(0);
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('目标 schema 已存在同名关系');
+
+    await transferMode.selectOption('create-data');
+    await newName.fill('数据副本');
+    await modal.getByText(text.sourceFilter, { exact: true }).click();
+    await addRule('id', '<=', '10');
+    const targetObjects = async () => (await rightWriter.query(
+      'SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 ORDER BY c.relname', [receiveSchema])).rows;
+    const emptyObjects = await targetObjects();
+    await creationPlan(dataCopy, 2);
+    await applyCreate.click();
+    await expect(modal.getByRole('alert')).toContainText(/foreign key constraint/i);
+    expect(await targetObjects()).toEqual(emptyObjects);
+    await right.query(`INSERT INTO ${parent} VALUES (7)`);
+    await creationPlan(dataCopy, 2);
+    await applyCreate.click();
+    await expect(modal.getByRole('status').filter({ hasText: '已确认新建目标表' })).toContainText('已确认新建目标表并核对 2 行');
+    const selectData = 'SELECT id::text,ticket::text,amount::text,encode(raw,\'hex\'),note,calculated,local_note,parent_id::text,parent_code FROM ';
+    expect((await rightWriter.query(selectData + dataCopy + ' ORDER BY id')).rows).toEqual(
+      (await left.query(selectData + portable + ' WHERE id <= 10 ORDER BY id')).rows);
+    expect((await rightWriter.query(`INSERT INTO ${dataCopy}(note,parent_id,parent_code) VALUES ('新',7,7)
+      RETURNING id::text,ticket::text,amount::text,local_note,calculated`)).rows[0])
+      .toEqual({ id: '13', ticket: '3', amount: '0.00000000', local_note: '原默认 nextval(', calculated: 1 });
+    expect((await rightWriter.query('SELECT obj_description($1::regclass) AS comment', [dataCopy])).rows[0].comment).toBe('整表说明');
+    await choose(text.source, '传输来源连接', database, '"public"."本地定义"');
+    await newName.fill('不可移植');
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('来源定义依赖自定义类型、排序规则、函数或其他数据库对象');
+    expect(await relationExists('"接收 区"."不可移植"')).toBe(false);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);
     throw reason;
-  } finally { await Promise.allSettled([left.end(), right.end(), blocker.end()]); }
+  } finally { await Promise.allSettled([left.end(), right.end(), rightWriter.end(), blocker.end()]); }
 });

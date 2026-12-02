@@ -4,7 +4,7 @@ import { postgresIdentifier as quote } from '../../shared/postgresSql';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import { isPostgresImportUpdateColumn, type PostgresTableOutcome } from '../../shared/postgresTable';
-import { postgresTableTransferLimits as limits, postgresTableTransferUsesKey, postgresTableTransferZh as text,
+import { postgresTableTransferCreatesTable, postgresTableTransferLimits as limits, postgresTableTransferUsesKey, postgresTableTransferZh as text,
   type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mappedColumns, mappedKeyNames } from '../../shared/dataCompareMapping';
@@ -12,6 +12,7 @@ import type { PostgresConnection } from './connection';
 import { configurePostgresCompare } from './dataCompare';
 import { readRelation } from './tableWorkspace';
 import { indexPostgresImportStage, readPostgresImportKeys } from './importConflict';
+import { preparePostgresTransferCreate } from './tableTransferCreate';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
@@ -20,7 +21,8 @@ type TransferWrites = { insert: boolean; update: boolean; delete: boolean };
 async function start(connection: PostgresConnection, sql: string, check: () => void) {
   await connection.query(sql, undefined, budget());
   await configurePostgresCompare(connection, check);
-  for (const setting of ["lock_timeout = '5s'", "statement_timeout = '120s'", "bytea_output = 'hex'"]) {
+  for (const setting of ["lock_timeout = '5s'", "statement_timeout = '120s'", "bytea_output = 'hex'",
+    'standard_conforming_strings = on', 'quote_all_identifiers = off']) {
     await connection.query('SET LOCAL ' + setting, undefined, budget());
     check();
   }
@@ -137,24 +139,32 @@ async function prepareReplacement(connection: PostgresConnection, target: Awaite
 /** 检查两端声明后按映射顺序投影。目标可有额外字段，由目标默认规则和约束处理。 */
 export async function preparePostgresTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput, check: () => void, writing: boolean) {
   const mode = input.mode ?? 'append', keyed = postgresTableTransferUsesKey(mode);
-  const writes = { insert: mode !== 'update-existing', update: mode === 'merge' || mode === 'update-existing', delete: mode === 'replace' };
+  const copiesData = mode !== 'create-structure';
+  const writes = { insert: copiesData && mode !== 'update-existing', update: mode === 'merge' || mode === 'update-existing', delete: mode === 'replace' };
   await start(source, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', check);
   // 仅补入账号可以只有 INSERT。固定目标快照，普通写锁配合唯一约束保护并发插入。
   const targetBegin = !writing || mode === 'skip-existing' ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN';
   await start(target, !writing && !keyed ? targetBegin + ' READ ONLY' : targetBegin, check);
   const left = await relation(source, input.source.table, undefined, 'ACCESS SHARE');
   check();
-  const right = await relation(target, input.target.table, writes);
-  if (source.database === target.database && left.sql === right.sql) await rejectSelfTransfer(source, target);
-  const destination = writing ? await relation(target, input.target.table, writes,
-    writes.update || writes.delete ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
+  let destination: Awaited<ReturnType<typeof relation>> | undefined;
+  const creation = postgresTableTransferCreatesTable(mode)
+    ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check) : undefined;
+  if (!creation) {
+    const right = await relation(target, input.target.table, writes);
+    if (source.database === target.database && left.sql === right.sql) await rejectSelfTransfer(source, target);
+    destination = writing ? await relation(target, input.target.table, writes,
+      writes.update || writes.delete ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
+  }
   check();
+  const targetSql = destination?.sql ?? input.target.table;
   const mapping = input.mapping ?? left.columns.map(({ name }) => ({ source: name, target: name, key: false }));
-  const sourceColumns = mappedColumns(left.columns, mapping, 'source'), targetColumns = mappedColumns(destination.columns, mapping, 'target');
-  const leftTypes = new Set(left.syncColumns), rightTypes = new Set(destination.syncColumns);
+  const sourceColumns = mappedColumns(left.columns, mapping, 'source');
+  const targetColumns = destination ? mappedColumns(destination.columns, mapping, 'target') : sourceColumns;
+  const leftTypes = new Set(left.syncColumns), rightTypes = destination ? new Set(destination.syncColumns) : leftTypes;
   const columns = sourceColumns.map((column, index) => {
     const match = targetColumns[index];
-    if (match.type !== column.type || !leftTypes.has(column.name) || !rightTypes.has(match.name))
+    if (copiesData && (match.type !== column.type || !leftTypes.has(column.name) || !rightTypes.has(match.name)))
       throw Error('映射字段需要同声明类型的内置字段：' + column.name + ' → ' + match.name);
     return { name: match.name, source: column.name, type: match.type, generated: match.generated && !match.identityAlways };
   });
@@ -162,26 +172,28 @@ export async function preparePostgresTransfer(source: PostgresConnection, target
   const sourceNames = columns.map(column => quote(column.source)).join(', ');
   const writable = columns.filter(column => !column.generated).map(column => quote(column.name)).join(', ');
   if (writes.insert && !writable) throw Error('目标表没有可写入的对应字段');
-  const merge = keyed ? await prepareKeyed(target, destination, targetColumns, mappedKeyNames(mapping, 'target'), mode, writes) : undefined;
+  const merge = keyed && destination ? await prepareKeyed(target, destination, targetColumns, mappedKeyNames(mapping, 'target'), mode, writes) : undefined;
   const condition = transferCondition(left, input.sourceFilter, '来源');
   const sourceScope = `FROM ONLY ${left.sql}` + (condition ? ' WHERE ' + condition : '');
-  const replacement = input.replacement ? await prepareReplacement(target, destination, input.replacement) : undefined;
+  const replacement = input.replacement && destination ? await prepareReplacement(target, destination, input.replacement) : undefined;
   check();
   const sourceVersion = replacement ? await readTransferScopeVersion(source, sourceScope, '来源') : undefined;
-  const count = sourceVersion ? undefined : await source.query(`
+  const count = sourceVersion || !copiesData ? undefined : await source.query(`
     SELECT pg_catalog.count(*)::text FROM (SELECT 1 ${sourceScope} LIMIT ${limits.rows + 1}) AS bounded
   `, undefined, budget());
   check();
   if (count?.truncated) throw Error('无法核对来源行数');
-  const rows = sourceVersion?.rows ?? transferRowCount(count?.rows[0]?.c0, '来源');
+  const rows = !copiesData ? 0 : sourceVersion?.rows ?? transferRowCount(count?.rows[0]?.c0, '来源');
   const incoming = writes.insert && merge ? `SELECT source.* FROM ${stage} AS source
-  WHERE NOT EXISTS (SELECT 1 FROM ONLY ${destination.sql} AS destination WHERE ${merge.match})` : undefined;
-  const insert = writes.insert ? `INSERT INTO ${destination.sql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
-  const sql = [merge?.update, replacement?.deleteSql, insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert]
+  WHERE NOT EXISTS (SELECT 1 FROM ONLY ${targetSql} AS destination WHERE ${merge.match})` : undefined;
+  const insert = writes.insert ? `INSERT INTO ${targetSql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
+  const sql = [...(creation?.beforeData ?? []), merge?.update, replacement?.deleteSql,
+    insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert,
+    ...(creation?.afterData ?? []), ...(rows ? creation?.advance ?? [] : [])]
     .filter(Boolean).join(';\n\n');
-  return { columns, rows, names, sourceNames, sourceScope, target: destination.sql, confirmation: input.target.database + '.' + destination.sql,
-    stamp: JSON.stringify([left.stamp, destination.stamp, merge?.id]), sourceVersion: sourceVersion?.stamp,
-    sql, insert, incoming, merge, mode, replacement };
+  return { columns, rows, names, sourceNames, sourceScope, target: targetSql, confirmation: input.target.database + '.' + targetSql,
+    stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp]), sourceVersion: sourceVersion?.stamp,
+    sql, insert, incoming, merge, mode, replacement, creation };
 }
 
 /** 流按目标接收速度加背压，先确认两条 COPY 命令退出，再决定目标事务是否提交。 */
@@ -249,7 +261,15 @@ async function verifyInsert(target: PostgresConnection, plan: Awaited<ReturnType
 
 export async function applyPostgresTransfer(source: PostgresConnection, target: PostgresConnection,
   plan: Awaited<ReturnType<typeof preparePostgresTransfer>>, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
-  const counts = await stagePostgresTransfer(source, target, plan, check);
+  if (plan.creation) {
+    await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
+    for (const sql of plan.creation.beforeData) {
+      await target.query(sql, undefined, budget(), undefined, 'extended');
+      check();
+    }
+  }
+  const counts = plan.mode === 'create-structure' || (plan.creation && !plan.rows)
+    ? undefined : await stagePostgresTransfer(source, target, plan, check);
   if (JSON.stringify(counts) !== JSON.stringify(expected)) throw Error('预计新增或匹配行数已变化，请重新预览');
   if (plan.replacement) {
     const removed = await target.query(`WITH deleted AS (${plan.replacement.deleteSql} RETURNING 1)
@@ -267,6 +287,19 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
   }
   await verifyInsert(target, plan, counts?.inserted ?? plan.rows);
   check();
+  if (plan.creation) {
+    for (const sql of plan.creation.afterData) {
+      await target.query(sql, undefined, budget(), undefined, 'extended');
+      check();
+    }
+    await plan.creation.verify();
+    check();
+    for (const sql of plan.rows ? plan.creation.advance : []) {
+      const advanced = await target.query(sql, undefined, budget(), undefined, 'extended');
+      if (advanced.truncated || typeof advanced.rows[0]?.c0 !== 'string') throw Error('未能推进新表的独立序列');
+      check();
+    }
+  }
   // 延迟外键等约束在提交前主动核对，避免把已知校验失败留到提交回执阶段。
   await target.query('SET CONSTRAINTS ALL IMMEDIATE', undefined, budget());
   check();
@@ -279,6 +312,8 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
     const status = target.state();
     if (status.transactionKnown && !status.transactionOpen) {
       if (committed.postgresCommand === 'COMMIT') {
+        if (plan.creation) return { outcome: 'committed', affected: plan.rows,
+          message: plan.mode === 'create-structure' ? '已确认新建目标空表' : '已确认新建目标表并核对 ' + plan.rows + ' 行' };
         if (plan.replacement) return { outcome: 'committed', affected: plan.replacement.deleted + plan.rows,
           message: '已确认替换。' + text.replacementRows(plan.replacement.deleted, plan.rows) };
         if (counts) return { outcome: 'committed', affected: counts.inserted + counts.matchedUpdates, conflictCounts: counts,

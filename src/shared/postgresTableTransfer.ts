@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
 import { dataFieldMappingSchema } from './dataCompareMapping';
+import { postgresNewIdentifier } from './postgresCreateTable';
+import { parsePostgresCatalogName } from './postgresSql';
 import type { FileImportConflictCounts } from './fileImportConflict';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
-const mode = z.enum(['append', 'merge', 'update-existing', 'skip-existing', 'replace']);
+const mode = z.enum(['append', 'merge', 'update-existing', 'skip-existing', 'replace', 'create-structure', 'create-data']);
 const activeFilter = postgresAdvancedTableFilterSchema.refine(filter => filter.rules.some(rule => rule.enabled !== false), '请启用至少一条筛选条件');
 const replacement = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('all') }).strict(),
@@ -16,15 +18,27 @@ const distinct = ({ source, target }: z.infer<typeof pair>) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table;
 const validKeys = (input: z.infer<typeof pair>) => postgresTableTransferUsesKey(input.mode) || !input.mapping?.some(field => field.key);
 const validReplacement = (input: z.infer<typeof pair>) => (input.mode === 'replace') === !!input.replacement;
+const validCreation = (input: z.infer<typeof pair>) => {
+  if (!postgresTableTransferCreatesTable(input.mode)) return true;
+  const target = parsePostgresCatalogName(input.target.table);
+  return !!target && postgresNewIdentifier.safeParse(target.schema).success && postgresNewIdentifier.safeParse(target.name).success &&
+    !target.schema.startsWith('pg_') && target.schema !== 'information_schema' && !input.mapping &&
+    (input.mode !== 'create-structure' || !input.sourceFilter);
+};
 
 export const postgresTableTransferPreviewSchema = pair.strict().refine(distinct, '请选择不同的来源和目标表')
-  .refine(validKeys, '匹配键适用于合并、仅更新和仅补入').refine(validReplacement, '请选择替换的目标范围');
+  .refine(validKeys, '匹配键适用于合并、仅更新和仅补入').refine(validReplacement, '请选择替换的目标范围')
+  .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义');
 export const postgresTableTransferApplySchema = pair.extend({ token: z.uuid(), confirmation: z.string().min(1).max(1024) })
   .strict().refine(distinct, '请选择不同的来源和目标表').refine(validKeys, '匹配键适用于合并、仅更新和仅补入')
-  .refine(validReplacement, '请选择替换的目标范围');
+  .refine(validReplacement, '请选择替换的目标范围')
+  .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义');
 export type PostgresTableTransferMode = z.infer<typeof mode>;
 export function postgresTableTransferUsesKey(mode: PostgresTableTransferMode | undefined): boolean {
   return mode === 'merge' || mode === 'update-existing' || mode === 'skip-existing';
+}
+export function postgresTableTransferCreatesTable(mode: PostgresTableTransferMode | undefined): boolean {
+  return mode === 'create-structure' || mode === 'create-data';
 }
 export type PostgresTableTransferInput = z.infer<typeof postgresTableTransferPreviewSchema>;
 export type PostgresTableTransferApplyInput = z.infer<typeof postgresTableTransferApplySchema>;
@@ -41,9 +55,11 @@ export interface PostgresTableTransferPreview {
 export const postgresTableTransferLimits = { rows: 100_000, bytes: 256 * 1024 * 1024, lifetimeMs: 5 * 60_000, timeoutMs: 180_000 };
 export const postgresTableTransferZh = {
   title: 'PostgreSQL 数据传输', source: '来源', target: '目标',
-  scope: '将来源数据写入已有目标表。实际数据取自执行时的来源快照。',
+  scope: '实际数据取自执行时的来源快照。',
   mode: '传输方式', append: '追加到已有表', merge: '按键合并',
   updateExisting: '仅更新已有行', skipExisting: '仅补入缺失行', replace: '替换目标数据',
+  createStructure: '新建表 · 仅结构', createData: '新建表 · 结构和数据',
+  createSchema: '目标 schema', createName: '新表名', schemaLoading: '正在读取可建表的 schema', noWritableSchema: '目标库没有可建表的 schema',
   sourceFilter: '来源记录筛选', filterLoading: '正在读取来源字段',
   targetFilter: '目标记录筛选', targetFilterLoading: '正在读取目标字段',
   targetScope: '替换范围', chooseScope: '选择目标范围', allTarget: '整张目标表', filteredTarget: '满足目标条件的记录',
@@ -55,9 +71,11 @@ export const postgresTableTransferZh = {
   keyHint: '默认按目标主键匹配，也可标记目标完整的非空唯一键。',
   preview: '预览传输', apply: '确认追加', applyMerge: '确认合并', applyUpdate: '确认更新已有行', applyMissing: '确认补入缺失行',
   applyReplace: '确认替换',
+  applyCreate: '确认新建并传输',
   confirm: '输入准确的目标名',
   busy: '正在核对或传输 PostgreSQL 数据', cancel: '取消传输', close: '关闭',
   sql: '查看写入语句', rows: (count: number) => `将追加 ${count} 行`,
+  creationRows: (count: number, structureOnly: boolean) => structureOnly ? '将新建空表' : `将新建表并写入 ${count} 行`,
   replacementRows: (deleted: number, inserted: number) => `删除 ${deleted} 行 · 写入 ${inserted} 行`,
   matchKey: '匹配键',
   counts: (value: FileImportConflictCounts) => `新增 ${value.inserted} 行 · 更新 ${value.matchedUpdates} 行 · 保留已有 ${value.skippedExisting} 行` +
