@@ -35,6 +35,7 @@ import { postgresSchemaManageZh } from './locales/postgresSchemaManage.zh-CN';
 import type { PostgresSchemaPreviewInput } from '../shared/postgresSchemaManage';
 import { PostgresCreateTableDialog } from './components/PostgresCreateTableDialog';
 import { PostgresTableCopyDialog } from './components/PostgresTableCopyDialog';
+import { PostgresTableTransferDialog } from './components/PostgresTableTransferDialog';
 import { PostgresCreateViewDialog } from './components/PostgresCreateViewDialog';
 import { PostgresStructureDialog, type PostgresStructureSearchFocus } from './components/PostgresStructureDialog';
 import { PostgresTableTab } from './components/PostgresTableTab';
@@ -286,6 +287,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   }, [settings.activeTabId, tabOrderKey, tabScrollRevision]);
   const [schemaCompare, setSchemaCompare] = useState(false);
   const [mysqlDataTransfer, setMysqlDataTransfer] = useState(false);
+  const [postgresTableTransfer, setPostgresTableTransfer] = useState(false);
+  const [postgresTableTransferBusy, setPostgresTableTransferBusy] = useState(false);
   const [serverMonitor, setServerMonitor] = useState(false);
   const [postgresRoles, setPostgresRoles] = useState(false);
   const [structureSearch,setStructureSearch]=useState(false);
@@ -369,7 +372,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     return () => { unsubscribeTasks?.(); unsubscribeMenu?.(); };
   }, []);
   useEffect(() => { document.documentElement.dataset.theme = settings.theme; }, [settings.theme]);
-  const hasDirty = dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
+  const hasDirty = postgresTableTransferBusy || dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
   useEffect(() => { if (ready) void invoke('app.setDirty', { dirty: hasDirty }).catch(reason => useWorkspace.getState().notify(errorMessage(reason), true)); }, [hasDirty, ready]);
   useEffect(() => {
     if (!notice || notice.error) return;
@@ -1287,6 +1290,9 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     'favorites-manage': handler(openWorkbenchManager), 'object-link': handler(openObjectLink),
     // 全库搜索仍提供离线保存查询入口；数据库搜索由弹窗内的真实连接能力限制。
     'mysql-data-transfer': handler(() => setMysqlDataTransfer(true), networkConnections.some(profile => !profile.pendingFiles?.length)),
+    'postgres-table-transfer': handler(() => {
+      if (!document.querySelector(appModalSelector)) setPostgresTableTransfer(true);
+    }, connections.some(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)),
     'schema-compare': handler(() => setSchemaCompare(true), !!networkConnections.length), 'structure-search': handler(() => setStructureSearch(true)),
     'server-monitor': handler(() => setServerMonitor(true), !sqliteObjects && !!monitorConnections.length),
     'postgres-roles': handler(() => { if (!document.querySelector(appModalSelector)) setPostgresRoles(true); }, !!roleConnections.length),
@@ -1529,6 +1535,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {sqliteDataCompare && <SqliteDataCompareDialog connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
+    {postgresTableTransfer && <PostgresTableTransferDialog connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
+      onDirtyChange={setPostgresTableTransferBusy} onClose={() => setPostgresTableTransfer(false)}/>}
     {mysqlDatabaseBackup && <MysqlDatabaseBackupDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onClose={() => setMysqlDatabaseBackup(false)}/>}
     {mysqlSqlFile && <MysqlSqlFileDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}

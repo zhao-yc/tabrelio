@@ -62,6 +62,7 @@ import { postgresTableManageApplySchema, postgresTableManagePreviewSchema } from
 import { postgresCreateViewPreviewSchema, postgresEditViewPreviewSchema, postgresViewManagePreviewSchema, postgresViewQueryInspectSchema } from './postgresCreateView';
 import { postgresCreateTableApplySchema, postgresCreateTablePreviewSchema, postgresCreateTableSchemasSchema } from './postgresCreateTable';
 import { postgresTableCopyApplySchema, postgresTableCopyPreviewSchema } from './postgresTableCopy';
+import { postgresTableTransferApplySchema, postgresTableTransferPreviewSchema } from './postgresTableTransfer';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
 import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
 import { postgresTableCalendarSchema, postgresTableHistogramSchema } from './postgresTable';
@@ -481,6 +482,9 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'postgres.compareData': postgresDataCompareSchema,
   'postgres.compareData.catalogue': postgresDataCompareCatalogueSchema,
+  'postgres.tableTransfer.preview': postgresTableTransferPreviewSchema,
+  'postgres.tableTransfer.apply': postgresTableTransferApplySchema,
+  'postgres.tableTransfer.cancel': z.object({ taskId: z.uuid() }).strict(),
   'postgres.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'sqlite.compareData': sqliteDataCompareSchema,
   'sqlite.compareData.cancel': z.object({ taskId: id }).strict(),

@@ -24,7 +24,7 @@ const compareLabels = { mysql: mysqlDataCompareZh, postgres: postgresDataCompare
 const kinds = ['source-only', 'target-only', 'different'] as const;
 const syncActions = { 'source-only': sync.insert, 'target-only': sync.delete, different: sync.update };
 
-function CompareEndpoint({ label, connections, disabled, value, change, dialect }: {
+export function CompareEndpoint({ label, connections, disabled, value, change, dialect }: {
   label: string; connections: readonly Connection[]; disabled: boolean; dialect: Dialect; value: Endpoint; change(next: Endpoint): void;
 }) {
   const text = compareLabels[dialect], command = dialect === 'postgres' ? 'postgres.compareData.catalogue' : 'mysql.compareData.catalogue';

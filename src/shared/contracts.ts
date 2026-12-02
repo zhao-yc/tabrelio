@@ -564,6 +564,9 @@ export interface CommandMap {
   'mysql.compareData.cancel': { input: { taskId: string }; output: void };
   'postgres.compareData': { input: import('./postgresDataCompare').PostgresDataCompareInput; output: import('./postgresDataCompare').PostgresDataCompareOutput };
   'postgres.compareData.catalogue': { input: import('./postgresDataCompare').PostgresDataCompareCatalogueInput; output: string[] };
+  'postgres.tableTransfer.preview': { input: import('./postgresTableTransfer').PostgresTableTransferInput; output: import('./postgresTableTransfer').PostgresTableTransferPreview };
+  'postgres.tableTransfer.apply': { input: import('./postgresTableTransfer').PostgresTableTransferApplyInput; output: import('./postgresTable').PostgresTableOutcome };
+  'postgres.tableTransfer.cancel': { input: { taskId: string }; output: void };
   'postgres.compareData.cancel': { input: { taskId: string }; output: void };
   'sqlite.compareData': { input: import('./sqliteDataCompare').SqliteDataCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
   'sqlite.compareData.cancel': { input: { taskId: string }; output: void };

@@ -1,0 +1,154 @@
+import { Client } from 'pg';
+import type { PostgresConnectionProfile } from '../../src/shared/contracts';
+import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
+import { postgresTableTransferZh as text } from '../../src/shared/postgresTableTransfer';
+import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.skip(process.env.DBARK_POSTGRES_TABLE_TRANSFER_NATIVE !== '1', '仅运行本轮隔离 PostgreSQL 数据传输');
+test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
+test.describe.configure({ timeout: 120000, retries: 0 });
+
+test('跨 PostgreSQL 数据库追加整表，原值核对、冲突和取消保持目标事务一致', async ({}, info) => {
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET;
+  const user = process.env.DBARK_POSTGRES_TEST_USER ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
+  const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
+  const targetPort = Number(process.env.DBARK_POSTGRES_TARGET_PORT ?? port);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin', 'win32'].includes(process.platform) || info.retry || info.config.workers !== 1 ||
+      !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) || (targetDatabase !== database + '_target' && (targetPort === port || targetDatabase !== database)) ||
+      user !== database || !/^[a-f0-9]{64}$/.test(password) || [port, targetPort].some(value => !Number.isInteger(value) || value <= 1024 || value > 65535) ||
+      ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key])) throw Error('需要本轮独占源码和 PostgreSQL 回环连接');
+  const { page } = ownedDesktopResources(info);
+  const options = { host: '127.0.0.1', user, password, connectionTimeoutMillis: 2000 };
+  const left = new Client({ ...options, port, database });
+  const right = new Client({ ...options, port: targetPort, database: targetDatabase });
+  const blocker = new Client({ ...options, port: targetPort, database: targetDatabase });
+  const qualified = '"public"."台账"';
+  try {
+    await left.connect(); await right.connect(); await blocker.connect();
+    const createTarget = (table: string, extra: string) => `CREATE TABLE ${table} (
+      raw bytea, id bigint GENERATED ALWAYS AS IDENTITY (START WITH 17) PRIMARY KEY,
+      note text, amount numeric(40,18), derived integer GENERATED ALWAYS AS (length(note)${extra}) STORED,
+      local_note text NOT NULL DEFAULT '目标默认值')`;
+    await left.query(`CREATE TABLE ${qualified} (id bigint PRIMARY KEY, amount numeric(40,18), raw bytea, note text,
+      derived integer GENERATED ALWAYS AS (length(note)) STORED)`);
+    await left.query(`INSERT INTO ${qualified}(id,amount,raw,note) VALUES
+      (1,-9007199254740993.000000000000000018,decode('00ff80','hex'),$1),
+      (9223372036854775807,0,decode('','hex'),NULL)`, ['中文🚢\t\\换行\n尾']);
+    await right.query(createTarget(qualified, ''));
+    await right.query(createTarget('"public"."公式不同"', '+1'));
+    await right.query(`INSERT INTO ${qualified}(id,local_note) OVERRIDING SYSTEM VALUE VALUES(7,'原目标行')`);
+    await left.query('CREATE TABLE public."重复数据"(note text); INSERT INTO public."重复数据" VALUES (NULL),(NULL),(\'\'),(\'重复\'),(\'重复\')');
+    await left.query('INSERT INTO public."重复数据" VALUES (pg_catalog.repeat($1, 350000))', ['流']);
+    await right.query('CREATE TABLE public."重复数据"(note text)');
+    await left.query('CREATE TABLE public."外键子表"(id integer); INSERT INTO public."外键子表" VALUES (1),(2)');
+    await right.query('CREATE TABLE public."外键父表"(id integer PRIMARY KEY); INSERT INTO public."外键父表" VALUES (1); ' +
+      'CREATE TABLE public."外键子表"(id integer REFERENCES public."外键父表"(id) DEFERRABLE INITIALLY DEFERRED)');
+
+    const writer = user + '_writer';
+    await left.query('GRANT SELECT, INSERT ON TABLE ' + qualified + ' TO ' + writer);
+    await right.query('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO ' + writer);
+    const profile = (name: string, db: string, dbPort: number, login: string): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort, database: db, user: login, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const profile of profiles) await window.dbark.invoke('connections.save', profile);
+    }, [profile('传输来源连接', database, port, user), profile('传输目标连接', targetDatabase!, targetPort, writer), profile('来源物理别名', database, port, writer)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('传输窗口归属已变化'); })).click();
+    const modal = page.getByRole('dialog', { name: text.title, exact: true });
+    const choose = async (side: string, connection: string, db: string, table: string) => {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(table);
+    };
+    const preview = modal.getByRole('button', { name: text.preview, exact: true });
+    const apply = modal.getByRole('button', { name: text.apply, exact: true });
+    const confirmation = modal.getByLabel(text.confirm, { exact: true });
+    const plan = async (count: number, table: string) => {
+      await preview.click();
+      await expect(modal.getByText(new RegExp(text.rows(count)))).toBeVisible();
+      await expect(apply).toBeDisabled();
+      await confirmation.fill(targetDatabase + '.' + table);
+      await expect(apply).toBeEnabled();
+    };
+    const contents = async (client: Client) => (await client.query(
+      `SELECT id::text, amount::text, encode(raw,'hex') AS raw, note, derived FROM ${qualified} ORDER BY id`)).rows;
+    const originalRows = await contents(left), originalTarget = await contents(right);
+    await choose(text.source, '传输来源连接', database, qualified);
+    await choose(text.target, '来源物理别名', database, qualified);
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('来源和目标指向同一张');
+    await choose(text.target, '传输目标连接', targetDatabase!, qualified);
+    await plan(2, qualified);
+    expect(await contents(right)).toEqual(originalTarget);
+    await confirmation.fill('错误目标');
+    await expect(apply).toBeDisabled();
+    await confirmation.fill(targetDatabase + '.' + qualified);
+
+    // 持有目标写锁，确认已阻塞后取消，只允许本轮独占会话终止。
+    await blocker.query('BEGIN');
+    await blocker.query('LOCK TABLE ' + qualified + ' IN SHARE ROW EXCLUSIVE MODE');
+    await apply.click();
+    await expect.poll(async () => Number((await blocker.query(`
+      SELECT count(*) FROM pg_catalog.pg_locks WHERE relation=$1::regclass AND mode='RowExclusiveLock' AND NOT granted
+    `, [qualified])).rows[0].count)).toBe(1);
+    await modal.getByRole('button', { name: text.cancel, exact: true }).click();
+    await expect(modal.getByRole('alert')).toContainText('已取消，目标事务未提交');
+    await blocker.query('ROLLBACK');
+    expect(await contents(right)).toEqual(originalTarget);
+
+    await plan(2, qualified);
+    await apply.click();
+    await expect(modal.getByRole('status')).toContainText('已确认追加并核对 2 行');
+    const expected = [originalRows[0], originalTarget[0], originalRows[1]];
+    expect(await contents(right)).toEqual(expected);
+    expect(await contents(left)).toEqual(originalRows);
+    expect((await right.query(`SELECT local_note FROM ${qualified} ORDER BY id`)).rows.map(row => row.local_note))
+      .toEqual(['目标默认值', '原目标行', '目标默认值']);
+    const sequence = (await right.query('SELECT pg_catalog.pg_get_serial_sequence($1, $2) AS name', [qualified, 'id'])).rows[0].name;
+    expect((await right.query('SELECT last_value::text, is_called FROM ' + sequence)).rows[0]).toEqual({ last_value: '17', is_called: false });
+
+    await plan(2, qualified);
+    await apply.click();
+    await expect(modal.getByRole('alert')).toContainText(/duplicate key/i);
+    expect(await contents(right)).toEqual(expected);
+    await choose(text.target, '传输目标连接', targetDatabase!, '"public"."公式不同"');
+    await plan(2, '"public"."公式不同"');
+    await apply.click();
+    await expect(modal.getByRole('alert')).toContainText('字段值或行数与来源不同');
+    expect((await right.query('SELECT count(*)::int AS n FROM public."公式不同"')).rows[0].n).toBe(0);
+
+    await choose(text.source, '传输来源连接', database, '"public"."重复数据"');
+    await choose(text.target, '传输目标连接', targetDatabase!, '"public"."重复数据"');
+    await plan(6, '"public"."重复数据"');
+    await right.query('ALTER TABLE public."重复数据" ADD COLUMN 额外 TEXT');
+    await apply.click();
+    await expect(modal.getByRole('alert')).toContainText('表结构已变化');
+    expect((await right.query('SELECT count(*)::int AS n FROM public."重复数据"')).rows[0].n).toBe(0);
+    await plan(6, '"public"."重复数据"');
+    await apply.click();
+    await expect(modal.getByRole('status')).toContainText('已确认追加并核对 6 行');
+    expect((await right.query('SELECT note,count(*)::int AS n FROM public."重复数据" WHERE coalesce(length(note),0)<10 GROUP BY note ORDER BY note NULLS FIRST')).rows)
+      .toEqual([{ note: null, n: 2 }, { note: '', n: 1 }, { note: '重复', n: 2 }]);
+    const largeRow = (await right.query('SELECT length(note) AS characters, octet_length(note) AS bytes, md5(note) AS digest FROM public."重复数据" WHERE length(note)>=10')).rows;
+    expect(largeRow).toEqual([{
+      characters: 350000, bytes: 1050000,
+      digest: (await left.query('SELECT md5(note) AS digest FROM public."重复数据" WHERE length(note)>=10')).rows[0].digest,
+    }]);
+    const child = '"public"."外键子表"';
+    await choose(text.source, '传输来源连接', database, child);
+    await choose(text.target, '传输目标连接', targetDatabase!, child);
+    await plan(2, child);
+    await apply.click();
+    await expect(modal.getByRole('alert')).toContainText(/目标事务未提交.*foreign key/i);
+    expect((await right.query('SELECT count(*)::int AS n FROM ' + child)).rows[0].n).toBe(0);
+    expect(pageErrors).toEqual([]);
+    await modal.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end(), blocker.end()]); }
+});
