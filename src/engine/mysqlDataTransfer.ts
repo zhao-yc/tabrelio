@@ -24,7 +24,7 @@ import { consumeQueryFrames } from './queryStreamProtocol';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding } from './schemaCompareTableOptions';
 import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
-import { assertInnoDbCompressionCatalog, assertInnoDbRowFormatSupported, readInnoDbStorageSettings, sameSchemaRowStorage,
+import { assertInnoDbCompressionCatalog, assertInnoDbRowFormatSupported, readInnoDbStorageSettings, requireInnoDbCompressedWrites, sameSchemaRowStorage,
   schemaRowStorageClause, schemaRowStorageOptions, type SchemaRowStorage } from './schemaCompareRowFormat';
 import { assertInnoDbIndexCapacity, readInnoDbIndexCharsetWidths, type InnoDbIndexColumn } from './innodbIndexCapacity';
 import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
@@ -477,11 +477,7 @@ export async function transferDestination(context: StructureTaskContext, endpoin
     const compressed = tables.filter(table => table.storage?.format === 'COMPRESSED');
     if (compressed.length) {
       await assertInnoDbCompressionCatalog(context, endpoint.database, compressed.map(table => table.name));
-      if (dialect === 'mariadb') {
-        const { rows } = await structureTaskQuery<{ readOnly: unknown }[]>(context, 'SELECT @@GLOBAL.innodb_read_only_compressed AS readOnly');
-        if (rows.length !== 1 || ![0, '0', 'OFF'].some(value => value === rows[0].readOnly))
-          throw Error('目标 MariaDB 的压缩表只读或写入能力无法核对，未发送建表');
-      }
+      await requireInnoDbCompressedWrites(context, '建表');
     }
     const smaller = tables.filter(table => table.storage!.pageSize > storageSettings.pageSize && table.indexes.length);
     if (smaller.length) {

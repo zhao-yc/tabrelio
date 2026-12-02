@@ -288,6 +288,27 @@ describe('结构比较的保守 SQL 审查稿', () => {
     source.rowStorage.filePerTable = false;
     expect(preview(target, source, [schemaCompareRowFormat]).blocked[0].reasons.join('')).toContain('独立表空间');
   });
+  it('跨系列压缩按目标页大小及独立表空间生成计划，和索引调整共用复制 ALTER', () => {
+    const source = snapshot('`label` varchar(100), KEY `ix` (`label`(80))', 'source');
+    const target = snapshot('`label` varchar(100), KEY `ix` (`label`)', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    source.source += ' ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=16';
+    source.rowStorage = { format: 'COMPRESSED', blockSize: 16, pageSize: 16384, filePerTable: true };
+    target.rowStorage = { format: 'DYNAMIC', blockSize: 0, pageSize: 8192, filePerTable: true };
+    const rows = [schemaCompareRowFormat, 'ix'];
+    expect(preview(source, target, rows).blocked.find(item => item.name === schemaCompareRowFormat)?.reasons.join('')).toContain('页大小');
+    expect(preview(source, target, rows).statements).toEqual([]);
+    source.source = source.source.replace('KEY_BLOCK_SIZE=16', 'KEY_BLOCK_SIZE=4');
+    source.rowStorage.blockSize = 4;
+    const ready = preview(source, target, rows);
+    const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: ready.expiresAt };
+    expect(ready.blocked).toEqual([]);
+    expect(schemaSynchronizationSql(target, report, ready)).toContain('ROW_FORMAT = COMPRESSED, KEY_BLOCK_SIZE = 4,\n  ALGORITHM=COPY');
+    target.rowStorage.filePerTable = false;
+    expect(preview(source, target, rows).blocked.find(item => item.name === schemaCompareRowFormat)?.reasons.join('')).toContain('独立表空间');
+  });
   it('表注释含引擎选项时不能转换成普通备注', () => {
     const source = snapshot('`id` int', 'source'), target = snapshot('`id` int', 'target');
     source.source += " COMMENT='MERGE_THRESHOLD=40'";

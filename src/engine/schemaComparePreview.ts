@@ -167,8 +167,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     if (selectedCollation && !columnEncoding) reasons.push('替代排序规则必须用于已选字段的编码差异');
     if (crossFamily && !(columnMetadata || columnEncoding || crossFamilyIndex || row.category === 'foreignKeys' || row.category === 'checks' ||
         row.category === 'columns' && (row.status === 'added' || generated && row.status === 'changed') ||
-        row.category === 'tableOptions' && ['COMMENT', schemaCompareDefaultEncoding].includes(row.name)))
-      reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注及表默认编码');
+        row.category === 'tableOptions' && tableOptions.includes(row.name)))
+      reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注、表默认编码及 InnoDB 行格式');
     if (columnMetadata) {
       const pair = compatibleColumns.get(row.name);
       if (!current || !pair || pair.source.properties.autoIncrement || pair.target.properties.autoIncrement)

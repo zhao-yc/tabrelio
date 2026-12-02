@@ -2113,6 +2113,8 @@ MySQL 与 MariaDB 之间可新增、替换或移除命名的表级检查约束�
 
 已有普通文本列也可以在「字段」中跨系列同步字符集和排序规则。遇到目标缺少源规则时，选择该字段在目标服务器上的替代规则。转换前会检查存量文本、索引和外键，可把需要调整的索引前缀与该列一起选择。[跨系列字段编码同步](development/schema-compare-connected-preview.md#mysql-与-mariadb-同步现有表)
 
+勾选 `ROW_FORMAT` 可跨系列同步已有 InnoDB 表的实际行格式和压缩块大小。执行前会核对目标存储能力和最终索引长度，受影响的普通索引前缀可以同批调整。[同步 InnoDB 行格式](development/schema-compare-connected-preview.md#同步-innodb-行格式)
+
 同步已有视图时，从「多表比较」读取两侧目录，在「表目录差异」选择「两侧同名视图」。MySQL 与 MariaDB 之间也可比较兼容的视图，按需选择目标排序规则，再预览并确认。应用保留目标定义者及已有输出列，可在末尾补充新输出列。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)
 
 ### 全文/空间索引与XLSX

@@ -74,21 +74,35 @@ export async function readSchemaRowStorage(context: StructureTaskContext, target
   }
 }
 
-/** 预查计划中的新表，验证能读原生压缩目录，避免建表成功后才发现无权回读。 */
-export async function assertInnoDbCompressionCatalog(context: StructureTaskContext, database: string, tables: readonly string[]): Promise<void> {
+/** 提交前验证目标名称及原生目录读取权限，确保随后能核对实际压缩块。 */
+export async function assertInnoDbCompressionCatalog(context: StructureTaskContext, database: string, tables: readonly string[],
+  action: '建表' | 'ALTER' = '建表'): Promise<void> {
+  const notSent = action === 'ALTER' ? '未发送 ALTER' : '未发送建表';
   const names = tables.map(table => {
     const physical = innoDbNativeTableName(database, table);
-    if (!physical) throw Error('无法核对压缩表「' + table + '」的原生目录名称，未发送建表');
+    if (!physical) throw Error('无法核对压缩表「' + table + '」的原生目录名称，' + notSent);
     return physical;
   });
   try {
-    await structureTaskQuery(context, 'SELECT ZIP_PAGE_SIZE FROM information_schema.' + nativeCatalogue(context) +
-      ' WHERE BINARY NAME IN (' + names.map(hex).join(', ') + ') LIMIT 1');
+    const { rows } = await structureTaskQuery<{ name: string }[]>(context,
+      'SELECT NAME AS name FROM information_schema.' + nativeCatalogue(context) +
+      ' WHERE BINARY NAME IN (' + names.map(hex).join(', ') + ') LIMIT ' + (action === 'ALTER' ? names.length + 1 : 1));
+    // 已有表须在目录中准确出现，只有权限成功而匹配不到对象时仍无法验证压缩块。
+    if (action === 'ALTER' && (rows.length !== names.length || !names.every(name => rows.some(row => row.name === name))))
+      throw Error('未能在目标原生目录确认现有表');
   } catch (error) {
     context.checkCancelled();
     if (context.managed.broken || context.managed.signal?.aborted) throw error;
-    throw Error('无法读取目标 InnoDB 原生压缩目录，未发送建表');
+    throw Error('无法读取目标 InnoDB 原生压缩目录，' + notSent);
   }
+}
+
+/** MariaDB 可在运行时将 COMPRESSED 表设为只读，新建或重建压缩目标前核对实际状态。 */
+export async function requireInnoDbCompressedWrites(context: StructureTaskContext, action: '建表' | 'ALTER'): Promise<void> {
+  if (context.managed.status.dialect !== 'mariadb') return;
+  const { rows } = await structureTaskQuery<{ readOnly: unknown }[]>(context, 'SELECT @@GLOBAL.innodb_read_only_compressed AS readOnly');
+  if (rows.length !== 1 || ![0, '0', 'OFF'].some(value => value === rows[0].readOnly))
+    throw Error('目标 MariaDB 的压缩表只读或写入能力无法核对，' + (action === 'ALTER' ? '未发送 ALTER' : '未发送建表'));
 }
 
 export function schemaRowStorageClause(storage: InnoDbRowFormat, clearBlock = false, separator: ', ' | ' ' = ', '): string {

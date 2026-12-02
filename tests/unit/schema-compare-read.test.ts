@@ -5,6 +5,7 @@ import { applySchemaSynchronization, schemaSynchronizationSql } from '../../src/
 import { buildSchemaComparePreview } from '../../src/engine/schemaComparePreview';
 import { compareSchemaSnapshots } from '../../src/engine/schemaCompareProjection';
 import { schemaCapacityWarningsVerified } from '../../src/engine/schemaCompareCapacity';
+import { assertInnoDbCompressionCatalog } from '../../src/engine/schemaCompareRowFormat';
 import type { StructureTaskContext } from '../../src/engine/structureDefinition';
 import { comparisonSnapshot } from './schema-compare-fixtures';
 
@@ -18,6 +19,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
   const state = { mode: 'NO_FIELD_OPTIONS,NO_KEY_OPTIONS,ANSI_QUOTES', quoted: 0, charset: 'latin1', collation: 'latin1_swedish_ci', showGipk: 1 as unknown, identifierCase: 0 as unknown, user: '测试用户', uuid: '只用于内部身份', definition: createSql, ddlEffective: true, incompleteNamespace: false, reads: 0, cancelled: false, commands: 0, mutation: false, deny: false, hold: false, pending: undefined as (() => void) | undefined };
   const connection = new EventEmitter();
   const catalogue: { rows: unknown[] } = { rows: [] };
+  const nativeStorage: { rows: unknown[] } = { rows: [] };
   Object.assign(connection, { threadId: 42, query(sql: string, callback: (error: Error | null, rows?: unknown, fields?: unknown[]) => void) {
     sent.push(sql);
     const respond = () => {
@@ -34,6 +36,7 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
       else if (sql.includes(' AS visible')) rows = [{ visible: state.showGipk }];
       else if (sql.startsWith('SHOW CREATE')) { state.reads++; rows = [{ 'Create Table': state.mutation && state.reads === 2 ? state.definition.replace('int NOT', 'bigint NOT') : state.definition }]; }
       else if (sql.includes('FROM information_schema.SCHEMATA s')) rows = catalogue.rows;
+      else if (sql.startsWith('SELECT NAME AS name FROM information_schema.INNODB_')) rows = nativeStorage.rows;
       else if (sql.includes('FROM information_schema.TABLES')) rows = [{ charset: 'utf8mb4', collation: 'utf8mb4_bin' }];
       else if (sql.includes('FROM information_schema.COLUMNS')) rows = [{ name: 'id', nullable: 'NO', extra: '', charset: null, collation: null }];
       else if (sql.startsWith('SELECT @@version_compile_os')) {
@@ -63,10 +66,20 @@ function harness(dialect: 'mysql' | 'mariadb' = 'mysql', version = dialect === '
   } });
   const context = { managed: { connection, broken: false, signal: controller.signal, status: { dialect, version } },
     checkCancelled() { if (state.cancelled) throw new Error('比较已取消'); }, report: vi.fn(), commandStarted() { state.commands++; return () => { state.commands--; }; } } as unknown as StructureTaskContext;
-  return { context, state, sent, connection, controller, catalogue, writes };
+  return { context, state, sent, connection, controller, catalogue, nativeStorage, writes };
 }
 
 describe('比较专用结构读取', () => {
+  it('压缩既有表要求原生目录已确认准确名称，压缩新表只核对读取权限', async () => {
+    const h = harness('mariadb');
+    await expect(assertInnoDbCompressionCatalog(h.context, 'db', ['record'])).resolves.toBeUndefined();
+    await expect(assertInnoDbCompressionCatalog(h.context, 'db', ['record'], 'ALTER')).rejects.toThrow('原生压缩目录');
+    h.nativeStorage.rows = [{ name: 'db/other' }];
+    await expect(assertInnoDbCompressionCatalog(h.context, 'db', ['record'], 'ALTER')).rejects.toThrow('原生压缩目录');
+    h.nativeStorage.rows = [{ name: 'db/record' }];
+    await expect(assertInnoDbCompressionCatalog(h.context, 'db', ['record'], 'ALTER')).resolves.toBeUndefined();
+    expect(h.sent.every(sql => sql.includes('information_schema.INNODB_SYS_TABLES WHERE BINARY NAME IN'))).toBe(true);
+  });
   it('只认可精确匹配的 MySQL DECIMAL UNSIGNED 弃用警告，保留数据及其它警告的未知状态', async () => {
     const h = harness(), source = comparisonSnapshot('`amount` decimal(12,2) unsigned'),
       before = comparisonSnapshot('`amount` decimal(12,2)', 'other');

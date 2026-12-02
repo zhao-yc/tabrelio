@@ -22,7 +22,7 @@ import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 import { planTableDefaultEncoding, tableDefaultEncodingClause, tableDefaultEncodingColumnReasons } from './tableDefaultEncodingSql';
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 import { assertSchemaColumnCollationPlans } from './schemaCompareColumnCollation';
-import { isSchemaRowFormat, requireInnoDbStrictMode, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
+import { assertInnoDbCompressionCatalog, isSchemaRowFormat, requireInnoDbCompressedWrites, requireInnoDbStrictMode, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
 
 /** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
@@ -143,6 +143,10 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
       ...schemaRowStorageOptions(structureDocumentOf(current).tail.raw, current).reasons];
     const sql = 'ALTER TABLE ' + qualified(current.target.database, current.target.table) + ' ' + schemaRowStoragePlan(source, current) + ';';
     if (reasons.length || sql !== storage.sql) throw Error('行格式与已确认的预览不一致，未发送 ALTER');
+    if (source.rowStorage?.format === 'COMPRESSED') {
+      await assertInnoDbCompressionCatalog(context, current.target.database, [current.target.table], 'ALTER');
+      await requireInnoDbCompressedWrites(context, 'ALTER');
+    }
   }
   const encoding = preview.statements.find(statement => statement.category === 'tableOptions' && statement.name === schemaCompareDefaultEncoding);
   const candidates = encoding || columnCollation ? (await readTableDefaultEncodingCatalog(context)).candidates : [];

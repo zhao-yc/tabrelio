@@ -42,6 +42,8 @@ MySQL 目标可启用原来未生效的 CHECK。源端 CHECK 为 `NOT ENFORCED` 
 
 在「字段」可同步已有普通 `CHAR`、`VARCHAR`、`TEXT` 系列字段的字符集或排序规则。目标支持源配对时可直接同步，需替代时选择目标目录中同字符集的规则。操作在目标表写锁内核对字符往返、文本容量、索引键长度和外键依赖。可同批调整受影响的索引前缀。转换无法保留文本或存量数据违反唯一键与 CHECK 时，应用会停止该条变更。回读核对选定列的实际编码及其他对象的原定义。[MySQL 列字符集转换](https://dev.mysql.com/doc/refman/8.4/en/charset-conversion.html) · [MariaDB 字符集和排序规则](https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/setting-character-sets-and-collations)
 
+在「表选项」可跨系列同步 InnoDB 的 `DYNAMIC`、`COMPACT`、`REDUNDANT` 和 `COMPRESSED`。应用采用源端实际行格式，压缩时同时采用已核对的块大小。切换到非压缩格式会清除旧压缩块设置。转入压缩格式前核对目标页大小、独立表空间设置和原生目录读取权限，并检查 MariaDB 压缩表写入状态。可与兼容的索引、字段和表默认编码合并提交。[MySQL 创建压缩表](https://dev.mysql.com/doc/refman/8.4/en/innodb-compression-usage.html) · [MariaDB 压缩行格式](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-row-formats/innodb-compressed-row-format)
+
 macOS 源码 Electron 实测通过 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。覆盖收紧和放宽可空性、预览后写入 `NULL` 的整批拦截及 `SET NULL` 外键冲突。回归同时核对了预览后目标备注变化拦截、唯一键冲突整条拒绝、旧记录原值、新记录的精确小数和 `NULL` 默认值、移除必填字段默认值后的写入校验，以及字段宽度和反斜杠备注保留。用例见 `schema-compare-cross-family-native.spec.ts`。Windows 和安装包待验收。
 
 同一组双向实库用例也核对了字段扩缩容、整数与定点数互转和候选成员调整。预览后写入的超长文本、超精度小数和将移除的成员会阻止整批 ALTER。有效数据同步后，核对了文本和二进制字节、整数边界、高精度小数、`NULL`、枚举标签及索引前缀。
@@ -322,6 +324,8 @@ macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了字符集切
 InnoDB 有时会在重建后把原块大小显示为索引上的 `KEY_BLOCK_SIZE` 提示。比较依据表的实际压缩块，并继续核对索引键列、前缀、方法和其他属性。[MySQL 压缩选项](https://dev.mysql.com/doc/refman/8.4/en/innodb-compression-usage.html) · [MariaDB 建表选项](https://mariadb.com/docs/server/server-usage/tables/create-table)
 
 macOS 源码 Electron 在 MySQL 8.4.11 和 MariaDB 11.4.13 验证四种行格式、隐含的实际格式、调整及清除压缩块、目标定义漂移、索引超限拦截、联合重建前缀索引和存量行过大拒绝。另核对了原文本、二进制值、编号 0、自增计数及未选备注。用例见 `schema-compare-row-format-native.spec.ts`。
+
+同一用例也在 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 双向验证。压缩前精确核对目标表的原生目录名称，压缩后按目录回读真实块大小。实库确认目标缺少目录权限或 MariaDB 禁止写入压缩表时会在提交前停止，原表定义和记录均保留。
 
 ## 同步表级 CHECK
 
