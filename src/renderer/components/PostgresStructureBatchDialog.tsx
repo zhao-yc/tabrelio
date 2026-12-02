@@ -10,6 +10,7 @@ import { postgresStructureBatchZh as text } from '../locales/postgresStructureBa
 import { schemaCompareBatchProfilesZh as profileText } from '../locales/schemaCompareBatch.zh-CN';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
+import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
 import { PostgresTableTransferDialog } from './PostgresTableTransferDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
@@ -29,10 +30,13 @@ function mutateProfiles(input: NamedProfileChange<PostgresStructureBatchConfigur
   return invoke('dataCompareProfiles.mutate', { ...profileScope, ...change, profile: { name, configuration } });
 }
 
-function UnpairedTables({ names, label, create, disabled }: { names: string[]; label: string; create?(name: string): void; disabled?: boolean }) {
+function UnpairedTables({ names, label, create, createBatch, disabled }: {
+  names: string[]; label: string; create?(name: string): void; createBatch?(): void; disabled?: boolean;
+}) {
   if (!names.length) return null;
   return <details>
     <summary>{label}</summary>
+    {createBatch && <button type="button" disabled={disabled} onClick={createBatch}>{text.createMissingBatch}</button>}
     <ul>{names.slice(0, 50).map(name => <li key={name}>{name}{create && <>{' '}
       <button type="button" aria-label={text.createMissingFor(name)} disabled={disabled} onClick={() => create(name)}>{text.createMissing}</button>
     </>}</li>)}</ul>
@@ -63,6 +67,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [results, setResults] = useState<ReadonlyMap<string, Result>>(() => new Map());
   const [review, setReview] = useState<Sides>();
   const [creation, setCreation] = useState<string>();
+  const [batchCreation, setBatchCreation] = useState<string[]>();
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [running, setRunning] = useState<'catalogue' | 'compare' | 'preview' | 'apply'>();
@@ -88,7 +93,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [availableSource, availableTarget] = [left.filter(name => !usedSource.has(name)), right.filter(name => !usedTarget.has(name))];
   const sources = availableSource.filter(matches), targets = availableTarget.filter(matches);
   const rightNames = new Set(right), leftNames = new Set(left);
-  const onlySource = sources.filter(name => !rightNames.has(name)), onlyTarget = targets.filter(name => !leftNames.has(name));
+  const missingSource = availableSource.filter(name => !rightNames.has(name));
+  const onlySource = missingSource.filter(matches), onlyTarget = targets.filter(name => !leftNames.has(name));
   const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
 
   function clearPreview() { setPreview(undefined); setConfirmation(''); }
@@ -154,15 +160,17 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       pairs.map(pair => ({ source: pair.target, target: pair.source })), text.swapped);
   }
 
-  function rememberCreated(table: string) {
-    if (!creation) return;
-    // 回读确认后才补入目标目录。不会用新对象替代已有配对。
-    const canPair = pairs.length < batchPairLimit && !usedSource.has(creation) && !usedTarget.has(table);
-    setCatalogue(previous => previous && [previous[0], [...new Set([...previous[1], table])].sort()]);
-    if (canPair) setPairs([...pairs, { source: creation, target: table }]);
-    invalidate(); setNotice(canPair ? text.createdAndPaired(table) : text.created(table));
+  function rememberCreated(created: readonly PostgresStructureTablePair[]) {
+    // 只将提交回读确认的表补入目录。自动配对用剩余额度，不替换已有配对。
+    const paired = created.filter(pair => !usedSource.has(pair.source) && !usedTarget.has(pair.target)).slice(0, batchPairLimit - pairs.length);
+    setCatalogue(previous => previous && [previous[0], [...new Set([...previous[1], ...created.map(pair => pair.target)])].sort()]);
+    if (paired.length) setPairs([...pairs, ...paired]);
+    const name = created[0].target;
+    invalidate(created.length > 1 ? text.createdBatch(created.length, paired.length) : paired.length ? text.createdAndPaired(name) : text.created(name));
     onRefresh(target.connectionId);
   }
+
+  function creationUncertain() { invalidate(); setCatalogue(undefined); setUnknown(true); }
 
   function append(additions: ComparePair[]) {
     if (active.current) return;
@@ -244,8 +252,11 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   if (creation) return <PostgresTableTransferDialog connections={connections} onDirtyChange={onDirtyChange}
     fromComparison={{ source: { ...source, table: creation }, target: scope(target), tablePairs }}
-    onClose={() => setCreation(undefined)} onCreated={(_connection, table) => rememberCreated(table)}
-    onUncertain={() => { invalidate(); setCatalogue(undefined); setUnknown(true); }}/>;
+    onClose={() => setCreation(undefined)} onCreated={(_connection, table) => rememberCreated([{ source: creation, target: table }])}
+    onUncertain={creationUncertain}/>;
+  if (batchCreation) return <PostgresTableTransferBatchDialog connections={connections} initial={sides} onDirtyChange={onDirtyChange}
+    fromComparison={{ candidates: batchCreation, filter, tablePairs, onUncertain: creationUncertain }}
+    onClose={() => setBatchCreation(undefined)} onCreated={(_connection, created) => rememberCreated(created)}/>;
   if (review) return renderPair({ ...review, tablePairs }, () => setReview(undefined), invalidate, (comparison, selected) => {
     const value = { source: review.source.table, target: review.target.table, comparison, selected };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
@@ -269,6 +280,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <p>{text.directories(left.length, right.length)} · {text.pairCount(pairs.length, batchPairLimit)}</p>
         <Field label={text.filter}><input disabled={busy} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); }}/></Field>
         <UnpairedTables names={onlySource} label={text.sourceOnly(onlySource.length)} disabled={busy || unknown}
+          createBatch={missingSource.length > 1 ? () => { if (!active.current && !unknown) { clearPreview(); setBatchCreation(missingSource); } } : undefined}
           create={name => { if (!active.current && !unknown) { clearPreview(); setCreation(name); } }}/>
         <UnpairedTables names={onlyTarget} label={text.targetOnly(onlyTarget.length)}/>
         <fieldset disabled={busy} className="schema-compare-pair-form">

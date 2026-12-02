@@ -381,12 +381,13 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
   // 先核对目标关系命名空间，再按建表、数据、键和外键分段。
   const tablePairs = input.tables.map(({ source, target }) => ({ source, target }));
   const batchTargets = new Set(tablePairs.map(pair => pair.target));
+  const foreignPairs = [...(input.tablePairs ?? []), ...tablePairs];
   const occupied = new Set<string>();
   const plans: (TransferPlan & { creation: NonNullable<TransferPlan['creation']> })[] = [];
   let rows = 0;
   for (const entry of input.tables) {
     const plan = await planTransfer(source, target, { taskId: input.taskId, mode: input.mode,
-      source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target }, sourceFilter: entry.sourceFilter, tablePairs,
+      source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target }, sourceFilter: entry.sourceFilter, tablePairs: foreignPairs,
     }, check, writing, batchTargets);
     if (!plan.creation) throw Error('批量传输缺少目标建表定义');
     for (const name of plan.creation.relations) {

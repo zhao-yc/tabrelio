@@ -68,7 +68,14 @@ export const postgresTableTransferBatchConfigurationSchema = z.object({
     !!parsePostgresCatalogName(source) && !!parsePostgresCatalogName(target) && postgresTableTransferConfigurationSchema.safeParse({
       ...options, source: { ...input.source, table: source }, target: { ...input.target, table: target }, mode: input.mode,
     }).success), '请为每组选择不同的有效来源和目标表，并检查字段映射、筛选及替换范围');
-export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatchConfigurationSchema.safeExtend({ taskId: z.uuid() });
+export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatchConfigurationSchema.safeExtend({
+  taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional(),
+}).refine(input => {
+  if (!input.tablePairs) return true;
+  const sources = new Set(input.tables.map(table => table.source)), targets = new Set(input.tables.map(table => table.target));
+  return postgresTableTransferCreatesTable(input.mode) && input.tablePairs.every(pair =>
+    !!parsePostgresCatalogName(pair.source) && !!parsePostgresCatalogName(pair.target) && !sources.has(pair.source) && !targets.has(pair.target));
+}, '已有父表配对只用于批量新建，且不得与待建表配对重叠');
 export const postgresTableTransferBatchApplySchema = postgresTableTransferBatchPreviewSchema.safeExtend({
   token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database,
 });

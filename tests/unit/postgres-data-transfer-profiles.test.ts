@@ -154,6 +154,22 @@ it('已有表方案保留逐表映射和替换范围，拒绝嵌套目标条件'
   } })).toThrow();
 });
 
+it('批量补建可继承不同的已有配对，执行态配对不能混入存盘方案', () => {
+  const binding = { source: '"public"."父关系"', target: '"归档 区"."父关系副本"' };
+  const request = { ...batchConfiguration, taskId: randomUUID(), tablePairs: [binding] };
+  expect(validateCommand('postgres.tableTransfer.batch.preview', request)).toEqual(request);
+  const approval = { ...request, token: randomUUID(), confirmation: 'warehouse' };
+  expect(validateCommand('postgres.tableTransfer.batch.apply', approval)).toEqual(approval);
+  for (const change of [
+    { mode: 'append' }, { tablePairs: [binding, binding] }, { tablePairs: [{ ...binding, source: '未限定' }] },
+    { tablePairs: [{ ...binding, source: request.tables[0].source }] },
+    { tablePairs: [{ ...binding, target: request.tables[1].target }] },
+  ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', { ...request, ...change })).toThrow();
+  expect(() => store.mutatePostgresBatchDataTransferProfiles({ ...addBatch, profile: { ...addBatch.profile,
+    configuration: { ...batchConfiguration, tablePairs: [binding] },
+  } })).toThrow();
+});
+
 it('重开配置库后按原顺序载入批次及筛选，与同名单表方案独立', async () => {
   const [single] = store.mutatePostgresDataTransferProfiles(add);
   const before = readFileSync(file);

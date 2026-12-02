@@ -174,7 +174,8 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const close = () => { if (!active.current) onClose(); };
   const connectionName = (id: string) => connections.find(item => item.id === id)?.name ?? id;
   if (batch) return <PostgresTableTransferBatchDialog connections={connections} initial={{ source, target }}
-    onDirtyChange={onDirtyChange} onCreated={onCreated} onClose={onClose} onBack={() => setBatch(false)}/>;
+    onDirtyChange={onDirtyChange} onCreated={(connection, tables) => onCreated(connection, tables[0].target)}
+    onClose={onClose} onBack={() => setBatch(false)}/>;
   return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>

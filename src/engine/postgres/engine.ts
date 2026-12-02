@@ -709,11 +709,11 @@ export class PostgresEngine {
   }
 
   private async transferTableBatch(raw: Input, writing: boolean): Promise<PostgresTableTransferBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
-    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, tables: raw.tables };
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, tables: raw.tables, tablePairs: raw.tablePairs };
     const draft = writing ? postgresTableTransferBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresTableTransferBatchPreviewSchema.parse(request);
     const label = 'PostgreSQL 批量数据传输', profiles = this.postgresPairProfiles(raw, draft, label);
-    const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables]);
+    const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables, draft.tablePairs]);
     const previous = this.tableTransferPreviews.get(raw.owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
