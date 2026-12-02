@@ -3,7 +3,7 @@ import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
 import { assertSqliteTableCreateFactTransition, buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateFactSchema, sqliteTableCreateLimits as limits, sqliteTableCreateMessages as text, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, sqliteTableCreateReleaseSchema, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateTarget } from '../shared/sqliteTableCreate';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
-import { sqliteTableCopyBatchStatements, sqliteTableCreateConfirmation, sqliteTableCreateNames } from '../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchStatements, sqliteTableCreateConfirmation, sqliteTableCreateNames, writesExistingSqliteTables } from '../shared/sqliteTableCreate';
 
 interface Ports {
   assert(owner: ColumnsInvocation): void; same(left: ColumnsInvocation, right: ColumnsInvocation): boolean;
@@ -72,7 +72,7 @@ export class SqliteTableCreateMain {
       attachment = { id: sourceId, epoch: this.ports.epoch(sourceId), profile: profileKey(original) };
     }
     const source: Source = { owner, revision: this.ports.revision(), epoch: this.ports.epoch(input.connectionId), profile: profileKey(profile), target: { connectionId: input.connectionId, database: 'main', table: names[0] }, names, expires: Date.now() + limits.previewLifetimeMs,
-      action: 'copy' in input && (input.copy.mode === 'append' || input.copy.mode === 'merge') ? input.copy.mode : undefined, attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
+      action: 'copy' in input && writesExistingSqliteTables(input.copy.mode) ? input.copy.mode : undefined, attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
     this.valid(source); return source;
   }
   /** 首个await之前占住任务编号，取消和退出始终指向原操作。 */
@@ -125,7 +125,7 @@ export class SqliteTableCreateMain {
     this.valid(source); const preview = value as SqliteTableCreatePreviewOutput;
     const expires = Date.parse(preview?.expiresAt);
     const batch = source.names.length > 1, maxStatements = batch ? sqliteTableCopyBatchStatements : limits.statements;
-    if (!preview || typeof preview.previewId !== 'string' || !preview.previewId || preview.previewId.length > 200 || this.previews.has(preview.previewId) || this.previews.size >= limits.previews || !preview.target || !sameTarget(preview.target, source.target) || !Number.isFinite(expires) || expires <= Date.now() || expires > source.expires + 5000 || preview.confirmation !== sqliteTableCreateConfirmation(source.names) || !Array.isArray(preview.sql) || preview.sql.length < 1 || preview.sql.length > maxStatements || preview.sql.some(statement => typeof statement !== 'string' || !statement || statement.includes('\0')) || !Array.isArray(preview.warnings) || preview.warnings.length > 64 || preview.warnings.some(item => typeof item !== 'string' || item.length > 4096)) throw Error(text.stale);
+    if (!preview || typeof preview.previewId !== 'string' || !preview.previewId || preview.previewId.length > 200 || this.previews.has(preview.previewId) || this.previews.size >= limits.previews || !preview.target || !sameTarget(preview.target, source.target) || !Number.isFinite(expires) || expires <= Date.now() || expires > source.expires + 5000 || preview.confirmation !== sqliteTableCreateConfirmation(source.names, source.action) || !Array.isArray(preview.sql) || preview.sql.length < 1 || preview.sql.length > maxStatements || preview.sql.some(statement => typeof statement !== 'string' || !statement || statement.includes('\0')) || !Array.isArray(preview.warnings) || preview.warnings.length > 64 || preview.warnings.some(item => typeof item !== 'string' || item.length > 4096)) throw Error(text.stale);
     if (batch ? JSON.stringify(preview.tables) !== JSON.stringify(source.names) : preview.tables !== undefined) throw Error(text.stale);
     // 复制 SQL 来自同一 Main 内的运行时目录，表单创建仍需与预编译摘要逐字匹配。
     if (source.expected && (preview.sql.length !== source.expected.statements || fingerprint(preview.sql) !== source.expected.fingerprint)) throw Error(text.stale);
@@ -178,7 +178,7 @@ export class SqliteTableCreateMain {
       this.startTask(input.taskId, 'sqlite.tableCreate.apply');
       this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.action ? { action: source.action } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(source.action ? 'SQLite 目标连接为只读，不能写入记录' : 'SQLite连接为只读，不能创建表；原设计保留');
-      if (input.confirmation !== sqliteTableCreateConfirmation(source.names)) throw Error('SQLite 目标确认不匹配，原预览已消费，请重新预览');
+      if (input.confirmation !== sqliteTableCreateConfirmation(source.names, source.action)) throw Error('SQLite 目标确认不匹配，原预览已消费，请重新预览');
       operation.check(); operation.sent = true;
       const value = await this.ports.request('sqlite.tableCreate.apply', { ...input, operationId, recordCreateFact: (fact: SqliteTableCreateFact) => this.record(input.taskId, operationId, source, fact), assertCurrent: operation.check });
       result = this.outcome(input.taskId, operationId, value);

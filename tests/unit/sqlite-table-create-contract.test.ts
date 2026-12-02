@@ -43,6 +43,7 @@ describe('SQLite新建表的严格设计及纯浏览器DDL构造', () => {
     expect(preview('data', enabled).success).toBe(true);
     expect(preview('append', enabled).success).toBe(true);
     expect(preview('merge', enabled).success).toBe(true);
+    expect(preview('replace', enabled).success).toBe(true);
     expect(preview('structure', enabled).success).toBe(false);
     expect(preview('data', { ...enabled, filters: [{ ...filter, enabled: false }] }).success).toBe(false);
     expect(preview('data', { ...enabled, sql: '1=1' }).success).toBe(false);

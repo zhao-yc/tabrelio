@@ -1,10 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
-import { sqliteTableCopyBatchLimit, sqliteTableTransferConfigurationSchema, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput, type SqliteTableTransferConfiguration } from '../../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchLimit, sqliteTableTransferConfigurationSchema, writesExistingSqliteTables, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput, type SqliteTableTransferConfiguration } from '../../shared/sqliteTableCreate';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
+import { assertSqliteTableMaintenanceTargetAvailable } from '../sqliteTableMaintenanceAvailability';
+import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal } from './ui';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
@@ -35,8 +37,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const [source, setSource] = useState(''), [target, setTarget] = useState('');
   const [objects, setObjects] = useState<Catalogue>();
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
-  const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<'structure' | 'data' | 'append' | 'merge'>('data');
-  const writesExisting = mode === 'append' || mode === 'merge';
+  const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<SqliteTableTransferConfiguration['copy']['mode']>('data');
+  const writesExisting = writesExistingSqliteTables(mode), replacing = mode === 'replace';
   const [targets, setTargets] = useState<Catalogue>();
   const [preview, setPreview] = useState<Preview>();
   const [confirmation, setConfirmation] = useState('');
@@ -126,7 +128,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       if (!alive.current) return false;
       const left = saved.copy.sourceConnectionId, right = saved.targetConnectionId;
       const version = (id: string) => currentVersions.current[id] ?? 0;
-      const existing = saved.copy.mode === 'append' || saved.copy.mode === 'merge';
+      const existing = writesExistingSqliteTables(saved.copy.mode);
       const leftVersion = version(left), rightVersion = version(right);
       const [foundSource, foundTarget] = await Promise.all([
         readCatalogue(left, leftVersion), readCatalogue(right, rightVersion),
@@ -157,6 +159,10 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     const reviewed = currentPreview, taskId = uid();
     if (apply && (!reviewed || reviewed !== ownedPreview.current || confirmation !== reviewed.plan.confirmation)) return;
     if (apply && Date.parse(reviewed!.plan.expiresAt) <= Date.now()) { clearPreview(); setError(text.changed); return; }
+    if (apply && replacing && reviewed) {
+      try { assertSqliteTableMaintenanceTargetAvailable(reviewed.plan.target, useWorkspace.getState()); }
+      catch (reason) { setError(errorMessage(reason)); return; }
+    }
     const configured = configuration?.value;
     if (!apply && !configured) { setError(configuration?.error ?? text.hint); return; }
     active.current = taskId;
@@ -217,13 +223,14 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         <Field label={text.scope}><select aria-label={text.scope} value={mode}
           onChange={event => edit(() => {
             const value = event.target.value;
-            setMode(value === 'structure' || value === 'append' || value === 'merge' ? value : 'data');
-            if (writesExisting !== (value === 'append' || value === 'merge')) setTargets(undefined);
-            if (!writesExisting || value === 'data' || value === 'structure') setTables(tables.map(({ source, name, filter }) => ({ source, name, filter })));
+            const existing = writesExistingSqliteTables(value);
+            setMode(existing || value === 'structure' ? value : 'data');
+            if (writesExisting !== existing) setTargets(undefined);
+            if (!writesExisting || !existing) setTables(tables.map(({ source, name, filter }) => ({ source, name, filter })));
           })}>
-          <option value="structure">{text.schema}</option><option value="data">{text.data}</option><option value="append">{text.append}</option><option value="merge">{text.merge}</option>
+          <option value="structure">{text.schema}</option><option value="data">{text.data}</option><option value="append">{text.append}</option><option value="merge">{text.merge}</option><option value="replace">{text.replace}</option>
         </select></Field>
-        <p>{mode === 'merge' ? text.mergeHint : mode === 'append' ? text.appendHint : text.hint}</p>
+        <p>{replacing ? text.replaceHint : mode === 'merge' ? text.mergeHint : mode === 'append' ? text.appendHint : text.hint}</p>
         <Field label={text.filter}><input disabled={!source || loading} value={filter} onChange={event => { setFilter(event.target.value); setSelected([]); }}/></Field>
         <Field label={text.tables}><select aria-label={text.tables} multiple size={6} value={selected} disabled={loading || !available.length}
           onChange={event => setSelected(Array.from(event.target.selectedOptions, option => option.value))}>
@@ -257,8 +264,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         <ol>{(currentPreview.plan.tables ?? [currentPreview.plan.target.table]).map(name => <li key={name}>{name}</li>)}</ol>
         {currentPreview.plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{currentPreview.plan.sql.join(';\n\n') + ';'}</pre>
-        <Field label={currentPreview.plan.tables ? text.confirm : text.confirmTable}><input
-          aria-label={currentPreview.plan.tables ? text.confirm : text.confirmTable} value={confirmation} placeholder={currentPreview.plan.confirmation}
+        <Field label={replacing ? text.confirmReplace : currentPreview.plan.tables ? text.confirm : text.confirmTable}><input
+          aria-label={replacing ? text.confirmReplace : currentPreview.plan.tables ? text.confirm : text.confirmTable} value={confirmation} placeholder={currentPreview.plan.confirmation}
           onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {preview && !currentPreview && <p role="alert">{text.changed}</p>}
@@ -272,7 +279,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
       <button disabled={disabled || loading || !validEndpoints || !tableReady} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={disabled || !currentPreview || confirmation !== currentPreview.plan.confirmation}
-        onClick={() => void run(true)}>{text.apply}</button>
+        onClick={() => void run(true)}>{replacing ? text.applyReplace : text.apply}</button>
     </footer>
   </Modal>;
 }

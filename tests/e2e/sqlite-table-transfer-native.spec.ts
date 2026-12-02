@@ -9,7 +9,7 @@ import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqlit
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
 
-test('从数据库工具筛选来源记录并跨文件批量复制、追加和合并 SQLite 表', async ({}, info) => {
+test('从数据库工具筛选来源记录并跨文件批量复制、追加、合并和替换 SQLite 表', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '批量传输来源.sqlite');
@@ -154,6 +154,31 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加和�
     const restore = new DatabaseSync(targetPath);
     try { restore.exec('ALTER TABLE child_renamed RENAME TO child_ready'); } finally { restore.close(); }
     expect(readAppend()).toEqual(afterMerge);
+
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('replace');
+    const preview = dialog.getByRole('button', { name: text.preview, exact: true });
+    await preview.click();
+    await expect(dialog.locator('pre')).toContainText('DELETE FROM main."child_ready"');
+    await expect(dialog.getByText('child → child_ready · 删除 2 行，写入 1 行', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('parent → parent_ready · 删除 2 行，写入 1 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual(afterMerge);
+    const replace = dialog.getByRole('button', { name: text.applyReplace, exact: true });
+    const replaceConfirmation = dialog.getByLabel(text.confirmReplace, { exact: true });
+    await replaceConfirmation.fill('main');
+    await expect(replace).toBeDisabled();
+    const outside = new DatabaseSync(targetPath);
+    try { outside.exec("UPDATE child_ready SET tag='外部编辑' WHERE id=1"); } finally { outside.close(); }
+    const independentlyEdited = readAppend();
+    await replaceConfirmation.fill('替换 main');
+    await replace.click();
+    await expect(dialog.getByText(/目标原记录或两端定义已变化.*整批已回滚/)).toBeVisible();
+    expect(readAppend()).toEqual(independentlyEdited);
+    await preview.click();
+    await replaceConfirmation.fill('替换 main');
+    await replace.click();
+    await expect(dialog.getByText('已替换 2 张 SQLite 表的数据，删除 4 行，写入 2 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual({ rows: [{ id: '9223372036854775807', parent: 7, payload: '00FF', tag: 'new' }],
+      parents: [{ id: 7 }], violations: [] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

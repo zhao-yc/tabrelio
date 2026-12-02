@@ -44,7 +44,7 @@ function copyPreview(app: SqliteRuntime, profile: SqliteConnectionProfile, sourc
 function apply(app: SqliteRuntime, value: SqliteTableCreatePreviewOutput, record?: (fact: SqliteTableCreateFact) => void) { const facts: SqliteTableCreateFact[] = [], input: SqliteTableCreateApplyRequest = { previewId: value.previewId, taskId: '建表提交' + ++serial, confirmation: value.confirmation, operationId: '操作' + serial, assertCurrent: () => {}, recordCreateFact: fact => { record?.(fact); facts.push(structuredClone(fact)); } }; return { input, facts, result: app.request('sqlite.tableCreate.apply', input) as Promise<SqliteTableCreateOutcome> }; }
 function exists(profile: SqliteConnectionProfile, name: string): number { return disk(profile, db => Number(db.prepare('SELECT count(*) AS n FROM sqlite_schema WHERE name=?').get(name)!.n)); }
 
-function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, source: SqliteConnectionProfile, tables: SqliteTableExistingTransferDraft['tables'], mode: 'append' | 'merge' = 'append') {
+function appendPreview(app: SqliteRuntime, target: SqliteConnectionProfile, source: SqliteConnectionProfile, tables: SqliteTableExistingTransferDraft['tables'], mode: SqliteTableExistingTransferDraft['mode'] = 'append') {
   return app.request('sqlite.tableCreate.preview', { connectionId: target.id, database: 'main', taskId: '追加预览' + ++serial, assertCurrent: () => {},
     copy: { sourceConnectionId: source.id, mode, tables } }) as Promise<SqliteTableCreatePreviewOutput>;
 }
@@ -255,6 +255,68 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 }, message: expect.stringContaining('来源记录数') });
     disk(target, db => db.exec('CREATE TRIGGER data_log AFTER INSERT ON data BEGIN SELECT NEW.value; END'));
     await expect(batch()).rejects.toThrow('目标表存在触发器');
+  });
+
+  it('替换先清空批内级联子表、保留表定义，来源筛选为零时清空旧记录', async () => {
+    const target = fixture(), source = fixture(); source.id = '替换来源';
+    disk(source, db => db.exec(`INSERT INTO base VALUES(2,'新父表'); CREATE TABLE feed(id INTEGER PRIMARY KEY,parent INTEGER,payload TEXT);
+      INSERT INTO feed VALUES(9223372036854775807,2,CAST(X'610062' AS TEXT)); CREATE TABLE omitted(id INTEGER PRIMARY KEY); INSERT INTO omitted VALUES(5);`));
+    disk(target, db => db.exec(`CREATE TABLE child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES base ON DELETE CASCADE,payload TEXT, tag TEXT DEFAULT '新默认');
+      CREATE INDEX child_payload ON child(payload); CREATE TABLE archive(id INTEGER PRIMARY KEY);
+      INSERT INTO base VALUES(1,'旧父表'); INSERT INTO child VALUES(1,1,'旧数据','旧默认'); INSERT INTO archive VALUES(99);`));
+    const { app } = runtime(target, transport, [source]);
+    const sourceBytes = readFileSync(source.sqlite.filePath!);
+    const plan = await appendPreview(app, target, source, [
+      { source: 'base', name: 'base' }, { source: 'feed', name: 'child' }, { source: 'omitted', name: 'archive',
+        sourceFilter: { mode: 'and', filters: [{ column: 'id', operator: 'eq', value: { kind: 'integer', value: '6' } }] } },
+    ], 'replace');
+    expect(plan.confirmation).toBe('替换 main');
+    expect(plan.sql.slice(1, 4)).toEqual(['DELETE FROM main."child" RETURNING 1', 'DELETE FROM main."archive" RETURNING 1', 'DELETE FROM main."base" RETURNING 1']);
+    expect(plan.warnings).toContain('omitted → archive · 删除 1 行，写入 0 行（目标表将为空）');
+    expect(disk(target, db => db.prepare('SELECT id,note FROM base').all())).toEqual([{ id: 1, note: '旧父表' }]);
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', fact: { action: 'replace', requestedStatements: 7, completedStatements: 7 },
+      message: '已替换 3 张 SQLite 表的数据，删除 3 行，写入 2 行' });
+    expect(disk(target, db => db.prepare('SELECT CAST(id AS TEXT) AS id,parent,hex(payload) AS payload,tag FROM child').all()))
+      .toEqual([{ id: '9223372036854775807', parent: 2, payload: '610062', tag: '新默认' }]);
+    expect(disk(target, db => db.prepare('SELECT id FROM archive').all())).toEqual([]);
+    expect(disk(target, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
+    expect(exists(target, 'child_payload')).toBe(1);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
+  });
+
+  it('替换发现同数量的来源或目标内容变化时拒绝写入，额外级联使整批回滚', async () => {
+    const target = fixture(), source = fixture(); source.id = '替换防覆盖来源';
+    disk(source, db => db.exec("INSERT INTO base VALUES(2,'新值'); CREATE TABLE more(id INTEGER PRIMARY KEY); INSERT INTO more VALUES(2)"));
+    disk(target, db => db.exec(`CREATE TABLE extra(id INTEGER PRIMARY KEY, tag TEXT DEFAULT '原值');
+      CREATE TABLE outside(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES base ON DELETE CASCADE);
+      INSERT INTO base VALUES(1,'旧值'); INSERT INTO extra VALUES(1,'旧值'); INSERT INTO outside VALUES(5,1);`));
+    const { app } = runtime(target, transport, [source]);
+    const readTarget = () => disk(target, db => ['extra', 'base', 'outside'].map(table => db.prepare('SELECT * FROM ' + table).all()));
+    const batch = () => appendPreview(app, target, source, [{ source: 'more', name: 'extra' }, { source: 'base', name: 'base' }], 'replace');
+    const staleTarget = await batch();
+    disk(target, db => db.exec("UPDATE extra SET tag='外部编辑'"));
+    const edited = readTarget();
+    expect(await apply(app, staleTarget).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 },
+      message: expect.stringContaining('目标原记录或两端定义已变化') });
+    expect(readTarget()).toEqual(edited);
+    const staleSource = await batch();
+    disk(source, db => db.exec("UPDATE base SET note='同长'"));
+    expect(await apply(app, staleSource).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 },
+      message: expect.stringContaining('来源选中记录') });
+    const outcome = await apply(app, await batch()).result;
+    expect(outcome).toMatchObject({ outcome: 'rolled-back', fact: { action: 'replace', completedStatements: 3, rollbackAcknowledged: true },
+      message: expect.stringContaining('关联记录变更') });
+    expect(readTarget()).toEqual(edited);
+
+    disk(target, db => db.exec(`DROP TABLE outside; CREATE TABLE outside(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES base);
+      INSERT INTO outside VALUES(5,1)`));
+    expect(await apply(app, await batch()).result).toMatchObject({ outcome: 'rolled-back',
+      fact: { completedStatements: 5, commitMayHaveBeenSent: true, rollbackAcknowledged: true },
+      message: expect.stringContaining('违反外键约束') });
+    expect(readTarget()).toEqual(edited);
+    disk(source, db => db.exec('UPDATE base SET id=1'));
+    expect(await apply(app, await batch()).result).toMatchObject({ outcome: 'committed', fact: { commitAcknowledged: true } });
+    expect(readTarget()[2]).toEqual([{ id: 5, parent: 1 }]);
   });
 
   it('跨文件批量复制互相引用的普通表，保留原生值并重绑父表', async () => {

@@ -129,7 +129,11 @@ export const sqliteTableCopyBatchDraftSchema = z.object({
   .refine(value => value.mode === 'data' || value.tables.every(table => !table.sourceFilter), '仅结构传输不能指定来源筛选');
 const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).min(1).max(sqliteTableExistingTransferLimits.columns)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, '目标字段不能重复');
-export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: z.enum(['append', 'merge']),
+const existingTransferMode = z.enum(['append', 'merge', 'replace']);
+export function writesExistingSqliteTables(mode: string): mode is z.infer<typeof existingTransferMode> {
+  return existingTransferMode.safeParse(mode).success;
+}
+export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: existingTransferMode,
   tables: z.array(copyPair.extend({ columns: appendColumns.optional() })).min(1).max(sqliteTableCopyBatchLimit),
 }).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复');
 export type SqliteTableCopyDraft = z.infer<typeof sqliteTableCopyDraftSchema>;
@@ -163,11 +167,12 @@ export function sqliteTableCreateNames(input: SqliteTableCreatePreviewInput): st
   return 'tables' in input.copy ? input.copy.tables.map(table => table.name) : [input.copy.name];
 }
 
-export function sqliteTableCreateConfirmation(names: readonly string[]): string {
-  return names.length > 1 ? 'main' : 'main.' + names[0];
+export function sqliteTableCreateConfirmation(names: readonly string[], action?: SqliteTableExistingTransferDraft['mode']): string {
+  const scope = names.length > 1 ? 'main' : 'main.' + names[0];
+  return action === 'replace' ? '替换 ' + scope : scope;
 }
 export const sqliteTableCreateFactSchema = z.object({
-  operationId: id, target, action: z.enum(['append', 'merge']).optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
+  operationId: id, target, action: existingTransferMode.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
   requestedStatements: z.number().int().min(1).max(sqliteTableCopyBatchStatements), completedStatements: z.number().int().min(0).max(sqliteTableCopyBatchStatements),
   commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean(),
 }).strict().superRefine((fact, context) => {

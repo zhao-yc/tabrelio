@@ -20,6 +20,7 @@ interface TransferTable {
   matched: number;
   updated: number;
   inserted: number;
+  deleted: number;
 }
 interface TransferWrite {
   select: string;
@@ -28,6 +29,36 @@ interface TransferWrite {
   parameters: SqliteValue[];
 }
 type Mapping = { left: string; right: string }[];
+type Replacement = { table: string; parents: string[]; remove: TransferWrite; insert: TransferWrite };
+
+/** 内容摘要保留原生存储类型和重复记录，扫描顺序变化不影响预览。 */
+async function fingerprintRows(driver: SqliteDriverSession, sql: string, parameters: SqliteValue[], rows: number, control: SqliteTableBrowseControl) {
+  const digests: string[] = [];
+  const result = await driver.execute(sql, { parameters, maxRows: Math.max(1, rows), maxBytes: limits.resultBytes, onBatch: batch => {
+    control.check();
+    for (const row of batch.rows) digests.push(createHash('sha256').update(JSON.stringify(row)).digest('hex'));
+  } });
+  control.check();
+  if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== rows || digests.length !== rows)
+    throw Error('SQLite 替换的原始记录超出核对预算或未完整读取');
+  return createHash('sha256').update(digests.sort().join('')).digest('hex');
+}
+
+/** 先清空批内子表，避免 CASCADE 及 SET NULL 等修改原计划之外的记录。NO ACTION 可延迟到提交。 */
+function replacementDeleteOrder(replacements: readonly Replacement[]): Replacement[] {
+  const waiting = new Map(replacements.map(entry => [fold(entry.table), entry]));
+  const ordered: Replacement[] = [];
+  while (waiting.size) {
+    const referenced = new Set([...waiting.values()].filter(entry => entry.remove.rows).flatMap(entry => entry.parents));
+    const ready = [...waiting.entries()].filter(([name]) => !referenced.has(name));
+    if (!ready.length) throw Error('选中表的删除外键动作形成循环，无法安全替换记录');
+    for (const [name, entry] of ready) {
+      waiting.delete(name);
+      ordered.push(entry);
+    }
+  }
+  return ordered;
+}
 
 /** 行号主键和索引主键分别读取真实定义，避免按字段名称猜测复合键及排序规则。 */
 async function primaryKey(driver: SqliteDriverSession, table: string, catalogue: SqliteTableCatalogue, mapped: Mapping, control: SqliteTableBrowseControl) {
@@ -54,16 +85,17 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
   if (!driver.copySourceIdentity) throw Error('SQLite 数据传输缺少已核验的只读来源');
   const sql = ['PRAGMA defer_foreign_keys = ON'];
   const tables: TransferTable[] = [], writes: Record<number, TransferWrite> = {}, keyChecks: number[] = [];
+  const replacements: Replacement[] = [];
   const bound: Record<number, SqliteValue[]> = {};
   const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sqliteCopySourceSchema + '.schema_version', [], 1, control)];
   function write(statement: string, select: string, rows: number, parameters: SqliteValue[]) {
     writes[sql.length] = { sql: statement, select, rows, parameters };
     sql.push(statement);
   }
-  let total = 0;
+  let total = 0, totalDeleted = 0;
   for (const [position, pair] of input.tables.entries()) {
     const from = qualify(sqliteCopySourceSchema, pair.source), into = qualify('main', pair.name);
-    const relation = await read(driver, `SELECT schema,CAST(strict AS TEXT) FROM pragma_table_list WHERE type='table' AND
+    const relation = await read(driver, `SELECT schema,CAST(strict AS TEXT),CAST(wr AS TEXT) FROM pragma_table_list WHERE type='table' AND
       (schema='${sqliteCopySourceSchema}' AND name=? COLLATE BINARY OR schema='main' AND name=? COLLATE BINARY)`, [pair.source, pair.name], 2, control);
     if (relation.length !== 2) throw Error('SQLite 传输的来源和目标必须是普通表');
     if ((await read(driver, "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1", [pair.name], 1, control)).length)
@@ -91,8 +123,30 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
     const rows = Number(count), left = mapped.map(column => `s.${quote(column.left)}`), right = mapped.map(column => quote(column.right));
     const insert = (filter = '') => `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${from} AS s${filter} RETURNING ${project(right)}`;
-    let matched = 0, updated = 0;
-    if (input.mode === 'append') write(insert(where()), `SELECT ${project(left)} FROM ${from} AS s${where()}`, rows, parameters);
+    const selected = `SELECT ${project(left)} FROM ${from} AS s${where()}`;
+    let matched = 0, updated = 0, deleted = 0;
+    if (input.mode === 'replace') {
+      const count = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ${into} LIMIT ${limits.rows + 1})`, [], 1, control))[0]?.[0];
+      if (typeof count !== 'string' || !/^\d+$/.test(count) || (totalDeleted += Number(count)) > limits.rows)
+        throw Error(`单批 SQLite 替换最多删除 ${limits.rows} 行目标记录`);
+      deleted = Number(count);
+      const allNames = new Set(target.columns.map(column => fold(column.name)));
+      const rowid = relation.some(([schema, , withoutRowid]) => schema === 'main' && withoutRowid === '0')
+        ? ['rowid', '_rowid_', 'oid'].find(name => !allNames.has(name)) : undefined;
+      const existing = [...target.columns.map(column => column.name), ...(rowid ? [rowid] : [])].map(name => `d.${quote(name)}`);
+      fingerprints.push([
+        await fingerprintRows(driver, selected, parameters, rows, control),
+        await fingerprintRows(driver, `SELECT ${project(existing)} FROM ${into} AS d`, [], deleted, control),
+      ]);
+      const parents = (await read(driver, `SELECT DISTINCT "table" COLLATE NOCASE FROM pragma_foreign_key_list(?, 'main') WHERE on_delete <> 'NO ACTION'`,
+        [pair.name], limits.columns, control)).map(([name]) => {
+        if (typeof name !== 'string') throw Error('SQLite 目标外键目录不完整');
+        return fold(name);
+      }).filter(name => name !== fold(pair.name));
+      replacements.push({ table: pair.name, parents,
+        remove: { sql: `DELETE FROM ${into} RETURNING 1`, select: `SELECT 1 FROM ${into}`, rows: deleted, parameters: [] },
+        insert: { sql: insert(where()), select: selected, rows, parameters } });
+    } else if (input.mode === 'append') write(insert(where()), selected, rows, parameters);
     else {
       const keys = await primaryKey(driver, pair.name, target, mapped, control);
       const keyNames = new Set(keys.map(column => column.right));
@@ -125,9 +179,11 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, rows - matched, parameters);
       fingerprints.push([keys, matched]);
     }
-    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted: rows - matched });
+    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted: rows - matched, deleted });
     fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
   }
+  for (const { remove } of replacementDeleteOrder(replacements)) write(remove.sql, remove.select, remove.rows, remove.parameters);
+  for (const { insert } of replacements) write(insert.sql, insert.select, insert.rows, insert.parameters);
   return { compiled: { sql, storedSql: [], parameters: bound }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'), tables, writes, keyChecks };
 }
 
