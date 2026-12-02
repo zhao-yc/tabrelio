@@ -117,6 +117,9 @@ export function PostgresStructureCompareDialog({ connections, onClose, onDirtyCh
         <legend>{text.statements}</legend>
         <strong>{preview.confirmation}</strong>
         {!!preview.checkedColumns.length && <p>{text.checkedColumns} · {preview.checkedColumns.join('、')}</p>}
+        {!!preview.generationEdits.length && <ul>
+          {preview.generationEdits.map(edit => <li key={edit.name}>{edit.name} · {text.generationEffects[edit.effect]}</li>)}
+        </ul>}
         <pre className="pg-create-sql">{preview.statements.join(';\n\n') + ';'}</pre>
         <Field label={text.confirmation}><input aria-label={text.confirmation} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}

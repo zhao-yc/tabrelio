@@ -279,6 +279,89 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     ]);
     expect((await right.query(`INSERT INTO ${typeTable}(id) VALUES (3) RETURNING title,price::text,wide::text,scaled::text`)).rows)
       .toEqual([{ title: '尾 ', price: '10.25', wide: '-2000', scaled: '1.2300' }]);
+
+    const formulaTable = '"public"."生成公式"';
+    await left.query(`CREATE TABLE ${formulaTable}(
+      id int PRIMARY KEY, quantity int, weight int NOT NULL DEFAULT 0,
+      total int GENERATED ALWAYS AS ((quantity % 2) + offset_amount + weight) STORED,
+      forecast int GENERATED ALWAYS AS (quantity * 3) VIRTUAL, retired int DEFAULT 9,
+      softness int GENERATED ALWAYS AS (NULLIF(quantity, 2)) STORED,
+      local_only int GENERATED ALWAYS AS (quantity + public.source_struct_default()) STORED,
+      combined int GENERATED ALWAYS AS (quantity + offset_amount) STORED, offset_amount int NOT NULL DEFAULT 4,
+      finish_note text DEFAULT '跟随原顺序');
+      CREATE UNIQUE INDEX "公式唯一" ON ${formulaTable}(total)`);
+    await right.query(`CREATE TABLE ${formulaTable}(
+      id int PRIMARY KEY, quantity int, weight smallint NOT NULL DEFAULT 0,
+      total int GENERATED ALWAYS AS (quantity + 10) STORED,
+      forecast int GENERATED ALWAYS AS (quantity * 2) VIRTUAL,
+      retired int GENERATED ALWAYS AS (quantity + 5) STORED,
+      softness int GENERATED ALWAYS AS (quantity + 3) STORED NOT NULL,
+      local_only int GENERATED ALWAYS AS (quantity + 8) STORED);
+      CREATE UNIQUE INDEX "公式唯一" ON ${formulaTable}(total);
+      INSERT INTO ${formulaTable}(id,quantity) VALUES (1,2),(2,4)`);
+    await modal.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption('');
+    await modal.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption('');
+    await choose(text.source, '比较来源', database, formulaTable);
+    await choose(text.target, '同步目标', targetDatabase, formulaTable);
+    await compare.click();
+    const chooseFormula = (name: string) => modal.getByRole('checkbox', { name, exact: true }).check();
+    await chooseFormula('默认值 retired');
+    await preview.click();
+    await expect(alert).toContainText('请一并选择转为普通字段的生成列 retired');
+    await chooseFormula('字段定义 retired');
+    await chooseFormula('字段定义 total');
+    await preview.click();
+    await expect(alert).toContainText('请一并选择生成列依赖字段 weight');
+    await chooseFormula('字段定义 weight');
+    await preview.click();
+    await expect(alert).toContainText('请一并选择生成列依赖字段 offset_amount');
+    for (const name of ['字段定义 offset_amount', '字段定义 forecast', '字段定义 softness', '可空性 softness', '字段定义 combined', '字段定义 finish_note'])
+      await chooseFormula(name);
+    const customFormula = modal.getByRole('row').filter({ has: page.getByRole('cell', { name: 'local_only', exact: true }) });
+    await expect(customFormula).toContainText('依赖目标库尚未核对');
+    const originalGeneration = async () => (await right.query(`
+      SELECT a.attname, a.attgenerated, a.attnotnull, format_type(a.atttypid,a.atttypmod),
+        pg_get_expr(d.adbin,d.adrelid) AS definition FROM pg_attribute a
+      LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+      WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum
+    `, [formulaTable])).rows;
+    const beforeGeneration = await originalGeneration();
+    const formulaPlan = async () => {
+      await preview.click();
+      await expect(modal.getByText('total · ' + text.generationEffects.stored, { exact: true })).toBeVisible();
+      await expect(modal.getByText('forecast · ' + text.generationEffects.virtual, { exact: true })).toBeVisible();
+      await expect(modal.getByText('retired · ' + text.generationEffects.detach, { exact: true })).toBeVisible();
+      await confirmation.fill(targetDatabase + '.' + formulaTable);
+      await expect(apply).toBeEnabled();
+    };
+    await formulaPlan();
+    await apply.click();
+    await expect(alert).toContainText(/could not create unique index "公式唯一"|duplicate key/i);
+    await expect(alert).toContainText('目标事务未提交');
+    expect(await originalGeneration()).toEqual(beforeGeneration);
+    expect((await right.query(`SELECT id,total,forecast,retired FROM ${formulaTable} ORDER BY id`)).rows).toEqual([
+      { id: 1, total: 12, forecast: 4, retired: 7 }, { id: 2, total: 14, forecast: 8, retired: 9 },
+    ]);
+    await right.query(`UPDATE ${formulaTable} SET quantity=5 WHERE id=2`);
+    await formulaPlan();
+    await apply.click();
+    await expect(modal.getByRole('status').filter({ hasText: '已同步并核对' })).toContainText('10 项');
+    expect((await originalGeneration()).slice(-3).map(row => row.attname)).toEqual(['offset_amount', 'combined', 'finish_note']);
+    const readFormulas = 'SELECT id,total,forecast,retired,softness,combined,local_only FROM ' + formulaTable;
+    expect((await right.query(readFormulas + ' ORDER BY id')).rows).toEqual([
+      { id: 1, total: 4, forecast: 6, retired: 7, softness: null, combined: 6, local_only: 10 },
+      { id: 2, total: 5, forecast: 15, retired: 10, softness: 5, combined: 9, local_only: 13 },
+    ]);
+    await right.query(`UPDATE ${formulaTable} SET quantity=6 WHERE id=1;
+      INSERT INTO ${formulaTable}(id,quantity,offset_amount) VALUES(3,7,100)`);
+    expect((await right.query(readFormulas + ' WHERE id IN (1,3) ORDER BY id')).rows).toEqual([
+      { id: 1, total: 4, forecast: 18, retired: 7, softness: 6, combined: 10, local_only: 14 },
+      { id: 3, total: 101, forecast: 21, retired: 9, softness: 7, combined: 107, local_only: 15 },
+    ]);
+    await expect(right.query(`INSERT INTO ${formulaTable}(id,quantity) VALUES(4,8)`)).rejects.toThrow(/duplicate key/i);
+    await compare.click();
+    await expect(customFormula).toContainText('依赖目标库尚未核对');
+    await expect(modal.getByRole('checkbox', { name: '字段定义 total', exact: true })).toHaveCount(0);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

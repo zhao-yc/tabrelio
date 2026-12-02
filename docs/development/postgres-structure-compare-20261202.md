@@ -7,7 +7,7 @@
 - 可增加兼容的字段及生成列，也可对现有文本和精确数值字段进行无损类型变更。
 - 可同步普通字段的默认值、可空性、字段备注和表备注。新增字段由目标服务器按其默认值或生成表达式处理已有记录。收紧为 `NOT NULL` 时，目标已有空值会阻止执行。
 - 可按名称新增、替换或删除兼容约束和独立索引。自引用绑定目标表，外部外键使用目标库中的原限定名表，并核对实际引用和对应唯一键。删除使用 `RESTRICT`。仅备注变化时保留原约束和索引。
-- 删除字段、变更字段顺序、改变现有生成方式、变更自定义对象依赖和调整表选项、触发器或行级策略可查看目录差异。
+- 删除字段、变更字段顺序、切换存储与虚拟生成方式、变更自定义对象依赖和调整表选项、触发器或行级策略可查看目录差异。
 
 计划绑定所选差异、两侧关系身份和结构摘要，五分钟内可确认一次。执行时保持来源的读锁和目标的排他表锁，重新核对计划。所有 DDL 在同一目标事务执行。提交前读取目标目录，确认所选差异按计划变更，原有未选项保持原定义。约束、权限、源或目标结构变化和回读异常会中止提交。等待锁或执行时可取消。提交回执未知时，可重新连接并比较目标。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [PostgreSQL LOCK](https://www.postgresql.org/docs/18/sql-lock.html)
 
@@ -17,7 +17,15 @@
 - 精确数值支持 `smallint`、`integer`、`bigint` 和 `numeric` 之间转换，也支持改变 `numeric` 的精度和小数位。检查数据库中的原始数值，超出范围或需舍入时拦截。可继续保存目标声明允许的 `NaN` 或无穷值。小数显示位数随目标声明变化。
 - 预览提示哪些字段需要核对存量值。预览时读取当前目标记录，确认后在目标表锁内重新检查，覆盖预览后的数据变化。行级策略阻止读取完整目标记录时，检查会中止。可以一并选择新的默认值。保留旧常量时，按原声明求值再转换，提交前核对新默认值与原值相等。缩容或范围收紧涉及无法核对的默认表达式时，须同批选择默认值。
 
-要求两侧字段使用相同排序规则。字段使用数据库默认排序规则时，会核对两端数据库默认规则。标识列、生成列、定长字符和浮点类型的变更可查看差异。[PostgreSQL 字符类型](https://www.postgresql.org/docs/18/datatype-character.html) · [PostgreSQL 数值类型](https://www.postgresql.org/docs/18/datatype-numeric.html) · [PostgreSQL 行级安全](https://www.postgresql.org/docs/18/ddl-rowsecurity.html)
+要求两侧字段使用相同排序规则。字段使用数据库默认排序规则时，会核对两端数据库默认规则。标识列、生成列、定长字符和浮点数的类型改动可查看差异。[PostgreSQL 字符类型](https://www.postgresql.org/docs/18/datatype-character.html) · [PostgreSQL 数值类型](https://www.postgresql.org/docs/18/datatype-numeric.html) · [PostgreSQL 行级安全](https://www.postgresql.org/docs/18/ddl-rowsecurity.html)
+
+## 同步生成列公式
+
+- PostgreSQL 17 起可原位修改存储生成列公式，目标已有记录按新公式重算。PostgreSQL 18 起可同步虚拟生成列公式，读取时按新公式计算。预览会显示实际影响。
+- PostgreSQL 13 起可将存储生成列转为普通字段，保留已有值。可同批选择新的普通默认值，后续插入按新定义处理。[PostgreSQL 13 ALTER TABLE](https://www.postgresql.org/docs/13/sql-altertable.html)
+- 公式同步要求保留生成方式、字段类型和排序规则。预览会核对来源公式依赖的字段。缺失或定义不同的依赖字段须一同选择，普通依赖字段先于公式变更。新增字段沿用来源顺序，缺失的公式依赖会按需提前。自定义函数或类型依赖可查看差异。
+
+应用会在提交前回读实际公式，并核对目标表的计算结果。重算导致唯一键、非空或其它约束失败时，整批结构变更和数据改写都会回滚。[PostgreSQL 17 ALTER TABLE](https://www.postgresql.org/docs/17/sql-altertable.html) · [PostgreSQL 18 生成列](https://www.postgresql.org/docs/18/ddl-generated-columns.html) · [PostgreSQL 18 ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html)
 
 ## 验收
 
@@ -26,3 +34,4 @@
 - 同实例跨库的数据传输专项回归、类型检查、生产构建及 211 项定向单测通过。已释放测试连接与独占实例。Windows、安装包和其他 PostgreSQL 版本待验。
 - 无损类型变更在 macOS arm64 源码桌面和 PostgreSQL 18.6 同实例跨库、双实例实测。目标原值回读覆盖多字节和尾随空格、空串与 NULL、负小数位、纯小数范围、NaN 及 bigint 边界。目标值需要舍入或越界时，预览和确认阶段均可拦截。强制行级策略隐藏记录时预览中止。
 - 原默认值超出新类型时，须选择同批替换。扩大精度后，未选的旧常量保持按原声明得到的值。生产构建、类型检查及 215 项定向单测通过。实库测试通过后已释放两轮测试连接和独占实例。
+- 生成列公式变更在 macOS arm64 源码桌面和 PostgreSQL 18.6 同实例跨库、双实例实测通过。覆盖依赖字段补建及排序、修改存储和虚拟列公式、同时放宽非空约束、转普通字段保留旧值及随后的插入和更新。唯一索引重建失败时，独立客户端核对原结构和原值均保留。生产构建、类型检查及 217 项定向单测通过。测试会话和独占实例均已释放。Windows、安装包和其他 PostgreSQL 版本待验。

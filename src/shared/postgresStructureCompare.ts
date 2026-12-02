@@ -31,11 +31,16 @@ export interface PostgresStructureComparison {
   stamp: string;
   differences: PostgresStructureDifference[];
 }
+export interface PostgresStructureGenerationEdit {
+  name: string;
+  effect: 'stored' | 'virtual' | 'detach';
+}
 export interface PostgresStructureSyncPreview {
   token: string;
   confirmation: string;
   statements: string[];
   checkedColumns: string[];
+  generationEdits: PostgresStructureGenerationEdit[];
 }
 
 export const postgresStructureCompareZh = {
@@ -45,6 +50,7 @@ export const postgresStructureCompareZh = {
   comparing: '正在核对 PostgreSQL 结构', applying: '正在同步 PostgreSQL 结构',
   confirmation: '输入准确的目标名', statements: '同步 SQL',
   checkedColumns: '执行前会在目标表锁内重新核对存量值',
+  generationEffects: { stored: '重算已有记录', virtual: '读取时按新公式计算', detach: '保留现有值并转为普通字段' },
   select: '选择', category: '类别', name: '名称', operation: '同步范围', review: '查看定义', blocked: '仅供核对',
   missing: '无', noDiff: '两侧表结构没有差异', selected: (n: number) => `已选 ${n} 项`,
   stale: '两侧结构已变化，请重新比较',
