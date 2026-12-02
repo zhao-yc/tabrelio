@@ -511,6 +511,62 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await expect(batch.getByRole('status')).toHaveText(batchText.finished);
     await expect(batchRow(batchMain)).toContainText(batchText.same);
     await expect(batchRow(crossSource)).toContainText(batchText.counts(1, 1));
+
+    const parentTable = '"public"."联动父"', childTable = '"public"."联动子"';
+    await left.query(`CREATE TABLE ${parentTable}(id int PRIMARY KEY, code int CONSTRAINT "联动唯一" UNIQUE);
+      CREATE TABLE ${childTable}(id int PRIMARY KEY, parent_code int CONSTRAINT "联动外键" REFERENCES ${parentTable}(code),
+        marker text NOT NULL DEFAULT '批量标记')`);
+    await right.query(`CREATE TABLE ${parentTable}(id int PRIMARY KEY, code int);
+      CREATE TABLE ${childTable}(id int PRIMARY KEY, parent_code int);
+      INSERT INTO ${parentTable} VALUES (1,20); INSERT INTO ${childTable} VALUES (1,99)`);
+    await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+    await expect(batch.getByRole('button', { name: batchText.load, exact: true })).toBeEnabled();
+    await batch.getByLabel(batchText.filter, { exact: true }).fill('联动');
+    await batch.getByRole('button', { name: batchText.pairSame, exact: true }).click();
+    const stage = async (table: string, changes: string[]) => {
+      await batchRow(table).getByRole('button', { name: batchText.inspect, exact: true }).click();
+      await compare.click();
+      for (const change of changes) await modal.getByRole('checkbox', { name: change, exact: true }).check();
+      await modal.getByRole('button', { name: batchText.stage, exact: true }).click();
+    };
+    await stage(childTable, ['字段定义 marker', '约束 联动外键']);
+    await stage(parentTable, ['约束 联动唯一']);
+    const batchPreview = batch.getByRole('group', { name: batchText.batchSql });
+    const applyBatch = batch.getByRole('button', { name: batchText.batchApply, exact: true });
+    const batchPlan = async () => {
+      await batch.getByRole('button', { name: batchText.batchPlan, exact: true }).click();
+      const sql = await batchPreview.locator('pre').innerText();
+      const parent = sql.indexOf('ADD CONSTRAINT "联动唯一" UNIQUE');
+      expect(parent).toBeGreaterThanOrEqual(0);
+      expect(sql.indexOf('ADD CONSTRAINT "联动外键" FOREIGN KEY')).toBeGreaterThan(parent);
+      await expect(applyBatch).toBeDisabled();
+      await batchPreview.getByLabel(batchText.batchConfirm, { exact: true }).fill(targetDatabase);
+      await expect(applyBatch).toBeEnabled();
+    };
+    const untouched = async () => {
+      expect((await right.query(`SELECT * FROM ${childTable}`)).rows).toEqual([{ id: 1, parent_code: 99 }]);
+      expect((await right.query('SELECT to_regclass($1) AS ref', ['"public"."联动唯一"'])).rows[0].ref).toBeNull();
+    };
+    await batchPlan();
+    await untouched();
+    await right.query(`COMMENT ON TABLE ${parentTable} IS '预览后新增注释'`);
+    await applyBatch.click();
+    await expect(batch.getByRole('alert')).toContainText(text.stale);
+    await untouched();
+    await right.query(`COMMENT ON TABLE ${parentTable} IS NULL`);
+    await batchPlan();
+    await applyBatch.click();
+    await expect(batch.getByRole('alert')).toContainText(/foreign key constraint/i);
+    await untouched();
+    await right.query(`UPDATE ${childTable} SET parent_code=20 WHERE id=1`);
+    await batchPlan();
+    await applyBatch.click();
+    await expect(batch.getByRole('status')).toContainText('已同步并核对 3 项');
+    expect((await right.query(`SELECT * FROM ${childTable}`)).rows).toEqual([{ id: 1, parent_code: 20, marker: '批量标记' }]);
+    expect((await right.query(`SELECT confrelid=$1::regclass AS parent_matches, conindid=$2::regclass AS key_matches
+      FROM pg_constraint WHERE conrelid=$3::regclass AND conname='联动外键'`,
+    [parentTable, '"public"."联动唯一"', childTable])).rows).toEqual([{ parent_matches: true, key_matches: true }]);
+    await expect(batch.getByRole('group', { name: batchText.batchTitle })).toHaveCount(0);
     await batch.getByRole('button', { name: batchText.single, exact: true }).click();
     await expect(modal.getByLabel(text.source + endpoint.database, { exact: true })).toHaveValue(database);
     expect(pageErrors).toEqual([]);

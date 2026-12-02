@@ -573,6 +573,8 @@ export interface CommandMap {
   'postgres.structureCompare.read': { input: import('./postgresStructureCompare').PostgresStructureCompareInput; output: import('./postgresStructureCompare').PostgresStructureComparison };
   'postgres.structureCompare.preview': { input: import('./postgresStructureCompare').PostgresStructureSyncPreviewInput; output: import('./postgresStructureCompare').PostgresStructureSyncPreview };
   'postgres.structureCompare.apply': { input: import('./postgresStructureCompare').PostgresStructureSyncApplyInput; output: import('./postgresTable').PostgresTableOutcome };
+  'postgres.structureCompare.batch.preview': { input: import('./postgresStructureCompare').PostgresStructureBatchPreviewInput; output: import('./postgresStructureCompare').PostgresStructureBatchPreview };
+  'postgres.structureCompare.batch.apply': { input: import('./postgresStructureCompare').PostgresStructureBatchApplyInput; output: import('./postgresTable').PostgresTableOutcome };
   'postgres.compareData.cancel': { input: { taskId: string }; output: void };
   'sqlite.compareData': { input: import('./sqliteDataCompare').SqliteDataCompareInput; output: import('./sqliteDataCompare').SqliteDataCompareOutput };
   'sqlite.compareData.cancel': { input: { taskId: string }; output: void };

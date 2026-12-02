@@ -26,6 +26,7 @@ const tableName = (table: string) => {
   const { schema, name } = postgresRelationName(table);
   return qualified(schema, name);
 };
+export { tableName as postgresStructureTableName };
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
@@ -239,11 +240,7 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
 /** 同步执行在目标锁内重读目录。来源保持独立读快照，两个连接别名不能同步同一物理表。 */
 export async function readPostgresStructurePair(source: PostgresConnection, target: PostgresConnection,
   input: PostgresStructureCompareInput, writing: boolean, check: () => void) {
-  await startPostgresDdl(source, true);
-  await source.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', undefined, small());
-  await startPostgresDdl(target, !writing);
-  await target.query('SET TRANSACTION ISOLATION LEVEL ' + (writing ? 'READ COMMITTED' : 'REPEATABLE READ'), undefined, small());
-  for (const connection of [source, target]) await connection.query('SET LOCAL quote_all_identifiers = off', undefined, small());
+  await startPostgresStructureTransactions(source, target, writing);
   if (writing) await source.query('LOCK TABLE ONLY ' + tableName(input.source.table) + ' IN ACCESS SHARE MODE', undefined, small());
   if (source.database === target.database && tableName(input.source.table) === tableName(input.target.table))
     await assertDistinctPostgresRelations(source, target);
@@ -252,9 +249,22 @@ export async function readPostgresStructurePair(source: PostgresConnection, targ
     await target.query('LOCK TABLE ONLY ' + tableName(input.target.table) + ' IN ACCESS EXCLUSIVE MODE', undefined, small());
     await target.query("SET LOCAL statement_timeout = '120s'", undefined, small());
   }
-  const left = await readSnapshot(source, input.source.table);
+  return readPostgresStructureSnapshots(source, target, input.source.table, input.target.table, check);
+}
+
+export async function startPostgresStructureTransactions(source: PostgresConnection, target: PostgresConnection, writing: boolean) {
+  await startPostgresDdl(source, true);
+  await source.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', undefined, small());
+  await startPostgresDdl(target, !writing);
+  await target.query('SET TRANSACTION ISOLATION LEVEL ' + (writing ? 'READ COMMITTED' : 'REPEATABLE READ'), undefined, small());
+  for (const connection of [source, target]) await connection.query('SET LOCAL quote_all_identifiers = off', undefined, small());
+}
+
+export async function readPostgresStructureSnapshots(source: PostgresConnection, target: PostgresConnection,
+  leftTable: string, rightTable: string, check: () => void) {
+  const left = await readSnapshot(source, leftTable);
   check();
-  const right = await readSnapshot(target, input.target.table);
+  const right = await readSnapshot(target, rightTable);
   const drops = await readPostgresColumnDropEffects(target, right.facts.oid,
     right.facts.output.editStamp ? right.order.filter(name => !left.columns.has(name)) : []);
   check();
@@ -262,10 +272,17 @@ export async function readPostgresStructurePair(source: PostgresConnection, targ
 }
 
 const comment = (object: string, value: string | null) => 'COMMENT ON ' + object + ' IS ' + (value === null ? 'NULL' : postgresDdlLiteral(value));
+type ForeignSignature = { schema: string; name: string; fields: string[] };
+type ForeignParent = { oid: string; indexes: string[]; stamp?: string; afterKeys?: ForeignSignature };
+export type PostgresStructureBatchParents = {
+  moved: ReadonlySet<string>;
+  keys(table: string): Promise<{ oid: string; keys: string[][] } | undefined>;
+};
+const matchesForeignFields = (key: string[], fields: string[]) => key.length === fields.length && key.every(name => fields.includes(name));
 
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
 export async function preparePostgresStructureSync(target: PostgresConnection, pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
-  selected: readonly string[], check: () => void) {
+  selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents) {
   const { left, right, drops, report } = pair;
   const diffs = new Map(report.differences.map(item => [item.id, item]));
   const entries = selected.map(key => {
@@ -274,8 +291,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     return diff;
   });
   const expected = new Map(right.entries), order = [...right.order];
-  const updates: { phase: number; sql: string }[] = [];
-  const add = (phase: number, sql: string) => updates.push({ phase, sql });
+  const updates: { phase: number; sql: string; foreign?: string }[] = [];
+  const add = (phase: number, sql: string, foreign?: string) => updates.push({ phase, sql, foreign });
   const desired = (key: string) => {
     const value = left.entries.get(key);
     if (value) expected.set(key, value);
@@ -296,7 +313,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const position = (entry: PostgresStructureDifference) => additionOrder.get(entry.name) ?? left.order.indexOf(entry.name);
   entries.sort((a, b) => rank(a) - rank(b) || (a.category === 'column' && b.category === 'column'
     ? position(a) - position(b) : 0));
-  const foreignParents = new Map<string, { oid: string; indexes: string[]; stamp: string }>();
+  const foreignParents = new Map<string, ForeignParent>();
   const conversions: PostgresStructureConversionCheck[] = [];
   const retainedDefaults = new Map<string, PostgresStructureConversionCheck>();
   const droppedDefaults = new Set<string>();
@@ -388,15 +405,23 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         throw Error('请一并选择主键所用字段及非空设置 ' + name);
       if (details.foreign && !after.self) {
         const { schema, table, pairs } = details.foreign;
-        const parent = await readPostgresForeignTarget(target, { schema, name: table });
-        const fields = new Set(pairs.map(pair => pair.remote));
-        const supporting = parent?.keys.filter(key => key.columns.length === fields.size && key.columns.every(column => fields.has(column.name)));
-        if (!parent || parent.keys.length > 128 || !supporting?.length) throw Error('目标库缺少可引用的外键父表或唯一键 ' + qualified(schema, table));
-        foreignParents.set(name, { oid: parent.oid, indexes: supporting.map(index => index.oid), stamp: parent.stamp });
+        const qualifier = qualified(schema, table);
+        const fields = [...new Set(pairs.map(pair => pair.remote))];
+        if (batch?.moved.has(qualifier)) throw Error('外键父表配对须使用原限定名：' + qualifier);
+        const projected = await batch?.keys(qualifier);
+        if (projected) {
+          if (!projected.keys.some(key => matchesForeignFields(key, fields))) throw Error('请一并选择外键父表可引用的唯一键 ' + qualifier);
+          foreignParents.set(name, { oid: projected.oid, indexes: [], afterKeys: { schema, name: table, fields } });
+        } else {
+          const parent = await readPostgresForeignTarget(target, { schema, name: table });
+          const supporting = parent?.keys.filter(key => matchesForeignFields(key.columns.map(column => column.name), fields));
+          if (!parent || parent.keys.length > 128 || !supporting?.length) throw Error('目标库缺少可引用的外键父表或唯一键 ' + qualifier);
+          foreignParents.set(name, { oid: parent.oid, indexes: supporting.map(index => index.oid), stamp: parent.stamp });
+        }
         check();
       }
       add(after.kind === 'f' ? phase.addForeignKey : phase.addConstraint, alter + 'ADD CONSTRAINT ' + identifier + ' ' +
-        (after.self ? after.self.prefix + right.sql + after.self.tail : after.definition));
+        (after.self ? after.self.prefix + right.sql + after.self.tail : after.definition), after.kind === 'f' ? name : undefined);
       if (typeof after.comment === 'string') add(phase.comment, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
       if (typeof backing?.comment === 'string') add(phase.comment, comment('INDEX ' + qualified(right.facts.output.schema, backing.name), backing.comment));
     } else if (category === 'index') {
@@ -427,17 +452,23 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   if (!statements.length) throw Error('没有可执行的结构变更');
   await validatePostgresStructureConversions(target, right.sql, conversions, check);
   const firstDrop = updates.findIndex(item => item.phase === phase.dropGenerated || item.phase === phase.dropColumn);
-  return { statements, generationEdits, columnDrops, firstDrop, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
+  return { statements, generationEdits, columnDrops, steps: updates, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
     stamp: digest([report.stamp, statements, [...foreignParents]]),
-    async verifyDropDependencies() {
-      // 先解除索引、约束及保留生成列的依赖，再检查 PostgreSQL 即将自动处理的对象。
-      const current = await readPostgresColumnDropEffects(target, right.facts.oid, columnDrops.map(item => item.name));
-      const selectedGenerated = new Set(columnDrops.filter(item => right.columns.get(item.name)?.generation).map(item => item.name));
-      for (const [name, removal] of current) {
-        if (removal.blocked.length || removal.required.some(item => item.category !== 'column' || !selectedGenerated.has(item.name)) ||
-            JSON.stringify(removal.sequences) !== JSON.stringify(drops.get(name)!.sequences))
-          throw Error('删除字段前仍有未解除的依赖，事务未提交：' + name);
+    async execute(index: number) {
+      const step = updates[index];
+      if (index === firstDrop) await verifyDropDependencies();
+      const binding = step.foreign ? foreignParents.get(step.foreign) : undefined;
+      if (binding?.afterKeys) {
+        const native = await readPostgresForeignTarget(target, binding.afterKeys);
+        if (!native || native.oid !== binding.oid || native.keys.length > 128) throw Error('目标外键父表身份已变化，事务未提交');
+        const fields = binding.afterKeys.fields;
+        binding.indexes = native.keys.filter(key => matchesForeignFields(key.columns.map(column => column.name), fields)).map(key => key.oid);
+        if (!binding.indexes.length) throw Error('未找到批量同步后的可引用唯一键');
       }
+      check();
+      if ((await target.query(step.sql, undefined, small(), undefined, 'extended')).postgresCommand !== step.sql.split(' ', 1)[0])
+        throw Error('目标结构修改回执不符');
+      check();
     },
     async verify() {
       const final = await readSnapshot(target, right.sql);
@@ -450,8 +481,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         const matches = conversion && actual
           ? await verifyPostgresStructureConvertedDefault(target, conversion, actual.value)
           : !conversion && actual?.signature === value.signature;
-        if (!matches)
-          throw Error('目标实际结构与所选变更不一致，事务未提交：' + value.name);
+        if (!matches) throw Error('目标实际结构与所选变更不一致，事务未提交：' + value.name);
         if (conversion) check();
       }
       for (const [name, parent] of foreignParents) {
@@ -466,6 +496,17 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       }
       await verifyPostgresGenerationValues(target, right.sql, recomputed);
     } };
+
+  async function verifyDropDependencies() {
+    // 先解除索引、约束及保留生成列的依赖，再检查 PostgreSQL 即将自动处理的对象。
+    const current = await readPostgresColumnDropEffects(target, right.facts.oid, columnDrops.map(item => item.name));
+    const selectedGenerated = new Set(columnDrops.filter(item => right.columns.get(item.name)?.generation).map(item => item.name));
+    for (const [name, removal] of current) {
+      if (removal.blocked.length || removal.required.some(item => item.category !== 'column' || !selectedGenerated.has(item.name)) ||
+          JSON.stringify(removal.sequences) !== JSON.stringify(drops.get(name)!.sequences))
+        throw Error('删除字段前仍有未解除的依赖，事务未提交：' + name);
+    }
+  }
 }
 
 export async function finishPostgresStructurePair(source: PostgresConnection, target: PostgresConnection) {
@@ -477,14 +518,14 @@ export async function finishPostgresStructurePair(source: PostgresConnection, ta
 
 export async function applyPostgresStructureSync(source: PostgresConnection, target: PostgresConnection,
   plan: Awaited<ReturnType<typeof preparePostgresStructureSync>>, changed: number, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
-  for (const [index, sql] of plan.statements.entries()) {
-    if (index === plan.firstDrop) { await plan.verifyDropDependencies(); check(); }
-    if ((await target.query(sql, undefined, small(), undefined, 'extended')).postgresCommand !== sql.split(' ', 1)[0])
-      throw Error('目标结构修改回执不符');
-    check();
-  }
+  for (const [index] of plan.steps.entries()) await plan.execute(index);
   await plan.verify();
   check();
+  return commitPostgresStructureSync(source, target, changed, check, committing);
+}
+
+export async function commitPostgresStructureSync(source: PostgresConnection, target: PostgresConnection,
+  changed: number, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
   if ((await source.query('COMMIT', undefined, small())).postgresCommand !== 'COMMIT') throw Error('来源结构读取未结束');
   check();
   committing();

@@ -39,7 +39,7 @@ const targetSql = `
       ) k
       WHERE x.indrelid = r.oid AND x.indisunique AND x.indisvalid AND x.indisready AND x.indimmediate
         AND x.indpred IS NULL AND x.indexprs IS NULL AND am.amname = 'btree'
-        AND x.indnkeyatts BETWEEN 1 AND 32 AND k.allowed AND k.size = x.indnkeyatts
+        AND x.indnkeyatts BETWEEN 1 AND 32 AND ($5::boolean OR k.allowed) AND k.size = x.indnkeyatts
       ORDER BY x.indexrelid LIMIT 129
     ) entry
   ) eligible
@@ -51,8 +51,9 @@ const targetSql = `
 `;
 
 /** 读取允许 REFERENCES 的实际唯一键，无需读取被引用表的数据行。 */
-async function queryTargets(connection: PostgresConnection, search: string, exact?: Pick<PostgresForeignReference, 'schema' | 'name'>): Promise<Target[]> {
-  const result = await connection.query(targetSql, [search, exact?.schema ?? null, exact?.name ?? null, exact ? 1 : limit + 1],
+async function queryTargets(connection: PostgresConnection, search: string, exact?: Pick<PostgresForeignReference, 'schema' | 'name'>,
+  readingSource = false): Promise<Target[]> {
+  const result = await connection.query(targetSql, [search, exact?.schema ?? null, exact?.name ?? null, exact ? 1 : limit + 1, readingSource],
     { rows: limit + 1, bytes: 4 * 1024 * 1024 });
   if (result.truncated) throw Error('外键候选目录超过预算，请缩小搜索范围');
   return result.rows.map(row => {
@@ -61,8 +62,9 @@ async function queryTargets(connection: PostgresConnection, search: string, exac
   });
 }
 
-export async function readPostgresForeignTarget(connection: PostgresConnection, reference: Pick<PostgresForeignReference, 'schema' | 'name'>) {
-  return (await queryTargets(connection, '', reference))[0];
+export async function readPostgresForeignTarget(connection: PostgresConnection, reference: Pick<PostgresForeignReference, 'schema' | 'name'>,
+  readingSource = false) {
+  return (await queryTargets(connection, '', reference, readingSource))[0];
 }
 
 /** 返回首批候选并明确告知截断，用户可按 schema 或关系名称继续搜索。 */

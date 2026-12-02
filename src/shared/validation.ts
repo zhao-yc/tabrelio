@@ -65,7 +65,8 @@ import { postgresCreateViewPreviewSchema, postgresEditViewPreviewSchema, postgre
 import { postgresCreateTableApplySchema, postgresCreateTablePreviewSchema, postgresCreateTableSchemasSchema } from './postgresCreateTable';
 import { postgresTableCopyApplySchema, postgresTableCopyPreviewSchema } from './postgresTableCopy';
 import { postgresTableTransferApplySchema, postgresTableTransferPreviewSchema } from './postgresTableTransfer';
-import { postgresStructureCompareSchema, postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
+import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema,
+  postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
 import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
 import { postgresTableCalendarSchema, postgresTableHistogramSchema } from './postgresTable';
@@ -491,6 +492,8 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.structureCompare.read': postgresStructureCompareSchema,
   'postgres.structureCompare.preview': postgresStructureSyncPreviewSchema,
   'postgres.structureCompare.apply': postgresStructureSyncApplySchema,
+  'postgres.structureCompare.batch.preview': postgresStructureBatchPreviewSchema,
+  'postgres.structureCompare.batch.apply': postgresStructureBatchApplySchema,
   'postgres.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'sqlite.compareData': sqliteDataCompareSchema,
   'sqlite.compareData.cancel': z.object({ taskId: id }).strict(),

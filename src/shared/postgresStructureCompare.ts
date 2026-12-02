@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { postgresTableTargetSchema } from './postgresTable';
+import { batchPairLimit } from './dataCompareBatch';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
 const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid() });
@@ -14,9 +15,18 @@ export const postgresStructureCompareSchema = pair.strict().refine(distinct, dis
 export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict().refine(distinct, distinctMessage);
 export const postgresStructureSyncApplySchema = pair.extend({ ...selection, token: z.uuid(), confirmation: z.string().min(1).max(1024) })
   .strict().refine(distinct, distinctMessage);
+const scope = endpoint.omit({ table: true });
+export const postgresStructureBatchPreviewSchema = z.object({
+  taskId: z.uuid(), source: scope, target: scope,
+  tables: z.array(z.object({ source: endpoint.shape.table, target: endpoint.shape.table, ...selection }).strict()).min(2).max(batchPairLimit),
+}).strict().refine(({ tables }) => new Set(tables.map(table => table.source)).size === tables.length &&
+  new Set(tables.map(table => table.target)).size === tables.length, '批量结构同步含重复表配对');
+export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: scope.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
 export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructureSyncPreviewSchema>;
 export type PostgresStructureSyncApplyInput = z.infer<typeof postgresStructureSyncApplySchema>;
+export type PostgresStructureBatchPreviewInput = z.infer<typeof postgresStructureBatchPreviewSchema>;
+export type PostgresStructureBatchApplyInput = z.infer<typeof postgresStructureBatchApplySchema>;
 export type PostgresStructureDifferenceCategory = 'column' | 'default' | 'nullability' | 'column-comment' | 'column-order' |
   'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy';
 export interface PostgresStructureColumnDrop {
@@ -48,6 +58,13 @@ export interface PostgresStructureSyncPreview {
   checkedColumns: string[];
   generationEdits: PostgresStructureGenerationEdit[];
   columnDrops: PostgresStructureColumnDrop[];
+}
+export interface PostgresStructureBatchSql { target: string; sql: string; }
+export interface PostgresStructureBatchPreview {
+  token: string;
+  confirmation: string;
+  statements: PostgresStructureBatchSql[];
+  tables: (Pick<PostgresStructureSyncPreview, 'checkedColumns' | 'generationEdits' | 'columnDrops'> & { target: string })[];
 }
 
 export const postgresStructureCompareZh = {

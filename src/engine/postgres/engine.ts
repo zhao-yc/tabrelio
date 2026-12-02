@@ -78,8 +78,10 @@ import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSn
 import { applyPostgresTransfer, preparePostgresTransfer, stagePostgresTransfer } from './tableTransfer';
 import { postgresTableTransferApplySchema, postgresTableTransferLimits, postgresTableTransferPreviewSchema, type PostgresTableTransferPreview } from '../../shared/postgresTableTransfer';
 import { applyPostgresStructureSync, finishPostgresStructurePair, preparePostgresStructureSync, readPostgresStructurePair } from './structureCompare';
-import { postgresStructureCompareSchema, postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema, postgresStructureCompareZh,
-  type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
+import { preparePostgresStructureBatch } from './structureBatch';
+import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema, postgresStructureSyncApplySchema,
+  postgresStructureSyncPreviewSchema, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
+  type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { postgresDataCompareLimits, postgresDataCompareSchema, postgresDataCompareZh,
   postgresDataSyncApplySchema, postgresDataSyncLimits, postgresDataSyncPreviewSchema, postgresDataSyncZh,
   type PostgresDataCompareEndpoint, type PostgresDataSyncPreview } from '../../shared/postgresDataCompare';
@@ -147,6 +149,7 @@ interface TransferTask {
   processAbort?: () => void;
 }
 type Input = Record<string, any>;
+type PairedTask = Pick<PostgresStructureBatchPreviewInput, 'source' | 'target' | 'taskId'>;
 /** PostgreSQL独立网络执行账本，共用utility隔离进程及TaskEvent，不进入mysql2或其SQL生成器。 */
 export class PostgresEngine {
   private readonly completionReads = new Map<string, number>();
@@ -609,7 +612,7 @@ export class PostgresEngine {
     }
   }
 
-  private postgresPairProfiles(raw: Input, draft: PostgresStructureCompareInput, label: string) {
+  private postgresPairProfiles(raw: Input, draft: PairedTask, label: string) {
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== draft.source.connectionId || right.id !== draft.target.connectionId ||
         typeof raw.owner !== 'string' || !Number.isSafeInteger(raw.connectionRevision)) throw Error(label + '需要两条可信的 PostgreSQL 连接');
@@ -619,7 +622,7 @@ export class PostgresEngine {
   }
 
   /** 两条独占连接共担超时，取消只作用于原任务。提交回执优先于连接收尾。 */
-  private async withPostgresPair<T>(draft: PostgresStructureCompareInput, [left, right]: readonly [PostgresConnectionProfile, PostgresConnectionProfile],
+  private async withPostgresPair<T>(draft: PairedTask, [left, right]: readonly [PostgresConnectionProfile, PostgresConnectionProfile],
     label: string, writing: boolean,
     run: (source: PostgresConnection, target: PostgresConnection, check: () => void, committing: () => void,
       remember: (value: import('../../shared/postgresTable').PostgresTableOutcome) => import('../../shared/postgresTable').PostgresTableOutcome) => Promise<T>) {
@@ -693,6 +696,17 @@ export class PostgresEngine {
     });
   }
 
+  private rememberStructurePreview(owner: string, revision: number, profiles: readonly PostgresConnectionProfile[], pair: string,
+    stamp: string, confirmation: string) {
+    if (this.structureSyncPreviews.size >= 32 && !this.structureSyncPreviews.has(owner)) throw Error('PostgreSQL 结构同步预览过多，请稍后重试');
+    const token = randomUUID();
+    this.structureSyncPreviews.set(owner, { token, ids: profiles.map(profile => profile.id), revision,
+      expires: Date.now() + postgresTableTransferLimits.lifetimeMs, pair, stamp, confirmation });
+    setTimeout(() => { if (this.structureSyncPreviews.get(owner)?.token === token) this.structureSyncPreviews.delete(owner); },
+      postgresTableTransferLimits.lifetimeMs).unref();
+    return token;
+  }
+
   /** 所选差异及两端目录摘要共同绑定一次性同步预览。 */
   private async compareStructure(raw: Input, operation: 'read' | 'preview' | 'apply'):
     Promise<PostgresStructureComparison | PostgresStructureSyncPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
@@ -724,14 +738,35 @@ export class PostgresEngine {
       }
       await finishPostgresStructurePair(source, target);
       check();
-      if (this.structureSyncPreviews.size >= 32 && !this.structureSyncPreviews.has(owner)) throw Error('PostgreSQL 结构同步预览过多，请稍后重试');
-      const token = randomUUID(), confirmation = draft.target.database + '.' + snapshots.right.sql;
-      this.structureSyncPreviews.set(owner, { token, ids: profiles.map(profile => profile.id), revision: raw.connectionRevision,
-        expires: Date.now() + postgresTableTransferLimits.lifetimeMs, pair, stamp: plan.stamp, confirmation });
-      setTimeout(() => { if (this.structureSyncPreviews.get(owner)?.token === token) this.structureSyncPreviews.delete(owner); },
-        postgresTableTransferLimits.lifetimeMs).unref();
+      const confirmation = draft.target.database + '.' + snapshots.right.sql;
+      const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
       return { token, confirmation, statements: plan.statements, checkedColumns: plan.checkedColumns,
         generationEdits: plan.generationEdits, columnDrops: plan.columnDrops };
+    });
+  }
+
+  private async syncStructureBatch(raw: Input, writing: boolean): Promise<PostgresStructureBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tables: raw.tables };
+    const draft = writing ? postgresStructureBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
+      : postgresStructureBatchPreviewSchema.parse(request);
+    const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 批量结构同步');
+    const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
+    const pair = JSON.stringify([draft.source, draft.target, draft.tables]);
+    if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision || previous.pair !== pair ||
+        previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
+      return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 批量结构同步预览已失效，请重新预览' };
+    this.structureSyncPreviews.delete(owner);
+    return this.withPostgresPair(draft, profiles, 'PostgreSQL 批量结构同步', writing, async (source, target, check, committing, remember) => {
+      const plan = await preparePostgresStructureBatch(source, target, draft, writing, check);
+      if (writing) {
+        if (previous!.stamp !== plan.stamp) throw Error(postgresStructureCompareZh.stale);
+        return remember(await plan.apply(committing));
+      }
+      await finishPostgresStructurePair(source, target);
+      check();
+      const confirmation = draft.target.database;
+      const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
+      return { token, confirmation, statements: plan.statements, tables: plan.tables };
     });
   }
 
@@ -1840,6 +1875,8 @@ export class PostgresEngine {
       case 'postgres.structureCompare.read': return this.compareStructure(input, 'read');
       case 'postgres.structureCompare.preview': return this.compareStructure(input, 'preview');
       case 'postgres.structureCompare.apply': return this.compareStructure(input, 'apply');
+      case 'postgres.structureCompare.batch.preview':
+      case 'postgres.structureCompare.batch.apply': return this.syncStructureBatch(input, command.endsWith('.apply'));
       case 'postgres.workbookExport': {
         const profile = input.profile as PostgresConnectionProfile | undefined;
         if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId || !Number.isSafeInteger(input.connectionRevision))

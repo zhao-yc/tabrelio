@@ -1093,8 +1093,10 @@ function networkCompareOwner(owner: MainInvocation): string {
 
 /** 预览和执行只接收已保存的两端连接。取消绑定原文档和当前任务。 */
 async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'postgres.tableTransfer.apply' |
-  'postgres.structureCompare.read' | 'postgres.structureCompare.preview' | 'postgres.structureCompare.apply',
-  input: import('../shared/postgresStructureCompare').PostgresStructureCompareInput, owner: MainInvocation | undefined) {
+  'postgres.structureCompare.read' | 'postgres.structureCompare.preview' | 'postgres.structureCompare.apply' |
+  'postgres.structureCompare.batch.preview' | 'postgres.structureCompare.batch.apply',
+  input: Pick<import('../shared/postgresStructureCompare').PostgresStructureBatchPreviewInput, 'source' | 'target' | 'taskId'>,
+  owner: MainInvocation | undefined) {
   columnsMain.assertCapturedOwner(owner);
   if (shuttingDown || tasks.has(input.taskId) || postgresPairOwners.has(input.taskId) || postgresPairOwners.size >= 32)
     throw Error('PostgreSQL 双端任务繁忙或编号重复');
@@ -3046,6 +3048,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.tableTransfer.apply':
     case 'postgres.structureCompare.read':
     case 'postgres.structureCompare.preview':
+    case 'postgres.structureCompare.batch.preview':
+    case 'postgres.structureCompare.batch.apply':
     case 'postgres.structureCompare.apply': return runPostgresPair(command, input, columns);
     case 'postgres.tableTransfer.cancel': return cancelPostgresPair(input.taskId, columns);
     case 'mysql.compareData.syncPreview': return previewNetworkSync('mysql', input, columns);

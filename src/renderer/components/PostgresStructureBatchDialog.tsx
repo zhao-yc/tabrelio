@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
-import { postgresStructureCompareZh, type PostgresStructureCompareInput } from '../../shared/postgresStructureCompare';
+import { postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
+  type PostgresStructureCompareInput } from '../../shared/postgresStructureCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
@@ -8,6 +9,7 @@ import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
+type Staged = PostgresStructureBatchPreviewInput['tables'][number];
 type Catalogue = [string[], string[]];
 type Result = { total: number; selectable: number } | { error: string };
 type Active = { stopped: boolean; taskId?: string };
@@ -24,13 +26,15 @@ function UnpairedTables({ names, label }: { names: string[]; label: string }) {
 }
 
 /** 多表结果只保存统计。单表详情重新读取完整定义，并继续使用现有的逐表确认和写入流程。 */
-export function PostgresStructureBatchDialog({ connections, initial, onClose, onSingle, onDirtyChange, renderPair }: {
+export function PostgresStructureBatchDialog({ connections, initial, onClose, onSingle, onDirtyChange, onRefresh, renderPair }: {
   connections: readonly { id: string; name: string }[];
   initial: Sides;
   onClose(): void;
   onSingle(sides: Sides): void;
   onDirtyChange(value: boolean): void;
-  renderPair(sides: Sides, back: () => void, invalidate: () => void): ReactNode;
+  onRefresh(id: string): void;
+  renderPair(sides: Sides, back: () => void, invalidate: () => void, stage: (comparison: string, selected: string[]) => void,
+    staged?: Staged): ReactNode;
 }) {
   const [sides, setSides] = useState(initial);
   const { source, target } = sides;
@@ -44,8 +48,12 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [review, setReview] = useState<Sides>();
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [running, setRunning] = useState<'catalogue' | 'compare'>();
+  const [running, setRunning] = useState<'catalogue' | 'compare' | 'preview' | 'apply'>();
   const [stopping, setStopping] = useState(false);
+  const [staged, setStaged] = useState<Staged[]>([]);
+  const [preview, setPreview] = useState<PostgresStructureBatchPreview>();
+  const [confirmation, setConfirmation] = useState('');
+  const [unknown, setUnknown] = useState(false);
   const active = useRef<Active | undefined>(undefined);
   const busy = !!running;
   useEffect(() => {
@@ -64,10 +72,14 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const onlySource = sources.filter(name => !rightNames.has(name)), onlyTarget = targets.filter(name => !leftNames.has(name));
   const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
 
+  function clearPreview() { setPreview(undefined); setConfirmation(''); }
+  function invalidate() { setStaged([]); setResults(new Map()); clearPreview(); setNotice(text.stale); }
+
   function changeScope(side: keyof Sides, endpoint: Sides['source']) {
     if (active.current) return;
     setSides(previous => ({ ...previous, [side]: endpoint }));
     setCatalogue(undefined); setPairs([]); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError('');
+    setStaged([]); clearPreview(); setUnknown(false);
   }
 
   async function load() {
@@ -82,6 +94,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         retained.push({ source: source.table, target: target.table });
       if (retained.length < pairs.length) setNotice(text.pairRemoved(pairs.length - retained.length));
       setCatalogue([left, right]); setPairs(retained); setDraft(emptyPair); setResults(new Map());
+      setStaged([]); clearPreview(); setUnknown(false);
     } catch (reason) { setError(errorMessage(reason)); }
     finally { active.current = undefined; setRunning(undefined); }
   }
@@ -96,8 +109,14 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   function remove(pair: ComparePair) {
     if (active.current) return;
     setPairs(pairs.filter(item => item !== pair));
+    removeStage(pair.source);
     setResults(previous => { const next = new Map(previous); next.delete(pair.source); return next; });
     setNotice('');
+  }
+
+  function removeStage(source: string) {
+    setStaged(previous => previous.filter(item => item.source !== source));
+    clearPreview();
   }
 
   const endpoints = (pair: ComparePair): Sides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
@@ -108,6 +127,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     const work: Active = { stopped: false };
     active.current = work;
     setRunning('compare'); setResults(new Map()); setNotice(''); setError('');
+    clearPreview(); setUnknown(false);
     try {
       for (const pair of pairs) {
         if (work.stopped) break;
@@ -132,7 +152,36 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     void invoke('query.cancel', { taskId: work.taskId }).catch(reason => { if (active.current === work) setError(errorMessage(reason)); });
   }
 
-  if (review) return renderPair(review, () => setReview(undefined), () => { setResults(new Map()); setNotice(text.stale); });
+  async function sync(write: boolean) {
+    if (active.current || unknown || staged.length < 2 || write && (!preview || confirmation !== preview.confirmation)) return;
+    const taskId = uid(), work = { taskId, stopped: false };
+    const request = { taskId, source: scope(source), target: scope(target), tables: staged };
+    active.current = work;
+    setRunning(write ? 'apply' : 'preview'); setNotice(''); setError(''); clearPreview();
+    try {
+      if (!write) {
+        const result = await invoke('postgres.structureCompare.batch.preview', request);
+        if (!work.stopped) setPreview(result);
+      } else {
+        const result = await invoke('postgres.structureCompare.batch.apply', { ...request, token: preview!.token, confirmation });
+        if (result.outcome === 'committed') {
+          invalidate(); setNotice(result.message); onRefresh(target.connectionId);
+        } else {
+          if (result.outcome === 'unknown') { invalidate(); setUnknown(true); }
+          setError(result.message);
+        }
+      }
+    } catch (reason) {
+      if (write) { invalidate(); setUnknown(true); }
+      setError((write ? text.batchUnconfirmed + ' ' : '') + errorMessage(reason));
+    } finally { active.current = undefined; setRunning(undefined); setStopping(false); }
+  }
+
+  if (review) return renderPair(review, () => setReview(undefined), invalidate, (comparison, selected) => {
+    const value = { source: review.source.table, target: review.target.table, comparison, selected };
+    setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
+    setNotice(text.staged); setReview(undefined); clearPreview();
+  }, staged.find(item => item.source === review.source.table));
   const close = () => { if (!active.current) onClose(); };
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
@@ -172,18 +221,40 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           return <tr key={pair.source}><td>{pair.source}</td><td>{pair.target}</td>
             <td>{!result ? text.pending : 'error' in result ? `${text.failed} · ${result.error}`
               : result.total ? text.counts(result.total, result.selectable) : text.same}</td>
-            <td><button disabled={busy} onClick={() => setReview(endpoints(pair))}>{text.inspect}</button>{' '}
+            <td><button disabled={busy || unknown} onClick={() => { clearPreview(); setReview(endpoints(pair)); }}>{text.inspect}</button>{' '}
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
+      {!!staged.length && <fieldset>
+        <legend>{text.batchTitle}</legend>
+        <ul>{staged.map(table => <li key={table.source}>{table.target} · {text.stagedCount(table.selected.length)}{' '}
+          <button disabled={busy} onClick={() => removeStage(table.source)}>{text.removePlan}</button></li>)}</ul>
+        {staged.length < 2 && <p>{text.batchMinimum}</p>}
+        <button disabled={busy || unknown || staged.length < 2} onClick={() => void sync(false)}>{text.batchPlan}</button>
+      </fieldset>}
+      {preview && <fieldset>
+        <legend>{text.batchSql}</legend>
+        <p>{connections.find(item => item.id === target.connectionId)?.name ?? target.connectionId} / <strong>{preview.confirmation}</strong></p>
+        <p>{text.batchRisk}</p>
+        {preview.tables.map(table => <div key={table.target}>
+          {!!table.checkedColumns.length && <p>{table.target} · {postgresStructureCompareZh.checkedColumns} · {table.checkedColumns.join('、')}</p>}
+          {table.generationEdits.map(edit => <p key={edit.name}>{table.target}.{edit.name} · {postgresStructureCompareZh.generationEffects[edit.effect]}</p>)}
+          {table.columnDrops.map(drop => <p key={drop.name}>{table.target}.{drop.name} · {postgresStructureCompareZh.dropStoredValues}
+            {drop.implicit.length ? ' · ' + drop.implicit.join('、') : ''}</p>)}
+        </div>)}
+        <pre className="pg-create-sql">{preview.statements.map(item => item.sql).join(';\n\n') + ';'}</pre>
+        <Field label={text.batchConfirm}><input aria-label={text.batchConfirm} value={confirmation} disabled={busy}
+          onChange={event => setConfirmation(event.target.value)}/></Field>
+        <button className="primary" disabled={busy || unknown || confirmation !== preview.confirmation} onClick={() => void sync(true)}>{text.batchApply}</button>
+      </fieldset>}
       <p role="status">{stopping ? text.stopping : running === 'compare' ? text.progress(results.size, pairs.length)
-        : running === 'catalogue' ? text.loading : notice}</p>
+        : running === 'catalogue' ? text.loading : running === 'preview' ? text.planning : running === 'apply' ? text.batchLoading : notice}</p>
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{postgresStructureCompareZh.close}</button>
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
-      {running === 'compare' && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
+      {busy && running !== 'catalogue' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
       <button className="primary" disabled={busy || !pairs.length} onClick={() => void compare()}>{text.run}</button>
     </footer>
   </Modal>;

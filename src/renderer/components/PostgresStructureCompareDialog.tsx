@@ -28,17 +28,19 @@ export function PostgresStructureCompareDialog(props: Props) {
   const [batch, setBatch] = useState<Sides>();
   const [single, setSingle] = useState<Sides>();
   if (batch) return <PostgresStructureBatchDialog {...props} initial={batch} onSingle={sides => { setSingle(sides); setBatch(undefined); }}
-    renderPair={(sides, back, invalidate) => <PostgresStructurePairDialog {...props} initial={sides} fixedPair
+  renderPair={(sides, back, invalidate, stage, staged) => <PostgresStructurePairDialog {...props} initial={sides} fixedPair onStage={stage} staged={staged}
       onClose={back} onUncertain={invalidate} onRefresh={connectionId => { invalidate(); props.onRefresh(connectionId); }}/>}/>;
   return <PostgresStructurePairDialog {...props} initial={single} onBatch={setBatch}/>;
 }
 
 /** 编辑两端或同步选择会清除旧确认。提交期间保留原任务直至取得回执。 */
-function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRefresh, initial: sides, fixedPair, onBatch, onUncertain }: Props & {
+function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRefresh, initial: sides, fixedPair, onBatch, onUncertain, onStage, staged }: Props & {
   initial?: Sides;
   fixedPair?: boolean;
   onBatch?(sides: Sides): void;
   onUncertain?(): void;
+  onStage?(comparison: string, selected: string[]): void;
+  staged?: { comparison: string; selected: string[] };
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
   const [source, setSource] = useState<Endpoint>(sides?.source ?? initial), [target, setTarget] = useState<Endpoint>(sides?.target ?? initial);
@@ -79,7 +81,9 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     try {
       if (operation === 'read') {
         setReport(undefined); setSelected([]); setPage(0);
-        setReport(await invoke('postgres.structureCompare.read', pair));
+        const result = await invoke('postgres.structureCompare.read', pair);
+        setReport(result);
+        if (staged?.comparison === result.stamp) setSelected(staged.selected);
       } else if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.preview', input));
       else {
         const outcome = await invoke('postgres.structureCompare.apply', { ...input, token: preview!.token, confirmation });
@@ -172,6 +176,9 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
       <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>
+      {onStage && <button disabled={disabled || !report || !selected.length} onClick={() => {
+        if (!active.current && report) onStage(report.stamp, selected);
+      }}>{batchText.stage}</button>}
       <button className="primary" disabled={disabled || !preview || confirmation !== preview.confirmation} onClick={() => void run('apply')}>{text.apply}</button>
     </footer>
   </Modal>;
