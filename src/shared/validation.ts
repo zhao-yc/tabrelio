@@ -64,7 +64,8 @@ import { postgresTableManageApplySchema, postgresTableManagePreviewSchema } from
 import { postgresCreateViewPreviewSchema, postgresEditViewPreviewSchema, postgresViewManagePreviewSchema, postgresViewQueryInspectSchema } from './postgresCreateView';
 import { postgresCreateTableApplySchema, postgresCreateTablePreviewSchema, postgresCreateTableSchemasSchema } from './postgresCreateTable';
 import { postgresTableCopyApplySchema, postgresTableCopyPreviewSchema } from './postgresTableCopy';
-import { postgresTableTransferApplySchema, postgresTableTransferPreviewSchema } from './postgresTableTransfer';
+import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
+  postgresTableTransferPreviewSchema } from './postgresTableTransfer';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema,
   postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
@@ -488,6 +489,8 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.compareData.catalogue': postgresDataCompareCatalogueSchema,
   'postgres.tableTransfer.preview': postgresTableTransferPreviewSchema,
   'postgres.tableTransfer.apply': postgresTableTransferApplySchema,
+  'postgres.tableTransfer.batch.preview': postgresTableTransferBatchPreviewSchema,
+  'postgres.tableTransfer.batch.apply': postgresTableTransferBatchApplySchema,
   'postgres.tableTransfer.cancel': z.object({ taskId: z.uuid() }).strict(),
   'postgres.structureCompare.read': postgresStructureCompareSchema,
   'postgres.structureCompare.preview': postgresStructureSyncPreviewSchema,

@@ -8,13 +8,14 @@ import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompar
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { readDataCompareFields } from '../dataCompareFields';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresDataTransferProfilesZh as profileText } from '../locales/postgresDataTransferProfiles.zh-CN';
+import { postgresTableTransferBatchZh as batchText } from '../locales/postgresTableTransferBatch.zh-CN';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
-import { TableFilterPanel } from './TableFilterPanel';
+import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
+import { PostgresTransferFilter } from './PostgresTransferFilter';
 import { ErrorBox, Field, Modal } from './ui';
 
 const modes: Record<PostgresTableTransferMode, { title: string; confirm: string }> = {
@@ -32,32 +33,6 @@ function mutateProfiles(input: NamedProfileChange<PostgresTableTransferConfigura
   if (input.kind === 'delete') return invoke('postgresDataTransferProfiles.mutate', input);
   const { profile: { name, options: configuration }, ...change } = input;
   return invoke('postgresDataTransferProfiles.mutate', { ...change, profile: { name, configuration } });
-}
-
-function TransferFilter({ endpoint, label, loading, filters, mode, disabled, onFiltersChange, onModeChange }: {
-  endpoint: PostgresTableTransferEndpoint; label: string; loading: string; filters: FilterRule[]; mode: FilterMode; disabled: boolean;
-  onFiltersChange(value: FilterRule[]): boolean; onModeChange(value: FilterMode): boolean;
-}) {
-  const [opened, setOpened] = useState(false);
-  const [columns, setColumns] = useState<string[]>();
-  const [error, setError] = useState('');
-  // 展开时才读取字段。切换端点会卸载旧目录并忽略迟到的响应。
-  useEffect(() => {
-    if (!opened || columns) return;
-    let current = true;
-    setError('');
-    void readDataCompareFields('postgresql', endpoint).then(value => {
-      if (current) setColumns(value);
-    }).catch(reason => { if (current) setError(errorMessage(reason)); });
-    return () => { current = false; };
-  }, [endpoint, opened, columns]);
-  return <details onToggle={event => setOpened(event.currentTarget.open)}>
-    <summary>{label}</summary>
-    {opened && !columns && !error && <p>{loading}</p>}
-    {columns && <TableFilterPanel columns={columns} filters={filters} mode={mode} disabled={disabled}
-      applyOnInputEnter onFiltersChange={onFiltersChange} onModeChange={onModeChange}/>}
-    <ErrorBox message={error}/>
-  </details>;
 }
 
 /** 预览跟随两端选择。执行过程中保留原任务并等待目标的提交回执。 */
@@ -89,6 +64,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const [error, setError] = useState(''), [message, setMessage] = useState('');
   const [unknown, setUnknown] = useState(false);
   const [formVersion, setFormVersion] = useState(0);
+  const [batch, setBatch] = useState(false);
   const active = useRef<string | undefined>(undefined);
   const revision = useRef(0);
   const completed = !!fromComparison && !!message;
@@ -197,9 +173,12 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   }
   const close = () => { if (!active.current) onClose(); };
   const connectionName = (id: string) => connections.find(item => item.id === id)?.name ?? id;
+  if (batch) return <PostgresTableTransferBatchDialog connections={connections} initial={{ source, target }}
+    onDirtyChange={onDirtyChange} onCreated={onCreated} onClose={onClose} onBack={() => setBatch(false)}/>;
   return <Modal title={fromComparison ? text.createFromComparison : text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.scope}</p>
+      {!fromComparison && <button type="button" disabled={disabled} onClick={() => edit(() => setBatch(true))}>{batchText.open}</button>}
       {!fromComparison && <NamedProfiles options={configuration.success && targetReady ? configuration.data : undefined} disabled={disabled}
         limits={dataTransferProfileLimits} text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>}
       {fromComparison ? <div className="form-grid">
@@ -243,7 +222,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
         {schemas && schema && !schemas.includes(schema) && <p>{profileText.schemaMissing}</p>}
         <ErrorBox message={schemaError}/>
       </div>}
-      {!structureOnly && source.table && <TransferFilter key={JSON.stringify([formVersion, source])} endpoint={source} label={text.sourceFilter}
+      {!structureOnly && source.table && <PostgresTransferFilter key={JSON.stringify([formVersion, source])} endpoint={source} label={text.sourceFilter}
         loading={text.filterLoading} filters={rules} mode={filterMode} disabled={disabled}
         onFiltersChange={value => edit(() => setRules(value))} onModeChange={value => edit(() => setFilterMode(value))}/>}
       {mode === 'replace' && <>
@@ -253,7 +232,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
           <option value="filtered">{text.filteredTarget}</option>
         </select></Field>
         <p>{text.replaceHint}{targetScope === 'filtered' && ' ' + text.filteredReplaceHint}</p>
-        {targetScope === 'filtered' && target.table && <TransferFilter key={JSON.stringify([formVersion, target])}
+        {targetScope === 'filtered' && target.table && <PostgresTransferFilter key={JSON.stringify([formVersion, target])}
           endpoint={target} label={text.targetFilter} loading={text.targetFilterLoading} filters={targetRules}
           mode={targetFilterMode} disabled={disabled}
           onFiltersChange={value => edit(() => setTargetRules(value))} onModeChange={value => edit(() => setTargetFilterMode(value))}/>}

@@ -99,9 +99,19 @@ function constraintsSignature(constraints: Awaited<ReturnType<typeof readPortabl
     definition: self ? self.prefix + self.tail : item.reference ? postgresForeignReferenceSql(item.reference) : definition })).sort(byName);
 }
 
+type ForeignTarget = NonNullable<Awaited<ReturnType<typeof readPostgresForeignTarget>>>;
+type ForeignReference = { schema: string; name: string };
+function boundForeignKey(parent: ForeignTarget | undefined, key: string, fields: ReadonlySet<string>) {
+  if (!parent || parent.keys.length > 128) throw Error('目标数据库缺少可引用的外键父表 ' + key);
+  const indexes = parent.keys.filter(index => index.columns.length === fields.size && index.columns.every(column => fields.has(column.name)));
+  if (!indexes.length) throw Error('目标外键父表缺少匹配的唯一键 ' + key);
+  return { oid: parent.oid, indexes: indexes.map(index => index.oid) };
+}
+
 /** 建表计划按目标限定名重放。新增数据后再安装原约束，保留未验证约束和自引用键的语义。 */
 export async function preparePostgresTransferCreate(source: PostgresConnection, target: PostgresConnection,
-  sourceTable: string, sourceOid: string, targetTable: string, withData: boolean, check: () => void, tablePairs?: readonly PostgresStructureTablePair[]) {
+  sourceTable: string, sourceOid: string, targetTable: string, withData: boolean, check: () => void,
+  tablePairs?: readonly PostgresStructureTablePair[], batchTargets?: ReadonlySet<string>) {
   const left = await readPortableStructure(source, sourceTable, sourceOid);
   check();
   const name = postgresRelationName(targetTable);
@@ -135,21 +145,25 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   const schemaOid = await preflightPostgresNewRelation(target, { schema: name.schema, database: target.database },
     name.name, [...left.columns.map(column => column.name), ...constraints.map(item => item.name)], '表', children);
   check();
-  const parents = new Map<string, NonNullable<Awaited<ReturnType<typeof readPostgresForeignTarget>>>>();
-  const foreignKeys = new Map<string, { oid: string; indexes: string[] }>();
-  // 外部引用在目标库核对当前身份和可引用唯一键。
+  const parents = new Map<string, ForeignTarget>();
+  const foreignKeys = new Map<string, ReturnType<typeof boundForeignKey>>();
+  const pendingParents = new Map<string, { reference: ForeignReference; key: string; fields: Set<string> }>();
+  // 同批父表尚未创建。安装全部唯一键后再建立外键并在事务内核对实际绑定。
   for (const constraint of constraints) {
     const foreign = foreignDefinitions.get(constraint.name);
     if (!foreign || constraint.self) continue;
     const reference = constraint.reference ?? { schema: foreign.schema, name: foreign.table };
     const key = qualified(reference.schema, reference.name);
-    const parent = parents.get(key) ?? await readPostgresForeignTarget(target, reference);
-    if (!parent || parent.keys.length > 128) throw Error('目标数据库缺少可引用的外键父表 ' + key);
-    parents.set(key, parent);
     const fields = new Set(foreign.pairs.map(pair => pair.remote));
-    const indexes = parent.keys.filter(index => index.columns.length === fields.size && index.columns.every(column => fields.has(column.name)));
-    if (!indexes.length) throw Error('目标外键父表缺少匹配的唯一键 ' + key);
-    foreignKeys.set(constraint.name, { oid: parent.oid, indexes: indexes.map(index => index.oid) });
+    if (batchTargets?.has(key)) {
+      if (bindings?.get(qualified(foreign.schema, foreign.table)) !== key)
+        throw Error('同批目标表占用了批次外外键父表的名称 ' + key);
+      pendingParents.set(constraint.name, { reference, key, fields });
+      continue;
+    }
+    const parent = parents.get(key) ?? await readPostgresForeignTarget(target, reference);
+    foreignKeys.set(constraint.name, boundForeignKey(parent, key, fields));
+    if (parent) parents.set(key, parent);
     check();
   }
   const beforeData: string[] = [];
@@ -184,7 +198,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     if (!index.constraint) afterData.push(`CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${quote(index.name)} ON ${targetTable} ${index.definition}`);
     afterData.push(...commentSql('INDEX', qualified(name.schema, index.name), index.comment));
   }
-  afterData.push(...constraints.filter(item => item.kind === 'f').flatMap(addConstraint));
+  const foreignSql = constraints.filter(item => item.kind === 'f').flatMap(addConstraint);
 
   const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column)) : [];
   const sequenceSignature = (sequences: typeof copySequences) => [...sequences].map(([column, seq]) =>
@@ -193,9 +207,10 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     sequences: typeof copySequences, constraints: typeof left.constraints, indexes: typeof left.indexes) =>
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
-  return { beforeData, afterData, advance, stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
+  return { beforeData, afterData, foreignSql, advance, relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
+    stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),
-    beforeData, afterData, expected])).digest('hex'),
+    beforeData, afterData, foreignSql, expected])).digest('hex'),
   async verify() {
     const { oid, foreignIds } = await readPostgresStructureFacts(target, targetTable);
     const actual = await readPortableStructure(target, targetTable, oid);
@@ -205,6 +220,13 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
       const bound = foreignIds.get(name);
       if (!bound || bound.reference !== parent.oid || !parent.indexes.includes(bound.index))
         throw Error('目标外键父表身份或唯一键已变化，整批未提交');
+    }
+    for (const [name, parent] of pendingParents) {
+      const expectedParent = boundForeignKey(await readPostgresForeignTarget(target, parent.reference), parent.key, parent.fields);
+      const bound = foreignIds.get(name);
+      if (!bound || bound.reference !== expectedParent.oid || !expectedParent.indexes.includes(bound.index))
+        throw Error('目标外键没有绑定同批创建的父表或唯一键 ' + parent.key);
+      check();
     }
     if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('目标默认排序规则已变化');
   } };

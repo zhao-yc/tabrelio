@@ -75,8 +75,10 @@ import { readPostgresRestoreTarget, type PostgresRestoreTargetFacts } from './re
 import type { PostgresCompletionInput, PostgresCompletionResult } from '../../shared/postgresCompletion';
 import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgresExplainSql } from '../../shared/postgresExplain';
 import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, readPostgresCompareTable, type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
-import { applyPostgresTransfer, preparePostgresTransfer, stagePostgresTransfer } from './tableTransfer';
-import { postgresTableTransferApplySchema, postgresTableTransferLimits, postgresTableTransferPreviewSchema, type PostgresTableTransferPreview } from '../../shared/postgresTableTransfer';
+import { applyPostgresTransfer, preparePostgresTransfer, preparePostgresTransferBatch, stagePostgresTransfer } from './tableTransfer';
+import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
+  postgresTableTransferLimits, postgresTableTransferPreviewSchema, type PostgresTableTransferBatchPreview,
+  type PostgresTableTransferPreview } from '../../shared/postgresTableTransfer';
 import { applyPostgresStructureSync, finishPostgresStructurePair, preparePostgresStructureSync, readPostgresStructurePair } from './structureCompare';
 import { preparePostgresStructureBatch } from './structureBatch';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema, postgresStructureSyncApplySchema,
@@ -150,6 +152,10 @@ interface TransferTask {
 }
 type Input = Record<string, any>;
 type PairedTask = Pick<PostgresStructureBatchPreviewInput, 'source' | 'target' | 'taskId'>;
+type TableTransferPreviewRecord = {
+  token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; rows: number; confirmation: string;
+  counts?: NonNullable<PostgresTableTransferPreview['merge']>['counts']; sourceVersion?: string; replacementStamp?: string;
+};
 /** PostgreSQL独立网络执行账本，共用utility隔离进程及TaskEvent，不进入mysql2或其SQL生成器。 */
 export class PostgresEngine {
   private readonly completionReads = new Map<string, number>();
@@ -213,11 +219,7 @@ export class PostgresEngine {
     sourceId: string; target: Omit<PostgresDataCompareEndpoint, 'table'>; owner: string; revision: number; expires: number;
   };
   private readonly transfers = new Map<string, TransferTask>();
-  private readonly tableTransferPreviews = new Map<string, {
-    token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; rows: number; confirmation: string;
-    counts?: NonNullable<PostgresTableTransferPreview['merge']>['counts'];
-    sourceVersion?: string; replacementStamp?: string;
-  }>();
+  private readonly tableTransferPreviews = new Map<string, TableTransferPreviewRecord>();
   private readonly structureSyncPreviews = new Map<string, {
     token: string; ids: readonly string[]; revision: number; pair: string; expires: number; stamp: string; confirmation: string;
   }>();
@@ -660,6 +662,15 @@ export class PostgresEngine {
     }
   }
 
+  private rememberTransferPreview(owner: string, evidence: Omit<TableTransferPreviewRecord, 'token' | 'expires'>) {
+    if (this.tableTransferPreviews.size >= 32 && !this.tableTransferPreviews.has(owner)) throw Error('PostgreSQL 数据传输预览过多，请稍后重试');
+    const token = randomUUID();
+    this.tableTransferPreviews.set(owner, { ...evidence, token, expires: Date.now() + postgresTableTransferLimits.lifetimeMs });
+    setTimeout(() => { if (this.tableTransferPreviews.get(owner)?.token === token) this.tableTransferPreviews.delete(owner); },
+      postgresTableTransferLimits.lifetimeMs).unref();
+    return token;
+  }
+
   /** 传输的预览只允许原文档凭一次性令牌提交到同一目标。 */
   private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping,
@@ -678,13 +689,9 @@ export class PostgresEngine {
       const plan = await preparePostgresTransfer(source, target, draft, check, writing);
       if (!writing) {
         const counts = plan.merge ? await stagePostgresTransfer(source, target, plan, check) : undefined;
-        if (this.tableTransferPreviews.size >= 32 && !this.tableTransferPreviews.has(raw.owner)) throw Error('PostgreSQL 数据传输预览过多，请稍后重试');
-        const token = randomUUID(), owner = raw.owner;
-        this.tableTransferPreviews.set(owner, { token, ids: [left.id, right.id], revision: raw.connectionRevision, pair,
-          expires: Date.now() + postgresTableTransferLimits.lifetimeMs, stamp: plan.stamp, rows: plan.rows, confirmation: plan.confirmation, counts,
+        const token = this.rememberTransferPreview(raw.owner, { ids: [left.id, right.id], revision: raw.connectionRevision, pair,
+          stamp: plan.stamp, rows: plan.rows, confirmation: plan.confirmation, counts,
           sourceVersion: plan.sourceVersion, replacementStamp: plan.replacement?.stamp });
-        setTimeout(() => { if (this.tableTransferPreviews.get(owner)?.token === token) this.tableTransferPreviews.delete(owner); },
-          postgresTableTransferLimits.lifetimeMs).unref();
         return { token, rows: plan.rows, columns: plan.columns, confirmation: plan.confirmation, sql: plan.sql,
           ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
           ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}) };
@@ -693,6 +700,32 @@ export class PostgresEngine {
       if (plan.sourceVersion !== previous!.sourceVersion) throw Error('来源记录已变化，请重新预览');
       if (plan.replacement?.stamp !== previous!.replacementStamp) throw Error('待替换的目标记录已变化，请重新预览');
       return remember(await applyPostgresTransfer(source, target, plan, previous!.counts, check, committing));
+    });
+  }
+
+  private async transferTableBatch(raw: Input, writing: boolean): Promise<PostgresTableTransferBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, tables: raw.tables };
+    const draft = writing ? postgresTableTransferBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
+      : postgresTableTransferBatchPreviewSchema.parse(request);
+    const label = 'PostgreSQL 批量新建传输', profiles = this.postgresPairProfiles(raw, draft, label);
+    const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables]);
+    const previous = this.tableTransferPreviews.get(raw.owner);
+    if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
+        previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
+      return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 批量传输预览已失效，请重新预览' };
+    this.tableTransferPreviews.delete(raw.owner);
+    return this.withPostgresPair(draft, profiles, label, writing, async (source, target, check, committing, remember) => {
+      const plan = await preparePostgresTransferBatch(source, target, draft, check, writing);
+      if (writing) {
+        if (plan.stamp !== previous!.stamp) throw Error('批内来源行数或两端定义已变化，请重新预览');
+        return remember(await plan.apply(committing));
+      }
+      await finishPostgresStructurePair(source, target);
+      check();
+      const confirmation = draft.target.database;
+      const token = this.rememberTransferPreview(raw.owner, { ids: profiles.map(profile => profile.id), revision: raw.connectionRevision, pair,
+        stamp: plan.stamp, rows: plan.rows, confirmation });
+      return { token, confirmation, tables: plan.tables, sql: plan.sql };
     });
   }
 
@@ -1872,6 +1905,8 @@ export class PostgresEngine {
       }
       case 'postgres.tableTransfer.preview':
       case 'postgres.tableTransfer.apply': return this.transferTable(input, command.endsWith('.apply'));
+      case 'postgres.tableTransfer.batch.preview':
+      case 'postgres.tableTransfer.batch.apply': return this.transferTableBatch(input, command.endsWith('.apply'));
       case 'postgres.structureCompare.read': return this.compareStructure(input, 'read');
       case 'postgres.structureCompare.preview': return this.compareStructure(input, 'preview');
       case 'postgres.structureCompare.apply': return this.compareStructure(input, 'apply');

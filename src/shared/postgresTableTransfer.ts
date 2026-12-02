@@ -3,7 +3,7 @@ import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './
 import { dataFieldMappingSchema } from './dataCompareMapping';
 import { postgresNewIdentifier } from './postgresCreateTable';
 import { parsePostgresCatalogName } from './postgresSql';
-import { postgresStructureTablePairsSchema } from './postgresStructureCompare';
+import { postgresStructureScopeSchema, postgresStructureTablePairsSchema } from './postgresStructureCompare';
 import type { FileImportConflictCounts } from './fileImportConflict';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
@@ -55,6 +55,29 @@ export interface PostgresTableTransferPreview {
   replacement?: { deleted: number };
 }
 export const postgresTableTransferLimits = { rows: 100_000, bytes: 256 * 1024 * 1024, lifetimeMs: 5 * 60_000, timeoutMs: 180_000 };
+export const postgresTableTransferBatchLimits = { tables: 16, sqlBytes: 2 * 1024 * 1024 };
+const batchEntry = z.object({ source: endpoint.shape.table, target: endpoint.shape.table, sourceFilter: activeFilter.optional() }).strict();
+export const postgresTableTransferBatchConfigurationSchema = z.object({
+  source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
+  mode: z.enum(['create-structure', 'create-data']), tables: z.array(batchEntry).min(2).max(postgresTableTransferBatchLimits.tables),
+}).strict().refine(input => new Set(input.tables.map(table => table.source)).size === input.tables.length &&
+  new Set(input.tables.map(table => table.target)).size === input.tables.length, '批量传输含重复来源或目标表')
+  .refine(input => input.tables.every(table => !!parsePostgresCatalogName(table.source) && postgresTableTransferConfigurationSchema.safeParse({
+    source: { ...input.source, table: table.source }, target: { ...input.target, table: table.target },
+    mode: input.mode, sourceFilter: table.sourceFilter,
+  }).success), '批量传输需要不同的源表和新目标表，以及有效的目标表名和筛选');
+export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatchConfigurationSchema.safeExtend({ taskId: z.uuid() });
+export const postgresTableTransferBatchApplySchema = postgresTableTransferBatchPreviewSchema.safeExtend({
+  token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database,
+});
+export type PostgresTableTransferBatchInput = z.infer<typeof postgresTableTransferBatchPreviewSchema>;
+export type PostgresTableTransferBatchApplyInput = z.infer<typeof postgresTableTransferBatchApplySchema>;
+export interface PostgresTableTransferBatchPreview {
+  token: string;
+  confirmation: string;
+  tables: { source: string; target: string; rows: number }[];
+  sql: string;
+}
 export const postgresTableTransferZh = {
   title: 'PostgreSQL 数据传输', source: '来源', target: '目标',
   scope: '实际数据取自执行时的来源快照。',

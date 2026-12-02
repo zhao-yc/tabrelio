@@ -1093,6 +1093,7 @@ function networkCompareOwner(owner: MainInvocation): string {
 
 /** 预览和执行只接收已保存的两端连接。取消绑定原文档和当前任务。 */
 async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'postgres.tableTransfer.apply' |
+  'postgres.tableTransfer.batch.preview' | 'postgres.tableTransfer.batch.apply' |
   'postgres.structureCompare.read' | 'postgres.structureCompare.preview' | 'postgres.structureCompare.apply' |
   'postgres.structureCompare.batch.preview' | 'postgres.structureCompare.batch.apply',
   input: Pick<import('../shared/postgresStructureCompare').PostgresStructureBatchPreviewInput, 'source' | 'target' | 'taskId'>,
@@ -3046,6 +3047,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.compareData': return compareNetworkData(command, input, columns);
     case 'postgres.tableTransfer.preview':
     case 'postgres.tableTransfer.apply':
+    case 'postgres.tableTransfer.batch.preview':
+    case 'postgres.tableTransfer.batch.apply':
     case 'postgres.structureCompare.read':
     case 'postgres.structureCompare.preview':
     case 'postgres.structureCompare.batch.preview':

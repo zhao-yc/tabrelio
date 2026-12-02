@@ -103,3 +103,26 @@ it('只允许新建表的传输请求从比较清单携带父表配对', () => {
   expect(() => validateCommand('postgres.tableTransfer.preview', { ...request, tablePairs: [...tablePairs, ...tablePairs] })).toThrow();
   expect(() => store.mutatePostgresDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: options } })).toThrow();
 });
+
+it('批量传输仅接收不同的限定表、新建模式及逐表筛选，执行绑定确认和令牌', () => {
+  const request = { source: { connectionId: source.id, database: '库存' }, target: { connectionId: target.id, database: 'warehouse' },
+    mode: 'create-data', taskId: randomUUID(), tables: [
+      { source: configuration.source.table, target: '"归档 区"."批次"', sourceFilter: configuration.sourceFilter },
+      { source: '"来源 区"."批次"', target: '"归档 区"."批次明细"' },
+    ] };
+  expect(validateCommand('postgres.tableTransfer.batch.preview', request)).toEqual(request);
+  const approval = { ...request, token: randomUUID(), confirmation: 'warehouse' };
+  expect(validateCommand('postgres.tableTransfer.batch.apply', approval)).toEqual(approval);
+  const [first, second] = request.tables;
+  for (const invalid of [
+    { ...request, mode: 'append' }, { ...request, mode: 'create-structure' },
+    { ...request, tables: [first] }, { ...request, tables: [first, { ...second, target: first.target }] },
+    { ...request, tables: [first, { ...second, source: first.source }] },
+    { ...request, tables: [first, { ...second, source: '未限定表' }] },
+    { ...request, tables: [first, { ...second, target: '"pg_catalog"."系统表"' }] },
+    { ...request, target: request.source, tables: [{ ...first, target: first.source }, second] },
+    { ...request, source: { ...request.source, password: '凭据' } },
+  ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', invalid)).toThrow();
+  expect(() => validateCommand('postgres.tableTransfer.batch.apply', { ...approval, token: undefined })).toThrow();
+  expect(() => validateCommand('postgres.tableTransfer.batch.apply', { ...approval, confirmation: '' })).toThrow();
+});
