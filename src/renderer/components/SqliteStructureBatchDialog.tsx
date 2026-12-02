@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
-import type { SqliteColumnsPreviewOutput } from '../../shared/sqliteColumns';
+import type { SqliteColumnsPreviewOutput, SqliteColumnsSelection } from '../../shared/sqliteColumns';
 import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
 import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
@@ -71,25 +71,61 @@ async function readDirectory(source: string, target: string, scope: string): Pro
 }
 
 /** 逐个领取并释放只读目录，汇总沿用单表界面对字段、显式索引及触发器的语义。 */
-async function comparePair(pair: SqliteStructurePair, nextTask: () => string): Promise<Difference> {
+async function comparePair(pair: SqliteStructurePair, nextTask: () => string, keepTarget?: (catalogueId: string) => void): Promise<Difference> {
   async function indexes(endpoint: SqliteStructureSelection) {
     const result = await invoke('sqlite.indexes.inspect', { ...endpoint, database: 'main', taskId: nextTask(), includeStructure: true });
     await invoke('sqlite.indexes.release', { catalogueId: result.catalogueId });
     return result;
   }
-  async function columns(endpoint: SqliteStructureSelection) {
+  async function columns(endpoint: SqliteStructureSelection, keep?: (catalogueId: string) => void) {
     const result = await invoke('sqlite.columns.inspect', { ...endpoint, database: 'main', taskId: nextTask() });
-    await invoke('sqlite.columns.release', { catalogueId: result.catalogueId });
+    if (keep) keep(result.catalogueId);
+    else await invoke('sqlite.columns.release', { catalogueId: result.catalogueId });
     return result;
   }
   const leftIndexes = await indexes(pair.source), leftColumns = await columns(pair.source);
-  const rightIndexes = await indexes(pair.target), rightColumns = await columns(pair.target);
-  if (leftIndexes.structure?.tableSql !== leftColumns.tableSql || rightIndexes.structure?.tableSql !== rightColumns.tableSql) throw Error(text.changed);
-  return { tableChanged: leftColumns.tableSql !== rightColumns.tableSql, columns: compareSqliteColumns(leftColumns, rightColumns),
-    indexes: compareSqliteIndexes(leftIndexes, rightIndexes), triggers: compareSqliteTriggers(leftIndexes, rightIndexes) };
+  const rightIndexes = await indexes(pair.target), rightColumns = await columns(pair.target, keepTarget);
+  // 两类目录由独立读取获得。重建同名索引时表 SQL 可以保持原样，所以也需核对显式索引原文。
+  const consistent = (indexCatalogue: typeof leftIndexes, columnCatalogue: typeof leftColumns) => {
+    const indexes = indexCatalogue.indexes.filter(item => item.origin === 'c').map(({ name, sql }) => [name, sql]);
+    const definitions = columnCatalogue.relatedObjects.filter(item => item.type === 'index' &&
+      item.table === columnCatalogue.target.table && item.sql !== null).map(({ name, sql }) => [name, sql]);
+    return indexCatalogue.structure?.tableSql === columnCatalogue.tableSql && JSON.stringify(indexes) === JSON.stringify(definitions);
+  };
+  if (!consistent(leftIndexes, leftColumns) || !consistent(rightIndexes, rightColumns)) throw Error(text.changed);
+  const columnDifferences = compareSqliteColumns(leftColumns, rightColumns);
+  const addable = columnDifferences.flatMap(column => column.action?.kind === 'add' ? [column.action.column.name] : []);
+  return { tableChanged: leftColumns.tableSql !== rightColumns.tableSql, columns: columnDifferences,
+    indexes: compareSqliteIndexes(leftIndexes, rightIndexes, addable), triggers: compareSqliteTriggers(leftIndexes, rightIndexes) };
 }
 
 type Selection<Action> = { catalogueId: string; actions: Action[] };
+type TableChanges = { pair: SqliteStructurePair; columns: SqliteColumnDifference[]; indexes: SqliteIndexDifference[] };
+
+function sameSelectedChanges<Change extends { name: string }>(chosen: readonly Change[], latest: readonly Change[]) {
+  const byName = new Map(latest.map(item => [item.name, item]));
+  return chosen.every(item => JSON.stringify(item) === JSON.stringify(byName.get(item.name)));
+}
+
+/** 在新的两端目录上复核已勾选项，联合预览只领取每张目标表的一个能力。 */
+async function previewColumnsAndIndexes(groups: readonly TableChanges[], nextTask: () => string) {
+  const catalogues: string[] = [], selections: SqliteColumnsSelection[] = [];
+  let transferred = false;
+  try {
+    for (const group of groups) {
+      const fresh = await comparePair(group.pair, nextTask, id => catalogues.push(id));
+      if (!sameSelectedChanges(group.columns, fresh.columns) || !sameSelectedChanges(group.indexes, fresh.indexes)) throw Error(text.combinedChanged);
+      const actions = group.columns.flatMap(column => column.action ? [column.action] : []);
+      const indexActions = group.indexes.flatMap(index => index.actions);
+      selections.push({ catalogueId: catalogues.at(-1)!, actions, ...(indexActions.length ? { indexActions } : {}) });
+    }
+    const [first, ...additional] = selections;
+    const data = await invoke('sqlite.columns.preview', { ...first, ...(additional.length ? { additional } : {}), taskId: nextTask(),
+      ...(selections.some(selection => selection.actions.some(action => action.kind === 'drop')) ? { confirmDrop: true as const } : {}) });
+    transferred = true;
+    return { data, catalogues };
+  } finally { if (!transferred) await Promise.all(catalogues.map(id => releaseCatalogue('columns', id))); }
+}
 
 /** 对比原选择与新目录。各 writer 只在预览成功后得到目标目录，异常时统一释放。 */
 async function previewSelected<Catalogue extends { catalogueId: string }, Change extends { name: string }, Action, Output>(
@@ -109,8 +145,7 @@ async function previewSelected<Catalogue extends { catalogueId: string }, Change
       await releaseCatalogue(writer, left.catalogueId);
       const right = await services.inspect({ ...pair.target, database: 'main', taskId: nextTask() });
       catalogues.push(right.catalogueId);
-      const fresh = new Map(services.compare(left, right).map(change => [change.name, change]));
-      if (changes.some(change => JSON.stringify(change) !== JSON.stringify(fresh.get(change.name)))) throw Error(services.changed);
+      if (!sameSelectedChanges(changes, services.compare(left, right))) throw Error(services.changed);
       selections.push({ catalogueId: right.catalogueId, actions: changes.flatMap(services.actions) });
     }
     const [first, ...additional] = selections;
@@ -209,14 +244,20 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const comparable = chosen.filter(row => row.target), missing = chosen.filter(row => !row.target && row.missing);
   const differences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
   const pairFor = (row: Row): SqliteStructurePair => ({ source: { connectionId: source, table: row.source }, target: { connectionId: target, table: row.target } });
-  const indexGroups = comparable.flatMap(row => {
-    const changes = differences?.get(row.source)?.indexes.filter(index => index.actions.length && picked.indexes?.get(row.source)?.has(index.name));
-    return changes?.length ? [{ pair: pairFor(row), changes }] : [];
+  const selectedChanges: TableChanges[] = comparable.map(row => {
+    const compared = differences?.get(row.source);
+    return { pair: pairFor(row),
+      indexes: compared?.indexes.filter(index => index.actions.length && picked.indexes?.get(row.source)?.has(index.name)) ?? [],
+      columns: compared?.columns.filter(column => column.action && picked.columns?.get(row.source)?.has(column.name)) ?? [] };
   });
-  const columnGroups = comparable.flatMap(row => {
-    const changes = differences?.get(row.source)?.columns.filter(column => column.action && picked.columns?.get(row.source)?.has(column.name));
-    return changes?.length ? [{ pair: pairFor(row), changes }] : [];
+  const indexGroups = selectedChanges.flatMap(({ pair, indexes }) => indexes.length ? [{ pair, changes: indexes }] : []);
+  const columnGroups = selectedChanges.flatMap(({ pair, columns }) => columns.length ? [{ pair, changes: columns }] : []);
+  const indexesNeedColumns = indexGroups.some(group => group.changes.some(index => index.requiredColumns));
+  const missingIndexColumns = selectedChanges.some(({ columns, indexes }) => {
+    const added = new Set(columns.flatMap(column => column.action?.kind === 'add' ? [fold(column.action.column.name)] : []));
+    return indexes.some(index => index.requiredColumns?.some(column => !added.has(fold(column))));
   });
+  const canPreviewCombined = !!(indexGroups.length && columnGroups.length && !missingIndexColumns && !targetProfile?.sqlite.readOnly);
   const triggerGroups = comparable.flatMap(row => {
     const changes = differences?.get(row.source)?.triggers.filter(trigger => trigger.action && picked.triggers?.get(row.source)?.has(trigger.name));
     return changes?.length ? [{ pair: pairFor(row), changes }] : [];
@@ -295,11 +336,12 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
 
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
-  async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-triggers' | 'apply') {
+  async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-triggers' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
       kind === 'compare' && !comparable.length || kind === 'preview' && (!missing.length || targetProfile?.sqlite.readOnly) ||
-      kind === 'preview-indexes' && (!indexGroups.length || targetProfile?.sqlite.readOnly) ||
+      kind === 'preview-indexes' && (!indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-columns' && (!columnGroups.length || targetProfile?.sqlite.readOnly) ||
+      kind === 'preview-combined' && !canPreviewCombined ||
       kind === 'preview-triggers' && !canPreviewTriggers ||
       kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || !acknowledged || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
@@ -358,6 +400,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           }), changed: text.columnChanged,
         });
         await publish({ kind: 'columns', ...selected });
+      } else if (kind === 'preview-combined') {
+        clearPlan();
+        await publish({ kind: 'columns', ...await previewColumnsAndIndexes(selectedChanges.filter(group => group.columns.length || group.indexes.length), nextTask) });
       } else if (kind === 'preview-triggers') {
         clearPlan();
         await publish({ kind: 'triggers', ...await previewSelectedTriggers(triggerGroups, nextTask) });
@@ -365,7 +410,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         const { data } = reviewed;
         if (Date.parse(data.expiresAt) <= Date.now()) { clearPlan(); throw Error(text.changed); }
         if (reviewed.kind === 'triggers') assertSqliteObjectsTargetAvailable(reviewed.data.target, useWorkspace.getState());
-        if (reviewed.kind === 'columns' && reviewed.data.confirmDrop)
+        if (reviewed.kind === 'columns' && (reviewed.data.confirmDrop || reviewed.data.indexes))
           for (const table of reviewed.data.tables ?? [reviewed.data.target.table])
             assertSqliteColumnsTargetAvailable({ ...reviewed.data.target, table }, useWorkspace.getState());
         ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); setAcknowledgements([]);
@@ -426,7 +471,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
   const close = () => { if (!running.current) onClose(); };
   if (!visible) return null;
-  const reviewText = {
+  const combined = reviewed?.kind === 'columns' ? reviewed.data.indexes : undefined;
+  const reviewText = combined ? { confirmation: text.combinedConfirmation, apply: text.applyCombined, hint: text.combinedTarget } : {
     create: { confirmation: text.confirmation, apply: text.apply, hint: text.missingHint },
     indexes: { confirmation: text.indexConfirmation, apply: text.applyIndexes, hint: text.indexTarget },
     columns: { confirmation: text.columnConfirmation, apply: text.applyColumns, hint: text.columnTarget },
@@ -452,10 +498,12 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
         <button disabled={locked || !missing.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview')}>{text.preview}</button>
-        <button disabled={locked || !indexGroups.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
+        <button disabled={locked || !indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
         <button disabled={locked || !columnGroups.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-columns')}>{text.previewColumns}</button>
+        <button disabled={locked || !canPreviewCombined} onClick={() => void run('preview-combined')}>{text.previewCombined}</button>
         <button disabled={locked || !canPreviewTriggers} onClick={() => void run('preview-triggers')}>{text.previewTriggers}</button>
       </div>
+      {missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
       {loaded && !directory && <p role="alert">{text.changed}</p>}
       {directory && <>
@@ -482,6 +530,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                 <input type="checkbox" aria-label={text.selectIndex(row.source, index.name)} checked={picked.indexes?.get(row.source)?.has(index.name) ?? false}
                   disabled={locked || !selected.has(row.source) || !index.actions.length} onChange={event => toggleDifference('indexes', row.source, index.name, event.target.checked)}/>
                 {index.name} · {!index.actions.length ? common.unavailable : index.source && index.target ? common.replace : index.source ? common.create : common.drop}
+                {index.requiredColumns && <span>{text.indexNeedsColumns(index.requiredColumns)}</span>}
               </label>)}</details>}
               {!!difference.triggers.length && <details><summary>{text.triggerChanges}</summary>{difference.triggers.map(trigger => <label key={trigger.name} className="inline-field">
                 <input type="checkbox" aria-label={text.selectTrigger(row.source, trigger.name)} checked={picked.triggers?.get(row.source)?.has(trigger.name) ?? false}
@@ -502,6 +551,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       </>}
       {reviewed && plan && <fieldset disabled={locked}>
         <p>{reviewText.hint}</p>
+        {combined && <p>{text.combinedCounts(combined.added, combined.removed)}</p>}
         {reviewed.kind === 'columns' && reviewed.data.confirmDrop && <p>{common.dropColumnWarning(reviewed.data.removed)}</p>}
         {reviewed.kind === 'triggers' ? <ol>{reviewed.data.triggers?.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>) ??
           <li>{reviewed.data.target.name} · {actionLabels[reviewed.data.action]}</li>}</ol> :

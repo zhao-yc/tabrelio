@@ -100,10 +100,11 @@ function sameFacts(left: IndexFacts, right: IndexFacts): boolean {
   return left.schemaVersion === right.schemaVersion && equal(left.catalogue, right.catalogue) && equal(left.objects, right.objects) && equal(left.indexes, right.indexes) && equal(left.collations, right.collations) && equal(left.foreignKeys, right.foreignKeys);
 }
 /** 名称与列必须来自真实白名单；表达式仅由shared词法隔离，原生语义失败留到apply整批回滚。 */
-function assertActions(snapshot: SqliteIndexesSnapshot, actions: readonly SqliteIndexesAction[], removed: Set<string>): void {
+function assertActions(snapshot: Pick<SqliteIndexesSnapshot, 'target' | 'facts'>, actions: readonly SqliteIndexesAction[], removed: Set<string>,
+  plannedColumns = snapshot.facts.catalogue.columns.map(column => column.name)): void {
   const names = new Map(snapshot.facts.objects.filter(row => ['table', 'view', 'index'].includes(String(row[0])) &&
     !(row[0] === 'index' && row[2] !== snapshot.target.table && removed.has(fold(String(row[1]))))).map(row => [fold(String(row[1])), row]));
-  const indexes = new Map(snapshot.facts.indexes.map(index => [fold(index.name), index])), columns = new Set(snapshot.facts.catalogue.columns.map(column => fold(column.name))), collations = new Set(snapshot.facts.collations.map(fold));
+  const indexes = new Map(snapshot.facts.indexes.map(index => [fold(index.name), index])), columns = new Set(plannedColumns.map(fold)), collations = new Set(snapshot.facts.collations.map(fold));
   let count = snapshot.facts.indexes.length;
   for (const action of actions) {
     if (action.kind === 'drop') {
@@ -116,6 +117,17 @@ function assertActions(snapshot: SqliteIndexesSnapshot, actions: readonly Sqlite
     }
   }
   if (count > limits.indexes) throw Error('SQLite索引修改后的完整目录将超过128项预算');
+}
+
+/** 字段与索引联合预览复用原生索引检查，索引字段以同一批次执行后的目录为准。 */
+export async function verifySqliteStructureIndexes(driver: SqliteDriverSession,
+  selections: readonly { target: SqliteIndexesSnapshot['target']; actions: SqliteIndexesAction[]; columns: string[] }[],
+  control: SqliteTableBrowseControl) {
+  if (!selections.length) return;
+  const file = await readFileFacts(driver, control);
+  const removed = new Set(selections.flatMap(selection => selection.actions.flatMap(action => action.kind === 'drop' ? [fold(action.name)] : [])));
+  for (const { target, actions, columns } of selections)
+    assertActions({ target, facts: await readFacts(driver, target.table, control, file) }, actions, removed, columns);
 }
 export interface SqliteIndexesCatalogue extends SqliteIndexesSnapshot { id: string; expires: number; bytes: number; }
 interface IndexChanges { catalogue: SqliteIndexesCatalogue; actions: SqliteIndexesAction[]; }

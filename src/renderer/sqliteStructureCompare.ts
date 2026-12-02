@@ -8,6 +8,7 @@ export interface SqliteIndexDifference {
   source?: Index;
   target?: Index;
   actions: SqliteIndexesAction[];
+  requiredColumns?: string[];
 }
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
@@ -32,10 +33,11 @@ function definitionKey(value: SqliteIndexesDesign) {
 }
 
 /** 仅显式索引可以同步，主键和 UNIQUE 自动索引留在表结构对照中。 */
-export function compareSqliteIndexes(source: Catalogue, target: Catalogue): SqliteIndexDifference[] {
+export function compareSqliteIndexes(source: Catalogue, target: Catalogue, addableColumns: readonly string[] = []): SqliteIndexDifference[] {
   const explicit = (value: Catalogue) => new Map(value.indexes.filter(index => index.origin === 'c').map(index => [fold(index.name), index]));
   const left = explicit(source), right = explicit(target);
   const targetColumns = new Map(target.columns.map(column => [fold(column.name), column.name]));
+  const addable = new Map(addableColumns.map(name => [fold(name), name]));
   const collations = new Map(target.collations.map(name => [fold(name), name]));
   const differences: SqliteIndexDifference[] = [];
   for (const name of new Set([...left.keys(), ...right.keys()])) {
@@ -44,6 +46,7 @@ export function compareSqliteIndexes(source: Catalogue, target: Catalogue): Sqli
     if (intended && existing && JSON.stringify(definitionKey(intended)) === JSON.stringify(definitionKey(existing))) continue;
     if (donor && current && !intended && !existing && donor.sql === current.sql && JSON.stringify(donor.keys) === JSON.stringify(current.keys)) continue;
     const actions: SqliteIndexesAction[] = [];
+    let requiredColumns: string[] | undefined;
     if (!target.readOnly) {
       if (current) actions.push({ kind: 'drop', name: current.name });
       if (donor) {
@@ -51,14 +54,17 @@ export function compareSqliteIndexes(source: Catalogue, target: Catalogue): Sqli
           const collation = key.collation && collations.get(fold(key.collation));
           if (!collation) return;
           if (key.kind === 'expression') return { ...key, collation };
-          const column = targetColumns.get(fold(key.name));
+          const column = targetColumns.get(fold(key.name)) ?? addable.get(fold(key.name));
           return column ? { ...key, name: column, collation } : undefined;
         });
-        if (intended && keys && keys.every(key => key !== undefined)) actions.push({ kind: 'create', design: { ...intended, keys } });
-        else actions.length = 0;
+        if (intended && keys && keys.every(key => key !== undefined)) {
+          actions.push({ kind: 'create', design: { ...intended, keys } });
+          const missing = keys.flatMap(key => key.kind === 'column' && !targetColumns.has(fold(key.name)) ? [key.name] : []);
+          if (missing.length) requiredColumns = [...new Set(missing)];
+        } else actions.length = 0;
       }
     }
-    differences.push({ name: donor?.name ?? current!.name, source: donor, target: current, actions });
+    differences.push({ name: donor?.name ?? current!.name, source: donor, target: current, actions, ...(requiredColumns ? { requiredColumns } : {}) });
   }
   return differences;
 }

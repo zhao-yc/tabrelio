@@ -62,6 +62,17 @@ it.each(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'u
   const value = fact(phase), html = renderToStaticMarkup(<SqliteColumnsFactSummary fact={value}/>);
   expect(html).toContain('<details aria-label="' + sqliteColumnsFactZh.title + '">'); expect(html).toContain('<summary>' + sqliteColumnsFactZh.phases[phase] + '</summary>'); expect(html).toContain('<dd>owned-operation</dd>'); expect(html).toContain('<dd>owned / main / 原表🚢</dd>'); expect((html.match(/<dd>/g) ?? []).length).toBe(4); expect(html).toContain('<dt>' + sqliteColumnsFactZh.requested + '</dt><dd>2</dd>'); expect(html).toContain('<dt>' + sqliteColumnsFactZh.completed + '</dt><dd>' + value.completedStatements + '</dd>');
 });
+it('联合事务保持原索引计划计数，回执仍按实际事务阶段展示', () => {
+  const value = fact('writing', { requestedStatements: 4, indexes: { added: 2, removed: 1 } });
+  useWorkspace.getState().onTask(event(value));
+  const original = task();
+  useWorkspace.getState().onTask(event({ ...value, indexes: { added: 1, removed: 1 } }));
+  expect(task()).toBe(original);
+  const html = renderToStaticMarkup(<SqliteColumnsFactSummary fact={task().sqliteColumns}/>);
+  expect(html).toContain(sqliteColumnsFactZh.combinedTitle);
+  expect(html).toContain(sqliteColumnsFactZh.phases.writing);
+  expect(html).toContain('<dt>' + sqliteColumnsFactZh.plannedIndexes + '</dt><dd>' + sqliteColumnsFactZh.indexCounts(2, 1) + '</dd>');
+});
 it('独立回执拒绝缺失/矛盾/额外表达式的malformed事实，不显示伪提交或原输入', () => {
   expect(renderToStaticMarkup(<SqliteColumnsFactSummary/>)).toBe('');
   for (const value of [{ ...fact('committed'), commitAcknowledged: false }, { ...fact('writing'), completedStatements: 3 }, { ...fact('committed'), sql: 'PRIVATE_COLUMNS_SQL PRIVATE_DEFAULT' }, { ...fact('committed'), target: { ...fact('committed').target, database: 'temp' } }]) expect(renderToStaticMarkup(<SqliteColumnsFactSummary fact={value}/>)).toBe('');

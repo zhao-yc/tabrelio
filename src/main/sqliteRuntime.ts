@@ -1210,7 +1210,7 @@ export class SqliteRuntime {
   /** 预览保留准确RO引用直到Promise结束；自然TTL与显式撤权互不混淆。 */
   private columnsPreview(source: unknown): Promise<SqliteColumnsPreviewOutput> {
     const raw = source as SqliteColumnsPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite字段预览缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteColumnsPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent();
-    const changes = sqliteColumnsSelections(input).map(({ catalogueId, actions }) => ({ catalogue: this.columns.catalogue(catalogueId), actions }));
+    const changes = sqliteColumnsSelections(input).map(({ catalogueId, actions, indexActions }) => ({ catalogue: this.columns.catalogue(catalogueId), actions, indexActions }));
     const catalogues = changes.map(change => change.catalogue), profile = this.profile(this.options.resolveProfile(catalogues[0].target.connectionId));
     if (catalogues.some(catalogue => catalogue.target.connectionId !== profile.id || !sameTarget(profile, catalogue.profile))) throw Error(sqliteColumnsMessages.stale);
     const connection = this.connection(profile.id); this.assertTarget(connection, profile);
@@ -1219,7 +1219,7 @@ export class SqliteRuntime {
     try {
       for (const catalogue of catalogues) pins.push(this.columns.pin(catalogue));
       return this.startColumns({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
-        await this.openColumnsDriver(task, profile, true); await verifySqliteColumns(task.driver!, catalogues, this.columnControl(task));
+        await this.openColumnsDriver(task, profile, true); await verifySqliteColumns(task.driver!, changes, this.columnControl(task));
         await this.closeImportDriver(task); this.importCheck(task); return this.columns.preview(changes, input.confirmDrop);
       }).finally(release);
     } catch (reason) { release(); throw reason; }

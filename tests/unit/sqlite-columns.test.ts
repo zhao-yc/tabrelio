@@ -90,6 +90,49 @@ describe('SQLite字段原生ALTER真实目录、依赖重写及准确事务生�
     expect(exists(profile, 'observe')).toBe(1);
   });
 
+  it('旧索引移除、字段变化和跨表索引创建在一个事务中提交或全部回滚', async () => {
+    const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY,obsolete TEXT,note BLOB);
+      CREATE INDEX obsolete_key ON target(obsolete); CREATE VIEW listing AS SELECT id,note FROM target;
+      INSERT INTO target VALUES(1,'旧数据',X'00FF');
+      CREATE TABLE archive(id INTEGER PRIMARY KEY,code TEXT); CREATE INDEX archive_keep ON archive(code);
+      INSERT INTO archive VALUES(1,'重复'),(2,'重复');`);
+    const { app } = runtime(profile);
+    const readback = () => disk(profile, db => ({
+      objects: db.prepare('SELECT name,sql FROM sqlite_schema ORDER BY name').all(),
+      rows: db.prepare('SELECT * FROM target').all(),
+    }));
+    const prepare = async () => {
+      const target = await inspect(app, profile), archive = await inspect(app, profile, 'archive');
+      return sqliteColumnsPreviewOutputSchema.parse(await app.request('sqlite.columns.preview', {
+        catalogueId: target.catalogueId, taskId: '联合字段预览' + ++serial, assertCurrent: () => {}, confirmDrop: true,
+        actions: [create('added', 'TEXT', { kind: 'text', value: '新数据' }), { kind: 'drop', name: 'obsolete' }],
+        indexActions: [{ kind: 'drop', name: 'obsolete_key' }, { kind: 'create', design: { name: 'added_key', unique: false,
+          keys: [{ kind: 'column', name: 'added', order: 'desc' }] } }],
+        additional: [{ catalogueId: archive.catalogueId, actions: [], indexActions: [{ kind: 'create', design: { name: 'archive_unique', unique: true,
+          keys: [{ kind: 'column', name: 'code', order: 'asc' }] } }] }],
+      }));
+    };
+    const before = readback(), first = await prepare();
+    expect(first).toMatchObject({ tables: ['target', 'archive'], confirmation: '删除 main', added: 1, removed: 1, indexes: { added: 2, removed: 1 } });
+    expect(first.sql.map(sql => sql.split(' ').slice(0, 2).join(' '))).toEqual(['DROP INDEX', 'ALTER TABLE', 'ALTER TABLE', 'CREATE INDEX', 'CREATE UNIQUE']);
+    expect(readback()).toEqual(before);
+    disk(profile, db => db.exec('DROP INDEX obsolete_key; CREATE INDEX obsolete_key ON target(obsolete DESC)'));
+    const changedIndex = readback();
+    expect(await apply(app, first).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0, rollbackAcknowledged: true } });
+    expect(readback()).toEqual(changedIndex);
+    disk(profile, db => db.exec('DROP INDEX obsolete_key; CREATE INDEX obsolete_key ON target(obsolete)'));
+    expect(await apply(app, await prepare()).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 4, rollbackAcknowledged: true } });
+    expect(readback()).toEqual(before);
+    disk(profile, db => db.exec("UPDATE archive SET code='可区分' WHERE id=2"));
+    expect(await apply(app, await prepare()).result).toMatchObject({ outcome: 'committed',
+      fact: { commitAcknowledged: true, completedStatements: 5, indexes: { added: 2, removed: 1 } } });
+    expect(disk(profile, db => db.prepare('SELECT id,hex(note) AS note,added FROM target').get())).toEqual({ id: 1, note: '00FF', added: '新数据' });
+    expect(disk(profile, db => db.prepare('SELECT name FROM pragma_index_xinfo(\'added_key\') WHERE "key"=1').get()?.name)).toBe('added');
+    expect(exists(profile, 'archive_unique')).toBe(1);
+    expect(exists(profile, 'archive_keep')).toBe(1);
+    expect(exists(profile, 'obsolete_key')).toBe(0);
+  });
+
   it('STRICT WITHOUT ROWID与复合PK、生成列flags在原生ADD/rename后保持，非法STRICT类型只读预检拒绝', async () => {
     const profile = fixture("CREATE TABLE target(a TEXT,b INTEGER,note TEXT,gen TEXT GENERATED ALWAYS AS(a||b),PRIMARY KEY(a,b)) STRICT, WITHOUT ROWID; INSERT INTO target(a,b,note) VALUES('中文',7,'原值')"), { app } = runtime(profile), catalogue = await inspect(app, profile); expect(catalogue).toMatchObject({ strict: true, withoutRowid: true }); await expect(preview(app, catalogue, [create('bad', 'VARCHAR(20)')])).rejects.toThrow('STRICT'); const plan = await preview(app, catalogue, [create('added', 'BLOB', { kind: 'blob', value: 'ff00' }), { kind: 'rename', name: 'a', newName: 'new_a' }]); expect((await apply(app, plan).result).outcome).toBe('committed'); const current = await inspect(app, profile); expect(current).toMatchObject({ strict: true, withoutRowid: true }); expect(current.columns.find(column => column.name === 'new_a')).toMatchObject({ primaryKey: 1, notNull: true }); expect(current.columns.find(column => column.name === 'gen')).toMatchObject({ hidden: 2 }); expect(disk(profile, db => db.prepare('SELECT new_a,b,note,gen,hex(added) AS added FROM target').all())).toEqual([{ new_a: '中文', b: 7, note: '原值', gen: '中文7', added: 'FF00' }]);
   });

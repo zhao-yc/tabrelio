@@ -21,6 +21,8 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE INDEX by_code ON sku(code DESC); CREATE TRIGGER sku_note AFTER UPDATE OF note ON sku BEGIN SELECT NEW.note; END;
       CREATE TRIGGER sku_existing AFTER DELETE ON sku BEGIN SELECT OLD.id; END;
       CREATE TABLE lookup(id INTEGER PRIMARY KEY, value TEXT, memo TEXT DEFAULT '批次');
+      CREATE TABLE united(id INTEGER PRIMARY KEY,flag TEXT DEFAULT '共同');
+      CREATE UNIQUE INDEX united_flag ON united(flag);
       CREATE TABLE trigger_log(value TEXT);
       CREATE TRIGGER lookup_trace AFTER INSERT ON lookup BEGIN INSERT INTO trigger_log VALUES (NEW.value); END;
       CREATE INDEX moved_lookup ON lookup(value); CREATE UNIQUE INDEX required_unique ON lookup(value);
@@ -32,6 +34,9 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE INDEX moved_lookup ON SKU(code);
       CREATE TRIGGER sku_existing AFTER DELETE ON SKU BEGIN SELECT OLD.id+1; END;
       CREATE TABLE lookup_ready(id INTEGER PRIMARY KEY, value TEXT);
+      CREATE TABLE united(id INTEGER PRIMARY KEY);
+      CREATE INDEX united_old ON united(id);
+      INSERT INTO united VALUES(1),(2);
       CREATE TRIGGER lookup_old AFTER DELETE ON lookup_ready BEGIN SELECT OLD.id; END;
       INSERT INTO lookup_ready VALUES(9,'相同'),(10,'相同'); CREATE TABLE extra(id INTEGER PRIMARY KEY);
       INSERT INTO SKU VALUES(5,'保留');`);
@@ -346,6 +351,43 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       expect(verified.prepare('SELECT id, value FROM lookup_ready ORDER BY id').all()).toEqual([{ id: 9, value: '相同' }, { id: 10, value: '不同' }]);
       expect(inspect().rows).toEqual(beforeComparison.rows);
     } finally { verified.close(); }
+    await select('united').check();
+    await compare.click();
+    const united = row('united');
+    await united.getByText(batch.indexChanges, { exact: true }).click();
+    await expect(united.getByText(batch.indexNeedsColumns(['flag']), { exact: true })).toBeVisible();
+    await united.getByRole('checkbox', { name: batch.selectIndex('united', 'united_flag'), exact: true }).check();
+    await united.getByRole('checkbox', { name: batch.selectIndex('united', 'united_old'), exact: true }).check();
+    const previewCombined = dialog.getByRole('button', { name: batch.previewCombined, exact: true });
+    await expect(previewCombined).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: batch.previewIndexes, exact: true })).toBeDisabled();
+    await united.getByText(batch.columnChanges, { exact: true }).click();
+    await united.getByRole('checkbox', { name: batch.selectColumn('united', 'flag'), exact: true }).check();
+    const beforeCombined = inspect();
+    await previewCombined.click();
+    await expect(dialog.getByText(batch.combinedCounts(1, 1), { exact: true })).toBeVisible();
+    const combinedSql = await sql.innerText();
+    expect(combinedSql.indexOf('DROP INDEX main."united_old"')).toBeLessThan(combinedSql.indexOf('ADD COLUMN "flag"'));
+    expect(combinedSql.indexOf('ADD COLUMN "flag"')).toBeLessThan(combinedSql.indexOf('CREATE UNIQUE INDEX main."united_flag"'));
+    expect(inspect()).toEqual(beforeCombined);
+    const applyCombined = dialog.getByRole('button', { name: batch.applyCombined, exact: true });
+    await dialog.getByLabel(batch.combinedConfirmation, { exact: true }).fill('main.united');
+    await applyCombined.click();
+    await expect(dialog.getByText('SQLite字段或索引约束拒绝本批修改，原整批事务已确认回滚。', { exact: true })).toBeVisible();
+    expect(await lastColumnTask()).toMatchObject({ phase: 'rolled-back', completedStatements: 2, indexes: { added: 1, removed: 1 } });
+    expect(inspect()).toEqual(beforeCombined);
+    const supplyUniqueValue = new DatabaseSync(targetPath);
+    try { supplyUniqueValue.exec('DELETE FROM united WHERE id=2'); } finally { supplyUniqueValue.close(); }
+    await previewCombined.click();
+    await dialog.getByLabel(batch.combinedConfirmation, { exact: true }).fill('main.united');
+    await applyCombined.click();
+    await expect(dialog.getByText('SQLite字段与索引事务已确认提交。', { exact: true })).toBeVisible();
+    expect(await lastColumnTask()).toMatchObject({ phase: 'committed', completedStatements: 3, indexes: { added: 1, removed: 1 } });
+    const checkCombined = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(checkCombined.prepare('SELECT id,flag FROM united').all()).toEqual([{ id: 1, flag: '共同' }]);
+      expect(checkCombined.prepare('SELECT name FROM pragma_index_list(\'united\') WHERE origin=\'c\'').all()).toEqual([{ name: 'united_flag' }]);
+    } finally { checkCombined.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
