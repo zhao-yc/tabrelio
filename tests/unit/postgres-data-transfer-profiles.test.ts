@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -89,4 +90,16 @@ it('IPC 和存储拒绝凭据、确认回执、同端、缺失替换范围和失
     expect(() => store.mutatePostgresDataTransferProfiles(input)).toThrow();
   }
   expect(readFileSync(file)).toEqual(before);
+});
+
+it('只允许新建表的传输请求从比较清单携带父表配对', () => {
+  const tablePairs = [{ source: '"public"."来源父表"', target: '"archive"."目标父表"' }];
+  const options = { source: configuration.source, target: configuration.target, mode: 'create-structure' as const, tablePairs };
+  const request = { ...options, taskId: randomUUID() };
+  expect(validateCommand('postgres.tableTransfer.preview', request)).toEqual(request);
+  const apply = { ...request, token: randomUUID(), confirmation: 'warehouse.' + configuration.target.table };
+  expect(validateCommand('postgres.tableTransfer.apply', apply)).toEqual(apply);
+  expect(() => validateCommand('postgres.tableTransfer.preview', { ...request, mode: 'append' })).toThrow();
+  expect(() => validateCommand('postgres.tableTransfer.preview', { ...request, tablePairs: [...tablePairs, ...tablePairs] })).toThrow();
+  expect(() => store.mutatePostgresDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: options } })).toThrow();
 });

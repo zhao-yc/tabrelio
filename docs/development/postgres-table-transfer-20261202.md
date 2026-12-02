@@ -26,7 +26,7 @@
 
 选择「新建表 · 仅结构」或「新建表 · 结构和数据」，指定目标库、可建表的 schema 和新表名。结构和数据模式可筛选来源行。仅结构模式建立空表。目标需有 schema 的 USAGE 和 CREATE 权限，复制数据时还需 TEMP 权限。
 
-普通持久堆表的字段类型、可空性、默认值、生成表达式、主键、唯一键、CHECK、可迁移的索引和注释按目录重建。标识列和由本表拥有的串联序列使用独立序列，数据模式按实际复制值和原步长推进。自引用外键指向新表。其它外键引用目标库中原限定名的表，预览核对可引用的唯一键，提交前确认实际绑定，并按原约束的验证状态核对存量数据。异名副本的索引、索引约束和序列使用独立名称。[PostgreSQL CREATE TABLE](https://www.postgresql.org/docs/18/sql-createtable.html) · [PostgreSQL 系统目录函数](https://www.postgresql.org/docs/18/functions-info.html)
+普通持久堆表的字段类型、可空性、默认值、生成表达式、主键、唯一键、CHECK、可迁移的索引和注释按目录重建。标识列和由本表拥有的串联序列使用独立序列，数据模式按实际复制值和原步长推进。自引用外键指向新表。从多表结构比较补建时，外键优先使用清单中配对的目标父表。其余情况引用目标库中原限定名的表。预览核对可引用的唯一键，提交前确认实际绑定，并按原约束的验证状态核对存量数据。异名副本的索引、索引约束和序列使用独立名称。[PostgreSQL CREATE TABLE](https://www.postgresql.org/docs/18/sql-createtable.html) · [PostgreSQL 系统目录函数](https://www.postgresql.org/docs/18/functions-info.html)
 
 目标若存在同名关系或索引、序列占名，须改选目标。建表、数据、索引与约束均在同一目标事务提交，失败时回滚新建对象。新表归目标账号所有，授权需在目标库设置。含用户触发器、策略、分区、继承、定制存储或依赖自定义表达式对象的表，需先处理对应定义。数据字段沿用传输支持的内置类型，循环序列仅支持新建结构。使用数据库默认排序规则的文本字段需要两端默认规则匹配。[PostgreSQL 依赖目录](https://www.postgresql.org/docs/18/catalog-pg-depend.html)
 

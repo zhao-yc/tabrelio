@@ -3,6 +3,7 @@ import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './
 import { dataFieldMappingSchema } from './dataCompareMapping';
 import { postgresNewIdentifier } from './postgresCreateTable';
 import { parsePostgresCatalogName } from './postgresSql';
+import { postgresStructureTablePairsSchema } from './postgresStructureCompare';
 import type { FileImportConflictCounts } from './fileImportConflict';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
@@ -29,7 +30,9 @@ const validCreation = (input: z.infer<typeof configuration>) => {
 export const postgresTableTransferConfigurationSchema = configuration.strict().refine(distinct, '请选择不同的来源和目标表')
   .refine(validKeys, '匹配键适用于合并、仅更新和仅补入').refine(validReplacement, '请选择替换的目标范围')
   .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义');
-export const postgresTableTransferPreviewSchema = postgresTableTransferConfigurationSchema.safeExtend({ taskId: z.uuid() });
+export const postgresTableTransferPreviewSchema = postgresTableTransferConfigurationSchema.safeExtend({
+  taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional(),
+}).refine(input => !input.tablePairs || postgresTableTransferCreatesTable(input.mode), '外键父表配对只用于新建目标表');
 export const postgresTableTransferApplySchema = postgresTableTransferPreviewSchema.safeExtend({ token: z.uuid(), confirmation: z.string().min(1).max(1024) });
 export type PostgresTableTransferConfiguration = z.infer<typeof postgresTableTransferConfigurationSchema>;
 export type PostgresTableTransferMode = z.infer<typeof mode>;
@@ -58,6 +61,7 @@ export const postgresTableTransferZh = {
   mode: '传输方式', append: '追加到已有表', merge: '按键合并',
   updateExisting: '仅更新已有行', skipExisting: '仅补入缺失行', replace: '替换目标数据',
   createStructure: '新建表 · 仅结构', createData: '新建表 · 结构和数据',
+  createFromComparison: 'PostgreSQL 补建目标表', backToComparison: '返回多表比较',
   createSchema: '目标 schema', createName: '新表名', schemaLoading: '正在读取可建表的 schema', noWritableSchema: '目标库没有可建表的 schema',
   sourceFilter: '来源记录筛选', filterLoading: '正在读取来源字段',
   targetFilter: '目标记录筛选', targetFilterLoading: '正在读取目标字段',

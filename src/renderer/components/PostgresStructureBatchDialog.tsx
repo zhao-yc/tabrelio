@@ -6,6 +6,7 @@ import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
 import { CompareEndpoint } from './ServerDataCompareDialog';
+import { PostgresTableTransferDialog } from './PostgresTableTransferDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
@@ -16,11 +17,13 @@ type Active = { stopped: boolean; taskId?: string };
 const emptyPair = { source: '', target: '' };
 const scope = ({ connectionId, database }: Sides['source']) => ({ connectionId, database });
 
-function UnpairedTables({ names, label }: { names: string[]; label: string }) {
+function UnpairedTables({ names, label, create, disabled }: { names: string[]; label: string; create?(name: string): void; disabled?: boolean }) {
   if (!names.length) return null;
   return <details>
     <summary>{label}</summary>
-    <ul>{names.slice(0, 50).map(name => <li key={name}>{name}</li>)}</ul>
+    <ul>{names.slice(0, 50).map(name => <li key={name}>{name}{create && <>{' '}
+      <button type="button" aria-label={text.createMissingFor(name)} disabled={disabled} onClick={() => create(name)}>{text.createMissing}</button>
+    </>}</li>)}</ul>
     {names.length > 50 && <p>{text.matchLimit(50)}</p>}
   </details>;
 }
@@ -47,6 +50,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [filter, setFilter] = useState('');
   const [results, setResults] = useState<ReadonlyMap<string, Result>>(() => new Map());
   const [review, setReview] = useState<Sides>();
+  const [creation, setCreation] = useState<string>();
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [running, setRunning] = useState<'catalogue' | 'compare' | 'preview' | 'apply'>();
@@ -91,13 +95,23 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       const left = await invoke('postgres.compareData.catalogue', scope(source));
       const right = sameScope ? left : await invoke('postgres.compareData.catalogue', scope(target));
       const retained = pairs.filter(pair => left.includes(pair.source) && right.includes(pair.target));
-      if (!catalogue && left.includes(source.table) && right.includes(target.table) && (!sameScope || source.table !== target.table))
+      if (!catalogue && !pairs.length && left.includes(source.table) && right.includes(target.table) && (!sameScope || source.table !== target.table))
         retained.push({ source: source.table, target: target.table });
       if (retained.length < pairs.length) setNotice(text.pairRemoved(pairs.length - retained.length));
       setCatalogue([left, right]); setPairs(retained); setDraft(emptyPair); setResults(new Map());
       setStaged([]); clearPreview(); setUnknown(false);
     } catch (reason) { setError(errorMessage(reason)); }
     finally { active.current = undefined; setRunning(undefined); }
+  }
+
+  function rememberCreated(table: string) {
+    if (!creation) return;
+    // 回读确认后才补入目标目录。不会用新对象替代已有配对。
+    const canPair = pairs.length < batchPairLimit && !usedSource.has(creation) && !usedTarget.has(table);
+    setCatalogue(previous => previous && [previous[0], [...new Set([...previous[1], table])].sort()]);
+    if (canPair) setPairs([...pairs, { source: creation, target: table }]);
+    invalidate(); setNotice(canPair ? text.createdAndPaired(table) : text.created(table));
+    onRefresh(target.connectionId);
   }
 
   function append(additions: ComparePair[]) {
@@ -178,6 +192,10 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     } finally { active.current = undefined; setRunning(undefined); setStopping(false); }
   }
 
+  if (creation) return <PostgresTableTransferDialog connections={connections} onDirtyChange={onDirtyChange}
+    fromComparison={{ source: { ...source, table: creation }, target: scope(target), tablePairs }}
+    onClose={() => setCreation(undefined)} onCreated={(_connection, table) => rememberCreated(table)}
+    onUncertain={() => { invalidate(); setCatalogue(undefined); setUnknown(true); }}/>;
   if (review) return renderPair({ ...review, tablePairs }, () => setReview(undefined), invalidate, (comparison, selected) => {
     const value = { source: review.source.table, target: review.target.table, comparison, selected };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
@@ -197,7 +215,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       {catalogue && <>
         <p>{text.directories(left.length, right.length)} · {text.pairCount(pairs.length, batchPairLimit)}</p>
         <Field label={text.filter}><input disabled={busy} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); }}/></Field>
-        <UnpairedTables names={onlySource} label={text.sourceOnly(onlySource.length)}/>
+        <UnpairedTables names={onlySource} label={text.sourceOnly(onlySource.length)} disabled={busy || unknown}
+          create={name => { if (!active.current && !unknown) { clearPreview(); setCreation(name); } }}/>
         <UnpairedTables names={onlyTarget} label={text.targetOnly(onlyTarget.length)}/>
         <fieldset disabled={busy} className="schema-compare-pair-form">
           <div className="form-grid">
@@ -222,7 +241,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           return <tr key={pair.source}><td>{pair.source}</td><td>{pair.target}</td>
             <td>{!result ? text.pending : 'error' in result ? `${text.failed} · ${result.error}`
               : result.total ? text.counts(result.total, result.selectable) : text.same}</td>
-            <td><button disabled={busy || unknown} onClick={() => { clearPreview(); setReview(endpoints(pair)); }}>{text.inspect}</button>{' '}
+            <td><button disabled={!catalogue || busy || unknown} onClick={() => { clearPreview(); setReview(endpoints(pair)); }}>{text.inspect}</button>{' '}
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
@@ -256,7 +275,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       <button disabled={busy} onClick={close}>{postgresStructureCompareZh.close}</button>
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
       {busy && running !== 'catalogue' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
-      <button className="primary" disabled={busy || !pairs.length} onClick={() => void compare()}>{text.run}</button>
+      <button className="primary" disabled={busy || !catalogue || !pairs.length} onClick={() => void compare()}>{text.run}</button>
     </footer>
   </Modal>;
 }

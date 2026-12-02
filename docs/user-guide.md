@@ -2103,6 +2103,8 @@ Hex每页4096字节；只有符合原表编辑资格且完整值在预算内时�
 
 比较多张 PostgreSQL 表时，打开「多表比较」读取两端目录，可按名称配对或手动指定，批量查看差异数。从配对行进入单表详情，重新比较后可预览和同步。[多表结构比较](development/postgres-structure-compare-20261202.md#多表结构比较)
 
+目标缺少表时，可从「目标目录未见」选择「补建目标表」。确认目标位置后可只建结构，也可带筛选复制数据。创建成功后可返回原清单重新比较。[补建目标缺表](development/postgres-structure-compare-20261202.md#补建目标缺表)
+
 在单表详情选择差异并点击「加入批量同步」，可集中预览多张目标表的 SQL 和执行顺序。确认目标数据库名后，整个批次在同一个 PostgreSQL 事务内执行。[批量结构同步](development/postgres-structure-compare-20261202.md#批量结构同步)
 
 父表迁往不同 schema 或改名时，可在多表清单把来源父表与实际目标父表配对。子表详情会显示新的引用对象，确认前可在 SQL 预览核对。[批量结构同步](development/postgres-structure-compare-20261202.md#批量结构同步)

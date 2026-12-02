@@ -1,5 +1,22 @@
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
+import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
+
+export function postgresStructureTableName(table: string) {
+  const { schema, name } = postgresRelationName(table);
+  return postgresIdentifier(schema) + '.' + postgresIdentifier(name);
+}
+
+export function postgresStructurePairBindings(pairs: readonly PostgresStructureTablePair[]) {
+  const bindings = new Map(pairs.map(pair => [postgresStructureTableName(pair.source), postgresStructureTableName(pair.target)]));
+  if (bindings.size !== pairs.length || new Set(bindings.values()).size !== pairs.length) throw Error('结构同步含重复表配对');
+  return bindings;
+}
+
+export function postgresForeignReferenceSql({ prefix, schema, name, tail }: { prefix: string; schema: string; name: string; tail: string }) {
+  return prefix + postgresIdentifier(schema) + '.' + postgresIdentifier(name) + tail;
+}
 
 /** 从目录定义去掉原表限定名，同时保留约束原文、索引后缀和外键的准确引用位置。 */
 export async function readPostgresStructureDefinitions(connection: PostgresConnection, oid: string, output: PostgresStructureResult) {

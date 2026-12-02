@@ -3,13 +3,14 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableOutcome } from '../../shared/postgresTable';
 import type { PostgresStructureCompareInput, PostgresStructureComparison, PostgresStructureDifference,
-  PostgresStructureDifferenceCategory, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+  PostgresStructureDifferenceCategory } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
-import { readPostgresStructureDefinitions } from './structureDefinitions';
+import { postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
+  readPostgresStructureDefinitions } from './structureDefinitions';
 import { assertDistinctPostgresRelations } from './tableTransfer';
 import { containsPostgresSequenceCall, readPostgresDatabaseCollation } from './tableTransferCreate';
 import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostgresStructureConversions,
@@ -22,11 +23,6 @@ const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
 const small = () => ({ rows: 2, bytes: 8192 });
 const id = (category: PostgresStructureDifferenceCategory, name: string) => JSON.stringify([category, name]);
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
-const tableName = (table: string) => {
-  const { schema, name } = postgresRelationName(table);
-  return qualified(schema, name);
-};
-export { tableName as postgresStructureTableName };
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
@@ -44,7 +40,7 @@ type RedirectedParent = { source: string; target: string; original: string; bloc
 const constraintDefinition = (constraint: Constraint) => {
   if (constraint.self) return constraint.self.prefix + '当前表' + constraint.self.tail;
   const reference = constraint.reference;
-  return reference ? reference.prefix + qualified(reference.schema, reference.name) + reference.tail : constraint.definition;
+  return reference ? postgresForeignReferenceSql(reference) : constraint.definition;
 };
 
 function addEntry(items: Map<string, Entry>, category: PostgresStructureDifferenceCategory, name: string, value: string, shape: unknown = value) {
@@ -151,12 +147,6 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
-
-export function postgresStructurePairBindings(pairs: readonly PostgresStructureTablePair[]) {
-  const bindings = new Map(pairs.map(pair => [tableName(pair.source), tableName(pair.target)]));
-  if (bindings.size !== pairs.length || new Set(bindings.values()).size !== pairs.length) throw Error('结构同步含重复表配对');
-  return bindings;
-}
 
 /** 以来源外键的目录身份选择目标父表。只替换目录确认的引用位置，保留字段列表、动作和验证状态。 */
 function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string, string>) {

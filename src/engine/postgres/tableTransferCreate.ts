@@ -6,7 +6,8 @@ import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
-import { readPostgresStructureDefinitions } from './structureDefinitions';
+import { postgresForeignReferenceSql, postgresStructurePairBindings, readPostgresStructureDefinitions } from './structureDefinitions';
+import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
 
@@ -94,12 +95,13 @@ const commentSql = (kind: string, object: string, value: unknown) =>
   typeof value === 'string' ? ['COMMENT ON ' + kind + ' ' + object + ' IS ' + postgresDdlLiteral(value)] : [];
 
 function constraintsSignature(constraints: Awaited<ReturnType<typeof readPortableStructure>>['constraints']) {
-  return constraints.map(({ self, definition, ...item }) => ({ ...item, definition: self ? self.prefix + self.tail : definition })).sort(byName);
+  return constraints.map(({ self, definition, ...item }) => ({ ...item,
+    definition: self ? self.prefix + self.tail : item.reference ? postgresForeignReferenceSql(item.reference) : definition })).sort(byName);
 }
 
 /** 建表计划按目标限定名重放。新增数据后再安装原约束，保留未验证约束和自引用键的语义。 */
 export async function preparePostgresTransferCreate(source: PostgresConnection, target: PostgresConnection,
-  sourceTable: string, sourceOid: string, targetTable: string, withData: boolean, check: () => void) {
+  sourceTable: string, sourceOid: string, targetTable: string, withData: boolean, check: () => void, tablePairs?: readonly PostgresStructureTablePair[]) {
   const left = await readPortableStructure(source, sourceTable, sourceOid);
   check();
   const name = postgresRelationName(targetTable);
@@ -115,7 +117,18 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   const constraintNames = new Map(left.indexes.flatMap(index => index.constraint ? [[index.constraint, indexNames.get(index.name)!] as const] : []));
   const indexes = left.indexes.map(index => ({ ...index, name: indexNames.get(index.name)!,
     constraint: index.constraint ? constraintNames.get(index.constraint)! : null }));
-  const constraints = left.constraints.map(item => ({ ...item, name: constraintNames.get(item.name) ?? item.name }));
+  const bindings = tablePairs && postgresStructurePairBindings(tablePairs);
+  const foreignDefinitions = new Map(left.output.constraints.flatMap(item => item.foreign ? [[item.name, item.foreign] as const] : []));
+  // 缺表补建沿用多表配对。自引用永远指向即将创建的表。
+  const constraints = left.constraints.map(item => {
+    const copied = { ...item, name: constraintNames.get(item.name) ?? item.name };
+    const foreign = foreignDefinitions.get(item.name);
+    if (!foreign || item.self || !bindings) return copied;
+    const original = qualified(foreign.schema, foreign.table), destination = bindings.get(original);
+    if (!destination || destination === original) return copied;
+    if (!item.reference) throw Error('无法核对外键父表在来源定义中的引用位置：' + item.name);
+    return { ...copied, reference: { ...item.reference, ...postgresRelationName(destination) } };
+  });
   const children = [...indexes.map(index => index.name), ...[...copySequences.values()].map(sequence => sequence.relationName)];
   if (new Set([name.name, ...children]).size !== children.length + 1 || new Set(constraints.map(item => item.name)).size !== constraints.length)
     throw Error('目标表、索引、约束或序列的名称冲突');
@@ -124,12 +137,13 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   check();
   const parents = new Map<string, NonNullable<Awaited<ReturnType<typeof readPostgresForeignTarget>>>>();
   const foreignKeys = new Map<string, { oid: string; indexes: string[] }>();
-  // 外部引用沿用原限定名，在目标库核对当前身份和可引用唯一键。自引用在建表时重绑。
-  for (const constraint of left.output.constraints) {
-    const foreign = constraint.foreign;
-    if (!foreign || (foreign.schema === left.output.schema && foreign.table === left.output.name)) continue;
-    const key = qualified(foreign.schema, foreign.table);
-    const parent = parents.get(key) ?? await readPostgresForeignTarget(target, { schema: foreign.schema, name: foreign.table });
+  // 外部引用在目标库核对当前身份和可引用唯一键。
+  for (const constraint of constraints) {
+    const foreign = foreignDefinitions.get(constraint.name);
+    if (!foreign || constraint.self) continue;
+    const reference = constraint.reference ?? { schema: foreign.schema, name: foreign.table };
+    const key = qualified(reference.schema, reference.name);
+    const parent = parents.get(key) ?? await readPostgresForeignTarget(target, reference);
     if (!parent || parent.keys.length > 128) throw Error('目标数据库缺少可引用的外键父表 ' + key);
     parents.set(key, parent);
     const fields = new Set(foreign.pairs.map(pair => pair.remote));
@@ -161,7 +175,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   afterData.push(...commentSql('TABLE', targetTable, left.output.comment));
   const addConstraint = (item: typeof constraints[number]) => {
     const identifier = quote(item.name);
-    const definition = item.self ? item.self.prefix + targetTable + item.self.tail : item.definition;
+    const definition = item.self ? item.self.prefix + targetTable + item.self.tail : item.reference ? postgresForeignReferenceSql(item.reference) : item.definition;
     return [`ALTER TABLE ONLY ${targetTable} ADD CONSTRAINT ${identifier} ${definition}`,
       ...commentSql('CONSTRAINT', identifier + ' ON ' + targetTable, item.comment)];
   };

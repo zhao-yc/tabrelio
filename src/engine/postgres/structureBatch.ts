@@ -3,8 +3,9 @@ import { postgresStructureCompareZh, type PostgresStructureBatchPreviewInput } f
 import { postgresTableTransferLimits } from '../../shared/postgresTableTransfer';
 import type { PostgresConnection } from './connection';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
-import { commitPostgresStructureSync, postgresStructurePairBindings, postgresStructureTableName, preparePostgresStructureSync, readPostgresStructureSnapshots,
+import { commitPostgresStructureSync, preparePostgresStructureSync, readPostgresStructureSnapshots,
   startPostgresStructureTransactions } from './structureCompare';
+import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { assertDistinctPostgresRelations } from './tableTransfer';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;

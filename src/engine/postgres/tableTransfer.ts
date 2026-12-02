@@ -149,7 +149,7 @@ export async function preparePostgresTransfer(source: PostgresConnection, target
   check();
   let destination: Awaited<ReturnType<typeof relation>> | undefined;
   const creation = postgresTableTransferCreatesTable(mode)
-    ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check) : undefined;
+    ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check, input.tablePairs) : undefined;
   if (!creation) {
     const right = await relation(target, input.target.table, writes);
     if (source.database === target.database && left.sql === right.sql) await assertDistinctPostgresRelations(source, target);

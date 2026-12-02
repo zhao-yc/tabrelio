@@ -663,11 +663,11 @@ export class PostgresEngine {
   /** 传输的预览只允许原文档凭一次性令牌提交到同一目标。 */
   private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping,
-      sourceFilter: raw.sourceFilter, replacement: raw.replacement };
+      sourceFilter: raw.sourceFilter, replacement: raw.replacement, tablePairs: raw.tablePairs };
     const draft = writing ? postgresTableTransferApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresTableTransferPreviewSchema.parse(request);
     const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 数据传输');
-    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping, draft.sourceFilter, draft.replacement]);
+    const pair = JSON.stringify([draft.source, draft.target, draft.mode ?? 'append', draft.mapping, draft.sourceFilter, draft.replacement, draft.tablePairs]);
     const previous = this.tableTransferPreviews.get(raw.owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))

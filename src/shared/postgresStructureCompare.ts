@@ -6,8 +6,8 @@ const endpoint = postgresTableTargetSchema.omit({ tabId: true });
 const tablePair = z.object({ source: endpoint.shape.table, target: endpoint.shape.table }).strict();
 const distinctTables = (tables: readonly z.infer<typeof tablePair>[]) =>
   new Set(tables.map(table => table.source)).size === tables.length && new Set(tables.map(table => table.target)).size === tables.length;
-const tablePairs = z.array(tablePair).min(1).max(batchPairLimit).refine(distinctTables, '结构同步含重复表配对');
-const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid(), tablePairs: tablePairs.optional() });
+export const postgresStructureTablePairsSchema = z.array(tablePair).min(1).max(batchPairLimit).refine(distinctTables, '结构同步含重复表配对');
+const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional() });
 const distinct = ({ source, target }: z.infer<typeof pair>) => source.connectionId !== target.connectionId ||
   source.database !== target.database || source.table !== target.table;
 const distinctMessage = '请选择不同的 PostgreSQL 结构比较目标';
@@ -23,7 +23,7 @@ const scope = endpoint.omit({ table: true });
 export const postgresStructureBatchPreviewSchema = z.object({
   taskId: z.uuid(), source: scope, target: scope,
   tables: z.array(tablePair.extend(selection)).min(2).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
-  tablePairs: tablePairs.optional(),
+  tablePairs: postgresStructureTablePairsSchema.optional(),
 }).strict();
 export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: scope.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
