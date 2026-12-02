@@ -1,0 +1,78 @@
+name: v0.29.20 Windows 阶段预览安装包
+on:
+  push:
+    branches: [codex/v02920-windows-package]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TABRELIO_SOURCE_COMMIT: bd3659013a729ee6321abcf9b7db9ed8df561b5f
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bd3659013a729ee6321abcf9b7db9ed8df561b5f
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec install-electron
+      - run: pnpm check:runtime
+      - run: node scripts/check-backup-windows-helper.mjs
+      - run: pnpm build
+      - name: 验证来源并生成未签名 NSIS 安装包
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:TABRELIO_SOURCE_COMMIT) { throw '构建源码提交不匹配' }
+          pnpm exec electron-builder --win --x64 --publish never "--config.extraMetadata.dbarkBuildCommit=$env:TABRELIO_SOURCE_COMMIT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 从 NSIS 安装到隔离目录并启动测试
+        shell: bash
+        env:
+          DBARK_INTEGRATION_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const { createHash } = require('node:crypto');
+          const { spawnSync } = require('node:child_process');
+          const { mkdtempSync, readFileSync, realpathSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join, resolve } = require('node:path');
+          const assert = require('node:assert/strict');
+          const installer = resolve('release/tabrelio-0.29.20-win-x64-unsigned.exe');
+          const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'tabrelio-package-'));
+          const installed = spawnSync(installer, ['/S', '/currentuser', '/D=' + directory], {
+            windowsVerbatimArguments: true, stdio: 'inherit', timeout: 120000,
+          });
+          if (installed.error) throw installed.error;
+          assert.equal(installed.status, 0);
+          const asar = join(directory, 'resources', 'app.asar');
+          const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+          assert.equal(digest(asar), digest(resolve('release/win-unpacked/resources/app.asar')));
+          const executable = join(directory, 'tabrelio.exe');
+          const result = spawnSync(process.execPath, [
+            'node_modules/@playwright/test/cli.js', 'test', 'tests/e2e/desktop.spec.ts',
+            '--grep', '桌面启动、存储、进程隔离与输入校验|渲染页面只能访问固定的隔离接口',
+            '--workers=1', '--retries=0', '--trace=off',
+          ], { env: { ...process.env, DBARK_EXECUTABLE_PATH: executable }, stdio: 'inherit', timeout: 180000 });
+          if (result.error) throw result.error;
+          assert.equal(result.status, 0);
+          NODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tabrelio-0.29.20-windows-x64
+          path: |
+            release/tabrelio-0.29.20-win-x64-unsigned.exe
+            release/tabrelio-0.29.20-win-x64-unsigned.exe.blockmap
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v02920-windows-package-evidence
+          path: test-results/
+          if-no-files-found: ignore
