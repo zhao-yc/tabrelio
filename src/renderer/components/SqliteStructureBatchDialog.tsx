@@ -3,7 +3,7 @@ import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsPreviewOutput, SqliteColumnsSelection } from '../../shared/sqliteColumns';
 import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteTriggerBatchLimit, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
@@ -23,11 +23,13 @@ import { ErrorBox, Field, Modal } from './ui';
 
 export type SqliteStructurePair = { source: SqliteStructureSelection; target: SqliteStructureSelection };
 type Directory = { scope: string; source: string[]; target: string[]; occupied: Set<string> };
-type Row = { source: string; target: string; missing: boolean };
+type TargetChoice = string | { newTarget: string };
+type Row = { source: string; target: string; createName: string; newTarget?: string; missing: boolean };
+type NewTablePair = { source: string; name: string };
 type Difference = { tableChanged: boolean; columns: SqliteColumnDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
 type TableWriter = 'indexes' | 'columns';
 type Writer = TableWriter | 'triggers';
-type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput } |
+type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[] } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
   { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[] } |
   { kind: 'triggers'; data: SqliteObjectsPreviewOutput; catalogues: string[] };
@@ -211,10 +213,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
 }) {
   const [source, setSource] = useState(initial?.source.connectionId ?? ''), [target, setTarget] = useState(initial?.target.connectionId ?? '');
   const [loaded, setDirectory] = useState<Directory>();
-  const [overrides, setOverrides] = useState(() => new Map(initial?.source.table && initial.target.table ? [[initial.source.table, initial.target.table]] : []));
+  const [overrides, setOverrides] = useState(() => new Map<string, TargetChoice>(initial?.source.table && initial.target.table ? [[initial.source.table, initial.target.table]] : []));
   const [selected, setSelected] = useState<Set<string>>(() => new Set()), [search, setSearch] = useState('');
   const [includeMissingTriggers, setIncludeMissingTriggers] = useState(false);
   const [page, setPage] = useState(0), [editingPair, setEditingPair] = useState('');
+  const [draftNewTarget, setDraftNewTarget] = useState('');
   const [measured, setMeasured] = useState<{ revision: number; scope: string; counts: Map<string, Difference> }>();
   const [picked, setPicked] = useState<Partial<Record<Writer, Map<string, Set<string>>>>>({});
   const [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
@@ -241,13 +244,17 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const targetProfile = connections.find(item => item.id === target);
   const targetNames = new Map(directory?.target.map(name => [fold(name), name]));
   const sourceNames = new Set(directory?.source), exactTargets = new Set(directory?.target);
-  const manualTargets = new Set([...overrides].filter(([left, right]) => sourceNames.has(left) && exactTargets.has(right) &&
-    (source !== target || left !== right)).map(([, right]) => right));
+  const manualTargets = new Set([...overrides].flatMap(([left, right]) =>
+    typeof right === 'string' && sourceNames.has(left) && exactTargets.has(right) && (source !== target || left !== right) ? [right] : []));
   const rows: Row[] = (directory?.source ?? []).map(name => {
     const sameName = targetNames.get(fold(name)), override = overrides.get(name);
     const automatic = source !== target && sameName && !manualTargets.has(sameName) ? sameName : '';
-    const paired = override === undefined ? automatic : exactTargets.has(override) && (source !== target || name !== override) ? override : '';
-    return { source: name, target: paired, missing: source !== target && !directory?.occupied.has(fold(name)) };
+    const paired = override === undefined ? automatic :
+      typeof override === 'string' && exactTargets.has(override) && (source !== target || name !== override) ? override : '';
+    const newTarget = typeof override === 'object' ? override.newTarget : undefined;
+    const availableOriginal = !directory?.occupied.has(fold(name));
+    const createName = paired || source === target ? '' : newTarget ?? (availableOriginal ? name : '');
+    return { source: name, target: paired, createName, newTarget, missing: !!createName && !directory?.occupied.has(fold(createName)) };
   });
   const pairedTargets = new Set(rows.map(row => row.target).filter(Boolean));
   const targetOnly = (directory?.target ?? []).filter(name => !pairedTargets.has(name));
@@ -256,6 +263,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const visibleRows = matches.slice(activePage * pageSize, (activePage + 1) * pageSize);
   const chosen = rows.filter(row => selected.has(row.source));
   const comparable = chosen.filter(row => row.target), missing = chosen.filter(row => !row.target && row.missing);
+  const occupied = chosen.find(row => row.newTarget && !row.missing);
+  const createError = occupied ? text.newTargetOccupied(occupied.createName) :
+    new Set(missing.map(row => fold(row.createName))).size < missing.length ? text.duplicateNewTargets : '';
+  const canCreate = missing.length > 0 && !createError && !targetProfile?.sqlite.readOnly;
   const differences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
   const pairFor = (row: Row): SqliteStructurePair => ({ source: { connectionId: source, table: row.source }, target: { connectionId: target, table: row.target } });
   const selectedChanges: TableChanges[] = comparable.map(row => {
@@ -285,7 +296,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     ? sqliteStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
       target: { connectionId: target, database: 'main' }, ...(missing.length && includeMissingTriggers ? { includeMissingTriggers: true } : {}),
       pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source))
-        .map(row => ({ source: row.source, target: row.target || null, selected: selected.has(row.source) })) }) : undefined;
+        .map(row => ({ source: row.source, target: row.target || null, selected: selected.has(row.source),
+          ...(row.newTarget === undefined ? {} : { newTarget: row.newTarget }) })) }) : undefined;
 
   function clearPlan() {
     const previous = ownedPreview.current;
@@ -309,6 +321,26 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     if (next.size > limit) { setError(text.maximum(limit)); return; }
     clearPlan(); setError(''); setReceipt(''); setSelected(next);
   }
+  /** 现有配对和新建意图共用一个选择，提交新目标名后释放原预览。 */
+  function chooseTarget(row: Row, choice?: TargetChoice) {
+    if (running.current || unknown || !directory) return;
+    if (typeof choice === 'object') {
+      if (source === target || !sqliteTableCopyDraftSchema.shape.name.safeParse(choice.newTarget).success) {
+        setError(text.invalidNewTarget); return;
+      }
+      if (directory.occupied.has(fold(choice.newTarget))) { setError(text.newTargetOccupied(choice.newTarget)); return; }
+      if (rows.some(other => other.source !== row.source && other.newTarget !== undefined &&
+        fold(other.newTarget) === fold(choice.newTarget))) { setError(text.duplicateNewTargets); return; }
+    }
+    clearPlan(); clearComparison(); setError(''); setReceipt('');
+    setOverrides(previous => {
+      const next = new Map(previous);
+      if (choice === undefined) next.delete(row.source);
+      else next.set(row.source, choice);
+      return next;
+    });
+    setEditingPair('');
+  }
   function changeEndpoint(update: () => void) {
     if (running.current || unknown) return;
     clearPlan(); update(); setDirectory(undefined); clearComparison(); setOverrides(new Map()); setSelected(new Set()); setError(''); setReceipt('');
@@ -330,10 +362,14 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       const result = await readDirectory(left, right, nextScope);
       if (!active()) return false;
       const leftNames = new Set(result.source), rightNames = new Set(result.target);
+      const restored = new Map<string, TargetChoice>();
       for (const pair of saved.pairs) {
         if (!leftNames.has(pair.source)) throw Error(profileText.sourceMissing(pair.source));
         if (pair.target !== null && !rightNames.has(pair.target)) throw Error(profileText.targetMissing(pair.target));
-        if (pair.target === null && pair.selected && result.occupied.has(fold(pair.source))) throw Error(profileText.occupied(pair.source));
+        const planned = pair.newTarget ?? pair.source;
+        if (pair.target === null && (pair.selected || pair.newTarget !== undefined) && result.occupied.has(fold(planned))) throw Error(profileText.occupied(planned));
+        if (pair.newTarget !== undefined) restored.set(pair.source, { newTarget: pair.newTarget });
+        else if (pair.target !== null || !pair.selected) restored.set(pair.source, pair.target ?? '');
       }
       await invoke('dataCompareProfiles.read', request);
       if (!active()) return false;
@@ -344,7 +380,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       setSource(left); setTarget(right); setDirectory(result);
       setIncludeMissingTriggers(saved.includeMissingTriggers === true);
       // 待补建行保留自动配对，建表回读后可立即打开新目标表。
-      setOverrides(new Map(saved.pairs.filter(pair => pair.target !== null || !pair.selected).map(pair => [pair.source, pair.target ?? ''])));
+      setOverrides(restored);
       setSelected(new Set(saved.pairs.filter(pair => pair.selected).map(pair => pair.source)));
       return true;
     } finally { running.current = undefined; if (live.current) { setBusy(false); setStopping(false); } }
@@ -353,7 +389,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
   async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-triggers' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
-      kind === 'compare' && !comparable.length || kind === 'preview' && (!missing.length || targetProfile?.sqlite.readOnly) ||
+      kind === 'compare' && !comparable.length || kind === 'preview' && !canCreate ||
       kind === 'preview-indexes' && (!indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-columns' && (!columnGroups.length || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-combined' && !canPreviewCombined ||
@@ -381,7 +417,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         if (current()) setMeasured({ revision, scope, counts });
       } else if (kind === 'preview') {
         clearPlan();
-        const tables = missing.map(row => ({ source: row.source, name: row.source }));
+        const tables = missing.map(row => ({ source: row.source, name: row.createName }));
         // 目录可能包含数千张表，只提交本批新表引用到的实际配对。Main 在原快照内重新读取外键与父键。
         const pairs = new Map(rows.filter(row => row.target).map(row => [fold(row.source), { source: row.source, target: row.target }]));
         const parents = new Map<string, SqliteTableCopyParentPair>();
@@ -400,7 +436,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           ...(parents.size ? { parentTables: [...parents.values()] } : {}) };
         const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(),
           copy: tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables } });
-        await publish({ kind: 'create', data: output });
+        await publish({ kind: 'create', data: output, pairs: tables });
       } else if (kind === 'preview-indexes') {
         clearPlan();
         const selected = await previewSelected(indexGroups, 'indexes', nextTask, {
@@ -469,6 +505,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           setReceipt(result.message); setUnknown(result.outcome === 'unknown');
           if (result.outcome === 'committed' && result.fact.commitAcknowledged) {
             onCreated(result, targetVersion);
+            setOverrides(previous => {
+              const next = new Map(previous);
+              for (const { source, name } of reviewed.pairs) if (source !== name || next.has(source)) next.set(source, name);
+              return next;
+            });
             clearComparison(); setDirectory(undefined); setSelected(new Set());
             const refreshed = await readDirectory(source, target, scope);
             if (current()) setDirectory(refreshed);
@@ -536,29 +577,39 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             if (ownedPreview.current?.kind === 'create') clearPlan();
             setError(''); setReceipt(''); setIncludeMissingTriggers(event.target.checked);
           }}/>{text.includeMissingTriggers}</label>}
-        <button disabled={locked || !missing.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview')}>{text.preview}</button>
+        <button disabled={locked || !canCreate} onClick={() => void run('preview')}>{text.preview}</button>
         <button disabled={locked || !indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
         <button disabled={locked || !columnGroups.length || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-columns')}>{text.previewColumns}</button>
         <button disabled={locked || !canPreviewCombined} onClick={() => void run('preview-combined')}>{triggerCount > 0 ? text.previewStructure : text.previewCombined}</button>
         <button disabled={locked || !canPreviewTriggers} onClick={() => void run('preview-triggers')}>{text.previewTriggers}</button>
       </div>
       {missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
+      {createError && <p role="alert">{createError}</p>}
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
       {loaded && !directory && <p role="alert">{text.changed}</p>}
       {directory && <>
         <div className="schema-compare-results"><table><thead><tr><th>{common.source + common.table}</th><th>{common.target + common.table}</th><th>{common.compare}</th></tr></thead><tbody>
           {visibleRows.map(row => {
-            const difference = differences?.get(row.source), status = row.missing ? text.missing : text.unpaired;
+            const difference = differences?.get(row.source);
+            const status = row.newTarget !== undefined
+              ? row.missing ? text.missingNamed(row.newTarget) : text.newTargetOccupied(row.newTarget)
+              : row.missing ? text.missing : text.unpaired;
             return <tr key={row.source}><td><label><input type="checkbox" aria-label={text.select(row.source)} checked={selected.has(row.source)} disabled={locked}
               onChange={event => { const next = new Set(selected); if (event.target.checked) next.add(row.source); else next.delete(row.source); choose(next); }}/>{row.source}</label></td>
             <td><button aria-label={text.pair(row.source)} aria-expanded={editingPair === row.source} disabled={locked}
-              onClick={() => setEditingPair(value => value === row.source ? '' : row.source)}>{row.target || status}</button>
-            {editingPair === row.source && <select aria-label={text.targetChoice} value={row.target} disabled={locked} onChange={event => {
-              const choice = event.target.value;
-              clearPlan(); clearComparison(); setError(''); setReceipt(''); setOverrides(previous => new Map(previous).set(row.source, choice));
-              setEditingPair('');
-            }}><option value="">{status}</option>{directory.target.filter(name => source !== target || name !== row.source).map(name =>
-              <option key={name} value={name} disabled={name !== row.target && pairedTargets.has(name)}>{name}</option>)}</select>}</td>
+              onClick={() => { setDraftNewTarget(row.newTarget ?? row.source); setEditingPair(value => value === row.source ? '' : row.source); }}>{row.target || status}</button>
+            {editingPair === row.source && <div className="schema-compare-catalogue-fields">
+              <select aria-label={text.targetChoice} value={row.target} disabled={locked} onChange={event => chooseTarget(row, event.target.value)}>
+                <option value="">{status}</option>{directory.target.filter(name => source !== target || name !== row.source).map(name =>
+                  <option key={name} value={name} disabled={name !== row.target && pairedTargets.has(name)}>{name}</option>)}</select>
+              {source !== target && <div className="schema-compare-pair-form">
+                <Field label={text.newTargetName}><input aria-label={text.newTargetName} value={draftNewTarget} maxLength={510}
+                  disabled={locked} onChange={event => setDraftNewTarget(event.target.value)}/></Field>
+                <button type="button" disabled={locked} onClick={() => chooseTarget(row, { newTarget: draftNewTarget })}>{text.useNewTarget}</button>
+                {row.newTarget !== undefined && <button type="button" disabled={locked}
+                  onClick={() => chooseTarget(row)}>{text.resetTarget}</button>}
+              </div>}
+            </div>}</td>
             <td>{difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers.length)}</p>
               {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <label key={column.name} className="inline-field">
                 <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}

@@ -40,6 +40,11 @@ export const sqliteStructureBatchZh = {
   read: '读取两端表目录', compare: '比较所选表', search: '筛选来源表',
   select: (name: string) => '选择来源表 ' + name, pair: (name: string) => '编辑目标配对 ' + name, targetChoice: '选择配对目标表',
   unpaired: '未配对', missing: '目标缺表', different: '定义文本有差异', same: '定义文本相同',
+  newTargetName: '新目标表名', useNewTarget: '使用新表名', resetTarget: '恢复默认配对',
+  missingNamed: (name: string) => '目标缺表 · ' + name,
+  invalidNewTarget: '请输入有效的新目标表名。',
+  newTargetOccupied: (name: string) => `目标名称 ${name} 已被占用。`,
+  duplicateNewTargets: '待补建表的目标名称不能重复。',
   counts: (columns: number, indexes: number, triggers: number) => `${columns} 项字段、${indexes} 项索引、${triggers} 项触发器差异`,
   maximum: (count: number) => `一次最多选择 ${count} 张来源表。`,
   maximumParents: (count: number) => `一次最多引用 ${count} 张已有父表，请缩小本批范围。`,
@@ -74,7 +79,7 @@ export const sqliteStructureBatchZh = {
 
 export const sqliteStructureBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '保存两端连接、选表、表配对和补建触发器选项。载入后请重新比较或预览。',
+  hint: '保存两端连接、选表、目标配对、新表名和补建触发器选项。载入后请重新比较或预览。',
   sourceMissing: (name: string) => `方案中的来源表 ${name} 不存在或不是普通表。`,
   targetMissing: (name: string) => `方案中的目标表 ${name} 不存在或不是普通表。`,
   occupied: (name: string) => `方案待补建的目标名称 ${name} 已被占用。请核对后更新方案。`,

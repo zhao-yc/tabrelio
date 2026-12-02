@@ -242,7 +242,8 @@ describe('SQLite 多表结构比较方案', () => {
   const scope = { ...sqlite, area: 'structure' } as const;
   const configuration = { ...scope, source: { connectionId: 'left', database: 'main' }, target: { connectionId: 'right', database: 'main' },
     includeMissingTriggers: true as const,
-    pairs: [{ source: '台账', target: '目标台账', selected: true }, { source: '明细', target: null, selected: true },
+    pairs: [{ source: '台账', target: '目标台账', selected: true }, { source: '明细', target: null, selected: true, newTarget: '归档明细' },
+      { source: '备注', target: null, selected: true },
       { source: '父表', target: '归档父表', selected: false }] };
   const input = { ...scope, kind: 'add', profile: { name: profile.name, configuration } };
 
@@ -265,6 +266,10 @@ describe('SQLite 多表结构比较方案', () => {
     for (const invalid of [
       { ...configuration, pairs: [entry('a', 'x'), entry('A', 'y')] },
       { ...configuration, pairs: [entry('a', 'x'), entry('b', 'X', false)] },
+      { ...configuration, pairs: [entry('a', null), { ...entry('b', null), newTarget: 'A' }] },
+      { ...configuration, pairs: [entry('a', 'x'), { ...entry('b', null), newTarget: 'X' }] },
+      { ...configuration, pairs: [{ ...entry('a', 'x'), newTarget: 'create_here' }] },
+      { ...configuration, pairs: [{ ...entry('a', null), newTarget: 'sqlite_reserved' }] },
       { ...configuration, target: configuration.source, pairs: [entry('a', 'A')] },
       { ...configuration, target: configuration.source, pairs: [entry('a', null)] },
       { ...configuration, pairs: [entry('a', 'b', false)] },
