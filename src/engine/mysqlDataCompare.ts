@@ -8,7 +8,7 @@ import { postgresDataCompareLimits as limits, postgresDataSyncLimits as syncLimi
   postgresDataSyncPreviewSchema, postgresDataSyncApplySchema, type PostgresDataSyncPreview, type PostgresDataCompareEndpoint as Endpoint, type PostgresDataCompareInput as Input } from '../shared/postgresDataCompare';
 import { execute, type ManagedConnection } from './connection';
 import { identifier, qualified } from './sql';
-import { compareMappedTableData, compareTableData, tableDataKey, type TableDataSnapshot } from './tableDataDifferences';
+import { compareMappedTableData, compareTableData, matchedTablePositions, type TableDataRead, type TableDataSnapshot } from './tableDataDifferences';
 import { applyMysqlDataSyncGroups, mysqlMappedSyncSupported, mysqlSyncSupported, readMysqlCompareRows, readMysqlSyncTarget,
   type MysqlSyncContext, type MysqlSyncEvidence, type MysqlSyncGroup, type MysqlSyncRow, type MysqlSyncTarget } from './mysqlDataSync';
 
@@ -21,10 +21,7 @@ type Context = MysqlSyncContext;
 interface CompareSnapshot extends TableDataSnapshot {
   originals?: { columns: TableDataSnapshot['columns']; rows: TableDataSnapshot['rows'] };
 }
-interface ReadSnapshot {
-  filtered: CompareSnapshot;
-  complete?: CompareSnapshot;
-}
+type ReadSnapshot = TableDataRead<CompareSnapshot>;
 type Scope = { owner: string; connectionRevision: number };
 interface SyncRecord extends Scope {
   id: string; expires: number; source: Endpoint; target: Endpoint; evidence: MysqlSyncEvidence;
@@ -118,23 +115,14 @@ async function readTable(context: Context, target: Endpoint, filter: Input['filt
 /** 任一侧命中的键取并集。比较与写入证据仍来自各侧同一个原生读快照。 */
 function matchedSnapshots(source: ReadSnapshot, target: ReadSnapshot, mapping: Input['mapping']): [CompareSnapshot, CompareSnapshot] | undefined {
   if (!source.complete || !target.complete) return;
-  const sourceKeys = source.filtered.keys, targetKeys = mapping ? target.filtered.keys : sourceKeys;
-  const key = (snapshot: CompareSnapshot, keys: string[]) => {
-    const indexes = keys.map(name => snapshot.columns.findIndex(column => column.name === name));
-    if (indexes.some(index => index < 0)) return;
-    const types = indexes.map(index => snapshot.columns[index].type);
-    return (row: CellValue[]) => tableDataKey(indexes.map(index => row[index]), types);
-  };
-  const sourceKey = key(source.filtered, sourceKeys), targetKey = key(target.filtered, targetKeys);
-  if (!sourceKey || !targetKey) return;
-  const scope = new Set([...source.filtered.rows.map(sourceKey), ...target.filtered.rows.map(targetKey)]);
-  const narrow = (snapshot: CompareSnapshot, identify: (row: CellValue[]) => string): CompareSnapshot => {
-    const positions = snapshot.rows.flatMap((row, index) => scope.has(identify(row)) ? [index] : []);
+  const matched = matchedTablePositions(source, target, !!mapping);
+  if (!matched) return;
+  const narrow = (snapshot: CompareSnapshot, positions: number[]): CompareSnapshot => {
     const { originals } = snapshot;
     return { ...snapshot, rows: positions.map(index => snapshot.rows[index]),
       ...(originals ? { originals: { ...originals, rows: positions.map(index => originals.rows[index]) } } : {}) };
   };
-  return [narrow(source.complete, sourceKey), narrow(target.complete, targetKey)];
+  return [narrow(source.complete, matched.source), narrow(target.complete, matched.target)];
 }
 
 /** 每个配置使用独占读连接。同一配置的两库可共享一个 InnoDB 读视图。 */

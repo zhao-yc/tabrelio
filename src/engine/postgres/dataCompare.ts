@@ -5,7 +5,7 @@ import { postgresIdentifier } from '../../shared/postgresSql';
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import type { PostgresConnection } from './connection';
 import { readRelation } from './tableWorkspace';
-import { compareMappedTableData, compareTableData, type TableDataSnapshot } from '../tableDataDifferences';
+import { compareMappedTableData, compareTableData, matchedTablePositions, type TableDataRead, type TableDataSnapshot } from '../tableDataDifferences';
 
 export interface PostgresCompareVersion { tid: string; version: string; tableOid: string; }
 export interface PostgresSyncRow { before?: CellValue[]; after?: CellValue[]; version?: PostgresCompareVersion; }
@@ -45,8 +45,9 @@ export async function inPostgresCompareSnapshot<T>(connection: PostgresConnectio
   return result;
 }
 
-/** 列名和表名取自真实目录。只交付完整范围，任何截断都使本轮比较失败。 */
-export async function readPostgresCompareTable(connection: PostgresConnection, endpoint: PostgresDataCompareEndpoint, filter: PostgresDataCompareInput['filter'], check: () => void, capture = false, mapping?: DataCompareMapping, side: CompareSide = 'source'): Promise<Snapshot> {
+/** 列名和表名取自真实目录。同侧的筛选结果、完整行及行版本均来自同一个只读事务。 */
+export async function readPostgresCompareTable(connection: PostgresConnection, endpoint: PostgresDataCompareEndpoint, filter: PostgresDataCompareInput['filter'], check: () => void,
+  { capture, mapping, side }: { capture: boolean; mapping?: DataCompareMapping; side: CompareSide }): Promise<TableDataRead<Snapshot>> {
   check();
   const relation = await readRelation(connection, endpoint.table);
   check();
@@ -70,48 +71,59 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
     if (!fullColumns.some(column => column.name === name)) throw Error('两侧表均须存在筛选列');
     return postgresIdentifier(name);
   }, value => '$' + args.push(value));
-  let withVersion = capture && !filter?.text && (mapping
+  const withVersion = capture && side === 'target' && (mapping
     ? Object.values(relation.syncCapabilities).some(Boolean) && mapping.every(({ target, key }) => {
       const column = relation.columns.find(column => column.name === target);
       return column && relation.syncColumns.includes(target) && (!column.generated || (key && column.identityAlways));
     })
     : relation.syncCompatible);
-  const read = (versions: boolean) => connection.query(
-    'SELECT ' + columns.map(column => postgresIdentifier(column.name)).join(', ') +
-    (versions ? ', pg_catalog.json_build_array(ctid::text, xmin::text, tableoid::oid::text)::text' : '') +
-    ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (condition ? ' WHERE ' + condition : '') + ' LIMIT $1',
-    args, { rows: limits.rows, bytes: limits.bytes });
-  let result = await read(withVersion);
-  check();
-  // 行版本也占字节。证据超过预算时保留原映射比较的只读结果。
-  if (withVersion && mapping && result.truncated) {
-    withVersion = false;
-    result = await read(false);
+  const read = async (includeVersion: boolean, filtered = false): Promise<Snapshot | undefined> => {
+    const result = await connection.query(
+      'SELECT ' + columns.map(column => postgresIdentifier(column.name)).join(', ') +
+      (includeVersion ? ', pg_catalog.json_build_array(ctid::text, xmin::text, tableoid::oid::text)::text' : '') +
+      ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (filtered ? ' WHERE ' + condition : '') + ' LIMIT $1',
+      filtered ? args : [limits.rows + 1], { rows: limits.rows, bytes: limits.bytes });
     check();
-  }
-  if (result.truncated || result.rows.length > limits.rows) throw Error('PostgreSQL 比较超过每侧 10,000 行或 8 MiB，请缩小筛选范围');
-  if (result.columns.length !== columns.length + Number(withVersion) || result.columns.slice(0, columns.length).some((column, index) => column.name !== columns[index].name))
-    throw Error('PostgreSQL 比较读取的字段与目录不一致');
-  const values = result.columns.slice(0, columns.length);
-  const rows = result.rows.map(row => values.map(column => row[column.key]));
-  if (!withVersion) return { keys, columns, rows };
-  const versions = result.rows.map(row => {
-    const [tid, version, tableOid] = JSON.parse(String(row['c' + columns.length]));
-    if (typeof tid !== 'string' || !/^\(\d+,\d+\)$/.test(tid) || typeof version !== 'string' || !/^\d+$/.test(version) || tableOid !== relation.oid)
-      throw Error('PostgreSQL 比较无法确认右侧原行版本');
-    return { tid, version, tableOid };
-  });
-  return { keys, columns, rows, sync: { relation, versions } };
+    if (result.truncated || result.rows.length > limits.rows) return;
+    if (result.columns.length !== columns.length + Number(includeVersion) || result.columns.slice(0, columns.length).some((column, index) => column.name !== columns[index].name))
+      throw Error('PostgreSQL 比较读取的字段与目录不一致');
+    const values = result.columns.slice(0, columns.length);
+    const rows = result.rows.map(row => values.map(column => row[column.key]));
+    if (!includeVersion) return { keys, columns, rows };
+    const versions = result.rows.map(row => {
+      const [tid, version, tableOid] = JSON.parse(String(row['c' + columns.length]));
+      if (typeof tid !== 'string' || !/^\(\d+,\d+\)$/.test(tid) || typeof version !== 'string' || !/^\d+$/.test(version) || tableOid !== relation.oid)
+        throw Error('PostgreSQL 比较无法确认右侧原行版本');
+      return { tid, version, tableOid };
+    });
+    return { keys, columns, rows, sync: { relation, versions } };
+  };
+  let filtered = await read(!condition && withVersion, !!condition);
+  // 行版本也占字节。普通比较的映射证据超过预算时仍可读取只读结果。
+  if (!filtered && !condition && withVersion && mapping) filtered = await read(false);
+  if (!filtered) throw Error('PostgreSQL 比较超过每侧 10,000 行或 8 MiB，请缩小筛选范围');
+  // 仅成功结束但超限的完整查询可降级。SQL 错误会使当前事务失效，须交给上层收尾。
+  const complete = condition && capture ? await read(withVersion) : undefined;
+  return { filtered, complete };
 }
 
-export function comparePostgresSnapshots(left: Snapshot, right: Snapshot, sharedSnapshot: boolean,
-  capture?: (evidence: PostgresSyncEvidence) => void, mapping?: DataCompareMapping): PostgresDataCompareOutput {
+export function comparePostgresSnapshots(source: TableDataRead<Snapshot>, target: TableDataRead<Snapshot>, sharedSnapshot: boolean,
+  capture?: (evidence: PostgresSyncEvidence) => void, mapping?: DataCompareMapping, filtered = false): PostgresDataCompareOutput {
+  const matched = filtered ? matchedTablePositions(source, target, !!mapping) : undefined;
+  const narrow = ({ rows, sync, ...table }: Snapshot, positions: number[]): Snapshot => ({
+    ...table, rows: positions.map(index => rows[index]),
+    ...(sync ? { sync: { relation: sync.relation, versions: positions.map(index => sync.versions[index]) } } : {}),
+  });
+  const [left, right] = matched && source.complete && target.complete
+    ? [narrow(source.complete, matched.source), narrow(target.complete, matched.target)]
+    : [source.filtered, target.filtered];
   const sync = right.sync, rows: PostgresSyncRow[] = [];
   const collect: Parameters<typeof compareTableData>[4] = capture && sync ? (after, before, position) => {
     rows.push({ before, after, version: position === undefined ? undefined : sync.versions[position] });
   } : undefined;
   const result = mapping ? compareMappedTableData(left, right, sharedSnapshot, 'PostgreSQL', mapping, collect)
     : compareTableData(left, right, sharedSnapshot, 'PostgreSQL', collect);
+  if (filtered) result.filterScope = matched ? 'either-side' : 'independent';
   if (sync && rows.length) capture?.({ relation: sync.relation, columns: right.columns.map(column => column.name),
     ...(mapping ? { mappedKeys: right.keys } : {}), rows });
   return result;

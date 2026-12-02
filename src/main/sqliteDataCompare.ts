@@ -29,7 +29,7 @@ function sameValue(left: SqliteValue, right: SqliteValue): boolean {
 }
 
 async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoint, catalogue: Awaited<ReturnType<typeof describe>>,
-  columns: string[], keyColumns: string[], input: SqliteDataCompareInput, control: SqliteTableBrowseControl) {
+  columns: string[], keyColumns: string[], input: SqliteDataCompareInput, control: SqliteTableBrowseControl, scope?: ReadonlySet<string>) {
   const query = buildSqliteTableSelect({ ...target, taskId: input.taskId, filters: input.filters, mode: input.mode, sort: [], offset: 0, limit: 1 },
     catalogue.columns, columns, true, sqliteExactTextProjection);
   const rows = await readSqliteTableRows(driver, query.sql + ' LIMIT ' + (limits.rows + 1), query.parameters, limits.rows + 1, control, actual => {
@@ -41,8 +41,9 @@ async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoi
   for (const values of rows) {
     if (values.length !== columns.length) throw Error('SQLite 比较结果行不完整');
     const key = indexes.map(index => values[index]);
-    if (key.some(value => value === null || value === undefined)) throw Error('匹配范围含 NULL 主键，无法逐行匹配');
     const id = JSON.stringify(key);
+    if (scope && !scope.has(id)) continue;
+    if (key.some(value => value === null || value === undefined)) throw Error('匹配范围含 NULL 主键，无法逐行匹配');
     if (indexed.has(id)) throw Error('匹配范围含重复主键，无法逐行匹配');
     indexed.set(id, { key, values });
   }
@@ -70,15 +71,29 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
 
   const sourceKeys = mapping ? mappedKeyNames(mapping, 'source') : source.key;
   const targetKeys = mapping ? mappedKeyNames(mapping, 'target') : source.key;
-  const a = await data(left, input.source, source, columns, sourceKeys, input, control);
-  const b = await data(right, input.target, target, targetColumns, targetKeys, input, control);
+  let a = await data(left, input.source, source, columns, sourceKeys, input, control);
+  let b = await data(right, input.target, target, targetColumns, targetKeys, input, control);
   const differences: SqliteDataCompareRow[] = [];
   const syncRows: SqliteSyncEvidence['rows'] = [];
   const identity = right.identity;
   const writable = target.columns.filter(column => !column.generated).map(column => column.name);
   const writableNames = new Set(writable);
-  const sync = !!capture && identity && !input.filters.some(filter => filter.enabled !== false) &&
-    targetColumns.every(name => writableNames.has(name));
+  const writableTarget = !!capture && identity && targetColumns.every(name => writableNames.has(name));
+  const filtered = input.filters.some(filter => filter.enabled !== false);
+  const unfiltered = filtered ? { ...input, filters: [] } : input;
+  let matched: ReadonlySet<string> | undefined;
+  if (filtered && writableTarget) {
+    const scope = new Set([...a.keys(), ...b.keys()]);
+    try {
+      // 条件外同键行仍存在于原事务。两侧完整核对后才替换结果，以免把未命中误当作缺行。
+      const sourceRows = await data(left, input.source, source, columns, sourceKeys, unfiltered, control, scope);
+      const targetRows = await data(right, input.target, target, targetColumns, targetKeys, unfiltered, control, scope);
+      a = sourceRows;
+      b = targetRows;
+      matched = scope;
+    } catch { check(); }
+  }
+  const sync = writableTarget && (!filtered || !!matched);
 
   const counts = { 'source-only': 0, 'target-only': 0, different: 0 };
   let equal = 0, bytes = 0;
@@ -103,7 +118,7 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
     const originalColumns = [...targetColumns, ...writable.filter(name => !targetColumns.includes(name))];
     let originals: typeof b | undefined = b;
     if (originalColumns.length !== targetColumns.length && syncRows.some(row => row.before)) {
-      try { originals = await data(right, input.target, target, originalColumns, targetKeys, input, control); }
+      try { originals = await data(right, input.target, target, originalColumns, targetKeys, unfiltered, control, matched); }
       catch { check(); originals = undefined; }
     }
     const version = await readSqliteTableRows(right, 'PRAGMA main.schema_version', [], 1, control);
@@ -114,5 +129,6 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
         columns: targetColumns, originalColumns, keyColumns: targetKeys, rows: syncRows });
     }
   }
-  return { snapshot: oneFile ? 'one-file' : 'two-files', columns, keyColumns: sourceKeys, sourceRows: a.size, targetRows: b.size, equal, counts, differences: input.summaryOnly ? [] : differences };
+  return { snapshot: oneFile ? 'one-file' : 'two-files', columns, keyColumns: sourceKeys, sourceRows: a.size, targetRows: b.size, equal, counts,
+    ...(filtered ? { filterScope: matched ? 'either-side' : 'independent' } : {}), differences: input.summaryOnly ? [] : differences };
 }

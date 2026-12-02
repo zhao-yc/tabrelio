@@ -40,8 +40,10 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
       ALTER TABLE "对照"."行级权限" FORCE ROW LEVEL SECURITY;
       CREATE TABLE "对照"."超限" (LIKE "对照"."明细" INCLUDING ALL);
       CREATE TABLE "对照"."不兼容" (id bigint PRIMARY KEY, amount text, raw bytea, note text, moment timestamptz);
-      CREATE TABLE "对照"."映射左"(code bigint, raw bytea, ignored text);
-      INSERT INTO "对照"."映射左" VALUES (9223372036854775807,decode('00ff80','hex'),'忽略');
+      CREATE TABLE "对照"."映射左"(code bigint, raw bytea, ignored text, scope text);
+      INSERT INTO "对照"."映射左" VALUES (9223372036854775807,decode('00ff80','hex'),'忽略','命中');
+      CREATE TABLE "对照"."筛选左"(id integer PRIMARY KEY, note text);
+      INSERT INTO "对照"."筛选左" VALUES (1,'命中左'),(2,'未中左'),(3,'命中仅左'),(5,'外侧左');
       CREATE VIEW "对照"."视图" AS SELECT * FROM "对照"."明细";
       INSERT INTO "对照"."明细" SELECT i, i, NULL, '左', '2026-04-08T10:11:12.123456+08' FROM generate_series(1,26) i;
       INSERT INTO "对照"."明细" VALUES (101,0,NULL,'仅左',NULL),
@@ -53,7 +55,9 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
       INSERT INTO "对照"."明细" (id,amount,raw,note,moment) SELECT i, i, NULL, '右', '2026-04-08T02:11:12.123456Z' FROM generate_series(1,26) i;
       INSERT INTO "对照"."明细" (id,amount,raw,note,moment) VALUES (102,0,NULL,'仅右',NULL),
         (9223372036854775807,9007199254740993.000000000000000002,decode('00ff81','hex'),'',NULL);
-      CREATE TABLE "对照"."映射右"(identifier bigint, payload bytea, local_note text DEFAULT '右侧保留');
+      CREATE TABLE "对照"."筛选右"(id integer PRIMARY KEY, note text);
+      INSERT INTO "对照"."筛选右" VALUES (0,'外侧仅右'),(1,'未中右'),(2,'命中右'),(4,'命中仅右'),(5,'外侧右');
+      CREATE TABLE "对照"."映射右"(identifier bigint, payload bytea, local_note text DEFAULT '右侧保留', scope text DEFAULT '范围外');
       INSERT INTO "对照"."映射右"(identifier,payload) VALUES (9223372036854775807,decode('00ff81','hex'));`);
     await right.query("ALTER DATABASE " + targetDatabase + " SET timezone = 'Pacific/Auckland'");
 
@@ -124,8 +128,11 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await mappedOverview.getByRole('button', { name: batch.return, exact: true }).click();
     const mappedKey = '9223372036854775807';
     const readMapped = async () => (await right.query(`SELECT identifier::text AS id, encode(payload,'hex') AS raw, local_note FROM "对照"."映射右"`)).rows;
+    await modal.getByLabel(text.filterColumn, { exact: true }).fill('scope');
+    await modal.getByLabel(text.filterValue, { exact: true }).fill('命中');
     const prepareMapped = async () => {
       await run.click();
+      await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
       await expect(modal.getByRole('status')).toContainText('字段值不同 1');
       await modal.getByRole('checkbox', { name: sync.select + ' "' + mappedKey + '"', exact: true }).check();
       await modal.getByRole('button', { name: sync.preview, exact: true }).click();
@@ -143,6 +150,7 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await mappedApply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
     expect(await readMapped()).toEqual([{ id: mappedKey, raw: '00ff80', local_note: '并发修改' }]);
+    await modal.getByLabel(text.filterValue, { exact: true }).clear();
     await choose(text.source, database, '明细');
     await choose(text.target, targetDatabase, '明细');
     await run.click();
@@ -206,10 +214,39 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await modal.getByLabel(text.filterValue, { exact: true }).fill('9223372036854775807');
     await run.click();
     await expect(summary).toContainText('左侧行数 1 · 右侧行数 1 · 相同 0 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
-    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toHaveCount(0);
-    await modal.getByLabel(text.filterValue, { exact: true }).clear();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
+    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toBeDisabled();
+
+    await choose(text.source, database, '筛选左');
+    await choose(text.target, targetDatabase, '筛选右');
+    await modal.getByLabel(text.filterColumn, { exact: true }).fill('note');
+    await modal.getByLabel(text.filterValue, { exact: true }).fill('命中');
+    await run.click();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
+    await expect(summary).toContainText('左侧行数 3 · 右侧行数 3 · 相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 2');
+    const scopedChoices = modal.getByRole('checkbox', { name: new RegExp('^' + sync.select) });
+    await expect(scopedChoices).toHaveCount(4);
+    for (const checkbox of await scopedChoices.all()) await checkbox.check();
+    await modal.getByRole('button', { name: sync.preview, exact: true }).click();
+    await expect(modal.getByRole('group', { name: sync.preview, exact: true })).toContainText('插入 1 · 更新 2 · 删除 1');
+    await left.query('UPDATE "对照"."筛选左" SET note=$1 WHERE id=1', ['预览后修改']);
+    await modal.getByLabel(sync.confirm, { exact: true }).fill(targetDatabase + '."对照"."筛选右"');
+    await mappedApply.click();
+    await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
+    expect((await right.query('SELECT * FROM "对照"."筛选右" ORDER BY id')).rows).toEqual([
+      { id: 0, note: '外侧仅右' }, { id: 1, note: '命中左' }, { id: 2, note: '未中左' }, { id: 3, note: '命中仅左' }, { id: 5, note: '外侧右' },
+    ]);
+
+    await choose(text.source, database, '明细');
     await side(text.target, text.connection).selectOption({ label: profileName });
     await choose(text.target, database, '超限');
+    await modal.getByLabel(text.filterColumn, { exact: true }).fill('id');
+    await modal.getByLabel(text.filterValue, { exact: true }).fill('10001');
+    await run.click();
+    await expect(modal.getByText(text.independentScope, { exact: true })).toBeVisible();
+    await expect(summary).toContainText('仅右侧 1');
+    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toHaveCount(0);
+    await modal.getByLabel(text.filterValue, { exact: true }).clear();
     await run.click();
     await expect(modal.getByRole('alert')).toContainText('比较超过每侧');
     await expect(summary).toHaveCount(0);

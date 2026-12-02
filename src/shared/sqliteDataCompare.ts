@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
+import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import { sqliteTablePageSchema } from './sqliteTableBrowse';
 import type { SqliteValue } from '../engine/sqlite/protocol';
 
@@ -24,6 +25,7 @@ export interface SqliteDataCompareRow {
 export interface SqliteDataCompareOutput {
   snapshot: 'one-file' | 'two-files';
   syncSnapshotId?: string;
+  filterScope?: DataCompareFilterScope;
   keyColumns: string[];
   columns: string[];
   sourceRows: number;
@@ -37,6 +39,7 @@ export const sqliteDataCompareZh = {
   title: '比较 SQLite 表数据',
   source: '左侧来源', target: '右侧目标', connection: '连接', table: '表',
   filter: '两侧应用同一个精确筛选', filterColumn: '筛选列名', filterValue: '筛选值', filterType: '存储类型',
+  ...dataCompareFilterScopeZh,
   types: { text: '文本', integer: '整数', real: '实数', blob: '十六进制字节' },
   run: '比较数据', running: '正在读取两个表的快照', cancel: '取消比较', close: '关闭',
   cancelled: 'SQLite 数据比较已取消', timeout: 'SQLite 数据比较超时，请缩小筛选范围',
@@ -65,6 +68,6 @@ export const sqliteDataSyncZh = {
   confirm: '输入准确的右侧目标', working: '正在同步到右侧',
   insert: '插入', update: '更新', delete: '删除',
   scope: '只修改所选右侧行。左侧使用本次比较时的快照值，右侧原值变化会使整批回滚。右侧有触发器或被外键引用时会在写入前拦截。',
-  unavailable: '筛选比较、只读连接及含生成列的右侧表可查看差异。同步请使用支持写入的完整比较。',
+  unavailable: '同步需要能核对匹配范围及原值的比较结果，并且右侧表必须支持写入所选字段。',
   stale: 'SQLite 差异或同步预览已失效，请重新比较',
 } as const;

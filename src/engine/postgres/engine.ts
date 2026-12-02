@@ -629,19 +629,14 @@ export class PostgresEngine {
     timer.unref();
     const done = Promise.resolve().then(() => run(async ({ source, target, filter, mapping }, capture) => {
       const shared = left.id === right.id && source.database === target.database;
+      const readSource = (managed: PostgresConnection) => readPostgresCompareTable(managed, source, filter, check, { capture, mapping, side: 'source' });
+      const readTarget = (managed: PostgresConnection) => readPostgresCompareTable(managed, target, filter, check, { capture, mapping, side: 'target' });
       const [a, b] = shared
-        ? await open(left, source.database, async managed => {
-          const a = await readPostgresCompareTable(managed, source, filter, check, false, mapping);
-          const b = await readPostgresCompareTable(managed, target, filter, check, capture, mapping, 'target');
-          return [a, b] as const;
-        })
-        : [
-          await open(left, source.database, managed => readPostgresCompareTable(managed, source, filter, check, false, mapping)),
-          await open(right, target.database, managed => readPostgresCompareTable(managed, target, filter, check, capture, mapping, 'target')),
-        ];
+        ? await open(left, source.database, async managed => [await readSource(managed), await readTarget(managed)] as const)
+        : [await open(left, source.database, readSource), await open(right, target.database, readTarget)];
       check();
       let evidence: PostgresSyncEvidence | undefined;
-      const report = comparePostgresSnapshots(a, b, shared, capture ? value => { evidence = value; } : undefined, mapping);
+      const report = comparePostgresSnapshots(a, b, shared, capture ? value => { evidence = value; } : undefined, mapping, !!filter?.text);
       return { report, evidence };
     }));
     task.done = done;
@@ -665,7 +660,7 @@ export class PostgresEngine {
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== source.connectionId || right.id !== target.connectionId)
       throw Error('比较需要两条准确的已保存 PostgreSQL 连接配置');
-    const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !filter?.text && !summaryOnly;
+    const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !summaryOnly;
     return this.withCompareTask(taskId, left, right, async compare => {
       const { report, evidence } = await compare({ source, target, filter, mapping }, capture);
       // 批次只交付计数，不保留逐行值和同步能力。

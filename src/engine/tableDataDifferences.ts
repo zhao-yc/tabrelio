@@ -8,6 +8,11 @@ export interface TableDataSnapshot {
   rows: CellValue[][];
 }
 
+export interface TableDataRead<T extends TableDataSnapshot> {
+  filtered: T;
+  complete?: T;
+}
+
 const valueEqual = (a: CellValue, b: CellValue) => a === b || (
   a !== null && b !== null && typeof a === 'object' && typeof b === 'object' && a.base64 === b.base64
 );
@@ -23,6 +28,25 @@ function keyValue(value: CellValue, type: string): CellValue {
 /** 写入事务内的键复核与比较必须使用同一种规范化表示。 */
 export function tableDataKey(values: CellValue[], types: string[]): string {
   return JSON.stringify(values.map((value, index) => keyValue(value, types[index])));
+}
+
+/** 任一侧命中的键纳入比较。保留原快照行号，让写入凭据与每条匹配记录一一对应。 */
+export function matchedTablePositions(source: TableDataRead<TableDataSnapshot>, target: TableDataRead<TableDataSnapshot>, mapped: boolean) {
+  if (!source.complete || !target.complete) return;
+  const sourceKeys = source.filtered.keys;
+  const identify = (snapshot: TableDataSnapshot, keys: string[]) => {
+    const indexes = keys.map(name => snapshot.columns.findIndex(column => column.name === name));
+    if (indexes.some(index => index < 0)) return;
+    const types = indexes.map(index => snapshot.columns[index].type);
+    return (row: CellValue[]) => tableDataKey(indexes.map(index => row[index]), types);
+  };
+  const sourceKey = identify(source.filtered, sourceKeys);
+  const targetKey = identify(target.filtered, mapped ? target.filtered.keys : sourceKeys);
+  if (!sourceKey || !targetKey) return;
+  const scope = new Set([...source.filtered.rows.map(sourceKey), ...target.filtered.rows.map(targetKey)]);
+  const positions = (snapshot: TableDataSnapshot, key: (row: CellValue[]) => string) =>
+    snapshot.rows.flatMap((row, index) => scope.has(key(row)) ? [index] : []);
+  return { source: positions(source.complete, sourceKey), target: positions(target.complete, targetKey) };
 }
 
 /** 按确定的完整键比较，同一方言的驱动类型和值保持到字段详情。 */

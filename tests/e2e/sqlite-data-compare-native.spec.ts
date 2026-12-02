@@ -29,6 +29,8 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
   }
   seed(left, create + insert('来源') + "INSERT INTO ledger VALUES(9223372036854775807,X'00FF80',NULL),(101,NULL,'仅左'); CREATE TABLE mirror(id INTEGER PRIMARY KEY, value, note TEXT); INSERT INTO mirror SELECT * FROM ledger; CREATE TABLE without_key(id); CREATE TABLE mapped_source(code, raw, ignored); INSERT INTO mapped_source VALUES(9223372036854775807,X'00FF80','仅左字段');");
   seed(right, create + insert('目标') + "INSERT INTO ledger VALUES(9223372036854775807,X'00FF81',NULL),(102,NULL,'仅右'); CREATE TABLE without_key(id); CREATE TABLE renamed(id INTEGER PRIMARY KEY, value, note TEXT); CREATE TABLE mapped_target(identifier, payload, local_note TEXT DEFAULT '保留'); INSERT INTO mapped_target(identifier,payload) VALUES(9223372036854775807,X'00FF81');");
+  seed(left, "ALTER TABLE mapped_source ADD COLUMN scope TEXT; UPDATE mapped_source SET scope='命中';");
+  seed(right, "ALTER TABLE mapped_target ADD COLUMN scope TEXT; UPDATE mapped_target SET scope='未命中'; CREATE TABLE overflow(id INTEGER PRIMARY KEY,value,note TEXT); WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id<10001) INSERT INTO overflow(id) SELECT id FROM seq;");
   try {
     // 仅代填系统文件选择，两条保存连接及比较操作经过真实 IPC 和 SQLite utility。
     await application.evaluate(({ dialog }, files) => {
@@ -260,7 +262,8 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
       try { expect(db.prepare('SELECT hex(value) AS value FROM ledger WHERE id=9223372036854775807').get()?.value).toBe(expected); }
       finally { db.close(); }
     }
-    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toHaveCount(0);
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
+    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toBeDisabled();
     await modal.getByLabel(text.filterColumn, { exact: true }).clear();
     await run.click();
     await expect(modal.getByRole('status')).toContainText('字段值不同 27');
@@ -294,8 +297,20 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await run.click();
     await expect(modal.getByRole('status')).toContainText('相同 2 · 仅左侧 0 · 仅右侧 0 · 字段值不同 26');
 
+    await choose(text.target, '比较右库', 'overflow');
+    await modal.getByLabel(text.filterColumn, { exact: true }).fill('id');
+    await modal.getByLabel(text.filterType, { exact: true }).selectOption('integer');
+    await modal.getByLabel(text.filterValue, { exact: true }).fill('10001');
+    await run.click();
+    await expect(modal.getByText(text.independentScope, { exact: true })).toBeVisible();
+    await expect(modal.getByRole('status')).toContainText('仅右侧 1');
+    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toHaveCount(0);
+
     await choose(text.source, '比较左库', 'mapped_source');
     await choose(text.target, '比较右库', 'mapped_target');
+    await modal.getByLabel(text.filterColumn, { exact: true }).fill('scope');
+    await modal.getByLabel(text.filterType, { exact: true }).selectOption('text');
+    await modal.getByLabel(text.filterValue, { exact: true }).fill('命中');
     if (!await modal.getByLabel(mapping.source, { exact: true }).isVisible()) await modal.getByText(mapping.title, { exact: true }).click();
     await mapField('code', 'identifier', true);
     await mapField('raw', 'payload', false);
@@ -306,6 +321,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     };
     const prepareMapped = async () => {
       await run.click();
+      await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
       await expect(modal.getByRole('status')).toContainText('字段值不同 1');
       await modal.getByRole('checkbox', { name: sync.select + ' INTEGER 9223372036854775807', exact: true }).check();
       await modal.getByRole('button', { name: sync.preview, exact: true }).click();

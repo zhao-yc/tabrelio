@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
+import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import type { CellValue } from './contracts';
 import { postgresQuickTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
 
@@ -25,7 +26,7 @@ export interface PostgresDataCompareRow {
 export interface PostgresDataCompareOutput {
   sharedSnapshot: boolean;
   syncSnapshotId?: string;
-  filterScope?: 'either-side' | 'independent';
+  filterScope?: DataCompareFilterScope;
   columns: { name: string; type: string }[];
   keyColumns: string[];
   sourceRows: number;
@@ -40,6 +41,7 @@ export const postgresDataCompareZh = {
   intro: '按同名主键比较普通表或分区表的同名字段。每侧最多 10,000 行及 8 MiB，可用同一文本筛选缩小范围。',
   shared: '两张表使用同一个数据库快照。', split: '两侧独立读取，快照可能处于不同时间点。',
   filter: '两侧应用同一文本包含筛选', filterColumn: '筛选列名', filterValue: '包含文本',
+  ...dataCompareFilterScopeZh,
   run: '比较数据', running: '正在读取 PostgreSQL 表快照', cancel: '取消比较', close: '关闭',
   cancelled: 'PostgreSQL 数据比较已取消', timeout: 'PostgreSQL 数据比较超时，请缩小筛选范围',
   key: '匹配主键', equal: '相同', sourceRows: '左侧行数', targetRows: '右侧行数', all: '全部差异', kind: '差异类型',

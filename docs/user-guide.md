@@ -38,13 +38,13 @@ MySQL 和 MariaDB 的单表和多表同步都支持异名字段与联合业务�
 
 从「工具」选择「比较 MySQL／MariaDB 表数据」，可按主键核对同连接或跨连接的 InnoDB 表，查看分类型的差异及逐列原值。[MySQL／MariaDB 表数据比较](development/mysql-data-compare-20261107.md)
 
-对支持写入的 PostgreSQL 普通表做完整比较后，可以跨页勾选差异，预览并确认同步到右侧。[PostgreSQL 差异同步](development/postgres-data-sync-20261107.md)
+对支持写入的 PostgreSQL 普通表，可以跨页勾选差异，预览并确认同步到右侧。有文本筛选时，应用核对两侧任一方命中的匹配键。[PostgreSQL 差异同步](development/postgres-data-sync-20261107.md)
 
 从「工具」选择「比较 PostgreSQL 表数据」，可对两张普通表或分区表按主键比较，查看精确值及分页差异。[PostgreSQL 表数据比较](development/postgres-data-compare-20261107.md)
 
 从「工具」选择「比较 SQLite 表数据」，可按主键核对同库或跨文件普通表，按差异类型翻页并查看左右字段原值。[SQLite 数据比较](development/sqlite-data-compare-20261106.md)
 
-在可写右侧表的完整比较中，勾选差异并预览同步，输入准确的目标名确认后提交。[SQLite 差异同步](development/sqlite-data-sync-20261107.md)
+在可写右侧表的比较中，勾选差异并预览同步，输入准确的目标名确认后提交。有筛选条件时，两侧匹配范围核对完整后才提供同步。[SQLite 差异同步](development/sqlite-data-sync-20261107.md)
 
 从「工具 → 打开数据库备份归档」选择 MySQL 或 MariaDB 的 tabrelio 归档，可以查看清单与摘要，并将原始 SQL 导出到新文件。点击「检查 SQL 对象」，可离线核对脚本定义与清单，查看显式目标库和 `DEFINER`。选择已保存的连接，点击「检查目标」。服务器系列和版本匹配、事件调度器关闭、同名库为空或确认不存在时，可以勾选信任确认并点击「直接恢复归档」。失败或取消后，根据回执核对实际保留的更改。[归档直接恢复](development/mysql-zip-direct-restore-20261107.md) · [SQL 对象检查](development/backup-archive-sql-inventory-20261107.md)
 
