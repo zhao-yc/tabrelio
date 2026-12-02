@@ -117,7 +117,7 @@ function harness() {
     tasks, files, broker, store, window: { webContents, isDestroyed: () => false }, rendererURL: 'RAM:预检', columnsMain,
     applicationMenu: applicationMenuRamPort().menu, shuttingDown: false, shutdownComplete: false, rendererHasSettings: false, hasPendingEdits: false,
     structureTokens: new Map(), sessions: new Map(), preparingTasks: new Map(), completionTasks: new Set(), pendingQueryHistory: new Map(),
-    postgresImportChecks: new Map(), sqlFileInspections: new Map(),
+    postgresImportChecks: new Map(), postgresPairOwners: new Map(), sqlFileInspections: new Map(),
     postgresImportPreparing: new WeakSet(), postgresImportFiles: new WeakMap(), postgresTableOwners: new WeakMap([[document, {}]]),
     preflightPostgresCopySource: vi.fn(),
     exportProgress: new Map(), structureProgress: new Map(), lastPersist: new Map(), resultInsertProgress: new Map(), filteredUpdateProgress: new Map(), filteredDeleteProgress: new Map(),

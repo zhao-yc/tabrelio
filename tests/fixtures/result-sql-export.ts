@@ -19,7 +19,7 @@ export function resultSqlMain(filePath: string, request: (command: string, input
   const files = new Map<string, SelectedFile>(), previews = new ResultSqlPreviews(files), owner = {}, tasks = new Map<string, TaskRecord>();
   const state = { current: true }, commands: { command: string; input: any }[] = [];
   const invocation = { owner: { document: owner } };
-  const context = createContext({ filteredDeletes: emptyTableFilteredDeleteOwners(), filteredUpdates: emptyTableFilteredUpdateOwners(), Date, Map, Error, randomUUID, shuttingDown: false, files, resultSqlPreviews: previews, resolveFileToken,
+  const context = createContext({ postgresPairOwners: new Map(), filteredDeletes: emptyTableFilteredDeleteOwners(), filteredUpdates: emptyTableFilteredUpdateOwners(), Date, Map, Error, randomUUID, shuttingDown: false, files, resultSqlPreviews: previews, resolveFileToken,
     SavedQuerySearchCancelled: class extends Error {},
     columnsMain: { assertCapturedOwner(value: unknown) { if (value !== invocation || !state.current) throw Error('合成主文档已失效'); } },
     async chooseFile(input: any) { const token = randomUUID(); files.set(token, { path: filePath, purpose: input.purpose, format: input.format }); return { token, name: '结果.sql' }; },
