@@ -62,7 +62,7 @@ import { sqliteImportSourceInspectSchema, sqliteImportSourceReleaseSchema, sqlit
 import { SqliteImportSources, inspectSqliteImportSource, type SqliteImportSourceRequest } from './sqliteImportSource';
 import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesMessages, sqliteIndexesSelections, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
 import { SqliteIndexes, inspectSqliteIndexes, verifySqliteIndexes, applySqliteIndexes, sqliteIndexesNotSent, type SqliteIndexesInspectRequest, type SqliteIndexesPreviewRequest, type SqliteIndexesApplyRequest } from './sqliteIndexes';
-import { sqliteColumnsInspectSchema, sqliteColumnsPreviewSchema, sqliteColumnsApplySchema, sqliteColumnsReleaseSchema, sqliteColumnsMessages, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../shared/sqliteColumns';
+import { sqliteColumnsInspectSchema, sqliteColumnsPreviewSchema, sqliteColumnsSelections, sqliteColumnsApplySchema, sqliteColumnsReleaseSchema, sqliteColumnsMessages, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../shared/sqliteColumns';
 import { sqliteTableRebuildInspectSchema, sqliteTableRebuildPreviewSchema, sqliteTableRebuildApplySchema, sqliteTableRebuildReleaseSchema, sqliteTableRebuildMessages, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
 import { SqliteTableRebuild, inspectSqliteTableRebuild, verifySqliteTableRebuild, applySqliteTableRebuild, sqliteTableRebuildNotSent, type SqliteTableRebuildInspectRequest, type SqliteTableRebuildPreviewRequest, type SqliteTableRebuildApplyRequest } from './sqliteTableRebuild';
 import { SqliteColumns, inspectSqliteColumns, verifySqliteColumns, applySqliteColumns, sqliteColumnsNotSent, type SqliteColumnsInspectRequest, type SqliteColumnsPreviewRequest, type SqliteColumnsApplyRequest } from './sqliteColumns';
@@ -1209,9 +1209,20 @@ export class SqliteRuntime {
   }
   /** 预览保留准确RO引用直到Promise结束；自然TTL与显式撤权互不混淆。 */
   private columnsPreview(source: unknown): Promise<SqliteColumnsPreviewOutput> {
-    const raw = source as SqliteColumnsPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite字段预览缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteColumnsPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent(); const catalogue = this.columns.catalogue(input.catalogueId);
-    const profile = this.profile(this.options.resolveProfile(catalogue.target.connectionId)); if (!sameTarget(profile, catalogue.profile)) throw Error(sqliteColumnsMessages.stale); const connection = this.connection(profile.id); this.assertTarget(connection, profile); const pin = this.columns.pin(catalogue), checkOwner = () => { assertCurrent(); pin.check(); };
-    try { return this.startColumns({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => { await this.openColumnsDriver(task, profile, true); await verifySqliteColumns(task.driver!, catalogue, this.columnControl(task)); await this.closeImportDriver(task); this.importCheck(task); return this.columns.preview(catalogue, input.actions); }).finally(pin.release); } catch (reason) { pin.release(); throw reason; }
+    const raw = source as SqliteColumnsPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite字段预览缺少Main原文档能力'); const { assertCurrent, ...publicInput } = raw, input = sqliteColumnsPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent();
+    const changes = sqliteColumnsSelections(input).map(({ catalogueId, actions }) => ({ catalogue: this.columns.catalogue(catalogueId), actions }));
+    const catalogues = changes.map(change => change.catalogue), profile = this.profile(this.options.resolveProfile(catalogues[0].target.connectionId));
+    if (catalogues.some(catalogue => catalogue.target.connectionId !== profile.id || !sameTarget(profile, catalogue.profile))) throw Error(sqliteColumnsMessages.stale);
+    const connection = this.connection(profile.id); this.assertTarget(connection, profile);
+    const pins: ReturnType<SqliteColumns['pin']>[] = [], release = () => { for (const pin of pins) pin.release(); };
+    const checkOwner = () => { assertCurrent(); for (const pin of pins) pin.check(); };
+    try {
+      for (const catalogue of catalogues) pins.push(this.columns.pin(catalogue));
+      return this.startColumns({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
+        await this.openColumnsDriver(task, profile, true); await verifySqliteColumns(task.driver!, catalogues, this.columnControl(task));
+        await this.closeImportDriver(task); this.importCheck(task); return this.columns.preview(changes);
+      }).finally(release);
+    } catch (reason) { release(); throw reason; }
   }
   /** 单次领取预览并注入Main同步回执，原写事务不借用任何用户标签会话。 */
   private columnsApply(source: unknown): Promise<SqliteColumnsOutcome> {

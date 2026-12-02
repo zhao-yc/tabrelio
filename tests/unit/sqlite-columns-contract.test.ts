@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
-import { buildSqliteColumnsPlan, sqliteColumnsActionsSchema, sqliteColumnsApplySchema, sqliteColumnsDefaultSql, sqliteColumnsInspectSchema, sqliteColumnsInspectionSchema, sqliteColumnsLimits, sqliteColumnsPreviewOutputSchema, sqliteColumnsReleaseSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput, type SqliteColumnsTarget } from '../../src/shared/sqliteColumns';
+import { buildSqliteColumnsGroupPlan, buildSqliteColumnsPlan, sqliteColumnsActionsSchema, sqliteColumnsApplySchema, sqliteColumnsDefaultSql, sqliteColumnsInspectSchema, sqliteColumnsInspectionSchema, sqliteColumnsLimits, sqliteColumnsPreviewOutputSchema, sqliteColumnsReleaseSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput, type SqliteColumnsTarget } from '../../src/shared/sqliteColumns';
 import { buildSqliteTableCreate, buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, type SqliteTableCreateDefault, type SqliteTableCreateDesign } from '../../src/shared/sqliteTableCreate';
 import { publicCommands } from '../../src/shared/commands';
 import { validateCommand } from '../../src/shared/validation';
@@ -30,6 +30,24 @@ describe('SQLite普通表原生字段管理合同', () => {
     const value = { previewId: 'p', catalogueId: 'c', target, sql: plan.sql, confirmation: 'main.' + target.table, added: 1, renamed: 1, removed: 1, nullabilityChanged: 2, expiresAt: '2030-01-01T00:00:00Z' };
     expect(sqliteColumnsPreviewOutputSchema.parse(value)).toEqual(value); for (const patch of [{ added: 2 }, { confirmation: 'main.other' }, { requestedStatements: 5 }]) expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...value, ...patch }).success).toBe(false);
     expect(plan.sql.join('\n')).not.toMatch(/writable_schema|CREATE TABLE|DROP TABLE|PRAGMA|ATTACH|INSERT|REPLACE/i);
+  });
+  it('多表计划保留执行顺序和全库确认，拒绝重复目录、跨连接和跨对象重命名', () => {
+    const first: { target: SqliteColumnsTarget; actions: SqliteColumnsAction[] } = { target, actions: [{ kind: 'add', column: column() }] };
+    const second: typeof first = {
+      target: { ...target, table: '已有表' }, actions: [{ kind: 'nullable', name: 'note', nullable: false }],
+    };
+    const plan = buildSqliteColumnsGroupPlan([first, second]);
+    expect(plan).toMatchObject({ tables: [first.target.table, second.target.table], added: 1, nullabilityChanged: 1 });
+    expect(plan.sql).toEqual([...buildSqliteColumnsPlan(first.target, first.actions).sql, ...buildSqliteColumnsPlan(second.target, second.actions).sql]);
+    const preview = { previewId: 'p', catalogueId: 'first', target, ...plan, confirmation: 'main', expiresAt: '2030-01-01T00:00:00Z' };
+    expect(sqliteColumnsPreviewOutputSchema.parse(preview)).toEqual(preview);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...preview, tables: [second.target.table, first.target.table] }).success).toBe(false);
+    expect(() => buildSqliteColumnsGroupPlan([first, first])).toThrow('不同表');
+    expect(() => buildSqliteColumnsGroupPlan([first, { ...second, target: { ...second.target, connectionId: 'other' } }])).toThrow('同一目标连接');
+    const input = { catalogueId: 'first', taskId: 'preview', actions: first.actions, additional: [{ catalogueId: 'second', actions: second.actions }] };
+    expect(validateCommand('sqlite.columns.preview', input)).toEqual(input);
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, additional: [{ ...input.additional[0], catalogueId: 'first' }] })).toThrow();
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, additional: [{ catalogueId: 'second', actions: [{ kind: 'rename', name: 'a', newName: 'b' }] }] })).toThrow();
   });
   it.each(['current-date', 'current-time', 'current-timestamp'] as const)('ADD明确拒绝%s及额外value，不把原生限制改成重建或替换默认值', kind => {
     expect(() => buildSqliteColumnsPlan(target, [{ kind: 'add', column: column('clock', { kind }) }])).toThrow(/原生ADD COLUMN/);

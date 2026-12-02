@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { SqliteColumnsMain } from '../../src/main/sqliteColumnsMain';
 import type { ColumnsInvocation } from '../../src/main/columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../../src/shared/contracts';
-import { buildSqliteColumnsPlan, type SqliteColumnsAction, type SqliteColumnsFact, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../../src/shared/sqliteColumns';
+import { buildSqliteColumnsGroupPlan, buildSqliteColumnsPlan, type SqliteColumnsAction, type SqliteColumnsFact, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../../src/shared/sqliteColumns';
 import { sqliteColumnsFactMessage } from '../../src/shared/sqliteColumnsFact';
 import { persistedTaskMessage } from '../../src/main/taskPrivacy';
 import { taskCancelSnapshot } from '../../src/main/taskCancelState';
@@ -59,6 +59,26 @@ it.each(['rotate', 'revise', 'disconnect'] as const)('原来源%s后即使名称
 });
 it('另一文档不能预览/释放原目录；释放双编号必须整组核归属', async () => {
   const f = fixture(), catalogue = await f.inspect(), foreign = f.foreign(); await expect(f.main.request(foreign, 'sqlite.columns.release', { catalogueId: catalogue.catalogueId })).rejects.toThrow(); await expect(f.main.request(foreign, 'sqlite.columns.preview', { catalogueId: catalogue.catalogueId, actions, taskId: 'foreign' })).rejects.toThrow(); expect((await f.preview(catalogue.catalogueId)).target).toEqual(f.target);
+});
+it('释放任一目标的原目录会撤销整个多表预览', async () => {
+  const f = fixture(), first = await f.inspect(), secondTarget = { ...f.target, table: '另一张表' };
+  const original = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (command, input) => {
+    const output = await original(command, input);
+    if (command === 'sqlite.columns.inspect' && input.table === secondTarget.table) return { ...output, target: secondTarget };
+    if (command === 'sqlite.columns.preview' && input.additional) {
+      const plan = buildSqliteColumnsGroupPlan([{ target: f.target, actions }, { target: secondTarget, actions }]);
+      return { ...output, ...plan, confirmation: 'main' };
+    }
+    return output;
+  });
+  const second = await f.main.request(f.owner, 'sqlite.columns.inspect', { ...secondTarget, taskId: 'other-inspect' }) as SqliteColumnsInspectOutput;
+  const preview = await f.main.request(f.owner, 'sqlite.columns.preview', { catalogueId: first.catalogueId, actions,
+    additional: [{ catalogueId: second.catalogueId, actions }], taskId: 'batch-preview' }) as SqliteColumnsPreviewOutput;
+  expect(preview.tables).toEqual([first.target.table, second.target.table]);
+  await f.main.request(f.owner, 'sqlite.columns.release', { catalogueId: second.catalogueId });
+  await expect(f.apply(preview.previewId, 'apply-batch', 'main')).rejects.toThrow();
+  expect(f.request.mock.calls.some(([command]) => command === 'sqlite.columns.apply')).toBe(false);
 });
 it.each([false, true])('错误确认/只读在投递前阻止DDL且单次消费预览（只读=%s）', async readOnly => {
   const f = fixture(readOnly), preview = await f.ready(), result = await f.apply(preview.previewId, 'apply-task', readOnly ? preview.confirmation : 'main.其它表'); expect(result.outcome).toBe('not-sent'); expect(result.fact.commitMayHaveBeenSent).toBe(false); expect(f.request.mock.calls.some(([command]) => command === 'sqlite.columns.apply')).toBe(false); await expect(f.apply(preview.previewId, 'again')).rejects.toThrow();

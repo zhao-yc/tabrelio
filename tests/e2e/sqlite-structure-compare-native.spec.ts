@@ -9,15 +9,15 @@ import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN'
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
 
-test('SQLite 多表核对支持索引原子同步、单表详情和批量补建', async ({}, info) => {
+test('SQLite 多表核对支持字段与索引原子同步、单表详情和批量补建', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '多表结构来源.sqlite'), targetPath = join(realpathSync(dataDir), '多表结构目标.sqlite');
   const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
   try {
-    source.exec(`CREATE TABLE sku(id INTEGER PRIMARY KEY, code TEXT, note TEXT);
+    source.exec(`CREATE TABLE sku(id INTEGER PRIMARY KEY, code TEXT NOT NULL, note TEXT);
       CREATE INDEX by_code ON sku(code DESC); CREATE TRIGGER sku_note AFTER UPDATE OF note ON sku BEGIN SELECT NEW.note; END;
-      CREATE TABLE lookup(id INTEGER PRIMARY KEY, value TEXT);
+      CREATE TABLE lookup(id INTEGER PRIMARY KEY, value TEXT, memo TEXT DEFAULT '批次');
       CREATE INDEX moved_lookup ON lookup(value); CREATE UNIQUE INDEX required_unique ON lookup(value);
       CREATE TABLE parent(id INTEGER PRIMARY KEY);
       CREATE TABLE history(id INTEGER PRIMARY KEY, lookup_id INTEGER REFERENCES lookup(id));
@@ -77,8 +77,8 @@ test('SQLite 多表核对支持索引原子同步、单表详情和批量补建'
     const beforeComparison = inspect();
     const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
     await compare.click();
-    await expect(dialog.getByText(batch.counts(1, 2, 1), { exact: true })).toBeVisible();
-    await expect(dialog.getByText(batch.counts(0, 2, 0), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(2, 2, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(1, 2, 0), { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeComparison);
     await dialog.getByText(profiles.title, { exact: true }).click();
     await dialog.getByLabel(profiles.name, { exact: true }).fill('阶段结构核对');
@@ -92,7 +92,7 @@ test('SQLite 多表核对支持索引原子同步、单表详情和批量补建'
     await expect(dialog.getByText(profiles.occupied('history'), { exact: true })).toBeVisible();
     await expect(select('sku')).not.toBeChecked();
     await expect(select('history')).not.toBeChecked();
-    await expect(dialog.getByText(batch.counts(1, 2, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(2, 2, 1), { exact: true })).toBeVisible();
     const free = new DatabaseSync(targetPath);
     try { free.exec('DROP VIEW History'); } finally { free.close(); }
     await loadProfile.click();
@@ -100,10 +100,10 @@ test('SQLite 多表核对支持索引原子同步、单表详情和批量补建'
     await expect(select('sku')).toBeChecked();
     await expect(select('history')).toBeChecked();
     await expect(pair('lookup')).toHaveText('lookup_ready');
-    await expect(dialog.getByText(batch.counts(1, 2, 1), { exact: true })).toHaveCount(0);
+    await expect(dialog.getByText(batch.counts(2, 2, 1), { exact: true })).toHaveCount(0);
     await select('history').uncheck();
     await compare.click();
-    await expect(dialog.getByText(batch.counts(0, 2, 0), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(1, 2, 0), { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeComparison);
     const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('button', { name: batch.pair(name), exact: true }) });
     for (const [table, names] of [['sku', ['by_code', 'moved_lookup']], ['lookup', ['moved_lookup', 'required_unique']]] as const) {
@@ -133,6 +133,48 @@ test('SQLite 多表核对支持索引原子同步、单表详情和批量补建'
     await expect(dialog.getByText('SQLite索引事务已确认提交。', { exact: true })).toBeVisible();
     expect(inspect().objects.find(item => item.name === 'moved_lookup')?.tbl_name).toBe('lookup_ready');
     expect(inspect().objects.find(item => item.name === 'by_code')?.sql).toContain('DESC');
+    await compare.click();
+    await expect(dialog.getByText(batch.counts(2, 0, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(1, 0, 0), { exact: true })).toBeVisible();
+
+    const rejectedRow = new DatabaseSync(targetPath);
+    try { rejectedRow.exec('UPDATE SKU SET code=NULL WHERE id=5'); } finally { rejectedRow.close(); }
+    const beforeColumns = inspect();
+    for (const [table, column] of [['lookup', 'memo'], ['sku', 'code']] as const) {
+      await row(table).getByText(batch.columnChanges, { exact: true }).click();
+      await row(table).getByRole('checkbox', { name: batch.selectColumn(table, column), exact: true }).check();
+    }
+    const previewColumns = dialog.getByRole('button', { name: batch.previewColumns, exact: true });
+    const applyColumns = dialog.getByRole('button', { name: batch.applyColumns, exact: true });
+    await previewColumns.click();
+    await expect(sql).toContainText('ALTER TABLE main."SKU" ALTER COLUMN "code" SET NOT NULL');
+    const columnPlan = await sql.innerText();
+    expect(columnPlan.indexOf('ALTER TABLE main."lookup_ready" ADD COLUMN "memo"')).toBeGreaterThanOrEqual(0);
+    expect(columnPlan.indexOf('ALTER TABLE main."lookup_ready" ADD COLUMN "memo"')).toBeLessThan(columnPlan.indexOf('ALTER TABLE main."SKU"'));
+    expect(inspect()).toEqual(beforeColumns);
+    await expect(applyColumns).toBeDisabled();
+    await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main');
+    await applyColumns.click();
+    await expect(dialog.getByText('SQLite原生字段约束拒绝本批修改，原整批事务已确认回滚。', { exact: true })).toBeVisible();
+    const lastColumnTask = () => page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns);
+    expect(await lastColumnTask()).toMatchObject({ tables: ['lookup_ready', 'SKU'], phase: 'rolled-back',
+      requestedStatements: 2, completedStatements: 1, commitAcknowledged: false, rollbackAcknowledged: true });
+    expect(inspect()).toEqual(beforeColumns);
+
+    const repairNull = new DatabaseSync(targetPath);
+    try { repairNull.exec("UPDATE SKU SET code='保留' WHERE id=5"); } finally { repairNull.close(); }
+    await previewColumns.click();
+    await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main');
+    await applyColumns.click();
+    await expect(dialog.getByText('SQLite字段事务已确认提交。', { exact: true })).toBeVisible();
+    expect(await lastColumnTask()).toMatchObject({ tables: ['lookup_ready', 'SKU'], phase: 'committed',
+      requestedStatements: 2, completedStatements: 2, commitAcknowledged: true });
+    const storedColumns = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(storedColumns.prepare('SELECT memo FROM lookup_ready ORDER BY id').all()).toEqual([{ memo: '批次' }, { memo: '批次' }]);
+      expect(storedColumns.prepare(`SELECT "notnull" AS flag FROM pragma_table_xinfo('SKU') WHERE name='code'`).get()?.flag).toBe(1);
+    } finally { storedColumns.close(); }
     await compare.click();
     await expect(dialog.getByText(batch.counts(1, 0, 1), { exact: true })).toBeVisible();
     await expect(dialog.getByText(batch.counts(0, 0, 0), { exact: true })).toBeVisible();

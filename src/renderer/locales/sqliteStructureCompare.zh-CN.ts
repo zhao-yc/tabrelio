@@ -49,6 +49,10 @@ export const sqliteStructureBatchZh = {
   previewIndexes: '预览所选表索引同步', applyIndexes: '确认所选表索引同步', indexConfirmation: '输入索引同步确认名称',
   indexChanged: '所选索引或表配对已变化，请重新比较。',
   indexTarget: '在同一个目标事务中执行这些索引变更。',
+  columnChanges: '选择字段差异', selectColumn: (table: string, column: string) => `同步 ${table} 的字段 ${column}`,
+  nullableColumn: '修改可空性', columnDetail: '在单表详情核对',
+  previewColumns: '预览所选表字段同步', applyColumns: '确认所选表字段同步', columnConfirmation: '输入字段同步确认名称',
+  columnChanged: '所选字段或表配对已变化，请重新比较。', columnTarget: '在同一个目标事务中执行这些字段变更。',
 };
 
 export const sqliteStructureBatchProfilesZh = {
