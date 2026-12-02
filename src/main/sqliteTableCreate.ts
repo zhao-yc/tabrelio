@@ -21,7 +21,7 @@ const existingTransferHints: Record<ExistingWrites['mode'], string> = {
   merge: '按所选目标键匹配。保留目标原主键及未映射字段，遇重复键、类型转换或关联写入时整批回滚。',
   'update-existing': '按所选目标键匹配，只更新匹配记录的已映射非主键字段。跳过缺失记录，提交前复核匹配范围、来源值和待覆盖的目标原值。',
   'skip-existing': '按所选目标键匹配，只插入目标缺失的记录。匹配记录保留原值，提交前复核来源值及匹配范围。',
-  replace: '将删除所选目标表的全部原有记录，再写入本次来源记录。保留表结构，未映射字段使用目标默认规则。',
+  replace: '按每张目标表选择的范围删除旧记录，再写入来源记录。条件替换会核对新增记录也满足目标条件。',
 };
 const existingTransferScopeChanged: Partial<Record<ExistingWrites['mode'], string>> = {
   replace: '来源选中记录、目标原记录或两端定义已变化，请重新预览',
@@ -43,7 +43,9 @@ function existingTransferCounts(table: ExistingWrites['tables'][number], mode: E
     case 'merge': return `匹配 ${table.matched} 行，更新 ${table.updated} 行，插入 ${table.inserted} 行`;
     case 'update-existing': return `匹配 ${table.matched} 行，更新 ${table.updated} 行，跳过 ${table.rows - table.updated} 行`;
     case 'skip-existing': return `匹配 ${table.matched} 行，插入 ${table.inserted} 行，跳过 ${table.matched} 行`;
-    case 'replace': return `删除 ${table.deleted} 行，写入 ${table.rows} 行` + (table.rows === 0 ? '（目标表将为空）' : '');
+    case 'replace': return (table.filteredTarget ? '条件内' : '') +
+      `删除 ${table.deleted} 行，写入 ${table.rows} 行` +
+      (table.rows === 0 ? table.filteredTarget ? '（仅删除命中记录）' : '（目标表将为空）' : '');
     case 'append': return `${table.rows} 行`;
   }
 }
@@ -239,6 +241,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
         completedStatements++;
         if (write || copy?.tables.some(table => table.insertAt === index)) changes.set(index, result.statements[0].changes);
         if (checked?.unintended) throw new SqliteExistingTransferMismatch('目标写入引发了关联记录变更');
+        if (checked?.outsideScope) throw new SqliteExistingTransferMismatch('有新增记录不满足目标筛选条件');
         if (checked && !checked.matches) throw new SqliteExistingTransferMismatch('目标写入值与来源不同，请核对目标字段类型');
       }
       catch (reason) {

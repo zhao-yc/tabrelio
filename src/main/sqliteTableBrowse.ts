@@ -51,18 +51,20 @@ export function buildSqliteTableSelect(source: SqliteTablePageInput, columns: re
   return { sql: plan.sql, parameters: plan.parameters.map(parameter => parameter.kind === 'storage-type' ? parameter.value : parameter.kind === 'count' ? { type: 'integer' as const, value: String(parameter.value) } : operand(parameter.value)) };
 }
 
-/** 传输复用浏览的类型筛选。绑定值留在主进程，列必须属于已核验的来源目录。 */
-export function buildSqliteTransferPredicate(filter: import('../shared/sqliteTableCreate').SqliteTransferSourceFilter, columns: readonly SqliteTableColumn[]) {
+/** 传输复用浏览的类型筛选。绑定值留在主进程，列必须属于已核验的来源或目标目录。 */
+export function buildSqliteTransferPredicate(filter: import('../shared/sqliteTableCreate').SqliteTransferSourceFilter,
+  columns: readonly SqliteTableColumn[], side: 'source' | 'target' = 'source') {
+  const label = side === 'target' ? '目标' : '来源';
   const names = new Set(columns.map(column => column.name)), parameters: SqliteValue[] = [];
   const sql = sqliteFilterCondition(filter, name => {
-    if (!names.has(name)) throw Error('SQLite 来源筛选列已不存在，请刷新表结构');
-    return 's.' + quoteSqliteIdentifier(name);
+    if (!names.has(name)) throw Error(`SQLite ${label}筛选列已不存在，请刷新表结构`);
+    return (side === 'source' ? 's.' : '') + quoteSqliteIdentifier(name);
   }, parameter => {
-    if (parameter.kind === 'count') throw Error('SQLite 来源筛选不接受分页参数');
+    if (parameter.kind === 'count') throw Error(`SQLite ${label}筛选不接受分页参数`);
     parameters.push(parameter.kind === 'operand' ? operand(parameter.value) : parameter.value);
     return '?';
   });
-  if (!sql) throw Error('SQLite 来源筛选没有启用的条件');
+  if (!sql) throw Error(`SQLite ${label}筛选没有启用的条件`);
   return { sql: '(' + sql + ')', parameters };
 }
 

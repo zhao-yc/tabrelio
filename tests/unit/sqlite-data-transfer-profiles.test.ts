@@ -69,6 +69,21 @@ it('保存有序唯一键配对，拒绝不适用模式和漏映射的唯一键'
   expect(store.readSqliteDataTransferProfile({ selected }).copy.tables[0]).toEqual(keyed);
 });
 
+it('替换方案保存目标筛选，拒绝空条件、全部停用及其它传输方式', () => {
+  const [first, second] = configuration.copy.tables;
+  const targetFilter = { mode: 'and', filters: [{ column: 'state', operator: 'eq', value: { kind: 'text', value: '选中' } }] };
+  const build = (mode: string, filter: unknown) => ({ ...add, profile: { ...add.profile,
+    configuration: { ...configuration, copy: { sourceConnectionId: 'source', mode, tables: [{ ...first, targetFilter: filter }, second] } } } });
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate', build('append', targetFilter))).toThrow();
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate', build('replace', { ...targetFilter, filters: [] }))).toThrow();
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate', build('replace', { ...targetFilter,
+    filters: [{ ...targetFilter.filters[0], enabled: false }],
+  }))).toThrow();
+  const input = validateCommand('sqliteDataTransferProfiles.mutate', build('replace', targetFilter));
+  const [saved] = store.mutateSqliteDataTransferProfiles(input);
+  expect(store.readSqliteDataTransferProfile({ selected: saved })).toEqual(build('replace', targetFilter).profile.configuration);
+});
+
 it('更换文件或目标改为只读后拒绝载入，更新方案后过期修订无法更改或删除', () => {
   const [selected] = store.mutateSqliteDataTransferProfiles(add);
   store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(directory, 'another.sqlite') } });

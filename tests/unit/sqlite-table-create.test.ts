@@ -420,6 +420,78 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
   });
 
+  it('条件替换混合整表替换，核对目标默认值、生成列并保留范围外编辑', async () => {
+    const target = fixture(), source = fixture(); source.id = '条件替换来源';
+    disk(source, db => db.exec(`INSERT INTO base VALUES(20,'整表替换');
+      CREATE TABLE feed(id INTEGER PRIMARY KEY,note TEXT, selected INTEGER);
+      INSERT INTO feed VALUES(10,'待写入',1),(11,'来源未选',0)`));
+    disk(target, db => db.exec(`INSERT INTO base VALUES(3,'旧记录');
+      CREATE TABLE archive(id INTEGER PRIMARY KEY,note TEXT,wave TEXT DEFAULT 'roll',
+        bucket TEXT GENERATED ALWAYS AS (upper(wave)) STORED);
+      INSERT INTO archive(id,note,wave) VALUES(1,'旧批次','roll'),(2,'历史记录','hold')`));
+    const { app } = runtime(target, transport, [source]);
+    const readArchive = () => disk(target, db => db.prepare('SELECT * FROM archive ORDER BY id').all());
+    const before = readArchive();
+    const plan = await appendPreview(app, target, source, [
+      { source: 'base', name: 'base' },
+      { source: 'feed', name: 'archive', columns: ['id', 'note'].map(name => ({ source: name, name })),
+        sourceFilter: { mode: 'and', filters: [{ column: 'selected', operator: 'eq', value: { kind: 'integer', value: '1' } }] },
+        targetFilter: { mode: 'and', filters: [{ column: 'bucket', operator: 'eq', value: { kind: 'text', value: 'ROLL' } }] } },
+    ], 'replace');
+    expect(plan.confirmation).toBe('替换 main');
+    expect(plan.warnings).toContain('feed → archive · 条件内删除 1 行，写入 1 行');
+    expect(plan.sql.some(sql => sql.startsWith('DELETE FROM main."archive" WHERE'))).toBe(true);
+    expect(readArchive()).toEqual(before);
+    disk(target, db => db.exec("UPDATE archive SET note='范围外并发编辑' WHERE id=2"));
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+    expect(readArchive()).toEqual([{ id: 2, note: '范围外并发编辑', wave: 'hold', bucket: 'HOLD' },
+      { id: 10, note: '待写入', wave: 'roll', bucket: 'ROLL' }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM base').all())).toEqual([{ id: 20, note: '整表替换' }]);
+  });
+
+  it('条件替换拦截同计数目标范围漂移、越界新增，空来源只删除符合条件的行', async () => {
+    const target = fixture(), source = fixture(); source.id = '条件替换回滚来源';
+    disk(source, db => db.exec("INSERT INTO base VALUES(21,'另表新值'); CREATE TABLE feed(id INTEGER PRIMARY KEY,batch TEXT); INSERT INTO feed VALUES(3,NULL)"));
+    disk(target, db => db.exec("INSERT INTO base VALUES(20,'另表原值'); CREATE TABLE archive(id INTEGER PRIMARY KEY,batch TEXT); INSERT INTO archive VALUES(1,'roll'),(2,'keep')"));
+    const { app } = runtime(target, transport, [source]);
+    const readTarget = () => disk(target, db => ['base', 'archive'].map(name => db.prepare('SELECT * FROM ' + name + ' ORDER BY id').all()));
+    const tables: SqliteTableExistingTransferDraft['tables'] = [
+      { source: 'base', name: 'base' },
+      { source: 'feed', name: 'archive', targetFilter: { mode: 'and', filters: [{ column: 'batch', operator: 'eq', value: { kind: 'text', value: 'roll' } }] } },
+    ];
+    const preview = () => appendPreview(app, target, source, tables, 'replace');
+    const stale = await preview();
+    disk(target, db => db.exec("UPDATE archive SET batch=CASE id WHEN 1 THEN 'keep' ELSE 'roll' END"));
+    const before = readTarget();
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 } });
+    const unsafe = await preview();
+    expect(await apply(app, unsafe).result).toMatchObject({ outcome: 'rolled-back', fact: { rollbackAcknowledged: true },
+      message: expect.stringContaining('有新增记录不满足目标筛选条件') });
+    expect(readTarget()).toEqual(before);
+    disk(source, db => db.exec('DELETE FROM feed'));
+    const empty = await preview();
+    expect(empty.warnings).toContain('feed → archive · 条件内删除 1 行，写入 0 行（仅删除命中记录）');
+    expect(await apply(app, empty).result).toMatchObject({ outcome: 'committed' });
+    expect(readTarget()).toEqual([[{ id: 21, note: '另表新值' }], [{ id: 1, batch: 'keep' }]]);
+  });
+
+  it('条件替换保留批内未选中的子记录，阻止删除父记录引发的级联', async () => {
+    const target = fixture(), source = fixture(); source.id = '条件替换级联来源';
+    disk(source, db => db.exec("INSERT INTO base VALUES(1,'new'); CREATE TABLE feed(id INTEGER PRIMARY KEY,parent INTEGER)"));
+    disk(target, db => db.exec(`INSERT INTO base VALUES(1,'old');
+      CREATE TABLE child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES base(id) ON DELETE CASCADE);
+      INSERT INTO child VALUES(1,1),(2,1)`));
+    const { app } = runtime(target, transport, [source]);
+    const onlyOne: SqliteTransferSourceFilter = { mode: 'and', filters: [{ column: 'id', operator: 'eq', value: { kind: 'integer', value: '1' } }] };
+    const plan = await appendPreview(app, target, source, [
+      { source: 'base', name: 'base', targetFilter: onlyOne },
+      { source: 'feed', name: 'child', targetFilter: onlyOne },
+    ], 'replace');
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('关联记录变更') });
+    expect(disk(target, db => db.prepare('SELECT * FROM child ORDER BY id').all())).toEqual([{ id: 1, parent: 1 }, { id: 2, parent: 1 }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM base').all())).toEqual([{ id: 1, note: 'old' }]);
+  });
+
   it('替换发现同数量的来源或目标内容变化时拒绝写入，额外级联使整批回滚', async () => {
     const target = fixture(), source = fixture(); source.id = '替换防覆盖来源';
     disk(source, db => db.exec("INSERT INTO base VALUES(2,'新值'); CREATE TABLE more(id INTEGER PRIMARY KEY); INSERT INTO more VALUES(2)"));

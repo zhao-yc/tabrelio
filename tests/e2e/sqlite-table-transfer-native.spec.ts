@@ -269,6 +269,39 @@ test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 
     await expect(dialog.getByText('已合并 1 张 SQLite 表，更新 1 行，插入 1 行', { exact: true })).toBeVisible();
     expect(readAppend()).toEqual({ rows: [{ id: '5', parent: 7, payload: '00FF', tag: '保留' }, { id: '6', parent: 12, payload: '12', tag: 'new' }],
       parents: [{ id: 7 }, { id: 12 }], violations: [] });
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('replace');
+    const targetScope = dialog.getByLabel(text.targetScope('child'), { exact: true });
+    await targetScope.selectOption('filtered');
+    await expect(preview).toBeDisabled();
+    await expect(dialog.getByText(text.targetFilterRequired('child_ready'), { exact: true })).toBeVisible();
+    const addParentFilter = async (title: string) => {
+      const editor = dialog.getByRole('group', { name: title, exact: true });
+      await editor.getByRole('button', { name: filters.addFilter, exact: true }).click();
+      await editor.getByLabel(filters.filterColumn(1), { exact: true }).selectOption('parent');
+      await editor.getByLabel(filters.filterKind(1), { exact: true }).selectOption('integer');
+      await editor.getByLabel(filters.filterValue(1), { exact: true }).fill('7');
+    };
+    await addParentFilter(text.targetFilter('child'));
+    const sourceSummary = dialog.locator('summary').filter({ hasText: text.sourceFilter('child') });
+    if (!await sourceSummary.evaluate(node => node.closest('details')?.open)) await sourceSummary.click();
+    await addParentFilter(text.sourceFilter('child'));
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('按父记录范围替换');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await targetScope.selectOption('all');
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('按父记录范围替换');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(targetScope).toHaveValue('filtered');
+    const beforeScoped = readAppend();
+    await preview.click();
+    await expect(dialog.getByText('child → child_ready · 条件内删除 1 行，写入 1 行', { exact: true })).toBeVisible();
+    await expect(dialog.locator('pre')).toContainText('DELETE FROM main."child_ready" WHERE');
+    expect(readAppend()).toEqual(beforeScoped);
+    await replaceConfirmation.fill('替换 main.child_ready');
+    await replace.click();
+    await expect(dialog.getByText('已替换 1 张 SQLite 表的数据，删除 1 行，写入 1 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual({ rows: [{ id: '6', parent: 12, payload: '12', tag: 'new' }, { id: '7', parent: 7, payload: '00FF', tag: 'new' }],
+      parents: [{ id: 7 }, { id: 12 }], violations: [] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

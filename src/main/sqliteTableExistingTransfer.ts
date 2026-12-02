@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
-import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
+import { sqliteCopySourceSchema, sqliteDriverLimits, type SqliteValue } from '../engine/sqlite/protocol';
 import { sameSqliteTableTransferMatchKey, sqliteTableExistingTransferLimits as limits,
   type SqliteTableExistingTransferDraft, type SqliteTableTransferMatchKey } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read } from './sqliteSchemaExport';
@@ -24,12 +24,14 @@ interface TransferTable {
   inserted: number;
   deleted: number;
   matchKey?: SqliteTableTransferMatchKey;
+  filteredTarget?: true;
 }
 interface TransferWrite {
   select: string;
   sql: string;
   rows: number;
   parameters: SqliteValue[];
+  targetScopeParameters?: SqliteValue[];
 }
 type Mapping = { left: string; right: string }[];
 type Replacement = { table: string; parents: string[]; remove: TransferWrite; insert: TransferWrite };
@@ -107,9 +109,9 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
   const replacements: Replacement[] = [];
   const bound: Record<number, SqliteValue[]> = {};
   const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sqliteCopySourceSchema + '.schema_version', [], 1, control)];
-  function write(statement: string, select: string, rows: number, parameters: SqliteValue[]) {
-    writes[sql.length] = { sql: statement, select, rows, parameters };
-    sql.push(statement);
+  function write(statement: TransferWrite) {
+    writes[sql.length] = statement;
+    sql.push(statement.sql);
   }
   let total = 0, totalDeleted = 0;
   for (const [position, pair] of input.tables.entries()) {
@@ -148,31 +150,44 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     if (typeof count !== 'string' || !/^\d+$/.test(count) || (total += Number(count)) > limits.rows)
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
     const rows = Number(count), left = mapped.map(column => `s.${quote(column.left)}`), right = mapped.map(column => quote(column.right));
-    const insert = (filter = '') => `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${from} AS s${filter} RETURNING ${project(right)}`;
+    const insert = (filter: string, returning = project(right)) =>
+      `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${from} AS s${filter} RETURNING ${returning}`;
     const selected = `SELECT ${project(left)} FROM ${from} AS s${where()}`;
     let matched = 0, updated = 0, inserted = rows, deleted = 0;
     if (input.mode === 'replace') {
-      const count = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ${into} LIMIT ${limits.rows + 1})`, [], 1, control))[0]?.[0];
+      const targetFilter = pair.targetFilter && buildSqliteTransferPredicate(pair.targetFilter, target.columns, 'target');
+      const targetWhere = targetFilter ? ' WHERE ' + targetFilter.sql : '';
+      const targetParameters = targetFilter?.parameters ?? [];
+      // 写入语句同时绑定来源选择和目标范围，受同一条 SQLite 语句的原生变量上限约束。
+      if (parameters.length + targetParameters.length > sqliteDriverLimits.columns)
+        throw Error('SQLite 两端筛选参数合计超出单条写入的限额，请减少列表值或条件数量');
+      const count = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ${into}${targetWhere} LIMIT ${limits.rows + 1})`,
+        targetParameters, 1, control))[0]?.[0];
       if (typeof count !== 'string' || !/^\d+$/.test(count) || (totalDeleted += Number(count)) > limits.rows)
         throw Error(`单批 SQLite 替换最多删除 ${limits.rows} 行目标记录`);
       deleted = Number(count);
       const allNames = new Set(target.columns.map(column => fold(column.name)));
       const rowid = relation.some(([schema, , withoutRowid]) => schema === 'main' && withoutRowid === '0')
         ? ['rowid', '_rowid_', 'oid'].find(name => !allNames.has(name)) : undefined;
-      const existing = [...target.columns.map(column => column.name), ...(rowid ? [rowid] : [])].map(name => `d.${quote(name)}`);
+      const existing = project([...target.columns.map(column => column.name), ...(rowid ? [rowid] : [])].map(quote));
+      const targetSelect = `SELECT ${existing} FROM ${into}${targetWhere}`;
       fingerprints.push([
         await fingerprintRows(driver, selected, parameters, rows, control),
-        await fingerprintRows(driver, `SELECT ${project(existing)} FROM ${into} AS d`, [], deleted, control),
+        await fingerprintRows(driver, targetSelect, targetParameters, deleted, control),
       ]);
       const parents = (await read(driver, `SELECT DISTINCT "table" COLLATE NOCASE FROM pragma_foreign_key_list(?, 'main') WHERE on_delete <> 'NO ACTION'`,
         [pair.name], limits.columns, control)).map(([name]) => {
         if (typeof name !== 'string') throw Error('SQLite 目标外键目录不完整');
         return fold(name);
       }).filter(name => name !== fold(pair.name));
+      // 在目标原生值上判断新增记录，覆盖未映射字段的默认值和生成列。
+      const returning = targetFilter ? `${project(right)}, CASE WHEN ${targetFilter.sql} THEN 1 ELSE 0 END` : undefined;
       replacements.push({ table: pair.name, parents,
-        remove: { sql: `DELETE FROM ${into} RETURNING 1`, select: `SELECT 1 FROM ${into}`, rows: deleted, parameters: [] },
-        insert: { sql: insert(where()), select: selected, rows, parameters } });
-    } else if (input.mode === 'append') write(insert(where()), selected, rows, parameters);
+        remove: { sql: `DELETE FROM ${into}${targetWhere} RETURNING ${targetFilter ? existing : '1'}`,
+          select: targetFilter ? targetSelect : `SELECT 1 FROM ${into}`, rows: deleted, parameters: targetParameters },
+        insert: { sql: insert(where(), returning), select: selected, rows, parameters,
+          ...(targetFilter ? { targetScopeParameters: targetParameters } : {}) } });
+    } else if (input.mode === 'append') write({ sql: insert(where()), select: selected, rows, parameters });
     else {
       const keys = pair.matchKey ? await businessKey(driver, pair.name, target, pair.matchKey, mapped, control) :
         await primaryKey(driver, pair.name, target, mapped, control);
@@ -212,21 +227,22 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
         updated = matched;
         const expected = mapped.map(column => keep.has(column.right) ? `d.${quote(column.right)}` : `s.${quote(column.left)}`);
         const assignments = nonKey.map(column => `${quote(column.right)} = s.${quote(column.left)}`).join(', ');
-        write(`UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s${where(byKey)} RETURNING ${project([...right, ...extraPrimary.map(quote)])}`,
-          `SELECT ${project([...expected, ...extraExpected])} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`, updated, parameters);
+        write({ sql: `UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s${where(byKey)} RETURNING ${project([...right, ...extraPrimary.map(quote)])}`,
+          select: `SELECT ${project([...expected, ...extraExpected])} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`, rows: updated, parameters });
       }
       inserted = input.mode === 'update-existing' ? 0 : rows - matched;
       if (input.mode !== 'update-existing') {
         const missing = where(`NOT ${targetMatch}`);
-        write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, inserted, parameters);
+        write({ sql: insert(missing), select: `SELECT ${project(left)} FROM ${from} AS s${missing}`, rows: inserted, parameters });
       }
       fingerprints.push([keys, matched, pair.matchKey]);
     }
-    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted, ...(pair.matchKey ? { matchKey: pair.matchKey } : {}) });
+    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted,
+      ...(pair.matchKey ? { matchKey: pair.matchKey } : {}), ...(pair.targetFilter ? { filteredTarget: true } : {}) });
     fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
   }
-  for (const { remove } of replacementDeleteOrder(replacements)) write(remove.sql, remove.select, remove.rows, remove.parameters);
-  for (const { insert } of replacements) write(insert.sql, insert.select, insert.rows, insert.parameters);
+  for (const { remove } of replacementDeleteOrder(replacements)) write(remove);
+  for (const { insert } of replacements) write(insert);
   return { compiled: { sql, storedSql: [], parameters: bound }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'), tables, writes, keyChecks };
 }
 
@@ -241,11 +257,17 @@ export async function runSqliteVerifiedTransfer(driver: SqliteDriverSession, wri
     throw new SqliteExistingTransferMismatch('SQLite 来源记录已变化或超过传输校验预算');
   control.check();
   const before = await changeCounts(driver, control);
-  let matches = true;
-  const result = await driver.execute(write.sql, { ...options, onBatch: batch => {
+  let matches = true, outsideScope = false;
+  const scoped = write.targetScopeParameters;
+  const result = await driver.execute(write.sql, { ...options,
+    parameters: scoped ? [...write.parameters, ...scoped] : write.parameters, onBatch: batch => {
     control.check();
     for (const row of batch.rows) {
-      const identity = key(row), count = rows.get(identity);
+      if (scoped) {
+        const inside = row.at(-1);
+        outsideScope ||= typeof inside !== 'object' || inside?.type !== 'integer' || inside.value !== '1';
+      }
+      const identity = key(scoped ? row.slice(0, -1) : row), count = rows.get(identity);
       if (!count) matches = false;
       else if (count === 1) rows.delete(identity);
       else rows.set(identity, count - 1);
@@ -253,7 +275,7 @@ export async function runSqliteVerifiedTransfer(driver: SqliteDriverSession, wri
   } });
   const facts = result.statements[0], after = await changeCounts(driver, control);
   const unintended = after.total - before.total !== after.direct;
-  return { result, unintended, matches: matches && rows.size === 0 && facts?.rows === write.rows &&
+  return { result, unintended, outsideScope, matches: matches && rows.size === 0 && facts?.rows === write.rows &&
     after.direct === BigInt(write.rows) && facts.changes === String(write.rows) };
 }
 

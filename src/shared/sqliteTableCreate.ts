@@ -117,11 +117,11 @@ export const sqliteTableCopyDraftSchema = z.object({ source: objectName, name: o
   .refine(value => !value.parentTables || distinctBindings([value], value.parentTables), 'SQLite 新表与已有父表的来源和目标分别不能重复');
 // 沿用表浏览的原类型、筛选值和参数预算。显式条件必须实际启用，避免意外传输整表。
 export type SqliteTransferSourceFilter = Pick<SqliteTablePageInput, 'mode' | 'filters'>;
-const sourceFilter: z.ZodType<SqliteTransferSourceFilter> = z.object({ mode: sqliteTablePageSchema.shape.mode, filters: sqliteTablePageSchema.shape.filters.min(1) }).strict()
+const transferFilter: z.ZodType<SqliteTransferSourceFilter> = z.object({ mode: sqliteTablePageSchema.shape.mode, filters: sqliteTablePageSchema.shape.filters.min(1) }).strict()
   .refine(value => value.filters.some(filter => filter.enabled !== false) && sqliteTablePageSchema.safeParse({
     ...value, connectionId: 'transfer', taskId: 'transfer', database: 'main', table: 'transfer', sort: [], limit: 1, offset: 0,
-  }).success, '来源筛选必须包含启用的条件，并符合 SQLite 筛选预算');
-const copyPair = z.object({ source: objectName, name: objectName, sourceFilter: sourceFilter.optional() }).strict();
+  }).success, '传输筛选必须包含启用的条件，并符合 SQLite 筛选预算');
+const copyPair = z.object({ source: objectName, name: objectName, sourceFilter: transferFilter.optional() }).strict();
 export const sqliteTableCopyBatchDraftSchema = z.object({
   sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode,
   tables: z.array(copyPair).min(2).max(sqliteTableCopyBatchLimit),
@@ -155,8 +155,9 @@ export const sqliteExistingTransferAction = {
 } satisfies Record<z.infer<typeof existingTransferMode>, string>;
 
 export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: existingTransferMode,
-  tables: z.array(copyPair.extend({ columns: appendColumns.optional(), matchKey: sqliteTableTransferMatchKeySchema.optional() })).min(1).max(sqliteTableCopyBatchLimit),
+  tables: z.array(copyPair.extend({ columns: appendColumns.optional(), matchKey: sqliteTableTransferMatchKeySchema.optional(), targetFilter: transferFilter.optional() })).min(1).max(sqliteTableCopyBatchLimit),
 }).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复')
+  .refine(value => value.mode === 'replace' || value.tables.every(table => !table.targetFilter), '目标筛选仅适用于替换现有表数据')
   .refine(value => sqliteTableTransferUsesKey(value.mode) || value.tables.every(table => !table.matchKey), '匹配键仅适用于合并、仅更新和仅补入')
   .refine(value => value.tables.every(table => !table.matchKey || !table.columns ||
     table.matchKey.columns.every(name => table.columns!.some(column => fold(column.name) === fold(name)))), '请映射所选匹配键的全部字段');
