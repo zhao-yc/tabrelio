@@ -12,7 +12,8 @@ import { useWorkspace } from '../store';
 import { StructureScriptExport } from './StructureScriptExport';
 import { ErrorBox, Field, Modal } from './ui';
 
-type Directory = { key: string; names: string[] };
+type Candidate = { name: string; targetName: string; action: 'create' | 'replace' };
+type Directory = { key: string; candidates: Candidate[] };
 type Plan = { output: SqliteObjectsPreviewOutput; catalogues: string[] };
 type Operation = { taskId?: string; cancelled: boolean };
 const fold = (name: string) => name.replace(/[A-Z]/g, char => char.toLowerCase());
@@ -24,10 +25,10 @@ async function releasePlan(plan?: Plan) {
   await Promise.all(plan.catalogues.map(catalogueId => release({ catalogueId })));
 }
 
-export function SqliteViewBatchCreateDialog({ connections, versions, onApplied, onUncertain, onBack, onClose }: {
+export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, onUncertain, onBack, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
   onApplied(result: SqliteObjectsOutcome, version: number): void;
-  onUncertain(target: SqliteObjectsTarget, action: 'create', version: number, views?: readonly string[]): void;
+  onUncertain(target: SqliteObjectsTarget, action: 'create' | 'replace', version: number, views?: readonly string[]): void;
   onBack(): void; onClose(): void;
 }) {
   const [source, setSource] = useState(''), [target, setTarget] = useState('');
@@ -45,7 +46,11 @@ export function SqliteViewBatchCreateDialog({ connections, versions, onApplied, 
   const current = ready && directory?.key === key ? directory : undefined;
   const plan = current ? preview?.output : undefined;
   const locked = busy || unknown;
-  const previewReady = current && selected.length >= 2 && selected.every(name => current.names.includes(name));
+  const candidates = selected.flatMap(name => {
+    const item = current?.candidates.find(candidate => candidate.name === name);
+    return item ? [item] : [];
+  });
+  const previewReady = candidates.length >= 2 && candidates.length === selected.length;
   const applyReady = plan && confirmation === plan.confirmation && plan.requiredAcknowledgements.every(item => checks.includes(item));
 
   useEffect(() => {
@@ -98,13 +103,18 @@ export function SqliteViewBatchCreateDialog({ connections, versions, onApplied, 
         const [left, right] = await Promise.all([source, target].map(connectionId => invoke('metadata.objects', { connectionId, database: 'main' })));
         if (!active()) return;
         checkScope();
-        const occupied = new Set(right.map(item => fold(item.name)));
-        setDirectory({ key, names: left.filter(item => item.kind === 'view' && !occupied.has(fold(item.name))).map(item => item.name) });
+        const occupied = new Map(right.map(item => [fold(item.name), item]));
+        const candidates: Candidate[] = left.filter(item => item.kind === 'view').flatMap(({ name }) => {
+          const object = occupied.get(fold(name));
+          if (object && object.kind !== 'view') return [];
+          return [{ name, targetName: object?.name ?? name, action: object ? 'replace' : 'create' }];
+        });
+        setDirectory({ key, candidates });
       } else if (action === 'preview') {
-        assertSqliteObjectsTargetAvailable(targetView(target, selected[0]), useWorkspace.getState());
+        assertSqliteObjectsTargetAvailable(targetView(target, candidates[0].targetName), useWorkspace.getState());
         await releasePlan(takePlan());
         const selections: { catalogueId: string; sql: string }[] = [];
-        for (const name of selected) {
+        for (const { name, targetName, action } of candidates) {
           if (!active()) return;
           checkScope();
           const left = await invoke('sqlite.objects.inspect', { ...targetView(source, name), action: 'replace', readViewColumns: 'required', taskId: job.taskId = uid() });
@@ -112,8 +122,8 @@ export function SqliteViewBatchCreateDialog({ connections, versions, onApplied, 
           if (!active()) return;
           if (!left.sourceSql || !left.viewColumns?.length) throw Error(batch.unavailable(name));
           checkScope();
-          const sql = bindSqliteViewDefinition(left.sourceSql, name, name);
-          const right = await invoke('sqlite.objects.inspect', { ...targetView(target, name), action: 'create',
+          const sql = bindSqliteViewDefinition(left.sourceSql, name, targetName);
+          const right = await invoke('sqlite.objects.inspect', { ...targetView(target, targetName), action,
             expectedViewColumns: left.viewColumns, taskId: job.taskId = uid() });
           catalogues.push(right.catalogueId);
           selections.push({ catalogueId: right.catalogueId, sql });
@@ -125,7 +135,9 @@ export function SqliteViewBatchCreateDialog({ connections, versions, onApplied, 
         newPreviewId = output.previewId;
         if (!active()) return;
         checkScope();
-        if (JSON.stringify(output.views) !== JSON.stringify(selected)) throw Error(text.changed);
+        if (JSON.stringify(output.views) !== JSON.stringify(candidates.map(item => item.targetName)) ||
+          JSON.stringify(output.viewReplacements?.map(item => item.name) ?? []) !==
+          JSON.stringify(candidates.filter(item => item.action === 'replace').map(item => item.targetName))) throw Error(text.changed);
         const accepted = { output, catalogues: catalogues.splice(0) };
         owned.current = accepted; newPreviewId = undefined; setPreview(accepted);
       } else if (plan && plan.previewId === owned.current?.output.previewId) {
@@ -142,7 +154,7 @@ export function SqliteViewBatchCreateDialog({ connections, versions, onApplied, 
       if (active() || live.current && sending) setError(errorMessage(reason));
       if (live.current && sending) {
         setUnknown(true);
-        onUncertain(sending.output.target, 'create', targetVersion, sending.output.views);
+        onUncertain(sending.output.target, sending.output.action === 'replace' ? 'replace' : 'create', targetVersion, sending.output.views);
       }
     } finally {
       if (newPreviewId) await release({ previewId: newPreviewId });
@@ -179,20 +191,21 @@ export function SqliteViewBatchCreateDialog({ connections, versions, onApplied, 
         <button disabled={locked || !ready} onClick={() => void run('read')}>{batch.read}</button>
       </div>
       {directory && !current && <p role="alert">{text.changed}</p>}
-      {current && (current.names.length === 0 ? <p>{batch.empty}</p> : <fieldset disabled={locked}>
+      {current && (current.candidates.length === 0 ? <p>{batch.empty}</p> : <fieldset disabled={locked}>
         <legend>{batch.selection}</legend>
         <p>{batch.range(sqliteViewBatchLimit)}</p>
-        <div className="schema-compare-results">{current.names.map(name => <label className="inline-field" key={name}>
-          <input type="checkbox" checked={selected.includes(name)} disabled={selected.length >= sqliteViewBatchLimit && !selected.includes(name)}
+        <div className="schema-compare-results">{current.candidates.map(({ name, action }) => <label className="inline-field" key={name}>
+          <input type="checkbox" aria-label={name} checked={selected.includes(name)} disabled={selected.length >= sqliteViewBatchLimit && !selected.includes(name)}
             onChange={event => {
               const checked = event.target.checked;
               reset(() => setSelected(names => checked ? [...names, name] : names.filter(item => item !== name)));
             }}/>
-          {name}
+          {name} · {batch.actions[action]}
         </label>)}</div>
       </fieldset>)}
       {plan && <fieldset disabled={locked}>
         <p>{batch.guard}</p>
+        {plan.attachedTriggerCount > 0 && <p>{text.viewTriggerCount(plan.attachedTriggerCount)}</p>}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
         <p>{batch.exportHint}</p>
         <StructureScriptExport key={plan.previewId} disabled={locked}

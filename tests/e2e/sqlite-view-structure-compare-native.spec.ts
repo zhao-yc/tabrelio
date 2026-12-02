@@ -21,7 +21,9 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
       CREATE VIEW formatted(id,note) AS SELECT id,upper(note) FROM items;
       CREATE VIEW wildcard AS SELECT * FROM items;
       CREATE VIEW a_summary AS SELECT note FROM z_detail;
-      CREATE VIEW z_detail AS SELECT upper(note) AS note FROM items;`);
+      CREATE VIEW z_detail AS SELECT upper(note) AS note FROM items;
+      CREATE VIEW Batch_Base AS SELECT id, '批次-' || note AS note FROM items;
+      CREATE VIEW EXISTING(id,note) AS SELECT id,note FROM Batch_Base;`);
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
@@ -141,12 +143,17 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     const previewBatch = batchDialog.getByRole('button', { name: batch.preview, exact: true });
     const applyBatch = batchDialog.getByRole('button', { name: batch.apply, exact: true });
     const diskBeforeBatch = inspect();
-    async function submitBatch() {
+    async function submitBatch(before = diskBeforeBatch, replaces = false) {
       await batchDialog.getByLabel(batch.confirmation, { exact: true }).fill('main');
       await expect(applyBatch).toBeDisabled();
       for (const item of ['definition-effects', 'native-validation'] as const)
         await batchDialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[item], exact: true }).check();
-      expect(inspect()).toEqual(diskBeforeBatch);
+      if (replaces) {
+        await expect(applyBatch).toBeDisabled();
+        for (const item of ['dependent-objects', 'attached-view-triggers'] as const)
+          await batchDialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[item], exact: true }).check();
+      }
+      expect(inspect()).toEqual(before);
       await applyBatch.click();
     }
     await batchDialog.getByRole('checkbox', { name: 'a_summary', exact: true }).check();
@@ -176,6 +183,26 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
       expect(batchDb.prepare('SELECT * FROM a_summary').all()).toEqual([{ note: 'ALPHA' }]);
       expect(batchDb.prepare('SELECT * FROM z_detail').all()).toEqual([{ note: 'ALPHA' }]);
     } finally { batchDb.close(); }
+    const beforeMix = inspect();
+    await batchDialog.getByRole('button', { name: batch.read, exact: true }).click();
+    await batchDialog.getByRole('checkbox', { name: 'Batch_Base', exact: true }).check();
+    await batchDialog.getByRole('checkbox', { name: 'EXISTING', exact: true }).check();
+    await previewBatch.click();
+    await expect(batchDialog.locator('.pg-create-sql')).toContainText('DROP VIEW main."existing"');
+    await expect(batchDialog.getByText(text.viewTriggerCount(1), { exact: true })).toBeVisible();
+    const mix = await saveSqliteStructureScript(batchDialog, info, '混合同步视图审阅稿.sql');
+    expect(mix).toContain('SQLite 结构同步 SQL 审阅稿');
+    expect(mix).toContain('CREATE VIEW main."Batch_Base"');
+    expect(mix).toContain('CREATE TRIGGER existing_insert');
+    expect(mix.indexOf('CREATE VIEW main."Batch_Base"')).toBeLessThan(mix.indexOf('CREATE TRIGGER existing_insert'));
+    await submitBatch(beforeMix, true);
+    await expect(batchDialog.getByText('已同步 2 个视图，并核对其依赖与输出列。', { exact: true })).toBeVisible();
+    expect(inspect().rows).toEqual([{ id: 7, note: '批次-alpha' }]);
+    expect(inspect().schema.filter(item => item.type === 'trigger')).toEqual(beforeMix.schema.filter(item => item.type === 'trigger'));
+    const mixedDb = new DatabaseSync(targetPath);
+    try { mixedDb.exec("INSERT INTO existing(id,note) VALUES(9,'mixed')"); }
+    finally { mixedDb.close(); }
+    expect(inspect().audit).toEqual([{ message: 'checked' }, { message: 'mixed' }]);
     expect(readFileSync(sourcePath)).toEqual(originalSource);
     expect(pageErrors).toEqual([]);
     await batchDialog.getByRole('button', { name: text.close, exact: true }).click();

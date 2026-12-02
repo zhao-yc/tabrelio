@@ -116,8 +116,15 @@ function compileGroup(changes: readonly ObjectChange[]): Compiled {
   const first = changes[0];
   if (changes.length === 1) return compile(first.catalogue, first.sql);
   const plan = buildSqliteObjectsBatchPlan(changes.map(({ catalogue, sql }) => ({ target: catalogue.target,
-    action: catalogue.action, expectedTriggerTable: catalogue.expectedTriggerTable, expectedViewColumns: catalogue.expectedViewColumns, sql })));
-  const steps = changes.flatMap(({ catalogue, sql }) => compile(catalogue, sql).steps);
+    action: catalogue.action, expectedTriggerTable: catalogue.expectedTriggerTable, expectedViewColumns: catalogue.expectedViewColumns, attachedTriggers: catalogue.attachedTriggers, sql })));
+  const definitions: Compiled['steps'] = [], restored: Compiled['steps'] = [];
+  for (const { catalogue, sql } of changes) {
+    const { steps } = compile(catalogue, sql);
+    const definitionsCount = plan.views && catalogue.action === 'replace' ? 2 : steps.length;
+    definitions.push(...steps.slice(0, definitionsCount));
+    restored.push(...steps.slice(definitionsCount));
+  }
+  const steps = [...definitions, ...restored];
   return { ...plan, steps };
 }
 
@@ -191,7 +198,8 @@ export class SqliteObjects {
     const value: SqliteObjectsClaim = { id: randomUUID(), catalogue, compiled, changes, expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false }; this.previews.set(value.id, value); this.previewBytes += bytes;
     return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, sql: [...compiled.sql],
       confirmation: sqliteObjectsConfirmation(catalogue.target, compiled.triggers, compiled.views), action: catalogue.action,
-      ...(compiled.triggers ? { triggers: structuredClone(compiled.triggers) } : {}), ...(compiled.views ? { views: [...compiled.views] } : {}), requiredAcknowledgements: [...compiled.requiredAcknowledgements],
+      ...(compiled.triggers ? { triggers: structuredClone(compiled.triggers) } : {}), ...(compiled.views ? { views: [...compiled.views] } : {}),
+      ...(compiled.viewReplacements ? { viewReplacements: structuredClone(compiled.viewReplacements) } : {}), requiredAcknowledgements: [...compiled.requiredAcknowledgements],
       attachedTriggerCount: compiled.attachedTriggerCount, expiresAt: new Date(value.expires).toISOString() };
   }
   /** 确认错误也消费准确编号，防止同一次明确操作被自动重放。 */
@@ -214,7 +222,8 @@ export async function verifySqliteObjects(driver: SqliteDriverSession, snapshots
 /** 写操作尚未发送时也给准确结构化事实，不借错误回包猜测已执行DDL。 */
 export function sqliteObjectsNotSent(claim: SqliteObjectsClaim, input: SqliteObjectsApplyRequest): SqliteObjectsOutcome {
   const fact: SqliteObjectsFact = { operationId: input.operationId, target: { ...claim.catalogue.target }, action: claim.catalogue.action,
-    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), ...(claim.compiled.views ? { views: claim.compiled.views } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
+    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), ...(claim.compiled.views ? { views: claim.compiled.views } : {}),
+    ...(claim.compiled.viewReplacements ? { viewReplacements: claim.compiled.viewReplacements } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
   try { const result: unknown = input.recordObjectsFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite对象事实必须同步持久化'); } catch { warning = true; }
   return { operationId: input.operationId, target: { ...fact.target }, action: claim.catalogue.action, outcome: 'not-sent', fact, definitionVerified: false, message: text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }
@@ -260,7 +269,8 @@ export async function compileTriggerEvents(driver: SqliteDriverSession, definiti
 export async function applySqliteObjects(driver: SqliteDriverSession, claim: SqliteObjectsClaim, input: SqliteObjectsApplyRequest, control: SqliteObjectsControl): Promise<SqliteObjectsOutcome> {
   const snapshot = claim.catalogue; let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
   const fact = (phase: SqliteObjectsFact['phase']): SqliteObjectsFact => ({ operationId: input.operationId, target: { ...snapshot.target }, action: snapshot.action,
-    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), ...(claim.compiled.views ? { views: claim.compiled.views } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
+    ...(claim.compiled.triggers ? { triggers: claim.compiled.triggers } : {}), ...(claim.compiled.views ? { views: claim.compiled.views } : {}),
+    ...(claim.compiled.viewReplacements ? { viewReplacements: claim.compiled.viewReplacements } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteObjectsFact['phase']) => { const result: unknown = input.recordObjectsFact(fact(phase)); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite对象事实必须同步持久化'); };
   try {
     control.check();
@@ -273,7 +283,10 @@ export async function applySqliteObjects(driver: SqliteDriverSession, claim: Sql
     record('writing');
     // 关系白名单按批次只保存一份；不能为每条附属trigger复制4096项而放大目录预算。
     const allowedRelations = snapshot.facts.eligibleRelations.map(relation => relation.name);
-    if (snapshot.target.kind === 'view' && snapshot.action === 'replace' && !allowedRelations.some(name => fold(name) === fold(snapshot.target.name))) allowedRelations.push(snapshot.target.name);
+    for (const { catalogue: { action, target } } of claim.changes) {
+      if (target.kind === 'view' && action === 'replace' && !allowedRelations.some(name => fold(name) === fold(target.name)))
+        allowedRelations.push(target.name);
+    }
     for (const step of claim.compiled.steps) {
       control.check();
       try { const result = await driver.execute(step.sql, { parameters: [], ...(step.createGuard ? { createGuard: { ...step.createGuard, allowedRelations } } : {}) }); if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== 0) throw Error('SQLite原对象DDL缺少完整回执'); completedStatements++; }
@@ -290,7 +303,7 @@ export async function applySqliteObjects(driver: SqliteDriverSession, claim: Sql
       definitions.push(sql); eventsByTable.set(table, definitions);
     }
     for (const [table, definitions] of eventsByTable) await compileTriggerEvents(driver, definitions, table, control);
-    // SQLite 允许先登记尚未解析的视图定义。全部补建后再编译查询，任何依赖或输出列异常都回滚整组。
+    // SQLite 允许先登记尚未解析的视图定义。全部定义就位后再编译查询，任何依赖或输出列异常都回滚整组。
     for (const { catalogue } of claim.changes) {
       const { target, action, expectedViewColumns, attachedTriggers } = catalogue;
       if (action === 'drop' || target.kind !== 'view') continue;
@@ -317,5 +330,9 @@ export async function applySqliteObjects(driver: SqliteDriverSession, claim: Sql
   }
   if (!committed) { control.beginCleanup(); if (driver.isUsable && driver.transaction === true) try { await driver.execute('ROLLBACK'); rollback = true; } catch (reason) { control.cleanupFailed(reason); } else if (begun) control.cleanupFailed(Error('SQLite对象原写事务回滚未确认')); }
   const outcome: SqliteObjectsOutcome['outcome'] = committed ? 'committed' : rollback ? 'rolled-back' : begun || sent ? 'unknown' : 'not-sent'; if (!committed) try { record(outcome); } catch { warning = true; }
-  return { operationId: input.operationId, target: { ...snapshot.target }, action: snapshot.action, outcome, fact: fact(outcome), definitionVerified: committed && verified, message: committed ? claim.compiled.views ? `已补建 ${claim.compiled.views.length} 个视图，并核对其依赖与输出列。` : text.committed : outcome === 'unknown' ? text.unknown : outcome === 'rolled-back' ? rollbackMessage : text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
+  const { views, viewReplacements } = claim.compiled;
+  const committedMessage = views ? `已${viewReplacements ? '同步' : '补建'} ${views.length} 个视图，并核对其依赖与输出列。` : text.committed;
+  return { operationId: input.operationId, target: { ...snapshot.target }, action: snapshot.action, outcome, fact: fact(outcome),
+    definitionVerified: committed && verified, message: committed ? committedMessage : outcome === 'unknown' ? text.unknown :
+      outcome === 'rolled-back' ? rollbackMessage : text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }

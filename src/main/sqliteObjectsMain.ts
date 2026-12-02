@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
-import { getSqliteObjectsAcknowledgements, parseSqliteObjectsCreateHeader, assertSqliteObjectPlanAcknowledgements, assertSqliteObjectsFactTransition, buildSqliteObjectsPlan, buildSqliteObjectsBatchPlan, sqliteObjectsConfirmation, sqliteObjectsSelections, sqliteObjectsInspectSchema, sqliteObjectsInspectionSchema, sqliteObjectsPreviewSchema, sqliteObjectsPreviewOutputSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsFactSchema, sqliteObjectsOutcomeSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, type SqliteObjectsAction, type SqliteObjectsAcknowledgement, type SqliteObjectsTarget, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome, type SqliteTriggerBatchItem } from '../shared/sqliteObjects';
+import { getSqliteObjectsAcknowledgements, parseSqliteObjectsCreateHeader, assertSqliteObjectPlanAcknowledgements, assertSqliteObjectsFactTransition, buildSqliteObjectsPlan, buildSqliteTriggerBatchPlan, describeSqliteViewBatch, sqliteObjectsConfirmation, sqliteObjectsSelections, sqliteObjectsInspectSchema, sqliteObjectsInspectionSchema, sqliteObjectsPreviewSchema, sqliteObjectsPreviewOutputSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsFactSchema, sqliteObjectsOutcomeSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, type SqliteObjectsAction, type SqliteObjectsAcknowledgement, type SqliteObjectsTarget, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome, type SqliteTriggerBatchItem, type SqliteViewReplacement } from '../shared/sqliteObjects';
 import { sqliteObjectsFactMessage, sqliteObjectsTaskMessage } from '../shared/sqliteObjectsFact';
 
 interface Ports {
@@ -12,7 +12,7 @@ interface Ports {
 }
 interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteObjectsTarget; action: SqliteObjectsAction; expires: number; revoked: boolean; cancelled?(): boolean; }
 interface Catalogue extends Source { id: string; expectedTriggerTable?: string; expectedViewColumns?: string[]; attachedTriggers: { name: string; digest: string }[]; }
-interface Preview extends Source { id: string; catalogueIds: string[]; triggers?: SqliteTriggerBatchItem[]; views?: string[]; statements: number; confirmation: string; requiredAcknowledgements: SqliteObjectsAcknowledgement[]; }
+interface Preview extends Source { id: string; catalogueIds: string[]; triggers?: SqliteTriggerBatchItem[]; views?: string[]; viewReplacements?: SqliteViewReplacement[]; statements: number; confirmation: string; requiredAcknowledgements: SqliteObjectsAcknowledgement[]; }
 interface Operation { owner: ColumnsInvocation; catalogues?: Catalogue[]; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** Main仅保存原附属触发器名称及定义摘要，SQL正文不随任务或能力元数据持久化。 */
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -134,13 +134,17 @@ export class SqliteObjectsMain {
       const catalogue = this.catalogues.get(catalogueId);
       if (!catalogue || !this.ports.same(catalogue.owner, owner)) throw Error(text.stale);
       this.valid(catalogue);
-      return { catalogue, target: catalogue.target, action: catalogue.action, expectedTriggerTable: catalogue.expectedTriggerTable, expectedViewColumns: catalogue.expectedViewColumns, sql };
+      return { catalogue, target: catalogue.target, action: catalogue.action, expectedTriggerTable: catalogue.expectedTriggerTable, expectedViewColumns: catalogue.expectedViewColumns, attachedTriggers: catalogue.attachedTriggers, sql };
     });
     const catalogues = selections.map(selection => selection.catalogue), source = catalogues[0];
-    const batch = selections.length > 1 ? buildSqliteObjectsBatchPlan(selections) : undefined;
-    const plan = batch ?? buildSqliteObjectsPlan(source.target, source.action, input.sql);
-    const restored = source.action === 'replace' && source.target.kind === 'view' ? source.attachedTriggers : [];
-    const requiredAcknowledgements = batch?.requiredAcknowledgements ?? getSqliteObjectsAcknowledgements(source.target, source.action, source.attachedTriggers.length);
+    const viewBatch = selections.length > 1 && source.target.kind === 'view' ? describeSqliteViewBatch(selections) : undefined;
+    const triggerBatch = selections.length > 1 && source.target.kind === 'trigger' ? buildSqliteTriggerBatchPlan(selections) : undefined;
+    // 每条视图定义按原目录重新编译；触发器仅存摘要，按恢复顺序核对完整 SQL。
+    const definitions = triggerBatch?.sql ?? selections.flatMap(({ target, action, sql }) => buildSqliteObjectsPlan(target, action, sql).sql);
+    const restored = selections.filter(item => item.action === 'replace' && item.target.kind === 'view').flatMap(item => item.attachedTriggers);
+    const attachedTriggerCount = viewBatch?.attachedTriggerCount ?? source.attachedTriggers.length;
+    const requiredAcknowledgements = viewBatch?.requiredAcknowledgements ?? triggerBatch?.requiredAcknowledgements ??
+      getSqliteObjectsAcknowledgements(source.target, source.action, attachedTriggerCount);
     const operation = this.operation(owner, input.taskId, () => { for (const catalogue of catalogues) this.valid(catalogue, true); });
     operation.catalogues = catalogues;
     let accepted: Preview | undefined, receivedId: string | undefined;
@@ -148,9 +152,32 @@ export class SqliteObjectsMain {
       this.start(input.taskId, 'sqlite.objects.preview'); operation.check(); operation.sent = true;
       const received = await this.ports.request('sqlite.objects.preview', { ...input, assertCurrent: operation.check }), id = (received as { previewId?: unknown } | undefined)?.previewId;
       if (typeof id === 'string' && id.length > 0 && id.length <= 200) receivedId = id;
-      const output = sqliteObjectsPreviewOutputSchema.parse(received); operation.check(); const expires = Date.parse(output.expiresAt);
-      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || output.sql.length !== plan.sql.length + restored.length || plan.sql.some((sql, index) => digest(output.sql[index]) !== digest(sql)) || restored.some((trigger, index) => { const sql = output.sql[plan.sql.length + index], header = parseSqliteObjectsCreateHeader(sql); return digest(sql) !== trigger.digest || header.kind !== 'trigger' || header.name !== trigger.name; }) || output.action !== source.action || JSON.stringify(output.triggers) !== JSON.stringify(batch?.triggers) || JSON.stringify(output.views) !== JSON.stringify(batch?.views) || output.attachedTriggerCount !== source.attachedTriggers.length || digest(output.requiredAcknowledgements) !== digest(requiredAcknowledgements) || output.confirmation !== sqliteObjectsConfirmation(source.target, batch?.triggers, batch?.views) || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
-      accepted = { ...source, id: output.previewId, catalogueIds: catalogues.map(catalogue => catalogue.id), triggers: batch?.triggers, views: batch?.views, statements: output.sql.length, confirmation: output.confirmation, requiredAcknowledgements: [...output.requiredAcknowledgements], expires, cancelled: () => operation.cancelled }; this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
+      const output = sqliteObjectsPreviewOutputSchema.parse(received);
+      operation.check();
+      const expires = Date.parse(output.expiresAt);
+      const sqlMatches = output.sql.length === definitions.length + restored.length &&
+        definitions.every((sql, index) => digest(output.sql[index]) === digest(sql)) &&
+        restored.every((trigger, index) => {
+          const sql = output.sql[definitions.length + index], header = parseSqliteObjectsCreateHeader(sql);
+          return digest(sql) === trigger.digest && header.kind === 'trigger' && header.name === trigger.name;
+        });
+      const batchMatches = JSON.stringify(output.triggers) === JSON.stringify(triggerBatch?.triggers) &&
+        JSON.stringify(output.views) === JSON.stringify(viewBatch?.views) &&
+        JSON.stringify(output.viewReplacements) === JSON.stringify(viewBatch?.viewReplacements);
+      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || output.action !== source.action ||
+        !sqlMatches || !batchMatches || output.attachedTriggerCount !== attachedTriggerCount ||
+        digest(output.requiredAcknowledgements) !== digest(requiredAcknowledgements) ||
+        output.confirmation !== sqliteObjectsConfirmation(source.target, triggerBatch?.triggers, viewBatch?.views) ||
+        !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 ||
+        this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
+      accepted = {
+        ...source, id: output.previewId, catalogueIds: catalogues.map(catalogue => catalogue.id),
+        triggers: triggerBatch?.triggers, views: viewBatch?.views, viewReplacements: viewBatch?.viewReplacements,
+        statements: output.sql.length, confirmation: output.confirmation, requiredAcknowledgements: [...output.requiredAcknowledgements],
+        expires, cancelled: () => operation.cancelled,
+      };
+      this.previews.set(accepted.id, accepted);
+      this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteObjectsTaskMessage('sqlite.objects.preview', 'completed') }); return output;
     } catch (reason) {
       if (accepted) await this.discard('preview', accepted).catch(() => {}); else if (receivedId && !this.previews.has(receivedId)) await this.ports.request('sqlite.objects.release', { previewId: receivedId }).catch(() => {});
@@ -160,7 +187,7 @@ export class SqliteObjectsMain {
   /** 同步保存原随机操作的最小对象DDL事实，不能用回包补造COMMIT ACK。 */
   private record(id: string, operationId: string, source: Preview, value: SqliteObjectsFact): void {
     const fact = sqliteObjectsFactSchema.parse(value), current = this.ports.task(id);
-    if (!current || current.kind !== 'sqlite.objects.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements || fact.action !== source.action || JSON.stringify(fact.triggers) !== JSON.stringify(source.triggers) || JSON.stringify(fact.views) !== JSON.stringify(source.views)) throw Error('SQLite对象定义回执不属于原操作');
+    if (!current || current.kind !== 'sqlite.objects.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements || fact.action !== source.action || JSON.stringify(fact.triggers) !== JSON.stringify(source.triggers) || JSON.stringify(fact.views) !== JSON.stringify(source.views) || JSON.stringify(fact.viewReplacements) !== JSON.stringify(source.viewReplacements)) throw Error('SQLite对象定义回执不属于原操作');
     if (current.sqliteObjects) assertSqliteObjectsFactTransition(current.sqliteObjects, fact);
     const next: TaskRecord = { ...current, sqliteObjects: fact, message: sqliteObjectsFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
     this.ports.replace(next); if (current.sqliteObjects?.phase !== 'writing' || fact.phase !== 'writing') this.ports.save(next);
@@ -171,7 +198,8 @@ export class SqliteObjectsMain {
     this.ports.assert(owner); const source = this.previews.get(input.previewId); if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale); this.valid(source);
     const operation = this.operation(owner, input.taskId, () => this.valid(source, true)), operationId = randomUUID(); this.previews.delete(source.id); let result: SqliteObjectsOutcome | undefined;
     try {
-      this.start(input.taskId, 'sqlite.objects.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, action: source.action, ...(source.triggers ? { triggers: source.triggers } : {}), ...(source.views ? { views: source.views } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
+      this.start(input.taskId, 'sqlite.objects.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, action: source.action, ...(source.triggers ? { triggers: source.triggers } : {}), ...(source.views ? { views: source.views } : {}),
+        ...(source.viewReplacements ? { viewReplacements: source.viewReplacements } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error(source.triggers || source.views ? '请确认准确的main库名；原对象定义预览已消费，对象DDL尚未发送' : '请确认准确的main.对象名；原对象定义预览已消费，对象DDL尚未发送');
       assertSqliteObjectPlanAcknowledgements(source.requiredAcknowledgements, input.acknowledgements);
       operation.check(); operation.sent = true;

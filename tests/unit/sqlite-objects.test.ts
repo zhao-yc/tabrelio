@@ -90,6 +90,54 @@ describe('SQLite视图触发器对象管理完整native目录与独立事务', (
     }
   });
 
+  it.each([false, true])('同批补建并替换两个视图，恢复所有触发器后再校验（列改名=%s）', async invalid => {
+    const profile = fixture(), { app } = runtime(profile);
+    disk(profile, db => db.exec(`CREATE TRIGGER dep_insert INSTEAD OF INSERT ON dependent
+      BEGIN INSERT INTO audit VALUES('dependent', NEW.note); END`));
+    const snapshot = definitions(profile);
+    const selections = [
+      { name: 'viewed', action: 'replace', body: 'SELECT id,note FROM foundation', columns: ['id', 'note'] },
+      { name: 'foundation', action: 'create', body: 'SELECT id,upper(note) AS note FROM subject', columns: ['id', 'note'] },
+      { name: 'dependent', action: 'replace', body: invalid ? 'SELECT id,note AS renamed FROM viewed' : 'SELECT id,note FROM viewed',
+        columns: ['id', invalid ? 'renamed' : 'note'] },
+    ];
+    const entries = [];
+    for (const { name, action, columns, body } of selections) {
+      const catalogue = sqliteObjectsInspectionSchema.parse(await app.request('sqlite.objects.inspect', {
+        connectionId: profile.id, database: 'main', kind: 'view', name, action, expectedViewColumns: columns,
+        taskId: '混合视图目录' + ++serial, assertCurrent: () => {},
+      }));
+      entries.push({ catalogueId: catalogue.catalogueId, sql: `CREATE VIEW ${name} AS ${body}` });
+    }
+    const [first, ...additional] = entries;
+    const plan = sqliteObjectsPreviewOutputSchema.parse(await app.request('sqlite.objects.preview', {
+      ...first, additional, taskId: '视图混合同步预览' + ++serial, assertCurrent: () => {},
+    }));
+    const viewReplacements = [{ name: 'viewed', attachedTriggerCount: 2 }, { name: 'dependent', attachedTriggerCount: 1 }];
+    expect(plan).toMatchObject({ confirmation: 'main', views: selections.map(item => item.name), viewReplacements, attachedTriggerCount: 3 });
+    expect(plan.requiredAcknowledgements).toEqual(['definition-effects', 'native-validation', 'dependent-objects', 'attached-view-triggers']);
+    expect(plan.sql.slice(5)).toEqual(['view_insert', 'view_update', 'dep_insert'].map(name => snapshot.find(row => row.name === name)?.sql));
+    expect(definitions(profile)).toEqual(snapshot);
+    const submission = apply(app, plan);
+    const result = await submission.result;
+    expect(result).toMatchObject({ outcome: invalid ? 'rolled-back' : 'committed', definitionVerified: !invalid,
+      fact: { viewReplacements, requestedStatements: 8, completedStatements: 8 } });
+    if (invalid) {
+      expect(result.message).toContain('目标触发器无法编译');
+      expect(result.fact.rollbackAcknowledged).toBe(true);
+      expect(definitions(profile)).toEqual(snapshot);
+    } else {
+      expect(result.fact.commitAcknowledged).toBe(true);
+      expect(definitions(profile).filter(row => row.type === 'trigger')).toEqual(snapshot.filter(row => row.type === 'trigger'));
+      disk(profile, db => {
+        expect(db.prepare('SELECT * FROM dependent ORDER BY id').all()).toEqual([{ id: 1, note: '甲' }, { id: 2, note: '乙' }]);
+        expect(db.prepare('SELECT * FROM audit').all()).toEqual([]);
+        db.exec("INSERT INTO dependent(id,note) VALUES(3,'写入')");
+        expect(db.prepare('SELECT * FROM audit').all()).toEqual([{ kind: 'dependent', note: '写入' }]);
+      });
+    }
+  });
+
   it('broken既有VIEW可读取修复，不SELECT旧定义；新VIEW必须通过native LIMIT0解析', async () => {
     const profile = fixture('CREATE TABLE subject(id INTEGER PRIMARY KEY,note TEXT,payload); INSERT INTO subject VALUES(1,\'修复原值\',NULL); CREATE VIEW viewed AS SELECT missing FROM nowhere'), { app } = runtime(profile), catalogue = await inspect(app, profile); expect(catalogue.sourceSql).toContain('nowhere'); const first = await preview(app, catalogue, 'CREATE VIEW viewed AS SELECT id,note FROM subject'); expect((await apply(app, first).result).outcome).toBe('committed'); expect(disk(profile, db => db.prepare('SELECT * FROM viewed').all())).toEqual([{ id: 1, note: '修复原值' }]);
     const current = await inspect(app, profile), before = definitions(profile), plan = await preview(app, current, 'CREATE VIEW viewed AS SELECT missing FROM nowhere'); expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 2, rollbackAcknowledged: true } }); expect(definitions(profile)).toEqual(before);

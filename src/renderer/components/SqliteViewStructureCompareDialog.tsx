@@ -9,7 +9,7 @@ import { useWorkspace } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { SqliteStructureEndpoint, type SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { ErrorBox, Field, Modal } from './ui';
-import { SqliteViewBatchCreateDialog } from './SqliteViewBatchCreateDialog';
+import { SqliteViewBatchSyncDialog } from './SqliteViewBatchSyncDialog';
 import { StructureScriptExport } from './StructureScriptExport';
 
 type Endpoint = SqliteStructureSelection;
@@ -27,7 +27,7 @@ type Props = {
 
 export function SqliteViewStructureCompareDialog(props: Props) {
   const [batch, setBatch] = useState(false);
-  return batch ? <SqliteViewBatchCreateDialog {...props} onBack={() => setBatch(false)}/>
+  return batch ? <SqliteViewBatchSyncDialog {...props} onBack={() => setBatch(false)}/>
     : <SqliteSingleViewStructureCompareDialog {...props} onBatch={() => setBatch(true)}/>;
 }
 
