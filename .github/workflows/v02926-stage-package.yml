@@ -1,0 +1,177 @@
+name: v0.29.26 阶段开发预览
+on:
+  push:
+    branches: [codex/v02926-stage-package]
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: 70c358ae91e9c9921b66739ed5550393205a2d8d
+  RELEASE_TAG: v0.29.26
+  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+  DBARK_INTEGRATION_ENABLED: '0'
+jobs:
+  package:
+    name: 阶段构建 · ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: win-x64, runner: windows-2022, arch: x64}
+          - {platform: mac-arm64, runner: macos-15, arch: arm64}
+          - {platform: mac-x64, runner: macos-15-intel, arch: x64}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 70c358ae91e9c9921b66739ed5550393205a2d8d
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - name: 核对构建提交、版本和宿主架构
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          node -e 'const assert = require("node:assert/strict"); assert.equal("v"+require("./package.json").version,process.env.RELEASE_TAG); assert.equal(process.arch,process.env.EXPECTED_ARCH)'
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec install-electron
+      - run: pnpm check:runtime
+      - if: runner.os == 'Windows'
+        run: node scripts/check-backup-windows-helper.mjs
+      - run: pnpm build
+      - name: SQLite 数据传输与结构同步专项
+        run: >-
+          pnpm exec playwright test
+          tests/e2e/sqlite-structure-compare-native.spec.ts
+          tests/e2e/sqlite-view-structure-compare-native.spec.ts
+          tests/e2e/sqlite-table-transfer-native.spec.ts
+          --workers=1 --retries=0 --trace=off --output=test-results/sqlite-source
+        env:
+          DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST: '1'
+          DBARK_SQLITE_VIEW_SYNC_NATIVE_TEST: '1'
+          DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST: '1'
+      - name: 构建 Windows NSIS 安装包
+        if: runner.os == 'Windows'
+        shell: bash
+        run: pnpm exec electron-builder --win --x64 --publish never "--config.extraMetadata.dbarkBuildCommit=$SOURCE_SHA"
+      - name: 构建并验证 macOS 分发文件
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          pnpm exec electron-builder --mac zip "--$PACKAGE_ARCH" --publish never "--config.extraMetadata.dbarkBuildCommit=$SOURCE_SHA"
+          base="release/tabrelio-${RELEASE_TAG#v}-mac-${PACKAGE_ARCH}-unsigned"
+          unzip -tq "$base.zip"
+          if [ "$PACKAGE_ARCH" = 'arm64' ]; then
+            hdiutil create -srcfolder 'release/mac-arm64' -format UDZO -volname tabrelio "$base.dmg"
+            hdiutil verify "$base.dmg"
+          fi
+      - name: 从实际 Windows 和 macOS 分发文件启动并核对 IPC
+        shell: bash
+        env:
+          PACKAGE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { createHash } = require('node:crypto');
+          const { spawnSync } = require('node:child_process');
+          const { mkdirSync, mkdtempSync, readFileSync, realpathSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join, resolve } = require('node:path');
+          const version = require('./package.json').version;
+          const platform = process.env.PACKAGE_PLATFORM;
+          const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'tabrelio-stage-'));
+          const prefix = resolve('release', `tabrelio-${version}-${platform}-unsigned`);
+          const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+          function run(command, args, options = {}) {
+            const result = spawnSync(command, args, { stdio: 'inherit', timeout: 180000, ...options });
+            if (result.error) throw result.error;
+            assert.equal(result.status, 0, command);
+          }
+          let executable;
+          if (process.platform === 'win32') {
+            run(prefix + '.exe', ['/S', '/currentuser', '/D=' + directory], { windowsVerbatimArguments: true });
+            assert.equal(digest(join(directory, 'resources', 'app.asar')), digest(resolve('release/win-unpacked/resources/app.asar')));
+            executable = join(directory, 'tabrelio.exe');
+          } else {
+            const app = join(directory, 'tabrelio.app');
+            const arm64 = platform === 'mac-arm64';
+            if (arm64) {
+              const mount = join(directory, 'mount');
+              mkdirSync(mount);
+              run('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mount, prefix + '.dmg']);
+              try { run('ditto', [join(mount, 'tabrelio.app'), app]); }
+              finally { run('hdiutil', ['detach', mount]); }
+            } else {
+              run('ditto', ['-x', '-k', prefix + '.zip', directory]);
+            }
+            run('codesign', ['--verify', '--deep', '--strict', app]);
+            const source = arm64 ? 'mac-arm64' : 'mac';
+            assert.equal(digest(join(app, 'Contents/Resources/app.asar')), digest(resolve('release', source, 'tabrelio.app/Contents/Resources/app.asar')));
+            executable = join(app, 'Contents/MacOS/tabrelio');
+          }
+          run(process.execPath, [
+            'node_modules/@playwright/test/cli.js', 'test', 'tests/e2e/desktop.spec.ts',
+            '--grep', '桌面启动、存储、进程隔离与输入校验|渲染页面只能访问固定的隔离接口',
+            '--workers=1', '--retries=0', '--trace=off', '--output=test-results/installed',
+          ], { env: { ...process.env, DBARK_EXECUTABLE_PATH: executable } });
+          NODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v02926-package-${{ matrix.platform }}
+          path: release/tabrelio-0.29.26-*-unsigned.*
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v02926-evidence-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+  draft:
+    name: 汇总并建立 Release 草稿
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 70c358ae91e9c9921b66739ed5550393205a2d8d
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v02926-package-*
+          path: stage-assets
+          merge-multiple: true
+      - name: 校验三平台资产并暂存阶段预览
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          notes="docs/releases/$RELEASE_TAG.md"
+          version="${RELEASE_TAG#v}"
+          git archive --format=zip --prefix="tabrelio-$version/" --output="stage-assets/tabrelio-$version-source.zip" HEAD
+          for suffix in win-x64-unsigned.exe mac-arm64-unsigned.dmg mac-x64-unsigned.zip source.zip; do
+            test -s "stage-assets/tabrelio-$version-$suffix"
+          done
+          (cd stage-assets && sha256sum tabrelio-* > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          {
+            cat "$notes"
+            printf '\n## 本版验收\n\n'
+            printf -- '- Windows x64、Apple 芯片和 Intel Mac 的 SQLite 传输与结构同步源码专项各 4 项通过。\n'
+            printf -- '- Windows 运行实际 NSIS 安装包，Apple 芯片运行从 DMG 复制的应用，Intel Mac 运行从 ZIP 解出的应用。三个平台各通过 2 项启动及 IPC 检查。\n'
+            printf -- '- 本批执行阶段专项，完整回归和私网实库待验。[构建及测试记录](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$RELEASE_TAG" stage-assets/* --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --draft --prerelease --latest=false --title "tabrelio $version 阶段开发预览" --notes-file "$RUNNER_TEMP/release-notes.md"
