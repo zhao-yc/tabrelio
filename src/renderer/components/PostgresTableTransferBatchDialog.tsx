@@ -23,7 +23,8 @@ type Entry = { table: string; schema: string; name: string; filters: FilterRule[
   mapping: FieldMapping; targetScope: PostgresReplacementScope; targetFilters: FilterRule[]; targetFilterMode: FilterMode };
 type Catalogue = { tables: string[]; targets: string[] };
 type Mode = PostgresTableTransferBatchConfiguration['mode'];
-type ComparisonCreation = { candidates: readonly string[]; filter: string; tablePairs: readonly PostgresStructureTablePair[]; onUncertain(): void };
+type ComparisonCreation = { candidates: readonly string[]; filter: string; tablePairs: readonly PostgresStructureTablePair[];
+  onUncertain(): void; onStage?(tables: PostgresStructureTablePair[]): string | undefined };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 const tableName = ({ schema, name }: Entry) => schema && name && !name.includes('\0') ? postgresIdentifier(schema) + '.' + postgresIdentifier(name) : '';
 const activeFilter = (rules: FilterRule[], mode: FilterMode) => rules.some(rule => rule.enabled !== false) ? { rules, mode } : undefined;
@@ -312,6 +313,9 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{fromComparison ? text.backToComparison : text.close}</button>
+      {fromComparison?.onStage && mode === 'create-structure' && <button disabled={disabled || !ready} onClick={() => {
+        if (!active.current && configuration.success) setError(fromComparison.onStage?.(configuration.data.tables.map(({ source, target }) => ({ source, target }))) ?? '');
+      }}>{text.stageCreation}</button>}
       {onBack && <button disabled={busy} onClick={() => { if (!active.current) onBack(); }}>{text.back}</button>}
       {running === 'transfer' && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button className="primary" disabled={disabled || !ready} onClick={() => void perform(false)}>{text.preview}</button>

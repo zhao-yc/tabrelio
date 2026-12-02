@@ -96,6 +96,7 @@ export const postgresTableTransferZh = {
   updateExisting: '仅更新已有行', skipExisting: '仅补入缺失行', replace: '替换目标数据',
   createStructure: '新建表 · 仅结构', createData: '新建表 · 结构和数据',
   createFromComparison: 'PostgreSQL 补建目标表', backToComparison: '返回多表比较',
+  stageCreation: '将待建表加入同步清单',
   createSchema: '目标 schema', createName: '新表名', schemaLoading: '正在读取可建表的 schema', noWritableSchema: '目标库没有可建表的 schema',
   sourceFilter: '来源记录筛选', filterLoading: '正在读取来源字段',
   targetFilter: '目标记录筛选', targetFilterLoading: '正在读取目标字段',

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type PostgresStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
+import { postgresStructureBatchCreateLimit, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
   type PostgresStructureCompareInput, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
@@ -73,11 +73,14 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [running, setRunning] = useState<'catalogue' | 'compare' | 'preview' | 'apply'>();
   const [stopping, setStopping] = useState(false);
   const [staged, setStaged] = useState<Staged[]>([]);
+  const [createTables, setCreateTables] = useState<PostgresStructureTablePair[]>([]);
   const [preview, setPreview] = useState<PostgresStructureBatchPreview>();
   const [confirmation, setConfirmation] = useState('');
   const [unknown, setUnknown] = useState(false);
   const active = useRef<Active | undefined>(undefined);
   const busy = !!running;
+  const batchReady = staged.length + createTables.length >= 2;
+  const projectedPairs = [...tablePairs, ...createTables];
   const profileOptions = postgresStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: scope(source), target: scope(target), pairs: tablePairs });
   useEffect(() => () => { if (active.current) active.current.stopped = true; }, []);
   useEffect(() => {
@@ -90,7 +93,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const matches = (name: string) => name.toLowerCase().includes(needle);
   const [left, right] = catalogue ?? [[], []];
   const usedSource = new Set(pairs.map(pair => pair.source)), usedTarget = new Set(pairs.map(pair => pair.target));
-  const [availableSource, availableTarget] = [left.filter(name => !usedSource.has(name)), right.filter(name => !usedTarget.has(name))];
+  const [availableSource, availableTarget] = [left.filter(name => !usedSource.has(name) && !createTables.some(pair => pair.source === name)),
+    right.filter(name => !usedTarget.has(name) && !createTables.some(pair => pair.target === name))];
   const sources = availableSource.filter(matches), targets = availableTarget.filter(matches);
   const rightNames = new Set(right), leftNames = new Set(left);
   const missingSource = availableSource.filter(name => !rightNames.has(name));
@@ -98,7 +102,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
 
   function clearPreview() { setPreview(undefined); setConfirmation(''); }
-  function invalidate(message: string = text.stale) { setStaged([]); setResults(new Map()); clearPreview(); setNotice(message); }
+  function invalidate(message: string = text.stale) { setStaged([]); setCreateTables([]); setResults(new Map()); clearPreview(); setNotice(message); }
 
   function replaceComparison(next: Sides, directories: Catalogue, nextPairs: ComparePair[], message = '') {
     setSides(next); setCatalogue(directories); setPairs(nextPairs);
@@ -110,7 +114,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     if (active.current) return;
     setSides(previous => ({ ...previous, [side]: endpoint }));
     setCatalogue(undefined); setPairs([]); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError('');
-    setStaged([]); clearPreview(); setUnknown(false);
+    setStaged([]); setCreateTables([]); clearPreview(); setUnknown(false);
   }
 
   async function load() {
@@ -125,7 +129,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         retained.push({ source: source.table, target: target.table });
       if (retained.length < pairs.length) setNotice(text.pairRemoved(pairs.length - retained.length));
       setCatalogue([left, right]); setPairs(retained); setDraft(emptyPair); setResults(new Map());
-      setStaged([]); clearPreview(); setUnknown(false);
+      setStaged([]); setCreateTables([]); clearPreview(); setUnknown(false);
     } catch (reason) { setError(errorMessage(reason)); }
     finally { active.current = undefined; setRunning(undefined); }
   }
@@ -160,22 +164,34 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       pairs.map(pair => ({ source: pair.target, target: pair.source })), text.swapped);
   }
 
-  function rememberCreated(created: readonly PostgresStructureTablePair[]) {
+  function rememberCreated(created: readonly PostgresStructureTablePair[], message?: string) {
     // 只将提交回读确认的表补入目录。自动配对用剩余额度，不替换已有配对。
     const paired = created.filter(pair => !usedSource.has(pair.source) && !usedTarget.has(pair.target)).slice(0, batchPairLimit - pairs.length);
     setCatalogue(previous => previous && [previous[0], [...new Set([...previous[1], ...created.map(pair => pair.target)])].sort()]);
     if (paired.length) setPairs([...pairs, ...paired]);
     const name = created[0].target;
-    invalidate(created.length > 1 ? text.createdBatch(created.length, paired.length) : paired.length ? text.createdAndPaired(name) : text.created(name));
+    invalidate(message ?? (created.length > 1 ? text.createdBatch(created.length, paired.length) : paired.length ? text.createdAndPaired(name) : text.created(name)));
     onRefresh(target.connectionId);
   }
 
   function creationUncertain() { invalidate(); setCatalogue(undefined); setUnknown(true); }
 
+  function stageCreations(additions: PostgresStructureTablePair[]) {
+    const next = [...createTables, ...additions];
+    if (next.length > postgresStructureBatchCreateLimit) return text.creationLimit(postgresStructureBatchCreateLimit);
+    if (pairs.length + next.length > batchPairLimit) return text.limit(batchPairLimit);
+    const all = [...tablePairs, ...next];
+    if (additions.some(pair => !missingSource.includes(pair.source) || rightNames.has(pair.target)) ||
+        new Set(all.map(pair => pair.source)).size !== all.length || new Set(all.map(pair => pair.target)).size !== all.length)
+      return text.creationConflict;
+    setCreateTables(next); setResults(new Map()); clearPreview(); setNotice(text.stagedCreation);
+    setCreation(undefined); setBatchCreation(undefined);
+  }
+
   function append(additions: ComparePair[]) {
     if (active.current) return;
     if (!additions.length) { setNotice(text.noMatches); return; }
-    if (pairs.length + additions.length > batchPairLimit) { setNotice(text.limit(batchPairLimit)); return; }
+    if (pairs.length + createTables.length + additions.length > batchPairLimit) { setNotice(text.limit(batchPairLimit)); return; }
     setPairs([...pairs, ...additions]); setDraft(emptyPair); setResults(new Map()); setNotice(''); clearPreview();
   }
 
@@ -190,6 +206,11 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   function removeStage(source: string) {
     setStaged(previous => previous.filter(item => item.source !== source));
     clearPreview();
+  }
+
+  function removeCreation(source: string) {
+    setCreateTables(previous => previous.filter(pair => pair.source !== source));
+    setResults(new Map()); clearPreview(); setNotice('');
   }
 
   const endpoints = (pair: ComparePair): Sides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
@@ -207,7 +228,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         work.taskId = uid();
         let result: Result;
         try {
-          const { differences } = await invoke('postgres.structureCompare.read', { ...endpoints(pair), tablePairs, taskId: work.taskId });
+          const { differences } = await invoke('postgres.structureCompare.read', { ...endpoints(pair), tablePairs: projectedPairs, taskId: work.taskId });
           result = { total: differences.length, selectable: differences.filter(item => !item.blocked).length };
         } catch (reason) { result = { error: errorMessage(reason) }; }
         if (!work.stopped) setResults(previous => new Map(previous).set(pair.source, result));
@@ -226,9 +247,10 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   }
 
   async function sync(write: boolean) {
-    if (active.current || unknown || staged.length < 2 || write && (!preview || confirmation !== preview.confirmation)) return;
+    if (active.current || unknown || !batchReady || write && (!preview || confirmation !== preview.confirmation)) return;
     const taskId = uid(), work = { taskId, stopped: false };
-    const request = { taskId, source: scope(source), target: scope(target), tables: staged, tablePairs };
+    const request = { taskId, source: scope(source), target: scope(target), tables: staged,
+      tablePairs: tablePairs.length ? tablePairs : undefined, createTables: createTables.length ? createTables : undefined };
     active.current = work;
     setRunning(write ? 'apply' : 'preview'); setNotice(''); setError(''); clearPreview();
     try {
@@ -238,26 +260,27 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       } else {
         const result = await invoke('postgres.structureCompare.batch.apply', { ...request, token: preview!.token, confirmation });
         if (result.outcome === 'committed') {
-          invalidate(); setNotice(result.message); onRefresh(target.connectionId);
+          if (preview?.createTables?.length) rememberCreated(preview.createTables, result.message);
+          else { invalidate(result.message); onRefresh(target.connectionId); }
         } else {
-          if (result.outcome === 'unknown') { invalidate(); setUnknown(true); }
+          if (result.outcome === 'unknown') creationUncertain();
           setError(result.message);
         }
       }
     } catch (reason) {
-      if (write) { invalidate(); setUnknown(true); }
+      if (write) creationUncertain();
       setError((write ? text.batchUnconfirmed + ' ' : '') + errorMessage(reason));
     } finally { active.current = undefined; setRunning(undefined); setStopping(false); }
   }
 
   if (creation) return <PostgresTableTransferDialog connections={connections} onDirtyChange={onDirtyChange}
-    fromComparison={{ source: { ...source, table: creation }, target: scope(target), tablePairs }}
+    fromComparison={{ source: { ...source, table: creation }, target: scope(target), tablePairs, onStage: pair => stageCreations([pair]) }}
     onClose={() => setCreation(undefined)} onCreated={(_connection, table) => rememberCreated([{ source: creation, target: table }])}
     onUncertain={creationUncertain}/>;
   if (batchCreation) return <PostgresTableTransferBatchDialog connections={connections} initial={sides} onDirtyChange={onDirtyChange}
-    fromComparison={{ candidates: batchCreation, filter, tablePairs, onUncertain: creationUncertain }}
+    fromComparison={{ candidates: batchCreation, filter, tablePairs, onUncertain: creationUncertain, onStage: stageCreations }}
     onClose={() => setBatchCreation(undefined)} onCreated={(_connection, created) => rememberCreated(created)}/>;
-  if (review) return renderPair({ ...review, tablePairs }, () => setReview(undefined), invalidate, (comparison, selected) => {
+  if (review) return renderPair({ ...review, tablePairs: projectedPairs }, () => setReview(undefined), invalidate, (comparison, selected) => {
     const value = { source: review.source.table, target: review.target.table, comparison, selected };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
     setNotice(text.staged); setReview(undefined); clearPreview();
@@ -310,17 +333,21 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
-      {!!staged.length && <fieldset>
+      {(!!staged.length || !!createTables.length) && <fieldset>
         <legend>{text.batchTitle}</legend>
         <ul>{staged.map(table => <li key={table.source}>{table.target} · {text.stagedCount(table.selected.length)}{' '}
-          <button disabled={busy} onClick={() => removeStage(table.source)}>{text.removePlan}</button></li>)}</ul>
-        {staged.length < 2 && <p>{text.batchMinimum}</p>}
-        <button disabled={busy || unknown || staged.length < 2} onClick={() => void sync(false)}>{text.batchPlan}</button>
+          <button disabled={busy} onClick={() => removeStage(table.source)}>{text.removePlan}</button></li>)}
+          {createTables.map(table => <li key={table.source}>{table.source} → {table.target} · {text.plannedCreation}{' '}
+            <button disabled={busy} onClick={() => removeCreation(table.source)}>{text.removePlan}</button></li>)}
+        </ul>
+        {!batchReady && <p>{text.batchMinimum}</p>}
+        <button disabled={busy || unknown || !batchReady} onClick={() => void sync(false)}>{text.batchPlan}</button>
       </fieldset>}
       {preview && <fieldset>
         <legend>{text.batchSql}</legend>
         <p>{connections.find(item => item.id === target.connectionId)?.name ?? target.connectionId} / <strong>{preview.confirmation}</strong></p>
         <p>{text.batchRisk}</p>
+        {preview.createTables?.map(table => <p key={table.source}>{table.target} · {text.plannedCreation}</p>)}
         {preview.tables.map(table => <div key={table.target}>
           {!!table.checkedColumns.length && <p>{table.target} · {postgresStructureCompareZh.checkedColumns} · {table.checkedColumns.join('、')}</p>}
           {table.generationEdits.map(edit => <p key={edit.name}>{table.target}.{edit.name} · {postgresStructureCompareZh.generationEffects[edit.effect]}</p>)}

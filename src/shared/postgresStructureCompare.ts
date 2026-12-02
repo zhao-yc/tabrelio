@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { postgresTableTargetSchema } from './postgresTable';
 import { batchPairLimit } from './dataCompareBatch';
+import { postgresNewIdentifier } from './postgresCreateTable';
+import { parsePostgresCatalogName } from './postgresSql';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
 const tablePair = z.object({ source: endpoint.shape.table, target: endpoint.shape.table }).strict();
@@ -20,11 +22,21 @@ export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict(
 export const postgresStructureSyncApplySchema = pair.extend({ ...selection, token: z.uuid(), confirmation: z.string().min(1).max(1024) })
   .strict().refine(distinct, distinctMessage);
 export const postgresStructureScopeSchema = endpoint.omit({ table: true });
+export const postgresStructureBatchCreateLimit = 16;
+const creationPair = tablePair.refine(({ source, target }) => {
+  const name = parsePostgresCatalogName(target);
+  return !!parsePostgresCatalogName(source) && !!name && postgresNewIdentifier.safeParse(name.schema).success &&
+    postgresNewIdentifier.safeParse(name.name).success && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
+}, '待建表需要有效的来源限定名和目标 schema、表名');
 export const postgresStructureBatchPreviewSchema = z.object({
   taskId: z.uuid(), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
-  tables: z.array(tablePair.extend(selection)).min(2).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
+  tables: z.array(tablePair.extend(selection)).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
+  createTables: z.array(creationPair).min(1).max(postgresStructureBatchCreateLimit).optional(),
   tablePairs: postgresStructureTablePairsSchema.optional(),
-}).strict();
+}).strict().refine(input => {
+  const created = input.createTables ?? [], pairs = [...(input.tablePairs ?? input.tables), ...created];
+  return input.tables.length + created.length >= 2 && pairs.length <= batchPairLimit && distinctTables([...input.tables, ...created]) && distinctTables(pairs);
+}, '批量结构同步需要至少两张不同的表，且配对不能超过 32 对');
 export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
 export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructureSyncPreviewSchema>;
@@ -71,6 +83,7 @@ export interface PostgresStructureBatchPreview {
   confirmation: string;
   statements: PostgresStructureBatchSql[];
   tables: (Pick<PostgresStructureSyncPreview, 'checkedColumns' | 'generationEdits' | 'columnDrops'> & { target: string })[];
+  createTables?: PostgresStructureTablePair[];
 }
 
 export const postgresStructureCompareZh = {

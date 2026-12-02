@@ -29,6 +29,7 @@ const dependencyError = '来源定义依赖目标库尚未核对的自定义对�
 const columnCategories = new Set(['default', 'nullability', 'column-comment']);
 const phase = { dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, addConstraint: 9, addIndex: 10, addForeignKey: 11, comment: 12 };
+export const postgresStructureForeignPhase = phase.addForeignKey;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
 type Column = Facts['output']['columns'][number];
@@ -302,9 +303,9 @@ export async function readPostgresStructureSnapshots(source: PostgresConnection,
 
 const comment = (object: string, value: string | null) => 'COMMENT ON ' + object + ' IS ' + (value === null ? 'NULL' : postgresDdlLiteral(value));
 type ForeignSignature = { schema: string; name: string; fields: string[] };
-type ForeignParent = { oid: string; indexes: string[]; stamp?: string; afterKeys?: ForeignSignature };
+type ForeignParent = { oid?: string; indexes: string[]; stamp?: string; afterKeys?: ForeignSignature };
 export type PostgresStructureBatchParents = {
-  keys(table: string): Promise<{ oid: string; keys: string[][] } | undefined>;
+  keys(table: string, sourceTable: string): Promise<{ oid?: string; keys: string[][] } | undefined>;
 };
 const matchesForeignFields = (key: string[], fields: string[]) => key.length === fields.length && key.every(name => fields.includes(name));
 
@@ -435,7 +436,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         const { schema, name: table } = after.reference ?? { schema: details.foreign.schema, name: details.foreign.table };
         const qualifier = qualified(schema, table), { pairs } = details.foreign;
         const fields = [...new Set(pairs.map(pair => pair.remote))];
-        const projected = await batch?.keys(qualifier);
+        const projected = await batch?.keys(qualifier, qualified(details.foreign.schema, details.foreign.table));
         if (projected) {
           if (!projected.keys.some(key => matchesForeignFields(key, fields))) throw Error('请一并选择外键父表可引用的唯一键 ' + qualifier);
           foreignParents.set(name, { oid: projected.oid, indexes: [], afterKeys: { schema, name: table, fields } });
@@ -487,7 +488,10 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       const binding = step.foreign ? foreignParents.get(step.foreign) : undefined;
       if (binding?.afterKeys) {
         const native = await readPostgresForeignTarget(target, binding.afterKeys);
-        if (!native || native.oid !== binding.oid || native.keys.length > 128) throw Error('目标外键父表身份已变化，事务未提交');
+        if (!native || (binding.oid !== undefined && native.oid !== binding.oid) || native.keys.length > 128)
+          throw Error('目标外键父表身份已变化，事务未提交');
+        // 同批新表没有预览 OID。在本事务实际建表后固定身份和支持索引。
+        binding.oid = native.oid;
         const fields = binding.afterKeys.fields;
         binding.indexes = native.keys.filter(key => matchesForeignFields(key.columns.map(column => column.name), fields)).map(key => key.oid);
         if (!binding.indexes.length) throw Error('未找到批量同步后的可引用唯一键');
@@ -513,7 +517,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       }
       for (const [name, parent] of foreignParents) {
         const actual = final.facts.foreignIds.get(name);
-        if (actual?.reference !== parent.oid || !parent.indexes.includes(actual.index))
+        if (!actual || actual.reference !== parent.oid || !parent.indexes.includes(actual.index))
           throw Error('目标外键父表身份已变化，事务未提交');
       }
       if (releasedSequences.size) {

@@ -1,7 +1,9 @@
+import type { TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresStructureCompareZh as structure } from '../../src/shared/postgresStructureCompare';
+import { postgresTableTransferZh as transfer } from '../../src/shared/postgresTableTransfer';
 import { postgresStructureBatchZh as compare } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { postgresTableTransferBatchZh as create } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -12,7 +14,7 @@ test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运�
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('从多表比较批量补建，既有父表和同批父表按各自配对绑定', async ({}, info) => {
+function creationFixture(info: TestInfo) {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', destination = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
   const user = process.env.DBARK_POSTGRES_TEST_USER ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
   const port = Number(process.env.DBARK_POSTGRES_TEST_PORT), targetPort = Number(process.env.DBARK_POSTGRES_TARGET_PORT ?? port);
@@ -24,6 +26,11 @@ test('从多表比较批量补建，既有父表和同批父表按各自配对�
   const options = { host: '127.0.0.1', user, password, connectionTimeoutMillis: 2000 };
   const left = new Client({ ...options, port, database });
   const right = new Client({ ...options, port: targetPort, database: destination });
+  return { page, left, right, database, destination, port, targetPort, user, password };
+}
+
+test('从多表比较批量补建，既有父表和同批父表按各自配对绑定', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const catalogue = '"public"."原目录"', pairedCatalogue = '"部署 区"."异名目录"';
   const order = '"public"."批建订单"', detail = '"public"."批建明细"';
   const orderCopy = '"部署 区"."订单归档"', detailCopy = '"部署 区"."批建明细"';
@@ -126,6 +133,138 @@ test('从多表比较批量补建，既有父表和同批父表按各自配对�
     await comparison.getByRole('button', { name: compare.run, exact: true }).click();
     await expect(comparison.getByRole('status')).toHaveText(compare.finished);
     await expect(pairRow(detail)).toContainText(compare.same);
+    expect(pageErrors).toEqual([]);
+    await comparison.getByRole('button', { name: structure.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
+test('已有表与缺表统一同步，双向外键和新增唯一键同批生效', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const existing = '"public"."主档来源"', live = '"混合 区"."主档目标"';
+  const missing = '"public"."混合待建"', created = '"混合 区"."新档配对"';
+  const spare = ['"public"."预备表一"', '"public"."预备表二"'];
+  const mainDialog = page.getByRole('dialog', { name: structure.title, exact: true });
+  const comparison = page.getByRole('dialog', { name: compare.title, exact: true });
+  const queue = comparison.getByRole('group', { name: compare.batchTitle, exact: true });
+  const review = comparison.getByRole('group', { name: compare.batchSql, exact: true });
+  const alert = comparison.getByRole('alert');
+  const prepare = queue.getByRole('button', { name: compare.batchPlan, exact: true });
+  const apply = review.getByRole('button', { name: compare.batchApply, exact: true });
+  const existingRow = comparison.getByRole('row').filter({ has: page.getByRole('cell', { name: existing, exact: true }) });
+  const expectNoChanges = async () => {
+    const scope = await right.query('SELECT to_regclass($1) IS NULL AS missing, ' +
+      'ARRAY(SELECT conname::text FROM pg_constraint WHERE conrelid=$2::regclass AND contype IN (\'p\',\'u\',\'f\') ORDER BY conname) AS rules', [created, live]);
+    expect(scope.rows).toEqual([{ missing: true, rules: ['统一本表主键'] }]);
+    expect((await right.query(`SELECT * FROM ${live}`)).rows).toEqual([{ id: 1, code: 7, link: 101, note: '原记录' }]);
+  };
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${existing}(id int CONSTRAINT "统一本表主键" PRIMARY KEY, code int, link int, note text,
+        CONSTRAINT "补入唯一键" UNIQUE(code));
+      CREATE TABLE ${missing}(id int PRIMARY KEY, code int CONSTRAINT "新表指向已有表" REFERENCES ${existing}(code));
+      ALTER TABLE ${existing} ADD CONSTRAINT "已有表指向新表" FOREIGN KEY(link) REFERENCES ${missing}(id);
+      CREATE TABLE ${spare[0]}(id int PRIMARY KEY); CREATE TABLE ${spare[1]}(id int PRIMARY KEY);`);
+    await right.query(`CREATE SCHEMA "混合 区";
+      CREATE TABLE ${live}(id int CONSTRAINT "统一本表主键" PRIMARY KEY, code int, link int, note text);
+      INSERT INTO ${live} VALUES (1,7,101,'原记录');`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#135790', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('混合来源', database, port), profile('混合目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('同步窗口归属已变化'); })).click();
+    await mainDialog.getByRole('button', { name: compare.open, exact: true }).click();
+    for (const [side, connection, db] of [[compare.source, '混合来源', database], [compare.target, '混合目标', destination]]) {
+      await comparison.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await comparison.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await comparison.getByRole('button', { name: compare.load, exact: true }).click();
+    await comparison.getByLabel(compare.sourceTable, { exact: true }).selectOption(existing);
+    await comparison.getByLabel(compare.targetTable, { exact: true }).selectOption(live);
+    await comparison.getByRole('button', { name: compare.add, exact: true }).click();
+    await comparison.getByLabel(compare.filter, { exact: true }).fill('混合待建');
+    await comparison.getByText(compare.sourceOnly(1), { exact: true }).click();
+    await comparison.getByRole('button', { name: compare.createMissingFor(missing), exact: true }).click();
+    const singleCreate = page.getByRole('dialog', { name: transfer.createFromComparison, exact: true });
+    await singleCreate.getByLabel(transfer.createSchema, { exact: true }).selectOption('混合 区');
+    await singleCreate.getByLabel(transfer.createName, { exact: true }).fill('新档配对');
+    await singleCreate.getByRole('button', { name: transfer.stageCreation, exact: true }).click();
+    await expect(queue).toContainText(missing + ' → ' + created);
+    await expect(prepare).toBeDisabled();
+    await expectNoChanges();
+
+    const stageExisting = async (changes: string[]) => {
+      await existingRow.getByRole('button', { name: compare.inspect, exact: true }).click();
+      await mainDialog.getByRole('button', { name: structure.run, exact: true }).click();
+      for (const change of changes) await mainDialog.getByRole('checkbox', { name: '约束 ' + change, exact: true }).check();
+      await mainDialog.getByRole('button', { name: compare.stage, exact: true }).click();
+    };
+    await stageExisting(['已有表指向新表']);
+    await prepare.click();
+    await expect(alert).toContainText('请一并选择外键父表可引用的唯一键');
+    await expectNoChanges();
+    await stageExisting(['已有表指向新表', '补入唯一键']);
+    const plan = async () => {
+      await prepare.click();
+      await expect(review.or(alert).first()).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(apply).toBeDisabled();
+      await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
+    };
+    await plan();
+    const sql = await review.locator('pre').innerText();
+    expect(sql.indexOf('CREATE TABLE ' + created)).toBeGreaterThanOrEqual(0);
+    expect(sql.indexOf('CREATE TABLE ' + created)).toBeLessThan(sql.indexOf('ADD CONSTRAINT "已有表指向新表"'));
+    expect(sql.indexOf('ADD CONSTRAINT "补入唯一键"')).toBeLessThan(sql.indexOf('ADD CONSTRAINT "新表指向已有表"'));
+    await right.query(`CREATE TABLE ${created}(sentinel text); INSERT INTO ${created} VALUES ('保留占名表');`);
+    await apply.click();
+    await expect(alert).toContainText('同名关系');
+    expect((await right.query(`SELECT * FROM ${created}`)).rows).toEqual([{ sentinel: '保留占名表' }]);
+    await right.query(`DROP TABLE ${created}`);
+    await plan();
+    await apply.click();
+    await expect(alert).toContainText(/foreign key constraint/i);
+    await expectNoChanges();
+
+    await right.query(`UPDATE ${live} SET link=NULL WHERE id=1`);
+    await plan();
+    await apply.click();
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 3 项结构差异');
+    await expect(queue).toHaveCount(0);
+    expect((await right.query(`SELECT * FROM ${live}`)).rows).toEqual([{ id: 1, code: 7, link: null, note: '原记录' }]);
+    expect((await right.query(`SELECT * FROM ${created}`)).rows).toEqual([]);
+    const binding = 'SELECT confrelid=$2::regclass AS matched, conindid = to_regclass($4) AS index_matched FROM pg_constraint ' +
+      'WHERE conrelid=$1::regclass AND conname=$3';
+    expect((await right.query(binding, [created, live, '新表指向已有表', '"混合 区"."补入唯一键"'])).rows)
+      .toEqual([{ matched: true, index_matched: true }]);
+    const newPrimary = (await right.query('SELECT conindid::regclass::text AS name FROM pg_constraint WHERE conrelid=$1::regclass AND contype=\'p\'',
+      [created])).rows[0].name;
+    expect((await right.query(binding, [live, created, '已有表指向新表', newPrimary])).rows).toEqual([{ matched: true, index_matched: true }]);
+    const createdRow = comparison.getByRole('row').filter({ has: page.getByRole('cell', { name: missing, exact: true }) });
+    await expect(createdRow.getByRole('cell', { name: created, exact: true })).toBeVisible();
+
+    // 两张缺表也可直接加入同一清单，并在没有已有表改动时一批补建。
+    await comparison.getByLabel(compare.filter, { exact: true }).fill('预备表');
+    const missingList = comparison.locator('details').filter({ has: page.getByText(compare.sourceOnly(2), { exact: true }) });
+    if (await missingList.getAttribute('open') === null) await missingList.getByText(compare.sourceOnly(2), { exact: true }).click();
+    await missingList.getByRole('button', { name: compare.createMissingBatch, exact: true }).click();
+    const batchCreate = page.getByRole('dialog', { name: create.createFromComparison, exact: true });
+    await batchCreate.getByRole('button', { name: create.load, exact: true }).click();
+    await batchCreate.getByRole('button', { name: create.addMatches, exact: true }).click();
+    await batchCreate.getByRole('button', { name: transfer.stageCreation, exact: true }).click();
+    await expect(queue.getByRole('listitem')).toHaveCount(2);
+    await plan();
+    await apply.click();
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 2 项结构差异');
+    for (const table of spare) expect((await right.query(`SELECT * FROM ${table}`)).rows).toEqual([]);
     expect(pageErrors).toEqual([]);
     await comparison.getByRole('button', { name: structure.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

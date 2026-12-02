@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
 import { postgresStructureCompareZh, type PostgresStructureBatchPreviewInput } from '../../shared/postgresStructureCompare';
 import { postgresTableTransferLimits } from '../../shared/postgresTableTransfer';
+import { postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
-import { commitPostgresStructureSync, preparePostgresStructureSync, readPostgresStructureSnapshots,
-  startPostgresStructureTransactions } from './structureCompare';
+import { readPostgresStructureFacts } from './relationStructure';
+import { commitPostgresStructureSync, postgresStructureForeignPhase, preparePostgresStructureSync, readPostgresStructureSnapshots,
+  startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { assertDistinctPostgresRelations } from './tableTransfer';
+import { preparePostgresTransferCreate } from './tableTransferCreate';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;
 const small = { rows: 2, bytes: 8192 };
@@ -35,10 +38,14 @@ async function projectedKeys(source: PostgresConnection, target: PostgresConnect
 /** 所有目标表共用一个写事务，先持有整批锁并复核目录，再跨表按 DDL 阶段排序。 */
 export async function preparePostgresStructureBatch(source: PostgresConnection, target: PostgresConnection,
   input: PostgresStructureBatchPreviewInput, writing: boolean, check: () => void) {
-  const tables = input.tables.map(table => ({ ...table, source: postgresStructureTableName(table.source), target: postgresStructureTableName(table.target) }));
-  const leftNames = new Set(tables.map(table => table.source)), rightNames = new Set(tables.map(table => table.target));
-  if (leftNames.size !== tables.length || rightNames.size !== tables.length) throw Error('批量结构同步含重复表配对');
-  const bindings = postgresStructurePairBindings(input.tablePairs ?? tables);
+  const normalize = <T extends { source: string; target: string }>(table: T) =>
+    ({ ...table, source: postgresStructureTableName(table.source), target: postgresStructureTableName(table.target) });
+  const tables = input.tables.map(normalize), createTables = (input.createTables ?? []).map(normalize);
+  const operations = [...tables, ...createTables];
+  const leftNames = new Set(operations.map(table => table.source)), rightNames = new Set(operations.map(table => table.target));
+  if (leftNames.size !== operations.length || rightNames.size !== operations.length) throw Error('批量结构同步含重复表配对');
+  const allPairs = [...(input.tablePairs ?? tables), ...createTables];
+  const bindings = postgresStructurePairBindings(allPairs);
   if (tables.some(table => bindings.get(table.source) !== table.target)) throw Error('所选表与多表清单配对不一致');
   await startPostgresStructureTransactions(source, target, writing);
   for (const connection of [source, target]) {
@@ -55,7 +62,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     await assertDistinctPostgresRelations(source, target);
   check();
   if (writing) {
-    for (const table of [...rightNames].sort()) {
+    for (const table of tables.map(pair => pair.target).sort()) {
       await target.query(`LOCK TABLE ONLY ${table} IN ACCESS EXCLUSIVE MODE`, undefined, small);
       check();
     }
@@ -68,33 +75,73 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     if (snapshot.report.stamp !== table.comparison) throw Error(postgresStructureCompareZh.stale + '：' + table.target);
     snapshots.set(table.target, { snapshot, selected: table.selected });
   }
-  const projected = new Map<string, Awaited<ReturnType<typeof projectedKeys>>>();
-  const parents = {
-    async keys(name: string) {
+  const sources = new Map<string, { name: string; oid: string }>();
+  for (const table of createTables) {
+    const facts = await readPostgresStructureFacts(source, table.source);
+    sources.set(table.target, { name: table.source, oid: facts.oid });
+    check();
+  }
+  const projected = new Map<string, NonNullable<Awaited<ReturnType<PostgresStructureBatchParents['keys']>>>>();
+  const parents: PostgresStructureBatchParents = {
+    async keys(name, sourceName) {
       const entry = snapshots.get(name);
-      if (!entry) return;
-      const keys = projected.get(name) ?? await projectedKeys(source, target, entry.snapshot, entry.selected);
+      const newSource = sources.get(name);
+      if (!entry && !newSource) return;
+      if (newSource && newSource.name !== sourceName) throw Error('待建目标名称与未配对的外键父表冲突 ' + name);
+      const cached = projected.get(name);
+      if (cached) return cached;
+      const keys = entry ? await projectedKeys(source, target, entry.snapshot, entry.selected) : await newKeys(newSource!);
       projected.set(name, keys);
       return keys;
     },
   };
+  async function newKeys(newSource: { name: string; oid: string }) {
+    const origin = await readPostgresForeignTarget(source, postgresRelationName(newSource.name), true);
+    if (origin && (origin.oid !== newSource.oid || origin.keys.length > 128)) throw Error('无法核对待建外键父表的唯一键');
+    return { keys: (origin?.keys ?? []).map(key => key.columns.map(column => column.name)) };
+  }
+  const newPlans: { name: string; sourceOid: string; plan: Awaited<ReturnType<typeof preparePostgresTransferCreate>> }[] = [];
+  const reservedNames = new Set<string>();
+  for (const [name, origin] of sources) {
+    const plan = await preparePostgresTransferCreate(source, target, origin.name, origin.oid, name, false, check, allPairs, undefined, parents);
+    for (const relation of plan.relations) {
+      if (reservedNames.has(relation)) throw Error('待建目标表、索引或序列名称冲突 ' + relation);
+      reservedNames.add(relation);
+    }
+    newPlans.push({ name, sourceOid: origin.oid, plan });
+    check();
+  }
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
   for (const [name, item] of snapshots) {
     const plan = await preparePostgresStructureSync(target, item.snapshot, item.selected, check, parents);
     plans.push({ name, plan });
     check();
   }
-  const steps = plans.flatMap(({ name, plan }) => plan.steps.map(({ sql, phase }, index) => ({ name, plan, sql, phase, index })))
+  const existingSteps = plans.flatMap(({ name, plan }) => plan.steps.map(({ sql, phase }, index) => ({ name, sql, phase, execute: () => plan.execute(index) })))
     .sort((a, b) => a.phase - b.phase);
-  const statements = steps.map(({ name, sql }) => ({ target: name, sql }));
+  const ddl = (stage: 'beforeData' | 'afterData' | 'foreignSql') => newPlans.flatMap(({ name, plan }) => plan[stage].map(sql => ({ name, sql, async execute() {
+    check();
+    if ((await target.query(sql, undefined, small, undefined, 'extended')).postgresCommand !== sql.split(' ', 1)[0])
+      throw Error('待建表结构修改回执不符 ' + name);
+    check();
+  } })));
+  // 已有表先解除旧外键并建立新键。两类表的结构和键就绪后再建立所有新外键。
+  const early = existingSteps.filter(step => step.phase < postgresStructureForeignPhase);
+  const remaining = [...ddl('beforeData'), ...ddl('afterData'),
+    ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql')];
+  const statements = [...early, ...remaining].map(({ name, sql }) => ({ target: name, sql }));
   const effects = plans.map(({ name, plan }) => ({ target: name, checkedColumns: plan.checkedColumns,
     generationEdits: plan.generationEdits, columnDrops: plan.columnDrops }));
   if (Buffer.byteLength(JSON.stringify([statements, effects])) > 4 * 1024 * 1024) throw Error('批量结构同步预览超过 4 MiB，请减少所选差异');
-  const stamp = createHash('sha256').update(JSON.stringify(plans.map(({ name, plan }) => [name, plan.stamp]))).digest('hex');
+  const stamp = createHash('sha256').update(JSON.stringify([plans.map(({ name, plan }) => [name, plan.stamp]),
+    newPlans.map(({ name, sourceOid, plan }) => [name, sourceOid, plan.stamp])])).digest('hex');
   return { stamp, statements, tables: effects,
     async apply(committing: () => void) {
-      for (const { plan, index } of steps) await plan.execute(index);
+      for (const step of early) await step.execute();
+      if (newPlans.length) await target.query("SET LOCAL default_tablespace = ''", undefined, small);
+      for (const step of remaining) await step.execute();
       for (const { plan } of plans) { await plan.verify(); check(); }
-      return commitPostgresStructureSync(source, target, tables.reduce((count, table) => count + table.selected.length, 0), check, committing);
+      for (const { plan } of newPlans) { await plan.verify(); check(); }
+      return commitPostgresStructureSync(source, target, tables.reduce((count, table) => count + table.selected.length, newPlans.length), check, committing);
     } };
 }

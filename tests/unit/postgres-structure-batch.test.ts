@@ -23,3 +23,17 @@ it('批量 IPC 拒绝重复表、重复选择和仅含一张表的计划', () =>
     expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, tables })).toThrow();
   }
 });
+
+it('已有表与待建表共享批量请求，拒绝名称冲突和额外的数据写入选项', () => {
+  const regular = request(), [existing, creation] = regular.tables;
+  const newTable = { source: creation.source, target: '"部署 区"."异名新表"' };
+  const preview = { ...regular, tables: [existing], createTables: [newTable] };
+  expect(validateCommand('postgres.structureCompare.batch.preview', preview)).toEqual(preview);
+  const apply = { ...preview, token: randomUUID(), confirmation: 'warehouse' };
+  expect(validateCommand('postgres.structureCompare.batch.apply', apply)).toEqual(apply);
+  for (const change of [
+    { createTables: [] }, { createTables: [{ ...newTable, source: existing.source }] },
+    { createTables: [{ ...newTable, target: existing.target }] }, { createTables: [{ ...newTable, withData: true }] },
+    { createTables: [{ ...newTable, target: '"pg_temp"."系统表"' }] }, { tablePairs: [newTable] },
+  ]) expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, ...change })).toThrow();
+});

@@ -784,12 +784,12 @@ export class PostgresEngine {
   }
 
   private async syncStructureBatch(raw: Input, writing: boolean): Promise<PostgresStructureBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
-    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tables: raw.tables, tablePairs: raw.tablePairs };
+    const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tables: raw.tables, tablePairs: raw.tablePairs, createTables: raw.createTables };
     const draft = writing ? postgresStructureBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresStructureBatchPreviewSchema.parse(request);
     const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 批量结构同步');
     const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
-    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, draft.tables]);
+    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, draft.tables, draft.createTables]);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision || previous.pair !== pair ||
         previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
       return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 批量结构同步预览已失效，请重新预览' };
@@ -804,7 +804,7 @@ export class PostgresEngine {
       check();
       const confirmation = draft.target.database;
       const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
-      return { token, confirmation, statements: plan.statements, tables: plan.tables };
+      return { token, confirmation, statements: plan.statements, tables: plan.tables, ...(draft.createTables ? { createTables: draft.createTables } : {}) };
     });
   }
 
