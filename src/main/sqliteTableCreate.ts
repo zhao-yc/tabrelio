@@ -18,9 +18,9 @@ type ExistingGroup = Awaited<ReturnType<typeof prepareSqliteExistingTransfer>>;
 type ExistingWrites = Pick<ExistingGroup, 'tables' | 'writes' | 'keyChecks'> & { mode: SqliteTableExistingTransferDraft['mode'] };
 const existingTransferHints: Record<ExistingWrites['mode'], string> = {
   append: '仅追加记录。核对映射后的原生存储值，发生冲突或值变化时整批回滚。',
-  merge: '按目标主键匹配。保留目标原主键及未映射字段，遇重复键、类型转换或关联写入时整批回滚。',
-  'update-existing': '按目标主键匹配，只更新匹配记录的已映射非主键字段。跳过缺失记录，提交前复核匹配范围、来源值和待覆盖的目标原值。',
-  'skip-existing': '按目标主键匹配，只插入目标缺失的记录。匹配记录保留原值，提交前复核来源值及匹配范围。',
+  merge: '按所选目标键匹配。保留目标原主键及未映射字段，遇重复键、类型转换或关联写入时整批回滚。',
+  'update-existing': '按所选目标键匹配，只更新匹配记录的已映射非主键字段。跳过缺失记录，提交前复核匹配范围、来源值和待覆盖的目标原值。',
+  'skip-existing': '按所选目标键匹配，只插入目标缺失的记录。匹配记录保留原值，提交前复核来源值及匹配范围。',
   replace: '将删除所选目标表的全部原有记录，再写入本次来源记录。保留表结构，未映射字段使用目标默认规则。',
 };
 const existingTransferScopeChanged: Partial<Record<ExistingWrites['mode'], string>> = {
@@ -28,6 +28,15 @@ const existingTransferScopeChanged: Partial<Record<ExistingWrites['mode'], strin
   'update-existing': '来源记录、主键匹配范围、将覆盖的目标字段或两端定义已变化，请重新预览',
   'skip-existing': '来源记录、主键匹配范围或两端定义已变化，请重新预览',
 };
+
+function existingTransferKeyNotice(table: ExistingWrites['tables'][number]): string[] {
+  if (!table.matchKey) return [];
+  const { name, columns } = table.matchKey;
+  const prefix = `${table.target} · 匹配键 ${name}`;
+  const detail = `${prefix}（${columns.join('、')}）`;
+  // 目录允许宽复合键，预览警告保持在原 IPC 限额内，完整键仍可在字段映射和 SQL 中核对。
+  return [detail.length <= 4096 ? detail : `${prefix}（${columns.length} 个字段）`];
+}
 
 function existingTransferCounts(table: ExistingWrites['tables'][number], mode: ExistingWrites['mode']): string {
   switch (mode) {
@@ -146,7 +155,10 @@ export class SqliteTableCreates {
     const names = existing?.tables.map(table => table.target) ?? snapshot.copy?.tables.map(({ draft }) => draft.name) ?? [snapshot.target.table], batch = names.length > 1;
     const value = { ...snapshot, id: randomUUID(), confirmation: sqliteTableCreateConfirmation(names, existing?.mode), expires: Date.now() + limits.previewLifetimeMs, bytes }; this.previews.set(value.id, value); this.bytes += bytes;
     const warnings = existing ? [existingTransferHints[existing.mode],
-      ...existing.tables.map(table => `${table.source} → ${table.target} · ${existingTransferCounts(table, existing.mode)}`)] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
+      ...existing.tables.flatMap(table => [
+        `${table.source} → ${table.target} · ${existingTransferCounts(table, existing.mode)}`,
+        ...existingTransferKeyNotice(table),
+      ])] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称。' : '外键保留原引用，自引用改为副本。显式索引生成新名称。'] : [];
     const draft = value.copy?.draft;
     const triggerCount = value.compiled.storedSql.filter(item => item.type === 'trigger').length;
@@ -208,8 +220,9 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     if (copy) {
       const current = writesExisting(copy.draft) ? await prepareSqliteExistingTransfer(driver, copy.draft, control) : await prepareSqliteCopyGroup(driver, copy.draft, control);
       if (current.sourceKey !== copy.sourceKey) {
-        if (existing) throw new SqliteExistingTransferMismatch(existingTransferScopeChanged[existing.mode] ??
-          '来源记录数、匹配数量、字段映射或两端定义已变化');
+        if (existing) throw new SqliteExistingTransferMismatch(existing.tables.some(table => table.matchKey) ?
+          '来源记录、唯一键匹配范围、目标原值或两端定义已变化，请重新预览' :
+          existingTransferScopeChanged[existing.mode] ?? '来源记录数、匹配数量、字段映射或两端定义已变化');
         throw Error('SQLite复制来源定义或筛选行数已变化');
       }
     }
@@ -230,8 +243,11 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       }
       catch (reason) {
         if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++;
-        if (existing?.keyChecks.includes(index) && reason instanceof SqliteDriverError && /^SQLITE_NATIVE_\d+$/.test(reason.code) && Number(reason.code.slice('SQLITE_NATIVE_'.length)) % 256 === 19)
-          throw new SqliteExistingTransferMismatch('来源主键含空值、重复值或不符合目标主键类型');
+        const keyCheck = existing?.keyChecks[index];
+        if (keyCheck && reason instanceof SqliteDriverError && /^SQLITE_NATIVE_\d+$/.test(reason.code) && Number(reason.code.slice('SQLITE_NATIVE_'.length)) % 256 === 19)
+          throw new SqliteExistingTransferMismatch(keyCheck === 'unique'
+            ? '来源匹配键含空值、重复值或不符合目标键类型'
+            : '来源主键含空值、重复值或不符合目标主键类型');
         throw reason;
       }
       record('writing'); control.check();

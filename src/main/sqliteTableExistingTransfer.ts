@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
-import { sqliteTableExistingTransferLimits as limits, type SqliteTableExistingTransferDraft } from '../shared/sqliteTableCreate';
+import { sameSqliteTableTransferMatchKey, sqliteTableExistingTransferLimits as limits,
+  type SqliteTableExistingTransferDraft, type SqliteTableTransferMatchKey } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read } from './sqliteSchemaExport';
+import { readSqliteTransferUniqueKeys } from './sqliteTableTransferKeys';
 import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, type SqliteTableBrowseControl, type SqliteTableCatalogue } from './sqliteTableBrowse';
 
 export class SqliteExistingTransferMismatch extends Error {}
@@ -21,6 +23,7 @@ interface TransferTable {
   updated: number;
   inserted: number;
   deleted: number;
+  matchKey?: SqliteTableTransferMatchKey;
 }
 interface TransferWrite {
   select: string;
@@ -60,10 +63,14 @@ function replacementDeleteOrder(replacements: readonly Replacement[]): Replaceme
   return ordered;
 }
 
+function primaryColumns(catalogue: SqliteTableCatalogue): SqliteValue[][] {
+  return catalogue.xinfo.filter(row => typeof row[5] === 'object' && row[5]?.type === 'integer' && row[5].value !== '0')
+    .sort((left, right) => Number((left[5] as { value: string }).value) - Number((right[5] as { value: string }).value));
+}
+
 /** 行号主键和索引主键分别读取真实定义，避免按字段名称猜测复合键及排序规则。 */
 async function primaryKey(driver: SqliteDriverSession, table: string, catalogue: SqliteTableCatalogue, mapped: Mapping, control: SqliteTableBrowseControl) {
-  const columns = catalogue.xinfo.filter(row => typeof row[5] === 'object' && row[5]?.type === 'integer' && row[5].value !== '0')
-    .sort((left, right) => Number((left[5] as { value: string }).value) - Number((right[5] as { value: string }).value));
+  const columns = primaryColumns(catalogue);
   if (!columns.length) throw Error('按主键传输需要目标表声明主键');
   const indexes = await read(driver, 'SELECT name FROM pragma_index_list(?,\'main\') WHERE origin=\'pk\' LIMIT 2', [table], 2, control);
   if (indexes.length > 1 || !indexes.length && (columns.length !== 1 || typeof columns[0][2] !== 'string' || fold(columns[0][2]) !== 'integer'))
@@ -80,11 +87,23 @@ async function primaryKey(driver: SqliteDriverSession, table: string, catalogue:
   });
 }
 
+/** 声明的名称及有序列都要与真实唯一索引吻合。排序规则由目标目录提供。 */
+async function businessKey(driver: SqliteDriverSession, table: string, catalogue: SqliteTableCatalogue,
+  selection: SqliteTableTransferMatchKey, mapped: Mapping, control: SqliteTableBrowseControl) {
+  const [choice] = await readSqliteTransferUniqueKeys(driver, table, catalogue.columns, control, selection.name);
+  if (!choice || !sameSqliteTableTransferMatchKey(choice.key, selection)) throw Error('目标唯一匹配键已变化或不可用，请重新选择');
+  return choice.parts.map(({ column, collation }) => {
+    const pair = mapped.find(item => item.right === column), type = catalogue.columns.find(item => item.name === column)?.declaredType;
+    if (!pair || type === undefined) throw Error('请映射所选匹配键的全部字段');
+    return { ...pair, collation, type };
+  });
+}
+
 /** 编译已有普通表的列配对。已有记录的写入和新记录的插入分开，保留已有列及原主键。 */
 export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession, input: SqliteTableExistingTransferDraft, control: SqliteTableBrowseControl) {
   if (!driver.copySourceIdentity) throw Error('SQLite 数据传输缺少已核验的只读来源');
   const sql = ['PRAGMA defer_foreign_keys = ON'];
-  const tables: TransferTable[] = [], writes: Record<number, TransferWrite> = {}, keyChecks: number[] = [];
+  const tables: TransferTable[] = [], writes: Record<number, TransferWrite> = {}, keyChecks: Record<number, 'primary' | 'unique'> = {};
   const replacements: Replacement[] = [];
   const bound: Record<number, SqliteValue[]> = {};
   const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sqliteCopySourceSchema + '.schema_version', [], 1, control)];
@@ -111,7 +130,14 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     };
     const sourceNames = new Map(source.columns.map(column => [fold(column.name), column.name]));
     const targetNames = new Map(target.columns.filter(column => !column.generated).map(column => [fold(column.name), column.name]));
-    const mapping = pair.columns ?? source.columns.filter(column => !column.generated).map(column => ({ source: column.name, name: column.name }));
+    const primaryNames = new Set(primaryColumns(target).map(column => column[1] as string));
+    // 选业务键时，同名默认映射让目标主键按库内规则生成。用户仍可明确映射新行的主键。
+    const mapping = pair.columns ?? source.columns.filter(column => {
+      if (column.generated) return false;
+      if (!pair.matchKey) return true;
+      const targetName = targetNames.get(fold(column.name));
+      return targetName !== undefined && (!primaryNames.has(targetName) || pair.matchKey.columns.includes(targetName));
+    }).map(column => ({ source: column.name, name: column.name }));
     if (!mapping.length || mapping.length > limits.columns) throw Error(`每张 SQLite 表须映射 1 至 ${limits.columns} 个字段`);
     const mapped = mapping.map(({ source, name }) => {
       const left = sourceNames.get(fold(source)), right = targetNames.get(fold(name));
@@ -148,12 +174,14 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
         insert: { sql: insert(where()), select: selected, rows, parameters } });
     } else if (input.mode === 'append') write(insert(where()), selected, rows, parameters);
     else {
-      const keys = await primaryKey(driver, pair.name, target, mapped, control);
+      const keys = pair.matchKey ? await businessKey(driver, pair.name, target, pair.matchKey, mapped, control) :
+        await primaryKey(driver, pair.name, target, mapped, control);
       const keyNames = new Set(keys.map(column => column.right));
+      const keep = new Set([...keyNames, ...primaryNames]);
       const byKey = keys.map(column => `d.${quote(column.right)} COLLATE ${quote(column.collation)} = +s.${quote(column.left)}`).join(' AND ');
       const targetMatch = `EXISTS (SELECT 1 FROM ${into} AS d WHERE ${byKey})`;
       const match = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM ${from} AS s${where(targetMatch)}`, parameters, 1, control))[0]?.[0];
-      if (typeof match !== 'string' || !/^\d+$/.test(match) || Number(match) > rows) throw Error('SQLite 目标主键匹配数量无效');
+      if (typeof match !== 'string' || !/^\d+$/.test(match) || Number(match) > rows) throw Error('SQLite 目标匹配键数量无效');
       matched = Number(match);
 
       // 临时键表只用于按目标亲和性及排序规则判重，NULL和重复键会在目标写入前被拒绝。
@@ -162,36 +190,39 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const definitions = keys.map((key, index) => keyColumns[index] + (key.type ? ' ' + quote(key.type) : '') + ' COLLATE ' + quote(key.collation) + ' NOT NULL');
       const strict = relation.some(([schema, value]) => schema === 'main' && value === '1');
       sql.push(`CREATE TEMP TABLE ${keyTable} (${definitions.join(', ')}, PRIMARY KEY (${keyColumns.join(', ')})) WITHOUT ROWID${strict ? ', STRICT' : ''}`);
-      keyChecks.push(sql.length);
+      keyChecks[sql.length] = pair.matchKey ? 'unique' : 'primary';
       if (parameters.length) bound[sql.length] = parameters;
       sql.push(`INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => 's.' + quote(key.left)).join(', ')} FROM ${from} AS s${where()}`);
       sql.push(`DROP TABLE ${keyTable}`);
 
-      const nonKey = mapped.filter(column => !keyNames.has(column.right));
+      const nonKey = mapped.filter(column => !keep.has(column.right));
       const update = input.mode !== 'skip-existing' && nonKey.length > 0;
-      if (input.mode !== 'merge') {
+      // 未映射的业务表主键也要参与回读，防止原匹配键关联到另一条内部记录。
+      const extraPrimary = pair.matchKey ? [...primaryNames].filter(name => !mapped.some(column => column.right === name)) : [];
+      const extraExpected = extraPrimary.map(name => `d.${quote(name)}`);
+      if (pair.matchKey || input.mode !== 'merge') {
         // 将匹配标记与准确来源值一起核对，匹配总数不变也不能换一批记录。更新额外按目标原键复核会覆盖的字段。
         const scope = await fingerprintRows(driver, `SELECT ${targetMatch}, ${project(left)} FROM ${from} AS s${where()}`, parameters, rows, control);
         const originals = update ? await fingerprintRows(driver,
-          `SELECT ${project(mapped.map(column => `d.${quote(column.right)}`))} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`,
+          `SELECT ${project([...mapped.map(column => `d.${quote(column.right)}`), ...extraExpected])} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`,
           parameters, matched, control) : undefined;
         fingerprints.push([scope, originals]);
       }
       if (update) {
         updated = matched;
-        const expected = mapped.map(column => keyNames.has(column.right) ? `d.${quote(column.right)}` : `s.${quote(column.left)}`);
+        const expected = mapped.map(column => keep.has(column.right) ? `d.${quote(column.right)}` : `s.${quote(column.left)}`);
         const assignments = nonKey.map(column => `${quote(column.right)} = s.${quote(column.left)}`).join(', ');
-        write(`UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s${where(byKey)} RETURNING ${project(right)}`,
-          `SELECT ${project(expected)} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`, updated, parameters);
+        write(`UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s${where(byKey)} RETURNING ${project([...right, ...extraPrimary.map(quote)])}`,
+          `SELECT ${project([...expected, ...extraExpected])} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`, updated, parameters);
       }
       inserted = input.mode === 'update-existing' ? 0 : rows - matched;
       if (input.mode !== 'update-existing') {
         const missing = where(`NOT ${targetMatch}`);
         write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, inserted, parameters);
       }
-      fingerprints.push([keys, matched]);
+      fingerprints.push([keys, matched, pair.matchKey]);
     }
-    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted });
+    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted, ...(pair.matchKey ? { matchKey: pair.matchKey } : {}) });
     fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
   }
   for (const { remove } of replacementDeleteOrder(replacements)) write(remove.sql, remove.select, remove.rows, remove.parameters);

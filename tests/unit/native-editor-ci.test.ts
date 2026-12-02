@@ -43,7 +43,7 @@ describe('原生专项CI同次构建批准及精确运行', () => {
   it('类型检查和打包子进程各自使用明确的堆预算', () => {
     const f = fixture(); f.approve();
     expect(f.build.mock.calls).toEqual([
-      [process.execPath, ['--max-old-space-size=5120', join(f.project, 'node_modules/typescript/bin/tsc'), '--noEmit'], { cwd: f.project }],
+      [process.execPath, ['--max-old-space-size=6144', join(f.project, 'node_modules/typescript/bin/tsc'), '--noEmit'], { cwd: f.project }],
       [process.execPath, ['--max-old-space-size=4096', join(f.project, 'scripts/build.mjs')], { cwd: f.project }],
     ]);
     for (const name of ['typecheck', 'build']) expect(JSON.parse(readFileSync(join(f.output, name + '.process.json'), 'utf8'))).toEqual({ status: 0, signal: null, errorCode: null });

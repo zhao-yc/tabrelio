@@ -247,6 +247,82 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(disk(target, db => db.prepare('SELECT * FROM base ORDER BY id').all())).toEqual([{ id: 1, note: '目标二' }, { id: 2, note: '目标一' }]);
   });
 
+  it.each(['merge', 'update-existing', 'skip-existing'] as const)('复合业务键匹配可保留不同的目标主键（%s）', async mode => {
+    const target = fixture(), source = fixture(); source.id = '业务键来源'; source.sqlite.readOnly = true;
+    disk(source, db => db.exec(`CREATE TABLE feed(id INTEGER PRIMARY KEY,region TEXT,sku TEXT,note TEXT,source_only TEXT);
+      INSERT INTO feed VALUES(1,'west','A','匹配','不传'),(2,'east','B','新增','不传');`));
+    disk(target, db => db.exec(`CREATE TABLE archive(id INTEGER PRIMARY KEY AUTOINCREMENT,region TEXT,sku TEXT,note TEXT,tag TEXT DEFAULT '默认');
+      CREATE UNIQUE INDEX uq_archive ON archive(region COLLATE NOCASE, sku COLLATE RTRIM);
+      CREATE UNIQUE INDEX partial_archive ON archive(sku) WHERE region IS NULL;
+      CREATE UNIQUE INDEX expression_archive ON archive(lower(note));
+      CREATE INDEX nonunique_archive ON archive(note);
+      INSERT INTO archive VALUES(2,'North','Z','仅目标','旧'),(10,'West','A ','原值','保留'),(11,NULL,'N','空键目标','旧');`));
+    const { app } = runtime(target, transport, [source]);
+    const bytes = readFileSync(source.sqlite.filePath!);
+    const matchKey = { name: 'uq_archive', columns: ['region', 'sku'] };
+    const metadata = await app.request('metadata.tableElements', { connectionId: target.id, database: 'main', table: 'archive', sqliteTransferKeys: true });
+    expect(metadata).toMatchObject({ sqliteTransferKeys: [matchKey] });
+    const readTarget = () => disk(target, db => db.prepare('SELECT * FROM archive ORDER BY id').all());
+    const before = readTarget();
+    const plan = await appendPreview(app, target, source, [{ source: 'feed', name: 'archive', matchKey }], mode);
+    expect(plan.warnings).toContain('archive · 匹配键 uq_archive（region、sku）');
+    if (mode !== 'update-existing') expect(plan.sql.find(sql => sql.startsWith('INSERT OR ABORT INTO main.')))
+      .toContain('("region", "sku", "note")');
+    expect(readTarget()).toEqual(before);
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { action: mode } });
+    expect(readTarget()).toEqual([
+      before[0], { id: 10, region: 'West', sku: 'A ', note: mode === 'skip-existing' ? '原值' : '匹配', tag: '保留' }, before[2],
+      ...(mode === 'update-existing' ? [] : [{ id: 12, region: 'east', sku: 'B', note: '新增', tag: '默认' }]),
+    ]);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(bytes);
+  });
+
+  it('宽复合唯一约束保留完整匹配字段，预览提示符合传输限额', async () => {
+    const target = fixture(), source = fixture(); source.id = '宽业务键来源';
+    const columns = Array.from({ length: 20 }, (_, index) => '字段' + index + 'A'.repeat(220));
+    const quoted = columns.map(name => '"' + name + '"');
+    const fields = quoted.map(name => name + ' TEXT').join(',');
+    const values = columns.map(() => "'匹配'").join(',');
+    disk(source, db => db.exec(`CREATE TABLE feed(id INTEGER PRIMARY KEY,${fields},note TEXT);
+      INSERT INTO feed VALUES(55,${values},'新值')`));
+    disk(target, db => db.exec(`CREATE TABLE archive(id INTEGER PRIMARY KEY,${fields},note TEXT,UNIQUE (${quoted.join(',')}))`));
+    const { app } = runtime(target, transport, [source]);
+    const matchKey = { name: 'sqlite_autoindex_archive_1', columns };
+    const plan = await appendPreview(app, target, source, [{ source: 'feed', name: 'archive', matchKey }], 'merge');
+    expect(plan.warnings).toContain('archive · 匹配键 sqlite_autoindex_archive_1（20 个字段）');
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed' });
+    expect(disk(target, db => db.prepare('SELECT id,note FROM archive').all())).toEqual([{ id: 1, note: '新值' }]);
+  });
+
+  it('业务键使用有序字段和目标原生比较规则。匹配字段失效、空键和重复键安全退出', async () => {
+    const target = fixture(), source = fixture(); source.id = '业务键校验来源';
+    disk(source, db => db.exec(`INSERT INTO base VALUES(1,'起初不提交');
+      CREATE TABLE feed(id INTEGER,code TEXT,note TEXT); INSERT INTO feed VALUES(2,'sku','新值'),(3,'SKU','重复');`));
+    disk(target, db => db.exec(`CREATE TABLE archive(id INTEGER PRIMARY KEY,code TEXT,note TEXT);
+      CREATE UNIQUE INDEX uq_archive ON archive(code COLLATE NOCASE); INSERT INTO archive VALUES(90,'SKu','旧');`));
+    const { app } = runtime(target, transport, [source]);
+    const pair = { source: 'feed', name: 'archive', matchKey: { name: 'uq_archive', columns: ['code'] } };
+    const batch = () => appendPreview(app, target, source, [{ source: 'base', name: 'base' }, pair], 'merge');
+    await expect(appendPreview(app, target, source, [{ ...pair, matchKey: { ...pair.matchKey, columns: ['note'] } }], 'merge'))
+      .rejects.toThrow('目标唯一匹配键已变化');
+    for (const key of ['duplicate', 'null']) {
+      if (key === 'null') disk(source, db => db.exec('UPDATE feed SET code=NULL WHERE id=3'));
+      expect(await apply(app, await batch()).result).toMatchObject({ outcome: 'rolled-back',
+        message: expect.stringContaining('来源匹配键含空值、重复值') });
+      expect(disk(target, db => db.prepare('SELECT * FROM base').all())).toEqual([]);
+    }
+    disk(source, db => db.exec("UPDATE feed SET code='second' WHERE id=3"));
+    const stale = await batch();
+    disk(target, db => db.exec('UPDATE archive SET id=91'));
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 },
+      message: expect.stringContaining('唯一键匹配范围') });
+    const explicit = await appendPreview(app, target, source, [{ ...pair,
+      columns: ['id', 'code', 'note'].map(name => ({ source: name, name })) }], 'merge');
+    expect(await apply(app, explicit).result).toMatchObject({ outcome: 'committed' });
+    expect(disk(target, db => db.prepare('SELECT * FROM archive ORDER BY id').all()))
+      .toEqual([{ id: 3, code: 'second', note: '重复' }, { id: 91, code: 'SKu', note: '新值' }]);
+  });
+
   it('主键合并拒绝重复键、空键和外键级联副作用，回滚同批已完成的写入', async () => {
     const target = fixture(), source = fixture(); source.id = '合并拒绝来源';
     disk(source, db => db.exec(`INSERT INTO base VALUES(1,'更新不应留下');

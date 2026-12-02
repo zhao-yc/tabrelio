@@ -236,6 +236,39 @@ test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 
     await expect(dialog.getByText('已处理 2 张 SQLite 表，插入 2 行，跳过 2 行', { exact: true })).toBeVisible();
     expect(readAppend()).toEqual({ rows: [{ id: '12', parent: 12, payload: '12', tag: 'new' },
       { id: '9223372036854775807', parent: 7, payload: 'CD', tag: '保留' }], parents: [{ id: 7 }, { id: 12 }], violations: [] });
+    const business = new DatabaseSync(targetPath);
+    try {
+      business.exec(`DELETE FROM child_ready;
+        CREATE UNIQUE INDEX uq_payload ON child_ready(payload);
+        CREATE UNIQUE INDEX uq_partial ON child_ready(parent) WHERE parent=7;
+        INSERT INTO child_ready VALUES(5,12,X'00FF','保留');`);
+    } finally { business.close(); }
+    await dialog.getByRole('button', { name: text.remove('parent'), exact: true }).click();
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('merge');
+    const mapping = dialog.getByText(text.mapping('child'), { exact: true });
+    if (await mapping.evaluate(node => node.closest('details')?.open)) await mapping.click();
+    await mapping.click();
+    const businessKey = dialog.getByLabel(text.matchKey('child'), { exact: true });
+    await expect(businessKey.locator('option')).toHaveText([text.primaryKey, text.uniqueKey('uq_payload', ['payload'])]);
+    await businessKey.selectOption('key:uq_payload');
+    await dialog.getByLabel(text.mapColumn('child', 'id'), { exact: true }).selectOption('');
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('按业务键归档');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await businessKey.selectOption('');
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('按业务键归档');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(dialog.getByText(profileText.applied, { exact: true })).toBeVisible();
+    const beforeBusiness = readAppend();
+    await preview.click();
+    await expect(dialog.getByText('child_ready · 匹配键 uq_payload（payload）', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('child → child_ready · 匹配 1 行，更新 1 行，插入 1 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual(beforeBusiness);
+    await dialog.getByLabel(text.confirmTable, { exact: true }).fill('main.child_ready');
+    await apply.click();
+    await expect(dialog.getByText('已合并 1 张 SQLite 表，更新 1 行，插入 1 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual({ rows: [{ id: '5', parent: 7, payload: '00FF', tag: '保留' }, { id: '6', parent: 12, payload: '12', tag: 'new' }],
+      parents: [{ id: 7 }, { id: 12 }], violations: [] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

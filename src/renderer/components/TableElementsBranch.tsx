@@ -10,8 +10,8 @@ import { useWorkspace } from '../store';
 import { ErrorBox, Spinner } from './ui';
 import { SidebarTreeRow } from './SidebarContextMenu';
 
-type Group = keyof TableElements;
-const groups: Group[] = ['columns', 'indexes', 'foreignKeys'];
+const groups = ['columns', 'indexes', 'foreignKeys'] as const;
+type Group = typeof groups[number];
 const icons = { columns: Columns3, indexes: List, foreignKeys: Link2 };
 
 /** 结构读取与本机方案分开触发。折叠、父节点刷新及换连接时撤销原目录回包。 */

@@ -135,13 +135,31 @@ const existingTransferMode = z.enum(['append', 'merge', 'update-existing', 'skip
 export function writesExistingSqliteTables(mode: string): mode is z.infer<typeof existingTransferMode> {
   return existingTransferMode.safeParse(mode).success;
 }
+export function sqliteTableTransferUsesKey(mode: string): boolean {
+  return mode === 'merge' || mode === 'update-existing' || mode === 'skip-existing';
+}
+
+export const sqliteTableTransferMatchKeySchema = z.object({
+  name: identifier,
+  columns: z.array(identifier).min(1).max(sqliteTableExistingTransferLimits.columns),
+}).strict().refine(key => new Set(key.columns.map(fold)).size === key.columns.length, '匹配键字段不能重复');
+export type SqliteTableTransferMatchKey = z.infer<typeof sqliteTableTransferMatchKeySchema>;
+
+export function sameSqliteTableTransferMatchKey(left: SqliteTableTransferMatchKey, right: SqliteTableTransferMatchKey): boolean {
+  return left.name === right.name && left.columns.length === right.columns.length &&
+    left.columns.every((column, index) => column === right.columns[index]);
+}
+
 export const sqliteExistingTransferAction = {
   append: '追加', merge: '合并', 'update-existing': '更新', 'skip-existing': '补入', replace: '替换',
 } satisfies Record<z.infer<typeof existingTransferMode>, string>;
 
 export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: existingTransferMode,
-  tables: z.array(copyPair.extend({ columns: appendColumns.optional() })).min(1).max(sqliteTableCopyBatchLimit),
-}).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复');
+  tables: z.array(copyPair.extend({ columns: appendColumns.optional(), matchKey: sqliteTableTransferMatchKeySchema.optional() })).min(1).max(sqliteTableCopyBatchLimit),
+}).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复')
+  .refine(value => sqliteTableTransferUsesKey(value.mode) || value.tables.every(table => !table.matchKey), '匹配键仅适用于合并、仅更新和仅补入')
+  .refine(value => value.tables.every(table => !table.matchKey || !table.columns ||
+    table.matchKey.columns.every(name => table.columns!.some(column => fold(column.name) === fold(name)))), '请映射所选匹配键的全部字段');
 export type SqliteTableCopyDraft = z.infer<typeof sqliteTableCopyDraftSchema>;
 export type SqliteTableCopyBatchDraft = z.infer<typeof sqliteTableCopyBatchDraftSchema>;
 export type SqliteTableExistingTransferDraft = z.infer<typeof sqliteTableExistingTransferDraftSchema>;

@@ -55,6 +55,20 @@ it.each(['update-existing', 'skip-existing'] as const)('保存并读回单向主
   expect(store.readSqliteDataTransferProfile({ selected })).toEqual(options);
 });
 
+it('保存有序唯一键配对，拒绝不适用模式和漏映射的唯一键', () => {
+  const [first, second] = configuration.copy.tables;
+  const keyed = { ...first, matchKey: { name: '有效记录键', columns: ['state', 'id'] } };
+  const build = (mode: string, tables: unknown[]) => ({ ...add, profile: { ...add.profile,
+    configuration: { targetConnectionId: 'target', copy: { sourceConnectionId: 'source', mode, tables } } } });
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate', build('append', [keyed, second]))).toThrow();
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate', build('merge', [
+    { ...keyed, matchKey: { name: '不完整字段配对', columns: ['unknown'] } }, second,
+  ]))).toThrow();
+  const input = validateCommand('sqliteDataTransferProfiles.mutate', build('merge', [keyed, second]));
+  const [selected] = store.mutateSqliteDataTransferProfiles(input);
+  expect(store.readSqliteDataTransferProfile({ selected }).copy.tables[0]).toEqual(keyed);
+});
+
 it('更换文件或目标改为只读后拒绝载入，更新方案后过期修订无法更改或删除', () => {
   const [selected] = store.mutateSqliteDataTransferProfiles(add);
   store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(directory, 'another.sqlite') } });

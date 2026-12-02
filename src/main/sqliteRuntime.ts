@@ -39,6 +39,7 @@ import { readSqliteCalendar, readSqliteRowCount, readSqliteStatistics } from './
 import { sqliteCalendarInputSchema, sqliteRowCountInputSchema, sqliteStatisticsInputSchema, sqliteStatisticsLimits, type SqliteCalendarInput, type SqliteCalendarOutput, type SqliteRowCountInput, type SqliteRowCountOutput, type SqliteStatisticsInput, type SqliteStatisticsOutput } from '../shared/sqliteStatistics';
 import { readSqliteQueryBuilderJoinKeys } from './sqliteQueryBuilderJoinKeys';
 import { readSqliteRelationships, readSqliteRelationshipTable } from './sqliteRelationships';
+import { readSqliteTransferUniqueKeys } from './sqliteTableTransferKeys';
 import { readSqliteReference } from './sqliteReference';
 import { sqliteReferenceInputSchema, sqliteReferenceLimits, type SqliteReferenceInput, type SqliteReferenceOutput } from '../shared/sqliteReference';
 import { readSqliteSchemaScript } from './sqliteSchemaExport';
@@ -514,7 +515,7 @@ export class SqliteRuntime {
     } finally { if (tableDetails && driver.isUsable && driver.transaction) await driver.execute('ROLLBACK'); }
   }
   /** 同一短读快照取得表元素。SQLite 外键目录只提供序号，省略目标列时保留隐式主键语义。 */
-  private async tableElements(driver: SqliteDriverSession, table: string, check: () => void): Promise<TableElements> {
+  private async tableElements(driver: SqliteDriverSession, table: string, check: () => void, includeTransferKeys: boolean): Promise<TableElements> {
     await driver.execute('BEGIN');
     try {
       const metadata = await readSqliteRelationshipTable(driver, table, { check });
@@ -523,10 +524,13 @@ export class SqliteRuntime {
         'SELECT name,CAST("unique" AS TEXT),origin,CAST(partial AS TEXT) FROM pragma_index_list(?,\'main\') ORDER BY name LIMIT 2001',
         [table], limit + 1, { check });
       if (indexes.length > limit) throw Error('SQLite 索引目录超过侧栏读取预算');
+      const columns = metadata.columns.filter(column => column.hidden !== 1).map(column => ({
+        name: column.name, type: column.type, primary: column.primaryKey > 0, generated: column.hidden > 1,
+      }));
+      const transferKeys = includeTransferKeys ? await readSqliteTransferUniqueKeys(driver, table, columns, { check }) : undefined;
       return {
-        columns: metadata.columns.filter(column => column.hidden !== 1).map(column => ({
-          name: column.name, type: column.type, primary: column.primaryKey > 0, generated: column.hidden > 1,
-        })),
+        columns,
+        ...(transferKeys ? { sqliteTransferKeys: transferKeys.map(({ key }) => key) } : {}),
         indexes: indexes.map(([name, unique, origin, partial]) => {
           if (typeof name !== 'string' || (unique !== '0' && unique !== '1') ||
               !['c', 'u', 'pk'].includes(String(origin)) || (partial !== '0' && partial !== '1')) throw Error('SQLite 索引目录格式无效');
@@ -1667,7 +1671,7 @@ export class SqliteRuntime {
       case 'sqlite.tableImport.release': return this.imports.release(sqliteTableImportReleaseSchema.parse(input));
       case 'metadata.databases': return this.metadata(input, async () => ['main']);
       case 'metadata.objects': return this.metadata(input, (driver, check) => this.objectCatalog(driver, input.tableDetails === true, check));
-      case 'metadata.tableElements': return this.metadata(input, (driver, check) => this.tableElements(driver, input.table, check));
+      case 'metadata.tableElements': return this.metadata(input, (driver, check) => this.tableElements(driver, input.table, check, input.sqliteTransferKeys === true));
       case 'metadata.ddl': return this.metadata(input, async (driver, check) => {
         if (typeof input.name !== 'string' || !input.name || /^sqlite_/i.test(input.name) ||
             !['table', 'view', 'trigger', 'index'].includes(input.kind)) throw Error('SQLite对象定义类型或名称无效');
