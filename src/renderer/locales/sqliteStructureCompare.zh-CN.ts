@@ -1,5 +1,6 @@
 import { sqliteStructureCompareTitle } from '../../shared/sqliteIndexes';
 import type { SqliteTableRebuildChange } from '../../shared/sqliteTableRebuild';
+import { schemaCompareBatchProfilesZh } from './schemaCompareBatch.zh-CN';
 
 export const sqliteStructureCompareZh = {
   title: sqliteStructureCompareTitle, source: '来源', target: '目标', connection: '连接', table: '表',
@@ -48,4 +49,12 @@ export const sqliteStructureBatchZh = {
   previewIndexes: '预览所选表索引同步', applyIndexes: '确认所选表索引同步', indexConfirmation: '输入索引同步确认名称',
   indexChanged: '所选索引或表配对已变化，请重新比较。',
   indexTarget: '在同一个目标事务中执行这些索引变更。',
+};
+
+export const sqliteStructureBatchProfilesZh = {
+  ...schemaCompareBatchProfilesZh,
+  hint: '选择已配对或等待补建的来源表，即可保存两端连接和表配对。载入后请重新比较或预览。',
+  sourceMissing: (name: string) => `方案中的来源表 ${name} 不存在或不是普通表。`,
+  targetMissing: (name: string) => `方案中的目标表 ${name} 不存在或不是普通表。`,
+  occupied: (name: string) => `方案待补建的目标名称 ${name} 已被占用。请核对后更新方案。`,
 };

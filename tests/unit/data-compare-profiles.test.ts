@@ -237,3 +237,43 @@ describe('PostgreSQL 多表结构比较方案', () => {
     expect(readFileSync(file)).toEqual(before);
   });
 });
+
+describe('SQLite 多表结构比较方案', () => {
+  const scope = { ...sqlite, area: 'structure' } as const;
+  const configuration = { ...scope, source: { connectionId: 'left', database: 'main' }, target: { connectionId: 'right', database: 'main' },
+    pairs: [{ source: '台账', target: '目标台账', selected: true }, { source: '明细', target: null, selected: true },
+      { source: '父表', target: '归档父表', selected: false }] };
+  const input = { ...scope, kind: 'add', profile: { name: profile.name, configuration } };
+
+  it('重开后保留缺表与未选父表配对，和同名数据比较方案独立', async () => {
+    const [data] = store.mutateDataCompareProfiles(add);
+    const [selected] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', input));
+    store.saveConnection({ ...fileConnection, name: '改名后的文件' });
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.listDataCompareProfiles(scope)).toEqual([selected]);
+    expect(store.listDataCompareProfiles(sqlite)).toEqual([data]);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(configuration);
+    store.saveConnection({ ...fileConnection, sqlite: { ...fileConnection.sqlite, filePath: '/fixtures/replaced.sqlite' } });
+    expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('连接配置已变化');
+  });
+
+  it('拒绝 ASCII 重复配对、同文件自比较或缺表、无选表和运行能力', () => {
+    const before = readFileSync(file);
+    const entry = (source: string, target: string | null, selected = true) => ({ source, target, selected });
+    for (const invalid of [
+      { ...configuration, pairs: [entry('a', 'x'), entry('A', 'y')] },
+      { ...configuration, pairs: [entry('a', 'x'), entry('b', 'X', false)] },
+      { ...configuration, target: configuration.source, pairs: [entry('a', 'A')] },
+      { ...configuration, target: configuration.source, pairs: [entry('a', null)] },
+      { ...configuration, pairs: [entry('a', 'b', false)] },
+      { ...configuration, pairs: Array.from({ length: 17 }, (_, index) => entry(`table${index}`, null)) },
+      { ...configuration, pairs: [{ ...entry('a', 'b'), previewId: '旧预览' }] },
+    ]) {
+      const request = { ...input, profile: { ...input.profile, configuration: invalid } };
+      expect(() => validateCommand('dataCompareProfiles.mutate', request)).toThrow();
+      expect(() => store.mutateDataCompareProfiles(request)).toThrow();
+    }
+    expect(readFileSync(file)).toEqual(before);
+  });
+});

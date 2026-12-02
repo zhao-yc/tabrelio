@@ -1,17 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
+import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
+  type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
 import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesPreviewOutput, SqliteIndexesSelection, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { errorMessage, invoke, uid } from '../lib';
-import { sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
 import { compareSqliteColumns } from '../sqliteStructureColumnsCompare';
 import { compareSqliteTriggers } from '../sqliteTriggerCompare';
+import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { ErrorBox, Field, Modal } from './ui';
 
 export type SqliteStructurePair = { source: SqliteStructureSelection; target: SqliteStructureSelection };
-type Directory = { scope: string; source: string[]; target: string[] };
+type Directory = { scope: string; source: string[]; target: string[]; occupied: Set<string> };
 type Row = { source: string; target: string; missing: boolean };
 type Difference = { tableChanged: boolean; columns: number; indexes: SqliteIndexDifference[]; triggers: number };
 type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput } |
@@ -20,6 +23,16 @@ type Job = { scope: string; taskId?: string; cancelled: boolean };
 const pageSize = 40;
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const releaseCatalogue = (catalogueId: string) => invoke('sqlite.indexes.release', { catalogueId }).catch(() => {});
+const profileScope = { family: 'sqlite', area: 'structure' } as const;
+const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
+const connectionScope = (source: string, target: string, versions: Readonly<Record<string, number>>) =>
+  JSON.stringify([source, versions[source] ?? 0, target, versions[target] ?? 0]);
+
+function mutateProfiles(input: NamedProfileChange<SqliteStructureBatchConfiguration>) {
+  if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...profileScope, ...input });
+  const { profile: { name, options: configuration }, ...change } = input;
+  return invoke('dataCompareProfiles.mutate', { ...profileScope, ...change, profile: { name, configuration } });
+}
 
 async function releasePreview(preview: Preview) {
   const previewId = preview.data.previewId;
@@ -30,9 +43,18 @@ async function releasePreview(preview: Preview) {
   }
 }
 
-async function ordinaryTables(connectionId: string): Promise<string[]> {
+async function readTables(connectionId: string) {
   const items = await invoke('metadata.objects', { connectionId, database: 'main', tableDetails: true });
-  return items.filter(item => item.kind === 'table' && (item.details?.relation === 'rowid' || item.details?.relation === 'withoutRowid')).map(item => item.name);
+  return {
+    ordinary: items.filter(item => item.kind === 'table' && (item.details?.relation === 'rowid' || item.details?.relation === 'withoutRowid')).map(item => item.name),
+    occupied: new Set(items.filter(item => item.kind === 'table' || item.kind === 'view').map(item => fold(item.name))),
+  };
+}
+
+async function readDirectory(source: string, target: string, scope: string): Promise<Directory> {
+  const left = readTables(source);
+  const [sourceTables, targetTables] = await Promise.all([left, source === target ? left : readTables(target)]);
+  return { scope, source: sourceTables.ordinary, target: targetTables.ordinary, occupied: targetTables.occupied };
 }
 
 /** 逐个领取并释放只读目录，汇总沿用单表界面对字段、显式索引及触发器的语义。 */
@@ -73,10 +95,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
   const running = useRef<Job | undefined>(undefined), live = useRef(true);
   const ownedPreview = useRef<Preview | undefined>(undefined);
-  const sourceVersion = versions[source] ?? 0, targetVersion = versions[target] ?? 0;
-  const scope = JSON.stringify([source, sourceVersion, target, targetVersion]);
-  const scopeRef = useRef(scope);
-  useLayoutEffect(() => { scopeRef.current = scope; }, [scope]);
+  const targetVersion = versions[target] ?? 0, scope = connectionScope(source, target, versions);
+  const currentState = useRef({ scope, versions, revision, connections });
+  useLayoutEffect(() => { currentState.current = { scope, versions, revision, connections }; }, [scope, versions, revision, connections]);
   useEffect(() => {
     live.current = true;
     return () => {
@@ -98,7 +119,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     const sameName = targetNames.get(fold(name)), override = overrides.get(name);
     const automatic = source !== target && sameName && !manualTargets.has(sameName) ? sameName : '';
     const paired = override === undefined ? automatic : exactTargets.has(override) && (source !== target || name !== override) ? override : '';
-    return { source: name, target: paired, missing: source !== target && !sameName };
+    return { source: name, target: paired, missing: source !== target && !directory?.occupied.has(fold(name)) };
   });
   const pairedTargets = new Set(rows.map(row => row.target).filter(Boolean));
   const targetOnly = (directory?.target ?? []).filter(name => !pairedTargets.has(name));
@@ -115,6 +136,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const reviewed = directory ? preview : undefined, plan = reviewed?.data;
   const locked = busy || unknown;
   const pairFor = (row: Row): SqliteStructurePair => ({ source: { connectionId: source, table: row.source }, target: { connectionId: target, table: row.target } });
+  const profileOptions = directory && chosen.length === selected.size && chosen.every(row => row.target || row.missing)
+    ? sqliteStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
+      target: { connectionId: target, database: 'main' }, pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source))
+        .map(row => ({ source: row.source, target: row.target || null, selected: selected.has(row.source) })) }) : undefined;
 
   function clearPlan() {
     const previous = ownedPreview.current;
@@ -135,6 +160,40 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     setPage(0); setEditingPair('');
   }
 
+  /** 在替换现有表单之前核对目录和方案修订。失败或取消时保留当前比较与预览。 */
+  async function applyProfile(selected: DataCompareProfileSummary) {
+    if (running.current || unknown) return false;
+    const job: Job = { scope, cancelled: false };
+    running.current = job; setBusy(true);
+    const active = () => live.current && !job.cancelled && currentState.current.scope === job.scope;
+    const request = { ...profileScope, selected };
+    try {
+      const saved = sqliteStructureBatchConfigurationSchema.parse(await invoke('dataCompareProfiles.read', request));
+      if (!active()) return false;
+      const left = saved.source.connectionId, right = saved.target.connectionId;
+      const state = currentState.current, nextScope = connectionScope(left, right, state.versions);
+      const result = await readDirectory(left, right, nextScope);
+      if (!active()) return false;
+      const leftNames = new Set(result.source), rightNames = new Set(result.target);
+      for (const pair of saved.pairs) {
+        if (!leftNames.has(pair.source)) throw Error(profileText.sourceMissing(pair.source));
+        if (pair.target !== null && !rightNames.has(pair.target)) throw Error(profileText.targetMissing(pair.target));
+        if (pair.target === null && pair.selected && result.occupied.has(fold(pair.source))) throw Error(profileText.occupied(pair.source));
+      }
+      await invoke('dataCompareProfiles.read', request);
+      if (!active()) return false;
+      const latest = currentState.current;
+      if (latest.revision !== state.revision || connectionScope(left, right, latest.versions) !== nextScope ||
+        ![left, right].every(id => latest.connections.some(connection => connection.id === id))) throw Error(text.changed);
+      clearPlan(); clearComparison(); setError(''); setReceipt(''); setPage(0); setEditingPair(''); setSearch('');
+      setSource(left); setTarget(right); setDirectory(result);
+      // 待补建行保留自动配对，建表回读后可立即打开新目标表。
+      setOverrides(new Map(saved.pairs.filter(pair => pair.target !== null || !pair.selected).map(pair => [pair.source, pair.target ?? ''])));
+      setSelected(new Set(saved.pairs.filter(pair => pair.selected).map(pair => pair.source)));
+      return true;
+    } finally { running.current = undefined; if (live.current) { setBusy(false); setStopping(false); } }
+  }
+
   /** 补建和索引同步各自取得一次性事务预览，取消或切换会释放整批能力。 */
   async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
@@ -143,21 +202,16 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
     running.current = job; setBusy(true); setError(''); setReceipt('');
-    const current = () => live.current && !job.cancelled && scopeRef.current === job.scope;
+    const current = () => live.current && !job.cancelled && currentState.current.scope === job.scope;
     const nextTask = () => { if (!current()) throw Error(text.changed); return job.taskId = uid(); };
     const publish = async (candidate: Preview) => {
       if (!current()) await releasePreview(candidate);
       else { ownedPreview.current = candidate; setPreview(candidate); }
     };
-    const readDirectory = async (): Promise<Directory> => {
-      const left = ordinaryTables(source);
-      const [sourceTables, targetTables] = await Promise.all([left, source === target ? left : ordinaryTables(target)]);
-      return { scope, source: sourceTables, target: targetTables };
-    };
     try {
       if (kind === 'directory') {
         clearPlan(); clearComparison(); setDirectory(undefined); setSelected(new Set()); setPage(0); setEditingPair('');
-        const result = await readDirectory();
+        const result = await readDirectory(source, target, scope);
         if (current()) setDirectory(result);
       } else if (kind === 'compare') {
         clearPlan(); clearComparison();
@@ -229,7 +283,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           if (result.outcome === 'committed' && result.fact.commitAcknowledged) {
             onCreated(result, targetVersion);
             clearComparison(); setDirectory(undefined); setSelected(new Set());
-            const refreshed = await readDirectory();
+            const refreshed = await readDirectory(source, target, scope);
             if (current()) setDirectory(refreshed);
           }
         } finally { await releasePreview(reviewed); }
@@ -258,6 +312,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           disabled={locked} value={target} onChange={event => changeEndpoint(() => setTarget(event.target.value))}>
           <option value="">—</option>{connections.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></Field>
       </div>
+      <NamedProfiles options={profileOptions?.data} disabled={locked} limits={dataCompareProfileLimits} text={profileText}
+        list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <div className="schema-compare-pair-actions">
         <button disabled={locked || !valid} onClick={() => void run('directory')}>{text.read}</button>
         <Field label={text.search}><input aria-label={text.search} disabled={locked || !directory} value={search} onChange={event => {

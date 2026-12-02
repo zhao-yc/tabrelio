@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
-import { sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
@@ -73,11 +73,36 @@ test('SQLite 多表核对支持索引原子同步、单表详情和批量补建'
     await pair('lookup').click();
     await dialog.getByLabel(batch.targetChoice, { exact: true }).selectOption('lookup_ready');
     await expect(dialog.getByText(batch.targetOnly(1), { exact: true })).toBeVisible();
-    await select('sku').check(); await select('lookup').check();
+    await select('sku').check(); await select('lookup').check(); await select('history').check();
     const beforeComparison = inspect();
     const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
     await compare.click();
     await expect(dialog.getByText(batch.counts(1, 2, 1), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.counts(0, 2, 0), { exact: true })).toBeVisible();
+    expect(inspect()).toEqual(beforeComparison);
+    await dialog.getByText(profiles.title, { exact: true }).click();
+    await dialog.getByLabel(profiles.name, { exact: true }).fill('阶段结构核对');
+    await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
+    await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    await select('sku').uncheck(); await select('history').uncheck();
+    const occupied = new DatabaseSync(targetPath);
+    try { occupied.exec('CREATE VIEW History AS SELECT id FROM lookup_ready'); } finally { occupied.close(); }
+    const loadProfile = dialog.getByRole('button', { name: profiles.apply, exact: true });
+    await loadProfile.click();
+    await expect(dialog.getByText(profiles.occupied('history'), { exact: true })).toBeVisible();
+    await expect(select('sku')).not.toBeChecked();
+    await expect(select('history')).not.toBeChecked();
+    await expect(dialog.getByText(batch.counts(1, 2, 1), { exact: true })).toBeVisible();
+    const free = new DatabaseSync(targetPath);
+    try { free.exec('DROP VIEW History'); } finally { free.close(); }
+    await loadProfile.click();
+    await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await expect(select('sku')).toBeChecked();
+    await expect(select('history')).toBeChecked();
+    await expect(pair('lookup')).toHaveText('lookup_ready');
+    await expect(dialog.getByText(batch.counts(1, 2, 1), { exact: true })).toHaveCount(0);
+    await select('history').uncheck();
+    await compare.click();
     await expect(dialog.getByText(batch.counts(0, 2, 0), { exact: true })).toBeVisible();
     expect(inspect()).toEqual(beforeComparison);
     const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('button', { name: batch.pair(name), exact: true }) });

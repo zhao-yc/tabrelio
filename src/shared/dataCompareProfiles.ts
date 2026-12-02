@@ -6,11 +6,11 @@ import { postgresStructureScopeSchema, postgresStructureTablePairsSchema } from 
 import { schemaCompareScopeSchema, schemaCompareTargetSchema } from './schemaCompare';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { sqliteTableFilterSchema } from './sqliteTableBrowse';
+import { sqliteTableCopyBatchLimit, sqliteTableCopyParentLimit } from './sqliteTableCreate';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
-export const dataCompareProfileScope = z.object({ family, area: z.enum(['batch', 'structure']).optional() }).strict()
-  .refine(input => input.area !== 'structure' || input.family === 'mysql' || input.family === 'postgresql');
+export const dataCompareProfileScope = z.object({ family, area: z.enum(['batch', 'structure']).optional() }).strict();
 export type DataCompareProfileScope = z.infer<typeof dataCompareProfileScope>;
 export type DataCompareProfileFamily = z.infer<typeof family>;
 const network = tableDataCompareRequestSchema.omit({ taskId: true, summaryOnly: true });
@@ -46,8 +46,25 @@ export const postgresStructureBatchConfigurationSchema = z.object({
 }).strict().refine(({ source, target, pairs }) => !sameCompareScope(source, target) || pairs.every(pair => pair.source !== pair.target),
   '结构比较方案不能将表与自身比较');
 export type PostgresStructureBatchConfiguration = z.infer<typeof postgresStructureBatchConfigurationSchema>;
+const sqliteStructureScope = sqlite.source.omit({ table: true });
+const sqliteStructurePair = z.object({ source: sqlite.source.shape.table, target: sqlite.target.shape.table.nullable(), selected: z.boolean() }).strict();
+const sqliteNameKey = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+
+/** 选中且没有目标的行表示待补建。未选中的配对仍可作为新表的外键映射。 */
+export const sqliteStructureBatchConfigurationSchema = z.object({
+  family: z.literal('sqlite'), area: z.literal('structure'), source: sqliteStructureScope, target: sqliteStructureScope,
+  pairs: z.array(sqliteStructurePair).min(1).max(sqliteTableCopyBatchLimit + sqliteTableCopyParentLimit),
+}).strict().superRefine(({ source, target, pairs }, context) => {
+  const selected = pairs.filter(pair => pair.selected), targets = pairs.flatMap(pair => pair.target === null ? [] : [sqliteNameKey(pair.target)]);
+  if (!selected.length || selected.length > sqliteTableCopyBatchLimit || pairs.length - selected.length > sqliteTableCopyParentLimit)
+    context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案的选表或额外配对超出范围' });
+  if (new Set(pairs.map(pair => sqliteNameKey(pair.source))).size !== pairs.length || new Set(targets).size !== targets.length ||
+    sameCompareScope(source, target) && pairs.some(pair => pair.target === null ? pair.selected : sqliteNameKey(pair.source) === sqliteNameKey(pair.target)))
+    context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案含重复配对、同表比较或同库缺表' });
+});
+export type SqliteStructureBatchConfiguration = z.infer<typeof sqliteStructureBatchConfigurationSchema>;
 const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema,
-  schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema]);
+  schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema, sqliteStructureBatchConfigurationSchema]);
 export type DataCompareProfileConfiguration = z.infer<typeof profileConfiguration>;
 const profile = z.object({ name, configuration: profileConfiguration }).strict();
 
