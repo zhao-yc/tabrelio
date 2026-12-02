@@ -19,13 +19,13 @@ export const postgresStructureCompareSchema = pair.strict().refine(distinct, dis
 export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict().refine(distinct, distinctMessage);
 export const postgresStructureSyncApplySchema = pair.extend({ ...selection, token: z.uuid(), confirmation: z.string().min(1).max(1024) })
   .strict().refine(distinct, distinctMessage);
-const scope = endpoint.omit({ table: true });
+export const postgresStructureScopeSchema = endpoint.omit({ table: true });
 export const postgresStructureBatchPreviewSchema = z.object({
-  taskId: z.uuid(), source: scope, target: scope,
+  taskId: z.uuid(), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
   tables: z.array(tablePair.extend(selection)).min(2).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
   tablePairs: postgresStructureTablePairsSchema.optional(),
 }).strict();
-export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: scope.shape.database });
+export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
 export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructureSyncPreviewSchema>;
 export type PostgresStructureSyncApplyInput = z.infer<typeof postgresStructureSyncApplySchema>;

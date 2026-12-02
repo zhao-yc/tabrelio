@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, sameCompareScope } from './dataCompareBatch';
 import { tableDataCompareRequestSchema } from './postgresDataCompare';
+import { postgresStructureScopeSchema, postgresStructureTablePairsSchema } from './postgresStructureCompare';
 import { schemaCompareScopeSchema, schemaCompareTargetSchema } from './schemaCompare';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { sqliteTableFilterSchema } from './sqliteTableBrowse';
@@ -9,7 +10,7 @@ import { sqliteTableFilterSchema } from './sqliteTableBrowse';
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
 export const dataCompareProfileScope = z.object({ family, area: z.enum(['batch', 'structure']).optional() }).strict()
-  .refine(input => input.area !== 'structure' || input.family === 'mysql');
+  .refine(input => input.area !== 'structure' || input.family === 'mysql' || input.family === 'postgresql');
 export type DataCompareProfileScope = z.infer<typeof dataCompareProfileScope>;
 export type DataCompareProfileFamily = z.infer<typeof family>;
 const network = tableDataCompareRequestSchema.omit({ taskId: true, summaryOnly: true });
@@ -39,7 +40,14 @@ export const schemaCompareBatchConfigurationSchema = z.object({
   (!sameCompareScope(source, target) || pairs.every(pair => pair.source !== pair.target)),
 '结构比较方案含重复映射或将表与自身比较');
 export type SchemaCompareBatchConfiguration = z.infer<typeof schemaCompareBatchConfigurationSchema>;
-const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema, schemaCompareBatchConfigurationSchema]);
+export const postgresStructureBatchConfigurationSchema = z.object({
+  family: z.literal('postgresql'), area: z.literal('structure'), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
+  pairs: postgresStructureTablePairsSchema,
+}).strict().refine(({ source, target, pairs }) => !sameCompareScope(source, target) || pairs.every(pair => pair.source !== pair.target),
+  '结构比较方案不能将表与自身比较');
+export type PostgresStructureBatchConfiguration = z.infer<typeof postgresStructureBatchConfigurationSchema>;
+const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema,
+  schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema]);
 export type DataCompareProfileConfiguration = z.infer<typeof profileConfiguration>;
 const profile = z.object({ name, configuration: profileConfiguration }).strict();
 

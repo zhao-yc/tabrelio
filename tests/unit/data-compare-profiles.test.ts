@@ -169,7 +169,7 @@ describe('多表结构比较方案', () => {
     expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('连接配置已变化');
   });
 
-  it('拒绝非 MySQL 结构方案，以及数据映射、重复配对、自比较和旧同步状态', () => {
+  it('拒绝不支持的作用域，以及数据映射、重复配对、自比较和旧同步状态', () => {
     const before = readFileSync(file);
     const [first, second] = configuration.pairs;
     for (const input of [
@@ -181,6 +181,56 @@ describe('多表结构比较方案', () => {
         { ...configuration, plans: [{ sql: 'ALTER TABLE 表' }] },
       ].map(configuration => ({ ...request, profile: { ...request.profile, configuration } })),
     ]) {
+      expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
+      expect(() => store.mutateDataCompareProfiles(input)).toThrow();
+    }
+    expect(readFileSync(file)).toEqual(before);
+  });
+});
+
+describe('PostgreSQL 多表结构比较方案', () => {
+  const scope = { family: 'postgresql', area: 'structure' } as const;
+  const connection = { ...network, id: 'pg', dialect: 'postgresql' as const, host: 'postgres.invalid', port: 5432 };
+  const configuration = { ...scope, source: { connectionId: 'pg', database: 'staging' }, target: { connectionId: 'pg', database: 'dev' },
+    pairs: [{ source: '"public"."账簿.明细"', target: '"对照 区"."账簿"' }, { source: '"public"."流水"', target: '"public"."流水"' }] };
+  const request = { ...scope, kind: 'add', profile: { name: '月末核对', configuration } };
+
+  it('沿用旧存储格式并隔离同名的 MySQL 结构方案和 PostgreSQL 数据方案', async () => {
+    store.saveConnection(connection);
+    store.saveConnection(network);
+    const mysqlScope = { ...mysql, area: 'structure' } as const;
+    const mysqlConfiguration = { ...configuration, ...mysqlScope, source: { connectionId: 'mysql', database: 'staging' },
+      target: { connectionId: 'mysql', database: 'dev' }, pairs: [{ source: '账簿', target: '账簿' }] };
+    const [mysqlEntry] = store.mutateDataCompareProfiles({ ...request, ...mysqlScope, profile: { ...request.profile, configuration: mysqlConfiguration } });
+    const pgDataScope = { family: 'postgresql', area: 'batch' } as const;
+    const { area: _area, ...pgDataConfiguration } = configuration;
+    const [pgDataEntry] = store.mutateDataCompareProfiles({ ...request, ...pgDataScope, profile: { ...request.profile, configuration: pgDataConfiguration } });
+    const [selected] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', request));
+    store.saveConnection({ ...connection, name: '改名后的 PostgreSQL' });
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.listDataCompareProfiles(scope)).toEqual([selected]);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(configuration);
+    expect(store.readDataCompareProfile({ ...mysqlScope, selected: mysqlEntry })).toEqual(mysqlConfiguration);
+    expect(store.readDataCompareProfile({ ...pgDataScope, selected: pgDataEntry })).toEqual(pgDataConfiguration);
+    store.saveConnection({ ...connection, port: 5433 });
+    expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('连接配置已变化');
+    const [rebound] = store.mutateDataCompareProfiles({ ...request, kind: 'update', selected });
+    expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('比较方案已变化');
+    expect(store.readDataCompareProfile({ ...scope, selected: rebound })).toEqual(configuration);
+  });
+
+  it('拒绝同一范围的自比较、重复映射、凭据和同步状态', () => {
+    const before = readFileSync(file);
+    const [first, second] = configuration.pairs;
+    for (const bad of [
+      { ...configuration, target: configuration.source },
+      { ...configuration, pairs: [first, { ...second, target: first.target }] },
+      { ...configuration, pairs: [{ ...first, comparison: 'a'.repeat(64), selected: ['字段'] }] },
+      { ...configuration, source: { ...configuration.source, password: '凭据' } },
+      { ...configuration, confirmation: 'dev' },
+    ]) {
+      const input = { ...request, profile: { ...request.profile, configuration: bad } };
       expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
       expect(() => store.mutateDataCompareProfiles(input)).toThrow();
     }

@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
+import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, type DataCompareProfileSummary,
+  type PostgresStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
 import { postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
   type PostgresStructureCompareInput, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
+import { schemaCompareBatchProfilesZh as profileText } from '../locales/schemaCompareBatch.zh-CN';
+import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { PostgresTableTransferDialog } from './PostgresTableTransferDialog';
 import { ErrorBox, Field, Modal } from './ui';
@@ -16,6 +20,14 @@ type Result = { total: number; selectable: number } | { error: string };
 type Active = { stopped: boolean; taskId?: string };
 const emptyPair = { source: '', target: '' };
 const scope = ({ connectionId, database }: Sides['source']) => ({ connectionId, database });
+const profileScope = { family: 'postgresql', area: 'structure' } as const;
+const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
+
+function mutateProfiles(input: NamedProfileChange<PostgresStructureBatchConfiguration>) {
+  if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...profileScope, ...input });
+  const { profile: { name, options: configuration }, ...change } = input;
+  return invoke('dataCompareProfiles.mutate', { ...profileScope, ...change, profile: { name, configuration } });
+}
 
 function UnpairedTables({ names, label, create, disabled }: { names: string[]; label: string; create?(name: string): void; disabled?: boolean }) {
   if (!names.length) return null;
@@ -61,6 +73,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [unknown, setUnknown] = useState(false);
   const active = useRef<Active | undefined>(undefined);
   const busy = !!running;
+  const profileOptions = postgresStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: scope(source), target: scope(target), pairs: tablePairs });
+  useEffect(() => () => { if (active.current) active.current.stopped = true; }, []);
   useEffect(() => {
     if (!busy) return;
     onDirtyChange(true);
@@ -78,7 +92,13 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
 
   function clearPreview() { setPreview(undefined); setConfirmation(''); }
-  function invalidate() { setStaged([]); setResults(new Map()); clearPreview(); setNotice(text.stale); }
+  function invalidate(message: string = text.stale) { setStaged([]); setResults(new Map()); clearPreview(); setNotice(message); }
+
+  function replaceComparison(next: Sides, directories: Catalogue, nextPairs: ComparePair[], message = '') {
+    setSides(next); setCatalogue(directories); setPairs(nextPairs);
+    setDraft(emptyPair); setFilter(''); setError(''); setUnknown(false);
+    invalidate(message);
+  }
 
   function changeScope(side: keyof Sides, endpoint: Sides['source']) {
     if (active.current) return;
@@ -102,6 +122,36 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       setStaged([]); clearPreview(); setUnknown(false);
     } catch (reason) { setError(errorMessage(reason)); }
     finally { active.current = undefined; setRunning(undefined); }
+  }
+
+  /** 两端表目录和方案修订均有效后才替换当前比较。目录校验失败时保留原清单和预览。 */
+  async function applyProfile(selected: DataCompareProfileSummary) {
+    if (active.current) return false;
+    const work: Active = { stopped: false };
+    active.current = work;
+    setRunning('catalogue');
+    const request = { ...profileScope, selected };
+    try {
+      const next = postgresStructureBatchConfigurationSchema.parse(await invoke('dataCompareProfiles.read', request));
+      if (work.stopped) return false;
+      const left = await invoke('postgres.compareData.catalogue', next.source);
+      if (work.stopped) return false;
+      const right = sameCompareScope(next.source, next.target) ? left : await invoke('postgres.compareData.catalogue', next.target);
+      if (work.stopped) return false;
+      const unavailable = next.pairs.find(pair => !left.includes(pair.source) || !right.includes(pair.target));
+      if (unavailable) throw Error(text.unavailableProfile(unavailable.source, unavailable.target));
+      await invoke('dataCompareProfiles.read', request);
+      if (work.stopped) return false;
+      replaceComparison({ source: { ...next.source, table: '' }, target: { ...next.target, table: '' } }, [left, right], next.pairs);
+      return true;
+    } finally { active.current = undefined; setRunning(undefined); }
+  }
+
+  /** 比较方向决定写入目标，换向后必须重新比较和确认。 */
+  function swap() {
+    if (active.current || !catalogue || unknown) return;
+    replaceComparison({ source: target, target: source }, [catalogue[1], catalogue[0]],
+      pairs.map(pair => ({ source: pair.target, target: pair.source })), text.swapped);
   }
 
   function rememberCreated(table: string) {
@@ -212,6 +262,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           change={value => changeScope('target', value)}/>
       </div>
       <button type="button" disabled={busy || !hasScopes} onClick={() => void load()}>{text.load}</button>
+      <button type="button" disabled={busy || !catalogue || unknown} onClick={swap}>{text.swap}</button>
+      <NamedProfiles options={catalogue && !unknown ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
+        text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       {catalogue && <>
         <p>{text.directories(left.length, right.length)} · {text.pairCount(pairs.length, batchPairLimit)}</p>
         <Field label={text.filter}><input disabled={busy} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); }}/></Field>
