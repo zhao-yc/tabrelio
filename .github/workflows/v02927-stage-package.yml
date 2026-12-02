@@ -1,4 +1,4 @@
-name: v0.29.27 阶段开发预览
+name: v0.29.27 Windows 安装包与补验
 on:
   push:
     branches: [codex/v02927-stage-package]
@@ -19,8 +19,6 @@ jobs:
       matrix:
         include:
           - {platform: win-x64, runner: windows-2022, arch: x64}
-          - {platform: mac-arm64, runner: macos-15, arch: arm64}
-          - {platform: mac-x64, runner: macos-15-intel, arch: x64}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,13 +43,14 @@ jobs:
         run: node scripts/check-backup-windows-helper.mjs
       - run: pnpm build
       - name: SQLite 数据传输与结构同步专项
+        shell: bash
         run: >-
-          pnpm exec playwright test
+          node node_modules/@playwright/test/cli.js test
           tests/e2e/sqlite-structure-compare-native.spec.ts
           tests/e2e/sqlite-view-structure-compare-native.spec.ts
           tests/e2e/sqlite-table-transfer-native.spec.ts
           tests/e2e/sqlite-objects-native.spec.ts
-          --workers=1 --retries=0 --trace=off --reporter=line,json --output=test-results/sqlite-source
+          --workers=1 --retries=0 --trace=off --reporter='line,json' --output=test-results/sqlite-source
         env:
           DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST: '1'
           DBARK_SQLITE_VIEW_SYNC_NATIVE_TEST: '1'
@@ -59,27 +58,13 @@ jobs:
           DBARK_SQLITE_OBJECTS_NATIVE_TEST: '1'
           PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/sqlite-source.json
       - name: 核对全部七项 SQLite 桌面专项均执行并通过
+        shell: bash
         run: node -e 'const assert = require("node:assert/strict"); const { expected, skipped, unexpected, flaky } = require("./test-results/sqlite-source.json").stats; assert.deepEqual([expected, skipped, unexpected, flaky], [7, 0, 0, 0])'
       - name: 构建 Windows NSIS 安装包
         if: runner.os == 'Windows'
         shell: bash
         run: pnpm exec electron-builder --win --x64 --publish never "--config.extraMetadata.dbarkBuildCommit=$SOURCE_SHA"
-      - name: 构建并验证 macOS 分发文件
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          PACKAGE_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          pnpm exec electron-builder --mac zip "--$PACKAGE_ARCH" --publish never "--config.extraMetadata.dbarkBuildCommit=$SOURCE_SHA"
-          base="release/tabrelio-${RELEASE_TAG#v}-mac-${PACKAGE_ARCH}-unsigned"
-          unzip -tq "$base.zip"
-          if [ "$PACKAGE_ARCH" = 'arm64' ]; then
-            hdiutil create -srcfolder 'release/mac-arm64' -format UDZO -volname tabrelio "$base.dmg"
-            hdiutil verify "$base.dmg"
-            rm "$base.zip" "$base.zip.blockmap"
-          fi
-      - name: 从实际 Windows 和 macOS 分发文件启动并核对 IPC
+      - name: 从实际 Windows NSIS 安装包启动并核对 IPC
         shell: bash
         env:
           PACKAGE_PLATFORM: ${{ matrix.platform }}
@@ -89,7 +74,7 @@ jobs:
           const assert = require('node:assert/strict');
           const { createHash } = require('node:crypto');
           const { spawnSync } = require('node:child_process');
-          const { mkdirSync, mkdtempSync, readFileSync, realpathSync } = require('node:fs');
+          const { mkdtempSync, readFileSync, realpathSync } = require('node:fs');
           const { tmpdir } = require('node:os');
           const { join, resolve } = require('node:path');
           const version = require('./package.json').version;
@@ -102,28 +87,17 @@ jobs:
             if (result.error) throw result.error;
             assert.equal(result.status, 0, command);
           }
-          let executable;
-          if (process.platform === 'win32') {
-            run(prefix + '.exe', ['/S', '/currentuser', '/D=' + directory], { windowsVerbatimArguments: true });
-            assert.equal(digest(join(directory, 'resources', 'app.asar')), digest(resolve('release/win-unpacked/resources/app.asar')));
-            executable = join(directory, 'tabrelio.exe');
-          } else {
-            const app = join(directory, 'tabrelio.app');
-            const arm64 = platform === 'mac-arm64';
-            if (arm64) {
-              const mount = join(directory, 'mount');
-              mkdirSync(mount);
-              run('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mount, prefix + '.dmg']);
-              try { run('ditto', [join(mount, 'tabrelio.app'), app]); }
-              finally { run('hdiutil', ['detach', mount]); }
-            } else {
-              run('ditto', ['-x', '-k', prefix + '.zip', directory]);
-            }
-            run('codesign', ['--verify', '--deep', '--strict', app]);
-            const source = arm64 ? 'mac-arm64' : 'mac';
-            assert.equal(digest(join(app, 'Contents/Resources/app.asar')), digest(resolve('release', source, 'tabrelio.app/Contents/Resources/app.asar')));
-            executable = join(app, 'Contents/MacOS/tabrelio');
-          }
+          assert.equal(process.arch, 'x64');
+          run(prefix + '.exe', ['/S', '/currentuser', '/D=' + directory], { windowsVerbatimArguments: true });
+          const installedAsar = join(directory, 'resources', 'app.asar');
+          assert.equal(digest(installedAsar), digest(resolve('release/win-unpacked/resources/app.asar')));
+          const { createRequire } = require('node:module');
+          const fromBuilder = createRequire(require.resolve('electron-builder'));
+          const { extractFile } = createRequire(fromBuilder.resolve('app-builder-lib'))('@electron/asar');
+          const manifest = JSON.parse(extractFile(installedAsar, 'package.json'));
+          assert.equal(manifest.version, version);
+          assert.equal(manifest.dbarkBuildCommit, process.env.SOURCE_SHA);
+          const executable = join(directory, 'tabrelio.exe');
           run(process.execPath, [
             'node_modules/@playwright/test/cli.js', 'test', 'tests/e2e/desktop.spec.ts',
             '--grep', '桌面启动、存储、进程隔离与输入校验|渲染页面只能访问固定的隔离接口',
@@ -142,42 +116,3 @@ jobs:
           name: v02927-evidence-${{ matrix.platform }}-${{ github.run_attempt }}
           path: test-results/
           if-no-files-found: ignore
-  draft:
-    name: 汇总并建立 Release 草稿
-    needs: package
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 26cc606b3b96b48ed65e61865180e2849e61da23
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: v02927-package-*
-          path: stage-assets
-          merge-multiple: true
-      - name: 校验三平台资产并暂存阶段预览
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          notes="docs/releases/$RELEASE_TAG.md"
-          version="${RELEASE_TAG#v}"
-          git archive --format=zip --prefix="tabrelio-$version/" --output="stage-assets/tabrelio-$version-source.zip" HEAD
-          for suffix in win-x64-unsigned.exe mac-arm64-unsigned.dmg mac-x64-unsigned.zip source.zip; do
-            test -s "stage-assets/tabrelio-$version-$suffix"
-          done
-          (cd stage-assets && sha256sum tabrelio-* > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
-          {
-            cat "$notes"
-            printf '\n## 本版验收\n\n'
-            printf -- '- Windows x64、Apple 芯片和 Intel Mac 的 SQLite 传输与结构同步源码专项各 7 项通过。\n'
-            printf -- '- Windows 运行实际 NSIS 安装包，Apple 芯片运行从 DMG 复制的应用，Intel Mac 运行从 ZIP 解出的应用。三个平台各通过 2 项启动及 IPC 检查。\n'
-            printf -- '- 本批执行阶段专项，完整回归和私网实库待验。[构建及测试记录](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
-          } > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$RELEASE_TAG" stage-assets/* --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --draft --prerelease --latest=false --title "tabrelio $version 阶段开发预览" --notes-file "$RUNNER_TEMP/release-notes.md"
