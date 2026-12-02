@@ -9,7 +9,7 @@ import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqlit
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
 
-test('从数据库工具筛选来源记录并跨文件批量复制、追加、合并和替换 SQLite 表', async ({}, info) => {
+test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 记录', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '批量传输来源.sqlite');
@@ -200,6 +200,42 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加、�
     await expect(dialog.getByText('已替换 2 张 SQLite 表的数据，删除 4 行，写入 2 行', { exact: true })).toBeVisible();
     expect(readAppend()).toEqual({ rows: [{ id: '9223372036854775807', parent: 7, payload: '00FF', tag: 'new' }],
       parents: [{ id: 7 }], violations: [] });
+    for (const table of ['child', 'parent']) {
+      const title = text.sourceFilter(table);
+      const summary = dialog.getByText(title + ' · ' + text.filterCount(1), { exact: true });
+      if (!await summary.evaluate(node => node.closest('details')?.open)) await summary.click();
+      await dialog.getByRole('group', { name: title, exact: true }).getByRole('button', { name: filters.removeFilter(1), exact: true }).click();
+    }
+    const editPayload = (payload: 'AB' | 'CD') => {
+      const db = new DatabaseSync(targetPath);
+      try { db.exec(`UPDATE child_ready SET payload=X'${payload}',tag='保留' WHERE id=9223372036854775807`); }
+      finally { db.close(); }
+    };
+    editPayload('AB');
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('update-existing');
+    const beforeUpdateOnly = readAppend();
+    await preview.click();
+    await expect(dialog.getByText('child → child_ready · 匹配 1 行，更新 1 行，跳过 1 行', { exact: true })).toBeVisible();
+    await expect(dialog.locator('pre')).not.toContainText('INSERT OR ABORT INTO main.');
+    expect(readAppend()).toEqual(beforeUpdateOnly);
+    await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
+    await apply.click();
+    await expect(dialog.getByText('已处理 2 张 SQLite 表，更新 1 行，跳过 3 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual({ rows: [{ id: '9223372036854775807', parent: 7, payload: '00FF', tag: '保留' }],
+      parents: [{ id: 7 }], violations: [] });
+
+    editPayload('CD');
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('skip-existing');
+    const beforeInsertOnly = readAppend();
+    await preview.click();
+    await expect(dialog.getByText('child → child_ready · 匹配 1 行，插入 1 行，跳过 1 行', { exact: true })).toBeVisible();
+    await expect(dialog.locator('pre')).not.toContainText('UPDATE OR ABORT main.');
+    expect(readAppend()).toEqual(beforeInsertOnly);
+    await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
+    await apply.click();
+    await expect(dialog.getByText('已处理 2 张 SQLite 表，插入 2 行，跳过 2 行', { exact: true })).toBeVisible();
+    expect(readAppend()).toEqual({ rows: [{ id: '12', parent: 12, payload: '12', tag: 'new' },
+      { id: '9223372036854775807', parent: 7, payload: 'CD', tag: '保留' }], parents: [{ id: 7 }, { id: 12 }], violations: [] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

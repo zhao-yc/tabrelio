@@ -1,10 +1,10 @@
 import type { TaskRecord } from './contracts';
-import { sqliteTableCreateFactSchema, sqliteTableCreateMessages as text, type SqliteTableCreateFact } from './sqliteTableCreate';
+import { sqliteExistingTransferAction, sqliteTableCreateFactSchema, sqliteTableCreateMessages as text, type SqliteTableCreateFact } from './sqliteTableCreate';
 
 /** 持久化只使用最小事务事实，不保存设计、SQL、默认值、驱动原错或文件路径。 */
 export function sqliteCreateFactMessage(fact: SqliteTableCreateFact): string {
   if (fact.action) {
-    const action = fact.action === 'merge' ? '合并' : fact.action === 'replace' ? '替换' : '追加';
+    const action = sqliteExistingTransferAction[fact.action];
     return fact.commitAcknowledged ? `SQLite ${action}已确认提交` : fact.rollbackAcknowledged ? `SQLite ${action}已确认整批回滚` :
       fact.phase === 'not-sent' ? `SQLite ${action}尚未发送` : fact.phase === 'unknown' || fact.commitMayHaveBeenSent ? `SQLite ${action}结果待核对` : `正在核对并${action} SQLite 记录`;
   }

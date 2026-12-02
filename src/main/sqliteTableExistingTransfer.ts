@@ -40,7 +40,7 @@ async function fingerprintRows(driver: SqliteDriverSession, sql: string, paramet
   } });
   control.check();
   if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== rows || digests.length !== rows)
-    throw Error('SQLite 替换的原始记录超出核对预算或未完整读取');
+    throw Error('SQLite 传输的原始记录超出核对预算或未完整读取');
   return createHash('sha256').update(digests.sort().join('')).digest('hex');
 }
 
@@ -64,7 +64,7 @@ function replacementDeleteOrder(replacements: readonly Replacement[]): Replaceme
 async function primaryKey(driver: SqliteDriverSession, table: string, catalogue: SqliteTableCatalogue, mapped: Mapping, control: SqliteTableBrowseControl) {
   const columns = catalogue.xinfo.filter(row => typeof row[5] === 'object' && row[5]?.type === 'integer' && row[5].value !== '0')
     .sort((left, right) => Number((left[5] as { value: string }).value) - Number((right[5] as { value: string }).value));
-  if (!columns.length) throw Error('按主键合并需要目标表声明主键');
+  if (!columns.length) throw Error('按主键传输需要目标表声明主键');
   const indexes = await read(driver, 'SELECT name FROM pragma_index_list(?,\'main\') WHERE origin=\'pk\' LIMIT 2', [table], 2, control);
   if (indexes.length > 1 || !indexes.length && (columns.length !== 1 || typeof columns[0][2] !== 'string' || fold(columns[0][2]) !== 'integer'))
     throw Error('SQLite 目标主键定义无法确认');
@@ -75,7 +75,7 @@ async function primaryKey(driver: SqliteDriverSession, table: string, catalogue:
     const [keyName, collation] = keyParts?.[position] ?? [column[1], 'BINARY'];
     const pair = mapped.find(item => item.right === keyName);
     if (!pair || keyName !== column[1] || typeof collation !== 'string' || typeof column[2] !== 'string')
-      throw Error('按主键合并需要映射全部目标主键字段');
+      throw Error('按主键传输需要映射全部目标主键字段');
     return { ...pair, collation, type: column[2] };
   });
 }
@@ -124,7 +124,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     const rows = Number(count), left = mapped.map(column => `s.${quote(column.left)}`), right = mapped.map(column => quote(column.right));
     const insert = (filter = '') => `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${from} AS s${filter} RETURNING ${project(right)}`;
     const selected = `SELECT ${project(left)} FROM ${from} AS s${where()}`;
-    let matched = 0, updated = 0, deleted = 0;
+    let matched = 0, updated = 0, inserted = rows, deleted = 0;
     if (input.mode === 'replace') {
       const count = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ${into} LIMIT ${limits.rows + 1})`, [], 1, control))[0]?.[0];
       if (typeof count !== 'string' || !/^\d+$/.test(count) || (totalDeleted += Number(count)) > limits.rows)
@@ -168,18 +168,30 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       sql.push(`DROP TABLE ${keyTable}`);
 
       const nonKey = mapped.filter(column => !keyNames.has(column.right));
-      if (nonKey.length) {
+      const update = input.mode !== 'skip-existing' && nonKey.length > 0;
+      if (input.mode !== 'merge') {
+        // 将匹配标记与准确来源值一起核对，匹配总数不变也不能换一批记录。更新额外按目标原键复核会覆盖的字段。
+        const scope = await fingerprintRows(driver, `SELECT ${targetMatch}, ${project(left)} FROM ${from} AS s${where()}`, parameters, rows, control);
+        const originals = update ? await fingerprintRows(driver,
+          `SELECT ${project(mapped.map(column => `d.${quote(column.right)}`))} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`,
+          parameters, matched, control) : undefined;
+        fingerprints.push([scope, originals]);
+      }
+      if (update) {
         updated = matched;
         const expected = mapped.map(column => keyNames.has(column.right) ? `d.${quote(column.right)}` : `s.${quote(column.left)}`);
         const assignments = nonKey.map(column => `${quote(column.right)} = s.${quote(column.left)}`).join(', ');
         write(`UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s${where(byKey)} RETURNING ${project(right)}`,
           `SELECT ${project(expected)} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`, updated, parameters);
       }
-      const missing = where(`NOT ${targetMatch}`);
-      write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, rows - matched, parameters);
+      inserted = input.mode === 'update-existing' ? 0 : rows - matched;
+      if (input.mode !== 'update-existing') {
+        const missing = where(`NOT ${targetMatch}`);
+        write(insert(missing), `SELECT ${project(left)} FROM ${from} AS s${missing}`, inserted, parameters);
+      }
       fingerprints.push([keys, matched]);
     }
-    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted: rows - matched, deleted });
+    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted });
     fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
   }
   for (const { remove } of replacementDeleteOrder(replacements)) write(remove.sql, remove.select, remove.rows, remove.parameters);

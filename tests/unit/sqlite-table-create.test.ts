@@ -187,6 +187,66 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(readFileSync(source.sqlite.filePath!)).toEqual(original);
   });
 
+  it.each(['update-existing', 'skip-existing'] as const)('按复合主键单向传输并保留未写入记录（%s）', async mode => {
+    const target = fixture(), source = fixture();
+    source.id = '单向主键来源'; source.sqlite.readOnly = true;
+    disk(source, db => db.exec(`CREATE TABLE feed(zone TEXT, code TEXT, value TEXT, active INTEGER);
+      INSERT INTO feed VALUES('west','A','新值',1),('East','B','缺失',1),('west','A','范围外重复键',0),('Other','X','范围外',0);
+      INSERT INTO base VALUES(4,'更新或跳过'),(5,'插入或跳过');`));
+    disk(target, db => db.exec(`CREATE TABLE archive(region TEXT, code TEXT, note TEXT, tag TEXT DEFAULT '默认',
+        PRIMARY KEY(region COLLATE NOCASE,code COLLATE RTRIM)) WITHOUT ROWID;
+      INSERT INTO archive VALUES('West','A ','原值','保留'),('North','C','仅目标','原标签');
+      INSERT INTO base VALUES(4,'原记录');`));
+    const { app } = runtime(target, transport, [source]);
+    const sourceBytes = readFileSync(source.sqlite.filePath!);
+    const tables: SqliteTableExistingTransferDraft['tables'] = [
+      { source: 'feed', name: 'archive', columns: [{ source: 'zone', name: 'region' }, { source: 'code', name: 'code' }, { source: 'value', name: 'note' }],
+        sourceFilter: { mode: 'and', filters: [{ column: 'active', operator: 'eq', value: { kind: 'integer', value: '1' } }] } },
+      { source: 'base', name: 'base' },
+    ];
+    const update = mode === 'update-existing', action = update ? '更新' : '插入';
+    const plan = await appendPreview(app, target, source, tables, mode);
+    expect(plan.warnings).toContain(`feed → archive · 匹配 1 行，${action} 1 行，跳过 1 行`);
+    const sql = plan.sql.join('\n');
+    expect(sql).toContain(update ? 'UPDATE OR ABORT main.' : 'INSERT OR ABORT INTO main.');
+    expect(sql).not.toContain(update ? 'INSERT OR ABORT INTO main.' : 'UPDATE OR ABORT main.');
+    expect(await apply(app, plan).result).toMatchObject({
+      outcome: 'committed', definitionVerified: true, fact: { action: mode }, message: `已处理 2 张 SQLite 表，${action} 2 行，跳过 2 行`,
+    });
+    expect(disk(target, db => db.prepare('SELECT * FROM archive ORDER BY region COLLATE BINARY').all())).toEqual([
+      ...(!update ? [{ region: 'East', code: 'B', note: '缺失', tag: '默认' }] : []),
+      { region: 'North', code: 'C', note: '仅目标', tag: '原标签' },
+      { region: 'West', code: 'A ', note: update ? '新值' : '原值', tag: '保留' },
+    ]);
+    expect(disk(target, db => db.prepare('SELECT * FROM base ORDER BY id').all())).toEqual(update ?
+      [{ id: 4, note: '更新或跳过' }] : [{ id: 4, note: '原记录' }, { id: 5, note: '插入或跳过' }]);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
+  });
+
+  it.each(['update-existing', 'skip-existing'] as const)('匹配数量相同但主键集合变动时禁止原单向传输（%s）', async mode => {
+    const target = fixture(), source = fixture(); source.id = '匹配范围来源';
+    disk(source, db => db.exec("INSERT INTO base VALUES(1,'写入一'),(2,'写入二'),(3,'写入三')"));
+    disk(target, db => db.exec("INSERT INTO base VALUES(1,'目标一'),(3,'目标三')"));
+    const { app } = runtime(target, transport, [source]);
+    const plan = await appendPreview(app, target, source, [{ source: 'base', name: 'base' }], mode);
+    disk(target, db => db.exec("DELETE FROM base WHERE id=3; INSERT INTO base VALUES(2,'外部新增')"));
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back', fact: { action: mode, completedStatements: 0 },
+      message: expect.stringContaining('主键匹配范围') });
+    expect(disk(target, db => db.prepare('SELECT * FROM base ORDER BY id').all())).toEqual([{ id: 1, note: '目标一' }, { id: 2, note: '外部新增' }]);
+  });
+
+  it('仅更新模式会按主键复核待覆盖原值，交换两行内容后拒绝旧预览', async () => {
+    const target = fixture(), source = fixture(); source.id = '并发更新来源';
+    disk(source, db => db.exec("INSERT INTO base VALUES(1,'替换一'),(2,'替换二')"));
+    disk(target, db => db.exec("INSERT INTO base VALUES(1,'目标一'),(2,'目标二')"));
+    const { app } = runtime(target, transport, [source]);
+    const plan = await appendPreview(app, target, source, [{ source: 'base', name: 'base' }], 'update-existing');
+    disk(target, db => db.exec("UPDATE base SET note=CASE id WHEN 1 THEN '目标二' ELSE '目标一' END"));
+    const result = await apply(app, plan).result;
+    expect(result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 }, message: expect.stringContaining('将覆盖的目标字段') });
+    expect(disk(target, db => db.prepare('SELECT * FROM base ORDER BY id').all())).toEqual([{ id: 1, note: '目标二' }, { id: 2, note: '目标一' }]);
+  });
+
   it('主键合并拒绝重复键、空键和外键级联副作用，回滚同批已完成的写入', async () => {
     const target = fixture(), source = fixture(); source.id = '合并拒绝来源';
     disk(source, db => db.exec(`INSERT INTO base VALUES(1,'更新不应留下');

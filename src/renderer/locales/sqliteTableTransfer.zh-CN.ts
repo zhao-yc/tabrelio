@@ -11,6 +11,8 @@ export const sqliteTableTransferZh = {
   includeTriggers: '复制所选表的触发器',
   append: '向已有表追加', appendHint: '选择已有目标表。默认逐个匹配来源普通字段，可手动映射异名字段或跳过。',
   merge: '按主键合并', mergeHint: '映射全部目标主键字段。更新匹配记录的已映射字段，并插入缺失记录。',
+  updateExisting: '按主键仅更新已有记录', updateExistingHint: '更新匹配行的已映射非主键字段。跳过目标缺失的记录。',
+  skipExisting: '按主键仅补入缺失记录', skipExistingHint: '插入目标缺失的行并按目标默认规则填充未映射字段。已有记录保留原值。',
   replace: '替换现有表数据', replaceHint: '删除所选目标表的全部原有记录，再写入筛选后的来源记录。',
   mapping: (name: string) => '字段映射 ' + name, mappingLoading: '正在读取字段',
   mapColumn: (table: string, column: string) => table + ' 映射到 ' + column, mappingRequired: '至少选择一个字段。',

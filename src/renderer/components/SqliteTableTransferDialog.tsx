@@ -12,6 +12,11 @@ import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
 import { SqliteTransferSourceFilter, type SqliteTransferFilterDraft } from './SqliteTransferSourceFilter';
 
+const transferHints = {
+  append: text.appendHint, merge: text.mergeHint, 'update-existing': text.updateExistingHint,
+  'skip-existing': text.skipExistingHint, replace: text.replaceHint,
+};
+
 type Pair = { source: string; name: string; columns?: SqliteTransferColumns; filter?: SqliteTransferFilterDraft };
 type Preview = { plan: SqliteTableCreatePreviewOutput; sourceVersion: number; targetVersion: number };
 type Catalogue = { id: string; version: number; names: string[] };
@@ -231,9 +236,12 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
             if (writesExisting !== existing) setTargets(undefined);
             if (!writesExisting || !existing) setTables(tables.map(({ source, name, filter }) => ({ source, name, filter })));
           })}>
-          <option value="structure">{text.schema}</option><option value="data">{text.data}</option><option value="append">{text.append}</option><option value="merge">{text.merge}</option><option value="replace">{text.replace}</option>
+          <option value="structure">{text.schema}</option><option value="data">{text.data}</option>
+          <option value="append">{text.append}</option><option value="merge">{text.merge}</option>
+          <option value="update-existing">{text.updateExisting}</option><option value="skip-existing">{text.skipExisting}</option>
+          <option value="replace">{text.replace}</option>
         </select></Field>
-        <p>{replacing ? text.replaceHint : mode === 'merge' ? text.mergeHint : mode === 'append' ? text.appendHint : text.hint}</p>
+        <p>{writesExisting ? transferHints[mode] : text.hint}</p>
         {!writesExisting && <label className="inline-field"><input type="checkbox" checked={includeTriggers}
           onChange={event => edit(() => setIncludeTriggers(event.target.checked))}/>{text.includeTriggers}</label>}
         <Field label={text.filter}><input disabled={!source || loading} value={filter} onChange={event => { setFilter(event.target.value); setSelected([]); }}/></Field>

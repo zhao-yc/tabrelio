@@ -131,10 +131,14 @@ export const sqliteTableCopyBatchDraftSchema = z.object({
   .refine(value => value.mode === 'data' || value.tables.every(table => !table.sourceFilter), '仅结构传输不能指定来源筛选');
 const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).min(1).max(sqliteTableExistingTransferLimits.columns)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, '目标字段不能重复');
-const existingTransferMode = z.enum(['append', 'merge', 'replace']);
+const existingTransferMode = z.enum(['append', 'merge', 'update-existing', 'skip-existing', 'replace']);
 export function writesExistingSqliteTables(mode: string): mode is z.infer<typeof existingTransferMode> {
   return existingTransferMode.safeParse(mode).success;
 }
+export const sqliteExistingTransferAction = {
+  append: '追加', merge: '合并', 'update-existing': '更新', 'skip-existing': '补入', replace: '替换',
+} satisfies Record<z.infer<typeof existingTransferMode>, string>;
+
 export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: existingTransferMode,
   tables: z.array(copyPair.extend({ columns: appendColumns.optional() })).min(1).max(sqliteTableCopyBatchLimit),
 }).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复');

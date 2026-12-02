@@ -48,6 +48,13 @@ it('重开本机配置库后保留顺序、映射和原类型条件，连接改�
   expect(store.listPostgresBatchDataTransferProfiles()).toEqual([]);
 });
 
+it.each(['update-existing', 'skip-existing'] as const)('保存并读回单向主键处理方式（%s）', mode => {
+  const options = { ...configuration, copy: { ...configuration.copy, mode } };
+  const [selected] = store.mutateSqliteDataTransferProfiles(validateCommand('sqliteDataTransferProfiles.mutate',
+    { ...add, profile: { ...add.profile, configuration: options } }));
+  expect(store.readSqliteDataTransferProfile({ selected })).toEqual(options);
+});
+
 it('更换文件或目标改为只读后拒绝载入，更新方案后过期修订无法更改或删除', () => {
   const [selected] = store.mutateSqliteDataTransferProfiles(add);
   store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(directory, 'another.sqlite') } });
