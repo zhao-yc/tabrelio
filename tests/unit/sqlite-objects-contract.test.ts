@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { publicCommands } from '../../src/shared/commands';
 import { validateCommand } from '../../src/shared/validation';
-import { changeSqliteViewDraftColumns, copySqliteViewDefinition, sqliteViewDraftQuery, parseSqliteObjectsCreateHeader, buildSqliteObjectsPlan, getSqliteObjectsAcknowledgements, assertSqliteObjectsAcknowledgements, sqliteObjectsInspectSchema, sqliteObjectsInspectionSchema, sqliteObjectsPreviewSchema, sqliteObjectsPreviewOutputSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsFactSchema, sqliteObjectsOutcomeSchema, sqliteObjectsLimits, type SqliteObjectsInspectOutput } from '../../src/shared/sqliteObjects';
+import { bindSqliteTriggerDefinition, changeSqliteViewDraftColumns, copySqliteViewDefinition, parseSqliteTriggerBinding, sqliteViewDraftQuery, parseSqliteObjectsCreateHeader, buildSqliteObjectsPlan, getSqliteObjectsAcknowledgements, assertSqliteObjectsAcknowledgements, sqliteObjectsInspectSchema, sqliteObjectsInspectionSchema, sqliteObjectsPreviewSchema, sqliteObjectsPreviewOutputSchema, sqliteObjectsApplySchema, sqliteObjectsReleaseSchema, sqliteObjectsFactSchema, sqliteObjectsOutcomeSchema, sqliteObjectsLimits, type SqliteObjectsInspectOutput } from '../../src/shared/sqliteObjects';
 
 const target = { connectionId: 'owned', database: 'main' as const, kind: 'view' as const, name: 'owned_view' };
 /** 只验证固定构造的原生语义，不冒称utility授权门或真实文件验收。 */
@@ -11,6 +11,17 @@ function database(action: (db: DatabaseSync) => void): void { const db = new Dat
 function inspection(): SqliteObjectsInspectOutput { return { catalogueId: 'catalogue', target, action: 'replace', exists: true, sourceSql: 'CREATE VIEW owned_view AS SELECT note FROM subject', relatedObjects: [{ type: 'table', name: 'subject', table: 'subject', sql: 'CREATE TABLE subject(note TEXT)' }, { type: 'view', name: 'owned_view', table: 'owned_view', sql: 'CREATE VIEW owned_view AS SELECT note FROM subject' }], attachedTriggers: [], eligibleRelations: [{ name: 'subject', kind: 'table' }, { name: 'owned_view', kind: 'view' }], readOnly: false, expiresAt: '2030-01-01T00:00:00Z' }; }
 
 describe('SQLite视图与触发器公开合同和前缀词法', () => {
+  it('同步触发器仅改写准确的CREATE及ON名称，保留UPDATE OF和正文', () => {
+    const tail = " WHEN NEW.\"ON\" <> 'ON source' BEGIN SELECT 'ON source; END'; END";
+    const sql = `CREATE TRIGGER [原触发器] AFTER UPDATE OF "ON", [note] ON main.[源 表]${tail}`;
+    const a = { name: '原触发器', table: '源 表' }, b = { name: '新"触发器', table: '目标 表' };
+    expect(bindSqliteTriggerDefinition(sql, a, b)).toBe(`CREATE TRIGGER "新""触发器" AFTER UPDATE OF "ON", [note] ON "目标 表"${tail}`);
+    expect(parseSqliteTriggerBinding(sql)).toEqual({ ...a, event: 'update', columns: ['ON', 'note'] });
+    expect(() => bindSqliteTriggerDefinition(sql, { ...a, table: '其它表' }, b)).toThrow(/来源目录/);
+    expect(validateCommand('sqlite.objects.inspect', { ...target, kind: 'trigger', action: 'create', taskId: 'inspect', expectedTriggerTable: '目标 表' }))
+      .toHaveProperty('expectedTriggerTable', '目标 表');
+    expect(sqliteObjectsInspectSchema.safeParse({ ...target, action: 'create', taskId: 'inspect', expectedTriggerTable: '目标 表' }).success).toBe(false);
+  });
   it('视图样本从单条同名定义取原查询，保留显式列名及字符串中的分号', () => {
     const sql = 'CREATE VIEW main.owned_view ("列""名", [显示 AS]) /* AS */ AS\nSELECT 1, \';\'; -- 尾注释';
     expect(sqliteViewDraftQuery(sql, target.name)).toEqual({ query: "\nSELECT 1, ';'", columns: ['列"名', '显示 AS'] });

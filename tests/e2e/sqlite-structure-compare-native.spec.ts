@@ -4,11 +4,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
 
-test('SQLite 对照原表和触发器，原子同步所选索引和字段', async ({}, info) => {
+test('SQLite 对照普通表，事务同步所选索引、字段和触发器', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '结构来源.sqlite');
@@ -22,7 +23,10 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
       guarded TEXT CHECK(length(guarded) < 10), unique_text TEXT, UNIQUE(unique_text));
       CREATE INDEX idx_note ON original(note DESC);
       CREATE UNIQUE INDEX idx_partial ON original(trim(note) COLLATE NOCASE) WHERE note <> '';
-      CREATE TRIGGER original_trigger AFTER INSERT ON original BEGIN SELECT NEW.id; END;`);
+      CREATE TABLE audit(message TEXT);
+      CREATE TRIGGER original_trigger AFTER INSERT ON original BEGIN SELECT NEW.id; END;
+      CREATE TRIGGER by_note AFTER UPDATE OF note ON original WHEN NEW.note <> ''
+        BEGIN INSERT INTO audit VALUES('synced:' || NEW.note); END;`);
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
@@ -30,6 +34,8 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
       measured TEXT DEFAULT '0.1', created_at TEXT DEFAULT 'old', retired INTEGER DEFAULT 3);
       CREATE INDEX idx_note ON clone(note);
       CREATE INDEX idx_old ON clone(id);
+      CREATE TRIGGER by_note AFTER UPDATE OF note ON clone BEGIN SELECT OLD.note; END;
+      CREATE TRIGGER only_target AFTER DELETE ON clone BEGIN SELECT OLD.id; END;
       INSERT INTO clone(id,note) VALUES(37,' sample '),(38,'sample');`);
   } finally { target.close(); }
   const sourceBytes = readFileSync(sourcePath);
@@ -100,8 +106,8 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
     await submitReviewedIndexes();
     await expect(dialog.getByText('SQLite索引事务已确认提交。', { exact: true })).toBeVisible();
     const after = inspect();
-    expect(after.schema.map(row => row.name)).toEqual(['idx_note', 'idx_partial', 'clone']);
-    expect(after.schema.at(-1)).toEqual(before.schema.at(-1));
+    expect(after.schema.map(row => row.name)).toEqual(['idx_note', 'idx_partial', 'clone', 'by_note', 'only_target']);
+    expect(after.schema.filter(row => row.type !== 'index')).toEqual(before.schema.filter(row => row.type !== 'index'));
     expect(after.note).toEqual([{ name: 'note', descending: 1, coll: 'NOCASE' }]);
     expect(after.partial).toEqual([{ cid: -2, coll: 'NOCASE' }]);
     expect(after.rows).toEqual(validRows);
@@ -192,6 +198,49 @@ test('SQLite 对照原表和触发器，原子同步所选索引和字段', asyn
     await compare.click();
     await expect(field('guarded')).toBeDisabled();
     for (const name of ['measured', 'created_at', 'retired']) await expect(field(name)).toHaveCount(0);
+
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('triggers');
+    const previewTrigger = dialog.getByRole('button', { name: text.previewTrigger, exact: true });
+    const applyTrigger = dialog.getByRole('button', { name: text.applyTrigger, exact: true });
+    async function submitTrigger(name: string, expectedSql: string, action: 'create' | 'replace' | 'drop') {
+      const diskBefore = inspect();
+      await compare.click();
+      await dialog.getByRole('radio', { name: text.selectTrigger(name), exact: true }).check();
+      await previewTrigger.click();
+      await expect(dialog.locator('.pg-create-sql')).toContainText(expectedSql);
+      expect(inspect()).toEqual(diskBefore);
+      await dialog.getByLabel(sqliteObjectsZh.confirmation, { exact: true }).fill('main.' + name);
+      await expect(applyTrigger).toBeDisabled();
+      await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels['definition-effects'], exact: true }).check();
+      if (action !== 'drop') await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels['native-validation'], exact: true }).check();
+      if (action !== 'create') await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels['dependent-objects'], exact: true }).check();
+      if (action === 'drop') await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels['drop-object'], exact: true }).check();
+      await applyTrigger.click();
+    }
+    const beforeTrigger = inspect();
+    await submitTrigger('by_note', 'UPDATE OF note ON "clone"', 'replace');
+    await expect(dialog.getByText(/目标触发器无法编译.*已确认整批回滚/)).toBeVisible();
+    expect(inspect()).toEqual(beforeTrigger);
+
+    const dependency = new DatabaseSync(targetPath);
+    try { dependency.exec('CREATE TABLE audit(message TEXT)'); } finally { dependency.close(); }
+    const committed = 'SQLite对象事务已确认提交；请核对保留依赖，不代表所有引用均有效。';
+    await submitTrigger('by_note', 'UPDATE OF note ON "clone"', 'replace');
+    await expect(dialog.getByText(committed, { exact: true })).toBeVisible();
+    await submitTrigger('original_trigger', 'INSERT ON "clone"', 'create');
+    await expect(dialog.getByText(committed, { exact: true })).toBeVisible();
+    await submitTrigger('only_target', 'DROP TRIGGER main."only_target"', 'drop');
+    await expect(dialog.getByText(committed, { exact: true })).toBeVisible();
+    await compare.click();
+    await expect(dialog.getByText(text.triggersMatched, { exact: true })).toBeVisible();
+    const verifyTrigger = new DatabaseSync(targetPath);
+    try {
+      expect(verifyTrigger.prepare("SELECT name,tbl_name FROM sqlite_schema WHERE type='trigger' ORDER BY name").all())
+        .toEqual([{ name: 'by_note', tbl_name: 'clone' }, { name: 'original_trigger', tbl_name: 'clone' }]);
+      expect(verifyTrigger.prepare('SELECT message FROM audit').all()).toEqual([]);
+      verifyTrigger.exec("UPDATE clone SET note='next' WHERE id=37");
+      expect(verifyTrigger.prepare('SELECT message FROM audit').all()).toEqual([{ message: 'synced:next' }]);
+    } finally { verifyTrigger.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
     expect(pageErrors).toEqual([]);

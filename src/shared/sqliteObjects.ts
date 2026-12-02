@@ -54,14 +54,18 @@ function withinBudget(input: unknown): boolean {
   try { return visit(input, 0); } catch { return false; }
 }
 const budget = z.unknown().superRefine((value, context) => { if (!withinBudget(value)) context.addIssue({ code: 'custom', message: 'SQLite对象定义合同无效或超过2MiB UTF8预算' }); });
-export const sqliteObjectsInspectSchema = budget.pipe(z.object({ ...sqliteObjectsTargetSchema.shape, action: sqliteObjectsActionSchema, taskId: id }).strict());
+export const sqliteObjectsInspectSchema = budget.pipe(z.object({ ...sqliteObjectsTargetSchema.shape, action: sqliteObjectsActionSchema, taskId: id,
+  expectedTriggerTable: name.optional(),
+}).strict().refine(value => value.expectedTriggerTable === undefined || value.kind === 'trigger', '只允许触发器绑定准确目标表'));
 export const sqliteObjectsInspectionSchema = budget.pipe(z.object({ catalogueId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, exists: z.boolean(), sourceSql: sqlText.nullable(),
   relatedObjects: z.array(z.object({ type: z.enum(['table', 'index', 'view', 'trigger']), name, table: name, sql: sqlText.nullable() }).strict()).max(sqliteObjectsLimits.relatedObjects),
   attachedTriggers: z.array(attachedTriggerSchema).max(sqliteObjectsLimits.attachedTriggers),
   eligibleRelations: z.array(z.object({ name, kind: z.enum(['table', 'view']) }).strict()).max(sqliteObjectsLimits.eligibleRelations),
+  expectedTriggerTable: name.optional(),
   readOnly: z.boolean(), expiresAt: z.string().datetime(),
 }).strict().superRefine((value, context) => {
   if (value.exists !== (value.action !== 'create') || value.exists !== (value.sourceSql !== null) || value.sourceSql !== null && !value.sourceSql.trim() || (value.target.kind !== 'view' || !value.exists) && value.attachedTriggers.length > 0 || new Set(value.attachedTriggers.map(trigger => fold(trigger.name))).size !== value.attachedTriggers.length || new Set(value.relatedObjects.map(object => object.type + ':' + fold(object.name))).size !== value.relatedObjects.length || new Set(value.eligibleRelations.map(relation => fold(relation.name))).size !== value.eligibleRelations.length) context.addIssue({ code: 'custom', message: 'SQLite对象目录的动作、原定义或关联对象重复/缺失' });
+  if (value.expectedTriggerTable !== undefined && (value.target.kind !== 'trigger' || !value.eligibleRelations.some(relation => relation.kind === 'table' && relation.name === value.expectedTriggerTable))) context.addIssue({ code: 'custom', message: 'SQLite触发器目录缺少准确ON目标表' });
 }));
 export const sqliteObjectsPreviewSchema = budget.pipe(z.object({ catalogueId: id, sql: sqlText.min(1).optional(), taskId: id }).strict());
 export const sqliteObjectsPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteObjectsTargetSchema, action: sqliteObjectsActionSchema, attachedTriggerCount: z.number().int().min(0).max(sqliteObjectsLimits.attachedTriggers), sql: z.array(sqlText.min(1)).min(1).max(sqliteObjectsLimits.statements), confirmation: z.string().min(1).max(1024), requiredAcknowledgements: acknowledgements, expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
@@ -133,6 +137,53 @@ function sqliteObjectsCreatePrefix(raw: string) {
 
 export function parseSqliteObjectsCreateHeader(raw: string): { kind: SqliteObjectsKind; database: 'main'; name: string } {
   return sqliteObjectsCreatePrefix(raw).target;
+}
+
+function triggerPrefix(raw: string) {
+  const prefix = sqliteObjectsCreatePrefix(raw);
+  const { token, take, target } = prefix;
+  const key = (value: HeaderToken, keyword: string) => !value.quoted && fold(value.value) === keyword;
+  if (target.kind !== 'trigger') throw Error('SQLite 触发器定义缺少 CREATE TRIGGER');
+  let event = token();
+  if (key(event, 'before') || key(event, 'after')) event = token();
+  else if (key(event, 'instead')) {
+    if (!key(token(), 'of')) throw Error('SQLite 触发器时机无效');
+    event = token();
+  }
+  const eventName = fold(event.value);
+  if (event.quoted || eventName !== 'insert' && eventName !== 'update' && eventName !== 'delete') throw Error('SQLite 触发器事件无效');
+  const columns: string[] = [];
+  let on = token();
+  if (eventName === 'update' && key(on, 'of')) {
+    do {
+      if (columns.length >= sqliteViewColumnLimit) throw Error('SQLite 触发器引用字段超过预算');
+      columns.push(token().value);
+    } while (take(','));
+    on = token();
+  }
+  if (!key(on, 'on')) throw Error('SQLite 触发器缺少 ON 关系');
+  const first = token();
+  let table = first;
+  if (take('.')) {
+    if (fold(first.value) !== 'main') throw Error('SQLite 触发器关系必须属于 main');
+    table = token();
+  }
+  return { ...prefix, event: eventName, columns, table: name.parse(table.value), tableStart: first.start, tableEnd: table.end };
+}
+
+export function parseSqliteTriggerBinding(raw: string) {
+  const { target, table, event, columns } = triggerPrefix(raw);
+  return { name: target.name, table, event, columns };
+}
+
+/** 仅替换触发器名称和 ON 表名。WHEN 和 BEGIN/END 正文继续由目标原生解析。 */
+export function bindSqliteTriggerDefinition(raw: string, from: { name: string; table: string }, to: { name: string; table: string }) {
+  const value = triggerPrefix(raw);
+  if (value.target.name !== from.name || fold(value.table) !== fold(from.table)) throw Error('SQLite 触发器头与来源目录不一致');
+  const destination = sqliteObjectsTargetSchema.shape.name.parse(to.name);
+  const sql = 'CREATE TRIGGER ' + quote(destination) + raw.slice(value.nameEnd, value.tableStart) + quote(name.parse(to.table)) + raw.slice(value.tableEnd);
+  if (encoder.encode(sql).length > sqliteObjectsLimits.ddlBytes) throw Error('SQLite 触发器定义超过 2 MiB');
+  return sql;
 }
 
 /** 从准确命名的 CREATE VIEW 提取单条查询及显式列名；正文仍由 SQLite 原生解析。 */

@@ -1555,6 +1555,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
       versions={state.connectionVersions} onApplied={(target, version, confirmed, scope) =>
         (scope === 'rebuild' ? refreshSqliteRebuildTarget : scope === 'columns' ? refreshSqliteColumnsTarget : refreshSqliteIndexesTarget)(target, version, confirmed)}
+      onTriggerApplied={finishSqliteObjects} onTriggerUncertain={(target, action, version) => invalidateSqliteObjects(target, version, action)}
       onClose={() => setSqliteStructureCompare(false)}/>}
     {sqliteTableTransfer && <SqliteTableTransferDialog
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}

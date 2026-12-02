@@ -128,7 +128,7 @@ export class SqliteIndexes {
   publish(snapshot: SqliteIndexesSnapshot, includeStructure = false): SqliteIndexesInspectOutput {
     const structure = includeStructure ? {
       tableSql: snapshot.facts.catalogue.schemaSql,
-      triggers: snapshot.facts.objects.filter(row => row[0] === 'trigger' && row[2] === snapshot.target.table).map(([, name, , sql]) => {
+      triggers: snapshot.facts.objects.filter(row => row[0] === 'trigger' && typeof row[2] === 'string' && fold(row[2]) === fold(snapshot.target.table)).map(([, name, , sql]) => {
         if (typeof name !== 'string' || typeof sql !== 'string') throw Error('SQLite触发器定义无法确认');
         return { name, sql };
       }),

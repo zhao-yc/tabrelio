@@ -4,7 +4,7 @@ import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteCreateGuard, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier, type SqliteTableBrowseControl } from './sqliteTableBrowse';
-import { buildSqliteObjectsPlan, sqliteObjectsInspectionSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome } from '../shared/sqliteObjects';
+import { bindSqliteTriggerDefinition, buildSqliteObjectsPlan, parseSqliteTriggerBinding, sqliteObjectsInspectionSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome } from '../shared/sqliteObjects';
 
 export interface SqliteObjectsInspectRequest extends SqliteObjectsInspectInput { assertCurrent(): void; }
 export interface SqliteObjectsPreviewRequest extends SqliteObjectsPreviewInput { assertCurrent(): void; }
@@ -12,7 +12,7 @@ export interface SqliteObjectsApplyRequest extends SqliteObjectsApplyInput { ope
 export interface SqliteObjectsControl extends SqliteTableBrowseControl { beginCommit(): void; }
 type Compiled = ReturnType<typeof buildSqliteObjectsPlan> & { steps: { sql: string; createGuard?: Pick<SqliteCreateGuard, 'kind' | 'name'> }[] };
 interface ObjectFacts { schemaVersion: string; objects: SqliteObjectsInspectOutput['relatedObjects']; roots: { type: string; name: string; table: string; root: string }[]; eligibleRelations: SqliteObjectsInspectOutput['eligibleRelations']; }
-export interface SqliteObjectsSnapshot { target: SqliteObjectsInspectOutput['target']; action: SqliteObjectsInspectInput['action']; profile: SqliteConnectionProfile; identity: SqliteFileIdentity; version: string; sourceSql: string | null; attachedTriggers: SqliteObjectsInspectOutput['attachedTriggers']; facts: ObjectFacts; }
+export interface SqliteObjectsSnapshot { target: SqliteObjectsInspectOutput['target']; action: SqliteObjectsInspectInput['action']; profile: SqliteConnectionProfile; identity: SqliteFileIdentity; version: string; sourceSql: string | null; attachedTriggers: SqliteObjectsInspectOutput['attachedTriggers']; facts: ObjectFacts; expectedTriggerTable?: string; }
 const stale = 'SQLite对象目录、文件或预览已失效，请重新检查并明确预览';
 const equal = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 const fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
@@ -69,16 +69,26 @@ async function snapshotRead<T>(driver: SqliteDriverSession, control: SqliteTable
   if (failed) throw failure; control.check(); return value;
 }
 
-export async function inspectSqliteObjects(driver: SqliteDriverSession, profile: SqliteConnectionProfile, input: Pick<SqliteObjectsInspectInput, 'kind' | 'name' | 'action'>, control: SqliteTableBrowseControl): Promise<SqliteObjectsSnapshot> {
+export async function inspectSqliteObjects(driver: SqliteDriverSession, profile: SqliteConnectionProfile, input: Pick<SqliteObjectsInspectInput, 'kind' | 'name' | 'action' | 'expectedTriggerTable'>, control: SqliteTableBrowseControl): Promise<SqliteObjectsSnapshot> {
   if (!driver.readOnly || !driver.identity) throw Error('SQLite对象检查必须独立只读且具备原文件身份');
-  const snapshot: SqliteObjectsSnapshot = { target: { connectionId: profile.id, database: 'main', kind: input.kind, name: input.name }, action: input.action, profile: structuredClone(profile), identity: driver.identity, version: driver.version, sourceSql: null, attachedTriggers: [], facts: undefined! };
-  await snapshotRead(driver, control, async () => { await assertFile(snapshot, control); snapshot.facts = await readFacts(driver, control); Object.assign(snapshot, inspectTarget(snapshot.facts, snapshot.target, snapshot.action)); await assertFile(snapshot, control); }); return snapshot;
+  const snapshot: SqliteObjectsSnapshot = { target: { connectionId: profile.id, database: 'main', kind: input.kind, name: input.name }, action: input.action, profile: structuredClone(profile), identity: driver.identity, version: driver.version, sourceSql: null, attachedTriggers: [], facts: undefined!, expectedTriggerTable: input.expectedTriggerTable };
+  await snapshotRead(driver, control, async () => {
+    await assertFile(snapshot, control); snapshot.facts = await readFacts(driver, control);
+    Object.assign(snapshot, inspectTarget(snapshot.facts, snapshot.target, snapshot.action));
+    if (input.expectedTriggerTable !== undefined && (input.kind !== 'trigger' ||
+      !snapshot.facts.eligibleRelations.some(relation => relation.kind === 'table' && relation.name === input.expectedTriggerTable) ||
+      input.action !== 'create' && !snapshot.facts.objects.some(object => object.type === 'trigger' && object.name === input.name && fold(object.table) === fold(input.expectedTriggerTable!))))
+      throw Error('SQLite 比较的触发器或目标表归属已变化');
+    await assertFile(snapshot, control);
+  }); return snapshot;
 }
 /** 原行值可合法变化；目录/schemaVersion/root必须与已显示的完整快照相同。 */
 function sameFacts(left: ObjectFacts, right: ObjectFacts): boolean { return equal(left, right); }
 /** 每条CREATE均带原生种类/名称/ON关系guard；原view附属触发器逐条用原文恢复。 */
 function compile(snapshot: SqliteObjectsSnapshot, sql?: string): Compiled {
   const plan = buildSqliteObjectsPlan(snapshot.target, snapshot.action, sql, snapshot.attachedTriggers);
+  if (snapshot.expectedTriggerTable && sql && fold(parseSqliteTriggerBinding(sql).table) !== fold(snapshot.expectedTriggerTable))
+    throw Error('SQLite 触发器 ON 表与已比较的目标表不一致');
   const steps: Compiled['steps'] = plan.sql.map(statement => ({ sql: statement }));
   if (snapshot.action !== 'drop') {
     const index = snapshot.action === 'create' ? 0 : 1; steps[index].createGuard = { kind: snapshot.target.kind, name: snapshot.target.name };
@@ -121,7 +131,7 @@ export class SqliteObjects {
   publish(snapshot: SqliteObjectsSnapshot): SqliteObjectsInspectOutput {
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify(snapshot)); if (this.count() >= limits.catalogues || this.catalogueBytes + bytes > limits.catalogueBytes) throw Error('SQLite对象目录能力预算已满');
     const value: SqliteObjectsCatalogue = { ...snapshot, id: randomUUID(), expires: Date.now() + limits.catalogueLifetimeMs, bytes };
-    const output = sqliteObjectsInspectionSchema.parse({ catalogueId: value.id, target: { ...value.target }, action: value.action, exists: value.sourceSql !== null, sourceSql: value.sourceSql, relatedObjects: structuredClone(value.facts.objects), attachedTriggers: structuredClone(value.attachedTriggers), eligibleRelations: structuredClone(value.facts.eligibleRelations), readOnly: value.profile.sqlite.readOnly, expiresAt: new Date(value.expires).toISOString() });
+    const output = sqliteObjectsInspectionSchema.parse({ catalogueId: value.id, target: { ...value.target }, action: value.action, exists: value.sourceSql !== null, sourceSql: value.sourceSql, relatedObjects: structuredClone(value.facts.objects), attachedTriggers: structuredClone(value.attachedTriggers), eligibleRelations: structuredClone(value.facts.eligibleRelations), ...(value.expectedTriggerTable ? { expectedTriggerTable: value.expectedTriggerTable } : {}), readOnly: value.profile.sqlite.readOnly, expiresAt: new Date(value.expires).toISOString() });
     this.catalogues.set(value.id, value); this.catalogueBytes += bytes; return output;
   }
   /** TTL仅控制新领取；不把过期自动当作对原任务的取消授权。 */
@@ -156,7 +166,32 @@ export function sqliteObjectsNotSent(claim: SqliteObjectsClaim, input: SqliteObj
   return { operationId: input.operationId, target: { ...fact.target }, action: claim.catalogue.action, outcome: 'not-sent', fact, definitionVerified: false, message: text.notSent, ...(warning ? { cleanupWarning: true } : {}) };
 }
 
-/** 全部DDL在独立事务内；view只prepare LIMIT0，trigger从不试触发，后验目录通过才发送唯一COMMIT。 */
+class TriggerDependencyError extends Error {}
+
+/** 触发器同步回读准确的ON表以及CREATE定义，并只编译相应事件，验证依赖时不运行DML。 */
+async function verifySynchronizedTrigger(driver: SqliteDriverSession, raw: string, after: ObjectFacts, table: string, trigger: string, control: SqliteObjectsControl): Promise<void> {
+  const stored = after.objects.find(object => object.type === 'trigger' && object.name === trigger);
+  const binding = { name: trigger, table };
+  const normalized = (sql: string) => bindSqliteTriggerDefinition(sql, binding, binding).trimEnd().replace(/;$/, '');
+  if (!stored?.sql || fold(stored.table) !== fold(table) || normalized(raw) !== normalized(stored.sql)) throw new TriggerDependencyError('SQLite 同步后的触发器归属或定义与预览不一致。');
+  try {
+    const target = 'main.' + quoteSqliteIdentifier(table), definition = parseSqliteTriggerBinding(raw);
+    let statement = definition.event === 'insert' ? 'INSERT INTO ' + target + ' DEFAULT VALUES' : 'DELETE FROM ' + target;
+    if (definition.event === 'update') {
+      const columns = (await read(driver, 'SELECT name FROM pragma_table_xinfo(?,\'main\') WHERE hidden=0 ORDER BY cid', [table], 4096, control)).flatMap(([value]) => typeof value === 'string' ? [value] : []);
+      const writable = new Map(columns.map(column => [fold(column), column]));
+      if (!columns.length || definition.columns.some(column => !writable.has(fold(column)))) throw Error('触发器 UPDATE OF 字段无法写入');
+      const column = quoteSqliteIdentifier(definition.columns.length ? writable.get(fold(definition.columns[0]))! : columns[0]);
+      statement = 'UPDATE ' + target + ' SET ' + column + '=' + column;
+    }
+    const result = await driver.execute('EXPLAIN ' + statement, { parameters: [], maxRows: 1 });
+    if (result.statements.length !== 1 || result.transaction !== true) throw Error('触发器原生编译回执无效');
+  } catch {
+    control.check(); throw new TriggerDependencyError('目标触发器无法编译，请核对事件字段及正文引用的目标对象。');
+  }
+}
+
+/** 在独立事务核对视图或触发器定义，不实际触发DML；后验目录通过才发送唯一COMMIT。 */
 export async function applySqliteObjects(driver: SqliteDriverSession, claim: SqliteObjectsClaim, input: SqliteObjectsApplyRequest, control: SqliteObjectsControl): Promise<SqliteObjectsOutcome> {
   const snapshot = claim.catalogue; let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
   const fact = (phase: SqliteObjectsFact['phase']): SqliteObjectsFact => ({ operationId: input.operationId, target: { ...snapshot.target }, action: snapshot.action, phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
@@ -175,6 +210,8 @@ export async function applySqliteObjects(driver: SqliteDriverSession, claim: Sql
       record('writing'); control.check();
     }
     const after = await readFacts(driver, control); verifyObjects(snapshot, after);
+    if (snapshot.expectedTriggerTable && claim.sql)
+      await verifySynchronizedTrigger(driver, claim.sql, after, snapshot.expectedTriggerTable, snapshot.target.name, control);
     if (snapshot.action !== 'drop' && snapshot.target.kind === 'view') {
       const rows = await read(driver, 'SELECT * FROM main.' + quoteSqliteIdentifier(snapshot.target.name) + ' LIMIT 0', [], 1, control); if (rows.length !== 0) throw Error('SQLite新视图LIMIT 0验证出现非计划数据');
     }
@@ -182,6 +219,7 @@ export async function applySqliteObjects(driver: SqliteDriverSession, claim: Sql
   } catch (reason) {
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 原COMMIT ACK不能被末回包/通知失败抹去。 */ } }
 
+    else if (reason instanceof TriggerDependencyError) rollbackMessage = reason.message + ' 目标事务已确认整批回滚。';
     else if (reason instanceof SqliteDriverError && /^SQLITE_NATIVE_\d+$/.test(reason.code) && Number(reason.code.slice('SQLITE_NATIVE_'.length)) % 256 === 19) rollbackMessage = 'SQLite原生对象约束拒绝本批修改，原整批事务已确认回滚。';
   }
   if (!committed) { control.beginCleanup(); if (driver.isUsable && driver.transaction === true) try { await driver.execute('ROLLBACK'); rollback = true; } catch (reason) { control.cleanupFailed(reason); } else if (begun) control.cleanupFailed(Error('SQLite对象原写事务回滚未确认')); }
