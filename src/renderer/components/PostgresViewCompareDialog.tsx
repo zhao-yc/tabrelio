@@ -7,6 +7,7 @@ import { postgresViewBatchZh as batchText, postgresViewCompareZh as text } from 
 import { PostgresViewBatchDialog } from './PostgresViewBatchDialog';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
+import { PostgresStructureScriptExport } from './PostgresStructureScriptExport';
 
 type Endpoint = PostgresViewCompareInput['source'];
 type Sides = Pick<PostgresViewCompareInput, 'source' | 'target'>;
@@ -134,6 +135,7 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
       {preview && <fieldset><legend>{text.statements}</legend>
         <p>{connections.find(connection => connection.id === target.connectionId)?.name} / <strong>{preview.confirmation}</strong></p>
         <pre className="pg-create-sql">{preview.sql.join(';\n\n') + ';'}</pre>
+        <PostgresStructureScriptExport key={preview.token} token={preview.token} disabled={disabled}/>
         <Field label={text.confirmation}><input aria-label={text.confirmation} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {busy && <p role="status">{running === 'apply' ? text.applying : text.comparing}</p>}

@@ -1,3 +1,4 @@
+import { readFile, writeFile } from 'node:fs/promises';
 import type { TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
@@ -10,6 +11,7 @@ import { postgresViewCompareZh as viewText } from '../../src/renderer/locales/po
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveStructureScript, selectScriptPath } from './postgres-structure-script-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行隔离 PostgreSQL 缺表批量补建');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -29,6 +31,62 @@ function creationFixture(info: TestInfo) {
   const right = new Client({ ...options, port: targetPort, database: destination });
   return { page, left, right, database, destination, port, targetPort, user, password };
 }
+
+test('另存结构同步 SQL，取消保留原文件，可在核对目标库后执行', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const wrong = new Client({ host: '127.0.0.1', port: targetPort, user, password, database: 'postgres', connectionTimeoutMillis: 2000 });
+  const table = '"public"."另存结构"';
+  const filename = '结构变更.sql';
+  try {
+    await left.connect(); await right.connect(); await wrong.connect();
+    await left.query(`CREATE TABLE ${table}(id integer PRIMARY KEY, "数量" integer NOT NULL DEFAULT 9)`);
+    await right.query(`CREATE TABLE ${table}(id integer PRIMARY KEY); INSERT INTO ${table} VALUES (1)`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('脚本来源', database, port), profile('脚本目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('同步窗口归属已变化'); })).click();
+    const modal = page.getByRole('dialog', { name: structure.title, exact: true });
+    for (const [side, connection, db] of [[structure.source, '脚本来源', database], [structure.target, '脚本目标', destination]]) {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(table);
+    }
+    await modal.getByRole('button', { name: structure.run, exact: true }).click();
+    await modal.getByRole('checkbox', { name: '字段定义 数量', exact: true }).check();
+    await modal.getByRole('button', { name: structure.preview, exact: true }).click();
+    const group = modal.getByRole('group', { name: structure.statements, exact: true });
+    const save = group.getByRole('button', { name: structure.exportSql, exact: true });
+    const sql = await group.locator('pre').innerText();
+    const old = '保留既有文件';
+    const filePath = await selectScriptPath(info, filename, true);
+    await writeFile(filePath, old, 'utf8');
+    await save.click();
+    await expect(save).toBeEnabled();
+    expect(await readFile(filePath, 'utf8')).toBe(old);
+    await save.click();
+    await expect(group.getByRole('status')).toHaveText(structure.exportedSql(filename));
+    const script = await readFile(filePath, 'utf8');
+    expect(script).toContain(sql);
+    expect(script.endsWith('COMMIT;\n')).toBe(true);
+    expect((await right.query(`SELECT * FROM ${table}`)).rows).toEqual([{ id: 1 }]);
+    await expect(wrong.query(script)).rejects.toThrow('目标数据库与结构同步预览不一致');
+    await wrong.query('ROLLBACK');
+    await right.query(script);
+    expect((await right.query(`SELECT * FROM ${table}`)).rows).toEqual([{ id: 1, 数量: 9 }]);
+    expect(pageErrors).toEqual([]);
+    await modal.getByRole('button', { name: structure.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end(), wrong.end()]); }
+});
 
 test('从多表比较批量补建，既有父表和同批父表按各自配对绑定', async ({}, info) => {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
@@ -250,7 +308,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     };
     await plan();
     const sql = await review.locator('pre').innerText();
-    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', 'CREATE TABLE ' + alias,
+    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', "SET LOCAL default_tablespace = ''", 'CREATE TABLE ' + alias,
       'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
     const positions = names.map(name => sql.indexOf(name));
     expect(positions.every(position => position >= 0)).toBe(true);
@@ -261,6 +319,12 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     const mappings = review.getByRole('list', { name: compare.viewDependencies, exact: true });
     for (const [source, target] of [[missing, alias], [parent, parentTarget], [lookup, lookupTarget]])
       await expect(mappings.getByText(source + ' → ' + target, { exact: true })).toBeVisible();
+    const script = await saveStructureScript(review, info, '表与视图同步.sql');
+    // 末尾视图占名时，脚本先前的加列、建表及父视图修改也要回滚。
+    await right.query(`CREATE VIEW ${child} AS SELECT 3 AS id`);
+    await expect(right.query(script)).rejects.toThrow(/already exists/);
+    await right.query('ROLLBACK');
+    await right.query(`DROP VIEW ${child}`);
     await unchanged();
     await right.query(`DROP TABLE ${external}; CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);`);
     await apply.click();

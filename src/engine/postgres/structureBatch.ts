@@ -134,7 +134,14 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const early = existingSteps.filter(step => step.phase < postgresStructureForeignPhase);
   const remaining = [...ddl('beforeData'), ...ddl('afterData'),
     ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql')];
-  const statements = [...[...early, ...remaining].map(({ name, sql }) => ({ target: name, sql })),
+  // 显式重置建表所在表空间，并把这个会话设置纳入可单独执行的预览。
+  const tablespaceSql = "SET LOCAL default_tablespace = ''";
+  const tablespace = { name: input.target.database, sql: tablespaceSql, async execute() {
+    check();
+    await target.query(tablespaceSql, undefined, small);
+  } };
+  const steps = [...early, ...(newPlans.length ? [tablespace] : []), ...remaining];
+  const statements = [...steps.map(({ name, sql }) => ({ target: name, sql })),
     ...viewPlans.flatMap(({ view, plan }) => plan.sql.map(sql => ({ target: view.target, sql })))];
   const effects = plans.map(({ name, plan }) => ({ target: name, checkedColumns: plan.checkedColumns,
     generationEdits: plan.generationEdits, columnDrops: plan.columnDrops }));
@@ -144,9 +151,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   return { stamp, statements, tables: effects, views: viewPlans.map(({ view: { source, target, create }, plan }) =>
     ({ source, target, create, mappedRelations: plan.mappedRelations })),
     async apply(committing: () => void) {
-      for (const step of early) await step.execute();
-      if (newPlans.length) await target.query("SET LOCAL default_tablespace = ''", undefined, small);
-      for (const step of remaining) await step.execute();
+      for (const step of steps) await step.execute();
       for (const { plan } of plans) { await plan.verify(); check(); }
       for (const { plan } of newPlans) { await plan.verify(); check(); }
       for (const { plan } of viewPlans) await plan.apply();

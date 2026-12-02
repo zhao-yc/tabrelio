@@ -5,6 +5,7 @@ import { postgresStructureCompareZh as structure } from '../../src/shared/postgr
 import { postgresViewBatchZh as text, postgresViewCompareZh as single } from '../../src/renderer/locales/postgresViewCompare.zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveStructureScript } from './postgres-structure-script-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行隔离 PostgreSQL 批量视图');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -87,6 +88,7 @@ test('按依赖批量新建并迁移视图，外部依赖漂移和回读失败�
     };
 
     await plan();
+    await saveStructureScript(dialog.getByRole('group', { name: text.statements, exact: true }), info, '批量视图补建.sql');
     expect(await targetViews()).toEqual([]);
     await right.query('DROP TABLE ' + external + '; CREATE TABLE ' + external + '(amount bigint); INSERT INTO ' + external + ' VALUES(42)');
     await apply.click();

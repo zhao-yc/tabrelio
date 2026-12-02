@@ -131,6 +131,7 @@ import { connectionReplacementText } from '../shared/connectionTransferMessages'
 import { ExportReservations } from './exportReservations';
 import { persistedQueryError, persistedTaskMessage } from './taskPrivacy';
 import { decodeQueryFile, encodeQueryFile, importedQueryName, readQueryFile, writeQueryFile, writeQueryFileBytes } from './queryFiles';
+import { PostgresStructureScripts, postgresStructureScript } from './postgresStructureScripts';
 import { writeQuerySqlArchive } from './querySqlArchive';
 import { readQuerySqlArchive } from './querySqlArchiveImport';
 import { readQueryFileSnapshot } from './queryFileSourceFiles';
@@ -1083,6 +1084,8 @@ const postgresImportTaskOwners = new Map<string, ColumnsInvocation>();
 const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
 const postgresPairOwners = new Map<string, MainInvocation>();
+const postgresStructureScripts = new PostgresStructureScripts();
+const postgresStructureScriptChoosing = new WeakSet<object>();
 
 function networkCompareOwner(owner: MainInvocation): string {
   const document = owner.owner.document;
@@ -1108,6 +1111,8 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
   connectionConfig.assertAvailable(input.target.connectionId);
   const sourceProfile = store.resolveConnection(input.source.connectionId), targetProfile = store.resolveConnection(input.target.connectionId);
   if (sourceProfile.dialect !== 'postgresql' || targetProfile.dialect !== 'postgresql') throw Error('双端任务需要已保存的 PostgreSQL 连接');
+  const publish = command.startsWith('postgres.structureCompare.')
+    ? postgresStructureScripts.begin(owner!.owner.document, connectionRevision, input.source.connectionId, input.target) : undefined;
   postgresPairOwners.set(input.taskId, owner!);
   try {
     const result = await broker.request(command, { ...input, sourceProfile, targetProfile, connectionRevision, owner: networkCompareOwner(owner!) });
@@ -1118,8 +1123,44 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
       connectionConfig.assertAvailable(input.source.connectionId);
       connectionConfig.assertAvailable(input.target.connectionId);
     }
+    if (publish && command.endsWith('.preview') && 'token' in result) {
+      if ('sql' in result) publish(result.token, result.sql);
+      else if ('statements' in result) publish(result.token, result.statements.map((item: string | { sql: string }) => typeof item === 'string' ? item : item.sql));
+    }
     return result;
   } finally { postgresPairOwners.delete(input.taskId); }
+}
+
+/** 文件选择、写入及替换都绑定原预览。渲染进程只传令牌，无法指定 SQL 或目标路径。 */
+async function exportPostgresStructureSql(token: string, owner: MainInvocation | undefined) {
+  columnsMain.assertCapturedOwner(owner);
+  const { document, window } = owner!.owner;
+  const preview = postgresStructureScripts.read(document, token, store.connectionRevision());
+  const assertCurrent = () => {
+    columnsMain.assertCapturedOwner(owner);
+    if (shuttingDown) throw Error('客户端正在退出，不能另存同步 SQL');
+    postgresStructureScripts.read(document, token, store.connectionRevision());
+    connectionConfig.assertAvailable(preview.sourceConnectionId);
+    connectionConfig.assertAvailable(preview.targetConnectionId);
+  };
+  assertCurrent();
+  if (postgresStructureScriptChoosing.has(document)) throw Error('正在另存同步 SQL');
+  postgresStructureScriptChoosing.add(document);
+  try {
+    return await queryFileOperation(async () => {
+      const { canceled, filePath } = await dialog.showSaveDialog(window, {
+        title: '另存 PostgreSQL 结构同步 SQL', defaultPath: '结构同步.sql', filters: [{ name: 'SQL 文件', extensions: ['sql'] }],
+      });
+      if (canceled || !filePath) return { status: 'cancelled' } as const;
+      assertCurrent();
+      const release = await exportReservations.acquire(filePath);
+      try {
+        const sql = postgresStructureScript(preview.database, preview.statements);
+        await writeQueryFileBytes(filePath, encodeQueryFile(sql, 'utf8'), assertCurrent);
+        return { status: 'saved', name: basename(filePath) } as const;
+      } finally { release(); }
+    });
+  } finally { postgresStructureScriptChoosing.delete(document); }
 }
 
 async function cancelPostgresPair(taskId: string, owner: MainInvocation | undefined) {
@@ -3064,6 +3105,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.structureCompare.view.batch.preview':
     case 'postgres.structureCompare.view.batch.apply':
     case 'postgres.structureCompare.apply': return runPostgresPair(command, input, columns);
+    case 'postgres.structureCompare.exportSql': return exportPostgresStructureSql(input.token, columns);
     case 'postgres.tableTransfer.cancel': return cancelPostgresPair(input.taskId, columns);
     case 'mysql.compareData.syncPreview': return previewNetworkSync('mysql', input, columns);
     case 'mysql.compareData.syncApply': return applyNetworkSync('mysql', input, columns);

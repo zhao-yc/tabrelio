@@ -5,6 +5,7 @@ import { postgresStructureCompareZh as structure } from '../../src/shared/postgr
 import { postgresViewCompareZh as text } from '../../src/renderer/locales/postgresViewCompare.zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveStructureScript } from './postgres-structure-script-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行隔离 PostgreSQL 视图同步');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -82,6 +83,7 @@ test('跨库同步或补建普通视图，保留目标授权并核对实际依�
     await read.click();
     await dialog.getByRole('checkbox', { name: text.actions.definition, exact: true }).check();
     await verifyPlan(targetView, 'CREATE OR REPLACE VIEW ' + targetView);
+    await saveStructureScript(dialog.getByRole('group', { name: text.statements, exact: true }), info, '单视图同步.sql');
     await right.query('COMMENT ON VIEW ' + targetView + " IS '预览后变化'");
     await apply.click();
     await expect(alert).toContainText('视图结构已变化');

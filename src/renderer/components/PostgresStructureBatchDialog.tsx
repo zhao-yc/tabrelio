@@ -15,6 +15,7 @@ import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDi
 import { PostgresTableTransferDialog } from './PostgresTableTransferDialog';
 import { PostgresViewCompareDialog } from './PostgresViewCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
+import { PostgresStructureScriptExport } from './PostgresStructureScriptExport';
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
@@ -385,6 +386,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             {drop.implicit.length ? ' · ' + drop.implicit.join('、') : ''}</p>)}
         </div>)}
         <pre className="pg-create-sql">{preview.statements.map(item => item.sql).join(';\n\n') + ';'}</pre>
+        <PostgresStructureScriptExport key={preview.token} token={preview.token} disabled={busy || unknown}/>
         <Field label={text.batchConfirm}><input aria-label={text.batchConfirm} value={confirmation} disabled={busy}
           onChange={event => setConfirmation(event.target.value)}/></Field>
         <button className="primary" disabled={busy || unknown || confirmation !== preview.confirmation} onClick={() => void sync(true)}>{text.batchApply}</button>
