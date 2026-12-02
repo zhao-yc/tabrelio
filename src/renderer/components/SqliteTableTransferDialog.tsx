@@ -10,6 +10,7 @@ import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal } from './ui';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { SqliteTransferMapping, type SqliteTransferColumns } from './SqliteTransferMapping';
+import type { SqliteForeignKeyDraft } from './SqliteTransferForeignKeys';
 import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
 
 const transferHints = {
@@ -17,7 +18,7 @@ const transferHints = {
   'skip-existing': text.skipExistingHint, replace: text.replaceHint,
 };
 
-type Pair = { source: string; name: string; columns?: SqliteTransferColumns; matchKey?: SqliteTableTransferMatchKey; filter?: SqliteTransferFilterDraft; targetFilter?: SqliteTransferFilterDraft };
+type Pair = { source: string; name: string; columns?: SqliteTransferColumns; matchKey?: SqliteTableTransferMatchKey; filter?: SqliteTransferFilterDraft; targetFilter?: SqliteTransferFilterDraft; foreignKeyRemaps?: SqliteForeignKeyDraft[] };
 type Preview = { plan: SqliteTableCreatePreviewOutput; sourceVersion: number; targetVersion: number };
 type Catalogue = { id: string; version: number; names: string[] };
 const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: [] });
@@ -103,7 +104,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const disabled = busy || unknown || loadingProfile;
   const targetNames = targets?.id === target && targets.version === (versions[target] ?? 0) ? targets.names : undefined;
   const tableReady = tables.every(pair => names.includes(pair.source)) && (writesExisting ? tables.length > 0 && !!targetNames &&
-    tables.every(pair => targetNames.includes(pair.name) && pair.columns?.length !== 0) : tables.length >= 2);
+    tables.every(pair => targetNames.includes(pair.name) && (pair.columns?.length !== 0 || !!pair.foreignKeyRemaps?.length)) : tables.length >= 2);
 
   const targetFiltersReady = !replacing || tables.every(pair => !pair.targetFilter || hasActiveFilter(pair.targetFilter));
 
@@ -111,11 +112,16 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const configuration = useMemo(() => {
     if (!validEndpoints || !tableReady || !targetFiltersReady) return undefined;
     try {
-      const pairs = tables.map(({ source: table, name, columns, matchKey, filter, targetFilter }) => ({
-        source: table, name, ...(writesExisting && columns ? { columns } : {}), ...(keyed && matchKey ? { matchKey } : {}),
-        ...(mode !== 'structure' && filter && hasActiveFilter(filter) ? { sourceFilter: transferFilter(source, table, filter) } : {}),
-        ...(replacing && targetFilter ? { targetFilter: transferFilter(target, name, targetFilter) } : {}),
-      }));
+      const pairs = tables.map(({ source: table, name, columns, matchKey, filter, targetFilter, foreignKeyRemaps }) => {
+        if (writesExisting && foreignKeyRemaps?.some(link => !link.targetKey || link.sourceFields.some(field => !field)))
+          throw Error(text.foreignKeyIncomplete);
+        return {
+          source: table, name, ...(writesExisting && columns ? { columns } : {}), ...(keyed && matchKey ? { matchKey } : {}),
+          ...(mode !== 'structure' && filter && hasActiveFilter(filter) ? { sourceFilter: transferFilter(source, table, filter) } : {}),
+          ...(replacing && targetFilter ? { targetFilter: transferFilter(target, name, targetFilter) } : {}),
+          ...(writesExisting && foreignKeyRemaps?.length ? { foreignKeyRemaps } : {}),
+        };
+      });
       const parsed = sqliteTableTransferConfigurationSchema.safeParse({ targetConnectionId: target, copy: { sourceConnectionId: source, mode, tables: pairs,
         ...(!writesExisting && includeTriggers ? { includeTriggers: true } : {}) } });
       return parsed.success ? { value: parsed.data } : { error: parsed.error.issues[0]?.message ?? text.hint };
@@ -156,6 +162,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         const targetFilter = 'targetFilter' in pair ? pair.targetFilter : undefined;
         return { source: pair.source, name: pair.name, columns: 'columns' in pair ? pair.columns : undefined,
           matchKey: 'matchKey' in pair ? pair.matchKey : undefined,
+          foreignKeyRemaps: 'foreignKeyRemaps' in pair ? pair.foreignKeyRemaps : undefined,
           filter: pair.sourceFilter && { mode: pair.sourceFilter.mode, filters: sqliteFilterDrafts(pair.sourceFilter.filters, uid) },
           targetFilter: targetFilter && { mode: targetFilter.mode, filters: sqliteFilterDrafts(targetFilter.filters, uid) } };
       });
@@ -303,6 +310,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           {writesExisting && targetNames?.includes(pair.name) && <SqliteTransferMapping key={JSON.stringify([source, target, pair.name, versions[source], versions[target]])}
             source={source} target={target} sourceTable={pair.source} targetTable={pair.name} columns={pair.columns}
             allowMatchKey={keyed} matchKey={keyed ? pair.matchKey : undefined}
+            sourceTables={names} targetTables={targetNames} remaps={pair.foreignKeyRemaps ?? []}
+            onRemaps={foreignKeyRemaps => edit(() => setTables(tables.map(item => item === pair ? { ...item, foreignKeyRemaps } : item)))}
             onMatchKey={matchKey => edit(() => setTables(tables.map(item => item === pair ? { ...item, matchKey } : item)))}
             onChange={columns => edit(() => setTables(tables.map(item => item === pair ? { ...item, columns } : item)))}/>}
         </div>)}

@@ -1,5 +1,5 @@
 import type { SqliteDriverSession } from '../engine/sqlite/session';
-import type { SqliteValue } from '../engine/sqlite/protocol';
+import { sqliteCopySourceSchema, type SqliteValue } from '../engine/sqlite/protocol';
 import { assertSqliteRelationships, sqliteRelationshipsInputSchema, sqliteRelationshipsLimits as limits, type SqliteRelationshipsInput, type SqliteRelationshipsOutput, type SqliteRelationshipTable } from '../shared/sqliteRelationships';
 import { readSqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
@@ -20,12 +20,12 @@ async function rows(driver: SqliteDriverSession, sql: string, parameters: Sqlite
 }
 
 /** 调用方持有同一只读快照；完整读取一张真实物理表的列和外键映射。 */
-export async function readSqliteRelationshipTable(driver: SqliteDriverSession, name: string, control: Pick<SqliteTableBrowseControl, 'check'>, expectedSchemaKey?: string): Promise<SqliteRelationshipTable> {
-  const catalogue = await readSqliteTableCatalogue(driver, name, control);
+export async function readSqliteRelationshipTable(driver: SqliteDriverSession, name: string, control: Pick<SqliteTableBrowseControl, 'check'>, expectedSchemaKey?: string, schema: 'main' | typeof sqliteCopySourceSchema = 'main'): Promise<SqliteRelationshipTable> {
+  const catalogue = await readSqliteTableCatalogue(driver, name, control, schema);
   if (catalogue.kind !== 'table' || /^sqlite_/i.test(name)) throw Error('SQLite关系图只接受main中的用户物理表');
   if (expectedSchemaKey && catalogue.schemaKey !== expectedSchemaKey) throw Error('SQLite原表结构已变化，请刷新表页后重新打开关系图');
   const columns = catalogue.xinfo.map(row => ({ name: row[1] as string, type: row[2] as string, notNull: !!integer(row[3], 1), primaryKey: integer(row[5], limits.parts), hidden: integer(row[6], 3) }));
-  const foreignRows = await rows(driver, 'SELECT id,seq,"table","from","to",on_update,on_delete FROM pragma_foreign_key_list(?, \'main\') ORDER BY id,seq LIMIT ?', [name, { type: 'integer', value: String(limits.foreignKeys * limits.parts + 1) }], limits.foreignKeys * limits.parts + 1, control);
+  const foreignRows = await rows(driver, `SELECT id,seq,"table","from","to",on_update,on_delete FROM pragma_foreign_key_list(?, '${schema}') ORDER BY id,seq LIMIT ?`, [name, { type: 'integer', value: String(limits.foreignKeys * limits.parts + 1) }], limits.foreignKeys * limits.parts + 1, control);
   if (foreignRows.length > limits.foreignKeys * limits.parts) throw Error('SQLite关系图外键目录超限');
   const foreignKeys: SqliteRelationshipTable['foreignKeys'] = [];
   for (const row of foreignRows) {

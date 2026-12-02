@@ -9,6 +9,31 @@ import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqlit
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
 
+/** 只为本用例的文件选择提供路径，使用真实的授权和连接保存 IPC。 */
+async function openTransferConnections(sourcePath: string, targetPath: string) {
+  await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
+    const original = dialog.showOpenDialog;
+    // 只为本窗口的前两次 SQLite 选择提供合成文件，原文件能力和 IPC 正常执行。
+    dialog.showOpenDialog = (async (...args: unknown[]) => {
+      const options = args.at(-1) as Electron.OpenDialogOptions;
+      if (args[0] !== BrowserWindow.getAllWindows()[0] || !options.filters?.[0]?.extensions.includes('sqlite') || !paths.length)
+        throw Error('只允许选择本例两个合成 SQLite 文件');
+      const path = paths.shift()!;
+      if (!paths.length) dialog.showOpenDialog = original;
+      return { canceled: false, filePaths: [path] };
+    }) as typeof original;
+  }, [sourcePath, targetPath]);
+  await page.evaluate(async () => {
+    for (const [id, readOnly] of [['transfer-source', true], ['transfer-target', false]] as const) {
+      const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+      if (!file) throw Error('本例文件未获授权');
+      await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
+        sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
+    }
+  });
+  await page.reload();
+}
+
 test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 记录', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
@@ -35,27 +60,7 @@ test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 
     } finally { db.close(); }
   }
   try {
-    await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
-      const original = dialog.showOpenDialog;
-      // 只为本窗口的前两次 SQLite 选择提供合成文件，原文件能力和 IPC 正常执行。
-      dialog.showOpenDialog = (async (...args: unknown[]) => {
-        const options = args.at(-1) as Electron.OpenDialogOptions;
-        if (args[0] !== BrowserWindow.getAllWindows()[0] || !options.filters?.[0]?.extensions.includes('sqlite') || !paths.length)
-          throw Error('只允许选择本例两个合成 SQLite 文件');
-        const path = paths.shift()!;
-        if (!paths.length) dialog.showOpenDialog = original;
-        return { canceled: false, filePaths: [path] };
-      }) as typeof original;
-    }, [sourcePath, targetPath]);
-    await page.evaluate(async () => {
-      for (const [id, readOnly] of [['transfer-source', true], ['transfer-target', false]] as const) {
-        const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
-        if (!file) throw Error('本例文件未获授权');
-        await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
-          sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
-      }
-    });
-    await page.reload();
+    await openTransferConnections(sourcePath, targetPath);
     await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
     const dialog = page.getByRole('dialog', { name: text.title, exact: true });
     await dialog.getByLabel(text.source, { exact: true }).selectOption('transfer-source');
@@ -302,6 +307,74 @@ test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 
     await expect(dialog.getByText('已替换 1 张 SQLite 表的数据，删除 1 行，写入 1 行', { exact: true })).toBeVisible();
     expect(readAppend()).toEqual({ rows: [{ id: '6', parent: 12, payload: '12', tag: 'new' }, { id: '7', parent: 7, payload: '00FF', tag: 'new' }],
       parents: [{ id: 7 }, { id: 12 }], violations: [] });
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('已有父表的内部主键与来源不同时，SQLite 传输按业务键转换子表外键', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '外键转换来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '外键转换目标.sqlite');
+  const source = new DatabaseSync(sourcePath);
+  try {
+    source.exec(`CREATE TABLE source_parent(id INTEGER PRIMARY KEY, order_no TEXT);
+      INSERT INTO source_parent VALUES(7,'ord-9');
+      CREATE TABLE source_child(id INTEGER PRIMARY KEY, ref INTEGER REFERENCES SOURCE_PARENT(id), note TEXT);
+      INSERT INTO source_child VALUES(15,7,'子记录')`);
+  } finally { source.close(); }
+  const target = new DatabaseSync(targetPath);
+  try {
+    target.exec(`CREATE TABLE target_parent(id INTEGER PRIMARY KEY, code TEXT NOT NULL);
+      CREATE UNIQUE INDEX parent_business ON target_parent(code COLLATE NOCASE);
+      INSERT INTO target_parent VALUES(7,'其它业务'),(900,'ORD-9');
+      CREATE TABLE target_child(id INTEGER PRIMARY KEY,parent_id INTEGER REFERENCES target_parent(id),note TEXT)`);
+  } finally { target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  function inspect() {
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try { return { children: db.prepare('SELECT * FROM target_child').all(), parents: db.prepare('SELECT * FROM target_parent ORDER BY id').all(),
+      violations: db.prepare('PRAGMA foreign_key_check').all() }; }
+    finally { db.close(); }
+  }
+  const before = inspect();
+  try {
+    await openTransferConnections(sourcePath, targetPath);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+    await dialog.getByLabel(text.source, { exact: true }).selectOption('transfer-source');
+    await dialog.getByLabel(text.target, { exact: true }).selectOption('transfer-target');
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('append');
+    await dialog.getByLabel(text.tables, { exact: true }).selectOption('source_child');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByLabel(text.name('source_child'), { exact: true }).selectOption('target_child');
+    await dialog.getByText(text.mapping('source_child'), { exact: true }).click();
+    const link = dialog.getByLabel(text.foreignKey('target_parent', ['parent_id']), { exact: true });
+    await link.selectOption({ label: text.foreignKey('SOURCE_PARENT', ['ref']) });
+    await dialog.getByLabel(text.parentMatchKey('target_parent'), { exact: true }).selectOption('key:parent_business');
+    await dialog.getByLabel(text.parentKeyField('source_parent', 'code'), { exact: true }).selectOption('order_no');
+    await expect(dialog.getByLabel(text.mapColumn('source_child', 'parent_id'), { exact: true })).toBeDisabled();
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('按订单号配对父表');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await link.selectOption('');
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('按订单号配对父表');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(link).toHaveValue('0');
+    await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(dialog.getByText('target_child · 按已有父记录转换 1 项外键', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual(before);
+    await dialog.getByLabel(text.confirmTable, { exact: true }).fill('main.target_child');
+    await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+    await expect(dialog.getByText('已向 1 张 SQLite 表追加 1 行', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual({ ...before, children: [{ id: 15, parent_id: 900, note: '子记录' }] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

@@ -84,6 +84,19 @@ it('替换方案保存目标筛选，拒绝空条件、全部停用及其它传�
   expect(store.readSqliteDataTransferProfile({ selected: saved })).toEqual(build('replace', targetFilter).profile.configuration);
 });
 
+it('保存并读回实际外键及异名父表字段配对', () => {
+  const [first, second] = configuration.copy.tables;
+  const foreignKeyRemaps = [{
+    source: { table: '来源父表', pairs: [{ local: '所属号', remote: null }] },
+    target: { table: '父表存档', pairs: [{ local: 'parent_id', remote: 'id' }] },
+    targetKey: { name: '业务号索引', columns: ['code'] }, sourceFields: ['来源业务号'],
+  }];
+  const options = { ...configuration, copy: { ...configuration.copy, tables: [{ ...first, foreignKeyRemaps }, second] } };
+  const input = validateCommand('sqliteDataTransferProfiles.mutate', { ...add, profile: { ...add.profile, configuration: options } });
+  const [saved] = store.mutateSqliteDataTransferProfiles(input);
+  expect(store.readSqliteDataTransferProfile({ selected: saved })).toEqual(options);
+});
+
 it('更换文件或目标改为只读后拒绝载入，更新方案后过期修订无法更改或删除', () => {
   const [selected] = store.mutateSqliteDataTransferProfiles(add);
   store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(directory, 'another.sqlite') } });

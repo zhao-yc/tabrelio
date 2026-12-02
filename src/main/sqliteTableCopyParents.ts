@@ -8,10 +8,10 @@ import { inspectSqliteTableColumnCollations } from '../shared/sqliteTableRebuild
 import { readSqliteSchemaRows as read, sqliteSchemaExportLimits as limits } from './sqliteSchemaExport';
 import { readSqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 
-type Column = { name: string; declaredType: string; primary: number; affinity: string; collation: string };
+type Column = { name: string; catalogueName: string; declaredType: string; primary: number; affinity: string; collation: string };
 type KeyPart = { name: string; collation: string };
 type Key = { origin: string; parts: (KeyPart | undefined)[] };
-type Parent = { columns: Map<string, Column>; primary: Column[]; keys: Key[]; rowidAlias: boolean; fingerprint: string };
+type Parent = { writableColumns: Awaited<ReturnType<typeof readSqliteTableCatalogue>>['columns']; columns: Map<string, Column>; primary: Column[]; keys: Key[]; rowidAlias: boolean; fingerprint: string };
 type Schema = 'main' | typeof sqliteCopySourceSchema;
 
 function ordinal(value: SqliteValue): number {
@@ -31,7 +31,7 @@ async function readParent(driver: SqliteDriverSession, table: string, schema: Sc
   const columns = new Map(entries.map(({ name, declaredType, primary }) => {
     const normalized = fold(name), collation = collations.get(normalized);
     if (!collation) throw Error(`SQLite 无法确认父表字段的排序规则 ${table}.${name}`);
-    return [normalized, { name: normalized, declaredType, primary, collation, affinity: sqliteTableImportAffinity(declaredType, strict === '1') }];
+    return [normalized, { name: normalized, catalogueName: name, declaredType, primary, collation, affinity: sqliteTableImportAffinity(declaredType, strict === '1') }];
   }));
   const rows = await read(driver, `SELECT i.name,i.origin,CAST(k.cid AS TEXT),k.name,k.coll
     FROM pragma_index_list(?,?) i JOIN pragma_index_xinfo(i.name,?) k ON k."key"=1
@@ -46,7 +46,7 @@ async function readParent(driver: SqliteDriverSession, table: string, schema: Sc
   }
   const keys = [...indexes.values()], primary = [...columns.values()].filter(column => column.primary).sort((a, b) => a.primary - b.primary);
   const rowidAlias = withoutRowid === '0' && primary.length === 1 && fold(primary[0].declaredType) === 'integer' && !keys.some(key => key.origin === 'pk');
-  return { columns, primary, keys, rowidAlias, fingerprint: createHash('sha256').update(JSON.stringify([catalogue.schemaKey, rows])).digest('hex') };
+  return { writableColumns: catalogue.columns, columns, primary, keys, rowidAlias, fingerprint: createHash('sha256').update(JSON.stringify([catalogue.schemaKey, rows])).digest('hex') };
 }
 
 /** 未写父列时使用有序主键。显式父列可用顺序不同的完整唯一键，但每项必须使用列的默认排序规则。 */
@@ -61,6 +61,19 @@ function resolveKey(parent: Parent, references: readonly (string | null)[]) {
       new Set(value.parts.map(part => part?.name)).size === columns.length &&
       value.parts.every(part => part && columns.some(column => part.name === column.name && part.collation === column.collation)));
   if (key) return columns.map(column => [column.name, column.affinity, column.collation, key.parts.find(part => part?.name === column.name)?.collation]);
+}
+
+/** 解析 SQLite 外键实际指向的父表及有序字段。隐式父列由父表主键确定。 */
+export async function readSqliteTransferParent(driver: SqliteDriverSession, table: string, references: readonly (string | null)[],
+  schema: Schema, control: SqliteTableBrowseControl) {
+  const [[name] = []] = await read(driver, `SELECT name FROM ${schema}.sqlite_schema WHERE type='table' AND name=? COLLATE NOCASE LIMIT 2`,
+    [table], 2, control);
+  if (typeof name !== 'string' || /^sqlite_/i.test(name)) throw Error(`SQLite 外键父表不可用 ${table}`);
+  const parent = await readParent(driver, name, schema, control);
+  const key = resolveKey(parent, references);
+  if (!key) throw Error(`SQLite 无法核对外键的父键 ${name}`);
+  return { name, columns: parent.writableColumns, fingerprint: parent.fingerprint,
+    referenced: key.map(([column]) => parent.columns.get(column!)!).map(({ catalogueName, collation }) => ({ name: catalogueName, collation })) };
 }
 
 /** 只校验本批实际引用的已配对父表，读源与读目标均在建表能力的同一快照中。 */

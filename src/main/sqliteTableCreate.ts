@@ -9,6 +9,7 @@ import { quoteSqliteIdentifier as quote, type SqliteTableBrowseControl } from '.
 import { prepareSqliteCopyGroup, verifySqliteTableCopy, type SqliteCopyInput } from './sqliteTableCopy';
 import { prepareSqliteExistingTransfer, runSqliteVerifiedTransfer, SqliteExistingTransferMismatch } from './sqliteTableExistingTransfer';
 import { compileTriggerEvents } from './sqliteObjects';
+import { SqliteTransferForeignKeyError } from './sqliteTableTransferForeignKeys';
 
 export type SqliteTableCreatePreviewRequest = SqliteTableCreatePreviewInput & { assertCurrent(): void };
 export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInput { operationId: string; assertCurrent(): void; recordCreateFact(fact: SqliteTableCreateFact): void; }
@@ -160,6 +161,7 @@ export class SqliteTableCreates {
       ...existing.tables.flatMap(table => [
         `${table.source} → ${table.target} · ${existingTransferCounts(table, existing.mode)}`,
         ...existingTransferKeyNotice(table),
+        ...(table.foreignKeyRemaps ? [`${table.target} · 按已有父记录转换 ${table.foreignKeyRemaps} 项外键`] : []),
       ])] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称。' : '外键保留原引用，自引用改为副本。显式索引生成新名称。'] : [];
     const draft = value.copy?.draft;
@@ -222,6 +224,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     if (copy) {
       const current = writesExisting(copy.draft) ? await prepareSqliteExistingTransfer(driver, copy.draft, control) : await prepareSqliteCopyGroup(driver, copy.draft, control);
       if (current.sourceKey !== copy.sourceKey) {
+        if (existing?.tables.some(table => table.foreignKeyRemaps))
+          throw new SqliteExistingTransferMismatch('来源记录、父键配对结果或两端定义已变化，请重新预览');
         if (existing) throw new SqliteExistingTransferMismatch(existing.tables.some(table => table.matchKey) ?
           '来源记录、唯一键匹配范围、目标原值或两端定义已变化，请重新预览' :
           existingTransferScopeChanged[existing.mode] ?? '来源记录数、匹配数量、字段映射或两端定义已变化');
@@ -292,7 +296,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     record('commit-pending'); control.check(); control.beginCommit(); commitSent = true;
     await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
-    if (existing && reason instanceof SqliteExistingTransferMismatch) writeError = reason.message;
+    if (existing && (reason instanceof SqliteExistingTransferMismatch || reason instanceof SqliteTransferForeignKeyError)) writeError = reason.message;
     if (existing?.mode === 'replace' && reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_787') writeError = '替换后的记录违反外键约束';
     // 单条COMMIT的statementEnd是真实ACK；不能因最终completed/进程随后丢失而冒充unknown。
     if (commitSent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 只报告warning，不抹已确认COMMIT。 */ } }

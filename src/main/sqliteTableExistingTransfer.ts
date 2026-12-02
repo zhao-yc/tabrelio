@@ -4,6 +4,7 @@ import { sqliteCopySourceSchema, sqliteDriverLimits, type SqliteValue } from '..
 import { sameSqliteTableTransferMatchKey, sqliteTableExistingTransferLimits as limits,
   type SqliteTableExistingTransferDraft, type SqliteTableTransferMatchKey } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read } from './sqliteSchemaExport';
+import { prepareSqliteTransferForeignKeys } from './sqliteTableTransferForeignKeys';
 import { readSqliteTransferUniqueKeys } from './sqliteTableTransferKeys';
 import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, type SqliteTableBrowseControl, type SqliteTableCatalogue } from './sqliteTableBrowse';
 
@@ -25,6 +26,7 @@ interface TransferTable {
   deleted: number;
   matchKey?: SqliteTableTransferMatchKey;
   filteredTarget?: true;
+  foreignKeyRemaps?: number;
 }
 interface TransferWrite {
   select: string;
@@ -33,7 +35,7 @@ interface TransferWrite {
   parameters: SqliteValue[];
   targetScopeParameters?: SqliteValue[];
 }
-type Mapping = { left: string; right: string }[];
+type Mapping = { expression: string; right: string }[];
 type Replacement = { table: string; parents: string[]; remove: TransferWrite; insert: TransferWrite };
 
 /** 内容摘要保留原生存储类型和重复记录，扫描顺序变化不影响预览。 */
@@ -113,6 +115,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     writes[sql.length] = statement;
     sql.push(statement.sql);
   }
+  const writtenTables = new Set(input.tables.map(pair => fold(pair.name)));
   let total = 0, totalDeleted = 0;
   for (const [position, pair] of input.tables.entries()) {
     const from = qualify(sqliteCopySourceSchema, pair.source), into = qualify('main', pair.name);
@@ -133,26 +136,33 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     const sourceNames = new Map(source.columns.map(column => [fold(column.name), column.name]));
     const targetNames = new Map(target.columns.filter(column => !column.generated).map(column => [fold(column.name), column.name]));
     const primaryNames = new Set(primaryColumns(target).map(column => column[1] as string));
-    // 选业务键时，同名默认映射让目标主键按库内规则生成。用户仍可明确映射新行的主键。
-    const mapping = pair.columns ?? source.columns.filter(column => {
-      if (column.generated) return false;
-      if (!pair.matchKey) return true;
-      const targetName = targetNames.get(fold(column.name));
-      return targetName !== undefined && (!primaryNames.has(targetName) || pair.matchKey.columns.includes(targetName));
-    }).map(column => ({ source: column.name, name: column.name }));
-    if (!mapping.length || mapping.length > limits.columns) throw Error(`每张 SQLite 表须映射 1 至 ${limits.columns} 个字段`);
-    const mapped = mapping.map(({ source, name }) => {
-      const left = sourceNames.get(fold(source)), right = targetNames.get(fold(name));
-      if (!left || !right) throw Error(`字段映射不可用：${source} → ${name}。请核对来源字段和可写目标字段`);
-      return { left, right };
-    });
     const count = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM (SELECT 1 FROM ${from} AS s${where()} LIMIT ${limits.rows + 1})`, parameters, 1, control))[0]?.[0];
     if (typeof count !== 'string' || !/^\d+$/.test(count) || (total += Number(count)) > limits.rows)
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
-    const rows = Number(count), left = mapped.map(column => `s.${quote(column.left)}`), right = mapped.map(column => quote(column.right));
+    const rows = Number(count);
+    const links = await prepareSqliteTransferForeignKeys(driver, pair.source, pair.name, pair.foreignKeyRemaps ?? [],
+      writtenTables, from + ' AS s', where, parameters, control);
+    // 业务键配对让目标主键按本库规则生成。转换过的外键字段优先使用目标父键。
+    const mapping = pair.columns ?? source.columns.filter(column => {
+      if (column.generated) return false;
+      if (!pair.matchKey && !links.columns.size) return true;
+      const targetName = targetNames.get(fold(column.name));
+      return targetName !== undefined && (!pair.matchKey || !primaryNames.has(targetName) || pair.matchKey.columns.includes(targetName));
+    }).map(column => ({ source: column.name, name: column.name }));
+    const mapped: Mapping = mapping.map(({ source, name }) => {
+      const left = sourceNames.get(fold(source)), right = targetNames.get(fold(name));
+      if (!left || !right) throw Error(`字段映射不可用：${source} → ${name}。请核对来源字段和可写目标字段`);
+      return { right, expression: links.columns.get(fold(right)) ?? `s.${quote(left)}` };
+    });
+    const included = new Set(mapped.map(column => fold(column.right)));
+    for (const [name, expression] of links.columns) if (!included.has(name)) mapped.push({ right: targetNames.get(name)!, expression });
+    if (!mapped.length || mapped.length > limits.columns) throw Error(`每张 SQLite 表须映射 1 至 ${limits.columns} 个字段`);
+    const left = mapped.map(column => column.expression), right = mapped.map(column => quote(column.right));
+    if (links.columns.size) fingerprints.push([links.fingerprints,
+      await fingerprintRows(driver, `SELECT ${project([...left, ...links.sourceKeys])} FROM ${links.from}${where()}`, parameters, rows, control)]);
     const insert = (filter: string, returning = project(right)) =>
-      `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${from} AS s${filter} RETURNING ${returning}`;
-    const selected = `SELECT ${project(left)} FROM ${from} AS s${where()}`;
+      `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${links.from}${filter} RETURNING ${returning}`;
+    const selected = `SELECT ${project(left)} FROM ${links.from}${where()}`;
     let matched = 0, updated = 0, inserted = rows, deleted = 0;
     if (input.mode === 'replace') {
       const targetFilter = pair.targetFilter && buildSqliteTransferPredicate(pair.targetFilter, target.columns, 'target');
@@ -193,9 +203,9 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
         await primaryKey(driver, pair.name, target, mapped, control);
       const keyNames = new Set(keys.map(column => column.right));
       const keep = new Set([...keyNames, ...primaryNames]);
-      const byKey = keys.map(column => `d.${quote(column.right)} COLLATE ${quote(column.collation)} = +s.${quote(column.left)}`).join(' AND ');
+      const byKey = keys.map(column => `d.${quote(column.right)} COLLATE ${quote(column.collation)} = +${column.expression}`).join(' AND ');
       const targetMatch = `EXISTS (SELECT 1 FROM ${into} AS d WHERE ${byKey})`;
-      const match = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM ${from} AS s${where(targetMatch)}`, parameters, 1, control))[0]?.[0];
+      const match = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM ${links.from}${where(targetMatch)}`, parameters, 1, control))[0]?.[0];
       if (typeof match !== 'string' || !/^\d+$/.test(match) || Number(match) > rows) throw Error('SQLite 目标匹配键数量无效');
       matched = Number(match);
 
@@ -207,7 +217,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       sql.push(`CREATE TEMP TABLE ${keyTable} (${definitions.join(', ')}, PRIMARY KEY (${keyColumns.join(', ')})) WITHOUT ROWID${strict ? ', STRICT' : ''}`);
       keyChecks[sql.length] = pair.matchKey ? 'unique' : 'primary';
       if (parameters.length) bound[sql.length] = parameters;
-      sql.push(`INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => 's.' + quote(key.left)).join(', ')} FROM ${from} AS s${where()}`);
+      sql.push(`INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => key.expression).join(', ')} FROM ${links.from}${where()}`);
       sql.push(`DROP TABLE ${keyTable}`);
 
       const nonKey = mapped.filter(column => !keep.has(column.right));
@@ -217,28 +227,29 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const extraExpected = extraPrimary.map(name => `d.${quote(name)}`);
       if (pair.matchKey || input.mode !== 'merge') {
         // 将匹配标记与准确来源值一起核对，匹配总数不变也不能换一批记录。更新额外按目标原键复核会覆盖的字段。
-        const scope = await fingerprintRows(driver, `SELECT ${targetMatch}, ${project(left)} FROM ${from} AS s${where()}`, parameters, rows, control);
+        const scope = await fingerprintRows(driver, `SELECT ${targetMatch}, ${project(left)} FROM ${links.from}${where()}`, parameters, rows, control);
         const originals = update ? await fingerprintRows(driver,
-          `SELECT ${project([...mapped.map(column => `d.${quote(column.right)}`), ...extraExpected])} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`,
+          `SELECT ${project([...mapped.map(column => `d.${quote(column.right)}`), ...extraExpected])} FROM ${links.from} JOIN ${into} AS d ON ${byKey}${where()}`,
           parameters, matched, control) : undefined;
         fingerprints.push([scope, originals]);
       }
       if (update) {
         updated = matched;
-        const expected = mapped.map(column => keep.has(column.right) ? `d.${quote(column.right)}` : `s.${quote(column.left)}`);
-        const assignments = nonKey.map(column => `${quote(column.right)} = s.${quote(column.left)}`).join(', ');
-        write({ sql: `UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${from} AS s${where(byKey)} RETURNING ${project([...right, ...extraPrimary.map(quote)])}`,
-          select: `SELECT ${project([...expected, ...extraExpected])} FROM ${from} AS s JOIN ${into} AS d ON ${byKey}${where()}`, rows: updated, parameters });
+        const expected = mapped.map(column => keep.has(column.right) ? `d.${quote(column.right)}` : column.expression);
+        const assignments = nonKey.map(column => `${quote(column.right)} = ${column.expression}`).join(', ');
+        write({ sql: `UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${links.from}${where(byKey)} RETURNING ${project([...right, ...extraPrimary.map(quote)])}`,
+          select: `SELECT ${project([...expected, ...extraExpected])} FROM ${links.from} JOIN ${into} AS d ON ${byKey}${where()}`, rows: updated, parameters });
       }
       inserted = input.mode === 'update-existing' ? 0 : rows - matched;
       if (input.mode !== 'update-existing') {
         const missing = where(`NOT ${targetMatch}`);
-        write({ sql: insert(missing), select: `SELECT ${project(left)} FROM ${from} AS s${missing}`, rows: inserted, parameters });
+        write({ sql: insert(missing), select: `SELECT ${project(left)} FROM ${links.from}${missing}`, rows: inserted, parameters });
       }
       fingerprints.push([keys, matched, pair.matchKey]);
     }
     tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted,
-      ...(pair.matchKey ? { matchKey: pair.matchKey } : {}), ...(pair.targetFilter ? { filteredTarget: true } : {}) });
+      ...(pair.matchKey ? { matchKey: pair.matchKey } : {}), ...(pair.targetFilter ? { filteredTarget: true } : {}),
+      ...(pair.foreignKeyRemaps?.length ? { foreignKeyRemaps: pair.foreignKeyRemaps.length } : {}) });
     fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
   }
   for (const { remove } of replacementDeleteOrder(replacements)) write(remove);

@@ -347,6 +347,68 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(state()).toEqual(before);
   });
 
+  it.each(['append', 'merge'] as const)('按业务字段转换复合来源外键，保留未绑定记录（%s）', async mode => {
+    const target = fixture(), source = fixture(); source.id = '外键转换来源'; source.sqlite.readOnly = true;
+    disk(source, db => db.exec(`CREATE TABLE depot(region TEXT COLLATE NOCASE, slot INTEGER, original_code TEXT,
+        PRIMARY KEY(region,slot)) WITHOUT ROWID;
+      INSERT INTO depot VALUES('West',1,'alpha'),('East',2,'未选');
+      CREATE TABLE incoming(id INTEGER PRIMARY KEY,region TEXT,slot INTEGER,note TEXT, FOREIGN KEY(region,slot) REFERENCES DEPOT);
+      INSERT INTO incoming VALUES(10,'west',1,'导入'),(11,'West',NULL,'未绑定'),(12,'East',2,'筛掉')`));
+    disk(target, db => db.exec(`CREATE TABLE warehouse(id INTEGER PRIMARY KEY,code TEXT COLLATE NOCASE UNIQUE);
+      INSERT INTO warehouse VALUES(1,'其它业务'),(900,'ALPHA');
+      CREATE TABLE archive(id INTEGER PRIMARY KEY,parent_id INTEGER REFERENCES warehouse(id),note TEXT);
+      ${mode === 'merge' ? "INSERT INTO archive VALUES(10,1,'旧值')" : ''}`));
+    const { app } = runtime(target, transport, [source]);
+    const readTarget = () => disk(target, db => db.prepare('SELECT * FROM archive ORDER BY id').all());
+    const original = readFileSync(source.sqlite.filePath!);
+    const plan = await appendPreview(app, target, source, [{
+      source: 'incoming', name: 'archive', foreignKeyRemaps: [{
+        source: { table: 'DEPOT', pairs: [{ local: 'region', remote: null }, { local: 'slot', remote: null }] },
+        target: { table: 'warehouse', pairs: [{ local: 'parent_id', remote: 'id' }] },
+        targetKey: { name: 'sqlite_autoindex_warehouse_1', columns: ['code'] }, sourceFields: ['original_code'],
+      }],
+      sourceFilter: { mode: 'and', filters: [{ column: 'id', operator: 'lt', value: { kind: 'integer', value: '12' } }] },
+    }], mode);
+    expect(plan.warnings).toContain('archive · 按已有父记录转换 1 项外键');
+    expect(readTarget()).toEqual(mode === 'merge' ? [{ id: 10, parent_id: 1, note: '旧值' }] : []);
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+    expect(readTarget()).toEqual([{ id: 10, parent_id: 900, note: '导入' }, { id: 11, parent_id: null, note: '未绑定' }]);
+    expect(disk(target, db => db.prepare('SELECT * FROM warehouse ORDER BY id').all()))
+      .toEqual([{ id: 1, code: '其它业务' }, { id: 900, code: 'ALPHA' }]);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(original);
+  });
+
+  it('父记录失配、两条来源身份折叠及预览后目标实际键变化均阻止写入', async () => {
+    const target = fixture(), source = fixture(); source.id = '外键转换校验来源';
+    disk(source, db => db.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, code TEXT);
+      INSERT INTO original VALUES(1,'sku'),(2,'SKU');
+      CREATE TABLE incoming(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES original(id));
+      INSERT INTO incoming VALUES(10,1),(20,2)`));
+    disk(target, db => db.exec(`CREATE TABLE actual(id INTEGER PRIMARY KEY,code TEXT COLLATE NOCASE UNIQUE);
+      INSERT INTO actual VALUES(900,'Sku');
+      CREATE TABLE archive(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES actual(id))`));
+    const { app } = runtime(target, transport, [source]);
+    const tables: SqliteTableExistingTransferDraft['tables'] = [{
+      source: 'incoming', name: 'archive', foreignKeyRemaps: [{
+        source: { table: 'original', pairs: [{ local: 'parent', remote: 'id' }] },
+        target: { table: 'actual', pairs: [{ local: 'parent', remote: 'id' }] },
+        targetKey: { name: 'sqlite_autoindex_actual_1', columns: ['code'] }, sourceFields: ['code'],
+      }],
+    }];
+    const preview = () => appendPreview(app, target, source, tables);
+    await expect(preview()).rejects.toThrow('多条来源父记录匹配同一目标父记录');
+    disk(source, db => db.exec('DELETE FROM incoming WHERE id=20'));
+    const stale = await preview();
+    disk(target, db => db.exec('UPDATE actual SET id=901'));
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 },
+      message: expect.stringContaining('父键配对结果') });
+    const missing = await preview();
+    disk(target, db => db.exec('DELETE FROM actual'));
+    expect(await apply(app, missing).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 },
+      message: expect.stringContaining('缺少对应父记录') });
+    expect(disk(target, db => db.prepare('SELECT * FROM archive').all())).toEqual([]);
+  });
+
   it('跨文件批量追加已有父子表，保留准确字节、类型、旧记录及目标默认值', async () => {
     const target = fixture(), source = fixture(); source.id = '原生追加只读源'; source.sqlite.readOnly = true;
     disk(source, db => db.exec(`CREATE TABLE original_parent(id INTEGER PRIMARY KEY);
