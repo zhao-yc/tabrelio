@@ -1,0 +1,78 @@
+name: v0.29.24 补传已验收的 Windows 安装包
+on:
+  push:
+    branches: [codex/v02924-release-assets]
+permissions: {}
+jobs:
+  windows-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_COMMIT: 7af585af92950f7f3d208db7af2efdb9e3334f81
+      TEST_COMMIT: 096017c04efb8beed6034f22229b6dfa80b86e87
+      TEST_RUN: '46880589096'
+      ARTIFACT_ID: '15608100075'
+      ARTIFACT_SHA256: afa519b1fca912979ee4df0d18496bcd66548affd7fedb45b286183202d980f1
+      ARTIFACT_SIZE: '147973324'
+      RELEASE_ID: '466227821'
+      RELEASE_TAG: v0.29.24
+    steps:
+      - name: 校验 Windows 原生验收和发布目标
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = zhao-yc/tabrelio
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq .object.sha)" = "$SOURCE_COMMIT"
+          gh api "$repo/actions/runs/$TEST_RUN" |
+            jq -e --arg commit "$TEST_COMMIT" '.head_sha==$commit and .status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "$repo/actions/runs/$TEST_RUN/jobs" |
+            jq -e 'any(.jobs[]; .conclusion=="success" and any(.steps[]; .name=="从 NSIS 安装到隔离目录并启动测试" and .conclusion=="success"))' >/dev/null
+          gh api "$repo/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --argjson run "$TEST_RUN" --argjson size "$ARTIFACT_SIZE" --arg digest "sha256:$ARTIFACT_SHA256" \
+              '.workflow_run.id==$run and .size_in_bytes==$size and .digest==$digest and .name=="tabrelio-0.29.24-windows-x64" and .expired==false' >/dev/null
+          gh api "$repo/releases/$RELEASE_ID" |
+            jq -e --arg tag "$RELEASE_TAG" --arg source "$SOURCE_COMMIT" '.tag_name==$tag and .target_commitish==$source and .draft==false and .prerelease and .immutable==false' >/dev/null
+      - name: 核对归档并补传 Windows 附件
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --max-time 240 --header "Authorization: Bearer $GH_TOKEN" \
+            --output windows-actions.zip "https://api.github.com/$repo/actions/artifacts/$ARTIFACT_ID/zip"
+          test "$(stat -c %s windows-actions.zip)" = "$ARTIFACT_SIZE"
+          printf '%s  windows-actions.zip\n' "$ARTIFACT_SHA256" | sha256sum -c -
+          unzip -tq windows-actions.zip
+          exe=tabrelio-0.29.24-win-x64-unsigned.exe
+          map="$exe.blockmap"
+          test "$(unzip -Z1 windows-actions.zip | sort)" = "$(printf '%s\n' "$exe" "$map")"
+          unzip -p windows-actions.zip "$exe" > "$exe"
+          unzip -p windows-actions.zip "$map" > "$map"
+          file "$exe" | grep -F 'Nullsoft Installer'
+          mkdir record
+          for name in "$exe" "$map"; do
+            digest=$(sha256sum "$name" | cut -d' ' -f1)
+            size=$(stat -c %s "$name")
+            prefix=$(head -c 4096 "$name" | sha256sum | cut -d' ' -f1)
+            existing=$(gh api "$repo/releases/$RELEASE_ID" --jq ".assets[]|select(.name==\"$name\")|.state")
+            if [ -z "$existing" ]; then
+              gh release upload "$RELEASE_TAG" "$name" --repo "$GITHUB_REPOSITORY"
+            fi
+            gh api "$repo/releases/$RELEASE_ID" |
+              jq -e --arg name "$name" --arg digest "sha256:$digest" --argjson size "$size" \
+                'any(.assets[]; .name==$name and .state=="uploaded" and .digest==$digest and .size==$size)' >/dev/null
+            jq -n --arg name "$name" --arg sha256 "$digest" --arg prefix "$prefix" --argjson size "$size" \
+              '{name:$name,sha256:$sha256,prefixSha256:$prefix,size:$size}' > "record/$name.json"
+          done
+          jq -s --arg source "$SOURCE_COMMIT" --arg digest "$ARTIFACT_SHA256" --argjson run "$TEST_RUN" \
+            '{sourceCommit:$source,artifactSha256:$digest,windowsRun:$run,assets:.}' record/*.json > windows-promoted.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v02924-windows-promotion-record
+          path: windows-promoted.json
+          if-no-files-found: error
