@@ -536,6 +536,30 @@ describe('结构比较的保守 SQL 审查稿', () => {
     expect(partial.statements).toEqual([]);
     expect(partial.blocked[0]).toMatchObject({ name: 'extra', reasons: [expect.stringContaining('索引「i」'), expect.stringContaining('检查约束「ck_extra」')] });
   });
+  it('跨系列移除目标独有字段及二级索引，所选约束和复合索引仍须有完整依赖', () => {
+    const source = snapshot('`id` int NOT NULL, `label` varbinary(20), `bonus` int DEFAULT 7, `source_only` point, KEY `ix` (`label`)', 'source');
+    const target = snapshot('`id` int NOT NULL, `legacy` int, `label` varbinary(20), KEY `ix` (`legacy`, `label`), ' +
+      'KEY `obsolete` (`id`), CONSTRAINT `ck_legacy` CHECK (`legacy` >= 0)', 'target');
+    target.context = { ...target.context, dialect: 'mariadb' };
+    target.serverVersion = '11.4.13-MariaDB';
+    expect(compareSchemaSnapshots(source, target).rows.find(row => row.name === 'source_only')?.status).toBe('unknown');
+    const partial = preview(source, target, ['legacy', 'bonus']);
+    expect(partial.statements).toEqual([]);
+    expect(partial.blocked.find(row => row.name === 'legacy')?.reasons).toEqual([
+      expect.stringContaining('索引「ix」'), expect.stringContaining('检查约束「ck_legacy」'),
+    ]);
+    expect(preview(source, target, ['obsolete']).statements[0]).toMatchObject({ indexChange: 'drop', destructive: true });
+    const accepted = preview(source, target);
+    expect(accepted.blocked).toEqual([]);
+    expect(accepted.columnOrder).toEqual(['id', 'label', 'bonus']);
+    expect(accepted.statements.map(item => item.sql)).toEqual([
+      'ALTER TABLE `db`.`target` DROP COLUMN `legacy`;',
+      'ALTER TABLE `db`.`target` ADD COLUMN `bonus` INT NULL DEFAULT 7 AFTER `label`;',
+      'ALTER TABLE `db`.`target` DROP INDEX `ix`,\n  ADD KEY `ix` (`label`);',
+      'ALTER TABLE `db`.`target` DROP INDEX `obsolete`;',
+      'ALTER TABLE `db`.`target` DROP CONSTRAINT `ck_legacy`;',
+    ]);
+  });
   it('保留引用字段的生成列时禁止删除，未选最后一个剩余字段时也不生成 ALTER', () => {
     const source = snapshot('`id` int');
     const target = snapshot('`id` int, `extra` int, `derived` int GENERATED ALWAYS AS ((`extra` + 1)) STORED');

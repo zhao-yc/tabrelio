@@ -363,8 +363,9 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
         key.name?.toLowerCase() === statement.name.toLowerCase());
       if (statement.checkChange === 'drop') return !!verifiedChecks && ![...verifiedChecks.checks.values()].some(({ view }) =>
         view.name.toLowerCase() === statement.name.toLowerCase());
+      // 跨系列的未选来源项可能无法移植。已选删除由目标定义回读和同服务器差异核对，不受来源其它项影响。
       if (isSchemaColumnDrop(statement) || statement.indexChange === 'drop')
-        return !row && report.comparable;
+        return !row && (crossFamily || report.comparable);
       if (statement.targetColumnCollation) {
         const current = after.encodings.find(item => item.name === statement.name);
         const expected = source.encodings.find(item => item.name === statement.name);
@@ -388,6 +389,8 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
         // 扩容时所有已有索引保留。删列或移位时另外核对未选对象，字段仅允许因相邻列变化而顺移。
         const statement = selected.get(comparisonRowKey(row));
         if (statement) {
+          // 此处比较目标的旧定义与新定义。旧列在新定义缺席时，比较结果会标为“需新增”。
+          if (isSchemaColumnDrop(statement)) return row.status === 'added';
           // 未确认类型变更时保留目标原类型，包括跨系列比较会归一化的整数显示宽度。
           return !crossFamily || row.category !== 'columns' || !row.source || row.status === 'same' ||
             row.status === 'changed' && row.changedProperties.every(property => property === 'default' || property === 'comment' ||

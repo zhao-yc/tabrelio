@@ -63,6 +63,17 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
     const decimalMaximum = dialects[1] === 'mysql' ? '9223372036854775807' : '18446744073709551615';
     await target.query("INSERT INTO portable_capacity VALUES (1,'甲🚢  ',X'00FF',-32768,12345678901234567890.12000000,65535,'保留'," +
       decimalMaximum + ".0000,18446744073709551615,'draft','read,write'), (2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
+    const dropHead = 'CREATE TABLE portable_drop (id INT PRIMARY KEY AUTO_INCREMENT, ';
+    await source.query(dropHead + 'payload VARBINARY(8), bonus INT NOT NULL DEFAULT 7, source_only POINT, ' +
+      'KEY ix_changed (payload, id), KEY ix_keep (payload)) ENGINE=InnoDB');
+    await target.query(dropHead + 'legacy INT NOT NULL, payload VARBINARY(8), UNIQUE KEY uq_legacy (legacy), ' +
+      'KEY ix_changed (legacy, payload), KEY ix_keep (payload), KEY ix_obsolete (payload(1)), ' +
+      'CONSTRAINT ck_legacy CHECK (legacy >= 0)) ENGINE=InnoDB AUTO_INCREMENT=100');
+    await target.query("SET SESSION sql_mode = CONCAT_WS(',', @@SESSION.sql_mode, 'NO_AUTO_VALUE_ON_ZERO')");
+    await target.query("INSERT INTO portable_drop VALUES (0,10,X'00FF'),(5,11,NULL)");
+    const referencing = '`' + user + '`.`portable_drop_ref`';
+    await target.query('CREATE TABLE ' + referencing + ' (id INT PRIMARY KEY, legacy INT NOT NULL, ' +
+      'CONSTRAINT fk_portable_legacy FOREIGN KEY (legacy) REFERENCES `' + dest + '`.`portable_drop` (legacy)) ENGINE=InnoDB');
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
       id: '', dialect: dialects[index], name: '结构比较 ' + dialects[index], group: '', color: '#123456',
       host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
@@ -215,6 +226,59 @@ test('跨系列同步字段、索引和可空性，核对原数据及约束', as
       "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_capacity' ORDER BY INDEX_NAME"))[0])
       .toEqual([{ name: 'ix_label', prefix: 3, comment: '前缀\\备注' }, { name: 'ix_wider', prefix: null, comment: '' },
         { name: 'PRIMARY', prefix: null, comment: '' }]);
+
+    for (const side of [text.source, text.target]) await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('portable_drop');
+    await compare.click();
+    await choice('indexes', 'ix_obsolete').check();
+    expect(await preview('portable_drop')).toContain('DROP INDEX `ix_obsolete`');
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(1), { exact: true })).toBeVisible();
+
+    await compare.click();
+    await choice('columns', 'legacy').check();
+    await comparison.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(comparison.getByText(/字段仍被索引「ix_changed」/).first()).toBeVisible();
+    await expect(comparison.getByText(/字段仍用于检查约束「ck_legacy」/).first()).toBeVisible();
+    await expect(apply).toHaveCount(0);
+    const dropDefinition = (await target.query('SHOW CREATE TABLE portable_drop'))[0];
+    const dropRows = (await target.query('SELECT * FROM portable_drop ORDER BY id'))[0];
+    const prepareDrop = async () => {
+      await compare.click();
+      for (const name of ['legacy', 'bonus']) await choice('columns', name).check();
+      for (const name of ['uq_legacy', 'ix_changed']) await choice('indexes', name).check();
+      await choice('checks', 'ck_legacy').check();
+      const sql = await preview('portable_drop');
+      await expect(comparison.getByText(text.syncDropColumnRisk, { exact: true })).toBeVisible();
+      expect(sql.match(/ALTER TABLE/g)).toHaveLength(1);
+      expect(sql).toContain('DROP COLUMN `legacy`');
+      expect(sql).toContain('DROP INDEX `ix_changed`,\n  ADD KEY `ix_changed` (`payload`, `id`)');
+    };
+    await prepareDrop();
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('字段仍被入向外键「fk_portable_legacy」引用');
+    expect((await target.query('SHOW CREATE TABLE portable_drop'))[0]).toEqual(dropDefinition);
+    await target.query('ALTER TABLE ' + referencing + ' DROP FOREIGN KEY fk_portable_legacy');
+    await prepareDrop();
+    await target.query('CREATE TRIGGER portable_drop_guard BEFORE INSERT ON portable_drop FOR EACH ROW SET NEW.legacy = 8');
+    await apply.click();
+    await expect(comparison.getByRole('alert')).toContainText('目标表含触发器');
+    expect((await target.query('SHOW CREATE TABLE portable_drop'))[0]).toEqual(dropDefinition);
+    expect((await target.query('SELECT * FROM portable_drop ORDER BY id'))[0]).toEqual(dropRows);
+    await target.query('DROP TRIGGER portable_drop_guard');
+    await prepareDrop();
+    await apply.click();
+    await expect(comparison.getByText(text.syncSuccess(5), { exact: true })).toBeVisible();
+    expect((await target.query('SELECT id, HEX(payload) AS payload, bonus FROM portable_drop ORDER BY id'))[0])
+      .toEqual([{ id: 0, payload: '00FF', bonus: 7 }, { id: 5, payload: null, bonus: 7 }]);
+    expect((await target.query("SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() " +
+      "AND TABLE_NAME='portable_drop' ORDER BY ORDINAL_POSITION"))[0]).toEqual([{ name: 'id' }, { name: 'payload' }, { name: 'bonus' }]);
+    expect((await target.query("SELECT INDEX_NAME AS name,COLUMN_NAME AS columnName FROM information_schema.STATISTICS " +
+      "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_drop' ORDER BY INDEX_NAME,SEQ_IN_INDEX"))[0]).toEqual([
+      { name: 'ix_changed', columnName: 'payload' }, { name: 'ix_changed', columnName: 'id' },
+      { name: 'ix_keep', columnName: 'payload' }, { name: 'PRIMARY', columnName: 'id' },
+    ]);
+    await target.query("INSERT INTO portable_drop (payload) VALUES (X'9A')");
+    expect((await target.query("SELECT id FROM portable_drop WHERE payload=X'9A'"))[0]).toEqual([{ id: 100 }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

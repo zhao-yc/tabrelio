@@ -155,6 +155,8 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       row.changedProperties.length > 0 && row.changedProperties.every(property => ['default', 'comment', 'nullable', 'type'].includes(property));
     const crossFamilyIndex = crossFamily && row.category === 'indexes' &&
       (row.name === 'PRIMARY' || row.status === 'added' || row.status === 'changed');
+    // 移除目标独有对象只引用目标名称，复用现有删列及删索引的依赖核对，无须移植源定义。
+    const removesTargetObject = row.status === 'removed' && (row.category === 'columns' || row.category === 'indexes');
     let clause: string | undefined, destructive = false, movesColumn = false;
     let capacityChange: ReturnType<typeof schemaColumnCapacityChange>;
     let nullability: SchemaComparePreview['statements'][number]['nullability'];
@@ -165,7 +167,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
     let explicitCollation: string | undefined;
     let convertsCharset = false;
     if (selectedCollation && !columnEncoding) reasons.push('替代排序规则必须用于已选字段的编码差异');
-    if (crossFamily && !(columnMetadata || columnEncoding || crossFamilyIndex || row.category === 'foreignKeys' || row.category === 'checks' ||
+    if (crossFamily && !(columnMetadata || columnEncoding || crossFamilyIndex || removesTargetObject || row.category === 'foreignKeys' || row.category === 'checks' ||
         row.category === 'columns' && (row.status === 'added' || generated && row.status === 'changed') ||
         row.category === 'tableOptions' && tableOptions.includes(row.name)))
       reasons.push('跨系列支持同步普通字段、生成列、主键、兼容的二级索引、出向外键、表级 CHECK、表备注、表默认编码及 InnoDB 行格式');
@@ -202,6 +204,7 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       }
     } else if (row.category === 'columns') {
       if (row.status === 'removed' && current) {
+        if (report.rows.some(item => item.category === 'unclassified' && item.target)) reasons.push('目标含未分类约束，无法完整核对删列依赖');
         clause = `DROP COLUMN ${identifier(row.name)}`;
         destructive = true;
       }

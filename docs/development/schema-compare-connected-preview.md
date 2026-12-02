@@ -24,7 +24,7 @@
 
 跨系列收紧为 `NOT NULL` 时，应用在目标表写锁内核对存量记录并执行。目标连接账号需要 `LOCK TABLES` 和表的读写权限。发现 `NULL` 会指出对应字段并在发送 ALTER 前停止整批同步。已有主键列须保持非空，使用 `SET NULL` 动作的出向外键字段须保持可空。[MySQL 外键引用动作](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html#foreign-key-referential-actions) · [MariaDB 外键约束](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/optimization-and-indexes/foreign-keys#constraints)
 
-确认后复核目标定义及所选索引的依赖，合并为一条 `ALTER TABLE`。服务器因键值重复拒绝添加唯一索引时，同批其它所选变更也会被拒绝。执行成功后重新读取所选定义、字段顺序和未选目标定义。单独删除目标索引仍需另行处理。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+确认后复核目标定义及所选索引的依赖，合并为一条 `ALTER TABLE`。服务器因键值重复拒绝添加唯一索引时，同批其它所选变更也会被拒绝。执行成功后重新读取所选定义、字段顺序和未选目标定义。可独立移除目标多出的普通或唯一 BTREE 二级索引，也可随[目标多余字段](#删除目标多余字段)一起移除或重建相关索引。[MySQL ALTER TABLE](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
 勾选 `PRIMARY` 可在已有表上新增、更换或移除主键。复合键按来源字段顺序和排序方向生成。目标最终主键字段须为完整普通的 `NOT NULL` 字段，可同批选择所需的字段变化。更换主键和放宽原键字段的可空性可合入同一条 ALTER。执行前检查目标的自增和外键支持索引，添加主键且收紧字段时在目标表写锁内核对 `NULL`。移除主键后从目标索引目录核对结果。[MySQL InnoDB 主键操作](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
 
@@ -337,13 +337,15 @@ MySQL 8.4.11 和 MariaDB 11.4.13 的 macOS 源码桌面实测覆盖存量违规�
 
 ## 删除目标多余字段
 
-在「结构比较」勾选目标多出的字段，查看 `DROP COLUMN` 和同步后的字段顺序，输入准确的「库名.表名」确认。同步将永久删除选定字段的存量值，支持同一条 ALTER 补建新字段，并按明确选择移除或重建受支持的关联索引及约束。
+在「结构比较」勾选目标多出的字段，查看 `DROP COLUMN` 和同步后的字段顺序，输入准确的「库名.表名」确认。同步将永久删除选定字段的存量值，支持同一条 ALTER 补建新字段，并按明确选择移除或重建受支持的关联索引及约束。该操作也适用于受支持的 MySQL 与 MariaDB 双向结构同步。
 
 预览按最终结构检查索引、生成列、默认表达式和 CHECK。仍依赖该字段的对象会阻止整批生成 SQL。执行连接通过 `LOCK TABLES ... WRITE` 锁定目标表，复核目标定义、跨库入向及出向外键和触发器目录。账号需要锁表及完整读取依赖目录的权限。目标表有触发器时停止提交。视图和存储程序等表外引用需在确认前核对。
 
 单次提交使用 `ALGORITHM=COPY, LOCK=SHARED`、严格 SQL 模式、零值自增保护、外键和唯一性检查。执行后回读删除结果、目标字段顺序和未选对象定义。
 
 macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了未选索引和 CHECK 依赖的预览拦截、跨库入向外键拦截、预览后新增触发器拦截，以及清理依赖后合并删除字段和补建新字段。回读确认原自增零值、二进制值和未选索引均保留。用例见 `mysql-transfer-structure-sync-native.spec.ts`。Windows、安装包及其它版本尚待验收。
+
+跨系列验收覆盖 MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 8.4.11 与 MariaDB 11.4.13 的双向同步。每个方向验证了独立删索引、保留依赖时拒绝删列、清除依赖后同批删列及重建索引，以及空值、字节、自增零值和下一自增值的实际回读。用例见 `schema-compare-cross-family-native.spec.ts`。
 
 ## 同步同名外键
 

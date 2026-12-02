@@ -19,15 +19,17 @@ export function schemaColumnDropBlocks(source: TableColumnDefinitionDocument, ta
   if (!drops.length) return [];
   const edits = new Map(statements.filter(statement => statement.checkChange).map(statement => [statement.name, statement.checkChange]));
   const finalChecks = [
-    ...checks.target.checks.filter(check => edits.get(check.name ?? '') !== 'drop' && edits.get(check.name ?? '') !== 'replace'),
-    ...checks.source.checks.filter(check => edits.get(check.name ?? '') === 'add' || edits.get(check.name ?? '') === 'replace'),
+    ...checks.target.checks.filter(check => edits.get(check.name ?? '') !== 'drop' && edits.get(check.name ?? '') !== 'replace')
+      .map(check => ({ check, context: target.context })),
+    ...checks.source.checks.filter(check => edits.get(check.name ?? '') === 'add' || edits.get(check.name ?? '') === 'replace')
+      .map(check => ({ check, context: source.context })),
   ];
   const references = new Map(drops.map(({ name }) => [name.toLowerCase(), new Set<string>()]));
   const note = (name: string, reason: string) => {
     references.get(name.toLowerCase())?.add(reason);
   };
-  const noteExpression = (sql: string, reason: string) => {
-    for (const token of tableDefinitionTokens(sql, target.context)) {
+  const noteExpression = (sql: string, context: TableColumnDefinitionDocument['context'], reason: string) => {
+    for (const token of tableDefinitionTokens(sql, context)) {
       if (token.kind === 'identifier' || token.kind === 'word') note(token.value, reason);
     }
   };
@@ -35,26 +37,32 @@ export function schemaColumnDropBlocks(source: TableColumnDefinitionDocument, ta
     const reason = '字段仍被索引「' + index.name + '」引用，请一并选择受支持的索引重建或删除';
     for (const part of index.parts) {
       if (part.columnName) note(part.columnName, reason);
-      if (part.expressionSql) noteExpression(part.expressionSql, reason);
+      // 未选索引来自目标。所选可重建索引须使用普通列，表达式部分由目标方言解析。
+      if (part.expressionSql) noteExpression(part.expressionSql, target.context, reason);
     }
   }
   const selected = new Set(statements.filter(statement => statement.category === 'columns').map(statement => statement.name));
+  const unknownDependencies = new Set<string>();
+  if (finalIndexes.some(index => index.opaqueReasons.length && !index.parts.length)) unknownDependencies.add('目标存在无法解析键部分的索引');
   for (const name of columnOrder) {
-    const column = (selected.has(name) && !targetDefinitions.has(name) ? source : target).columnsByName.get(name);
+    const document = selected.has(name) && !targetDefinitions.has(name) ? source : target;
+    const column = document.columnsByName.get(name);
     if (!column) continue;
     const reason = '字段仍被「' + column.name + '」的生成或默认表达式引用';
     const generation = column.attributes.find(attribute => attribute.kind === 'generated');
-    if (generation) noteExpression(generation.raw, reason);
-    if (column.default.kind === 'expression') noteExpression(column.default.sql, reason);
+    if (generation) noteExpression(generation.raw, document.context, reason);
+    if (column.default.kind === 'expression') noteExpression(column.default.sql, document.context, reason);
+    if (column.default.kind === 'opaque' || column.attributes.some(attribute => attribute.kind === 'opaque'))
+      unknownDependencies.add('无法完整核对字段「' + name + '」对被删除字段的依赖');
   }
-  for (const check of finalChecks) {
+  for (const { check, context } of finalChecks) {
     const reason = '字段仍用于检查约束「' + (check.name ?? check.columnName ?? '未命名') + '」';
     // 列级约束即使表达式没有引用所属列，也不能随 DROP COLUMN 隐式移除。
     if (check.columnName) note(check.columnName, reason);
-    noteExpression(check.expression, reason);
+    noteExpression(check.expression, context, reason);
   }
   return drops.flatMap(({ name }) => {
-    const reasons = new Set(references.get(name.toLowerCase()));
+    const reasons = new Set([...(references.get(name.toLowerCase()) ?? []), ...unknownDependencies]);
     if (!columnOrder.length) reasons.add('目标表须保留至少一个字段');
     if (checks.target.coverage !== 'complete') reasons.add('目标 CHECK 定义无法完整核对');
     return reasons.size ? [{ category: 'columns' as const, name, reasons: [...reasons] }] : [];
