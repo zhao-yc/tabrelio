@@ -124,9 +124,18 @@ export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectio
 export type SqliteTableCopyDraft = z.infer<typeof sqliteTableCopyDraftSchema>;
 export type SqliteTableCopyBatchDraft = z.infer<typeof sqliteTableCopyBatchDraftSchema>;
 export type SqliteTableExistingTransferDraft = z.infer<typeof sqliteTableExistingTransferDraftSchema>;
+export interface SqliteTableTransferConfiguration {
+  targetConnectionId: string;
+  copy: SqliteTableCopyBatchDraft | SqliteTableExistingTransferDraft;
+}
+const transferDraft = z.union([sqliteTableCopyBatchDraftSchema, sqliteTableExistingTransferDraftSchema]);
+/** 方案只保存批量配置，不能带预览能力、确认文字或任务 ID。 */
+export const sqliteTableTransferConfigurationSchema: z.ZodType<SqliteTableTransferConfiguration> = budget.pipe(z.object({
+  targetConnectionId: id, copy: transferDraft,
+}).strict().refine(value => value.copy.sourceConnectionId !== value.targetConnectionId, '同一连接请选择本文件复制'));
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
-  z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, sqliteTableCopyBatchDraftSchema, sqliteTableExistingTransferDraftSchema]) }).strict()
+  z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, ...transferDraft.options]) }).strict()
     .refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
 ]));
 export const sqliteTableCreateApplySchema = z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict();

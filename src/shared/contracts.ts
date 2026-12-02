@@ -262,6 +262,9 @@ export interface CommandMap {
   'postgresBatchDataTransferProfiles.list': { input: Record<string, never>; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
   'postgresBatchDataTransferProfiles.read': { input: { selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: import('./postgresTableTransfer').PostgresTableTransferBatchConfiguration };
   'postgresBatchDataTransferProfiles.mutate': { input: import('./postgresDataTransferProfiles').PostgresBatchDataTransferProfileMutation; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
+  'sqliteDataTransferProfiles.list': { input: Record<string, never>; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
+  'sqliteDataTransferProfiles.read': { input: { selected: import('./dataTransferProfiles').DataTransferProfileSummary }; output: import('./sqliteTableCreate').SqliteTableTransferConfiguration };
+  'sqliteDataTransferProfiles.mutate': { input: import('./sqliteDataTransferProfiles').SqliteDataTransferProfileMutation; output: import('./dataTransferProfiles').DataTransferProfileSummary[] };
   'workbench.save': { input: WorkbenchSnapshot; output: WorkbenchSnapshot };
   'workbench.resolve': { input: WorkbenchTarget; output: WorkbenchTarget };
   'workbench.protocolReady': { input: Record<string, never>; output: import('./externalObjectUris').ExternalObjectUriState };

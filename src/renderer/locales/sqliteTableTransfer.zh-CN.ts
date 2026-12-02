@@ -1,4 +1,5 @@
 import { sqliteTableCopyBatchLimit, sqliteTableCopyBatchTitle } from '../../shared/sqliteTableCreate';
+import { fullQueryExportProfilesZh as common } from './fullQueryExportProfiles.zh-CN';
 
 export const sqliteTableTransferZh = {
   title: sqliteTableCopyBatchTitle,
@@ -18,4 +19,14 @@ export const sqliteTableTransferZh = {
   close: '关闭', stop: '停止传输任务', stopping: '正在等待取消结果',
   changed: 'SQLite 连接或预览已变化，请重新预览。',
   unknown: '提交结果尚待确认，请在目标库核对。',
+};
+
+export const sqliteDataTransferProfilesZh = {
+  ...common,
+  title: 'SQLite 批量传输方案',
+  hint: '在本机保存两端连接、表配对、字段映射和筛选条件值。载入后请重新预览。',
+  applied: '已载入 SQLite 传输方案，请重新预览',
+  sourceMissing: (table: string) => '来源文件缺少方案中的表 ' + table,
+  targetMissing: (table: string) => '目标文件缺少方案中的表 ' + table,
+  checking: '正在核对方案的来源与目标表',
 };

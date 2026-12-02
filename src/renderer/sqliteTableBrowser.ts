@@ -12,6 +12,16 @@ interface BusyLease { owns(): boolean; release(): boolean; }
 export interface SqliteTableView { busy: boolean; stopping: boolean; error: string; page?: SqliteTablePage; columns: SqliteTableColumn[]; }
 interface Ports { scope(): SqliteTableScope; acquire(): BusyLease; read(input: SqliteTablePageInput, receiveFailure?: ReceiveTableReadFailure): Promise<SqliteTablePage>; received?(page: SqliteTablePage): void; receiveFailure?: ReceiveTableReadFailure; release?(snapshotId: string): Promise<unknown>; cancel(taskId: string): Promise<unknown>; id(): string; changed(view: SqliteTableView): void; subscribe(changed: () => void): () => void; }
 interface Operation { generation: number; scope: SqliteTableScope; input: SqliteTablePageInput; done: Promise<void>; finish(): void; cancelled: boolean; sent: boolean; terminal: boolean; acquiring: boolean; lease?: BusyLease; cancel?: Promise<void>; }
+/** 从已校验的持久方案恢复条件草稿，保留原始类型、原文及启停标记。 */
+export function sqliteFilterDrafts(filters: readonly SqliteTableFilter[], id: () => string): SqliteFilterDraft[] {
+  return filters.map(filter => ({ id: id(), column: filter.column, operator: filter.operator,
+    kind: filter.value?.kind ?? filter.values?.[0].kind ?? 'text', value: filter.value?.value ?? filter.values?.[0].value ?? '',
+    ...(filter.enabled === undefined ? {} : { enabled: filter.enabled }),
+    ...(filter.secondValue ? { secondValue: filter.secondValue.value } : {}),
+    ...(filter.values ? { values: filter.values.map(value => value.value) } : {}),
+    ...(filter.selectedValues ? { selectedValues: filter.selectedValues.map(value => ({ ...value })) } : {}),
+  }));
+}
 /** 条件编辑只生成严格合同，NULL 不带值；不猜测列亲和性，也不执行 SQL。 */
 export function sqliteTableDraft(scope: Pick<SqliteTableScope, 'connectionId' | 'database' | 'table'>, limit: number, mode: 'and' | 'or', filters: readonly SqliteFilterDraft[], sort: readonly SqliteSortDraft[], schema = sqliteTablePageSchema): SqliteTableQuery {
   const input = schema.parse({ ...scope, taskId: 'sqlite-form-validation', offset: 0, limit, mode,

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
-import { sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
+import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
@@ -120,6 +120,22 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加和�
     } finally { changed.close(); }
     await dialog.getByLabel(text.scope, { exact: true }).selectOption('merge');
     const beforeMerge = readAppend();
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('日终合并');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    await expect(dialog.getByLabel(text.source, { exact: true })).toHaveValue('');
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('日终合并');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(dialog.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel(text.source, { exact: true })).toHaveValue('transfer-source');
+    await expect(dialog.getByLabel(text.target, { exact: true })).toHaveValue('transfer-target');
+    await expect(dialog.getByLabel(text.scope, { exact: true })).toHaveValue('merge');
+    await expect(apply).toBeDisabled();
+    expect(readAppend()).toEqual(beforeMerge);
     await dialog.getByRole('button', { name: text.preview, exact: true }).click();
     await expect(dialog.locator('pre')).toContainText('UPDATE OR ABORT main."child_ready" AS d');
     await expect(dialog.getByText('child → child_ready · 匹配 1 行，更新 1 行，插入 0 行', { exact: true })).toBeVisible();
@@ -130,6 +146,14 @@ test('从数据库工具筛选来源记录并跨文件批量复制、追加和�
     await expect(dialog.getByText('已合并 2 张 SQLite 表，更新 1 行，插入 1 行', { exact: true })).toBeVisible();
     expect(readAppend()).toEqual({ rows: [{ id: '1', parent: 1, payload: 'AB', tag: 'old' },
       { id: '9223372036854775807', parent: 7, payload: '00FF', tag: 'keep' }], parents: [{ id: 1 }, { id: 7 }], violations: [] });
+    const afterMerge = readAppend(), missing = new DatabaseSync(targetPath);
+    try { missing.exec('ALTER TABLE child_ready RENAME TO child_renamed'); } finally { missing.close(); }
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(dialog.getByText(profileText.targetMissing('child_ready'), { exact: false })).toBeVisible();
+    await expect(apply).toBeDisabled();
+    const restore = new DatabaseSync(targetPath);
+    try { restore.exec('ALTER TABLE child_renamed RENAME TO child_ready'); } finally { restore.close(); }
+    expect(readAppend()).toEqual(afterMerge);
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

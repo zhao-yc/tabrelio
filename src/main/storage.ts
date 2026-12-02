@@ -61,6 +61,8 @@ import { postgresBatchDataTransferProfileMutationSchema, postgresDataTransferPro
   readPostgresBatchDataTransferProfiles, readPostgresDataTransferProfiles } from '../shared/postgresDataTransferProfiles';
 import { dataTransferProfileReadSchema, type DataTransferProfileMutation, type DataTransferProfileSummary,
   type StoredDataTransferProfile } from '../shared/dataTransferProfiles';
+import { readSqliteDataTransferProfiles, sqliteDataTransferProfileMutationSchema } from '../shared/sqliteDataTransferProfiles';
+import type { SqliteTableTransferConfiguration } from '../shared/sqliteTableCreate';
 import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
 import { tablePresetDocumentSchema, tablePresetListSchema, tablePresetSaveSchema, tablePresetSelectSchema, validateTablePresetBudget, type TablePresetTarget, type TablePresetSource, type TablePresetStoredSnapshot as TablePresetSnapshot, type TablePresetSelect } from '../shared/tablePresets';
 import { mysqlPresetLayoutsSchema, postgresPresetLayoutsSchema, postgresTablePresetDocumentSchema, postgresTablePresetListSchema, postgresTablePresetSaveSchema, postgresTablePresetSelectSchema, type TablePresetSave } from '../shared/tablePresets';
@@ -95,7 +97,12 @@ const historyDurationKey = `CASE WHEN length(CAST(data AS BLOB)) <= ${savedQuery
     THEN ${historyDurationValue} ELSE 0.0 END ELSE 0.0 END`;
 
 type QueryDesignLocation = { table: 'manual_join_designs' | 'single_table_query_designs' | 'single_relation_query_designs'; args: string[] };
-type DataTransferProfileStore = 'mysql' | 'postgres' | 'postgres_batch';
+// SQLite 保留 sqlite_ 前缀。已有方案仍读写原表，新 SQLite 方案使用独立表。
+const dataTransferProfileTables = {
+  mysql: 'mysql_data_transfer_profiles', postgres: 'postgres_data_transfer_profiles',
+  postgres_batch: 'postgres_batch_data_transfer_profiles', sqlite: 'data_transfer_profiles_sqlite',
+} as const;
+type DataTransferProfileStore = keyof typeof dataTransferProfileTables;
 
 /** 小型配置库在内存中运行 SQLite，写入时原子替换文件；无需打包本机 ABI 模块。 */
 export class LocalStore {
@@ -1642,7 +1649,7 @@ export class LocalStore {
     return current.map(({ name, revision }) => ({ name, revision }));
   }
   private savedDataTransferProfiles<Configuration>(family: DataTransferProfileStore, read: (data: string) => StoredDataTransferProfile<Configuration>[]) {
-    const table = family + '_data_transfer_profiles';
+    const table = dataTransferProfileTables[family];
     if (!this.db.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [table]).length) return [];
     const data = this.db.exec(`SELECT data FROM ${table} WHERE id=1`)[0]?.values[0]?.[0];
     return data === undefined ? [] : read(String(data));
@@ -1655,6 +1662,9 @@ export class LocalStore {
   }
   listPostgresBatchDataTransferProfiles(): DataTransferProfileSummary[] {
     return this.savedDataTransferProfiles('postgres_batch', readPostgresBatchDataTransferProfiles).map(({ name, revision }) => ({ name, revision }));
+  }
+  listSqliteDataTransferProfiles(): DataTransferProfileSummary[] {
+    return this.savedDataTransferProfiles('sqlite', readSqliteDataTransferProfiles).map(({ name, revision }) => ({ name, revision }));
   }
   /** 只对公开的连接路由绑定。改名或轮换密码仍可使用，改到另一个数据库服务需重新保存。 */
   private mysqlDataTransferBindings(configuration: MysqlDataTransferConfiguration): [string, string] {
@@ -1680,6 +1690,20 @@ export class LocalStore {
     };
     return [bind(configuration.source.connectionId), bind(configuration.target.connectionId)];
   }
+  /** 只保存连接 ID 和路由摘要。改名可保留方案，重新指向另一文件或改为只读时需核对两端。 */
+  private sqliteDataTransferBindings(configuration: SqliteTableTransferConfiguration): [string, string] {
+    const connections = this.connections();
+    const find = (id: string) => {
+      const profile = connections.find(connection => connection.id === id);
+      if (profile?.dialect !== 'sqlite' || !profile.sqlite.filePath || profile.pendingFiles?.length)
+        throw Error('传输方案的 SQLite 文件连接不可用，请重新选择连接');
+      return profile;
+    };
+    const source = find(configuration.copy.sourceConnectionId), target = find(configuration.targetConnectionId);
+    if (target.sqlite.readOnly) throw Error('传输方案的 SQLite 目标为只读连接');
+    if (source.sqlite.filePath === target.sqlite.filePath) throw Error('SQLite 传输方案须使用两个不同文件');
+    return [queryConnectionDigest(source), queryConnectionDigest(target)];
+  }
   private readBoundDataTransferProfile<Configuration>(raw: unknown, family: DataTransferProfileStore,
     read: (data: string) => StoredDataTransferProfile<Configuration>[], bind: (configuration: Configuration) => [string, string]): Configuration {
     const { selected } = dataTransferProfileReadSchema.parse(raw);
@@ -1698,6 +1722,9 @@ export class LocalStore {
   readPostgresBatchDataTransferProfile(raw: unknown): PostgresTableTransferBatchConfiguration {
     return this.readBoundDataTransferProfile(raw, 'postgres_batch', readPostgresBatchDataTransferProfiles, value => this.postgresDataTransferBindings(value));
   }
+  readSqliteDataTransferProfile(raw: unknown): SqliteTableTransferConfiguration {
+    return this.readBoundDataTransferProfile(raw, 'sqlite', readSqliteDataTransferProfiles, value => this.sqliteDataTransferBindings(value));
+  }
   /** 与配置库一起原子写盘，过期修订不能覆盖另一个窗口刚保存的方案。 */
   private mutateDataTransferProfiles<Configuration>(input: DataTransferProfileMutation<Configuration>, family: DataTransferProfileStore,
     read: (data: string) => StoredDataTransferProfile<Configuration>[], bind: (configuration: Configuration) => [string, string]): DataTransferProfileSummary[] {
@@ -1713,7 +1740,7 @@ export class LocalStore {
     }
     const data = JSON.stringify({ version: 1, profiles });
     read(data);
-    const table = family + '_data_transfer_profiles';
+    const table = dataTransferProfileTables[family];
     this.mutate(() => {
       this.db.run(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, data TEXT NOT NULL)`);
       this.db.run(`INSERT INTO ${table} VALUES (1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, [data]);
@@ -1731,6 +1758,10 @@ export class LocalStore {
   mutatePostgresBatchDataTransferProfiles(raw: unknown): DataTransferProfileSummary[] {
     return this.mutateDataTransferProfiles(postgresBatchDataTransferProfileMutationSchema.parse(raw), 'postgres_batch', readPostgresBatchDataTransferProfiles,
       value => this.postgresDataTransferBindings(value));
+  }
+  mutateSqliteDataTransferProfiles(raw: unknown): DataTransferProfileSummary[] {
+    return this.mutateDataTransferProfiles(sqliteDataTransferProfileMutationSchema.parse(raw), 'sqlite', readSqliteDataTransferProfiles,
+      value => this.sqliteDataTransferBindings(value));
   }
   /** 外部应用授权属于本机配置库，工作区设置、连接导出与标签持久化均不携带它。 */
   externalSqlEditorPath(): string | null {

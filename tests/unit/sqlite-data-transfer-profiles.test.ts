@@ -1,0 +1,82 @@
+import { createRequire } from 'node:module';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { LocalStore } from '../../src/main/storage';
+import type { SqliteConnectionProfile } from '../../src/shared/contracts';
+import type { SqliteTableTransferConfiguration } from '../../src/shared/sqliteTableCreate';
+import { validateCommand } from '../../src/shared/validation';
+
+const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
+const protector = { available: () => false, encrypt() { throw Error('SQLite 传输方案无需读写凭据'); }, decrypt() { throw Error('SQLite 传输方案无需读写凭据'); } };
+let directory: string, configFile: string, store: LocalStore;
+let source: SqliteConnectionProfile, target: SqliteConnectionProfile;
+const configuration: SqliteTableTransferConfiguration = { targetConnectionId: 'target', copy: { sourceConnectionId: 'source', mode: 'merge', tables: [
+  { source: '明细', name: '归档', columns: [{ source: '记录号', name: 'id' }, { source: '状态', name: 'state' }], sourceFilter: { mode: 'or', filters: [
+    { column: '记录号', operator: 'eq', value: { kind: 'integer', value: '9223372036854775807' } },
+    { column: '状态', operator: 'oneOf', selectedValues: [{ kind: 'text', value: "原文'\0" }, { kind: 'null' }] },
+    { column: '状态', operator: 'in', values: [{ kind: 'text', value: '' }], enabled: false },
+  ] } },
+  { source: '来源父表', name: '父表存档' },
+] } };
+const add = { kind: 'add' as const, profile: { name: '日终归档', configuration } };
+
+beforeEach(async () => {
+  directory = mkdtempSync(join(tmpdir(), 'tabrelio-sqlite-transfer-profiles-'));
+  configFile = join(directory, 'local.sqlite');
+  store = await LocalStore.open(configFile, wasm, protector);
+  source = { id: 'source', name: '来源', group: '', color: '', dialect: 'sqlite',
+    sqlite: { filePath: join(directory, 'source.sqlite'), readOnly: true, busyTimeoutMs: 100 } };
+  target = { ...source, id: 'target', name: '目标', sqlite: { ...source.sqlite, filePath: join(directory, 'target.sqlite'), readOnly: false } };
+  store.saveConnection(source);
+  store.saveConnection(target);
+});
+afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+
+it('重开本机配置库后保留顺序、映射和原类型条件，连接改名可继续使用', async () => {
+  const before = readFileSync(configFile);
+  expect(store.listSqliteDataTransferProfiles()).toEqual([]);
+  expect(readFileSync(configFile)).toEqual(before);
+  const [selected] = store.mutateSqliteDataTransferProfiles(validateCommand('sqliteDataTransferProfiles.mutate', add));
+  expect(Object.keys(selected).sort()).toEqual(['name', 'revision']);
+  store.saveConnection({ ...source, name: '新来源名' });
+  store.close();
+  store = await LocalStore.open(configFile, wasm, protector);
+  expect(store.listSqliteDataTransferProfiles()).toEqual([selected]);
+  expect(store.readSqliteDataTransferProfile(validateCommand('sqliteDataTransferProfiles.read', { selected }))).toEqual(configuration);
+  expect(store.listPostgresBatchDataTransferProfiles()).toEqual([]);
+});
+
+it('更换文件或目标改为只读后拒绝载入，更新方案后过期修订无法更改或删除', () => {
+  const [selected] = store.mutateSqliteDataTransferProfiles(add);
+  store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(directory, 'another.sqlite') } });
+  expect(() => store.readSqliteDataTransferProfile({ selected })).toThrow('连接配置已变化');
+  store.saveConnection({ ...target, sqlite: { ...target.sqlite, readOnly: true } });
+  expect(() => store.readSqliteDataTransferProfile({ selected })).toThrow('只读连接');
+  expect(() => store.mutateSqliteDataTransferProfiles(add)).toThrow('同名');
+  store.saveConnection({ ...target, sqlite: { ...target.sqlite, filePath: join(directory, 'another.sqlite') } });
+  const replacement: SqliteTableTransferConfiguration = { ...configuration, copy: { ...configuration.copy, mode: 'structure',
+    tables: [{ source: '明细', name: '新副本' }, { source: '来源父表', name: '新父表' }] } };
+  const update = { kind: 'update', selected, profile: { name: '补建结构', configuration: replacement } };
+  const [fresh] = store.mutateSqliteDataTransferProfiles(update);
+  expect(store.readSqliteDataTransferProfile({ selected: fresh })).toEqual(replacement);
+  expect(() => store.mutateSqliteDataTransferProfiles(update)).toThrow('方案已变化');
+  expect(() => store.mutateSqliteDataTransferProfiles({ kind: 'delete', selected })).toThrow('方案已变化');
+  expect(store.mutateSqliteDataTransferProfiles({ kind: 'delete', selected: fresh })).toEqual([]);
+});
+
+it('IPC 和存储拒绝文件路径、任务确认、目标同端或仅结构的无效筛选', () => {
+  const before = readFileSync(configFile);
+  for (const invalid of [
+    { ...configuration, sqlite: { filePath: source.sqlite.filePath } },
+    { ...configuration, taskId: '运行编号', previewId: '旧能力', confirmation: 'main' },
+    { ...configuration, targetConnectionId: source.id },
+    { ...configuration, copy: { ...configuration.copy, mode: 'structure' } },
+  ]) {
+    const input = { ...add, profile: { ...add.profile, configuration: invalid } };
+    expect(() => validateCommand('sqliteDataTransferProfiles.mutate', input)).toThrow();
+    expect(() => store.mutateSqliteDataTransferProfiles(input)).toThrow();
+  }
+  expect(readFileSync(configFile)).toEqual(before);
+});
