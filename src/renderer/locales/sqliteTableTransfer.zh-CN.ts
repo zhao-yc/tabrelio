@@ -22,7 +22,7 @@ export const sqliteTableTransferZh = {
   mapping: (name: string) => '字段映射 ' + name, mappingLoading: '正在读取字段',
   foreignKeys: '外键值转换',
   foreignKey: (name: string, fields: readonly string[]) => `${name}（${fields.join('、')}）`,
-  foreignKeyHint: '按父表业务键查找已有记录。作为查找依据的目标父表应留在本批写入清单之外。',
+  foreignKeyHint: '按父表业务键查找记录。父表也在本批时，应用先写入父表，再使用实际目标键值转换子表外键。',
   directForeignKey: '沿用普通字段映射',
   convertedForeignKey: '使用目标父记录的键值',
   parentMatchKey: (table: string) => '父表唯一键 ' + table,

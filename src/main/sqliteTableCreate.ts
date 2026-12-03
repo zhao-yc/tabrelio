@@ -7,7 +7,7 @@ import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/se
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier as quote, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { prepareSqliteCopyGroup, verifySqliteTableCopy, type SqliteCopyInput } from './sqliteTableCopy';
-import { prepareSqliteExistingTransfer, runSqliteVerifiedTransfer, SqliteExistingTransferMismatch } from './sqliteTableExistingTransfer';
+import { prepareSqliteExistingTransfer, runSqliteExistingTransferChecks, runSqliteVerifiedTransfer, SqliteExistingTransferMismatch } from './sqliteTableExistingTransfer';
 import { compileTriggerEvents } from './sqliteObjects';
 import { SqliteTransferForeignKeyError } from './sqliteTableTransferForeignKeys';
 
@@ -16,7 +16,7 @@ export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInp
 export interface SqliteTableCreateControl extends SqliteTableBrowseControl { beginCommit(): void; }
 type CopyGroup = Awaited<ReturnType<typeof prepareSqliteCopyGroup>>;
 type ExistingGroup = Awaited<ReturnType<typeof prepareSqliteExistingTransfer>>;
-type ExistingWrites = Pick<ExistingGroup, 'tables' | 'writes' | 'keyChecks'> & { mode: SqliteTableExistingTransferDraft['mode'] };
+type ExistingWrites = Pick<ExistingGroup, 'tables' | 'writes' | 'keyChecks' | 'checks'> & { mode: SqliteTableExistingTransferDraft['mode'] };
 const existingTransferHints: Record<ExistingWrites['mode'], string> = {
   append: '仅追加记录。核对映射后的原生存储值，发生冲突或值变化时整批回滚。',
   merge: '按所选目标键匹配。保留目标原主键及未映射字段，遇重复键、类型转换或关联写入时整批回滚。',
@@ -116,7 +116,7 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
     else if (writesExisting(input.copy)) {
       const plan = await prepareSqliteExistingTransfer(driver, input.copy, control);
       compiled = plan.compiled;
-      copy = { draft: structuredClone(input.copy), sourceKey: plan.sourceKey, tables: [], existing: { mode: input.copy.mode, tables: plan.tables, writes: plan.writes, keyChecks: plan.keyChecks }, attachment };
+      copy = { draft: structuredClone(input.copy), sourceKey: plan.sourceKey, tables: [], existing: { mode: input.copy.mode, tables: plan.tables, writes: plan.writes, keyChecks: plan.keyChecks, checks: plan.checks }, attachment };
     } else {
       const plan = await prepareSqliteCopyGroup(driver, input.copy, control);
       compiled = plan.compiled;
@@ -161,7 +161,7 @@ export class SqliteTableCreates {
       ...existing.tables.flatMap(table => [
         `${table.source} → ${table.target} · ${existingTransferCounts(table, existing.mode)}`,
         ...existingTransferKeyNotice(table),
-        ...(table.foreignKeyRemaps ? [`${table.target} · 按已有父记录转换 ${table.foreignKeyRemaps} 项外键`] : []),
+        ...(table.foreignKeyRemaps ? [`${table.target} · 按${table.waitsForParents ? '同批写入后的' : '已有'}父记录转换 ${table.foreignKeyRemaps} 项外键`] : []),
       ])] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称。' : '外键保留原引用，自引用改为副本。显式索引生成新名称。'] : [];
     const draft = value.copy?.draft;
@@ -236,6 +236,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     for (const [index, sql] of claim.compiled.sql.entries()) {
       control.check();
       try {
+        const checks = existing?.checks[index];
+        if (checks) await runSqliteExistingTransferChecks(driver, checks, control);
         const write = existing?.writes[index];
         const checked = write ? await runSqliteVerifiedTransfer(driver, write, control) : undefined;
         const trigger = triggers[index - firstTrigger];

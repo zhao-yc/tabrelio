@@ -376,6 +376,31 @@ test('已有父表的内部主键与来源不同时，SQLite 传输按业务键�
     await expect(dialog.getByText('已向 1 张 SQLite 表追加 1 行', { exact: true })).toBeVisible();
     expect(inspect()).toEqual({ ...before, children: [{ id: 15, parent_id: 900, note: '子记录' }] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    const changedSource = new DatabaseSync(sourcePath);
+    try { changedSource.exec("INSERT INTO source_parent VALUES(8,'ord-10'); INSERT INTO source_child VALUES(16,8,'本批新增父记录')"); }
+    finally { changedSource.close(); }
+    const sourceWithNewParent = readFileSync(sourcePath);
+    await dialog.getByLabel(text.scope, { exact: true }).selectOption('merge');
+    await dialog.getByLabel(text.tables, { exact: true }).selectOption('source_parent');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByLabel(text.name('source_parent'), { exact: true }).selectOption('target_parent');
+    await dialog.getByText(text.mapping('source_parent'), { exact: true }).click();
+    await dialog.getByLabel(text.matchKey('source_parent'), { exact: true }).selectOption('key:parent_business');
+    await dialog.getByLabel(text.mapColumn('source_parent', 'code'), { exact: true }).selectOption('order_no');
+    const beforeBatch = inspect();
+    await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(dialog.getByText('target_child · 按同批写入后的父记录转换 1 项外键', { exact: true })).toBeVisible();
+    const sql = await dialog.locator('pre').innerText();
+    expect(sql.indexOf('INSERT OR ABORT INTO main."target_parent"')).toBeLessThan(sql.indexOf('INSERT OR ABORT INTO main."target_child"'));
+    expect(inspect()).toEqual(beforeBatch);
+    await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
+    await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+    await expect(dialog.getByText('已合并 2 张 SQLite 表，更新 1 行，插入 2 行', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual({
+      children: [{ id: 15, parent_id: 900, note: '子记录' }, { id: 16, parent_id: 901, note: '本批新增父记录' }],
+      parents: [...before.parents, { id: 901, code: 'ord-10' }], violations: [],
+    });
+    expect(readFileSync(sourcePath)).toEqual(sourceWithNewParent);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

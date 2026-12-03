@@ -378,6 +378,65 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(readFileSync(source.sqlite.filePath!)).toEqual(original);
   });
 
+  it.each(['merge', 'replace'] as const)('先写同批父表并用实际生成键写入子表（%s）', async mode => {
+    const target = fixture(), source = fixture(); source.id = '同批父子表来源';
+    disk(source, db => db.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, order_no TEXT, tag TEXT);
+      INSERT INTO original VALUES(7,'order-7','选中'),(8,'order-8','选中');
+      CREATE TABLE incoming(id INTEGER PRIMARY KEY,ref INTEGER REFERENCES original(id),note TEXT);
+      INSERT INTO incoming VALUES(10,7,'新关联'),(11,8,'已有业务')`));
+    disk(target, db => db.exec(`CREATE TABLE actual(id INTEGER PRIMARY KEY AUTOINCREMENT,code TEXT COLLATE NOCASE UNIQUE,tag TEXT);
+      INSERT INTO actual VALUES(900,'ORDER-8','旧关联');
+      CREATE TABLE archive(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES actual(id) ON DELETE CASCADE,note TEXT);
+      INSERT INTO archive VALUES(11,900,'原子记录')`));
+    const { app } = runtime(target, transport, [source]);
+    const businessKey = { name: 'sqlite_autoindex_actual_1', columns: ['code'] };
+    const tables: SqliteTableExistingTransferDraft['tables'] = [{
+      source: 'incoming', name: 'archive', foreignKeyRemaps: [{
+        source: { table: 'original', pairs: [{ local: 'ref', remote: 'id' }] },
+        target: { table: 'actual', pairs: [{ local: 'parent', remote: 'id' }] },
+        targetKey: businessKey, sourceFields: ['order_no'],
+      }],
+      sourceFilter: { mode: 'and', filters: [{ column: 'id', operator: 'gte', value: { kind: 'integer', value: '10' } }] },
+    }, {
+      source: 'original', name: 'actual', columns: [{ source: 'order_no', name: 'code' }, { source: 'tag', name: 'tag' }],
+      ...(mode === 'merge' ? { matchKey: businessKey } : {}),
+      sourceFilter: { mode: 'and', filters: [{ column: 'tag', operator: 'eq', value: { kind: 'text', value: '选中' } }] },
+    }];
+    const preview = () => appendPreview(app, target, source, tables, mode);
+    disk(source, db => db.exec("UPDATE original SET tag='排除' WHERE id=7"));
+    await expect(preview()).rejects.toThrow('本批未选中所需父记录');
+    disk(source, db => db.exec("UPDATE original SET tag='选中' WHERE id=7"));
+    const readTarget = () => disk(target, db => db.prepare('SELECT c.id,c.parent,p.code,c.note FROM archive c JOIN actual p ON p.id=c.parent ORDER BY c.id').all());
+    const before = readTarget();
+    if (mode === 'replace') {
+      disk(source, db => db.exec("UPDATE original SET tag='排除' WHERE id=8"));
+      const invalid = await preview();
+      expect(await apply(app, invalid).result).toMatchObject({
+        outcome: 'rolled-back', message: expect.stringContaining('本批写入后仍缺少对应父记录'),
+      });
+      expect(readTarget()).toEqual(before);
+      expect(disk(target, db => db.prepare('SELECT id,code,tag FROM actual').all()))
+        .toEqual([{ id: 900, code: 'ORDER-8', tag: '旧关联' }]);
+      disk(source, db => db.exec("UPDATE original SET tag='选中' WHERE id=8"));
+    }
+    const sourceBytes = readFileSync(source.sqlite.filePath!);
+    const plan = await preview();
+    expect(plan.tables).toEqual(['archive', 'actual']);
+    expect(plan.warnings).toContain('archive · 按同批写入后的父记录转换 1 项外键');
+    expect(plan.sql.findIndex(sql => sql.startsWith('INSERT OR ABORT INTO main."actual"'))).toBeLessThan(
+      plan.sql.findIndex(sql => sql.startsWith('INSERT OR ABORT INTO main."archive"')));
+    expect(readTarget()).toEqual(before);
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+    const actual = readTarget();
+    expect(actual).toEqual([{ id: 10, parent: expect.any(Number), code: 'order-7', note: '新关联' },
+      { id: 11, parent: expect.any(Number), code: mode === 'merge' ? 'ORDER-8' : 'order-8', note: '已有业务' }]);
+    expect(Number(actual[0].parent)).toBeGreaterThan(900);
+    if (mode === 'merge') expect(actual[1].parent).toBe(900);
+    else expect(Number(actual[1].parent)).toBeGreaterThan(900);
+    expect(disk(target, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
+  });
+
   it('父记录失配、两条来源身份折叠及预览后目标实际键变化均阻止写入', async () => {
     const target = fixture(), source = fixture(); source.id = '外键转换校验来源';
     disk(source, db => db.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, code TEXT);

@@ -4,7 +4,8 @@ import { sqliteCopySourceSchema, sqliteDriverLimits, type SqliteValue } from '..
 import { sameSqliteTableTransferMatchKey, sqliteTableExistingTransferLimits as limits,
   type SqliteTableExistingTransferDraft, type SqliteTableTransferMatchKey } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read } from './sqliteSchemaExport';
-import { prepareSqliteTransferForeignKeys } from './sqliteTableTransferForeignKeys';
+import { assertSqliteTransferForeignKeyCheck, prepareSqliteTransferForeignKeys,
+  type SqliteTransferForeignKeyCheck, type SqliteTransferParentWrite } from './sqliteTableTransferForeignKeys';
 import { readSqliteTransferUniqueKeys } from './sqliteTableTransferKeys';
 import { buildSqliteTransferPredicate, quoteSqliteIdentifier as quote, readSqliteTableCatalogue, type SqliteTableBrowseControl, type SqliteTableCatalogue } from './sqliteTableBrowse';
 
@@ -27,6 +28,7 @@ interface TransferTable {
   matchKey?: SqliteTableTransferMatchKey;
   filteredTarget?: true;
   foreignKeyRemaps?: number;
+  waitsForParents?: true;
 }
 interface TransferWrite {
   select: string;
@@ -35,8 +37,28 @@ interface TransferWrite {
   parameters: SqliteValue[];
   targetScopeParameters?: SqliteValue[];
 }
-type Mapping = { expression: string; right: string }[];
-type Replacement = { table: string; parents: string[]; remove: TransferWrite; insert: TransferWrite };
+type Mapping = { expression: string; right: string; sourceField?: string }[];
+type Replacement = { table: string; parents: string[]; remove: TransferWrite; insert: TransferWrite; checks?: TransferChecks };
+
+interface TransferChecks {
+  foreignKeys: SqliteTransferForeignKeyCheck[];
+  matched?: { select: string; parameters: SqliteValue[]; rows: number; fingerprint: string };
+}
+
+function orderTransferPairs(tables: SqliteTableExistingTransferDraft['tables']) {
+  const waiting = new Map(tables.map(pair => [fold(pair.name), pair]));
+  const ordered: typeof tables = [];
+  while (waiting.size) {
+    const ready = [...waiting].filter(([, pair]) => !(pair.foreignKeyRemaps ?? []).some(link => waiting.has(fold(link.target.table))));
+    if (!ready.length) throw Error('SQLite 同批外键转换形成依赖循环，无法按父表先写入');
+    for (const [name, pair] of ready) {
+      waiting.delete(name);
+      ordered.push(pair);
+    }
+  }
+  return ordered;
+}
+
 
 /** 内容摘要保留原生存储类型和重复记录，扫描顺序变化不影响预览。 */
 async function fingerprintRows(driver: SqliteDriverSession, sql: string, parameters: SqliteValue[], rows: number, control: SqliteTableBrowseControl) {
@@ -115,9 +137,11 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     writes[sql.length] = statement;
     sql.push(statement.sql);
   }
-  const writtenTables = new Set(input.tables.map(pair => fold(pair.name)));
+  const parentWrites = new Map<string, SqliteTransferParentWrite>();
+  const checks: Record<number, TransferChecks> = {};
+  const originalOrder = new Map(input.tables.map((pair, index) => [pair.name, index]));
   let total = 0, totalDeleted = 0;
-  for (const [position, pair] of input.tables.entries()) {
+  for (const [position, pair] of orderTransferPairs(input.tables).entries()) {
     const from = qualify(sqliteCopySourceSchema, pair.source), into = qualify('main', pair.name);
     const relation = await read(driver, `SELECT schema,CAST(strict AS TEXT),CAST(wr AS TEXT) FROM pragma_table_list WHERE type='table' AND
       (schema='${sqliteCopySourceSchema}' AND name=? COLLATE BINARY OR schema='main' AND name=? COLLATE BINARY)`, [pair.source, pair.name], 2, control);
@@ -141,7 +165,9 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
     const rows = Number(count);
     const links = await prepareSqliteTransferForeignKeys(driver, pair.source, pair.name, pair.foreignKeyRemaps ?? [],
-      writtenTables, from + ' AS s', where, parameters, control);
+      parentWrites, input.mode !== 'update-existing', from + ' AS s', where, parameters, control);
+    const tableChecks: TransferChecks | undefined = links.deferred.length ? { foreignKeys: links.deferred } : undefined;
+    if (tableChecks && input.mode !== 'replace') checks[sql.length] = tableChecks;
     // 业务键配对让目标主键按本库规则生成。转换过的外键字段优先使用目标父键。
     const mapping = pair.columns ?? source.columns.filter(column => {
       if (column.generated) return false;
@@ -152,11 +178,14 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     const mapped: Mapping = mapping.map(({ source, name }) => {
       const left = sourceNames.get(fold(source)), right = targetNames.get(fold(name));
       if (!left || !right) throw Error(`字段映射不可用：${source} → ${name}。请核对来源字段和可写目标字段`);
-      return { right, expression: links.columns.get(fold(right)) ?? `s.${quote(left)}` };
+      const converted = links.columns.get(fold(right));
+      return converted ? { right, expression: converted } : { right, expression: `s.${quote(left)}`, sourceField: left };
     });
     const included = new Set(mapped.map(column => fold(column.right)));
     for (const [name, expression] of links.columns) if (!included.has(name)) mapped.push({ right: targetNames.get(name)!, expression });
     if (!mapped.length || mapped.length > limits.columns) throw Error(`每张 SQLite 表须映射 1 至 ${limits.columns} 个字段`);
+    parentWrites.set(fold(pair.name), { source: pair.source, sourceFilter: pair.sourceFilter,
+      fields: new Map(mapped.flatMap(column => column.sourceField ? [[fold(column.right), column.sourceField]] : [])) });
     const left = mapped.map(column => column.expression), right = mapped.map(column => quote(column.right));
     if (links.columns.size) fingerprints.push([links.fingerprints,
       await fingerprintRows(driver, `SELECT ${project([...left, ...links.sourceKeys])} FROM ${links.from}${where()}`, parameters, rows, control)]);
@@ -192,7 +221,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       }).filter(name => name !== fold(pair.name));
       // 在目标原生值上判断新增记录，覆盖未映射字段的默认值和生成列。
       const returning = targetFilter ? `${project(right)}, CASE WHEN ${targetFilter.sql} THEN 1 ELSE 0 END` : undefined;
-      replacements.push({ table: pair.name, parents,
+      replacements.push({ table: pair.name, parents, checks: tableChecks,
         remove: { sql: `DELETE FROM ${into}${targetWhere} RETURNING ${targetFilter ? existing : '1'}`,
           select: targetFilter ? targetSelect : `SELECT 1 FROM ${into}`, rows: deleted, parameters: targetParameters },
         insert: { sql: insert(where(), returning), select: selected, rows, parameters,
@@ -208,6 +237,15 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const match = (await read(driver, `SELECT CAST(count(*) AS TEXT) FROM ${links.from}${where(targetMatch)}`, parameters, 1, control))[0]?.[0];
       if (typeof match !== 'string' || !/^\d+$/.test(match) || Number(match) > rows) throw Error('SQLite 目标匹配键数量无效');
       matched = Number(match);
+      if (tableChecks) {
+        // 目标父键可以因本批生成而变化，但按键传输确认过的目标记录集合不能变化。
+        const identity = [...new Set([...keys.map(column => `d.${quote(column.right)}`),
+          ...[...primaryNames].map(name => `d.${quote(name)}`), ...links.sourceKeys,
+          ...mapped.filter(column => column.sourceField).map(column => column.expression)])];
+        const select = `SELECT ${project(identity)} FROM ${links.from} JOIN ${into} AS d ON ${byKey}${where()}`;
+        tableChecks.matched = { select, parameters, rows: matched, fingerprint: await fingerprintRows(driver, select, parameters, matched, control) };
+        fingerprints.push(tableChecks.matched.fingerprint);
+      }
 
       // 临时键表只用于按目标亲和性及排序规则判重，NULL和重复键会在目标写入前被拒绝。
       const keyTable = qualify('temp', `dbark_merge_keys_${position + 1}`);
@@ -249,12 +287,33 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     }
     tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted,
       ...(pair.matchKey ? { matchKey: pair.matchKey } : {}), ...(pair.targetFilter ? { filteredTarget: true } : {}),
-      ...(pair.foreignKeyRemaps?.length ? { foreignKeyRemaps: pair.foreignKeyRemaps.length } : {}) });
+      ...(pair.foreignKeyRemaps?.length ? { foreignKeyRemaps: pair.foreignKeyRemaps.length } : {}),
+      ...(tableChecks ? { waitsForParents: true } : {}) });
     fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
   }
   for (const { remove } of replacementDeleteOrder(replacements)) write(remove);
-  for (const { insert } of replacements) write(insert);
-  return { compiled: { sql, storedSql: [], parameters: bound }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'), tables, writes, keyChecks };
+  for (const replacement of replacements) {
+    if (replacement.checks) checks[sql.length] = replacement.checks;
+    write(replacement.insert);
+  }
+  tables.sort((left, right) => originalOrder.get(left.target)! - originalOrder.get(right.target)!);
+  return { compiled: { sql, storedSql: [], parameters: bound }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'),
+    tables, writes, keyChecks, checks };
+}
+
+/** 在依赖表的第一条写语句前核对已落入当前事务的父键和原预览匹配集合。 */
+export async function runSqliteExistingTransferChecks(driver: SqliteDriverSession, checks: TransferChecks, control: SqliteTableBrowseControl) {
+  for (const check of checks.foreignKeys) await assertSqliteTransferForeignKeyCheck(driver, check, control);
+  const matched = checks.matched;
+  if (!matched) return;
+  let fingerprint: string;
+  try {
+    fingerprint = await fingerprintRows(driver, matched.select, matched.parameters, matched.rows, control);
+  } catch {
+    control.check();
+    throw new SqliteExistingTransferMismatch('父表写入后子表匹配范围已变化或无法核对');
+  }
+  if (fingerprint !== matched.fingerprint) throw new SqliteExistingTransferMismatch('父表写入后子表匹配范围已变化');
 }
 
 /** RETURNING顺序无约定，按精确原生值以多重集合核对当前语句写入的全部记录。 */
