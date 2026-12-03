@@ -182,6 +182,27 @@ it('补建两种生成列会计算目标原行，缺失依赖或存量约束失�
   noPrivateObjects(profile);
 });
 
+it('已有生成列可在重建事务内修改公式和虚拟/存储方式并重新计算存量数据', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL);
+    INSERT INTO target VALUES(1,3),(2,5)`);
+  const changes: SqliteTableRebuildChange[] = [{ column: 'computed', generation: {
+    declaredType: 'INTEGER', nullable: true, generation: { storage: 'stored', expression: 'qty * 3' },
+  } }];
+  const before = schema(profile), planned = await prepare(profile, changes);
+  expect(planned.plan).toMatchObject({ changedTypes: 0, changedDefaults: 0, changedGenerated: 1 });
+  expect(planned.plan.sql.join('\n')).toContain('GENERATED ALWAYS AS');
+  expect(planned.plan.sql.join('\n')).toContain('qty * 3');
+  expect(planned.plan.sql.join('\n')).toContain('STORED');
+  const applied = await apply(profile, planned.claim);
+  expect(applied.result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+  expect(typed(profile, 'SELECT id,qty,computed FROM target ORDER BY id')).toEqual([[1n, 3n, 9n], [2n, 5n, 15n]]);
+  expect(disk(profile, db => db.prepare("SELECT type,hidden FROM pragma_table_xinfo('target') WHERE name='computed'").get())).toEqual({ type: 'INTEGER', hidden: 3 });
+  disk(profile, db => db.exec('UPDATE target SET qty=7 WHERE id=1'));
+  expect(typed(profile, 'SELECT id,computed FROM target WHERE id=1')).toEqual([[1n, 21n]]);
+  expect(schema(profile)).not.toEqual(before);
+  noPrivateObjects(profile);
+});
+
 it('联合删列使用明确的删除确认，通配符视图变化回滚，移除依赖后保留原主键和其余数据', async () => {
   const profile = fixture(`CREATE TABLE target(id TEXT PRIMARY KEY, surplus TEXT, count TEXT, payload BLOB) WITHOUT ROWID;
     CREATE INDEX keep_payload ON target(payload);

@@ -28,6 +28,18 @@ describe('SQLite私有全量比较的原生数据与精度', () => {
     db.exec("UPDATE candidate SET value='变更'");
     await expect(compare(db, request, control())).rejects.toMatchObject({ code: valueMismatch });
   }));
+  it('首次比较可跳过本批重新计算的既有生成列，候选与验证表仍由完整字段目录约束', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(`CREATE TABLE source(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL);
+        CREATE TABLE candidate(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER GENERATED ALWAYS AS (qty * 3) STORED, ordinal INTEGER NOT NULL UNIQUE);
+        INSERT INTO source(id,qty) VALUES(1,3),(2,5); INSERT INTO candidate(id,qty,ordinal) VALUES(1,3,1),(2,5,2); BEGIN IMMEDIATE`);
+      const request: SqliteRebuildComparisonInput = { source: 'source', candidate: 'candidate', sourceOrder: ['id'], candidateOrdinal: 'ordinal',
+        columns: ['id', 'qty', 'computed'], regeneratedColumns: ['computed'], rowid: { source: 'id', candidate: 'id' } };
+      expect((await compare(db, request, control())).verifiedRows).toBe('2');
+      await expect(compare(db, { ...request, regeneratedColumns: undefined }, control())).rejects.toMatchObject({ code: valueMismatch });
+    } finally { if (db.isTransaction) db.exec('ROLLBACK'); db.close(); }
+  });
 
   it('整数主键迁移只放开物理号差异，全部原typed值仍完整逐项证明', async () => fixture(async (db, input) => {
     db.exec("INSERT INTO source(rowid,id,value) VALUES(-7,42,'原'),(100,2,X'00ff'); INSERT INTO candidate SELECT id,value,ROW_NUMBER() OVER(ORDER BY rowid) FROM source");

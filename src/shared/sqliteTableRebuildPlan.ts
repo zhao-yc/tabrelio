@@ -1,5 +1,5 @@
 import { copySqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionHidden, sqliteTableRebuildAdditionsSchema, sqliteTableRebuildEditsSchema,
-  type SqliteTableRebuildAddition } from './sqliteTableRebuild';
+  type SqliteTableRebuildAddition, type SqliteTableRebuildGeneration } from './sqliteTableRebuild';
 import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTableCreateColumnSchema,
   type SqliteTableCreateDefault } from './sqliteTableCreate';
 import { buildSqliteTableForeignKey, sqliteTableForeignKeyEditsSchema, sqliteTableForeignKeyLimits, type SqliteTableForeignKeyDefinition, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
@@ -10,7 +10,7 @@ import { buildSqliteTableCheck, sqliteTableCheckEditsSchema, sqliteTableCheckLim
 /** 重建编译只修改明确声明跨度；不推断数据转换、不签发执行能力，未修改约束原文保留。 */
 export const sqliteTableRebuildPlanLimits = { sqlBytes: 2 * 1024 * 1024, tokens: 300000, columns: 1024, changes: 128, nesting: 256 } as const;
 export interface SqliteRebuildSourceColumn { name: string; hidden: number; }
-export interface SqliteRebuildColumnChange { column: string; declaredType?: string; default?: SqliteTableCreateDefault; notNull?: boolean; }
+export interface SqliteRebuildColumnChange { column: string; declaredType?: string; default?: SqliteTableCreateDefault; notNull?: boolean; generation?: { declaredType: string; nullable: boolean; collation?: 'BINARY' | 'NOCASE' | 'RTRIM'; generation: SqliteTableRebuildGeneration }; }
 export interface SqliteTableRebuildDefinitionInput {
   table: string; tableSql: string; columns: readonly SqliteRebuildSourceColumn[];
   additions?: readonly SqliteTableRebuildAddition[];
@@ -23,7 +23,7 @@ export interface SqliteTableRebuildDefinition {
 interface Token { kind: 'word' | 'quoted' | 'string' | 'number' | 'symbol'; value: string; start: number; end: number; }
 interface Span { start: number; end: number; }
 interface DefinitionSegment extends Span { column?: string; parts: Token[]; }
-interface ColumnDefinition { name: string; type?: Span; insertion: number; end: number; defaults: Span[]; hidden: number; generation?: Span; collation?: string; simpleConstraints: boolean; notNull: boolean; notNulls: Span[]; references: (Span & { parts: Token[] })[]; primaryKeys: (Span & { parts: Token[] })[]; uniques: (Span & { parts: Token[] })[]; checks: (Span & { parts: Token[] })[]; names: { name: string; start: number }[]; }
+interface ColumnDefinition { name: string; start: number; type?: Span; insertion: number; end: number; defaults: Span[]; hidden: number; generation?: Span; collation?: string; simpleConstraints: boolean; notNull: boolean; notNulls: Span[]; references: (Span & { parts: Token[] })[]; primaryKeys: (Span & { parts: Token[] })[]; uniques: (Span & { parts: Token[] })[]; checks: (Span & { parts: Token[] })[]; names: { name: string; start: number }[]; }
 const limits = sqliteTableRebuildPlanLimits, encoder = new TextEncoder();
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const word = (token: Token | undefined, value: string) => token?.kind === 'word' && fold(token.value) === value.toLowerCase();
@@ -120,7 +120,7 @@ function columnDefinition(parts: Token[]): ColumnDefinition {
     if (symbol(parts[index], '(')) index = groupEnd(parts, index);
     else { if (parts[index].kind === 'symbol' || parts[index].kind === 'number') throw invalid(); index++; }
   }
-  const result: ColumnDefinition = { name, type: index > 1 ? { start: parts[1].start, end: parts[index - 1].end } : undefined, insertion: parts[0].end, end: parts.at(-1)!.end, defaults: [], hidden: 0, simpleConstraints: true, notNull: false, notNulls: [], references: [], primaryKeys: [], uniques: [], checks: [], names: [] };
+  const result: ColumnDefinition = { name, start: parts[0].start, type: index > 1 ? { start: parts[1].start, end: parts[index - 1].end } : undefined, insertion: parts[0].end, end: parts.at(-1)!.end, defaults: [], hidden: 0, simpleConstraints: true, notNull: false, notNulls: [], references: [], primaryKeys: [], uniques: [], checks: [], names: [] };
   while (index < parts.length) {
     const start = index;
     while (word(parts[index], 'CONSTRAINT')) { const marker = parts[index].start; if (identifier(parts[++index]) === undefined) throw invalid(); result.names.push({ name: identifier(parts[index])!, start: marker }); index++; }
@@ -724,13 +724,16 @@ export function compileSqliteTableRebuildCheckedCopyDefinition(input: SqliteTabl
 }
 
 /** 生成表达式只能占一个完整括号分组，SQLite 负责验证引用、函数和真实存量值。 */
-function buildRebuildAddition(column: SqliteTableRebuildAddition): string {
-  if (!('generation' in column)) return buildSqliteTableCreateColumn(column);
+function buildRebuildGeneratedColumn(column: { name: string; declaredType: string; nullable: boolean; collation?: 'BINARY' | 'NOCASE' | 'RTRIM'; generation: SqliteTableRebuildGeneration }): string {
   const expression = '(\n' + column.generation.expression + '\n)', parts = tokenize(expression);
   if (parts.length <= 2 || groupEnd(parts, 0) !== parts.length) throw Error('SQLite生成列公式无法作为单个表达式加入');
   const type = column.declaredType ? ' ' + quote(column.declaredType) : '';
   return quote(column.name) + type + (column.nullable ? '' : ' NOT NULL') + (column.collation ? ' COLLATE ' + column.collation : '') +
     ' GENERATED ALWAYS AS ' + expression + ' ' + column.generation.storage.toUpperCase();
+}
+function buildRebuildAddition(column: SqliteTableRebuildAddition): string {
+  if (!('generation' in column)) return buildSqliteTableCreateColumn(column);
+  return buildRebuildGeneratedColumn(column);
 }
 
 /** 普通候选与带私有编号候选共享同一跨度编译，不复制或重新实现默认值/约束解析。 */
@@ -828,7 +831,12 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
   if (ordinalColumn) add({ start: source.bodyStart, end: source.bodyStart, sql: quote(ordinalColumn) + ' INTEGER NOT NULL, ' });
   for (const change of input.changes) {
     const key = fold(change.column), column = columns.get(key);
-    if (!column || changed.has(key) || change.declaredType === undefined && change.default === undefined) throw invalid(); changed.add(key);
+    if (!column || changed.has(key) || change.declaredType === undefined && change.default === undefined && change.generation === undefined) throw invalid(); changed.add(key);
+    if (change.generation !== undefined) {
+      if (column.hidden !== 2 && column.hidden !== 3) throw Error('SQLite只有已有生成列可以修改生成定义');
+      add({ start: column.definition.start, end: column.definition.end, sql: buildRebuildGeneratedColumn({ name: change.column, ...change.generation }) });
+      continue;
+    }
     if (change.declaredType !== undefined) {
       let sql = '';
       if (change.declaredType !== '') { const value = sqliteTableCreateColumnSchema.shape.declaredType.parse(change.declaredType); sql = quote(value); }

@@ -1,0 +1,29 @@
+import { describe, expect, it } from 'vitest';
+import { compareSqliteColumns } from '../../src/renderer/sqliteStructureColumnsCompare';
+import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
+
+function catalogue(connectionId: string, table: string, generated: string, storage: 'VIRTUAL' | 'STORED'): SqliteColumnsInspectOutput {
+  const tableSql = `CREATE TABLE "${table}"(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER GENERATED ALWAYS AS (${generated}) ${storage})`;
+  return {
+    catalogueId: connectionId + '-catalogue', target: { connectionId, database: 'main', table },
+    columns: [
+      { cid: 0, name: 'id', declaredType: 'INTEGER', notNull: false, defaultSql: null, primaryKey: 1, hidden: 0 },
+      { cid: 1, name: 'qty', declaredType: 'INTEGER', notNull: false, defaultSql: null, primaryKey: 0, hidden: 0 },
+      { cid: 2, name: 'computed', declaredType: 'INTEGER', notNull: false, defaultSql: null, primaryKey: 0, hidden: storage === 'STORED' ? 3 : 2 },
+    ],
+    tableSql, relatedObjects: [], strict: false, withoutRowid: false,
+    capabilities: { alterNullability: true }, readOnly: connectionId === 'source', expiresAt: '2030-01-01T00:00:00.000Z',
+  };
+}
+
+describe('SQLite结构比较的已有生成列', () => {
+  it('公式或存储方式变化会生成完整生成列重建补丁', () => {
+    const differences = compareSqliteColumns(catalogue('source', 'source_table', 'qty * 3', 'STORED'), catalogue('target', 'target_table', 'qty * 2', 'VIRTUAL'));
+    const computed = differences.find(value => value.name === 'computed');
+    expect(computed?.rebuild).toEqual({ column: 'computed', generation: {
+      declaredType: 'INTEGER', nullable: true, generation: { storage: 'stored', expression: 'qty * 3' },
+    } });
+    expect(computed?.source).toContain('qty * 3');
+    expect(computed?.target).toContain('qty * 2');
+  });
+});

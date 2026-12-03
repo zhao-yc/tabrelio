@@ -48,24 +48,34 @@ function withinBudget(input: unknown): boolean {
   try { return visit(input, 0); } catch { return false; }
 }
 const budget = z.unknown().superRefine((value, context) => { if (!withinBudget(value)) context.addIssue({ code: 'custom', message: 'SQLite表重建合同无效或超过2MiB UTF8预算' }); });
-/** 只接受类型、默认值及显式NOT NULL补丁；不能夹带任意SQL或约束忽略开关。 */
-const edits = z.array(z.object({
+const generatedExpressionBytes = 64 * 1024;
+export const sqliteTableRebuildGenerationSchema = z.object({ storage: z.enum(['virtual', 'stored']),
+  expression: z.string().min(1).max(generatedExpressionBytes).refine(value =>
+    unicode(value) && !value.includes('\0') && encoder.encode(value).length <= generatedExpressionBytes) }).strict();
+export type SqliteTableRebuildGeneration = z.infer<typeof sqliteTableRebuildGenerationSchema>;
+const generatedChange = sqliteTableCreateColumnSchema.pick({ nullable: true, collation: true }).extend({
+  declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]),
+  generation: sqliteTableRebuildGenerationSchema,
+}).strict();
+/** 只接受类型、默认值、显式NOT NULL或完整生成列补丁；不能夹带任意SQL或约束忽略开关。 */
+const edit = z.object({
   column: name,
   declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]).optional(),
   default: sqliteTableCreateDefaultSchema.optional(),
   notNull: z.boolean().optional(),
-}).strict().refine(change => change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined, 'SQLite重建补丁缺少类型、默认值或显式NOT NULL')).max(sqliteTableRebuildLimits.changes).superRefine((changes, context) => {
+  generation: generatedChange.optional(),
+}).strict().refine(change => change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.generation !== undefined, 'SQLite重建补丁缺少类型、默认值、显式NOT NULL或生成列').superRefine((change, context) => {
+  if (change.generation && (change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined)) context.addIssue({ code: 'custom', message: '生成列补丁必须完整描述生成列，不能混用普通字段补丁' });
+});
+const edits = z.array(edit).max(sqliteTableRebuildLimits.changes).superRefine((changes, context) => {
   if (new Set(changes.map(change => fold(change.column))).size !== changes.length) context.addIssue({ code: 'custom', message: 'SQLite重建补丁字段不能重复' });
 });
 /** 旧字段补丁入口仍要求非空；实际重排的组合入口才能使用空补丁。 */
 export const sqliteTableRebuildChangesSchema = budget.pipe(edits.refine(changes => changes.length > 0, 'SQLite重建补丁不能为空'));
 export const sqliteTableRebuildEditsSchema = budget.pipe(edits);
-const generatedExpressionBytes = 64 * 1024;
 export const sqliteTableRebuildGeneratedAdditionSchema = sqliteTableCreateColumnSchema.pick({ name: true, nullable: true, collation: true }).extend({
   declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]),
-  generation: z.object({ storage: z.enum(['virtual', 'stored']),
-    expression: z.string().min(1).max(generatedExpressionBytes).refine(value =>
-      unicode(value) && !value.includes('\0') && encoder.encode(value).length <= generatedExpressionBytes) }).strict(),
+  generation: sqliteTableRebuildGenerationSchema,
 }).strict();
 export type SqliteTableRebuildGeneratedAddition = z.infer<typeof sqliteTableRebuildGeneratedAdditionSchema>;
 const rebuildAddition = z.union([sqliteTableCreateColumnSchema, sqliteTableRebuildGeneratedAdditionSchema]);
@@ -128,11 +138,11 @@ export const sqliteTableRebuildPreviewOutputSchema = budget.pipe(z.object({ prev
   removedColumns,
   createdTables: sqliteStructureCreatedTablesSchema, createdStatements: sqliteStructureCreatedStatementsSchema,
   triggers: sqliteSynchronizedTriggersSchema.optional(), requiredAcknowledgements: sqliteObjectsAcknowledgementsSchema.optional(),
-  indexes: z.object({ added: z.number().int().min(0).max(sqliteIndexesLimits.statements), removed: z.number().int().min(0).max(sqliteIndexesLimits.statements) }).strict().optional(), sql: z.array(sqlText.min(1)).min(1).max(sqliteTableRebuildLimits.statements), confirmation: z.string().min(1).max(1024), changedTypes: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), changedDefaults: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), addedColumns: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedNotNull: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedOrder: z.literal(true).optional(), changedPrimaryKey: z.literal(true).optional(), changedUniques: z.number().int().min(1).max(sqliteTableUniqueLimits.edits).optional(), changedChecks: z.number().int().min(1).max(sqliteTableCheckLimits.edits).optional(), changedForeignKeys: z.number().int().min(1).max(sqliteTableForeignKeyLimits.edits).optional(), warnings: z.array(z.string().min(1).max(4096).refine(unicode)).max(128), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
+  indexes: z.object({ added: z.number().int().min(0).max(sqliteIndexesLimits.statements), removed: z.number().int().min(0).max(sqliteIndexesLimits.statements) }).strict().optional(), sql: z.array(sqlText.min(1)).min(1).max(sqliteTableRebuildLimits.statements), confirmation: z.string().min(1).max(1024), changedTypes: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), changedDefaults: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), changedGenerated: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), addedColumns: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedNotNull: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedOrder: z.literal(true).optional(), changedPrimaryKey: z.literal(true).optional(), changedUniques: z.number().int().min(1).max(sqliteTableUniqueLimits.edits).optional(), changedChecks: z.number().int().min(1).max(sqliteTableCheckLimits.edits).optional(), changedForeignKeys: z.number().int().min(1).max(sqliteTableForeignKeyLimits.edits).optional(), warnings: z.array(z.string().min(1).max(4096).refine(unicode)).max(128), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
   if (JSON.stringify(value.requiredAcknowledgements) !== JSON.stringify(value.triggers && sqliteTriggerBatchAcknowledgements(value.triggers)) ||
     value.triggers?.some(trigger => !(value.tables ?? [value.target.table]).includes(trigger.table)))
     context.addIssue({ code: 'custom', message: 'SQLite重建触发器所属表或风险确认与预览矛盾' });
-  if (!value.addedColumns && !value.changedTypes && !value.changedDefaults && !value.changedOrder && !value.changedForeignKeys && !value.changedPrimaryKey && !value.changedUniques && !value.changedChecks && !value.changedNotNull || value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.removedColumns ? true : undefined, value.createdTables) ||
+  if (!value.addedColumns && !value.changedTypes && !value.changedDefaults && !value.changedGenerated && !value.changedOrder && !value.changedForeignKeys && !value.changedPrimaryKey && !value.changedUniques && !value.changedChecks && !value.changedNotNull || value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.removedColumns ? true : undefined, value.createdTables) ||
     !validSqliteStructureCreatedScope(value.target, value.tables, value.createdTables, value.createdStatements) ||
     (value.createdStatements ?? 0) + (value.removedColumns ?? 0) >= value.sql.length || value.tables && value.tables[0] !== value.target.table) context.addIssue({ code: 'custom', message: 'SQLite重建预览数量或准确确认目标矛盾' }); }));
 export const sqliteTableRebuildApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024),

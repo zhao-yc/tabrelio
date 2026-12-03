@@ -53,6 +53,22 @@ function compatibleType(type: string, source: Catalogue, target: Catalogue): boo
     (upper !== 'ANY' || source.strict === target.strict);
 }
 
+/** 已有生成列的公式、存储方式和列声明可由同一次重建完整替换。 */
+function existingGeneratedColumnChange(donor: Column, current: Column, donorCollation: 'BINARY' | 'NOCASE' | 'RTRIM', currentCollation: 'BINARY' | 'NOCASE' | 'RTRIM', donorGeneration: NonNullable<Declaration['generation']>, currentGeneration: NonNullable<Declaration['generation']>, source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
+  if (!compatibleType(donor.declaredType, source, target) || donor.primaryKey !== 0 || current.primaryKey !== 0 ||
+    donor.hidden === 0 || current.hidden === 0 || donorGeneration.storage === currentGeneration.storage &&
+    donorGeneration.expression.trim() === currentGeneration.expression.trim() &&
+    donorCollation === currentCollation && fold(donor.declaredType) === fold(current.declaredType) && donor.notNull === current.notNull)
+    return;
+  const generation = {
+    declaredType: donor.declaredType, nullable: !donor.notNull,
+    ...(donorCollation !== 'BINARY' ? { collation: donorCollation } : {}),
+    generation: donorGeneration,
+  };
+  const change = { column: current.name, generation };
+  if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
+}
+
 /** 只生成有意义的字段补丁，原目标约束、排序规则及数据由同一个重建事务保留。 */
 function existingColumnChange(donor: Column, current: Column, source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
   if (donor.primaryKey !== 0 || current.primaryKey !== 0 || donor.hidden !== 0 || current.hidden !== 0 ||
@@ -76,7 +92,10 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
     let action: SqliteColumnsAction | undefined;
     let rebuild: SqliteTableRebuildChange | undefined;
     let addition: SqliteTableRebuildAddition | undefined;
-    if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
+    const fromGeneration = donor?.declaration?.generation, toGeneration = current?.declaration?.generation;
+    if (donor && current && fromGeneration && toGeneration) {
+      rebuild = existingGeneratedColumnChange(donor.column, current.column, donor.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', current.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', fromGeneration, toGeneration, source, target);
+    } else if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
       rebuild = existingColumnChange(donor.column, current.column, source, target);
       if (rebuild?.declaredType === undefined && rebuild?.default === undefined && rebuild?.notNull !== undefined && target.capabilities.alterNullability)
         action = { kind: 'nullable', name: current.column.name, nullable: !rebuild.notNull };
@@ -86,7 +105,6 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
       }
     }
     // 重建会规范化新增声明的布局，但表达式的原始内容、类型和计算方式保持。
-    const fromGeneration = donor?.declaration?.generation, toGeneration = current?.declaration?.generation;
     if (fromGeneration && toGeneration && donor && current &&
       fromGeneration.storage === toGeneration.storage && fromGeneration.expression.trim() === toGeneration.expression.trim() &&
       donor.declaration?.collation === current.declaration?.collation &&

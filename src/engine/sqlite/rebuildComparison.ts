@@ -9,6 +9,8 @@ export interface SqliteRebuildComparisonInput {
   candidateOrder?: string[];
   /** 仅首次原表到候选表比较可附上计划新增的尾列，后续比较仍逐列验证完整结果。 */
   candidateAddedColumns?: AddedColumn[];
+  /** 仅首次比较允许重建后重新计算的既有生成列跳过旧值对照；候选与验证表之间仍完整比较。 */
+  regeneratedColumns?: string[];
   rowid?: { source: string; candidate: string };
   /** 仅Main已确认的整数PK身份迁移：原生验证两端身份并比较全部用户值，不要求旧物理号等于新PK。 */
   rowidTransition?: { source: string; candidate: string };
@@ -68,7 +70,7 @@ function own(input: unknown, required: readonly string[], optional: readonly str
 }
 /** 独立复制原调用的数组和rowid能力，不能在发送或await后继承调用者改动。 */
 export function copySqliteRebuildComparisonInput(raw: unknown): SqliteRebuildComparisonInput {
-  const value = own(raw, ['source', 'candidate', 'sourceOrder', 'candidateOrdinal', 'columns'], ['rowid', 'rowidTransition', 'losslessColumns', 'sourceOrdinal', 'candidateOrder', 'candidateAddedColumns']); let bytes = 200;
+  const value = own(raw, ['source', 'candidate', 'sourceOrder', 'candidateOrdinal', 'columns'], ['rowid', 'rowidTransition', 'losslessColumns', 'sourceOrdinal', 'candidateOrder', 'candidateAddedColumns', 'regeneratedColumns']); let bytes = 200;
   const name = (input: unknown): string => { if (!validName(input) || (bytes += encoder.encode(input).length + 4) > limits.inputBytes) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID'); return input; };
   const items = <T>(input: unknown, copy: (item: unknown) => T, keyOf: (item: T) => string, allowEmpty = false): T[] => {
     if (!Array.isArray(input) || Object.getPrototypeOf(input) !== Array.prototype || !allowEmpty && !input.length || input.length > limits.columns || Reflect.ownKeys(input).length !== input.length + 1) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
@@ -96,9 +98,11 @@ export function copySqliteRebuildComparisonInput(raw: unknown): SqliteRebuildCom
     if (sourceOrdinal || columns.length + candidateAddedColumns.length > limits.columns ||
       candidateAddedColumns.some(column => used.has(fold(addedName(column))))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
   }
+  const regeneratedColumns = value.regeneratedColumns === undefined ? undefined : list(value.regeneratedColumns, true);
+  if (regeneratedColumns?.some(column => !columns.includes(column))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
   let rowid: SqliteRebuildComparisonInput['rowid']; if (value.rowid !== undefined) { const pair = own(value.rowid, ['source', 'candidate']); rowid = { source: name(pair.source), candidate: name(pair.candidate) }; }
   let rowidTransition: SqliteRebuildComparisonInput['rowidTransition']; if (value.rowidTransition !== undefined) { const pair = own(value.rowidTransition, ['source', 'candidate']); rowidTransition = { source: name(pair.source), candidate: name(pair.candidate) }; if (rowid || sourceOrdinal) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID'); }
-  return { source, candidate, sourceOrder, candidateOrdinal, columns, ...(rowid ? { rowid } : {}), ...(rowidTransition ? { rowidTransition } : {}), ...(sourceOrdinal === undefined ? {} : { sourceOrdinal }), ...(losslessColumns === undefined ? {} : { losslessColumns }), ...(candidateOrder === undefined ? {} : { candidateOrder }), ...(candidateAddedColumns ? { candidateAddedColumns } : {}) };
+  return { source, candidate, sourceOrder, candidateOrdinal, columns, ...(rowid ? { rowid } : {}), ...(rowidTransition ? { rowidTransition } : {}), ...(sourceOrdinal === undefined ? {} : { sourceOrdinal }), ...(losslessColumns === undefined ? {} : { losslessColumns }), ...(candidateOrder === undefined ? {} : { candidateOrder }), ...(candidateAddedColumns ? { candidateAddedColumns } : {}), ...(regeneratedColumns === undefined ? {} : { regeneratedColumns }) };
 }
 /** 只有相等的完整计数才可成为成功结果；私有比较不能夹带行值或SQL。 */
 export function copySqliteRebuildComparisonResult(raw: unknown): SqliteRebuildComparisonResult {
@@ -271,10 +275,10 @@ export async function compareSqliteRebuildTables(db: DatabaseSync, raw: SqliteRe
   }
   const encodingRows = metadata(db, 'PRAGMA main.encoding', [], 1, control); if (encodingRows.length !== 1 || encodingRows[0].length !== 1) return fail('SQLITE_REBUILD_COMPARISON_NATIVE_FAILED');
   const encoding = encodingRows[0][0], label = encoding === 'UTF-8' ? 'utf-8' : encoding === 'UTF-16le' ? 'utf-16le' : encoding === 'UTF-16be' ? 'utf-16be' : undefined; if (!label) return fail('SQLITE_REBUILD_COMPARISON_NATIVE_FAILED');
-  const decoder = new TextDecoder(label, { fatal: true, ignoreBOM: true }), columnGroups = Math.ceil(input.columns.length / limits.groupColumns), losslessColumns = new Set(input.losslessColumns ?? []); let expectedRows: bigint | undefined, cumulative = 0n, published: bigint | undefined;
+  const decoder = new TextDecoder(label, { fatal: true, ignoreBOM: true }), regenerated = new Set(input.regeneratedColumns ?? []), comparedColumns = input.columns.filter(column => !regenerated.has(column)), columnGroups = Math.ceil(comparedColumns.length / limits.groupColumns), losslessColumns = new Set(input.losslessColumns ?? []); if (!comparedColumns.length) return fail('SQLITE_REBUILD_COMPARISON_COLUMNS_INVALID'); let expectedRows: bigint | undefined, cumulative = 0n, published: bigint | undefined;
   const progress = async () => { if (control.progress && published !== cumulative) { control.check(); await control.progress(cumulative.toString()); control.check(); published = cumulative; } };
   for (let group = 0; group < columnGroups; group++) {
-    control.check(); if (!db.isTransaction) return fail('SQLITE_REBUILD_COMPARISON_TRANSACTION_REQUIRED'); const names = input.columns.slice(group * limits.groupColumns, (group + 1) * limits.groupColumns);
+    control.check(); if (!db.isTransaction) return fail('SQLITE_REBUILD_COMPARISON_TRANSACTION_REQUIRED'); const names = comparedColumns.slice(group * limits.groupColumns, (group + 1) * limits.groupColumns);
     const sourceAlias = '"__dbark_source"', candidateAlias = '"__dbark_candidate"', field = (alias: string, name: string) => alias + '.' + quote(name);
     // 完整比较不走公开结果帧：必须在SQLite内先拦原TEXT/BLOB超量值，不能把4MiB内部记录整格交给Node再判断。
     const project = (alias: string) => names.flatMap(name => {

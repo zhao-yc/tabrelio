@@ -311,7 +311,7 @@ async function readColumns(driver: SqliteDriverSession, table: string, control: 
 /** 仅明确PK计划可更新主键和隐含可空性；名称、生成标记及未计划列属性必须保持。 */
 function expectedColumns(snapshot: SqliteTableRebuildSnapshot, changes: SqliteTableRebuildChange[], columnOrder?: string[], keyLayout?: Compiled['keyLayout'], additions?: Compiled['additions']): Column[] {
   const columns = columnOrder ? columnOrder.map(name => snapshot.facts.columns.find(column => column.name === name)!) : snapshot.facts.columns;
-  const original = columns.map((column, cid) => { const change = changes.find(change => fold(change.column) === fold(column.name)); return { ...column, cid, ...(keyLayout?.columns.find(value => value.name === column.name) ?? {}), ...(change?.declaredType !== undefined ? { declaredType: change.declaredType } : {}), ...(change?.default !== undefined ? { defaultSql: buildSqliteTableCreateDefault(change.default) ?? null } : {}) }; });
+  const original = columns.map((column, cid) => { const change = changes.find(change => fold(change.column) === fold(column.name)); return { ...column, cid, ...(keyLayout?.columns.find(value => value.name === column.name) ?? {}), ...(change?.declaredType !== undefined ? { declaredType: change.declaredType } : {}), ...(change?.default !== undefined ? { defaultSql: buildSqliteTableCreateDefault(change.default) ?? null } : {}), ...(change?.generation ? { declaredType: change.generation.declaredType, notNull: !change.generation.nullable, defaultSql: null, hidden: change.generation.generation.storage === 'stored' ? 3 : 2 } : {}) }; });
   for (const column of additions ?? []) {
     const defaultSql = 'default' in column ? buildSqliteTableCreateDefault(column.default) : undefined;
     // 原生目录去掉 DEFAULT 表达式最外层的括号，字符串字面量中的括号仍需保留。
@@ -463,8 +463,8 @@ function sameDefinition(candidateSql: string, finalSql: string, claim: RebuildPl
   return normalizeSqliteTableRebuildDefinitionName({ table: claim.compiled.names.candidate, tableSql: candidateSql, columns }, claim.compiled.names.verificationCandidate) === normalizeSqliteTableRebuildDefinitionName({ table: claim.catalogue.target.table, tableSql: finalSql, columns }, claim.compiled.names.verificationCandidate);
 }
 /** 比较只返回计数；不把SQL、默认值、字段或业务行写入任务事实。 */
-function comparison(source: string, candidate: string, ordinal: string, columns: string[], identity: RebuildFacts['rowIdentity'], candidateIdentity: RebuildFacts['rowIdentity'], losslessColumns: string[] = [], sourceOrdinal?: string, candidateOrder?: string[]): SqliteRebuildComparisonInput {
-  return { source, candidate, candidateOrdinal: ordinal, columns, sourceOrder: identity.kind === 'rowid' ? [identity.source] : [...identity.columns], ...(identity.kind === 'rowid' && candidateIdentity.kind === 'rowid' ? { rowid: { source: identity.source, candidate: candidateIdentity.source } } : {}), losslessColumns, ...(sourceOrdinal ? { sourceOrdinal } : {}), ...(candidateOrder ? { candidateOrder } : {}) };
+function comparison(source: string, candidate: string, ordinal: string, columns: string[], identity: RebuildFacts['rowIdentity'], candidateIdentity: RebuildFacts['rowIdentity'], losslessColumns: string[] = [], sourceOrdinal?: string, candidateOrder?: string[], regeneratedColumns?: string[]): SqliteRebuildComparisonInput {
+  return { source, candidate, candidateOrdinal: ordinal, columns, sourceOrder: identity.kind === 'rowid' ? [identity.source] : [...identity.columns], ...(identity.kind === 'rowid' && candidateIdentity.kind === 'rowid' ? { rowid: { source: identity.source, candidate: candidateIdentity.source } } : {}), losslessColumns, ...(sourceOrdinal ? { sourceOrdinal } : {}), ...(candidateOrder ? { candidateOrder } : {}), ...(regeneratedColumns?.length ? { regeneratedColumns } : {}) };
 }
 function rebuildScope(claim: SqliteTableRebuildClaim) {
   const plans = selectedPlans(claim), created = rebuildCreated(claim.copy);
@@ -551,11 +551,11 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
         if (result.sourceRows !== tableRows || result.candidateRows !== tableRows || result.verifiedRows !== tableRows)
           throw Error('SQLite重建全量比较数量与写锁内COUNT不一致');
       };
-      const names = tablePlan.compiled.names, sourceFields = before.columns.map(column => column.name), identity = tablePlan.compiled.candidateRowIdentity, expected = expectedColumns(snapshot, tablePlan.changes, tablePlan.columnOrder, tablePlan.compiled.keyLayout, tablePlan.compiled.additions), fields = expected.map(column => column.name);
+      const names = tablePlan.compiled.names, regenerated = new Set(tablePlan.changes.filter(change => change.generation !== undefined).map(change => fold(change.column))), identity = tablePlan.compiled.candidateRowIdentity, expected = expectedColumns(snapshot, tablePlan.changes, tablePlan.columnOrder, tablePlan.compiled.keyLayout, tablePlan.compiled.additions), fields = expected.map(column => column.name);
       for (const step of tablePlan.compiled.steps) {
         check();
         if (step.role === 'verification-create') {
-          const first = comparison(snapshot.target.table, names.candidate, names.ordinal, sourceFields, before.rowIdentity, identity, tablePlan.compiled.losslessColumns, undefined, tablePlan.columnOrder);
+          const first = comparison(snapshot.target.table, names.candidate, names.ordinal, before.columns.map(column => column.name), before.rowIdentity, identity, tablePlan.compiled.losslessColumns, undefined, tablePlan.columnOrder, before.columns.filter(column => regenerated.has(fold(column.name))).map(column => column.name));
           if (tablePlan.compiled.additions) first.candidateAddedColumns = tablePlan.compiled.additions.map(column => {
             const hidden = sqliteTableRebuildAdditionHidden(column);
             return hidden ? { name: column.name, hidden } : column.name;
@@ -568,7 +568,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
           if (!equal(await readColumns(driver, names.candidate, control), expected)) throw Error('SQLite移除内部序号后完整用户字段定义不一致');
           await compare(comparison(names.candidate, names.verificationCandidate, names.verificationOrdinal, fields, identity, identity));
           const rows = await read(driver, 'SELECT ' + exact('sql') + ' FROM main.sqlite_schema WHERE type=\'table\' AND name=? COLLATE BINARY', [names.candidate], 1, control); if (rows.length !== 1 || typeof rows[0][0] !== 'string') throw Error('SQLite候选最终定义无法确认'); candidateSql = rows[0][0] as string;
-          if (tablePlan.foreignKeyEdits || tablePlan.primaryKeyEdit || tablePlan.uniqueEdits || tablePlan.compiled.checkCopy || tablePlan.compiled.changedNotNull || tablePlan.compiled.additions) {
+          if (tablePlan.foreignKeyEdits || tablePlan.primaryKeyEdit || tablePlan.uniqueEdits || tablePlan.compiled.checkCopy || tablePlan.compiled.changedNotNull || tablePlan.compiled.changedGenerated || tablePlan.compiled.additions) {
             const compileInput = { table: snapshot.target.table, tableSql: before.catalogue.schemaSql, columns: before.columns.map(column => ({ name: column.name, hidden: column.hidden })), candidateName: names.candidate, changes: tablePlan.changes, additions: tablePlan.compiled.additions, columnOrder: tablePlan.columnOrder, foreignKeyEdits: tablePlan.foreignKeyEdits, primaryKeyEdit: tablePlan.primaryKeyEdit, uniqueEdits: tablePlan.uniqueEdits, checkEdits: tablePlan.checkEdits };
             const plannedSql = tablePlan.compiled.checkCopy ? compileSqliteTableRebuildCheckedCopyDefinition(compileInput, names.ordinal).privateSql : compileSqliteTableRebuildDefinition(compileInput).candidateSql;
             const normalized = (tableSql: string) => normalizeSqliteTableRebuildDefinitionName({ table: names.candidate, tableSql, columns: expected.map(column => ({ name: column.name, hidden: column.hidden })) }, names.verificationCandidate);
