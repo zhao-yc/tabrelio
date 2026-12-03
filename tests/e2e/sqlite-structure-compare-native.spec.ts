@@ -38,8 +38,10 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE TRIGGER child_guard BEFORE INSERT ON CHILD WHEN NEW.id<0 BEGIN SELECT RAISE(ABORT,'拒绝负数'); END;
       CREATE TABLE history_log(value INTEGER);
       CREATE TRIGGER history_track AFTER INSERT ON history BEGIN INSERT INTO history_log VALUES(NEW.lookup_id); END;
-      CREATE TABLE rebuild_a_parent(id INTEGER PRIMARY KEY, qty INTEGER, loaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE rebuild_a_parent(id INTEGER PRIMARY KEY, qty INTEGER, loaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        computed INTEGER GENERATED ALWAYS AS (qty * 2) STORED);
       CREATE UNIQUE INDEX rebuild_loaded ON rebuild_a_parent(loaded_at DESC);
+      CREATE INDEX rebuild_computed ON rebuild_a_parent(computed);
       CREATE TABLE rebuild_audit(message TEXT);
       CREATE TRIGGER rebuild_trace AFTER UPDATE OF loaded_at ON rebuild_a_parent WHEN NEW.loaded_at IS NOT NULL
         BEGIN INSERT INTO rebuild_audit VALUES(NEW.loaded_at || ':' || NEW.qty); END;
@@ -534,18 +536,20 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
         await row(table).getByText(batch.indexChanges, { exact: true }).click();
         await row(table).getByRole('checkbox', { name: batch.selectIndex(table, index), exact: true }).check();
       }
+      await row('rebuild_a_parent').getByRole('checkbox', { name: batch.selectIndex('rebuild_a_parent', 'rebuild_computed'), exact: true }).check();
       await row('rebuild_a_parent').getByText(batch.triggerChanges, { exact: true }).click();
       await row('rebuild_a_parent').getByRole('checkbox', { name: batch.selectTrigger('rebuild_a_parent', 'rebuild_trace'), exact: true }).check();
       await expect(previewRebuiltCols).toBeDisabled();
       for (const [table, fields] of [
-        ['rebuild_a_parent', ['qty', 'loaded_at']], ['rebuild_b_detail', ['amount']], ['rebuild_c_aux', ['obsolete']],
+        ['rebuild_a_parent', ['qty', 'loaded_at', 'computed']], ['rebuild_b_detail', ['amount']], ['rebuild_c_aux', ['obsolete']],
       ] as const) {
         await row(table).getByText(batch.columnChanges, { exact: true }).click();
         for (const field of fields) await row(table).getByRole('checkbox', { name: batch.selectColumn(table, field), exact: true }).check();
       }
       const before = inspect();
       await previewRebuiltCols.click();
-      await expect(dialog.getByText(batch.combinedCounts(2, 1), { exact: true })).toBeVisible();
+      await expect(row('rebuild_a_parent').getByText(/新增存储生成列/)).toBeVisible();
+      await expect(dialog.getByText(batch.combinedCounts(3, 1), { exact: true })).toBeVisible();
       await expect(dialog.getByText(batch.mixedCreateNames(['rebuild_link']), { exact: true })).toBeVisible();
       await expect(dialog.getByText(text.dropColumnWarning(1), { exact: true })).toBeVisible();
       await expect(dialog.locator('ol > li')).toHaveText(['rebuild_a_parent', 'rebuild_b_detail', 'rebuild_c_aux']);
@@ -555,6 +559,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       expect(sql.indexOf('CREATE UNIQUE INDEX main."rebuild_amount"')).toBeLessThan(sql.indexOf('AFTER UPDATE OF loaded_at ON "rebuild_a_parent"'));
       expect(sql.indexOf('CREATE UNIQUE INDEX main."rebuild_loaded"')).toBeLessThan(sql.indexOf('CREATE TABLE main."rebuild_link"'));
       expect(sql).toContain('ALTER TABLE main."rebuild_c_aux" DROP COLUMN "obsolete"');
+      expect(sql).toContain('CREATE INDEX main."rebuild_computed" ON "rebuild_a_parent"');
       expect(sql).toContain('REFERENCES "rebuild_a_parent"(loaded_at)');
       expect(sql).toContain('CREATE TRIGGER "rebuild_link_trace"');
       expect(sql).toContain("INSERT INTO rebuild_audit VALUES(NEW.loaded_at || ':' || NEW.qty)");
@@ -586,6 +591,9 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       expect(afterRebuild.prepare('SELECT id,qty,loaded_at FROM rebuild_a_parent').all()).toEqual([
         { id: 19, qty: 2, loaded_at: expect.stringMatching(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/) },
       ]);
+      expect(afterRebuild.prepare('SELECT computed FROM rebuild_a_parent INDEXED BY rebuild_computed').all()).toEqual([{ computed: 4 }]);
+      expect(afterRebuild.prepare("SELECT hidden FROM pragma_table_xinfo('rebuild_a_parent') WHERE name='computed'").get())
+        .toEqual({ hidden: 3 });
       expect(afterRebuild.prepare('SELECT id,parent,amount,typeof(amount) AS storage FROM rebuild_b_detail ORDER BY id').all()).toEqual([
         { id: 23, parent: 19, amount: 0.5, storage: 'real' }, { id: 24, parent: 19, amount: 1.5, storage: 'real' },
       ]);
@@ -628,6 +636,7 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
       display TEXT COLLATE RTRIM DEFAULT 'O''Reilly', required TEXT NOT NULL,
       measured REAL DEFAULT 0.5, created_at TEXT DEFAULT CURRENT_TIMESTAMP, retired INTEGER,
       version_tag TEXT DEFAULT 'v2', migrated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      normalized_note TEXT GENERATED ALWAYS AS (trim(note) || ':' || version_tag) VIRTUAL,
       guarded TEXT CHECK(length(guarded) < 10), unique_text TEXT, UNIQUE(unique_text));
       CREATE INDEX idx_note ON original(note DESC);
       CREATE UNIQUE INDEX idx_partial ON original(trim(note) COLLATE NOCASE) WHERE note <> '';
@@ -771,13 +780,15 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
     async function submitRebuild(exportReview = false) {
       const diskBefore = inspect();
       await compare.click();
-      for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at', 'legacy_note']) await field(name).check();
+      for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at', 'legacy_note', 'normalized_note']) await field(name).check();
+      await expect(dialog.getByText(text.addGenerated('virtual'), { exact: true })).toBeVisible();
       await previewFields.click();
       await expect(dialog.getByText(text.rebuildSnapshot, { exact: true })).toBeVisible();
       await expect(dialog.getByText(text.dropColumnWarning(1), { exact: true })).toBeVisible();
       const sql = dialog.locator('.pg-create-sql');
       await expect(sql).toContainText('CURRENT_TIMESTAMP');
       await expect(sql).toContainText('DEFAULT 0.5');
+      await expect(sql).toContainText("trim(note) || ':' || version_tag");
       await expect(sql).toContainText('ALTER TABLE main."clone" DROP COLUMN "legacy_note"');
       await expect(sql).toContainText('"version_tag" "TEXT" COLLATE BINARY DEFAULT \'v2\'');
       await expect(sql).toContainText('"migrated_at" "TEXT" NOT NULL COLLATE BINARY DEFAULT CURRENT_TIMESTAMP');
@@ -812,11 +823,14 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
         { id: 37, measured: 0.5, storage: 'real', created_at: 'old', retired: 3 });
       expect(verifyRebuild.prepare('SELECT version_tag,migrated_at FROM clone').get()).toEqual(
         { version_tag: 'v2', migrated_at: expect.stringMatching(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/) });
+      expect(verifyRebuild.prepare('SELECT normalized_note FROM clone').get()).toEqual({ normalized_note: 'sample:v2' });
+      expect(verifyRebuild.prepare("SELECT hidden FROM pragma_table_xinfo('clone') WHERE name='normalized_note'").get())
+        .toEqual({ hidden: 2 });
     } finally { verifyRebuild.close(); }
     expect(inspect().schema.filter(row => row.type === 'index')).toEqual(beforeRebuild.schema.filter(row => row.type === 'index'));
     await compare.click();
     await expect(field('guarded')).toBeDisabled();
-    for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at', 'legacy_note']) await expect(field(name)).toHaveCount(0);
+    for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at', 'legacy_note', 'normalized_note']) await expect(field(name)).toHaveCount(0);
 
     await dialog.getByLabel(text.scope, { exact: true }).selectOption('triggers');
     const previewTrigger = dialog.getByRole('button', { name: text.previewTrigger, exact: true });

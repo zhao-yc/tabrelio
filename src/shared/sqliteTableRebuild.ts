@@ -60,7 +60,19 @@ const edits = z.array(z.object({
 /** 旧字段补丁入口仍要求非空；实际重排的组合入口才能使用空补丁。 */
 export const sqliteTableRebuildChangesSchema = budget.pipe(edits.refine(changes => changes.length > 0, 'SQLite重建补丁不能为空'));
 export const sqliteTableRebuildEditsSchema = budget.pipe(edits);
-export const sqliteTableRebuildAdditionsSchema = budget.pipe(z.array(sqliteTableCreateColumnSchema).min(1).max(sqliteTableRebuildLimits.changes)
+const generatedExpressionBytes = 64 * 1024;
+export const sqliteTableRebuildGeneratedAdditionSchema = sqliteTableCreateColumnSchema.pick({ name: true, nullable: true, collation: true }).extend({
+  declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]),
+  generation: z.object({ storage: z.enum(['virtual', 'stored']),
+    expression: z.string().min(1).max(generatedExpressionBytes).refine(value =>
+      unicode(value) && !value.includes('\0') && encoder.encode(value).length <= generatedExpressionBytes) }).strict(),
+}).strict();
+export type SqliteTableRebuildGeneratedAddition = z.infer<typeof sqliteTableRebuildGeneratedAdditionSchema>;
+const rebuildAddition = z.union([sqliteTableCreateColumnSchema, sqliteTableRebuildGeneratedAdditionSchema]);
+export type SqliteTableRebuildAddition = z.infer<typeof rebuildAddition>;
+export const sqliteTableRebuildAdditionHidden = (column: SqliteTableRebuildAddition): 0 | 2 | 3 =>
+  'generation' in column ? column.generation.storage === 'stored' ? 3 : 2 : 0;
+export const sqliteTableRebuildAdditionsSchema = budget.pipe(z.array(rebuildAddition).min(1).max(sqliteTableRebuildLimits.changes)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, 'SQLite重建新增字段不能重复'));
 export const sqliteTableRebuildDropColumnsSchema = budget.pipe(z.array(name).min(1).max(sqliteTableRebuildLimits.changes)
   .refine(columns => new Set(columns.map(fold)).size === columns.length, 'SQLite重建删除字段不能重复'));

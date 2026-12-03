@@ -13,7 +13,7 @@ import { buildSqliteWorker as build } from '../helpers/buildSqliteWorker';
 import { SqliteDriverSession } from '../../src/engine/sqlite/session';
 import type { SqliteProcessExit, SqliteProcessTransport, SqliteWorkerRequest, SqliteWorkerResponse } from '../../src/engine/sqlite/protocol';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../../src/shared/contracts';
-import { assertSqliteTableRebuildFactTransition, sqliteTableRebuildFactSchema, sqliteTableRebuildOutcomeSchema, sqliteTableRebuildLimits, sqliteTableRebuildMessages, type SqliteTableRebuildChange, type SqliteTableRebuildFact } from '../../src/shared/sqliteTableRebuild';
+import { assertSqliteTableRebuildFactTransition, sqliteTableRebuildFactSchema, sqliteTableRebuildOutcomeSchema, sqliteTableRebuildLimits, sqliteTableRebuildMessages, type SqliteTableRebuildAddition, type SqliteTableRebuildChange, type SqliteTableRebuildFact } from '../../src/shared/sqliteTableRebuild';
 import { inspectSqliteTableForeignKeys } from '../../src/shared/sqliteTableRebuildPlan';
 import { inspectSqliteTablePrimaryKey } from '../../src/shared/sqliteTableRebuildPlan';
 import type { SqliteTablePrimaryKeyEdit, SqliteTablePrimaryKeyDefinition } from '../../src/shared/sqliteTablePrimaryKey';
@@ -49,7 +49,7 @@ function transport(observe?: (message: SqliteWorkerResponse, forward: () => void
 function control(check: () => void = () => {}): SqliteTableRebuildControl { return { check, beginCleanup: () => {}, cleanupFailed: () => {}, beginCommit: () => {} }; }
 async function open(profile: SqliteConnectionProfile, rebuild = false, create: () => SqliteProcessTransport = transport) { const options = { path: profile.sqlite.filePath!, readOnly: !rebuild, busyTimeoutMs: profile.sqlite.busyTimeoutMs }, session = await (rebuild ? SqliteDriverSession.openRebuild(create, options) : SqliteDriverSession.open(create, options)); sessions.add(session); return session; }
 async function inspect(profile: SqliteConnectionProfile, table = 'target'): Promise<SqliteTableRebuildSnapshot> { const driver = await open(profile), snapshot = await inspectSqliteTableRebuild(driver, profile, table, control()); await driver.close(); return snapshot; }
-async function prepare(profile: SqliteConnectionProfile, changes: SqliteTableRebuildChange[] = [{ column: 'note', default: { kind: 'text', value: '新默认' } }], options: { order?: string[]; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: SqliteTableUniqueEdit[]; checkEdits?: SqliteTableCheckEdit[]; additions?: SqliteTableCreateColumn[] } = {}) {
+async function prepare(profile: SqliteConnectionProfile, changes: SqliteTableRebuildChange[] = [{ column: 'note', default: { kind: 'text', value: '新默认' } }], options: { order?: string[]; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: SqliteTableUniqueEdit[]; checkEdits?: SqliteTableCheckEdit[]; additions?: SqliteTableRebuildAddition[] } = {}) {
   const snapshot = await inspect(profile), store = new SqliteTableRebuild(), inspection = store.publish(snapshot), catalogue = store.catalogue(inspection.catalogueId), rebuildNames = names(), plan = store.preview(catalogue, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits, options.additions), claim = store.claim({ previewId: plan.previewId, confirmation: plan.confirmation, taskId: '重建提交' }); expect(plan.sql).toEqual(buildSqliteTableRebuildPlan(inspection, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits, options.additions).sql); return { snapshot, store, inspection, catalogue, plan, claim };
 }
 async function apply(profile: SqliteConnectionProfile, claim: SqliteTableRebuildClaim, options: { control?: SqliteTableRebuildControl; create?: () => SqliteProcessTransport; record?(fact: SqliteTableRebuildFact): void } = {}) {
@@ -144,6 +144,41 @@ it('同批重建与索引迁移最后核对索引及父键，末步失败撤销�
   ]);
   expect(disk(profile, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
   expect(typed(profile, 'SELECT id,parent FROM detail')).toEqual([[23n,'A']]);
+  noPrivateObjects(profile);
+});
+
+it('补建两种生成列会计算目标原行，缺失依赖或存量约束失败时整批撤销', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, qty INTEGER, note TEXT, previous INTEGER AS (qty + 1) STORED,
+    CHECK(target.qty IS NULL OR target.qty >= 0)); INSERT INTO target(id,qty,note) VALUES(41,2,'甲'),(42,NULL,'乙')`);
+  const generated: SqliteTableRebuildAddition[] = [
+    { name: 'extended', declaredType: 'INTEGER', nullable: false, generation: { storage: 'stored', expression: 'qty * pack' } },
+    { name: 'label', declaredType: '', nullable: true, generation: { storage: 'virtual', expression: "printf('%s;(%04d)', note, extended)" } },
+  ];
+  const base: SqliteTableRebuildAddition = { name: 'pack', declaredType: 'INTEGER', nullable: false, default: { kind: 'integer', value: '3' } };
+  const changes = [{ column: 'note', notNull: true }], original = schema(profile), select = 'SELECT id,qty,note,previous FROM target ORDER BY id';
+  const rows = typed(profile, select);
+  await expect(prepare(profile, changes, { additions: [{ name: 'bad', declaredType: 'TEXT', nullable: true,
+    generation: { storage: 'stored', expression: 'qty) STORED, extra TEXT AS (note' } }] })).rejects.toThrow();
+  const missing = await prepare(profile, changes, { additions: generated });
+  expect((await apply(profile, missing.claim)).result).toMatchObject({ outcome: 'rolled-back', fact: { copiedRows: '0' } });
+  expect(schema(profile)).toEqual(original);
+  const cannotCalculate = await prepare(profile, changes, { additions: [base, ...generated] });
+  expect((await apply(profile, cannotCalculate.claim)).result).toMatchObject({ outcome: 'rolled-back', fact: { copiedRows: '0' } });
+  expect(schema(profile)).toEqual(original);
+  expect(typed(profile, select)).toEqual(rows);
+  disk(profile, db => db.exec('UPDATE target SET qty=8 WHERE id=42'));
+  const valid = await prepare(profile, changes, { additions: [base, ...generated] });
+  expect(valid.plan).toMatchObject({ addedColumns: 3, changedNotNull: 1 });
+  expect(valid.plan.sql[0]).toContain('GENERATED ALWAYS AS');
+  const result = await apply(profile, valid.claim);
+  expect(result.result).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { sourceRows: '2', verifiedRows: '2' } });
+  expect(typed(profile, 'SELECT id,qty,note,previous,pack,extended,label FROM target ORDER BY id')).toEqual([
+    [41n, 2n, '甲', 3n, 3n, 6n, '甲;(0006)'], [42n, 8n, '乙', 9n, 3n, 24n, '乙;(0024)'],
+  ]);
+  expect(disk(profile, db => db.prepare("SELECT name,type,hidden FROM pragma_table_xinfo('target') WHERE hidden > 0 ORDER BY cid").all()))
+    .toEqual([{ name: 'previous', type: 'INTEGER', hidden: 3 }, { name: 'extended', type: 'INTEGER', hidden: 3 }, { name: 'label', type: '', hidden: 2 }]);
+  disk(profile, db => db.exec('UPDATE target SET qty=7 WHERE id=41'));
+  expect(typed(profile, 'SELECT id,extended,label FROM target WHERE id=41')).toEqual([[41n, 21n, '甲;(0021)']]);
   noPrivateObjects(profile);
 });
 

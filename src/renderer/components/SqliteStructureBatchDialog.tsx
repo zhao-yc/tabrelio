@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsInspectOutput, SqliteColumnsPreviewOutput, SqliteColumnsSelection, SqliteStructureCopy } from '../../shared/sqliteColumns';
-import type { SqliteTableRebuildPreviewInput, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
+import type { SqliteTableRebuildAddition, SqliteTableRebuildPreviewInput, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
 import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
@@ -197,7 +197,8 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
       const catalogue = await invoke('sqlite.tableRebuild.inspect', { ...target, taskId: nextTask() });
       catalogues.push(catalogue.catalogueId);
       if (structureKey !== sqliteColumnStructureKey(catalogue)) throw Error(text.columnChanged);
-      const additions = columns.flatMap(change => change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
+      const additions = columns.flatMap<SqliteTableRebuildAddition>(change =>
+        change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
       const dropColumns = columns.flatMap(change => change.action?.kind === 'drop' ? [change.action.name] : []);
       const triggerActions = triggers.map(change => {
         if (!change.action) throw Error(text.triggerChanged);
@@ -715,7 +716,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <label key={column.name} className="inline-field">
                 <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
                   disabled={locked || !selected.has(row.source) || !(column.action || column.rebuild || column.addition)} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
-                {column.name} · {column.action?.kind === 'add' || column.addition ? common.create : column.action?.kind === 'drop' ? common.dropColumn :
+                {column.name} · {column.addition && 'generation' in column.addition ? common.addGenerated(column.addition.generation.storage) :
+                  column.action?.kind === 'add' || column.addition ? common.create : column.action?.kind === 'drop' ? common.dropColumn :
                   column.action?.kind === 'nullable' ? text.nullableColumn : column.rebuild ? common.columnChange(column.rebuild) : text.columnDetail}
               </label>)}</details>}
               {!!difference.indexes.length && <details><summary>{text.indexChanges}</summary>{difference.indexes.map(index => <label key={index.name} className="inline-field">

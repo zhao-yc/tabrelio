@@ -1,6 +1,7 @@
-import { copySqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionsSchema, sqliteTableRebuildEditsSchema } from './sqliteTableRebuild';
+import { copySqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionHidden, sqliteTableRebuildAdditionsSchema, sqliteTableRebuildEditsSchema,
+  type SqliteTableRebuildAddition } from './sqliteTableRebuild';
 import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTableCreateColumnSchema,
-  type SqliteTableCreateColumn, type SqliteTableCreateDefault } from './sqliteTableCreate';
+  type SqliteTableCreateDefault } from './sqliteTableCreate';
 import { buildSqliteTableForeignKey, sqliteTableForeignKeyEditsSchema, sqliteTableForeignKeyLimits, type SqliteTableForeignKeyDefinition, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
 import { buildSqliteTablePrimaryKey, sqliteTablePrimaryKeyEditSchema, type SqliteTablePrimaryKeyDefinition, type SqliteTablePrimaryKeyEdit } from './sqliteTablePrimaryKey';
 import { buildSqliteTableUnique, sqliteTableUniqueEditsSchema, sqliteTableUniqueLimits, type SqliteTableUniqueDefinition, type SqliteTableUniqueEdit } from './sqliteTableUnique';
@@ -12,7 +13,7 @@ export interface SqliteRebuildSourceColumn { name: string; hidden: number; }
 export interface SqliteRebuildColumnChange { column: string; declaredType?: string; default?: SqliteTableCreateDefault; notNull?: boolean; }
 export interface SqliteTableRebuildDefinitionInput {
   table: string; tableSql: string; columns: readonly SqliteRebuildSourceColumn[];
-  additions?: readonly SqliteTableCreateColumn[];
+  additions?: readonly SqliteTableRebuildAddition[];
   candidateName: string; changes: readonly SqliteRebuildColumnChange[]; columnOrder?: readonly string[]; foreignKeyEdits?: readonly SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: readonly SqliteTableUniqueEdit[]; checkEdits?: readonly SqliteTableCheckEdit[];
 }
 export interface SqliteTableRebuildDefinition {
@@ -22,7 +23,7 @@ export interface SqliteTableRebuildDefinition {
 interface Token { kind: 'word' | 'quoted' | 'string' | 'number' | 'symbol'; value: string; start: number; end: number; }
 interface Span { start: number; end: number; }
 interface DefinitionSegment extends Span { column?: string; parts: Token[]; }
-interface ColumnDefinition { name: string; type?: Span; insertion: number; end: number; defaults: Span[]; hidden: number; collation?: string; simpleConstraints: boolean; notNull: boolean; notNulls: Span[]; references: (Span & { parts: Token[] })[]; primaryKeys: (Span & { parts: Token[] })[]; uniques: (Span & { parts: Token[] })[]; checks: (Span & { parts: Token[] })[]; names: { name: string; start: number }[]; }
+interface ColumnDefinition { name: string; type?: Span; insertion: number; end: number; defaults: Span[]; hidden: number; generation?: Span; collation?: string; simpleConstraints: boolean; notNull: boolean; notNulls: Span[]; references: (Span & { parts: Token[] })[]; primaryKeys: (Span & { parts: Token[] })[]; uniques: (Span & { parts: Token[] })[]; checks: (Span & { parts: Token[] })[]; names: { name: string; start: number }[]; }
 const limits = sqliteTableRebuildPlanLimits, encoder = new TextEncoder();
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const word = (token: Token | undefined, value: string) => token?.kind === 'word' && fold(token.value) === value.toLowerCase();
@@ -148,7 +149,9 @@ function columnDefinition(parts: Token[]): ColumnDefinition {
     else if (word(token, 'GENERATED') || word(token, 'AS')) {
       if (result.hidden !== 0) throw invalid();
       if (word(token, 'GENERATED')) { if (!word(parts[index++], 'ALWAYS') || !word(parts[index++], 'AS')) throw invalid(); }
-      index = groupEnd(parts, index); result.hidden = word(parts[index], 'STORED') ? 3 : 2;
+      const open = parts[index], end = groupEnd(parts, index);
+      result.generation = { start: open.end, end: parts[end - 1].start };
+      index = end; result.hidden = word(parts[index], 'STORED') ? 3 : 2;
       if (word(parts[index], 'STORED') || word(parts[index], 'VIRTUAL')) index++;
     } else throw invalid();
   }
@@ -210,12 +213,18 @@ export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput) {
   const segments = parsed.segments.filter(segment => segment.column !== undefined);
   const constrained = new Set(parsed.segments.filter(segment => segment.column === undefined).flatMap(segment =>
     segment.parts.flatMap(token => { const name = identifier(token); return name === undefined ? [] : [fold(name)]; })));
-  return parsed.columns.map((column, index) => ({ name: column.name,
-    sql: input.tableSql.slice(segments[index].parts[0].start, segments[index].parts.at(-1)!.end), collation: (column.collation ?? 'BINARY').toUpperCase(),
-    simple: column.simpleConstraints && column.hidden === 0 && column.notNulls.length <= 1 && column.defaults.length <= 1 &&
+  return parsed.columns.map((column, index) => {
+    const simple = column.simpleConstraints && column.notNulls.length <= 1 && column.defaults.length <= 1 &&
       !column.names.length && !column.primaryKeys.length && !column.uniques.length && !column.checks.length && !column.references.length &&
-      !constrained.has(fold(column.name)),
-  }));
+      !constrained.has(fold(column.name));
+    const generation = simple && !column.defaults.length && column.generation ? {
+      expression: input.tableSql.slice(column.generation.start, column.generation.end),
+      storage: column.hidden === 3 ? 'stored' as const : 'virtual' as const,
+    } : undefined;
+    return { name: column.name, sql: input.tableSql.slice(segments[index].parts[0].start, segments[index].parts.at(-1)!.end),
+      collation: (column.collation ?? 'BINARY').toUpperCase(), simple: simple && column.hidden === 0,
+      ...(generation ? { generation } : {}) };
+  });
 }
 
 /** 只读取受支持的常量及SQLite时钟关键字。整数不经过JS浮点舍入。 */
@@ -703,14 +712,25 @@ function privateCheckReferences(input: ForeignKeyInput, referencedTable: string)
 /** 分离最终准确定义与私有CHECK求值声明；无数据库访问，也不签发新建/复制最终表的执行权。 */
 export function compileSqliteTableRebuildCheckedCopyDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColumn: string): SqliteTableRebuildCheckedCopyDefinition {
   // 先沿原整批编译路径核对所有原SQL绑定及描述符，不能先spread调用未校验的约束getter。
-  const planned = compileDefinition(input), columns = planned.columnMapping.map(({ name }) =>
-    ({ name, hidden: input.columns.find(original => original.name === name)?.hidden ?? 0 }));
+  const planned = compileDefinition(input), hidden = new Map(input.columns.map(column => [column.name, column.hidden]));
+  for (const addition of input.additions ?? []) hidden.set(addition.name, sqliteTableRebuildAdditionHidden(addition));
+  const columns = planned.columnMapping.map(({ name }) => ({ name, hidden: hidden.get(name)! }));
   const plannedInput = { table: input.candidateName, tableSql: planned.candidateSql, columns }, source = definition({ ...plannedInput, candidateName: input.candidateName, changes: [] });
   const finalSql = planned.candidateSql.slice(0, source.table.start) + quote(input.table) + planned.candidateSql.slice(source.table.end);
   if (encoder.encode(finalSql).length > limits.sqlBytes) throw invalid();
   const relocated = privateCheckReferences(plannedInput, input.table);
   const copied = compileCopyDefinition({ ...plannedInput, tableSql: relocated.tableSql, candidateName: input.candidateName, changes: [] }, ordinalColumn, true);
   return { ...copied, finalSql, privateSql: relocated.tableSql, qualifiedCheckReferences: relocated.references };
+}
+
+/** 生成表达式只能占一个完整括号分组，SQLite 负责验证引用、函数和真实存量值。 */
+function buildRebuildAddition(column: SqliteTableRebuildAddition): string {
+  if (!('generation' in column)) return buildSqliteTableCreateColumn(column);
+  const expression = '(\n' + column.generation.expression + '\n)', parts = tokenize(expression);
+  if (parts.length <= 2 || groupEnd(parts, 0) !== parts.length) throw Error('SQLite生成列公式无法作为单个表达式加入');
+  const type = column.declaredType ? ' ' + quote(column.declaredType) : '';
+  return quote(column.name) + type + (column.nullable ? '' : ' NOT NULL') + (column.collation ? ' COLLATE ' + column.collation : '') +
+    ' GENERATED ALWAYS AS ' + expression + ' ' + column.generation.storage.toUpperCase();
 }
 
 /** 普通候选与带私有编号候选共享同一跨度编译，不复制或重新实现默认值/约束解析。 */
@@ -726,8 +746,8 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
     const source = definition(input);
     // 插在最后一个原字段与表级约束之间，保留已有列序、注释和约束正文。
     const boundary = source.segments.filter(segment => segment.column !== undefined).at(-1)!.end;
-    const tableSql = input.tableSql.slice(0, boundary) + ',\n' + additions.map(buildSqliteTableCreateColumn).join(',\n') + '\n' + input.tableSql.slice(boundary);
-    const columns = [...input.columns, ...additions.map(({ name }) => ({ name, hidden: 0 }))];
+    const tableSql = input.tableSql.slice(0, boundary) + ',\n' + additions.map(buildRebuildAddition).join(',\n') + '\n' + input.tableSql.slice(boundary);
+    const columns = [...input.columns, ...additions.map(column => ({ name: column.name, hidden: sqliteTableRebuildAdditionHidden(column) }))];
     const columnOrder = input.columnOrder && [...copySqliteTableRebuildColumnOrder(input.columnOrder, input.columns.map(column => column.name)), ...additions.map(column => column.name)];
     return compileDefinition({ ...input, tableSql, columns, columnOrder, additions: undefined }, ordinalColumn, true);
   }

@@ -13,7 +13,7 @@ import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, verifySqliteStr
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 import { sqliteColumnsConfirmation, sqliteStructureCopyNames } from '../shared/sqliteColumns';
 import { sqliteTableHasAutoincrement } from './sqliteSchemaExport';
-import { buildSqliteTableCreateDefault, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
+import { buildSqliteTableCreateDefault } from '../shared/sqliteTableCreate';
 import { compileSqliteTableRebuildDefinition, compileSqliteTableRebuildCheckedCopyDefinition, normalizeSqliteTableRebuildDefinitionName } from '../shared/sqliteTableRebuildPlan';
 import type { SqliteTablePrimaryKeyEdit } from '../shared/sqliteTablePrimaryKey';
 import type { SqliteTableUniqueEdit } from '../shared/sqliteTableUnique';
@@ -21,7 +21,7 @@ import type { SqliteTableCheckEdit } from '../shared/sqliteTableChecks';
 import type { SqliteTableForeignKeyEdit } from '../shared/sqliteTableForeignKeys';
 import { buildSqliteTableRebuildGroupPlan, type buildSqliteTableRebuildPlan, type SqliteTableRebuildNames } from '../shared/sqliteTableRebuildExecutionPlan';
 import { sqliteRebuildStoredKeyEquivalent, type SqliteRebuildComparisonInput } from '../engine/sqlite/rebuildComparison';
-import { sqliteTableRebuildInspectionSchema, sqliteTableRebuildPreviewOutputSchema, sqliteTableRebuildLimits as limits, sqliteTableRebuildMessages as text, type SqliteTableRebuildInspectInput, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewInput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildApplyInput, type SqliteTableRebuildReleaseInput, type SqliteTableRebuildChange, type SqliteTableRebuildEdits, type SqliteTableRebuildFact, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
+import { sqliteTableRebuildAdditionHidden, sqliteTableRebuildInspectionSchema, sqliteTableRebuildPreviewOutputSchema, sqliteTableRebuildLimits as limits, sqliteTableRebuildMessages as text, type SqliteTableRebuildAddition, type SqliteTableRebuildInspectInput, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewInput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildApplyInput, type SqliteTableRebuildReleaseInput, type SqliteTableRebuildChange, type SqliteTableRebuildEdits, type SqliteTableRebuildFact, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
 
 export interface SqliteTableRebuildInspectRequest extends SqliteTableRebuildInspectInput { assertCurrent(): void; }
 export interface SqliteTableRebuildPreviewRequest extends SqliteTableRebuildPreviewInput { rebuildNames: SqliteTableRebuildNames; additionalNames?: SqliteTableRebuildNames[]; assertCurrent(): void; }
@@ -257,7 +257,7 @@ export class SqliteTableRebuild {
     return { check: () => pins.forEach(pin => pin.check()), release };
   }
   /** 单表管理继续沿用原目录能力，和多表比较共用预览发布。 */
-  preview(catalogue: SqliteTableRebuildCatalogue, changes: SqliteTableRebuildChange[], names: SqliteTableRebuildNames, columnOrder?: string[], foreignKeyEdits?: SqliteTableForeignKeyEdit[], primaryKeyEdit?: SqliteTablePrimaryKeyEdit, uniqueEdits?: SqliteTableUniqueEdit[], checkEdits?: SqliteTableCheckEdit[], additions?: SqliteTableCreateColumn[]): SqliteTableRebuildPreviewOutput {
+  preview(catalogue: SqliteTableRebuildCatalogue, changes: SqliteTableRebuildChange[], names: SqliteTableRebuildNames, columnOrder?: string[], foreignKeyEdits?: SqliteTableForeignKeyEdit[], primaryKeyEdit?: SqliteTablePrimaryKeyEdit, uniqueEdits?: SqliteTableUniqueEdit[], checkEdits?: SqliteTableCheckEdit[], additions?: SqliteTableRebuildAddition[]): SqliteTableRebuildPreviewOutput {
     return this.previewGroup([{ catalogue, names, changes, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions }]);
   }
   previewGroup(selections: readonly RebuildSelection[]): SqliteTableRebuildPreviewOutput {
@@ -313,10 +313,11 @@ function expectedColumns(snapshot: SqliteTableRebuildSnapshot, changes: SqliteTa
   const columns = columnOrder ? columnOrder.map(name => snapshot.facts.columns.find(column => column.name === name)!) : snapshot.facts.columns;
   const original = columns.map((column, cid) => { const change = changes.find(change => fold(change.column) === fold(column.name)); return { ...column, cid, ...(keyLayout?.columns.find(value => value.name === column.name) ?? {}), ...(change?.declaredType !== undefined ? { declaredType: change.declaredType } : {}), ...(change?.default !== undefined ? { defaultSql: buildSqliteTableCreateDefault(change.default) ?? null } : {}) }; });
   for (const column of additions ?? []) {
-    const defaultSql = buildSqliteTableCreateDefault(column.default);
+    const defaultSql = 'default' in column ? buildSqliteTableCreateDefault(column.default) : undefined;
     // 原生目录去掉 DEFAULT 表达式最外层的括号，字符串字面量中的括号仍需保留。
     original.push({ cid: original.length, name: column.name, declaredType: column.declaredType, notNull: !column.nullable,
-      defaultSql: defaultSql?.startsWith('(') ? defaultSql.slice(1, -1) : defaultSql ?? null, primaryKey: 0, hidden: 0 });
+      defaultSql: defaultSql?.startsWith('(') ? defaultSql.slice(1, -1) : defaultSql ?? null, primaryKey: 0,
+      hidden: sqliteTableRebuildAdditionHidden(column) });
   }
   return original;
 }
@@ -555,7 +556,10 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
         check();
         if (step.role === 'verification-create') {
           const first = comparison(snapshot.target.table, names.candidate, names.ordinal, sourceFields, before.rowIdentity, identity, tablePlan.compiled.losslessColumns, undefined, tablePlan.columnOrder);
-          if (tablePlan.compiled.additions) first.candidateAddedColumns = tablePlan.compiled.additions.map(column => column.name);
+          if (tablePlan.compiled.additions) first.candidateAddedColumns = tablePlan.compiled.additions.map(column => {
+            const hidden = sqliteTableRebuildAdditionHidden(column);
+            return hidden ? { name: column.name, hidden } : column.name;
+          });
           if (tablePlan.compiled.rowidChanged) { first.rowidTransition = first.rowid; delete first.rowid; }
           await compare(first); verifiedRows = (verifiedBefore + BigInt(tableRows)).toString(); record('writing');
         }

@@ -1,6 +1,7 @@
 import { sqliteColumnsActionsSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
 import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
-import { sqliteTableRebuildChangesSchema, type SqliteTableRebuildChange, type SqliteTableRebuildInspectOutput } from '../shared/sqliteTableRebuild';
+import { sqliteTableRebuildChangesSchema, sqliteTableRebuildGeneratedAdditionSchema,
+  type SqliteTableRebuildAddition, type SqliteTableRebuildChange, type SqliteTableRebuildInspectOutput } from '../shared/sqliteTableRebuild';
 import { inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
 
 type Catalogue = SqliteColumnsInspectOutput;
@@ -13,7 +14,7 @@ export interface SqliteColumnDifference {
   target?: string;
   action?: SqliteColumnsAction;
   rebuild?: SqliteTableRebuildChange;
-  addition?: SqliteTableCreateColumn;
+  addition?: SqliteTableRebuildAddition;
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
@@ -30,7 +31,7 @@ function describe(catalogue: Catalogue) {
   return new Map(catalogue.columns.map((column, index) => [fold(column.name), { column, declaration: declarations[index] }]));
 }
 
-/** 比对原生属性以及有界的声明片段。只有可以完整还原的普通列才生成同步动作。 */
+/** 比对原生属性以及有界的声明片段，普通列不能丢失原约束来换取可同步。 */
 function plain(column: Column, declaration: Declaration | undefined): SqliteTableCreateColumn | undefined {
   if (!declaration?.simple || column.primaryKey !== 0 || column.hidden !== 0) return;
   const collation = declaration.collation;
@@ -74,7 +75,7 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
     const donor = left.get(name), current = right.get(name);
     let action: SqliteColumnsAction | undefined;
     let rebuild: SqliteTableRebuildChange | undefined;
-    let addition: SqliteTableCreateColumn | undefined;
+    let addition: SqliteTableRebuildAddition | undefined;
     if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
       rebuild = existingColumnChange(donor.column, current.column, source, target);
       if (rebuild?.declaredType === undefined && rebuild?.default === undefined && rebuild?.notNull !== undefined && target.capabilities.alterNullability)
@@ -84,6 +85,13 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
         if (donor.column.defaultSql === current.column.defaultSql || leftDefault && rightDefault && JSON.stringify(leftDefault) === JSON.stringify(rightDefault)) continue;
       }
     }
+    // 重建会规范化新增声明的布局，但表达式的原始内容、类型和计算方式保持。
+    const fromGeneration = donor?.declaration?.generation, toGeneration = current?.declaration?.generation;
+    if (fromGeneration && toGeneration && donor && current &&
+      fromGeneration.storage === toGeneration.storage && fromGeneration.expression.trim() === toGeneration.expression.trim() &&
+      donor.declaration?.collation === current.declaration?.collation &&
+      fold(donor.column.declaredType) === fold(current.column.declaredType) && donor.column.notNull === current.column.notNull &&
+      compatibleType(donor.column.declaredType, source, target)) continue;
     if (donor && current && donor.declaration?.sql === current.declaration?.sql && attributes(donor.column) === attributes(current.column)) continue;
     if (donor && !current) {
       const intended = plain(donor.column, donor.declaration);
@@ -91,6 +99,12 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
         const add = { kind: 'add' as const, column: intended };
         if (sqliteColumnsActionsSchema.safeParse([add]).success) action = add;
         else addition = intended;
+      } else if (fromGeneration && compatibleType(donor.column.declaredType, source, target)) {
+        const generated = sqliteTableRebuildGeneratedAdditionSchema.safeParse({
+          name: donor.column.name, declaredType: donor.column.declaredType, nullable: !donor.column.notNull,
+          collation: donor.declaration?.collation, generation: fromGeneration,
+        });
+        if (generated.success) addition = generated.data;
       }
     } else if (!donor && current?.declaration?.simple && current.column.primaryKey === 0) {
       action = { kind: 'drop', name: current.column.name };

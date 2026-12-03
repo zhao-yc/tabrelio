@@ -23,6 +23,7 @@ export const sqliteStructureCompareZh = {
   columnSnapshot: '新增字段追加到末尾。收紧可空性时会核对目标存量记录。',
   dropColumn: '删除目标字段',
   dropColumnWarning: (count: number) => `将删除目标中的 ${count} 个字段及其存量值。提交前检查视图输出、触发器和外键。`,
+  addGenerated: (storage: 'virtual' | 'stored') => storage === 'stored' ? '新增存储生成列' : '新增虚拟生成列',
   rebuildSnapshot: '将重建目标表并核对存量记录。数据无法无损保留时，整批回滚。',
   rebuildExportHint: '重建计划另存为 SQL 审阅稿，执行时请在本窗口确认。',
   targetChanged: '目标表或依赖定义已变化，请重新比较。',

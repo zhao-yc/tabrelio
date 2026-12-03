@@ -4,7 +4,7 @@ import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsPre
 import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
-import type { SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
+import type { SqliteTableRebuildAddition, SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
@@ -117,7 +117,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const chosenColumns = columns.filter(item => selected.has(item.name));
   const columnActions = chosenColumns.flatMap(item => item.action ? [item.action] : []);
   const rebuildChanges = chosenColumns.flatMap(item => item.rebuild ? [item.rebuild] : []);
-  const additions = chosenColumns.flatMap(item => item.action?.kind === 'add' ? [item.action.column] : item.addition ? [item.addition] : []);
+  const additions = chosenColumns.flatMap<SqliteTableRebuildAddition>(item =>
+    item.action?.kind === 'add' ? [item.action.column] : item.addition ? [item.addition] : []);
   const needsRebuild = chosenColumns.some(item => !item.action && (item.rebuild || item.addition));
   const dropColumns = columnActions.flatMap(action => action.kind === 'drop' ? [action.name] : []);
   const dropsColumns = dropColumns.length > 0;
@@ -125,7 +126,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
     name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition),
-    summary: item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
+    summary: item.addition && 'generation' in item.addition ? text.addGenerated(item.addition.generation.storage) :
+      item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
   })) : scope === 'triggers' ? triggers.map(item => ({
     name: item.name, source: item.source?.sql, target: item.target?.sql, selectable: !!item.action,
     summary: !item.action ? text.unavailable : item.action === 'replace' ? text.replace : item.action === 'create' ? text.create : text.drop,
