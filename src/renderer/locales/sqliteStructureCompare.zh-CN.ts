@@ -25,7 +25,7 @@ export const sqliteStructureCompareZh = {
   dropColumnWarning: (count: number) => `将删除目标中的 ${count} 个字段及其存量值。提交前检查视图输出、触发器和外键。`,
   rebuildSnapshot: '将重建目标表并核对存量记录。数据无法无损保留时，整批回滚。',
   rebuildExportHint: '重建计划另存为 SQL 审阅稿，执行时请在本窗口确认。',
-  mixedColumns: '请另行确认需要重建表的修改。', targetChanged: '目标表或依赖定义已变化，请重新比较。',
+  mixedColumns: '删除目标字段需要单独预览和确认。', targetChanged: '目标表或依赖定义已变化，请重新比较。',
   sourceChanged: '来源字段定义已变化，请重新比较。',
   previewColumns: '预览所选字段', applyColumns: '确认同步字段',
   create: '新增', replace: '重建', drop: '删除', unavailable: '需手动核对',

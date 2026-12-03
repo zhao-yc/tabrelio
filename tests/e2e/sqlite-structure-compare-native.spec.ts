@@ -522,6 +522,7 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
       exact INTEGER DEFAULT 9223372036854775807, raw BLOB DEFAULT x'00ff',
       display TEXT COLLATE RTRIM DEFAULT 'O''Reilly', required TEXT NOT NULL,
       measured REAL DEFAULT 0.5, created_at TEXT DEFAULT CURRENT_TIMESTAMP, retired INTEGER,
+      version_tag TEXT DEFAULT 'v2', migrated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       guarded TEXT CHECK(length(guarded) < 10), unique_text TEXT, UNIQUE(unique_text));
       CREATE INDEX idx_note ON original(note DESC);
       CREATE UNIQUE INDEX idx_partial ON original(trim(note) COLLATE NOCASE) WHERE note <> '';
@@ -627,10 +628,6 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
       await expect(field('guarded')).toBeDisabled();
       await expect(field('unique_text')).toBeDisabled();
       for (const name of ['exact', 'raw', 'display', 'required']) await field(name).check();
-      await field('measured').check();
-      await expect(dialog.getByText(text.mixedColumns, { exact: true })).toBeVisible();
-      await expect(previewFields).toBeDisabled();
-      await field('measured').uncheck();
       await previewFields.click();
       const sql = dialog.locator('.pg-create-sql');
       await expect(sql).toContainText('DEFAULT 9223372036854775807');
@@ -669,12 +666,14 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
     async function submitRebuild(exportReview = false) {
       const diskBefore = inspect();
       await compare.click();
-      for (const name of ['measured', 'created_at', 'retired']) await field(name).check();
+      for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at']) await field(name).check();
       await previewFields.click();
       await expect(dialog.getByText(text.rebuildSnapshot, { exact: true })).toBeVisible();
       const sql = dialog.locator('.pg-create-sql');
       await expect(sql).toContainText('CURRENT_TIMESTAMP');
       await expect(sql).toContainText('DEFAULT 0.5');
+      await expect(sql).toContainText('"version_tag" "TEXT" COLLATE BINARY DEFAULT \'v2\'');
+      await expect(sql).toContainText('"migrated_at" "TEXT" NOT NULL COLLATE BINARY DEFAULT CURRENT_TIMESTAMP');
       if (exportReview) {
         const review = await saveSqliteStructureScript(dialog, info, '重建审阅稿.sql');
         expect(review).toContain('SQLite 结构同步 SQL 审阅稿');
@@ -701,11 +700,13 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
         { name: 'measured', type: 'REAL', dflt_value: '0.5' }, { name: 'retired', type: 'INTEGER', dflt_value: null }]);
       expect(verifyRebuild.prepare('SELECT id,measured,typeof(measured) AS storage,created_at,retired FROM clone').get()).toEqual(
         { id: 37, measured: 0.5, storage: 'real', created_at: 'old', retired: 3 });
+      expect(verifyRebuild.prepare('SELECT version_tag,migrated_at FROM clone').get()).toEqual(
+        { version_tag: 'v2', migrated_at: expect.stringMatching(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/) });
     } finally { verifyRebuild.close(); }
     expect(inspect().schema.filter(row => row.type === 'index')).toEqual(beforeRebuild.schema.filter(row => row.type === 'index'));
     await compare.click();
     await expect(field('guarded')).toBeDisabled();
-    for (const name of ['measured', 'created_at', 'retired']) await expect(field(name)).toHaveCount(0);
+    for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at']) await expect(field(name)).toHaveCount(0);
 
     await dialog.getByLabel(text.scope, { exact: true }).selectOption('triggers');
     const previewTrigger = dialog.getByRole('button', { name: text.previewTrigger, exact: true });

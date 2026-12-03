@@ -5,7 +5,7 @@ import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/se
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { readSqliteTableCatalogue, quoteSqliteIdentifier as q, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { sqliteTableHasAutoincrement } from './sqliteSchemaExport';
-import { buildSqliteTableCreateDefault } from '../shared/sqliteTableCreate';
+import { buildSqliteTableCreateDefault, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
 import { compileSqliteTableRebuildDefinition, compileSqliteTableRebuildCheckedCopyDefinition, normalizeSqliteTableRebuildDefinitionName } from '../shared/sqliteTableRebuildPlan';
 import type { SqliteTablePrimaryKeyEdit } from '../shared/sqliteTablePrimaryKey';
 import type { SqliteTableUniqueEdit } from '../shared/sqliteTableUnique';
@@ -174,7 +174,7 @@ export async function verifySqliteTableRebuild(driver: SqliteDriverSession, snap
 
 type Compiled = ReturnType<typeof buildSqliteTableRebuildPlan>;
 export interface SqliteTableRebuildCatalogue extends SqliteTableRebuildSnapshot { id: string; expires: number; bytes: number; }
-export interface SqliteTableRebuildClaim { id: string; catalogue: SqliteTableRebuildCatalogue; compiled: Compiled; changes: SqliteTableRebuildChange[]; columnOrder?: string[]; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: SqliteTableUniqueEdit[]; checkEdits?: SqliteTableCheckEdit[]; expires: number; bytes: number; confirmed: boolean; }
+export interface SqliteTableRebuildClaim { id: string; catalogue: SqliteTableRebuildCatalogue; compiled: Compiled; changes: SqliteTableRebuildChange[]; additions?: SqliteTableCreateColumn[]; columnOrder?: string[]; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: SqliteTableUniqueEdit[]; checkEdits?: SqliteTableCheckEdit[]; expires: number; bytes: number; confirmed: boolean; }
 /** sqlite_sequence的目标存在性与原rowid/水位精确保留，不把复制后的MAX(id)冒充原序列。 */
 function targetSequence(facts: RebuildFacts, table: string): SqliteValue[] | undefined {
   const values = facts.sequences.filter(row => row[1] === table); if (values.length > 1) throw Error('SQLite重建目标有重复序列，无法准确恢复');
@@ -212,11 +212,11 @@ export class SqliteTableRebuild {
     return { check: () => { if (released || this.revoked.has(value)) throw Error(stale); }, release: () => { if (released) return; released = true; const count = this.pins.get(value)!; if (count > 1) this.pins.set(value, count - 1); else { this.pins.delete(value); if (this.catalogues.get(value.id) !== value) this.catalogueBytes -= value.bytes; } } };
   }
   /** 预览仅编译固定计划，不CREATE候选或尝试用户默认值表达式。 */
-  preview(catalogue: SqliteTableRebuildCatalogue, rawChanges: SqliteTableRebuildChange[], names: SqliteTableRebuildNames, columnOrder?: readonly string[], foreignKeyEdits?: readonly SqliteTableForeignKeyEdit[], primaryKeyEdit?: SqliteTablePrimaryKeyEdit, uniqueEdits?: readonly SqliteTableUniqueEdit[], checkEdits?: readonly SqliteTableCheckEdit[]): SqliteTableRebuildPreviewOutput {
-    if (this.revoked.has(catalogue)) throw Error(stale); const changes = sqliteTableRebuildEditsSchema.parse(rawChanges), compiled = buildSqliteTableRebuildPlan(publicSource(catalogue), changes, names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits); this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ catalogue, compiled, changes, ...(compiled.checkEdits ? { checkEdits: compiled.checkEdits } : {}), ...(compiled.uniqueEdits ? { uniqueEdits: compiled.uniqueEdits } : {}), ...(compiled.primaryKeyEdit ? { primaryKeyEdit: compiled.primaryKeyEdit } : {}), ...(compiled.foreignKeyEdits ? { foreignKeyEdits: compiled.foreignKeyEdits } : {}) }));
+  preview(catalogue: SqliteTableRebuildCatalogue, rawChanges: SqliteTableRebuildChange[], names: SqliteTableRebuildNames, columnOrder?: readonly string[], foreignKeyEdits?: readonly SqliteTableForeignKeyEdit[], primaryKeyEdit?: SqliteTablePrimaryKeyEdit, uniqueEdits?: readonly SqliteTableUniqueEdit[], checkEdits?: readonly SqliteTableCheckEdit[], additions?: readonly SqliteTableCreateColumn[]): SqliteTableRebuildPreviewOutput {
+    if (this.revoked.has(catalogue)) throw Error(stale); const changes = sqliteTableRebuildEditsSchema.parse(rawChanges), compiled = buildSqliteTableRebuildPlan(publicSource(catalogue), changes, names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions); this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ catalogue, compiled, changes, ...(compiled.checkEdits ? { checkEdits: compiled.checkEdits } : {}), ...(compiled.uniqueEdits ? { uniqueEdits: compiled.uniqueEdits } : {}), ...(compiled.primaryKeyEdit ? { primaryKeyEdit: compiled.primaryKeyEdit } : {}), ...(compiled.foreignKeyEdits ? { foreignKeyEdits: compiled.foreignKeyEdits } : {}) }));
     if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite重建预览能力预算已满');
-    const value: SqliteTableRebuildClaim = { id: randomUUID(), catalogue, compiled, changes: structuredClone(changes), ...(compiled.checkEdits ? { checkEdits: structuredClone(compiled.checkEdits) } : {}), ...(compiled.uniqueEdits ? { uniqueEdits: structuredClone(compiled.uniqueEdits) } : {}), ...(compiled.primaryKeyEdit ? { primaryKeyEdit: structuredClone(compiled.primaryKeyEdit) } : {}), ...(compiled.columnOrder ? { columnOrder: [...compiled.columnOrder] } : {}), ...(compiled.foreignKeyEdits ? { foreignKeyEdits: structuredClone(compiled.foreignKeyEdits) } : {}), expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false }; this.previews.set(value.id, value); this.previewBytes += bytes;
-    return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, sql: [...compiled.sql], confirmation: 'main.' + catalogue.target.table, changedTypes: compiled.changedTypes, changedDefaults: compiled.changedDefaults, ...(compiled.changedNotNull ? { changedNotNull: compiled.changedNotNull } : {}), ...(compiled.changedChecks ? { changedChecks: compiled.changedChecks } : {}), ...(compiled.changedUniques ? { changedUniques: compiled.changedUniques } : {}), ...(compiled.changedPrimaryKey ? { changedPrimaryKey: true as const } : {}), ...(compiled.changedOrder ? { changedOrder: true as const } : {}), ...(compiled.changedForeignKeys ? { changedForeignKeys: compiled.changedForeignKeys } : {}), warnings: [...compiled.warnings], expiresAt: new Date(value.expires).toISOString() };
+    const value: SqliteTableRebuildClaim = { id: randomUUID(), catalogue, compiled, changes: structuredClone(changes), ...(compiled.additions ? { additions: structuredClone(compiled.additions) } : {}), ...(compiled.checkEdits ? { checkEdits: structuredClone(compiled.checkEdits) } : {}), ...(compiled.uniqueEdits ? { uniqueEdits: structuredClone(compiled.uniqueEdits) } : {}), ...(compiled.primaryKeyEdit ? { primaryKeyEdit: structuredClone(compiled.primaryKeyEdit) } : {}), ...(compiled.columnOrder ? { columnOrder: [...compiled.columnOrder] } : {}), ...(compiled.foreignKeyEdits ? { foreignKeyEdits: structuredClone(compiled.foreignKeyEdits) } : {}), expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false }; this.previews.set(value.id, value); this.previewBytes += bytes;
+    return { previewId: value.id, catalogueId: catalogue.id, target: { ...catalogue.target }, sql: [...compiled.sql], confirmation: 'main.' + catalogue.target.table, changedTypes: compiled.changedTypes, changedDefaults: compiled.changedDefaults, ...(compiled.additions ? { addedColumns: compiled.additions.length } : {}), ...(compiled.changedNotNull ? { changedNotNull: compiled.changedNotNull } : {}), ...(compiled.changedChecks ? { changedChecks: compiled.changedChecks } : {}), ...(compiled.changedUniques ? { changedUniques: compiled.changedUniques } : {}), ...(compiled.changedPrimaryKey ? { changedPrimaryKey: true as const } : {}), ...(compiled.changedOrder ? { changedOrder: true as const } : {}), ...(compiled.changedForeignKeys ? { changedForeignKeys: compiled.changedForeignKeys } : {}), warnings: [...compiled.warnings], expiresAt: new Date(value.expires).toISOString() };
   }
   /** 确认失败也消费准确preview，不能把同一次确认自动重放。 */
   claim(input: SqliteTableRebuildApplyInput): SqliteTableRebuildClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id); return { ...value, confirmed: input.confirmation === 'main.' + value.catalogue.target.table }; }
@@ -231,9 +231,16 @@ async function readColumns(driver: SqliteDriverSession, table: string, control: 
   return rows.map(row => ({ cid: Number(integer(row[0])), name: row[1] as string, declaredType: row[2] as string, notNull: integer(row[3]) === '1', defaultSql: row[4] as string | null, primaryKey: Number(integer(row[5])), hidden: Number(integer(row[6])) }));
 }
 /** 仅明确PK计划可更新主键和隐含可空性；名称、生成标记及未计划列属性必须保持。 */
-function expectedColumns(snapshot: SqliteTableRebuildSnapshot, changes: SqliteTableRebuildChange[], columnOrder?: string[], keyLayout?: Compiled['keyLayout']): Column[] {
+function expectedColumns(snapshot: SqliteTableRebuildSnapshot, changes: SqliteTableRebuildChange[], columnOrder?: string[], keyLayout?: Compiled['keyLayout'], additions?: Compiled['additions']): Column[] {
   const columns = columnOrder ? columnOrder.map(name => snapshot.facts.columns.find(column => column.name === name)!) : snapshot.facts.columns;
-  return columns.map((column, cid) => { const change = changes.find(change => fold(change.column) === fold(column.name)); return { ...column, cid, ...(keyLayout?.columns.find(value => value.name === column.name) ?? {}), ...(change?.declaredType !== undefined ? { declaredType: change.declaredType } : {}), ...(change?.default !== undefined ? { defaultSql: buildSqliteTableCreateDefault(change.default) ?? null } : {}) }; });
+  const original = columns.map((column, cid) => { const change = changes.find(change => fold(change.column) === fold(column.name)); return { ...column, cid, ...(keyLayout?.columns.find(value => value.name === column.name) ?? {}), ...(change?.declaredType !== undefined ? { declaredType: change.declaredType } : {}), ...(change?.default !== undefined ? { defaultSql: buildSqliteTableCreateDefault(change.default) ?? null } : {}) }; });
+  for (const column of additions ?? []) {
+    const defaultSql = buildSqliteTableCreateDefault(column.default);
+    // 原生目录去掉 DEFAULT 表达式最外层的括号，字符串字面量中的括号仍需保留。
+    original.push({ cid: original.length, name: column.name, declaredType: column.declaredType, notNull: !column.nullable,
+      defaultSql: defaultSql?.startsWith('(') ? defaultSql.slice(1, -1) : defaultSql ?? null, primaryKey: 0, hidden: 0 });
+  }
+  return original;
 }
 function userColumns(columns: Column[], ordinal?: string): Column[] { return columns.filter(column => column.name !== ordinal).map((column, cid) => ({ ...column, cid })); }
 /** 精确原生对象列表只允许计划目标及其附属索引/触发器发生重建。 */
@@ -305,7 +312,7 @@ async function assertForeignSubset(before: ForeignViolation[], after: ForeignVio
 }
 /** 更名核完整正文；CHECK原名路线分别核私有表达式及保留原限定引用的最终表达式。 */
 function sameDefinition(candidateSql: string, finalSql: string, claim: SqliteTableRebuildClaim): boolean {
-  const columns = expectedColumns(claim.catalogue, claim.changes, claim.columnOrder, claim.compiled.keyLayout).map(column => ({ name: column.name, hidden: column.hidden }));
+  const columns = expectedColumns(claim.catalogue, claim.changes, claim.columnOrder, claim.compiled.keyLayout, claim.compiled.additions).map(column => ({ name: column.name, hidden: column.hidden }));
   if (claim.compiled.checkCopy) {
     const normalized = (table: string, tableSql: string) => normalizeSqliteTableRebuildDefinitionName({ table, tableSql, columns }, claim.compiled.names.verificationCandidate);
     return normalized(claim.compiled.names.candidate, candidateSql) === normalized(claim.compiled.names.candidate, claim.compiled.checkCopy.privateSql) && normalized(claim.catalogue.target.table, finalSql) === normalized(claim.catalogue.target.table, claim.compiled.checkCopy.finalSql);
@@ -336,14 +343,15 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
   const compare = async (request: SqliteRebuildComparisonInput) => { check(); const result = await driver.rebuildCompare(request, { onProgress: () => { check(); } }); check(); if (result.sourceRows !== sourceRows || result.candidateRows !== sourceRows || result.verifiedRows !== sourceRows) throw Error('SQLite重建全量比较数量与写锁内COUNT不一致'); };
   try {
     check(); if (!claim.confirmed || snapshot.profile.sqlite.readOnly || driver.readOnly || !driver.isRebuildWriter || driver.transaction !== false || !equal(driver.identity, snapshot.identity) || driver.version !== snapshot.version) throw Error(stale);
-    copySqliteTableRebuildNames(claim.compiled.names); if (!equal(buildSqliteTableRebuildPlan(publicSource(snapshot), claim.changes, claim.compiled.names, claim.columnOrder, claim.foreignKeyEdits, claim.primaryKeyEdit, claim.uniqueEdits, claim.checkEdits), claim.compiled)) throw Error(stale); await assertFile(snapshot, control); record('not-sent');
+    copySqliteTableRebuildNames(claim.compiled.names); if (!equal(buildSqliteTableRebuildPlan(publicSource(snapshot), claim.changes, claim.compiled.names, claim.columnOrder, claim.foreignKeyEdits, claim.primaryKeyEdit, claim.uniqueEdits, claim.checkEdits, claim.additions), claim.compiled)) throw Error(stale); await assertFile(snapshot, control); record('not-sent');
     try { await driver.execute('BEGIN IMMEDIATE'); begun = true; } catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults[0]?.transaction === true) begun = true; throw reason; }
     check(); await assertFile(snapshot, control); before = await readFacts(driver, snapshot.target.table, control); if (!sameFacts(snapshot.facts, before)) throw Error(stale); sourceRows = await countRows(driver, snapshot.target.table, control); record('writing');
-    const names = claim.compiled.names, sourceFields = before.columns.map(column => column.name), identity = claim.compiled.candidateRowIdentity, expected = expectedColumns(snapshot, claim.changes, claim.columnOrder, claim.compiled.keyLayout), fields = expected.map(column => column.name);
+    const names = claim.compiled.names, sourceFields = before.columns.map(column => column.name), identity = claim.compiled.candidateRowIdentity, expected = expectedColumns(snapshot, claim.changes, claim.columnOrder, claim.compiled.keyLayout, claim.compiled.additions), fields = expected.map(column => column.name);
     for (const step of claim.compiled.steps) {
       check();
       if (step.role === 'verification-create') {
         const first = comparison(snapshot.target.table, names.candidate, names.ordinal, sourceFields, before.rowIdentity, identity, claim.compiled.losslessColumns, undefined, claim.columnOrder);
+        if (claim.compiled.additions) first.candidateAddedColumns = claim.compiled.additions.map(column => column.name);
         if (claim.compiled.rowidChanged) { first.rowidTransition = first.rowid; delete first.rowid; }
         await compare(first); verifiedRows = sourceRows; record('writing');
       }
@@ -352,8 +360,8 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
         if (!equal(await readColumns(driver, names.candidate, control), expected)) throw Error('SQLite移除内部序号后完整用户字段定义不一致');
         await compare(comparison(names.candidate, names.verificationCandidate, names.verificationOrdinal, fields, identity, identity));
         const rows = await read(driver, 'SELECT ' + exact('sql') + ' FROM main.sqlite_schema WHERE type=\'table\' AND name=? COLLATE BINARY', [names.candidate], 1, control); if (rows.length !== 1 || typeof rows[0][0] !== 'string') throw Error('SQLite候选最终定义无法确认'); candidateSql = rows[0][0] as string;
-        if (claim.foreignKeyEdits || claim.primaryKeyEdit || claim.uniqueEdits || claim.compiled.checkCopy || claim.compiled.changedNotNull) {
-          const compileInput = { table: snapshot.target.table, tableSql: before.catalogue.schemaSql, columns: before.columns.map(column => ({ name: column.name, hidden: column.hidden })), candidateName: names.candidate, changes: claim.changes, columnOrder: claim.columnOrder, foreignKeyEdits: claim.foreignKeyEdits, primaryKeyEdit: claim.primaryKeyEdit, uniqueEdits: claim.uniqueEdits, checkEdits: claim.checkEdits };
+        if (claim.foreignKeyEdits || claim.primaryKeyEdit || claim.uniqueEdits || claim.compiled.checkCopy || claim.compiled.changedNotNull || claim.compiled.additions) {
+          const compileInput = { table: snapshot.target.table, tableSql: before.catalogue.schemaSql, columns: before.columns.map(column => ({ name: column.name, hidden: column.hidden })), candidateName: names.candidate, changes: claim.changes, additions: claim.compiled.additions, columnOrder: claim.columnOrder, foreignKeyEdits: claim.foreignKeyEdits, primaryKeyEdit: claim.primaryKeyEdit, uniqueEdits: claim.uniqueEdits, checkEdits: claim.checkEdits };
           const plannedSql = claim.compiled.checkCopy ? compileSqliteTableRebuildCheckedCopyDefinition(compileInput, names.ordinal).privateSql : compileSqliteTableRebuildDefinition(compileInput).candidateSql;
           const normalized = (tableSql: string) => normalizeSqliteTableRebuildDefinitionName({ table: names.candidate, tableSql, columns: expected.map(column => ({ name: column.name, hidden: column.hidden })) }, names.verificationCandidate);
           if (normalized(candidateSql) !== normalized(plannedSql)) throw new ForeignKeyVerificationError(text.foreignDefinition);

@@ -1,5 +1,5 @@
 import { sqliteColumnsActionsSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
-import { sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
+import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
 import { sqliteTableRebuildChangesSchema, type SqliteTableRebuildChange } from '../shared/sqliteTableRebuild';
 import { inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
 
@@ -13,6 +13,7 @@ export interface SqliteColumnDifference {
   target?: string;
   action?: SqliteColumnsAction;
   rebuild?: SqliteTableRebuildChange;
+  addition?: SqliteTableCreateColumn;
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
@@ -32,7 +33,7 @@ function plain(column: Column, declaration: Declaration | undefined): SqliteTabl
   const value = inspectSqliteColumnDefault(column.defaultSql);
   if (!value) return;
   const definition: SqliteTableCreateColumn = { name: column.name, declaredType: column.declaredType, nullable: !column.notNull, default: value, collation };
-  if (sqliteColumnsActionsSchema.safeParse([{ kind: 'add', column: definition }]).success) return definition;
+  if (sqliteTableCreateColumnSchema.safeParse(definition).success) return definition;
 }
 
 function attributes(column: Column) {
@@ -68,6 +69,7 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
     const donor = left.get(name), current = right.get(name);
     let action: SqliteColumnsAction | undefined;
     let rebuild: SqliteTableRebuildChange | undefined;
+    let addition: SqliteTableCreateColumn | undefined;
     if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
       rebuild = existingColumnChange(donor.column, current.column, source, target);
       if (rebuild?.declaredType === undefined && rebuild?.default === undefined && rebuild?.notNull !== undefined && target.capabilities.alterNullability)
@@ -80,14 +82,19 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
     if (donor && current && donor.declaration?.sql === current.declaration?.sql && attributes(donor.column) === attributes(current.column)) continue;
     if (donor && !current) {
       const intended = plain(donor.column, donor.declaration);
-      if (intended && compatibleType(intended.declaredType, source, target)) action = { kind: 'add', column: intended };
+      if (intended && compatibleType(intended.declaredType, source, target)) {
+        const add = { kind: 'add' as const, column: intended };
+        if (sqliteColumnsActionsSchema.safeParse([add]).success) action = add;
+        else addition = intended;
+      }
     } else if (!donor && current?.declaration?.simple && current.column.primaryKey === 0) {
       action = { kind: 'drop', name: current.column.name };
     }
     const display = (value: typeof donor) => value?.declaration?.sql ?? (value && value.column.name + ' ' + value.column.declaredType +
       (value.column.notNull ? ' NOT NULL' : '') + (value.column.defaultSql === null ? '' : ' DEFAULT ' + value.column.defaultSql));
     differences.push({ name: donor?.column.name ?? current!.column.name, source: display(donor), target: display(current),
-      action: target.readOnly ? undefined : action, rebuild: target.readOnly ? undefined : rebuild });
+      action: target.readOnly ? undefined : action, rebuild: target.readOnly ? undefined : rebuild,
+      ...(addition && !target.readOnly ? { addition } : {}) });
   }
   return differences;
 }

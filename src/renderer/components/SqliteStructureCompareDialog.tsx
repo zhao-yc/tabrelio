@@ -121,14 +121,15 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const chosenColumns = columns.filter(item => selected.has(item.name));
   const columnActions = chosenColumns.flatMap(item => item.action ? [item.action] : []);
   const rebuildChanges = chosenColumns.flatMap(item => item.rebuild ? [item.rebuild] : []);
-  const needsRebuild = chosenColumns.some(item => item.rebuild && !item.action);
+  const additions = chosenColumns.flatMap(item => item.action?.kind === 'add' ? [item.action.column] : item.addition ? [item.addition] : []);
+  const needsRebuild = chosenColumns.some(item => !item.action && (item.rebuild || item.addition));
   const dropsColumns = columnActions.some(action => action.kind === 'drop');
-  const mixed = needsRebuild && columnActions.some(action => action.kind === 'add' || action.kind === 'drop');
-  const hasActions = !mixed && !!(indexActions.length || columnActions.length || rebuildChanges.length || selectedTrigger?.action && validTriggerName);
+  const mixed = needsRebuild && dropsColumns;
+  const hasActions = !mixed && !!(indexActions.length || columnActions.length || rebuildChanges.length || additions.length || selectedTrigger?.action && validTriggerName);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
-    name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild),
-    summary: item.action?.kind === 'add' ? text.create : item.action?.kind === 'drop' ? text.dropColumn : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
+    name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition),
+    summary: item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
   })) : scope === 'triggers' ? triggers.map(item => ({
     name: item.name, source: item.source?.sql, target: item.target?.sql, selectable: !!item.action,
     summary: !item.action ? text.unavailable : item.action === 'replace' ? text.replace : item.action === 'create' ? text.create : text.drop,
@@ -217,22 +218,23 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         }
         let output: Exclude<Preview, { scope: 'objects' }>['data'];
         const writer = report.scope === 'columns' ? needsRebuild ? 'rebuild' : 'columns' : 'indexes';
+        if (report.scope === 'columns' && (needsRebuild || dropsColumns)) {
+          const fresh = await invoke('sqlite.columns.inspect', { ...report.source.target, taskId: job.taskId });
+          await release({ scope: 'columns', catalogueId: fresh.catalogueId });
+          if (!current()) return;
+          const latest = new Map(compareSqliteColumns(fresh, report.target).map(item => [item.name, item]));
+          if (chosenColumns.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.name)))) throw Error(text.sourceChanged);
+          job.taskId = uid();
+        }
         if (report.scope === 'columns' && needsRebuild) {
           const fresh = await invoke('sqlite.tableRebuild.inspect', { ...report.target.target, taskId: job.taskId });
           releaseAfter = { scope: 'rebuild', catalogueId: fresh.catalogueId };
           if (!current()) return;
           if (structureKey(report.target) !== structureKey(fresh)) throw Error(text.targetChanged);
           job.taskId = uid();
-          output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: rebuildChanges, taskId: job.taskId });
+          output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: rebuildChanges,
+            ...(additions.length ? { additions } : {}), taskId: job.taskId });
         } else {
-          if (report.scope === 'columns' && dropsColumns) {
-            const fresh = await invoke('sqlite.columns.inspect', { ...report.source.target, taskId: job.taskId });
-            await release({ scope: 'columns', catalogueId: fresh.catalogueId });
-            if (!current()) return;
-            const latest = new Map(compareSqliteColumns(fresh, report.target).map(item => [item.name, item]));
-            if (chosenColumns.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.name)))) throw Error(text.sourceChanged);
-            job.taskId = uid();
-          }
           const input = { catalogueId: report.target.catalogueId, taskId: job.taskId };
           output = await (report.scope === 'columns' ? invoke('sqlite.columns.preview', { ...input, actions: columnActions, ...(dropsColumns ? { confirmDrop: true as const } : {}) }) :
             invoke('sqlite.indexes.preview', { ...input, actions: indexActions }));

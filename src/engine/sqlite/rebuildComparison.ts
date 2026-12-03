@@ -7,6 +7,8 @@ export interface SqliteRebuildComparisonInput {
   source: string; candidate: string; sourceOrder: string[]; candidateOrdinal: string; columns: string[];
   /** 仅实际列重排计划提供准确候选全列序；值投影始终按源columns逐列名核对。 */
   candidateOrder?: string[];
+  /** 仅首次原表到候选表比较可附上计划新增的尾列，后续比较仍逐列验证完整结果。 */
+  candidateAddedColumns?: string[];
   rowid?: { source: string; candidate: string };
   /** 仅Main已确认的整数PK身份迁移：原生验证两端身份并比较全部用户值，不要求旧物理号等于新PK。 */
   rowidTransition?: { source: string; candidate: string };
@@ -64,7 +66,7 @@ function own(input: unknown, required: readonly string[], optional: readonly str
 }
 /** 独立复制原调用的数组和rowid能力，不能在发送或await后继承调用者改动。 */
 export function copySqliteRebuildComparisonInput(raw: unknown): SqliteRebuildComparisonInput {
-  const value = own(raw, ['source', 'candidate', 'sourceOrder', 'candidateOrdinal', 'columns'], ['rowid', 'rowidTransition', 'losslessColumns', 'sourceOrdinal', 'candidateOrder']); let bytes = 200;
+  const value = own(raw, ['source', 'candidate', 'sourceOrder', 'candidateOrdinal', 'columns'], ['rowid', 'rowidTransition', 'losslessColumns', 'sourceOrdinal', 'candidateOrder', 'candidateAddedColumns']); let bytes = 200;
   const name = (input: unknown): string => { if (!validName(input) || (bytes += encoder.encode(input).length + 4) > limits.inputBytes) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID'); return input; };
   const list = (input: unknown, allowEmpty = false): string[] => {
     if (!Array.isArray(input) || Object.getPrototypeOf(input) !== Array.prototype || !allowEmpty && !input.length || input.length > limits.columns || Reflect.ownKeys(input).length !== input.length + 1) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
@@ -80,9 +82,15 @@ export function copySqliteRebuildComparisonInput(raw: unknown): SqliteRebuildCom
   if (losslessColumns?.some(column => !columns.includes(column))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
   const candidateOrder = value.candidateOrder === undefined ? undefined : list(value.candidateOrder);
   if (candidateOrder && (candidateOrder.length !== columns.length || candidateOrder.some(column => !columns.includes(column)))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
+  const candidateAddedColumns = value.candidateAddedColumns === undefined ? undefined : list(value.candidateAddedColumns);
+  if (candidateAddedColumns) {
+    const used = new Set([...columns, candidateOrdinal].map(fold));
+    if (sourceOrdinal || columns.length + candidateAddedColumns.length > limits.columns ||
+      candidateAddedColumns.some(column => used.has(fold(column)))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
+  }
   let rowid: SqliteRebuildComparisonInput['rowid']; if (value.rowid !== undefined) { const pair = own(value.rowid, ['source', 'candidate']); rowid = { source: name(pair.source), candidate: name(pair.candidate) }; }
   let rowidTransition: SqliteRebuildComparisonInput['rowidTransition']; if (value.rowidTransition !== undefined) { const pair = own(value.rowidTransition, ['source', 'candidate']); rowidTransition = { source: name(pair.source), candidate: name(pair.candidate) }; if (rowid || sourceOrdinal) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID'); }
-  return { source, candidate, sourceOrder, candidateOrdinal, columns, ...(rowid ? { rowid } : {}), ...(rowidTransition ? { rowidTransition } : {}), ...(sourceOrdinal === undefined ? {} : { sourceOrdinal }), ...(losslessColumns === undefined ? {} : { losslessColumns }), ...(candidateOrder === undefined ? {} : { candidateOrder }) };
+  return { source, candidate, sourceOrder, candidateOrdinal, columns, ...(rowid ? { rowid } : {}), ...(rowidTransition ? { rowidTransition } : {}), ...(sourceOrdinal === undefined ? {} : { sourceOrdinal }), ...(losslessColumns === undefined ? {} : { losslessColumns }), ...(candidateOrder === undefined ? {} : { candidateOrder }), ...(candidateAddedColumns ? { candidateAddedColumns } : {}) };
 }
 /** 只有相等的完整计数才可成为成功结果；私有比较不能夹带行值或SQL。 */
 export function copySqliteRebuildComparisonResult(raw: unknown): SqliteRebuildComparisonResult {
@@ -219,8 +227,10 @@ export async function compareSqliteRebuildTables(db: DatabaseSync, raw: SqliteRe
   const input = copySqliteRebuildComparisonInput(raw); control.check(); if (!db.isTransaction) return fail('SQLITE_REBUILD_COMPARISON_TRANSACTION_REQUIRED');
   const sourceWithout = withoutRowid(db, input.source, control), candidateWithout = withoutRowid(db, input.candidate, control), sourceColumns = columns(db, input.source, control), candidateColumns = columns(db, input.candidate, control);
   if (sourceWithout !== candidateWithout) return fail('SQLITE_REBUILD_COMPARISON_ROWID_INVALID');
-  const candidateOrder = input.candidateOrder ?? input.columns;
-  if (sourceColumns.length !== input.columns.length + (input.sourceOrdinal ? 1 : 0) || sourceColumns.filter(column => column.name !== input.sourceOrdinal).some((column, index) => column.name !== input.columns[index]) || candidateColumns.length !== input.columns.length + 1 || candidateColumns.filter(column => column.name !== input.candidateOrdinal).some((column, index) => column.name !== candidateOrder[index])) return fail('SQLITE_REBUILD_COMPARISON_COLUMNS_INVALID');
+  const candidateOrder = [...(input.candidateOrder ?? input.columns), ...(input.candidateAddedColumns ?? [])];
+  const candidateFields = candidateColumns.filter(column => column.name !== input.candidateOrdinal);
+  if (sourceColumns.length !== input.columns.length + (input.sourceOrdinal ? 1 : 0) || sourceColumns.filter(column => column.name !== input.sourceOrdinal).some((column, index) => column.name !== input.columns[index]) ||
+    candidateColumns.length !== candidateOrder.length + 1 || candidateFields.some((column, index) => column.name !== candidateOrder[index] || index >= input.columns.length && (column.hidden !== 0 || column.pk !== 0))) return fail('SQLITE_REBUILD_COMPARISON_COLUMNS_INVALID');
   const sourceIndexes = indexes(db, input.source, control), candidateIndexes = indexes(db, input.candidate, control);
   /** 源与候选ordinal均由真实NOT NULL INTEGER和准确完整单列唯一索引授权。 */
   const assertOrdinal = (name: string, fields: Column[], allIndexes: Index[]) => {

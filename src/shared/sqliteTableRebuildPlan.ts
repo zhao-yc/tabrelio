@@ -1,5 +1,6 @@
-import { copySqliteTableRebuildColumnOrder, sqliteTableRebuildEditsSchema } from './sqliteTableRebuild';
-import { buildSqliteTableCreateDefault, sqliteTableCreateColumnSchema, type SqliteTableCreateDefault } from './sqliteTableCreate';
+import { copySqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionsSchema, sqliteTableRebuildEditsSchema } from './sqliteTableRebuild';
+import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTableCreateColumnSchema,
+  type SqliteTableCreateColumn, type SqliteTableCreateDefault } from './sqliteTableCreate';
 import { buildSqliteTableForeignKey, sqliteTableForeignKeyEditsSchema, sqliteTableForeignKeyLimits, type SqliteTableForeignKeyDefinition, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
 import { buildSqliteTablePrimaryKey, sqliteTablePrimaryKeyEditSchema, type SqliteTablePrimaryKeyDefinition, type SqliteTablePrimaryKeyEdit } from './sqliteTablePrimaryKey';
 import { buildSqliteTableUnique, sqliteTableUniqueEditsSchema, sqliteTableUniqueLimits, type SqliteTableUniqueDefinition, type SqliteTableUniqueEdit } from './sqliteTableUnique';
@@ -11,6 +12,7 @@ export interface SqliteRebuildSourceColumn { name: string; hidden: number; }
 export interface SqliteRebuildColumnChange { column: string; declaredType?: string; default?: SqliteTableCreateDefault; notNull?: boolean; }
 export interface SqliteTableRebuildDefinitionInput {
   table: string; tableSql: string; columns: readonly SqliteRebuildSourceColumn[];
+  additions?: readonly SqliteTableCreateColumn[];
   candidateName: string; changes: readonly SqliteRebuildColumnChange[]; columnOrder?: readonly string[]; foreignKeyEdits?: readonly SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: readonly SqliteTableUniqueEdit[]; checkEdits?: readonly SqliteTableCheckEdit[];
 }
 export interface SqliteTableRebuildDefinition {
@@ -701,7 +703,8 @@ function privateCheckReferences(input: ForeignKeyInput, referencedTable: string)
 /** 分离最终准确定义与私有CHECK求值声明；无数据库访问，也不签发新建/复制最终表的执行权。 */
 export function compileSqliteTableRebuildCheckedCopyDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColumn: string): SqliteTableRebuildCheckedCopyDefinition {
   // 先沿原整批编译路径核对所有原SQL绑定及描述符，不能先spread调用未校验的约束getter。
-  const planned = compileDefinition(input), columns = planned.columnMapping.map(column => input.columns.find(original => original.name === column.name)!);
+  const planned = compileDefinition(input), columns = planned.columnMapping.map(({ name }) =>
+    ({ name, hidden: input.columns.find(original => original.name === name)?.hidden ?? 0 }));
   const plannedInput = { table: input.candidateName, tableSql: planned.candidateSql, columns }, source = definition({ ...plannedInput, candidateName: input.candidateName, changes: [] });
   const finalSql = planned.candidateSql.slice(0, source.table.start) + quote(input.table) + planned.candidateSql.slice(source.table.end);
   if (encoder.encode(finalSql).length > limits.sqlBytes) throw invalid();
@@ -713,8 +716,21 @@ export function compileSqliteTableRebuildCheckedCopyDefinition(input: SqliteTabl
 /** 普通候选与带私有编号候选共享同一跨度编译，不复制或重新实现默认值/约束解析。 */
 function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColumn?: string, reorderedBase = false): SqliteTableRebuildDefinition {
   // 整批分支会复制其余选项，必须先拒绝访问器，不能让spread先调用其他约束或顺序getter。
-  for (const key of ['changes', 'primaryKeyEdit', 'foreignKeyEdits', 'uniqueEdits', 'checkEdits', 'columnOrder']) { const descriptor = Object.getOwnPropertyDescriptor(input, key); if (descriptor && (!descriptor.enumerable || !('value' in descriptor))) throw invalid(); }
+  for (const key of ['changes', 'additions', 'primaryKeyEdit', 'foreignKeyEdits', 'uniqueEdits', 'checkEdits', 'columnOrder']) { const descriptor = Object.getOwnPropertyDescriptor(input, key); if (descriptor && (!descriptor.enumerable || !('value' in descriptor))) throw invalid(); }
   const parsedChanges = sqliteTableRebuildEditsSchema.parse(input.changes);
+  if (input.additions !== undefined) {
+    const additions = sqliteTableRebuildAdditionsSchema.parse(input.additions);
+    const newNames = new Set(additions.map(column => fold(column.name)));
+    if (input.columns.length + additions.length > limits.columns || parsedChanges.length + additions.length > limits.changes ||
+      input.columns.some(column => newNames.has(fold(column.name))) || parsedChanges.some(change => newNames.has(fold(change.column)))) throw invalid();
+    const source = definition(input);
+    // 插在最后一个原字段与表级约束之间，保留已有列序、注释和约束正文。
+    const boundary = source.segments.filter(segment => segment.column !== undefined).at(-1)!.end;
+    const tableSql = input.tableSql.slice(0, boundary) + ',\n' + additions.map(buildSqliteTableCreateColumn).join(',\n') + '\n' + input.tableSql.slice(boundary);
+    const columns = [...input.columns, ...additions.map(({ name }) => ({ name, hidden: 0 }))];
+    const columnOrder = input.columnOrder && [...copySqliteTableRebuildColumnOrder(input.columnOrder, input.columns.map(column => column.name)), ...additions.map(column => column.name)];
+    return compileDefinition({ ...input, tableSql, columns, columnOrder, additions: undefined }, ordinalColumn, true);
+  }
   if (parsedChanges.some(change => change.notNull !== undefined)) {
     // 先释放准确NOT NULL命名，再处理其它约束，允许完整计划复用本批释放的名字。
     const tableSql = compileNotNull(input, parsedChanges), changes = parsedChanges.map(({ notNull: _notNull, ...change }) => change).filter(change => change.declaredType !== undefined || change.default !== undefined);

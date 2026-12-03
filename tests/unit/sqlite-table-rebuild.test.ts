@@ -18,6 +18,7 @@ import { inspectSqliteTableForeignKeys } from '../../src/shared/sqliteTableRebui
 import { inspectSqliteTablePrimaryKey } from '../../src/shared/sqliteTableRebuildPlan';
 import type { SqliteTablePrimaryKeyEdit, SqliteTablePrimaryKeyDefinition } from '../../src/shared/sqliteTablePrimaryKey';
 import type { SqliteTableUniqueEdit, SqliteTableUniqueDefinition } from '../../src/shared/sqliteTableUnique';
+import type { SqliteTableCreateColumn } from '../../src/shared/sqliteTableCreate';
 import type { SqliteTableCheckEdit, SqliteTableCheckDefinition } from '../../src/shared/sqliteTableChecks';
 import { inspectSqliteTableUniques } from '../../src/shared/sqliteTableRebuildPlan';
 import { inspectSqliteTableChecks } from '../../src/shared/sqliteTableRebuildPlan';
@@ -47,13 +48,46 @@ function transport(observe?: (message: SqliteWorkerResponse, forward: () => void
 function control(check: () => void = () => {}): SqliteTableRebuildControl { return { check, beginCleanup: () => {}, cleanupFailed: () => {}, beginCommit: () => {} }; }
 async function open(profile: SqliteConnectionProfile, rebuild = false, create: () => SqliteProcessTransport = transport) { const options = { path: profile.sqlite.filePath!, readOnly: !rebuild, busyTimeoutMs: profile.sqlite.busyTimeoutMs }, session = await (rebuild ? SqliteDriverSession.openRebuild(create, options) : SqliteDriverSession.open(create, options)); sessions.add(session); return session; }
 async function inspect(profile: SqliteConnectionProfile): Promise<SqliteTableRebuildSnapshot> { const driver = await open(profile), snapshot = await inspectSqliteTableRebuild(driver, profile, 'target', control()); await driver.close(); return snapshot; }
-async function prepare(profile: SqliteConnectionProfile, changes: SqliteTableRebuildChange[] = [{ column: 'note', default: { kind: 'text', value: '新默认' } }], options: { order?: string[]; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: SqliteTableUniqueEdit[]; checkEdits?: SqliteTableCheckEdit[] } = {}) {
-  const snapshot = await inspect(profile), store = new SqliteTableRebuild(), inspection = store.publish(snapshot), catalogue = store.catalogue(inspection.catalogueId), rebuildNames = names(), plan = store.preview(catalogue, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits), claim = store.claim({ previewId: plan.previewId, confirmation: plan.confirmation, taskId: '重建提交' }); expect(plan.sql).toEqual(buildSqliteTableRebuildPlan(inspection, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits).sql); return { snapshot, store, inspection, catalogue, plan, claim };
+async function prepare(profile: SqliteConnectionProfile, changes: SqliteTableRebuildChange[] = [{ column: 'note', default: { kind: 'text', value: '新默认' } }], options: { order?: string[]; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: SqliteTableUniqueEdit[]; checkEdits?: SqliteTableCheckEdit[]; additions?: SqliteTableCreateColumn[] } = {}) {
+  const snapshot = await inspect(profile), store = new SqliteTableRebuild(), inspection = store.publish(snapshot), catalogue = store.catalogue(inspection.catalogueId), rebuildNames = names(), plan = store.preview(catalogue, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits, options.additions), claim = store.claim({ previewId: plan.previewId, confirmation: plan.confirmation, taskId: '重建提交' }); expect(plan.sql).toEqual(buildSqliteTableRebuildPlan(inspection, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits, options.additions).sql); return { snapshot, store, inspection, catalogue, plan, claim };
 }
 async function apply(profile: SqliteConnectionProfile, claim: SqliteTableRebuildClaim, options: { control?: SqliteTableRebuildControl; create?: () => SqliteProcessTransport; record?(fact: SqliteTableRebuildFact): void } = {}) {
   const writer = await open(profile, true, options.create), facts: SqliteTableRebuildFact[] = [], result = await applySqliteTableRebuild(writer, claim, { previewId: claim.id, confirmation: 'main.target', taskId: '重建提交', operationId: randomUUID(), assertCurrent: () => {}, recordRebuildFact: fact => { sqliteTableRebuildFactSchema.parse(fact); if (facts.length) assertSqliteTableRebuildFactTransition(facts.at(-1)!, fact); options.record?.(fact); facts.push(structuredClone(fact)); } }, options.control ?? control()); const parsed = sqliteTableRebuildOutcomeSchema.parse(result); if (writer.isUsable && writer.transaction === false) await writer.close(); return { result: parsed, facts, writer };
 }
 function noPrivateObjects(profile: SqliteConnectionProfile) { expect(disk(profile, db => db.prepare("SELECT name FROM main.sqlite_schema WHERE name LIKE '__dbark_rebuild_%'").all())).toEqual([]); }
+
+it('新增字段与类型和默认值同步共用重建事务，保留原行身份及限定检查', async () => {
+  const profile = fixture(`CREATE TABLE target(note TEXT DEFAULT '0.1', payload BLOB,
+    CONSTRAINT kept_check CHECK(target.note IS NOT NULL));
+    CREATE INDEX kept_index ON target(note);
+    INSERT INTO target(_rowid_,note,payload) VALUES(91,'0.1',X'00ff')`);
+  const changes: SqliteTableRebuildChange[] = [
+    { column: 'note', declaredType: 'REAL', default: { kind: 'real', value: '0.5' } },
+    { column: 'payload', notNull: true },
+  ];
+  const additions: SqliteTableCreateColumn[] = [
+    { name: '_rowid_', declaredType: 'INTEGER', nullable: false, default: { kind: 'integer', value: '9223372036854775807' } },
+    { name: 'installed_at', declaredType: 'TEXT', nullable: false, default: { kind: 'current-timestamp' } },
+  ];
+  const before = schema(profile), original = typed(profile, 'SELECT rowid,note,payload FROM target');
+  const failed = await prepare(profile, changes, { additions });
+  expect(failed.plan).toMatchObject({ addedColumns: 2, changedTypes: 1, changedDefaults: 1, changedNotNull: 1 });
+  expect(schema(profile)).toEqual(before);
+  expect((await apply(profile, failed.claim)).result.outcome).toBe('rolled-back');
+  expect(schema(profile)).toEqual(before);
+  expect(typed(profile, 'SELECT rowid,note,payload FROM target')).toEqual(original);
+  disk(profile, db => db.exec("UPDATE target SET note='0.5'"));
+  const valid = await prepare(profile, changes, { additions });
+  expect((await apply(profile, valid.claim)).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+  expect(typed(profile, 'SELECT rowid,note,hex(payload),_rowid_,installed_at FROM target')).toEqual([
+    [91n, 0.5, '00FF', 9223372036854775807n, expect.stringMatching(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/)],
+  ]);
+  expect(schema(profile).find(object => object.name === 'kept_index')?.sql).toBe(before.find(object => object.name === 'kept_index')?.sql);
+  expect(schema(profile).find(object => object.name === 'target')?.sql).toContain('CONSTRAINT kept_check CHECK(target.note IS NOT NULL)');
+  expect(disk(profile, db => db.prepare("SELECT \"notnull\" AS required FROM pragma_table_xinfo('target') WHERE name='payload'").get()))
+    .toEqual({ required: 1 });
+  noPrivateObjects(profile);
+});
 
 describe('SQLite显式NOT NULL独立事务与原值保护', () => {
   /** 正常收尾必须来自原worker退出回执，不能依赖通用夹具的强制清理。 */

@@ -16,6 +16,19 @@ function control() { return { check: vi.fn(), yield: vi.fn(async () => { await P
 function copy(db: DatabaseSync): void { db.exec('INSERT OR ABORT INTO candidate(id,value,ordinal) SELECT id,value,ROW_NUMBER() OVER(ORDER BY id COLLATE BINARY ASC) FROM source'); }
 
 describe('SQLite私有全量比较的原生数据与精度', () => {
+  it('首次比较只接受计划指定的新增尾列，旧值仍须匹配', async () => fixture(async (db, input) => {
+    db.exec("INSERT INTO source VALUES(1,'原值')");
+    copy(db);
+    db.exec("ALTER TABLE candidate ADD COLUMN added TEXT DEFAULT '新增'");
+    const shapeError = { code: 'SQLITE_REBUILD_COMPARISON_COLUMNS_INVALID' };
+    await expect(compare(db, input, control())).rejects.toMatchObject(shapeError);
+    await expect(compare(db, { ...input, candidateAddedColumns: ['wrong'] }, control())).rejects.toMatchObject(shapeError);
+    const request = { ...input, candidateAddedColumns: ['added'] };
+    expect((await compare(db, request, control())).verifiedRows).toBe('1');
+    db.exec("UPDATE candidate SET value='变更'");
+    await expect(compare(db, request, control())).rejects.toMatchObject({ code: valueMismatch });
+  }));
+
   it('整数主键迁移只放开物理号差异，全部原typed值仍完整逐项证明', async () => fixture(async (db, input) => {
     db.exec("INSERT INTO source(rowid,id,value) VALUES(-7,42,'原'),(100,2,X'00ff'); INSERT INTO candidate SELECT id,value,ROW_NUMBER() OVER(ORDER BY rowid) FROM source");
     const request = { ...input, sourceOrder: ['_rowid_'], rowid: undefined, rowidTransition: { source: '_rowid_', candidate: 'id' } };
