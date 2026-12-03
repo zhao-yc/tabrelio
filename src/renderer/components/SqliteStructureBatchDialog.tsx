@@ -180,7 +180,8 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
   const catalogues: string[] = [], selections: NonNullable<SqliteTableRebuildPreviewInput['additional']> = [];
   let transferred = false;
   try {
-    const ordered = [...groups.filter(group => group.columns.length), ...groups.filter(group => !group.columns.length)];
+    const rebuilds = (group: TableChanges) => group.columns.some(change => change.action?.kind !== 'drop');
+    const ordered = [...groups.filter(rebuilds), ...groups.filter(group => !rebuilds(group))];
     for (const { pair, columns, indexes, triggers } of ordered) {
       const target = { ...pair.target, database: 'main' as const };
       assertSqliteTableRebuildTargetAvailable(target, useWorkspace.getState());
@@ -197,6 +198,7 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
       catalogues.push(catalogue.catalogueId);
       if (structureKey !== sqliteColumnStructureKey(catalogue)) throw Error(text.columnChanged);
       const additions = columns.flatMap(change => change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
+      const dropColumns = columns.flatMap(change => change.action?.kind === 'drop' ? [change.action.name] : []);
       const triggerActions = triggers.map(change => {
         if (!change.action) throw Error(text.triggerChanged);
         const sql = change.source && bindSqliteTriggerDefinition(change.source.sql,
@@ -204,6 +206,7 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
         return { action: change.action, name: change.name, ...(sql ? { sql } : {}) };
       });
       selections.push({ catalogueId: catalogue.catalogueId, changes: columns.flatMap(change => change.rebuild ? [change.rebuild] : []),
+        ...(dropColumns.length ? { dropColumns } : {}),
         ...(additions.length ? { additions } : {}), ...(indexes.length ? { indexActions: indexes.flatMap(change => change.actions) } : {}),
         ...(triggerActions.length ? { triggerActions } : {}) });
     }
@@ -325,8 +328,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const indexGroups = selectedChanges.flatMap(({ pair, indexes }) => indexes.length ? [{ pair, changes: indexes }] : []);
   const columnGroups = selectedChanges.flatMap(({ pair, columns }) => columns.length ? [{ pair, changes: columns }] : []);
   const needsRebuild = columnGroups.some(group => group.changes.some(change => !change.action && (change.rebuild || change.addition)));
-  const rebuildWithDrop = needsRebuild && columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop'));
-  const canPreviewColumns = columnGroups.length > 0 && !rebuildWithDrop && !targetProfile?.sqlite.readOnly;
+  const canPreviewColumns = columnGroups.length > 0 && !targetProfile?.sqlite.readOnly;
   const indexesNeedColumns = indexGroups.some(group => group.changes.some(index => index.requiredColumns));
   const missingIndexColumns = selectedChanges.some(({ columns, indexes }) => {
     const added = new Set(columns.flatMap(column => column.action?.kind === 'add' ? [fold(column.action.column.name)] :
@@ -336,9 +338,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const triggerGroups = selectedChanges.flatMap(({ pair, triggers }) => triggers.length ? [{ pair, changes: triggers }] : []);
   const triggerCount = triggerGroups.reduce((count, group) => count + group.changes.length, 0);
   const kinds = [indexGroups.length, columnGroups.length, triggerCount].filter(count => count > 0).length;
-  const canPreviewCombined = kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !targetProfile?.sqlite.readOnly &&
-    !rebuildWithDrop;
-  const canPreviewMixed = canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !rebuildWithDrop;
+  const canPreviewCombined = kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !targetProfile?.sqlite.readOnly;
+  const canPreviewMixed = canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns;
   const canPreviewTriggers = triggerCount > 0 && triggerCount <= sqliteTriggerBatchLimit && !targetProfile?.sqlite.readOnly;
   const reviewed = directory ? preview : undefined, plan = reviewed?.data;
   const requiredAcknowledgements = reviewed?.kind === 'triggers' || reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild'
@@ -638,6 +639,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   if (!visible) return null;
   const combined = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.indexes : undefined;
   const combinedTriggers = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.triggers : undefined;
+  const removedColumns = reviewed?.kind === 'rebuild' ? reviewed.data.removedColumns :
+    reviewed?.kind === 'columns' && reviewed.data.confirmDrop ? reviewed.data.removed : undefined;
   const reviewText = (reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild') && reviewed.createdPairs
     ? { confirmation: text.mixedConfirmation, apply: text.applyMixed, hint: text.mixedTarget } :
     combinedTriggers ? { confirmation: text.structureConfirmation, apply: text.applyStructure, hint: text.structureTarget } :
@@ -681,8 +684,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         <button disabled={locked || !canPreviewCombined} onClick={() => void run('preview-combined')}>{triggerCount > 0 ? text.previewStructure : text.previewCombined}</button>
         <button disabled={locked || !canPreviewTriggers} onClick={() => void run('preview-triggers')}>{text.previewTriggers}</button>
       </div>
-      {rebuildWithDrop ? <p role="status">{common.mixedColumns}</p> :
-        missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
+      {missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
       {createError && <p role="alert">{createError}</p>}
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
       {loaded && !directory && <p role="alert">{text.changed}</p>}
@@ -745,7 +747,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           <p>{text.mixedCreateNames(reviewed.data.createdTables)}</p>}
         {combined && <p>{text.combinedCounts(combined.added, combined.removed)}</p>}
         {combinedTriggers && <ul>{combinedTriggers.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>)}</ul>}
-        {reviewed.kind === 'columns' && reviewed.data.confirmDrop && <p>{common.dropColumnWarning(reviewed.data.removed)}</p>}
+        {removedColumns !== undefined && <p>{common.dropColumnWarning(removedColumns)}</p>}
         {reviewed.kind === 'triggers' ? <ol>{reviewed.data.triggers?.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>) ??
           <li>{reviewed.data.target.name} · {actionLabels[reviewed.data.action]}</li>}</ol> :
           <ol>{(reviewed.data.tables ?? [reviewed.data.target.table]).map(name => <li key={name}>{name}</li>)}</ol>}

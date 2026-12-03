@@ -147,6 +147,41 @@ it('同批重建与索引迁移最后核对索引及父键，末步失败撤销�
   noPrivateObjects(profile);
 });
 
+it('联合删列使用明确的删除确认，通配符视图变化回滚，移除依赖后保留原主键和其余数据', async () => {
+  const profile = fixture(`CREATE TABLE target(id TEXT PRIMARY KEY, surplus TEXT, count TEXT, payload BLOB) WITHOUT ROWID;
+    CREATE INDEX keep_payload ON target(payload);
+    CREATE VIEW exposed AS SELECT * FROM target;
+    INSERT INTO target VALUES('A','应保留到提交','2',X'00FF'),('B','不提前删除','99',X'01')`);
+  async function prepareDrop(confirm = true) {
+    const store = new SqliteTableRebuild();
+    const inspection = store.publish(await inspect(profile));
+    const preview = store.previewGroup([{ catalogue: store.catalogue(inspection.catalogueId), names: names(),
+      changes: [{ column: 'count', declaredType: 'INTEGER' }], dropColumns: ['surplus'] }]);
+    expect(preview).toMatchObject({ confirmation: '删除 main.target', removedColumns: 1, changedTypes: 1 });
+    expect(preview.sql.at(-1)).toBe('ALTER TABLE main."target" DROP COLUMN "surplus"');
+    return { preview, claim: store.claim({ previewId: preview.previewId, taskId: randomUUID(),
+      confirmation: confirm ? preview.confirmation : 'main.target' }) };
+  }
+  const before = schema(profile), values = typed(profile, 'SELECT * FROM target ORDER BY id');
+  const unconfirmed = await apply(profile, (await prepareDrop(false)).claim);
+  expect(unconfirmed.result).toMatchObject({ outcome: 'not-sent', fact: { removedColumns: 1, completedStatements: 0 } });
+  expect(processes.at(-1)!.sent.some(frame => frame.kind === 'execute' && frame.sql === 'BEGIN IMMEDIATE')).toBe(false);
+  const withView = await prepareDrop(), failed = await apply(profile, withView.claim);
+  expect(failed.result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('原视图的输出列'),
+    fact: { removedColumns: 1, completedStatements: withView.preview.sql.length, verifiedRows: '2' } });
+  expect(schema(profile)).toEqual(before);
+  expect(typed(profile, 'SELECT * FROM target ORDER BY id')).toEqual(values);
+  disk(profile, db => db.exec('DROP VIEW exposed; CREATE VIEW exposed AS SELECT id,payload FROM target'));
+  const ready = await prepareDrop(), saved = await apply(profile, ready.claim);
+  expect(saved.result).toMatchObject({ outcome: 'committed', definitionVerified: true,
+    fact: { removedColumns: 1, completedStatements: ready.preview.sql.length, verifiedRows: '2' } });
+  expect(typed(profile, 'SELECT id,count,hex(payload) FROM target ORDER BY id')).toEqual([['A', 2n, '00FF'], ['B', 99n, '01']]);
+  expect(disk(profile, db => db.prepare('SELECT name FROM pragma_table_xinfo(\'target\') ORDER BY cid').all()))
+    .toEqual([{ name: 'id' }, { name: 'count' }, { name: 'payload' }]);
+  expect(schema(profile).find(object => object.name === 'keep_payload')?.sql).toBe('CREATE INDEX keep_payload ON target(payload)');
+  noPrivateObjects(profile);
+});
+
 it('字段重建联合补建空表会复核只读来源及最终父键，失败后保持原结构和数据', async () => {
   const target = fixture("CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT); INSERT INTO target VALUES(19,'2')");
   const source = { ...fixture(`CREATE TABLE source_parent(id INTEGER PRIMARY KEY, code INTEGER UNIQUE);

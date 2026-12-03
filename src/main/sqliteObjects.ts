@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
@@ -74,6 +74,15 @@ export async function readViewColumns(driver: SqliteDriverSession, view: string,
   const columns = await read(driver, 'SELECT ' + exact('name') + ' FROM pragma_table_xinfo(?,\'main\') ORDER BY cid LIMIT ' + (sqliteViewColumnLimit + 1), [view], sqliteViewColumnLimit + 1, control);
   if (!columns.length || columns.length > sqliteViewColumnLimit || columns.some(([name]) => typeof name !== 'string' || !name)) throw Error('SQLite 无法核对完整视图输出列');
   return columns.map(([name]) => name as string);
+}
+
+/** 视图 SQL 原样时通配符仍可能改变输出。保留原视图列名与顺序的完整证明。 */
+export async function sqliteViewShapeKey(driver: SqliteDriverSession,
+  objects: readonly { type: string; name: string }[], control: SqliteTableBrowseControl): Promise<string> {
+  const key = createHash('sha256');
+  for (const object of objects) if (object.type === 'view')
+    key.update(JSON.stringify([object.name, await readViewColumns(driver, object.name, control)]) + '\n');
+  return key.digest('hex');
 }
 
 export async function inspectSqliteObjects(driver: SqliteDriverSession, profile: SqliteConnectionProfile, input: Pick<SqliteObjectsInspectInput, 'kind' | 'name' | 'action' | 'expectedTriggerTable' | 'readViewColumns' | 'expectedViewColumns'>, control: SqliteTableBrowseControl): Promise<SqliteObjectsSnapshot> {

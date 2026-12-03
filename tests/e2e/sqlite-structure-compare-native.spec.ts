@@ -63,8 +63,8 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE TRIGGER rebuild_trace AFTER UPDATE OF qty ON rebuild_a_parent BEGIN SELECT OLD.qty; END;
       CREATE TABLE rebuild_b_detail(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES rebuild_a_parent(id), amount TEXT DEFAULT '0.1');
       INSERT INTO rebuild_b_detail VALUES(23,19,'0.5'),(24,19,'1.5');
-      CREATE TABLE rebuild_c_aux(id INTEGER PRIMARY KEY); INSERT INTO rebuild_c_aux VALUES(50);
-      CREATE INDEX rebuild_loaded ON rebuild_c_aux(id);`);
+      CREATE TABLE rebuild_c_aux(id INTEGER PRIMARY KEY, obsolete BLOB); INSERT INTO rebuild_c_aux VALUES(50,X'00FF');
+      CREATE INDEX rebuild_loaded ON rebuild_c_aux(obsolete);`);
   } finally { source.close(); target.close(); }
   const sourceBytes = readFileSync(sourcePath);
   const inspect = () => {
@@ -538,7 +538,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       await row('rebuild_a_parent').getByRole('checkbox', { name: batch.selectTrigger('rebuild_a_parent', 'rebuild_trace'), exact: true }).check();
       await expect(previewRebuiltCols).toBeDisabled();
       for (const [table, fields] of [
-        ['rebuild_a_parent', ['qty', 'loaded_at']], ['rebuild_b_detail', ['amount']],
+        ['rebuild_a_parent', ['qty', 'loaded_at']], ['rebuild_b_detail', ['amount']], ['rebuild_c_aux', ['obsolete']],
       ] as const) {
         await row(table).getByText(batch.columnChanges, { exact: true }).click();
         for (const field of fields) await row(table).getByRole('checkbox', { name: batch.selectColumn(table, field), exact: true }).check();
@@ -547,24 +547,26 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       await previewRebuiltCols.click();
       await expect(dialog.getByText(batch.combinedCounts(2, 1), { exact: true })).toBeVisible();
       await expect(dialog.getByText(batch.mixedCreateNames(['rebuild_link']), { exact: true })).toBeVisible();
+      await expect(dialog.getByText(text.dropColumnWarning(1), { exact: true })).toBeVisible();
       await expect(dialog.locator('ol > li')).toHaveText(['rebuild_a_parent', 'rebuild_b_detail', 'rebuild_c_aux']);
       await expect(dialog.locator('.pg-create-sql')).toContainText('CURRENT_TIMESTAMP');
       const sql = await dialog.locator('.pg-create-sql').innerText();
       expect(sql).toMatch(/^DROP TRIGGER main\."rebuild_trace";\s+DROP INDEX main\."rebuild_loaded"/);
       expect(sql.indexOf('CREATE UNIQUE INDEX main."rebuild_amount"')).toBeLessThan(sql.indexOf('AFTER UPDATE OF loaded_at ON "rebuild_a_parent"'));
       expect(sql.indexOf('CREATE UNIQUE INDEX main."rebuild_loaded"')).toBeLessThan(sql.indexOf('CREATE TABLE main."rebuild_link"'));
+      expect(sql).toContain('ALTER TABLE main."rebuild_c_aux" DROP COLUMN "obsolete"');
       expect(sql).toContain('REFERENCES "rebuild_a_parent"(loaded_at)');
       expect(sql).toContain('CREATE TRIGGER "rebuild_link_trace"');
       expect(sql).toContain("INSERT INTO rebuild_audit VALUES(NEW.loaded_at || ':' || NEW.qty)");
       expect(inspect()).toEqual(before);
       await expect(applyRebuiltCols).toBeDisabled();
-      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
+      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('删除 main');
       await expect(applyRebuiltCols).toBeDisabled();
       for (const item of ['definition-effects', 'native-validation', 'dependent-objects'] as const)
         await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[item], exact: true }).check();
-      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main.rebuild_a_parent');
-      await expect(applyRebuiltCols).toBeDisabled();
       await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
+      await expect(applyRebuiltCols).toBeDisabled();
+      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('删除 main');
       await applyRebuiltCols.click();
     }
     const beforeRebuild = inspect();
@@ -572,7 +574,10 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await expect(dialog.getByText(/SQLite重建事务已确认整批回滚.*触发器无法按最终结构编译/)).toBeVisible();
     expect(inspect()).toEqual(beforeRebuild);
     const installAudit = new DatabaseSync(targetPath);
-    try { installAudit.exec('CREATE TABLE rebuild_audit(message TEXT)'); } finally { installAudit.close(); }
+    try {
+      expect(installAudit.prepare('SELECT id,hex(obsolete) AS data FROM rebuild_c_aux').all()).toEqual([{ id: 50, data: '00FF' }]);
+      installAudit.exec('CREATE TABLE rebuild_audit(message TEXT)');
+    } finally { installAudit.close(); }
     await previewBatchRebuild();
     await expect(dialog.getByText('SQLite重建事务已确认提交。', { exact: true })).toBeVisible();
     await expect(pair('rebuild_link')).toHaveText('rebuild_link');
@@ -589,6 +594,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       expect(afterRebuild.prepare("SELECT name FROM pragma_index_xinfo('rebuild_loaded') WHERE \"key\"=1").all()).toEqual([{ name: 'loaded_at' }]);
       expect(afterRebuild.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(afterRebuild.prepare('SELECT id FROM rebuild_link').all()).toEqual([]);
+      expect(afterRebuild.prepare('SELECT * FROM rebuild_c_aux').all()).toEqual([{ id: 50 }]);
       expect(afterRebuild.prepare("SELECT tbl_name FROM sqlite_schema WHERE name='rebuild_link_trace' AND type='trigger'").get())
         .toEqual({ tbl_name: 'rebuild_link' });
       expect(afterRebuild.prepare(`SELECT "table" AS parent, "to" AS parent_column FROM pragma_foreign_key_list('rebuild_link')`).all())
@@ -633,7 +639,7 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
   const target = new DatabaseSync(targetPath);
   try {
     target.exec(`CREATE TABLE clone(id INTEGER PRIMARY KEY, note TEXT, required TEXT,
-      measured TEXT DEFAULT '0.1', created_at TEXT DEFAULT 'old', retired INTEGER DEFAULT 3);
+      measured TEXT DEFAULT '0.1', created_at TEXT DEFAULT 'old', retired INTEGER DEFAULT 3, legacy_note TEXT DEFAULT '旧值');
       CREATE INDEX idx_note ON clone(note);
       CREATE INDEX idx_old ON clone(id);
       CREATE TRIGGER by_note AFTER UPDATE OF note ON clone BEGIN SELECT OLD.note; END;
@@ -765,23 +771,28 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
     async function submitRebuild(exportReview = false) {
       const diskBefore = inspect();
       await compare.click();
-      for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at']) await field(name).check();
+      for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at', 'legacy_note']) await field(name).check();
       await previewFields.click();
       await expect(dialog.getByText(text.rebuildSnapshot, { exact: true })).toBeVisible();
+      await expect(dialog.getByText(text.dropColumnWarning(1), { exact: true })).toBeVisible();
       const sql = dialog.locator('.pg-create-sql');
       await expect(sql).toContainText('CURRENT_TIMESTAMP');
       await expect(sql).toContainText('DEFAULT 0.5');
+      await expect(sql).toContainText('ALTER TABLE main."clone" DROP COLUMN "legacy_note"');
       await expect(sql).toContainText('"version_tag" "TEXT" COLLATE BINARY DEFAULT \'v2\'');
       await expect(sql).toContainText('"migrated_at" "TEXT" NOT NULL COLLATE BINARY DEFAULT CURRENT_TIMESTAMP');
       if (exportReview) {
         const review = await saveSqliteStructureScript(dialog, info, '重建审阅稿.sql');
         expect(review).toContain('SQLite 结构同步 SQL 审阅稿');
         expect(review).toContain('DEFAULT 0.5');
+        expect(review).toContain('-- ALTER TABLE main."clone" DROP COLUMN "legacy_note"');
         expect(review.trim().split('\n').every(line => !line || line.startsWith('-- '))).toBe(true);
       }
       expect(inspect()).toEqual(diskBefore);
       await expect(syncFields).toBeDisabled();
       await dialog.getByLabel(text.confirmation, { exact: true }).fill('main.clone');
+      await expect(syncFields).toBeDisabled();
+      await dialog.getByLabel(text.confirmation, { exact: true }).fill('删除 main.clone');
       await syncFields.click();
     }
     const beforeRebuild = inspect();
@@ -805,7 +816,7 @@ test('SQLite 对照普通表，事务同步所选索引、字段和触发器', a
     expect(inspect().schema.filter(row => row.type === 'index')).toEqual(beforeRebuild.schema.filter(row => row.type === 'index'));
     await compare.click();
     await expect(field('guarded')).toBeDisabled();
-    for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at']) await expect(field(name)).toHaveCount(0);
+    for (const name of ['measured', 'created_at', 'retired', 'version_tag', 'migrated_at', 'legacy_note']) await expect(field(name)).toHaveCount(0);
 
     await dialog.getByLabel(text.scope, { exact: true }).selectOption('triggers');
     const previewTrigger = dialog.getByRole('button', { name: text.previewTrigger, exact: true });

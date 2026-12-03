@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier, readSqliteTableCatalogue, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
-import { verifyStructureTriggers, readViewColumns } from './sqliteObjects';
+import { verifyStructureTriggers, sqliteViewShapeKey } from './sqliteObjects';
 import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import type { SqliteIndexesAction } from '../shared/sqliteIndexes';
 import { assertSqliteStructureTriggerOwners, sqliteSynchronizedTriggerDefinition, type SqliteTriggerSyncAction } from '../shared/sqliteObjects';
@@ -162,14 +162,6 @@ function verifyCombinedIndexes(driver: SqliteDriverSession, changes: readonly Co
   }] : []), control);
 }
 
-/** 视图通配符可能在SQL定义原样时改变输出，读取原生目录而不运行视图查询。 */
-async function dropViewShapeKey(driver: SqliteDriverSession, objects: FileFacts['objects'], control: SqliteTableBrowseControl) {
-  const key = createHash('sha256');
-  for (const object of objects) if (object.type === 'view')
-    key.update(JSON.stringify([object.name, await readViewColumns(driver, object.name, control)]) + '\n');
-  return key.digest('hex');
-}
-
 /** TTL仅阻新领取；在途RO pin继续计预算，显式release能命中已从领取Map过期的准确对象。 */
 export class SqliteColumns {
   private readonly catalogues = new Map<string, SqliteColumnsCatalogue>(); private readonly previews = new Map<string, SqliteColumnsClaim>();
@@ -277,7 +269,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     for (const { catalogue } of claim.changes) if (!sameFacts(catalogue.facts, await readFacts(driver, catalogue.target.table, control, before))) throw Error(stale);
     if (!equal(compile(claim.changes, claim.confirmDrop, copy), claim.compiled)) throw Error(stale);
     await verifyCombinedIndexes(driver, claim.changes, control);
-    const originalViews = claim.confirmDrop ? await dropViewShapeKey(driver, before.objects, control) : undefined;
+    const originalViews = claim.confirmDrop ? await sqliteViewShapeKey(driver, before.objects, control) : undefined;
     record('writing');
     for (const [index, statement] of sql.entries()) {
       control.check();
@@ -334,7 +326,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
         .map(({ type, name, table, sql }) => JSON.stringify([type, name, table, sql])).sort();
       if (!equal(untouched(expected), untouched(existingObjects))) throw Error('SQLite非目标目录定义或所选索引与原计划不同');
     }
-    if (originalViews && originalViews !== await dropViewShapeKey(driver, after.objects, control)) throw new ColumnDropDependencyFailure();
+    if (originalViews && originalViews !== await sqliteViewShapeKey(driver, after.objects, control)) throw new ColumnDropDependencyFailure();
     if (originalViews || triggers || allCreatedTriggers.length) {
       try {
         const targetTables = new Set([...(triggers?.map(trigger => fold(trigger.table)) ?? []), ...allCreatedTriggers.map(trigger => fold(trigger.table))]);
