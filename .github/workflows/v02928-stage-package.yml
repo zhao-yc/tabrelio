@@ -1,0 +1,125 @@
+name: v0.29.28 Windows 安装包与补验
+on:
+  push:
+    branches: [codex/v02928-stage-package]
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: b8b0f6dc809270b95bb3373373b93f5afa5ef90c
+  RELEASE_TAG: v0.29.28
+  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+  DBARK_INTEGRATION_ENABLED: '0'
+jobs:
+  package:
+    name: 阶段构建 · ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: win-x64, runner: windows-2022, arch: x64}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b8b0f6dc809270b95bb3373373b93f5afa5ef90c
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+      - name: 核对构建提交、版本和宿主架构
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          node -e 'const assert = require("node:assert/strict"); assert.equal("v"+require("./package.json").version,process.env.RELEASE_TAG); assert.equal(process.arch,process.env.EXPECTED_ARCH)'
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec install-electron
+      - run: pnpm check:runtime
+      - if: runner.os == 'Windows'
+        run: node scripts/check-backup-windows-helper.mjs
+      - run: pnpm build
+      - name: SQLite 数据传输与结构同步专项
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Windows 托管镜像带有外部数据库环境变量，离线夹具启动前移除。
+          while IFS= read -r key; do
+            case "$key" in
+              PGPASSWORD|PGUSER|PGHOST|PGPORT|PGDATABASE|DATABASE_URL|MYSQL_*|MARIADB_*|POSTGRES_*|SSH_AUTH_SOCK|SSH_AGENT_PID|NODE_OPTIONS|NODE_PATH|ELECTRON_RUN_AS_NODE|DBARK_EXECUTABLE_PATH|DBARK_DEV_URL|DBARK_USER_DATA|DBARK_TEST_*|DBARK_C02_*|DBARK_SSH_*|DBARK_MTLS_*|DBARK_*PASSWORD|DBARK_*PASSPHRASE|DBARK_*PRIVATE_KEY|DBARK_*CREDENTIAL|DBARK_*DATABASE_URL) unset "$key" ;;
+            esac
+          done < <(compgen -e)
+          node node_modules/@playwright/test/cli.js test \
+            tests/e2e/sqlite-structure-compare-native.spec.ts \
+            tests/e2e/sqlite-view-structure-compare-native.spec.ts \
+            tests/e2e/sqlite-table-transfer-native.spec.ts \
+            tests/e2e/sqlite-objects-native.spec.ts \
+            --workers=1 --retries=0 --trace=off --reporter='line,json' --output=test-results/sqlite-source
+        env:
+          DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST: '1'
+          DBARK_SQLITE_VIEW_SYNC_NATIVE_TEST: '1'
+          DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST: '1'
+          DBARK_SQLITE_OBJECTS_NATIVE_TEST: '1'
+          PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/sqlite-source.json
+      - name: 核对全部八项 SQLite 桌面专项均执行并通过
+        shell: bash
+        run: node -e 'const assert = require("node:assert/strict"); const { expected, skipped, unexpected, flaky } = require("./test-results/sqlite-source.json").stats; assert.deepEqual([expected, skipped, unexpected, flaky], [8, 0, 0, 0])'
+      - name: 构建 Windows NSIS 安装包
+        if: runner.os == 'Windows'
+        shell: bash
+        run: pnpm exec electron-builder --win --x64 --publish never "--config.extraMetadata.dbarkBuildCommit=$SOURCE_SHA"
+      - name: 从实际 Windows NSIS 安装包启动并核对 IPC
+        shell: bash
+        env:
+          PACKAGE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { createHash } = require('node:crypto');
+          const { spawnSync } = require('node:child_process');
+          const { mkdtempSync, readFileSync, realpathSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join, resolve } = require('node:path');
+          const version = require('./package.json').version;
+          const platform = process.env.PACKAGE_PLATFORM;
+          const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'tabrelio-stage-'));
+          const prefix = resolve('release', `tabrelio-${version}-${platform}-unsigned`);
+          const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+          function run(command, args, options = {}) {
+            const result = spawnSync(command, args, { stdio: 'inherit', timeout: 180000, ...options });
+            if (result.error) throw result.error;
+            assert.equal(result.status, 0, command);
+          }
+          assert.equal(process.arch, 'x64');
+          run(prefix + '.exe', ['/S', '/currentuser', '/D=' + directory], { windowsVerbatimArguments: true });
+          const installedAsar = join(directory, 'resources', 'app.asar');
+          assert.equal(digest(installedAsar), digest(resolve('release/win-unpacked/resources/app.asar')));
+          const { createRequire } = require('node:module');
+          const fromBuilder = createRequire(require.resolve('electron-builder'));
+          const { extractFile } = createRequire(fromBuilder.resolve('app-builder-lib'))('@electron/asar');
+          const manifest = JSON.parse(extractFile(installedAsar, 'package.json'));
+          assert.equal(manifest.version, version);
+          assert.equal(manifest.dbarkBuildCommit, process.env.SOURCE_SHA);
+          const executable = join(directory, 'tabrelio.exe');
+          run(process.execPath, [
+            'node_modules/@playwright/test/cli.js', 'test', 'tests/e2e/desktop.spec.ts',
+            '--grep', '桌面启动、存储、进程隔离与输入校验|渲染页面只能访问固定的隔离接口',
+            '--workers=1', '--retries=0', '--trace=off', '--output=test-results/installed',
+          ], { env: { ...process.env, DBARK_EXECUTABLE_PATH: executable } });
+          NODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v02928-package-${{ matrix.platform }}
+          path: release/tabrelio-0.29.28-*-unsigned.*
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v02928-evidence-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
