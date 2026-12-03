@@ -8,6 +8,7 @@ import type { SqliteTableRebuildAddition, SqliteTableRebuildOutcome, SqliteTable
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
+import { compareSqliteChecks } from '../sqliteStructureChecksCompare';
 import { compareSqliteTriggers, foldSqliteTriggerName, sameSqliteTriggerCatalogue } from '../sqliteTriggerCompare';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
@@ -23,10 +24,10 @@ import { SqliteStructureBatchDialog, type SqliteStructurePair } from './SqliteSt
 import { StructureScriptExport } from './StructureScriptExport';
 import '../schemaCompare.css';
 
-type Scope = 'indexes' | 'columns' | 'triggers';
-type WriteScope = Exclude<Scope, 'triggers'> | 'rebuild';
+type Scope = 'indexes' | 'columns' | 'checks' | 'triggers';
+type WriteScope = 'indexes' | 'columns' | 'rebuild';
 type Comparison = ({ scope: 'indexes' | 'triggers'; source: SqliteIndexesInspectOutput; target: SqliteIndexesInspectOutput } |
-  { scope: 'columns'; source: SqliteColumnsInspectOutput; target: SqliteColumnsInspectOutput }) & { sourceVersion: number; targetVersion: number };
+  { scope: 'columns' | 'checks'; source: SqliteColumnsInspectOutput; target: SqliteColumnsInspectOutput }) & { sourceVersion: number; targetVersion: number };
 type Operation = { taskId: string; cancelled: boolean };
 type Capability = { scope: WriteScope | 'objects'; catalogueId?: string; previewId?: string };
 type Preview = { scope: 'objects'; data: SqliteObjectsPreviewOutput } |
@@ -109,6 +110,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const report = available && comparison?.sourceVersion === sourceVersion && comparison.targetVersion === targetVersion ? comparison : undefined;
   const indexes = useMemo(() => report?.scope === 'indexes' ? compareSqliteIndexes(report.source, report.target) : [], [report]);
   const columns = useMemo(() => report?.scope === 'columns' ? compareSqliteColumns(report.source, report.target) : [], [report]);
+  const checks = useMemo(() => report?.scope === 'checks' ? compareSqliteChecks(report.source, report.target) : [], [report]);
   const triggers = useMemo(() => report?.scope === 'triggers' ? compareSqliteTriggers(report.source, report.target) : [], [report]);
   const selectedTrigger = triggers.find(item => selected.has(item.name));
   const triggerTargetName = selectedTrigger?.action === 'create' ? triggerName : selectedTrigger?.name;
@@ -117,17 +119,22 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const chosenColumns = columns.filter(item => selected.has(item.name));
   const columnActions = chosenColumns.flatMap(item => item.action ? [item.action] : []);
   const rebuildChanges = chosenColumns.flatMap(item => item.rebuild ? [item.rebuild] : []);
+  const chosenChecks = checks.filter(item => selected.has(item.key));
+  const checkEdits = chosenChecks.flatMap(item => item.edit ? [item.edit] : []);
   const additions = chosenColumns.flatMap<SqliteTableRebuildAddition>(item =>
     item.action?.kind === 'add' ? [item.action.column] : item.addition ? [item.addition] : []);
-  const needsRebuild = chosenColumns.some(item => !item.action && (item.rebuild || item.addition));
+  const needsRebuild = chosenColumns.some(item => !item.action && (item.rebuild || item.addition)) || checkEdits.length > 0;
   const dropColumns = columnActions.flatMap(action => action.kind === 'drop' ? [action.name] : []);
   const dropsColumns = dropColumns.length > 0;
-  const hasActions = !!(indexActions.length || columnActions.length || rebuildChanges.length || additions.length || selectedTrigger?.action && validTriggerName);
+  const hasActions = !!(indexActions.length || columnActions.length || rebuildChanges.length || additions.length || checkEdits.length || selectedTrigger?.action && validTriggerName);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
     name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition),
     summary: item.addition && 'generation' in item.addition ? text.addGenerated(item.addition.generation.storage) :
       item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
+  })) : scope === 'checks' ? checks.map(item => ({
+    name: item.key, source: item.source, target: item.target, selectable: !!item.edit,
+    summary: item.edit?.kind === 'add' ? text.create : item.edit?.kind === 'remove' ? text.dropCheck : item.edit ? text.replace : text.unavailable,
   })) : scope === 'triggers' ? triggers.map(item => ({
     name: item.name, source: item.source?.sql, target: item.target?.sql, selectable: !!item.action,
     summary: !item.action ? text.unavailable : item.action === 'replace' ? text.replace : item.action === 'create' ? text.create : text.drop,
@@ -178,7 +185,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     try {
       if (kind === 'compare') {
         clearReport();
-        const reader = scope === 'columns' ? 'columns' : 'indexes';
+        const reader = scope === 'columns' || scope === 'checks' ? 'columns' : 'indexes';
         const inspect = (selection: Selection) => reader === 'columns'
           ? invoke('sqlite.columns.inspect', { ...selection, database: 'main', taskId: job.taskId })
           : invoke('sqlite.indexes.inspect', { ...selection, database: 'main', includeStructure: true, taskId: job.taskId });
@@ -190,7 +197,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         if (!current()) { await release({ scope: reader, catalogueId: right.catalogueId }); return; }
         owned.current.catalogue = { scope: reader, catalogueId: right.catalogueId };
         if ('tableSql' in left && 'tableSql' in right)
-          setComparison({ scope: 'columns', source: left, target: right, sourceVersion, targetVersion });
+          setComparison({ scope: scope === 'checks' ? 'checks' : 'columns', source: left, target: right, sourceVersion, targetVersion });
         else if (!('tableSql' in left) && !('tableSql' in right))
           setComparison({ scope: scope === 'triggers' ? 'triggers' : 'indexes', source: left, target: right, sourceVersion, targetVersion });
       } else if (kind === 'preview' && report) {
@@ -216,24 +223,28 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           return;
         }
         let output: Exclude<Preview, { scope: 'objects' }>['data'];
-        const writer = report.scope === 'columns' ? needsRebuild ? 'rebuild' : 'columns' : 'indexes';
-        if (report.scope === 'columns' && (needsRebuild || dropsColumns)) {
+        const writer: WriteScope = report.scope === 'columns' ? needsRebuild ? 'rebuild' : 'columns' : report.scope === 'checks' ? 'rebuild' : 'indexes';
+        const requiresRebuild = report.scope === 'checks' || report.scope === 'columns' && (needsRebuild || dropsColumns);
+        if (requiresRebuild) {
           const fresh = await invoke('sqlite.columns.inspect', { ...report.source.target, taskId: job.taskId });
           await release({ scope: 'columns', catalogueId: fresh.catalogueId });
           if (!current()) return;
-          const latest = new Map(compareSqliteColumns(fresh, report.target).map(item => [item.name, item]));
-          if (chosenColumns.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.name)))) throw Error(text.sourceChanged);
+          const latest = report.scope === 'checks' ? new Map(compareSqliteChecks(fresh, report.target).map(item => [item.key, item])) : new Map(compareSqliteColumns(fresh, report.target).map(item => [item.name, item]));
+          const changed = report.scope === 'checks'
+            ? chosenChecks.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.key)))
+            : chosenColumns.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.name)));
+          if (changed) throw Error(text.sourceChanged);
           job.taskId = uid();
         }
-        if (report.scope === 'columns' && needsRebuild) {
+        if (report.scope === 'checks' || report.scope === 'columns' && needsRebuild) {
           assertSqliteTableRebuildTargetAvailable(report.target.target, useWorkspace.getState());
           const fresh = await invoke('sqlite.tableRebuild.inspect', { ...report.target.target, taskId: job.taskId });
           releaseAfter = { scope: 'rebuild', catalogueId: fresh.catalogueId };
           if (!current()) return;
           if (sqliteColumnStructureKey(report.target) !== sqliteColumnStructureKey(fresh)) throw Error(text.targetChanged);
           job.taskId = uid();
-          output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: rebuildChanges,
-            ...(additions.length ? { additions } : {}), ...(dropsColumns ? { dropColumns } : {}), taskId: job.taskId });
+          output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: report.scope === 'checks' ? [] : rebuildChanges,
+            ...(additions.length ? { additions } : {}), ...(dropsColumns ? { dropColumns } : {}), ...(checkEdits.length ? { checkEdits } : {}), taskId: job.taskId });
         } else {
           const input = { catalogueId: report.target.catalogueId, taskId: job.taskId };
           output = await (report.scope === 'columns' ? invoke('sqlite.columns.preview', { ...input, actions: columnActions, ...(dropsColumns ? { confirmDrop: true as const } : {}) }) :
@@ -303,9 +314,9 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         <Field label={text.scope}><select aria-label={text.scope} value={scope} disabled={locked}
           onChange={event => {
             const value = event.target.value;
-            change(() => setScope(value === 'columns' || value === 'triggers' ? value : 'indexes'));
+            change(() => setScope(value === 'columns' || value === 'checks' || value === 'triggers' ? value : 'indexes'));
           }}>
-          <option value="indexes">{text.indexes}</option><option value="columns">{text.columns}</option><option value="triggers">{text.triggers}</option>
+          <option value="indexes">{text.indexes}</option><option value="columns">{text.columns}</option><option value="checks">{text.checks}</option><option value="triggers">{text.triggers}</option>
         </select></Field>
         <button disabled={locked || !available} onClick={() => void run('compare')}>{text.compare}</button>
         <button disabled={locked || !available} onClick={() => change(() => { setSource(target); setTarget(source); })}>{text.swap}</button>
@@ -321,14 +332,14 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
       </tbody></table></div>}
       {report && <div className="schema-compare-results"><table><thead><tr><th>{text[scope]}</th><th>{text.source}</th><th>{text.target}</th></tr></thead><tbody>
         {rows.map(item => <tr key={item.name}><th scope="row"><label><input type={scope === 'triggers' ? 'radio' : 'checkbox'} name={scope === 'triggers' ? 'sqlite-trigger-sync' : undefined}
-          aria-label={scope === 'triggers' ? text.selectTrigger(item.name) : scope === 'columns' ? text.selectColumn(item.name) : text.select(item.name)} disabled={locked || !item.selectable}
+          aria-label={scope === 'triggers' ? text.selectTrigger(item.name) : scope === 'columns' ? text.selectColumn(item.name) : scope === 'checks' ? text.selectCheck(item.name) : text.select(item.name)} disabled={locked || !item.selectable}
           checked={selected.has(item.name)} onChange={event => {
             clearPlan();
             if (scope === 'triggers') { setSelected(new Set([item.name])); setTriggerName(item.name); return; }
             const next = new Set(selected); if (event.target.checked) next.add(item.name); else next.delete(item.name); setSelected(next);
           }}/>{item.name}</label><p>{item.summary}</p></th>
           <td>{item.source ? <pre>{item.source}</pre> : '—'}</td><td>{item.target ? <pre>{item.target}</pre> : '—'}</td></tr>)}
-        {!rows.length && <tr><td colSpan={3}>{scope === 'triggers' ? text.triggersMatched : scope === 'columns' ? text.columnsSame : text.indexesSame}</td></tr>}
+        {!rows.length && <tr><td colSpan={3}>{scope === 'triggers' ? text.triggersMatched : scope === 'columns' ? text.columnsSame : scope === 'checks' ? text.checksSame : text.indexesSame}</td></tr>}
       </tbody></table></div>}
       {selectedTrigger?.action === 'create' && <Field label={text.triggerName}><input value={triggerName} disabled={locked}
         onChange={event => { clearPlan(); setTriggerName(event.target.value); }}/></Field>}
@@ -354,9 +365,9 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
-      <button disabled={locked || !hasActions} onClick={() => void run('preview')}>{scope === 'triggers' ? text.previewTrigger : scope === 'columns' ? text.previewColumns : text.preview}</button>
+      <button disabled={locked || !hasActions} onClick={() => void run('preview')}>{scope === 'triggers' ? text.previewTrigger : scope === 'columns' ? text.previewColumns : scope === 'checks' ? text.previewChecks : text.preview}</button>
       <button className="primary" disabled={locked || !plan || !acknowledged || confirmation !== plan.confirmation}
-        onClick={() => void run('apply')}>{scope === 'triggers' ? text.applyTrigger : scope === 'columns' ? text.applyColumns : text.apply}</button>
+        onClick={() => void run('apply')}>{scope === 'triggers' ? text.applyTrigger : scope === 'columns' ? text.applyColumns : scope === 'checks' ? text.applyChecks : text.apply}</button>
     </footer>
   </Modal>;
 }
