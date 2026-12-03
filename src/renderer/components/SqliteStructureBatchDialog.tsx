@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
-import type { SqliteColumnsPreviewOutput, SqliteColumnsSelection, SqliteStructureCopy } from '../../shared/sqliteColumns';
+import type { SqliteColumnsInspectOutput, SqliteColumnsPreviewOutput, SqliteColumnsSelection, SqliteStructureCopy } from '../../shared/sqliteColumns';
 import type { SqliteTableRebuildPreviewInput, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
@@ -77,15 +77,15 @@ async function readDirectory(source: string, target: string, scope: string): Pro
 }
 
 /** 逐个领取并释放只读目录，汇总沿用单表界面对字段、显式索引及触发器的语义。 */
-async function comparePair(pair: SqliteStructurePair, nextTask: () => string, keepTarget?: (catalogueId: string) => void): Promise<Difference> {
+async function comparePair(pair: SqliteStructurePair, nextTask: () => string, keepTarget?: (catalogue: SqliteColumnsInspectOutput) => void): Promise<Difference> {
   async function indexes(endpoint: SqliteStructureSelection) {
     const result = await invoke('sqlite.indexes.inspect', { ...endpoint, database: 'main', taskId: nextTask(), includeStructure: true });
     await invoke('sqlite.indexes.release', { catalogueId: result.catalogueId });
     return result;
   }
-  async function columns(endpoint: SqliteStructureSelection, keep?: (catalogueId: string) => void) {
+  async function columns(endpoint: SqliteStructureSelection, keep?: typeof keepTarget) {
     const result = await invoke('sqlite.columns.inspect', { ...endpoint, database: 'main', taskId: nextTask() });
-    if (keep) keep(result.catalogueId);
+    if (keep) keep(result);
     else await invoke('sqlite.columns.release', { catalogueId: result.catalogueId });
     return result;
   }
@@ -103,7 +103,8 @@ async function comparePair(pair: SqliteStructurePair, nextTask: () => string, ke
   };
   if (!consistent(leftIndexes, leftColumns) || !consistent(rightIndexes, rightColumns)) throw Error(text.changed);
   const columnDifferences = compareSqliteColumns(leftColumns, rightColumns);
-  const addable = columnDifferences.flatMap(column => column.action?.kind === 'add' ? [column.action.column.name] : []);
+  const addable = columnDifferences.flatMap(column => column.action?.kind === 'add' ? [column.action.column.name] :
+    column.addition ? [column.addition.name] : []);
   return { tableChanged: leftColumns.tableSql !== rightColumns.tableSql, columns: columnDifferences,
     indexes: compareSqliteIndexes(leftIndexes, rightIndexes, addable), triggers: compareSqliteTriggers(leftIndexes, rightIndexes) };
 }
@@ -122,7 +123,7 @@ async function previewCombinedStructure(groups: readonly TableChanges[], nextTas
   let transferred = false;
   try {
     for (const group of groups) {
-      const fresh = await comparePair(group.pair, nextTask, id => catalogues.push(id));
+      const fresh = await comparePair(group.pair, nextTask, catalogue => catalogues.push(catalogue.catalogueId));
       if (!sameSelectedChanges(group.columns, fresh.columns) || !sameSelectedChanges(group.indexes, fresh.indexes) ||
         !sameSelectedChanges(group.triggers, fresh.triggers)) throw Error(text.combinedChanged);
       const actions = group.columns.flatMap(column => column.action ? [column.action] : []);
@@ -175,26 +176,29 @@ async function previewSelected<Catalogue extends { catalogueId: string }, Change
 }
 
 /** 重新读取两侧所选差异与目标重建目录，预览成功前由当前请求负责释放能力。 */
-async function previewSelectedRebuild(groups: { pair: SqliteStructurePair; changes: SqliteColumnDifference[] }[], nextTask: () => string) {
+async function previewSelectedRebuild(groups: Pick<TableChanges, 'pair' | 'columns' | 'indexes'>[], nextTask: () => string) {
   const catalogues: string[] = [], selections: NonNullable<SqliteTableRebuildPreviewInput['additional']> = [];
   let transferred = false;
-  async function inspect(endpoint: SqliteStructureSelection) {
-    const output = await invoke('sqlite.columns.inspect', { ...endpoint, database: 'main', taskId: nextTask() });
-    await releaseCatalogue('columns', output.catalogueId);
-    return output;
-  }
   try {
-    for (const { pair, changes } of groups) {
+    const ordered = [...groups.filter(group => group.columns.length), ...groups.filter(group => !group.columns.length)];
+    for (const { pair, columns, indexes } of ordered) {
       const target = { ...pair.target, database: 'main' as const };
       assertSqliteTableRebuildTargetAvailable(target, useWorkspace.getState());
-      const left = await inspect(pair.source), right = await inspect(pair.target);
-      if (!sameSelectedChanges(changes, compareSqliteColumns(left, right))) throw Error(text.columnChanged);
+      let columnCatalogue: string | undefined, structureKey = '';
+      try {
+        const fresh = await comparePair(pair, nextTask, catalogue => {
+          columnCatalogue = catalogue.catalogueId;
+          structureKey = sqliteColumnStructureKey(catalogue);
+        });
+        if (!sameSelectedChanges(columns, fresh.columns) || !sameSelectedChanges(indexes, fresh.indexes))
+          throw Error(indexes.length ? text.combinedChanged : text.columnChanged);
+      } finally { if (columnCatalogue) await releaseCatalogue('columns', columnCatalogue); }
       const catalogue = await invoke('sqlite.tableRebuild.inspect', { ...target, taskId: nextTask() });
       catalogues.push(catalogue.catalogueId);
-      if (sqliteColumnStructureKey(right) !== sqliteColumnStructureKey(catalogue)) throw Error(text.columnChanged);
-      const additions = changes.flatMap(change => change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
-      selections.push({ catalogueId: catalogue.catalogueId, changes: changes.flatMap(change => change.rebuild ? [change.rebuild] : []),
-        ...(additions.length ? { additions } : {}) });
+      if (structureKey !== sqliteColumnStructureKey(catalogue)) throw Error(text.columnChanged);
+      const additions = columns.flatMap(change => change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
+      selections.push({ catalogueId: catalogue.catalogueId, changes: columns.flatMap(change => change.rebuild ? [change.rebuild] : []),
+        ...(additions.length ? { additions } : {}), ...(indexes.length ? { indexActions: indexes.flatMap(change => change.actions) } : {}) });
     }
     const [first, ...additional] = selections;
     const data = await invoke('sqlite.tableRebuild.preview', { ...first, ...(additional.length ? { additional } : {}), taskId: nextTask() });
@@ -317,13 +321,15 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const canPreviewColumns = columnGroups.length > 0 && !rebuildWithDrop && !targetProfile?.sqlite.readOnly;
   const indexesNeedColumns = indexGroups.some(group => group.changes.some(index => index.requiredColumns));
   const missingIndexColumns = selectedChanges.some(({ columns, indexes }) => {
-    const added = new Set(columns.flatMap(column => column.action?.kind === 'add' ? [fold(column.action.column.name)] : []));
+    const added = new Set(columns.flatMap(column => column.action?.kind === 'add' ? [fold(column.action.column.name)] :
+      column.addition ? [fold(column.addition.name)] : []));
     return indexes.some(index => index.requiredColumns?.some(column => !added.has(fold(column))));
   });
   const triggerGroups = selectedChanges.flatMap(({ pair, triggers }) => triggers.length ? [{ pair, changes: triggers }] : []);
   const triggerCount = triggerGroups.reduce((count, group) => count + group.changes.length, 0);
   const kinds = [indexGroups.length, columnGroups.length, triggerCount].filter(count => count > 0).length;
-  const canPreviewCombined = !needsRebuild && kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !targetProfile?.sqlite.readOnly;
+  const canPreviewCombined = kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !targetProfile?.sqlite.readOnly &&
+    (!needsRebuild || !rebuildWithDrop && triggerCount === 0 && indexGroups.length > 0);
   const canPreviewMixed = !needsRebuild && canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns;
   const canPreviewTriggers = triggerCount > 0 && triggerCount <= sqliteTriggerBatchLimit && !targetProfile?.sqlite.readOnly;
   const reviewed = directory ? preview : undefined, plan = reviewed?.data;
@@ -501,7 +507,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         await publish({ kind: 'indexes', ...selected });
       } else if (kind === 'preview-columns') {
         clearPlan();
-        if (needsRebuild) { await publish(await previewSelectedRebuild(columnGroups, nextTask)); return; }
+        if (needsRebuild) {
+          await publish(await previewSelectedRebuild(columnGroups.map(({ pair, changes }) => ({ pair, columns: changes, indexes: [] })), nextTask));
+          return;
+        }
         const selected = await previewSelected(columnGroups, 'columns', nextTask, {
           inspect: input => invoke('sqlite.columns.inspect', input), compare: compareSqliteColumns,
           actions: change => change.action ? [change.action] : [], preview: input => invoke('sqlite.columns.preview', {
@@ -512,7 +521,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       } else if (kind === 'preview-combined') {
         clearPlan();
         const groups = selectedChanges.filter(group => group.columns.length || group.indexes.length || group.triggers.length);
-        await publish({ kind: 'columns', ...await previewCombinedStructure(groups, nextTask) });
+        if (needsRebuild) await publish(await previewSelectedRebuild(groups, nextTask));
+        else await publish({ kind: 'columns', ...await previewCombinedStructure(groups, nextTask) });
       } else if (kind === 'preview-triggers') {
         clearPlan();
         await publish({ kind: 'triggers', ...await previewSelectedTriggers(triggerGroups, nextTask) });
@@ -610,7 +620,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
   const close = () => { if (!running.current) onClose(); };
   if (!visible) return null;
-  const combined = reviewed?.kind === 'columns' ? reviewed.data.indexes : undefined;
+  const combined = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.indexes : undefined;
   const combinedTriggers = reviewed?.kind === 'columns' ? reviewed.data.triggers : undefined;
   const reviewText = reviewed?.kind === 'columns' && reviewed.createdPairs
     ? { confirmation: text.mixedConfirmation, apply: text.applyMixed, hint: text.mixedTarget } :
@@ -656,7 +666,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         <button disabled={locked || !canPreviewTriggers} onClick={() => void run('preview-triggers')}>{text.previewTriggers}</button>
       </div>
       {rebuildWithDrop ? <p role="status">{common.mixedColumns}</p> :
-        needsRebuild && (indexGroups.length > 0 || triggerCount > 0 || missing.length > 0) ? <p role="status">{text.rebuildFirst}</p> :
+        needsRebuild && (triggerCount > 0 || missing.length > 0) ? <p role="status">{text.rebuildFirst}</p> :
           missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
       {createError && <p role="alert">{createError}</p>}
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}

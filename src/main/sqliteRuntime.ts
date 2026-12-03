@@ -65,7 +65,7 @@ import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesAp
 import { SqliteIndexes, inspectSqliteIndexes, verifySqliteIndexes, applySqliteIndexes, sqliteIndexesNotSent, type SqliteIndexesInspectRequest, type SqliteIndexesPreviewRequest, type SqliteIndexesApplyRequest } from './sqliteIndexes';
 import { sqliteColumnsInspectSchema, sqliteColumnsPreviewSchema, sqliteColumnsSelections, sqliteColumnsApplySchema, sqliteColumnsReleaseSchema, sqliteColumnsMessages, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../shared/sqliteColumns';
 import { sqliteTableRebuildInspectSchema, sqliteTableRebuildPreviewSchema, sqliteTableRebuildApplySchema, sqliteTableRebuildReleaseSchema, sqliteTableRebuildMessages, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
-import { SqliteTableRebuild, inspectSqliteTableRebuild, verifySqliteTableRebuild, applySqliteTableRebuild, sqliteTableRebuildNotSent, type SqliteTableRebuildInspectRequest, type SqliteTableRebuildPreviewRequest, type SqliteTableRebuildApplyRequest } from './sqliteTableRebuild';
+import { SqliteTableRebuild, compileSqliteTableRebuildGroup, inspectSqliteTableRebuild, verifySqliteTableRebuild, applySqliteTableRebuild, sqliteTableRebuildNotSent, type SqliteTableRebuildInspectRequest, type SqliteTableRebuildPreviewRequest, type SqliteTableRebuildApplyRequest } from './sqliteTableRebuild';
 import { SqliteColumns, inspectSqliteColumns, verifySqliteColumns, applySqliteColumns, sqliteColumnsNotSent, type SqliteColumnsInspectRequest, type SqliteColumnsPreviewRequest, type SqliteColumnsApplyRequest } from './sqliteColumns';
 import { sqliteTableRenameInspectSchema, sqliteTableRenamePreviewSchema, sqliteTableRenameApplySchema, sqliteTableRenameReleaseSchema, sqliteTableRenameMessages, type SqliteTableRenameInspectOutput, type SqliteTableRenamePreviewOutput, type SqliteTableRenameOutcome } from '../shared/sqliteTableRename';
 import { SqliteTableRenames, inspectSqliteTableRename, verifySqliteTableRename, applySqliteTableRename, sqliteTableRenameNotSent, type SqliteTableRenameInspectRequest, type SqliteTableRenamePreviewRequest, type SqliteTableRenameApplyRequest } from './sqliteTableRename';
@@ -1305,9 +1305,10 @@ export class SqliteRuntime {
     try {
       return this.startRebuild({ taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
         await this.openRebuildDriver(task, profile, true);
-        await verifySqliteTableRebuild(task.driver!, catalogues, this.rebuildControl(task));
+        const group = compileSqliteTableRebuildGroup(selections);
+        await verifySqliteTableRebuild(task.driver!, catalogues, this.rebuildControl(task), group.indexPlan?.selections);
         await this.closeImportDriver(task); this.importCheck(task);
-        return this.rebuilds.previewGroup(selections);
+        return this.rebuilds.publishGroup(selections, group);
       }).finally(pin.release);
     } catch (reason) { pin.release(); throw reason; }
   }

@@ -19,6 +19,7 @@ import { inspectSqliteTablePrimaryKey } from '../../src/shared/sqliteTableRebuil
 import type { SqliteTablePrimaryKeyEdit, SqliteTablePrimaryKeyDefinition } from '../../src/shared/sqliteTablePrimaryKey';
 import type { SqliteTableUniqueEdit, SqliteTableUniqueDefinition } from '../../src/shared/sqliteTableUnique';
 import type { SqliteTableCreateColumn } from '../../src/shared/sqliteTableCreate';
+import type { SqliteIndexesAction } from '../../src/shared/sqliteIndexes';
 import type { SqliteTableCheckEdit, SqliteTableCheckDefinition } from '../../src/shared/sqliteTableChecks';
 import { inspectSqliteTableUniques } from '../../src/shared/sqliteTableRebuildPlan';
 import { inspectSqliteTableChecks } from '../../src/shared/sqliteTableRebuildPlan';
@@ -96,6 +97,53 @@ it('多表字段重建同锁预检、整批回滚及单次提交，回执包含�
   expect(typed(profile, 'SELECT * FROM target')).toEqual([[91n, 2n, '加入']]);
   expect(typed(profile, 'SELECT * FROM detail')).toEqual([[7n, 91n, 0.5]]);
   expect(disk(profile, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
+  noPrivateObjects(profile);
+});
+
+it('同批重建与索引迁移最后核对索引及父键，末步失败撤销所有改动', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT, amount TEXT);
+    CREATE UNIQUE INDEX parent_key ON target(code);
+    INSERT INTO target VALUES(19,'A','0.5'),(20,'B','0.5');
+    CREATE TABLE detail(id INTEGER PRIMARY KEY, parent TEXT REFERENCES target(code));
+    CREATE INDEX move_index ON detail(parent);
+    INSERT INTO detail VALUES(23,'A')`);
+  const createIndex = (name: string, column: string, unique = false): SqliteIndexesAction =>
+    ({ kind: 'create', design: { name, unique, keys: [{ kind: 'column', name: column, order: 'desc' }] } });
+  async function plan(restoreParentKey = true) {
+    const store = new SqliteTableRebuild();
+    const parent = store.publish(await inspect(profile)), detail = store.publish(await inspect(profile, 'detail'));
+    const preview = store.previewGroup([{
+      catalogue: store.catalogue(parent.catalogueId), names: names(), changes: [{ column: 'amount', declaredType: 'REAL' }],
+      additions: [{ name: 'loaded_at', declaredType: 'TEXT', nullable: false, default: { kind: 'current-timestamp' } }],
+      indexActions: [{ kind: 'drop', name: 'parent_key' }, createIndex('parent_key', 'code', restoreParentKey),
+        createIndex('move_index', 'loaded_at'), createIndex('amount_unique', 'amount', true)],
+    }, {
+      catalogue: store.catalogue(detail.catalogueId), names: names(), changes: [], indexActions: [{ kind: 'drop', name: 'move_index' }],
+    }]);
+    expect(preview).toMatchObject({ tables: ['target', 'detail'], confirmation: 'main', indexes: { added: 3, removed: 2 } });
+    expect(preview.sql.slice(0, 2)).toEqual(['DROP INDEX main."parent_key"', 'DROP INDEX main."move_index"']);
+    expect(preview.sql.at(-2)).toBe('CREATE INDEX main."move_index" ON "target" ("loaded_at" DESC)');
+    return store.claim({ previewId: preview.previewId, confirmation: 'main', taskId: '联合重建' });
+  }
+  const before = schema(profile);
+  const lateConflict = await apply(profile, await plan());
+  expect(lateConflict.result).toMatchObject({ outcome: 'rolled-back', fact: { sourceRows: '2', copiedRows: '2', verifiedRows: '2' } });
+  expect(lateConflict.result.fact.completedStatements).toBe(lateConflict.result.fact.requestedStatements - 1);
+  expect(schema(profile)).toEqual(before);
+  expect(typed(profile, 'SELECT amount,typeof(amount) FROM target ORDER BY id')).toEqual([['0.5','text'],['0.5','text']]);
+  disk(profile, db => db.exec("UPDATE target SET amount='1.5' WHERE id=20"));
+  const brokenParent = await apply(profile, await plan(false));
+  expect(brokenParent.result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('无法确认完整外键安全') });
+  expect(brokenParent.result.fact.completedStatements).toBe(brokenParent.result.fact.requestedStatements);
+  expect(schema(profile)).toEqual(before);
+  const committed = await apply(profile, await plan());
+  expect(committed.result).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { tables: ['target', 'detail'] } });
+  expect(typed(profile, 'SELECT amount,typeof(amount),length(loaded_at) FROM target ORDER BY id')).toEqual([[0.5,'real',19n],[1.5,'real',19n]]);
+  expect(disk(profile, db => db.prepare("SELECT name,tbl_name FROM sqlite_schema WHERE type='index' ORDER BY name").all())).toEqual([
+    { name: 'amount_unique', tbl_name: 'target' }, { name: 'move_index', tbl_name: 'target' }, { name: 'parent_key', tbl_name: 'target' },
+  ]);
+  expect(disk(profile, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
+  expect(typed(profile, 'SELECT id,parent FROM detail')).toEqual([[23n,'A']]);
   noPrivateObjects(profile);
 });
 

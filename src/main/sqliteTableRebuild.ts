@@ -4,6 +4,7 @@ import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { readSqliteTableCatalogue, quoteSqliteIdentifier as q, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
+import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import { sqliteTableHasAutoincrement } from './sqliteSchemaExport';
 import { buildSqliteTableCreateDefault, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
 import { compileSqliteTableRebuildDefinition, compileSqliteTableRebuildCheckedCopyDefinition, normalizeSqliteTableRebuildDefinitionName } from '../shared/sqliteTableRebuildPlan';
@@ -11,9 +12,9 @@ import type { SqliteTablePrimaryKeyEdit } from '../shared/sqliteTablePrimaryKey'
 import type { SqliteTableUniqueEdit } from '../shared/sqliteTableUnique';
 import type { SqliteTableCheckEdit } from '../shared/sqliteTableChecks';
 import type { SqliteTableForeignKeyEdit } from '../shared/sqliteTableForeignKeys';
-import { buildSqliteTableRebuildPlan, summarizeSqliteTableRebuildPlans, type SqliteTableRebuildNames } from '../shared/sqliteTableRebuildExecutionPlan';
+import { buildSqliteTableRebuildGroupPlan, type buildSqliteTableRebuildPlan, type SqliteTableRebuildNames } from '../shared/sqliteTableRebuildExecutionPlan';
 import { sqliteRebuildStoredKeyEquivalent, type SqliteRebuildComparisonInput } from '../engine/sqlite/rebuildComparison';
-import { sqliteTableRebuildInspectionSchema, sqliteTableRebuildPreviewOutputSchema, sqliteTableRebuildEditsSchema, sqliteTableRebuildLimits as limits, sqliteTableRebuildMessages as text, type SqliteTableRebuildInspectInput, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewInput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildApplyInput, type SqliteTableRebuildReleaseInput, type SqliteTableRebuildChange, type SqliteTableRebuildFact, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
+import { sqliteTableRebuildInspectionSchema, sqliteTableRebuildPreviewOutputSchema, sqliteTableRebuildLimits as limits, sqliteTableRebuildMessages as text, type SqliteTableRebuildInspectInput, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewInput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildApplyInput, type SqliteTableRebuildReleaseInput, type SqliteTableRebuildChange, type SqliteTableRebuildEdits, type SqliteTableRebuildFact, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
 
 export interface SqliteTableRebuildInspectRequest extends SqliteTableRebuildInspectInput { assertCurrent(): void; }
 export interface SqliteTableRebuildPreviewRequest extends SqliteTableRebuildPreviewInput { rebuildNames: SqliteTableRebuildNames; additionalNames?: SqliteTableRebuildNames[]; assertCurrent(): void; }
@@ -167,7 +168,7 @@ export async function inspectSqliteTableRebuild(driver: SqliteDriverSession, pro
   await snapshotRead(driver, control, async () => { await assertFile(snapshot, control); snapshot.facts = await readFacts(driver, table, control); snapshot.rowCount = await countRows(driver, table, control); await assertFile(snapshot, control); }); return snapshot;
 }
 /** preview再次独立RO复核，不能让目录ABA或连接编辑沿用旧文件能力。 */
-export async function verifySqliteTableRebuild(driver: SqliteDriverSession, input: SqliteTableRebuildSnapshot | SqliteTableRebuildSnapshot[], control: SqliteTableBrowseControl): Promise<void> {
+export async function verifySqliteTableRebuild(driver: SqliteDriverSession, input: SqliteTableRebuildSnapshot | SqliteTableRebuildSnapshot[], control: SqliteTableBrowseControl, indexes?: NonNullable<Group['indexPlan']>['selections']): Promise<void> {
   const snapshots = Array.isArray(input) ? input : [input];
   if (!driver.readOnly || driver.isRebuildWriter || snapshots.some(snapshot => !equal(driver.identity, snapshot.identity) || driver.version !== snapshot.version)) throw Error(stale);
   await snapshotRead(driver, control, async () => {
@@ -176,14 +177,21 @@ export async function verifySqliteTableRebuild(driver: SqliteDriverSession, inpu
       if (!sameFacts(snapshot.facts, await readFacts(driver, snapshot.target.table, control))) throw Error(stale);
       await assertFile(snapshot, control);
     }
+    if (indexes) await verifySqliteStructureIndexes(driver, indexes, control);
   });
 }
 
 type Compiled = ReturnType<typeof buildSqliteTableRebuildPlan>;
 export interface SqliteTableRebuildCatalogue extends SqliteTableRebuildSnapshot { id: string; expires: number; bytes: number; }
-type RebuildEdits = Pick<SqliteTableRebuildPreviewInput, 'changes' | 'additions' | 'columnOrder' | 'foreignKeyEdits' | 'primaryKeyEdit' | 'uniqueEdits' | 'checkEdits'>;
-interface RebuildPlan extends RebuildEdits { catalogue: SqliteTableRebuildCatalogue; compiled: Compiled; }
-export interface SqliteTableRebuildClaim extends RebuildPlan { id: string; additional?: RebuildPlan[]; expires: number; bytes: number; confirmed: boolean; }
+type Group = ReturnType<typeof buildSqliteTableRebuildGroupPlan>;
+type RebuildSelection = SqliteTableRebuildEdits & { catalogue: SqliteTableRebuildCatalogue; names: SqliteTableRebuildNames };
+interface RebuildPlan extends RebuildSelection { compiled?: Compiled; }
+export interface SqliteTableRebuildClaim extends RebuildPlan {
+  compiled: Compiled; additional?: RebuildPlan[]; indexPlan?: Group['indexPlan']; id: string; expires: number; bytes: number; confirmed: boolean;
+}
+export function compileSqliteTableRebuildGroup(selections: readonly RebuildSelection[]) {
+  return buildSqliteTableRebuildGroupPlan(selections.map(({ catalogue, names, ...edits }) => ({ source: publicSource(catalogue), names, edits })));
+}
 function selectedPlans(claim: SqliteTableRebuildClaim): RebuildPlan[] { return [claim, ...(claim.additional ?? [])]; }
 /** sqlite_sequence的目标存在性与原rowid/水位精确保留，不把复制后的MAX(id)冒充原序列。 */
 function targetSequence(facts: RebuildFacts, table: string): SqliteValue[] | undefined {
@@ -233,21 +241,20 @@ export class SqliteTableRebuild {
   preview(catalogue: SqliteTableRebuildCatalogue, changes: SqliteTableRebuildChange[], names: SqliteTableRebuildNames, columnOrder?: string[], foreignKeyEdits?: SqliteTableForeignKeyEdit[], primaryKeyEdit?: SqliteTablePrimaryKeyEdit, uniqueEdits?: SqliteTableUniqueEdit[], checkEdits?: SqliteTableCheckEdit[], additions?: SqliteTableCreateColumn[]): SqliteTableRebuildPreviewOutput {
     return this.previewGroup([{ catalogue, names, changes, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions }]);
   }
-  /** 只编译由Main签发的固定名称及补丁，整组成功后才发布一个预览。 */
-  previewGroup(selections: readonly (RebuildEdits & { catalogue: SqliteTableRebuildCatalogue; names: SqliteTableRebuildNames })[]): SqliteTableRebuildPreviewOutput {
+  previewGroup(selections: readonly RebuildSelection[]): SqliteTableRebuildPreviewOutput {
+    return this.publishGroup(selections, compileSqliteTableRebuildGroup(selections));
+  }
+  /** 只编译Main签发的固定名称。整组目录与索引检查完成后发布一次性预览。 */
+  publishGroup(selections: readonly RebuildSelection[], { compiled, summary, indexPlan }: Group): SqliteTableRebuildPreviewOutput {
     this.prune();
-    const plans: RebuildPlan[] = selections.map(({ catalogue, names, ...edits }) => {
+    const plans: RebuildPlan[] = selections.map(({ catalogue, ...edits }, index) => {
       if (this.revoked.has(catalogue)) throw Error(stale);
-      const changes = sqliteTableRebuildEditsSchema.parse(edits.changes);
-      const compiled = buildSqliteTableRebuildPlan(publicSource(catalogue), changes, names, edits.columnOrder, edits.foreignKeyEdits,
-        edits.primaryKeyEdit, edits.uniqueEdits, edits.checkEdits, edits.additions);
-      return { catalogue, compiled, ...structuredClone({ ...edits, changes }) };
+      return { catalogue, compiled: compiled[index], ...structuredClone(edits) };
     });
-    const summary = summarizeSqliteTableRebuildPlans(plans.map(({ catalogue, compiled }) => ({ target: catalogue.target, compiled })));
-    const [first, ...additional] = plans, bytes = Buffer.byteLength(JSON.stringify(plans));
+    const [first, ...additional] = plans, bytes = Buffer.byteLength(JSON.stringify({ plans, indexPlan }));
     if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite重建预览能力预算已满');
-    const value: SqliteTableRebuildClaim = { ...first, ...(additional.length ? { additional } : {}), id: randomUUID(),
-      expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false };
+    const value: SqliteTableRebuildClaim = { ...first, compiled: compiled[0], ...(additional.length ? { additional } : {}),
+      ...(indexPlan ? { indexPlan } : {}), id: randomUUID(), expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false };
     const output = sqliteTableRebuildPreviewOutputSchema.parse({ previewId: value.id, catalogueId: first.catalogue.id,
       target: { ...first.catalogue.target }, ...summary, expiresAt: new Date(value.expires).toISOString() });
     this.previews.set(value.id, value); this.previewBytes += bytes;
@@ -283,7 +290,7 @@ function expectedColumns(snapshot: SqliteTableRebuildSnapshot, changes: SqliteTa
 }
 function userColumns(columns: Column[], ordinal?: string): Column[] { return columns.filter(column => column.name !== ordinal).map((column, cid) => ({ ...column, cid })); }
 /** 精确原生对象列表只允许计划目标及其附属索引/触发器发生重建。 */
-async function verifyRetained(before: RebuildFacts, after: RebuildFacts, table: string, losslessColumns: string[], control: SqliteTableBrowseControl, changedOrder = false, expectedForeignKeys?: SqliteValue[][], keyPlan?: Compiled): Promise<void> {
+async function verifyRetained(before: RebuildFacts, after: RebuildFacts, table: string, losslessColumns: string[], control: SqliteTableBrowseControl, changedOrder = false, expectedForeignKeys?: SqliteValue[][], keyPlan?: Compiled, deferForeignRows = false): Promise<void> {
   const owned = (object: { type: string; name: string; table: string }) => object.type === 'table' && object.name === table || ['index', 'trigger'].includes(object.type) && fold(object.table) === fold(table);
   const newSequence = !!keyPlan?.keyLayout?.autoIncrement && !before.objects.some(object => object.type === 'table' && object.name === 'sqlite_sequence');
   const original = before.objects.filter(object => !owned(object)), current = after.objects.filter(object => !owned(object) && !(newSequence && object.type === 'table' && object.name === 'sqlite_sequence' && object.sql === 'CREATE TABLE sqlite_sequence(name,seq)')); if (!equal(original, current)) throw Error('SQLite重建使非目标schema对象定义发生变化');
@@ -297,11 +304,13 @@ async function verifyRetained(before: RebuildFacts, after: RebuildFacts, table: 
   if (!equal(foreign(expected), foreign(after.foreignKeys))) throw new ForeignKeyVerificationError(text.foreignDefinition);
   const sequences = (rows: SqliteValue[][]) => keyPlan?.sequenceChanged ? rows.filter(row => row[1] !== table) : rows;
   if (!equal(sequences(before.sequences), sequences(after.sequences))) throw Error('SQLite重建非计划序列存在性/水位/rowid变化');
-  // PK与UNIQUE共同改变可用父键；全部最终外键须可检查且零违规，不能借原有坏关系放行。
-  if (keyPlan && (after.foreign.unavailable || after.foreign.rows.length)) throw new ForeignKeyVerificationError(text.foreignUnavailable);
-  if (after.foreign.unavailable || before.foreign.unavailable && after.foreign.rows.length !== 0) throw new ForeignKeyVerificationError(text.foreignUnavailable);
-  const violations = (facts: RebuildFacts) => facts.foreign.identities.map(value => normalizeForeign && fold(value.child) === fold(table) ? { ...value, foreignKey: foreignConstraintIdentity(facts.foreignKeys, table, value.foreignKey) } : value);
-  if (!keyPlan && !before.foreign.unavailable) await assertForeignSubset(violations(before), violations(after), table, losslessColumns, control);
+  if (!deferForeignRows) {
+    // PK与UNIQUE共同改变可用父键；全部最终外键须可检查且零违规，不能借原有坏关系放行。
+    if (keyPlan && (after.foreign.unavailable || after.foreign.rows.length)) throw new ForeignKeyVerificationError(text.foreignUnavailable);
+    if (after.foreign.unavailable || before.foreign.unavailable && after.foreign.rows.length !== 0) throw new ForeignKeyVerificationError(text.foreignUnavailable);
+    const violations = (facts: RebuildFacts) => facts.foreign.identities.map(value => normalizeForeign && fold(value.child) === fold(table) ? { ...value, foreignKey: foreignConstraintIdentity(facts.foreignKeys, table, value.foreignKey) } : value);
+    if (!keyPlan && !before.foreign.unavailable) await assertForeignSubset(violations(before), violations(after), new Map([[fold(table), losslessColumns]]), control);
+  }
   if (before.validViews.some(name => !after.validViews.includes(name))) throw Error('SQLite重建使原有效视图失效');
 }
 /** 重排列跨度可能重编inline FK的native编号；只将目标表完整约束语义归一，重复约束仍保留多重性。 */
@@ -334,14 +343,14 @@ function uniqueAdjustedIndexes(original: Index[], candidate: Index[]): Index[] {
   }) });
 }
 /** 原具体违规行可减少；新违规身份不能借重复NULL-rowid tuple或同数换行隐藏。 */
-async function assertForeignSubset(before: ForeignViolation[], after: ForeignViolation[], table: string, losslessColumns: string[], control: SqliteTableBrowseControl): Promise<void> {
+async function assertForeignSubset(before: ForeignViolation[], after: ForeignViolation[], losslessColumns: ReadonlyMap<string, readonly string[]>, control: SqliteTableBrowseControl): Promise<void> {
   const grouped = new Map<string, ForeignViolation[]>(), key = (value: ForeignViolation) => JSON.stringify([value.child, value.parent, value.foreignKey, value.key.kind]); let compared = 0;
   for (const value of before) { const groupKey = key(value), values = grouped.get(groupKey); if (values) values.push(value); else grouped.set(groupKey, [value]); }
   for (const value of after) {
     control.check(); const candidates = grouped.get(key(value)); if (!candidates?.length) throw new ForeignKeyVerificationError(text.foreignRows); let matched = -1;
     for (let index = 0; index < candidates.length; index++) {
       const current = value.key, original = candidates[index].key;
-      const same = current.kind === 'rowid' && original.kind === 'rowid' ? current.value === original.value : current.kind === 'primary-key' && original.kind === 'primary-key' && equal(current.columns, original.columns) && current.values.every((cell, ordinal) => sqliteRebuildStoredKeyEquivalent(original.values[ordinal], cell, fold(value.child) === fold(table) && losslessColumns.includes(current.columns[ordinal])));
+      const same = current.kind === 'rowid' && original.kind === 'rowid' ? current.value === original.value : current.kind === 'primary-key' && original.kind === 'primary-key' && equal(current.columns, original.columns) && current.values.every((cell, ordinal) => sqliteRebuildStoredKeyEquivalent(original.values[ordinal], cell, losslessColumns.get(fold(value.child))?.includes(current.columns[ordinal]) ?? false));
       // 最坏有界匹配也定期交还Main事件循环，撤销/关闭不必等待整个违规目录比完。
       if (++compared % 256 === 0) { await new Promise<void>(resolve => setImmediate(resolve)); control.check(); }
       if (same) { matched = index; break; }
@@ -349,8 +358,23 @@ async function assertForeignSubset(before: ForeignViolation[], after: ForeignVio
     if (matched < 0) throw new ForeignKeyVerificationError(text.foreignRows); candidates.splice(matched, 1);
   }
 }
+/** 最终回读显式及隐式索引，并在替换父键索引完成后核验所有原生外键。 */
+async function verifyRebuildIndexes(driver: SqliteDriverSession, indexPlan: NonNullable<Group['indexPlan']>, original: RebuildFacts,
+  plans: readonly RebuildPlan[], control: SqliteTableBrowseControl) {
+  const removed = new Set(indexPlan.removed);
+  const expected = original.objects.filter(object => object.type === 'index' && !removed.has(fold(object.name)))
+    .concat(indexPlan.stored.map(index => ({ type: 'index' as const, ...index })));
+  const actual = await read(driver, "SELECT " + ['name', 'tbl_name', 'sql'].map(exact).join(',') +
+    " FROM main.sqlite_schema WHERE type='index' ORDER BY name COLLATE BINARY LIMIT " + (limits.relatedObjects + 1), [], limits.relatedObjects + 1, control);
+  if (!equal(expected.map(({ name, table, sql }) => JSON.stringify([name, table, sql])).sort(), actual.map(row => JSON.stringify(row)).sort()))
+    throw Error('SQLite重建后索引归属或定义与确认计划不一致');
+  const after = await foreignCheck(driver, control);
+  if (after.unavailable || original.foreign.unavailable && after.rows.length) throw new ForeignKeyVerificationError(text.foreignUnavailable);
+  if (!original.foreign.unavailable) await assertForeignSubset(original.foreign.identities, after.identities,
+    new Map(plans.map(plan => [fold(plan.catalogue.target.table), plan.compiled?.losslessColumns ?? []])), control);
+}
 /** 更名核完整正文；CHECK原名路线分别核私有表达式及保留原限定引用的最终表达式。 */
-function sameDefinition(candidateSql: string, finalSql: string, claim: RebuildPlan): boolean {
+function sameDefinition(candidateSql: string, finalSql: string, claim: RebuildPlan & { compiled: Compiled }): boolean {
   const columns = expectedColumns(claim.catalogue, claim.changes, claim.columnOrder, claim.compiled.keyLayout, claim.compiled.additions).map(column => ({ name: column.name, hidden: column.hidden }));
   if (claim.compiled.checkCopy) {
     const normalized = (table: string, tableSql: string) => normalizeSqliteTableRebuildDefinitionName({ table, tableSql, columns }, claim.compiled.names.verificationCandidate);
@@ -366,7 +390,8 @@ function rebuildScope(claim: SqliteTableRebuildClaim) {
   const plans = selectedPlans(claim);
   return { target: { ...claim.catalogue.target },
     ...(claim.additional ? { tables: plans.map(plan => plan.catalogue.target.table) } : {}),
-    requestedStatements: plans.reduce((total, plan) => total + plan.compiled.sql.length, 0) };
+    requestedStatements: plans.reduce((total, plan) => total + (plan.compiled?.sql.length ?? 0),
+      (claim.indexPlan?.dropSql.length ?? 0) + (claim.indexPlan?.createSql.length ?? 0)) };
 }
 /** 写入未发送也返回准确原操作和固定计划数量。 */
 export function sqliteTableRebuildNotSent(claim: SqliteTableRebuildClaim, input: SqliteTableRebuildApplyRequest): SqliteTableRebuildOutcome {
@@ -386,16 +411,26 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
   const fact = (phase: SqliteTableRebuildFact['phase']): SqliteTableRebuildFact => ({ operationId: input.operationId, ...scope, phase, completedStatements, sourceRows, copiedRows, verifiedRows, commitMayHaveBeenSent: sent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteTableRebuildFact['phase']) => { const value: unknown = input.recordRebuildFact(fact(phase)); if (value && typeof (value as { then?: unknown }).then === 'function') throw Error('SQLite重建事实必须同步持久化'); };
   const check = () => { input.assertCurrent(); control.check(); };
+  const execute = async (sql: string, options?: Parameters<SqliteDriverSession['execute']>[1]) => {
+    check();
+    try {
+      const result = await driver.execute(sql, options);
+      if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== 0) throw Error('SQLite重建固定语句缺少真实完整回执');
+      completedStatements++;
+    } catch (reason) {
+      if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++;
+      throw reason;
+    }
+  };
   try {
     check();
     if (!claim.confirmed || driver.readOnly || !driver.isRebuildWriter || driver.transaction !== false) throw Error(stale);
-    for (const plan of plans) {
-      const { catalogue, compiled, changes, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions } = plan;
-      if (catalogue.profile.sqlite.readOnly || !equal(driver.identity, catalogue.identity) || driver.version !== catalogue.version ||
-        !equal(buildSqliteTableRebuildPlan(publicSource(catalogue), changes, compiled.names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions), compiled)) throw Error(stale);
+    const group = compileSqliteTableRebuildGroup(plans), { indexPlan } = group;
+    if (!equal(group.compiled, plans.map(plan => plan.compiled)) || !equal(indexPlan, claim.indexPlan)) throw Error(stale);
+    for (const { catalogue } of plans) {
+      if (catalogue.profile.sqlite.readOnly || !equal(driver.identity, catalogue.identity) || driver.version !== catalogue.version) throw Error(stale);
       await assertFile(catalogue, control);
     }
-    summarizeSqliteTableRebuildPlans(plans.map(({ catalogue, compiled }) => ({ target: catalogue.target, compiled })));
     record('not-sent');
     try { await driver.execute('BEGIN IMMEDIATE'); begun = true; } catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults[0]?.transaction === true) begun = true; throw reason; }
     // 所有原目录在第一条DDL前复核。后续表在同一写锁内读取前序修改后的全库依赖。
@@ -404,15 +439,20 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
       check(); await assertFile(plan.catalogue, control);
       const table = plan.catalogue.target.table, before = await readFacts(driver, table, control);
       if (!sameFacts(plan.catalogue.facts, before)) throw Error(stale);
-      checked.push({ plan, ...(checked.length ? {} : { before }), rows: await countRows(driver, table, control) });
+      checked.push({ plan, ...(checked.length ? {} : { before }), rows: plan.compiled ? await countRows(driver, table, control) : '0' });
     }
     sourceRows = checked.reduce((total, entry) => total + BigInt(entry.rows), 0n).toString();
     record('writing');
-    for (const entry of checked) {
-      const { plan: tablePlan, rows: tableRows } = entry, snapshot = tablePlan.catalogue;
+    if (indexPlan) {
+      await verifySqliteStructureIndexes(driver, indexPlan.selections, { ...control, check });
+      for (const sql of indexPlan.dropSql) { await execute(sql); record('writing'); }
+    }
+    for (const { plan, rows: tableRows, before: initial } of checked) {
+      if (!plan.compiled) continue;
+      const tablePlan = { ...plan, compiled: plan.compiled }, snapshot = tablePlan.catalogue;
       activePlan = tablePlan;
       check();
-      const before = entry.before ?? await readFacts(driver, snapshot.target.table, control);
+      const before = !indexPlan && initial ? initial : await readFacts(driver, snapshot.target.table, control);
       const copiedBefore = BigInt(copiedRows), verifiedBefore = BigInt(verifiedRows);
       let candidateSql = '', candidateIndexes: Index[] = [], candidateForeignKeys: SqliteValue[][] | undefined;
       const compare = async (request: SqliteRebuildComparisonInput) => {
@@ -450,8 +490,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
         }
         const sequence = targetSequence(before, snapshot.target.table), parameters: SqliteValue[] = step.role === 'sequence-delete' ? [snapshot.target.table] : step.role === 'sequence-insert' ? [sequence?.[0] ?? { type: 'integer', value: '0' }, snapshot.target.table, sequence?.[2] ?? { type: 'integer', value: '0' }, { type: 'integer', value: sequence ? '1' : '0' }] : [];
         const trigger = step.role === 'restore-trigger' ? before.objects.find(object => object.type === 'trigger' && object.sql === step.sql && fold(object.table) === fold(snapshot.target.table)) : undefined;
-        try { const result = await driver.execute(step.sql, { parameters, ...(trigger ? { createGuard: { kind: 'trigger' as const, name: trigger.name, allowedRelations: [snapshot.target.table] } } : {}) }); if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== 0) throw Error('SQLite重建固定语句缺少真实完整回执'); completedStatements++; }
-        catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated) completedStatements++; throw reason; }
+        await execute(step.sql, { parameters, ...(trigger ? { createGuard: { kind: 'trigger' as const, name: trigger.name, allowedRelations: [snapshot.target.table] } } : {}) });
         if (step.role === 'original-copy') { if (await countRows(driver, names.candidate, control) !== tableRows) throw Error('SQLite复制候选行数与原COUNT不一致'); copiedRows = (copiedBefore + BigInt(tableRows)).toString(); }
         if (step.role === 'final-create') {
           if (!tablePlan.compiled.checkCopy || !equal(await readColumns(driver, snapshot.target.table, control), expected)) throw Error('SQLite原名重建字段与预览不一致');
@@ -476,11 +515,15 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
           if (expectedSequence.length !== 1 || !equal(sequence[2], expectedSequence[0][0])) throw Error('SQLite新自增主键水位与当前完整原生值不一致');
         } else if (sequence) throw Error('SQLite停用自增后目标序列未移除');
       }
-      await verifyRetained(before, after, snapshot.target.table, tablePlan.compiled.losslessColumns, { ...control, check }, tablePlan.compiled.changedOrder, candidateForeignKeys, tablePlan.primaryKeyEdit || tablePlan.uniqueEdits ? tablePlan.compiled : undefined); if (await countRows(driver, snapshot.target.table, control) !== tableRows) throw Error('SQLite最终准确行数发生变化');
+      await verifyRetained(before, after, snapshot.target.table, tablePlan.compiled.losslessColumns, { ...control, check }, tablePlan.compiled.changedOrder, candidateForeignKeys, tablePlan.primaryKeyEdit || tablePlan.uniqueEdits ? tablePlan.compiled : undefined, Boolean(indexPlan)); if (await countRows(driver, snapshot.target.table, control) !== tableRows) throw Error('SQLite最终准确行数发生变化');
+    }
+    if (indexPlan) {
+      for (const sql of indexPlan.createSql) { await execute(sql); record('writing'); }
+      await verifyRebuildIndexes(driver, indexPlan, checked[0].before!, plans, { ...control, check });
     }
     verified = true; await assertFile(claim.catalogue, control); record('commit-pending'); check(); control.beginCommit(); sent = true; await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
-    if ((activePlan.foreignKeyEdits || activePlan.primaryKeyEdit || activePlan.uniqueEdits) && reason instanceof ForeignKeyVerificationError) foreignDiagnostic = reason.message;
+    if ((claim.indexPlan || activePlan.foreignKeyEdits || activePlan.primaryKeyEdit || activePlan.uniqueEdits) && reason instanceof ForeignKeyVerificationError) foreignDiagnostic = reason.message;
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 真实COMMIT statementEnd不能因末回包丢失被抹去。 */ } }
   }
   if (!committed) {

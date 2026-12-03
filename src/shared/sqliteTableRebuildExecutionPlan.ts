@@ -1,8 +1,9 @@
 import { compileSqliteTableRebuildCopyDefinition, compileSqliteTableRebuildCheckedCopyDefinition, compileSqliteTableRebuildDefinition, inspectSqliteTableRebuildKeyLayout, inspectSqliteTablePrimaryKey, inspectSqliteTableChecks } from './sqliteTableRebuildPlan';
 import { sqliteTableRebuildAdditionsSchema, sqliteTableRebuildChangesSchema, sqliteTableRebuildEditsSchema,
   copySqliteTableRebuildColumnOrder, sqliteTableRebuildInspectionSchema, sqliteTableRebuildLimits,
-  type SqliteTableRebuildChange, type SqliteTableRebuildInspectOutput } from './sqliteTableRebuild';
+  type SqliteTableRebuildChange, type SqliteTableRebuildEdits, type SqliteTableRebuildInspectOutput } from './sqliteTableRebuild';
 import type { SqliteTableCreateColumn } from './sqliteTableCreate';
+import { buildSqliteIndexesGroupPlan, sqliteIndexesActionsSchema } from './sqliteIndexes';
 import { parseSqliteObjectsCreateHeader } from './sqliteObjects';
 import { sqliteTableForeignKeyEditsSchema, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
 import { sqliteTablePrimaryKeyEditSchema, type SqliteTablePrimaryKeyEdit } from './sqliteTablePrimaryKey';
@@ -14,33 +15,67 @@ export type SqliteTableRebuildPlanSource = Pick<SqliteTableRebuildInspectOutput,
 export interface SqliteTableRebuildStep { role: 'candidate-create' | 'candidate-index' | 'original-copy' | 'verification-create' | 'verification-index' | 'verification-copy' | 'ordinal-index-drop' | 'ordinal-drop' | 'original-drop' | 'candidate-rename' | 'final-create' | 'final-copy' | 'candidate-drop' | 'restore-index' | 'restore-trigger' | 'verification-drop' | 'sequence-delete' | 'sequence-insert'; sql: string; }
 const q = (value: string) => '"' + value.replaceAll('"', '""') + '"', fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
 
-/** 多表合并的预览、确认和任务计数都由同一份有序计划产生。 */
-export function summarizeSqliteTableRebuildPlans(plans: readonly {
-  target: SqliteTableRebuildPlanSource['target']; compiled: ReturnType<typeof buildSqliteTableRebuildPlan>;
+const retainedObjectsWarning = '原索引、触发器、外键及视图定义保持；复制不执行原表的数据修改触发器。';
+
+/** 字段重建与显式索引共用的计划。所有选中旧索引先移除，最终字段就位后再创建所选索引。 */
+export function buildSqliteTableRebuildGroupPlan(selections: readonly {
+  source: SqliteTableRebuildPlanSource; names: SqliteTableRebuildNames; edits: SqliteTableRebuildEdits;
 }[]) {
-  const [first] = plans, tableNames = plans.map(plan => plan.target.table);
-  const tables = plans.length > 1 ? tableNames : undefined;
-  const names = plans.flatMap(plan => Object.values(plan.compiled.names));
-  if (!first || plans.some(plan => plan.target.connectionId !== first.target.connectionId) ||
-    new Set(tableNames.map(fold)).size !== plans.length || new Set(names).size !== names.length)
+  const [first, ...rest] = selections;
+  const tableNames = selections.map(({ source }) => source.target.table);
+  const tables = rest.length ? tableNames : undefined;
+  const names = selections.flatMap(selection => Object.values(copySqliteTableRebuildNames(selection.names)));
+  if (!first || selections.some(({ source }) => source.target.connectionId !== first.source.target.connectionId) ||
+    new Set(tableNames.map(fold)).size !== selections.length || new Set(names).size !== names.length)
     throw Error('SQLite重建批次须使用同一连接和不同目标表');
-  const sum = (count: (plan: (typeof plans)[number]['compiled']) => number) =>
-    plans.reduce((total, plan) => total + count(plan.compiled), 0);
-  const sql = plans.flatMap(plan => plan.compiled.sql);
+  const indexed = selections.flatMap(({ source, edits }) => {
+    if (!edits.indexActions) return [];
+    const actions = sqliteIndexesActionsSchema.parse(edits.indexActions);
+    const drops = actions.filter(action => action.kind === 'drop');
+    for (const action of drops) if (!source.relatedObjects.some(object => object.type === 'index' && object.sql !== null &&
+      fold(object.name) === fold(action.name) && object.table === source.target.table))
+      throw Error('SQLite选中索引已变化，无法确认准确所属表');
+    return [{ target: source.target, actions: [...drops, ...actions.filter(action => action.kind === 'create')],
+      columns: [...source.columns.map(column => column.name), ...(edits.additions ?? []).map(column => column.name)] }];
+  });
+  const indexes = indexed.length ? buildSqliteIndexesGroupPlan(indexed) : undefined;
+  const removed = new Set(indexes?.plans.flatMap(plan => plan.removed.map(fold)));
+  const compile = ({ source, names, edits }: (typeof selections)[number]) => {
+    const { changes, additions, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits } = edits;
+    const advanced = columnOrder || foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
+    if (advanced && (tables || indexes)) throw Error('SQLite字段重建与索引批次包含其它表约束编辑');
+    if (!changes.length && !additions && !advanced && edits.indexActions) return undefined;
+    const target = indexes ? { ...source, relatedObjects: source.relatedObjects.filter(object => object.type !== 'index' || !removed.has(fold(object.name))) } : source;
+    return buildSqliteTableRebuildPlan(target, changes, names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions);
+  };
+  const primary = compile(first);
+  if (!primary) throw Error('SQLite重建首个目标须包含字段变更');
+  type TablePlan = ReturnType<typeof buildSqliteTableRebuildPlan>;
+  const compiled: [TablePlan, ...(TablePlan | undefined)[]] = [primary, ...rest.map(compile)];
+  const plans = compiled.filter((plan): plan is TablePlan => plan !== undefined);
+  const sum = (count: (plan: TablePlan) => number) => plans.reduce((total, plan) => total + count(plan), 0);
+  const dropSql = indexes?.sql.slice(0, indexes.removed) ?? [], createSql = indexes?.sql.slice(indexes.removed) ?? [];
+  const sql = [...dropSql, ...plans.flatMap(plan => plan.sql), ...createSql];
   if (sql.length > sqliteTableRebuildLimits.statements ||
     new TextEncoder().encode(JSON.stringify(sql)).length > sqliteTableRebuildLimits.ddlBytes)
     throw Error('SQLite完整重建批次超过SQL预算');
-  const { changedChecks, changedUniques, changedPrimaryKey, changedOrder, changedForeignKeys } = first.compiled;
+  const { changedChecks, changedUniques, changedPrimaryKey, changedOrder, changedForeignKeys } = primary;
   const changedNotNull = sum(plan => plan.changedNotNull ?? 0), addedColumns = sum(plan => plan.additions?.length ?? 0);
-  return { sql, ...(tables ? { tables } : {}), confirmation: tables ? 'main' : 'main.' + first.target.table,
+  const warnings = [...new Set(plans.flatMap(plan => plan.warnings))];
+  const summary = { sql, ...(tables ? { tables } : {}), confirmation: tables ? 'main' : 'main.' + first.source.target.table,
     changedTypes: sum(plan => plan.changedTypes), changedDefaults: sum(plan => plan.changedDefaults),
     ...(addedColumns ? { addedColumns } : {}), ...(changedNotNull ? { changedNotNull } : {}),
     ...(changedChecks ? { changedChecks } : {}), ...(changedUniques ? { changedUniques } : {}),
     ...(changedPrimaryKey ? { changedPrimaryKey } : {}), ...(changedOrder ? { changedOrder: true as const } : {}),
     ...(changedForeignKeys ? { changedForeignKeys } : {}),
-    warnings: [...(tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []),
-      ...new Set(plans.flatMap(plan => plan.compiled.warnings))],
+    ...(indexes ? { indexes: { added: indexes.added, removed: indexes.removed } } : {}),
+    warnings: indexes ? ['同一事务先移除所选旧索引，再重建字段和创建所选索引，提交前复核最终外键。',
+      ...warnings.filter(warning => warning !== retainedObjectsWarning)] :
+      [...(tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []), ...warnings],
   };
+  const indexPlan = indexes ? { dropSql, createSql, selections: indexed, removed: [...removed],
+    stored: indexes.plans.flatMap((plan, index) => plan.storedSql.map(item => ({ ...item, table: indexed[index].target.table }))) } : undefined;
+  return { compiled, summary, indexPlan };
 }
 
 /** 四个随机名称由Main签发，不从Runtime返回的SQL反推；严格复制不能透传任意能力。 */
@@ -125,5 +160,5 @@ export function buildSqliteTableRebuildPlan(source: SqliteTableRebuildPlanSource
   if (!sequenceChanged && source.relatedObjects.some(object => object.type === 'table' && object.name === 'sqlite_sequence')) steps.push({ role: 'sequence-delete', sql: 'DELETE FROM main.sqlite_sequence WHERE name=?' }, { role: 'sequence-insert', sql: 'INSERT INTO main.sqlite_sequence(rowid,name,seq) SELECT ?,?,? WHERE ?' });
   const sql = steps.map(step => step.sql); if (steps.length > sqliteTableRebuildLimits.statements || new TextEncoder().encode(JSON.stringify(sql)).length > sqliteTableRebuildLimits.ddlBytes) throw Error('SQLite完整重建计划超过SQL预算');
   const changedTypes = changes.filter(change => change.declaredType !== undefined).length, changedDefaults = changes.filter(change => change.default !== undefined).length;
-  return { names, changes, ...(additions ? { additions } : {}), ...(changedNotNull ? { changedNotNull } : {}), ...(keyLayout ? { keyLayout } : {}), ...(checkCopy ? { checkCopy } : {}), ...(checkEdits ? { checkEdits, changedChecks: checkEdits.length } : {}), ...(uniqueEdits ? { uniqueEdits, changedUniques: uniqueEdits.length } : {}), ...(primaryKeyEdit ? { primaryKeyEdit, changedPrimaryKey: true as const, finalSql: final!.candidateSql, rowidChanged, sequenceChanged } : {}), ...(foreignKeyEdits ? { foreignKeyEdits, changedForeignKeys: foreignKeyEdits.length } : {}), changedOrder: columnOrder !== undefined, ...(columnOrder ? { columnOrder } : {}), candidate, verification, candidateRowIdentity: identity, steps, sql, changedTypes, changedDefaults, losslessColumns: changes.filter(change => change.declaredType !== undefined && source.columns.find(column => fold(column.name) === fold(change.column))?.declaredType !== change.declaredType).map(change => source.columns.find(column => fold(column.name) === fold(change.column))!.name), warnings: [...(additions ? [`新增 ${additions.length} 个普通字段。旧记录的新增字段由目标原生默认值填充，复制及最终回读会核对结果。`] : []), ...(changedNotNull ? ['本批修改显式 NOT NULL 声明；主键隐含规则仍保留，完整复制不得因默认值或冲突策略跳过、替换原NULL。'] : []), ...(checkCopy ? ['本批采用原名重建与最终显式复制，保留准确 CHECK 表达式；全部旧行须满足最终检查，失败整批回滚。'] : []), '本次将在独立事务中完整复制当前全部数据，并逐值核对精度、字节、生成列与真实行身份；不能无损转换时整批回滚。', checkEdits ? '仅修改本批明确选择的字段、顺序、主外键、UNIQUE 及 CHECK 声明；未选原声明、索引、触发器及视图保持。' : uniqueEdits ? '仅修改本批明确选择的字段、顺序、主键、外键及 UNIQUE 声明；其他声明、显式索引、触发器及视图保持。' : foreignKeyEdits ? '仅修改明确选择的目标外键；其他约束、索引、触发器及视图保持。全部具体外键违规行将重新核验，新增违规整批回滚。' : '原索引、触发器、外键及视图定义保持；复制不执行原表的数据修改触发器。', sequenceChanged ? '内部验证表在提交前删除；本批自增身份按下方风险明确改变，其他表序列保持原存在性与准确水位。' : '内部验证表仅用于核对移除序号前后及最终数据，提交前删除；自增序列保持原存在性与准确水位。', ...(columnOrder ? ['实际列顺序改变会影响 SELECT * 与未列出字段名的 INSERT 的位置语义；请核对应用、视图和触发器。'] : []), ...(uniqueEdits ? ['本批改变 UNIQUE 唯一性及父键语义；全部最终外键必须可完整检查且没有违规。复制固定使用 INSERT OR ABORT，不能因 IGNORE 或 REPLACE 跳过或替换原行。', ...(source.withoutRowid ? ['WITHOUT ROWID 的冗余 UNIQUE 可能与主键合并；最终原生主键及显式索引辅助键方向可能随声明变化，必须共同核对。'] : [])] : []), ...(primaryKeyEdit ? ['本批改变主键、可靠唯一性和父键语义；全部最终外键必须可完整检查且没有违规，不能借旧违规放行新父键。', ...(rowidChanged ? ['新整数主键将成为真实ROWID别名，物理行号可能变化；全部用户字段和精度仍必须逐值保持。'] : []), ...(sequenceChanged ? ['本批改变自增身份；启用或换列按新主键当前最大值初始化，停用移除目标序列，其他表序列保持。'] : [])] : [])] };
+  return { names, changes, ...(additions ? { additions } : {}), ...(changedNotNull ? { changedNotNull } : {}), ...(keyLayout ? { keyLayout } : {}), ...(checkCopy ? { checkCopy } : {}), ...(checkEdits ? { checkEdits, changedChecks: checkEdits.length } : {}), ...(uniqueEdits ? { uniqueEdits, changedUniques: uniqueEdits.length } : {}), ...(primaryKeyEdit ? { primaryKeyEdit, changedPrimaryKey: true as const, finalSql: final!.candidateSql, rowidChanged, sequenceChanged } : {}), ...(foreignKeyEdits ? { foreignKeyEdits, changedForeignKeys: foreignKeyEdits.length } : {}), changedOrder: columnOrder !== undefined, ...(columnOrder ? { columnOrder } : {}), candidate, verification, candidateRowIdentity: identity, steps, sql, changedTypes, changedDefaults, losslessColumns: changes.filter(change => change.declaredType !== undefined && source.columns.find(column => fold(column.name) === fold(change.column))?.declaredType !== change.declaredType).map(change => source.columns.find(column => fold(column.name) === fold(change.column))!.name), warnings: [...(additions ? [`新增 ${additions.length} 个普通字段。旧记录的新增字段由目标原生默认值填充，复制及最终回读会核对结果。`] : []), ...(changedNotNull ? ['本批修改显式 NOT NULL 声明；主键隐含规则仍保留，完整复制不得因默认值或冲突策略跳过、替换原NULL。'] : []), ...(checkCopy ? ['本批采用原名重建与最终显式复制，保留准确 CHECK 表达式；全部旧行须满足最终检查，失败整批回滚。'] : []), '本次将在独立事务中完整复制当前全部数据，并逐值核对精度、字节、生成列与真实行身份；不能无损转换时整批回滚。', checkEdits ? '仅修改本批明确选择的字段、顺序、主外键、UNIQUE 及 CHECK 声明；未选原声明、索引、触发器及视图保持。' : uniqueEdits ? '仅修改本批明确选择的字段、顺序、主键、外键及 UNIQUE 声明；其他声明、显式索引、触发器及视图保持。' : foreignKeyEdits ? '仅修改明确选择的目标外键；其他约束、索引、触发器及视图保持。全部具体外键违规行将重新核验，新增违规整批回滚。' : retainedObjectsWarning, sequenceChanged ? '内部验证表在提交前删除；本批自增身份按下方风险明确改变，其他表序列保持原存在性与准确水位。' : '内部验证表仅用于核对移除序号前后及最终数据，提交前删除；自增序列保持原存在性与准确水位。', ...(columnOrder ? ['实际列顺序改变会影响 SELECT * 与未列出字段名的 INSERT 的位置语义；请核对应用、视图和触发器。'] : []), ...(uniqueEdits ? ['本批改变 UNIQUE 唯一性及父键语义；全部最终外键必须可完整检查且没有违规。复制固定使用 INSERT OR ABORT，不能因 IGNORE 或 REPLACE 跳过或替换原行。', ...(source.withoutRowid ? ['WITHOUT ROWID 的冗余 UNIQUE 可能与主键合并；最终原生主键及显式索引辅助键方向可能随声明变化，必须共同核对。'] : [])] : []), ...(primaryKeyEdit ? ['本批改变主键、可靠唯一性和父键语义；全部最终外键必须可完整检查且没有违规，不能借旧违规放行新父键。', ...(rowidChanged ? ['新整数主键将成为真实ROWID别名，物理行号可能变化；全部用户字段和精度仍必须逐值保持。'] : []), ...(sequenceChanged ? ['本批改变自增身份；启用或换列按新主键当前最大值初始化，停用移除目标序列，其他表序列保持。'] : [])] : [])] };
 }

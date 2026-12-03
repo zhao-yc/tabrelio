@@ -1,4 +1,4 @@
-import { buildSqliteTableRebuildPlan, summarizeSqliteTableRebuildPlans } from '../shared/sqliteTableRebuildExecutionPlan';
+import { buildSqliteTableRebuildGroupPlan } from '../shared/sqliteTableRebuildExecutionPlan';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
@@ -142,11 +142,8 @@ export class SqliteTableRebuildMain {
       return { candidate: '__dbark_rebuild_' + nonce(), ordinal: '__dbark_rebuild_order_' + nonce(),
         verificationCandidate: '__dbark_rebuild_' + nonce(), verificationOrdinal: '__dbark_rebuild_order_' + nonce() };
     });
-    const plan = summarizeSqliteTableRebuildPlans(selections.map((selection, index) => ({ target: sources[index].target,
-      compiled: buildSqliteTableRebuildPlan(sources[index].inspection, selection.changes, names[index],
-        index === 0 ? input.columnOrder : undefined, index === 0 ? input.foreignKeyEdits : undefined,
-        index === 0 ? input.primaryKeyEdit : undefined, index === 0 ? input.uniqueEdits : undefined,
-        index === 0 ? input.checkEdits : undefined, selection.additions),
+    const { summary: plan } = buildSqliteTableRebuildGroupPlan(selections.map((edits, index) => ({
+      source: sources[index].inspection, names: names[index], edits,
     })));
     const [source] = sources, [rebuildNames, ...additionalNames] = names;
     const operation = this.operation(owner, input.taskId, () => sources.forEach(entry => this.valid(entry, true)));
