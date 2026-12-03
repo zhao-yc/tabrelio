@@ -54,9 +54,9 @@ function compatibleType(type: string, source: Catalogue, target: Catalogue): boo
 }
 
 /** 已有生成列的公式、存储方式和列声明可由同一次重建完整替换。 */
-function existingGeneratedColumnChange(donor: Column, current: Column, donorCollation: 'BINARY' | 'NOCASE' | 'RTRIM', currentCollation: 'BINARY' | 'NOCASE' | 'RTRIM', donorGeneration: NonNullable<Declaration['generation']>, currentGeneration: NonNullable<Declaration['generation']>, source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
+function existingGeneratedColumnChange(donor: Column, current: Column, donorCollation: 'BINARY' | 'NOCASE' | 'RTRIM', currentCollation: 'BINARY' | 'NOCASE' | 'RTRIM', donorGeneration: NonNullable<Declaration['generation']>, currentGeneration: NonNullable<Declaration['generation']> | undefined, source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
   if (!compatibleType(donor.declaredType, source, target) || donor.primaryKey !== 0 || current.primaryKey !== 0 ||
-    donor.hidden === 0 || current.hidden === 0 || donorGeneration.storage === currentGeneration.storage &&
+    donor.hidden === 0 || currentGeneration && donorGeneration.storage === currentGeneration.storage &&
     donorGeneration.expression.trim() === currentGeneration.expression.trim() &&
     donorCollation === currentCollation && fold(donor.declaredType) === fold(current.declaredType) && donor.notNull === current.notNull)
     return;
@@ -93,7 +93,7 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
     let rebuild: SqliteTableRebuildChange | undefined;
     let addition: SqliteTableRebuildAddition | undefined;
     const fromGeneration = donor?.declaration?.generation, toGeneration = current?.declaration?.generation;
-    if (donor && current && fromGeneration && toGeneration) {
+    if (donor && current && fromGeneration && (toGeneration || current.declaration?.simple)) {
       rebuild = existingGeneratedColumnChange(donor.column, current.column, donor.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', current.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', fromGeneration, toGeneration, source, target);
     } else if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
       rebuild = existingColumnChange(donor.column, current.column, source, target);

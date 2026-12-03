@@ -713,6 +713,7 @@ function privateCheckReferences(input: ForeignKeyInput, referencedTable: string)
 export function compileSqliteTableRebuildCheckedCopyDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColumn: string): SqliteTableRebuildCheckedCopyDefinition {
   // 先沿原整批编译路径核对所有原SQL绑定及描述符，不能先spread调用未校验的约束getter。
   const planned = compileDefinition(input), hidden = new Map(input.columns.map(column => [column.name, column.hidden]));
+  for (const change of input.changes) if (change.generation) hidden.set(change.column, change.generation.generation.storage === 'stored' ? 3 : 2);
   for (const addition of input.additions ?? []) hidden.set(addition.name, sqliteTableRebuildAdditionHidden(addition));
   const columns = planned.columnMapping.map(({ name }) => ({ name, hidden: hidden.get(name)! }));
   const plannedInput = { table: input.candidateName, tableSql: planned.candidateSql, columns }, source = definition({ ...plannedInput, candidateName: input.candidateName, changes: [] });
@@ -821,7 +822,7 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
     if (encoder.encode(candidateSql).length > limits.sqlBytes) throw invalid();
     return { candidateSql, columnMapping: targetColumns.map(column => ({ name: column.name, copy: column.hidden === 0 })) };
   }
-  const source = definition(input), columns = new Map(source.columns.map((column, index) => [fold(column.name), { definition: column, hidden: input.columns[index].hidden }]));
+  const source = definition(input), generatedChanges = new Set(input.changes.filter(change => change.generation !== undefined).map(change => fold(change.column))), columns = new Map(source.columns.map((column, index) => [fold(column.name), { definition: column, hidden: input.columns[index].hidden }]));
   const edits: (Span & { sql: string; order?: number })[] = [{ ...source.table, sql: quote(input.candidateName) }], changed = new Set<string>();
   let addedBytes = encoder.encode(edits[0].sql).length;
   /** 所有新增片段都会进入最终输出，提前预算避免先构造超大中间SQL才拒绝。 */
@@ -833,7 +834,7 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
     const key = fold(change.column), column = columns.get(key);
     if (!column || changed.has(key) || change.declaredType === undefined && change.default === undefined && change.generation === undefined) throw invalid(); changed.add(key);
     if (change.generation !== undefined) {
-      if (column.hidden !== 2 && column.hidden !== 3) throw Error('SQLite只有已有生成列可以修改生成定义');
+      if (column.hidden !== 0 && column.hidden !== 2 && column.hidden !== 3) throw Error('SQLite字段不能修改为生成定义');
       add({ start: column.definition.start, end: column.definition.end, sql: buildRebuildGeneratedColumn({ name: change.column, ...change.generation }) });
       continue;
     }
@@ -859,5 +860,5 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
     bytes += encoder.encode(original).length; if (bytes > limits.sqlBytes) throw invalid(); chunks.push(original, edit.sql); boundary = edit.start;
   }
   const prefix = input.tableSql.slice(0, boundary); bytes += encoder.encode(prefix).length; if (bytes > limits.sqlBytes) throw invalid(); chunks.push(prefix);
-  return { candidateSql: chunks.reverse().join(''), columnMapping: input.columns.map(column => ({ name: column.name, copy: column.hidden === 0 })) };
+  return { candidateSql: chunks.reverse().join(''), columnMapping: input.columns.map(column => ({ name: column.name, copy: column.hidden === 0 && !generatedChanges.has(fold(column.name)) })) };
 }

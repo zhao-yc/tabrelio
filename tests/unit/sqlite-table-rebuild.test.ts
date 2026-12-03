@@ -203,6 +203,20 @@ it('已有生成列可在重建事务内修改公式和虚拟/存储方式并重
   noPrivateObjects(profile);
 });
 
+it('来源生成列可把目标普通列转换为存储生成列并舍弃旧计算值', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER);
+    INSERT INTO target VALUES(1,3,900),(2,5,901)`);
+  const changes: SqliteTableRebuildChange[] = [{ column: 'computed', generation: {
+    declaredType: 'INTEGER', nullable: true, generation: { storage: 'stored', expression: 'qty * 3' },
+  } }];
+  const planned = await prepare(profile, changes);
+  expect(planned.plan).toMatchObject({ changedGenerated: 1 });
+  expect((await apply(profile, planned.claim)).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+  expect(typed(profile, 'SELECT id,qty,computed FROM target ORDER BY id')).toEqual([[1n, 3n, 9n], [2n, 5n, 15n]]);
+  expect(disk(profile, db => db.prepare("SELECT hidden FROM pragma_table_xinfo('target') WHERE name='computed'").get())).toEqual({ hidden: 3 });
+  noPrivateObjects(profile);
+});
+
 it('联合删列使用明确的删除确认，通配符视图变化回滚，移除依赖后保留原主键和其余数据', async () => {
   const profile = fixture(`CREATE TABLE target(id TEXT PRIMARY KEY, surplus TEXT, count TEXT, payload BLOB) WITHOUT ROWID;
     CREATE INDEX keep_payload ON target(payload);
