@@ -14,6 +14,35 @@ export type SqliteTableRebuildPlanSource = Pick<SqliteTableRebuildInspectOutput,
 export interface SqliteTableRebuildStep { role: 'candidate-create' | 'candidate-index' | 'original-copy' | 'verification-create' | 'verification-index' | 'verification-copy' | 'ordinal-index-drop' | 'ordinal-drop' | 'original-drop' | 'candidate-rename' | 'final-create' | 'final-copy' | 'candidate-drop' | 'restore-index' | 'restore-trigger' | 'verification-drop' | 'sequence-delete' | 'sequence-insert'; sql: string; }
 const q = (value: string) => '"' + value.replaceAll('"', '""') + '"', fold = (value: string) => value.replace(/[A-Z]/g, character => character.toLowerCase());
 
+/** 多表合并的预览、确认和任务计数都由同一份有序计划产生。 */
+export function summarizeSqliteTableRebuildPlans(plans: readonly {
+  target: SqliteTableRebuildPlanSource['target']; compiled: ReturnType<typeof buildSqliteTableRebuildPlan>;
+}[]) {
+  const [first] = plans, tableNames = plans.map(plan => plan.target.table);
+  const tables = plans.length > 1 ? tableNames : undefined;
+  const names = plans.flatMap(plan => Object.values(plan.compiled.names));
+  if (!first || plans.some(plan => plan.target.connectionId !== first.target.connectionId) ||
+    new Set(tableNames.map(fold)).size !== plans.length || new Set(names).size !== names.length)
+    throw Error('SQLite重建批次须使用同一连接和不同目标表');
+  const sum = (count: (plan: (typeof plans)[number]['compiled']) => number) =>
+    plans.reduce((total, plan) => total + count(plan.compiled), 0);
+  const sql = plans.flatMap(plan => plan.compiled.sql);
+  if (sql.length > sqliteTableRebuildLimits.statements ||
+    new TextEncoder().encode(JSON.stringify(sql)).length > sqliteTableRebuildLimits.ddlBytes)
+    throw Error('SQLite完整重建批次超过SQL预算');
+  const { changedChecks, changedUniques, changedPrimaryKey, changedOrder, changedForeignKeys } = first.compiled;
+  const changedNotNull = sum(plan => plan.changedNotNull ?? 0), addedColumns = sum(plan => plan.additions?.length ?? 0);
+  return { sql, ...(tables ? { tables } : {}), confirmation: tables ? 'main' : 'main.' + first.target.table,
+    changedTypes: sum(plan => plan.changedTypes), changedDefaults: sum(plan => plan.changedDefaults),
+    ...(addedColumns ? { addedColumns } : {}), ...(changedNotNull ? { changedNotNull } : {}),
+    ...(changedChecks ? { changedChecks } : {}), ...(changedUniques ? { changedUniques } : {}),
+    ...(changedPrimaryKey ? { changedPrimaryKey } : {}), ...(changedOrder ? { changedOrder: true as const } : {}),
+    ...(changedForeignKeys ? { changedForeignKeys } : {}),
+    warnings: [...(tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []),
+      ...new Set(plans.flatMap(plan => plan.compiled.warnings))],
+  };
+}
+
 /** 四个随机名称由Main签发，不从Runtime返回的SQL反推；严格复制不能透传任意能力。 */
 export function copySqliteTableRebuildNames(raw: unknown): SqliteTableRebuildNames {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ![Object.prototype, null].includes(Object.getPrototypeOf(raw))) throw Error('SQLite重建私有名称能力无效');

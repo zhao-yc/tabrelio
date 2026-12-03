@@ -4,10 +4,10 @@ import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsPre
 import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
-import type { SqliteTableRebuildInspectOutput, SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
+import type { SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
-import { compareSqliteColumns } from '../sqliteStructureColumnsCompare';
+import { compareSqliteColumns, sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
 import { compareSqliteTriggers, foldSqliteTriggerName, sameSqliteTriggerCatalogue } from '../sqliteTriggerCompare';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
@@ -33,11 +33,6 @@ type Preview = { scope: 'objects'; data: SqliteObjectsPreviewOutput } |
 const releaseCommands = { indexes: 'sqlite.indexes.release', columns: 'sqlite.columns.release', rebuild: 'sqlite.tableRebuild.release', objects: 'sqlite.objects.release' } as const;
 const applyCommands = { indexes: 'sqlite.indexes.apply', columns: 'sqlite.columns.apply', rebuild: 'sqlite.tableRebuild.apply' } as const;
 const release = ({ scope, catalogueId, previewId }: Capability) => invoke(releaseCommands[scope], { catalogueId, previewId }).catch(() => {});
-
-/** 改走重建时核对两次读取的定义与依赖，防止把已比较的字段补丁用于变动后的表。 */
-function structureKey(value: SqliteColumnsInspectOutput | SqliteTableRebuildInspectOutput): string {
-  return JSON.stringify([value.target, value.columns, value.tableSql, value.relatedObjects, value.strict, value.withoutRowid, value.readOnly]);
-}
 
 function tableStructure(catalogue: SqliteIndexesInspectOutput | SqliteColumnsInspectOutput) {
   if ('tableSql' in catalogue) return { tableSql: catalogue.tableSql, triggers: catalogue.relatedObjects.flatMap(object =>
@@ -230,7 +225,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           const fresh = await invoke('sqlite.tableRebuild.inspect', { ...report.target.target, taskId: job.taskId });
           releaseAfter = { scope: 'rebuild', catalogueId: fresh.catalogueId };
           if (!current()) return;
-          if (structureKey(report.target) !== structureKey(fresh)) throw Error(text.targetChanged);
+          if (sqliteColumnStructureKey(report.target) !== sqliteColumnStructureKey(fresh)) throw Error(text.targetChanged);
           job.taskId = uid();
           output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: rebuildChanges,
             ...(additions.length ? { additions } : {}), taskId: job.taskId });

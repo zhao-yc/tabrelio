@@ -1,4 +1,4 @@
-import { buildSqliteTableRebuildPlan } from '../shared/sqliteTableRebuildExecutionPlan';
+import { buildSqliteTableRebuildPlan, summarizeSqliteTableRebuildPlans } from '../shared/sqliteTableRebuildExecutionPlan';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
@@ -13,8 +13,8 @@ interface Ports {
 }
 interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableRebuildTarget; expires: number; revoked: boolean; cancelled?(): boolean; }
 interface Catalogue extends Source { id: string; inspection: SqliteTableRebuildInspectOutput; bytes: number; }
-interface Preview extends Source { id: string; catalogueId: string; statements: number; confirmation: string; }
-interface Operation { owner: ColumnsInvocation; catalogue?: Catalogue; cancelled: boolean; cancellation: { value: boolean }; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
+interface Preview extends Source { id: string; catalogueIds: string[]; tables?: string[]; statements: number; confirmation: string; }
+interface Operation { owner: ColumnsInvocation; catalogues?: Catalogue[]; cancelled: boolean; cancellation: { value: boolean }; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** Main只在有界RAM保留只读目录以独立重算计划；持久任务只保存最小计数与ACK。 */
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const profileKey = (profile: SqliteConnectionProfile) => digest([profile.id, profile.sqlite.filePath, profile.sqlite.readOnly, profile.sqlite.busyTimeoutMs, profile.pendingFiles]);
@@ -45,15 +45,15 @@ export class SqliteTableRebuildMain {
     const map = kind === 'catalogue' ? this.catalogues : this.previews;
     if (map.get(source.id) !== source) return Promise.resolve(); source.revoked = true; map.delete(source.id);
     if (kind === 'catalogue') {
-      for (const preview of this.previews.values()) if (preview.catalogueId === source.id) { preview.revoked = true; this.previews.delete(preview.id); }
-      for (const [id, operation] of this.operations) if (operation.catalogue === source) void this.stop(id, operation).catch(() => {});
+      for (const preview of this.previews.values()) if (preview.catalogueIds.includes(source.id)) { preview.revoked = true; this.previews.delete(preview.id); }
+      for (const [id, operation] of this.operations) if (operation.catalogues?.some(catalogue => catalogue === source)) void this.stop(id, operation).catch(() => {});
     }
     return this.ports.request('sqlite.tableRebuild.release', { [kind === 'catalogue' ? 'catalogueId' : 'previewId']: source.id }).then(() => {});
   }
   /** 自然过期保在途parent归属至settle，已发表子预览拥有独立期限。 */
   observe(): void {
     for (const [kind, map] of [['catalogue', this.catalogues], ['preview', this.previews]] as const) for (const source of map.values()) {
-      if (source.expires <= Date.now()) { if (kind !== 'catalogue' || ![...this.operations.values()].some(operation => operation.catalogue === source)) map.delete(source.id); continue; }
+      if (source.expires <= Date.now()) { if (kind !== 'catalogue' || ![...this.operations.values()].some(operation => operation.catalogues?.some(catalogue => catalogue === source))) map.delete(source.id); continue; }
       try { this.valid(source); } catch { void this.discard(kind, source).catch(() => {}); }
     }
     for (const [id, operation] of this.operations) try { operation.check(); } catch { void this.stop(id, operation).catch(() => {}); }
@@ -84,8 +84,10 @@ export class SqliteTableRebuildMain {
   /** 原请求和取消应答结束后才解除占用及过期只读parent强引用。 */
   private async finish(id: string, operation: Operation): Promise<void> {
     try { await operation.stop; } finally {
-      if (this.operations.get(id) === operation) this.operations.delete(id); const catalogue = operation.catalogue;
-      if (catalogue && catalogue.expires <= Date.now() && this.catalogues.get(catalogue.id) === catalogue && ![...this.operations.values()].some(value => value.catalogue === catalogue)) this.catalogues.delete(catalogue.id);
+      if (this.operations.get(id) === operation) this.operations.delete(id);
+      for (const catalogue of operation.catalogues ?? [])
+        if (catalogue.expires <= Date.now() && this.catalogues.get(catalogue.id) === catalogue &&
+          ![...this.operations.values()].some(value => value.catalogues?.includes(catalogue))) this.catalogues.delete(catalogue.id);
       operation.settle();
     }
   }
@@ -104,7 +106,7 @@ export class SqliteTableRebuildMain {
   /** 两个编号及全部子能力先整组核归属，避免半释放另一文档。 */
   private async release(owner: ColumnsInvocation, input: SqliteTableRebuildReleaseInput): Promise<void> {
     this.ports.assert(owner); const catalogue = input.catalogueId ? this.catalogues.get(input.catalogueId) : undefined, preview = input.previewId ? this.previews.get(input.previewId) : undefined;
-    const children = input.catalogueId ? [...this.previews.values()].filter(value => value.catalogueId === input.catalogueId) : [];
+    const children = input.catalogueId ? [...this.previews.values()].filter(value => value.catalogueIds.includes(input.catalogueId!)) : [];
     for (const source of [catalogue, preview, ...children]) if (source && !this.ports.same(source.owner, owner)) throw Error(text.stale);
     await Promise.all([catalogue ? this.discard('catalogue', catalogue) : Promise.all(children.map(source => this.discard('preview', source))), preview ? this.discard('preview', preview) : undefined]);
   }
@@ -128,18 +130,42 @@ export class SqliteTableRebuildMain {
   }
   /** 只接受准确原目录及同一编译计划，DDL只返回当前文档，永不进入任务概要。 */
   private async preview(owner: ColumnsInvocation, input: SqliteTableRebuildPreviewInput): Promise<SqliteTableRebuildPreviewOutput> {
-    this.ports.assert(owner); const source = this.catalogues.get(input.catalogueId); if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale); this.valid(source);
-    const rebuildNames = { candidate: '__dbark_rebuild_' + randomUUID().replaceAll('-', ''), ordinal: '__dbark_rebuild_order_' + randomUUID().replaceAll('-', ''), verificationCandidate: '__dbark_rebuild_' + randomUUID().replaceAll('-', ''), verificationOrdinal: '__dbark_rebuild_order_' + randomUUID().replaceAll('-', '') };
-    const plan = buildSqliteTableRebuildPlan(source.inspection, input.changes, rebuildNames, input.columnOrder, input.foreignKeyEdits, input.primaryKeyEdit, input.uniqueEdits, input.checkEdits, input.additions), operation = this.operation(owner, input.taskId, () => this.valid(source, true)); operation.catalogue = source;
+    this.ports.assert(owner);
+    const selections = [input, ...(input.additional ?? [])];
+    const sources = selections.map(({ catalogueId }) => {
+      const source = this.catalogues.get(catalogueId);
+      if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale);
+      this.valid(source); return source;
+    });
+    const names = sources.map(() => {
+      const nonce = () => randomUUID().replaceAll('-', '');
+      return { candidate: '__dbark_rebuild_' + nonce(), ordinal: '__dbark_rebuild_order_' + nonce(),
+        verificationCandidate: '__dbark_rebuild_' + nonce(), verificationOrdinal: '__dbark_rebuild_order_' + nonce() };
+    });
+    const plan = summarizeSqliteTableRebuildPlans(selections.map((selection, index) => ({ target: sources[index].target,
+      compiled: buildSqliteTableRebuildPlan(sources[index].inspection, selection.changes, names[index],
+        index === 0 ? input.columnOrder : undefined, index === 0 ? input.foreignKeyEdits : undefined,
+        index === 0 ? input.primaryKeyEdit : undefined, index === 0 ? input.uniqueEdits : undefined,
+        index === 0 ? input.checkEdits : undefined, selection.additions),
+    })));
+    const [source] = sources, [rebuildNames, ...additionalNames] = names;
+    const operation = this.operation(owner, input.taskId, () => sources.forEach(entry => this.valid(entry, true)));
+    operation.catalogues = sources;
     let accepted: Preview | undefined, receivedId: string | undefined;
     try {
       this.start(input.taskId, 'sqlite.tableRebuild.preview'); operation.check(); operation.sent = true;
-      const received = await this.ports.request('sqlite.tableRebuild.preview', { ...input, rebuildNames, assertCurrent: operation.check }), id = (received as { previewId?: unknown } | undefined)?.previewId;
+      const received = await this.ports.request('sqlite.tableRebuild.preview', { ...input, rebuildNames, ...(additionalNames.length ? { additionalNames } : {}), assertCurrent: operation.check }), id = (received as { previewId?: unknown } | undefined)?.previewId;
       if (typeof id === 'string' && id.length > 0 && id.length <= 200) receivedId = id;
-      const output = sqliteTableRebuildPreviewOutputSchema.parse(received); operation.check(); const expires = Date.parse(output.expiresAt);
-      if (output.catalogueId !== source.id || !sameTarget(output.target, source.target) || digest(output.sql) !== digest(plan.sql) || digest(output.warnings) !== digest(plan.warnings) || output.changedOrder !== (plan.changedOrder ? true : undefined) || output.changedForeignKeys !== plan.changedForeignKeys || output.changedPrimaryKey !== plan.changedPrimaryKey || output.changedUniques !== plan.changedUniques || output.changedChecks !== plan.changedChecks || output.addedColumns !== plan.additions?.length || output.changedNotNull !== plan.changedNotNull || output.changedTypes !== plan.changedTypes || output.changedDefaults !== plan.changedDefaults || output.confirmation !== `main.${source.target.table}` || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
+      const output = sqliteTableRebuildPreviewOutputSchema.parse(received); operation.check();
+      const { catalogueId, previewId, target, expiresAt, ...actualPlan } = output, expires = Date.parse(expiresAt);
+      const planDigest = (value: object) => digest(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)));
+      if (catalogueId !== source.id || !sameTarget(target, source.target) || planDigest(actualPlan) !== planDigest(plan) ||
+        !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 ||
+        this.previews.has(previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
       const { inspection: _inspection, bytes: _bytes, ...capSource } = source, cancellation = operation.cancellation;
-      accepted = { ...capSource, id: output.previewId, catalogueId: source.id, statements: plan.sql.length, confirmation: output.confirmation, expires, cancelled: () => cancellation.value }; this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
+      accepted = { ...capSource, id: previewId, catalogueIds: sources.map(entry => entry.id), statements: plan.sql.length,
+        confirmation: plan.confirmation, ...(plan.tables ? { tables: plan.tables } : {}), expires, cancelled: () => cancellation.value };
+      this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteTableRebuildTaskMessage('sqlite.tableRebuild.preview', 'completed') }); return output;
     } catch (reason) {
       if (accepted) await this.discard('preview', accepted).catch(() => {}); else if (receivedId && !this.previews.has(receivedId)) await this.ports.request('sqlite.tableRebuild.release', { previewId: receivedId }).catch(() => {});
@@ -149,7 +175,7 @@ export class SqliteTableRebuildMain {
   /** 同步保存原随机操作的最小DDL事实，不能用回包补造COMMIT ACK。 */
   private record(id: string, operationId: string, source: Preview, value: SqliteTableRebuildFact): void {
     const fact = sqliteTableRebuildFactSchema.parse(value), current = this.ports.task(id);
-    if (!current || current.kind !== 'sqlite.tableRebuild.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements) throw Error('SQLite表重建回执不属于原操作');
+    if (!current || current.kind !== 'sqlite.tableRebuild.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements || digest(fact.tables ?? []) !== digest(source.tables ?? [])) throw Error('SQLite表重建回执不属于原操作');
     if (current.sqliteTableRebuild) assertSqliteTableRebuildFactTransition(current.sqliteTableRebuild, fact);
     const next: TaskRecord = { ...current, sqliteTableRebuild: fact, message: sqliteTableRebuildFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
     this.ports.replace(next); if (current.sqliteTableRebuild?.phase !== 'writing' || fact.phase !== 'writing') this.ports.save(next);
@@ -160,8 +186,8 @@ export class SqliteTableRebuildMain {
     this.ports.assert(owner); const source = this.previews.get(input.previewId); if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale); this.valid(source);
     const operation = this.operation(owner, input.taskId, () => this.valid(source, true)), operationId = randomUUID(); this.previews.delete(source.id); let result: SqliteTableRebuildOutcome | undefined;
     try {
-      this.start(input.taskId, 'sqlite.tableRebuild.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, sourceRows: '0', copiedRows: '0', verifiedRows: '0', commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
-      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error('请确认准确的main.表名；原重建预览已消费，DDL尚未发送');
+      this.start(input.taskId, 'sqlite.tableRebuild.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, sourceRows: '0', copiedRows: '0', verifiedRows: '0', commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
+      if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error(source.tables ? '请确认准确的main；原重建预览已消费，DDL尚未发送' : '请确认准确的main.表名；原重建预览已消费，DDL尚未发送');
       operation.check(); operation.sent = true;
       const output = sqliteTableRebuildOutcomeSchema.parse(await this.ports.request('sqlite.tableRebuild.apply', { ...input, operationId, assertCurrent: operation.check, recordRebuildFact: (fact: SqliteTableRebuildFact) => this.record(input.taskId, operationId, source, fact) })), recorded = this.ports.task(input.taskId)?.sqliteTableRebuild;
       if (!recorded || output.operationId !== operationId || digest(recorded) !== digest(output.fact)) throw Error(text.unknown); result = output;
@@ -172,9 +198,11 @@ export class SqliteTableRebuildMain {
       result = { operationId, target: source.target, outcome: fact.commitAcknowledged ? 'committed' : fact.rollbackAcknowledged ? 'rolled-back' : operation.sent ? 'unknown' : 'not-sent', fact, message: !operation.sent && reason instanceof Error ? reason.message : sqliteTableRebuildFactMessage(fact), definitionVerified: false, cleanupWarning: true };
     } finally {
       await this.ports.request('sqlite.tableRebuild.release', { previewId: source.id }).catch(() => {});
-      if (result?.outcome === 'committed' || result?.outcome === 'unknown') {
-        const catalogue = this.catalogues.get(source.catalogueId); if (catalogue) try { await this.discard('catalogue', catalogue); } catch { result = { ...result, cleanupWarning: true }; }
-        else for (const child of this.previews.values()) if (child.catalogueId === source.catalogueId) try { await this.discard('preview', child); } catch { result = { ...result, cleanupWarning: true }; }
+      if (result?.outcome === 'committed' || result?.outcome === 'unknown') for (const id of source.catalogueIds) {
+        const catalogue = this.catalogues.get(id);
+        if (catalogue) try { await this.discard('catalogue', catalogue); } catch { result = { ...result, cleanupWarning: true }; }
+        else for (const child of this.previews.values()) if (child.catalogueIds.includes(id))
+          try { await this.discard('preview', child); } catch { result = { ...result, cleanupWarning: true }; }
       }
       try { await this.finish(input.taskId, operation); } catch { if (result) result = { ...result, cleanupWarning: true }; }
     }

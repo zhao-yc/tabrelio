@@ -1,6 +1,6 @@
 import { sqliteColumnsActionsSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
 import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn } from '../shared/sqliteTableCreate';
-import { sqliteTableRebuildChangesSchema, type SqliteTableRebuildChange } from '../shared/sqliteTableRebuild';
+import { sqliteTableRebuildChangesSchema, type SqliteTableRebuildChange, type SqliteTableRebuildInspectOutput } from '../shared/sqliteTableRebuild';
 import { inspectSqliteColumnDefault, inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
 
 type Catalogue = SqliteColumnsInspectOutput;
@@ -17,6 +17,11 @@ export interface SqliteColumnDifference {
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
+
+/** 从普通列目录切换到重建目录时复核同一表、字段和依赖。 */
+export function sqliteColumnStructureKey(value: Catalogue | SqliteTableRebuildInspectOutput): string {
+  return JSON.stringify([value.target, value.columns, value.tableSql, value.relatedObjects, value.strict, value.withoutRowid, value.readOnly]);
+}
 
 function describe(catalogue: Catalogue) {
   let declarations: Declaration[];

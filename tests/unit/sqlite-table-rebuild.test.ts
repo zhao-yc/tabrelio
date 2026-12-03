@@ -47,14 +47,57 @@ function transport(observe?: (message: SqliteWorkerResponse, forward: () => void
 }
 function control(check: () => void = () => {}): SqliteTableRebuildControl { return { check, beginCleanup: () => {}, cleanupFailed: () => {}, beginCommit: () => {} }; }
 async function open(profile: SqliteConnectionProfile, rebuild = false, create: () => SqliteProcessTransport = transport) { const options = { path: profile.sqlite.filePath!, readOnly: !rebuild, busyTimeoutMs: profile.sqlite.busyTimeoutMs }, session = await (rebuild ? SqliteDriverSession.openRebuild(create, options) : SqliteDriverSession.open(create, options)); sessions.add(session); return session; }
-async function inspect(profile: SqliteConnectionProfile): Promise<SqliteTableRebuildSnapshot> { const driver = await open(profile), snapshot = await inspectSqliteTableRebuild(driver, profile, 'target', control()); await driver.close(); return snapshot; }
+async function inspect(profile: SqliteConnectionProfile, table = 'target'): Promise<SqliteTableRebuildSnapshot> { const driver = await open(profile), snapshot = await inspectSqliteTableRebuild(driver, profile, table, control()); await driver.close(); return snapshot; }
 async function prepare(profile: SqliteConnectionProfile, changes: SqliteTableRebuildChange[] = [{ column: 'note', default: { kind: 'text', value: '新默认' } }], options: { order?: string[]; foreignKeyEdits?: SqliteTableForeignKeyEdit[]; primaryKeyEdit?: SqliteTablePrimaryKeyEdit; uniqueEdits?: SqliteTableUniqueEdit[]; checkEdits?: SqliteTableCheckEdit[]; additions?: SqliteTableCreateColumn[] } = {}) {
   const snapshot = await inspect(profile), store = new SqliteTableRebuild(), inspection = store.publish(snapshot), catalogue = store.catalogue(inspection.catalogueId), rebuildNames = names(), plan = store.preview(catalogue, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits, options.additions), claim = store.claim({ previewId: plan.previewId, confirmation: plan.confirmation, taskId: '重建提交' }); expect(plan.sql).toEqual(buildSqliteTableRebuildPlan(inspection, changes, rebuildNames, options.order, options.foreignKeyEdits, options.primaryKeyEdit, options.uniqueEdits, options.checkEdits, options.additions).sql); return { snapshot, store, inspection, catalogue, plan, claim };
 }
 async function apply(profile: SqliteConnectionProfile, claim: SqliteTableRebuildClaim, options: { control?: SqliteTableRebuildControl; create?: () => SqliteProcessTransport; record?(fact: SqliteTableRebuildFact): void } = {}) {
-  const writer = await open(profile, true, options.create), facts: SqliteTableRebuildFact[] = [], result = await applySqliteTableRebuild(writer, claim, { previewId: claim.id, confirmation: 'main.target', taskId: '重建提交', operationId: randomUUID(), assertCurrent: () => {}, recordRebuildFact: fact => { sqliteTableRebuildFactSchema.parse(fact); if (facts.length) assertSqliteTableRebuildFactTransition(facts.at(-1)!, fact); options.record?.(fact); facts.push(structuredClone(fact)); } }, options.control ?? control()); const parsed = sqliteTableRebuildOutcomeSchema.parse(result); if (writer.isUsable && writer.transaction === false) await writer.close(); return { result: parsed, facts, writer };
+  const writer = await open(profile, true, options.create), facts: SqliteTableRebuildFact[] = [], result = await applySqliteTableRebuild(writer, claim, { previewId: claim.id, confirmation: claim.additional ? 'main' : 'main.target', taskId: '重建提交', operationId: randomUUID(), assertCurrent: () => {}, recordRebuildFact: fact => { sqliteTableRebuildFactSchema.parse(fact); if (facts.length) assertSqliteTableRebuildFactTransition(facts.at(-1)!, fact); options.record?.(fact); facts.push(structuredClone(fact)); } }, options.control ?? control()); const parsed = sqliteTableRebuildOutcomeSchema.parse(result); if (writer.isUsable && writer.transaction === false) await writer.close(); return { result: parsed, facts, writer };
 }
 function noPrivateObjects(profile: SqliteConnectionProfile) { expect(disk(profile, db => db.prepare("SELECT name FROM main.sqlite_schema WHERE name LIKE '__dbark_rebuild_%'").all())).toEqual([]); }
+
+it('多表字段重建同锁预检、整批回滚及单次提交，回执包含实际两表', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY AUTOINCREMENT, quantity TEXT DEFAULT '1');
+    INSERT INTO target VALUES(91,'2');
+    CREATE TABLE detail(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES target(id), amount TEXT DEFAULT '0.1');
+    INSERT INTO detail VALUES(7,91,'0.1'); CREATE INDEX detail_parent ON detail(parent_id)`);
+  async function plan() {
+    const store = new SqliteTableRebuild();
+    const parent = store.publish(await inspect(profile)), child = store.publish(await inspect(profile, 'detail'));
+    const preview = store.previewGroup([{
+      catalogue: store.catalogue(parent.catalogueId), names: names(), changes: [{ column: 'quantity', declaredType: 'INTEGER' }],
+      additions: [{ name: 'label', declaredType: 'TEXT', nullable: false, default: { kind: 'text', value: '加入' } }],
+    }, {
+      catalogue: store.catalogue(child.catalogueId), names: names(),
+      changes: [{ column: 'amount', declaredType: 'REAL', default: { kind: 'real', value: '0.5' } }],
+    }]);
+    expect(preview).toMatchObject({ tables: ['target', 'detail'], confirmation: 'main', changedTypes: 2, changedDefaults: 1, addedColumns: 1 });
+    return store.claim({ previewId: preview.previewId, confirmation: 'main', taskId: '多表提交' });
+  }
+  const stale = await plan();
+  disk(profile, db => db.exec('CREATE INDEX detail_drift ON detail(amount)'));
+  const preflight = await apply(profile, stale);
+  expect(preflight.result).toMatchObject({ outcome: 'rolled-back', fact: { tables: ['target', 'detail'], completedStatements: 0 } });
+  const before = schema(profile), beforeParent = typed(profile, 'SELECT * FROM target'), beforeChild = typed(profile, 'SELECT * FROM detail');
+  const willRollBack = await plan();
+  const failed = await apply(profile, willRollBack);
+  expect(failed.result).toMatchObject({ outcome: 'rolled-back', fact: { sourceRows: '2', copiedRows: '2', verifiedRows: '1' } });
+  expect(failed.result.fact.completedStatements).toBeGreaterThan(willRollBack.compiled.sql.length);
+  expect(schema(profile)).toEqual(before);
+  expect(typed(profile, 'SELECT * FROM target')).toEqual(beforeParent);
+  expect(typed(profile, 'SELECT * FROM detail')).toEqual(beforeChild);
+  noPrivateObjects(profile);
+  disk(profile, db => db.exec("UPDATE detail SET amount='0.5'"));
+  const result = await apply(profile, await plan());
+  expect(result.result).toMatchObject({ outcome: 'committed', definitionVerified: true,
+    fact: { tables: ['target', 'detail'], sourceRows: '2', copiedRows: '2', verifiedRows: '2' } });
+  const tx = processes.at(-1)!.sent.flatMap(message => message.kind === 'execute' && ['BEGIN IMMEDIATE', 'COMMIT', 'ROLLBACK'].includes(message.sql) ? [message.sql] : []);
+  expect(tx).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
+  expect(typed(profile, 'SELECT * FROM target')).toEqual([[91n, 2n, '加入']]);
+  expect(typed(profile, 'SELECT * FROM detail')).toEqual([[7n, 91n, 0.5]]);
+  expect(disk(profile, db => db.prepare('PRAGMA foreign_key_check').all())).toEqual([]);
+  noPrivateObjects(profile);
+});
 
 it('新增字段与类型和默认值同步共用重建事务，保留原行身份及限定检查', async () => {
   const profile = fixture(`CREATE TABLE target(note TEXT DEFAULT '0.1', payload BLOB,

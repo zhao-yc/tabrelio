@@ -1288,9 +1288,28 @@ export class SqliteRuntime {
   }
   /** 预览保留准确RO引用直到Promise结束；自然TTL与显式撤权互不混淆。 */
   private rebuildPreview(source: unknown): Promise<SqliteTableRebuildPreviewOutput> {
-    const raw = source as SqliteTableRebuildPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite表重建预览缺少Main原文档能力'); const { assertCurrent, rebuildNames, ...publicInput } = raw, input = sqliteTableRebuildPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent(); const catalogue = this.rebuilds.catalogue(input.catalogueId);
-    const profile = this.profile(this.options.resolveProfile(catalogue.target.connectionId)); if (!sameTarget(profile, catalogue.profile)) throw Error(sqliteTableRebuildMessages.stale); const connection = this.connection(profile.id); this.assertTarget(connection, profile); const pin = this.rebuilds.pin(catalogue), checkOwner = () => { assertCurrent(); pin.check(); };
-    try { return this.startRebuild({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => { await this.openRebuildDriver(task, profile, true); await verifySqliteTableRebuild(task.driver!, catalogue, this.rebuildControl(task)); await this.closeImportDriver(task); this.importCheck(task); return this.rebuilds.preview(catalogue, input.changes, rebuildNames, input.columnOrder, input.foreignKeyEdits, input.primaryKeyEdit, input.uniqueEdits, input.checkEdits, input.additions); }).finally(pin.release); } catch (reason) { pin.release(); throw reason; }
+    const raw = source as SqliteTableRebuildPreviewRequest;
+    if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite表重建预览缺少Main原文档能力');
+    const { assertCurrent, rebuildNames, additionalNames, ...publicInput } = raw;
+    const { taskId, additional, ...first } = sqliteTableRebuildPreviewSchema.parse(publicInput);
+    this.reserveImportTask(taskId); assertCurrent();
+    if ((additional?.length ?? 0) !== (additionalNames?.length ?? 0)) throw Error(sqliteTableRebuildMessages.stale);
+    const names = [rebuildNames, ...(additionalNames ?? [])];
+    const selections = [first, ...(additional ?? [])].map(({ catalogueId, ...edits }, index) =>
+      ({ ...edits, catalogue: this.rebuilds.catalogue(catalogueId), names: names[index] }));
+    const catalogues = selections.map(selection => selection.catalogue), [catalogue] = catalogues;
+    const profile = this.profile(this.options.resolveProfile(catalogue.target.connectionId));
+    if (catalogues.some(item => item.target.connectionId !== catalogue.target.connectionId || !sameTarget(profile, item.profile))) throw Error(sqliteTableRebuildMessages.stale);
+    const connection = this.connection(profile.id); this.assertTarget(connection, profile);
+    const pin = this.rebuilds.pinAll(catalogues), checkOwner = () => { assertCurrent(); pin.check(); };
+    try {
+      return this.startRebuild({ taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
+        await this.openRebuildDriver(task, profile, true);
+        await verifySqliteTableRebuild(task.driver!, catalogues, this.rebuildControl(task));
+        await this.closeImportDriver(task); this.importCheck(task);
+        return this.rebuilds.previewGroup(selections);
+      }).finally(pin.release);
+    } catch (reason) { pin.release(); throw reason; }
   }
   /** 单次领取预览并注入Main同步回执，原写事务不借用任何用户标签会话。 */
   private rebuildApply(source: unknown): Promise<SqliteTableRebuildOutcome> {
@@ -1298,7 +1317,7 @@ export class SqliteRuntime {
     const { operationId, assertCurrent, recordRebuildFact, ...publicInput } = raw, input = sqliteTableRebuildApplySchema.parse(publicInput); this.reserveImportTask(input.taskId); const claim = this.rebuilds.claim(input), connection = this.connections.get(claim.catalogue.target.connectionId);
     const request: SqliteTableRebuildApplyRequest = { ...input, operationId, assertCurrent, recordRebuildFact: fact => { const result: unknown = recordRebuildFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite表重建事实必须同步持久化'); this.options.emit({ taskId: input.taskId, status: fact.commitAcknowledged ? 'completed' : 'running', progress: fact.commitAcknowledged ? 100 : 0, message: sqliteTableRebuildMessages.running, sqliteTableRebuildOperation: 'apply', sqliteTableRebuild: structuredClone(fact) }); } };
     if (!connection) { const value = sqliteTableRebuildNotSent(claim, request); try { this.options.emit({ taskId: input.taskId, status: 'failed', progress: 0, message: sqliteTableRebuildMessages.notSent, sqliteTableRebuildOperation: 'apply', sqliteTableRebuild: structuredClone(value.fact) }); } catch { /* 未发送事实优先。 */ } return Promise.resolve(value); }
-    const pin = this.rebuilds.pin(claim.catalogue); request.assertCurrent = () => { assertCurrent(); pin.check(); };
+    const pin = this.rebuilds.pinAll([claim.catalogue, ...(claim.additional ?? []).map(plan => plan.catalogue)]); request.assertCurrent = () => { assertCurrent(); pin.check(); };
     try { return this.startRebuild({ taskId: input.taskId, assertCurrent: request.assertCurrent }, connection, 'apply', async task => {
       let value: SqliteTableRebuildOutcome, applyStarted = false;
       try { this.importCheck(task); const profile = this.profile(this.options.resolveProfile(claim.catalogue.target.connectionId)); if (!claim.confirmed || profile.sqlite.readOnly || !sameTarget(profile, claim.catalogue.profile)) throw Error(sqliteTableRebuildMessages.stale); await this.openRebuildDriver(task, profile, false); applyStarted = true; value = await applySqliteTableRebuild(task.driver!, claim, request, { ...this.rebuildControl(task), beginCommit: () => { this.importCheck(task); task.committing = true; } }); }
