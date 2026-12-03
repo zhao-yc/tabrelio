@@ -40,6 +40,9 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE TRIGGER history_track AFTER INSERT ON history BEGIN INSERT INTO history_log VALUES(NEW.lookup_id); END;
       CREATE TABLE rebuild_a_parent(id INTEGER PRIMARY KEY, qty INTEGER, loaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
       CREATE INDEX rebuild_loaded ON rebuild_a_parent(loaded_at DESC);
+      CREATE TABLE rebuild_audit(message TEXT);
+      CREATE TRIGGER rebuild_trace AFTER UPDATE OF loaded_at ON rebuild_a_parent WHEN NEW.loaded_at IS NOT NULL
+        BEGIN INSERT INTO rebuild_audit VALUES(NEW.loaded_at || ':' || NEW.qty); END;
       CREATE TABLE rebuild_b_detail(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES rebuild_a_parent(id), amount REAL DEFAULT 0.5);
       CREATE UNIQUE INDEX rebuild_amount ON rebuild_b_detail(amount);
       CREATE TABLE rebuild_c_aux(id INTEGER PRIMARY KEY);`);
@@ -55,8 +58,9 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       INSERT INTO lookup_ready VALUES(9,'相同'),(10,'相同'); CREATE TABLE extra(id INTEGER PRIMARY KEY);
       INSERT INTO SKU VALUES(5,'保留');
       CREATE TABLE rebuild_a_parent(id INTEGER PRIMARY KEY, qty TEXT); INSERT INTO rebuild_a_parent VALUES(19,'2');
+      CREATE TRIGGER rebuild_trace AFTER UPDATE OF qty ON rebuild_a_parent BEGIN SELECT OLD.qty; END;
       CREATE TABLE rebuild_b_detail(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES rebuild_a_parent(id), amount TEXT DEFAULT '0.1');
-      INSERT INTO rebuild_b_detail VALUES(23,19,'0.5'),(24,19,'0.5');
+      INSERT INTO rebuild_b_detail VALUES(23,19,'0.5'),(24,19,'1.5');
       CREATE TABLE rebuild_c_aux(id INTEGER PRIMARY KEY); INSERT INTO rebuild_c_aux VALUES(50);
       CREATE INDEX rebuild_loaded ON rebuild_c_aux(id);`);
   } finally { source.close(); target.close(); }
@@ -516,8 +520,8 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await select('rebuild_a_parent').check();
     await select('rebuild_b_detail').check();
     await select('rebuild_c_aux').check();
-    const previewRebuiltCols = dialog.getByRole('button', { name: batch.previewCombined, exact: true });
-    const applyRebuiltCols = dialog.getByRole('button', { name: batch.applyCombined, exact: true });
+    const previewRebuiltCols = dialog.getByRole('button', { name: batch.previewStructure, exact: true });
+    const applyRebuiltCols = dialog.getByRole('button', { name: batch.applyStructure, exact: true });
     async function previewBatchRebuild() {
       await compare.click();
       for (const [table, index] of [
@@ -526,6 +530,8 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
         await row(table).getByText(batch.indexChanges, { exact: true }).click();
         await row(table).getByRole('checkbox', { name: batch.selectIndex(table, index), exact: true }).check();
       }
+      await row('rebuild_a_parent').getByText(batch.triggerChanges, { exact: true }).click();
+      await row('rebuild_a_parent').getByRole('checkbox', { name: batch.selectTrigger('rebuild_a_parent', 'rebuild_trace'), exact: true }).check();
       await expect(previewRebuiltCols).toBeDisabled();
       for (const [table, fields] of [
         ['rebuild_a_parent', ['qty', 'loaded_at']], ['rebuild_b_detail', ['amount']],
@@ -539,21 +545,26 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       await expect(dialog.locator('ol > li')).toHaveText(['rebuild_a_parent', 'rebuild_b_detail', 'rebuild_c_aux']);
       await expect(dialog.locator('.pg-create-sql')).toContainText('CURRENT_TIMESTAMP');
       const sql = await dialog.locator('.pg-create-sql').innerText();
-      expect(sql).toMatch(/^DROP INDEX main\."rebuild_loaded"/);
-      expect(sql).toMatch(/CREATE UNIQUE INDEX main\."rebuild_amount" ON "rebuild_b_detail" .+;$/);
+      expect(sql).toMatch(/^DROP TRIGGER main\."rebuild_trace";\s+DROP INDEX main\."rebuild_loaded"/);
+      expect(sql.indexOf('CREATE UNIQUE INDEX main."rebuild_amount"')).toBeLessThan(sql.indexOf('AFTER UPDATE OF loaded_at ON "rebuild_a_parent"'));
+      expect(sql).toContain("INSERT INTO rebuild_audit VALUES(NEW.loaded_at || ':' || NEW.qty)");
       expect(inspect()).toEqual(before);
       await expect(applyRebuiltCols).toBeDisabled();
-      await dialog.getByLabel(batch.combinedConfirmation, { exact: true }).fill('main.rebuild_a_parent');
+      await dialog.getByLabel(batch.structureConfirmation, { exact: true }).fill('main');
       await expect(applyRebuiltCols).toBeDisabled();
-      await dialog.getByLabel(batch.combinedConfirmation, { exact: true }).fill('main');
+      for (const item of ['definition-effects', 'native-validation', 'dependent-objects'] as const)
+        await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[item], exact: true }).check();
+      await dialog.getByLabel(batch.structureConfirmation, { exact: true }).fill('main.rebuild_a_parent');
+      await expect(applyRebuiltCols).toBeDisabled();
+      await dialog.getByLabel(batch.structureConfirmation, { exact: true }).fill('main');
       await applyRebuiltCols.click();
     }
     const beforeRebuild = inspect();
     await previewBatchRebuild();
-    await expect(dialog.getByText('SQLite重建事务已确认整批回滚，草稿保留，未自动重试。', { exact: true })).toBeVisible();
+    await expect(dialog.getByText(/SQLite重建事务已确认整批回滚.*触发器无法按最终结构编译/)).toBeVisible();
     expect(inspect()).toEqual(beforeRebuild);
-    const editAmount = new DatabaseSync(targetPath);
-    try { editAmount.exec("UPDATE rebuild_b_detail SET amount='1.5' WHERE id=24"); } finally { editAmount.close(); }
+    const installAudit = new DatabaseSync(targetPath);
+    try { installAudit.exec('CREATE TABLE rebuild_audit(message TEXT)'); } finally { installAudit.close(); }
     await previewBatchRebuild();
     await expect(dialog.getByText('SQLite重建事务已确认提交。', { exact: true })).toBeVisible();
     const afterRebuild = new DatabaseSync(targetPath, { readOnly: true });
@@ -568,7 +579,13 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
         .toEqual([{ name: 'rebuild_amount', tbl_name: 'rebuild_b_detail' }, { name: 'rebuild_loaded', tbl_name: 'rebuild_a_parent' }]);
       expect(afterRebuild.prepare("SELECT name FROM pragma_index_xinfo('rebuild_loaded') WHERE \"key\"=1").all()).toEqual([{ name: 'loaded_at' }]);
       expect(afterRebuild.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(afterRebuild.prepare('SELECT message FROM rebuild_audit').all()).toEqual([]);
     } finally { afterRebuild.close(); }
+    const fireRebuildTrigger = new DatabaseSync(targetPath);
+    try {
+      fireRebuildTrigger.exec("UPDATE rebuild_a_parent SET loaded_at='回写' WHERE id=19");
+      expect(fireRebuildTrigger.prepare('SELECT message FROM rebuild_audit').all()).toEqual([{ message: '回写:2' }]);
+    } finally { fireRebuildTrigger.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

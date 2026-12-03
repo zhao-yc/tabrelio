@@ -5,6 +5,8 @@ import { sqliteTablePrimaryKeyEditSchema } from './sqliteTablePrimaryKey';
 import { sqliteTableUniqueEditsSchema, sqliteTableUniqueLimits } from './sqliteTableUnique';
 import { sqliteTableCheckEditsSchema, sqliteTableCheckLimits } from './sqliteTableChecks';
 import { sqliteIndexesActionsSchema, sqliteIndexesLimits } from './sqliteIndexes';
+import { sqliteObjectsAcknowledgementsSchema, sqliteSynchronizedTriggersSchema,
+  sqliteTriggerBatchAcknowledgements, sqliteTriggerBatchLimit, sqliteTriggerSyncActionsSchema } from './sqliteObjects';
 
 
 /** 独立重建能力独立限额；目录全量超限即拒绝，不截断影响检查所需的定义。 */
@@ -59,9 +61,10 @@ export const sqliteTableRebuildEditsSchema = budget.pipe(edits);
 export const sqliteTableRebuildAdditionsSchema = budget.pipe(z.array(sqliteTableCreateColumnSchema).min(1).max(sqliteTableRebuildLimits.changes)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, 'SQLite重建新增字段不能重复'));
 const rebuildFields = z.object({ catalogueId: id, changes: sqliteTableRebuildEditsSchema,
-  additions: sqliteTableRebuildAdditionsSchema.optional(), indexActions: sqliteIndexesActionsSchema.optional() }).strict();
-const additionalTables = z.array(rebuildFields.refine(value => value.changes.length > 0 || value.additions !== undefined || value.indexActions !== undefined,
-  'SQLite重建必须选中字段或索引差异'))
+  additions: sqliteTableRebuildAdditionsSchema.optional(), indexActions: sqliteIndexesActionsSchema.optional(),
+  triggerActions: sqliteTriggerSyncActionsSchema.optional() }).strict();
+const additionalTables = z.array(rebuildFields.refine(value => value.changes.length > 0 || value.additions !== undefined ||
+  value.indexActions !== undefined || value.triggerActions !== undefined, 'SQLite重建必须选中结构差异'))
   .min(1).max(sqliteTableCopyBatchLimit - 1);
 const rebuildTables = z.array(name).min(2).max(sqliteTableCopyBatchLimit)
   .refine(tables => new Set(tables.map(fold)).size === tables.length, 'SQLite重建目标表不能重复');
@@ -94,27 +97,35 @@ export const sqliteTableRebuildPreviewSchema = budget.pipe(z.object({ ...rebuild
   const selections = [value, ...(value.additional ?? [])];
   const count = selections.reduce((total, table) => total + table.changes.length + (table.additions?.length ?? 0), 0);
   const indexCount = selections.reduce((total, table) => total + (table.indexActions?.length ?? 0), 0);
-  if (count > sqliteTableRebuildLimits.changes || indexCount > sqliteIndexesLimits.statements ||
-    !value.changes.length && !value.additions && (!otherEdits || value.additional || indexCount) ||
-    otherEdits && (value.additional || indexCount) || new Set(selections.map(table => table.catalogueId)).size !== selections.length)
+  const triggerCount = selections.reduce((total, table) => total + (table.triggerActions?.length ?? 0), 0);
+  const combined = value.additional || indexCount || triggerCount;
+  if (count > sqliteTableRebuildLimits.changes || indexCount > sqliteIndexesLimits.statements || triggerCount > sqliteTriggerBatchLimit ||
+    !value.changes.length && !value.additions && (!otherEdits || combined) ||
+    otherEdits && combined || new Set(selections.map(table => table.catalogueId)).size !== selections.length)
     context.addIssue({ code: 'custom', message: 'SQLite重建字段选择、目标目录或批次数量无效' });
 }));
 export const sqliteTableRebuildPreviewOutputSchema = budget.pipe(z.object({ previewId: id, catalogueId: id, target: sqliteTableRebuildTargetSchema, tables: rebuildTables.optional(),
-  indexes: z.object({ added: z.number().int().min(0).max(sqliteIndexesLimits.statements), removed: z.number().int().min(0).max(sqliteIndexesLimits.statements) }).strict().optional(), sql: z.array(sqlText.min(1)).min(1).max(sqliteTableRebuildLimits.statements), confirmation: z.string().min(1).max(1024), changedTypes: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), changedDefaults: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), addedColumns: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedNotNull: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedOrder: z.literal(true).optional(), changedPrimaryKey: z.literal(true).optional(), changedUniques: z.number().int().min(1).max(sqliteTableUniqueLimits.edits).optional(), changedChecks: z.number().int().min(1).max(sqliteTableCheckLimits.edits).optional(), changedForeignKeys: z.number().int().min(1).max(sqliteTableForeignKeyLimits.edits).optional(), warnings: z.array(z.string().min(1).max(4096).refine(unicode)).max(128), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => { if (!value.addedColumns && !value.changedTypes && !value.changedDefaults && !value.changedOrder && !value.changedForeignKeys && !value.changedPrimaryKey && !value.changedUniques && !value.changedChecks && !value.changedNotNull || value.confirmation !== (value.tables ? 'main' : 'main.' + value.target.table) || value.tables && value.tables[0] !== value.target.table) context.addIssue({ code: 'custom', message: 'SQLite重建预览数量或准确确认目标矛盾' }); }));
-export const sqliteTableRebuildApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict());
+  triggers: sqliteSynchronizedTriggersSchema.optional(), requiredAcknowledgements: sqliteObjectsAcknowledgementsSchema.optional(),
+  indexes: z.object({ added: z.number().int().min(0).max(sqliteIndexesLimits.statements), removed: z.number().int().min(0).max(sqliteIndexesLimits.statements) }).strict().optional(), sql: z.array(sqlText.min(1)).min(1).max(sqliteTableRebuildLimits.statements), confirmation: z.string().min(1).max(1024), changedTypes: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), changedDefaults: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), addedColumns: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedNotNull: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedOrder: z.literal(true).optional(), changedPrimaryKey: z.literal(true).optional(), changedUniques: z.number().int().min(1).max(sqliteTableUniqueLimits.edits).optional(), changedChecks: z.number().int().min(1).max(sqliteTableCheckLimits.edits).optional(), changedForeignKeys: z.number().int().min(1).max(sqliteTableForeignKeyLimits.edits).optional(), warnings: z.array(z.string().min(1).max(4096).refine(unicode)).max(128), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
+  if (JSON.stringify(value.requiredAcknowledgements) !== JSON.stringify(value.triggers && sqliteTriggerBatchAcknowledgements(value.triggers)) ||
+    value.triggers?.some(trigger => !(value.tables ?? [value.target.table]).includes(trigger.table)))
+    context.addIssue({ code: 'custom', message: 'SQLite重建触发器所属表或风险确认与预览矛盾' });
+  if (!value.addedColumns && !value.changedTypes && !value.changedDefaults && !value.changedOrder && !value.changedForeignKeys && !value.changedPrimaryKey && !value.changedUniques && !value.changedChecks && !value.changedNotNull || value.confirmation !== (value.tables ? 'main' : 'main.' + value.target.table) || value.tables && value.tables[0] !== value.target.table) context.addIssue({ code: 'custom', message: 'SQLite重建预览数量或准确确认目标矛盾' }); }));
+export const sqliteTableRebuildApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024),
+  acknowledgements: sqliteObjectsAcknowledgementsSchema.optional() }).strict());
 export const sqliteTableRebuildReleaseSchema = budget.pipe(z.object({ catalogueId: id.optional(), previewId: id.optional() }).strict().refine(value => !!value.catalogueId || !!value.previewId, '缺少要释放的SQLite表重建能力'));
 export type SqliteTableRebuildInspectInput = z.infer<typeof sqliteTableRebuildInspectSchema>;
 export type SqliteTableRebuildInspectOutput = z.infer<typeof sqliteTableRebuildInspectionSchema>;
 export type SqliteTableRebuildPreviewInput = z.infer<typeof sqliteTableRebuildPreviewSchema>;
-export type SqliteTableRebuildEdits = Pick<SqliteTableRebuildPreviewInput, 'changes' | 'additions' | 'indexActions' |
+export type SqliteTableRebuildEdits = Pick<SqliteTableRebuildPreviewInput, 'changes' | 'additions' | 'indexActions' | 'triggerActions' |
   'columnOrder' | 'foreignKeyEdits' | 'primaryKeyEdit' | 'uniqueEdits' | 'checkEdits'>;
 export type SqliteTableRebuildPreviewOutput = z.infer<typeof sqliteTableRebuildPreviewOutputSchema>;
 export type SqliteTableRebuildApplyInput = z.infer<typeof sqliteTableRebuildApplySchema>;
 export type SqliteTableRebuildReleaseInput = z.infer<typeof sqliteTableRebuildReleaseSchema>;
-export const sqliteTableRebuildFactSchema = budget.pipe(z.object({ operationId: id, target: sqliteTableRebuildTargetSchema, tables: rebuildTables.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteTableRebuildLimits.statements), completedStatements: z.number().int().min(0).max(sqliteTableRebuildLimits.statements), sourceRows: rows, copiedRows: rows, verifiedRows: rows, commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
+export const sqliteTableRebuildFactSchema = budget.pipe(z.object({ operationId: id, target: sqliteTableRebuildTargetSchema, tables: rebuildTables.optional(), triggers: sqliteSynchronizedTriggersSchema.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(sqliteTableRebuildLimits.statements), completedStatements: z.number().int().min(0).max(sqliteTableRebuildLimits.statements), sourceRows: rows, copiedRows: rows, verifiedRows: rows, commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
   if (![fact.sourceRows, fact.copiedRows, fact.verifiedRows].every(value => rows.safeParse(value).success)) return;
   if (BigInt(fact.verifiedRows) > BigInt(fact.copiedRows) || BigInt(fact.copiedRows) > BigInt(fact.sourceRows) || fact.phase === 'not-sent' && [fact.sourceRows, fact.copiedRows, fact.verifiedRows].some(value => value !== '0') || ['commit-pending', 'committed'].includes(fact.phase) && (fact.sourceRows !== fact.copiedRows || fact.sourceRows !== fact.verifiedRows)) context.addIssue({ code: 'custom', message: 'SQLite重建复制核验数量或提交边界矛盾' });
-  if (fact.tables && fact.tables[0] !== fact.target.table) context.addIssue({ code: 'custom', message: 'SQLite重建批次和首个目标表矛盾' });
+  if (fact.tables && fact.tables[0] !== fact.target.table || fact.triggers?.some(trigger => !(fact.tables ?? [fact.target.table]).includes(trigger.table))) context.addIssue({ code: 'custom', message: 'SQLite重建批次和首个目标表矛盾' });
   if (fact.completedStatements > fact.requestedStatements || fact.commitAcknowledged !== (fact.phase === 'committed') || fact.rollbackAcknowledged !== (fact.phase === 'rolled-back') || fact.commitAcknowledged && !fact.commitMayHaveBeenSent || ['commit-pending', 'committed'].includes(fact.phase) && (!fact.commitMayHaveBeenSent || fact.completedStatements !== fact.requestedStatements) || ['not-sent', 'writing'].includes(fact.phase) && fact.commitMayHaveBeenSent || fact.phase === 'not-sent' && fact.completedStatements !== 0) context.addIssue({ code: 'custom', message: 'SQLite表重建事务阶段、数量或确认事实矛盾' });
 }));
 export type SqliteTableRebuildFact = z.infer<typeof sqliteTableRebuildFactSchema>;
@@ -122,7 +133,7 @@ export type SqliteTableRebuildFact = z.infer<typeof sqliteTableRebuildFactSchema
 export function assertSqliteTableRebuildFactTransition(previous: SqliteTableRebuildFact, next: SqliteTableRebuildFact): void {
   const before = sqliteTableRebuildFactSchema.parse(previous), after = sqliteTableRebuildFactSchema.parse(next);
   const phases: Record<SqliteTableRebuildFact['phase'], readonly SqliteTableRebuildFact['phase'][]> = { 'not-sent': ['not-sent', 'writing', 'rolled-back', 'unknown'], writing: ['writing', 'commit-pending', 'rolled-back', 'unknown'], 'commit-pending': ['commit-pending', 'committed', 'rolled-back', 'unknown'], committed: ['committed'], 'rolled-back': ['rolled-back'], unknown: ['unknown', 'committed', 'rolled-back'] };
-  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || JSON.stringify(before.tables) !== JSON.stringify(after.tables) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || (['sourceRows', 'copiedRows', 'verifiedRows'] as const).some(key => BigInt(after[key]) < BigInt(before[key])) || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite表重建事务事实身份变化或倒退');
+  if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || JSON.stringify(before.tables) !== JSON.stringify(after.tables) || JSON.stringify(before.triggers) !== JSON.stringify(after.triggers) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || (['sourceRows', 'copiedRows', 'verifiedRows'] as const).some(key => BigInt(after[key]) < BigInt(before[key])) || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite表重建事务事实身份变化或倒退');
 }
 export const sqliteTableRebuildOutcomeSchema = budget.pipe(z.object({ operationId: id, target: sqliteTableRebuildTargetSchema, outcome: z.enum(['committed', 'rolled-back', 'not-sent', 'unknown']), fact: sqliteTableRebuildFactSchema, message: z.string().min(1).max(4096).refine(unicode), definitionVerified: z.boolean().optional(), cleanupWarning: z.boolean().optional() }).strict().superRefine((value, context) => { if (value.operationId !== value.fact.operationId || JSON.stringify(value.target) !== JSON.stringify(value.fact.target) || value.outcome !== value.fact.phase || value.definitionVerified && value.outcome !== 'committed') context.addIssue({ code: 'custom', message: 'SQLite表重建结果与原操作或确认事实矛盾' }); }));
 export type SqliteTableRebuildOutcome = z.infer<typeof sqliteTableRebuildOutcomeSchema>;

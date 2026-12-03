@@ -4,7 +4,7 @@ import { sqliteTableRebuildAdditionsSchema, sqliteTableRebuildChangesSchema, sql
   type SqliteTableRebuildChange, type SqliteTableRebuildEdits, type SqliteTableRebuildInspectOutput } from './sqliteTableRebuild';
 import type { SqliteTableCreateColumn } from './sqliteTableCreate';
 import { buildSqliteIndexesGroupPlan, sqliteIndexesActionsSchema } from './sqliteIndexes';
-import { parseSqliteObjectsCreateHeader } from './sqliteObjects';
+import { assertSqliteStructureTriggerOwners, buildSqliteStructureTriggerPlan, parseSqliteObjectsCreateHeader } from './sqliteObjects';
 import { sqliteTableForeignKeyEditsSchema, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
 import { sqliteTablePrimaryKeyEditSchema, type SqliteTablePrimaryKeyEdit } from './sqliteTablePrimaryKey';
 import { sqliteTableUniqueEditsSchema, type SqliteTableUniqueEdit } from './sqliteTableUnique';
@@ -17,7 +17,7 @@ const q = (value: string) => '"' + value.replaceAll('"', '""') + '"', fold = (va
 
 const retainedObjectsWarning = '原索引、触发器、外键及视图定义保持；复制不执行原表的数据修改触发器。';
 
-/** 字段重建与显式索引共用的计划。所有选中旧索引先移除，最终字段就位后再创建所选索引。 */
+/** 联合重建先移除选中的旧触发器和索引，再重建字段，最后按依赖顺序安装。 */
 export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   source: SqliteTableRebuildPlanSource; names: SqliteTableRebuildNames; edits: SqliteTableRebuildEdits;
 }[]) {
@@ -40,12 +40,17 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   });
   const indexes = indexed.length ? buildSqliteIndexesGroupPlan(indexed) : undefined;
   const removed = new Set(indexes?.plans.flatMap(plan => plan.removed.map(fold)));
+  const triggerPlan = buildSqliteStructureTriggerPlan(selections.map(({ source, edits }) =>
+    ({ target: source.target, triggerActions: edits.triggerActions })));
+  if (triggerPlan) assertSqliteStructureTriggerOwners(triggerPlan.triggers, first.source.relatedObjects);
+  const removedTriggers = new Set(triggerPlan?.triggers.filter(trigger => trigger.action !== 'create').map(trigger => fold(trigger.name)));
   const compile = ({ source, names, edits }: (typeof selections)[number]) => {
     const { changes, additions, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits } = edits;
     const advanced = columnOrder || foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
-    if (advanced && (tables || indexes)) throw Error('SQLite字段重建与索引批次包含其它表约束编辑');
-    if (!changes.length && !additions && !advanced && edits.indexActions) return undefined;
-    const target = indexes ? { ...source, relatedObjects: source.relatedObjects.filter(object => object.type !== 'index' || !removed.has(fold(object.name))) } : source;
+    if (advanced && (tables || indexes || triggerPlan)) throw Error('SQLite字段重建联合批次包含其它表约束编辑');
+    if (!changes.length && !additions && !advanced && (edits.indexActions || edits.triggerActions)) return undefined;
+    const target = indexes || triggerPlan ? { ...source, relatedObjects: source.relatedObjects.filter(object =>
+      !(object.type === 'index' && removed.has(fold(object.name)) || object.type === 'trigger' && removedTriggers.has(fold(object.name)))) } : source;
     return buildSqliteTableRebuildPlan(target, changes, names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions);
   };
   const primary = compile(first);
@@ -55,7 +60,8 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const plans = compiled.filter((plan): plan is TablePlan => plan !== undefined);
   const sum = (count: (plan: TablePlan) => number) => plans.reduce((total, plan) => total + count(plan), 0);
   const dropSql = indexes?.sql.slice(0, indexes.removed) ?? [], createSql = indexes?.sql.slice(indexes.removed) ?? [];
-  const sql = [...dropSql, ...plans.flatMap(plan => plan.sql), ...createSql];
+  const sql = [...(triggerPlan?.dropSql ?? []), ...dropSql, ...plans.flatMap(plan => plan.sql), ...createSql,
+    ...(triggerPlan?.stored.map(trigger => trigger.sql) ?? [])];
   if (sql.length > sqliteTableRebuildLimits.statements ||
     new TextEncoder().encode(JSON.stringify(sql)).length > sqliteTableRebuildLimits.ddlBytes)
     throw Error('SQLite完整重建批次超过SQL预算');
@@ -69,13 +75,15 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
     ...(changedPrimaryKey ? { changedPrimaryKey } : {}), ...(changedOrder ? { changedOrder: true as const } : {}),
     ...(changedForeignKeys ? { changedForeignKeys } : {}),
     ...(indexes ? { indexes: { added: indexes.added, removed: indexes.removed } } : {}),
-    warnings: indexes ? ['同一事务先移除所选旧索引，再重建字段和创建所选索引，提交前复核最终外键。',
-      ...warnings.filter(warning => warning !== retainedObjectsWarning)] :
-      [...(tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []), ...warnings],
+    ...(triggerPlan ? { triggers: triggerPlan.triggers, requiredAcknowledgements: triggerPlan.requiredAcknowledgements } : {}),
+    warnings: [...(triggerPlan ? ['先移除所选旧触发器，字段及索引就位后安装所选触发器，并编译事件和正文。'] : []),
+      ...(indexes ? ['同一事务先移除所选旧索引，再重建字段和创建所选索引，提交前复核最终外键。'] :
+        tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []),
+      ...warnings.filter(warning => !(indexes || triggerPlan) || warning !== retainedObjectsWarning)],
   };
   const indexPlan = indexes ? { dropSql, createSql, selections: indexed, removed: [...removed],
     stored: indexes.plans.flatMap((plan, index) => plan.storedSql.map(item => ({ ...item, table: indexed[index].target.table }))) } : undefined;
-  return { compiled, summary, indexPlan };
+  return { compiled, summary, indexPlan, triggerPlan };
 }
 
 /** 四个随机名称由Main签发，不从Runtime返回的SQL反推；严格复制不能透传任意能力。 */

@@ -5,10 +5,10 @@ import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/se
 import { sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier, readSqliteTableCatalogue, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { inspectSqliteTableColumnDefinitions } from '../shared/sqliteTableRebuildPlan';
-import { compileTriggerEvents, readViewColumns } from './sqliteObjects';
+import { verifyStructureTriggers, readViewColumns } from './sqliteObjects';
 import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import type { SqliteIndexesAction } from '../shared/sqliteIndexes';
-import { sqliteSynchronizedTriggerDefinition, type SqliteTriggerSyncAction } from '../shared/sqliteObjects';
+import { assertSqliteStructureTriggerOwners, sqliteSynchronizedTriggerDefinition, type SqliteTriggerSyncAction } from '../shared/sqliteObjects';
 import { assertSqliteCreateFile, assertSqliteCreateNamesAvailable } from './sqliteTableCreate';
 import { prepareSqliteCopyGroup, verifySqliteTableCopy } from './sqliteTableCopy';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
@@ -133,15 +133,7 @@ export interface SqliteColumnsClaim { id: string; catalogue: SqliteColumnsCatalo
 function compile(changes: readonly ColumnChanges[], confirmDrop?: true, copy?: CopySnapshot): Compiled {
   const plan = buildSqliteColumnsGroupPlan(changes.map(({ catalogue, actions, indexActions, triggerActions }) =>
     ({ target: catalogue.target, actions, indexActions, triggerActions })), confirmDrop, copy && sqliteStructureCopyNames(copy.draft));
-  if (plan.triggers) {
-    const originalTriggers = new Map(changes[0].catalogue.facts.objects.filter(object => object.type === 'trigger')
-      .map(object => [fold(object.name), object]));
-    for (const trigger of plan.triggers) {
-      const original = originalTriggers.get(fold(trigger.name));
-      if (trigger.action === 'create' ? original !== undefined : !original?.sql || original.name !== trigger.name || fold(original.table) !== fold(trigger.table))
-        throw Error('SQLite触发器的原名称或所属表与联合预览不一致');
-    }
-  }
+  if (plan.triggers) assertSqliteStructureTriggerOwners(plan.triggers, changes[0].catalogue.facts.objects);
   for (const { catalogue, actions } of changes) {
     const drops = confirmDrop ? actions.filter(action => action.kind === 'drop') : [];
     if (drops.length) {
@@ -176,18 +168,6 @@ async function dropViewShapeKey(driver: SqliteDriverSession, objects: FileFacts[
   for (const object of objects) if (object.type === 'view')
     key.update(JSON.stringify([object.name, await readViewColumns(driver, object.name, control)]) + '\n');
   return key.digest('hex');
-}
-
-/** EXPLAIN覆盖包含位置式INSERT和UPDATE OF的既有触发器，验证期间不执行其正文。 */
-async function verifyStructureTriggers(driver: SqliteDriverSession, objects: FileFacts['objects'], control: SqliteTableBrowseControl) {
-  const groups = new Map<string, { table: string; definitions: string[] }>();
-  for (const object of objects) if (object.type === 'trigger' && object.sql) {
-    const key = fold(object.table);
-    const group = groups.get(key);
-    if (group) group.definitions.push(object.sql);
-    else groups.set(key, { table: object.table, definitions: [object.sql] });
-  }
-  for (const { table, definitions } of groups.values()) await compileTriggerEvents(driver, definitions, table, control);
 }
 
 /** TTL仅阻新领取；在途RO pin继续计预算，显式release能命中已从领取Map过期的准确对象。 */

@@ -147,6 +147,60 @@ it('同批重建与索引迁移最后核对索引及父键，末步失败撤销�
   noPrivateObjects(profile);
 });
 
+it('联合触发器同步需原风险确认，最后编译失败会恢复字段、索引及旧触发器', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, qty TEXT);
+    INSERT INTO target VALUES(19,'2');
+    CREATE INDEX qty_old ON target(qty);
+    CREATE TABLE audit(message TEXT);
+    CREATE TABLE peer(id INTEGER PRIMARY KEY);
+    CREATE TRIGGER trace AFTER UPDATE OF qty ON target BEGIN INSERT INTO audit VALUES('旧:' || NEW.qty); END;
+    CREATE TRIGGER remove_trace AFTER DELETE ON peer BEGIN INSERT INTO audit VALUES('待移除'); END`);
+  async function plan(dependency: string, acknowledge = true) {
+    const store = new SqliteTableRebuild();
+    const target = store.publish(await inspect(profile)), peer = store.publish(await inspect(profile, 'peer'));
+    const preview = store.previewGroup([{
+      catalogue: store.catalogue(target.catalogueId), names: names(), changes: [{ column: 'qty', declaredType: 'INTEGER' }],
+      additions: [{ name: 'loaded_at', declaredType: 'TEXT', nullable: false, default: { kind: 'current-timestamp' } }],
+      indexActions: [{ kind: 'drop', name: 'qty_old' }, { kind: 'create', design: {
+        name: 'loaded_index', unique: false, keys: [{ kind: 'column', name: 'loaded_at', order: 'desc' }],
+      } }],
+      triggerActions: [{ name: 'trace', action: 'replace',
+        sql: `CREATE TRIGGER trace AFTER UPDATE OF loaded_at ON target WHEN NEW.loaded_at IS NOT NULL
+          BEGIN INSERT INTO ${dependency} VALUES(NEW.loaded_at || ':' || NEW.qty); END` }],
+    }, {
+      catalogue: store.catalogue(peer.catalogueId), names: names(), changes: [],
+      triggerActions: [{ name: 'remove_trace', action: 'drop' }],
+    }]);
+    expect(preview.tables).toEqual(['target', 'peer']);
+    expect(preview.requiredAcknowledgements).toEqual(['definition-effects', 'native-validation', 'dependent-objects', 'drop-object']);
+    expect(preview.sql.slice(0, 3)).toEqual(['DROP TRIGGER main."trace"', 'DROP TRIGGER main."remove_trace"', 'DROP INDEX main."qty_old"']);
+    expect(preview.sql.at(-2)).toBe('CREATE INDEX main."loaded_index" ON "target" ("loaded_at" DESC)');
+    expect(preview.sql.at(-1)).toContain('AFTER UPDATE OF loaded_at ON target');
+    return store.claim({ previewId: preview.previewId, confirmation: 'main', taskId: '重建提交',
+      ...(acknowledge ? { acknowledgements: preview.requiredAcknowledgements } : {}) });
+  }
+  const before = schema(profile);
+  const incomplete = await apply(profile, await plan('audit', false));
+  expect(incomplete.result).toMatchObject({ outcome: 'not-sent', fact: { completedStatements: 0 } });
+  expect(processes.at(-1)!.sent.some(message => message.kind === 'execute' && message.sql === 'BEGIN IMMEDIATE')).toBe(false);
+  const failed = await apply(profile, await plan('missing_audit'));
+  expect(failed.result).toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('触发器无法按最终结构编译') });
+  expect(failed.result.fact.completedStatements).toBe(failed.result.fact.requestedStatements);
+  expect(schema(profile)).toEqual(before);
+  expect(typed(profile, 'SELECT id,qty FROM target')).toEqual([[19n,'2']]);
+  expect(typed(profile, 'SELECT message FROM audit')).toEqual([]);
+  const success = await apply(profile, await plan('audit'));
+  expect(success.result).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { triggers: [
+    { name: 'trace', table: 'target', action: 'replace' }, { name: 'remove_trace', table: 'peer', action: 'drop' },
+  ] } });
+  expect(typed(profile, 'SELECT id,qty,length(loaded_at) FROM target')).toEqual([[19n,2n,19n]]);
+  expect(typed(profile, 'SELECT message FROM audit')).toEqual([]);
+  disk(profile, db => db.exec("UPDATE target SET loaded_at='实际触发' WHERE id=19"));
+  expect(typed(profile, 'SELECT message FROM audit')).toEqual([['实际触发:2']]);
+  expect(schema(profile).some(object => object.name === 'remove_trace')).toBe(false);
+  noPrivateObjects(profile);
+});
+
 it('新增字段与类型和默认值同步共用重建事务，保留原行身份及限定检查', async () => {
   const profile = fixture(`CREATE TABLE target(note TEXT DEFAULT '0.1', payload BLOB,
     CONSTRAINT kept_check CHECK(target.note IS NOT NULL));

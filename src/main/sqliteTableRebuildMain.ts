@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
 import { assertSqliteTableRebuildFactTransition, sqliteTableRebuildInspectSchema, sqliteTableRebuildInspectionSchema, sqliteTableRebuildPreviewSchema, sqliteTableRebuildPreviewOutputSchema, sqliteTableRebuildApplySchema, sqliteTableRebuildReleaseSchema, sqliteTableRebuildFactSchema, sqliteTableRebuildOutcomeSchema, sqliteTableRebuildLimits as limits, sqliteTableRebuildMessages as text, type SqliteTableRebuildTarget, type SqliteTableRebuildInspectInput, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewInput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildApplyInput, type SqliteTableRebuildReleaseInput, type SqliteTableRebuildFact, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
+import { assertSqliteObjectPlanAcknowledgements } from '../shared/sqliteObjects';
 import { sqliteTableRebuildFactMessage, sqliteTableRebuildTaskMessage } from '../shared/sqliteTableRebuildFact';
 
 interface Ports {
@@ -13,7 +14,9 @@ interface Ports {
 }
 interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableRebuildTarget; expires: number; revoked: boolean; cancelled?(): boolean; }
 interface Catalogue extends Source { id: string; inspection: SqliteTableRebuildInspectOutput; bytes: number; }
-interface Preview extends Source { id: string; catalogueIds: string[]; tables?: string[]; statements: number; confirmation: string; }
+interface Preview extends Source, Pick<SqliteTableRebuildPreviewOutput, 'tables' | 'triggers' | 'requiredAcknowledgements'> {
+  id: string; catalogueIds: string[]; statements: number; confirmation: string;
+}
 interface Operation { owner: ColumnsInvocation; catalogues?: Catalogue[]; cancelled: boolean; cancellation: { value: boolean }; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** Main只在有界RAM保留只读目录以独立重算计划；持久任务只保存最小计数与ACK。 */
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -161,7 +164,7 @@ export class SqliteTableRebuildMain {
         this.previews.has(previewId) || this.previews.size >= limits.previews) throw Error(text.stale);
       const { inspection: _inspection, bytes: _bytes, ...capSource } = source, cancellation = operation.cancellation;
       accepted = { ...capSource, id: previewId, catalogueIds: sources.map(entry => entry.id), statements: plan.sql.length,
-        confirmation: plan.confirmation, ...(plan.tables ? { tables: plan.tables } : {}), expires, cancelled: () => cancellation.value };
+        confirmation: plan.confirmation, tables: plan.tables, triggers: plan.triggers, requiredAcknowledgements: plan.requiredAcknowledgements, expires, cancelled: () => cancellation.value };
       this.previews.set(accepted.id, accepted); this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteTableRebuildTaskMessage('sqlite.tableRebuild.preview', 'completed') }); return output;
     } catch (reason) {
@@ -172,7 +175,7 @@ export class SqliteTableRebuildMain {
   /** 同步保存原随机操作的最小DDL事实，不能用回包补造COMMIT ACK。 */
   private record(id: string, operationId: string, source: Preview, value: SqliteTableRebuildFact): void {
     const fact = sqliteTableRebuildFactSchema.parse(value), current = this.ports.task(id);
-    if (!current || current.kind !== 'sqlite.tableRebuild.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements || digest(fact.tables ?? []) !== digest(source.tables ?? [])) throw Error('SQLite表重建回执不属于原操作');
+    if (!current || current.kind !== 'sqlite.tableRebuild.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements || digest(fact.tables ?? []) !== digest(source.tables ?? []) || digest(fact.triggers ?? []) !== digest(source.triggers ?? [])) throw Error('SQLite表重建回执不属于原操作');
     if (current.sqliteTableRebuild) assertSqliteTableRebuildFactTransition(current.sqliteTableRebuild, fact);
     const next: TaskRecord = { ...current, sqliteTableRebuild: fact, message: sqliteTableRebuildFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
     this.ports.replace(next); if (current.sqliteTableRebuild?.phase !== 'writing' || fact.phase !== 'writing') this.ports.save(next);
@@ -183,8 +186,12 @@ export class SqliteTableRebuildMain {
     this.ports.assert(owner); const source = this.previews.get(input.previewId); if (!source || !this.ports.same(source.owner, owner)) throw Error(text.stale); this.valid(source);
     const operation = this.operation(owner, input.taskId, () => this.valid(source, true)), operationId = randomUUID(); this.previews.delete(source.id); let result: SqliteTableRebuildOutcome | undefined;
     try {
-      this.start(input.taskId, 'sqlite.tableRebuild.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, sourceRows: '0', copiedRows: '0', verifiedRows: '0', commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
+      this.start(input.taskId, 'sqlite.tableRebuild.apply'); this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.tables ? { tables: source.tables } : {}), ...(source.triggers ? { triggers: source.triggers } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, sourceRows: '0', copiedRows: '0', verifiedRows: '0', commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(text.readonly); if (input.confirmation !== source.confirmation) throw Error(source.tables ? '请确认准确的main；原重建预览已消费，DDL尚未发送' : '请确认准确的main.表名；原重建预览已消费，DDL尚未发送');
+      if (source.requiredAcknowledgements) {
+        if (!input.acknowledgements) throw Error('请完成原SQLite对象预览中的全部风险确认；定义尚未发送');
+        assertSqliteObjectPlanAcknowledgements(source.requiredAcknowledgements, input.acknowledgements);
+      } else if (input.acknowledgements) throw Error(text.stale);
       operation.check(); operation.sent = true;
       const output = sqliteTableRebuildOutcomeSchema.parse(await this.ports.request('sqlite.tableRebuild.apply', { ...input, operationId, assertCurrent: operation.check, recordRebuildFact: (fact: SqliteTableRebuildFact) => this.record(input.taskId, operationId, source, fact) })), recorded = this.ports.task(input.taskId)?.sqliteTableRebuild;
       if (!recorded || output.operationId !== operationId || digest(recorded) !== digest(output.fact)) throw Error(text.unknown); result = output;

@@ -394,6 +394,38 @@ export function buildSqliteTriggerBatchPlan(changes: readonly { target: SqliteOb
   return { triggers, sql, requiredAcknowledgements: sqliteTriggerBatchAcknowledgements(triggers), attachedTriggerCount: 0 };
 }
 
+/** 表结构联合计划先卸载所有选中的旧触发器，最终字段及索引就位后再安装。 */
+export function buildSqliteStructureTriggerPlan(selections: readonly {
+  target: { connectionId: string; database: 'main'; table: string };
+  triggerActions?: readonly SqliteTriggerSyncAction[];
+}[]) {
+  const changes = selections.flatMap(({ target, triggerActions }) => triggerActions ?
+    sqliteTriggerSyncActionsSchema.parse(triggerActions).map(({ name, action, sql }) => ({
+      target: { connectionId: target.connectionId, database: target.database, kind: 'trigger' as const, name },
+      expectedTriggerTable: target.table, action, sql,
+    })) : []);
+  if (!changes.length) return undefined;
+  const plan = buildSqliteTriggerBatchPlan(changes, true);
+  const dropSql: string[] = [], stored: { name: string; table: string; sql: string }[] = [];
+  let position = 0;
+  for (const { action, name, table } of plan.triggers) {
+    if (action !== 'create') dropSql.push(plan.sql[position++]);
+    if (action !== 'drop') stored.push({ name, table, sql: plan.sql[position++] });
+  }
+  return { triggers: plan.triggers, requiredAcknowledgements: plan.requiredAcknowledgements, dropSql, stored };
+}
+
+/** 先核对原触发器名称和所属普通表，防止跨表删除及覆盖已有名称。 */
+export function assertSqliteStructureTriggerOwners(triggers: readonly SqliteTriggerBatchItem[],
+  objects: readonly { type: string; name: string; table: string; sql: string | null }[]) {
+  const originals = new Map(objects.filter(object => object.type === 'trigger').map(object => [fold(object.name), object]));
+  for (const trigger of triggers) {
+    const original = originals.get(fold(trigger.name));
+    if (trigger.action === 'create' ? original !== undefined : !original?.sql || original.name !== trigger.name || fold(original.table) !== fold(trigger.table))
+      throw Error('SQLite触发器的原名称或所属表与联合预览不一致');
+  }
+}
+
 type ViewBatchSelection = {
   target: SqliteObjectsTarget; action: SqliteObjectsAction; expectedViewColumns?: readonly string[];
   attachedTriggers?: readonly { name: string }[];

@@ -265,6 +265,19 @@ export async function compileTriggerEvents(driver: SqliteDriverSession, definiti
   }
 }
 
+/** EXPLAIN覆盖包含位置式INSERT和UPDATE OF的既有触发器，验证期间不执行其正文。 */
+export async function verifyStructureTriggers(driver: SqliteDriverSession,
+  objects: readonly { type: string; table: string; sql: string | null }[], control: SqliteTableBrowseControl) {
+  const groups = new Map<string, { table: string; definitions: string[] }>();
+  for (const object of objects) if (object.type === 'trigger' && object.sql) {
+    const key = fold(object.table);
+    const group = groups.get(key);
+    if (group) group.definitions.push(object.sql);
+    else groups.set(key, { table: object.table, definitions: [object.sql] });
+  }
+  for (const { table, definitions } of groups.values()) await compileTriggerEvents(driver, definitions, table, control);
+}
+
 /** 在独立事务核对视图或触发器定义，不实际触发DML；后验目录通过才发送唯一COMMIT。 */
 export async function applySqliteObjects(driver: SqliteDriverSession, claim: SqliteObjectsClaim, input: SqliteObjectsApplyRequest, control: SqliteObjectsControl): Promise<SqliteObjectsOutcome> {
   const snapshot = claim.catalogue; let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;

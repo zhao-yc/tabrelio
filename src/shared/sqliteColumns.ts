@@ -3,7 +3,7 @@ import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTabl
   sqliteTableCopyBatchStatements, sqliteTableCopyDraftSchema, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
 import type { SqliteTableCreateDefault } from './sqliteTableCreate';
 import { buildSqliteIndexesGroupPlan, sqliteIndexesActionsSchema, type SqliteIndexesAction } from './sqliteIndexes';
-import { assertSqliteObjectPlanAcknowledgements, buildSqliteTriggerBatchPlan, sqliteObjectsAcknowledgementsSchema,
+import { assertSqliteObjectPlanAcknowledgements, buildSqliteStructureTriggerPlan, sqliteObjectsAcknowledgementsSchema,
   sqliteSynchronizedTriggersSchema, sqliteTriggerBatchAcknowledgements, sqliteTriggerBatchLimit, sqliteTriggerSyncActionsSchema,
   type SqliteObjectsAcknowledgement, type SqliteTriggerBatchItem, type SqliteTriggerSyncAction } from './sqliteObjects';
 
@@ -222,23 +222,15 @@ export function buildSqliteColumnsGroupPlan(selections: readonly { target: Sqlit
       ...indexes.filter(action => action.kind === 'drop'), ...indexes.filter(action => action.kind === 'create'),
     ] }];
   });
-  const triggerActions = selections.flatMap(selection => selection.triggerActions ? sqliteTriggerSyncActionsSchema.parse(selection.triggerActions)
-    .map(({ name, action, sql }) => ({ target: { connectionId: selection.target.connectionId, database: 'main' as const, kind: 'trigger' as const, name },
-      expectedTriggerTable: selection.target.table, action, sql })) : []);
-  if (!hasStructureChanges(actions.length, indexed.length, triggerActions.length, !!createdTables) ||
+  const triggerPlan = buildSqliteStructureTriggerPlan(selections);
+  if (!hasStructureChanges(actions.length, indexed.length, triggerPlan?.triggers.length ?? 0, !!createdTables) ||
     selections.some(entry => !entry.actions.length && !entry.indexActions?.length && !entry.triggerActions?.length) ||
-    !validColumnGroup(actions, selections.length > 1 || !!createdTables || indexed.length > 0 || triggerActions.length > 0, confirmDrop))
+    !validColumnGroup(actions, selections.length > 1 || !!createdTables || indexed.length > 0 || !!triggerPlan, confirmDrop))
     throw Error('SQLite字段批次仅支持新增、修改可空性及明确确认的删除，重命名使用单表管理');
   const columns = selections.flatMap(selection => selection.actions.length ? buildSqliteColumnsPlan(selection.target, selection.actions).sql : []);
   const indexes = indexed.length ? buildSqliteIndexesGroupPlan(indexed) : undefined;
-  const triggerPlan = triggerActions.length ? buildSqliteTriggerBatchPlan(triggerActions, true) : undefined;
-  const dropTriggers: string[] = [], storedTriggers: { name: string; table: string; sql: string }[] = [];
-  let triggerStep = 0;
-  for (const trigger of triggerPlan?.triggers ?? []) {
-    if (trigger.action !== 'create') dropTriggers.push(triggerPlan!.sql[triggerStep++]);
-    if (trigger.action !== 'drop') storedTriggers.push({ name: trigger.name, table: trigger.table, sql: triggerPlan!.sql[triggerStep++] });
-  }
-  const sql = [...dropTriggers, ...(indexes?.sql.slice(0, indexes.removed) ?? []), ...columns,
+  const storedTriggers = triggerPlan?.stored ?? [];
+  const sql = [...(triggerPlan?.dropSql ?? []), ...(indexes?.sql.slice(0, indexes.removed) ?? []), ...columns,
     ...(indexes?.sql.slice(indexes.removed) ?? []), ...storedTriggers.map(trigger => trigger.sql)];
   if (sql.length > sqliteColumnsLimits.statements || sql.reduce((sum, value) => sum + encoder.encode(value).length, 0) > sqliteColumnsLimits.ddlBytes)
     throw Error('SQLite字段批次超过128条DDL或2MiB预算');
