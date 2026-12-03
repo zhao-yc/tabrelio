@@ -217,6 +217,23 @@ it('来源生成列可把目标普通列转换为存储生成列并舍弃旧计�
   noPrivateObjects(profile);
 });
 
+it('来源普通列可把目标生成列转换为普通列并保留目标原计算值', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER GENERATED ALWAYS AS (qty * 2) STORED);
+    INSERT INTO target(id,qty) VALUES(1,3),(2,5)`);
+  const changes: SqliteTableRebuildChange[] = [{ column: 'computed', ordinary: {
+    declaredType: 'INTEGER', nullable: true, default: { kind: 'none' },
+  } }];
+  const planned = await prepare(profile, changes);
+  expect(planned.plan).toMatchObject({ changedGenerated: 1 });
+  expect(planned.plan.sql.join('\n')).not.toContain('GENERATED ALWAYS AS');
+  expect((await apply(profile, planned.claim)).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+  expect(typed(profile, 'SELECT id,qty,computed FROM target ORDER BY id')).toEqual([[1n, 3n, 6n], [2n, 5n, 10n]]);
+  expect(disk(profile, db => db.prepare("SELECT type,hidden FROM pragma_table_xinfo('target') WHERE name='computed'").get())).toEqual({ type: 'INTEGER', hidden: 0 });
+  disk(profile, db => db.exec('UPDATE target SET qty=7 WHERE id=1'));
+  expect(typed(profile, 'SELECT id,computed FROM target WHERE id=1')).toEqual([[1n, 6n]]);
+  noPrivateObjects(profile);
+});
+
 it('联合删列使用明确的删除确认，通配符视图变化回滚，移除依赖后保留原主键和其余数据', async () => {
   const profile = fixture(`CREATE TABLE target(id TEXT PRIMARY KEY, surplus TEXT, count TEXT, payload BLOB) WITHOUT ROWID;
     CREATE INDEX keep_payload ON target(payload);

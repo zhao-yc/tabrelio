@@ -18,7 +18,7 @@ export const sqliteStructureCompareZh = {
   triggerSnapshot: 'ON 表按所选目标绑定。正文保留原写法，引用按目标库解析。',
   indexes: '显式索引', indexesSame: '显式索引定义相同', select: (name: string) => '同步索引 ' + name,
   scope: '比较内容', columns: '字段', columnsSame: '字段定义相同', selectColumn: (name: string) => '同步字段 ' + name,
-  columnChange: (value: SqliteTableRebuildChange) => '同步' + [value.generation !== undefined && '生成定义', value.declaredType !== undefined && '类型', value.default !== undefined && '默认值',
+  columnChange: (value: SqliteTableRebuildChange) => '同步' + [value.generation !== undefined && '生成定义', value.ordinary !== undefined && '普通列定义', value.declaredType !== undefined && '类型', value.default !== undefined && '默认值',
     value.notNull !== undefined && '可空性'].filter(Boolean).join('、'),
   columnSnapshot: '新增字段追加到末尾。收紧可空性时会核对目标存量记录。',
   dropColumn: '删除目标字段',

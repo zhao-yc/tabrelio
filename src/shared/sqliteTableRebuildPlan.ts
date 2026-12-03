@@ -1,5 +1,5 @@
 import { copySqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionHidden, sqliteTableRebuildAdditionsSchema, sqliteTableRebuildEditsSchema,
-  type SqliteTableRebuildAddition, type SqliteTableRebuildGeneration } from './sqliteTableRebuild';
+  type SqliteTableRebuildAddition, type SqliteTableRebuildGeneration, type SqliteTableRebuildOrdinary } from './sqliteTableRebuild';
 import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTableCreateColumnSchema,
   type SqliteTableCreateDefault } from './sqliteTableCreate';
 import { buildSqliteTableForeignKey, sqliteTableForeignKeyEditsSchema, sqliteTableForeignKeyLimits, type SqliteTableForeignKeyDefinition, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
@@ -10,7 +10,7 @@ import { buildSqliteTableCheck, sqliteTableCheckEditsSchema, sqliteTableCheckLim
 /** 重建编译只修改明确声明跨度；不推断数据转换、不签发执行能力，未修改约束原文保留。 */
 export const sqliteTableRebuildPlanLimits = { sqlBytes: 2 * 1024 * 1024, tokens: 300000, columns: 1024, changes: 128, nesting: 256 } as const;
 export interface SqliteRebuildSourceColumn { name: string; hidden: number; }
-export interface SqliteRebuildColumnChange { column: string; declaredType?: string; default?: SqliteTableCreateDefault; notNull?: boolean; generation?: { declaredType: string; nullable: boolean; collation?: 'BINARY' | 'NOCASE' | 'RTRIM'; generation: SqliteTableRebuildGeneration }; }
+export interface SqliteRebuildColumnChange { column: string; declaredType?: string; default?: SqliteTableCreateDefault; notNull?: boolean; generation?: { declaredType: string; nullable: boolean; collation?: 'BINARY' | 'NOCASE' | 'RTRIM'; generation: SqliteTableRebuildGeneration }; ordinary?: SqliteTableRebuildOrdinary; }
 export interface SqliteTableRebuildDefinitionInput {
   table: string; tableSql: string; columns: readonly SqliteRebuildSourceColumn[];
   additions?: readonly SqliteTableRebuildAddition[];
@@ -714,6 +714,7 @@ export function compileSqliteTableRebuildCheckedCopyDefinition(input: SqliteTabl
   // 先沿原整批编译路径核对所有原SQL绑定及描述符，不能先spread调用未校验的约束getter。
   const planned = compileDefinition(input), hidden = new Map(input.columns.map(column => [column.name, column.hidden]));
   for (const change of input.changes) if (change.generation) hidden.set(change.column, change.generation.generation.storage === 'stored' ? 3 : 2);
+  for (const change of input.changes) if (change.ordinary) hidden.set(change.column, 0);
   for (const addition of input.additions ?? []) hidden.set(addition.name, sqliteTableRebuildAdditionHidden(addition));
   const columns = planned.columnMapping.map(({ name }) => ({ name, hidden: hidden.get(name)! }));
   const plannedInput = { table: input.candidateName, tableSql: planned.candidateSql, columns }, source = definition({ ...plannedInput, candidateName: input.candidateName, changes: [] });
@@ -731,6 +732,11 @@ function buildRebuildGeneratedColumn(column: { name: string; declaredType: strin
   const type = column.declaredType ? ' ' + quote(column.declaredType) : '';
   return quote(column.name) + type + (column.nullable ? '' : ' NOT NULL') + (column.collation ? ' COLLATE ' + column.collation : '') +
     ' GENERATED ALWAYS AS ' + expression + ' ' + column.generation.storage.toUpperCase();
+}
+/** 生成列转普通列时重建完整普通声明，并保留目标原有计算值。 */
+function buildRebuildOrdinaryColumn(column: { name: string; declaredType: string; nullable: boolean; collation?: 'BINARY' | 'NOCASE' | 'RTRIM'; default: SqliteTableCreateDefault }): string {
+  const type = column.declaredType ? ' ' + quote(column.declaredType) : '', value = buildSqliteTableCreateDefault(column.default);
+  return quote(column.name) + type + (column.nullable ? '' : ' NOT NULL') + (column.collation ? ' COLLATE ' + column.collation : '') + (value === undefined ? '' : ' DEFAULT ' + value);
 }
 function buildRebuildAddition(column: SqliteTableRebuildAddition): string {
   if (!('generation' in column)) return buildSqliteTableCreateColumn(column);
@@ -810,6 +816,7 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
   if (!input.table || !validText(input.table) || /^sqlite_/i.test(input.table) || input.candidateName.length !== 48 || !/^__dbark_rebuild_[a-f0-9]{32}$/.test(input.candidateName) || fold(input.table) === input.candidateName && !reorderedBase || !input.columns.length || input.columns.length > limits.columns || !input.changes.length && !reorderedBase && rawOrder === undefined || input.changes.length > limits.changes) throw invalid();
   if (new Set(input.columns.map(column => fold(column.name))).size !== input.columns.length || input.columns.some(column => !column.name || !validText(column.name) || ![0, 2, 3].includes(column.hidden))) throw invalid();
   if (rawOrder !== undefined) {
+    const ordinaryChanges = new Set(input.changes.filter(change => change.ordinary !== undefined).map(change => fold(change.column)));
     const order = copySqliteTableRebuildColumnOrder(rawOrder, input.columns.map(column => column.name));
     // 先在原顺序应用类型/default跨度，再移动完整声明切片；两类编辑不会重叠或覆盖别列。
     const base = compileDefinition({ ...input, columnOrder: undefined }, undefined, true), parsed = definition({ ...input, table: input.candidateName, tableSql: base.candidateSql, columnOrder: undefined });
@@ -820,9 +827,9 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
     const exactColumns = new Map(input.columns.map(column => [column.name, column])), targetColumns = order.map(name => exactColumns.get(name)!);
     if (ordinalColumn) { const target = definition({ ...input, table: input.candidateName, tableSql: candidateSql, columns: targetColumns, columnOrder: undefined }); candidateSql = candidateSql.slice(0, target.bodyStart) + quote(ordinalColumn) + ' INTEGER NOT NULL, ' + candidateSql.slice(target.bodyStart); }
     if (encoder.encode(candidateSql).length > limits.sqlBytes) throw invalid();
-    return { candidateSql, columnMapping: targetColumns.map(column => ({ name: column.name, copy: column.hidden === 0 })) };
+    return { candidateSql, columnMapping: targetColumns.map(column => ({ name: column.name, copy: column.hidden === 0 || ordinaryChanges.has(fold(column.name)) })) };
   }
-  const source = definition(input), generatedChanges = new Set(input.changes.filter(change => change.generation !== undefined).map(change => fold(change.column))), columns = new Map(source.columns.map((column, index) => [fold(column.name), { definition: column, hidden: input.columns[index].hidden }]));
+  const source = definition(input), generatedChanges = new Set(input.changes.filter(change => change.generation !== undefined).map(change => fold(change.column))), ordinaryChanges = new Set(input.changes.filter(change => change.ordinary !== undefined).map(change => fold(change.column))), columns = new Map(source.columns.map((column, index) => [fold(column.name), { definition: column, hidden: input.columns[index].hidden }]));
   const edits: (Span & { sql: string; order?: number })[] = [{ ...source.table, sql: quote(input.candidateName) }], changed = new Set<string>();
   let addedBytes = encoder.encode(edits[0].sql).length;
   /** 所有新增片段都会进入最终输出，提前预算避免先构造超大中间SQL才拒绝。 */
@@ -832,10 +839,15 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
   if (ordinalColumn) add({ start: source.bodyStart, end: source.bodyStart, sql: quote(ordinalColumn) + ' INTEGER NOT NULL, ' });
   for (const change of input.changes) {
     const key = fold(change.column), column = columns.get(key);
-    if (!column || changed.has(key) || change.declaredType === undefined && change.default === undefined && change.generation === undefined) throw invalid(); changed.add(key);
+    if (!column || changed.has(key) || change.declaredType === undefined && change.default === undefined && change.generation === undefined && change.ordinary === undefined) throw invalid(); changed.add(key);
     if (change.generation !== undefined) {
       if (column.hidden !== 0 && column.hidden !== 2 && column.hidden !== 3) throw Error('SQLite字段不能修改为生成定义');
       add({ start: column.definition.start, end: column.definition.end, sql: buildRebuildGeneratedColumn({ name: change.column, ...change.generation }) });
+      continue;
+    }
+    if (change.ordinary !== undefined) {
+      if (column.hidden !== 2 && column.hidden !== 3) throw Error('SQLite普通字段补丁只能转换生成列');
+      add({ start: column.definition.start, end: column.definition.end, sql: buildRebuildOrdinaryColumn({ name: change.column, ...change.ordinary }) });
       continue;
     }
     if (change.declaredType !== undefined) {
@@ -860,5 +872,5 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
     bytes += encoder.encode(original).length; if (bytes > limits.sqlBytes) throw invalid(); chunks.push(original, edit.sql); boundary = edit.start;
   }
   const prefix = input.tableSql.slice(0, boundary); bytes += encoder.encode(prefix).length; if (bytes > limits.sqlBytes) throw invalid(); chunks.push(prefix);
-  return { candidateSql: chunks.reverse().join(''), columnMapping: input.columns.map(column => ({ name: column.name, copy: column.hidden === 0 && !generatedChanges.has(fold(column.name)) })) };
+  return { candidateSql: chunks.reverse().join(''), columnMapping: input.columns.map(column => ({ name: column.name, copy: (column.hidden === 0 || ordinaryChanges.has(fold(column.name))) && !generatedChanges.has(fold(column.name)) })) };
 }

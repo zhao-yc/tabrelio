@@ -69,6 +69,17 @@ function existingGeneratedColumnChange(donor: Column, current: Column, donorColl
   if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
 }
 
+/** 来源普通列转为目标普通定义时保留目标原生成值，只移除目标生成属性。 */
+function existingOrdinaryColumnChange(donor: Column, current: Column, donorCollation: 'BINARY' | 'NOCASE' | 'RTRIM', source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
+  if (!compatibleType(donor.declaredType, source, target) || donor.primaryKey !== 0 || current.primaryKey !== 0 || donor.hidden !== 0 || (current.hidden !== 2 && current.hidden !== 3)) return;
+  const intended = inspectSqliteColumnDefault(donor.defaultSql);
+  if (!intended) return;
+  const ordinary = { declaredType: donor.declaredType, nullable: !donor.notNull, default: intended,
+    ...(donorCollation !== 'BINARY' ? { collation: donorCollation } : {}) };
+  const change = { column: current.name, ordinary };
+  if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
+}
+
 /** 只生成有意义的字段补丁，原目标约束、排序规则及数据由同一个重建事务保留。 */
 function existingColumnChange(donor: Column, current: Column, source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
   if (donor.primaryKey !== 0 || current.primaryKey !== 0 || donor.hidden !== 0 || current.hidden !== 0 ||
@@ -95,6 +106,8 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
     const fromGeneration = donor?.declaration?.generation, toGeneration = current?.declaration?.generation;
     if (donor && current && fromGeneration && (toGeneration || current.declaration?.simple)) {
       rebuild = existingGeneratedColumnChange(donor.column, current.column, donor.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', current.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', fromGeneration, toGeneration, source, target);
+    } else if (donor && current && !fromGeneration && toGeneration && donor.declaration?.simple) {
+      rebuild = existingOrdinaryColumnChange(donor.column, current.column, donor.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', source, target);
     } else if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
       rebuild = existingColumnChange(donor.column, current.column, source, target);
       if (rebuild?.declaredType === undefined && rebuild?.default === undefined && rebuild?.notNull !== undefined && target.capabilities.alterNullability)

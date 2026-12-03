@@ -34,4 +34,11 @@ describe('SQLite结构比较的已有生成列', () => {
       declaredType: 'INTEGER', nullable: true, generation: { storage: 'stored', expression: 'qty * 3' },
     } });
   });
+
+  it('来源普通列可将目标生成列转换为普通列定义重建', () => {
+    const differences = compareSqliteColumns(catalogue('source', 'source_table', '', 'ORDINARY'), catalogue('target', 'target_table', 'qty * 2', 'VIRTUAL'));
+    expect(differences.find(value => value.name === 'computed')?.rebuild).toEqual({ column: 'computed', ordinary: {
+      declaredType: 'INTEGER', nullable: true, default: { kind: 'none' },
+    } });
+  });
 });

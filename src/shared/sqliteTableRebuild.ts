@@ -57,15 +57,22 @@ const generatedChange = sqliteTableCreateColumnSchema.pick({ nullable: true, col
   declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]),
   generation: sqliteTableRebuildGenerationSchema,
 }).strict();
-/** 只接受类型、默认值、显式NOT NULL或完整生成列补丁；不能夹带任意SQL或约束忽略开关。 */
+/** 生成列转普通列时必须携带完整普通声明，避免沿用目标生成列的隐藏属性或默认值。 */
+export const sqliteTableRebuildOrdinarySchema = sqliteTableCreateColumnSchema.pick({ nullable: true, default: true, collation: true }).extend({
+  declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]),
+}).strict();
+export type SqliteTableRebuildOrdinary = z.infer<typeof sqliteTableRebuildOrdinarySchema>;
+/** 只接受类型、默认值、显式NOT NULL、完整生成列或生成列转普通列补丁；不能夹带任意SQL或约束忽略开关。 */
 const edit = z.object({
   column: name,
   declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]).optional(),
   default: sqliteTableCreateDefaultSchema.optional(),
   notNull: z.boolean().optional(),
   generation: generatedChange.optional(),
-}).strict().refine(change => change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.generation !== undefined, 'SQLite重建补丁缺少类型、默认值、显式NOT NULL或生成列').superRefine((change, context) => {
-  if (change.generation && (change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined)) context.addIssue({ code: 'custom', message: '生成列补丁必须完整描述生成列，不能混用普通字段补丁' });
+  ordinary: sqliteTableRebuildOrdinarySchema.optional(),
+}).strict().refine(change => change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.generation !== undefined || change.ordinary !== undefined, 'SQLite重建补丁缺少类型、默认值、显式NOT NULL、生成列或普通列定义').superRefine((change, context) => {
+  if (change.generation && (change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.ordinary !== undefined)) context.addIssue({ code: 'custom', message: '生成列补丁必须完整描述生成列，不能混用普通字段补丁' });
+  if (change.ordinary && (change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.generation !== undefined)) context.addIssue({ code: 'custom', message: '普通列转换补丁必须完整描述普通列，不能混用其它字段补丁' });
 });
 const edits = z.array(edit).max(sqliteTableRebuildLimits.changes).superRefine((changes, context) => {
   if (new Set(changes.map(change => fold(change.column))).size !== changes.length) context.addIssue({ code: 'custom', message: 'SQLite重建补丁字段不能重复' });
