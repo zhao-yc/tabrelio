@@ -63,7 +63,7 @@ import { sqliteImportSourceInspectSchema, sqliteImportSourceReleaseSchema, sqlit
 import { SqliteImportSources, inspectSqliteImportSource, type SqliteImportSourceRequest } from './sqliteImportSource';
 import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesMessages, sqliteIndexesSelections, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
 import { SqliteIndexes, inspectSqliteIndexes, verifySqliteIndexes, applySqliteIndexes, sqliteIndexesNotSent, type SqliteIndexesInspectRequest, type SqliteIndexesPreviewRequest, type SqliteIndexesApplyRequest } from './sqliteIndexes';
-import { sqliteColumnsInspectSchema, sqliteColumnsPreviewSchema, sqliteColumnsSelections, sqliteColumnsApplySchema, sqliteColumnsReleaseSchema, sqliteColumnsMessages, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../shared/sqliteColumns';
+import { sqliteColumnsInspectSchema, sqliteColumnsPreviewSchema, sqliteColumnsSelections, sqliteColumnsApplySchema, sqliteColumnsReleaseSchema, sqliteColumnsMessages, sqliteStructureCopyNames, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewOutput, type SqliteColumnsOutcome } from '../shared/sqliteColumns';
 import { sqliteTableRebuildInspectSchema, sqliteTableRebuildPreviewSchema, sqliteTableRebuildApplySchema, sqliteTableRebuildReleaseSchema, sqliteTableRebuildMessages, type SqliteTableRebuildInspectOutput, type SqliteTableRebuildPreviewOutput, type SqliteTableRebuildOutcome } from '../shared/sqliteTableRebuild';
 import { SqliteTableRebuild, compileSqliteTableRebuildGroup, inspectSqliteTableRebuild, verifySqliteTableRebuild, applySqliteTableRebuild, sqliteTableRebuildNotSent, type SqliteTableRebuildInspectRequest, type SqliteTableRebuildPreviewRequest, type SqliteTableRebuildApplyRequest } from './sqliteTableRebuild';
 import { SqliteColumns, inspectSqliteColumns, verifySqliteColumns, applySqliteColumns, sqliteColumnsNotSent, type SqliteColumnsInspectRequest, type SqliteColumnsPreviewRequest, type SqliteColumnsApplyRequest } from './sqliteColumns';
@@ -130,7 +130,7 @@ interface ImportTask extends Omit<BrowseTask, 'kind'> { kind: 'import'; input: {
 interface FinishedImportTask { kind: 'import-finished'; active?: undefined; }
 interface IndexesTask extends Omit<ImportTask, 'kind'> { kind: 'indexes'; }
 interface FinishedIndexesTask { kind: 'indexes-finished'; active?: undefined; }
-interface RebuildTask extends Omit<ImportTask, 'kind'> { kind: 'rebuild'; }
+interface RebuildTask extends Omit<ImportTask, 'kind'> { kind: 'rebuild'; attachment?: CreateAttachment; }
 interface FinishedRebuildTask { kind: 'rebuild-finished'; active?: undefined; }
 interface ColumnsTask extends Omit<ImportTask, 'kind'> { kind: 'columns'; attachment?: CreateAttachment; }
 interface FinishedColumnsTask { kind: 'columns-finished'; active?: undefined; }
@@ -236,7 +236,7 @@ export class SqliteRuntime {
         return transport;
       };
       const options = { path: profile.sqlite.filePath!, readOnly, busyTimeoutMs: profile.sqlite.busyTimeoutMs };
-      const driver = await (sourcePath ? SqliteDriverSession.openTableCopy(create, options, sourcePath) : rebuild ? SqliteDriverSession.openRebuild(create, options) : readonlyMode === 'data-search' ? SqliteDriverSession.openDataSearch(create, options) : readonlyMode === 'calendar-statistics' ? SqliteDriverSession.openCalendarStatistics(create, options) : SqliteDriverSession.open(create, options));
+      const driver = await (rebuild ? SqliteDriverSession.openRebuild(create, options, sourcePath) : sourcePath ? SqliteDriverSession.openTableCopy(create, options, sourcePath) : readonlyMode === 'data-search' ? SqliteDriverSession.openDataSearch(create, options) : readonlyMode === 'calendar-statistics' ? SqliteDriverSession.openCalendarStatistics(create, options) : SqliteDriverSession.open(create, options));
       // 并发open始终绑定各自工厂闭包中的原对象，不能依赖资源集合顺序或PID。
       if (!owned.resource || !connection.resources.has(owned.resource)) {
         await driver.close(); throw new SqliteDriverError('SQLite打开期间准确资源已退出', 'SQLITE_PROCESS_EXIT', null, 0, driver.isClosed);
@@ -1016,7 +1016,7 @@ export class SqliteRuntime {
   /** 有效导入任务编号立即留SQLite墓碑，失败、过期或错误确认也不能被其它任务复用。 */
   private reserveImportTask(id: string): void { if (this.stopping || this.tasks.has(id)) throw Error('SQLite正在退出或任务编号已经使用'); this.tasks.set(id, { kind: 'import-finished' }); }
   private importCheck(task: RebuildTask | ImportTask | IndexesTask | ColumnsTask | TableRenameTask | MaintenanceTask | ObjectsTask): void {
-    if (!task.committing) { this.browseCheck(task); task.input.assertCurrent(); if (task.kind === 'columns') this.checkAttachment(task.attachment); }
+    if (!task.committing) { this.browseCheck(task); task.input.assertCurrent(); if (task.kind === 'columns' || task.kind === 'rebuild') this.checkAttachment(task.attachment); }
   }
   private importControl(task: ImportTask): SqliteTableImportControl { return { signal: task.abort.signal, check: () => this.importCheck(task), beginCleanup: () => { task.cleaning = true; }, cleanupFailed: reason => { task.cleanupFailure = reason; }, progress: records => { this.importCheck(task); this.options.emit({ taskId: task.input.taskId, status: 'running', progress: 0, message: '正在处理SQLite导入记录；概要不保存文件原值或路径', rows: records }); } }; }
   private retireImport(task: ImportTask): void { if (!task.active && (!task.resource || !task.connection.resources.has(task.resource)) && this.tasks.get(task.input.taskId) === task) this.tasks.set(task.input.taskId, { kind: 'import-finished' }); }
@@ -1256,10 +1256,10 @@ export class SqliteRuntime {
   }
 
   /** 表重建任务使用原准确连接/transport账本；终态且exit确认后只留下轻量编号墓碑。 */
-  private startRebuild<T extends SqliteTableRebuildResult>(input: RebuildTask['input'], connection: Connection, phase: 'inspect' | 'preview' | 'apply', action: (task: RebuildTask) => Promise<T>): Promise<T> {
-    const task: RebuildTask = { kind: 'rebuild', input, connection, abort: new AbortController(), committing: false, cancelled: false, boundaryCancelled: false, cleaning: false }; this.tasks.set(input.taskId, task);
+  private startRebuild<T extends SqliteTableRebuildResult>(input: RebuildTask['input'], connection: Connection, phase: 'inspect' | 'preview' | 'apply', action: (task: RebuildTask) => Promise<T>, attachment?: CreateAttachment): Promise<T> {
+    const task: RebuildTask = { kind: 'rebuild', input, connection, attachment, abort: new AbortController(), committing: false, cancelled: false, boundaryCancelled: false, cleaning: false }; this.tasks.set(input.taskId, task);
     const retire = () => { if (!task.active && (!task.resource || !connection.resources.has(task.resource)) && this.tasks.get(input.taskId) === task) this.tasks.set(input.taskId, { kind: 'rebuild-finished' }); };
-    const work = this.track(connection, async () => {
+    const work = this.trackWithAttachment(task, async () => {
       let value: T | undefined, failure: unknown, failed = false;
       try { this.options.emit({ taskId: input.taskId, status: 'running', progress: 0, message: sqliteTableRebuildMessages.running, sqliteTableRebuildOperation: phase }); this.importCheck(task); value = await action(task); }
       catch (reason) { failure = reason; failed = true; }
@@ -1278,7 +1278,7 @@ export class SqliteRuntime {
   private rebuildControl(task: RebuildTask) { return { check: () => this.importCheck(task), beginCleanup: () => { task.cleaning = true; }, cleanupFailed: (reason: unknown) => { task.cleanupFailure = reason; } }; }
   /** 每个独立driver都先登记准确transport，直到真实exit才可回收。 */
   private async openRebuildDriver(task: RebuildTask, profile: SqliteConnectionProfile, readOnly: boolean): Promise<void> {
-    task.driver = await this.driver(task.connection, profile, readOnly, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; }, () => {}); }, !readOnly); this.importCheck(task);
+    task.driver = await this.driver(task.connection, profile, readOnly, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; }, () => {}); }, !readOnly, task.attachment?.profile.sqlite.filePath); this.importCheck(task);
   }
   /** 原只读utility和快照均关闭确认后才发布目录能力。 */
   private rebuildInspect(source: unknown): Promise<SqliteTableRebuildInspectOutput> {
@@ -1291,7 +1291,7 @@ export class SqliteRuntime {
     const raw = source as SqliteTableRebuildPreviewRequest;
     if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite表重建预览缺少Main原文档能力');
     const { assertCurrent, rebuildNames, additionalNames, ...publicInput } = raw;
-    const { taskId, additional, ...first } = sqliteTableRebuildPreviewSchema.parse(publicInput);
+    const { taskId, additional, create, ...first } = sqliteTableRebuildPreviewSchema.parse(publicInput);
     this.reserveImportTask(taskId); assertCurrent();
     if ((additional?.length ?? 0) !== (additionalNames?.length ?? 0)) throw Error(sqliteTableRebuildMessages.stale);
     const names = [rebuildNames, ...(additionalNames ?? [])];
@@ -1301,30 +1301,37 @@ export class SqliteRuntime {
     const profile = this.profile(this.options.resolveProfile(catalogue.target.connectionId));
     if (catalogues.some(item => item.target.connectionId !== catalogue.target.connectionId || !sameTarget(profile, item.profile))) throw Error(sqliteTableRebuildMessages.stale);
     const connection = this.connection(profile.id); this.assertTarget(connection, profile);
+    const sourceId = create?.sourceConnectionId;
+    if (sourceId === profile.id) throw Error('联合结构同步需要不同的来源文件与目标文件');
+    const sourceProfile = sourceId ? this.profile(this.options.resolveProfile(sourceId), sourceId) : undefined;
+    const attachment = sourceProfile ? { connection: this.connection(sourceProfile.id), profile: structuredClone(sourceProfile) } : undefined;
     const pin = this.rebuilds.pinAll(catalogues), checkOwner = () => { assertCurrent(); pin.check(); };
     try {
       return this.startRebuild({ taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
         await this.openRebuildDriver(task, profile, true);
-        const group = compileSqliteTableRebuildGroup(selections);
-        await verifySqliteTableRebuild(task.driver!, catalogues, this.rebuildControl(task), group.indexPlan?.selections);
+        const group = compileSqliteTableRebuildGroup(selections, create && sqliteStructureCopyNames(create));
+        const copy = await verifySqliteTableRebuild(task.driver!, catalogues, this.rebuildControl(task), group.indexPlan?.selections,
+          create && sourceProfile ? { draft: create, profile: sourceProfile } : undefined);
         await this.closeImportDriver(task); this.importCheck(task);
-        return this.rebuilds.publishGroup(selections, group);
-      }).finally(pin.release);
+        return this.rebuilds.publishGroup(selections, group, copy);
+      }, attachment).finally(pin.release);
     } catch (reason) { pin.release(); throw reason; }
   }
   /** 单次领取预览并注入Main同步回执，原写事务不借用任何用户标签会话。 */
   private rebuildApply(source: unknown): Promise<SqliteTableRebuildOutcome> {
     const raw = source as SqliteTableRebuildApplyRequest; if (!raw || typeof raw.operationId !== 'string' || !raw.operationId || raw.operationId.length > 200 || typeof raw.assertCurrent !== 'function' || typeof raw.recordRebuildFact !== 'function') throw Error('SQLite表重建提交缺少Main同步事实和原文档能力');
     const { operationId, assertCurrent, recordRebuildFact, ...publicInput } = raw, input = sqliteTableRebuildApplySchema.parse(publicInput); this.reserveImportTask(input.taskId); const claim = this.rebuilds.claim(input), connection = this.connections.get(claim.catalogue.target.connectionId);
+    const sourceProfile = claim.copy?.profile, sourceConnection = sourceProfile ? this.connections.get(sourceProfile.id) : undefined;
     const request: SqliteTableRebuildApplyRequest = { ...input, operationId, assertCurrent, recordRebuildFact: fact => { const result: unknown = recordRebuildFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite表重建事实必须同步持久化'); this.options.emit({ taskId: input.taskId, status: fact.commitAcknowledged ? 'completed' : 'running', progress: fact.commitAcknowledged ? 100 : 0, message: sqliteTableRebuildMessages.running, sqliteTableRebuildOperation: 'apply', sqliteTableRebuild: structuredClone(fact) }); } };
-    if (!connection) { const value = sqliteTableRebuildNotSent(claim, request); try { this.options.emit({ taskId: input.taskId, status: 'failed', progress: 0, message: sqliteTableRebuildMessages.notSent, sqliteTableRebuildOperation: 'apply', sqliteTableRebuild: structuredClone(value.fact) }); } catch { /* 未发送事实优先。 */ } return Promise.resolve(value); }
+    if (!connection || sourceProfile && !sourceConnection) { const value = sqliteTableRebuildNotSent(claim, request); try { this.options.emit({ taskId: input.taskId, status: 'failed', progress: 0, message: sqliteTableRebuildMessages.notSent, sqliteTableRebuildOperation: 'apply', sqliteTableRebuild: structuredClone(value.fact) }); } catch { /* 未发送事实优先。 */ } return Promise.resolve(value); }
+    const attachment = sourceProfile && sourceConnection ? { connection: sourceConnection, profile: sourceProfile } : undefined;
     const pin = this.rebuilds.pinAll([claim.catalogue, ...(claim.additional ?? []).map(plan => plan.catalogue)]); request.assertCurrent = () => { assertCurrent(); pin.check(); };
     try { return this.startRebuild({ taskId: input.taskId, assertCurrent: request.assertCurrent }, connection, 'apply', async task => {
       let value: SqliteTableRebuildOutcome, applyStarted = false;
       try { this.importCheck(task); const profile = this.profile(this.options.resolveProfile(claim.catalogue.target.connectionId)); if (!claim.confirmed || profile.sqlite.readOnly || !sameTarget(profile, claim.catalogue.profile)) throw Error(sqliteTableRebuildMessages.stale); await this.openRebuildDriver(task, profile, false); applyStarted = true; value = await applySqliteTableRebuild(task.driver!, claim, request, { ...this.rebuildControl(task), beginCommit: () => { this.importCheck(task); task.committing = true; } }); }
       catch (reason) { if (applyStarted) throw reason; value = sqliteTableRebuildNotSent(claim, request); }
       this.rebuilds.settle(claim, value.outcome); return value;
-    }).finally(pin.release); } catch (reason) { pin.release(); throw reason; }
+    }, attachment).finally(pin.release); } catch (reason) { pin.release(); throw reason; }
   }
 
   /** 表重命名共用原准确连接/transport账本；终态且exit确认后只留下轻量编号墓碑。 */
@@ -1734,7 +1741,7 @@ export class SqliteRuntime {
     this.indexes.releaseConnection(id);
     this.columns.releaseConnection(id);this.rebuilds.releaseConnection(id); this.objects.releaseConnection(id); this.tableMaintenance.releaseConnection(id); this.tableRenames.releaseConnection(id);
     const work = (async () => {
-      const browse = [...this.tasks.values()].filter((task): task is ReadTask => readTask(task) && !!task.active && (task.connection === connection || (task.kind === 'create' || task.kind === 'create-preview' || task.kind === 'columns') && task.attachment?.connection === connection));
+      const browse = [...this.tasks.values()].filter((task): task is ReadTask => readTask(task) && !!task.active && (task.connection === connection || (task.kind === 'create' || task.kind === 'create-preview' || task.kind === 'columns' || task.kind === 'rebuild') && task.attachment?.connection === connection));
       const completion = [...this.completionReads.values(), ...this.definitionReads.values()].filter(task => task.connection === connection && task.active);
       const browseDrivers = new Set([...browse.map(task => task.driver), ...completion.map(task => task.session?.driver ?? task.driver)]);
       const cancelled = await Promise.allSettled([...browse.map(task => this.cancelBrowse(task)), ...completion.map(task => this.cancelCompletion(task)), ...[...connection.resources].filter(resource => resource.driver?.isBusy && !browseDrivers.has(resource.driver)).map(resource => resource.driver!.cancel())]);

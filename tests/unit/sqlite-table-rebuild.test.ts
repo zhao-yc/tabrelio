@@ -147,6 +147,63 @@ it('同批重建与索引迁移最后核对索引及父键，末步失败撤销�
   noPrivateObjects(profile);
 });
 
+it('字段重建联合补建空表会复核只读来源及最终父键，失败后保持原结构和数据', async () => {
+  const target = fixture("CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT); INSERT INTO target VALUES(19,'2')");
+  const source = { ...fixture(`CREATE TABLE source_parent(id INTEGER PRIMARY KEY, code INTEGER UNIQUE);
+    CREATE TABLE source_child(id INTEGER PRIMARY KEY, code INTEGER REFERENCES source_parent(code));
+    INSERT INTO source_parent VALUES(77,2); INSERT INTO source_child VALUES(88,2)`), id: '补建来源' };
+  const profiles = new Map([target, source].map(profile => [profile.id, profile]));
+  const resolveProfile = (id: string) => profiles.get(id);
+  const tasks = new Map<string, TaskRecord>(), epoch = {};
+  const runtime = new SqliteRuntime({ resolveProfile, createTransport: transport, emit: () => {} });
+  const owner = { owner: { document: {}, contents: new EventEmitter() } } as ColumnsInvocation;
+  const main = new SqliteTableRebuildMain({
+    assert(value) { if (value !== owner) throw Error('其他文档'); }, same: (left, right) => left === right,
+    revision: () => 1, epoch: () => epoch, available: () => {}, closing: () => false, profile: resolveProfile,
+    request: (command, input) => runtime.request(command, input), task: id => tasks.get(id), replace: task => tasks.set(task.id, task),
+    save: () => {}, event: () => {},
+  });
+  const before = schema(target);
+  try {
+    const inspected = await main.request(owner, 'sqlite.tableRebuild.inspect', { connectionId: target.id, database: 'main',
+      table: 'target', taskId: randomUUID() }) as Awaited<ReturnType<typeof prepare>>['inspection'];
+    const preview = async (unique: boolean) => await main.request(owner, 'sqlite.tableRebuild.preview', {
+      catalogueId: inspected.catalogueId, taskId: randomUUID(), changes: [{ column: 'code', declaredType: 'INTEGER' }],
+      create: { sourceConnectionId: source.id, source: 'source_child', name: 'target_child', mode: 'structure',
+        parentTables: [{ source: 'source_parent', target: 'target' }] },
+      ...(unique ? { indexActions: [{ kind: 'create', design: { name: 'key_code', unique: true, keys: [{ kind: 'column', name: 'code', order: 'asc' }] } }] } : {}),
+    }) as Awaited<ReturnType<typeof prepare>>['plan'];
+    const commit = async (plan: Awaited<ReturnType<typeof preview>>) => await main.request(owner, 'sqlite.tableRebuild.apply', {
+      previewId: plan.previewId, confirmation: 'main', taskId: randomUUID(),
+    }) as Awaited<ReturnType<typeof apply>>['result'];
+    const stale = await preview(true);
+    expect(stale).toMatchObject({ confirmation: 'main', createdTables: ['target_child'], createdStatements: 1 });
+    expect(stale.sql.at(-1)).toContain('REFERENCES "target"(code)');
+    disk(source, db => db.exec('CREATE INDEX source_drift ON source_child(code)'));
+    expect(await commit(stale)).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 } });
+    expect(schema(target)).toEqual(before);
+    const missingKey = await preview(false), rejected = await commit(missingKey);
+    expect(rejected).toMatchObject({ outcome: 'rolled-back', fact: { createdTables: ['target_child'],
+      completedStatements: missingKey.sql.length, rollbackAcknowledged: true } });
+    expect(schema(target)).toEqual(before);
+    expect(typed(target, 'SELECT * FROM target')).toEqual([[19n, '2']]);
+    const ready = await preview(true), saved = await commit(ready);
+    expect(saved).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { createdTables: ['target_child'],
+      createdStatements: 2, completedStatements: ready.sql.length, sourceRows: '1', verifiedRows: '1' } });
+    const frames = processes.at(-1)!.sent;
+    expect(frames.filter(frame => frame.kind === 'execute' && ['BEGIN IMMEDIATE', 'COMMIT', 'ROLLBACK'].includes(frame.sql)))
+      .toMatchObject([{ sql: 'BEGIN IMMEDIATE' }, { sql: 'COMMIT' }]);
+    expect(typed(target, 'SELECT * FROM target')).toEqual([[19n, 2n]]);
+    expect(typed(target, 'SELECT * FROM target_child')).toEqual([]);
+    disk(target, db => {
+      db.exec('INSERT INTO target_child VALUES(1,2)');
+      expect(() => db.exec('INSERT INTO target_child VALUES(2,3)')).toThrow(/FOREIGN KEY/);
+    });
+    expect(typed(source, 'SELECT * FROM source_child')).toEqual([[88n, 2n]]);
+    noPrivateObjects(target);
+  } finally { await main.drain(); await runtime.close(); }
+});
+
 it('联合触发器同步需原风险确认，最后编译失败会恢复字段、索引及旧触发器', async () => {
   const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, qty TEXT);
     INSERT INTO target VALUES(19,'2');

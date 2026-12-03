@@ -10,7 +10,8 @@ import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import type { SqliteIndexesAction } from '../shared/sqliteIndexes';
 import { assertSqliteStructureTriggerOwners, sqliteSynchronizedTriggerDefinition, type SqliteTriggerSyncAction } from '../shared/sqliteObjects';
 import { assertSqliteCreateFile, assertSqliteCreateNamesAvailable } from './sqliteTableCreate';
-import { prepareSqliteCopyGroup, verifySqliteTableCopy } from './sqliteTableCopy';
+import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, verifySqliteStructureCreatedTables,
+  type SqliteStructureCopySnapshot as CopySnapshot } from './sqliteStructureCopy';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 import { assertSqliteColumnsAcknowledgements, buildSqliteColumnsGroupPlan, sqliteColumnsConfirmation, sqliteColumnsDefaultSql, sqliteColumnsInspectionSchema, sqliteColumnsLimits as limits, sqliteColumnsMessages as text, sqliteStructureCopyNames, type SqliteStructureCopy, type SqliteColumnsInspectInput, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewInput, type SqliteColumnsPreviewOutput, type SqliteColumnsApplyInput, type SqliteColumnsReleaseInput, type SqliteColumnsFact, type SqliteColumnsOutcome, type SqliteColumnsAction } from '../shared/sqliteColumns';
 
@@ -19,7 +20,6 @@ export interface SqliteColumnsPreviewRequest extends SqliteColumnsPreviewInput {
 export interface SqliteColumnsApplyRequest extends SqliteColumnsApplyInput { operationId: string; recordColumnsFact(fact: SqliteColumnsFact): void; assertCurrent(): void; }
 export interface SqliteColumnsControl extends SqliteTableBrowseControl { beginCommit(): void; }
 type Compiled = ReturnType<typeof buildSqliteColumnsGroupPlan>;
-type CopySnapshot = { draft: SqliteStructureCopy; profile: SqliteConnectionProfile; identity: SqliteFileIdentity; plan: Awaited<ReturnType<typeof prepareSqliteCopyGroup>> };
 
 interface ForeignCheck { unavailable: boolean; rows: string[]; }
 class ColumnForeignKeyFailure extends Error {}
@@ -239,40 +239,10 @@ export async function verifySqliteColumns(driver: SqliteDriverSession, changes: 
     for (const snapshot of snapshots) if (!sameFacts(snapshot.facts, await readFacts(driver, snapshot.target.table, control, file))) throw Error(stale);
     await verifyCombinedIndexes(driver, changes, control);
     await assertFile(snapshots[0], control);
-    if (!creation) return undefined;
-    if (!driver.copySourceIdentity || creation.draft.sourceConnectionId !== creation.profile.id) throw Error(stale);
-    const occupied = new Set(file.objects.filter(object => object.type === 'table' || object.type === 'view').map(object => fold(object.name)));
-    if (sqliteStructureCopyNames(creation.draft).some(name => occupied.has(fold(name)))) throw Error('SQLite待补建的目标表名已被占用，请重新读取目录');
-    const attachment = { profile: structuredClone(creation.profile), identity: driver.copySourceIdentity };
-    await assertSqliteCreateFile(attachment, control);
-    // 已有表的选定索引可能建立新的唯一键，父键按事务中的最终定义校验。
-    const plan = await prepareSqliteCopyGroup(driver, creation.draft, control, true);
-    return { ...attachment, draft: structuredClone(creation.draft), plan };
+    return creation && await prepareSqliteStructureCopy(driver, creation, file.objects, control);
   });
 }
 
-/** 新表必须准确落盘且保持为空。既有表的目录后验只忽略已核实的新对象与自动索引。 */
-async function verifyCreatedTables(driver: SqliteDriverSession, copy: CopySnapshot, objects: FileFacts['objects'], control: SqliteTableBrowseControl) {
-  const tables = copy.plan.tables.map(({ draft }) => draft);
-  const created = objects.filter(object => tables.some(table => table.name === object.table));
-  const remaining = new Map(created.map(object => [object.type + ':' + object.name, object]));
-  for (const expected of copy.plan.compiled.storedSql) {
-    const key = expected.type + ':' + expected.name, actual = remaining.get(key);
-    const definition = expected.type === 'trigger' && actual?.sql
-      ? sqliteSynchronizedTriggerDefinition(actual.sql, expected.name, expected.table) : actual?.sql;
-    if (actual?.table !== (expected.table ?? tables[0].name) || definition !== expected.sql) throw Error('SQLite补建定义与预览不一致');
-    remaining.delete(key);
-  }
-  if ([...remaining.values()].some(object => object.type !== 'index' || object.sql !== null || !object.name.startsWith('sqlite_autoindex_')))
-    throw Error('SQLite补建出现未预览的目录对象');
-  for (const table of tables) {
-    await verifySqliteTableCopy(driver, table, undefined, control);
-    const explained = await driver.execute('EXPLAIN INSERT INTO main.' + quoteSqliteIdentifier(table.name) + ' DEFAULT VALUES', { parameters: [], maxRows: 1 });
-    control.check();
-    if (explained.statements.length !== 1 || explained.transaction !== true) throw Error('SQLite补建表外键编译未确认');
-  }
-  return objects.filter(object => !created.includes(object));
-}
 /** 写操作尚未发送时也给准确结构化事实，不借错误回包猜测已执行DDL。 */
 export function sqliteColumnsNotSent(claim: SqliteColumnsClaim, input: SqliteColumnsApplyRequest): SqliteColumnsOutcome {
   const { tables, indexes, triggers } = claim.compiled;
@@ -302,12 +272,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     await assertFile(snapshot, control); record('not-sent');
     try { await driver.execute('BEGIN IMMEDIATE'); begun = true; } catch (reason) { if (reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults[0]?.transaction === true) begun = true; throw reason; }
     control.check(); await assertFile(snapshot, control);
-    if (copy) {
-      if (!equal(driver.copySourceIdentity, copy.identity)) throw Error(stale);
-      await assertSqliteCreateFile(copy, control);
-      const current = await prepareSqliteCopyGroup(driver, copy.draft, control, true);
-      if (current.sourceKey !== copy.plan.sourceKey || !equal(current.compiled, copy.plan.compiled)) throw Error(stale);
-    }
+    if (copy) await recheckSqliteStructureCopy(driver, copy, control);
     const before = await readFileFacts(driver, control);
     for (const { catalogue } of claim.changes) if (!sameFacts(catalogue.facts, await readFacts(driver, catalogue.target.table, control, before))) throw Error(stale);
     if (!equal(compile(claim.changes, claim.confirmDrop, copy), claim.compiled)) throw Error(stale);
@@ -337,7 +302,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     }
     const after = await readFileFacts(driver, control);
     const createdNames = new Set(created.createdTables);
-    let existingObjects = copy ? await verifyCreatedTables(driver, copy, after.objects, control) : after.objects;
+    let existingObjects = copy ? await verifySqliteStructureCreatedTables(driver, copy, after.objects, control) : after.objects;
     // 第一个 AUTOINCREMENT 表由 SQLite 原生创建标准序列表；已有序列表仍参与目录核对。
     if (copy && !before.objects.some(object => object.type === 'table' && object.name === 'sqlite_sequence'))
       existingObjects = existingObjects.filter(object => object.type !== 'table' || object.name !== 'sqlite_sequence' ||

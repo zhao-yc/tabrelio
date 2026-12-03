@@ -263,7 +263,8 @@ export class SqliteWorkerCore {
         if (action === constants.SQLITE_PRAGMA) {
           const restoring = this.restoringRebuildFlags && rebuild && source === null && (first === 'foreign_keys' && second === 'ON' || first === 'legacy_alter_table' && second === 'OFF');
           // 附加来源只由私有复制会话打开。只允许在原目标事务内把当前外键检查延后到提交。
-          const deferCopy = !!copySourceIdentity && !options.readOnly && source === null && first === 'defer_foreign_keys' && second === 'ON' && this.transaction();
+          const deferCopy = options.mode === 'table-copy' && !!copySourceIdentity && !options.readOnly && source === null &&
+            first === 'defer_foreign_keys' && second === 'ON' && this.transaction();
           return restoring || deferCopy || readableSqlitePragma(first, second) ? constants.SQLITE_OK : constants.SQLITE_DENY;
         }
         if (database === sqliteCopySourceSchema && action !== constants.SQLITE_READ) return constants.SQLITE_DENY;

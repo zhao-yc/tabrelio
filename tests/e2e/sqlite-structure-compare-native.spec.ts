@@ -39,12 +39,14 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       CREATE TABLE history_log(value INTEGER);
       CREATE TRIGGER history_track AFTER INSERT ON history BEGIN INSERT INTO history_log VALUES(NEW.lookup_id); END;
       CREATE TABLE rebuild_a_parent(id INTEGER PRIMARY KEY, qty INTEGER, loaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
-      CREATE INDEX rebuild_loaded ON rebuild_a_parent(loaded_at DESC);
+      CREATE UNIQUE INDEX rebuild_loaded ON rebuild_a_parent(loaded_at DESC);
       CREATE TABLE rebuild_audit(message TEXT);
       CREATE TRIGGER rebuild_trace AFTER UPDATE OF loaded_at ON rebuild_a_parent WHEN NEW.loaded_at IS NOT NULL
         BEGIN INSERT INTO rebuild_audit VALUES(NEW.loaded_at || ':' || NEW.qty); END;
       CREATE TABLE rebuild_b_detail(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES rebuild_a_parent(id), amount REAL DEFAULT 0.5);
       CREATE UNIQUE INDEX rebuild_amount ON rebuild_b_detail(amount);
+      CREATE TABLE rebuild_link(id INTEGER PRIMARY KEY, parent_time TEXT REFERENCES rebuild_a_parent(loaded_at));
+      CREATE TRIGGER rebuild_link_trace AFTER INSERT ON rebuild_link BEGIN SELECT NEW.parent_time; END;
       CREATE TABLE rebuild_c_aux(id INTEGER PRIMARY KEY);`);
     target.exec(`CREATE TABLE SKU(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX by_code ON SKU(code ASC);
       CREATE INDEX moved_lookup ON SKU(code);
@@ -520,8 +522,10 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await select('rebuild_a_parent').check();
     await select('rebuild_b_detail').check();
     await select('rebuild_c_aux').check();
-    const previewRebuiltCols = dialog.getByRole('button', { name: batch.previewStructure, exact: true });
-    const applyRebuiltCols = dialog.getByRole('button', { name: batch.applyStructure, exact: true });
+    await select('rebuild_link').check();
+    await includeMissingTriggers.check();
+    const previewRebuiltCols = dialog.getByRole('button', { name: batch.previewMixed, exact: true });
+    const applyRebuiltCols = dialog.getByRole('button', { name: batch.applyMixed, exact: true });
     async function previewBatchRebuild() {
       await compare.click();
       for (const [table, index] of [
@@ -542,21 +546,25 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       const before = inspect();
       await previewRebuiltCols.click();
       await expect(dialog.getByText(batch.combinedCounts(2, 1), { exact: true })).toBeVisible();
+      await expect(dialog.getByText(batch.mixedCreateNames(['rebuild_link']), { exact: true })).toBeVisible();
       await expect(dialog.locator('ol > li')).toHaveText(['rebuild_a_parent', 'rebuild_b_detail', 'rebuild_c_aux']);
       await expect(dialog.locator('.pg-create-sql')).toContainText('CURRENT_TIMESTAMP');
       const sql = await dialog.locator('.pg-create-sql').innerText();
       expect(sql).toMatch(/^DROP TRIGGER main\."rebuild_trace";\s+DROP INDEX main\."rebuild_loaded"/);
       expect(sql.indexOf('CREATE UNIQUE INDEX main."rebuild_amount"')).toBeLessThan(sql.indexOf('AFTER UPDATE OF loaded_at ON "rebuild_a_parent"'));
+      expect(sql.indexOf('CREATE UNIQUE INDEX main."rebuild_loaded"')).toBeLessThan(sql.indexOf('CREATE TABLE main."rebuild_link"'));
+      expect(sql).toContain('REFERENCES "rebuild_a_parent"(loaded_at)');
+      expect(sql).toContain('CREATE TRIGGER "rebuild_link_trace"');
       expect(sql).toContain("INSERT INTO rebuild_audit VALUES(NEW.loaded_at || ':' || NEW.qty)");
       expect(inspect()).toEqual(before);
       await expect(applyRebuiltCols).toBeDisabled();
-      await dialog.getByLabel(batch.structureConfirmation, { exact: true }).fill('main');
+      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
       await expect(applyRebuiltCols).toBeDisabled();
       for (const item of ['definition-effects', 'native-validation', 'dependent-objects'] as const)
         await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[item], exact: true }).check();
-      await dialog.getByLabel(batch.structureConfirmation, { exact: true }).fill('main.rebuild_a_parent');
+      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main.rebuild_a_parent');
       await expect(applyRebuiltCols).toBeDisabled();
-      await dialog.getByLabel(batch.structureConfirmation, { exact: true }).fill('main');
+      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
       await applyRebuiltCols.click();
     }
     const beforeRebuild = inspect();
@@ -567,6 +575,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     try { installAudit.exec('CREATE TABLE rebuild_audit(message TEXT)'); } finally { installAudit.close(); }
     await previewBatchRebuild();
     await expect(dialog.getByText('SQLite重建事务已确认提交。', { exact: true })).toBeVisible();
+    await expect(pair('rebuild_link')).toHaveText('rebuild_link');
     const afterRebuild = new DatabaseSync(targetPath, { readOnly: true });
     try {
       expect(afterRebuild.prepare('SELECT id,qty,loaded_at FROM rebuild_a_parent').all()).toEqual([
@@ -579,6 +588,11 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
         .toEqual([{ name: 'rebuild_amount', tbl_name: 'rebuild_b_detail' }, { name: 'rebuild_loaded', tbl_name: 'rebuild_a_parent' }]);
       expect(afterRebuild.prepare("SELECT name FROM pragma_index_xinfo('rebuild_loaded') WHERE \"key\"=1").all()).toEqual([{ name: 'loaded_at' }]);
       expect(afterRebuild.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(afterRebuild.prepare('SELECT id FROM rebuild_link').all()).toEqual([]);
+      expect(afterRebuild.prepare("SELECT tbl_name FROM sqlite_schema WHERE name='rebuild_link_trace' AND type='trigger'").get())
+        .toEqual({ tbl_name: 'rebuild_link' });
+      expect(afterRebuild.prepare(`SELECT "table" AS parent, "to" AS parent_column FROM pragma_foreign_key_list('rebuild_link')`).all())
+        .toEqual([{ parent: 'rebuild_a_parent', parent_column: 'loaded_at' }]);
       expect(afterRebuild.prepare('SELECT message FROM rebuild_audit').all()).toEqual([]);
     } finally { afterRebuild.close(); }
     const fireRebuildTrigger = new DatabaseSync(targetPath);

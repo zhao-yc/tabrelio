@@ -9,6 +9,8 @@ import { sqliteTableForeignKeyEditsSchema, type SqliteTableForeignKeyEdit } from
 import { sqliteTablePrimaryKeyEditSchema, type SqliteTablePrimaryKeyEdit } from './sqliteTablePrimaryKey';
 import { sqliteTableUniqueEditsSchema, type SqliteTableUniqueEdit } from './sqliteTableUnique';
 import { sqliteTableCheckEditsSchema, type SqliteTableCheckEdit } from './sqliteTableChecks';
+import { sqliteColumnsConfirmation } from './sqliteColumns';
+import { sqliteTableCopyBatchLimit } from './sqliteTableCreate';
 
 export interface SqliteTableRebuildNames { candidate: string; ordinal: string; verificationCandidate: string; verificationOrdinal: string; }
 export type SqliteTableRebuildPlanSource = Pick<SqliteTableRebuildInspectOutput, 'target' | 'tableSql' | 'columns' | 'relatedObjects' | 'rowIdentity' | 'sequence' | 'withoutRowid' | 'strict'>;
@@ -20,13 +22,15 @@ const retainedObjectsWarning = '原索引、触发器、外键及视图定义保
 /** 联合重建先移除选中的旧触发器和索引，再重建字段，最后按依赖顺序安装。 */
 export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   source: SqliteTableRebuildPlanSource; names: SqliteTableRebuildNames; edits: SqliteTableRebuildEdits;
-}[]) {
+}[], createdTables?: readonly string[]) {
   const [first, ...rest] = selections;
   const tableNames = selections.map(({ source }) => source.target.table);
   const tables = rest.length ? tableNames : undefined;
   const names = selections.flatMap(selection => Object.values(copySqliteTableRebuildNames(selection.names)));
+  const allTables = [...tableNames, ...(createdTables ?? [])];
   if (!first || selections.some(({ source }) => source.target.connectionId !== first.source.target.connectionId) ||
-    new Set(tableNames.map(fold)).size !== selections.length || new Set(names).size !== names.length)
+    allTables.length > sqliteTableCopyBatchLimit || new Set(allTables.map(fold)).size !== allTables.length || new Set(names).size !== names.length ||
+    createdTables?.some(name => names.includes(fold(name))))
     throw Error('SQLite重建批次须使用同一连接和不同目标表');
   const indexed = selections.flatMap(({ source, edits }) => {
     if (!edits.indexActions) return [];
@@ -47,7 +51,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const compile = ({ source, names, edits }: (typeof selections)[number]) => {
     const { changes, additions, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits } = edits;
     const advanced = columnOrder || foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
-    if (advanced && (tables || indexes || triggerPlan)) throw Error('SQLite字段重建联合批次包含其它表约束编辑');
+    if (advanced && (tables || indexes || triggerPlan || createdTables)) throw Error('SQLite字段重建联合批次包含其它表约束编辑');
     if (!changes.length && !additions && !advanced && (edits.indexActions || edits.triggerActions)) return undefined;
     const target = indexes || triggerPlan ? { ...source, relatedObjects: source.relatedObjects.filter(object =>
       !(object.type === 'index' && removed.has(fold(object.name)) || object.type === 'trigger' && removedTriggers.has(fold(object.name)))) } : source;
@@ -68,7 +72,8 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const { changedChecks, changedUniques, changedPrimaryKey, changedOrder, changedForeignKeys } = primary;
   const changedNotNull = sum(plan => plan.changedNotNull ?? 0), addedColumns = sum(plan => plan.additions?.length ?? 0);
   const warnings = [...new Set(plans.flatMap(plan => plan.warnings))];
-  const summary = { sql, ...(tables ? { tables } : {}), confirmation: tables ? 'main' : 'main.' + first.source.target.table,
+  const summary = { sql, ...(tables ? { tables } : {}),
+    confirmation: sqliteColumnsConfirmation(first.source.target, tables, undefined, createdTables),
     changedTypes: sum(plan => plan.changedTypes), changedDefaults: sum(plan => plan.changedDefaults),
     ...(addedColumns ? { addedColumns } : {}), ...(changedNotNull ? { changedNotNull } : {}),
     ...(changedChecks ? { changedChecks } : {}), ...(changedUniques ? { changedUniques } : {}),
@@ -76,7 +81,8 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
     ...(changedForeignKeys ? { changedForeignKeys } : {}),
     ...(indexes ? { indexes: { added: indexes.added, removed: indexes.removed } } : {}),
     ...(triggerPlan ? { triggers: triggerPlan.triggers, requiredAcknowledgements: triggerPlan.requiredAcknowledgements } : {}),
-    warnings: [...(triggerPlan ? ['先移除所选旧触发器，字段及索引就位后安装所选触发器，并编译事件和正文。'] : []),
+    warnings: [...(createdTables ? ['先完成已有表重建及所选索引，再补建空表。提交前复核两端父键和最终触发器。'] : []),
+      ...(triggerPlan ? ['先移除所选旧触发器，字段及索引就位后安装所选触发器，并编译事件和正文。'] : []),
       ...(indexes ? ['同一事务先移除所选旧索引，再重建字段和创建所选索引，提交前复核最终外键。'] :
         tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []),
       ...warnings.filter(warning => !(indexes || triggerPlan) || warning !== retainedObjectsWarning)],

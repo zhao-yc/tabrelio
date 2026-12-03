@@ -101,9 +101,10 @@ export class SqliteDriverSession {
     return this.openOwned(create, copySqliteOpenOptions(options));
   }
   /** 独立writer固定保护模式；调用方不能通过普通options选择或覆盖私有开关。 */
-  static async openRebuild(create: () => SqliteProcessTransport, options: SqliteOpenOptions): Promise<SqliteDriverSession> {
+  static async openRebuild(create: () => SqliteProcessTransport, options: SqliteOpenOptions, sourcePath?: string): Promise<SqliteDriverSession> {
     const normal = copySqliteOpenOptions(options); if (normal.readOnly) throw Error('SQLite重建writer不能以只读模式打开');
-    return this.openOwned(create, { ...normal, mode: 'table-rebuild' });
+    return this.openOwned(create, copySqliteWorkerOpenOptions({ ...normal, mode: 'table-rebuild',
+      ...(sourcePath === undefined ? {} : { sourcePath }) }));
   }
   /** 只有复制任务能在启动时给原生连接附加一个只读文件。 */
   static async openTableCopy(create: () => SqliteProcessTransport, options: SqliteOpenOptions, sourcePath: string): Promise<SqliteDriverSession> {
@@ -273,7 +274,7 @@ export class SqliteDriverSession {
         if (message.id !== this.openId || this.opened || message.readOnly !== this.options.readOnly || typeof message.version !== 'string' || message.mode !== this.options.mode || this.isRebuildWriter && message.transaction !== false) throw Error('SQLite打开回执不匹配');
         if (message.identity && (typeof message.identity.path !== 'string' || !message.identity.path || !/^[0-9]+$/.test(message.identity.device) || !/^[0-9]+$/.test(message.identity.inode))) throw Error('SQLite打开文件身份无效');
         const source = message.copySourceIdentity;
-        if (this.options.mode === 'table-copy' ? !message.identity || message.transaction !== false || !source || typeof source.path !== 'string' || !source.path || !/^[0-9]+$/.test(source.device) || !/^[0-9]+$/.test(source.inode) || source.device === message.identity.device && source.inode === message.identity.inode : source !== undefined) throw Error('SQLite复制源文件身份无效');
+        if (this.options.sourcePath !== undefined ? !message.identity || message.transaction !== false || !source || typeof source.path !== 'string' || !source.path || !/^[0-9]+$/.test(source.device) || !/^[0-9]+$/.test(source.inode) || source.device === message.identity.device && source.inode === message.identity.inode : source !== undefined) throw Error('SQLite复制源文件身份无效');
         this.copySourceIdentityValue = source ? { ...source } : undefined;
         this.identityValue = message.identity ? { ...message.identity } : undefined;
         this.opened = true; this.versionValue = message.version; this.transactionValue = message.transaction; this.openResult.resolve(); return;

@@ -67,7 +67,6 @@ export const sqliteStructureBatchZh = {
   nullableColumn: '修改可空性', columnDetail: '在单表详情核对',
   previewColumns: '预览所选表字段同步', applyColumns: '确认所选表字段同步', columnConfirmation: '输入字段同步确认名称',
   columnChanged: '所选字段或表配对已变化，请重新比较。', columnTarget: '在同一个目标事务中执行这些字段变更。',
-  rebuildFirst: '请先提交已有表的联合结构变更，再补建缺表。',
   previewCombined: '预览字段与索引同步', applyCombined: '确认字段与索引同步', combinedConfirmation: '输入字段与索引同步确认名称',
   combinedTarget: '同一事务先删除所选旧索引，再修改字段，最后创建或重建所选索引。',
   combinedChanged: '所选字段、索引、触发器或表配对已变化，请重新比较。',

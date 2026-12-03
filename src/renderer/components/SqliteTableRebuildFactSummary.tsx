@@ -8,6 +8,7 @@ export function SqliteTableRebuildFactSummary({ fact }: { fact?: unknown }) {
   return <details aria-label={text.title}><summary>{text.phases[value.phase]}</summary>
     <dl><dt>{text.operation}</dt><dd>{value.operationId}</dd><dt>{text.target}</dt>
       <dd>{value.target.connectionId} / {value.target.database} / {(value.tables ?? [value.target.table]).join('、')}</dd>
+      {value.createdTables && <><dt>{text.createdTables}</dt><dd>{value.createdTables.join('、')}</dd></>}
       <dt>{text.requested}</dt><dd>{value.requestedStatements}</dd><dt>{text.completed}</dt><dd>{value.completedStatements}</dd>
       <dt>{text.sourceRows}</dt><dd>{value.sourceRows}</dd><dt>{text.copiedRows}</dt><dd>{value.copiedRows}</dd>
       <dt>{text.verifiedRows}</dt><dd>{value.verifiedRows}</dd>
