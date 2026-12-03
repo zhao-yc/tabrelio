@@ -317,7 +317,7 @@ test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 
   }
 });
 
-test('已有父表的内部主键与来源不同时，SQLite 传输按业务键转换子表外键', async ({}, info) => {
+test('SQLite 传输按业务键转换已有父键，并沿订单、明细和序列号传递新键', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '外键转换来源.sqlite');
@@ -326,21 +326,24 @@ test('已有父表的内部主键与来源不同时，SQLite 传输按业务键�
   try {
     source.exec(`CREATE TABLE source_parent(id INTEGER PRIMARY KEY, order_no TEXT);
       INSERT INTO source_parent VALUES(7,'ord-9');
-      CREATE TABLE source_child(id INTEGER PRIMARY KEY, ref INTEGER REFERENCES SOURCE_PARENT(id), note TEXT);
-      INSERT INTO source_child VALUES(15,7,'子记录')`);
+      CREATE TABLE source_child(id INTEGER PRIMARY KEY, ref INTEGER REFERENCES SOURCE_PARENT(id), line TEXT, note TEXT);
+      INSERT INTO source_child VALUES(15,7,'a','子记录');
+      CREATE TABLE source_serial(id INTEGER PRIMARY KEY, child_ref INTEGER REFERENCES source_child(id))`);
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
     target.exec(`CREATE TABLE target_parent(id INTEGER PRIMARY KEY, code TEXT NOT NULL);
       CREATE UNIQUE INDEX parent_business ON target_parent(code COLLATE NOCASE);
       INSERT INTO target_parent VALUES(7,'其它业务'),(900,'ORD-9');
-      CREATE TABLE target_child(id INTEGER PRIMARY KEY,parent_id INTEGER REFERENCES target_parent(id),note TEXT)`);
+      CREATE TABLE target_child(id INTEGER PRIMARY KEY,parent_id INTEGER REFERENCES target_parent(id),line TEXT,note TEXT);
+      CREATE UNIQUE INDEX child_business ON target_child(parent_id,line COLLATE NOCASE);
+      CREATE TABLE target_serial(id INTEGER PRIMARY KEY,item_id INTEGER REFERENCES target_child(id))`);
   } finally { target.close(); }
   const sourceBytes = readFileSync(sourcePath);
   function inspect() {
     const db = new DatabaseSync(targetPath, { readOnly: true });
-    try { return { children: db.prepare('SELECT * FROM target_child').all(), parents: db.prepare('SELECT * FROM target_parent ORDER BY id').all(),
-      violations: db.prepare('PRAGMA foreign_key_check').all() }; }
+    try { return { children: db.prepare('SELECT * FROM target_child ORDER BY id').all(), parents: db.prepare('SELECT * FROM target_parent ORDER BY id').all(),
+      serials: db.prepare('SELECT * FROM target_serial ORDER BY id').all(), violations: db.prepare('PRAGMA foreign_key_check').all() }; }
     finally { db.close(); }
   }
   const before = inspect();
@@ -374,31 +377,44 @@ test('已有父表的内部主键与来源不同时，SQLite 传输按业务键�
     await dialog.getByLabel(text.confirmTable, { exact: true }).fill('main.target_child');
     await dialog.getByRole('button', { name: text.apply, exact: true }).click();
     await expect(dialog.getByText('已向 1 张 SQLite 表追加 1 行', { exact: true })).toBeVisible();
-    expect(inspect()).toEqual({ ...before, children: [{ id: 15, parent_id: 900, note: '子记录' }] });
+    expect(inspect()).toEqual({ ...before, children: [{ id: 15, parent_id: 900, line: 'a', note: '子记录' }] });
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     const changedSource = new DatabaseSync(sourcePath);
-    try { changedSource.exec("INSERT INTO source_parent VALUES(8,'ord-10'); INSERT INTO source_child VALUES(16,8,'本批新增父记录')"); }
+    try { changedSource.exec(`UPDATE source_child SET line='A' WHERE id=15;
+      INSERT INTO source_parent VALUES(8,'ord-10'); INSERT INTO source_child VALUES(66,8,'a','本批新增父记录');
+      INSERT INTO source_serial VALUES(51,15),(52,66)`); }
     finally { changedSource.close(); }
     const sourceWithNewParent = readFileSync(sourcePath);
     await dialog.getByLabel(text.scope, { exact: true }).selectOption('merge');
+    await dialog.getByLabel(text.matchKey('source_child'), { exact: true }).selectOption('key:child_business');
     await dialog.getByLabel(text.tables, { exact: true }).selectOption('source_parent');
     await dialog.getByRole('button', { name: text.add, exact: true }).click();
     await dialog.getByLabel(text.name('source_parent'), { exact: true }).selectOption('target_parent');
     await dialog.getByText(text.mapping('source_parent'), { exact: true }).click();
     await dialog.getByLabel(text.matchKey('source_parent'), { exact: true }).selectOption('key:parent_business');
     await dialog.getByLabel(text.mapColumn('source_parent', 'code'), { exact: true }).selectOption('order_no');
+    await dialog.getByLabel(text.tables, { exact: true }).selectOption('source_serial');
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByLabel(text.name('source_serial'), { exact: true }).selectOption('target_serial');
+    await dialog.getByText(text.mapping('source_serial'), { exact: true }).click();
+    await dialog.getByLabel(text.foreignKey('target_child', ['item_id']), { exact: true })
+      .selectOption({ label: text.foreignKey('source_child', ['child_ref']) });
+    await dialog.getByLabel(text.parentMatchKey('target_child'), { exact: true }).selectOption('key:child_business');
+    await dialog.getByLabel(text.parentKeyField('source_child', 'parent_id'), { exact: true }).selectOption('ref');
     const beforeBatch = inspect();
     await dialog.getByRole('button', { name: text.preview, exact: true }).click();
     await expect(dialog.getByText('target_child · 按同批写入后的父记录转换 1 项外键', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('target_serial · 按同批写入后的父记录转换 1 项外键', { exact: true })).toBeVisible();
     const sql = await dialog.locator('pre').innerText();
-    expect(sql.indexOf('INSERT OR ABORT INTO main."target_parent"')).toBeLessThan(sql.indexOf('INSERT OR ABORT INTO main."target_child"'));
+    expect([...sql.matchAll(/INSERT OR ABORT INTO main\."(target_\w+)"/g)].map(match => match[1]))
+      .toEqual(['target_parent', 'target_child', 'target_serial']);
     expect(inspect()).toEqual(beforeBatch);
     await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
     await dialog.getByRole('button', { name: text.apply, exact: true }).click();
-    await expect(dialog.getByText('已合并 2 张 SQLite 表，更新 1 行，插入 2 行', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('已合并 3 张 SQLite 表，更新 1 行，插入 4 行', { exact: true })).toBeVisible();
     expect(inspect()).toEqual({
-      children: [{ id: 15, parent_id: 900, note: '子记录' }, { id: 16, parent_id: 901, note: '本批新增父记录' }],
-      parents: [...before.parents, { id: 901, code: 'ord-10' }], violations: [],
+      children: [{ id: 15, parent_id: 900, line: 'a', note: '子记录' }, { id: 16, parent_id: 901, line: 'a', note: '本批新增父记录' }],
+      parents: [...before.parents, { id: 901, code: 'ord-10' }], serials: [{ id: 51, item_id: 15 }, { id: 52, item_id: 16 }], violations: [],
     });
     expect(readFileSync(sourcePath)).toEqual(sourceWithNewParent);
     expect(pageErrors).toEqual([]);

@@ -165,7 +165,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
     const rows = Number(count);
     const links = await prepareSqliteTransferForeignKeys(driver, pair.source, pair.name, pair.foreignKeyRemaps ?? [],
-      parentWrites, input.mode !== 'update-existing', from + ' AS s', where, parameters, control);
+      parentWrites, input.mode !== 'update-existing', from + ' AS s', where, parameters, control, position);
     const tableChecks: TransferChecks | undefined = links.deferred.length ? { foreignKeys: links.deferred } : undefined;
     if (tableChecks && input.mode !== 'replace') checks[sql.length] = tableChecks;
     // 业务键配对让目标主键按本库规则生成。转换过的外键字段优先使用目标父键。
@@ -179,12 +179,12 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const left = sourceNames.get(fold(source)), right = targetNames.get(fold(name));
       if (!left || !right) throw Error(`字段映射不可用：${source} → ${name}。请核对来源字段和可写目标字段`);
       const converted = links.columns.get(fold(right));
-      return converted ? { right, expression: converted } : { right, expression: `s.${quote(left)}`, sourceField: left };
+      return converted ? { right, expression: converted.expression } : { right, expression: `s.${quote(left)}`, sourceField: left };
     });
     const included = new Set(mapped.map(column => fold(column.right)));
-    for (const [name, expression] of links.columns) if (!included.has(name)) mapped.push({ right: targetNames.get(name)!, expression });
+    for (const [name, { expression }] of links.columns) if (!included.has(name)) mapped.push({ right: targetNames.get(name)!, expression });
     if (!mapped.length || mapped.length > limits.columns) throw Error(`每张 SQLite 表须映射 1 至 ${limits.columns} 个字段`);
-    parentWrites.set(fold(pair.name), { source: pair.source, sourceFilter: pair.sourceFilter,
+    parentWrites.set(fold(pair.name), { source: pair.source, sourceFilter: pair.sourceFilter, from: links.from, converted: links.columns,
       fields: new Map(mapped.flatMap(column => column.sourceField ? [[fold(column.right), column.sourceField]] : [])) });
     const left = mapped.map(column => column.expression), right = mapped.map(column => quote(column.right));
     if (links.columns.size) fingerprints.push([links.fingerprints,

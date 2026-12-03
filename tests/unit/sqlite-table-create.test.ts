@@ -437,6 +437,61 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
   });
 
+  it.each(['merge', 'skip-existing'] as const)('按转换后的复合业务键匹配子表，并继续转换下一级外键（%s）', async mode => {
+    const target = fixture(), source = fixture(); source.id = '三级外键转换来源';
+    disk(source, db => db.exec(`CREATE TABLE orders(id INTEGER PRIMARY KEY, site TEXT, code TEXT, UNIQUE(id,site));
+      INSERT INTO orders VALUES(7,'west','known'),(8,'south','new');
+      CREATE TABLE items(ref INTEGER, zone TEXT, line TEXT COLLATE NOCASE, note TEXT, PRIMARY KEY(ref,zone,line),
+        FOREIGN KEY(ref,zone) REFERENCES orders(id,site)) WITHOUT ROWID;
+      INSERT INTO items VALUES(7,'west','a','已知行'),(8,'south','a','新增行');
+      CREATE TABLE serials(id INTEGER PRIMARY KEY, ref INTEGER, zone TEXT, line TEXT, FOREIGN KEY(ref,zone,line) REFERENCES items);
+      INSERT INTO serials VALUES(1,7,'west','A'),(2,8,'south','a')`));
+    disk(target, db => db.exec(`CREATE TABLE order_dst(id INTEGER PRIMARY KEY, region TEXT, code TEXT COLLATE NOCASE UNIQUE, UNIQUE(id,region));
+      INSERT INTO order_dst VALUES(7,'west','其他订单'),(900,'west','KNOWN');
+      CREATE TABLE item_dst(id INTEGER PRIMARY KEY, order_id INTEGER, region TEXT COLLATE NOCASE,
+        slot TEXT COLLATE NOCASE, note TEXT, UNIQUE(order_id,region,slot), FOREIGN KEY(order_id,region) REFERENCES order_dst(id,region));
+      INSERT INTO item_dst VALUES(100,7,'west','A','其他明细'),(400,900,'west','A','原值');
+      CREATE TABLE serial_dst(id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES item_dst(id));
+      INSERT INTO serial_dst VALUES(1,400)`));
+    const orderKey = { name: 'sqlite_autoindex_order_dst_1', columns: ['code'] };
+    const itemKey = { name: 'sqlite_autoindex_item_dst_1', columns: ['order_id', 'region', 'slot'] };
+    const tables: SqliteTableExistingTransferDraft['tables'] = [{
+      source: 'serials', name: 'serial_dst', foreignKeyRemaps: [{
+        source: { table: 'items', pairs: [{ local: 'ref', remote: null }, { local: 'zone', remote: null }, { local: 'line', remote: null }] },
+        target: { table: 'item_dst', pairs: [{ local: 'item_id', remote: 'id' }] },
+        targetKey: itemKey, sourceFields: ['ref', 'zone', 'line'],
+      }],
+    }, {
+      source: 'items', name: 'item_dst', columns: [{ source: 'line', name: 'slot' }, { source: 'note', name: 'note' }],
+      matchKey: itemKey, foreignKeyRemaps: [{
+        source: { table: 'orders', pairs: [{ local: 'ref', remote: 'id' }, { local: 'zone', remote: 'site' }] },
+        target: { table: 'order_dst', pairs: [{ local: 'order_id', remote: 'id' }, { local: 'region', remote: 'region' }] },
+        targetKey: orderKey, sourceFields: ['code'],
+      }],
+    }, { source: 'orders', name: 'order_dst', matchKey: orderKey, columns: [{ source: 'site', name: 'region' }, { source: 'code', name: 'code' }] }];
+    const { app } = runtime(target, transport, [source]);
+    const inspect = () => disk(target, db => ({
+      orders: db.prepare('SELECT * FROM order_dst ORDER BY id').all(),
+      items: db.prepare('SELECT * FROM item_dst ORDER BY id').all(),
+      serials: db.prepare('SELECT * FROM serial_dst ORDER BY id').all(),
+      violations: db.prepare('PRAGMA foreign_key_check').all(),
+    }));
+    const before = inspect(), sourceBytes = readFileSync(source.sqlite.filePath!);
+    const plan = await appendPreview(app, target, source, tables, mode);
+    expect(plan.warnings).toContain(mode === 'merge'
+      ? 'items → item_dst · 匹配 1 行，更新 1 行，插入 1 行'
+      : 'items → item_dst · 匹配 1 行，插入 1 行，跳过 1 行');
+    expect(inspect()).toEqual(before);
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+    expect(inspect()).toEqual({
+      orders: [...before.orders, { id: 901, region: 'south', code: 'new' }],
+      items: [before.items[0], { ...before.items[1], note: mode === 'merge' ? '已知行' : '原值' },
+        { id: 401, order_id: 901, region: 'south', slot: 'a', note: '新增行' }],
+      serials: [...before.serials, { id: 2, item_id: 401 }], violations: [],
+    });
+    expect(readFileSync(source.sqlite.filePath!)).toEqual(sourceBytes);
+  });
+
   it('父记录失配、两条来源身份折叠及预览后目标实际键变化均阻止写入', async () => {
     const target = fixture(), source = fixture(); source.id = '外键转换校验来源';
     disk(source, db => db.exec(`CREATE TABLE original(id INTEGER PRIMARY KEY, code TEXT);

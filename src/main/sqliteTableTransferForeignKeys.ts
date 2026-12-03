@@ -29,7 +29,11 @@ export interface SqliteTransferParentWrite {
   source: string;
   sourceFilter?: SqliteTransferSourceFilter;
   fields: ReadonlyMap<string, string>;
+  from: string;
+  converted: ReadonlyMap<string, ConvertedField>;
 }
+
+interface ConvertedField { expression: string; sourceFields: readonly string[]; }
 
 export interface SqliteTransferForeignKeyCheck {
   sql: string;
@@ -45,8 +49,8 @@ export async function assertSqliteTransferForeignKeyCheck(driver: SqliteDriverSe
 /** 预览核对已存在的父键；同批缺失键由已选父记录提供，父表写入后再核对实际键值。 */
 export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSession, source: string, target: string,
   remaps: readonly SqliteTransferForeignKeyRemap[], parentWrites: ReadonlyMap<string, SqliteTransferParentWrite>, mayInsert: boolean, from: string, where: (extra?: string) => string,
-  parameters: SqliteValue[], control: SqliteTableBrowseControl) {
-  const columns = new Map<string, string>(), fingerprints: string[] = [], sourceKeys: string[] = [];
+  parameters: SqliteValue[], control: SqliteTableBrowseControl, position: number) {
+  const columns = new Map<string, ConvertedField>(), fingerprints: string[] = [], sourceKeys: string[] = [];
   const deferred: SqliteTransferForeignKeyCheck[] = [];
   if (!remaps.length) return { from, columns, fingerprints, sourceKeys, deferred };
   const left = await readSqliteRelationshipTable(driver, source, control, undefined, sqliteCopySourceSchema);
@@ -64,17 +68,33 @@ export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSessi
     const [choice] = await readSqliteTransferUniqueKeys(driver, writeParent.name, writeParent.columns, control, targetKey.name);
     if (!choice || !sameSqliteTableTransferMatchKey(choice.key, targetKey) || !sourceFields.every(name => readParent.columns.some(column => column.name === name)))
       throw new SqliteTransferForeignKeyError('SQLite 父表业务键已变化或配对字段不存在');
-    if (parentWrite && (fold(parentWrite.source) !== fold(readParent.name) ||
-      targetKey.columns.some((name, position) => parentWrite.fields.get(fold(name)) !== sourceFields[position])))
-      throw new SqliteTransferForeignKeyError(`SQLite 同批父表的来源及业务字段映射须和外键配对一致 ${readParent.name} → ${writeParent.name}`);
+    const mappingError = () => new SqliteTransferForeignKeyError(`SQLite 同批父表的来源及业务字段映射须和外键配对一致 ${readParent.name} → ${writeParent.name}`);
+    if (parentWrite && fold(parentWrite.source) !== fold(readParent.name)) throw mappingError();
 
-    const l = 'fk_source_' + index, r = 'fk_target_' + index;
+    // 嵌套查找父表时仍要访问外层的实际来源行，别名按批内表和外键位置区分。
+    const l = `fk_source_${position}_${index}`, r = `fk_target_${position}_${index}`;
     const incoming = original.pairs.map(pair => qualified('s', pair.local));
     const originalKeys = readParent.referenced.map(column => qualified(l, column.name));
     const resultKeys = writeParent.referenced.map(column => qualified(r, column.name));
     const leftMatch = readParent.referenced.map(({ collation }, position) => match(originalKeys[position], collation, incoming[position]));
-    const rightMatch = choice.parts.map(({ column, collation }, position) =>
-      match(qualified(r, column), collation, qualified(l, sourceFields[position])));
+    const parentRow = readParent.referenced.map(({ name, collation }, part) => match(qualified('s', name), collation, originalKeys[part]));
+    const rightMatch: string[] = [], convertedTarget: string[] = [], convertedSource: string[] = [];
+    for (const [part, { column, collation }] of choice.parts.entries()) {
+      const sourceField = sourceFields[part], targetField = qualified(r, column);
+      if (!parentWrite || parentWrite.fields.get(fold(column)) === sourceField) {
+        rightMatch.push(match(targetField, collation, qualified(l, sourceField)));
+        continue;
+      }
+      const converted = parentWrite.converted.get(fold(column));
+      if (!converted?.sourceFields.includes(sourceField)) throw mappingError();
+      convertedTarget.push(`${targetField} COLLATE ${quote(collation)}`);
+      convertedSource.push('+' + converted.expression);
+    }
+    if (parentWrite && convertedSource.length) {
+      // 通过来源父键定位同一行，复用上一级的转换表达式。一次取出复合键的全部转换列。
+      const key = convertedTarget.length === 1 ? convertedTarget[0] : `(${convertedTarget.join(', ')})`;
+      rightMatch.push(`${key} = (SELECT ${convertedSource.join(', ')} FROM ${parentWrite.from} WHERE ${parentRow.join(' AND ')})`);
+    }
     joins.push(`LEFT JOIN ${sqliteCopySourceSchema}.${quote(readParent.name)} AS ${l} ON ${leftMatch.join(' AND ')}`,
       `LEFT JOIN main.${quote(writeParent.name)} AS ${r} ON ${rightMatch.join(' AND ')}`);
 
@@ -99,11 +119,9 @@ export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSessi
       const filter = parentWrite.sourceFilter && buildSqliteTransferPredicate(parentWrite.sourceFilter, readParent.columns);
       const bindings = [...parameters, ...(filter?.parameters ?? [])];
       if (bindings.length > sqliteDriverLimits.columns) throw new SqliteTransferForeignKeyError('SQLite 同批父子表的筛选参数合计超限');
-      const selected = readParent.referenced.map(({ name, collation }, position) =>
-        match(qualified('s', name), collation, originalKeys[position]));
       // 外层来源筛选出现在子查询之前，因此先绑定子表参数，再绑定父表参数。
       const parentSelected = `EXISTS (SELECT 1 FROM ${sqliteCopySourceSchema}.${quote(readParent.name)} AS s
-        WHERE ${[...selected, ...(filter ? [filter.sql] : [])].join(' AND ')})`;
+        WHERE ${[...parentRow, ...(filter ? [filter.sql] : [])].join(' AND ')})`;
       await assertSqliteTransferForeignKeyCheck(driver, {
         sql: `SELECT 1 FROM ${scopedFrom}${where(`${boundSource} AND (${missing}) AND NOT ${parentSelected}`)} LIMIT 1`,
         parameters: bindings, message: `SQLite 本批未选中所需父记录 ${pairName}`,
@@ -112,10 +130,11 @@ export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSessi
     await assertSqliteTransferForeignKeyCheck(driver, ambiguous, control);
     if (parentWrite) deferred.push({ ...targetMissing, message: `SQLite 本批写入后仍缺少对应父记录 ${pairName}` }, ambiguous);
 
+    const localSourceFields = original.pairs.map(pair => pair.local);
     for (const [position, { local }] of destination.pairs.entries()) {
       const field = right.columns.find(column => fold(column.name) === fold(local));
       if (!field || field.hidden || columns.has(fold(local))) throw new SqliteTransferForeignKeyError('SQLite 转换的目标外键字段重叠或不可写');
-      columns.set(fold(local), resultKeys[position]);
+      columns.set(fold(local), { expression: resultKeys[position], sourceFields: localSourceFields });
     }
     sourceKeys.push(...incoming, ...sourceFields.map(name => qualified(l, name)));
     fingerprints.push(readParent.fingerprint, writeParent.fingerprint);
