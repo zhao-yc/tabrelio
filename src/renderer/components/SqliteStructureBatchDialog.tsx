@@ -514,7 +514,6 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       } else if (kind === 'compare') {
         clearPlan(); clearComparison();
         const counts = new Map<string, Difference>();
-        const parentTables = new Map(comparable.map(row => [fold(row.source), row.target]));
         for (const row of comparable) counts.set(row.source, await comparePair(pairFor(row), nextTask, undefined, parentTables));
         if (current()) setMeasured({ revision, scope, counts });
       } else if (kind === 'preview' || kind === 'preview-mixed') {
