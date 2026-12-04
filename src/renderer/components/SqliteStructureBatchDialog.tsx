@@ -13,6 +13,7 @@ import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh a
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks, type SqliteCheckDifference } from '../sqliteStructureChecksCompare';
+import { compareSqliteUniques, type SqliteUniqueDifference } from '../sqliteStructureUniquesCompare';
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
 import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
@@ -29,10 +30,10 @@ type Directory = { scope: string; source: string[]; target: string[]; occupied: 
 type TargetChoice = string | { newTarget: string };
 type Row = { source: string; target: string; createName: string; newTarget?: string; missing: boolean };
 type NewTablePair = { source: string; name: string };
-type Difference = { tableChanged: boolean; columns: SqliteColumnDifference[]; checks: SqliteCheckDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
+type Difference = { tableChanged: boolean; columns: SqliteColumnDifference[]; checks: SqliteCheckDifference[]; uniques: SqliteUniqueDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
 type TableWriter = 'indexes' | 'columns' | 'rebuild';
 type Writer = TableWriter | 'triggers';
-type SelectionWriter = Writer | 'checks';
+type SelectionWriter = Writer | 'checks' | 'uniques';
 type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[] } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
   { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
@@ -107,14 +108,18 @@ async function comparePair(pair: SqliteStructurePair, nextTask: () => string, ke
   const columnDifferences = compareSqliteColumns(leftColumns, rightColumns);
   const addable = columnDifferences.flatMap(column => column.action?.kind === 'add' ? [column.action.column.name] :
     column.addition ? [column.addition.name] : []);
-  return { tableChanged: leftColumns.tableSql !== rightColumns.tableSql, columns: columnDifferences, checks: compareSqliteChecks(leftColumns, rightColumns),
+  return { tableChanged: leftColumns.tableSql !== rightColumns.tableSql, columns: columnDifferences, checks: compareSqliteChecks(leftColumns, rightColumns), uniques: compareSqliteUniques(leftColumns, rightColumns),
     indexes: compareSqliteIndexes(leftIndexes, rightIndexes, addable), triggers: compareSqliteTriggers(leftIndexes, rightIndexes) };
 }
 
 type Selection<Action> = { catalogueId: string; actions: Action[] };
-type TableChanges = { pair: SqliteStructurePair; columns: SqliteColumnDifference[]; checks: SqliteCheckDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
+type TableChanges = { pair: SqliteStructurePair; columns: SqliteColumnDifference[]; checks: SqliteCheckDifference[]; uniques: SqliteUniqueDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
 
 function sameSelectedChecks(chosen: readonly SqliteCheckDifference[], latest: readonly SqliteCheckDifference[]) {
+  const byKey = new Map(latest.map(item => [item.key, item]));
+  return chosen.every(item => JSON.stringify(item) === JSON.stringify(byKey.get(item.key)));
+}
+function sameSelectedUniques(chosen: readonly SqliteUniqueDifference[], latest: readonly SqliteUniqueDifference[]) {
   const byKey = new Map(latest.map(item => [item.key, item]));
   return chosen.every(item => JSON.stringify(item) === JSON.stringify(byKey.get(item.key)));
 }
@@ -187,9 +192,9 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
   const catalogues: string[] = [], selections: NonNullable<SqliteTableRebuildPreviewInput['additional']> = [];
   let transferred = false;
   try {
-    const rebuilds = (group: TableChanges) => group.checks.length > 0 || group.columns.some(change => change.action?.kind !== 'drop');
+    const rebuilds = (group: TableChanges) => group.checks.length > 0 || group.uniques.length > 0 || group.columns.some(change => change.action?.kind !== 'drop');
     const ordered = [...groups.filter(rebuilds), ...groups.filter(group => !rebuilds(group))];
-    for (const { pair, columns, checks, indexes, triggers } of ordered) {
+    for (const { pair, columns, checks, uniques, indexes, triggers } of ordered) {
       const target = { ...pair.target, database: 'main' as const };
       assertSqliteTableRebuildTargetAvailable(target, useWorkspace.getState());
       let columnCatalogue: string | undefined, structureKey = '';
@@ -198,7 +203,7 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
           columnCatalogue = catalogue.catalogueId;
           structureKey = sqliteColumnStructureKey(catalogue);
         });
-        if (!sameSelectedChanges(columns, fresh.columns) || !sameSelectedChecks(checks, fresh.checks) || !sameSelectedChanges(indexes, fresh.indexes) || !sameSelectedChanges(triggers, fresh.triggers))
+        if (!sameSelectedChanges(columns, fresh.columns) || !sameSelectedChecks(checks, fresh.checks) || !sameSelectedUniques(uniques, fresh.uniques) || !sameSelectedChanges(indexes, fresh.indexes) || !sameSelectedChanges(triggers, fresh.triggers))
           throw Error(indexes.length || triggers.length ? text.combinedChanged : text.columnChanged);
       } finally { if (columnCatalogue) await releaseCatalogue('columns', columnCatalogue); }
       const catalogue = await invoke('sqlite.tableRebuild.inspect', { ...target, taskId: nextTask() });
@@ -215,6 +220,7 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
       });
       selections.push({ catalogueId: catalogue.catalogueId, changes: columns.flatMap(change => change.rebuild ? [change.rebuild] : []),
         ...(checks.length ? { checkEdits: checks.flatMap(check => check.edit ? [check.edit] : []) } : {}),
+        ...(uniques.length ? { uniqueEdits: uniques.flatMap(unique => unique.edit ? [unique.edit] : []) } : {}),
         ...(dropColumns.length ? { dropColumns } : {}),
         ...(additions.length ? { additions } : {}), ...(indexes.length ? { indexActions: indexes.flatMap(change => change.actions) } : {}),
         ...(triggerActions.length ? { triggerActions } : {}) });
@@ -333,12 +339,13 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       indexes: compared?.indexes.filter(index => index.actions.length && picked.indexes?.get(row.source)?.has(index.name)) ?? [],
       columns: compared?.columns.filter(column => (column.action || column.rebuild || column.addition) && picked.columns?.get(row.source)?.has(column.name)) ?? [],
       checks: compared?.checks.filter(check => check.edit && picked.checks?.get(row.source)?.has(check.key)) ?? [],
+      uniques: compared?.uniques.filter(unique => unique.edit && picked.uniques?.get(row.source)?.has(unique.key)) ?? [],
       triggers: compared?.triggers.filter(trigger => trigger.action && picked.triggers?.get(row.source)?.has(trigger.name)) ?? [] };
   });
   const indexGroups = selectedChanges.flatMap(({ pair, indexes }) => indexes.length ? [{ pair, changes: indexes }] : []);
   const columnGroups = selectedChanges.flatMap(({ pair, columns }) => columns.length ? [{ pair, changes: columns }] : []);
-  const rebuildGroups = selectedChanges.filter(group => group.columns.length || group.checks.length);
-  const needsRebuild = rebuildGroups.some(group => group.checks.length > 0 || group.columns.some(change => !change.action && (change.rebuild || change.addition)));
+  const rebuildGroups = selectedChanges.filter(group => group.columns.length || group.checks.length || group.uniques.length);
+  const needsRebuild = rebuildGroups.some(group => group.checks.length > 0 || group.uniques.length > 0 || group.columns.some(change => !change.action && (change.rebuild || change.addition)));
   const canPreviewColumns = rebuildGroups.length > 0 && !targetProfile?.sqlite.readOnly;
   const indexesNeedColumns = indexGroups.some(group => group.changes.some(index => index.requiredColumns));
   const missingIndexColumns = selectedChanges.some(({ columns, indexes }) => {
@@ -513,7 +520,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           ...(parents.size ? { parentTables: [...parents.values()] } : {}) };
         const copy = tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables };
         if (kind === 'preview-mixed') {
-          const groups = selectedChanges.filter(group => group.columns.length || group.checks.length || group.indexes.length || group.triggers.length);
+          const groups = selectedChanges.filter(group => group.columns.length || group.checks.length || group.uniques.length || group.indexes.length || group.triggers.length);
           if (needsRebuild) await publish({ createdPairs: tables, ...await previewSelectedRebuild(groups, nextTask, copy) });
           else await publish({ kind: 'columns', createdPairs: tables, ...await previewCombinedStructure(groups, nextTask, copy) });
         } else {
@@ -530,8 +537,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       } else if (kind === 'preview-columns') {
         clearPlan();
         if (needsRebuild) {
-          await publish(await previewSelectedRebuild(rebuildGroups.map(({ pair, columns, checks }) =>
-            ({ pair, columns, checks, indexes: [], triggers: [] })), nextTask));
+          await publish(await previewSelectedRebuild(rebuildGroups.map(({ pair, columns, checks, uniques }) =>
+            ({ pair, columns, checks, uniques, indexes: [], triggers: [] })), nextTask));
           return;
         }
         const selected = await previewSelected(columnGroups, 'columns', nextTask, {
@@ -543,7 +550,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         await publish({ kind: 'columns', ...selected });
       } else if (kind === 'preview-combined') {
         clearPlan();
-        const groups = selectedChanges.filter(group => group.columns.length || group.checks.length || group.indexes.length || group.triggers.length);
+        const groups = selectedChanges.filter(group => group.columns.length || group.checks.length || group.uniques.length || group.indexes.length || group.triggers.length);
         if (needsRebuild) await publish(await previewSelectedRebuild(groups, nextTask));
         else await publish({ kind: 'columns', ...await previewCombinedStructure(groups, nextTask) });
       } else if (kind === 'preview-triggers') {
@@ -722,7 +729,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                   onClick={() => chooseTarget(row)}>{text.resetTarget}</button>}
               </div>}
             </div>}</td>
-            <td>{difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers.length, difference.checks.length)}</p>
+            <td>{difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers.length, difference.checks.length, difference.uniques.length)}</p>
               {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <label key={column.name} className="inline-field">
                 <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
                   disabled={locked || !selected.has(row.source) || !(column.action || column.rebuild || column.addition)} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
@@ -735,6 +742,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                   disabled={locked || !selected.has(row.source) || !index.actions.length} onChange={event => toggleDifference('indexes', row.source, index.name, event.target.checked)}/>
                 {index.name} · {!index.actions.length ? common.unavailable : index.source && index.target ? common.replace : index.source ? common.create : common.drop}
                 {index.requiredColumns && <span>{text.indexNeedsColumns(index.requiredColumns)}</span>}
+              </label>)}</details>}
+              {!!difference.uniques.length && <details><summary>{text.uniqueChanges}</summary>{difference.uniques.map(unique => <label key={unique.key} className="inline-field">
+                <input type="checkbox" aria-label={text.selectUnique(row.source, unique.name)} checked={picked.uniques?.get(row.source)?.has(unique.key) ?? false}
+                  disabled={locked || !selected.has(row.source) || !unique.edit} onChange={event => toggleDifference('uniques', row.source, unique.key, event.target.checked)}/>
+                {unique.name} · {unique.edit?.kind === 'add' ? common.create : unique.edit?.kind === 'remove' ? common.drop : unique.edit ? common.replace : common.unavailable}
               </label>)}</details>}
               {!!difference.checks.length && <details><summary>{text.checkChanges}</summary>{difference.checks.map(check => <label key={check.key} className="inline-field">
                 <input type="checkbox" aria-label={text.selectCheck(row.source, check.name)} checked={picked.checks?.get(row.source)?.has(check.key) ?? false}
