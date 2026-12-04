@@ -84,6 +84,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const [source, setSource] = useState(initial?.source ?? empty), [target, setTarget] = useState(initial?.target ?? empty);
   const [scope, setScope] = useState<Scope>('indexes');
   const [comparison, setComparison] = useState<Comparison>();
+  const [foreignParentMappings, setForeignParentMappings] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [preview, setPreview] = useState<Preview>();
   const [triggerName, setTriggerName] = useState(''), [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
   const [selected, setSelected] = useState<Set<string>>(() => new Set()), [confirmation, setConfirmation] = useState('');
@@ -116,7 +117,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const checks = useMemo(() => report?.scope === 'checks' ? compareSqliteChecks(report.source, report.target) : [], [report]);
   const uniques = useMemo(() => report?.scope === 'uniques' ? compareSqliteUniques(report.source, report.target) : [], [report]);
   const primary = useMemo(() => report?.scope === 'primary' ? compareSqlitePrimaryKey(report.source, report.target) : [], [report]);
-  const foreign = useMemo(() => report?.scope === 'foreign' ? compareSqliteForeignKeys(report.source, report.target) : [], [report]);
+  const foreign = useMemo(() => report?.scope === 'foreign' ? compareSqliteForeignKeys(report.source, report.target, foreignParentMappings) : [], [report, foreignParentMappings]);
   const triggers = useMemo(() => report?.scope === 'triggers' ? compareSqliteTriggers(report.source, report.target) : [], [report]);
   const selectedTrigger = triggers.find(item => selected.has(item.name));
   const triggerTargetName = selectedTrigger?.action === 'create' ? triggerName : selectedTrigger?.name;
@@ -180,6 +181,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     const previous = owned.current;
     owned.current = {};
     setComparison(undefined); setSelected(new Set()); setPreview(undefined); setConfirmation(''); setAcknowledgements([]); setTriggerName('');
+    setForeignParentMappings(new Map());
     if (previous.catalogue) void release(previous.catalogue);
     if (previous.plan) void release(previous.plan);
   }
@@ -370,6 +372,15 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
       </tbody></table></div>}
       {selectedTrigger?.action === 'create' && <Field label={text.triggerName}><input value={triggerName} disabled={locked}
         onChange={event => { clearPlan(); setTriggerName(event.target.value); }}/></Field>}
+      {report?.scope === 'foreign' && foreign.map(item => {
+        const sourceParent = item.source?.referencedTable;
+        if (!sourceParent || sourceParent.toLowerCase() === report.target.target.table.toLowerCase() || report.target.relatedObjects.some(object => object.type === 'table' && object.name.toLowerCase() === sourceParent.toLowerCase())) return null;
+        const options = report.target.relatedObjects.filter(object => object.type === 'table').map(object => object.name);
+        return <Field key={'parent-' + item.key} label={text.foreignParent(sourceParent)}><select value={foreignParentMappings.get(sourceParent.toLowerCase()) ?? ''} disabled={locked}
+          onChange={event => { clearPlan(); const next = new Map(foreignParentMappings); if (event.target.value) next.set(sourceParent.toLowerCase(), event.target.value); else next.delete(sourceParent.toLowerCase()); setForeignParentMappings(next); }}>
+          <option value="">{text.foreignParentMissing}</option>{options.map(option => <option key={option} value={option}>{option}</option>)}
+        </select></Field>;
+      })}
       {plan && <fieldset disabled={locked}>
         <p>{objectPlan ? text.triggerSnapshot : reviewed?.scope === 'rebuild' ? text.rebuildSnapshot : scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
         {removedColumns !== undefined && <p>{text.dropColumnWarning(removedColumns)}</p>}

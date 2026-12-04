@@ -26,6 +26,7 @@ export const sqliteStructureCompareZh = {
   previewPrimary: '预览主键同步', applyPrimary: '确认主键同步', dropPrimary: '删除主键',
   foreign: '外键', foreignSame: '外键定义相同', selectForeign: '同步外键',
   previewForeign: '预览外键同步', applyForeign: '确认外键同步', dropForeign: '删除外键',
+  foreignParent: (name: string) => `来源父表「${name}」的目标配对`, foreignParentMissing: '请选择目标父表',
   columnChange: (value: SqliteTableRebuildChange) => '同步' + [value.generation !== undefined && '生成定义', value.ordinary !== undefined && '普通列定义', value.declaredType !== undefined && '类型', value.default !== undefined && '默认值',
     value.notNull !== undefined && '可空性'].filter(Boolean).join('、'),
   columnSnapshot: '新增字段追加到末尾。收紧可空性时会核对目标存量记录。',
