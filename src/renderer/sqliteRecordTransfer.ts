@@ -12,7 +12,9 @@ export type SqliteTransferEngine = 'PostgreSQL' | 'MySQL' | 'MariaDB' | 'SQLite'
 
 export function sqliteTransferEngine(snapshot: PostgresRecordTransfer | undefined): SqliteTransferEngine | undefined {
   const source = snapshot?.source;
-  if (!source || !('title' in source)) return undefined;
+  if (!source) return undefined;
+  if ('table' in source) return 'PostgreSQL';
+  if (!('title' in source)) return undefined;
   if (source.dialect === 'sqlite') return 'SQLite';
   if (source.dialect === 'mysql') return 'MySQL';
   if (source.dialect === 'mariadb') return 'MariaDB';

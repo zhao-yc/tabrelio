@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { SqliteEditColumn } from '../../src/shared/sqliteTableEdit';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
-import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
-import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
+import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
+import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
+import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, sqliteTransferEngine, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
 import { sqlitePastePlanValues } from '../../src/renderer/sqliteTableClipboard';
 
 const column = (name: string, declaredType: string, extra: Partial<SqliteEditColumn> = {}): SqliteEditColumn =>
@@ -14,6 +15,11 @@ const source = (names = ['exact', 'precise', 'raw', 'missing']) => {
       { c0: '-9223372036854775808', c1: '0.000000000000000001', c2: { type: 'binary', base64: '' }, c3: '' }],
     truncated: false, elapsedMs: 0, statement: '',
   }, columns);
+};
+const tableSource = () => {
+  const columns: PostgresTableColumn[] = [{ key: 'c0', name: 'id', type: 'bigint', nullable: false, defaultValue: false, generated: false, primary: true, binary: false }];
+  const page: PostgresTablePage = { exportToken: 'page', columns, rows: [{ c0: '9223372036854775807' }], capabilities: { insert: false, update: false, delete: false }, hasNext: false, truncated: false, order: 'primary', relationKind: 'r' };
+  return capturePostgresRecordTransfer({ connectionId: 'pg', database: 'postgres', table: 'public.source', label: 'PG' }, page, columns, new Set([0]));
 };
 function destination(columns: SqliteEditColumn[], strict?: true): SqliteTablePage {
   return { target: { connectionId: 'sqlite', database: 'main', table: '目标', kind: 'table' }, schemaKey: 'schema',
@@ -43,6 +49,15 @@ describe('PostgreSQL 查询结果复制到 SQLite', () => {
     expect(() => prepareSqliteRecordTransfer(snapshot, page, values, mapping)).toThrow('不能原样保留');
     expect(sqliteTransferTargets(snapshot, page, values, 3).map(item => item.name)).toEqual(['safe', 'raw']);
   });
+});
+
+it('PostgreSQL 表页勾选快照沿查询结果同一映射链路复制到 SQLite', () => {
+  const snapshot = tableSource(), values = queryToSqliteValues(snapshot);
+  expect(sqliteTransferEngine(snapshot)).toBe('PostgreSQL');
+  const page = destination([column('id', 'INTEGER', { primary: true, nullable: false })]);
+  const mapping = defaultSqliteTransferMapping(snapshot, page, values);
+  expect(mapping).toEqual([{ column: 'id', kind: 'preserve' }]);
+  expect(sqlitePastePlanValues(prepareSqliteRecordTransfer(snapshot, page, values, mapping), page)).toEqual([[{ kind: 'integer', value: '9223372036854775807' }]]);
 });
 
 describe('MySQL 和 MariaDB 查询结果复制到 SQLite', () => {

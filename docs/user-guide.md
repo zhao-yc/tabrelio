@@ -584,7 +584,7 @@ SQLite 查询结果也可在结果菜单中点「暂存勾选结果以跨库复�
 
 MySQL 和 MariaDB 的当前查询结果可点「暂存勾选结果以跨库复制」，再到 PostgreSQL 目标表映射和提交。无符号大整数可映射到 `numeric`。详见[MySQL／MariaDB 到 PostgreSQL 的记录复制](development/mysql-postgres-record-transfer-20261106.md)。
 
-PostgreSQL 查询结果暂存后，也可从 SQLite 可写表的「更多」菜单选「从 PostgreSQL 查询结果复制记录」。核对字段映射，再暂存、预览及提交。详见[PostgreSQL 到 SQLite 的记录复制](development/postgres-sqlite-record-transfer-20261106.md)。
+PostgreSQL 查询结果或表页勾选记录暂存后，也可从 SQLite 可写表的「更多」菜单选「从 PostgreSQL 查询结果复制记录」。核对字段映射，再暂存、预览及提交。详见[PostgreSQL 到 SQLite 的记录复制](development/postgres-sqlite-record-transfer-20261106.md)。
 
 MySQL 和 MariaDB 查询结果暂存后，也可在可写 SQLite 表的「更多」菜单选择对应来源，核对字段映射并暂存，最后预览并确认提交。详见[MySQL 和 MariaDB 到 SQLite 的记录复制](development/mysql-sqlite-record-transfer-20261106.md)。
 

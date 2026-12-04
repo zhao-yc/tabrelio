@@ -1,6 +1,6 @@
 # PostgreSQL 到 SQLite 的记录复制
 
-在 PostgreSQL 当前查询结果勾选记录，点「暂存勾选结果以跨库复制」。打开可写 SQLite 表，在「更多」的数据传输菜单点「从 PostgreSQL 查询结果复制记录」。窗口列出来源连接、数据库、结果集、目标文件连接及表名。支持当前显示顺序和可见字段，最多 100 行，沿用源快照和 SQLite 草稿预算。
+在 PostgreSQL 当前查询结果或表页勾选记录，点「暂存勾选结果以跨库复制」。打开可写 SQLite 表，在「更多」的数据传输菜单点「从 PostgreSQL 查询结果复制记录」。查询来源列出结果集，表页来源使用已冻结的当前页和可见字段。窗口列出来源连接、数据库、结果集或表名、目标文件连接及表名。支持当前显示顺序和可见字段，最多 100 行，沿用源快照和 SQLite 草稿预算。
 
 同名、唯一且可无损保存的字段自动配对。整数保存为 INTEGER，BYTEA 保存为 BLOB，SQL NULL 保持 NULL。精确小数、日期及其他值的原文按 TEXT 处理。映射窗口只列出能保留所需存储类型的目标，例如 TEXT 或 STRICT 表的 ANY 可保留精确小数原文。普通 NUMERIC、INTEGER 或 REAL 亲和性可能把小数文本改成数值，因此不提供这种映射。 [SQLite 类型亲和性](https://www.sqlite.org/datatype3.html#type_affinity) · [STRICT 表与 ANY](https://www.sqlite.org/stricttables.html)
 
