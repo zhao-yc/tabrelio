@@ -36,4 +36,10 @@ describe('SQLite结构比较的外键', () => {
     const unsupported = catalogue('source', 'CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) MATCH custom, note TEXT)');
     expect(compareSqliteForeignKeys(unsupported, target)[0].edit).toBeUndefined();
   });
+
+  it('按多表配对映射异名父表', () => {
+    const source = { ...catalogue('source', 'CREATE TABLE child(parent_id INTEGER REFERENCES parent_old(id), note TEXT)'), relatedObjects: [{ type: 'table' as const, name: 'parent_old', table: 'parent_old', sql: 'CREATE TABLE parent_old(id INTEGER PRIMARY KEY)' }] };
+    const target = { ...catalogue('target', 'CREATE TABLE child(parent_id INTEGER REFERENCES parent_new(id), note TEXT)'), relatedObjects: [{ type: 'table' as const, name: 'parent_new', table: 'parent_new', sql: 'CREATE TABLE parent_new(id INTEGER PRIMARY KEY)' }] };
+    expect(compareSqliteForeignKeys(source, target, new Map([['parent_old', 'parent_new']]))[0].edit).toMatchObject({ kind: 'replace', definition: { referencedTable: 'parent_new' } });
+  });
 });

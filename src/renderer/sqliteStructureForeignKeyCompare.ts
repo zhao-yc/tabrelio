@@ -40,14 +40,14 @@ function shape(value: ForeignKey | undefined): unknown {
   };
 }
 
-function targetTable(source: ForeignKey, sourceTable: string, target: Catalogue): string | undefined {
-  const intended = fold(source.referencedTable) === fold(sourceTable) ? target.target.table : source.referencedTable;
+function targetTable(source: ForeignKey, sourceTable: string, target: Catalogue, parentTables?: ReadonlyMap<string, string>): string | undefined {
+  const intended = fold(source.referencedTable) === fold(sourceTable) ? target.target.table : parentTables?.get(fold(source.referencedTable)) ?? source.referencedTable;
   return target.relatedObjects.find(object => object.type === 'table' && fold(object.name) === fold(intended))?.name;
 }
 
-function definition(source: ForeignKey, sourceTable: string, target: Catalogue): SqliteTableForeignKeyDefinition | undefined {
+function definition(source: ForeignKey, sourceTable: string, target: Catalogue, parentTables?: ReadonlyMap<string, string>): SqliteTableForeignKeyDefinition | undefined {
   if (source.names.length > 1 || source.matches.length || source.onInsert.length) return;
-  const parent = targetTable(source, sourceTable, target);
+  const parent = targetTable(source, sourceTable, target, parentTables);
   if (!parent || source.columns.some(column => !target.columns.some(candidate => fold(candidate.name) === fold(column)))) return;
   const referencedColumns = [...source.referencedColumns];
   return {
@@ -62,7 +62,7 @@ function definition(source: ForeignKey, sourceTable: string, target: Catalogue):
 }
 
 /** 按声明序号配对外键，保留目标原SQL用于并发核对，并把自引用绑定到目标表名。 */
-export function compareSqliteForeignKeys(source: Catalogue, target: Catalogue): SqliteForeignKeyDifference[] {
+export function compareSqliteForeignKeys(source: Catalogue, target: Catalogue, parentTables?: ReadonlyMap<string, string>): SqliteForeignKeyDifference[] {
   const left = foreignKeys(source), right = foreignKeys(target);
   if (!left || !right) return [{ key: 'foreign:unknown', name: '外键', source: undefined, target: undefined }];
   const differences: SqliteForeignKeyDifference[] = [];
@@ -73,7 +73,7 @@ export function compareSqliteForeignKeys(source: Catalogue, target: Catalogue): 
     if (!target.readOnly) {
       if (!donor && current) edit = { kind: 'remove', ordinal, expectedSql: current.sql };
       else if (donor) {
-        const mapped = definition(donor, source.target.table, target);
+        const mapped = definition(donor, source.target.table, target, parentTables);
         if (mapped) edit = current ? { kind: 'replace', ordinal, expectedSql: current.sql, definition: mapped } : { kind: 'add', definition: mapped };
       }
     }
