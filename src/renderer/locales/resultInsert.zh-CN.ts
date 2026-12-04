@@ -3,6 +3,7 @@ export const resultInsertZh = {
   transferEntry: '从暂存查询结果复制记录', transferTitle: '将暂存查询结果追加到当前表',
   transferSource: (engine: string, label: string, database: string | undefined, title: string, result: number) =>
     [engine, label, database, `${title} · 结果集 ${result}`].filter(Boolean).join(' / '),
+  transferTableSource: (engine: string, label: string, database: string, table: string) => [engine, label, database, table].filter(Boolean).join(' / '),
   transferExactText: '含负零、无穷大或 NaN 的数值字段只可映射到文本列，或跳过该字段。',
   transferTimeZone: '请明确填写解释目标 TIMESTAMP 的数值时区偏移，例如 +00:00。复制沿用日期时间原文，保留目标可接受的精度。',
   scope: '只写入打开时已返回、已过滤排序后的可见字段和行；不会重跑原查询，不包含尚未返回的数据。',

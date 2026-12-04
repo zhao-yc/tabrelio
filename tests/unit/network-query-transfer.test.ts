@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { QueryResult } from '../../src/shared/contracts';
-import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
-import { networkQueryTransferData, networkQueryTransferSource } from '../../src/renderer/networkQueryTransfer';
+import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
+import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
+import { networkQueryTransferData, networkQueryTransferSource, networkTableTransferSource, networkTransferData } from '../../src/renderer/networkQueryTransfer';
 
 const source = { connectionId: 'source', label: '源连接', title: '源查询', result: 1 };
 
@@ -25,6 +26,19 @@ describe('复制暂存查询结果到网络表', () => {
     const transfer = networkQueryTransferData(captured);
     expect(transfer.data).toEqual({ columns: columns.map(({ key, name }) => ({ key, name })), rows: [{ c0: 'NaN', c1: '-0' }, { c0: '-0', c1: '正常' }], truncated: false });
     expect([...transfer.textOnly]).toEqual(['c0']);
+  });
+
+  it('PostgreSQL 表页勾选快照可作为网络表来源，并保留数值原文', () => {
+    const columns: PostgresTableColumn[] = [
+      { key: 'c0', name: '金额', type: 'numeric(40,18)', nullable: true, defaultValue: false, generated: false, primary: false, binary: false },
+      { key: 'c1', name: '字节', type: 'bytea', nullable: true, defaultValue: false, generated: false, primary: false, binary: true },
+    ];
+    const page: PostgresTablePage = { exportToken: 'page', columns, rows: [{ c0: '9007199254740993.000000000000000001', c1: { type: 'binary', base64: 'AP8=' } }], capabilities: { insert: false, update: false, delete: false }, hasNext: false, truncated: false, order: 'unstable', relationKind: 'r' };
+    const captured = capturePostgresRecordTransfer({ connectionId: 'source', database: '源库', table: '源表', label: '源连接' }, page, columns, new Set([0]));
+    expect(networkTableTransferSource(captured)).toMatchObject({ table: '源表' });
+    const transfer = networkTransferData(captured);
+    expect(transfer.data).toEqual({ columns: columns.map(({ key, name }) => ({ key, name })), rows: [{ c0: '9007199254740993.000000000000000001', c1: { type: 'binary', base64: 'AP8=' } }], truncated: false });
+    expect([...transfer.textOnly]).toEqual([]);
   });
 
   it('根据 SQLite 逐格存储类区分负零、同原文文本、空字节和 NULL', () => {

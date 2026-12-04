@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+2026-12-04 源码增量。PostgreSQL 表页勾选记录可沿现有 typed 快照、字段映射、完整预检和事务追加链路写入 MySQL／MariaDB InnoDB 目标表。来源页使用已冻结的当前页和可见字段，提交成功后才消费暂存。M04 继续为部分覆盖。[查询结果复制到 MySQL／MariaDB](development/query-network-record-transfer-20261106.md)
+
 2026-12-04 源码增量。MySQL 8.4.11 的表结构及数据复制支持已核验的数值 VIRTUAL／STORED 生成列，数据阶段只传普通可写列并由目标按复制后的输入重新计算。MariaDB 及复杂生成依赖继续保持只读。M01 继续为部分覆盖。[MySQL 跨库整表复制](development/mysql-cross-database-table-copy-20261106.md)
 
 2026-12-04 源码增量。MySQL 和 MariaDB 查询结果可沿现有暂存、目标结构核对、预览和事务追加链路写入 MySQL／MariaDB InnoDB 表。浮点结果中的负零、无穷大和 NaN 仍只允许映射到明确的字符型目标。M04 继续为部分覆盖。[查询结果复制到 MySQL／MariaDB](development/query-network-record-transfer-20261106.md)

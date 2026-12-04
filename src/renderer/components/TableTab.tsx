@@ -78,7 +78,7 @@ import { ResultInsertSourceIntent } from '../resultInsertUi';
 import { createTableRowTransfer } from '../tableRowTransfer';
 import { tableRowTransferZh as rowTransferText } from '../locales/tableRowTransfer.zh-CN';
 import { resultInsertZh as resultInsertText } from '../locales/resultInsert.zh-CN';
-import { networkQueryTransferData, networkQueryTransferSource } from '../networkQueryTransfer';
+import { networkTransferData, networkTransferSource } from '../networkQueryTransfer';
 import type { PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { TableFilteredExportDialog } from './TableFilteredExportDialog';
 import { TableFilteredExportIntent } from '../tableFilteredExportUi';
@@ -1273,7 +1273,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
     rowTransferIntent.current?.invalidate(); rowTransferEnvironment.current = rowTransferValues;
   }
   const rowTransferAvailable = pageExportAvailable && !!connection && selectedRows.size > 0 && filteredUpdateReadReady();
-  const incomingTransferAvailable = pageExportAvailable && !!networkQueryTransferSource(incomingQuery) &&
+  const incomingTransferAvailable = pageExportAvailable && !!networkTransferSource(incomingQuery) &&
     (connection?.dialect === 'mysql' || connection?.dialect === 'mariadb') &&
     info?.objectKind === 'table' && info.engine?.toUpperCase() === 'INNODB' && filteredUpdateReadReady();
   /** 原页勾选只冻结一次；空选择、旧页或任何草稿都不能回退为整表/整页写入。 */
@@ -1297,12 +1297,14 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       };
       let intent: ResultInsertSourceIntent;
       if (snapshot) {
-        const from = networkQueryTransferSource(snapshot);
+        const from = networkTransferSource(snapshot);
         if (!from || !connection) throw Error(resultInsertText.invalid);
-        const { data, textOnly } = networkQueryTransferData(snapshot);
+        const { data, textOnly } = networkTransferData(snapshot);
         intent = new ResultInsertSourceIntent(data, true, owner, current);
         incomingTransfer.current = { snapshot, committed: false, fixed: { target: base, connectionName: connection.name, textOnly,
-          sourceLabel: resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result) } };
+          sourceLabel: 'title' in from
+            ? resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result)
+            : resultInsertText.transferTableSource('PostgreSQL', from.label, from.database, from.table) } };
       } else intent = createTableRowTransfer(source.page, originalRows, visibleKeys, originalSelected, owner, current);
       rowTransferIntent.current = intent; insertCopyBlockedRef.current = true; blockedRef.current = true; setRowTransferDialog(intent); setError('');
     } catch (reason) { if (rowTransferSource.current === token) rowTransferSource.current = null; setError(errorMessage(reason)); }
