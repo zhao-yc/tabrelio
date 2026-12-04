@@ -499,5 +499,5 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
 // 包括直接setState在内的每次真实通知都记录删除/换绑ABA；异常仅撤销重排权限，不影响其它store订阅。
 useWorkspace.subscribe(state => { try { tabOrder.observe(state.settings.tabs); } catch { /* registry已清空旧令牌，下一次snapshot会报告整组错误。 */ } });
 
-/** 主进程的退出握手负责保存；卸载时只清理定时器，禁止向已关闭的配置库再次写入。 */
-window.addEventListener('beforeunload', () => { clearTimeout(saveTimer); saveTimer = undefined; });
+/** 主进程的退出握手负责保存；卸载时只清理定时器，禁止向已关闭的配置库再次写入。无DOM运行时不注册窗口监听。 */
+if (typeof window !== 'undefined') window.addEventListener('beforeunload', () => { clearTimeout(saveTimer); saveTimer = undefined; });
