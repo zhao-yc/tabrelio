@@ -105,7 +105,7 @@ describe('命名方案Main真实来源及只读字段核对',()=>{
   function visit(node:ts.Node){if(ts.isCaseClause(node)&&node.expression.getText(tree)==="'metadata.table'")clause=node.getText(tree);ts.forEachChild(node,visit);}visit(tree);expect(clause).not.toBe('');
   const info={database:'db',name:'t',columns:[{name:'payload'}]},ended=vi.fn(),metadata={tableInfo:vi.fn(async()=>info)};
   const receiver={copySourceProfile:vi.fn(),withIndependentTask:vi.fn(async(_id:string,_task:string,action:Function)=>action({}, {commandStarted:()=>ended})),withConnection:vi.fn()};
-  const context=createContext({metadata});runInContext(ts.transpileModule("globalThis.route=async function(input){switch('metadata.table'){"+clause+"}}",{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
+  const context=createContext({metadata,command:'metadata.table'});runInContext(ts.transpileModule("globalThis.route=async function(input){const command='metadata.table';switch('metadata.table'){"+clause+"}}",{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
   const input={...target,taskId:randomUUID(),profile:{id:'ram'}};expect(await context.route.call(receiver,input)).toBe(info);
   expect(receiver.copySourceProfile).toHaveBeenCalledWith(input);expect(receiver.withIndependentTask).toHaveBeenCalledWith('ram',input.taskId,expect.any(Function),undefined,'读取表格元数据',true);expect(receiver.withConnection).not.toHaveBeenCalled();expect(ended).toHaveBeenCalledOnce();
  });
