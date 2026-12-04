@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { QueryResult } from '../../src/shared/contracts';
 import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
-import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
+import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { networkQueryTransferData, networkQueryTransferSource, networkTableTransferSource, networkTransferData } from '../../src/renderer/networkQueryTransfer';
 
 const source = { connectionId: 'source', label: '源连接', title: '源查询', result: 1 };
@@ -39,6 +39,16 @@ describe('复制暂存查询结果到网络表', () => {
     const transfer = networkTransferData(captured);
     expect(transfer.data).toEqual({ columns: columns.map(({ key, name }) => ({ key, name })), rows: [{ c0: '9007199254740993.000000000000000001', c1: { type: 'binary', base64: 'AP8=' } }], truncated: false });
     expect([...transfer.textOnly]).toEqual([]);
+  });
+
+  it('SQLite 表页勾选快照可作为网络表来源，并按逐格存储类识别负零', () => {
+    const columns = [{ key: 'amount', name: '金额', type: 'SQLITE' }, { key: 'note', name: '备注', type: 'SQLITE' }];
+    const captured = captureSqliteTableTransfer({ connectionId: 'sqlite', database: 'main', table: 'source', label: 'SQLite' },
+      { columns, rows: [{ amount: '-0', note: '文本' }], truncated: false }, columns, ['rt']);
+    expect(networkTableTransferSource(captured)).toMatchObject({ table: 'source', dialect: 'sqlite' });
+    const transfer = networkTransferData(captured);
+    expect(transfer.data.rows).toEqual([{ amount: '-0', note: '文本' }]);
+    expect([...transfer.textOnly]).toEqual(['amount']);
   });
 
   it('根据 SQLite 逐格存储类区分负零、同原文文本、空字节和 NULL', () => {

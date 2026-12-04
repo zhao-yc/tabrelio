@@ -1,6 +1,8 @@
 export const sqliteRecordTransferZh = {
   entry: (engine: string) => `从 ${engine} 查询结果复制记录`, title: (engine: string) => `复制 ${engine} 记录到 SQLite`,
   emptyEntry: '从暂存的查询结果复制记录',
+  tableCapture: '暂存勾选表页以跨库复制',
+  tableCapturedToNetwork: (count: number) => `已暂存 ${count} 行 SQLite 表页记录，可在 PostgreSQL、MySQL 或 MariaDB 目标表中复制。`,
   scope: (count: number) => `已勾选 ${count} 行。核对映射后只生成 SQLite 新增草稿。`,
   precision: '精确小数按 TEXT 保存。整数可按原文写入 TEXT，本批超出有符号 64 位范围的整数列须保留文本。字节按 BLOB 保存。',
   sqlitePrecision: '按每个单元格的原存储类型复制。混合类型优先选择无类型声明的列或 STRICT 表的 ANY 列。',

@@ -6,7 +6,7 @@ import { ownCell } from './lib';
 import { postgresRecordTransferZh as text } from './locales/postgresRecordTransfer.zh-CN';
 import { postgresClipboardFieldValue } from './postgresGridPaste';
 
-export type PostgresTransferTable = Pick<PostgresTableTarget, 'connectionId' | 'database' | 'table'> & { label: string; dialect?: 'postgresql' | MysqlTransferDialect };
+export type PostgresTransferTable = Pick<PostgresTableTarget, 'connectionId' | 'database' | 'table'> & { label: string; dialect?: 'postgresql' | 'sqlite' | MysqlTransferDialect };
 type MysqlTransferDialect = 'mysql' | 'mariadb';
 type PostgresTransferQuery = { connectionId: string; label: string; database?: string; title: string; result: number; truncated: boolean; dialect?: 'sqlite' | MysqlTransferDialect };
 export type PostgresTransferSource = PostgresTransferTable | PostgresTransferQuery;
@@ -122,6 +122,26 @@ export function captureSqliteQueryTransfer(
   const { connectionId, database, label, title, result } = source;
   return { ...captureRows({ connectionId, database, label, title, result, truncated: selected.truncated, dialect: 'sqlite' },
     selected.rows, columns, selected.rows.map((_, index) => index)), sqliteStorage: storage.rows };
+}
+
+/** SQLite 表页来源保留筛选后当前页的逐格存储类，隐藏列和未勾选行不会进入跨库快照。 */
+export function captureSqliteTableTransfer(
+  source: Omit<PostgresTransferTable, 'dialect'>, selected: ResultExportData,
+  columns: readonly ResultColumn[], storageRows: readonly string[],
+): PostgresRecordTransfer {
+  if (!selected.rows.length || selected.rows.length > postgresTableLimits.changes ||
+      selected.columns.length !== columns.length || columns.some((column, index) => selected.columns[index].key !== column.key || selected.columns[index].name !== column.name) ||
+      storageRows.length !== selected.rows.length) throw Error(text.stale);
+  const storage = copySqliteResultStorage({ version: 1, rows: [...storageRows] }, columns, selected.rows);
+  const transferColumns = selected.columns.map((column, index): PostgresTransferColumn => {
+    const types = [...new Set(storage.rows.map(row => row[index] as SqliteResultStorageCode))].sort();
+    const nonNull = types.filter(type => type !== 'n');
+    const binary = nonNull.length ? nonNull.includes('b') : undefined;
+    return { ...column, type: types.map(type => sqliteTypes[type]).join(' / '), position: index + 1, binary,
+      ...(binary && nonNull.length > 1 ? { mixedBinary: true } : {}),
+      automaticType: nonNull.length === 1 ? sqliteAutomaticTypes[nonNull[0]] : undefined };
+  });
+  return { ...captureRows({ ...source, dialect: 'sqlite', truncated: selected.truncated }, selected.rows, transferColumns, selected.rows.map((_, index) => index)), sqliteStorage: storage.rows };
 }
 
 /** 所有来源共用预算及原值复制。暂存不包含 SQL 正文。 */

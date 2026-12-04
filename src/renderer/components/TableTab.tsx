@@ -1320,7 +1320,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
         incomingTransfer.current = { snapshot, committed: false, fixed: { target: base, connectionName: connection.name, textOnly,
           sourceLabel: 'title' in from
             ? resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result)
-            : resultInsertText.transferTableSource(from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.table) } };
+            : resultInsertText.transferTableSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.table) } };
       } else intent = createTableRowTransfer(source.page, originalRows, visibleKeys, originalSelected, owner, current);
       rowTransferIntent.current = intent; insertCopyBlockedRef.current = true; blockedRef.current = true; setRowTransferDialog(intent); setError('');
     } catch (reason) { if (rowTransferSource.current === token) rowTransferSource.current = null; setError(errorMessage(reason)); }

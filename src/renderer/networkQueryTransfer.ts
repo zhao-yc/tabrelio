@@ -2,7 +2,7 @@ import type { ResultExportData } from '../shared/contracts';
 import type { PostgresRecordTransfer } from './postgresRecordTransfer';
 import { resultInsertZh as text } from './locales/resultInsert.zh-CN';
 
-/** 查询来源需保留原方言，表页来源沿现有全局快照契约视为 PostgreSQL。 */
+/** 查询来源需保留原方言，表页来源由全局快照中的 dialect 保留原驱动。 */
 export function networkQueryTransferSource(snapshot: PostgresRecordTransfer | undefined) {
   const source = snapshot?.source;
   return source && 'title' in source && (!source.dialect || source.dialect === 'sqlite' || source.dialect === 'mysql' || source.dialect === 'mariadb') ? source : undefined;

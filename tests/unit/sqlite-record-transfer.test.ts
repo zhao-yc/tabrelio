@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SqliteEditColumn } from '../../src/shared/sqliteTableEdit';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
-import { captureMysqlQueryTransfer, captureMysqlTableTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
+import { captureMysqlQueryTransfer, captureMysqlTableTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, sqliteTransferEngine, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
 import { sqlitePastePlanValues } from '../../src/renderer/sqliteTableClipboard';
 
@@ -66,6 +66,23 @@ it('MySQL 表页勾选快照保留协议类型并复制到 SQLite', () => {
     { columns, rows: [{ c0: '18446744073709551615' }], truncated: false }, columns);
   expect(sqliteTransferEngine(snapshot)).toBe('MySQL');
   expect(queryToSqliteValues(snapshot)).toEqual([[{ kind: 'text', value: '18446744073709551615' }]]);
+});
+
+it('SQLite 表页勾选快照保留隐藏列投影和逐格存储类', () => {
+  const columns = [
+    { key: 'id', name: 'id', type: 'SQLITE' },
+    { key: 'note', name: 'note', type: 'SQLITE' },
+    { key: 'raw', name: 'raw', type: 'SQLITE' },
+  ];
+  const snapshot = captureSqliteTableTransfer({ connectionId: 'sqlite', database: 'main', table: 'source', label: 'SQLite' },
+    { columns: columns.slice(0, 2), rows: [{ id: '0007', note: '原文' }, { id: '0', note: '第二行' }], truncated: false }, columns.slice(0, 2), ['tt', 'it']);
+  expect(sqliteTransferEngine(snapshot)).toBe('SQLite');
+  expect(snapshot.columns.map(column => column.name)).toEqual(['id', 'note']);
+  expect(snapshot.sqliteStorage).toEqual(['tt', 'it']);
+  expect(queryToSqliteValues(snapshot)).toEqual([
+    [{ kind: 'text', value: '0007' }, { kind: 'text', value: '原文' }],
+    [{ kind: 'integer', value: '0' }, { kind: 'text', value: '第二行' }],
+  ]);
 });
 
 describe('MySQL 和 MariaDB 查询结果复制到 SQLite', () => {
