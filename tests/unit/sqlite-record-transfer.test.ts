@@ -83,6 +83,14 @@ it('SQLite 表页勾选快照保留隐藏列投影和逐格存储类', () => {
     [{ kind: 'text', value: '0007' }, { kind: 'text', value: '原文' }],
     [{ kind: 'integer', value: '0' }, { kind: 'text', value: '第二行' }],
   ]);
+  const target = destination([column('id', 'ANY'), column('note', 'TEXT')], true);
+  const values = queryToSqliteValues(snapshot), mapping = defaultSqliteTransferMapping(snapshot, target, values);
+  expect(mapping).toEqual([{ column: 'id', kind: 'preserve' }, { column: 'note', kind: 'preserve' }]);
+  const plan = prepareSqliteRecordTransfer(snapshot, target, values, mapping);
+  expect(sqlitePastePlanValues(plan, target)).toEqual([
+    [{ kind: 'text', value: '0007' }, { kind: 'text', value: '原文' }],
+    [{ kind: 'integer', value: '0' }, { kind: 'text', value: '第二行' }],
+  ]);
 });
 
 describe('MySQL 和 MariaDB 查询结果复制到 SQLite', () => {
