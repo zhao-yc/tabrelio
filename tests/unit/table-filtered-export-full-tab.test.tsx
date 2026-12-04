@@ -86,6 +86,7 @@ async function fixture(options: { batch?: boolean; plainKey?: boolean; lease?: b
       if (name.endsWith('.css')) return {};
       const target = path.resolve(path.dirname(file), name);
       if (target === path.join(renderer, 'store')) return { useWorkspace: store };
+      if (target === path.join(renderer, 'postgresRecordTransfer')) return { captureMysqlTableTransfer: vi.fn(() => ({ source: {}, columns: [], rows: [] })), usePostgresRecordTransfer: { setState: vi.fn() } };
       if (target === path.join(renderer, 'uiCommands')) return navigationMenuVmPort;
       if (target === path.join(renderer, 'lib')) return { ...lib, invoke, uid: vi.fn(() => 'UUID-' + ++counter) };
       if (target === path.join(renderer, 'components/GridCellActionMenu')) return { useGridCellActionMenu: () => ({ menu: null }) };
