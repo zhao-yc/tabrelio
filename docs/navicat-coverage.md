@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+2026-12-04 源码增量。MySQL 和 MariaDB 查询结果可沿现有暂存、目标结构核对、预览和事务追加链路写入 MySQL／MariaDB InnoDB 表。浮点结果中的负零、无穷大和 NaN 仍只允许映射到明确的字符型目标。M04 继续为部分覆盖。[查询结果复制到 MySQL／MariaDB](development/query-network-record-transfer-20261106.md)
+
 2026-12-04 源码增量。SQLite 单表和多表结构比较新增主键范围，支持行内或表级声明、复合字段顺序、排序规则、冲突策略、自增及约束名称的新增、替换和删除。来源字段按目标名称映射，沿表重建预览和同一目标事务执行，无法完整解析的声明只读展示。M02 继续为部分覆盖。[SQLite 主键比较同步](development/sqlite-indexes-20261101.md#sqlite-主键比较同步)
 
 2026-12-04 源码增量。SQLite 单表和多表结构比较新增外键范围，按声明序号配对并支持新增、替换和删除，保留复合字段、父表、父字段、删除／更新动作及延迟策略。自引用按目标表绑定，含 MATCH 或旧 ON INSERT 的复杂声明保留为只读差异，沿表重建预览和同一目标事务执行。M02 继续为部分覆盖。[SQLite 外键比较同步](development/sqlite-indexes-20261101.md#sqlite-外键比较同步)

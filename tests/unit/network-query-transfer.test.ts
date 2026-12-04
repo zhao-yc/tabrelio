@@ -15,7 +15,16 @@ describe('复制暂存查询结果到网络表', () => {
     const transfer = networkQueryTransferData(captured);
     expect(transfer.data).toEqual({ columns: result.columns.map(({ key, name }) => ({ key, name })), rows: result.rows, truncated: true });
     expect([...transfer.textOnly]).toEqual(['c2']);
-    expect(networkQueryTransferSource(captureMysqlQueryTransfer(source, 'mysql', result, result.columns))).toBeUndefined();
+  });
+
+  it.each(['mysql', 'mariadb'] as const)('%s 查询结果可作为网络表写入来源，并保留浮点特殊值文本约束', dialect => {
+    const columns = [{ key: 'c0', name: '浮点', type: 'DOUBLE' }, { key: 'c1', name: '文本', type: 'VARCHAR' }];
+    const result: QueryResult = { columns, rows: [{ c0: 'NaN', c1: '-0' }, { c0: -0, c1: '正常' }], truncated: false, statement: 'SELECT', elapsedMs: 1 };
+    const captured = captureMysqlQueryTransfer(source, dialect, result, columns);
+    expect(networkQueryTransferSource(captured)).toMatchObject({ dialect });
+    const transfer = networkQueryTransferData(captured);
+    expect(transfer.data).toEqual({ columns: columns.map(({ key, name }) => ({ key, name })), rows: [{ c0: 'NaN', c1: '-0' }, { c0: '-0', c1: '正常' }], truncated: false });
+    expect([...transfer.textOnly]).toEqual(['c0']);
   });
 
   it('根据 SQLite 逐格存储类区分负零、同原文文本、空字节和 NULL', () => {

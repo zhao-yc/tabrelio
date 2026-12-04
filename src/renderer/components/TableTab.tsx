@@ -1302,7 +1302,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
         const { data, textOnly } = networkQueryTransferData(snapshot);
         intent = new ResultInsertSourceIntent(data, true, owner, current);
         incomingTransfer.current = { snapshot, committed: false, fixed: { target: base, connectionName: connection.name, textOnly,
-          sourceLabel: resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : 'PostgreSQL', from.label, from.database, from.title, from.result) } };
+          sourceLabel: resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result) } };
       } else intent = createTableRowTransfer(source.page, originalRows, visibleKeys, originalSelected, owner, current);
       rowTransferIntent.current = intent; insertCopyBlockedRef.current = true; blockedRef.current = true; setRowTransferDialog(intent); setError('');
     } catch (reason) { if (rowTransferSource.current === token) rowTransferSource.current = null; setError(errorMessage(reason)); }

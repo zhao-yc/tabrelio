@@ -4,7 +4,7 @@ import { resultInsertZh as text } from './locales/resultInsert.zh-CN';
 
 export function networkQueryTransferSource(snapshot: PostgresRecordTransfer | undefined) {
   const source = snapshot?.source;
-  return source && 'title' in source && (!source.dialect || source.dialect === 'sqlite') ? source : undefined;
+  return source && 'title' in source && (!source.dialect || source.dialect === 'sqlite' || source.dialect === 'mysql' || source.dialect === 'mariadb') ? source : undefined;
 }
 
 /** 保留数值及字节原文；网络数值列无法通用保真表示无穷、NaN 或负零，交由文本目标明确保存。 */
@@ -16,9 +16,11 @@ export function networkQueryTransferData(snapshot: PostgresRecordTransfer): { da
     const value = row.get(key);
     if (value === undefined) throw Error(text.invalid);
     const numeric = source.dialect === 'sqlite' ? snapshot.sqliteStorage?.[index]?.[position] === 'r' :
+      source.dialect === 'mysql' || source.dialect === 'mariadb' ? /^(?:float|double|real)\b/i.test(type) :
       /^(?:real|double precision|numeric|float4|float8)$/.test(type);
-    if (numeric && typeof value === 'string' && /^(?:-0|NaN|[+-]?Infinity)$/.test(value)) textOnly.add(key);
-    return [key, value];
+    const negativeZero = numeric && typeof value === 'number' && Object.is(value, -0);
+    if (negativeZero || numeric && typeof value === 'string' && /^(?:-0|NaN|[+-]?Infinity)$/.test(value)) textOnly.add(key);
+    return [key, negativeZero ? '-0' : value];
   })));
   return { data: { columns, rows, truncated: source.truncated }, textOnly };
 }
