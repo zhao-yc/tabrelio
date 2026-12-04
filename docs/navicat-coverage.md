@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+2026-12-04 源码增量。MySQL／MariaDB 表页勾选快照可暂存为带协议类型的跨库记录来源，沿现有字段映射和草稿链路写入 PostgreSQL、SQLite 或网络表目标。M04 继续为部分覆盖。[MySQL／MariaDB 到 SQLite 的记录复制](development/mysql-sqlite-record-transfer-20261106.md)
+
 2026-12-04 源码增量。PostgreSQL 表页勾选快照可沿 SQLite 既有逐格存储类型、亲和性校验和新增草稿链路复制到可写 SQLite 表。M04 继续为部分覆盖。[PostgreSQL 到 SQLite 的记录复制](development/postgres-sqlite-record-transfer-20261106.md)
 
 2026-12-04 源码增量。PostgreSQL 表页勾选记录可沿现有 typed 快照、字段映射、完整预检和事务追加链路写入 MySQL／MariaDB InnoDB 目标表。来源页使用已冻结的当前页和可见字段，提交成功后才消费暂存。M04 继续为部分覆盖。[查询结果复制到 MySQL／MariaDB](development/query-network-record-transfer-20261106.md)

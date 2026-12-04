@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SqliteEditColumn } from '../../src/shared/sqliteTableEdit';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
-import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
+import { captureMysqlQueryTransfer, captureMysqlTableTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, sqliteTransferEngine, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
 import { sqlitePastePlanValues } from '../../src/renderer/sqliteTableClipboard';
 
@@ -58,6 +58,14 @@ it('PostgreSQL 表页勾选快照沿查询结果同一映射链路复制到 SQLi
   const mapping = defaultSqliteTransferMapping(snapshot, page, values);
   expect(mapping).toEqual([{ column: 'id', kind: 'preserve' }]);
   expect(sqlitePastePlanValues(prepareSqliteRecordTransfer(snapshot, page, values, mapping), page)).toEqual([[{ kind: 'integer', value: '9223372036854775807' }]]);
+});
+
+it('MySQL 表页勾选快照保留协议类型并复制到 SQLite', () => {
+  const columns = [{ key: 'c0', name: 'id', type: 'LONGLONG' }];
+  const snapshot = captureMysqlTableTransfer({ connectionId: 'mysql', database: 'db', table: 'source', label: 'MySQL' }, 'mysql',
+    { columns, rows: [{ c0: '18446744073709551615' }], truncated: false }, columns);
+  expect(sqliteTransferEngine(snapshot)).toBe('MySQL');
+  expect(queryToSqliteValues(snapshot)).toEqual([[{ kind: 'text', value: '18446744073709551615' }]]);
 });
 
 describe('MySQL 和 MariaDB 查询结果复制到 SQLite', () => {

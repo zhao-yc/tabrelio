@@ -11,6 +11,7 @@ export const postgresRecordTransferZh = {
   captured: (count: number) => `已暂存 ${count} 行原始记录。打开另一张 PostgreSQL 表，点击「从另一张表复制记录」。`,
   queryCapturedToEither: (count: number) => `已暂存 ${count} 行查询结果，可在 PostgreSQL 或 SQLite 目标表中复制。`,
   queryCapturedToNetwork: (count: number) => `已暂存 ${count} 行查询结果，可在 PostgreSQL、SQLite、MySQL 或 MariaDB 目标表中复制。`,
+  tableCapturedToNetwork: (count: number) => `已暂存 ${count} 行表页记录，可在 PostgreSQL、SQLite、MySQL 或 MariaDB 目标表中复制。`,
   replaced: '此操作会替换当前暂存的跨库记录。', discard: '清除跨库暂存',
   source: '来源', target: '目标', sourceColumn: '来源字段', targetColumn: '目标字段',
   rows: (count: number) => `${count} 行`, add: '添加映射', remove: (name: string) => `移除目标字段 ${name}`,

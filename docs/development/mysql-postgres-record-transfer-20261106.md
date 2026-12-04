@@ -1,6 +1,6 @@
 # MySQL／MariaDB 到 PostgreSQL 的记录复制
 
-运行 MySQL 或 MariaDB 查询，从当前结果勾选记录，在结果菜单点「暂存勾选结果到 PostgreSQL」。暂存使用当前显示顺序和可见列，单批最多 100 行、200 个字段和 1 MiB。打开 PostgreSQL 目标表并点击「从查询结果复制记录」，核对源驱动、连接、查询结果集及目标，再加入新增草稿。
+运行 MySQL 或 MariaDB 查询，或在表页勾选记录，在结果或表页菜单点「暂存勾选结果以跨库复制」。暂存使用当前显示顺序和可见列，单批最多 100 行、200 个字段和 1 MiB。打开 PostgreSQL 目标表并点击对应的暂存入口，核对源驱动、连接、查询结果集或来源表及目标，再加入新增草稿。
 
 唯一同名字段按已知映射自动配对。整数和定点数优先对应无精度修饰的 PostgreSQL `numeric`，以容纳超出有符号 64 位范围的无符号整数。带精度约束的数值字段可手动映射，最终由目标库校验。二进制由实际返回值确定，普通文本字段保持文本。部分协议类型须手动映射。 [MySQL 整数类型](https://dev.mysql.com/doc/refman/8.4/en/integer-types.html) · [MariaDB BIGINT](https://mariadb.com/docs/server/reference/data-types/numeric-data-types/bigint)
 

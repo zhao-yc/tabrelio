@@ -1,6 +1,6 @@
 # MySQL 和 MariaDB 到 SQLite 的记录复制
 
-在 MySQL 或 MariaDB 当前查询结果勾选记录，从结果菜单点「暂存勾选结果以跨库复制」。打开可写的 SQLite 表，在「更多」菜单选择「从 MySQL 查询结果复制记录」或「从 MariaDB 查询结果复制记录」。核对来源、目标和字段映射后可暂存新增草稿。经过 SQL 预览并确认提交才写入 SQLite。每批最多 100 行，沿用源快照和目标编辑预算。
+在 MySQL 或 MariaDB 当前查询结果或表页勾选记录，从结果或表页菜单点「暂存勾选结果以跨库复制」。打开可写的 SQLite 表，在「更多」菜单选择对应来源。核对来源、目标和字段映射后可暂存新增草稿。经过 SQL 预览并确认提交才写入 SQLite。每批最多 100 行，沿用源快照和目标编辑预算。
 
 有符号 64 位范围内的整数可保存为 SQLite INTEGER，也可映射至 TEXT 保存精确原文。如果选中批次的某个整数列有超范围值，该列在本批统一保留文本原值，包括范围内的值。定点小数按 TEXT 保存，映射窗口过滤会发生数值转换的目标列。字节值按 BLOB 保存，SQL NULL、空文本和空字节各自保留。SQLite STRICT 表的 ANY 列也能保留传入的存储类型。[MySQL 整数范围](https://dev.mysql.com/doc/refman/8.4/en/integer-types.html) · [MariaDB BIGINT](https://mariadb.com/docs/server/reference/data-types/numeric-data-types/bigint) · [SQLite STRICT 表](https://www.sqlite.org/stricttables.html)
 

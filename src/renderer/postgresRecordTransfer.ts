@@ -1,16 +1,14 @@
 import { create } from 'zustand';
-import type { CellValue, DataRow, QueryResult, ResultColumn } from '../shared/contracts';
+import type { CellValue, DataRow, QueryResult, ResultColumn, ResultExportData } from '../shared/contracts';
 import { copySqliteResultStorage, type SqliteResultStorageCode } from '../shared/sqliteResultStorage';
 import { postgresTableLimits, type PostgresTableChange, type PostgresTableColumn, type PostgresTablePage, type PostgresTableTarget } from '../shared/postgresTable';
 import { ownCell } from './lib';
 import { postgresRecordTransferZh as text } from './locales/postgresRecordTransfer.zh-CN';
 import { postgresClipboardFieldValue } from './postgresGridPaste';
 
-export type PostgresTransferTable = Pick<PostgresTableTarget, 'connectionId' | 'database' | 'table'> & { label: string };
+export type PostgresTransferTable = Pick<PostgresTableTarget, 'connectionId' | 'database' | 'table'> & { label: string; dialect?: 'postgresql' | MysqlTransferDialect };
 type MysqlTransferDialect = 'mysql' | 'mariadb';
-type PostgresTransferQuery = Omit<PostgresTransferTable, 'table' | 'database'> & {
-  database?: string; title: string; result: number; truncated: boolean; dialect?: 'sqlite' | MysqlTransferDialect;
-};
+type PostgresTransferQuery = { connectionId: string; label: string; database?: string; title: string; result: number; truncated: boolean; dialect?: 'sqlite' | MysqlTransferDialect };
 export type PostgresTransferSource = PostgresTransferTable | PostgresTransferQuery;
 export type PostgresTransferColumn = ResultColumn & { binary?: boolean; position?: number; mixedBinary?: true; automaticType?: string };
 export interface PostgresRecordTransfer {
@@ -78,6 +76,29 @@ export function captureMysqlQueryTransfer(
     selected.rows, fields, selected.rows.map((_, index) => index));
 }
 
+/** MySQL／MariaDB 表页快照只带普通可写列，目标 SQLite 或网络表继续复用同一原值传输协议。 */
+export function captureMysqlTableTransfer(
+  source: Omit<PostgresTransferTable, 'dialect'>, dialect: MysqlTransferDialect,
+  selected: ResultExportData, columns: readonly ResultColumn[],
+): PostgresRecordTransfer {
+  if (!selected.rows.length || selected.rows.length > postgresTableLimits.changes ||
+      selected.columns.length !== columns.length || columns.some((column, index) => selected.columns[index].key !== column.key || selected.columns[index].name !== column.name))
+    throw Error(text.stale);
+  const fields = columns.map((column, index): PostgresTransferColumn => {
+    const values = selected.rows.map(row => ownCell(row, column.key)).filter(value => value !== null);
+    const bytes = values.some(value => typeof value === 'object');
+    const mixedBinary = bytes && values.some(value => typeof value !== 'object');
+    const type = column.type.toUpperCase();
+    const automaticType = !values.length || mixedBinary ? undefined :
+      bytes ? (/^(?:BIT|GEOMETRY)$/.test(type) ? undefined : 'bytea') :
+      /^(?:TINY|SHORT|INT24|LONG|LONGLONG|DECIMAL|NEWDECIMAL)$/.test(type) ? 'numeric' :
+      /^(?:VARCHAR|VAR_STRING|STRING)$/.test(type) ? 'text' : undefined;
+    return { ...column, position: index + 1, binary: values.length ? bytes : undefined,
+      ...(mixedBinary ? { mixedBinary: true } : {}), automaticType };
+  });
+  return captureRows({ ...source, dialect, truncated: selected.truncated }, selected.rows, fields, selected.rows.map((_, index) => index));
+}
+
 const sqliteTypes = { i: 'INTEGER', r: 'REAL', t: 'TEXT', b: 'BLOB', n: 'NULL' } as const;
 const sqliteAutomaticTypes: Partial<Record<SqliteResultStorageCode, string>> = {
   i: 'bigint', r: 'double precision', t: 'text', b: 'bytea',
@@ -130,7 +151,7 @@ export function postgresTransferColumnsCompatible(source: PostgresTransferColumn
 export function defaultPostgresTransferMapping(source: PostgresRecordTransfer, targets: readonly PostgresTableColumn[]) {
   const fields = new Map<string, PostgresTransferColumn | undefined>();
   for (const column of source.columns) fields.set(column.name, fields.has(column.name) ? undefined : column);
-  const crossEngine = 'dialect' in source.source && !!source.source.dialect;
+  const crossEngine = 'dialect' in source.source && !!source.source.dialect && source.source.dialect !== 'postgresql';
   return new Map(targets.flatMap(target => {
     const column = fields.get(target.name);
     return column && (crossEngine ? column.automaticType : column.type) === target.type && !target.sequenceDefault && postgresTransferColumnsCompatible(column, target)

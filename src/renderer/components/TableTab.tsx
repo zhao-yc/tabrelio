@@ -77,9 +77,10 @@ import { ResultInsertDialog, type FixedResultInsertTarget } from './ResultInsert
 import { ResultInsertSourceIntent } from '../resultInsertUi';
 import { createTableRowTransfer } from '../tableRowTransfer';
 import { tableRowTransferZh as rowTransferText } from '../locales/tableRowTransfer.zh-CN';
+import { postgresRecordTransferZh as recordTransferText } from '../locales/postgresRecordTransfer.zh-CN';
 import { resultInsertZh as resultInsertText } from '../locales/resultInsert.zh-CN';
 import { networkTransferData, networkTransferSource } from '../networkQueryTransfer';
-import type { PostgresRecordTransfer } from '../postgresRecordTransfer';
+import { captureMysqlTableTransfer, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { TableFilteredExportDialog } from './TableFilteredExportDialog';
 import { TableFilteredExportIntent } from '../tableFilteredExportUi';
 import { tableFilteredExportZh } from '../locales/tableFilteredExport.zh-CN';
@@ -1276,6 +1277,21 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
   const incomingTransferAvailable = pageExportAvailable && !!networkTransferSource(incomingQuery) &&
     (connection?.dialect === 'mysql' || connection?.dialect === 'mariadb') &&
     info?.objectKind === 'table' && info.engine?.toUpperCase() === 'INNODB' && filteredUpdateReadReady();
+  /** 暂存 MySQL／MariaDB 表页勾选快照，供 SQLite 目标沿查询结果的 typed 映射链路接收。 */
+  function stageTableTransfer(): void {
+    const source = filteredSelectPage.current, state = useWorkspace.getState();
+    if (tableReadAction.current !== tableReadRender || !rowTransferAvailable || !source || !connection ||
+        (connection.dialect !== 'mysql' && connection.dialect !== 'mariadb') || rowTransferSource.current ||
+        !filteredUpdateReadReady(source) || reloadBlocked() || activeGridEditor.current || record.hasInput() ||
+        collectChanges(rowsRef.current).length || state.settings.tabs.find(item => item.id === tab.id) !== tab || state.activeJobs[tab.id]) return;
+    try {
+      const data = snapshotTablePageExport(source.page, rowsRef.current, visibleKeys, selectedRowsRef.current);
+      const columns = source.page.columns.filter(column => visibleKeys.includes(column.key));
+      const snapshot = captureMysqlTableTransfer({ connectionId: tab.connectionId, database: base.database, table: base.table, label: connection.name }, connection.dialect, data, columns);
+      usePostgresRecordTransfer.setState({ snapshot }); setSelectedRows(new Set());
+      useWorkspace.getState().notify(recordTransferText.tableCapturedToNetwork(snapshot.rows.length));
+    } catch (reason) { setError(errorMessage(reason)); }
+  }
   /** 原页勾选只冻结一次；空选择、旧页或任何草稿都不能回退为整表/整页写入。 */
   function openRowTransfer(snapshot?: PostgresRecordTransfer): void {
     const source = filteredSelectPage.current, state = useWorkspace.getState();
@@ -1304,7 +1320,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
         incomingTransfer.current = { snapshot, committed: false, fixed: { target: base, connectionName: connection.name, textOnly,
           sourceLabel: 'title' in from
             ? resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result)
-            : resultInsertText.transferTableSource('PostgreSQL', from.label, from.database, from.table) } };
+            : resultInsertText.transferTableSource(from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.table) } };
       } else intent = createTableRowTransfer(source.page, originalRows, visibleKeys, originalSelected, owner, current);
       rowTransferIntent.current = intent; insertCopyBlockedRef.current = true; blockedRef.current = true; setRowTransferDialog(intent); setError('');
     } catch (reason) { if (rowTransferSource.current === token) rowTransferSource.current = null; setError(errorMessage(reason)); }
@@ -2751,7 +2767,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
 <button aria-label={filteredDeleteText.entry} title={filteredDeleteText.scope} disabled={!filteredDeleteAvailable} onClick={openFilteredDelete}>{filteredDeleteText.entry}</button>
 <button aria-label={tableFilteredExportZh.entry} title={tableFilteredExportZh.scope} disabled={!filteredExportAvailable} onClick={openFilteredExport}>{tableFilteredExportZh.entry}</button>
 <button title={pageExportText.hint} disabled={!pageExportAvailable} onClick={() => exportTablePage(false)}>{pageExportText.page}</button>
-<button title={pageExportText.hint} disabled={!pageExportAvailable || !selectedRows.size} onClick={() => exportTablePage(true)}>{pageExportText.selected}</button><button aria-label={rowTransferText.entry} title={rowTransferText.hint} disabled={!rowTransferAvailable} onClick={() => openRowTransfer()}>{rowTransferText.entry}</button>
+<button title={pageExportText.hint} disabled={!pageExportAvailable || !selectedRows.size} onClick={() => exportTablePage(true)}>{pageExportText.selected}</button><button aria-label={rowTransferText.entry} title={rowTransferText.hint} disabled={!rowTransferAvailable} onClick={() => openRowTransfer()}>{rowTransferText.entry}</button><button aria-label={recordTransferText.queryCapture} title={recordTransferText.queryCapture} disabled={!rowTransferAvailable} onClick={stageTableTransfer}>{recordTransferText.queryCapture}</button>
 <button aria-label={resultInsertText.transferEntry} disabled={!incomingTransferAvailable} onClick={() => { if (incomingQuery) openRowTransfer(incomingQuery); }}>{resultInsertText.transferEntry}</button></ActionMenuSection>
     <ActionMenuSection label={tableToolbarZh.danger}>{onTableDrop && <button title={tableDropZh.title} aria-label={tableDropZh.title} disabled={info?.objectKind !== 'table' || blocked || gridEditing || record.dirty || record.pending || changes.length > 0 || showPreferences || !!referenceDialog || !!pasteInsertDialog} onClick={() => { if (!rootElement.current?.querySelector('.grid-input')) onTableDrop(); }}>{tableDropZh.title}</button>}
 {onTableTruncate && <button title={tableTruncateZh.title} aria-label={tableTruncateZh.title} disabled={info?.objectKind !== 'table' || blocked || gridEditing || record.dirty || record.pending || changes.length > 0 || showPreferences || !!referenceDialog || !!pasteInsertDialog} onClick={() => { if (!rootElement.current?.querySelector('.grid-input')) onTableTruncate(); }}>{tableTruncateZh.title}</button>}</ActionMenuSection>
