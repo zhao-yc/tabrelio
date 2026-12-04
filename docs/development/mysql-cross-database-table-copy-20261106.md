@@ -4,7 +4,7 @@
 
 结构模式沿用 MySQL 8.0.46 和 8.4.11 的 Linux 普通 InnoDB 表能力。数据模式沿用 8.4.11 的能力。两端库名和来源表名须为非系统库的 ASCII 标识符，并通过现有权限、物理身份和依赖检查。预览及提交前会读取目标库的默认字符集、排序规则和加密选项，比较两次目录值，检查目标名未被表或视图占用。目标库的目录选项核对无法消除外部并发 DDL 的窗口。
 
-结构使用完全限定的 `CREATE TABLE … LIKE`。数据模式随后在独立的 `READ COMMITTED` 事务执行完全限定的 `INSERT … SELECT`。自增零值、定点数和二进制直接由服务器传递。建表和数据提交是两个阶段。数据失败、取消或提交未知时可能已有目标表，界面保留阶段回执供核对。当前范围排除外键、触发器和特殊索引等依赖，数据模式也排除生成列。[MySQL CREATE TABLE LIKE](https://dev.mysql.com/doc/refman/8.4/en/create-table-like.html) · [MySQL INSERT SELECT](https://dev.mysql.com/doc/refman/8.4/en/insert-select.html)
+结构使用完全限定的 `CREATE TABLE … LIKE`。数据模式随后在独立的 `READ COMMITTED` 事务执行完全限定的 `INSERT … SELECT`。自增零值、定点数和二进制直接由服务器传递。MySQL 8.4.11 已核验的数值生成列不进入 INSERT 列表，由目标按复制后的普通列重新计算。建表和数据提交是两个阶段。数据失败、取消或提交未知时可能已有目标表，界面保留阶段回执供核对。当前范围排除外键、触发器和特殊索引等依赖。[MySQL CREATE TABLE LIKE](https://dev.mysql.com/doc/refman/8.4/en/create-table-like.html) · [MySQL INSERT SELECT](https://dev.mysql.com/doc/refman/8.4/en/insert-select.html)
 
 ## 验收
 

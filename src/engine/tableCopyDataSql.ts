@@ -7,8 +7,10 @@ export interface TableCopyDataRead extends TableCopyStructureRead { dataCapabili
 /** 数据仍在服务器内传递；不取出源行，不经JS转换大整数、DECIMAL、NULL或二进制字节。 */
 export function planTableCopyData(read: TableCopyDataRead, target: TableCopyDataTarget, newName: string, database = target.database): { newName: string; createSql: string; insertSql: string; sql: string } {
   const plan = planTableCopyStructure(target, newName, database), columns = structureDocumentOf(read).columns;
-  if (!columns.length || read.generatedPlan?.columns.length || columns.some(column => !column.access.type.editable)) throw Error('数据复制仅支持已证明的普通可写列');
-  const names = columns.map(column => identifier(column.name)).join(', ');
+  if (!columns.length || columns.some(column => !column.access.type.editable && !read.generatedPlan?.columns.some(generated => generated.name === column.name))) throw Error('数据复制仅支持已证明的普通可写列及已核验生成列');
+  const writableColumns = columns.filter(column => column.access.type.editable);
+  if (!writableColumns.length) throw Error('数据复制至少需要一列普通可写字段');
+  const names = writableColumns.map(column => identifier(column.name)).join(', ');
   const insertSql = `INSERT INTO ${qualified(database, plan.newName)} (${names}) SELECT ${names} FROM ${qualified(target.database, target.table)};`;
   return { newName: plan.newName, createSql: plan.sql, insertSql, sql: plan.sql + '\n' + insertSql };
 }
@@ -17,7 +19,6 @@ export async function readTableCopyData(context: StructureTaskContext, target: T
   const read = await readTableCopyStructure(context, target), reasons = [...read.reasons]; let dataCapability = '';
   if (read.serverProfileId !== 'mariadb-11.4.13-like-v1' && (context.managed.status.dialect !== 'mysql' || read.serverVersion !== '8.4.11'))
     reasons.push('数据复制仅支持已核 MySQL 8.4.11 和 MariaDB 11.4.13 普通 InnoDB 表');
-  if (read.generatedPlan?.columns.length) reasons.push('生成列的数据复制语义尚未验收，当前只读');
   try {
     const facts = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SELECT @@SESSION.transaction_isolation AS isolation, @@SESSION.binlog_format AS binlogFormat, @@GLOBAL.log_bin AS logBin')).rows;
     const row = facts[0];

@@ -128,7 +128,11 @@ describe('同库复制结构及数据，真实Engine仅RAM驱动', () => {
     expect(events.at(-1)?.tableCopyData).toMatchObject({ dataCompleted: true, commitSubmitted: true, outcome: 'succeeded' });
   });
   it.each(['8.0.46', '8.4.12', '8.4.11-custom', '9.0.0'])('准确版本之外%s只读', async value => { version = value; expect((await get()).writable).toBe(false); expect(writes()).toEqual([]); });
-  it.each(['VIRTUAL', 'STORED'] as const)('%s生成列只读，不继承空表开放范围', async storage => { ordinaryGenerated(storage); const source = await get(); expect(source.writable).toBe(false); await expect(preview(source)).rejects.toThrow(); expect(writes()).toEqual([]); });
+  it.each(['VIRTUAL', 'STORED'] as const)('%s生成列由目标按已核验定义计算，INSERT只传普通列', async storage => {
+    ordinaryGenerated(storage); const source = await get(); expect(source.writable).toBe(true);
+    const plan = await preview(source); expect(plan.sql).toContain('INSERT INTO `db`.`t_copy` (`qty`, `price`) SELECT `qty`, `price` FROM `db`.`t`;');
+    expect(plan.sql).not.toContain('`total`'); const result = await apply(plan); expect(result).toMatchObject({ dataCompleted: true, definitionVerified: true });
+  });
   it.each(['foreign', 'trigger', 'view', 'partition'])('%s依赖或特殊表只读', async value => { dependency = value; expect((await get()).writable).toBe(false); expect(writes()).toEqual([]); });
   it('有CREATE无INSERT只读', async () => { grants = ["GRANT SELECT, SHOW VIEW, TRIGGER, PROCESS, CREATE ON *.* TO 'unit'@'host'"]; expect((await get()).writable).toBe(false); expect(writes()).toEqual([]); });
   it.each(['STATEMENT', 'MIXED'])('%s日志模式只读', async value => { binlogFormat = value; expect((await get()).writable).toBe(false); expect(writes()).toEqual([]); });

@@ -11,7 +11,7 @@ interface Snapshot extends TableCopyDataRead { id: string; target: TableCopyData
 interface Preview { snapshot: Snapshot; destination: TableCopyDataTarget; destinationStamp?: string; mode: typeof tableCopyDataMode; newName: string; createSql: string; insertSql: string; sql: string; bytes: number; expires: number; }
 const progress = (): TableCopyDataProgress => ({ phase: 'connecting', ddlSubmitted: false, ddlCompleted: false, dataSubmitted: false, insertCompleted: false, commitSubmitted: false, dataCompleted: false, definitionVerified: false, outcome: 'not-sent' });
 const warnings = [
-  '仅开放已核 MySQL 8.4.11 和 MariaDB 11.4.13 同一连接的普通 InnoDB 表；不复制生成列、外键、触发器、视图依赖、授权或跨连接数据。',
+  '仅开放已核 MySQL 8.4.11 和 MariaDB 11.4.13 同一连接的 InnoDB 表；普通可写列由服务器复制，已核验的 MySQL 生成列由目标按定义重新计算，不复制外键、触发器、视图依赖、授权或跨连接数据。',
   'CREATE LIKE与数据事务分开，整体不是原子操作。失败或取消可能留下空表；提交结果未知可能已有数据，不自动重放、覆盖或补DROP。',
   '预览只读元数据，不读行、不固定数据快照。执行使用READ COMMITTED，INSERT SELECT读取该语句执行时可见的已提交数据；目标行锁、空间、日志和IO可能影响服务器。',
   '请在维护窗口暂停两端写入及并行DDL；建表与取得事务元数据锁之间存在外部窗口，身份重核不能消除该窗口。',
