@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.29 — 表页跨驱动记录传输
+
+表页勾选记录可暂存为带逐格存储类型的跨库来源，沿现有字段映射、预检和事务草稿链路写入 SQLite、PostgreSQL、MySQL 或 MariaDB 目标表。补齐 SQLite 到 SQLite、SQLite 到 PostgreSQL、PostgreSQL 到 SQLite 及网络表的表页入口，并保留源页、可见列和失败回滚边界。见[版本说明](docs/releases/v0.29.29.md)。
+
 ## 0.29.28 — SQLite 业务键传输与多表结构重建
 
 SQLite 批量数据传输可按业务唯一键匹配记录，按独立目标条件替换数据，并沿多级关系转换外键。结构同步可在一个事务内重建多张表的字段，并同步所选索引和触发器。见[版本说明](docs/releases/v0.29.28.md)。
