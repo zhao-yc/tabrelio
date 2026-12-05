@@ -6,6 +6,7 @@ import type { DraftRow } from '../../src/renderer/dataChanges';
 import type { TableInfo } from '../../src/shared/contracts';
 import { tableCopyMetadataKey } from '../../src/shared/tableCopySource';
 import { tablePageExportZh as text } from '../../src/renderer/locales/tablePageExport.zh-CN';
+import { tableCheckedExportZh as checkedText } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 import { tableHeaderCopyZh } from '../../src/renderer/locales/tableHeaderCopy.zh-CN';
 import { tableRowTransferZh as transferText } from '../../src/renderer/locales/tableRowTransfer.zh-CN';
 import { resultInsertZh as insertText } from '../../src/renderer/locales/resultInsert.zh-CN';
@@ -54,7 +55,7 @@ afterEach(async () => { if (root) { await act(async () => root!.unmount()); root
 afterAll(() => { restoreNavigationMenuPort(); for (const [name, descriptor] of globals) if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); });
 
 /** 所有IPC都在RAM内响应；未知命令立即失败，绝不连接服务器或真实数据库。 */
-async function mount(overrides: Record<string, (input: any) => Promise<any>> = {}) {
+async function mount(overrides: Record<string, (input: any) => Promise<any>> = {}, paginated = false) {
   commands = []; previews = []; pages = []; exports = []; insertPreviews = []; insertApplies = [];
   const info: TableInfo = { database: 'db', name: 'items', objectKind: 'table', engine: 'InnoDB', primaryKey: ['id'], editableKey: ['id'], foreignKeys: [], indexes: [], ddl: '', columns: ['id', 'note', 'num', 'doc', 'bin'].map(name => ({ name, type: name === 'num' ? 'decimal(65,30)' : name === 'doc' ? 'json' : name === 'bin' ? 'blob' : 'text', nullable: name !== 'id' && name !== 'num', defaultValue: null, extra: name === 'id' ? 'auto_increment' : '', generated: false, comment: '' })) };
   const source = [1, 2, 3].map(id => ({ id: String(id), note: id === 2 ? null : '原' + id, num: '0.00000000000000000000001', doc: '{"n":900719925474099312345,"x":-0}', bin: { type: 'binary', base64: 'AP8=' } }));
@@ -75,7 +76,11 @@ async function mount(overrides: Record<string, (input: any) => Promise<any>> = {
     if (command === 'result.insertApply') { insertApplies.push(structuredClone(input)); return { target: { connectionId: '目标', database: 'target_db', table: 'dest' }, rows: insertPreviews.at(-1).data.rows.length, outcome: 'committed', commitAcknowledged: true }; }
     if (command === 'result.insertRelease') return;
     if (command === 'table.presets.list') return { revision: 0, source: 'absent', bindingToken: 'ram-only', entries: [] };
-    if (command === 'table.page') { pages.push(structuredClone(input)); return { page: input.page, pageSize: input.pageSize, hasMore: false, rows: structuredClone(source), columns: info.columns.map(column => ({ key: column.name, name: column.name, type: column.type })), copyMetadataKey: tableCopyMetadataKey(info) }; }
+    if (command === 'table.page') {
+      pages.push(structuredClone(input));
+      const rows = paginated && input.page === 2 ? source.map(row => ({ ...row, id: String(Number(row.id) + 3) })) : source;
+      return { page: input.page, pageSize: input.pageSize, hasMore: paginated && input.page === 1, rows: structuredClone(rows), columns: info.columns.map(column => ({ key: column.name, name: column.name, type: column.type })), copyMetadataKey: tableCopyMetadataKey(info) };
+    }
     if (command === 'table.preview') { previews.push(structuredClone(input)); return { sql: '仅RAM预览', warnings: [] }; }
     throw Error('禁止额外IO：' + command);
   } };
@@ -142,6 +147,55 @@ async function prepareTransfer(): Promise<void> {
 }
 
 describe('表页勾选记录跨库复制真实React接线', () => {
+  it('跨页收集经正式入口按原页顺序预览和追加，保持当前页勾选及已收集记录', async () => {
+    await mount({}, true);
+    expect(button(checkedText.transfer).disabled).toBe(true);
+    await click(zh.common.pageNext);
+    await select([2]);
+    await click(checkedText.collect);
+    await click(zh.table.firstPage);
+    await select([1]);
+    await click(checkedText.collect);
+    await select([0]);
+    const before = [...commands], originalSelection = grid.props.selectedRows;
+    await click(checkedText.transfer);
+    expect(dialog(transferText.collectedTitle)).not.toBeNull();
+    expect(commands).toEqual(before);
+    expect(document.querySelector(`[aria-label="${insertText.timeZone}"]`)!.value).toBe('');
+    await prepareTransfer();
+    await transferField(insertText.timeZone, '+08:00', 'input');
+    await click(insertText.preview);
+    expect(insertPreviews).toHaveLength(1);
+    expect(insertPreviews[0].data.rows).toEqual([
+      { id: '2', note: null, num: '0.00000000000000000000001', bin: { type: 'binary', base64: 'AP8=' } },
+      { id: '6', note: '原3', num: '0.00000000000000000000001', bin: { type: 'binary', base64: 'AP8=' } },
+    ]);
+    expect(insertApplies).toHaveLength(0);
+    await transferField(insertText.confirmation, 'target_db.dest', 'textarea');
+    const acknowledgement = document.querySelector(`[aria-label="${insertText.acknowledge}"]`)!;
+    await act(async () => { acknowledgement.checked = true; acknowledgement.dispatchEvent(new MemoryEvent('click')); });
+    await click(insertText.apply);
+    expect(insertApplies).toHaveLength(1);
+    await click(insertText.close);
+    expect(grid.props.selectedRows).toBe(originalSelection);
+    expect(document.body.textContent).toContain(checkedText.summary(2, 2));
+    expect(commands.filter(command => command === 'table.page')).toEqual(before.filter(command => command === 'table.page'));
+  });
+
+  it('清空跨页收集后拒绝旧入口，即使当前页还有勾选也不会改用本页来源', async () => {
+    await mount();
+    await select([0]);
+    await click(checkedText.collect);
+    const old = callback(button(checkedText.transfer));
+    await click(checkedText.clear);
+    await act(async () => old());
+    expect(button(checkedText.transfer).disabled).toBe(true);
+    expect(dialog(transferText.collectedTitle)).toBeNull();
+    expect(dialog(transferText.title)).toBeNull();
+    expect(grid.props.selectedRows.size).toBe(1);
+    expect(insertPreviews).toHaveLength(0);
+  });
+
   it('开门零请求、显式目录/时区/映射后单次提交；原选择、原页和隐藏字段保持', async () => {
     await mount(); expect(button(transferText.entry).disabled).toBe(true); await select([2, 0]);
     const before = [...commands], originalRows = grid.rows, originalSelection = grid.props.selectedRows;

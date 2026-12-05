@@ -69,13 +69,13 @@ import { tableFilterGroupAfterChange, tableFilterGroupWithMode, tableFilterGroup
 import { tableFilterGroupsZh as groupText } from '../locales/tableFilterGroups.zh-CN';
 import { validateFilterGroup } from '../../shared/filtering';
 import { snapshotTablePageExport } from '../tablePageExport';
-import { useTableCheckedExport } from '../tableCheckedExport';
+import { useTableCheckedExport, type TableCheckedExport } from '../tableCheckedExport';
 import { TableCheckedExportActions } from './TableCheckedExportActions';
 import { tablePageExportZh as pageExportText } from '../locales/tablePageExport.zh-CN';
 import { ResultExportDialog } from './ResultExportDialog';
 import { ResultInsertDialog, type FixedResultInsertTarget } from './ResultInsertDialog';
 import { ResultInsertSourceIntent } from '../resultInsertUi';
-import { createTableRowTransfer } from '../tableRowTransfer';
+import { createCollectedTableRowTransfer, createTableRowTransfer } from '../tableRowTransfer';
 import { tableRowTransferZh as rowTransferText } from '../locales/tableRowTransfer.zh-CN';
 import { postgresRecordTransferZh as recordTransferText } from '../locales/postgresRecordTransfer.zh-CN';
 import { resultInsertZh as resultInsertText } from '../locales/resultInsert.zh-CN';
@@ -259,7 +259,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
   const [cellFilterSeed, setCellFilterSeed] = useState<FilterDraft>();
   const [columnFilterRequest, setColumnFilterRequest] = useState<ColumnFilterRequest>();
   const [pageExport, setPageExport] = useState<{ data: ResultExportData; selected: boolean; scope?: 'collected' | 'rectangle' } | null>(null), pageExportRef = useRef(pageExport);
-  const [rowTransferDialog, setRowTransferDialog] = useState<ResultInsertSourceIntent | null>(null), rowTransferIntent = useRef<ResultInsertSourceIntent | null>(null);
+  const [rowTransferDialog, setRowTransferDialog] = useState<{ intent: ResultInsertSourceIntent; collected: boolean } | null>(null), rowTransferIntent = useRef<ResultInsertSourceIntent | null>(null);
   const incomingTransfer = useRef<{ snapshot: PostgresRecordTransfer; fixed: FixedResultInsertTarget; committed: boolean } | null>(null);
   const rowTransferSource = useRef<object | null>(null), rowTransferEnvironment = useRef<unknown[]>([]);
   const rowTransferBusy = useRef<{ lease?: WorkspaceBusyLease; acquiring: boolean; releasing: boolean } | null>(null);
@@ -1269,11 +1269,12 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
   }
   const pageExportAvailable = !restoredDraftView && !blocked && !preferencesLoading && !externalStale && !gridEditing && !record.dirty && !record.pending && !changes.length && !!info && !!page && !!visibleKeys.length;
   // 只观察来源变更；本窗口自己的忙态不改变原数据来源，也不能借此豁免其它作业。
-  const rowTransferValues = [...filteredExportValues, selectedRows, visibleKeys, layoutRevision.current, record.dirty, record.pending, gridEditing, restoredDraftView];
+  const rowTransferValues = [...filteredExportValues, selectedRows, visibleKeys, checkedExport.value, layoutRevision.current, record.dirty, record.pending, gridEditing, restoredDraftView];
   if (rowTransferValues.length !== rowTransferEnvironment.current.length || rowTransferValues.some((value, index) => value !== rowTransferEnvironment.current[index])) {
     rowTransferIntent.current?.invalidate(); rowTransferEnvironment.current = rowTransferValues;
   }
   const rowTransferAvailable = pageExportAvailable && !!connection && selectedRows.size > 0 && filteredUpdateReadReady();
+  const checkedRowTransferAvailable = pageExportAvailable && !!connection && !!checkedExport.value && filteredUpdateReadReady();
   const incomingTransferAvailable = pageExportAvailable && !!networkTransferSource(incomingQuery) &&
     (connection?.dialect === 'mysql' || connection?.dialect === 'mariadb') &&
     info?.objectKind === 'table' && info.engine?.toUpperCase() === 'INNODB' && filteredUpdateReadReady();
@@ -1292,10 +1293,12 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       useWorkspace.getState().notify(recordTransferText.tableCapturedToNetwork(snapshot.rows.length));
     } catch (reason) { setError(errorMessage(reason)); }
   }
-  /** 原页勾选只冻结一次；空选择、旧页或任何草稿都不能回退为整表/整页写入。 */
-  function openRowTransfer(snapshot?: PostgresRecordTransfer): void {
+  /** 本页和跨页收集各自冻结来源，准确集合失效时不能回退到当前页。 */
+  function openRowTransfer(snapshot?: PostgresRecordTransfer, collected?: TableCheckedExport): void {
     const source = filteredSelectPage.current, state = useWorkspace.getState();
-    if (tableReadAction.current !== tableReadRender || !(snapshot ? incomingTransferAvailable && readIncomingQuery?.() === snapshot : rowTransferAvailable) || rowTransferSource.current || !filteredUpdateReadReady(source) || reloadBlocked() || activeGridEditor.current || record.hasInput() || collectChanges(rowsRef.current).length || state.settings.tabs.find(item => item.id === tab.id) !== tab || state.activeJobs[tab.id] || state.connections.find(item => item.id === tab.connectionId) !== connection) return;
+    const available = snapshot ? incomingTransferAvailable && readIncomingQuery?.() === snapshot
+      : collected ? checkedRowTransferAvailable && checkedExport.value === collected && checkedExportCurrent() : rowTransferAvailable;
+    if (tableReadAction.current !== tableReadRender || !available || rowTransferSource.current || !filteredUpdateReadReady(source) || reloadBlocked() || activeGridEditor.current || record.hasInput() || collectChanges(rowsRef.current).length || state.settings.tabs.find(item => item.id === tab.id) !== tab || state.activeJobs[tab.id] || state.connections.find(item => item.id === tab.connectionId) !== connection) return;
     const token = {}, originalRows = rowsRef.current, originalSelected = selectedRowsRef.current, profile = connection, version = connectionVersion, layout = layoutRevision.current, environment = rowTransferEnvironment.current, owner = uid();
     rowTransferSource.current = token;
     try {
@@ -1305,6 +1308,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
           && now.settings.activeTabId === tab.id && now.settings.tabs.find(item => item.id === tab.id) === tab
           && now.connections.find(item => item.id === tab.connectionId) === profile && (now.connectionVersions[tab.connectionId] ?? 0) === version
           && rowsRef.current === originalRows && selectedRowsRef.current === originalSelected && layoutRevision.current === layout
+          && (!collected || checkedExport.current() && checkedExport.value === collected)
           && !activeGridEditor.current && !recordControllerRef.current?.hasInput() && !collectChanges(rowsRef.current).length
           && !preferencesLock.current && !loadingCount.current && !applyingRef.current && !previewingRef.current && !copyPendingRef.current
           && (!snapshot || readIncomingQuery?.() === snapshot)
@@ -1321,8 +1325,9 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
           sourceLabel: 'title' in from
             ? resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result)
             : resultInsertText.transferTableSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.table) } };
-      } else intent = createTableRowTransfer(source.page, originalRows, visibleKeys, originalSelected, owner, current);
-      rowTransferIntent.current = intent; insertCopyBlockedRef.current = true; blockedRef.current = true; setRowTransferDialog(intent); setError('');
+      } else if (collected) intent = createCollectedTableRowTransfer(collected.result, owner, current);
+      else intent = createTableRowTransfer(source.page, originalRows, visibleKeys, originalSelected, owner, current);
+      rowTransferIntent.current = intent; insertCopyBlockedRef.current = true; blockedRef.current = true; setRowTransferDialog({ intent, collected: !!collected }); setError('');
     } catch (reason) { if (rowTransferSource.current === token) rowTransferSource.current = null; setError(errorMessage(reason)); }
   }
   /** 仅本次operation可持有自己的busy世代；旧释放不能清除后继工作区作业。 */
@@ -2808,6 +2813,8 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       position={page?.page ?? -1} selected={selectedRows.size}
       ready={pageExportAvailable && settings.activeTabId === tab.id} hasDrafts={!!changes.length}
       onCollect={collectCheckedPage} onExport={exportCollectedPages}
+      onTransfer={() => { if (checkedExport.value) openRowTransfer(undefined, checkedExport.value); }}
+      canTransfer={checkedRowTransferAvailable}
       onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>}
     <div className="table-action-bar mysql-table-page-status"><span className={changes.length ? 'warning-text' : 'muted'}>{changes.length ? formatText(zh.table.text015, changes.length) : formatText(zh.table.text016, page?.rows.length ?? 0)}</span>{record.dirty && <span className="warning-text">{recordViewZh.inputDirty}</span>}{(changes.length > 0 || record.dirty) && <><button disabled={blocked} onClick={() => { if (canReload()) void load(); }}><Undo2 size={13}/>{zh.table.text018}</button><button className="primary" disabled={blocked || applyRecovery.locked} onClick={() => void makePreview()}><Save size={13}/>{zh.table.text019}</button></>}<span className="grow"/><label className="inline-field">{zh.table.text020}<select ref={pageSizeSelect} aria-label={zh.table.text021} value={pageSizeDraft === null ? pageSize : 'custom'} disabled={blocked || restoredDraftView || gridEditing} onChange={event => changePageSize(event.target.value)}>{!tablePageSizePresets.includes(pageSize) && <option value={pageSize}>{pageSize}</option>}{tablePageSizePresets.map(size => <option key={size} value={size}>{size}</option>)}<option value="custom">{zh.table.customPageSize}</option></select>{zh.table.text022}</label>
       {pageSizeDraft !== null && <form className="page-jump" onSubmit={event => { event.preventDefault(); changePageSize(pageSizeDraft); }} onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); closePageSizeDraft(); } }}>
@@ -2828,8 +2835,8 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       <button type="button" disabled={!statisticsAvailable || !countPageAvailable} title={tableStatisticsZh.countHint} onClick={() => openTableStatistics(true)}>{tableStatisticsZh.countTitle}</button>
       <span aria-live="polite" title={visiblePageCount === undefined ? undefined : tableStatisticsZh.recentCountHint}>{visiblePageCount === undefined ? '' : tableStatisticsZh.recentCount(visiblePageCount)}</span>
     </div>
-    {rowTransferDialog && <ResultInsertDialog intent={rowTransferDialog} sourceMode="table-selection" fixed={incomingTransfer.current?.fixed} onActivity={rowTransferActivity} onClose={() => closeRowTransfer(rowTransferDialog)} onCommitted={output => {
-      if (rowTransferIntent.current === rowTransferDialog && incomingTransfer.current) incomingTransfer.current.committed = true;
+    {rowTransferDialog && <ResultInsertDialog intent={rowTransferDialog.intent} sourceMode={rowTransferDialog.collected ? 'table-collection' : 'table-selection'} fixed={incomingTransfer.current?.fixed} onActivity={rowTransferActivity} onClose={() => closeRowTransfer(rowTransferDialog.intent)} onCommitted={output => {
+      if (rowTransferIntent.current === rowTransferDialog.intent && incomingTransfer.current) incomingTransfer.current.committed = true;
       useWorkspace.getState().notify(rowTransferText.committed(output.rows));
     }} onCleanupError={message => useWorkspace.getState().notify(message, true)}/>}
     {pageExport && <ResultExportDialog result={pageExport.data} tabId={tab.id} scope={pageExport.scope ?? 'table'} selected={pageExport.selected} allowSql={pageExport.scope !== 'collected'} onClose={() => { if (pageExportRef.current === pageExport) { pageExportRef.current = null; setPageExport(null); } }}/>}

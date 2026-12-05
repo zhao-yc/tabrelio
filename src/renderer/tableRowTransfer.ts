@@ -1,4 +1,4 @@
-import type { TablePage } from '../shared/contracts';
+import type { ResultExportData, TablePage } from '../shared/contracts';
 import type { DraftRow } from './dataChanges';
 import { resultInsertZh as text } from './locales/resultInsert.zh-CN';
 import { ResultInsertSourceIntent } from './resultInsertUi';
@@ -16,6 +16,18 @@ export function createTableRowTransfer(page: TablePage, rows: readonly DraftRow[
     return intent;
   } catch {
     // 不泄露原字段、底层校验或守卫异常，所有失败保持同一安全提示。
+    throw Error(text.stale);
+  }
+}
+
+/** 复用已按页收集的 typed 快照，跨页复制不重新读取数据库或拼接查询。 */
+export function createCollectedTableRowTransfer(data: ResultExportData, owner: string, guard: () => boolean): ResultInsertSourceIntent {
+  try {
+    if (guard() !== true) throw Error(text.stale);
+    const intent = new ResultInsertSourceIntent(data, true, owner, guard);
+    if (!intent.current()) throw Error(text.stale);
+    return intent;
+  } catch {
     throw Error(text.stale);
   }
 }

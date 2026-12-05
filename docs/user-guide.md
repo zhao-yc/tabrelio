@@ -708,6 +708,8 @@ MySQL、MariaDB、SQLite 和 PostgreSQL 的查询结果区都可以用「按关�
 
 在 MySQL、MariaDB、PostgreSQL 或 SQLite 的表或视图中，在每一页勾选所需记录并点「收集本页勾选」。收集区会显示累计页数和记录数。返回原页可点「更新本页收集」替换该页，取消全部勾选后更新可移除该页。点「导出已收集记录」预览并保存文件，记录按页码与页内显示顺序排列。[网络数据库跨页勾选导出](development/network-checked-export-20261108.md) · [SQLite 跨页勾选导出](development/sqlite-checked-export-20261108.md)
 
+MySQL 和 MariaDB 的收集区还提供「复制已收集记录到已有表」。选择目标 MySQL 或 MariaDB InnoDB 表，核对字段映射及时间解释偏移，再预览并确认追加。来源使用各页收集时的勾选记录与可见列，按页码和页内显示顺序写入。各页可能在不同时点读取。关闭窗口后保留收集内容及当前页勾选。
+
 在 MySQL 或 MariaDB 的可编辑表里，可以在不同页勾选记录，再到「多页草稿」点击「删除保留页勾选记录」。核对确认框里的页号和数量后，所选记录会标为待删除。可回到各页撤销，或通过原预览入口核对 SQL 后一次提交。[跨页勾选删除](development/workspace-checked-delete-20261108.md)
 
 SQLite 的可编辑表也可以在「SQLite 多页草稿」删除各保留页的勾选记录。返回有效缓存页时可看到原勾选。确认各页数量后先生成待删除草稿，再用「预览 SQLite 修改」核对并提交。[SQLite 跨页勾选删除](development/sqlite-workspace-checked-delete-20261108.md)

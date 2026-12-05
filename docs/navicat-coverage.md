@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+MySQL 和 MariaDB 表页支持将已收集的跨页勾选记录复制到已有 MySQL 或 MariaDB InnoDB 表，沿用字段映射、预览和事务追加。来源按收集时的可见字段和页序保留原值。M04 继续为部分覆盖。[使用说明](user-guide.md)
+
 2026-12-05 源码增量。SQLite 普通表页勾选记录可保留可见列和逐格存储类，暂存后沿现有字段映射及新增草稿链路复制到 PostgreSQL、MySQL 或 MariaDB 目标表。M04 继续为部分覆盖。[SQLite 到 PostgreSQL 的记录复制](development/sqlite-postgres-record-transfer-20261106.md)
 
 2026-12-04 源码增量。MySQL／MariaDB 表页勾选快照可暂存为带协议类型的跨库记录来源，沿现有字段映射和草稿链路写入 PostgreSQL、SQLite 或网络表目标。M04 继续为部分覆盖。[MySQL／MariaDB 到 SQLite 的记录复制](development/mysql-sqlite-record-transfer-20261106.md)

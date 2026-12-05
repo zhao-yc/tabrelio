@@ -5,7 +5,9 @@ import ts from 'typescript';
 import type { TablePage } from '../../src/shared/contracts';
 import type { DraftRow } from '../../src/renderer/dataChanges';
 import { resultInsertZh as text } from '../../src/renderer/locales/resultInsert.zh-CN';
-import { createTableRowTransfer } from '../../src/renderer/tableRowTransfer';
+import { createCollectedTableRowTransfer, createTableRowTransfer } from '../../src/renderer/tableRowTransfer';
+import { replaceTableCheckedExport } from '../../src/renderer/tableCheckedExport';
+import { snapshotTablePageExport } from '../../src/renderer/tablePageExport';
 
 it.each([{ argv: [] as string[] }, { argv: ['--list'] }])('实库原生入口默认和列表不加载驱动或桌面：%j', ({ argv }) => {
   const source = readFileSync(new URL('../e2e/table-row-transfer.spec.ts', import.meta.url), 'utf8'), skip = vi.fn();
@@ -96,4 +98,20 @@ describe('表浏览页勾选转入目标表的冻结来源', () => {
     expect(Object.isFrozen(intent.data.rows[0])).toBe(true); expect(Object.isFrozen(intent.data.rows[0].bin)).toBe(true);
     allowed = false; expect(intent.current()).toBe(false);
   });
+});
+
+it('跨页收集来源按页码冻结，拒绝空集合和变更后的旧来源', () => {
+  const { page, rows, visible } = fixture(), scope = {};
+  const later = replaceTableCheckedExport(scope, 'columns', undefined, 2, snapshotTablePageExport(page, rows, visible, new Set(['r1'])))!;
+  const both = replaceTableCheckedExport(scope, 'columns', later, 1, snapshotTablePageExport(page, rows, visible, new Set(['r0'])))!;
+  let valid = true;
+  const intent = createCollectedTableRowTransfer(both.result, '跨页窗口', () => valid);
+  both.result.rows[0].note = '外部修改';
+  expect(intent.data.rows.map(row => row.id)).toEqual(['18446744073709551615', '9007199254740993']);
+  expect(intent.data.rows[0].note).toBeNull();
+  valid = false;
+  expect(intent.current()).toBe(false);
+  valid = true;
+  expect(intent.current()).toBe(false);
+  expect(() => createCollectedTableRowTransfer({ ...both.result, rows: [] }, '空集合', () => true)).toThrow(text.stale);
 });
