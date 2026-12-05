@@ -24,6 +24,7 @@ import { resolveWorkbenchTarget } from '../../src/main/workbench';
 import { externalObjectUrisZh } from '../../src/shared/externalObjectUris.zh-CN';
 import { applicationMenuRamPort } from './application-menu-ram-port';
 import { productName } from '../../src/shared/productName';
+import { queryExportFileFormat } from '../../src/shared/queryStreamExport';
 
 /** 可控等待只替换broker物理边界，真实Main dispatch/helper/IPC保持原文。 */
 export function deferred<T = any>() { let resolve!: (value: T) => void, reject!: (error: Error) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
@@ -78,6 +79,7 @@ export function mainColumnsHarness() {
   let handler!: (event: any, payload: any) => Promise<any>;
   const context = createContext({
     TableReadFailure,
+    queryExportFileFormat,
     // 未打开结果写入用途时的真实初始空协调器，不登记任务、预览或写入能力。
     resultInserts: { observe() {}, invalidateConnection(_connectionId: string) {}, engineExited() {}, has: (_taskId: string) => false }, resultInsertProgress: new Map(),
     filteredUpdateProgress: new Map(), filteredDeleteProgress: new Map(),

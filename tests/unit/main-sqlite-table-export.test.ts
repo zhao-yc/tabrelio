@@ -138,7 +138,7 @@ describe('SQLite 查询导出 IPC', () => {
     });
     const work = f.run('sqlite.queryExport', request);
     const rejected = expect(work).rejects.toThrow();
-    await flush();
+    await vi.waitFor(() => expect(f.request).toHaveBeenCalledWith('sqlite.queryExport', expect.anything()));
     expect(f.owners.has(request.taskId)).toBe(true);
     f.setRevision(8);
     f.owners.observe();
