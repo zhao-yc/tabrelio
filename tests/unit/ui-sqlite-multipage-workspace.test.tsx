@@ -10,12 +10,18 @@ import { memoryDocument, MemoryEvent, type MemoryNode } from '../fixtures/memory
 import type { SqliteConnectionProfile } from '../../src/shared/contracts';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import { installNavigationMenuRamPort, navigationMenuRamButton } from '../helpers/navigationMenuRamPort';
+import { tableCheckedExportZh as checkedText } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
+import { usePostgresRecordTransfer } from '../../src/renderer/postgresRecordTransfer';
+import type { SqliteCheckedRows } from '../../src/renderer/sqliteTableSelection';
 
-const { request, sequence } = vi.hoisted(() => ({ request: vi.fn(), sequence: { value: 0 } }));
+const { request, sequence, checkFirstRow } = vi.hoisted(() => ({ request: vi.fn(), sequence: { value: 0 }, checkFirstRow: { current: () => {} } }));
 vi.mock('../../src/renderer/lib', async original => ({ ...await original<object>(), invoke: request, uid: () => 'import-parent-' + ++sequence.value }));
 // 仅替代无布局的网格/编辑器端口；真实TableTab、Browser、Source、导入事件/effect与store完整运行。
 vi.mock('../../src/renderer/components/ResultsGrid', () => ({ ResultsGrid: ({ rows }: { rows: Record<string, unknown>[] }) => <div role="grid">{rows.map(row => Object.values(row).join('|')).join(';')}</div> }));
-vi.mock('../../src/renderer/components/SqliteTableEditGrid', () => ({ SqliteTableEditGrid: ({ rows }: { rows: any[] }) => <div role="grid">{rows.map(row => row.values.map((value: any) => value?.value ?? value?.kind ?? 'DEFAULT').join('|')).join(';')}</div> }));
+vi.mock('../../src/renderer/components/SqliteTableEditGrid', () => ({ SqliteTableEditGrid: ({ rows, page, onCheckedRows }: Pick<SqliteCheckedRows, 'rows' | 'page'> & { onCheckedRows(capture: SqliteCheckedRows): void }) => {
+  checkFirstRow.current = () => onCheckedRows({ rows, page, selected: rows.slice(0, 1), current: () => true, selectionCurrent: () => true });
+  return <div role="grid">{rows.map(row => row.values.map(value => value && 'value' in value ? value.value : value?.kind ?? 'DEFAULT').join('|')).join(';')}</div>;
+} }));
 vi.mock('../../src/renderer/components/SqlEditor', () => ({ SqlEditor: () => null }));
 vi.mock('../../src/renderer/components/ResultExportDialog', () => ({ ResultExportDialog: () => null }));
 let uiCommands: typeof import('../../src/renderer/uiCommands')['uiCommands'];
@@ -65,6 +71,27 @@ const field=()=>document.querySelector('[aria-label="'+editText.value('note')+'"
 async function open(){await click(editText.editRow);expect(field()).not.toBeNull();}
 async function stageAndNext(value:string){await open();await input(editText.value('note'),value);await click(editText.saveNextPageRecord);}
 async function confirmApply(){const checkbox=document.querySelector('[aria-label="'+editText.confirmation+'"]')!;await act(async()=>props(checkbox).onChange({target:{checked:true}}));await click(editText.submit);}
+it('SQLite 多页勾选通过原表页暂存记录和值类型，暂存零读写', async () => {
+  const previous = usePostgresRecordTransfer.getState().snapshot;
+  try {
+    const fixture = await mountMulti();
+    expect(button(checkedText.stageTransfer).disabled).toBe(true);
+    await act(async () => checkFirstRow.current());
+    await click(checkedText.collect);
+    await click(browse.next);
+    await act(async () => checkFirstRow.current());
+    await click(checkedText.collect);
+    const commands = request.mock.calls.length;
+    await click(checkedText.stageTransfer);
+    const snapshot = usePostgresRecordTransfer.getState().snapshot!;
+    expect(snapshot.source).toMatchObject({ dialect: 'sqlite', table: 'items' });
+    expect(snapshot.sqliteStorage).toEqual(['it', 'it']);
+    expect(snapshot.rows.map(row => [...row.values()])).toEqual([['1', '原一'], ['2', '原二']]);
+    expect(document.body.textContent).toContain(checkedText.summary(2, 2));
+    expect(request.mock.calls).toHaveLength(commands);
+    expect(fixture.writes()).toHaveLength(0);
+  } finally { await act(async () => usePostgresRecordTransfer.setState({ snapshot: previous })); }
+});
 it('正式父页表单暂存跨页、原输入返回及旧关闭回调不借新票据，缓存往返零额外读取',async()=>{
  const f=await mountMulti(),value=' {"n":9007199254740993,"n":1e999}\r\n';await stageAndNext(value);expect(field().value).toBe('原二');const close=props(button(editText.cancelInput)).onClick,reads=f.reads().length;await click(editText.previousPageRecord);expect(field().value).toBe(value.replace(/\r\n/g,'\n'));expect(f.reads()).toHaveLength(reads);await act(async()=>close());expect(field().value).toBe(value.replace(/\r\n/g,'\n'));await click(editText.cancelInput);expect(document.querySelector('[role="grid"]')!.textContent).toContain(value);await click(editText.preview);expect(f.plans()[0][1].changes[0].values.find((field:any)=>field.column==='note').value.value).toBe(value);await click(editText.closePreview);expect(f.confirm).not.toHaveBeenCalled();expect(f.writes()).toHaveLength(0);expect(useWorkspace.getState().dirtyTabs[f.tab.id]).toBe(true);
 });

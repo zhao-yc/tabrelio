@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
-import { snapshotSqliteCheckedExport, sqliteCheckedExportSignature } from '../../src/renderer/sqliteCheckedExport';
+import { projectSqliteTableStorage, snapshotSqliteCheckedExport, sqliteCheckedExportSignature } from '../../src/renderer/sqliteCheckedExport';
 import { replaceTableCheckedExport, type TableCheckedExport } from '../../src/renderer/tableCheckedExport';
 import type { ResultColumn } from '../../src/shared/contracts';
+import { captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
+import { queryToSqliteValues } from '../../src/renderer/sqliteRecordTransfer';
 
 function collectSqliteCheckedExport(scope: object, current: TableCheckedExport | undefined, page: SqliteTablePage, columns: ResultColumn[], indices: ReadonlySet<number>) {
-  return replaceTableCheckedExport(scope, sqliteCheckedExportSignature(page, columns), current, page.offset, snapshotSqliteCheckedExport(page, columns, indices));
+  return replaceTableCheckedExport(scope, sqliteCheckedExportSignature(page, columns), current, page.offset,
+    snapshotSqliteCheckedExport(page, columns, indices), projectSqliteTableStorage(page, columns, [...indices].sort((a, b) => a - b)));
 }
 
 function fixture(offset: number): SqliteTablePage {
@@ -22,6 +25,30 @@ function fixture(offset: number): SqliteTablePage {
 }
 
 describe('SQLite 跨页勾选导出', () => {
+  it('跨页按记录顺序保留逐格存储类，数字文本和整数原文相同也能区分', () => {
+    const scope = {}, first = fixture(0), second = fixture(2);
+    for (const page of [first, second]) for (const column of page.result.columns) column.type = 'SQLITE';
+    first.storageTypes = ['ib', 'in'];
+    second.storageTypes = ['tb', 'in'];
+    const projected = (page: SqliteTablePage) => [page.result.columns[1], page.result.columns[0]];
+    const late = collectSqliteCheckedExport(scope, undefined, second, projected(second), new Set([0]))!;
+    const both = collectSqliteCheckedExport(scope, late, first, projected(first), new Set([1, 0]))!;
+    expect(both.sqliteStorage).toEqual(['bi', 'ni', 'bt']);
+    expect(Object.keys(both.result).sort()).toEqual(['columns', 'rows', 'truncated']);
+    second.storageTypes[0] = 'ib';
+    const snapshot = captureSqliteTableTransfer({ ...first.target, label: 'SQLite 测试' }, both.result, projected(first), both.sqliteStorage!);
+    expect(queryToSqliteValues(snapshot)).toEqual([
+      [{ kind: 'blob', value: '0001' }, { kind: 'integer', value: '9223372036854775807' }],
+      [{ kind: 'null' }, { kind: 'integer', value: '2' }],
+      [{ kind: 'blob', value: '0001' }, { kind: 'text', value: '9223372036854775807' }],
+    ]);
+    second.storageTypes = undefined;
+    const untyped = collectSqliteCheckedExport(scope, both, second, projected(second), new Set([0]))!;
+    expect(untyped.sqliteStorage).toBeUndefined();
+    expect(untyped.result.rows).toEqual(both.result.rows);
+    expect(collectSqliteCheckedExport(scope, untyped, second, projected(second), new Set())!.sqliteStorage).toEqual(['bi', 'ni']);
+  });
+
   it('按页偏移和页内位置输出独立快照，重收与移除同页不会改写旧快照', () => {
     const scope = {}, first = fixture(0), second = fixture(2);
     const late = collectSqliteCheckedExport(scope, undefined, second, second.result.columns, new Set([1]))!;

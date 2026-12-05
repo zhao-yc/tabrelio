@@ -7,6 +7,7 @@ import type { TableInfo } from '../../src/shared/contracts';
 import { tableCopyMetadataKey } from '../../src/shared/tableCopySource';
 import { tablePageExportZh as text } from '../../src/renderer/locales/tablePageExport.zh-CN';
 import { tableCheckedExportZh as checkedText } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
+import { usePostgresRecordTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { tableHeaderCopyZh } from '../../src/renderer/locales/tableHeaderCopy.zh-CN';
 import { tableRowTransferZh as transferText } from '../../src/renderer/locales/tableRowTransfer.zh-CN';
 import { resultInsertZh as insertText } from '../../src/renderer/locales/resultInsert.zh-CN';
@@ -147,6 +148,27 @@ async function prepareTransfer(): Promise<void> {
 }
 
 describe('表页勾选记录跨库复制真实React接线', () => {
+  it('跨页暂存沿可见列顺序保留网络字段，旧收集入口不能覆盖已有暂存', async () => {
+    const previous = usePostgresRecordTransfer.getState().snapshot;
+    try {
+      await mount({}, true);
+      await select([1]); await click(checkedText.collect);
+      await click(zh.common.pageNext); await select([0]); await click(checkedText.collect);
+      const before = [...commands], old = callback(button(checkedText.stageTransfer));
+      await click(checkedText.stageTransfer);
+      const snapshot = usePostgresRecordTransfer.getState().snapshot!;
+      expect(snapshot.source).toMatchObject({ dialect: 'mysql', table: 'items' });
+      expect(snapshot.columns.map(column => column.key)).toEqual(['bin', 'id', 'num', 'note']);
+      expect(snapshot.rows.map(row => row.get('id'))).toEqual(['2', '4']);
+      expect(snapshot.rows[0].get('bin')).toEqual({ type: 'binary', base64: 'AP8=' });
+      expect(grid.props.selectedRows.size).toBe(1);
+      expect(commands).toEqual(before);
+      await click(checkedText.clear);
+      await act(async () => old());
+      expect(usePostgresRecordTransfer.getState().snapshot).toBe(snapshot);
+    } finally { usePostgresRecordTransfer.setState({ snapshot: previous }); }
+  });
+
   it('跨页收集经正式入口按原页顺序预览和追加，保持当前页勾选及已收集记录', async () => {
     await mount({}, true);
     expect(button(checkedText.transfer).disabled).toBe(true);

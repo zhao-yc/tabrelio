@@ -33,6 +33,19 @@ export function capturePostgresRecordTransfer(
   return captureRows(source, page.rows, columns, [...selected].sort((left, right) => left - right));
 }
 
+/** 跨页收集已冻结原值，列目录来自相同收集范围的当前页。 */
+export function capturePostgresCollectedTransfer(
+  source: PostgresTransferTable, collected: ResultExportData, columns: readonly PostgresTableColumn[],
+): PostgresRecordTransfer {
+  if (collected.truncated || !matchesTransferColumns(collected, columns)) throw Error(text.stale);
+  return captureRows(source, collected.rows, columns, collected.rows.map((_, index) => index));
+}
+
+function matchesTransferColumns(selection: ResultExportData, columns: readonly ResultColumn[]): boolean {
+  return selection.columns.length === columns.length &&
+    columns.every((column, index) => selection.columns[index].key === column.key && selection.columns[index].name === column.name);
+}
+
 /** 选行控制器已经冻结显示顺序和可见字段。类型仍由同一绑定的 PostgreSQL 元数据提供。 */
 export function capturePostgresQueryTransfer(
   source: Omit<PostgresTransferQuery, 'truncated'>, selected: QueryResult, columns: readonly ResultColumn[],
@@ -82,7 +95,7 @@ export function captureMysqlTableTransfer(
   selected: ResultExportData, columns: readonly ResultColumn[],
 ): PostgresRecordTransfer {
   if (!selected.rows.length || selected.rows.length > postgresTableLimits.changes ||
-      selected.columns.length !== columns.length || columns.some((column, index) => selected.columns[index].key !== column.key || selected.columns[index].name !== column.name))
+      !matchesTransferColumns(selected, columns))
     throw Error(text.stale);
   const fields = columns.map((column, index): PostgresTransferColumn => {
     const values = selected.rows.map(row => ownCell(row, column.key)).filter(value => value !== null);
@@ -130,7 +143,7 @@ export function captureSqliteTableTransfer(
   columns: readonly ResultColumn[], storageRows: readonly string[],
 ): PostgresRecordTransfer {
   if (!selected.rows.length || selected.rows.length > postgresTableLimits.changes ||
-      selected.columns.length !== columns.length || columns.some((column, index) => selected.columns[index].key !== column.key || selected.columns[index].name !== column.name) ||
+      !matchesTransferColumns(selected, columns) ||
       storageRows.length !== selected.rows.length) throw Error(text.stale);
   const storage = copySqliteResultStorage({ version: 1, rows: [...storageRows] }, columns, selected.rows);
   const transferColumns = selected.columns.map((column, index): PostgresTransferColumn => {

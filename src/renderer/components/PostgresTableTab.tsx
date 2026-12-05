@@ -49,7 +49,7 @@ import { gridRangePasteZh as rangePasteText } from '../locales/gridRangePaste.zh
 import { gridRangeFillZh as rangeFillText } from '../locales/gridRangeFill.zh-CN';
 import { postgresGridPasteZh as pasteText } from '../locales/postgresGridPaste.zh-CN';
 import { postgresRecordTransferZh as transferText } from '../locales/postgresRecordTransfer.zh-CN';
-import { capturePostgresRecordTransfer, postgresTransferChanges, samePostgresTransferTable, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
+import { capturePostgresCollectedTransfer, capturePostgresRecordTransfer, postgresTransferChanges, samePostgresTransferTable, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { PostgresTableFindPanel, type PostgresFindRequest } from './PostgresTableFindPanel';
 import { postgresFindPlan, postgresFindRows, postgresFindWritable, type PostgresFindPlan } from '../postgresTableFind';
 import { postgresTableFindZh as findText } from '../locales/postgresTableFind.zh-CN';
@@ -769,7 +769,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable }: { tab:
   const collectQuery = JSON.stringify([options.limit, options.filter, options.sort]);
   const collectScope = useMemo(() => ({}), [tab, layoutKey, collectQuery, requiresRefresh]);
   const collectSignature = page ? JSON.stringify([page.relationKind,
-    page.columns.map(({ key, name, type }) => [key, name, type]), gridLayout.columns.map(({ key }) => key)]) : undefined;
+    page.columns.map(({ key, name, type, binary }) => [key, name, type, binary]), gridLayout.columns.map(({ key }) => key)]) : undefined;
   const fillSignature = page && JSON.stringify([page.relationKind, page.columns, gridLayout.columns.map(column => column.key)]);
   const fillScope = useMemo(() => ({}), [collectScope, fillSignature]);
   const duplicateSignature = page && JSON.stringify([page.relationKind, page.columns]);
@@ -1233,6 +1233,18 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable }: { tab:
       const snapshot = capturePostgresRecordTransfer(transferTable, page, gridLayout.columns, selected);
       usePostgresRecordTransfer.setState({ snapshot });
       setError(''); setMessage(transferText.captured(snapshot.rows.length));
+    } catch (reason) { setError(errorMessage(reason)); }
+  }
+
+  /** 收集的记录来自各次原页读取，按页序暂存到现有跨库目标入口。 */
+  function captureCollectedTransfer(): void {
+    const collection = checkedExport.value;
+    if (!collection || !checkedExportCurrent()) return;
+    try {
+      const snapshot = capturePostgresCollectedTransfer(transferTable, collection.result, gridLayout.columns);
+      usePostgresRecordTransfer.setState({ snapshot });
+      setError('');
+      setMessage(transferText.tableCapturedToNetwork(snapshot.rows.length));
     } catch (reason) { setError(errorMessage(reason)); }
   }
 
@@ -2059,6 +2071,8 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable }: { tab:
               ready={canFind && !draft.length} hasDrafts={!!draft.length}
               onCollect={() => collectCheckedPage(selected, current)}
               onExport={() => { if (checkedExport.value && checkedExportCurrent()) setCollectedDialog({ result: checkedExport.value.result, scope: 'collected' }); }}
+              onTransfer={captureCollectedTransfer} stageTransfer
+              canTransfer={!!checkedExport.value && !checkedExport.value.result.truncated}
               onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>
             {!!selected.size && <span>{fillText.count(selected.size)}</span>}
           </div>}

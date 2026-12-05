@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
-import { captureMysqlQueryTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, defaultPostgresTransferMapping, postgresTransferChanges, samePostgresTransferTable } from '../../src/renderer/postgresRecordTransfer';
+import { captureMysqlQueryTransfer, capturePostgresCollectedTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, defaultPostgresTransferMapping, postgresTransferChanges, samePostgresTransferTable } from '../../src/renderer/postgresRecordTransfer';
 import { ResultExportSelection } from '../../src/renderer/resultExport';
+import { replaceTableCheckedExport } from '../../src/renderer/tableCheckedExport';
+import { projectQueryResultRows } from '../../src/renderer/queryResultColumns';
 
 const relation = { connectionId: '源连接', database: '源库', table: '"样本"."记录"', label: '来源' };
 const note: PostgresTableColumn = { key: 'c0', name: '原备注', type: 'text', nullable: true, generated: false, defaultValue: false, primary: false, binary: false };
@@ -21,6 +23,21 @@ const target: PostgresTablePage = {
 const capture = () => capturePostgresRecordTransfer(relation, source, source.columns, new Set([1, 0]));
 
 describe('PostgreSQL 跨库记录草稿', () => {
+  it('跨页暂存按页序保留 PostgreSQL 列类型和原值，拒绝不一致投影及截断来源', () => {
+    const scope = {}, columns = [bytes, amount];
+    const late = replaceTableCheckedExport(scope, 'columns', undefined, 2, projectQueryResultRows(source, columns, [1]))!;
+    const both = replaceTableCheckedExport(scope, 'columns', late, 0, projectQueryResultRows(source, columns, [0]))!;
+    const snapshot = capturePostgresCollectedTransfer(relation, both.result, columns);
+    expect(snapshot.columns.map(column => [column.type, column.binary])).toEqual([['bytea', true], ['numeric(40,18)', false]]);
+    expect(postgresTransferChanges(snapshot, { ...target, columns: [target.columns[1], target.columns[2]] },
+      new Map([['c0', 'c1'], ['c1', 'c2']]))).toEqual([
+      { kind: 'insert', fields: [{ column: 'c0', value: { mode: 'text', value: '9007199254740993.000000000000000001' } }, { column: 'c1', value: { mode: 'binary', value: '00ff' } }] },
+      { kind: 'insert', fields: [{ column: 'c0', value: { mode: 'text', value: '0.000000000000000001' } }, { column: 'c1', value: { mode: 'binary', value: '' } }] },
+    ]);
+    expect(() => capturePostgresCollectedTransfer(relation, both.result, [amount, bytes])).toThrow('变化');
+    expect(() => capturePostgresCollectedTransfer(relation, { ...both.result, truncated: true }, columns)).toThrow('变化');
+  });
+
   it.each(['mysql', 'mariadb'] as const)('%s 以实际协议值匹配目标，未用类型名猜测二进制或整数范围', dialect => {
     const columns = [
       { key: 'c0', name: '大整数', type: 'LONGLONG' },

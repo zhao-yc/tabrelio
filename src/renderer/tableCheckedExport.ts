@@ -6,22 +6,26 @@ import { tableCheckedExportZh as text } from './locales/tableCheckedExport.zh-CN
 export interface TableCheckedExport {
   readonly scope: object;
   readonly signature: string;
-  readonly pages: ReadonlyMap<number, ResultExportData>;
+  readonly pages: ReadonlyMap<number, { result: ResultExportData; sqliteStorage?: readonly string[] }>;
   readonly result: ResultExportData;
+  readonly sqliteStorage?: readonly string[];
 }
 
 /** 按原页位置合并已验证的独立快照。超预算或列投影不一致时保留原收集。 */
-export function replaceTableCheckedExport(scope: object, signature: string, current: TableCheckedExport | undefined, position: number, snapshot?: ResultExportData): TableCheckedExport | undefined {
+export function replaceTableCheckedExport(scope: object, signature: string, current: TableCheckedExport | undefined, position: number, snapshot?: ResultExportData, storage?: readonly string[]): TableCheckedExport | undefined {
   if (current && (current.scope !== scope || current.signature !== signature ||
     snapshot && JSON.stringify(snapshot.columns) !== JSON.stringify(current.result.columns))) throw Error(text.invalid);
+  if (storage && storage.length !== snapshot?.rows.length) throw Error(text.invalid);
   const pages = new Map(current?.pages);
-  if (snapshot) pages.set(position, snapshot);
+  if (snapshot) pages.set(position, { result: snapshot, sqliteStorage: storage?.slice() });
   else pages.delete(position);
   if (!pages.size) return;
   const ordered = [...pages].sort(([left], [right]) => left - right).map(([, value]) => value);
-  const result = { columns: ordered[0].columns, rows: ordered.flatMap(value => value.rows), truncated: ordered.some(value => value.truncated) };
+  const result = { columns: ordered[0].result.columns, rows: ordered.flatMap(value => value.result.rows), truncated: ordered.some(value => value.result.truncated) };
   validateResultExportData(result);
-  return { scope, signature, pages, result };
+  // 只有每页都有逐格存储类才提供类型证据。文件导出继续使用原结果协议。
+  const sqliteStorage = ordered.every(value => value.sqliteStorage) ? ordered.flatMap(value => value.sqliteStorage!) : undefined;
+  return { scope, signature, pages, result, sqliteStorage };
 }
 
 /** 翻页可暂缺列签名，但旧范围事件只能操作自己渲染时持有的收集。 */
@@ -41,9 +45,9 @@ export function useTableCheckedExport(scope: object, signature: string | undefin
     value,
     current: () => live.current === saved,
     clear: () => publish(),
-    replace(position: number, snapshot?: ResultExportData) {
+    replace(position: number, snapshot?: ResultExportData, sqliteStorage?: readonly string[]) {
       if (live.current !== saved || signature === undefined) return;
-      publish(replaceTableCheckedExport(scope, signature, value, position, snapshot));
+      publish(replaceTableCheckedExport(scope, signature, value, position, snapshot, sqliteStorage));
     },
   };
 }

@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+四种数据库的表页可将跨页收集的勾选记录暂存到现有跨库传输入口，保留各页的可见列和原值。SQLite 普通表同时保留逐格存储类型。目标沿用对应的字段映射、预览和写入校验。M04 继续为部分覆盖。[使用说明](user-guide.md)
+
 MySQL 和 MariaDB 表页支持将已收集的跨页勾选记录复制到已有 MySQL 或 MariaDB InnoDB 表，沿用字段映射、预览和事务追加。来源按收集时的可见字段和页序保留原值。M04 继续为部分覆盖。[使用说明](user-guide.md)
 
 2026-12-05 源码增量。SQLite 普通表页勾选记录可保留可见列和逐格存储类，暂存后沿现有字段映射及新增草稿链路复制到 PostgreSQL、MySQL 或 MariaDB 目标表。M04 继续为部分覆盖。[SQLite 到 PostgreSQL 的记录复制](development/sqlite-postgres-record-transfer-20261106.md)

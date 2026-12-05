@@ -25,6 +25,7 @@ export interface FixedResultInsertTarget {
   target: ResultInsertTarget;
   connectionName: string;
   sourceLabel: string;
+  tableSource?: boolean;
   textOnly: ReadonlySet<string>;
 }
 interface Props { fixed?: FixedResultInsertTarget; intent: ResultInsertSourceIntent; initialConnectionId?: string; sourceMode?: 'query' | 'table-selection' | 'table-collection'; services?: ResultInsertServices; onActivity(delta: 1 | -1): void; onClose(): void; onCommitted(output: ResultInsertApplyOutput): void; onCleanupError(message: string): void; }
@@ -36,6 +37,8 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   const owner = useRef({ intent, port, callbacks, sourceMode, fixed }).current;
   const sourceText = owner.sourceMode !== 'query' && !owner.fixed ? tableRowTransferZh : text;
   const collected = owner.sourceMode === 'table-collection';
+  const fixedTitle = owner.fixed?.tableSource ? text.transferTableTitle : text.transferTitle;
+  const scopeText = owner.fixed?.tableSource ? text.transferTableScope : collected ? tableRowTransferZh.collectedScope : sourceText.scope;
   const profiles = useWorkspace(state => state.connections), connections = profiles.filter(profile => profile.dialect === 'mysql' || profile.dialect === 'mariadb');
   const [draft, setDraft] = useState<Draft>({ ...(fixed?.target ?? { connectionId: initialConnectionId, database: '', table: '' }),
     timeZone: sourceMode !== 'query' || fixed ? '' : '+00:00', mapping: [], databases: [], tables: [] }), live = useRef(draft); live.current = draft;
@@ -186,8 +189,8 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   const disabled = busy || closing || stale || invalid.current || consumed.current, expired = !!preview && Date.parse(preview.expiresAt) <= clock;
   const writable = draft.info ? resultInsertWritableColumns(draft.info) : [];
   const exactTextTargets = textDestinations(draft.info);
-  return <Modal title={owner.fixed ? text.transferTitle : collected ? tableRowTransferZh.collectedTitle : sourceText.title} wide onClose={close}><div className="modal-content" data-result-insert-owner={owner.intent.owner} aria-busy={busy || closing}>
-    <p>{text.source(owner.intent.data.rows.length, owner.intent.data.columns.length, owner.intent.selected)}</p><UsageHelp><p>{collected ? tableRowTransferZh.collectedScope : sourceText.scope}</p><p>{text.mappingHint}</p><p>{text.previewScope}</p></UsageHelp>{owner.intent.data.truncated && <p className="warning-text">{text.truncated}</p>}
+  return <Modal title={owner.fixed ? fixedTitle : collected ? tableRowTransferZh.collectedTitle : sourceText.title} wide onClose={close}><div className="modal-content" data-result-insert-owner={owner.intent.owner} aria-busy={busy || closing}>
+    <p>{text.source(owner.intent.data.rows.length, owner.intent.data.columns.length, owner.intent.selected)}</p><UsageHelp><p>{scopeText}</p><p>{text.mappingHint}</p><p>{text.previewScope}</p></UsageHelp>{owner.intent.data.truncated && <p className="warning-text">{text.truncated}</p>}
     {owner.fixed ? <div><p>{owner.fixed.sourceLabel}</p><p>{owner.fixed.connectionName} / {text.target(draft.database, draft.table)}</p>
       <button disabled={disabled} onClick={() => catalogue('metadata')}>{text.metadata}</button>
       {owner.fixed.textOnly.size > 0 && <p className="warning-text">{text.transferExactText}</p>}</div>

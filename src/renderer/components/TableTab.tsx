@@ -70,6 +70,7 @@ import { tableFilterGroupsZh as groupText } from '../locales/tableFilterGroups.z
 import { validateFilterGroup } from '../../shared/filtering';
 import { snapshotTablePageExport } from '../tablePageExport';
 import { useTableCheckedExport, type TableCheckedExport } from '../tableCheckedExport';
+import { tableCheckedExportZh as checkedExportText } from '../locales/tableCheckedExport.zh-CN';
 import { TableCheckedExportActions } from './TableCheckedExportActions';
 import { tablePageExportZh as pageExportText } from '../locales/tablePageExport.zh-CN';
 import { ResultExportDialog } from './ResultExportDialog';
@@ -1278,18 +1279,26 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
   const incomingTransferAvailable = pageExportAvailable && !!networkTransferSource(incomingQuery) &&
     (connection?.dialect === 'mysql' || connection?.dialect === 'mariadb') &&
     info?.objectKind === 'table' && info.engine?.toUpperCase() === 'INNODB' && filteredUpdateReadReady();
-  /** 暂存 MySQL／MariaDB 表页勾选快照，供 SQLite 目标沿查询结果的 typed 映射链路接收。 */
-  function stageTableTransfer(): void {
+  const incomingTransferLabel = incomingQuery && 'table' in incomingQuery.source ? resultInsertText.transferTableEntry : resultInsertText.transferEntry;
+  /** 本页和已收集记录沿各自列序暂存，供其它数据库按源字段类型映射。 */
+  function stageTableTransfer(collected?: TableCheckedExport): void {
     const source = filteredSelectPage.current, state = useWorkspace.getState();
-    if (tableReadAction.current !== tableReadRender || !rowTransferAvailable || !source || !connection ||
+    const available = collected ? checkedRowTransferAvailable && checkedExport.value === collected && checkedExportCurrent() : rowTransferAvailable;
+    if (tableReadAction.current !== tableReadRender || !available || !source || !connection ||
         (connection.dialect !== 'mysql' && connection.dialect !== 'mariadb') || rowTransferSource.current ||
         !filteredUpdateReadReady(source) || reloadBlocked() || activeGridEditor.current || record.hasInput() ||
         collectChanges(rowsRef.current).length || state.settings.tabs.find(item => item.id === tab.id) !== tab || state.activeJobs[tab.id]) return;
     try {
-      const data = snapshotTablePageExport(source.page, rowsRef.current, visibleKeys, selectedRowsRef.current);
-      const columns = source.page.columns.filter(column => visibleKeys.includes(column.key));
+      const data = collected?.result ?? snapshotTablePageExport(source.page, rowsRef.current, visibleKeys, selectedRowsRef.current);
+      const byKey = new Map(source.page.columns.map(column => [column.key, column]));
+      const columns = data.columns.map(({ key }) => {
+        const column = byKey.get(key);
+        if (!column) throw Error(recordTransferText.stale);
+        return column;
+      });
       const snapshot = captureMysqlTableTransfer({ connectionId: tab.connectionId, database: base.database, table: base.table, label: connection.name }, connection.dialect, data, columns);
-      usePostgresRecordTransfer.setState({ snapshot }); setSelectedRows(new Set());
+      usePostgresRecordTransfer.setState({ snapshot });
+      if (!collected) setSelectedRows(new Set());
       useWorkspace.getState().notify(recordTransferText.tableCapturedToNetwork(snapshot.rows.length));
     } catch (reason) { setError(errorMessage(reason)); }
   }
@@ -1321,7 +1330,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
         if (!from || !connection) throw Error(resultInsertText.invalid);
         const { data, textOnly } = networkTransferData(snapshot);
         intent = new ResultInsertSourceIntent(data, true, owner, current);
-        incomingTransfer.current = { snapshot, committed: false, fixed: { target: base, connectionName: connection.name, textOnly,
+        incomingTransfer.current = { snapshot, committed: false, fixed: { target: base, connectionName: connection.name, textOnly, tableSource: 'table' in from,
           sourceLabel: 'title' in from
             ? resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result)
             : resultInsertText.transferTableSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.table) } };
@@ -2772,8 +2781,9 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
 <button aria-label={filteredDeleteText.entry} title={filteredDeleteText.scope} disabled={!filteredDeleteAvailable} onClick={openFilteredDelete}>{filteredDeleteText.entry}</button>
 <button aria-label={tableFilteredExportZh.entry} title={tableFilteredExportZh.scope} disabled={!filteredExportAvailable} onClick={openFilteredExport}>{tableFilteredExportZh.entry}</button>
 <button title={pageExportText.hint} disabled={!pageExportAvailable} onClick={() => exportTablePage(false)}>{pageExportText.page}</button>
-<button title={pageExportText.hint} disabled={!pageExportAvailable || !selectedRows.size} onClick={() => exportTablePage(true)}>{pageExportText.selected}</button><button aria-label={rowTransferText.entry} title={rowTransferText.hint} disabled={!rowTransferAvailable} onClick={() => openRowTransfer()}>{rowTransferText.entry}</button><button aria-label={recordTransferText.queryCapture} title={recordTransferText.queryCapture} disabled={!rowTransferAvailable} onClick={stageTableTransfer}>{recordTransferText.queryCapture}</button>
-<button aria-label={resultInsertText.transferEntry} disabled={!incomingTransferAvailable} onClick={() => { if (incomingQuery) openRowTransfer(incomingQuery); }}>{resultInsertText.transferEntry}</button></ActionMenuSection>
+<button title={pageExportText.hint} disabled={!pageExportAvailable || !selectedRows.size} onClick={() => exportTablePage(true)}>{pageExportText.selected}</button><button aria-label={rowTransferText.entry} title={rowTransferText.hint} disabled={!rowTransferAvailable} onClick={() => openRowTransfer()}>{rowTransferText.entry}</button><button aria-label={recordTransferText.queryCapture} title={recordTransferText.queryCapture} disabled={!rowTransferAvailable} onClick={() => stageTableTransfer()}>{recordTransferText.queryCapture}</button>
+<button disabled={!checkedRowTransferAvailable} onClick={() => { if (checkedExport.value) stageTableTransfer(checkedExport.value); }}>{checkedExportText.stageTransfer}</button>
+<button aria-label={incomingTransferLabel} disabled={!incomingTransferAvailable} onClick={() => { if (incomingQuery) openRowTransfer(incomingQuery); }}>{incomingTransferLabel}</button></ActionMenuSection>
     <ActionMenuSection label={tableToolbarZh.danger}>{onTableDrop && <button title={tableDropZh.title} aria-label={tableDropZh.title} disabled={info?.objectKind !== 'table' || blocked || gridEditing || record.dirty || record.pending || changes.length > 0 || showPreferences || !!referenceDialog || !!pasteInsertDialog} onClick={() => { if (!rootElement.current?.querySelector('.grid-input')) onTableDrop(); }}>{tableDropZh.title}</button>}
 {onTableTruncate && <button title={tableTruncateZh.title} aria-label={tableTruncateZh.title} disabled={info?.objectKind !== 'table' || blocked || gridEditing || record.dirty || record.pending || changes.length > 0 || showPreferences || !!referenceDialog || !!pasteInsertDialog} onClick={() => { if (!rootElement.current?.querySelector('.grid-input')) onTableTruncate(); }}>{tableTruncateZh.title}</button>}</ActionMenuSection>
   </>}/>{preferencesDirty && <span className="muted small">{tableGridZh.unsaved}</span>}{showFilter && <TableFilterPanel applyShortcut applyOnInputEnter seed={cellFilterSeed} columnRequest={columnFilterRequest}

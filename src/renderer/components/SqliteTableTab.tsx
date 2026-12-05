@@ -119,7 +119,7 @@ import { SqliteTableExportDialog } from './SqliteTableExportDialog';
 import { SqliteTableExportIntent } from '../sqliteTableExportUi';
 import { sqliteTableExportZh as exportText } from '../locales/sqliteTableExport.zh-CN';
 import { ResultExportDialog } from './ResultExportDialog';
-import { sqliteCheckedExportSignature, snapshotSqliteCheckedExport } from '../sqliteCheckedExport';
+import { projectSqliteTableStorage, sqliteCheckedExportSignature, snapshotSqliteCheckedExport } from '../sqliteCheckedExport';
 import { useTableCheckedExport } from '../tableCheckedExport';
 import { TableCheckedExportActions } from './TableCheckedExportActions';
 import { Empty, ErrorBox, Spinner } from './ui';
@@ -250,6 +250,7 @@ function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatica
   const [pasteOpen, setPasteOpen] = useState<PasteInputTicket | null>(null), pasteRef = useRef<PasteInputTicket | null>(null);
   const transferSnapshot = usePostgresRecordTransfer(state => state.snapshot);
   const transferEngine = sqliteTransferEngine(transferSnapshot);
+  const transferEntry = transferSnapshot && 'table' in transferSnapshot.source ? transferText.tableEntry : transferText.entry;
   const [rangeOpen, setRangeOpen] = useState<RangeInputTicket | null>(null), rangeRef = useRef<RangeInputTicket | null>(null);
   const [rangeCell, setRangeCell] = useState<SqlitePasteAnchor>(), rangeCellRef = useRef<SqlitePasteAnchor | undefined>(undefined);
   const [findOpen, setFindOpen] = useState<FindInputTicket | null>(null), findRef = useRef<FindInputTicket | null>(null);
@@ -1341,8 +1342,8 @@ function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatica
     const indices = sqliteTableTransferIndices();
     if (!page || page.target.kind !== 'table' || !page.storageTypes || !indices?.length) return;
     try {
-      const positions = displayColumns.map(column => page.result.columns.findIndex(item => item.key === column.key));
-      if (positions.some(position => position < 0)) throw Error(transferText.unavailable);
+      const storageRows = projectSqliteTableStorage(page, displayColumns, indices);
+      if (!storageRows) throw Error(transferText.unavailable);
       const rows = indices.map(index => {
         const source = page.result.rows[index];
         const row: DataRow = Object.create(null);
@@ -1352,11 +1353,6 @@ function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatica
           row[column.key] = value;
         }
         return row;
-      });
-      const storageRows = indices.map(index => {
-        const storage = page.storageTypes![index];
-        if (typeof storage !== 'string' || storage.length !== page.result.columns.length || positions.some(position => !/^[ntirb]$/.test(storage[position]))) throw Error(transferText.unavailable);
-        return positions.map(position => storage[position]).join('');
       });
       const data = { columns: displayColumns.map(({ key, name }) => ({ key, name })), rows, truncated: page.result.truncated };
       const snapshot = captureSqliteTableTransfer({ connectionId: tab.connectionId, database: 'main', table: page.target.table, label: profile?.name ?? tab.connectionId }, data, displayColumns, storageRows);
@@ -1380,12 +1376,28 @@ function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatica
       for (const index of read.selection.indices) indices.add(index);
     }
     if (!indices.size && !collectedCurrent?.pages.has(page.offset)) return;
-    try { checkedExport.replace(page.offset, snapshotSqliteCheckedExport(page, displayColumns, indices)); setValidation(''); }
+    try {
+      const snapshot = snapshotSqliteCheckedExport(page, displayColumns, indices);
+      const storage = projectSqliteTableStorage(page, displayColumns, [...indices].sort((left, right) => left - right));
+      checkedExport.replace(page.offset, snapshot, storage);
+      setValidation('');
+    }
     catch (reason) { setValidation(errorMessage(reason)); }
   }
   function checkedExportCurrent() {
     return !!page && checkedExport.current() && browseNavigationCurrent() && controller.pageCurrent(page)
       && !drafts.protected && !drafts.busy && !drafts.unknown;
+  }
+  /** 任一页缺少存储类时只保留文件导出，跨库写入需要每个来源格的已知类型。 */
+  function captureCollectedTransfer(): void {
+    if (!page || page.target.kind !== 'table' || !collectedCurrent?.sqliteStorage || collectedCurrent.result.truncated || !checkedExportCurrent()) return;
+    try {
+      const snapshot = captureSqliteTableTransfer({ connectionId: tab.connectionId, database: 'main', table: page.target.table,
+        label: profile?.name ?? tab.connectionId }, collectedCurrent.result, displayColumns, collectedCurrent.sqliteStorage);
+      usePostgresRecordTransfer.setState({ snapshot });
+      setValidation('');
+      useWorkspace.getState().notify(transferText.tableCapturedToNetwork(snapshot.rows.length));
+    } catch (reason) { setValidation(errorMessage(reason)); }
   }
   /** 一次确认后整批暂存；系统确认期间同步观察workspace，回到原目标也不复活旧意图。 */
   function removeCheckedRows(): void {
@@ -2036,7 +2048,7 @@ function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatica
         {gridQuickValueKinds.map(kind => <button key={kind} type="button" title={quickValueText[`${kind}Hint`]}
           disabled={!canSetQuickValue(kind)} onClick={() => setQuickValue(kind)}>{quickValueText[kind]}</button>)}
         <button aria-label={batchText.entry} disabled={editBlocked || !checkedCount || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openFill('records')}>{batchText.entry}</button><button aria-label={fillText.entry} disabled={editBlocked || !checkedCount || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openFill()}>{fillText.entry}</button><button aria-label={editText.duplicateEntry} disabled={editBlocked || !selectedRow || editRows.find(row => row.id === selectedRow)?.deleted || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={duplicateRow}>{editText.duplicateEntry}</button><button aria-label={editText.removeSelected} title={editText.removeSelectedCount(checkedCount)} disabled={editBlocked || !checkedCount || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={removeCheckedRows}>{editText.removeSelected}（{checkedCount}）</button></ActionMenuSection>}<ActionMenuSection label={tableToolbarZh.transfer}>{editView && <button disabled={editBlocked || !rangeCell || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openRange()}>{rangeText.entry}</button>}{editView && <button disabled={editBlocked || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openPaste()}>{clipboardText.paste}</button>}
-      {editView && <button disabled={editBlocked || !transferEngine || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (transferSnapshot) openPaste(undefined, transferSnapshot); }}>{transferEngine ? transferText.entry(transferEngine) : transferText.emptyEntry}</button>}
+      {editView && <button disabled={editBlocked || !transferEngine || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (transferSnapshot) openPaste(undefined, transferSnapshot); }}>{transferEngine ? transferEntry(transferEngine) : transferText.emptyEntry}</button>}
       <button aria-label={transferText.tableCapture} title={transferText.tableCapture} disabled={!active || !page || page.target.kind !== 'table' || !page.storageTypes || !tableTransferCount || invalidTarget || view.busy || externalBusy || drafts.dirty || drafts.busy || drafts.unknown || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={stageSqliteTableTransfer}>{transferText.tableCapture}</button></ActionMenuSection><ActionMenuSection label={tableToolbarZh.display}><button type="button" className={showGridImages ? 'selected' : undefined} aria-pressed={showGridImages} disabled={!page || view.busy || externalBusy} onClick={() => setShowGridImages(value => !value)}>{gridImageText.gridImages}</button><button type="button" disabled={!page || view.busy || externalBusy} onClick={() => setShowFieldType(value => !value)}>{showFieldType ? headerText.hideType : headerText.showType}</button>{toggleRowId && <button type="button" disabled={view.busy || externalBusy} onClick={toggleRowId.run}>{toggleRowId.label}</button>}{page?.target.kind === 'table' && <button disabled={!active || view.busy || externalBusy || !!cellInput || !!previewOpen || !!editView?.busy || !!editView?.unknown || (editView ? !selectedRow : !detailSelection)} title={referenceText.choose} onClick={() => openReference()}>{referenceText.entry}</button>}{page?.target.kind === 'table' && <button disabled={!active || view.busy || externalBusy || !!cellInput || !!previewOpen || !!editView?.busy || !!editView?.unknown || (editView ? !selectedRow || editRows.find(row => row.id === selectedRow)?.index === undefined : !detailSelection)} title={incomingText.choose} onClick={() => openReference('incoming')}>{incomingText.entry}</button>}{page?.target.kind === 'table' && <button disabled={!active || view.busy || externalBusy || !!cellInput || !!previewOpen || !!editView?.busy || !!editView?.unknown || (editView ? !selectedRow || editRows.find(row => row.id === selectedRow)?.index === undefined : !detailSelection)} title={incomingText.choose} onClick={() => openReference('relations')}>{relationText.entry}</button>}{editView && <button disabled={editBlocked || !selectedRow || !!cellInput || !!previewOpen} onClick={() => openReference('choose')}>{referenceText.choiceEntry}</button>}{detailPage && <button disabled={!detailSelection || detailSelection.binding !== detailBinding} title={detailText.sqliteChoose} onClick={() => showRowDetail()}>{detailText.open}</button>}<button aria-label={statisticsText.entry} disabled={!active || invalidTarget || view.busy || externalBusy} onClick={() => openStatistics()}>{statisticsText.entry}</button><button aria-label={findText.entry} disabled={editView ? editBlocked : !readFindReady} onClick={() => openFind()}>{findText.entry}</button>{editView && <button aria-label={findText.replaceEntry} disabled={editBlocked} onClick={() => openFind('replace')}>{findText.replaceEntry}</button>}</ActionMenuSection><ActionMenuSection label={tableToolbarZh.generate}><button aria-label={sqliteZh.selectQuery} title={objectQueryShortcutLabel()} aria-keyshortcuts={objectQueryKeyShortcuts()} disabled={invalidTarget || view.busy || externalBusy} onClick={() => { if (available()) openTableObjectQuery(tab, version); }}>{sqliteZh.selectQuery}</button><button aria-label={filteredSelectText.entry} disabled={!filteredSelectReady()} onClick={openFilteredSelect}>{filteredSelectText.entry}</button><button disabled={!active || invalidTarget || view.busy || externalBusy} onClick={() => { if (available() && controller.pageCurrent(page)) void openSqliteSchemaScript(tab.connectionId, page.target.database, { name: page.target.table, kind: page.target.kind }, () => controller.pageCurrent(page) && latest.current.refreshVersion === refreshVersion); }}>{sqliteZh.structureScript}</button></ActionMenuSection><ActionMenuSection label={tableToolbarZh.structure}>{page.target.kind === 'table' && <><button aria-label={diagramText.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={openDiagram}>{diagramText.entry}</button>{onRename && <button aria-label={sqliteTableRenameZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onRename(); }}>{sqliteTableRenameZh.entry}</button>}{onIndexes && <button aria-label={sqliteIndexesZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onIndexes(); }}>{sqliteIndexesZh.entry}</button>}{onSqliteTableRebuild && tab.database === 'main' && <button aria-label={sqliteTableRebuildZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && tab.database === 'main' && typeof tab.table === 'string' && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onSqliteTableRebuild({ connectionId: tab.connectionId, database: 'main', table: tab.table }); }}>{sqliteTableRebuildZh.entry}</button>}{onColumns && <button aria-label={sqliteColumnsZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onColumns(); }}>{sqliteColumnsZh.entry}</button>}</>}{page.target.kind === 'view' && onObject && <button aria-label={sqliteObjectsZh.editDefinition} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onObject('replace'); }}>{sqliteObjectsZh.editDefinition}</button>}</ActionMenuSection>{onMaintenance && page.target.kind === 'table' && <ActionMenuSection label={sqliteTableMaintenanceZh.dangerGroup}>{(['clear', 'drop'] as const).map(action => <button key={action} aria-label={action === 'clear' ? sqliteTableMaintenanceZh.clearEntry : sqliteTableMaintenanceZh.dropEntry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onMaintenance(action); }}>{action === 'clear' ? sqliteTableMaintenanceZh.clearEntry : sqliteTableMaintenanceZh.dropEntry}</button>)}</ActionMenuSection>}{page.target.kind === 'view' && onObject && <ActionMenuSection label={sqliteTableMaintenanceZh.dangerGroup}><button aria-label={sqliteObjectsZh.dropView} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onObject('drop'); }}>{sqliteObjectsZh.dropView}</button></ActionMenuSection>}</> : null}/>
     {/* 筛选、网格及草稿独立滚动，分页栏保持在滚动区域外。 */}
     <div className="sqlite-browse-body">
@@ -2075,6 +2087,8 @@ function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatica
       position={page?.offset ?? -1} selected={renderedEditor ? checkedCount : readCheckedCount}
       ready={exportChecksReady} hasDrafts={drafts.protected} onCollect={collectCheckedPage}
       onExport={() => { if (collectedCurrent && checkedExportCurrent()) setExportData({ result: collectedCurrent.result, scope: 'collected' }); }}
+      onTransfer={captureCollectedTransfer} stageTransfer
+      canTransfer={page?.target.kind === 'table' && !!collectedCurrent?.sqliteStorage && !collectedCurrent.result.truncated}
       onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>}
     {detailPageNotice && <p role="status" className="sqlite-browse-hint">{detailPageNotice}</p>}
     {recordPageNotice && <p role="status" className="sqlite-browse-hint">{recordPageNotice}</p>}

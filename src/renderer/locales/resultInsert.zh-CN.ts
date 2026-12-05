@@ -1,6 +1,8 @@
 export const resultInsertZh = {
   open: '写入已有表', selected: '写入勾选行', title: '将已返回结果追加到已有表',
   transferEntry: '从暂存查询结果复制记录', transferTitle: '将暂存查询结果追加到当前表',
+  transferTableEntry: '从暂存表页复制记录', transferTableTitle: '将暂存表页记录追加到当前表',
+  transferTableScope: '使用暂存时的记录与可见字段。核验映射后可向当前表追加。',
   transferSource: (engine: string, label: string, database: string | undefined, title: string, result: number) =>
     [engine, label, database, `${title} · 结果集 ${result}`].filter(Boolean).join(' / '),
   transferTableSource: (engine: string, label: string, database: string, table: string) => [engine, label, database, table].filter(Boolean).join(' / '),

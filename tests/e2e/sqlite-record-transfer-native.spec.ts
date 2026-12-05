@@ -8,6 +8,8 @@ import { sqliteRecordTransferZh as transferText } from '../../src/renderer/local
 import { postgresRecordTransferZh } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
 import { sqliteTableClipboardZh as clipboardText } from '../../src/renderer/locales/sqliteTableClipboard.zh-CN';
 import { sqliteTableCreateZh as copyText } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
+import { sqliteTableBrowseZh as browseText } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
+import { tableCheckedExportZh as checkedText } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 import { navigationMenuItem } from './navigation-menu';
 import { sidebarMenuItem } from './sidebar-menu';
 
@@ -22,7 +24,9 @@ test.skip(!enabled, '需显式启用，仅使用临时 SQLite 文件');
 test.use({ trace: 'off', video: 'off', screenshot: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('SQLite 跨文件追加和整表复制保留存储类型及所选触发器', async ({}, info) => {
+for (const mode of ['query', 'collected'] as const) test(mode === 'query'
+  ? 'SQLite 跨文件追加和整表复制保留存储类型及所选触发器'
+  : 'SQLite 跨页收集后跨文件追加保留原始存储类型', async ({}, info) => {
   const runtime = require('./desktop-fixture') as Runtime;
   const { DatabaseSync } = await import('node:sqlite');
   const { page, application } = runtime.ownedDesktopResources(info), directory = runtime.dataDir;
@@ -74,22 +78,41 @@ test('SQLite 跨文件追加和整表复制保留存储类型及所选触发器'
       return node.locator('.object-row').filter({ has: page.getByText('records', { exact: true }) });
     };
     const sourceTable = await openConnection('跨文件 SQLite 只读源', sourceFile, true);
-    await sourceTable.locator('.tree-label').click();
-    await (await sidebarMenuItem(sourceTable, { name: sqliteZh.selectQuery + ' records', exact: true }, check)).click();
-    const query = page.locator('.query-tab:visible');
-    await query.locator('.monaco-editor').getByRole('textbox').focus();
-    await page.keyboard.press((process.platform === 'darwin' ? 'Meta' : 'Control') + '+A');
-    await page.keyboard.insertText('SELECT memo, exact, mixed, signed_zero, amount, exceptional, note FROM records ORDER BY rowid');
-    await (await navigationMenuItem(query, { name: zh.query.text011, exact: true }, check)).click();
-    for (const name of ['源乙', '源甲']) {
-      await query.getByRole('row').filter({ has: page.getByRole('gridcell', { name, exact: true }) }).getByRole('checkbox').check();
+    if (mode === 'collected') {
+      await sourceTable.locator('.tree-label').dblclick();
+      const source = page.locator('.sqlite-table-tab:visible');
+      const collected = source.getByRole('group', { name: checkedText.region, exact: true });
+      await source.getByRole('textbox', { name: browseText.pageSizeLabel, exact: true }).fill('1');
+      await source.getByRole('button', { name: browseText.pageSizeApply, exact: true }).click();
+      await expect(source.getByRole('gridcell', { name: '源乙', exact: true })).toHaveCount(0);
+      for (const [index, name] of ['源甲', '源乙'].entries()) {
+        await source.getByRole('gridcell', { name, exact: true }).locator('..').getByRole('checkbox').check();
+        await collected.getByRole('button', { name: checkedText.collect, exact: true }).click();
+        await expect(collected.getByRole('status')).toHaveText(checkedText.summary(index + 1, index + 1));
+        if (index === 0) await source.getByRole('button', { name: browseText.next, exact: true }).click();
+      }
+      await collected.getByRole('button', { name: checkedText.stageTransfer, exact: true }).click();
+      await expect(collected.getByRole('status')).toHaveText(checkedText.summary(2, 2));
+      await mark('从两个只读表页收集勾选记录并暂存');
+    } else {
+      await sourceTable.locator('.tree-label').click();
+      await (await sidebarMenuItem(sourceTable, { name: sqliteZh.selectQuery + ' records', exact: true }, check)).click();
+      const query = page.locator('.query-tab:visible');
+      await query.locator('.monaco-editor').getByRole('textbox').focus();
+      await page.keyboard.press((process.platform === 'darwin' ? 'Meta' : 'Control') + '+A');
+      await page.keyboard.insertText('SELECT memo, exact, mixed, signed_zero, amount, exceptional, note FROM records ORDER BY rowid');
+      await (await navigationMenuItem(query, { name: zh.query.text011, exact: true }, check)).click();
+      for (const name of ['源乙', '源甲']) {
+        await query.getByRole('row').filter({ has: page.getByRole('gridcell', { name, exact: true }) }).getByRole('checkbox').check();
+      }
+      await (await navigationMenuItem(query, { name: postgresRecordTransferZh.queryCapture, exact: true }, check)).click();
     }
-    await (await navigationMenuItem(query, { name: postgresRecordTransferZh.queryCapture, exact: true }, check)).click();
     const targetTable = await openConnection('跨文件 SQLite 写入目标', targetFile, false);
     await targetTable.locator('.tree-label').dblclick();
     const table = page.locator('.sqlite-table-tab:visible');
     await expect(table.getByRole('grid', { name: editText.grid, exact: true })).toBeVisible();
-    await (await navigationMenuItem(table, { name: transferText.entry('SQLite'), exact: true }, check)).click();
+    const entry = mode === 'collected' ? transferText.tableEntry('SQLite') : transferText.entry('SQLite');
+    await (await navigationMenuItem(table, { name: entry, exact: true }, check)).click();
     const mapping = page.getByRole('dialog', { name: transferText.title('SQLite'), exact: true });
     await expect(mapping).toContainText('跨文件 SQLite 只读源');
     await expect(mapping).toContainText('跨文件 SQLite 写入目标');
@@ -106,7 +129,7 @@ test('SQLite 跨文件追加和整表复制保留存储类型及所选触发器'
     await expect(targetColumn.getByRole('option')).toHaveCount(1);
     await expect(mapping).toContainText(transferText.nonfinite);
     await page.screenshot({ path: info.outputPath('SQLite跨文件字段映射.png') });
-    await mark('只读查询暂存勾选行，按逐格类型映射，拒绝会改变混合类型或负零的目标');
+    await mark('只读来源暂存勾选行，按逐格类型映射，拒绝会改变混合类型或负零的目标');
 
     const readTarget = () => {
       const db = new DatabaseSync(targetFile, { readOnly: true });
@@ -148,6 +171,11 @@ test('SQLite 跨文件追加和整表复制保留存储类型及所选触发器'
     expect(runtime.pageErrors).toEqual([]);
     await writeFile(info.outputPath('SQLite独立读回.json'), JSON.stringify(readTarget(), null, 2));
     await mark('暂存和预览零写入，提交后逐格独立读回，源文件保持');
+    if (mode === 'collected') {
+      await runtime.confirmOwnedDesktopExit(info);
+      await mark('窗口正常退出');
+      return;
+    }
     const guarded = new DatabaseSync(targetFile);
     try {
       guarded.exec(`CREATE TRIGGER target_memo_guard BEFORE INSERT ON records WHEN NEW.memo IN ('源甲','禁止新增')
