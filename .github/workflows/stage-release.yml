@@ -68,6 +68,7 @@ jobs:
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec install-electron
+      - run: node --max-old-space-size=4096 scripts/build.mjs
       - name: 生成安装包
         run: ${{ matrix.command }}
         env:
