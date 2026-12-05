@@ -1,0 +1,120 @@
+name: 阶段发布打包
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要打包并发布的已有 Git 标签
+        required: true
+        type: string
+      prerelease:
+        description: 是否标记为预发布版本
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stage-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: 类型、单测与生产构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: python3 -I -B tests/python/test_query_result_sort_case_readback.py
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: node --max-old-space-size=4096 scripts/build.mjs
+
+  package:
+    name: ${{ matrix.label }}
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows x64
+            command: pnpm exec electron-builder --win --x64 --publish never
+            artifact: Windows-x64
+          - os: macos-latest
+            label: macOS arm64
+            command: pnpm exec electron-builder --mac --arm64 --publish never
+            artifact: macOS-arm64
+          - os: macos-15-intel
+            label: macOS x64
+            command: pnpm exec electron-builder --mac --x64 --publish never
+            artifact: macOS-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec install-electron
+      - name: 生成安装包
+        run: ${{ matrix.command }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tabrelio-${{ matrix.artifact }}-${{ inputs.tag }}
+          path: |
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+            release/*.blockmap
+          if-no-files-found: error
+
+  release:
+    name: 创建 GitHub 阶段 Release
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tabrelio-*-${{ inputs.tag }}
+          path: release-assets
+          merge-multiple: true
+      - name: 校验版本并发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          test "$RELEASE_TAG" = "v$version"
+          test -f "docs/releases/$RELEASE_TAG.md"
+          git archive --format=zip --prefix="tabrelio-$version/" --output="release-assets/tabrelio-$version-source.zip" "$RELEASE_TAG"
+          cd release-assets
+          shopt -s nullglob
+          assets=(*.exe *.dmg *.zip *.blockmap)
+          test "${#assets[@]}" -ge 6
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          flags=(--verify-tag --title "tabrelio $version 阶段开发预览" --notes-file "../docs/releases/$RELEASE_TAG.md" --repo "$GITHUB_REPOSITORY")
+          if [[ "$PRERELEASE" == 'true' ]]; then flags+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt "${flags[@]}"
