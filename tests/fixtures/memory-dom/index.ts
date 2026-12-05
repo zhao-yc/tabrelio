@@ -18,6 +18,8 @@ export class MemoryNode {
   get firstChild() { return this.childNodes[0] ?? null; }
   /** 仅DOM结构端口；内存环境没有布局，几何默认为0，专项布局用例另提供测量值。 */
   get children() { return this.childNodes.filter(node => node.nodeType === 1); }
+  /** ReactDOM 的 select 更新逻辑通过 options.length 读取原生选项集合。 */
+  get options() { return this.tagName === 'SELECT' ? this.children : []; }
   get classList() { return { contains: (name: string) => (this.getAttribute('class') ?? '').split(/\s+/).includes(name) }; }
   getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }; }
   get lastChild(): MemoryNode | null { return this.childNodes.at(-1) ?? null; }

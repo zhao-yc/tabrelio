@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.31 — 表页跨驱动记录传输
+
+延续表页跨驱动记录传输、SQLite 批量数据传输和多表结构同步能力，并补齐 React 19 下 SQLite 执行计划界面测试所需的内存 DOM `select.options` 合同。见[版本说明](docs/releases/v0.29.31.md)。
+
 ## 0.29.30 — 表页跨驱动记录传输
 
 表页勾选记录可暂存为带逐格存储类型的跨库来源，沿现有字段映射、预检和事务草稿链路写入 SQLite、PostgreSQL、MySQL 或 MariaDB 目标表。补齐 SQLite 到 SQLite、SQLite 到 PostgreSQL、PostgreSQL 到 SQLite 及网络表的表页入口，并修复补全测试夹具的网络方言上下文。见[版本说明](docs/releases/v0.29.30.md)。
