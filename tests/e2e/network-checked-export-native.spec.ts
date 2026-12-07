@@ -1,10 +1,16 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Client } from 'pg';
 import { createConnection } from 'mysql2/promise';
 import { desktop, page, dataDir, expect, test, confirmOwnedDesktopExit, retainOwnedDesktopResources, pageErrors } from './desktop-fixture';
 import { tableCheckedExportZh as text } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 import { postgresTableZh as postgresText } from '../../src/renderer/locales/postgresTable.zh-CN';
+import { postgresRecordTransferZh as captureText } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
+import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
+import { sqliteRecordTransferZh as transferText } from '../../src/renderer/locales/sqliteRecordTransfer.zh-CN';
+import { sqliteTableClipboardZh as clipboardText } from '../../src/renderer/locales/sqliteTableClipboard.zh-CN';
+import { sqliteTableEditZh as editText } from '../../src/renderer/locales/sqliteTableEdit.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
 import type { ConnectionProfile } from '../../src/shared/contracts';
@@ -12,7 +18,7 @@ import type { ConnectionProfile } from '../../src/shared/contracts';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_NETWORK_CHECKED_EXPORT_NATIVE !== '1', '需要本轮回环隔离网络库');
 
-test('网络表页跨页收集、替换并写出原值，刷新撤销原收集', async ({}, info) => {
+test('网络表页跨页收集并导出或写入 SQLite，刷新撤销原收集', async ({}, info) => {
   const dialect = process.env.DBARK_CHECKED_EXPORT_DIALECT, database = process.env.DBARK_CHECKED_EXPORT_DATABASE ?? '';
   const user = process.env.DBARK_CHECKED_EXPORT_USER, password = process.env.DBARK_CHECKED_EXPORT_PASSWORD ?? '';
   const port = Number(process.env.DBARK_CHECKED_EXPORT_PORT), host = '127.0.0.1';
@@ -91,6 +97,16 @@ test('网络表页跨页收集、替换并写出原值，刷新撤销原收集',
     ]);
     expect(await measure()).toBe('5');
 
+    if (pg) {
+      await button(text.stageTransfer).click();
+      await expect(tab.getByText(captureText.tableCapturedToNetwork(2), { exact: true })).toBeVisible();
+    } else {
+      await (await navigationMenuItem(tab.locator('.table-command-toolbar'), { name: text.stageTransfer, exact: true })).click();
+      await expect(page.getByText(captureText.tableCapturedToNetwork(2), { exact: true })).toBeVisible();
+    }
+    await expect(group.getByRole('status')).toHaveText(text.summary(2, 2));
+
+    // 刷新撤销当前标签里的收集。已经暂存的记录仍可独立送入目标表。
     await checkbox(2).uncheck();
     await button(text.replace).click();
     await expect(group.getByRole('status')).toHaveText(text.summary(1, 1));
@@ -99,6 +115,68 @@ test('网络表页跨页收集、替换并写出原值，刷新撤销原收集',
     await expect(checkbox(1)).toBeVisible();
     await expect(button(text.export)).toBeDisabled();
     await expect(group.getByRole('status')).toHaveCount(0);
+
+    const path = join(dataDir, '跨页写入.sqlite');
+    const fixture = new DatabaseSync(path);
+    try {
+      fixture.exec('CREATE TABLE target_rows(ordinal INTEGER PRIMARY KEY, id INTEGER NOT NULL, note TEXT, amount TEXT, payload BLOB) STRICT');
+    } finally { fixture.close(); }
+    /** 只替换原生文件选择结果，连接保存及目标写入继续通过真实入口。 */
+    await desktop.evaluate(({ dialog }, filePath) => {
+      const original = dialog.showOpenDialog;
+      dialog.showOpenDialog = (async (...args: unknown[]) => {
+        dialog.showOpenDialog = original;
+        if (!(args.at(-1) as Electron.OpenDialogOptions).properties?.includes('openFile')) throw Error('仅允许打开本例目标文件');
+        return { canceled: false, filePaths: [filePath] };
+      }) as typeof original;
+    }, path);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.newConnection, exact: true })).click();
+    const form = page.getByRole('dialog', { name: zh.common.newConnection, exact: true });
+    const targetTitle = '跨页 SQLite 隔离目标';
+    await form.getByLabel(zh.connections.text006, { exact: true }).fill(targetTitle);
+    await form.getByRole('combobox').selectOption('sqlite');
+    await form.getByRole('checkbox', { name: sqliteZh.readOnly, exact: true }).uncheck();
+    await form.getByRole('button', { name: sqliteZh.choose, exact: true }).click();
+    await expect(form.locator('input[readonly]')).toHaveValue('跨页写入.sqlite');
+    await form.getByRole('button', { name: zh.connections.text036, exact: true }).click();
+    await expect(form).toBeHidden();
+    const target = page.locator('.connection-node').filter({ hasText: targetTitle });
+    await target.locator('.connection-row .tree-label').click();
+    await target.locator('.database-row .tree-label').getByText('main', { exact: true }).click();
+    await target.locator('.object-row .tree-label').filter({ hasText: 'target_rows' }).dblclick();
+
+    const targetTab = page.locator('.sqlite-table-tab:visible');
+    await expect(targetTab.getByRole('grid', { name: editText.grid, exact: true })).toBeVisible();
+    const engine = pg ? 'PostgreSQL' : dialect === 'mysql' ? 'MySQL' : 'MariaDB';
+    const readTarget = () => {
+      const reader = new DatabaseSync(path, { readOnly: true });
+      try {
+        return reader.prepare(`SELECT id, typeof(id) AS id_type, note, amount, typeof(amount) AS amount_type,
+          CASE WHEN payload IS NOT NULL THEN hex(payload) END AS payload, typeof(payload) AS payload_type
+          FROM target_rows ORDER BY ordinal`).all();
+      } finally { reader.close(); }
+    };
+    await (await navigationMenuItem(targetTab, { name: transferText.tableEntry(engine), exact: true })).click();
+    const mapping = page.getByRole('dialog', { name: transferText.title(engine), exact: true });
+    await expect(mapping).toContainText(transferText.scope(2));
+    await expect(mapping).toContainText('checked_rows');
+    await mapping.getByRole('button', { name: clipboardText.stage, exact: true }).click();
+    await expect(mapping).toBeHidden();
+    expect(readTarget()).toEqual([]);
+    await targetTab.getByRole('button', { name: editText.preview, exact: true }).click();
+    const review = page.getByRole('dialog', { name: editText.previewTitle, exact: true });
+    const confirm = review.getByRole('checkbox', { name: editText.confirmation, exact: true });
+    await expect(confirm).toBeEnabled();
+    expect(readTarget()).toEqual([]);
+    await confirm.check();
+    await review.getByRole('button', { name: editText.submit, exact: true }).click();
+    await expect.poll(readTarget).toEqual([
+      { id: 2, id_type: 'integer', note: '记录 2', amount: '1234567890123456.123456789012', amount_type: 'text', payload: '00FF', payload_type: 'blob' },
+      { id: 3, id_type: 'integer', note: '记录 3', amount: null, amount_type: 'null', payload: null, payload_type: 'null' },
+    ]);
+    writeFileSync(info.outputPath('SQLite独立读回.json'), JSON.stringify(readTarget(), null, 2));
+    expect(await measure()).toBe('5');
+    await expect(review).toBeHidden();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
