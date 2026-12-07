@@ -6,6 +6,8 @@
 
 来源是打开面板时已载入的勾选快照，只含当前可见列，保留原显示顺序。它不读取其它页、不补读隐藏字段、不使用剪贴板、不更换源页选择，也不自动提交源表草稿。空勾选、旧页 ID、恢复草稿、未提交改动或活动单元格输入都不能打开流程。
 
+需要跨页复制时，逐页点「收集本页勾选」，再在收集区点「复制已收集记录到已有表」。复制按页码和页内显示顺序追加，目标可选已有 MySQL 或 MariaDB InnoDB 表。预览会用目标账号核对触发器目录，目标账号需有该表的直接 `TRIGGER` 权限。发现触发器或权限不足时，预览拒绝继续。
+
 ## 实现边界
 
 - 复用 `snapshotTablePageExport`、`ResultInsertSourceIntent` 和原 `result.insertPreview/apply/release`，不新增 IPC 或引擎写入协议。BIGINT、DECIMAL、JSON 原文、NULL、空文本、二进制及日期微秒沿原 typed 契约保留。
@@ -33,3 +35,7 @@ Windows x64／MySQL 8.4.11 真实源码窗口单次 1 项通过（13.7 秒，原
 此前错误测试文件名的预检失败、新 UI 确认控件定位错误、RAM 的 `remove()` 类型错误及三份旧 AST 夹具缺少新增空状态等原件分开保留；没有放宽业务断言、期限或资源保护。相关原始日志在忽略目录 `.cache/table-row-transfer-20261031/`。
 
 本项仅覆盖当前页勾选和已有 MySQL/MariaDB 目标，不等于完整跨连接迁移、全筛选行传输、自动跨时区传输或完整 M04 完成。macOS、安装版、真实权限不足及自然断线组合另验；不创建正式 Release。
+
+2026-12-07，macOS arm64 Electron 在 Server-200 的 MySQL 8.4.11 和 MariaDB 11.4.13 各自的隔离实例上，从两页勾选记录向同引擎已有表跨库追加。缺少目标表直接 `TRIGGER` 权限时拒绝预览，取消预览时目标仍只有原记录。确认后独立读回原记录及按页序追加的两行，精确小数、二进制和 NULL 保持原值。随后用新记录和冲突记录发起追加，确认目标事务整批回滚，并复核来源原行。Windows、安装包和两种引擎互为来源与目标的跨页专项待验。
+
+回归复用 `network-checked-export-native.spec.ts` 的独占回环库。启用已有表追加时传入 `DBARK_CHECKED_EXPORT_APPEND_DATABASE`（来源库名加 `_target`）和 `DBARK_CHECKED_EXPORT_APPEND_PASSWORD`（该目标库同名账号的独立临时密码）。在目标库中，两个账号仅获得合成目标表的 `SELECT` 和 `INSERT` 权限，目标账号另有该表的直接 `TRIGGER` 权限。目标 `target_rows` 是无触发器的 InnoDB 表，以 `id` 为唯一键并用自增字段记录追加顺序。

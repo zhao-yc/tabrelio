@@ -7,6 +7,9 @@ import { desktop, page, dataDir, expect, test, confirmOwnedDesktopExit, retainOw
 import { tableCheckedExportZh as text } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 import { postgresTableZh as postgresText } from '../../src/renderer/locales/postgresTable.zh-CN';
 import { postgresRecordTransferZh as captureText } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
+import { tableRowTransferZh as rowTransferText } from '../../src/renderer/locales/tableRowTransfer.zh-CN';
+import { resultInsertZh as insertText } from '../../src/renderer/locales/resultInsert.zh-CN';
+import { resultInsertText as insertErrorText } from '../../src/shared/resultInsert';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { sqliteRecordTransferZh as transferText } from '../../src/renderer/locales/sqliteRecordTransfer.zh-CN';
 import { sqliteTableClipboardZh as clipboardText } from '../../src/renderer/locales/sqliteTableClipboard.zh-CN';
@@ -18,7 +21,7 @@ import type { ConnectionProfile } from '../../src/shared/contracts';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_NETWORK_CHECKED_EXPORT_NATIVE !== '1', '需要本轮回环隔离网络库');
 
-test('网络表页跨页收集并导出或写入 SQLite，刷新撤销原收集', async ({}, info) => {
+test('网络表页跨页收集后导出、跨库复制和刷新', async ({}, info) => {
   const dialect = process.env.DBARK_CHECKED_EXPORT_DIALECT, database = process.env.DBARK_CHECKED_EXPORT_DATABASE ?? '';
   const user = process.env.DBARK_CHECKED_EXPORT_USER, password = process.env.DBARK_CHECKED_EXPORT_PASSWORD ?? '';
   const port = Number(process.env.DBARK_CHECKED_EXPORT_PORT), host = '127.0.0.1';
@@ -26,9 +29,14 @@ test('网络表页跨页收集并导出或写入 SQLite，刷新撤销原收集'
     user !== database || !/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535 ||
     (dialect !== 'mysql' && dialect !== 'mariadb' && dialect !== 'postgresql')) throw Error('需要本轮独占回环库');
   const pg = dialect === 'postgresql';
-  const profile: ConnectionProfile = { id: '', name: '跨页导出专项', dialect, group: '', color: '#123456', host, port, user, password, database, rememberPassword: false };
+  const appendDatabase = process.env.DBARK_CHECKED_EXPORT_APPEND_DATABASE ?? '';
+  const appendPassword = process.env.DBARK_CHECKED_EXPORT_APPEND_PASSWORD ?? '';
+  if ((appendDatabase || appendPassword) && (pg || !database.startsWith('tabrelio_cmp_') || appendDatabase !== database + '_target' ||
+      !/^[a-f0-9]{64}$/.test(appendPassword) || appendPassword === password)) throw Error('已有表追加只允许本轮独占的网络目标库和单独账号');
+  const profile = { id: '', name: '跨页导出专项', dialect, group: '', color: '#123456', host, port, user, password, database, rememberPassword: false } satisfies ConnectionProfile;
   const observer = pg ? new Client({ host, port, user, password, database, connectionTimeoutMillis: 5000 }) : undefined;
   const mysql = pg ? undefined : await createConnection({ host, port, user, password, database, connectTimeout: 5000 });
+  let appendObserver: Awaited<ReturnType<typeof createConnection>> | undefined;
   const measure = async () => observer
     ? (await observer.query('SELECT COUNT(*)::text AS n FROM public.checked_rows')).rows[0].n
     : String((await mysql!.query<import('mysql2').RowDataPacket[]>('SELECT COUNT(*) AS n FROM checked_rows'))[0][0].n);
@@ -41,7 +49,10 @@ test('网络表页跨页收集并导出或写入 SQLite，刷新撤销原收集'
         (3,'记录 3',NULL,NULL),(4,'记录 4',NULL,NULL),(5,'记录 5',NULL,NULL)`);
     }
     expect(await measure()).toBe('5');
-    const connectionId = await page.evaluate(async input => (await window.dbark.invoke('connections.save', input)).id, profile);
+    const saveConnection = (input: ConnectionProfile) => page.evaluate(async profile => (await window.dbark.invoke('connections.save', profile)).id, input);
+    const connectionId = await saveConnection(profile);
+    const appendConnectionId = appendDatabase ? await saveConnection({ ...profile, name: '跨页追加隔离目标',
+      database: appendDatabase, user: appendDatabase, password: appendPassword }) : undefined;
     await page.evaluate(async ({ connectionId, database, pg }) => {
       const settings = await window.dbark.invoke('settings.get', {});
       await window.dbark.invoke('settings.save', { ...settings, pageSize: 2, activeTabId: 'checked-export',
@@ -105,6 +116,81 @@ test('网络表页跨页收集并导出或写入 SQLite，刷新撤销原收集'
       await expect(page.getByText(captureText.tableCapturedToNetwork(2), { exact: true })).toBeVisible();
     }
     await expect(group.getByRole('status')).toHaveText(text.summary(2, 2));
+
+    if (appendConnectionId) {
+      appendObserver = await createConnection({ host, port, user: appendDatabase, password: appendPassword, database: appendDatabase, connectTimeout: 5000 });
+      const fields = 'CAST(id AS CHAR) AS id, note, CAST(amount AS CHAR) AS amount, HEX(payload) AS payload';
+      const sourceRows = async () => (await mysql!.query(`SELECT ${fields} FROM checked_rows ORDER BY id`))[0];
+      const targetRows = async () => (await appendObserver!.query(`SELECT ${fields} FROM target_rows ORDER BY ordinal`))[0];
+      const originalSource = await sourceRows();
+      const originalTarget = [{ id: '99', note: '目标原记录', amount: null, payload: null }];
+      expect(await targetRows()).toEqual(originalTarget);
+      const dialog = page.getByRole('dialog', { name: rowTransferText.collectedTitle, exact: true });
+      const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+      const field = (name: string) => dialog.getByLabel(name, { exact: true });
+      /** 始终从收集区打开，显式选择独占目标连接、库与表。 */
+      async function previewAppend(targetConnection = appendConnectionId) {
+        await button(text.transfer).click();
+        await expect(dialog).toContainText(rowTransferText.collectedScope);
+        await expect(field(insertText.timeZone)).toHaveValue('');
+        await field(insertText.connection).selectOption(targetConnection!);
+        await action(insertText.databases).click();
+        await field(insertText.database).selectOption(appendDatabase);
+        await action(insertText.tables).click();
+        await field(insertText.table).selectOption('target_rows');
+        await action(insertText.metadata).click();
+        await field(insertText.timeZone).fill('+00:00');
+        await action(insertText.preview).click();
+        if (targetConnection === appendConnectionId) await expect(dialog).toContainText(insertText.sample(2, 2));
+      }
+      async function confirmAppend() {
+        await field(insertText.confirmation).fill(appendDatabase + '.target_rows');
+        await field(insertText.acknowledge).check();
+        await action(insertText.apply).click();
+      }
+      await previewAppend(connectionId);
+      await expect(dialog).toContainText(insertErrorText.triggers);
+      await expect(action(insertText.apply)).toBeDisabled();
+      expect(await targetRows()).toEqual(originalTarget);
+      await action(insertText.close).click();
+      await expect(dialog).toBeHidden();
+
+      await previewAppend();
+      expect(await targetRows()).toEqual(originalTarget);
+      await action(insertText.close).click();
+      await expect(dialog).toBeHidden();
+      expect(await targetRows()).toEqual(originalTarget);
+      await expect(group.getByRole('status')).toHaveText(text.summary(2, 2));
+
+      await previewAppend();
+      await confirmAppend();
+      await expect(dialog.getByRole('status')).toContainText(insertText.committed(2));
+      const expected = [...originalTarget,
+        { id: '2', note: '记录 2', amount: '1234567890123456.123456789012', payload: '00FF' },
+        { id: '3', note: '记录 3', amount: null, payload: null },
+      ];
+      expect(await targetRows()).toEqual(expected);
+      await action(insertText.close).click();
+      await expect(dialog).toBeHidden();
+      await expect(checkbox(2)).toBeChecked();
+
+      // 第一页改收 ID 1，第二页 ID 3 与目标唯一键冲突，核对前一条追加也一起回滚。
+      await checkbox(2).uncheck();
+      await checkbox(1).check();
+      await button(text.replace).click();
+      await previewAppend();
+      expect(await targetRows()).toEqual(expected);
+      await confirmAppend();
+      await expect(dialog).toContainText(insertText.rolledBack);
+      expect(await targetRows()).toEqual(expected);
+      expect(await sourceRows()).toEqual(originalSource);
+      writeFileSync(info.outputPath('网络目标独立读回.json'), JSON.stringify(await targetRows(), null, 2));
+      await action(insertText.close).click();
+      await expect(dialog).toBeHidden();
+      await checkbox(1).uncheck();
+      await checkbox(2).check();
+      await button(text.replace).click();
+    }
 
     // 刷新撤销当前标签里的收集。已经暂存的记录仍可独立送入目标表。
     await checkbox(2).uncheck();
@@ -185,5 +271,6 @@ test('网络表页跨页收集并导出或写入 SQLite，刷新撤销原收集'
   } finally {
     await observer?.end();
     await mysql?.end();
+    await appendObserver?.end();
   }
 });
