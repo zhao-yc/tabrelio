@@ -227,6 +227,9 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       CREATE TABLE ${missing}(id int PRIMARY KEY);
       ${triggerSql};
       CREATE TRIGGER "随结构补建" BEFORE INSERT ON ${missing} FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}();
+      CREATE POLICY "补建行级策略" ON ${missing} FOR ALL TO PUBLIC USING (id > 0) WITH CHECK (id > 0);
+      ALTER TABLE ${missing} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ${missing} FORCE ROW LEVEL SECURITY;
       CREATE TABLE ${lookup}(code int);
       CREATE VIEW ${parent} AS SELECT id,amount FROM ${base};
       COMMENT ON VIEW ${parent} IS '同步备注';
@@ -315,7 +318,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await plan();
     const sql = await review.locator('pre').innerText();
     const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', "SET LOCAL default_tablespace = ''", 'CREATE TABLE ' + alias,
-      'CREATE TRIGGER "随结构补建"', 'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
+      'CREATE TRIGGER "随结构补建"', 'CREATE POLICY "补建行级策略"', 'FORCE ROW LEVEL SECURITY',
+      'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
     const positions = names.map(name => sql.indexOf(name));
     expect(positions.every(position => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
@@ -358,7 +362,10 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       "d.classid='pg_rewrite'::regclass AND d.objid=r.oid WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass " +
       'AND d.refobjid=ANY($2::regclass[])', [child, [parentTarget, alias, external, lookupTarget]]);
     expect(dependencies.rows).toEqual([{ bound: 4 }]);
+    expect((await right.query(`SELECT relrowsecurity AS enabled, relforcerowsecurity AS forced
+      FROM pg_class WHERE oid=$1::regclass`, [alias])).rows).toEqual([{ enabled: true, forced: true }]);
     expect((await right.query(`INSERT INTO ${alias} VALUES (1) RETURNING id`)).rows).toEqual([{ id: 101 }]);
+    await expect(right.query(`INSERT INTO ${alias} VALUES (-101)`)).rejects.toMatchObject({ code: '42501' });
     expect(pageErrors).toEqual([]);
     await comparison.getByRole('button', { name: structure.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

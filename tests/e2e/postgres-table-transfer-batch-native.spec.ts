@@ -223,6 +223,140 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test.describe('行级安全表迁移', () => {
+  test.skip(process.env.DBARK_PG_TRANSFER_RLS_NATIVE !== '1', '需要本轮独占的全量读取角色');
+
+  test('保留行级策略和强制状态，校验来源范围、目标角色、序列及真实读写权限', async ({}, info) => {
+    const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+    const migrationRole = database + '_rls_copy', readerRole = database + '_writer';
+    const reader = new Client({ host: '127.0.0.1', port: targetPort, database: target, user: readerRole, password, connectionTimeoutMillis: 2000 });
+    const protectedTable = '"public"."策略账目"', ordinary = '"public"."策略附表"';
+    const emptyCopy = '"保护 区"."空策略表"', copied = '"保护 区"."策略副本"', ordinaryCopy = '"保护 区"."附表副本"';
+    try {
+      await left.connect(); await right.connect(); await reader.connect();
+      await left.query(`CREATE TABLE ${protectedTable}(id bigint GENERATED ALWAYS AS IDENTITY (START WITH 5 INCREMENT BY 2) PRIMARY KEY,
+        tenant integer NOT NULL, note text);
+        INSERT INTO ${protectedTable}(id,tenant,note) OVERRIDING SYSTEM VALUE VALUES (10,1,'甲租户'),(11,2,'乙租户');
+        CREATE POLICY "基本规则" ON ${protectedTable} FOR ALL TO PUBLIC USING (tenant > 0) WITH CHECK (tenant > 0);
+        CREATE POLICY "租户范围" ON ${protectedTable} AS RESTRICTIVE FOR ALL TO ${readerRole}
+          USING (tenant = 1) WITH CHECK (tenant = 1);
+        COMMENT ON POLICY "租户范围" ON ${protectedTable} IS '租户规则';
+        ALTER TABLE ${protectedTable} ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE ${protectedTable} FORCE ROW LEVEL SECURITY;
+        CREATE TABLE ${ordinary}(id integer PRIMARY KEY); INSERT INTO ${ordinary} VALUES (88);
+        GRANT SELECT ON ${protectedTable}, ${ordinary} TO ${migrationRole}`);
+      await right.query('CREATE SCHEMA "保护 区"');
+      const profile = (name: string, db: string, dbPort: number, login = user): PostgresConnectionProfile => ({
+        id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+        database: db, user: login, password, rememberPassword: false,
+      });
+      await page.evaluate(async profiles => {
+        for (const item of profiles) await window.dbark.invoke('connections.save', item);
+      }, [profile('普通策略来源', database, port), profile('获准全量读取', database, port, migrationRole), profile('策略目标', target, targetPort)]);
+      await page.reload();
+      const open = async () => (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+        () => { if (ownedDesktopResources(info).page !== page) throw Error('传输窗口归属已变化'); })).click();
+      await open();
+      const modal = page.getByRole('dialog', { name: single.title, exact: true });
+      const choose = async (dialog: Locator, side: string, connection: string, db: string) => {
+        await dialog.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+        await dialog.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      };
+      await choose(modal, single.source, '普通策略来源', database);
+      await modal.getByLabel(single.source + endpoint.table, { exact: true }).selectOption(protectedTable);
+      await choose(modal, single.target, '策略目标', target);
+      const mode = modal.getByLabel(single.mode, { exact: true });
+      await mode.selectOption('create-data');
+      await modal.getByLabel(single.createSchema, { exact: true }).selectOption('保护 区');
+      await modal.getByLabel(single.createName, { exact: true }).fill('空策略表');
+      const previewSingle = modal.getByRole('button', { name: single.preview, exact: true });
+      await previewSingle.click();
+      await expect(modal.getByRole('alert')).toContainText('当前来源账号受行级安全策略限制');
+      const exists = async (table: string) => (await right.query('SELECT to_regclass($1) IS NOT NULL AS present', [table])).rows[0].present;
+      const flags = async (table: string) => (await right.query(`SELECT relrowsecurity AS enabled, relforcerowsecurity AS forced
+        FROM pg_class WHERE oid=$1::regclass`, [table])).rows[0];
+      expect(await exists(emptyCopy)).toBe(false);
+      await mode.selectOption('create-structure');
+      await previewSingle.click();
+      await modal.getByLabel(single.confirm, { exact: true }).fill(target + '.' + emptyCopy);
+      await modal.getByRole('button', { name: single.applyCreate, exact: true }).click();
+      await expect(modal.getByRole('status')).toContainText('已确认新建目标空表');
+      expect(await flags(emptyCopy)).toEqual({ enabled: true, forced: true });
+      expect((await right.query(`SELECT * FROM ${emptyCopy}`)).rows).toEqual([]);
+      await modal.getByRole('button', { name: single.close, exact: true }).click();
+
+      await open();
+      await modal.getByRole('button', { name: text.open, exact: true }).click();
+      const batch = page.getByRole('dialog', { name: text.title, exact: true });
+      const button = (name: string) => batch.getByRole('button', { name, exact: true });
+      const alert = batch.getByRole('alert');
+      await choose(batch, text.source, '获准全量读取', database);
+      await choose(batch, text.target, '策略目标', target);
+      await button(text.load).click();
+      const tables = batch.getByLabel(text.tables, { exact: true });
+      for (const [table, name] of [[protectedTable, '策略副本'], [ordinary, '附表副本']]) {
+        await tables.selectOption(table);
+        await button(text.add).click();
+        await batch.getByLabel(text.schemaFor(table), { exact: true }).selectOption('保护 区');
+        await batch.getByLabel(text.nameFor(table), { exact: true }).fill(name);
+      }
+      await left.query(`ALTER POLICY "租户范围" ON ${protectedTable} TO ${migrationRole}`);
+      await button(text.preview).click();
+      await expect(alert).toContainText('策略角色不存在');
+      expect(await exists(copied)).toBe(false);
+      expect(await exists(ordinaryCopy)).toBe(false);
+      await left.query(`ALTER POLICY "租户范围" ON ${protectedTable} TO ${readerRole}`);
+      const review = batch.getByRole('group', { name: text.preview, exact: true });
+      async function plan() {
+        await button(text.preview).click();
+        await expect(review.or(alert).first()).toBeVisible();
+        await expect(alert).toHaveCount(0);
+        await review.getByText(text.sql, { exact: true }).click();
+        const sql = await review.locator('pre').innerText();
+        const steps = ['INSERT INTO ' + copied, 'pg_catalog.setval(', 'CREATE POLICY "租户范围"', 'ENABLE ROW LEVEL SECURITY', 'FORCE ROW LEVEL SECURITY']
+          .map(statement => sql.indexOf(statement));
+        expect(steps[0]).toBeGreaterThanOrEqual(0);
+        for (let index = 1; index < steps.length; index++) expect(steps[index]).toBeGreaterThan(steps[index - 1]);
+        expect(await exists(copied)).toBe(false);
+        expect(await exists(ordinaryCopy)).toBe(false);
+        await review.getByLabel(text.confirm, { exact: true }).fill(target);
+      }
+      await plan();
+      await left.query(`COMMENT ON POLICY "租户范围" ON ${protectedTable} IS '租户规则新版'`);
+      await button(text.apply).click();
+      await expect(alert).toContainText('批内两端定义或记录范围已变化');
+      expect(await exists(copied)).toBe(false);
+      expect(await exists(ordinaryCopy)).toBe(false);
+      await plan();
+      await button(text.apply).click();
+      await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表并核对 3 行' })).toBeVisible();
+      expect(await flags(copied)).toEqual({ enabled: true, forced: true });
+      expect((await right.query(`SELECT id::text, tenant, note FROM ${copied} ORDER BY id`)).rows)
+        .toEqual([{ id: '10', tenant: 1, note: '甲租户' }, { id: '11', tenant: 2, note: '乙租户' }]);
+      expect((await right.query(`SELECT * FROM ${ordinaryCopy}`)).rows).toEqual([{ id: 88 }]);
+      const roleOid = async (client: Client) => (await client.query('SELECT to_regrole($1)::oid::text AS oid', [readerRole])).rows[0].oid;
+      expect(await roleOid(left)).not.toBe(await roleOid(right));
+      expect((await right.query(`SELECT polpermissive AS permissive, polroles = ARRAY[to_regrole($2)::oid] AS bound,
+        obj_description(oid, 'pg_policy') AS note FROM pg_policy WHERE polrelid=$1::regclass AND polname='租户范围'`,
+      [copied, readerRole])).rows).toEqual([{ permissive: false, bound: true, note: '租户规则新版' }]);
+
+      await right.query(`GRANT USAGE ON SCHEMA "保护 区" TO ${readerRole}; GRANT SELECT, INSERT ON ${copied} TO ${readerRole}`);
+      expect((await reader.query(`SELECT id::text,note FROM ${copied} ORDER BY id`)).rows).toEqual([{ id: '10', note: '甲租户' }]);
+      expect((await reader.query(`INSERT INTO ${copied}(tenant,note) VALUES (1,'迁移后写入') RETURNING id::text`)).rows).toEqual([{ id: '13' }]);
+      await expect(reader.query(`INSERT INTO ${copied}(tenant,note) VALUES (2,'不在本租户')`)).rejects.toMatchObject({ code: '42501' });
+      await right.query('SET row_security = off');
+      await expect(right.query(`SELECT * FROM ${copied}`)).rejects.toMatchObject({ code: '42501' });
+      await right.query('RESET row_security');
+      expect(pageErrors).toEqual([]);
+      await button(text.close).click();
+      await confirmOwnedDesktopExit(info);
+    } catch (reason) {
+      retainOwnedDesktopResources(info);
+      throw reason;
+    } finally { await Promise.allSettled([left.end(), right.end(), reader.end()]); }
+  });
+});
+
 test('批量写入已有表，核对逐表映射、按键策略、替换顺序及整批回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const parent = '"public"."z 来源父表"', child = '"public"."a 来源子表"';

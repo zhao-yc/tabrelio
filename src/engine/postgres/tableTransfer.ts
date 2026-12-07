@@ -33,7 +33,7 @@ async function start(connection: PostgresConnection, sql: string, check: () => v
 }
 
 async function relation(connection: PostgresConnection, table: string, writes: TransferWrites | undefined,
-  lock?: 'ACCESS SHARE' | 'ROW EXCLUSIVE' | 'SHARE ROW EXCLUSIVE') {
+  lock?: 'ACCESS SHARE' | 'ROW EXCLUSIVE' | 'SHARE ROW EXCLUSIVE', allowRowSecurity = false) {
   const current = await readRelation(connection, table);
   if (current.kind !== 'r') throw Error('数据传输需要可读取的 PostgreSQL 普通表');
   if (writes && ((writes.insert && !current.syncCapabilities.insert) || (writes.update && !current.syncCapabilities.update) ||
@@ -46,16 +46,19 @@ async function relation(connection: PostgresConnection, table: string, writes: T
     SELECT c.xmin::text, pg_catalog.md5(pg_catalog.jsonb_build_array(
       ARRAY(SELECT pg_catalog.jsonb_build_array(k.oid, k.xmin::text) FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid ORDER BY k.oid),
       ARRAY(SELECT pg_catalog.jsonb_build_array(i.indexrelid, i.xmin::text) FROM pg_catalog.pg_index i WHERE i.indrelid=c.oid ORDER BY i.indexrelid)
-    )::text)
+    )::text), pg_catalog.row_security_active(c.oid)
     FROM pg_catalog.pg_class c
-    WHERE c.oid=$1::oid AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relhasrules AND NOT c.relrowsecurity
+    WHERE c.oid=$1::oid AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relhasrules
+      AND ($3::boolean OR NOT c.relrowsecurity)
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits i WHERE i.inhparent=c.oid OR i.inhrelid=c.oid)
       AND (NOT $2::boolean OR NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgenabled<>'D'))
-  `, [locked.oid, !!writes], budget());
+  `, [locked.oid, !!writes, allowRowSecurity], budget());
   if (guard.truncated || guard.rows.length !== 1) throw Error(writes
     ? '右侧须为可写普通持久表，启用的用户触发器和行级安全策略会阻止传输'
-    : '来源须为可读取且未启用行级安全策略的普通持久表');
-  return { ...locked, stamp: JSON.stringify([locked.fingerprint, guard.rows[0]]) };
+    : '来源须为可读取的普通持久表。带行级安全的来源须使用新建传输');
+  const rowSecurity = guard.rows[0].c2;
+  if (rowSecurity !== 't' && rowSecurity !== 'f') throw Error('无法核对当前账号的行级安全状态');
+  return { ...locked, rowSecurityActive: rowSecurity === 't', stamp: JSON.stringify([locked.fingerprint, guard.rows[0]]) };
 }
 
 const exactText = (name: string) => name + '::pg_catalog.text COLLATE pg_catalog."C"';
@@ -139,11 +142,14 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   check: () => void, writing: boolean, batchTargets?: ReadonlySet<string>) {
   const mode = input.mode ?? 'append', keyed = postgresTableTransferUsesKey(mode);
   const copiesData = mode !== 'create-structure';
+  const creating = postgresTableTransferCreatesTable(mode);
   const writes = { insert: copiesData && mode !== 'update-existing', update: mode === 'merge' || mode === 'update-existing', delete: mode === 'replace' };
-  const left = await relation(source, input.source.table, undefined, 'ACCESS SHARE');
+  const left = await relation(source, input.source.table, undefined, 'ACCESS SHARE', creating);
+  // 保持 row_security=off 的完整性检查语义。受策略限制的账号只能在新建方式复制结构。
+  if (copiesData && left.rowSecurityActive) throw Error('当前来源账号受行级安全策略限制，无法读取完整传输范围');
   check();
   let destination: Awaited<ReturnType<typeof relation>> | undefined;
-  const creation = postgresTableTransferCreatesTable(mode)
+  const creation = creating
     ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check, input.tablePairs, batchTargets) : undefined;
   if (!creation) {
     const right = await relation(target, input.target.table, writes);
@@ -184,7 +190,8 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const insert = writes.insert ? `INSERT INTO ${targetSql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
   const sql = [...(creation?.beforeData ?? []), merge?.update, replacement?.deleteSql,
     insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert,
-    ...(creation?.afterData ?? []), ...(creation?.foreignSql ?? []), ...(creation?.triggerSql ?? []), ...(rows ? creation?.advance ?? [] : [])]
+    ...(creation?.afterData ?? []), ...(creation?.foreignSql ?? []), ...(creation?.triggerSql ?? []), ...(rows ? creation?.advance ?? [] : []),
+    ...(creation?.policySql ?? [])]
     .filter(Boolean).join(';\n\n');
   return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, target: targetSql, confirmation: input.target.database + '.' + targetSql,
     stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp]), sourceVersion: sourceVersion?.stamp,
@@ -337,6 +344,8 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
     await plan.creation.verify();
     check();
     await advanceTransferSequences(target, plan, check);
+    await executeTransferDdl(target, plan.creation.policySql, check);
+    await plan.creation.verifyPolicies();
   }
   const success: PostgresTableOutcome = plan.creation ? { outcome: 'committed', affected: plan.rows,
     message: plan.mode === 'create-structure' ? '已确认新建目标空表' : '已确认新建目标表并核对 ' + plan.rows + ' 行' }
@@ -405,10 +414,10 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     source: input.source, target: input.target,
     views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
   }, postgresStructurePairBindings(foreignPairs), plans.map(({ sourceOid, target }) => ({ sourceOid, target })), occupied, writing, check);
-  const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql') => plans.flatMap(plan => plan.creation[phase]);
+  const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') => plans.flatMap(plan => plan.creation[phase]);
   const sql = [...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
     ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : []),
-    ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
+    ...ddl('policySql'), ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
   if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
   return { rows, stamp: JSON.stringify([plans.map(plan => [plan.stamp, plan.rows]), views.map(({ plan }) => plan.stamp)]), sql,
     tables: plans.map((plan, index) => ({ ...tablePairs[index], rows: plan.rows })),
@@ -432,6 +441,8 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
         check();
         await advanceTransferSequences(target, plan, check);
       }
+      await executeTransferDdl(target, ddl('policySql'), check);
+      for (const { creation } of plans) await creation.verifyPolicies();
       for (const { plan } of views) await plan.apply();
       const objects = plans.length + (input.mode === 'create-structure' ? ' 张目标空表' : ' 张目标表') +
         (views.length ? `和 ${views.length} 个视图` : '');

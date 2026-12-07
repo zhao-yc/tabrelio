@@ -8,10 +8,12 @@ import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import type { PostgresStructureBatchParents } from './structureCompare';
 import { postgresForeignReferenceSql, postgresStructurePairBindings, readPostgresStructureDefinitions } from './structureDefinitions';
+import { postgresStructurePolicyBlocked, readPostgresStructurePolicies, type StructurePolicy } from './structurePolicies';
 import { bindPostgresStructureTrigger, postgresStructureTriggerBlocked, readPostgresStructureTriggers, type StructureTrigger } from './structureTriggers';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
+import { bindPostgresPolicyRoles, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
 import { postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
@@ -46,7 +48,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_catalog.pg_am am ON am.oid = c.relam
     WHERE c.oid = $1::oid AND c.relkind = 'r' AND c.relpersistence = 'p' AND am.amname = 'heap'
-      AND NOT c.relispartition AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT c.relhasrules
+      AND NOT c.relispartition AND NOT c.relhasrules
       AND c.relreplident = 'd' AND c.reloptions IS NULL AND c.reltablespace = 0
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE c.oid IN (h.inhrelid, h.inhparent))
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_statistic_ext s WHERE s.stxrelid = c.oid)
@@ -62,10 +64,10 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     throw Error('新建传输需要普通堆表，且不含自定义存储、统计或复制标识设置');
   if (guard.rows[0]?.c1 !== 't') throw Error('来源定义依赖自定义类型、排序规则、函数或其他数据库对象');
   const { output, oid: relationOid } = await readPostgresStructureFacts(connection, table);
-  if (oid !== relationOid || output.policies?.length ||
+  if (oid !== relationOid ||
       output.indexes.some(index => !index.ready || !index.valid) ||
       output.constraints.some(item => item.inherited || (item.kind === 'n' && (!item.validated || item.definition.endsWith('NO INHERIT')))))
-    throw Error('新建传输遇到策略、未就绪索引或特殊非空约束');
+    throw Error('新建传输遇到未就绪索引或特殊非空约束');
 
   const { indexes, constraints } = await readPostgresStructureDefinitions(connection, oid, output);
   const triggers = await readPostgresStructureTriggers(connection, oid, output, deparsedTable);
@@ -142,6 +144,42 @@ async function prepareTransferTriggers(target: PostgresConnection, table: string
           JSON.stringify(trigger.meta.columns) !== JSON.stringify(binding.columns))
         throw Error('目标触发器定义、模式、备注或函数绑定与预览不同：' + native.name);
     }
+  } };
+}
+
+/** 在全量写入和序列推进后才启用策略。角色按目标库的真实目录身份绑定。 */
+async function prepareTransferPolicies(source: PostgresConnection, target: PostgresConnection, sourceOid: string,
+  output: PostgresStructureResult, table: string, check: () => void) {
+  const policies = await readPostgresStructurePolicies(source, sourceOid, output.policies ?? []);
+  const expected: { policy: StructurePolicy; roles: string[] }[] = [];
+  const statements: string[] = [];
+  for (const [name, policy] of policies) {
+    const blocked = postgresStructurePolicyBlocked(policy, undefined);
+    if (blocked) throw Error('无法随表迁移策略 ' + name + '：' + blocked);
+    const definition = policy.definition;
+    if (!definition || !target.standardStrings) throw Error('策略定义或字符串模式未核对：' + name);
+    const roles = await bindPostgresPolicyRoles(target, definition.roles);
+    check();
+    const qualifiedPolicy = quote(name) + ' ON ' + table;
+    statements.push(postgresCreatePolicySql(qualifiedPolicy, definition), ...commentSql('POLICY', qualifiedPolicy, policy.native.comment));
+    expected.push({ policy, roles });
+  }
+  statements.push(...postgresRowSecuritySql(table, { rowSecurity: false, forceRowSecurity: false },
+    { enabled: output.rowSecurity, forced: output.forceRowSecurity }));
+  const stamp = expected.map(({ policy, roles }) => [policy.native.oid, policy.native.roles, policy.columns, roles]);
+  return { statements, stamp, async verify(oid: string, actual: PostgresStructureResult) {
+    if (actual.rowSecurity !== output.rowSecurity || actual.forceRowSecurity !== output.forceRowSecurity ||
+        (actual.policies?.length ?? 0) !== expected.length)
+      throw Error('目标行级安全状态或策略数量与预览不同，整批未提交');
+    const current = await readPostgresStructurePolicies(target, oid, actual.policies ?? []);
+    for (const { policy, roles } of expected) {
+      const item = current.get(policy.native.name);
+      if (!item?.definition || item.native.rebuildBlocked || item.external || JSON.stringify(item.shape) !== JSON.stringify(policy.shape) ||
+          JSON.stringify(item.columns) !== JSON.stringify(policy.columns) ||
+          JSON.stringify(item.native.roles.map(role => role.oid).sort()) !== JSON.stringify(roles))
+        throw Error('目标行级策略定义或角色绑定与预览不同：' + policy.native.name);
+    }
+    check();
   } };
 }
 
@@ -248,6 +286,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   }
   const foreignSql = constraints.filter(item => item.kind === 'f').flatMap(addConstraint);
   const triggerPlan = await prepareTransferTriggers(target, targetTable, left.triggers, check);
+  const policyPlan = await prepareTransferPolicies(source, target, sourceOid, left.output, targetTable, check);
 
   const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column)) : [];
   const sequenceSignature = (sequences: typeof copySequences) => [...sequences].map(([column, seq]) =>
@@ -256,12 +295,12 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     sequences: typeof copySequences, constraints: typeof left.constraints, indexes: typeof left.indexes) =>
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
-  return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, advance, referencedParents,
+  return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, policySql: policyPlan.statements, advance, referencedParents,
     relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
     stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),
     [...pendingParents].map(([name, parent]) => [name, parent.key, parent.oid, [...parent.fields]]),
-    beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, expected])).digest('hex'),
+    beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, policyPlan.statements, policyPlan.stamp, expected])).digest('hex'),
   async verify() {
     const { oid, foreignIds } = await readPostgresStructureFacts(target, targetTable);
     const actual = await readPortableStructure(target, targetTable, oid);
@@ -281,5 +320,11 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
       check();
     }
     if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('目标默认排序规则已变化');
+    if (!policyPlan.statements.length) await policyPlan.verify(oid, actual.output);
+  },
+  async verifyPolicies() {
+    if (!policyPlan.statements.length) return;
+    const { oid, output } = await readPostgresStructureFacts(target, targetTable);
+    await policyPlan.verify(oid, output);
   } };
 }
