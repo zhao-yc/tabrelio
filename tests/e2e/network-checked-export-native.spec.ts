@@ -31,8 +31,17 @@ test('网络表页跨页收集后导出、跨库复制和刷新', async ({}, inf
   const pg = dialect === 'postgresql';
   const appendDatabase = process.env.DBARK_CHECKED_EXPORT_APPEND_DATABASE ?? '';
   const appendPassword = process.env.DBARK_CHECKED_EXPORT_APPEND_PASSWORD ?? '';
-  if ((appendDatabase || appendPassword) && (pg || !database.startsWith('tabrelio_cmp_') || appendDatabase !== database + '_target' ||
+  const appendPortEnv = process.env.DBARK_CHECKED_EXPORT_APPEND_PORT;
+  const appendDialect = process.env.DBARK_CHECKED_EXPORT_APPEND_DIALECT ?? dialect;
+  if (appendDialect !== 'mysql' && appendDialect !== 'mariadb' && appendDialect !== 'postgresql') throw Error('目标驱动无效');
+  const auditPassword = process.env.DBARK_CHECKED_EXPORT_APPEND_AUDIT_PASSWORD ?? '';
+  const separateInstance = appendPortEnv !== undefined || appendDialect !== dialect || !!auditPassword;
+  const appendPort = appendPortEnv === undefined ? port : Number(appendPortEnv);
+  if ((appendDatabase || appendPassword || separateInstance) && (pg || !database.startsWith('tabrelio_cmp_') || appendDatabase !== database + '_target' ||
       !/^[a-f0-9]{64}$/.test(appendPassword) || appendPassword === password)) throw Error('已有表追加只允许本轮独占的网络目标库和单独账号');
+  if (separateInstance && (!Number.isInteger(appendPort) || appendPort <= 1024 || appendPort > 65535 || appendPort === port ||
+      (appendDialect !== 'mysql' && appendDialect !== 'mariadb') || !/^[a-f0-9]{64}$/.test(auditPassword) ||
+      auditPassword === password || auditPassword === appendPassword)) throw Error('跨实例追加须提供独立回环端口和目标权限对照账号');
   const profile = { id: '', name: '跨页导出专项', dialect, group: '', color: '#123456', host, port, user, password, database, rememberPassword: false } satisfies ConnectionProfile;
   const observer = pg ? new Client({ host, port, user, password, database, connectionTimeoutMillis: 5000 }) : undefined;
   const mysql = pg ? undefined : await createConnection({ host, port, user, password, database, connectTimeout: 5000 });
@@ -51,8 +60,10 @@ test('网络表页跨页收集后导出、跨库复制和刷新', async ({}, inf
     expect(await measure()).toBe('5');
     const saveConnection = (input: ConnectionProfile) => page.evaluate(async profile => (await window.dbark.invoke('connections.save', profile)).id, input);
     const connectionId = await saveConnection(profile);
-    const appendConnectionId = appendDatabase ? await saveConnection({ ...profile, name: '跨页追加隔离目标',
-      database: appendDatabase, user: appendDatabase, password: appendPassword }) : undefined;
+    const appendProfile = { ...profile, name: '跨页追加隔离目标', dialect: appendDialect, port: appendPort,
+      database: appendDatabase, user: appendDatabase, password: appendPassword } satisfies ConnectionProfile;
+    const appendConnectionId = appendDatabase ? await saveConnection(appendProfile) : undefined;
+    const auditConnectionId = separateInstance ? await saveConnection({ ...appendProfile, name: '触发器权限对照', user: database + '_audit', password: auditPassword }) : connectionId;
     await page.evaluate(async ({ connectionId, database, pg }) => {
       const settings = await window.dbark.invoke('settings.get', {});
       await window.dbark.invoke('settings.save', { ...settings, pageSize: 2, activeTabId: 'checked-export',
@@ -118,7 +129,7 @@ test('网络表页跨页收集后导出、跨库复制和刷新', async ({}, inf
     await expect(group.getByRole('status')).toHaveText(text.summary(2, 2));
 
     if (appendConnectionId) {
-      appendObserver = await createConnection({ host, port, user: appendDatabase, password: appendPassword, database: appendDatabase, connectTimeout: 5000 });
+      appendObserver = await createConnection({ host, port: appendPort, user: appendDatabase, password: appendPassword, database: appendDatabase, connectTimeout: 5000 });
       const fields = 'CAST(id AS CHAR) AS id, note, CAST(amount AS CHAR) AS amount, HEX(payload) AS payload';
       const sourceRows = async () => (await mysql!.query(`SELECT ${fields} FROM checked_rows ORDER BY id`))[0];
       const targetRows = async () => (await appendObserver!.query(`SELECT ${fields} FROM target_rows ORDER BY ordinal`))[0];
@@ -129,7 +140,7 @@ test('网络表页跨页收集后导出、跨库复制和刷新', async ({}, inf
       const action = (name: string) => dialog.getByRole('button', { name, exact: true });
       const field = (name: string) => dialog.getByLabel(name, { exact: true });
       /** 始终从收集区打开，显式选择独占目标连接、库与表。 */
-      async function previewAppend(targetConnection = appendConnectionId) {
+      async function previewAppend(targetConnection = appendConnectionId, targetTable = 'target_rows') {
         await button(text.transfer).click();
         await expect(dialog).toContainText(rowTransferText.collectedScope);
         await expect(field(insertText.timeZone)).toHaveValue('');
@@ -137,23 +148,32 @@ test('网络表页跨页收集后导出、跨库复制和刷新', async ({}, inf
         await action(insertText.databases).click();
         await field(insertText.database).selectOption(appendDatabase);
         await action(insertText.tables).click();
-        await field(insertText.table).selectOption('target_rows');
+        await field(insertText.table).selectOption(targetTable);
         await action(insertText.metadata).click();
         await field(insertText.timeZone).fill('+00:00');
         await action(insertText.preview).click();
-        if (targetConnection === appendConnectionId) await expect(dialog).toContainText(insertText.sample(2, 2));
+        if (targetConnection === appendConnectionId && targetTable === 'target_rows') await expect(dialog).toContainText(insertText.sample(2, 2));
       }
       async function confirmAppend() {
         await field(insertText.confirmation).fill(appendDatabase + '.target_rows');
         await field(insertText.acknowledge).check();
         await action(insertText.apply).click();
       }
-      await previewAppend(connectionId);
-      await expect(dialog).toContainText(insertErrorText.triggers);
+      await previewAppend(auditConnectionId);
+      await expect(dialog).toContainText(insertErrorText.triggerVisibility);
       await expect(action(insertText.apply)).toBeDisabled();
       expect(await targetRows()).toEqual(originalTarget);
       await action(insertText.close).click();
       await expect(dialog).toBeHidden();
+
+      if (separateInstance) {
+        await previewAppend(appendConnectionId, 'guarded_rows');
+        await expect(dialog).toContainText(insertErrorText.targetTriggers);
+        await expect(action(insertText.apply)).toBeDisabled();
+        expect((await appendObserver.query('SELECT id FROM guarded_rows'))[0]).toEqual([]);
+        await action(insertText.close).click();
+        await expect(dialog).toBeHidden();
+      }
 
       await previewAppend();
       expect(await targetRows()).toEqual(originalTarget);

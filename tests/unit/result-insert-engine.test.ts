@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ColumnInfo, ResultExportData, TableInfo } from '../../src/shared/contracts';
-import { assertResultInsertData, resultInsertApplyInputSchema, resultInsertLimits, resultInsertPreviewInputSchema, resultInsertTimeZoneSchema, type ResultInsertApplyInput, type ResultInsertPreviewInput, type ResultInsertProgress, type ResultInsertTarget } from '../../src/shared/resultInsert';
+import { assertResultInsertData, resultInsertApplyInputSchema, resultInsertLimits, resultInsertPreviewInputSchema, resultInsertText, resultInsertTimeZoneSchema, type ResultInsertApplyInput, type ResultInsertPreviewInput, type ResultInsertProgress, type ResultInsertTarget } from '../../src/shared/resultInsert';
 import { ResultInsertTasks, resultInsertTriggerVisibility, validateResultInsertRows, type ResultInsertHost } from '../../src/engine/resultInsert';
 import type { StructureTaskContext } from '../../src/engine/structureDefinition';
 
@@ -111,7 +111,13 @@ describe('结果插入的共享边界及完整预检', () => {
     expect(resultInsertTriggerVisibility(['GRANT SELECT, INSERT ON `db`.`target` TO `u`@`%`'], target, definitionContext)).toBe(false);
     expect(resultInsertTriggerVisibility(['GRANT TRIGGER ON `db`.`target` TO `u`@`%`'], target, definitionContext)).toBe(true);
     expect(resultInsertTriggerVisibility(['GRANT ALL PRIVILEGES ON *.* TO `u`@`%`', 'REVOKE TRIGGER ON `db`.* FROM `u`@`%`'], target, definitionContext)).toBe(false);
-    for (const kind of ['visible', 'hidden']) { const { f, tasks } = fixture(); if (kind === 'visible') f.triggers = true; else f.grants = ['GRANT INSERT ON *.* TO `u`@`%`']; await expect(tasks.preview(request(), 0)).rejects.toThrow('触发器'); expect(f.inserted).toBe(0); }
+    for (const visible of [true, false]) {
+      const { f, tasks } = fixture();
+      if (visible) f.triggers = true;
+      else f.grants = ['GRANT INSERT ON *.* TO `u`@`%`'];
+      await expect(tasks.preview(request(), 0)).rejects.toThrow(visible ? resultInsertText.targetTriggers : resultInsertText.triggerVisibility);
+      expect(f.inserted).toBe(0);
+    }
   });
 });
 

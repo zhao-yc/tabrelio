@@ -78,9 +78,16 @@ async function readTarget(context: StructureTaskContext, target: ResultInsertTar
   if (source.objectKind !== 'table' || source.engine.toUpperCase() !== 'INNODB' || !source.columns.length || source.columns.length > 4096 || new Set(source.columns.map(column => column.name)).size !== source.columns.length || Buffer.byteLength(source.ddl) > limits.definitionBytes || Buffer.byteLength(JSON.stringify(source)) > limits.definitionBytes || typeof context.managed.sqlMode !== 'string') throw Error(text.unsupported);
   const modes = context.managed.sqlMode.split(','), definitionContext: TableDefinitionContext = { dialect: context.managed.status.dialect, mode: { noBackslashEscapes: modes.includes('NO_BACKSLASH_ESCAPES'), ansiQuotes: modes.includes('ANSI_QUOTES') } };
   const grants = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
-  if (!Array.isArray(grants) || grants.length > 256 || Buffer.byteLength(JSON.stringify(grants)) > 512 * 1024 || !resultInsertTriggerVisibility(grants.map(row => { const values = Object.values(row); if (values.length !== 1 || typeof values[0] !== 'string') throw Error(text.triggers); return values[0]; }), target, definitionContext)) throw Error(text.triggers);
+  if (!Array.isArray(grants) || grants.length > 256 || Buffer.byteLength(JSON.stringify(grants)) > 512 * 1024) throw Error(text.triggerVisibility);
+  const grantTexts = grants.map(row => {
+    const values = Object.values(row);
+    if (values.length !== 1 || typeof values[0] !== 'string') throw Error(text.triggerVisibility);
+    return values[0];
+  });
+  if (!resultInsertTriggerVisibility(grantTexts, target, definitionContext)) throw Error(text.triggerVisibility);
   const triggers = (await structureTaskQuery<unknown[]>(context, `SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE CAST(EVENT_OBJECT_SCHEMA AS BINARY)=CAST(${literal(target.database)} AS BINARY) AND CAST(EVENT_OBJECT_TABLE AS BINARY)=CAST(${literal(target.table)} AS BINARY) LIMIT 1`)).rows;
-  if (!Array.isArray(triggers) || triggers.length) throw Error(text.triggers);
+  if (!Array.isArray(triggers)) throw Error(text.triggerVisibility);
+  if (triggers.length) throw Error(text.targetTriggers);
   const parsed = parseTableColumnDefinition(source.ddl, definitionContext);
   if (parsed.table !== target.table || parsed.database !== undefined && parsed.database !== target.database || parsed.columns.length !== source.columns.length || parsed.columns.some((column, index) => column.name !== source.columns[index].name)) throw Error(text.changed);
   // 默认表达式、生成式和CHECK可能触及存储函数/序列。仅放行明确无外部副作用的片段。

@@ -2,7 +2,7 @@
 
 四种数据库的表页可将跨页收集的勾选记录暂存到现有跨库传输入口，保留各页的可见列和原值。SQLite 普通表同时保留逐格存储类型。PostgreSQL、MySQL 和 MariaDB 到 SQLite 已通过跨页暂存、预览、提交和独立读回复验。M04 继续为部分覆盖。[实库验证](development/network-checked-export-20261108.md#验证)
 
-MySQL 和 MariaDB 表页支持将已收集的跨页勾选记录复制到已有 MySQL 或 MariaDB InnoDB 表，保留各页的可见字段、页序和原值。MySQL 8.4.11 与 MariaDB 11.4.13 各自通过同引擎跨库追加、缺权限拒绝预览和冲突整批回滚。M04 继续为部分覆盖。[实库验证](development/table-row-transfer-20261031.md#验证)
+MySQL 和 MariaDB 表页支持将已收集的跨页勾选记录复制到已有 MySQL 或 MariaDB InnoDB 表，保留各页的可见字段、页序和原值。MySQL 8.4.11 与 MariaDB 11.4.13 的同引擎跨库及跨引擎双向追加均已通过实库回归，覆盖权限不足拒绝预览和冲突整批回滚。M04 继续为部分覆盖。[实库验证](development/table-row-transfer-20261031.md#验证)
 
 2026-12-05 源码增量。SQLite 普通表页勾选记录可保留可见列和逐格存储类，暂存后沿现有字段映射及新增草稿链路复制到 PostgreSQL、MySQL 或 MariaDB 目标表。M04 继续为部分覆盖。[SQLite 到 PostgreSQL 的记录复制](development/sqlite-postgres-record-transfer-20261106.md)
 

@@ -13,6 +13,8 @@ export const resultInsertText = Object.freeze({
   warnings: '服务器返回警告或不明确的写入状态，未继续提交；请核对事务结果',
   unknown: '插入或提交结果未知，请核对目标表；不会自动重试或重放',
   transaction: '无法证明目标事务状态，未继续插入或提交',
+  triggerVisibility: '无法核实目标表的触发器目录。请确认目标连接账号对该表有直接 TRIGGER 权限。',
+  targetTriggers: '目标表存在触发器，无法保证整批事务回滚，已停止追加。',
   triggers: '目标存在触发器或无法确认外部副作用，不能承诺整批事务回滚',
   closed: '结果插入任务正在关闭，不能新建或应用预览',
   timeZone: '请选择明确的数值时区偏移（-13:59～+14:00），服务器还会核验支持范围',
