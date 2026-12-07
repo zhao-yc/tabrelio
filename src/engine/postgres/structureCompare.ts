@@ -23,8 +23,9 @@ import { bindTriggerFunction, postgresTriggerDefinitionSql, postgresTriggerModeS
 import { postgresPolicyRequiresReplacement } from '../../shared/postgresPolicy';
 import { postgresStructurePolicyBlocked, readPostgresStructurePolicies } from './structurePolicies';
 import { bindPostgresPolicyRoles, postgresAlterPolicySql, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
-import { postgresIdentityMode, postgresStructureIdentitySql, preparePostgresIdentityOptions,
-  readPostgresStructureIdentities, validatePostgresIdentityBackfill, type StructureIdentity } from './structureIdentity';
+import { postgresIdentityMode, postgresStructureIdentitySql, preparePostgresIdentityAttachment, preparePostgresIdentityOptions,
+  readPostgresStructureIdentities, validatePostgresIdentityBackfill, validatePostgresIdentityDetachment,
+  verifyPostgresIdentityAttachment, type StructureIdentity } from './structureIdentity';
 
 const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
 const small = () => ({ rows: 2, bytes: 8192 });
@@ -35,8 +36,8 @@ const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment', 'identity']);
 const phase = { dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
-  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, addConstraint: 9, addIndex: 10, addForeignKey: 11, trigger: 12,
-  policy: 13, comment: 14, rowSecurity: 15 };
+  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
+  policy: 14, comment: 15, rowSecurity: 16 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
@@ -197,10 +198,15 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
   const left = source.columns.get(name), right = target.columns.get(name);
   if (category === 'identity') {
     const from = source.identities.get(name), to = target.identities.get(name);
-    if (!left?.identity || !right?.identity) return '普通列与标识列之间的转换需单独核对';
-    if (!from || !to || !target.facts.output.identityStamp) return '无法核对两侧标识序列或目标管理权限';
-    if (from.fieldType !== from.settings.type || to.fieldType !== to.settings.type || from.fieldType !== to.fieldType)
+    if (!left || !right || left.type !== right.type || left.generation || right.generation)
+      return '标识属性同步需要两侧同类型的非生成整数列';
+    if ((left.identity && !from) || (right.identity && !to) || !target.facts.output.identityStamp)
+      return '无法核对标识序列或目标管理权限';
+    if ((from && from.fieldType !== from.settings.type) || (to && to.fieldType !== to.settings.type) ||
+        (from && to && from.fieldType !== to.fieldType))
       return '标识列或序列的数据类型不同';
+    if (from && !to && right.defaultExpression && containsPostgresSequenceCall(right.defaultExpression))
+      return '目标字段由独立序列生成，需先核对原序列';
     return undefined;
   }
   if (category === 'column') {
@@ -228,8 +234,7 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
   }
   if (category === 'default' || category === 'nullability') {
     if (!left || !right) return browseOnly;
-    if (left.identity || right.identity ||
-        [left.defaultExpression, right.defaultExpression].some(expression => !!expression && containsPostgresSequenceCall(expression)))
+    if ([left.defaultExpression, right.defaultExpression].some(expression => !!expression && containsPostgresSequenceCall(expression)))
       return '字段由生成表达式或序列管理';
     if (category === 'default') {
       if (left.generation || (right.generation && (
@@ -388,6 +393,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const policyBindings = new Map<string, { oid?: string; roles: string[] }>();
   const newIdentities: StructureIdentity[] = [];
   const identityBindings = new Map<string, { sequence: StructureIdentity['sequence']; verifyAllocation?: () => Promise<void> }>();
+  const attachedIdentities = new Map<string, string>();
   const enableForcedSecurity = selectedIds.has(id('row-security', '')) &&
     left.facts.output.rowSecurity && left.facts.output.forceRowSecurity &&
     !(right.facts.output.rowSecurity && right.facts.output.forceRowSecurity);
@@ -449,9 +455,12 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     } else if (category === 'default' && source && destination) {
       if (source.type !== destination.type && !selected.includes(id('column', name))) throw Error('同步默认值前请同步兼容的字段定义 ' + name);
       if (destination.generation && !selected.includes(id('column', name))) throw Error('请一并选择转为普通字段的生成列 ' + name);
+      if (destination.identity && !selectedIds.has(id('identity', name))) throw Error('请一并选择移除标识属性 ' + name);
       if (source.defaultExpression !== null || !droppedDefaults.has(name))
         add(phase.columnAttribute, alter + 'ALTER COLUMN ' + identifier + (source.defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + source.defaultExpression + ')'));
     } else if (category === 'nullability' && source) {
+      if (source.nullable && destination?.identity && !selectedIds.has(id('identity', name)))
+        throw Error('请一并选择移除标识属性 ' + name);
       const relaxingFormula = source.nullable && destination?.generation && selected.includes(id('column', name));
       add(relaxingFormula ? phase.prepareGeneration : phase.columnAttribute,
         alter + 'ALTER COLUMN ' + identifier + (source.nullable ? ' DROP NOT NULL' : ' SET NOT NULL'));
@@ -461,13 +470,33 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       add(phase.comment, comment('TABLE ' + right.sql, left.facts.output.comment));
     } else if (category === 'identity') {
       const previous = right.identities.get(name), after = left.identities.get(name);
+      const column = alter + 'ALTER COLUMN ' + identifier + ' ';
+      if (!after && previous) {
+        await validatePostgresIdentityDetachment(target, previous);
+        check();
+        add(phase.dropDependency, column + 'DROP IDENTITY');
+        releasedSequences.add(previous.sequence.oid);
+        continue;
+      }
+      if (!previous && after && destination) {
+        if (destination.nullable && !selectedIds.has(id('nullability', name)))
+          throw Error('启用标识列前请一并选择非空设置：' + name);
+        if (destination.defaultExpression !== null && !selectedIds.has(id('default', name)))
+          throw Error('启用标识列前请一并选择移除原默认值：' + name);
+        const first = await preparePostgresIdentityAttachment(target, right.sql, right.facts.oid, destination.position, after);
+        check();
+        add(phase.attachIdentity, column + 'ADD ' + postgresStructureIdentitySql(after));
+        if (first !== after.settings.start) add(phase.attachIdentity, column + 'RESTART WITH ' + first);
+        attachedIdentities.set(name, first);
+        continue;
+      }
       if (!previous || !after) throw Error('未找到原标识列与序列：' + name);
       const options = JSON.stringify(previous.settings) === JSON.stringify(after.settings)
         ? undefined : await preparePostgresIdentityOptions(target, after, previous);
       check();
       identityBindings.set(name, { sequence: previous.sequence, verifyAllocation: options?.verify });
       if (previous.mode !== after.mode)
-        add(phase.columnAttribute, alter + 'ALTER COLUMN ' + identifier + ' SET GENERATED ' + postgresIdentityMode(after));
+        add(phase.columnAttribute, column + 'SET GENERATED ' + postgresIdentityMode(after));
       if (options) add(phase.columnAttribute, options.sql);
     } else if (category === 'trigger') {
       const before = right.triggers.get(name), after = left.triggers.get(name);
@@ -657,6 +686,12 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         if (!actual || JSON.stringify(actual.sequence) !== JSON.stringify(binding.sequence))
           throw Error('目标标识列的序列身份或权限与预览不同，事务未提交：' + name);
         await binding.verifyAllocation?.();
+        check();
+      }
+      for (const [name, first] of attachedIdentities) {
+        const actual = final.identities.get(name);
+        if (!actual) throw Error('未确认新标识序列：' + name);
+        await verifyPostgresIdentityAttachment(target, actual, first);
         check();
       }
       if (releasedSequences.size) {

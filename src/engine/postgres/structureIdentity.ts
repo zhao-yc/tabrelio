@@ -17,6 +17,8 @@ const sequence = z.object({
 const catalogue = z.object({ column: z.string(), fieldType: oid, mode, settings, sequence }).strict();
 export type StructureIdentity = z.infer<typeof catalogue>;
 const budget = { rows: 2001, bytes: 4 * 1024 * 1024 };
+const sequenceName = (identity: StructureIdentity) =>
+  postgresIdentifier(identity.sequence.schema) + '.' + postgresIdentifier(identity.sequence.name);
 
 /** 只使用字段自身拥有的内部序列，独立序列和 serial 默认表达式不能被当成标识属性。 */
 export async function readPostgresStructureIdentities(connection: PostgresConnection, tableOid: string,
@@ -64,6 +66,54 @@ export function postgresStructureIdentitySql(identity: StructureIdentity): strin
   return `GENERATED ${postgresIdentityMode(identity)} AS IDENTITY (${postgresIdentityOptions(identity)})`;
 }
 
+/** 启用标识属性时沿来源的等差序列越过目标存量编号，始终使用精确整数。 */
+export function postgresIdentityStartAfter(settings: StructureIdentity['settings'], extreme: string | null): string {
+  const start = BigInt(settings.start), increment = BigInt(settings.increment);
+  const distance = extreme === null ? -1n : increment > 0n ? BigInt(extreme) - start : start - BigInt(extreme);
+  const next = distance < 0n ? start : start + (distance / (increment > 0n ? increment : -increment) + 1n) * increment;
+  if (next < BigInt(settings.minimum) || next > BigInt(settings.maximum))
+    throw Error('来源序列范围内没有可避开目标已有编号的起点');
+  return String(next);
+}
+
+/** 普通列必须没有原属序列，读出准确的全表边界后才能安全初始化新序列。 */
+export async function preparePostgresIdentityAttachment(target: PostgresConnection, table: string, tableOid: string,
+  position: number, source: StructureIdentity): Promise<string> {
+  const owned = await target.query(`
+    SELECT EXISTS (SELECT FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON c.oid=d.objid AND c.relkind='S'
+      WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=$1::oid AND d.refobjsubid=$2::int
+        AND d.classid='pg_catalog.pg_class'::regclass AND d.objsubid=0 AND d.deptype IN ('a','i'))
+  `, [tableOid, position], budget);
+  if (owned.truncated || owned.rows.length !== 1 || owned.rows[0]?.c0 !== 'f')
+    throw Error('目标普通列仍有关联序列或其目录未能核对：' + source.column);
+  await target.query('SET LOCAL row_security = off', undefined, budget);
+  const field = postgresIdentifier(source.column);
+  const extremum = BigInt(source.settings.increment) > 0n ? 'max' : 'min';
+  const result = await target.query(`SELECT pg_catalog.${extremum}(${field})::text,
+    EXISTS (SELECT 1 FROM ONLY ${table} WHERE ${field} IS NULL) FROM ONLY ${table}`, undefined, budget);
+  const row = result.rows[0];
+  if (result.truncated || result.rows.length !== 1 || (row.c0 !== null && !postgresSequenceInteger.safeParse(row.c0).success) ||
+      (row.c1 !== 't' && row.c1 !== 'f')) throw Error('目标已有编号的范围未完整返回');
+  if (row.c1 === 't') throw Error('目标标识字段仍有 NULL，需先补齐：' + source.column);
+  return postgresIdentityStartAfter(source.settings, row.c0 as string | null);
+}
+
+/** 回读新序列初次分配值，确认建列和显式起点在同一事务内生效。 */
+export async function verifyPostgresIdentityAttachment(target: PostgresConnection, identity: StructureIdentity, next: string) {
+  const allocation = await readPostgresSequenceAllocation(target, sequenceName(identity));
+  if (allocation.called || allocation.value !== next)
+    throw Error('目标新标识序列的首次分配值与预览不同：' + identity.column);
+}
+
+/** DROP IDENTITY 会连同原属序列移除。禁止影响仍引用该序列的其它目录对象。 */
+export async function validatePostgresIdentityDetachment(target: PostgresConnection, identity: StructureIdentity): Promise<void> {
+  const result = await target.query(`
+    SELECT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE refclassid='pg_catalog.pg_class'::regclass AND refobjid=$1::oid)
+  `, [identity.sequence.oid], budget);
+  if (result.truncated || result.rows.length !== 1 || result.rows[0]?.c0 !== 'f')
+    throw Error('原标识序列仍被其它对象引用或依赖未能核对：' + identity.column);
+}
+
 /** 补列会替已有行分配新值，必须确认原生序列在首轮分配中不会耗尽或循环。 */
 export async function validatePostgresIdentityBackfill(target: PostgresConnection, table: string,
   identities: readonly StructureIdentity[]): Promise<void> {
@@ -83,15 +133,15 @@ export async function validatePostgresIdentityBackfill(target: PostgresConnectio
 
 /** ALTER SEQUENCE 不重启编号。预览与执行各读取最新分配值，执行回读确认锁前没有竞态或隐式重置。 */
 export async function preparePostgresIdentityOptions(target: PostgresConnection, source: StructureIdentity, current: StructureIdentity) {
-  const sequenceName = postgresIdentifier(current.sequence.schema) + '.' + postgresIdentifier(current.sequence.name);
-  const allocation = await readPostgresSequenceAllocation(target, sequenceName);
+  const qualified = sequenceName(current);
+  const allocation = await readPostgresSequenceAllocation(target, qualified);
   const last = BigInt(allocation.value);
   if (last < BigInt(source.settings.minimum) || last > BigInt(source.settings.maximum))
     throw Error('目标当前编号超出来源序列范围：' + current.column);
   return {
-    sql: 'ALTER SEQUENCE ' + sequenceName + ' ' + postgresIdentityOptions(source),
+    sql: 'ALTER SEQUENCE ' + qualified + ' ' + postgresIdentityOptions(source),
     async verify() {
-      const next = await readPostgresSequenceAllocation(target, sequenceName);
+      const next = await readPostgresSequenceAllocation(target, qualified);
       if (next.value !== allocation.value || next.called !== allocation.called)
         throw Error('目标标识序列的分配状态已变化，事务未提交：' + current.column);
     },

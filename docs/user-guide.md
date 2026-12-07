@@ -2183,6 +2183,8 @@ PostgreSQL 的 `varchar` 缩容以及整数和 `numeric` 的精确转换，可�
 
 已有 PostgreSQL 标识列的生成模式或序列参数有差异时，可在「标识列」勾选同步。应用保留目标当前编号。缺少整个标识字段时，在「字段定义」勾选补建，由目标数据库按来源定义为已有行分配编号。[同步标识列](development/postgres-structure-compare-20261202.md#同步标识列)
 
+同类型的 PostgreSQL 整数列也可在「标识列」勾选启用或移除标识属性。启用前先补齐 NULL，再勾选所需的默认值和可空性差异。已有编号保留，预览可核对新序列从哪个值开始分配。移除时可一并恢复来源的普通默认值和可空性。原序列被其他对象引用时会拦截。[同步标识列](development/postgres-structure-compare-20261202.md#同步标识列)
+
 同步 PostgreSQL 生成列公式时，可一并选择它依赖的字段。存储列按新公式重算，虚拟列按新公式读取。将存储生成列转为普通字段时保留已有值。[同步生成列公式](development/postgres-structure-compare-20261202.md#同步生成列公式)
 
 删除仅在 PostgreSQL 目标表出现的字段时，请根据预览选择需要移除或调整的本表索引、约束和生成列。预览会提示字段存量值及随字段删除的对象，遇到范围外的依赖时会拦截。[删除目标表多余字段](development/postgres-structure-compare-20261202.md#删除目标表多余字段)
