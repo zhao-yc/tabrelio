@@ -39,7 +39,7 @@ export function QueryLayoutSplitter(props: Props) {
     const current = latest.current;
     const position = (point: { clientX: number; clientY: number }) => current.dimension === 'width' ? point.clientX : point.clientY;
     const origin = position(event);
-    if (drag.current || current.disabled || current.max < current.min || event.button !== 0 || event.isPrimary === false || !Number.isFinite(origin)) return;
+    if (drag.current || current.disabled || current.max <= current.min || event.button !== 0 || event.isPrimary === false || !Number.isFinite(origin)) return;
     const lease = current.begin(cancel); if (!lease) return;
     const target = event.currentTarget, pointerId = event.pointerId;
     const startSize = queryEditorVisualHeight(lease.value, current.max);
@@ -82,7 +82,7 @@ export function QueryLayoutSplitter(props: Props) {
     if (drag.current || current.disabled || event.altKey || event.ctrlKey || event.metaKey) return;
     const width = current.dimension === 'width';
     const restore = event.key === 'Home', direction = event.key === (width ? 'ArrowLeft' : 'ArrowUp') ? -1 : event.key === (width ? 'ArrowRight' : 'ArrowDown') ? 1 : 0;
-    if (!restore && (!direction || current.max < current.min)) return;
+    if (!restore && (!direction || current.max <= current.min)) return;
     event.preventDefault();
     const lease = current.begin(cancel); if (!lease) return;
     try {
@@ -103,5 +103,5 @@ export function QueryLayoutSplitter(props: Props) {
   const visual = queryEditorVisualHeight(drag.current?.size ?? props.value, props.max);
   const valueText = width ? (visual === props.value ? text.width(visual) : text.widthLimited(visual, props.value)) : (visual === props.value ? text.height(visual) : text.limited(visual, props.value));
   const restoreLabel = width ? text.widthRestore : text.restore;
-  return <div className={`query-layout-bar${width ? ' query-layout-bar-vertical' : ''}`} style={width ? { width: queryLayoutWidthLimits.separatorWidth } : undefined}><div className="query-layout-handle" role="separator" tabIndex={props.disabled ? -1 : 0} aria-orientation={width ? 'vertical' : 'horizontal'} aria-label={width ? text.widthSeparator : text.separator} aria-controls={props.controls} aria-valuemin={Math.min(props.min, Math.max(0, props.max))} aria-valuemax={Math.max(0, props.max)} aria-valuenow={visual} aria-valuetext={valueText} aria-disabled={props.disabled || props.max < props.min} aria-keyshortcuts={width ? 'ArrowLeft ArrowRight Home Escape' : 'ArrowUp ArrowDown Home Escape'} title={width ? text.widthHint : text.hint} onPointerDown={start} onKeyDown={keyboard} onLostPointerCapture={event => { if (drag.current?.pointerId === event.pointerId) cancel(); }}/><button type="button" aria-label={restoreLabel} title={width ? restoreLabel : undefined} disabled={props.disabled} onClick={restore}>{width ? '↺' : restoreLabel}</button></div>;
+  return <div className={`query-layout-bar${width ? ' query-layout-bar-vertical' : ''}`} style={width ? { width: queryLayoutWidthLimits.separatorWidth } : undefined}><div className="query-layout-handle" role="separator" tabIndex={props.disabled ? -1 : 0} aria-orientation={width ? 'vertical' : 'horizontal'} aria-label={width ? text.widthSeparator : text.separator} aria-controls={props.controls} aria-valuemin={Math.min(props.min, Math.max(0, props.max))} aria-valuemax={Math.max(0, props.max)} aria-valuenow={visual} aria-valuetext={valueText} aria-disabled={props.disabled || props.max <= props.min} aria-keyshortcuts={width ? 'ArrowLeft ArrowRight Home Escape' : 'ArrowUp ArrowDown Home Escape'} title={width ? text.widthHint : text.hint} onPointerDown={start} onKeyDown={keyboard} onLostPointerCapture={event => { if (drag.current?.pointerId === event.pointerId) cancel(); }}/><button type="button" aria-label={restoreLabel} title={width ? restoreLabel : undefined} disabled={props.disabled} onClick={restore}>{width ? '↺' : restoreLabel}</button></div>;
 }

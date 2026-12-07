@@ -58,7 +58,12 @@ it('另一pointer不影响原手势，新偏好到来取消时只清预览不回
 });
 it('无位移与短窗口只视觉clamp，不将300偷偷写成上限；明确恢复仍可操作', async () => {
   await mount(); await down(); await native('pointerup', 100); expect(commits).toEqual([]);
-  props = { ...props, value: 500, max: 70 }; preferred = 500; await render(); await down(); await native('pointerup', 120); expect(commits).toEqual([]); expect(handle().getAttribute('aria-valuenow')).toBe('70');
+  props = { ...props, value: 500, max: props.min }; preferred = 500; await render();
+  expect(handle().getAttribute('aria-valuenow')).toBe(String(props.min));
+  expect(handle().getAttribute('aria-disabled')).toBe('true');
+  await down(); expect(windowListeners.get('pointermove')?.size ?? 0).toBe(0);
+  await act(async () => handle().dispatchEvent(Object.assign(new MemoryEvent('keydown'), { key: 'ArrowDown' })));
+  expect(commits).toEqual([]);
   await act(async () => doc.querySelector('button')!.dispatchEvent(new MemoryEvent('click'))); expect(commits).toEqual([300]);
 });
 it('键盘可达并从最新租约微调，Home明确恢复默认；不创建编辑器或模型', async () => {

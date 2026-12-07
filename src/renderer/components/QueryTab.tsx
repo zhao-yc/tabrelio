@@ -264,9 +264,7 @@ export function QueryTab({ tab, onHistory,searchNavigation,closeRequest,onCloseR
   const [editorWidthPreview, setEditorWidthPreview] = useState<number | null>(null);
   useLayoutEffect(() => { setEditorPreview(null); setEditorWidthPreview(null); }, [resultLayout]);
   const preferredEditorHeight=readQueryEditorHeight(tab.queryEditorHeight);
-  // 多错报告占用结果区时也给 SQLite 原语句留一段编辑区，短窗口沿用标签自身的滚动。
-  const scriptEditorMinimum = sqlite && outcome?.scriptReport?.errors.length ? queryLayoutLimits.minEditorHeight : 0;
-  const editorHeight = Math.max(scriptEditorMinimum, queryEditorVisualHeight(editorPreview ?? preferredEditorHeight, layoutMaximum));
+  const editorHeight = queryEditorVisualHeight(editorPreview ?? preferredEditorHeight, layoutMaximum);
   const preferredEditorWidth = readQueryEditorWidth(tab.queryEditorWidth);
   const widthMaximum = queryEditorWidthMaximum(layoutWidth);
   const editorWidth = queryEditorVisualHeight(editorWidthPreview ?? preferredEditorWidth, widthMaximum);

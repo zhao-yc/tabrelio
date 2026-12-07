@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { queryLayoutLimits } from '../shared/queryLayout';
 
-/** 外层及结果内部工具条分别计费，网格内容另留96像素；不足时仅视觉压缩编辑区。 */
+/** 外层及结果内部工具条分别计费，网格内容另留96像素。 */
 export function queryLayoutMaximum(height: number, chrome: number, maximum: number, resultChrome=0): number {
   return Math.max(0, Math.min(maximum, Math.floor(height - chrome - 96 - resultChrome)));
 }
@@ -44,11 +44,10 @@ export function useQueryLayoutMaximum(root: RefObject<HTMLDivElement | null>, ma
     // 计划树需要同时容纳父子节点和首段指标，工具条换行及诊断提示另计。
     const planSpace = parts.plan ? 96 : 0;
     const resultChrome=Math.ceil(parts.chrome.reduce((sum,node)=>sum+Math.max(0,node.getBoundingClientRect().height),scrollChrome + planSpace)),height=96+resultChrome;
-    // 此变量仅属于当前标签的显示布局；极短窗口靠标签滚动，不让内部工具条挤掉表头。
+    // 紧凑窗口通过标签滚动访问编辑器及结果区，保留编辑器操作空间和结果表头。
     if(minimum.current?.element!==element||minimum.current.height!==height){element.style.setProperty('--query-result-min-height',`${height}px`);minimum.current={element,height};}
     const available = queryLayoutMaximum(bounds.height, chrome, maximum,resultChrome);
-    // 极短窗口通过标签滚动容纳计划，保留可重新访问的 SQL 编辑器。
-    const next = parts.plan ? Math.max(available, Math.min(maximum, queryLayoutLimits.minEditorHeight)) : available;
+    const next = Math.max(available, Math.min(maximum, queryLayoutLimits.minEditorHeight));
     setValue(next);
     return { next, visible: bounds.height > 0 };
   }

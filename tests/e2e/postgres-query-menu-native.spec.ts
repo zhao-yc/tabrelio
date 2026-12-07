@@ -4006,6 +4006,8 @@ test('PostgreSQL 语句导航支持离线目录、原生跳转、选中和编辑
   const sql = '/* 外层😀 /* 内层; */ */\n' + body + ";\n--第二条\nSELECT '片段;二';\nSELECT 3";
   await prepare({id: '', name: '离线 PostgreSQL 导航', dialect: 'postgresql', group: '', color: '#123456',
     host: '127.0.0.1', port: 1, user: 'offline', database: 'offline_db'}, sql);
+  // 高 DPI 或低可用高度时仍需保留编辑器和可点击的导航目录。
+  await resizeQueryWindow(1024, 320, 0.85);
   await page.evaluate(async () => {
     const organization = await window.dbark.invoke('queries.organizationGet', {});
     await window.dbark.invoke('queries.organizationApply', { expectedRevision: organization.revision,
@@ -4018,8 +4020,14 @@ test('PostgreSQL 语句导航支持离线目录、原生跳转、选中和编辑
   await expect(panel).toHaveCount(0);
   await command('statement-navigation');
   await expect(panel.getByRole('status')).toHaveText(navigationText.total(3));
+  await expect.poll(() => tab().locator('.postgres-editor').evaluate(node => Math.round(node.getBoundingClientRect().height))).toBe(130);
+  await expect.poll(() => tab().locator('.query-layout-results > .result-body').evaluate(node => Math.round(node.getBoundingClientRect().height))).toBeGreaterThanOrEqual(96);
+  await expect(tab().getByRole('separator', {name: queryLayoutZh.separator, exact: true})).toHaveAttribute('aria-disabled', 'true');
   await panel.getByRole('button', {name: navigationText.position(0, 2)}).click();
   await expect.poll(async () => (await inspectModel()).position).toMatchObject({lineNumber: 2, column: 1});
+  expect((await page.evaluate(() => window.dbark.invoke('settings.get', {}))).tabs.find(tab => tab.id === 'pg-original')?.queryEditorHeight).toBeUndefined();
+  await page.screenshot({path: info.outputPath('PostgreSQL紧凑窗口语句导航.png')});
+  await resizeQueryWindow(1280, 920, 0.75);
   await command('next-statement');
   await expect.poll(async () => (await inspectModel()).position).toMatchObject({lineNumber: 4, column: 1});
   await command('previous-statement');

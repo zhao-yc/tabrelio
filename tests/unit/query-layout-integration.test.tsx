@@ -111,11 +111,11 @@ it('整合：提交合并结束时新SQL/标题/来源，保存晚回包不还�
     expect(useWorkspace.getState().settings.tabs[0]).toMatchObject({ sql: 'SELECT 保存等待中的更新正文;', title: '后来标题', sourceBinding: binding, queryEditorHeight: 370 }); expect(io.entries[0]).toBe(entry);
   } finally { finish(); await oldSave; }
 });
-it('整合：当前窗口变矮再恢复只视觉压缩，不落盘并保留900偏好', async () => {
+it('整合：紧凑窗口保留130像素编辑区，恢复后沿用900偏好且无需写入', async () => {
   const state = useWorkspace.getState(); useWorkspace.setState({ settings: { ...state.settings, tabs: state.settings.tabs.map(tab => tab.id === 'a' ? { ...tab, queryEditorHeight: 900 } : tab) } });
   await mount(); expect(useWorkspace.getState().settings.tabs[0].queryEditorHeight).toBe(900); expect(commands).toEqual([]);
   rectangles = 250; await act(async () => { for (const callback of resizeCallbacks) callback(); });
-  expect(Number(String((editorWrap().style as any).height).replace('px', ''))).toBeLessThan(130);
+  expect(editorWrap().style).toMatchObject({ height: '130px' });
   expect(useWorkspace.getState().settings.tabs[0].queryEditorHeight).toBe(900); expect(commands).toEqual([]);
   rectangles = 1400; await act(async () => { for (const callback of resizeCallbacks) callback(); });
   expect(editorWrap().style).toMatchObject({ height: '900px' }); expect(commands).toEqual([]);
