@@ -170,6 +170,32 @@ it('批量补建可继承不同的已有配对，执行态配对不能混入存�
   } })).toThrow();
 });
 
+it('单表和批量新建方案保存指定的已有父表，并拒绝待建表及继承配对冲突', async () => {
+  const pair = { source: '"public"."来源父项"', target: '"归档 区"."已登记父项"' };
+  const single: PostgresTableTransferConfiguration = { source: configuration.source, target: configuration.target,
+    mode: 'create-structure', parentPairs: [pair] };
+  const batch = { ...batchConfiguration, parentPairs: [pair] };
+  const [savedSingle] = store.mutatePostgresDataTransferProfiles(validateCommand('postgresDataTransferProfiles.mutate',
+    { ...add, profile: { ...add.profile, configuration: single } }));
+  const [savedBatch] = store.mutatePostgresBatchDataTransferProfiles(validateCommand('postgresBatchDataTransferProfiles.mutate',
+    { ...addBatch, profile: { ...addBatch.profile, configuration: batch } }));
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.readPostgresDataTransferProfile({ selected: savedSingle })).toEqual(single);
+  expect(store.readPostgresBatchDataTransferProfile({ selected: savedBatch })).toEqual(batch);
+  for (const change of [
+    { mode: 'append' }, { tablePairs: [pair] },
+    { parentPairs: [{ ...pair, source: single.source.table }] },
+    { parentPairs: [{ ...pair, target: single.target.table }] },
+    { parentPairs: [{ ...pair, target: '未限定表' }] },
+  ]) expect(() => validateCommand('postgres.tableTransfer.preview', { ...single, ...change, taskId: randomUUID() })).toThrow();
+  for (const change of [
+    { mode: 'append' }, { tablePairs: [pair] },
+    { parentPairs: [{ ...pair, source: batch.tables[0].source }] },
+    { parentPairs: [{ ...pair, target: batch.tables[1].target }] },
+  ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', { ...batch, ...change, taskId: randomUUID() })).toThrow();
+});
+
 it('重开配置库后按原顺序载入批次及筛选，与同名单表方案独立', async () => {
   const [single] = store.mutatePostgresDataTransferProfiles(add);
   const before = readFileSync(file);

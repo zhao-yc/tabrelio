@@ -15,6 +15,7 @@ import { CompareEndpoint } from './ServerDataCompareDialog';
 import { DataCompareMapping } from './DataCompareMapping';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
+import { PostgresTransferParents } from './PostgresTransferParents';
 import { PostgresTransferFilter, PostgresTransferReplacement, type PostgresReplacementScope } from './PostgresTransferFilter';
 import { ErrorBox, Field, Modal } from './ui';
 
@@ -51,6 +52,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const [target, setTarget] = useState<PostgresTableTransferEndpoint>(fromComparison ? { ...fromComparison.target, table: '' } : initial);
   const [mode, setMode] = useState<PostgresTableTransferMode>(fromComparison ? 'create-structure' : 'append');
   const [mapping, setMapping] = useState<FieldMapping>([]);
+  const [parentPairs, setParentPairs] = useState<PostgresStructureTablePair[]>([]);
   const [rules, setRules] = useState<FilterRule[]>([]);
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [targetScope, setTargetScope] = useState<PostgresReplacementScope>('');
@@ -96,6 +98,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   const requestTarget = creating ? { ...target, table: newTableSql } : target;
   const configuration = postgresTableTransferConfigurationSchema.safeParse({ source, target: requestTarget, mode,
     ...(!creating && mapping.length ? { mapping } : {}),
+    ...(creating && parentPairs.length ? { parentPairs } : {}),
     ...(!structureOnly && enabledRules ? { sourceFilter: { rules, mode: filterMode } } : {}), replacement });
   const edit = (change: () => void) => {
     if (active.current || disabled) return false;
@@ -125,7 +128,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     if (revision.current !== started) return false;
     return edit(() => {
       setSource(saved.source); setTarget(newTable ? { ...saved.target, table: '' } : saved.target);
-      setMode(savedMode); setMapping(saved.mapping ?? []);
+      setMode(savedMode); setMapping(saved.mapping ?? []); setParentPairs(saved.parentPairs ?? []);
       setRules(saved.sourceFilter?.rules ?? []); setFilterMode(saved.sourceFilter?.mode ?? 'all');
       setTargetScope(saved.replacement?.scope ?? '');
       const targetFilter = saved.replacement?.scope === 'filtered' ? saved.replacement.filter : undefined;
@@ -189,13 +192,13 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
       </div> : <div className="form-grid">
         <CompareEndpoint label={text.source} connections={connections} disabled={disabled} dialect="postgres" value={source}
           change={value => edit(() => {
-            setSource(value); setMapping([]); setRules([]); setFilterMode('all');
+            setSource(value); setMapping([]); setParentPairs([]); setRules([]); setFilterMode('all');
           })}/>
         <CompareEndpoint label={text.target} connections={connections} disabled={disabled} dialect="postgres" value={target} showTable={!creating}
           change={value => edit(() => {
             setTarget(value); setMapping([]); setTargetScope(''); setTargetRules([]); setTargetFilterMode('all');
             if (value.connectionId !== targetConnection || value.database !== targetDatabase) {
-              setSchemas(undefined); setSchema(''); setSchemaError('');
+              setSchemas(undefined); setSchema(''); setSchemaError(''); setParentPairs([]);
             }
           })}/>
       </div>}
@@ -224,6 +227,11 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
         {schemas && schema && !schemas.includes(schema) && <p>{profileText.schemaMissing}</p>}
         <ErrorBox message={schemaError}/>
       </div>}
+      {creating && !fromComparison && source.table && targetConnection && targetDatabase && <PostgresTransferParents
+        key={JSON.stringify([formVersion, source, targetConnection, targetDatabase])}
+        source={{ connectionId: source.connectionId, database: source.database }} target={{ connectionId: targetConnection, database: targetDatabase }}
+        tables={[source.table]} creating={[newTableSql]} pairs={parentPairs} disabled={disabled}
+        change={value => edit(() => setParentPairs(value))}/>}
       {!structureOnly && source.table && <PostgresTransferFilter key={JSON.stringify([formVersion, source])} endpoint={source} label={text.sourceFilter}
         loading={text.filterLoading} filters={rules} mode={filterMode} disabled={disabled}
         onFiltersChange={value => edit(() => setRules(value))} onModeChange={value => edit(() => setFilterMode(value))}/>}

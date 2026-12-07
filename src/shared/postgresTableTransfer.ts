@@ -2,8 +2,8 @@ import { z } from 'zod';
 import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
 import { dataFieldMappingSchema } from './dataCompareMapping';
 import { postgresNewIdentifier } from './postgresCreateTable';
-import { parsePostgresCatalogName } from './postgresSql';
-import { postgresStructureScopeSchema, postgresStructureTablePairsSchema } from './postgresStructureCompare';
+import { parsePostgresCatalogName, postgresIdentifier } from './postgresSql';
+import { postgresStructureScopeSchema, postgresStructureTablePairsSchema, type PostgresStructureTablePair } from './postgresStructureCompare';
 import type { FileImportConflictCounts } from './fileImportConflict';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
@@ -14,7 +14,8 @@ const replacement = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('filtered'), filter: activeFilter }).strict(),
 ]);
 const configuration = z.object({ source: endpoint, target: endpoint, mode: mode.optional(),
-  mapping: dataFieldMappingSchema.optional(), sourceFilter: activeFilter.optional(), replacement: replacement.optional() });
+  mapping: dataFieldMappingSchema.optional(), sourceFilter: activeFilter.optional(), replacement: replacement.optional(),
+  parentPairs: postgresStructureTablePairsSchema.optional() });
 const distinct = ({ source, target }: z.infer<typeof configuration>) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table;
 const validKeys = (input: z.infer<typeof configuration>) => postgresTableTransferUsesKey(input.mode) || !input.mapping?.some(field => field.key);
@@ -27,12 +28,32 @@ const validCreation = (input: z.infer<typeof configuration>) => {
     (input.mode !== 'create-structure' || !input.sourceFilter);
 };
 
+const invalidParents = '外键父表配对只用于新建目标表，两侧不得与待建表或其他父表配对重叠';
+function validParentPairs(mode: PostgresTableTransferMode | undefined, tables: readonly PostgresStructureTablePair[],
+  pairs: readonly PostgresStructureTablePair[] | undefined) {
+  if (!pairs?.length) return true;
+  if (!postgresTableTransferCreatesTable(mode)) return false;
+  function qualified(value: string) {
+    const parsed = parsePostgresCatalogName(value);
+    return parsed && postgresIdentifier(parsed.schema) + '.' + postgresIdentifier(parsed.name);
+  }
+  const sources = new Set(tables.map(table => qualified(table.source))), targets = new Set(tables.map(table => qualified(table.target)));
+  for (const pair of pairs) {
+    const source = qualified(pair.source), target = qualified(pair.target);
+    if (!source || !target || sources.has(source) || targets.has(target)) return false;
+    sources.add(source); targets.add(target);
+  }
+  return true;
+}
+
 export const postgresTableTransferConfigurationSchema = configuration.strict().refine(distinct, '请选择不同的来源和目标表')
   .refine(validKeys, '匹配键适用于合并、仅更新和仅补入').refine(validReplacement, '请选择替换的目标范围')
-  .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义');
+  .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义')
+  .refine(input => validParentPairs(input.mode, [{ source: input.source.table, target: input.target.table }], input.parentPairs), invalidParents);
 export const postgresTableTransferPreviewSchema = postgresTableTransferConfigurationSchema.safeExtend({
   taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional(),
-}).refine(input => !input.tablePairs || postgresTableTransferCreatesTable(input.mode), '外键父表配对只用于新建目标表');
+}).refine(input => !input.tablePairs || postgresTableTransferCreatesTable(input.mode), '外键父表配对只用于新建目标表')
+  .refine(input => validParentPairs(input.mode, input.tablePairs ?? [], input.parentPairs), invalidParents);
 export const postgresTableTransferApplySchema = postgresTableTransferPreviewSchema.safeExtend({ token: z.uuid(), confirmation: z.string().min(1).max(1024) });
 export type PostgresTableTransferConfiguration = z.infer<typeof postgresTableTransferConfigurationSchema>;
 export type PostgresTableTransferMode = z.infer<typeof mode>;
@@ -62,12 +83,14 @@ const batchEntry = z.object({ source: endpoint.shape.table, target: endpoint.sha
 export const postgresTableTransferBatchConfigurationSchema = z.object({
   source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
   mode, tables: z.array(batchEntry).min(2).max(postgresTableTransferBatchLimits.tables),
+  parentPairs: postgresStructureTablePairsSchema.optional(),
 }).strict().refine(input => new Set(input.tables.map(table => table.source)).size === input.tables.length &&
   new Set(input.tables.map(table => table.target)).size === input.tables.length, '批量传输含重复来源或目标表')
   .refine(input => input.tables.every(({ source, target, ...options }) =>
     !!parsePostgresCatalogName(source) && !!parsePostgresCatalogName(target) && postgresTableTransferConfigurationSchema.safeParse({
       ...options, source: { ...input.source, table: source }, target: { ...input.target, table: target }, mode: input.mode,
-    }).success), '请为每组选择不同的有效来源和目标表，并检查字段映射、筛选及替换范围');
+    }).success), '请为每组选择不同的有效来源和目标表，并检查字段映射、筛选及替换范围')
+  .refine(input => validParentPairs(input.mode, input.tables, input.parentPairs), invalidParents);
 export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatchConfigurationSchema.safeExtend({
   taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional(),
 }).refine(input => {
@@ -75,7 +98,8 @@ export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatc
   const sources = new Set(input.tables.map(table => table.source)), targets = new Set(input.tables.map(table => table.target));
   return postgresTableTransferCreatesTable(input.mode) && input.tablePairs.every(pair =>
     !!parsePostgresCatalogName(pair.source) && !!parsePostgresCatalogName(pair.target) && !sources.has(pair.source) && !targets.has(pair.target));
-}, '已有父表配对只用于批量新建，且不得与待建表配对重叠');
+}, '已有父表配对只用于批量新建，且不得与待建表配对重叠')
+  .refine(input => validParentPairs(input.mode, input.tablePairs ?? [], input.parentPairs), invalidParents);
 export const postgresTableTransferBatchApplySchema = postgresTableTransferBatchPreviewSchema.safeExtend({
   token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database,
 });

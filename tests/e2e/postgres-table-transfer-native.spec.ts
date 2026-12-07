@@ -4,6 +4,7 @@ import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresData
 import { postgresTableTransferZh as text } from '../../src/shared/postgresTableTransfer';
 import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { postgresDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
+import { postgresTransferParentsZh as parentText } from '../../src/renderer/locales/postgresTransferParents.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -79,6 +80,7 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
 
     const portable = '"public"."便携\'明细"', parent = '"public"."便携父项"';
     const receiveSchema = '接收 区', emptyCopy = '"接收 区"."空结构"', dataCopy = '"接收 区"."数据副本"';
+    const mappedParent = '"接收 区"."已登记父项"';
     await left.query(`CREATE TABLE ${parent}(code integer PRIMARY KEY);
       INSERT INTO ${parent} VALUES (7);
       CREATE TABLE ${portable}(id bigint GENERATED ALWAYS AS IDENTITY (START WITH 7 INCREMENT BY 3) PRIMARY KEY,
@@ -97,13 +99,18 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
       CREATE TABLE public."本地定义"(value integer DEFAULT public.transfer_local_default())`);
     await right.query(`CREATE TABLE ${parent}(code integer PRIMARY KEY);
       CREATE SCHEMA "接收 区";
+      CREATE TABLE ${mappedParent}(code integer PRIMARY KEY);
       GRANT USAGE, CREATE ON SCHEMA "接收 区" TO ${writer};
-      GRANT REFERENCES ON TABLE ${parent} TO ${writer}`);
+      GRANT REFERENCES ON TABLE ${parent} TO ${writer};
+      GRANT REFERENCES(code) ON TABLE ${mappedParent} TO ${writer}`);
     await left.query('GRANT SELECT, INSERT ON TABLE ' + qualified + ' TO ' + writer);
     await right.query('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO ' + writer);
     await right.query('GRANT UPDATE ON TABLE public."合并台账" TO ' + writer);
     await right.query(`GRANT UPDATE ON TABLE ${updateTable} TO ${writer}; REVOKE INSERT ON TABLE ${updateTable} FROM ${writer}`);
     await right.query(`GRANT DELETE ON TABLE ${replaceTable}, ${guardedTable} TO ${writer}`);
+    expect((await right.query(`SELECT has_table_privilege($1,$2,'SELECT') AS readable,
+      has_column_privilege($1,$2,'code','REFERENCES') AS referable`, [writer, mappedParent])).rows)
+      .toEqual([{ readable: false, referable: true }]);
     const privileges = async (name: string) => (await right.query(
       "SELECT has_table_privilege($1,$2,'INSERT') AS insert, has_table_privilege($1,$2,'UPDATE') AS update", [writer, name])).rows[0];
     expect(await privileges(updateTable)).toEqual({ insert: false, update: true });
@@ -503,6 +510,12 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await newName.fill('数据副本');
     await modal.getByText(text.sourceFilter, { exact: true }).click();
     await addRule('id', '<=', '10');
+    await modal.getByText(parentText.title, { exact: true }).click();
+    await modal.getByLabel(parentText.search, { exact: true }).fill('已登记');
+    await modal.getByRole('button', { name: parentText.load, exact: true }).click();
+    const mappedParentSelect = modal.getByLabel(parentText.targetFor(parent), { exact: true });
+    await mappedParentSelect.selectOption(mappedParent);
+    await expect(modal.getByLabel(parentText.targetFor(portable), { exact: true })).toHaveCount(0);
     const targetObjects = async () => (await rightWriter.query(
       'SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 ORDER BY c.relname', [receiveSchema])).rows;
     const emptyObjects = await targetObjects();
@@ -515,19 +528,32 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await expect(transferMode).toHaveValue('create-data');
     await expect(schemaSelect).toHaveValue(receiveSchema);
     await expect(newName).toHaveValue('数据副本');
+    await expect(mappedParentSelect).toHaveValue(mappedParent);
     await expect(applyCreate).toBeDisabled();
     expect(await relationExists(dataCopy)).toBe(false);
     await creationPlan(dataCopy, 2);
     await applyCreate.click();
     await expect(modal.getByRole('alert')).toContainText(/foreign key constraint/i);
     expect(await targetObjects()).toEqual(emptyObjects);
-    await right.query(`INSERT INTO ${parent} VALUES (7)`);
+    await right.query(`INSERT INTO ${mappedParent} VALUES (7)`);
+    await creationPlan(dataCopy, 2);
+    await right.query(`ALTER TABLE ${mappedParent} RENAME TO "原登记父项";
+      CREATE TABLE ${mappedParent}(code integer PRIMARY KEY);
+      INSERT INTO ${mappedParent} VALUES (7);
+      GRANT REFERENCES(code) ON TABLE ${mappedParent} TO ${writer}`);
+    await applyCreate.click();
+    await expect(modal.getByRole('alert')).toContainText('来源行数或表结构已变化');
+    expect(await relationExists(dataCopy)).toBe(false);
     await creationPlan(dataCopy, 2);
     await applyCreate.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认新建目标表' })).toContainText('已确认新建目标表并核对 2 行');
     const selectData = 'SELECT id::text,ticket::text,amount::text,encode(raw,\'hex\'),note,calculated,local_note,parent_id::text,parent_code FROM ';
     expect((await rightWriter.query(selectData + dataCopy + ' ORDER BY id')).rows).toEqual(
       (await left.query(selectData + portable + ' WHERE id <= 10 ORDER BY id')).rows);
+    expect((await right.query(`SELECT confrelid=$2::regclass AS matches
+      FROM pg_constraint WHERE conrelid=$1::regclass AND contype='f' AND confrelid<>conrelid`, [dataCopy, mappedParent])).rows)
+      .toEqual([{ matches: true }]);
+    expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([]);
     expect((await rightWriter.query(`INSERT INTO ${dataCopy}(note,parent_id,parent_code) VALUES ('新',7,7)
       RETURNING id::text,ticket::text,amount::text,local_note,calculated`)).rows[0])
       .toEqual({ id: '13', ticket: '3', amount: '0.00000000', local_note: '原默认 nextval(', calculated: 1 });

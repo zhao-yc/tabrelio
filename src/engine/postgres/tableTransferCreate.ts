@@ -149,6 +149,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   const parents = new Map<string, ForeignTarget>();
   const foreignKeys = new Map<string, ReturnType<typeof boundForeignKey>>();
   const pendingParents = new Map<string, { reference: ForeignReference; key: string; fields: Set<string>; oid?: string }>();
+  const referencedParents = new Set<string>();
   // 同批父表尚未创建。安装全部唯一键后再建立外键并在事务内核对实际绑定。
   for (const constraint of constraints) {
     const foreign = foreignDefinitions.get(constraint.name);
@@ -157,6 +158,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     const key = qualified(reference.schema, reference.name);
     const fields = new Set(foreign.pairs.map(pair => pair.remote));
     const sourceParent = qualified(foreign.schema, foreign.table);
+    referencedParents.add(sourceParent);
     const projected = await projectedParents?.keys(key, sourceParent);
     check();
     if (projected) {
@@ -217,7 +219,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     sequences: typeof copySequences, constraints: typeof left.constraints, indexes: typeof left.indexes) =>
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
-  return { beforeData, afterData, foreignSql, advance, relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
+  return { beforeData, afterData, foreignSql, advance, referencedParents,
+    relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
     stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),
     [...pendingParents].map(([name, parent]) => [name, parent.key, parent.oid, [...parent.fields]]),

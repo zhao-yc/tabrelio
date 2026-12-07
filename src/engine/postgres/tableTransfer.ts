@@ -4,6 +4,7 @@ import { postgresIdentifier as quote } from '../../shared/postgresSql';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import { isPostgresImportUpdateColumn, type PostgresTableOutcome } from '../../shared/postgresTable';
+import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { postgresTableTransferBatchLimits, postgresTableTransferCreatesTable, postgresTableTransferLimits as limits,
   postgresTableTransferUsesKey, postgresTableTransferZh as text, type PostgresTableTransferBatchInput,
   type PostgresTableTransferBatchPreview, type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
@@ -13,6 +14,7 @@ import type { PostgresConnection } from './connection';
 import { configurePostgresCompare } from './dataCompare';
 import { readRelation } from './tableWorkspace';
 import { indexPostgresImportStage, readPostgresImportKeys } from './importConflict';
+import { postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
@@ -203,7 +205,18 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
 
 export async function preparePostgresTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput, check: () => void, writing: boolean) {
   await beginTransfer(source, target, input.mode ?? 'append', check, writing);
-  return planTransfer(source, target, input, check, writing);
+  const plan = await planTransfer(source, target, input.parentPairs
+    ? { ...input, tablePairs: [...(input.tablePairs ?? []), ...input.parentPairs] } : input, check, writing);
+  if (plan.creation) validateTransferParents(input.parentPairs, [plan.creation.referencedParents]);
+  return plan;
+}
+
+/** 复用方案时目录可能已变化，所有显式配对仍须是当前所选来源表的外键依赖。 */
+function validateTransferParents(pairs: readonly PostgresStructureTablePair[] | undefined, references: readonly ReadonlySet<string>[]) {
+  for (const pair of pairs ?? []) {
+    const source = postgresStructureTableName(pair.source);
+    if (!references.some(parents => parents.has(source))) throw Error('所选来源表已没有此外键父表：' + source);
+  }
 }
 
 type TransferPlan = Awaited<ReturnType<typeof planTransfer>>;
@@ -381,7 +394,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
   // 先核对目标关系命名空间，再按建表、数据、键和外键分段。
   const tablePairs = input.tables.map(({ source, target }) => ({ source, target }));
   const batchTargets = new Set(tablePairs.map(pair => pair.target));
-  const foreignPairs = [...(input.tablePairs ?? []), ...tablePairs];
+  const foreignPairs = [...(input.tablePairs ?? []), ...(input.parentPairs ?? []), ...tablePairs];
   const occupied = new Set<string>();
   const plans: (TransferPlan & { creation: NonNullable<TransferPlan['creation']> })[] = [];
   let rows = 0;
@@ -398,6 +411,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     if (rows > limits.rows) throw Error('同一批次最多传输 100,000 行');
     plans.push({ ...plan, creation: plan.creation });
   }
+  validateTransferParents(input.parentPairs, plans.map(plan => plan.creation.referencedParents));
   const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql') => plans.flatMap(plan => plan.creation[phase]);
   const sql = [...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
   ...ddl('afterData'), ...ddl('foreignSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : [])].join(';\n\n');

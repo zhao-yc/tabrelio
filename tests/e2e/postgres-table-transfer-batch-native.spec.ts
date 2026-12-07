@@ -7,6 +7,7 @@ import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfi
 import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { postgresBatchDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
+import { postgresTransferParentsZh as parentText } from '../../src/renderer/locales/postgresTransferParents.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
@@ -34,6 +35,7 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const parent = '"public"."组合父"', child = '"源 区"."组合子"', external = '"public"."批外父"';
   const parentCopy = '"目的 区"."父副本"', childCopy = '"public"."子副本"';
+  const mappedParent = '"目的 区"."已有父表"', wrongParent = '"目的 区"."父表异名键"';
   try {
     await left.connect(); await right.connect();
     for (const client of [left, right]) {
@@ -47,6 +49,8 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
       " VALUES(21,11,9,12345678901234567.123456789,decode('00ff','hex')),(22,12,9,-1,NULL);" +
       'UPDATE ' + parent + ' SET child_id=id+10');
     await right.query('CREATE SCHEMA "目的 区"; CREATE TABLE ' + parent + '(id bigint PRIMARY KEY); INSERT INTO ' + parent + ' VALUES(11),(12)');
+    await right.query(`CREATE TABLE ${mappedParent}(id int PRIMARY KEY);
+      INSERT INTO ${mappedParent} VALUES(9); CREATE TABLE ${wrongParent}(wrong_id int PRIMARY KEY)`);
     const objects = async () => (await right.query('SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace ' +
       "WHERE n.nspname IN ('public','目的 区') ORDER BY 1,2")).rows;
     const originalObjects = await objects();
@@ -106,6 +110,7 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     await batch.getByText(text.sql, { exact: true }).click();
     await expect(batch.locator('pre')).toContainText('REFERENCES ' + parentCopy);
     await expect(batch.locator('pre')).toContainText('REFERENCES ' + childCopy);
+    await expect(batch.locator('pre')).toContainText('REFERENCES ' + external);
     expect(await objects()).toEqual(originalObjects);
 
     await right.query('CREATE TABLE ' + parentCopy + '(sentinel int); INSERT INTO ' + parentCopy + ' VALUES(109)');
@@ -115,6 +120,14 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     expect((await right.query('SELECT to_regclass($1) AS relation', [childCopy])).rows).toEqual([{ relation: null }]);
     await right.query('DROP TABLE ' + parentCopy);
 
+    await batch.getByText(parentText.title, { exact: true }).click();
+    await batch.getByRole('button', { name: parentText.load, exact: true }).click();
+    const mappedParentSelect = batch.getByLabel(parentText.targetFor(external), { exact: true });
+    await mappedParentSelect.selectOption(wrongParent);
+    await expect(batch.getByLabel(parentText.targetFor(parent), { exact: true })).toHaveCount(0);
+    await batch.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(alert).toContainText('目标外键父表缺少匹配的唯一键 ' + wrongParent);
+    await mappedParentSelect.selectOption(mappedParent);
     await filter(parent, '11');
     await plan([[child, childCopy, 2], [parent, parentCopy, 1]]);
     await apply.click();
@@ -129,7 +142,7 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
       .toEqual([{ id: '21', parent_id: '11', value: '12345678901234567.123456789', bytes: '00ff' }]);
     expect((await right.query('SELECT id::text, child_id::text FROM ' + parentCopy)).rows).toEqual([{ id: '11', child_id: '21' }]);
     expect((await right.query('SELECT conname, confrelid=$2::regclass AS parent_bound, confrelid=$3::regclass AS external_bound ' +
-      "FROM pg_constraint WHERE conrelid=$1::regclass AND contype='f' ORDER BY conname", [childCopy, parentCopy, external])).rows)
+      "FROM pg_constraint WHERE conrelid=$1::regclass AND contype='f' ORDER BY conname", [childCopy, parentCopy, mappedParent])).rows)
       .toEqual(expect.arrayContaining([
         { conname: '组合父引用', parent_bound: true, external_bound: false },
         { conname: '批外引用', parent_bound: false, external_bound: true },
@@ -155,6 +168,7 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
     await expect(batch.getByLabel(text.nameFor(parent), { exact: true })).toHaveValue('父副本');
     await expect(batch.getByLabel(text.schemaFor(parent), { exact: true })).toHaveValue('目的 区');
+    await expect(mappedParentSelect).toHaveValue(mappedParent);
 
     await batch.getByLabel(text.nameFor(parent), { exact: true }).fill('父备用');
     await batch.getByLabel(text.nameFor(child), { exact: true }).fill('子备用');
@@ -174,6 +188,7 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     await batch.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption({ label: '批传来源' });
     await batch.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(database);
     await batch.getByRole('button', { name: text.load, exact: true }).click();
+    await expect(mappedParentSelect).toHaveCount(0);
     await expect(batch.getByRole('button', { name: text.preview, exact: true })).toBeEnabled();
     await expect(batch.getByLabel(text.nameFor(parent), { exact: true })).toHaveValue('父副本');
     await expect(batch.getByLabel(text.schemaFor(parent), { exact: true })).toHaveValue('目的 区');
