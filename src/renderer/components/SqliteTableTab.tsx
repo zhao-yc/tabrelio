@@ -147,6 +147,9 @@ import { sqliteTableClipboardZh as clipboardText } from '../locales/sqliteTableC
 import { sqliteRecordTransferZh as transferText } from '../locales/sqliteRecordTransfer.zh-CN';
 import { captureSqliteTableTransfer, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { queryToSqliteValues, sqliteColumnAcceptsTransferValue, sqliteTransferEngine, type SqliteTransferEngine } from '../sqliteRecordTransfer';
+import { appModalSelector } from '../modalSelectors';
+import { postgresRecordTransferZh } from '../locales/postgresRecordTransfer.zh-CN';
+import type { StagedDraftTransferRequest } from './StagedDraftTransferDialog';
 import { QueryRowDetails, type QueryRowDetailsBinding, type QueryRowDetailsView } from '../queryRowDetails';
 import { QueryRowDetailsPanel } from './QueryRowDetailsPanel';
 import { useRecordNavigator } from './RecordNavigator';
@@ -172,7 +175,7 @@ interface FilteredSelectOwner { id: string; intent: SqliteFilteredSelectIntent; 
 /** 初次请求只读取无条件第一页，不恢复未明确应用的草稿条件。 */
 const initialQuery = (): SqliteTableQuery => ({ limit: 100, mode: 'and', filters: [], sort: [] });
 /** 原 table 标签的 SQLite 分支复用分页来源；编辑采用独立快照，不借用查询标签事务。 */
-type SqliteTableTabProps = { tab: WorkspaceTab; active: boolean; refreshVersion?: number; refreshAutomatically?: boolean; onIndexes?(): void; onColumns?(): void; onRename?(): void; onSqliteTableRebuild?(target: SqliteTableRebuildTarget): void; onCopyTable?(): void; onMaintenance?(action: SqliteTableMaintenanceAction): void; onObject?(action: 'replace' | 'drop'): void };
+type SqliteTableTabProps = { tab: WorkspaceTab; active: boolean; stagedDraftTransfer?: StagedDraftTransferRequest; refreshVersion?: number; refreshAutomatically?: boolean; onIndexes?(): void; onColumns?(): void; onRename?(): void; onSqliteTableRebuild?(target: SqliteTableRebuildTarget): void; onCopyTable?(): void; onMaintenance?(action: SqliteTableMaintenanceAction): void; onObject?(action: 'replace' | 'drop'): void };
 /** 重启后关联来源缺失时显示失效状态，绝不自动读取普通全表。 */
 export function SqliteTableTab(props: SqliteTableTabProps) {
   const [related] = useState(() => sqliteRelatedTableScope(props.tab.id));
@@ -180,7 +183,7 @@ export function SqliteTableTab(props: SqliteTableTabProps) {
   return <SqliteTableTabBody {...props} related={related}/>;
 }
 /** 独立关联页复用原浏览及编辑器；固定范围失效只撤权，保留已有草稿供核对。 */
-function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatically = true, onIndexes, onColumns, onRename, onSqliteTableRebuild, onCopyTable, onMaintenance, onObject, related }: SqliteTableTabProps & { related?: SqliteRelatedTableScope }) {
+function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion = 0, refreshAutomatically = true, onIndexes, onColumns, onRename, onSqliteTableRebuild, onCopyTable, onMaintenance, onObject, related }: SqliteTableTabProps & { related?: SqliteRelatedTableScope }) {
   const profile = useWorkspace(state => state.connections.find(item => item.id === tab.connectionId));
   const version = useWorkspace(state => state.connectionVersions[tab.connectionId] ?? 0);
   const readHistory = useTableReadHistory(JSON.stringify([tab.connectionId, version, tab.database, tab.table]));
@@ -1969,6 +1972,17 @@ function SqliteTableTabBody({ tab, active, refreshVersion = 0, refreshAutomatica
   }, [findOpen, checkedRows, checkedReadRows]);
   const changes = renderedEditor?.changes ?? [], counts = { insert: changes.filter(change => change.kind === 'insert').length, update: changes.filter(change => change.kind === 'update').length, delete: changes.filter(change => change.kind === 'delete').length };
   const editBlocked = !!templateDialog || !active || externalBusy || !editView?.valid || editView.unknown || drafts.unknown || !!cellInput || !!pasteOpen || !!rangeOpen || !!fillOpen || !!filteredSelectOpen || findPreview;
+  /** 等浏览页交给原编辑器之后，再用和表页菜单相同的粘贴票据打开字段映射。 */
+  useEffect(() => {
+    if (!stagedDraftTransfer || !active || view.busy || externalBusy || document.querySelector(appModalSelector)) return;
+    if (invalidTarget || (!page && view.error) || (page && page.edit?.kind !== 'editable')) {
+      stagedDraftTransfer.finish(postgresRecordTransferZh.targetPicker.unavailable);
+      return;
+    }
+    if (!editBlocked && !previewOpen && !tableImport && !fullExport && !exportData && editActionCurrent() &&
+        available() && !pasteRef.current && !rangeRef.current && !inputRef.current && !previewRef.current &&
+        stagedDraftTransfer.finish()) openPaste(undefined, stagedDraftTransfer.snapshot);
+  });
   const canDiscardCurrentRow = !editBlocked && !editView?.busy && !previewOpen &&
     renderedEditor?.canDiscardRow(editRows.find(item => item.id === selectedRow));
   const headerSort: SqliteHeaderSort = page ? sqliteHeaderSortToGrid(applied.current.sort, page) : [];

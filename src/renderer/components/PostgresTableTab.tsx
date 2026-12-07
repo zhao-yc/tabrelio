@@ -49,6 +49,8 @@ import { gridRangePasteZh as rangePasteText } from '../locales/gridRangePaste.zh
 import { gridRangeFillZh as rangeFillText } from '../locales/gridRangeFill.zh-CN';
 import { postgresGridPasteZh as pasteText } from '../locales/postgresGridPaste.zh-CN';
 import { postgresRecordTransferZh as transferText } from '../locales/postgresRecordTransfer.zh-CN';
+import { appModalSelector } from '../modalSelectors';
+import type { StagedDraftTransferRequest } from './StagedDraftTransferDialog';
 import { capturePostgresCollectedTransfer, capturePostgresRecordTransfer, postgresTransferChanges, samePostgresTransferTable, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { PostgresTableFindPanel, type PostgresFindRequest } from './PostgresTableFindPanel';
 import { postgresFindPlan, postgresFindRows, postgresFindWritable, type PostgresFindPlan } from '../postgresTableFind';
@@ -174,7 +176,9 @@ interface InlineEdit {
 }
 
 /** 浏览、选择、草稿及回执归属于同一标签及原页，隐藏标签保留本地工作。 */
-export function PostgresTableTab({ tab, active, onInspect, onCopyTable }: { tab: WorkspaceTab; active: boolean; onInspect(): void; onCopyTable?(): void }) {
+export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDraftTransfer }: {
+  tab: WorkspaceTab; active: boolean; onInspect(): void; onCopyTable?(): void; stagedDraftTransfer?: StagedDraftTransferRequest;
+}) {
   const limit = useWorkspace(state => state.settings.pageSize);
   const resultLimit = useWorkspace(state => state.settings.resultLimit);
   const connectionVersion = useWorkspace(state => state.connectionVersions[tab.connectionId] ?? 0);
@@ -1225,6 +1229,26 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable }: { tab:
       setTransferIntent(undefined);
   }, [active, cellScope, transfer, transferIntent]);
 
+  /** 直接进入与手动菜单相同的映射，仍绑定当前页票据及连接目录。 */
+  function openTransfer(snapshot: PostgresRecordTransfer): void {
+    if (!canReceiveTransfer || snapshot !== usePostgresRecordTransfer.getState().snapshot ||
+        !page?.pageToken || page.pageToken !== issued.current || !layoutScope.current.current() ||
+        lease.current || recordInput.current) return;
+    if (pageCatalog.current !== useWorkspace.getState().connections) { setError(transferText.refreshTarget); return; }
+    setTransferIntent({ snapshot, scope: cellScope });
+  }
+
+  useEffect(() => {
+    if (!stagedDraftTransfer || !active || busy || workspaceBusy || document.querySelector(appModalSelector)) return;
+    if ((!page && error) || requiresRefresh ||
+        (page && (!page.capabilities.insert || !page.columns.some(column => !column.generated)))) {
+      stagedDraftTransfer.finish(transferText.targetPicker.unavailable);
+      return;
+    }
+    if (canReceiveTransfer && page?.pageToken === issued.current && layoutScope.current.current() &&
+        stagedDraftTransfer.finish()) openTransfer(stagedDraftTransfer.snapshot);
+  });
+
   /** 只保留可见字段的数据库原值，源页草稿及操作状态保持独立。 */
   function captureTransfer(selected: ReadonlySet<number>, gridCurrent: () => boolean) {
     if (!canCaptureTransfer || !page || issued.current !== page.exportToken || !layoutScope.current.current() ||
@@ -1850,13 +1874,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable }: { tab:
       <button disabled={!active || !writable || !draft.length} onClick={() => setDraftFile('save')}>{draftFilesText.save}</button>
       <button disabled={!active || !writable || !!draft.length} onClick={() => setDraftFile('restore')}>{draftFilesText.restore}</button>
       <button disabled={!canPasteAppend} onClick={() => openPasteAppend()}>{pasteText.append}</button>
-      <button disabled={!canReceiveTransfer} onClick={() => {
-        if (canReceiveTransfer && transfer && page?.pageToken === issued.current && layoutScope.current.current() && !lease.current && !recordInput.current) {
-          // 新增或编辑任意连接会使引擎的旧页修订失效，先刷新，避免消费暂存后才发现草稿无法预览。
-          if (pageCatalog.current !== useWorkspace.getState().connections) { setError(transferText.refreshTarget); return; }
-          setTransferIntent({ snapshot: transfer, scope: cellScope });
-        }
-      }}>{transfer && 'title' in transfer.source ? transferText.openQuery : transferText.open}</button>
+      <button disabled={!canReceiveTransfer} onClick={() => { if (transfer) openTransfer(transfer); }}>{transfer && 'title' in transfer.source ? transferText.openQuery : transferText.open}</button>
       {transfer && <button disabled={blocked || !active} onClick={() => {
         if (layoutScope.current.current() && usePostgresRecordTransfer.getState().snapshot === transfer)
           usePostgresRecordTransfer.setState({ snapshot: undefined });

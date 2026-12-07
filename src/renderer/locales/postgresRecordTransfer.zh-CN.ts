@@ -13,6 +13,13 @@ export const postgresRecordTransferZh = {
   queryCapturedToEither: (count: number) => `已暂存 ${count} 行查询结果，可在 PostgreSQL 或 SQLite 目标表中复制。`,
   queryCapturedToNetwork: (count: number) => `已暂存 ${count} 行查询结果，可在 PostgreSQL、SQLite、MySQL 或 MariaDB 目标表中复制。`,
   tableCapturedToNetwork: (count: number) => `已暂存 ${count} 行表页记录，可在 PostgreSQL、SQLite、MySQL 或 MariaDB 目标表中复制。`,
+  targetPicker: {
+    title: '选择 PostgreSQL 或 SQLite 传输目标', dialect: '目标数据库类型', target: '目标',
+    open: '打开目标并映射字段', close: '取消',
+    same: '请选择另一张目标表。',
+    unavailable: '当前目标表无法接收追加草稿。暂存记录已保留。',
+    stale: '目标或暂存记录已变化，请重新选择。',
+  },
   replaced: '此操作会替换当前暂存的跨库记录。', discard: '清除跨库暂存',
   source: '来源', target: '目标', sourceColumn: '来源字段', targetColumn: '目标字段',
   rows: (count: number) => `${count} 行`, add: '添加映射', remove: (name: string) => `移除目标字段 ${name}`,

@@ -20,7 +20,7 @@ type Selection = { connectionId: string; table: string };
 type Connection = { id: string; name: string };
 
 /** 两侧共用真实对象目录。连接切换时撤销之前的异步列表及表名。 */
-function CompareEndpoint({ label, connections, disabled, selection, change }: {
+export function SqliteCompareEndpoint({ label, connections, disabled, selection, change }: {
   label: string; connections: readonly Connection[]; disabled: boolean; selection: Selection; change(next: Selection): void;
 }) {
   const [objects, setObjects] = useState<{ connectionId: string; names: string[] }>(), [loading, setLoading] = useState(false);
@@ -144,8 +144,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     <div className="modal-content sqlite-data-compare">
       <p>{text.intro}</p>
       <div className="sqlite-data-compare-pair">
-        <CompareEndpoint label={text.source} connections={connections} disabled={locked} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
-        <CompareEndpoint label={text.target} connections={connections} disabled={locked} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
+        <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
+        <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
       </div>
       <fieldset disabled={locked} className="sqlite-data-compare-filter">
         <legend>{text.filter}</legend>
