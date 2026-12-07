@@ -39,6 +39,10 @@ import { PostgresCreateTableDialog } from './components/PostgresCreateTableDialo
 import { PostgresTableCopyDialog } from './components/PostgresTableCopyDialog';
 import { PostgresStructureCompareDialog } from './components/PostgresStructureCompareDialog';
 import { PostgresTableTransferDialog } from './components/PostgresTableTransferDialog';
+import { ResultInsertDialog, type StagedResultInsertSource } from './components/ResultInsertDialog';
+import { ResultInsertSourceIntent } from './resultInsertUi';
+import { networkTransferData, networkTransferSource, networkTransferSourceLabel } from './networkQueryTransfer';
+import type { ResultInsertTarget } from '../shared/resultInsert';
 import { PostgresCreateViewDialog } from './components/PostgresCreateViewDialog';
 import { PostgresStructureDialog, type PostgresStructureSearchFocus } from './components/PostgresStructureDialog';
 import { PostgresTableTab } from './components/PostgresTableTab';
@@ -220,6 +224,12 @@ const readIncomingQuery = () => usePostgresRecordTransfer.getState().snapshot;
 function consumeIncomingQuery(snapshot: PostgresRecordTransfer) {
   if (readIncomingQuery() === snapshot) usePostgresRecordTransfer.setState({ snapshot: undefined });
 }
+interface StagedNetworkTransfer {
+  snapshot: PostgresRecordTransfer;
+  intent: ResultInsertSourceIntent;
+  source: StagedResultInsertSource;
+  committed?: ResultInsertTarget;
+}
 
 /** 统一维护桌面工作空间、标签与对话框，并把退出前的编辑状态交回主进程。 */
 export default function App() {
@@ -231,6 +241,8 @@ export default function App() {
 function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: HistoryInsertionRegistry }) {
   useUiCommandRuntime();
   const incomingQuery = usePostgresRecordTransfer(state => state.snapshot);
+  // 暂存替换不允许旧菜单命令接管新批次，也不把记录内容放入菜单状态。
+  const incomingCommandVersion = useMemo(() => incomingQuery ? uid() : '', [incomingQuery]);
   const treeSelection = useSidebarSelection();
   const [objectInformation, setObjectInformation] = useState<'closed' | 'normal' | 'expanded'>('closed');
   const state = useWorkspace(); const { settings, ready, connections, notice } = state;
@@ -294,6 +306,12 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [postgresStructureCompare, setPostgresStructureCompare] = useState(false);
   const [postgresStructureCompareBusy, setPostgresStructureCompareBusy] = useState(false);
   const [mysqlDataTransfer, setMysqlDataTransfer] = useState(false);
+  const stagedNetworkRef = useRef<StagedNetworkTransfer | undefined>(undefined);
+  const [stagedNetwork, setStagedNetwork] = useState<StagedNetworkTransfer>();
+  const [stagedNetworkBusy, setStagedNetworkBusy] = useState(false);
+  useEffect(() => {
+    if (stagedNetwork && stagedNetwork.snapshot !== incomingQuery) stagedNetwork.intent.invalidate();
+  }, [stagedNetwork, incomingQuery]);
   const [postgresTableTransfer, setPostgresTableTransfer] = useState(false);
   const [postgresTableTransferBusy, setPostgresTableTransferBusy] = useState(false);
   const [serverMonitor, setServerMonitor] = useState(false);
@@ -379,7 +397,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     return () => { unsubscribeTasks?.(); unsubscribeMenu?.(); };
   }, []);
   useEffect(() => { document.documentElement.dataset.theme = settings.theme; }, [settings.theme]);
-  const hasDirty = postgresTableTransferBusy || postgresStructureCompareBusy || dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
+  const hasDirty = stagedNetworkBusy || postgresTableTransferBusy || postgresStructureCompareBusy || dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
   useEffect(() => { if (ready) void invoke('app.setDirty', { dirty: hasDirty }).catch(reason => useWorkspace.getState().notify(errorMessage(reason), true)); }, [hasDirty, ready]);
   useEffect(() => {
     if (!notice || notice.error) return;
@@ -1183,6 +1201,33 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   function markStructureTarget(target: TableColumnPatchTarget, automatic: boolean) {
     const key = columnTargetKey(target); setStructureRefresh(current => ({ ...current, [key]: { version: (current[key]?.version ?? 0) + 1, automatic } }));
   }
+  /** 工作区入口使用原暂存快照，目录选择和预览期间不能接管后续暂存。 */
+  function openStagedNetworkTransfer(snapshot: PostgresRecordTransfer | undefined): void {
+    if (!snapshot || readIncomingQuery() !== snapshot || stagedNetworkRef.current || document.querySelector(appModalSelector)) return;
+    const from = networkTransferSource(snapshot);
+    if (!from) return;
+    try {
+      const { data, textOnly } = networkTransferData(snapshot);
+      const owner: StagedNetworkTransfer = {
+        snapshot,
+        source: { sourceLabel: networkTransferSourceLabel(from), textOnly },
+        intent: new ResultInsertSourceIntent(data, true, uid(), () => stagedNetworkRef.current === owner && readIncomingQuery() === snapshot),
+      };
+      stagedNetworkRef.current = owner;
+      setStagedNetwork(owner);
+    } catch (reason) { useWorkspace.getState().notify(errorMessage(reason), true); }
+  }
+  /** 已确认的提交只消费原批次，复用目标表的刷新门槛以保留正在编辑的草稿。 */
+  function closeStagedNetworkTransfer(owner: StagedNetworkTransfer): void {
+    if (stagedNetworkRef.current !== owner) return;
+    owner.intent.invalidate();
+    stagedNetworkRef.current = undefined;
+    setStagedNetwork(undefined);
+    if (owner.committed) {
+      consumeIncomingQuery(owner.snapshot);
+      markStructureTarget(owner.committed, true);
+    }
+  }
   /** 指针拖动即时调整宽度，持久化由工作空间存储层合并处理。 */
   function resizeSidebar(event: React.PointerEvent) {
     const startX = event.clientX; const width = settings.sidebarWidth; event.currentTarget.setPointerCapture(event.pointerId);
@@ -1303,6 +1348,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     'favorites-manage': handler(openWorkbenchManager), 'object-link': handler(openObjectLink),
     // 全库搜索仍提供离线保存查询入口；数据库搜索由弹窗内的真实连接能力限制。
     'mysql-data-transfer': handler(() => setMysqlDataTransfer(true), networkConnections.some(profile => !profile.pendingFiles?.length)),
+    'staged-network-transfer': handler(() => openStagedNetworkTransfer(incomingQuery),
+      !!networkTransferSource(incomingQuery) && networkConnections.some(profile => !profile.pendingFiles?.length)),
     'postgres-table-transfer': handler(() => {
       if (!document.querySelector(appModalSelector)) setPostgresTableTransfer(true);
     }, connections.some(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)),
@@ -1375,7 +1422,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     'last-used-tab': handler(() => switchToLastUsedTab(lastUsedTab), !!lastUsedTab),
     'help': handler(() => setNavigationHelp('usage')), 'shortcuts': handler(() => setNavigationHelp('shortcuts')), 'about': handler(() => setAbout(true))
   };
-  useUiCommandScope('app', appCommands, { active: ready, contextKey: JSON.stringify([settings.activeTabId, state.selection, selectedObject, state.connectionVersions, workbench.snapshot.revision, tabOrderKey]) });
+  useUiCommandScope('app', appCommands, { active: ready, contextKey: JSON.stringify([settings.activeTabId, state.selection, selectedObject, state.connectionVersions, workbench.snapshot.revision, tabOrderKey, incomingCommandVersion]) });
   if (!ready) return <div className="boot-screen"><Brand/><Spinner text={zh.app.text004}/></div>;
   return <div className={`app platform-${platform} ${workbench.snapshot.document.focusMode ? 'focus-mode' : ''}`}><header className="app-titlebar"><Brand/><span className="title-divider"/><span className="window-title">{zh.app.text005}</span><span className="grow"/><span className="version-label">v{version}</span><button className="icon-button" title={settings.theme === 'dark' ? zh.app.text006 : zh.app.text007} aria-label={zh.app.text008} onClick={() => state.updateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })}>{settings.theme === 'dark' ? <Sun size={15}/> : <Moon size={15}/>}</button><button className="icon-button" title={zh.app.text009} aria-label={zh.app.text009} onClick={() => setPreferences(true)}><Settings2 size={15}/></button></header><NavigationToolbar sqliteObjects={sqliteObjects} postgresObjects={connections.find(profile => profile.id === state.selection?.connectionId)?.dialect === 'postgresql'} onBrowse={category => openObjectBrowser(category)} onQueries={() => showHistoryPanel('queries')} onHistory={openHistoryPanel} connectionsAvailable={!!connections.length} runningCount={runningCount} objectTarget={state.selection ? `${connections.find(item => item.id === state.selection!.connectionId)?.name ?? ''}${state.selection.database ? ` / ${state.selection.database}` : ''}` : navigationZh.selectDatabase}/>
 <div className="app-body"><div className="sidebar-container" style={{ width: settings.sidebarWidth }} inert={expandedObjectInformation}><Sidebar onDesignElement={openDesignElement} onSqliteTableRebuild={openSqliteTableRebuild} onSqliteObjects={(connectionId, database, kind, action, name, sourceView) => openSqliteObjects({ connectionId, database: database as 'main', kind, name }, action, sourceView)} onTableMaintenance={(connectionId, database, table, action) => { openSqliteTableMaintenance({ connectionId, database, table }, action); }} onImportNewTable={(connectionId, database) => { if (!document.querySelector('[role=dialog], [role=alertdialog]')) setImportNewTable({ connectionId, database }); }} onTableChecks={(connectionId, database, table) => openTableChecks({ connectionId, database, table })} onRoutineInvocation={openRoutineInvocation} connectionRefreshVersions={connectionRefreshVersions} onDatabaseDrop={(connectionId, database) => openDatabaseDrop({ connectionId, database })} onDatabaseDefaultEncoding={(connectionId, database) => openDatabaseDefaultEncoding({ connectionId, database })} onTableAutoIncrement={(connectionId, database, table) => openTableAutoIncrement({ connectionId, database, table })} objectRefreshVersions={objectRefreshVersions} onTableCopyData={(connectionId, database, table) => openTableCopyData({ connectionId, database, table })} onTableCopyStructure={(connectionId, database, table) => openTableCopyStructure({ connectionId, database, table })} onTableRename={(connectionId, database, table) => openTableRename({ connectionId, database, table })} onTableDefaultEncoding={(connectionId, database, table) => openTableDefaultEncoding({ connectionId, database, table })} onTableComment={(connectionId, database, table) => openTableComment({ connectionId, database, table })} onOpenWorkbench={openWorkbenchTarget} onNewConnection={() => setConnectionDialog('new')} onEditConnection={setConnectionDialog} onForeignKeyPatches={(connectionId, database, table) => openForeignKeyPatches({ connectionId, database, table })} onIndexPatches={(connectionId, database, table) => openIndexPatches({ connectionId, database, table })} onColumnPatches={(connectionId, database, table) => openColumnPatches({ connectionId, database, table })} onCopyConnection={profile => { setConnectionCopy(copyConnectionOverview(profile)); setConnectionDialog('new'); }} onDesign={(connectionId, database, table, createView) => setSchema({ connectionId, database, table, createView })} onDdl={(connectionId, database, object, management) => setDdl({ connectionId, database, object, management })} refreshVersion={refreshVersion}/></div><div className="vertical-resize" inert={expandedObjectInformation} role="separator" aria-label={zh.app.text011} aria-orientation="vertical" onPointerDown={resizeSidebar}/><main className="main-workspace" inert={expandedObjectInformation}><WorkspaceTabStrip onTogglePin={toggleQueryTabPin} onRename={openQueryTabRename} onCloseSide={(anchor, side) => closeWorkspaceTabs(anchor, side)} stripRef={tabStripRef} onClose={id => { void closeTab(id); }} onNew={openQueryTabEntry} blocked={closingOtherQueries || !!queryCloseRequest}/>{settings.tabs.length ? <div className="tab-content">{settings.tabs.map(tab => <section key={tab.id} className="tab-pane" hidden={tab.id !== activeTab?.id}><GridZoomProvider>{tab.kind === 'query' ? connections.find(profile=>profile.id===tab.connectionId)?.dialect==='postgresql' ? <PostgresQueryTab onCreateView={openQueryView} onChooseQueryTarget={openQueryTarget} historyInsertionRegistry={historyInsertionRegistry} searchNavigation={Object.hasOwn(querySearchPositions,tab.id)?querySearchPositions[tab.id]:undefined} tab={tab} closeRequest={queryCloseRequest?.tabId===tab.id?queryCloseRequest:undefined} onCloseRequestFinished={finishQueryClose} onHistory={()=>showHistoryPanel('history',tab)}/> : <QueryTab onCreateView={openQueryView} onChooseQueryTarget={openQueryTarget} historyInsertionRegistry={historyInsertionRegistry} tab={tab} closeRequest={queryCloseRequest?.tabId === tab.id ? queryCloseRequest : undefined} onCloseRequestFinished={finishQueryClose} searchNavigation={Object.hasOwn(querySearchPositions,tab.id)?querySearchPositions[tab.id]:undefined} onHistory={() => showHistoryPanel('history', tab)}/> : tab.kind === 'objects' ? <ObjectBrowser onNewRoutine={() => setSchema({ connectionId: tab.connectionId, database: tab.database!, createView: 'routine' })} onNewSequence={() => setSchema({ connectionId: tab.connectionId, database: tab.database!, createView: 'sequence' })} onSqliteCreate={kind => openSqliteObjects({ connectionId: tab.connectionId, database: tab.database as 'main', kind }, 'create')} tab={tab} active={tab.id === activeTab.id} refreshVersion={refreshVersion + (objectRefreshVersions[JSON.stringify([tab.connectionId, tab.database])] ?? 0) + (connectionRefreshVersions[tab.connectionId] ?? 0)} onOpen={object => openBrowserObject(tab, object)} onDesignTable={table => designBrowserTable(tab, table)} onNewTable={() => setSchema({ connectionId: tab.connectionId, database: tab.database! })} onImportNewTable={() => { if (!document.querySelector('[role=dialog], [role=alertdialog]')) setImportNewTable({ connectionId: tab.connectionId, database: tab.database! }); }} actions={(object, refresh) => browserActions(tab, object, refresh)}/> : isPostgresRelatedTabId(tab.id) ? <PostgresRelatedTableTab tab={tab} active={tab.id === activeTab.id}/> : isPostgresPresetTabId(tab.id) || !isTablePresetTabId('sqlite', tab.id) && !isTablePresetTabId('mysql', tab.id) && connections.find(profile => profile.id === tab.connectionId)?.dialect === 'postgresql' ? <PostgresTableTab key={structureRefresh[columnTargetKey({ connectionId: tab.connectionId, database: tab.database ?? 'postgres', table: tab.table! })]?.version ?? 0} tab={tab} active={tab.id === activeTab.id} onInspect={() => setDdl({ connectionId: tab.connectionId, database: tab.database ?? 'postgres', object: { name: tab.table!, kind: 'table' } })} onCopyTable={() => {
@@ -1574,6 +1621,11 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
+    {stagedNetwork && <ResultInsertDialog staged={stagedNetwork.source} intent={stagedNetwork.intent}
+      onActivity={delta => setStagedNetworkBusy(delta === 1)}
+      onCommitted={result => { stagedNetwork.committed = result.target; }}
+      onCleanupError={message => useWorkspace.getState().notify(message, true)}
+      onClose={() => closeStagedNetworkTransfer(stagedNetwork)}/>}
     {postgresStructureCompare && <PostgresStructureCompareDialog connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}
       onDirtyChange={setPostgresStructureCompareBusy} onClose={() => setPostgresStructureCompare(false)}/>}

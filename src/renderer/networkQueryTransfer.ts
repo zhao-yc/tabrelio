@@ -18,6 +18,12 @@ export function networkTransferSource(snapshot: PostgresRecordTransfer | undefin
   return networkQueryTransferSource(snapshot) ?? networkTableTransferSource(snapshot);
 }
 
+export function networkTransferSourceLabel(source: NonNullable<ReturnType<typeof networkTransferSource>>): string {
+  const engine = { sqlite: 'SQLite', mysql: 'MySQL', mariadb: 'MariaDB', postgresql: 'PostgreSQL' }[source.dialect ?? 'postgresql'];
+  return 'table' in source ? text.transferTableSource(engine, source.label, source.database, source.table)
+    : text.transferSource(engine, source.label, source.database, source.title, source.result);
+}
+
 /** 保留数值及字节原文；网络数值列无法通用保真表示无穷、NaN 或负零，交由文本目标明确保存。 */
 export function networkTransferData(snapshot: PostgresRecordTransfer): { data: ResultExportData; textOnly: ReadonlySet<string> } {
   const source = networkTransferSource(snapshot);

@@ -712,6 +712,8 @@ MySQL 和 MariaDB 的收集区还提供「复制已收集记录到已有表」�
 
 跨库复制时，PostgreSQL 表页和 SQLite 普通表可在收集区点击「暂存已收集记录以跨库复制」。MySQL 和 MariaDB 可从「更多 → 数据传输」执行同一操作。单次暂存最多 100 行、200 列和 1 MiB，并替换上一次跨库暂存。在目标 PostgreSQL 表点击「从另一张表复制记录」，在目标 SQLite 表点击「从对应数据库的暂存表页复制记录」，在目标 MySQL 或 MariaDB InnoDB 表点击「从暂存表页复制记录」，核对字段映射后按目标表的预览流程提交。SQLite 来源从每页保留整数、实数、文本、字节和 NULL 的原存储类型，缺少存储类型的收集仍可导出文件。
 
+暂存表页记录或查询结果后，也可直接在「数据库工具 → 传输暂存记录到 MySQL／MariaDB」选择目标连接、数据库和已有 InnoDB 表。读取目标结构后，核对字段映射，填写时间解释偏移，再预览并确认提交。关闭预览会保留暂存，确认提交后关闭窗口会清除本批暂存。[跨库记录传输](development/query-network-record-transfer-20261106.md)
+
 在 MySQL 或 MariaDB 的可编辑表里，可以在不同页勾选记录，再到「多页草稿」点击「删除保留页勾选记录」。核对确认框里的页号和数量后，所选记录会标为待删除。可回到各页撤销，或通过原预览入口核对 SQL 后一次提交。[跨页勾选删除](development/workspace-checked-delete-20261108.md)
 
 SQLite 的可编辑表也可以在「SQLite 多页草稿」删除各保留页的勾选记录。返回有效缓存页时可看到原勾选。确认各页数量后先生成待删除草稿，再用「预览 SQLite 修改」核对并提交。[SQLite 跨页勾选删除](development/sqlite-workspace-checked-delete-20261108.md)

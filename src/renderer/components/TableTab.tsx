@@ -80,7 +80,7 @@ import { createCollectedTableRowTransfer, createTableRowTransfer } from '../tabl
 import { tableRowTransferZh as rowTransferText } from '../locales/tableRowTransfer.zh-CN';
 import { postgresRecordTransferZh as recordTransferText } from '../locales/postgresRecordTransfer.zh-CN';
 import { resultInsertZh as resultInsertText } from '../locales/resultInsert.zh-CN';
-import { networkTransferData, networkTransferSource } from '../networkQueryTransfer';
+import { networkTransferData, networkTransferSource, networkTransferSourceLabel } from '../networkQueryTransfer';
 import { captureMysqlTableTransfer, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { TableFilteredExportDialog } from './TableFilteredExportDialog';
 import { TableFilteredExportIntent } from '../tableFilteredExportUi';
@@ -1331,9 +1331,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
         const { data, textOnly } = networkTransferData(snapshot);
         intent = new ResultInsertSourceIntent(data, true, owner, current);
         incomingTransfer.current = { snapshot, committed: false, fixed: { target: base, connectionName: connection.name, textOnly, tableSource: 'table' in from,
-          sourceLabel: 'title' in from
-            ? resultInsertText.transferSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.title, from.result)
-            : resultInsertText.transferTableSource(from.dialect === 'sqlite' ? 'SQLite' : from.dialect === 'mysql' ? 'MySQL' : from.dialect === 'mariadb' ? 'MariaDB' : 'PostgreSQL', from.label, from.database, from.table) } };
+          sourceLabel: networkTransferSourceLabel(from) } };
       } else if (collected) intent = createCollectedTableRowTransfer(collected.result, owner, current);
       else intent = createTableRowTransfer(source.page, originalRows, visibleKeys, originalSelected, owner, current);
       rowTransferIntent.current = intent; insertCopyBlockedRef.current = true; blockedRef.current = true; setRowTransferDialog({ intent, collected: !!collected }); setError('');

@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+工作区「数据库工具」可直接将暂存记录追加到已有 MySQL 或 MariaDB InnoDB 表。窗口内选择目标连接、数据库和表，再完成字段映射、预览与确认。PostgreSQL 和 SQLite 的跨页收集分别写入 MySQL、MariaDB 的四组原生实库验收通过。M04 继续为部分覆盖。[实库验证](development/query-network-record-transfer-20261106.md#验收)
+
 PostgreSQL、MySQL、MariaDB 和 SQLite 表页的跨页勾选记录向已有 PostgreSQL 表追加已通过原生窗口与实库回归。四种来源均验证手动字段映射、预览后按页序追加和唯一键冲突整批回滚。PostgreSQL 映射窗口显示准确的来源引擎。M04 继续为部分覆盖。[实库验证](development/postgres-record-transfer-20261106.md#验证记录)
 
 四种数据库的表页可将跨页收集的勾选记录暂存到现有跨库传输入口，保留各页的可见列和原值。SQLite 普通表同时保留逐格存储类型。PostgreSQL、MySQL 和 MariaDB 到 SQLite 已通过跨页暂存、预览、提交和独立读回复验。M04 继续为部分覆盖。[实库验证](development/network-checked-export-20261108.md#验证)

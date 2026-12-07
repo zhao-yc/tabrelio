@@ -21,34 +21,40 @@ const services: ResultInsertServices = {
   open: id => invoke('connections.open', { id }), databases: connectionId => invoke('metadata.databases', { connectionId }), objects: input => invoke('metadata.objects', input), metadata: input => invoke('metadata.table', input),
   preview: input => invoke('result.insertPreview', input), apply: input => invoke('result.insertApply', input), release: input => invoke('result.insertRelease', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
-export interface FixedResultInsertTarget {
-  target: ResultInsertTarget;
-  connectionName: string;
+export interface StagedResultInsertSource {
   sourceLabel: string;
-  tableSource?: boolean;
   textOnly: ReadonlySet<string>;
 }
-interface Props { fixed?: FixedResultInsertTarget; intent: ResultInsertSourceIntent; initialConnectionId?: string; sourceMode?: 'query' | 'table-selection' | 'table-collection'; services?: ResultInsertServices; onActivity(delta: 1 | -1): void; onClose(): void; onCommitted(output: ResultInsertApplyOutput): void; onCleanupError(message: string): void; }
+export interface FixedResultInsertTarget extends StagedResultInsertSource {
+  target: ResultInsertTarget;
+  connectionName: string;
+  tableSource?: boolean;
+}
+interface Props { fixed?: FixedResultInsertTarget; staged?: StagedResultInsertSource; intent: ResultInsertSourceIntent; initialConnectionId?: string; sourceMode?: 'query' | 'table-selection' | 'table-collection'; services?: ResultInsertServices; onActivity(delta: 1 | -1): void; onClose(): void; onCommitted(output: ResultInsertApplyOutput): void; onCleanupError(message: string): void; }
 interface Draft { connectionId: string; database: string; table: string; timeZone: string; mapping: ResultInsertMapping[]; databases: string[]; tables: string[]; info?: TableInfo; }
 interface Operation { kind: 'catalogue' | 'preview' | 'apply'; revision: number; promise: Promise<void>; taskId?: string; cancel?: Promise<void>; cancelled: boolean; dispatched?: boolean; progress?: ResultInsertProgress; preview?: ResultInsertPreviewOutput; }
 
 /** 结果写入是独立用途；目标每层显式读取，预览与一次提交均不重放原查询。 */
-export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMode = 'query', fixed, services: port = services, ...callbacks }: Props) {
-  const owner = useRef({ intent, port, callbacks, sourceMode, fixed }).current;
+export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMode = 'query', fixed, staged, services: port = services, ...callbacks }: Props) {
+  const owner = useRef({ intent, port, callbacks, sourceMode, fixed, staged }).current;
   const sourceText = owner.sourceMode !== 'query' && !owner.fixed ? tableRowTransferZh : text;
   const collected = owner.sourceMode === 'table-collection';
-  const fixedTitle = owner.fixed?.tableSource ? text.transferTableTitle : text.transferTitle;
-  const scopeText = owner.fixed?.tableSource ? text.transferTableScope : collected ? tableRowTransferZh.collectedScope : sourceText.scope;
-  const profiles = useWorkspace(state => state.connections), connections = profiles.filter(profile => profile.dialect === 'mysql' || profile.dialect === 'mariadb');
+  const stagedSource = owner.fixed ?? owner.staged;
+  const title = owner.fixed ? owner.fixed.tableSource ? text.transferTableTitle : text.transferTitle
+    : owner.staged ? text.stagedTitle : collected ? tableRowTransferZh.collectedTitle : sourceText.title;
+  const scopeText = owner.staged ? text.stagedScope
+    : owner.fixed?.tableSource ? text.transferTableScope : collected ? tableRowTransferZh.collectedScope : sourceText.scope;
+  const profiles = useWorkspace(state => state.connections), connections = profiles.filter(profile =>
+    (profile.dialect === 'mysql' || profile.dialect === 'mariadb') && (!owner.staged || !profile.pendingFiles?.length));
   const [draft, setDraft] = useState<Draft>({ ...(fixed?.target ?? { connectionId: initialConnectionId, database: '', table: '' }),
-    timeZone: sourceMode !== 'query' || fixed ? '' : '+00:00', mapping: [], databases: [], tables: [] }), live = useRef(draft); live.current = draft;
+    timeZone: sourceMode !== 'query' || stagedSource ? '' : '+00:00', mapping: [], databases: [], tables: [] }), live = useRef(draft); live.current = draft;
   const [preview, setPreview] = useState<ResultInsertPreviewOutput>(), previewRef = useRef<ResultInsertPreviewOutput | undefined>(undefined);
   const [confirmation, setConfirmation] = useState(''), [acknowledged, setAcknowledged] = useState(false), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), [error, setError] = useState(''), [stale, setStale] = useState(false), [progress, setProgress] = useState<ResultInsertProgress>(), [done, setDone] = useState<ResultInsertApplyOutput>(), [clock, setClock] = useState(Date.now());
   const mounted = useRef(true), closed = useRef(false), invalid = useRef(false), consumed = useRef(false), revision = useRef(0), committed = useRef<object | undefined>(undefined), operation = useRef<Operation | undefined>(undefined);
   const targetOwner = useRef<{ connectionId: string; profile: unknown; version: number } | undefined>(undefined), releases = useRef(new Map<string, { connectionId: string; previewToken: string }>()), releasing = useRef(new Map<string, Promise<void>>());
   const ticket = {};
   useLayoutEffect(() => { committed.current = ticket; return () => { if (committed.current === ticket) committed.current = undefined; }; });
-  if (intent !== owner.intent || port !== owner.port || sourceMode !== owner.sourceMode || fixed !== owner.fixed) invalid.current = true;
+  if (intent !== owner.intent || port !== owner.port || sourceMode !== owner.sourceMode || fixed !== owner.fixed || staged !== owner.staged) invalid.current = true;
   function replace(value: Draft): void { live.current = value; setDraft(value); }
   function cleanup(reason: unknown): void { try { owner.callbacks.onCleanupError(errorMessage(reason)); } catch {} }
   /** 源租约只单向撤销；旧渲染、其它模态或后继窗口不能接管原任务。 */
@@ -57,11 +63,11 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   function valid(active: Operation): boolean { return operation.current === active && active.revision === revision.current && !active.cancelled && current(); }
   function target(value = live.current): ResultInsertTarget { return { connectionId: value.connectionId, database: value.database, table: value.table }; }
   function textDestinations(info: TableInfo | undefined): ReadonlySet<string> {
-    return new Set(owner.fixed?.textOnly.size ? info?.columns.filter(column =>
+    return new Set(stagedSource?.textOnly.size ? info?.columns.filter(column =>
       resultInsertExactTextType(column.type)).map(column => column.name) : []);
   }
   function acceptsMapping(destinations: ReadonlySet<string>, source: string, destination: string): boolean {
-    return !owner.fixed?.textOnly.has(source) || destinations.has(destination);
+    return !stagedSource?.textOnly.has(source) || destinations.has(destination);
   }
   /** 每个原令牌独立收尾；失败保留责任，下一次预览及关闭都先等待它。 */
   async function release(value: { connectionId: string; previewToken: string }): Promise<void> {
@@ -123,7 +129,7 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
       const mapping = checkResultInsertMapping(owner.intent.data, draft.info, draft.mapping);
       if (mapping.some(item => !acceptsMapping(exactTextTargets, item.source, item.target))) throw Error(text.transferExactText);
       input = resultInsertPreviewInputSchema.parse({ ...target(), taskId: uid(), data: owner.intent.data, mapping, timeZone: draft.timeZone,
-        ...(owner.fixed?.textOnly.size ? { textOnlySources: [...owner.fixed.textOnly] } : {}) });
+        ...(stagedSource?.textOnly.size ? { textOnlySources: [...stagedSource.textOnly] } : {}) });
     }
     catch (reason) { setError(errorMessage(reason)); return; }
     revokePreview(); setProgress(undefined);
@@ -189,15 +195,16 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   const disabled = busy || closing || stale || invalid.current || consumed.current, expired = !!preview && Date.parse(preview.expiresAt) <= clock;
   const writable = draft.info ? resultInsertWritableColumns(draft.info) : [];
   const exactTextTargets = textDestinations(draft.info);
-  return <Modal title={owner.fixed ? fixedTitle : collected ? tableRowTransferZh.collectedTitle : sourceText.title} wide onClose={close}><div className="modal-content" data-result-insert-owner={owner.intent.owner} aria-busy={busy || closing}>
+  return <Modal title={title} wide onClose={close}><div className="modal-content" data-result-insert-owner={owner.intent.owner} aria-busy={busy || closing}>
     <p>{text.source(owner.intent.data.rows.length, owner.intent.data.columns.length, owner.intent.selected)}</p><UsageHelp><p>{scopeText}</p><p>{text.mappingHint}</p><p>{text.previewScope}</p></UsageHelp>{owner.intent.data.truncated && <p className="warning-text">{text.truncated}</p>}
-    {owner.fixed ? <div><p>{owner.fixed.sourceLabel}</p><p>{owner.fixed.connectionName} / {text.target(draft.database, draft.table)}</p>
-      <button disabled={disabled} onClick={() => catalogue('metadata')}>{text.metadata}</button>
-      {owner.fixed.textOnly.size > 0 && <p className="warning-text">{text.transferExactText}</p>}</div>
+    {stagedSource && <p>{stagedSource.sourceLabel}</p>}
+    {owner.fixed ? <div><p>{owner.fixed.connectionName} / {text.target(draft.database, draft.table)}</p>
+      <button disabled={disabled} onClick={() => catalogue('metadata')}>{text.metadata}</button></div>
     : <div className="form-grid"><Field label={text.connection}><select aria-label={text.connection} disabled={disabled} value={draft.connectionId} onChange={event => change({ ...draft, connectionId: event.target.value, database: '', table: '', databases: [], tables: [], info: undefined, mapping: [] }, true)}><option value="">{text.choose}</option>{connections.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></Field><button disabled={disabled || !draft.connectionId} onClick={() => catalogue('databases')}>{text.databases}</button>
       <Field label={text.database}><select aria-label={text.database} disabled={disabled} value={draft.database} onChange={event => change({ ...draft, database: event.target.value, table: '', tables: [], info: undefined, mapping: [] })}><option value="">{text.choose}</option>{draft.databases.map(name => <option key={name} value={name}>{name}</option>)}</select></Field><button disabled={disabled || !draft.database} onClick={() => catalogue('tables')}>{text.tables}</button>
       <Field label={text.table}><select aria-label={text.table} disabled={disabled} value={draft.table} onChange={event => change({ ...draft, table: event.target.value, info: undefined, mapping: [] })}><option value="">{text.choose}</option>{draft.tables.map(name => <option key={name} value={name}>{name}</option>)}</select></Field><button disabled={disabled || !draft.table} onClick={() => catalogue('metadata')}>{text.metadata}</button></div>}
-    <Field label={text.timeZone}><input aria-label={text.timeZone} value={draft.timeZone} maxLength={6} disabled={disabled} onChange={event => change({ ...draft, timeZone: event.target.value })}/></Field><p className="warning-text">{owner.fixed ? text.transferTimeZone : sourceText.timeZoneHint}</p>
+    {!!stagedSource?.textOnly.size && <p className="warning-text">{text.transferExactText}</p>}
+    <Field label={text.timeZone}><input aria-label={text.timeZone} value={draft.timeZone} maxLength={6} disabled={disabled} onChange={event => change({ ...draft, timeZone: event.target.value })}/></Field><p className="warning-text">{stagedSource ? text.transferTimeZone : sourceText.timeZoneHint}</p>
     {draft.info && <section aria-label={text.mapping}><strong>{text.mapping}</strong>{owner.intent.data.columns.map((column, index) => <Field key={column.key} label={text.sourceColumn(index + 1, column.name, column.key)}><select aria-label={text.mappingColumn(column.key)} value={draft.mapping.find(item => item.source === column.key)?.target ?? ''} disabled={disabled} onChange={event => change({ ...draft, mapping: [...draft.mapping.filter(item => item.source !== column.key), ...(event.target.value ? [{ source: column.key, target: event.target.value }] : [])] })}><option value="">{text.skip}</option>{writable.filter(name => acceptsMapping(exactTextTargets, column.key, name)).map(name => <option key={name} value={name} disabled={draft.mapping.some(item => item.target === name && item.source !== column.key)}>{name}</option>)}</select></Field>)}</section>}
     {busy && <Spinner text={operation.current?.kind === 'apply' ? text.applying : operation.current?.kind === 'preview' ? text.previewing : text.loading}/>}{closing && <p>{text.closing}</p>}{progress?.commitMayHaveBeenSent && !progress.commitAcknowledged && <p className="warning-text">{text.committing}</p>}
     {preview && <section><strong>{text.target(preview.target.database, preview.target.table)}</strong><p>{text.sample(preview.shownRows, preview.rows)}</p><ul>{preview.mapping.map(item => <li key={item.source}>{text.sourceColumn(owner.intent.data.columns.findIndex(column => column.key === item.source) + 1, owner.intent.data.columns.find(column => column.key === item.source)?.name ?? '', item.source)} → {item.target}</li>)}</ul>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<pre className="sql-preview" aria-label={text.sql}>{preview.sql}</pre><Field label={text.confirmation}><textarea rows={2} aria-label={text.confirmation} value={confirmation} disabled={disabled || expired} onChange={event => { if (editable()) setConfirmation(event.target.value); }}/></Field><label><input type="checkbox" aria-label={text.acknowledge} checked={acknowledged} disabled={disabled || expired} onChange={event => { if (editable()) setAcknowledged(event.target.checked); }}/>{text.acknowledge}</label></section>}

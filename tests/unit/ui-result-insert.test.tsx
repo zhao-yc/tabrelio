@@ -10,7 +10,7 @@ import { ResultInsertSourceIntent } from '../../src/renderer/resultInsertUi';
 import { resultInsertZh as text } from '../../src/renderer/locales/resultInsert.zh-CN';
 import { queryResultFilterZh as filterText } from '../../src/renderer/locales/queryResultFilter.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
-import type { FixedResultInsertTarget, ResultInsertServices } from '../../src/renderer/components/ResultInsertDialog';
+import type { FixedResultInsertTarget, ResultInsertServices, StagedResultInsertSource } from '../../src/renderer/components/ResultInsertDialog';
 const grid = vi.hoisted(() => ({ props: null as any }));
 /** 仅用无布局网格端口接收父组件公开props；排序、筛选、选择、源租约和store均为生产实现。 */
 vi.mock('../../src/renderer/components/ResultsGrid', () => ({ ResultsGrid(props: any) { grid.props = props; return <div role="grid"/>; } }));
@@ -41,12 +41,12 @@ beforeAll(async () => {
 afterEach(async () => { if (root) await act(async () => root!.unmount()); root = undefined; if ((window as any).dbark) await flush(); delete (window as any).dbark; doc.body.textContent = ''; vi.restoreAllMocks(); });
 afterAll(() => { restoreNavigationMenuPort(); for (const [name, descriptor] of globals) if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); });
 function seed() { store.setState({ settings: { theme: 'dark', sidebarWidth: 260, resultLimit: 1000, pageSize: 50, activeTabId: 'source', tabs: [{ id: 'source', kind: 'query', connectionId: 'source', title: '原查询', sql: 'SELECT 保留原稿', databaseContext: { state: 'known', database: null } }] }, connections: ['source', 'target'].map(id => ({ id, name: id === 'source' ? '原连接' : '目标连接', group: '', color: '', dialect: 'mysql' as const, host: 'offline.invalid', port: 1, user: 'ram' })), connectionVersions: { source: 1, target: 1 }, activeJobs: {}, dirtyTabs: {}, tasks: [], notice: undefined }); }
-async function mountDialog(overrides: Partial<ResultInsertServices> = {}, fixed?: FixedResultInsertTarget) {
+async function mountDialog(overrides: Partial<ResultInsertServices> = {}, fixed?: FixedResultInsertTarget, staged?: StagedResultInsertSource) {
   seed(); const listeners = new Set<(event: TaskEvent) => void>(), source = data(), intent = new ResultInsertSourceIntent(source, false, randomUUID(), () => true);
   const preview = vi.fn(async (input: ResultInsertPreviewInput) => output(input)), apply = vi.fn(async (input: Parameters<ResultInsertServices['apply']>[0]) => ({ target: { connectionId: input.connectionId, database: 'db', table: 'dest' }, rows: 3, outcome: 'committed' as const, commitAcknowledged: true as const })), release = vi.fn(async (_input: Parameters<ResultInsertServices['release']>[0]) => undefined), cancel = vi.fn(async (_id: string) => undefined);
   const services: ResultInsertServices = { open: vi.fn(async () => undefined), databases: vi.fn(async () => ['db']), objects: vi.fn(async () => [{ name: 'dest', kind: 'table' as const }, { name: 'excluded_view', kind: 'view' as const }]), metadata: vi.fn(async () => info()), preview, apply, release, cancel, subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); }, ...overrides };
   const onActivity = vi.fn(), onClose = vi.fn(), onCommitted = vi.fn(), onCleanupError = vi.fn(), host = doc.createElement('div'); doc.body.appendChild(host); root = createRoot(host as unknown as Element);
-  await act(async () => root!.render(<Dialog intent={intent} initialConnectionId="target" fixed={fixed} services={services} onActivity={onActivity} onClose={onClose} onCommitted={onCommitted} onCleanupError={onCleanupError}/>));
+  await act(async () => root!.render(<Dialog intent={intent} initialConnectionId={staged ? '' : 'target'} fixed={fixed} staged={staged} services={services} onActivity={onActivity} onClose={onClose} onCommitted={onCommitted} onCleanupError={onCleanupError}/>));
   return { source, intent, services, preview, apply, release, cancel, onActivity, onClose, onCommitted, onCleanupError, async emit(value: ResultInsertProgress) { const input = (services.apply as typeof apply).mock.calls[0]?.[0]; expect(input).toBeDefined(); await act(async () => { for (const listener of listeners) listener({ taskId: input.taskId, status: 'running', progress: 60, message: 'RAM阶段', resultInsert: value }); }); } };
 }
 function button(label: string): MemoryNode { const node = (navigationMenuRamButton(doc, label) ?? doc.querySelectorAll('button').find(node => node.getAttribute('aria-label') === label || node.textContent === label || label === zh.query.text010 && node.textContent.startsWith(label))); expect(node, label).toBeDefined(); return node!; }
@@ -80,6 +80,20 @@ describe('结果插入独立Dialog真实React RAM（无网络/SQL/文件/剪贴�
     const f = await mountDialog(); expect(f.services.open).not.toHaveBeenCalled(); expect(f.preview).not.toHaveBeenCalled(); expect(doc.body.textContent).toContain(text.truncated); await targetReady();
     expect(field(text.mappingColumn('id'), 'select').value).toBe('id'); expect(field(text.mappingColumn('a'), 'select').value).toBe(''); expect(field(text.mappingColumn('b'), 'select').value).toBe(''); expect(doc.body.textContent).toContain(text.sourceColumn(3, '重复标题', 'a')); expect(doc.body.textContent).toContain(text.sourceColumn(4, '重复标题', 'b'));
     expect(field(text.mappingColumn('id'), 'select').querySelectorAll('option').some(node => node.value === 'generated')).toBe(false); await select(text.mappingColumn('a'), 'note'); expect(field(text.mappingColumn('b'), 'select').querySelectorAll('option').find(node => node.value === 'note')!.disabled).toBe(true); await click(text.preview); expect(f.preview.mock.calls[0][0].mapping).toEqual([{ source: 'id', target: 'id' }, { source: 'amount', target: 'amount' }, { source: 'a', target: 'note' }, { source: 'bytes', target: 'bytes' }]); expect(f.apply).not.toHaveBeenCalled();
+  });
+  it('选择暂存记录的目标时保留特殊数值的文本映射约束', async () => {
+    const sourceLabel = 'SQLite / 查询结果';
+    const f = await mountDialog({}, undefined, { sourceLabel, textOnly: new Set(['amount']) });
+    expect(doc.body.textContent).toContain(sourceLabel);
+    expect(doc.body.textContent).toContain(text.transferExactText);
+    expect(button(text.databases).disabled).toBe(true);
+    await select(text.connection, 'target');
+    await targetReady();
+    expect(field(text.mappingColumn('amount'), 'select').querySelectorAll('option').map(option => option.value)).toEqual(['', 'note']);
+    await select(text.mappingColumn('amount'), 'note');
+    await input(text.timeZone, '+08:00');
+    await click(text.preview);
+    expect(f.preview.mock.calls[0][0]).toMatchObject({ connectionId: 'target', database: 'db', table: 'dest', textOnlySources: ['amount'] });
   });
   it('完整源冻结和时区原样送预览，完整确认+ack后一次apply只发token，不重传数据', async () => {
     const f = await mountDialog(); const saved = structuredClone(f.source); f.source.rows[2].amount = '0'; await targetReady(); await input(text.timeZone, '+08:00'); await click(text.preview); const request = f.preview.mock.calls[0][0]; expect(request.data).toEqual(saved); expect(request.timeZone).toBe('+08:00'); expect(button(text.apply).disabled).toBe(true); await acknowledge(); const apply = callback(button(text.apply)); await act(async () => { apply(); apply(); });
