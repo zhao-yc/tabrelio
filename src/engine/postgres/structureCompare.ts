@@ -18,6 +18,8 @@ import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostg
 import { postgresGenerationFormula, postgresStructureGenerationChange, readPostgresGenerationInputs,
   verifyPostgresGenerationValues } from './structureGeneration';
 import type { PostgresStructureGenerationEdit } from '../../shared/postgresStructureCompare';
+import { postgresStructureTriggerBlocked, postgresTriggerFunctionFingerprint, readPostgresStructureTriggers } from './structureTriggers';
+import { bindTriggerFunction, postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 
 const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
 const small = () => ({ rows: 2, bytes: 8192 });
@@ -28,7 +30,7 @@ const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment']);
 const phase = { dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
-  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, addConstraint: 9, addIndex: 10, addForeignKey: 11, comment: 12 };
+  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, addConstraint: 9, addIndex: 10, addForeignKey: 11, trigger: 12, comment: 13 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
@@ -113,6 +115,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const state = info.rows[0];
   if (info.truncated || typeof state?.c0 !== 'string' || typeof state.c1 !== 'string') throw Error('PostgreSQL 表身份未完整返回');
 
+  const triggers = await readPostgresStructureTriggers(connection, facts.oid, output, state.c1);
   const entries = new Map<string, Entry>();
   const columns = new Map(output.columns.map(column => [column.name, column]));
   const indexes = new Map(definitions.indexes.map(index => [index.name, index]));
@@ -132,10 +135,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   if (output.comment !== null) addEntry(entries, 'table-comment', '', output.comment);
   const options = [output.kind, output.partitionKey, output.partitionBound, output.rowSecurity, output.forceRowSecurity, state.c2];
   addEntry(entries, 'table-options', '', JSON.stringify(options));
-  for (const trigger of output.triggers?.filter(item => !item.internal) ?? []) {
-    const definition = trigger.definition.replace(' ON ' + state.c1 + ' ', ' ON 当前表 ');
-    addEntry(entries, 'trigger', trigger.name, definition, [definition, trigger.mode, trigger.comment]);
-  }
+  for (const [name, trigger] of triggers)
+    addEntry(entries, 'trigger', name, trigger.value, [trigger.definitionKey, trigger.native.mode, trigger.native.comment]);
   for (const policy of output.policies ?? []) {
     const normalized = policyShape(policy);
     addEntry(entries, 'policy', policy.name, JSON.stringify(normalized, null, 2));
@@ -143,8 +144,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const order = [...columns.keys()];
   const stamp = digest([facts.oid, state.c0, output.editStamp, order, [...entries], [...dependencies].sort(), databaseCollation,
     expressions.map(column => generationInputs.get(column.name)),
-    [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds]]);
-  return { facts, sql: tableName(table), entries, columns, indexes, constraints, dependencies, generationInputs, order, stamp, databaseCollation };
+    [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta])]);
+  return { facts, sql: tableName(table), entries, columns, indexes, constraints, triggers, dependencies, generationInputs, order, stamp, databaseCollation };
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
@@ -175,6 +176,12 @@ const dropDependencyLabel = ({ category, name }: PostgresColumnDropEffects['requ
 function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: PostgresColumnDropEffects) {
   const { category, name } = entry;
   if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
+  if (category === 'trigger') {
+    if (source.facts.output.kind !== 'r') return '触发器同步需要普通来源表';
+    if (target.facts.output.triggers?.some(trigger => trigger.name === name && trigger.internal))
+      return '目标已有同名内部触发器';
+    return postgresStructureTriggerBlocked(source.triggers.get(name), target.triggers.get(name), target.facts.output.serverVersion ?? 0);
+  }
   const left = source.columns.get(name), right = target.columns.get(name);
   if (category === 'column') {
     if (!left) {
@@ -351,6 +358,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const columnDrops = entries.flatMap(entry => entry.removal ? [entry.removal] : []);
   const selectedIds = new Set(selected);
   const releasedSequences = new Set<string>();
+  const triggerFields = new Map<string, string[]>();
+  const triggerBindings = new Map<string, { oid?: string; functionOid: string; argsHex: string; fingerprint: string }>();
   for (const { name } of columnDrops) {
     const removal = drops.get(name)!;
     const missing = removal.required.filter(item => !selectedIds.has(id(item.category, item.name)));
@@ -416,6 +425,31 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       add(phase.comment, comment('COLUMN ' + right.sql + '.' + identifier, source.comment));
     } else if (category === 'table-comment') {
       add(phase.comment, comment('TABLE ' + right.sql, left.facts.output.comment));
+    } else if (category === 'trigger') {
+      const before = right.triggers.get(name), after = left.triggers.get(name);
+      if (!after) {
+        add(phase.dropDependency, 'DROP TRIGGER ' + identifier + ' ON ' + right.sql + ' RESTRICT');
+        continue;
+      }
+      const definitionChanged = before?.definitionKey !== after.definitionKey;
+      if (definitionChanged) {
+        if (!after.draft || !after.meta || !target.standardStrings) throw Error('触发器定义或字符串模式未核对：' + name);
+        const binding = await bindTriggerFunction(target, after.draft);
+        const fingerprint = await postgresTriggerFunctionFingerprint(target, binding.oid);
+        if (fingerprint !== after.meta.fingerprint) throw Error('目标触发器函数定义与来源不同：' + name);
+        check();
+        triggerBindings.set(name, { oid: before?.native.oid, functionOid: binding.oid, argsHex: binding.argsHex, fingerprint });
+        triggerFields.set(name, [...new Set([...after.draft.updateOf, ...after.meta.columns])]);
+        add(phase.trigger, postgresTriggerDefinitionSql(right.sql, name, after.draft, !!before));
+      } else if (before?.meta) {
+        triggerBindings.set(name, { oid: before.native.oid, functionOid: before.native.functionOid,
+          argsHex: before.native.argsHex, fingerprint: before.meta.fingerprint });
+      }
+      // 新增或替换使用 PostgreSQL 原生默认模式，后续语句再恢复来源模式。
+      if (after.native.mode !== (definitionChanged ? 'O' : before?.native.mode))
+        add(phase.trigger, postgresTriggerModeSql(right.sql, name, after.native.mode));
+      if (after.native.comment !== (before?.native.comment ?? null))
+        add(phase.comment, comment('TRIGGER ' + identifier + ' ON ' + right.sql, after.native.comment));
     } else if (category === 'constraint') {
       const before = right.constraints.get(name), after = left.constraints.get(name);
       const backing = [...left.indexes.values()].find(index => index.constraint === name);
@@ -476,12 +510,22 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         throw Error('生成列依赖字段的数据库默认排序规则不同：' + field);
     }
   }
+  // 按整批变更后的字段定义核对条件，避免把同名但类型不同的目标列绑定到新触发器。
+  for (const [name, fields] of triggerFields) {
+    for (const field of fields) {
+      const key = id('column', field);
+      const source = left.entries.get(key);
+      if (!source || source.signature !== expected.get(key)?.signature ||
+          (left.columns.get(field)?.collation === 'pg_catalog."default"' && left.databaseCollation !== right.databaseCollation))
+        throw Error('请一并同步触发器引用字段 ' + field + '（' + name + '）');
+    }
+  }
   const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
   if (!statements.length) throw Error('没有可执行的结构变更');
   await validatePostgresStructureConversions(target, right.sql, conversions, check);
   const firstDrop = updates.findIndex(item => item.phase === phase.dropGenerated || item.phase === phase.dropColumn);
   return { statements, generationEdits, columnDrops, steps: updates, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
-    stamp: digest([report.stamp, statements, [...foreignParents]]),
+    stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings]]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
@@ -519,6 +563,12 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         const actual = final.facts.foreignIds.get(name);
         if (!actual || actual.reference !== parent.oid || !parent.indexes.includes(actual.index))
           throw Error('目标外键父表身份已变化，事务未提交');
+      }
+      for (const [name, binding] of triggerBindings) {
+        const actual = final.triggers.get(name);
+        if (!actual || (binding.oid && actual.native.oid !== binding.oid) || actual.native.functionOid !== binding.functionOid ||
+            actual.native.argsHex !== binding.argsHex || actual.meta?.fingerprint !== binding.fingerprint)
+          throw Error('目标触发器函数或参数与预览不同，事务未提交：' + name);
       }
       if (releasedSequences.size) {
         const result = await target.query('SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid=ANY($1::oid[]))',

@@ -13,8 +13,12 @@ const modeSql: Record<PostgresTriggerMode, string> = {
 };
 type Binding = { oid: string; argsHex: string };
 
+export function postgresTriggerModeSql(table: string, name: string, mode: PostgresTriggerMode): string {
+  return 'ALTER TABLE ONLY ' + table + ' ' + modeSql[mode] + postgresIdentifier(name);
+}
+
 /** 只解析已存在的零声明参数触发器函数。调用参数始终以 TG_ARGV 字符串传入。 */
-async function bindTriggerFunction(connection: PostgresConnection, change: PostgresTriggerDefinition): Promise<Binding> {
+export async function bindTriggerFunction(connection: PostgresConnection, change: PostgresTriggerDefinition): Promise<Binding> {
   const args = change.args.map((_, index) =>
     "pg_catalog.encode(pg_catalog.convert_to($" + (index + 3) + "::text, pg_catalog.getdatabaseencoding()), 'hex') || '00'");
   const result = await connection.query(`
@@ -30,7 +34,7 @@ async function bindTriggerFunction(connection: PostgresConnection, change: Postg
   return { oid: row.c0, argsHex: row.c1 };
 }
 
-function triggerDefinitionSql(table: string, name: string, change: PostgresTriggerDefinition, replace: boolean) {
+export function postgresTriggerDefinitionSql(table: string, name: string, change: PostgresTriggerDefinition, replace: boolean) {
   const events = change.events.map(event => event === 'UPDATE' && change.updateOf.length
     ? 'UPDATE OF ' + change.updateOf.map(postgresIdentifier).join(', ') : event);
   const routine = postgresIdentifier(change.functionSchema) + '.' + postgresIdentifier(change.functionName);
@@ -72,19 +76,18 @@ export async function postgresTableTriggerPlan(connection: PostgresConnection,
   }) : [];
   const binding = definition ? await bindTriggerFunction(connection, definition) : undefined;
   const statements: string[] = [];
-  const alterMode = (name: string, mode: PostgresTriggerMode) => 'ALTER TABLE ONLY ' + table + ' ' + modeSql[mode] + postgresIdentifier(name);
   switch (change.kind) {
-    case 'create': statements.push(triggerDefinitionSql(table, change.name, change, false)); break;
+    case 'create': statements.push(postgresTriggerDefinitionSql(table, change.name, change, false)); break;
     case 'replace':
-      statements.push(triggerDefinitionSql(table, change.from, change, true));
+      statements.push(postgresTriggerDefinitionSql(table, change.from, change, true));
       // PostgreSQL 的替换语句会重新设置触发模式，在同一事务恢复原模式。
-      if (expectedMode !== 'O') statements.push(alterMode(change.from, expectedMode));
+      if (expectedMode !== 'O') statements.push(postgresTriggerModeSql(table, change.from, expectedMode));
       break;
     case 'rename': statements.push('ALTER TRIGGER ' + postgresIdentifier(change.from) + ' ON ' + table + ' RENAME TO ' + postgresIdentifier(change.name)); break;
     case 'drop': statements.push('DROP TRIGGER ' + postgresIdentifier(change.from) + ' ON ' + table + ' RESTRICT'); break;
     case 'mode':
       if (target?.mode === change.mode) throw Error('触发模式没有变化');
-      statements.push(alterMode(change.from, change.mode));
+      statements.push(postgresTriggerModeSql(table, change.from, change.mode));
       break;
   }
   if (!connection.standardStrings) throw Error('触发器字符串模式未确认');

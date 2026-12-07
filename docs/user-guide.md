@@ -2175,6 +2175,8 @@ SQLite 结构同步预览可「另存同步 SQL」，将本次语句按顺序写
 
 PostgreSQL 的 `varchar` 缩容以及整数和 `numeric` 的精确转换，可在预览和执行时核对目标原值。超长、越界或需要舍入的记录会阻止同步。类型与默认值可同批选择。[同步字段缩容和精确数值类型](development/postgres-structure-compare-20261202.md#同步字段缩容和精确数值类型)
 
+在 PostgreSQL 结构比较的「触发器」类别勾选差异后，可预览普通表触发器的新增、替换、移除，以及触发模式和备注变更。新增或替换需要目标已有定义一致的触发器函数。引用的字段缺失时，可在同一批里选择字段新增。[同步普通触发器](development/postgres-structure-compare-20261202.md#同步普通触发器)
+
 同步 PostgreSQL 生成列公式时，可一并选择它依赖的字段。存储列按新公式重算，虚拟列按新公式读取。将存储生成列转为普通字段时保留已有值。[同步生成列公式](development/postgres-structure-compare-20261202.md#同步生成列公式)
 
 删除仅在 PostgreSQL 目标表出现的字段时，请根据预览选择需要移除或调整的本表索引、约束和生成列。预览会提示字段存量值及随字段删除的对象，遇到范围外的依赖时会拦截。[删除目标表多余字段](development/postgres-structure-compare-20261202.md#删除目标表多余字段)
