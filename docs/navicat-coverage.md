@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构比较可补建缺失标识列，并同步已有标识列的生成模式和序列参数。原生实库验证了目标编号继续分配、原行保留及范围不足时拒绝同步。M02 继续为部分覆盖。[标识列同步实测](development/postgres-structure-compare-20261202.md#同步标识列)
+
 工作区「数据库工具」可直接选择暂存记录的 PostgreSQL 或 SQLite 目标，并打开该表的字段映射。双向跨页记录在原生窗口验证了选表、取消后重开、确认前无写入及独立读回。M04 继续为部分覆盖。[选表传输实测](development/postgres-record-transfer-20261106.md#从数据库工具选择目标)
 
 PostgreSQL 结构比较支持同步行级策略，并可独立同步启用与所有者强制状态。已有策略可原位更新或按 PostgreSQL 的要求重建。双实例专项验证了不同 OID 的同名角色绑定、同批补列及提交后实际读写权限。M02 继续为部分覆盖。[行级策略同步实测](development/postgres-structure-compare-20261202.md#同步行级安全策略)

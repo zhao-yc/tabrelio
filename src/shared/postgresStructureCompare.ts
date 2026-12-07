@@ -49,7 +49,7 @@ export type PostgresStructureBatchPreviewInput = z.infer<typeof postgresStructur
 export type PostgresStructureBatchApplyInput = z.infer<typeof postgresStructureBatchApplySchema>;
 export type PostgresStructureTablePair = z.infer<typeof tablePair>;
 export type PostgresStructureDifferenceCategory = 'column' | 'default' | 'nullability' | 'column-comment' | 'column-order' |
-  'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy' | 'row-security';
+  'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy' | 'row-security' | 'identity';
 export interface PostgresStructureColumnDrop {
   name: string;
   required: string[];
@@ -109,6 +109,6 @@ export const postgresStructureCompareZh = {
   categories: {
     column: '字段定义', default: '默认值', nullability: '可空性', 'column-comment': '字段备注', 'column-order': '字段顺序',
     constraint: '约束', index: '索引', 'table-comment': '表备注', 'table-options': '表选项', trigger: '触发器', policy: '行级策略',
-    'row-security': '行级安全状态',
+    'row-security': '行级安全状态', identity: '标识列',
   } satisfies Record<PostgresStructureDifferenceCategory, string>,
 } as const;
