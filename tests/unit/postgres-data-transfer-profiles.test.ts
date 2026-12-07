@@ -216,6 +216,27 @@ it('重开配置库后按原顺序载入批次及筛选，与同名单表方案�
   expect(store.readPostgresBatchDataTransferProfile({ selected: rebound })).toEqual(batchConfiguration);
 });
 
+it('一张表和普通视图可随批量新建方案保存，拒绝写入已有表及交叉重名', async () => {
+  const view = { source: '"public"."汇总视图"', target: '"归档 区"."新汇总视图"' };
+  const [table] = batchConfiguration.tables;
+  const mixed = { ...batchConfiguration, tables: [table], views: [view] };
+  const mutation = { ...addBatch, profile: { ...addBatch.profile, configuration: mixed } };
+  const [selected] = store.mutatePostgresBatchDataTransferProfiles(validateCommand('postgresBatchDataTransferProfiles.mutate', mutation));
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.readPostgresBatchDataTransferProfile({ selected })).toEqual(mixed);
+  const request = { ...mixed, taskId: randomUUID() };
+  expect(validateCommand('postgres.tableTransfer.batch.preview', request)).toEqual(request);
+  const structure = { ...request, mode: 'create-structure', tables: [{ source: table.source, target: table.target }] };
+  expect(validateCommand('postgres.tableTransfer.batch.preview', structure)).toEqual(structure);
+  for (const change of [
+    { mode: 'append' }, { tables: [] }, { views: [view, view] },
+    { views: [{ ...view, source: table.source }] }, { views: [{ ...view, target: table.target }] },
+    { parentPairs: [{ source: '"public"."父表"', target: view.target }] },
+    { tablePairs: [{ source: '"public"."父表"', target: view.target }] },
+  ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', { ...request, ...change })).toThrow();
+});
+
 it('批量方案拒绝嵌套筛选、执行状态和凭据，写盘失败保留旧修订', () => {
   const [selected] = store.mutatePostgresBatchDataTransferProfiles(addBatch);
   const [first, second] = batchConfiguration.tables;

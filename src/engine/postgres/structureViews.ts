@@ -1,16 +1,21 @@
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
-import type { PostgresStructureBatchPreviewInput } from '../../shared/postgresStructureCompare';
+import type { PostgresViewCompareInput, PostgresViewStaged } from '../../shared/postgresViewCompare';
 import type { PostgresConnection } from './connection';
 import { orderPostgresViews } from './viewBatch';
 import { preparePostgresViewSync, readPostgresViewComparison, type PostgresViewDependency } from './viewCompare';
 import { postgresViewLockSql } from './viewDefinition';
 
 type Relation = { sourceOid: string; target: string; oid?: string };
+type ViewSelection = PostgresViewStaged | (Pick<PostgresViewStaged, 'source' | 'target'> & {
+  create: true; selected: ['create']; comparison?: undefined;
+});
+type Scope = Omit<PostgresViewCompareInput['source'], 'table'>;
+type Batch = { source: Scope; target: Scope; views?: readonly ViewSelection[] };
 type Snapshots = Awaited<ReturnType<typeof readPostgresViewComparison>>;
 const small = { rows: 2, bytes: 8192 };
 
 /** 表和父视图就绪后安装视图。只对源目录确认且清单明确配对的依赖改写查询。 */
-export async function preparePostgresStructureViews(source: PostgresConnection, target: PostgresConnection, input: PostgresStructureBatchPreviewInput,
+export async function preparePostgresStructureViews(source: PostgresConnection, target: PostgresConnection, input: Batch,
   bindings: ReadonlyMap<string, string>, tables: Relation[], reserved: ReadonlySet<string>, writing: boolean, check: () => void) {
   const views = input.views ?? [];
   if (!views.length) return [];
@@ -26,7 +31,8 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
     const snapshot = await readPostgresViewComparison(source, target, {
       source: { ...input.source, table: view.source }, target: { ...input.target, table: view.target }, create: view.create,
     }, check);
-    if (snapshot.report.stamp !== view.comparison) throw Error('视图定义或依赖已变化，请重新比较 ' + view.target);
+    if (view.comparison !== undefined && snapshot.report.stamp !== view.comparison)
+      throw Error('视图定义或依赖已变化，请重新比较 ' + view.target);
     entries.push({ view, snapshot, dependencies: view.create || view.selected.includes('definition') ? snapshot.left.deps : [] });
   }
   const relations = new Map(tables.map(table => [table.sourceOid, table]));

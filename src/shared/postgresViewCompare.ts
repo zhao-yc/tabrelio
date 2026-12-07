@@ -42,9 +42,10 @@ export type PostgresViewSyncPreview = { token: string; confirmation: string; sql
 
 export const postgresViewBatchLimits = { views: 16, sqlBytes: 2 * 1024 * 1024 };
 const newViewName = viewName.refine(value => postgresNewIdentifier.safeParse(parsePostgresCatalogName(value)?.name).success, '请输入有效的新视图名');
+export const postgresViewCreationPairSchema = z.object({ source: viewName, target: newViewName }).strict();
 export const postgresViewBatchConfigurationSchema = z.object({
   source: scope, target: scope,
-  views: z.array(z.object({ source: viewName, target: newViewName }).strict()).min(2).max(postgresViewBatchLimits.views),
+  views: z.array(postgresViewCreationPairSchema).min(2).max(postgresViewBatchLimits.views),
 }).strict().refine(({ source, target, views }) => new Set(views.map(pair => pair.source)).size === views.length &&
   new Set(views.map(pair => pair.target)).size === views.length &&
   (source.connectionId !== target.connectionId || source.database !== target.database || views.every(pair => pair.source !== pair.target)),

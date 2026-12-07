@@ -11,7 +11,7 @@ import { readPostgresStructureFacts } from './relationStructure';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
   readPostgresStructureDefinitions } from './structureDefinitions';
-import { assertDistinctPostgresRelations } from './tableTransfer';
+import { assertDistinctPostgresRelations } from './pairIdentity';
 import { containsPostgresSequenceCall, readPostgresDatabaseCollation } from './tableTransferCreate';
 import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostgresStructureConversions,
   verifyPostgresStructureConvertedDefault, type PostgresStructureConversionCheck } from './structureTypeChange';

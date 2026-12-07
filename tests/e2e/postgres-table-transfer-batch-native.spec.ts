@@ -377,3 +377,135 @@ test('批量写入已有表，核对逐表映射、按键策略、替换顺序�
     throw reason;
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
+
+test('同批迁移表数据与依赖视图，复核异名绑定并在视图失败后回滚', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const sourceTable = '"混合 来源"."账目"', parent = '"混合 来源"."明细视图"', child = '"混合 来源"."汇总视图"';
+  const targetTable = '"混合 发布"."新账目"', parentCopy = '"混合 发布"."发布明细"', childCopy = '"混合 发布"."发布汇总"';
+  const external = '"混合 外部"."调整值"';
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE SCHEMA "混合 来源"; CREATE SCHEMA "混合 外部";
+      CREATE TABLE ${sourceTable}(id integer PRIMARY KEY, total integer NOT NULL);
+      INSERT INTO ${sourceTable} VALUES (1, 11), (2, 22);
+      CREATE TABLE ${external}(bonus integer); INSERT INTO ${external} VALUES (7);
+      CREATE VIEW ${parent} WITH (security_barrier=true) AS SELECT t.id, t.total FROM ${sourceTable} AS t;
+      CREATE VIEW ${child} AS SELECT p.id, p.total + e.bonus AS adjusted FROM ${parent} AS p CROSS JOIN ${external} AS e;
+      COMMENT ON VIEW ${child} IS '汇总说明';`);
+    await right.query(`CREATE SCHEMA "混合 发布"; CREATE SCHEMA "混合 外部";
+      CREATE TABLE ${external}(bonus text); INSERT INTO ${external} VALUES ('7');`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('混合传输来源', database, port), profile('混合传输目标', target, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('传输窗口归属已变化'); })).click();
+    const start = page.getByRole('dialog', { name: single.title, exact: true }).getByRole('button', { name: text.open, exact: true });
+    await start.click();
+    const batch = page.getByRole('dialog', { name: text.title, exact: true });
+    const button = (name: string) => batch.getByRole('button', { name, exact: true });
+    const alert = batch.getByRole('alert');
+    for (const [side, connection, db] of [[text.source, '混合传输来源', database], [text.target, '混合传输目标', target]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await button(text.load).click();
+    await batch.getByLabel(text.tables, { exact: true }).selectOption(sourceTable);
+    await button(text.add).click();
+    await batch.getByLabel(text.schemaFor(sourceTable), { exact: true }).selectOption('混合 发布');
+    await batch.getByLabel(text.nameFor(sourceTable), { exact: true }).fill('新账目');
+    await expect(button(text.preview)).toBeDisabled();
+
+    await batch.getByText(text.views.title, { exact: true }).click();
+    await button(text.views.load).click();
+    const available = batch.getByLabel(text.views.available, { exact: true });
+    const viewName = (name: string) => batch.getByLabel(text.views.nameFor(name), { exact: true });
+    // 反向加入依赖视图，预览和执行均须自动调整创建顺序。
+    for (const view of [child, parent]) {
+      await available.selectOption(view);
+      await button(text.views.add).click();
+      await batch.getByLabel(text.views.schemaFor(view), { exact: true }).selectOption('混合 发布');
+    }
+    await viewName(parent).fill('发布明细');
+    await viewName(child).fill('新账目');
+    await expect(button(text.preview)).toBeDisabled();
+    await viewName(child).fill('发布汇总');
+
+    const preview = batch.getByRole('group', { name: text.preview, exact: true });
+    const assertAbsent = async () => {
+      const result = await right.query('SELECT name, to_regclass(name) IS NOT NULL AS present FROM unnest($1::text[]) AS objects(name)',
+        [[targetTable, parentCopy, childCopy]]);
+      expect(result.rows).toEqual([targetTable, parentCopy, childCopy].map(name => ({ name, present: false })));
+    };
+    async function plan() {
+      await button(text.preview).click();
+      await expect(preview.or(alert).first()).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(preview.getByText(parent + ' → ' + parentCopy + ' · ' + text.views.planned, { exact: true })).toBeVisible();
+      await expect(preview.getByText(child + ' → ' + childCopy + ' · ' + text.views.planned, { exact: true })).toBeVisible();
+      await expect(preview.getByText(sourceTable + ' → ' + targetTable, { exact: true })).toBeVisible();
+      await expect(preview.getByText(parent + ' → ' + parentCopy, { exact: true })).toBeVisible();
+      await preview.getByText(text.sql, { exact: true }).click();
+      const sql = await preview.locator('pre').innerText();
+      const steps = ['CREATE TABLE ' + targetTable, 'CREATE VIEW ' + parentCopy, 'CREATE VIEW ' + childCopy].map(statement => sql.indexOf(statement));
+      expect(steps[0]).toBeGreaterThanOrEqual(0);
+      expect(steps[1]).toBeGreaterThan(steps[0]);
+      expect(steps[2]).toBeGreaterThan(steps[1]);
+      await assertAbsent();
+      await preview.getByLabel(text.confirm, { exact: true }).fill(target);
+    }
+
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await profiles.getByText(profileText.title, { exact: true }).click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill('表和普通视图迁移');
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await button(text.back).click();
+    await start.click();
+    await profiles.getByText(profileText.title, { exact: true }).click();
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption('表和普通视图迁移');
+    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(viewName(parent)).toHaveValue('发布明细');
+    await expect(viewName(child)).toHaveValue('发布汇总');
+
+    await plan();
+    await left.query(`COMMENT ON VIEW ${child} IS '更新后的汇总说明'`);
+    await button(text.apply).click();
+    await expect(alert).toContainText('批内两端定义或记录范围已变化');
+    await assertAbsent();
+
+    // 最后一个视图引用同名但不同类型的外部列。在已写入表及父视图后验证整批回滚。
+    await plan();
+    await button(text.apply).click();
+    await expect(alert).toContainText(/operator does not exist/i);
+    await assertAbsent();
+    expect((await right.query(`SELECT bonus FROM ${external}`)).rows).toEqual([{ bonus: '7' }]);
+
+    await right.query(`ALTER TABLE ${external} ALTER COLUMN bonus TYPE integer USING bonus::integer`);
+    await plan();
+    await button(text.apply).click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认新建 1 张目标表和 2 个视图并核对 2 行' })).toBeVisible();
+    expect((await right.query(`SELECT * FROM ${targetTable} ORDER BY id`)).rows).toEqual([{ id: 1, total: 11 }, { id: 2, total: 22 }]);
+    expect((await right.query(`SELECT * FROM ${childCopy} ORDER BY id`)).rows).toEqual([{ id: 1, adjusted: 18 }, { id: 2, adjusted: 29 }]);
+    const dependsOn = async (view: string, relation: string) => (await right.query(`
+      SELECT EXISTS (SELECT FROM pg_depend d JOIN pg_rewrite r ON d.objid=r.oid AND d.classid='pg_rewrite'::regclass
+      WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass AND d.refobjid=$2::regclass) AS bound`, [view, relation])).rows[0].bound;
+    expect(await dependsOn(parentCopy, targetTable)).toBe(true);
+    expect(await dependsOn(childCopy, parentCopy)).toBe(true);
+    expect((await right.query('SELECT obj_description($1::regclass) AS comment', [childCopy])).rows)
+      .toEqual([{ comment: '更新后的汇总说明' }]);
+    expect((await right.query('SELECT reloptions FROM pg_class WHERE oid=$1::regclass', [parentCopy])).rows)
+      .toEqual([{ reloptions: ['security_barrier=true'] }]);
+    expect(pageErrors).toEqual([]);
+    await button(text.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});

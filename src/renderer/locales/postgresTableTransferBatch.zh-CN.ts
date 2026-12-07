@@ -19,4 +19,13 @@ export const postgresTableTransferBatchZh = {
   confirm: '输入准确的目标数据库名', apply: '确认新建整批目标表', applyBatchWrite: '确认写入整批目标表', applyBatchReplace: '确认替换整批目标数据',
   rows: (count: number) => `${count} 行`,
   atomic: '整批在同一个目标事务中执行。两端可位于不同数据库或实例。',
+  mixedMinimum: '至少选择两个来源对象，其中须有一张表。',
+  views: {
+    title: '随表迁移视图', load: '读取来源视图', loading: '正在读取普通视图', search: '搜索来源视图',
+    available: '可选来源视图', add: '加入所选视图', empty: '来源库没有可读取的普通视图。',
+    count: (count: number, limit: number) => `已选 ${count} / ${limit} 个视图`, schema: '视图的目标 schema',
+    schemaFor: (source: string) => `${source} 的视图目标 schema`, name: '新视图名',
+    nameFor: (source: string) => `${source} 的新视图名`, remove: '移出视图', planned: '将新建视图',
+    bindings: '重绑的依赖', sourceMissing: '来源视图已不在目录',
+  },
 } as const;

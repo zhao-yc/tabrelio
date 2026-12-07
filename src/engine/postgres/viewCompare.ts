@@ -7,7 +7,7 @@ import type { PostgresViewCompareInput, PostgresViewComparison, PostgresViewSync
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './createTable';
 import { startPostgresStructureTransactions } from './structureCompare';
-import { assertDistinctPostgresRelations } from './tableTransfer';
+import { assertDistinctPostgresRelations } from './pairIdentity';
 import { postgresViewLockSql, readPostgresViewFacts } from './viewDefinition';
 import { postgresViewQueryShape, remapPostgresViewRelations } from './viewRelationRemap';
 

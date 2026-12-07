@@ -711,11 +711,11 @@ export class PostgresEngine {
 
   private async transferTableBatch(raw: Input, writing: boolean): Promise<PostgresTableTransferBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, tables: raw.tables,
-      tablePairs: raw.tablePairs, parentPairs: raw.parentPairs };
+      tablePairs: raw.tablePairs, parentPairs: raw.parentPairs, views: raw.views };
     const draft = writing ? postgresTableTransferBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresTableTransferBatchPreviewSchema.parse(request);
     const label = 'PostgreSQL 批量数据传输', profiles = this.postgresPairProfiles(raw, draft, label);
-    const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables, draft.tablePairs, draft.parentPairs]);
+    const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables, draft.tablePairs, draft.parentPairs, draft.views]);
     const previous = this.tableTransferPreviews.get(raw.owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
@@ -732,7 +732,7 @@ export class PostgresEngine {
       const confirmation = draft.target.database;
       const token = this.rememberTransferPreview(raw.owner, { ids: profiles.map(profile => profile.id), revision: raw.connectionRevision, pair,
         stamp: plan.stamp, rows: plan.rows, confirmation, batchCounts: plan.tables.map(table => table.merge?.counts) });
-      return { token, confirmation, tables: plan.tables, sql: plan.sql };
+      return { token, confirmation, tables: plan.tables, ...(plan.views ? { views: plan.views } : {}), sql: plan.sql };
     });
   }
 

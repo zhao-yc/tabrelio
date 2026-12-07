@@ -9,7 +9,7 @@ import { commitPostgresStructureSync, postgresStructureForeignPhase, preparePost
   startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
-import { assertDistinctPostgresRelations } from './tableTransfer';
+import { assertDistinctPostgresRelations } from './pairIdentity';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { postgresIdentifier as quote } from '../../shared/postgresSql';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
@@ -14,7 +13,9 @@ import type { PostgresConnection } from './connection';
 import { configurePostgresCompare } from './dataCompare';
 import { readRelation } from './tableWorkspace';
 import { indexPostgresImportStage, readPostgresImportKeys } from './importConflict';
-import { postgresStructureTableName } from './structureDefinitions';
+import { assertDistinctPostgresRelations } from './pairIdentity';
+import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
+import { preparePostgresStructureViews } from './structureViews';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
@@ -55,19 +56,6 @@ async function relation(connection: PostgresConnection, table: string, writes: T
     ? '右侧须为可写普通持久表，启用的用户触发器和行级安全策略会阻止传输'
     : '来源须为可读取且未启用行级安全策略的普通持久表');
   return { ...locked, stamp: JSON.stringify([locked.fingerprint, guard.rows[0]]) };
-}
-
-/** 两个保存连接可能指向同一实例。只有同名数据库和同名表需要核对原读取会话。 */
-export async function assertDistinctPostgresRelations(source: PostgresConnection, target: PostgresConnection) {
-  const marker = 'tabrelio-transfer-' + randomUUID();
-  const marked = await source.query("SELECT pg_catalog.pg_backend_pid()::text, pg_catalog.set_config('application_name', $1, true)", [marker], budget());
-  const pid = marked.rows[0]?.c0;
-  if (typeof pid !== 'string' || marked.rows[0]?.c1 !== marker) throw Error('无法核对当前来源会话');
-  const match = await target.query(`
-    SELECT EXISTS(SELECT FROM pg_catalog.pg_stat_activity
-      WHERE pid=$1::int AND datname=pg_catalog.current_database() AND application_name=$2)
-  `, [pid, marker], budget());
-  if (match.rows[0]?.c0 !== 'f') throw Error('来源和目标指向同一张 PostgreSQL 表');
 }
 
 const exactText = (name: string) => name + '::pg_catalog.text COLLATE pg_catalog."C"';
@@ -198,7 +186,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
     insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert,
     ...(creation?.afterData ?? []), ...(creation?.foreignSql ?? []), ...(rows ? creation?.advance ?? [] : [])]
     .filter(Boolean).join(';\n\n');
-  return { columns, rows, names, sourceNames, sourceScope, target: targetSql, confirmation: input.target.database + '.' + targetSql,
+  return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, target: targetSql, confirmation: input.target.database + '.' + targetSql,
     stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp]), sourceVersion: sourceVersion?.stamp,
     sql, insert, incoming, merge, mode, replacement, creation };
 }
@@ -380,7 +368,7 @@ async function commitTransfer(source: PostgresConnection, target: PostgresConnec
   return { outcome: 'unknown', affected: 0, message: '未取得完整提交回执，请先核对目标数据' };
 }
 
-type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'sql'> & {
+type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'views' | 'sql'> & {
   rows: number; stamp: string;
   apply(committing: () => void, counts?: readonly (FileImportConflictCounts | undefined)[]): Promise<PostgresTableOutcome>;
 };
@@ -412,12 +400,19 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     plans.push({ ...plan, creation: plan.creation });
   }
   validateTransferParents(input.parentPairs, plans.map(plan => plan.creation.referencedParents));
+  // 视图沿用结构比较的依赖解析。待建表和父视图须在本事务可见后才创建并回读。
+  const views = await preparePostgresStructureViews(source, target, {
+    source: input.source, target: input.target,
+    views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
+  }, postgresStructurePairBindings(foreignPairs), plans.map(({ sourceOid, target }) => ({ sourceOid, target })), occupied, writing, check);
   const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql') => plans.flatMap(plan => plan.creation[phase]);
   const sql = [...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
-  ...ddl('afterData'), ...ddl('foreignSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : [])].join(';\n\n');
+    ...ddl('afterData'), ...ddl('foreignSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : []),
+    ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
   if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
-  return { rows, stamp: JSON.stringify(plans.map(plan => [plan.stamp, plan.rows])), sql,
+  return { rows, stamp: JSON.stringify([plans.map(plan => [plan.stamp, plan.rows]), views.map(({ plan }) => plan.stamp)]), sql,
     tables: plans.map((plan, index) => ({ ...tablePairs[index], rows: plan.rows })),
+    ...(views.length ? { views: views.map(({ view, plan }) => ({ source: view.source, target: view.target, mappedRelations: plan.mappedRelations })) } : {}),
     async apply(committing: () => void) {
       await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
       await executeTransferDdl(target, ddl('beforeData'), check);
@@ -436,8 +431,11 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
         check();
         await advanceTransferSequences(target, plan, check);
       }
+      for (const { plan } of views) await plan.apply();
+      const objects = plans.length + (input.mode === 'create-structure' ? ' 张目标空表' : ' 张目标表') +
+        (views.length ? `和 ${views.length} 个视图` : '');
       return commitTransfer(source, target, check, committing, { outcome: 'committed', affected: rows,
-        message: input.mode === 'create-structure' ? `已确认新建 ${plans.length} 张目标空表` : `已确认新建 ${plans.length} 张目标表并核对 ${rows} 行` });
+        message: '已确认新建 ' + objects + (input.mode === 'create-structure' ? '' : `并核对 ${rows} 行`) });
     },
   };
 }
