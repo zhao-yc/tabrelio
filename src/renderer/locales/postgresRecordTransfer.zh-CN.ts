@@ -3,6 +3,7 @@ export const postgresRecordTransferZh = {
   queryCapture: '暂存勾选结果以跨库复制', openQuery: '从查询结果复制记录',
   sqliteSource: 'SQLite 查询结果',
   mysqlSource: 'MySQL 查询结果', mariadbSource: 'MariaDB 查询结果',
+  tableSource: { postgresql: 'PostgreSQL 表页来源', sqlite: 'SQLite 表页来源', mysql: 'MySQL 表页来源', mariadb: 'MariaDB 表页来源' },
   mixedBinary: (columns: string) => `以下来源列同时含二进制和标量，无法统一映射。可跳过，或拆成同类型结果后重新暂存。 ${columns}`,
   queryResult: (title: string, result: number) => `${title} · 结果集 ${result}`,
   queryColumn: (position: number) => `第 ${position} 列`,

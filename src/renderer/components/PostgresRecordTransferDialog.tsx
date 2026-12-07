@@ -25,7 +25,8 @@ export function PostgresRecordTransferDialog({ snapshot, target, columns, onStag
   const field = (column: PostgresTransferColumn) => `${column.name} (${column.type})${column.position ? ' · ' + text.queryColumn(column.position) : ''}`;
   const mixed = snapshot.columns.filter(column => column.mixedBinary).map(field).join('、');
   const dialect = 'dialect' in snapshot.source ? snapshot.source.dialect : undefined;
-  const sourceLabel = dialect ? { postgresql: text.source, sqlite: text.sqliteSource, mysql: text.mysqlSource, mariadb: text.mariadbSource }[dialect] : text.source;
+  const sourceLabel = 'table' in snapshot.source ? text.tableSource[dialect ?? 'postgresql']
+    : dialect ? { postgresql: text.source, sqlite: text.sqliteSource, mysql: text.mysqlSource, mariadb: text.mariadbSource }[dialect] : text.source;
   return <Modal title={text.title} onClose={onClose} wide>
     <div className="modal-content pg-record-form">
       <p>{text.notice}</p>
