@@ -81,6 +81,10 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     const portable = '"public"."便携\'明细"', parent = '"public"."便携父项"';
     const receiveSchema = '接收 区', emptyCopy = '"接收 区"."空结构"', dataCopy = '"接收 区"."数据副本"';
     const mappedParent = '"接收 区"."已登记父项"';
+    const triggerFunction = 'public."迁移标注"';
+    const triggerSql = `CREATE OR REPLACE FUNCTION ${triggerFunction}() RETURNS trigger LANGUAGE plpgsql AS $body$
+      BEGIN NEW.local_note := TG_ARGV[0] || ':' || NEW.local_note; RETURN NEW; END;
+    $body$`;
     await left.query(`CREATE TABLE ${parent}(code integer PRIMARY KEY);
       INSERT INTO ${parent} VALUES (7);
       CREATE TABLE ${portable}(id bigint GENERATED ALWAYS AS IDENTITY (START WITH 7 INCREMENT BY 3) PRIMARY KEY,
@@ -97,6 +101,12 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
         (9007199254740993.00000001,decode('00ff','hex'),'北',NULL,7),(0,NULL,'南',7,7),(3,NULL,NULL,NULL,7);
       CREATE FUNCTION public.transfer_local_default() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1';
       CREATE TABLE public."本地定义"(value integer DEFAULT public.transfer_local_default())`);
+    await left.query(`${triggerSql};
+      CREATE TRIGGER "导入标注" BEFORE INSERT ON ${portable} FOR EACH ROW
+        WHEN (NEW.amount >= 0) EXECUTE FUNCTION ${triggerFunction}('迁移''标注');
+      COMMENT ON TRIGGER "导入标注" ON ${portable} IS '只标注后续新行';
+      CREATE TRIGGER "停用标注" BEFORE INSERT ON ${portable} FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}('停用');
+      ALTER TABLE ONLY ${portable} DISABLE TRIGGER "停用标注"`);
     await right.query(`CREATE TABLE ${parent}(code integer PRIMARY KEY);
       CREATE SCHEMA "接收 区";
       CREATE TABLE ${mappedParent}(code integer PRIMARY KEY);
@@ -492,6 +502,11 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
       (await rightWriter.query('SELECT to_regclass($1) IS NOT NULL AS present', [table])).rows[0].present;
     await schemaSelect.selectOption(receiveSchema);
     await newName.fill('空结构');
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('未找到可执行的零声明参数函数');
+    expect(await relationExists(emptyCopy)).toBe(false);
+    await right.query(`${triggerSql}; REVOKE EXECUTE ON FUNCTION ${triggerFunction}() FROM PUBLIC;
+      GRANT EXECUTE ON FUNCTION ${triggerFunction}() TO ${writer}`);
     await creationPlan(emptyCopy, 0, true);
     expect(await relationExists(emptyCopy)).toBe(false);
     await left.query(`COMMENT ON TABLE ${portable} IS '更改预览定义'`);
@@ -503,6 +518,15 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await applyCreate.click();
     await expect(modal.getByRole('status')).toContainText('已确认新建目标空表');
     expect((await rightWriter.query(`SELECT count(*)::int AS n FROM ${emptyCopy}`)).rows[0].n).toBe(0);
+    const readTriggers = async (table: string) => (await right.query(`
+      SELECT tgname AS name, tgenabled AS mode, obj_description(oid,'pg_trigger') AS comment,
+        tgfoid=$2::regprocedure AS bound FROM pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal ORDER BY tgname`,
+    [table, triggerFunction + '()'])).rows;
+    const expectedTriggers = expect.arrayContaining([
+      { name: '导入标注', mode: 'O', comment: '只标注后续新行', bound: true },
+      { name: '停用标注', mode: 'D', comment: null, bound: true },
+    ]);
+    expect(await readTriggers(emptyCopy)).toEqual(expectedTriggers);
     await preview.click();
     await expect(modal.getByRole('alert')).toContainText('目标 schema 已存在同名关系');
 
@@ -545,6 +569,12 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await expect(modal.getByRole('alert')).toContainText('来源行数或表结构已变化');
     expect(await relationExists(dataCopy)).toBe(false);
     await creationPlan(dataCopy, 2);
+    await right.query(triggerSql.replace("|| ':' ||", "|| '/' ||"));
+    await applyCreate.click();
+    await expect(modal.getByRole('alert')).toContainText('目标触发器函数定义与来源不同');
+    expect(await relationExists(dataCopy)).toBe(false);
+    await right.query(triggerSql);
+    await creationPlan(dataCopy, 2);
     await applyCreate.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认新建目标表' })).toContainText('已确认新建目标表并核对 2 行');
     const selectData = 'SELECT id::text,ticket::text,amount::text,encode(raw,\'hex\'),note,calculated,local_note,parent_id::text,parent_code FROM ';
@@ -554,9 +584,12 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
       FROM pg_constraint WHERE conrelid=$1::regclass AND contype='f' AND confrelid<>conrelid`, [dataCopy, mappedParent])).rows)
       .toEqual([{ matches: true }]);
     expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([]);
+    const actualTriggers = await readTriggers(dataCopy);
+    expect(actualTriggers).toHaveLength(2);
+    expect(actualTriggers).toEqual(expectedTriggers);
     expect((await rightWriter.query(`INSERT INTO ${dataCopy}(note,parent_id,parent_code) VALUES ('新',7,7)
       RETURNING id::text,ticket::text,amount::text,local_note,calculated`)).rows[0])
-      .toEqual({ id: '13', ticket: '3', amount: '0.00000000', local_note: '原默认 nextval(', calculated: 1 });
+      .toEqual({ id: '13', ticket: '3', amount: '0.00000000', local_note: "迁移'标注:原默认 nextval(", calculated: 1 });
     expect((await rightWriter.query('SELECT obj_description($1::regclass) AS comment', [dataCopy])).rows[0].comment).toBe('整表说明');
     await choose(text.source, '传输来源连接', database, '"public"."本地定义"');
     await newName.fill('不可移植');

@@ -383,6 +383,10 @@ test('同批迁移表数据与依赖视图，复核异名绑定并在视图失�
   const sourceTable = '"混合 来源"."账目"', parent = '"混合 来源"."明细视图"', child = '"混合 来源"."汇总视图"';
   const targetTable = '"混合 发布"."新账目"', parentCopy = '"混合 发布"."发布明细"', childCopy = '"混合 发布"."发布汇总"';
   const external = '"混合 外部"."调整值"';
+  const triggerFunction = 'public."混合账目计算"';
+  const triggerSql = `CREATE FUNCTION ${triggerFunction}() RETURNS trigger LANGUAGE plpgsql AS $body$
+    BEGIN NEW.total := NEW.total + TG_ARGV[0]::integer; RETURN NEW; END;
+  $body$`;
   try {
     await left.connect(); await right.connect();
     await left.query(`CREATE SCHEMA "混合 来源"; CREATE SCHEMA "混合 外部";
@@ -391,9 +395,11 @@ test('同批迁移表数据与依赖视图，复核异名绑定并在视图失�
       CREATE TABLE ${external}(bonus integer); INSERT INTO ${external} VALUES (7);
       CREATE VIEW ${parent} WITH (security_barrier=true) AS SELECT t.id, t.total FROM ${sourceTable} AS t;
       CREATE VIEW ${child} AS SELECT p.id, p.total + e.bonus AS adjusted FROM ${parent} AS p CROSS JOIN ${external} AS e;
-      COMMENT ON VIEW ${child} IS '汇总说明';`);
+      COMMENT ON VIEW ${child} IS '汇总说明'; ${triggerSql};
+      CREATE TRIGGER "后续金额调整" BEFORE INSERT ON ${sourceTable} FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}('100');
+      ALTER TABLE ONLY ${sourceTable} ENABLE ALWAYS TRIGGER "后续金额调整";`);
     await right.query(`CREATE SCHEMA "混合 发布"; CREATE SCHEMA "混合 外部";
-      CREATE TABLE ${external}(bonus text); INSERT INTO ${external} VALUES ('7');`);
+      CREATE TABLE ${external}(bonus text); INSERT INTO ${external} VALUES ('7'); ${triggerSql};`);
     const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
       id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
       database: db, user, password, rememberPassword: false,
@@ -451,10 +457,10 @@ test('同批迁移表数据与依赖视图，复核异名绑定并在视图失�
       await expect(preview.getByText(parent + ' → ' + parentCopy, { exact: true })).toBeVisible();
       await preview.getByText(text.sql, { exact: true }).click();
       const sql = await preview.locator('pre').innerText();
-      const steps = ['CREATE TABLE ' + targetTable, 'CREATE VIEW ' + parentCopy, 'CREATE VIEW ' + childCopy].map(statement => sql.indexOf(statement));
+      const steps = ['CREATE TABLE ' + targetTable, 'INSERT INTO ' + targetTable, 'CREATE TRIGGER "后续金额调整"',
+        'CREATE VIEW ' + parentCopy, 'CREATE VIEW ' + childCopy].map(statement => sql.indexOf(statement));
       expect(steps[0]).toBeGreaterThanOrEqual(0);
-      expect(steps[1]).toBeGreaterThan(steps[0]);
-      expect(steps[2]).toBeGreaterThan(steps[1]);
+      for (let index = 1; index < steps.length; index++) expect(steps[index]).toBeGreaterThan(steps[index - 1]);
       await assertAbsent();
       await preview.getByLabel(text.confirm, { exact: true }).fill(target);
     }
@@ -501,6 +507,10 @@ test('同批迁移表数据与依赖视图，复核异名绑定并在视图失�
       .toEqual([{ comment: '更新后的汇总说明' }]);
     expect((await right.query('SELECT reloptions FROM pg_class WHERE oid=$1::regclass', [parentCopy])).rows)
       .toEqual([{ reloptions: ['security_barrier=true'] }]);
+    expect((await right.query(`SELECT tgenabled AS mode, tgfoid=$2::regprocedure AS bound
+      FROM pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal`, [targetTable, triggerFunction + '()'])).rows)
+      .toEqual([{ mode: 'A', bound: true }]);
+    expect((await right.query(`INSERT INTO ${targetTable} VALUES (3, 10) RETURNING total`)).rows).toEqual([{ total: 110 }]);
     expect(pageErrors).toEqual([]);
     await button(text.close).click();
     await confirmOwnedDesktopExit(info);

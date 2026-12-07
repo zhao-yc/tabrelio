@@ -1,6 +1,7 @@
 import type { PostgresStructureResult, PostgresStructureTrigger } from '../../shared/postgresStructure';
 import { postgresTriggerEditorDraft, postgresTriggerReplaceMinimum } from '../../shared/postgresTrigger';
 import type { PostgresConnection } from './connection';
+import { bindTriggerFunction } from './tableTriggers';
 
 const fingerprintSql = `pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
   pg_catalog.jsonb_build_array(pg_catalog.pg_get_functiondef(p.oid),
@@ -64,8 +65,8 @@ export async function readPostgresStructureTriggers(connection: PostgresConnecti
   }));
 }
 
-export function postgresStructureTriggerBlocked(source: StructureTrigger | undefined, target: StructureTrigger | undefined,
-  version: number): string | undefined {
+export function postgresStructureTriggerBlocked(source: StructureTrigger | undefined, target?: StructureTrigger,
+  version = 0): string | undefined {
   if ([source, target].some(item => item && (!ordinary(item.native) || !item.meta || item.meta.labeled)))
     return '约束、继承、扩展绑定或带安全标签的触发器仅供比较';
   if (!source || source.definitionKey === target?.definitionKey) return undefined;
@@ -74,12 +75,21 @@ export function postgresStructureTriggerBlocked(source: StructureTrigger | undef
   return undefined;
 }
 
-/** 对照目标函数的真实 OID 和定义，函数正文及权限仍由目标库管理。 */
-export async function postgresTriggerFunctionFingerprint(connection: PostgresConnection, oid: string): Promise<string> {
+async function postgresTriggerFunctionFingerprint(connection: PostgresConnection, oid: string): Promise<string> {
   const result = await connection.query(`SELECT ${fingerprintSql} FROM pg_catalog.pg_proc p WHERE p.oid=$1::oid`,
     [oid], { rows: 2, bytes: 8192 });
   const value = result.rows[0]?.c0;
   if (result.truncated || result.rows.length !== 1 || typeof value !== 'string' || !hash.test(value))
     throw Error('未完整读取触发器函数定义');
   return value;
+}
+
+/** 目标函数由目标库管理。同步前核对其身份、参数编码和可执行定义。 */
+export async function bindPostgresStructureTrigger(connection: PostgresConnection, source: StructureTrigger) {
+  const { native, draft, meta } = source;
+  if (!draft || !meta || !connection.standardStrings) throw Error('触发器定义或字符串模式未核对：' + native.name);
+  const binding = await bindTriggerFunction(connection, draft);
+  const fingerprint = await postgresTriggerFunctionFingerprint(connection, binding.oid);
+  if (fingerprint !== meta.fingerprint) throw Error('目标触发器函数定义与来源不同：' + native.name);
+  return { ...binding, fingerprint, draft, columns: meta.columns };
 }

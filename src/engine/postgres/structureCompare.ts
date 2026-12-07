@@ -18,8 +18,8 @@ import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostg
 import { postgresGenerationFormula, postgresStructureGenerationChange, readPostgresGenerationInputs,
   verifyPostgresGenerationValues } from './structureGeneration';
 import type { PostgresStructureGenerationEdit } from '../../shared/postgresStructureCompare';
-import { postgresStructureTriggerBlocked, postgresTriggerFunctionFingerprint, readPostgresStructureTriggers } from './structureTriggers';
-import { bindTriggerFunction, postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
+import { bindPostgresStructureTrigger, postgresStructureTriggerBlocked, readPostgresStructureTriggers } from './structureTriggers';
+import { postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 import { postgresPolicyRequiresReplacement } from '../../shared/postgresPolicy';
 import { postgresStructurePolicyBlocked, readPostgresStructurePolicies } from './structurePolicies';
 import { bindPostgresPolicyRoles, postgresAlterPolicySql, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
@@ -506,14 +506,11 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       }
       const definitionChanged = before?.definitionKey !== after.definitionKey;
       if (definitionChanged) {
-        if (!after.draft || !after.meta || !target.standardStrings) throw Error('触发器定义或字符串模式未核对：' + name);
-        const binding = await bindTriggerFunction(target, after.draft);
-        const fingerprint = await postgresTriggerFunctionFingerprint(target, binding.oid);
-        if (fingerprint !== after.meta.fingerprint) throw Error('目标触发器函数定义与来源不同：' + name);
+        const binding = await bindPostgresStructureTrigger(target, after);
         check();
-        triggerBindings.set(name, { oid: before?.native.oid, functionOid: binding.oid, argsHex: binding.argsHex, fingerprint });
-        expressionFields.push({ kind: '触发器', name, fields: [...new Set([...after.draft.updateOf, ...after.meta.columns])] });
-        add(phase.trigger, postgresTriggerDefinitionSql(right.sql, name, after.draft, !!before));
+        triggerBindings.set(name, { oid: before?.native.oid, functionOid: binding.oid, argsHex: binding.argsHex, fingerprint: binding.fingerprint });
+        expressionFields.push({ kind: '触发器', name, fields: [...new Set([...binding.draft.updateOf, ...binding.columns])] });
+        add(phase.trigger, postgresTriggerDefinitionSql(right.sql, name, binding.draft, !!before));
       } else if (before?.meta) {
         triggerBindings.set(name, { oid: before.native.oid, functionOid: before.native.functionOid,
           argsHex: before.native.argsHex, fingerprint: before.meta.fingerprint });

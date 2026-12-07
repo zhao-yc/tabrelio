@@ -184,7 +184,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const insert = writes.insert ? `INSERT INTO ${targetSql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
   const sql = [...(creation?.beforeData ?? []), merge?.update, replacement?.deleteSql,
     insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert,
-    ...(creation?.afterData ?? []), ...(creation?.foreignSql ?? []), ...(rows ? creation?.advance ?? [] : [])]
+    ...(creation?.afterData ?? []), ...(creation?.foreignSql ?? []), ...(creation?.triggerSql ?? []), ...(rows ? creation?.advance ?? [] : [])]
     .filter(Boolean).join(';\n\n');
   return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, target: targetSql, confirmation: input.target.database + '.' + targetSql,
     stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp]), sourceVersion: sourceVersion?.stamp,
@@ -333,7 +333,7 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
   if (plan.replacement) await deleteTransferRows(target, plan.replacement, check);
   await writeTransferRows(target, plan, counts, check);
   if (plan.creation) {
-    await executeTransferDdl(target, [...plan.creation.afterData, ...plan.creation.foreignSql], check);
+    await executeTransferDdl(target, [...plan.creation.afterData, ...plan.creation.foreignSql, ...plan.creation.triggerSql], check);
     await plan.creation.verify();
     check();
     await advanceTransferSequences(target, plan, check);
@@ -405,9 +405,9 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     source: input.source, target: input.target,
     views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
   }, postgresStructurePairBindings(foreignPairs), plans.map(({ sourceOid, target }) => ({ sourceOid, target })), occupied, writing, check);
-  const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql') => plans.flatMap(plan => plan.creation[phase]);
+  const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql') => plans.flatMap(plan => plan.creation[phase]);
   const sql = [...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
-    ...ddl('afterData'), ...ddl('foreignSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : []),
+    ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : []),
     ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
   if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
   return { rows, stamp: JSON.stringify([plans.map(plan => [plan.stamp, plan.rows]), views.map(({ plan }) => plan.stamp)]), sql,
@@ -426,6 +426,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
       }
       await executeTransferDdl(target, ddl('afterData'), check);
       await executeTransferDdl(target, ddl('foreignSql'), check);
+      await executeTransferDdl(target, ddl('triggerSql'), check);
       for (const plan of plans) {
         await plan.creation.verify();
         check();

@@ -207,6 +207,10 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
   const parent = '"public"."联动父视图"', child = '"public"."联动子视图"', external = '"public"."联动外部"';
   const parentTarget = '"迁移 区"."父视图副本"', lookup = '"public"."联动查找"', lookupTarget = '"迁移 区"."联动查找"';
   const downstream = '"public"."原有下游"';
+  const triggerFunction = 'public."补建字段写入"';
+  const triggerSql = `CREATE FUNCTION ${triggerFunction}() RETURNS trigger LANGUAGE plpgsql AS $body$
+    BEGIN NEW.id := NEW.id + 100; RETURN NEW; END;
+  $body$`;
   const main = page.getByRole('dialog', { name: structure.title, exact: true });
   const comparison = page.getByRole('dialog', { name: compare.title, exact: true });
   const queue = comparison.getByRole('group', { name: compare.batchTitle, exact: true });
@@ -221,6 +225,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL);
       CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
       CREATE TABLE ${missing}(id int PRIMARY KEY);
+      ${triggerSql};
+      CREATE TRIGGER "随结构补建" BEFORE INSERT ON ${missing} FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}();
       CREATE TABLE ${lookup}(code int);
       CREATE VIEW ${parent} AS SELECT id,amount FROM ${base};
       COMMENT ON VIEW ${parent} IS '同步备注';
@@ -233,7 +239,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       CREATE TABLE ${lookupTarget}(code int); INSERT INTO ${lookupTarget} VALUES (21);
       CREATE VIEW ${parent} AS SELECT 999 AS id,555 AS amount;
       CREATE VIEW ${parentTarget} AS SELECT id FROM ${base}; GRANT SELECT ON ${parentTarget} TO PUBLIC;
-      CREATE VIEW ${downstream} AS SELECT id FROM ${parentTarget};`);
+      CREATE VIEW ${downstream} AS SELECT id FROM ${parentTarget}; ${triggerSql};`);
     const before = await viewIdentity();
     const unchanged = async () => {
       expect(await viewIdentity()).toEqual(before);
@@ -309,7 +315,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await plan();
     const sql = await review.locator('pre').innerText();
     const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', "SET LOCAL default_tablespace = ''", 'CREATE TABLE ' + alias,
-      'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
+      'CREATE TRIGGER "随结构补建"', 'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
     const positions = names.map(name => sql.indexOf(name));
     expect(positions.every(position => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
@@ -352,6 +358,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       "d.classid='pg_rewrite'::regclass AND d.objid=r.oid WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass " +
       'AND d.refobjid=ANY($2::regclass[])', [child, [parentTarget, alias, external, lookupTarget]]);
     expect(dependencies.rows).toEqual([{ bound: 4 }]);
+    expect((await right.query(`INSERT INTO ${alias} VALUES (1) RETURNING id`)).rows).toEqual([{ id: 101 }]);
     expect(pageErrors).toEqual([]);
     await comparison.getByRole('button', { name: structure.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

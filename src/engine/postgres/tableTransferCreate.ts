@@ -8,9 +8,11 @@ import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import type { PostgresStructureBatchParents } from './structureCompare';
 import { postgresForeignReferenceSql, postgresStructurePairBindings, readPostgresStructureDefinitions } from './structureDefinitions';
+import { bindPostgresStructureTrigger, postgresStructureTriggerBlocked, readPostgresStructureTriggers, type StructureTrigger } from './structureTriggers';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
+import { postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
@@ -40,7 +42,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
           AND (d.refobjid IN (o.parent, o.parent_index) OR d.refobjid = ANY($2::oid[])))
         AND NOT EXISTS (SELECT FROM objects local WHERE local.classid = d.refclassid AND local.objid = d.refobjid)
         AND NOT (d.refclassid = 'pg_catalog.pg_namespace'::regclass AND d.refobjid = n.oid)
-    )
+    ), pg_catalog.format('%I.%I', n.nspname, c.relname)
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_catalog.pg_am am ON am.oid = c.relam
     WHERE c.oid = $1::oid AND c.relkind = 'r' AND c.relpersistence = 'p' AND am.amname = 'heap'
@@ -55,16 +57,18 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
           AND (t.oid >= 16384 OR a.attstorage <> t.typstorage OR a.attoptions IS NOT NULL OR a.attstattarget >= 0
             OR COALESCE(pg_catalog.to_jsonb(a)->>'attcompression', '') <> ''))
   `, [oid, [...sequences.values()].map(sequence => sequence.oid)], budget());
-  const schemaOid = guard.rows[0]?.c0;
-  if (guard.truncated || typeof schemaOid !== 'string') throw Error('新建传输需要普通堆表，且不含自定义存储、统计或复制标识设置');
+  const schemaOid = guard.rows[0]?.c0, deparsedTable = guard.rows[0]?.c2;
+  if (guard.truncated || typeof schemaOid !== 'string' || typeof deparsedTable !== 'string')
+    throw Error('新建传输需要普通堆表，且不含自定义存储、统计或复制标识设置');
   if (guard.rows[0]?.c1 !== 't') throw Error('来源定义依赖自定义类型、排序规则、函数或其他数据库对象');
   const { output, oid: relationOid } = await readPostgresStructureFacts(connection, table);
-  if (oid !== relationOid || output.policies?.length || output.triggers?.some(trigger => !trigger.internal) ||
+  if (oid !== relationOid || output.policies?.length ||
       output.indexes.some(index => !index.ready || !index.valid) ||
       output.constraints.some(item => item.inherited || (item.kind === 'n' && (!item.validated || item.definition.endsWith('NO INHERIT')))))
-    throw Error('新建传输遇到策略、用户触发器、未就绪索引或特殊非空约束');
+    throw Error('新建传输遇到策略、未就绪索引或特殊非空约束');
 
   const { indexes, constraints } = await readPostgresStructureDefinitions(connection, oid, output);
+  const triggers = await readPostgresStructureTriggers(connection, oid, output, deparsedTable);
   const columns = output.columns.map(column => {
     const sequence = sequences.get(column.name);
     if (sequence && (sequence.identity ? !column.identity || sequence.type !== column.type : column.defaultExpression !== sequence.defaultExpression) ||
@@ -73,7 +77,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     const { position: _position, ...shape } = column;
     return { ...shape, defaultExpression: sequence && !sequence.identity ? null : column.defaultExpression };
   });
-  return { output, schemaOid, columns, sequences, indexes, constraints };
+  return { output, schemaOid, columns, sequences, indexes, constraints, triggers };
 }
 
 export async function readPostgresDatabaseCollation(connection: PostgresConnection) {
@@ -107,6 +111,38 @@ function boundForeignKey(parent: ForeignTarget | undefined, key: string, fields:
   const indexes = parent.keys.filter(index => index.columns.length === fields.size && index.columns.every(column => fields.has(column.name)));
   if (!indexes.length) throw Error('目标外键父表缺少匹配的唯一键 ' + key);
   return { oid: parent.oid, indexes: indexes.map(index => index.oid) };
+}
+
+/** 只复制可完整重建的普通触发器。安装放在历史记录写入之后，避免重新触发业务逻辑。 */
+async function prepareTransferTriggers(target: PostgresConnection, table: string, triggers: ReadonlyMap<string, StructureTrigger>,
+  check: () => void) {
+  const statements: string[] = [];
+  const expected: { source: StructureTrigger; binding: Awaited<ReturnType<typeof bindPostgresStructureTrigger>> }[] = [];
+  for (const [name, trigger] of triggers) {
+    const blocked = postgresStructureTriggerBlocked(trigger);
+    if (blocked) throw Error('无法随表迁移触发器 ' + name + '：' + blocked);
+    const binding = await bindPostgresStructureTrigger(target, trigger);
+    check();
+    const { native } = trigger;
+    statements.push(postgresTriggerDefinitionSql(table, name, binding.draft, false));
+    if (native.mode !== 'O') statements.push(postgresTriggerModeSql(table, name, native.mode));
+    statements.push(...commentSql('TRIGGER', quote(name) + ' ON ' + table, native.comment));
+    expected.push({ source: trigger, binding });
+  }
+  const stamp = expected.map(({ source, binding }) =>
+    [source.native.oid, source.native.functionOid, binding.oid, binding.argsHex, binding.fingerprint, binding.columns]);
+  return { statements, stamp, verify(actual: ReadonlyMap<string, StructureTrigger>) {
+    if (actual.size !== expected.length) throw Error('目标触发器数量与预览不同，整批未提交');
+    for (const { source, binding } of expected) {
+      const { native } = source;
+      const trigger = actual.get(native.name);
+      if (!trigger?.meta || trigger.meta.labeled || trigger.meta.customDependency || trigger.definitionKey !== source.definitionKey ||
+          trigger.native.mode !== native.mode || trigger.native.comment !== native.comment || trigger.native.functionOid !== binding.oid ||
+          trigger.native.argsHex !== binding.argsHex || trigger.meta.fingerprint !== binding.fingerprint ||
+          JSON.stringify(trigger.meta.columns) !== JSON.stringify(binding.columns))
+        throw Error('目标触发器定义、模式、备注或函数绑定与预览不同：' + native.name);
+    }
+  } };
 }
 
 /** 建表计划按目标限定名重放。新增数据后再安装原约束，保留未验证约束和自引用键的语义。 */
@@ -211,6 +247,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     afterData.push(...commentSql('INDEX', qualified(name.schema, index.name), index.comment));
   }
   const foreignSql = constraints.filter(item => item.kind === 'f').flatMap(addConstraint);
+  const triggerPlan = await prepareTransferTriggers(target, targetTable, left.triggers, check);
 
   const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column)) : [];
   const sequenceSignature = (sequences: typeof copySequences) => [...sequences].map(([column, seq]) =>
@@ -219,17 +256,18 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     sequences: typeof copySequences, constraints: typeof left.constraints, indexes: typeof left.indexes) =>
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
-  return { beforeData, afterData, foreignSql, advance, referencedParents,
+  return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, advance, referencedParents,
     relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
     stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),
     [...pendingParents].map(([name, parent]) => [name, parent.key, parent.oid, [...parent.fields]]),
-    beforeData, afterData, foreignSql, expected])).digest('hex'),
+    beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, expected])).digest('hex'),
   async verify() {
     const { oid, foreignIds } = await readPostgresStructureFacts(target, targetTable);
     const actual = await readPortableStructure(target, targetTable, oid);
     if (actual.schemaOid !== schemaOid || fingerprint(actual.output, actual.columns, actual.sequences, actual.constraints, actual.indexes) !== expected)
       throw Error('新建目标表结构回读与来源不同，整批未提交');
+    triggerPlan.verify(actual.triggers);
     for (const [name, parent] of foreignKeys) {
       const bound = foreignIds.get(name);
       if (!bound || bound.reference !== parent.oid || !parent.indexes.includes(bound.index))
