@@ -8,7 +8,7 @@ import { readPostgresStructureFacts } from './relationStructure';
 const budget = () => ({ rows: 65, bytes: 32 * 1024 });
 
 /** PUBLIC 使用服务器的伪角色 OID，其他角色在预览和锁后按精确名称核对身份。 */
-async function bindRoles(connection: PostgresConnection, roles: PostgresPolicyDefinition['roles']) {
+export async function bindPostgresPolicyRoles(connection: PostgresConnection, roles: PostgresPolicyDefinition['roles']) {
   if (roles === null) return ['0'];
   const result = await connection.query(`
     SELECT r.oid::text FROM pg_catalog.jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS draft(name, pos)
@@ -24,9 +24,31 @@ const rolesSql = (roles: PostgresPolicyDefinition['roles']) => ' TO ' + (roles =
 // 固定的括号和换行确保表达式末尾的注释不会吞掉下一条子句。
 const clause = (label: string, value: string | null) => value === null ? '' : ' ' + label + ' (\n' + value + '\n)';
 
-function createPolicySql(policy: string, definition: PostgresPolicyDefinition) {
+export function postgresCreatePolicySql(policy: string, definition: PostgresPolicyDefinition): string {
   return 'CREATE POLICY ' + policy + ' AS ' + (definition.permissive ? 'PERMISSIVE' : 'RESTRICTIVE') +
     ' FOR ' + definition.command + rolesSql(definition.roles) + clause('USING', definition.using) + clause('WITH CHECK', definition.check);
+}
+
+/** 按目标库角色 OID 判断是否需要修改角色，避免相同角色因顺序不同而重写。 */
+export function postgresAlterPolicySql(policy: string, current: PostgresPolicyCatalog, desired: PostgresPolicyDefinition,
+  roles: readonly string[]): string | undefined {
+  const assignments = [
+    roles.join(',') === current.roles.map(role => role.oid).sort().join(',') ? '' : rolesSql(desired.roles),
+    desired.using === current.using ? '' : clause('USING', desired.using),
+    desired.check === current.check ? '' : clause('WITH CHECK', desired.check),
+  ].join('');
+  return assignments ? 'ALTER POLICY ' + policy + assignments : undefined;
+}
+
+export function postgresRowSecuritySql(table: string, current: { rowSecurity: boolean; forceRowSecurity: boolean },
+  desired: { enabled: boolean; forced: boolean }): string[] {
+  const alter = 'ALTER TABLE ONLY ' + table + ' ';
+  const statements: string[] = [];
+  if (desired.enabled !== current.rowSecurity)
+    statements.push(alter + (desired.enabled ? 'ENABLE' : 'DISABLE') + ' ROW LEVEL SECURITY');
+  if (desired.forced !== current.forceRowSecurity)
+    statements.push(alter + (desired.forced ? 'FORCE' : 'NO FORCE') + ' ROW LEVEL SECURITY');
+  return statements;
 }
 
 /** 策略与 RLS 状态绑定原关系。重建只有在 PostgreSQL 无法原位修改时才使用，且整个批次原子提交。 */
@@ -42,32 +64,24 @@ export async function postgresTablePolicyPlan(connection: PostgresConnection,
   if ('from' in change && !originalPolicy) throw Error('所选策略不存在');
   if ('name' in change && policies.some(policy => policy.name === change.name)) throw Error('表中已有同名策略');
   const definition = change.kind === 'create' || change.kind === 'edit' ? change : undefined;
-  const roles = definition ? await bindRoles(connection, definition.roles) : undefined;
+  const roles = definition ? await bindPostgresPolicyRoles(connection, definition.roles) : undefined;
   const replacing = change.kind === 'edit' && postgresPolicyRequiresReplacement(originalPolicy!, change);
   if (replacing && originalPolicy?.rebuildBlocked) throw Error('策略有扩展依赖或安全标签，不能重建');
   const name = change.kind === 'create' ? change.name : originalPolicy?.name;
   const qualified = name ? postgresIdentifier(name) + ' ON ' + table : '';
   const statements: string[] = [];
-  const alterTable = 'ALTER TABLE ONLY ' + table + ' ';
   switch (change.kind) {
-    case 'create': statements.push(createPolicySql(qualified, change)); break;
+    case 'create': statements.push(postgresCreatePolicySql(qualified, change)); break;
     case 'rename': statements.push('ALTER POLICY ' + qualified + ' RENAME TO ' + postgresIdentifier(change.name)); break;
     case 'drop': statements.push('DROP POLICY ' + qualified + ' RESTRICT'); break;
-    case 'state':
-      if (change.enabled !== output.rowSecurity) statements.push(alterTable + (change.enabled ? 'ENABLE' : 'DISABLE') + ' ROW LEVEL SECURITY');
-      if (change.forced !== output.forceRowSecurity) statements.push(alterTable + (change.forced ? 'FORCE' : 'NO FORCE') + ' ROW LEVEL SECURITY');
-      break;
+    case 'state': statements.push(...postgresRowSecuritySql(table, output, change)); break;
     case 'edit':
       if (replacing) {
-        statements.push('DROP POLICY ' + qualified + ' RESTRICT', createPolicySql(qualified, change));
+        statements.push('DROP POLICY ' + qualified + ' RESTRICT', postgresCreatePolicySql(qualified, change));
         if (originalPolicy!.comment !== null) statements.push('COMMENT ON POLICY ' + qualified + ' IS ' + postgresDdlLiteral(originalPolicy!.comment));
       } else {
-        const assignments = [
-          roles!.join(',') === originalPolicy!.roles.map(role => role.oid).sort().join(',') ? '' : rolesSql(change.roles),
-          change.using === originalPolicy!.using ? '' : clause('USING', change.using),
-          change.check === originalPolicy!.check ? '' : clause('WITH CHECK', change.check),
-        ].join('');
-        if (assignments) statements.push('ALTER POLICY ' + qualified + assignments);
+        const sql = postgresAlterPolicySql(qualified, originalPolicy!, change, roles!);
+        if (sql) statements.push(sql);
       }
       break;
   }
@@ -91,7 +105,7 @@ export async function postgresTablePolicyPlan(connection: PostgresConnection,
     async preflight(current: PostgresConnection) {
       const actual = await readPostgresStructureFacts(current, table);
       if (actual.oid !== original.oid || actual.output.policyStamp !== draft.stamp) throw Error(changed);
-      if (definition && (await bindRoles(current, definition.roles)).join(',') !== roles!.join(','))
+      if (definition && (await bindPostgresPolicyRoles(current, definition.roles)).join(',') !== roles!.join(','))
         throw Error('策略角色身份已变化，请重新预览');
       return draft.stamp;
     },

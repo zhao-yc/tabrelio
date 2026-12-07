@@ -11,7 +11,7 @@ const expression = (label: string) => z.string().max(16384).superRefine((value, 
   catch (reason) { context.addIssue({ code: 'custom', message: (reason as Error).message }); }
 });
 
-const definition = z.object({
+export const postgresPolicyDefinitionSchema = z.object({
   command, permissive: z.boolean(),
   roles: z.array(name).min(1).max(64).nullable(),
   using: expression('USING').nullable(),
@@ -23,10 +23,10 @@ const definition = z.object({
   if ((draft.command === 'SELECT' || draft.command === 'DELETE') && draft.check !== null)
     issue('SELECT 和 DELETE 策略仅支持 USING');
 });
-export type PostgresPolicyDefinition = z.infer<typeof definition>;
+export type PostgresPolicyDefinition = z.infer<typeof postgresPolicyDefinitionSchema>;
 export const postgresPolicyChangeSchema = z.discriminatedUnion('kind', [
-  definition.safeExtend({ kind: z.literal('create'), name: postgresNewIdentifier }),
-  definition.safeExtend({ kind: z.literal('edit'), from: name }),
+  postgresPolicyDefinitionSchema.safeExtend({ kind: z.literal('create'), name: postgresNewIdentifier }),
+  postgresPolicyDefinitionSchema.safeExtend({ kind: z.literal('edit'), from: name }),
   z.object({ kind: z.literal('rename'), from: name, name: postgresNewIdentifier }).strict(),
   z.object({ kind: z.literal('drop'), from: name }).strict(),
   z.object({ kind: z.literal('state'), enabled: z.boolean(), forced: z.boolean() }).strict(),

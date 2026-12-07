@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构比较支持同步行级策略，并可独立同步启用与所有者强制状态。已有策略可原位更新或按 PostgreSQL 的要求重建。双实例专项验证了不同 OID 的同名角色绑定、同批补列及提交后实际读写权限。M02 继续为部分覆盖。[行级策略同步实测](development/postgres-structure-compare-20261202.md#同步行级安全策略)
+
 PostgreSQL 结构比较支持同步普通触发器。可在目标表新增、替换及移除触发器，或同步触发模式和备注。双实例原生专项已验证函数定义复核、同批补建引用字段及提交后的实际触发行为。M02 继续为部分覆盖。[触发器同步实测](development/postgres-structure-compare-20261202.md#同步普通触发器)
 
 工作区「数据库工具」可直接将暂存记录追加到已有 MySQL 或 MariaDB InnoDB 表。窗口内选择目标连接、数据库和表，再完成字段映射、预览与确认。PostgreSQL 和 SQLite 的跨页收集分别写入 MySQL、MariaDB 的四组原生实库验收通过。M04 继续为部分覆盖。[实库验证](development/query-network-record-transfer-20261106.md#验收)

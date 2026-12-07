@@ -20,6 +20,9 @@ import { postgresGenerationFormula, postgresStructureGenerationChange, readPostg
 import type { PostgresStructureGenerationEdit } from '../../shared/postgresStructureCompare';
 import { postgresStructureTriggerBlocked, postgresTriggerFunctionFingerprint, readPostgresStructureTriggers } from './structureTriggers';
 import { bindTriggerFunction, postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
+import { postgresPolicyRequiresReplacement } from '../../shared/postgresPolicy';
+import { postgresStructurePolicyBlocked, readPostgresStructurePolicies } from './structurePolicies';
+import { bindPostgresPolicyRoles, postgresAlterPolicySql, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
 
 const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
 const small = () => ({ rows: 2, bytes: 8192 });
@@ -30,7 +33,8 @@ const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment']);
 const phase = { dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
-  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, addConstraint: 9, addIndex: 10, addForeignKey: 11, trigger: 12, comment: 13 };
+  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, addConstraint: 9, addIndex: 10, addForeignKey: 11, trigger: 12,
+  policy: 13, comment: 14, rowSecurity: 15 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
@@ -91,11 +95,6 @@ async function readDependencies(connection: PostgresConnection, oid: string) {
   return new Set(result.rows.flatMap(row => row.c2 === 't' ? [JSON.stringify([row.c0, row.c1])] : []));
 }
 
-function policyShape(policy: NonNullable<Facts['output']['policies']>[number]) {
-  const { oid: _oid, roles, rebuildBlocked: _blocked, ...shape } = policy;
-  return { ...shape, roles: roles.map(role => role.name).sort() };
-}
-
 /** 用服务器目录比较真实定义。全表字段顺序同时用于提交前的目标回读。 */
 async function readSnapshot(connection: PostgresConnection, table: string) {
   const facts = await readPostgresStructureFacts(connection, table);
@@ -116,6 +115,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   if (info.truncated || typeof state?.c0 !== 'string' || typeof state.c1 !== 'string') throw Error('PostgreSQL 表身份未完整返回');
 
   const triggers = await readPostgresStructureTriggers(connection, facts.oid, output, state.c1);
+  const policies = await readPostgresStructurePolicies(connection, facts.oid, output.policies ?? []);
   const entries = new Map<string, Entry>();
   const columns = new Map(output.columns.map(column => [column.name, column]));
   const indexes = new Map(definitions.indexes.map(index => [index.name, index]));
@@ -133,19 +133,19 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
       [definition.definition, index.unique, index.valid, index.ready, index.replicaIdentity, definition.comment]);
   }
   if (output.comment !== null) addEntry(entries, 'table-comment', '', output.comment);
-  const options = [output.kind, output.partitionKey, output.partitionBound, output.rowSecurity, output.forceRowSecurity, state.c2];
+  const options = [output.kind, output.partitionKey, output.partitionBound, state.c2];
   addEntry(entries, 'table-options', '', JSON.stringify(options));
+  addEntry(entries, 'row-security', '', `行级安全 ${output.rowSecurity ? '已启用' : '已停用'}\n所有者 ${output.forceRowSecurity ? '强制应用策略' : '沿用默认规则'}`,
+    [output.rowSecurity, output.forceRowSecurity]);
   for (const [name, trigger] of triggers)
     addEntry(entries, 'trigger', name, trigger.value, [trigger.definitionKey, trigger.native.mode, trigger.native.comment]);
-  for (const policy of output.policies ?? []) {
-    const normalized = policyShape(policy);
-    addEntry(entries, 'policy', policy.name, JSON.stringify(normalized, null, 2));
-  }
+  for (const [name, { shape }] of policies) addEntry(entries, 'policy', name, JSON.stringify(shape, null, 2), shape);
   const order = [...columns.keys()];
   const stamp = digest([facts.oid, state.c0, output.editStamp, order, [...entries], [...dependencies].sort(), databaseCollation,
     expressions.map(column => generationInputs.get(column.name)),
-    [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta])]);
-  return { facts, sql: tableName(table), entries, columns, indexes, constraints, triggers, dependencies, generationInputs, order, stamp, databaseCollation };
+    [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta]),
+    [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external])]);
+  return { facts, sql: tableName(table), entries, columns, indexes, constraints, triggers, policies, dependencies, generationInputs, order, stamp, databaseCollation };
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
@@ -181,6 +181,10 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
     if (target.facts.output.triggers?.some(trigger => trigger.name === name && trigger.internal))
       return '目标已有同名内部触发器';
     return postgresStructureTriggerBlocked(source.triggers.get(name), target.triggers.get(name), target.facts.output.serverVersion ?? 0);
+  }
+  if (category === 'policy' || category === 'row-security') {
+    if (!target.facts.output.policyStamp) return '目标需要有管理行级安全权限的表';
+    return category === 'policy' ? postgresStructurePolicyBlocked(source.policies.get(name), target.policies.get(name)) : undefined;
   }
   const left = source.columns.get(name), right = target.columns.get(name);
   if (category === 'column') {
@@ -358,8 +362,12 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const columnDrops = entries.flatMap(entry => entry.removal ? [entry.removal] : []);
   const selectedIds = new Set(selected);
   const releasedSequences = new Set<string>();
-  const triggerFields = new Map<string, string[]>();
+  const expressionFields: { kind: string; name: string; fields: string[] }[] = [];
   const triggerBindings = new Map<string, { oid?: string; functionOid: string; argsHex: string; fingerprint: string }>();
+  const policyBindings = new Map<string, { oid?: string; roles: string[] }>();
+  const enableForcedSecurity = selectedIds.has(id('row-security', '')) &&
+    left.facts.output.rowSecurity && left.facts.output.forceRowSecurity &&
+    !(right.facts.output.rowSecurity && right.facts.output.forceRowSecurity);
   for (const { name } of columnDrops) {
     const removal = drops.get(name)!;
     const missing = removal.required.filter(item => !selectedIds.has(id(item.category, item.name)));
@@ -439,7 +447,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         if (fingerprint !== after.meta.fingerprint) throw Error('目标触发器函数定义与来源不同：' + name);
         check();
         triggerBindings.set(name, { oid: before?.native.oid, functionOid: binding.oid, argsHex: binding.argsHex, fingerprint });
-        triggerFields.set(name, [...new Set([...after.draft.updateOf, ...after.meta.columns])]);
+        expressionFields.push({ kind: '触发器', name, fields: [...new Set([...after.draft.updateOf, ...after.meta.columns])] });
         add(phase.trigger, postgresTriggerDefinitionSql(right.sql, name, after.draft, !!before));
       } else if (before?.meta) {
         triggerBindings.set(name, { oid: before.native.oid, functionOid: before.native.functionOid,
@@ -450,6 +458,33 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         add(phase.trigger, postgresTriggerModeSql(right.sql, name, after.native.mode));
       if (after.native.comment !== (before?.native.comment ?? null))
         add(phase.comment, comment('TRIGGER ' + identifier + ' ON ' + right.sql, after.native.comment));
+    } else if (category === 'policy') {
+      const before = right.policies.get(name), after = left.policies.get(name);
+      const policy = identifier + ' ON ' + right.sql;
+      if (!after) {
+        add(phase.dropDependency, 'DROP POLICY ' + policy + ' RESTRICT');
+        continue;
+      }
+      if (!after.definition || !target.standardStrings) throw Error('策略定义或字符串模式未核对：' + name);
+      const { definition } = after;
+      const roles = await bindPostgresPolicyRoles(target, definition.roles);
+      check();
+      const rebuild = !before || postgresPolicyRequiresReplacement(before.native, definition);
+      policyBindings.set(name, { oid: rebuild ? undefined : before.native.oid, roles });
+      if (rebuild || before.native.using !== definition.using || before.native.check !== definition.check)
+        expressionFields.push({ kind: '策略', name, fields: after.columns });
+      if (rebuild) {
+        if (before) add(phase.dropDependency, 'DROP POLICY ' + policy + ' RESTRICT');
+        add(phase.policy, postgresCreatePolicySql(policy, definition));
+      } else {
+        const sql = postgresAlterPolicySql(policy, before.native, definition, roles);
+        if (sql) add(phase.policy, sql);
+      }
+      if (after.native.comment !== (rebuild ? null : before.native.comment))
+        add(phase.comment, comment('POLICY ' + policy, after.native.comment));
+    } else if (category === 'row-security') {
+      for (const sql of postgresRowSecuritySql(right.sql, right.facts.output,
+        { enabled: left.facts.output.rowSecurity, forced: left.facts.output.forceRowSecurity })) add(phase.rowSecurity, sql);
     } else if (category === 'constraint') {
       const before = right.constraints.get(name), after = left.constraints.get(name);
       const backing = [...left.indexes.values()].find(index => index.constraint === name);
@@ -510,25 +545,28 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         throw Error('生成列依赖字段的数据库默认排序规则不同：' + field);
     }
   }
-  // 按整批变更后的字段定义核对条件，避免把同名但类型不同的目标列绑定到新触发器。
-  for (const [name, fields] of triggerFields) {
+  // 按整批变更后的字段定义核对表达式，避免绑定到类型不同的目标同名列。
+  for (const { kind, name, fields } of expressionFields) {
     for (const field of fields) {
       const key = id('column', field);
       const source = left.entries.get(key);
       if (!source || source.signature !== expected.get(key)?.signature ||
           (left.columns.get(field)?.collation === 'pg_catalog."default"' && left.databaseCollation !== right.databaseCollation))
-        throw Error('请一并同步触发器引用字段 ' + field + '（' + name + '）');
+        throw Error('请一并同步' + kind + '引用字段 ' + field + '（' + name + '）');
     }
   }
   const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
   if (!statements.length) throw Error('没有可执行的结构变更');
   await validatePostgresStructureConversions(target, right.sql, conversions, check);
   const firstDrop = updates.findIndex(item => item.phase === phase.dropGenerated || item.phase === phase.dropColumn);
+  const firstSecuritySwitch = updates.findIndex(item => item.phase === phase.rowSecurity);
   return { statements, generationEdits, columnDrops, steps: updates, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
-    stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings]]),
+    stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings]]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
+      // 切换之前核对全部目标行，避免新强制策略隐藏正在审计的既有值。
+      if (enableForcedSecurity && index === firstSecuritySwitch) await verifyPostgresGenerationValues(target, right.sql, recomputed);
       const binding = step.foreign ? foreignParents.get(step.foreign) : undefined;
       if (binding?.afterKeys) {
         const native = await readPostgresForeignTarget(target, binding.afterKeys);
@@ -570,12 +608,18 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
             actual.native.argsHex !== binding.argsHex || actual.meta?.fingerprint !== binding.fingerprint)
           throw Error('目标触发器函数或参数与预览不同，事务未提交：' + name);
       }
+      for (const [name, binding] of policyBindings) {
+        const actual = final.policies.get(name)?.native;
+        if (!actual || (binding.oid && actual.oid !== binding.oid) ||
+            JSON.stringify(actual.roles.map(role => role.oid).sort()) !== JSON.stringify(binding.roles))
+          throw Error('目标策略角色或身份与预览不同，事务未提交：' + name);
+      }
       if (releasedSequences.size) {
         const result = await target.query('SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid=ANY($1::oid[]))',
           [[...releasedSequences]], small());
         if (result.truncated || result.rows[0]?.c0 !== 't') throw Error('字段所属序列仍存在，事务未提交');
       }
-      await verifyPostgresGenerationValues(target, right.sql, recomputed);
+      if (!enableForcedSecurity) await verifyPostgresGenerationValues(target, right.sql, recomputed);
     } };
 
   async function verifyDropDependencies() {
