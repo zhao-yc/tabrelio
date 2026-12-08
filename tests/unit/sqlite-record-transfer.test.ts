@@ -4,8 +4,11 @@ import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
 import { buildSqliteStagedTableCreate, sqliteTableCreatePreviewSchema } from '../../src/shared/sqliteTableCreate';
 import { buildPostgresStagedTable, postgresStagedTablePreviewSchema } from '../../src/shared/postgresStagedTable';
+import { randomUUID } from 'node:crypto';
+import { mysqlStagedDecimal, mysqlStagedTablePreviewSchema } from '../../src/shared/mysqlStagedTable';
 import { captureMysqlQueryTransfer, captureMysqlTableTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { preparePostgresStagedTable } from '../../src/renderer/postgresStagedTable';
+import { prepareMysqlStagedTable } from '../../src/renderer/mysqlStagedTable';
 import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, prepareSqliteStagedTable, sqliteTransferEngine, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
 import { sqlitePastePlanValues } from '../../src/renderer/sqliteTableClipboard';
 
@@ -64,6 +67,29 @@ it('PostgreSQL 暂存建表使用 numeric 保存超出有符号范围的 MySQL �
   const staged = preparePostgresStagedTable(snapshot);
   expect(staged.columns.map(column => column.type)).toEqual(['numeric', 'numeric']);
   expect(staged.rows).toEqual([['18446744073709551615', '1.2300'], ['2', null]]);
+});
+
+it('MySQL 暂存建表保留定点数和二进制参数，消除目标字段大小写重名', () => {
+  const staged = prepareMysqlStagedTable(source(['Id', 'id', 'DB_ROW_ID', '缺失']));
+  expect(staged.columns).toEqual([{ name: 'Id', type: 'bigint' }, { name: 'id_2', type: 'decimal' },
+    { name: '字段_3', type: 'binary' }, { name: '缺失', type: 'text' }]);
+  expect(staged.rows[0]).toEqual(['9223372036854775807', '9007199254740993.000000000000000001', 'AP8=', null]);
+  expect(mysqlStagedDecimal(['9007199254740993.000000000000000001', '0.000000000000000001'])).toEqual({ precision: 34, scale: 18 });
+  expect(mysqlStagedDecimal(['0.' + '1'.repeat(31)])).toBeUndefined();
+  const input = { connectionId: 'mysql', database: '库', table: '新表', taskId: randomUUID(), ...staged };
+  expect(mysqlStagedTablePreviewSchema.safeParse(input).success).toBe(true);
+  expect(mysqlStagedTablePreviewSchema.safeParse({ ...input, rows: [['9999999999999999999', '1', '', null]] }).success).toBe(false);
+});
+
+it('MariaDB 暂存建表把 SQLite 混合类型和负零写成带类型文本', () => {
+  const columns = ['mixed', 'real'].map((name, index) => ({ key: 'c' + index, name, type: 'SQLITE' }));
+  const snapshot = captureSqliteQueryTransfer({ connectionId: 'src', label: 'SQLite', title: '源', result: 1 }, {
+    columns, rows: [{ c0: '-0', c1: '0.25' }, { c0: '001', c1: null }],
+    sqliteStorage: { version: 1, rows: ['rr', 'tn'] }, truncated: false, elapsedMs: 0, statement: '',
+  });
+  const staged = prepareMysqlStagedTable(snapshot);
+  expect(staged.columns.map(column => column.type)).toEqual(['typed-json', 'double']);
+  expect(staged.rows).toEqual([['{"type":"real","value":"-0"}', '0.25'], ['{"type":"text","value":"001"}', null]]);
 });
 function destination(columns: SqliteEditColumn[], strict?: true): SqliteTablePage {
   return { target: { connectionId: 'sqlite', database: 'main', table: '目标', kind: 'table' }, schemaKey: 'schema',

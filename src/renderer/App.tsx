@@ -126,6 +126,8 @@ import type { TableCreateApplyOutput } from '../shared/tableCreate';
 import { SqliteTableCopyDialog, SqliteTableCreateDialog } from './components/SqliteTableCreateDialog';
 import { prepareSqliteStagedTable } from './sqliteRecordTransfer';
 import { preparePostgresStagedTable } from './postgresStagedTable';
+import { prepareMysqlStagedTable } from './mysqlStagedTable';
+import { MysqlStagedTableDialog } from './components/MysqlStagedTableDialog';
 import { postgresRecordTransferZh } from './locales/postgresRecordTransfer.zh-CN';
 import type { SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
 import { sqliteTableCreateZh } from './locales/sqliteTableCreate.zh-CN';
@@ -396,6 +398,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [schema, setSchema] = useState<{ connectionId: string; database: string; table?: string; copyPostgresTable?: string; copySqliteTable?: string;
     stagedSqlite?: ReturnType<typeof prepareSqliteStagedTable> & { snapshot: PostgresRecordTransfer; label: string; current(): boolean };
     stagedPostgres?: ReturnType<typeof preparePostgresStagedTable> & { snapshot: PostgresRecordTransfer; label: string; current(): boolean };
+    stagedMysql?: ReturnType<typeof prepareMysqlStagedTable> & { connectionId: string; database: string; dialect: 'mysql' | 'mariadb';
+      version: number; snapshot: PostgresRecordTransfer; label: string; current(): boolean };
     createView?: PostgresCreateViewKind | 'sequence' | 'routine'; viewSeed?: ViewQuerySeed } | null>(null);
   const [ddl, setDdl] = useState<{ connectionId: string; database?: string; object?: DatabaseObject; readOnly?:boolean; definitionSearch?:DefinitionSearchOpen; sqliteIndex?:string; structureSearchFocus?:PostgresStructureSearchFocus; management?: 'extensions' | 'storage'; viewSeed?: ViewQuerySeed } | null>(null);
   const [databaseCreateEdits, setDatabaseCreateEdits] = useState(false);
@@ -1290,14 +1294,22 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     return true;
   }
   /** 新建表单持有准确暂存批次，替换批次后旧预览不能再写入。 */
-  function openStagedTable(snapshot: PostgresRecordTransfer, target: { connectionId: string; database: string }, dialect: 'postgresql' | 'sqlite'): void {
+  function openStagedTable(snapshot: PostgresRecordTransfer, target: { connectionId: string; database: string }, dialect: ConnectionProfile['dialect']): void {
     const workspace = useWorkspace.getState(), from = networkTransferSource(snapshot);
     const profile = stagedDraftProfiles(workspace.connections, snapshot).find(item => item.id === target.connectionId && item.dialect === dialect);
     if (!from || !profile || !target.database || readIncomingQuery() !== snapshot) throw Error(postgresRecordTransferZh.targetPicker.stale);
     const staged = { snapshot, label: networkTransferSourceLabel(from), current: () => readIncomingQuery() === snapshot };
-    setSchema(dialect === 'sqlite'
-      ? { ...target, database: 'main', stagedSqlite: { ...prepareSqliteStagedTable(snapshot), ...staged } }
-      : { ...target, stagedPostgres: { ...preparePostgresStagedTable(snapshot), ...staged } });
+    if (dialect === 'sqlite') setSchema({ ...target, database: 'main', stagedSqlite: { ...prepareSqliteStagedTable(snapshot), ...staged } });
+    else if (dialect === 'postgresql') setSchema({ ...target, stagedPostgres: { ...preparePostgresStagedTable(snapshot), ...staged } });
+    else {
+      const version = workspace.connectionVersions[target.connectionId] ?? 0;
+      const current = () => {
+        const now = useWorkspace.getState();
+        return staged.current() && now.connections.find(item => item.id === target.connectionId) === profile &&
+          (now.connectionVersions[target.connectionId] ?? 0) === version;
+      };
+      setSchema({ ...target, stagedMysql: { ...target, ...prepareMysqlStagedTable(snapshot), ...staged, version, dialect, current } });
+    }
     setStagedDraftChoice(undefined);
   }
   /** 指针拖动即时调整宽度，持久化由工作空间存储层合并处理。 */
@@ -1609,6 +1621,12 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
         if ((current.connectionVersions[schema.connectionId] ?? 0) !== version) return;
         refreshRenameDatabase({ connectionId: schema.connectionId, database: schema.database, table: name });
         setDdl({ connectionId: schema.connectionId, database: schema.database, object: { kind: 'sequence', name } });
+      }}/> : schema.stagedMysql ? <MysqlStagedTableDialog draft={schema.stagedMysql} onBusy={setTableCreateEdits}
+      onClose={() => { setSchema(null); setTableCreateEdits(false); }} onPublished={result => {
+        const workspace = useWorkspace.getState(), staged = schema.stagedMysql;
+        if (!staged) return;
+        consumeIncomingQuery(staged.snapshot);
+        if ((workspace.connectionVersions[result.target.connectionId] ?? 0) === staged.version) refreshRenameDatabase(result.target);
       }}/> : schema.stagedSqlite ? <SqliteTableCreateDialog key={JSON.stringify([schema.connectionId, 'staged-table'])}
       connectionId={schema.connectionId} database={schema.database} initialDesign={schema.stagedSqlite.design}
       staged={schema.stagedSqlite} isParentCurrent={schema.stagedSqlite.current} onDirtyChange={setTableCreateEdits}

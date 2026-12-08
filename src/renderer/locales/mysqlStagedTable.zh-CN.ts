@@ -1,0 +1,16 @@
+export const mysqlStagedTableZh = {
+  title: (dialect: 'mysql' | 'mariadb') => '用暂存记录新建 ' + (dialect === 'mysql' ? 'MySQL' : 'MariaDB') + ' 表',
+  scope: '先在独占会话中校验暂存记录，再发布一个新 InnoDB 表。字段类型按本批记录推断。',
+  table: '新表名',
+  preview: '预览建表和写入',
+  sql: '建表和写入 SQL',
+  confirmation: '输入完整库名和表名',
+  apply: '确认创建并写入',
+  close: '关闭',
+  cancel: '取消任务',
+  waiting: '正在处理暂存记录…',
+  stopping: '已请求取消，正在等待原任务结果…',
+  stale: '暂存记录或目标连接已变化，请重新选择。',
+  unknown: '新表发布结果未知，请核对目标表。',
+  verified: (count: number) => `已写入并核对 ${count} 行`,
+};

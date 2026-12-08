@@ -22,7 +22,8 @@ export interface StructureDefinitionRead { source: string; context: TableDefinit
 const hash = (source: string): string => createHash('sha256').update(source).digest('hex');
 
 /** 结构短会话等待真实回调/连接终态；取消负责 KILL 后关闭，不因 AbortSignal 提前假报命令已结束。 */
-export function structureTaskQuery<T>(context: StructureTaskContext, sql: string, submitted?: () => void): Promise<{ rows: T; fields: FieldPacket[] }> {
+export function structureTaskQuery<T>(context: StructureTaskContext, sql: string, submitted?: () => void,
+  parameters?: (string | number | null | Buffer)[]): Promise<{ rows: T; fields: FieldPacket[] }> {
   context.checkCancelled();
   const managed = context.managed;
   if (managed.broken) return Promise.reject(new Error('结构连接已断开；操作未自动重放'));
@@ -40,10 +41,12 @@ export function structureTaskQuery<T>(context: StructureTaskContext, sql: string
     try {
       // submitted 与同步发送之间不插入 await；发送异常仍保守视为结果未知。
       submitted?.();
-      managed.connection.query(sql, (error, rows, fields) => {
+      const receive = (error: Error | null, rows: unknown, fields: FieldPacket[]) => {
         if (error) { fail(error); return; }
         if (!settled) { settled = true; cleanup(); resolve({ rows: rows as T, fields: fields as FieldPacket[] }); }
-      });
+      };
+      if (parameters?.length) managed.connection.execute(sql, parameters, receive);
+      else managed.connection.query(sql, receive);
     } catch (error) { fail(error as Error); }
   });
 }

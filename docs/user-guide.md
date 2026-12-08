@@ -734,6 +734,8 @@ MySQL 和 MariaDB 的收集区还提供「复制已收集记录到已有表」�
 
 目标是 PostgreSQL 时，选连接和数据库后点「新建 PostgreSQL 表」。选择 schema、填写表名，然后预览自动生成的字段与参数化写入语句。确认后，应用在同一事务中建表、写入并核对。SQLite 混合存储类用带类型的 JSON 保存。取消或遇到同名冲突后，仍可使用本批暂存。[从暂存记录新建 PostgreSQL 表](development/postgres-record-transfer-20261106.md#从暂存记录新建-postgresql-表)
 
+目标是 MySQL 或 MariaDB 时，选连接和数据库后点「新建 MySQL 表」或「新建 MariaDB 表」。填表名并预览，输入完整的库名和表名后确认。应用先在独占临时表中核对记录，再发布新的 InnoDB 表。同名冲突后仍可用本批暂存重试。[从暂存记录新建 MySQL 或 MariaDB 表](development/query-network-record-transfer-20261106.md#从暂存记录新建-mysql-或-mariadb-表)
+
 在 MySQL 或 MariaDB 的可编辑表里，可以在不同页勾选记录，再到「多页草稿」点击「删除保留页勾选记录」。核对确认框里的页号和数量后，所选记录会标为待删除。可回到各页撤销，或通过原预览入口核对 SQL 后一次提交。[跨页勾选删除](development/workspace-checked-delete-20261108.md)
 
 SQLite 的可编辑表也可以在「SQLite 多页草稿」删除各保留页的勾选记录。返回有效缓存页时可看到原勾选。确认各页数量后先生成待删除草稿，再用「预览 SQLite 修改」核对并提交。[SQLite 跨页勾选删除](development/sqlite-workspace-checked-delete-20261108.md)

@@ -1,4 +1,5 @@
 import { mysqlDataTransferApplySchema, mysqlDataTransferFieldsSchema, mysqlDataTransferPreviewSchema, mysqlDataTransferReleaseSchema } from './mysqlDataTransfer';
+import { mysqlStagedTableApplySchema, mysqlStagedTablePreviewSchema, mysqlStagedTableReleaseSchema } from './mysqlStagedTable';
 import { sidebarViewSchema } from './sidebarView';
 import { objectInformationWidthSchema } from './objectInformationLayout';
 import { mysqlJoinPreviewSchema } from './mysqlJoinPreview';
@@ -442,6 +443,9 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.dataTransfer.fields': mysqlDataTransferFieldsSchema,
   'mysql.dataTransfer.apply': mysqlDataTransferApplySchema,
   'mysql.dataTransfer.release': mysqlDataTransferReleaseSchema,
+  'mysql.stagedTable.preview': mysqlStagedTablePreviewSchema,
+  'mysql.stagedTable.apply': mysqlStagedTableApplySchema,
+  'mysql.stagedTable.release': mysqlStagedTableReleaseSchema,
   'mysql.backup.tables': mysqlBackupTablesSchema,
   'mysql.sqlFile.choose': mysqlSqlFilePickSchema, 'mysql.sqlFile.execute': mysqlSqlFileExecuteSchema,
   'mysql.sqlFile.inspect': mysqlSqlFileInspectionSchema, 'mysql.sqlFile.cancelInspection': mysqlSqlFileCancelInspectionSchema,

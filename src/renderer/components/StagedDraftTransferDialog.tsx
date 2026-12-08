@@ -32,7 +32,7 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
   snapshot: PostgresRecordTransfer;
   connections: readonly ConnectionProfile[];
   onOpen(target: Target, current: () => boolean): Promise<boolean>;
-  onCreate(target: Pick<Target, 'connectionId' | 'database'>, dialect: 'postgresql' | 'sqlite'): void;
+  onCreate(target: Pick<Target, 'connectionId' | 'database'>, dialect: Dialect): void;
   onClose(): void;
 }) {
   const profiles = stagedDraftProfiles(connections, snapshot);
@@ -50,7 +50,8 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
   const selected = choices.find(profile => profile.id === target.connectionId);
   const replaced = !!target.connectionId && selected !== boundProfile;
   const same = samePostgresTransferTable(snapshot.source, { ...target, label: '' });
-  const canCreate = dialect === 'postgresql' || dialect === 'sqlite';
+  const draftAppend = dialect === 'postgresql' || dialect === 'sqlite';
+  const createLabel = { postgresql: text.newPostgres, sqlite: text.newSqlite, mysql: text.newMysql, mariadb: text.newMariadb };
 
   useLayoutEffect(() => {
     if (!replaced) return;
@@ -86,8 +87,7 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
   }
   const close = () => { request.current = undefined; onClose(); };
   function createTarget() {
-    if ((dialect !== 'postgresql' && dialect !== 'sqlite') || !selected || !target.database || replaced || request.current ||
-        usePostgresRecordTransfer.getState().snapshot !== snapshot ||
+    if (!selected || !target.database || replaced || request.current || usePostgresRecordTransfer.getState().snapshot !== snapshot ||
         !content.current || !gridDialogCurrent(content.current, () => content.current?.closest('[role="dialog"]') ?? undefined)) return;
     try { onCreate({ connectionId: selected.id, database: target.database }, dialect); }
     catch (reason) { setError(errorMessage(reason)); }
@@ -108,11 +108,9 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
     </div>
     <footer className="modal-footer">
       <button onClick={close}>{text.close}</button>
-      {canCreate && <button disabled={busy || stale || replaced || !selected || !target.database} onClick={createTarget}>
-        {dialect === 'sqlite' ? text.newSqlite : text.newPostgres}
-      </button>}
+      <button disabled={busy || stale || replaced || !selected || !target.database} onClick={createTarget}>{createLabel[dialect]}</button>
       <button className="primary" disabled={busy || stale || same || replaced || !selected || !target.database || !target.table} onClick={() => void open()}>
-        {canCreate ? text.open : text.append}
+        {draftAppend ? text.open : text.append}
       </button>
     </footer>
   </Modal>;

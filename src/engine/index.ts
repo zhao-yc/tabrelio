@@ -46,6 +46,7 @@ import { mysqlDataCompareSchema } from '../shared/mysqlDataCompare';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { batchSyncApplySchema } from '../shared/dataCompareBatchSync';
 import { MysqlDataTransferTasks } from './mysqlDataTransferTasks';
+import { MysqlStagedTableTasks } from './mysqlStagedTable';
 import { readSchemaCompareCatalogue, readSchemaComparisonTarget } from './schemaCompare';
 import { open, rename, rm } from 'node:fs/promises';
 import { finished } from 'node:stream/promises';
@@ -253,6 +254,7 @@ export class Engine {
   private readonly dataSearchRecords=new DataSearchRecords();
   private readonly tableCopySources = new TableCopySources();
   private readonly mysqlDataTransfers: MysqlDataTransferTasks;
+  private readonly mysqlStagedTables: MysqlStagedTableTasks;
   /** 注入任务事件出口，使引擎既能在 utility process 中运行，也能独立测试。 */
   constructor(private readonly emit: (event: TaskEvent) => void = () => undefined,options?:{dataSearchAcknowledgementMs?:number}) {
     this.dataSearches=new DataSearchTasks(emit,options?.dataSearchAcknowledgementMs,this.dataSearchRecords);
@@ -272,6 +274,11 @@ export class Engine {
       }), undefined, write ? '按所选差异同步' : '只读表数据比较', true, undefined, true, undefined, write),
       cancel: taskId => this.cancelTask(taskId),
     }, emit);
+    this.mysqlStagedTables = new MysqlStagedTableTasks({
+      run: (target, taskId, action, protect) => this.withIndependentTask(target.connectionId, taskId,
+        (managed, control) => action({ managed, ...control }), undefined, protect ? '暂存记录新建表' : '预览暂存记录新表',
+        'no-default-database', () => ({}), false, undefined, protect ? { target, commitProtected: protect } : undefined),
+    });
     this.mysqlDataTransfers = new MysqlDataTransferTasks({
       source: async (endpoint, signal, action) => {
         if (signal?.aborted) throw Error('数据传输已取消');
@@ -597,6 +604,14 @@ export class Engine {
             : this.mysqlDataTransfers.apply(request, connectionRevision, owner)));
       }
       case 'mysql.dataTransfer.release': return this.mysqlDataTransfers.release(input.previewId, input.owner);
+      case 'mysql.stagedTable.preview':
+      case 'mysql.stagedTable.apply': {
+        const { connectionRevision, owner, profile, ...request } = input;
+        this.copySourceProfile({ connectionId: request.connectionId, profile });
+        return command === 'mysql.stagedTable.preview' ? this.mysqlStagedTables.preview(request, owner, connectionRevision)
+          : this.mysqlStagedTables.apply(request, owner, connectionRevision);
+      }
+      case 'mysql.stagedTable.release': return this.mysqlStagedTables.release(input.connectionId, input.token, input.owner, input.connectionRevision);
       case 'schema.compare': {
         for (const [profile, target] of [[input.sourceProfile, input.source], [input.targetProfile, input.target]]) {
           if (!profile || profile.id !== target.connectionId) throw new Error('主进程未提供有效结构比较连接配置');

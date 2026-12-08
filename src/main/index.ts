@@ -1087,6 +1087,7 @@ const postgresImportTaskOwners = new Map<string, ColumnsInvocation>();
 const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
 const postgresScopedTaskOwners = new Map<string, MainInvocation>();
+const mysqlStagedTaskOwners = new Map<string, MainInvocation>();
 const postgresStructureScripts = new PostgresStructureScripts();
 const sqliteStructureScripts = new SqliteStructureScripts();
 const structureScriptChoosing = new WeakSet<object>();
@@ -1512,6 +1513,34 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       input.sqliteNavicatParameters !== undefined && !broker.isSqliteSession(input.sessionId))
     throw Error('此 Navicat 参数模式只用于原 SQLite 查询会话');
   if (command === 'sqlite.queryExportParameterNames') return sqliteQueryExportParameterNames(input);
+  if (command === 'mysql.stagedTable.preview' || command === 'mysql.stagedTable.apply' || command === 'mysql.stagedTable.release') {
+    columnsMain.assertCapturedOwner(columns);
+    const connectionRevision = store.connectionRevision(), owner = networkCompareOwner(columns!);
+    if (command === 'mysql.stagedTable.release') return broker.request(command, { ...input, owner, connectionRevision });
+    if (shuttingDown) throw Error('客户端正在退出，不能开始暂存新表');
+    connectionConfig.assertAvailable(input.connectionId);
+    const profile = store.resolveConnection(input.connectionId), { taskId } = input;
+    if ((profile.dialect !== 'mysql' && profile.dialect !== 'mariadb') || profile.pendingFiles?.length)
+      throw Error('暂存建表需要已保存的 MySQL 或 MariaDB 连接');
+    if (tasks.has(taskId) || completionTasks.has(taskId) || broker.isSqliteTask(taskId) ||
+        mysqlStagedTaskOwners.has(taskId) || postgresScopedTaskOwners.has(taskId) || mysqlStagedTaskOwners.size >= 8)
+      throw Error('暂存新表任务繁忙或编号重复');
+    mysqlStagedTaskOwners.set(taskId, columns!);
+    try {
+      const result = await broker.request(command, { ...input, owner, connectionRevision, profile });
+      if (command === 'mysql.stagedTable.preview') {
+        try {
+          columnsMain.assertCapturedOwner(columns);
+          if (connectionRevision !== store.connectionRevision() || shuttingDown) throw Error('目标连接已变化，请重新预览');
+        } catch (reason) {
+          const { token } = result as import('../shared/mysqlStagedTable').MysqlStagedTablePreview;
+          await broker.request('mysql.stagedTable.release', { connectionId: input.connectionId, owner, connectionRevision, token }).catch(() => undefined);
+          throw reason;
+        }
+      }
+      return result;
+    } finally { mysqlStagedTaskOwners.delete(taskId); }
+  }
   if (command === 'postgres.explain' || command.startsWith('postgres.analyze') || command.startsWith('postgres.transactionSettings.') || command.startsWith('postgres.searchPath.') || command.startsWith('postgres.queryTimeouts.')) {
     const session = sessions.get(input.sessionId);
     // 会话能力保留原事务和临时对象来源，仅允许创建该会话的真实文档发起。
@@ -2866,6 +2895,12 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     }
     case 'query.cancel': {
       if (postgresScopedTaskOwners.has(input.taskId)) return cancelPostgresScopedTask(input.taskId, columns);
+      const stagedCreate = mysqlStagedTaskOwners.get(input.taskId);
+      if (stagedCreate) {
+        columnsMain.assertCapturedOwner(columns);
+        if (!columnsMain.sharesDocumentOwner(stagedCreate, columns!)) throw Error('取消请求与原暂存建表窗口不符');
+        return broker.request('query.cancel', { taskId: input.taskId });
+      }
       const importCheck = postgresImportChecks.get(input.taskId);
       if (importCheck) {
         columnsMain.assertCapturedOwner(columns);
@@ -4155,7 +4190,7 @@ else {
         }
         if (payload.command === 'query.objectDefinition'||payload.command === 'sqlite.incomingPage'||payload.command === 'sqlite.referencePage'||payload.command === 'sqlite.relationships'||payload.command === 'sqlite.valueOptions'||payload.command === 'sqlite.calendar'|| payload.command === 'sqlite.statistics'||payload.command === 'sqlite.countRows'||payload.command === 'sqlite.schemaScript'||payload.command === 'sqlite.view.inspectQuery'||payload.command === 'sqlite.view.dependencies' || payload.command.startsWith('sqlite.queryBuilder.')||payload.command.startsWith('explainFiles.')||payload.command.startsWith('schema.columns.')||payload.command.startsWith('table.presets.')||payload.command.startsWith('sqlite.tablePresets.')||payload.command.startsWith('sqlite.tableLayout.')||payload.command.startsWith('record.templates.')||payload.command.startsWith('result.presets.')||payload.command.startsWith('queryFileSources.')||fileCancel||resultSql||insertRequest||payload.command.startsWith('snippets.transfer')||payload.command.startsWith('files.importPresets.')) columns = columnsMain.capture(event);
         if (payload.command.startsWith('mysql.join.preview') || payload.command.startsWith('schema.compare') || payload.command === 'mysql.schemaCompare.catalogue' ||
-            payload.command.startsWith('mysql.dataTransfer.')) columns = columnsMain.capture(event);
+            payload.command.startsWith('mysql.dataTransfer.') || payload.command.startsWith('mysql.stagedTable.')) columns = columnsMain.capture(event);
         if (payload.command.startsWith('joinDesigns.') || payload.command.startsWith('singleQueryDesigns.')) columns = columnsMain.capture(event);
         if (payload.command === 'metadata.schemaScript') columns = columnsMain.capture(event);
         if (payload.command.startsWith('postgres.queryBuilder.')) columns = columnsMain.capture(event);
@@ -4169,7 +4204,8 @@ else {
         if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
         if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') || payload.command === 'sqlite.structureCompare.exportSql' ||
-            payload.command === 'query.cancel' && postgresScopedTaskOwners.has((input as { taskId: string }).taskId)) columns = columnsMain.capture(event);
+            payload.command === 'query.cancel' && (postgresScopedTaskOwners.has((input as { taskId: string }).taskId) ||
+              mysqlStagedTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);
         if (payload.command === 'app.menuState' || payload.command.startsWith('postgres.backup.') || payload.command.startsWith('mysql.backup.') ||
             payload.command === 'query.cancel' && (postgresImportChecks.has((input as { taskId: string }).taskId) || ['postgres.table.import', 'postgres.compareData', 'mysql.compareData', 'postgres.compareData.batchPreview', 'mysql.compareData.batchPreview'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') ||
               ['postgres.table.export', 'postgres.sqlFile.execute', 'postgres.backup.database', 'mysql.sqlFile.execute', 'mysql.backup.database'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') && sqlFileTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);

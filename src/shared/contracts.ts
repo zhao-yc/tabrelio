@@ -515,6 +515,9 @@ export interface CommandMap {
   'mysql.dataTransfer.fields': { input: import('./mysqlDataTransfer').MysqlDataTransferEndpoint & { table: string; taskId: string }; output: TableInfo };
   'mysql.dataTransfer.apply': { input: import('./mysqlDataTransfer').MysqlDataTransferApplyInput; output: import('./mysqlDataTransfer').MysqlDataTransferResult };
   'mysql.dataTransfer.release': { input: { previewId: string }; output: void };
+  'mysql.stagedTable.preview': { input: import('./mysqlStagedTable').MysqlStagedTableInput; output: import('./mysqlStagedTable').MysqlStagedTablePreview };
+  'mysql.stagedTable.apply': { input: import('./mysqlStagedTable').MysqlStagedTableApply; output: import('./mysqlStagedTable').MysqlStagedTableResult };
+  'mysql.stagedTable.release': { input: { connectionId: string; token: string }; output: void };
   'mysql.backup.tables': { input: import('./mysqlDatabaseBackup').MysqlBackupTablesInput; output: string[] };
   'mysql.backup.chooseFile': { input: import('./mysqlDatabaseBackup').MysqlDatabaseBackupChooseInput; output: FileChoice | null };
   'mysql.backup.database': { input: import('./mysqlDatabaseBackup').MysqlDatabaseBackupInput; output: import('./mysqlDatabaseBackup').MysqlDatabaseBackupResult };

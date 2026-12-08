@@ -17,6 +17,8 @@ export const postgresRecordTransferZh = {
     title: '选择暂存记录传输目标', dialect: '目标数据库类型', target: '目标',
     newSqlite: '新建 SQLite 表',
     newPostgres: '新建 PostgreSQL 表',
+    newMysql: '新建 MySQL 表',
+    newMariadb: '新建 MariaDB 表',
     open: '打开目标并映射字段', append: '继续追加到所选表', close: '取消',
     same: '请选择另一张目标表。',
     unavailable: '当前目标表无法接收追加草稿。暂存记录已保留。',

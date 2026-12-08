@@ -13,6 +13,7 @@ import { postgresTableZh as postgres } from '../../src/renderer/locales/postgres
 import { sqliteTableBrowseZh as sqlite } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { resultInsertZh as insert } from '../../src/renderer/locales/resultInsert.zh-CN';
 import { postgresRecordTransferZh } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
+import { mysqlStagedTableZh as create } from '../../src/renderer/locales/mysqlStagedTable.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
@@ -65,8 +66,9 @@ test('从数据库工具选择已有表，预览后追加并消费原暂存', as
     } else {
       const path = join(runtime.dataDir, '异构暂存来源.sqlite');
       const file = new DatabaseSync(path);
-      try { file.exec(`CREATE TABLE source_rows(id INTEGER PRIMARY KEY, note TEXT, amount TEXT, payload BLOB) STRICT;
-        INSERT INTO source_rows VALUES (1,NULL,'1234567890123456.123456789012',X'00ff'),(2,'跳过',NULL,NULL),(3,'','0.000000000001',X'')`); }
+      try { file.exec(`CREATE TABLE source_rows(id INTEGER PRIMARY KEY, note TEXT, amount TEXT, payload BLOB, mixed ANY, ratio REAL) STRICT;
+        INSERT INTO source_rows VALUES (1,NULL,'1234567890123456.123456789012',X'00ff','001',0.5),
+          (2,'跳过',NULL,NULL,NULL,NULL),(3,'','0.000000000001',X'',-0.0,0.25)`); }
       finally { file.close(); }
       // 只替换本轮的原生选文件结果，连接及表页仍使用正式流程。
       await application.evaluate(({ dialog }, filePath) => {
@@ -166,6 +168,53 @@ test('从数据库工具选择已有表，预览后追加并消费原暂存', as
     await expect(await open()).toBeDisabled();
     await page.keyboard.press('Escape');
     expect(await page.evaluate(async () => (await window.dbark.invoke('settings.get', {})).tabs.map(tab => tab.id))).toEqual(['staged-source']);
+
+    // 用已收集的两页记录新建表，核对预览无副作用以及同名冲突后继续使用原暂存。
+    await group.getByRole('button', { name: checked.stageTransfer, exact: true }).click();
+    await (await open()).click();
+    await picker.getByLabel(pickerText.dialect, { exact: true }).selectOption(targetDialect);
+    await picker.getByLabel(pickerText.target + endpointText.connection, { exact: true }).selectOption(targetId);
+    await picker.getByLabel(pickerText.target + endpointText.database, { exact: true }).selectOption(target.database);
+    await picker.getByRole('button', { name: targetDialect === 'mysql' ? pickerText.newMysql : pickerText.newMariadb, exact: true }).click();
+    const creation = page.getByRole('dialog', { name: create.title(targetDialect), exact: true });
+    const createAction = (name: string) => creation.getByRole('button', { name, exact: true });
+    const newName = '暂存 新表', safeName = '\x60' + newName + '\x60';
+    await creation.getByLabel(create.table, { exact: true }).fill(newName);
+    const previewNew = async () => {
+      await createAction(create.preview).click();
+      const sql = creation.getByLabel(create.sql, { exact: true });
+      await expect(sql).toContainText('CREATE TEMPORARY TABLE');
+      await expect(sql).toContainText('VALUES');
+      await expect(sql).not.toContainText('1234567890123456');
+      await expect(createAction(create.apply)).toBeDisabled();
+    };
+    const applyNew = async () => {
+      await creation.getByLabel(create.confirmation, { exact: true }).fill(target.database + '.' + newName);
+      await createAction(create.apply).click();
+    };
+    await previewNew();
+    const [beforeCreate] = await operator.query<RowDataPacket[]>('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?', [target.database, newName]);
+    expect(beforeCreate).toEqual([]);
+    await operator.query(`CREATE TABLE ${safeName}(sentinel TEXT) ENGINE=InnoDB`);
+    await operator.query(`INSERT INTO ${safeName} VALUES (?)`, ['外部同名表']);
+    await applyNew();
+    await expect(creation.getByRole('alert')).toContainText('已有同名表或视图');
+    expect((await operator.query<RowDataPacket[]>(`SELECT sentinel FROM ${safeName}`))[0]).toEqual([{ sentinel: '外部同名表' }]);
+    await operator.query(`DROP TABLE ${safeName}`);
+    await previewNew();
+    await applyNew();
+    await expect(creation.getByRole('status')).toContainText(create.verified(2));
+    const [created] = await operator.query<RowDataPacket[]>(`SELECT CAST(id AS CHAR) AS id, note, CAST(amount AS CHAR) AS amount,
+      HEX(payload) AS payload${sourceDialect === 'sqlite' ? ', mixed, ratio' : ''} FROM ${safeName} ORDER BY id`);
+    expect(created).toEqual([
+      { id: '1', note: null, amount: '1234567890123456.123456789012', payload: '00FF',
+        ...(sourceDialect === 'sqlite' && { mixed: '{"type":"text","value":"001"}', ratio: 0.5 }) },
+      { id: '3', note: '', amount: '0.000000000001', payload: '',
+        ...(sourceDialect === 'sqlite' && { mixed: '{"type":"real","value":"-0"}', ratio: 0.25 }) },
+    ]);
+    await writeFile(info.outputPath('新表独立读回.json'), JSON.stringify(created, null, 2));
+    await createAction(create.close).click();
+    await expect(creation).toBeHidden();
     expect(runtime.pageErrors).toEqual([]);
     await runtime.confirmOwnedDesktopExit(info);
   } catch (reason) {
