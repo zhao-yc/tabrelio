@@ -6,12 +6,13 @@ import { gridDialogCurrent } from '../modalSelectors';
 import { networkTransferSource, networkTransferSourceLabel } from '../networkQueryTransfer';
 import { samePostgresTransferTable, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { sqliteTransferEngine } from '../sqliteRecordTransfer';
-import { CompareEndpoint as PostgresEndpoint } from './ServerDataCompareDialog';
+import { CompareEndpoint as ServerEndpoint } from './ServerDataCompareDialog';
 import { SqliteCompareEndpoint } from './SqliteDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 
 const text = postgresRecordTransferZh.targetPicker;
-type Dialect = 'postgresql' | 'sqlite';
+const labels = { postgresql: 'PostgreSQL', sqlite: 'SQLite', mysql: 'MySQL', mariadb: 'MariaDB' } as const;
+type Dialect = keyof typeof labels;
 const empty = { connectionId: '', database: '', table: '' };
 type Target = typeof empty;
 
@@ -23,19 +24,19 @@ export interface StagedDraftTransferRequest {
 /** 目录和命令共用目标连接条件；SQLite 只列已绑定的读写文件。 */
 export function stagedDraftProfiles(connections: readonly ConnectionProfile[], snapshot: PostgresRecordTransfer | undefined) {
   if (!networkTransferSource(snapshot)) return [];
-  return connections.filter(profile => !profile.pendingFiles?.length && (profile.dialect === 'postgresql' ||
-    profile.dialect === 'sqlite' && !profile.sqlite.readOnly && !!profile.sqlite.filePath && sqliteTransferEngine(snapshot)));
+  return connections.filter(profile => !profile.pendingFiles?.length && (profile.dialect !== 'sqlite' ||
+    !profile.sqlite.readOnly && !!profile.sqlite.filePath && sqliteTransferEngine(snapshot)));
 }
 
 export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCreate, onClose }: {
   snapshot: PostgresRecordTransfer;
   connections: readonly ConnectionProfile[];
   onOpen(target: Target, current: () => boolean): Promise<boolean>;
-  onCreate(target: Pick<Target, 'connectionId' | 'database'>, dialect: Dialect): void;
+  onCreate(target: Pick<Target, 'connectionId' | 'database'>, dialect: 'postgresql' | 'sqlite'): void;
   onClose(): void;
 }) {
   const profiles = stagedDraftProfiles(connections, snapshot);
-  const dialects = (['postgresql', 'sqlite'] as const).filter(value => profiles.some(profile => profile.dialect === value));
+  const dialects = (Object.keys(labels) as Dialect[]).filter(value => profiles.some(profile => profile.dialect === value));
   const [dialect, setDialect] = useState<Dialect>(dialects[0] ?? 'postgresql');
   const [target, setTarget] = useState<Target>(empty);
   const [boundProfile, setBoundProfile] = useState<ConnectionProfile>();
@@ -49,7 +50,7 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
   const selected = choices.find(profile => profile.id === target.connectionId);
   const replaced = !!target.connectionId && selected !== boundProfile;
   const same = samePostgresTransferTable(snapshot.source, { ...target, label: '' });
-  const labels = { postgresql: 'PostgreSQL', sqlite: 'SQLite' };
+  const canCreate = dialect === 'postgresql' || dialect === 'sqlite';
 
   useLayoutEffect(() => {
     if (!replaced) return;
@@ -85,7 +86,8 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
   }
   const close = () => { request.current = undefined; onClose(); };
   function createTarget() {
-    if (!selected || !target.database || replaced || request.current || usePostgresRecordTransfer.getState().snapshot !== snapshot ||
+    if ((dialect !== 'postgresql' && dialect !== 'sqlite') || !selected || !target.database || replaced || request.current ||
+        usePostgresRecordTransfer.getState().snapshot !== snapshot ||
         !content.current || !gridDialogCurrent(content.current, () => content.current?.closest('[role="dialog"]') ?? undefined)) return;
     try { onCreate({ connectionId: selected.id, database: target.database }, dialect); }
     catch (reason) { setError(errorMessage(reason)); }
@@ -97,18 +99,21 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
         onChange={event => { setDialect(event.target.value as Dialect); changeTarget(empty); }}>
         {dialects.map(value => <option key={value} value={value}>{labels[value]}</option>)}
       </select></Field>
-      {dialect === 'postgresql'
-        ? <PostgresEndpoint label={text.target} connections={choices} disabled={busy || stale} dialect="postgres" value={target} change={changeTarget}/>
-        : <SqliteCompareEndpoint label={text.target} connections={choices} disabled={busy || stale} selection={target}
-          change={next => changeTarget({ ...next, database: 'main' })}/>}
+      {dialect === 'sqlite'
+        ? <SqliteCompareEndpoint label={text.target} connections={choices} disabled={busy || stale} selection={target}
+          change={next => changeTarget({ ...next, database: 'main' })}/>
+        : <ServerEndpoint key={dialect} label={text.target} connections={choices} disabled={busy || stale}
+          dialect={dialect === 'postgresql' ? 'postgres' : 'mysql'} value={target} change={changeTarget}/>}
       <ErrorBox message={stale ? text.stale : error || (same ? text.same : '')}/>
     </div>
     <footer className="modal-footer">
       <button onClick={close}>{text.close}</button>
-      <button disabled={busy || stale || replaced || !selected || !target.database} onClick={createTarget}>
+      {canCreate && <button disabled={busy || stale || replaced || !selected || !target.database} onClick={createTarget}>
         {dialect === 'sqlite' ? text.newSqlite : text.newPostgres}
+      </button>}
+      <button className="primary" disabled={busy || stale || same || replaced || !selected || !target.database || !target.table} onClick={() => void open()}>
+        {canCreate ? text.open : text.append}
       </button>
-      <button className="primary" disabled={busy || stale || same || replaced || !selected || !target.database || !target.table} onClick={() => void open()}>{text.open}</button>
     </footer>
   </Modal>;
 }

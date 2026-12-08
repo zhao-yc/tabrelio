@@ -39,7 +39,7 @@ import { PostgresCreateTableDialog } from './components/PostgresCreateTableDialo
 import { PostgresTableCopyDialog } from './components/PostgresTableCopyDialog';
 import { PostgresStructureCompareDialog } from './components/PostgresStructureCompareDialog';
 import { PostgresTableTransferDialog } from './components/PostgresTableTransferDialog';
-import { ResultInsertDialog, type StagedResultInsertSource } from './components/ResultInsertDialog';
+import { ResultInsertDialog, type FixedResultInsertTarget } from './components/ResultInsertDialog';
 import { StagedDraftTransferDialog, stagedDraftProfiles, type StagedDraftTransferRequest } from './components/StagedDraftTransferDialog';
 import { ResultInsertSourceIntent } from './resultInsertUi';
 import { networkTransferData, networkTransferSource, networkTransferSourceLabel } from './networkQueryTransfer';
@@ -231,7 +231,7 @@ function consumeIncomingQuery(snapshot: PostgresRecordTransfer) {
 interface StagedNetworkTransfer {
   snapshot: PostgresRecordTransfer;
   intent: ResultInsertSourceIntent;
-  source: StagedResultInsertSource;
+  fixed: FixedResultInsertTarget;
   committed?: ResultInsertTarget;
 }
 interface StagedDraftTransferOwner extends StagedDraftTransferRequest {
@@ -1225,22 +1225,6 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   function markStructureTarget(target: TableColumnPatchTarget, automatic: boolean) {
     const key = columnTargetKey(target); setStructureRefresh(current => ({ ...current, [key]: { version: (current[key]?.version ?? 0) + 1, automatic } }));
   }
-  /** 工作区入口使用原暂存快照，目录选择和预览期间不能接管后续暂存。 */
-  function openStagedNetworkTransfer(snapshot: PostgresRecordTransfer | undefined): void {
-    if (!snapshot || readIncomingQuery() !== snapshot || stagedNetworkRef.current || document.querySelector(appModalSelector)) return;
-    const from = networkTransferSource(snapshot);
-    if (!from) return;
-    try {
-      const { data, textOnly } = networkTransferData(snapshot);
-      const owner: StagedNetworkTransfer = {
-        snapshot,
-        source: { sourceLabel: networkTransferSourceLabel(from), textOnly },
-        intent: new ResultInsertSourceIntent(data, true, uid(), () => stagedNetworkRef.current === owner && readIncomingQuery() === snapshot),
-      };
-      stagedNetworkRef.current = owner;
-      setStagedNetwork(owner);
-    } catch (reason) { useWorkspace.getState().notify(errorMessage(reason), true); }
-  }
   /** 已确认的提交只消费原批次，复用目标表的刷新门槛以保留正在编辑的草稿。 */
   function closeStagedNetworkTransfer(owner: StagedNetworkTransfer): void {
     if (stagedNetworkRef.current !== owner) return;
@@ -1264,6 +1248,21 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       return now.connections.find(item => item.id === target.connectionId) === profile &&
         (now.connectionVersions[target.connectionId] ?? 0) === version && readIncomingQuery() === snapshot;
     };
+    if (profile.dialect === 'mysql' || profile.dialect === 'mariadb') {
+      const from = networkTransferSource(snapshot);
+      if (!from || stagedNetworkRef.current || !dialogCurrent() || !connectionCurrent()) return false;
+      const { data, textOnly } = networkTransferData(snapshot);
+      // 把目录里明确选择的表锁定到追加窗口，来源或连接配置改变时撤销原授权。
+      const owner: StagedNetworkTransfer = {
+        snapshot,
+        fixed: { target, connectionName: profile.name, sourceLabel: networkTransferSourceLabel(from), textOnly, workspaceTransfer: true },
+        intent: new ResultInsertSourceIntent(data, true, uid(), () => stagedNetworkRef.current === owner && connectionCurrent()),
+      };
+      stagedNetworkRef.current = owner;
+      setStagedNetwork(owner);
+      setStagedDraftChoice(undefined);
+      return true;
+    }
     const opened = await openWorkbenchTarget({ kind: 'table', connectionId: target.connectionId, database: target.database, name: target.table },
       { isCurrent: () => dialogCurrent() && connectionCurrent() && useWorkspace.getState().settings.activeTabId === activity });
     if (!opened || !dialogCurrent() || !connectionCurrent()) return false;
@@ -1421,8 +1420,6 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     'favorites-manage': handler(openWorkbenchManager), 'object-link': handler(openObjectLink),
     // 全库搜索仍提供离线保存查询入口；数据库搜索由弹窗内的真实连接能力限制。
     'mysql-data-transfer': handler(() => setMysqlDataTransfer(true), networkConnections.some(profile => !profile.pendingFiles?.length)),
-    'staged-network-transfer': handler(() => openStagedNetworkTransfer(incomingQuery),
-      !!networkTransferSource(incomingQuery) && networkConnections.some(profile => !profile.pendingFiles?.length)),
     'staged-draft-transfer': handler(() => {
       if (incomingQuery === readIncomingQuery() && !document.querySelector(appModalSelector)) setStagedDraftChoice(incomingQuery);
     }, stagedDraftProfiles(connections, incomingQuery).length > 0),
@@ -1710,7 +1707,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
-    {stagedNetwork && <ResultInsertDialog staged={stagedNetwork.source} intent={stagedNetwork.intent}
+    {stagedNetwork && <ResultInsertDialog fixed={stagedNetwork.fixed} intent={stagedNetwork.intent}
       onActivity={delta => setStagedNetworkBusy(delta === 1)}
       onCommitted={result => { stagedNetwork.committed = result.target; }}
       onCleanupError={message => useWorkspace.getState().notify(message, true)}

@@ -8,7 +8,7 @@
 
 ## 从暂存记录新建 SQLite 表
 
-在「数据库工具 → 传输暂存记录到 PostgreSQL／SQLite」选择 SQLite 和可写连接，点「新建 SQLite 表」。可用 PostgreSQL、MySQL、MariaDB 或 SQLite 的暂存记录。保留原列位置，可编辑新表名和字段名，重复别名自动加后缀。一次最多接收 100 行、128 列。
+在「数据库工具 → 传输暂存记录」选择 SQLite 和可写连接，点「新建 SQLite 表」。可用 PostgreSQL、MySQL、MariaDB 或 SQLite 的暂存记录。保留原列位置，可编辑新表名和字段名，重复别名自动加后缀。一次最多接收 100 行、128 列。
 
 64 位有符号整数写入 INTEGER，精确小数和超出整数范围的网络值保留原文，字节写入 BLOB。SQLite 暂存中含混合存储类型或 REAL 的列使用 STRICT ANY。预览只显示参数占位符，建表、批量写入和逐格回读在同一事务中完成。目标同名、预览后目录变化或回读不一致时，应用会拦截提交。关闭预览或回滚会保留暂存，确认创建后消费对应批次。[SQLite STRICT 表](https://www.sqlite.org/stricttables.html)
 

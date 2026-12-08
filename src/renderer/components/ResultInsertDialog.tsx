@@ -21,31 +21,31 @@ const services: ResultInsertServices = {
   open: id => invoke('connections.open', { id }), databases: connectionId => invoke('metadata.databases', { connectionId }), objects: input => invoke('metadata.objects', input), metadata: input => invoke('metadata.table', input),
   preview: input => invoke('result.insertPreview', input), apply: input => invoke('result.insertApply', input), release: input => invoke('result.insertRelease', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
-export interface StagedResultInsertSource {
+export interface FixedResultInsertTarget {
   sourceLabel: string;
   textOnly: ReadonlySet<string>;
-}
-export interface FixedResultInsertTarget extends StagedResultInsertSource {
   target: ResultInsertTarget;
   connectionName: string;
   tableSource?: boolean;
+  workspaceTransfer?: true;
 }
-interface Props { fixed?: FixedResultInsertTarget; staged?: StagedResultInsertSource; intent: ResultInsertSourceIntent; initialConnectionId?: string; sourceMode?: 'query' | 'table-selection' | 'table-collection'; services?: ResultInsertServices; onActivity(delta: 1 | -1): void; onClose(): void; onCommitted(output: ResultInsertApplyOutput): void; onCleanupError(message: string): void; }
+interface Props { fixed?: FixedResultInsertTarget; intent: ResultInsertSourceIntent; initialConnectionId?: string; sourceMode?: 'query' | 'table-selection' | 'table-collection'; services?: ResultInsertServices; onActivity(delta: 1 | -1): void; onClose(): void; onCommitted(output: ResultInsertApplyOutput): void; onCleanupError(message: string): void; }
 interface Draft { connectionId: string; database: string; table: string; timeZone: string; mapping: ResultInsertMapping[]; databases: string[]; tables: string[]; info?: TableInfo; }
 interface Operation { kind: 'catalogue' | 'preview' | 'apply'; revision: number; promise: Promise<void>; taskId?: string; cancel?: Promise<void>; cancelled: boolean; dispatched?: boolean; progress?: ResultInsertProgress; preview?: ResultInsertPreviewOutput; }
 
 /** 结果写入是独立用途；目标每层显式读取，预览与一次提交均不重放原查询。 */
-export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMode = 'query', fixed, staged, services: port = services, ...callbacks }: Props) {
-  const owner = useRef({ intent, port, callbacks, sourceMode, fixed, staged }).current;
+export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMode = 'query', fixed, services: port = services, ...callbacks }: Props) {
+  const owner = useRef({ intent, port, callbacks, sourceMode, fixed }).current;
   const sourceText = owner.sourceMode !== 'query' && !owner.fixed ? tableRowTransferZh : text;
   const collected = owner.sourceMode === 'table-collection';
-  const stagedSource = owner.fixed ?? owner.staged;
-  const title = owner.fixed ? owner.fixed.tableSource ? text.transferTableTitle : text.transferTitle
-    : owner.staged ? text.stagedTitle : collected ? tableRowTransferZh.collectedTitle : sourceText.title;
-  const scopeText = owner.staged ? text.stagedScope
+  const stagedSource = owner.fixed;
+  const title = owner.fixed?.workspaceTransfer ? text.stagedTitle
+    : owner.fixed ? owner.fixed.tableSource ? text.transferTableTitle : text.transferTitle
+    : collected ? tableRowTransferZh.collectedTitle : sourceText.title;
+  const scopeText = owner.fixed?.workspaceTransfer ? text.stagedScope
     : owner.fixed?.tableSource ? text.transferTableScope : collected ? tableRowTransferZh.collectedScope : sourceText.scope;
   const profiles = useWorkspace(state => state.connections), connections = profiles.filter(profile =>
-    (profile.dialect === 'mysql' || profile.dialect === 'mariadb') && (!owner.staged || !profile.pendingFiles?.length));
+    profile.dialect === 'mysql' || profile.dialect === 'mariadb');
   const [draft, setDraft] = useState<Draft>({ ...(fixed?.target ?? { connectionId: initialConnectionId, database: '', table: '' }),
     timeZone: sourceMode !== 'query' || stagedSource ? '' : '+00:00', mapping: [], databases: [], tables: [] }), live = useRef(draft); live.current = draft;
   const [preview, setPreview] = useState<ResultInsertPreviewOutput>(), previewRef = useRef<ResultInsertPreviewOutput | undefined>(undefined);
@@ -54,7 +54,7 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   const targetOwner = useRef<{ connectionId: string; profile: unknown; version: number } | undefined>(undefined), releases = useRef(new Map<string, { connectionId: string; previewToken: string }>()), releasing = useRef(new Map<string, Promise<void>>());
   const ticket = {};
   useLayoutEffect(() => { committed.current = ticket; return () => { if (committed.current === ticket) committed.current = undefined; }; });
-  if (intent !== owner.intent || port !== owner.port || sourceMode !== owner.sourceMode || fixed !== owner.fixed || staged !== owner.staged) invalid.current = true;
+  if (intent !== owner.intent || port !== owner.port || sourceMode !== owner.sourceMode || fixed !== owner.fixed) invalid.current = true;
   function replace(value: Draft): void { live.current = value; setDraft(value); }
   function cleanup(reason: unknown): void { try { owner.callbacks.onCleanupError(errorMessage(reason)); } catch {} }
   /** 源租约只单向撤销；旧渲染、其它模态或后继窗口不能接管原任务。 */

@@ -726,9 +726,9 @@ MySQL 和 MariaDB 的收集区还提供「复制已收集记录到已有表」�
 
 跨库复制时，PostgreSQL 表页和 SQLite 普通表可在收集区点击「暂存已收集记录以跨库复制」。MySQL 和 MariaDB 可从「更多 → 数据传输」执行同一操作。单次暂存最多 100 行、200 列和 1 MiB，并替换上一次跨库暂存。在目标 PostgreSQL 表点击「从另一张表复制记录」，在目标 SQLite 表点击「从对应数据库的暂存表页复制记录」，在目标 MySQL 或 MariaDB InnoDB 表点击「从暂存表页复制记录」，核对字段映射后按目标表的预览流程提交。SQLite 来源从每页保留整数、实数、文本、字节和 NULL 的原存储类型，缺少存储类型的收集仍可导出文件。
 
-暂存表页记录或查询结果后，也可直接在「数据库工具 → 传输暂存记录到 MySQL／MariaDB」选择目标连接、数据库和已有 InnoDB 表。读取目标结构后，核对字段映射，填写时间解释偏移，再预览并确认提交。关闭预览会保留暂存，确认提交后关闭窗口会清除本批暂存。[跨库记录传输](development/query-network-record-transfer-20261106.md)
+暂存表页记录或查询结果后，打开「数据库工具 → 传输暂存记录」，选择数据库类型、连接及目标。在 MySQL 或 MariaDB 下选择已有 InnoDB 表并继续追加。读取目标结构后，核对字段映射，填写时间解释偏移，再预览并确认提交。关闭预览会保留暂存，确认提交后关闭窗口会清除本批暂存。[跨库记录传输](development/query-network-record-transfer-20261106.md)
 
-目标是 PostgreSQL 或 SQLite 时，可点「数据库工具 → 传输暂存记录到 PostgreSQL／SQLite」，选择目标类型、连接和表。应用会打开目标表页并显示原字段映射。加入草稿后，仍需在目标表预览并确认提交。加入草稿前取消可以再次使用本批暂存。[PostgreSQL 和 SQLite 目标](development/postgres-record-transfer-20261106.md#从数据库工具选择目标)
+目标是 PostgreSQL 或 SQLite 时，在同一入口选中已有表后点「打开目标并映射字段」。加入草稿后，仍需在目标表预览并确认提交。加入草稿前取消可以再次使用本批暂存。[PostgreSQL 和 SQLite 目标](development/postgres-record-transfer-20261106.md#从数据库工具选择目标)
 
 目标是 SQLite 时，可选连接后点「新建 SQLite 表」，把暂存记录直接写入新表。表名和字段名可改，字段类型按该批记录推断。输入确认名称后，应用在同一事务中建表、写入并回读核对。取消或回滚后仍可使用本批暂存。[从暂存记录新建 SQLite 表](development/postgres-sqlite-record-transfer-20261106.md#从暂存记录新建-sqlite-表)
 

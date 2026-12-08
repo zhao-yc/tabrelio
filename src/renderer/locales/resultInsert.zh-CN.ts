@@ -4,7 +4,7 @@ export const resultInsertZh = {
   transferTableEntry: '从暂存表页复制记录', transferTableTitle: '将暂存表页记录追加到当前表',
   transferTableScope: '使用暂存时的记录与可见字段。核验映射后可向当前表追加。',
   stagedTitle: '将暂存记录追加到 MySQL 或 MariaDB',
-  stagedScope: '使用暂存时的记录与可见字段。选择目标表并核验字段映射后可整批追加。',
+  stagedScope: '使用暂存时的记录与可见字段。读取所选表的结构并核对字段映射后可整批追加。',
   transferSource: (engine: string, label: string, database: string | undefined, title: string, result: number) =>
     [engine, label, database, `${title} · 结果集 ${result}`].filter(Boolean).join(' / '),
   transferTableSource: (engine: string, label: string, database: string, table: string) => [engine, label, database, table].filter(Boolean).join(' / '),
