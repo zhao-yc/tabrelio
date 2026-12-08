@@ -16,7 +16,7 @@ const keyTypes = ['16', '17', '20', '21', '23', '25', '26', '1042', '1043', '108
 
 /** 只公布非空、立即生效的完整唯一索引，确保临时键的比较规则与目标键一致。 */
 export async function readPostgresImportKeys(connection: PostgresConnection, relation: ImportRelation,
-  privilege: 'UPDATE' | 'INSERT' = 'UPDATE'): Promise<PostgresImportKey[]> {
+  privilege: 'UPDATE' | 'INSERT' = 'UPDATE', verifiedEnumTypes: readonly string[] = []): Promise<PostgresImportKey[]> {
   const catalogue = await connection.query(`
     WITH RECURSIVE targets(oid) AS (
       SELECT $1::oid
@@ -43,7 +43,7 @@ export async function readPostgresImportKeys(connection: PostgresConnection, rel
       AND pg_catalog.bool_and(a.attnotnull AND a.attgenerated = '' AND a.atttypid = ANY($3::oid[])
         AND op.opcdefault AND op.opcnamespace = 'pg_catalog'::regnamespace AND i.indcollation[(k.position - 1)::int] = a.attcollation)
     ORDER BY i.indisprimary DESC, index_class.relname LIMIT 257
-  `, [relation.oid, relation.kind === 'p', keyTypes, privilege], budget());
+  `, [relation.oid, relation.kind === 'p', [...keyTypes, ...verifiedEnumTypes], privilege], budget());
   if (catalogue.truncated || catalogue.rows.length > 256) return [];
   const columns = new Map(relation.columns.map(column => [column.name, column.key]));
   return catalogue.rows.flatMap(row => {

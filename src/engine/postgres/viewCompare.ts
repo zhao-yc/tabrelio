@@ -127,7 +127,8 @@ export async function readPostgresViewComparison(source: PostgresConnection, tar
 
 export async function preparePostgresViewSync(target: PostgresConnection, table: string,
   snapshots: Awaited<ReturnType<typeof readPostgresViewComparison>>, selected: PostgresViewSyncAction[], check: () => void,
-  project?: (dependency: PostgresViewDependency) => PostgresViewDependencyProjection | undefined) {
+  project?: (dependency: PostgresViewDependency) => PostgresViewDependencyProjection | undefined,
+  pendingType?: (dependency: PostgresViewDependency) => boolean) {
   const { left, right, report, targetName } = snapshots;
   if (selected.some(action => !report.differences.some(item => item.action === action && !item.blocked))) throw Error('所选视图差异已不可同步');
   const replaceDefinition = !right || selected.includes('definition');
@@ -142,7 +143,8 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
   }).sort((a, b) => order(a.address) < order(b.address) ? -1 : order(a.address) > order(b.address) ? 1 : 0);
   const dependencies = projected.map(item => item.address);
   const projections = projected.map(item => item.projection);
-  const external = <T>(items: T[]) => items.filter((_item, index) => !projections[index]?.pending);
+  const external = <T>(items: T[]) => items.filter((_item, index) =>
+    !projections[index]?.pending && !(replaceDefinition && pendingType?.(projected[index].dep)));
   const bindings = replaceDefinition ? await resolvePostgresViewDependencies(target, external(dependencies), project ? undefined : right?.facts.oid)
     : projected.map(item => item.dep.binding);
   check();
@@ -162,7 +164,8 @@ export async function preparePostgresViewSync(target: PostgresConnection, table:
   return { sql, mappedRelations: Array.from(mapping, ([source, target]) => ({ source, target })),
     stamp: stamp([report.stamp, sql, namespace, bindings, projections]), async apply() {
     // 同批关系就绪后解析完整地址，再核对预览时已有的依赖和目标实际绑定。
-    const resolved = replaceDefinition && project ? await resolvePostgresViewDependencies(target, dependencies, right?.facts.oid) : bindings;
+    const resolved = replaceDefinition && (project || pendingType)
+      ? await resolvePostgresViewDependencies(target, dependencies, right?.facts.oid) : bindings;
     if (json(external(resolved)) !== json(bindings)) throw Error('目标视图依赖已变化，请重新预览');
     const planned = new Map<string, string>();
     for (const entry of projections) {

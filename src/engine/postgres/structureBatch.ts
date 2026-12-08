@@ -11,6 +11,7 @@ import { postgresStructurePairBindings, postgresStructureTableName } from './str
 import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './pairIdentity';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
+import { postgresTransferEnumSql } from './tableTransferEnums';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;
 const small = { rows: 2, bytes: 8192 };
@@ -118,21 +119,25 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     plans.push({ name, plan });
     check();
   }
+  const enumPlans = newPlans.flatMap(({ plan }) => plan.enumPlans);
+  const enumSql = postgresTransferEnumSql(enumPlans, operations.map(item => item.target));
   const viewPlans = await preparePostgresStructureViews(source, target, input, bindings, [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
     ...Array.from(sources, ([target, origin]) => ({ sourceOid: origin.oid, target })),
-  ], reservedNames, writing, check);
+  ], reservedNames, writing, check, enumPlans);
   const existingSteps = plans.flatMap(({ name, plan }) => plan.steps.map(({ sql, phase }, index) => ({ name, sql, phase, execute: () => plan.execute(index) })))
     .sort((a, b) => a.phase - b.phase);
-  const ddl = (stage: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') => newPlans.flatMap(({ name, plan }) => plan[stage].map(sql => ({ name, sql, async execute() {
+  const createStep = (name: string, sql: string) => ({ name, sql, async execute() {
     check();
     if ((await target.query(sql, undefined, small, undefined, 'extended')).postgresCommand !== sql.split(' ', 1)[0])
-      throw Error('待建表结构修改回执不符 ' + name);
+      throw Error('待建对象结构修改回执不符 ' + name);
     check();
-  } })));
+  } });
+  const ddl = (stage: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') =>
+    newPlans.flatMap(({ name, plan }) => plan[stage].map(sql => createStep(name, sql)));
   // 已有表先解除旧外键并建立新键。两类表的结构和键就绪后再建立所有新外键。
   const early = existingSteps.filter(step => step.phase < postgresStructureForeignPhase);
-  const remaining = [...ddl('beforeData'), ...ddl('afterData'),
+  const remaining = [...enumSql.map(sql => createStep(input.target.database, sql)), ...ddl('beforeData'), ...ddl('afterData'),
     ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql'), ...ddl('triggerSql'), ...ddl('policySql')];
   // 显式重置建表所在表空间，并把这个会话设置纳入可单独执行的预览。
   const tablespaceSql = "SET LOCAL default_tablespace = ''";

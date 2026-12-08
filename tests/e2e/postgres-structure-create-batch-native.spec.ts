@@ -207,6 +207,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
   const parent = '"public"."联动父视图"', child = '"public"."联动子视图"', external = '"public"."联动外部"';
   const parentTarget = '"迁移 区"."父视图副本"', lookup = '"public"."联动查找"', lookupTarget = '"迁移 区"."联动查找"';
   const downstream = '"public"."原有下游"';
+  const enumeration = '"public"."联动阶段"';
   const triggerFunction = 'public."补建字段写入"';
   const triggerSql = `CREATE FUNCTION ${triggerFunction}() RETURNS trigger LANGUAGE plpgsql AS $body$
     BEGIN NEW.id := NEW.id + 100; RETURN NEW; END;
@@ -224,7 +225,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await left.connect(); await right.connect();
     await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL);
       CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
-      CREATE TABLE ${missing}(id int PRIMARY KEY);
+      CREATE TYPE ${enumeration} AS ENUM ('已新建','完成');
+      CREATE TABLE ${missing}(id int PRIMARY KEY, stage ${enumeration} DEFAULT '已新建');
       ${triggerSql};
       CREATE TRIGGER "随结构补建" BEFORE INSERT ON ${missing} FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}();
       CREATE POLICY "补建行级策略" ON ${missing} FOR ALL TO PUBLIC USING (id > 0) WITH CHECK (id > 0);
@@ -235,7 +237,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       COMMENT ON VIEW ${parent} IS '同步备注';
       CREATE VIEW ${child} AS SELECT id,amount,(SELECT count(*) FROM ${missing}) AS empty_count,
         (SELECT extra FROM ${external} LIMIT 1) AS extra, (SELECT code FROM ${lookup} LIMIT 1) AS mapped_code,
-        'public."联动缺表"'::text AS original_literal FROM ${parent};`);
+        'public."联动缺表"'::text AS original_literal, '已新建'::${enumeration} AS stage FROM ${parent};`);
     await right.query(`CREATE SCHEMA "迁移 区"; CREATE TABLE ${base}(id int PRIMARY KEY); INSERT INTO ${base} VALUES (2);
       CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);
       CREATE TABLE ${lookup}(code int); INSERT INTO ${lookup} VALUES (999);
@@ -250,6 +252,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       expect((await right.query(`SELECT * FROM ${parentTarget}`)).rows).toEqual([{ id: 2 }]);
       expect((await right.query('SELECT to_regclass($1) AS created_table,to_regclass($2) AS created_view', [alias, child])).rows)
         .toEqual([{ created_table: null, created_view: null }]);
+      expect((await right.query('SELECT to_regtype($1) AS created_type', [enumeration])).rows).toEqual([{ created_type: null }]);
     };
     const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
       id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
@@ -317,7 +320,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     };
     await plan();
     const sql = await review.locator('pre').innerText();
-    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', "SET LOCAL default_tablespace = ''", 'CREATE TABLE ' + alias,
+    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', "SET LOCAL default_tablespace = ''", 'CREATE TYPE ' + enumeration, 'CREATE TABLE ' + alias,
       'CREATE TRIGGER "随结构补建"', 'CREATE POLICY "补建行级策略"', 'FORCE ROW LEVEL SECURITY',
       'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
     const positions = names.map(name => sql.indexOf(name));
@@ -352,7 +355,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await expect(queue).toHaveCount(0);
     expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
     expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{
-      id: 2, amount: 7, empty_count: '0', extra: 42, mapped_code: 21, original_literal: 'public."联动缺表"',
+      id: 2, amount: 7, empty_count: '0', extra: 42, mapped_code: 21, original_literal: 'public."联动缺表"', stage: '已新建',
     }]);
     expect((await right.query(`SELECT * FROM ${downstream}`)).rows).toEqual([{ id: 2 }]);
     expect((await right.query(`SELECT * FROM ${missing}`)).rows).toEqual([{ id: 999 }]);
@@ -364,7 +367,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     expect(dependencies.rows).toEqual([{ bound: 4 }]);
     expect((await right.query(`SELECT relrowsecurity AS enabled, relforcerowsecurity AS forced
       FROM pg_class WHERE oid=$1::regclass`, [alias])).rows).toEqual([{ enabled: true, forced: true }]);
-    expect((await right.query(`INSERT INTO ${alias} VALUES (1) RETURNING id`)).rows).toEqual([{ id: 101 }]);
+    expect((await right.query(`INSERT INTO ${alias}(id) VALUES (1) RETURNING id,stage::text`)).rows)
+      .toEqual([{ id: 101, stage: '已新建' }]);
     await expect(right.query(`INSERT INTO ${alias} VALUES (-101)`)).rejects.toMatchObject({ code: '42501' });
     expect(pageErrors).toEqual([]);
     await comparison.getByRole('button', { name: structure.close, exact: true }).click();

@@ -357,6 +357,121 @@ test.describe('行级安全表迁移', () => {
   });
 });
 
+test('迁移枚举和枚举数组，批量共用新类型并以枚举键写入已有表', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const enumeration = '"public"."工序枚举"';
+  const main = '"public"."枚举工单"', details = '"public"."枚举明细"';
+  const mainCopy = '"枚举 区"."工单副本"', detailsCopy = '"枚举 区"."明细副本"', existing = '"枚举 区"."工单已有"';
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TYPE ${enumeration} AS ENUM ('待排', '有,逗号', '已''归档', '');
+      COMMENT ON TYPE ${enumeration} IS '工序含义及排序';
+      CREATE TABLE ${main}(code ${enumeration} PRIMARY KEY, trail ${enumeration}[], note text);
+      INSERT INTO ${main} VALUES ('待排','[0:2]={"待排",NULL,"已''归档"}','来源甲'),('已''归档','{}','来源乙');
+      CREATE TABLE ${details}(id integer PRIMARY KEY, phase ${enumeration} DEFAULT '待排', history ${enumeration}[]);
+      INSERT INTO ${details}(id,history) VALUES (9, ARRAY['有,逗号','']::${enumeration}[]),(10,NULL);`);
+    await right.query(`CREATE SCHEMA "枚举 区"; CREATE TYPE ${enumeration} AS ENUM ('已''归档', '待排', '有,逗号', '');`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('枚举传输来源', database, port), profile('枚举传输目标', target, targetPort)]);
+    await page.reload();
+    const open = async () => (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('传输窗口归属已变化'); })).click();
+    const choose = async (dialog: Locator, side: string, connection: string, db: string) => {
+      await dialog.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await dialog.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    };
+    const modal = page.getByRole('dialog', { name: single.title, exact: true });
+    await open();
+    await modal.getByRole('button', { name: text.open, exact: true }).click();
+    const batch = page.getByRole('dialog', { name: text.title, exact: true });
+    const button = (name: string) => batch.getByRole('button', { name, exact: true });
+    const alert = batch.getByRole('alert');
+    await choose(batch, text.source, '枚举传输来源', database);
+    await choose(batch, text.target, '枚举传输目标', target);
+    await button(text.load).click();
+    for (const [table, name] of [[main, '工单副本'], [details, '明细副本']]) {
+      await batch.getByLabel(text.tables, { exact: true }).selectOption(table);
+      await button(text.add).click();
+      await batch.getByLabel(text.schemaFor(table), { exact: true }).selectOption('枚举 区');
+      await batch.getByLabel(text.nameFor(table), { exact: true }).fill(name);
+    }
+    const absent = async () => expect((await right.query(
+      'SELECT to_regclass($1) IS NULL AS main, to_regclass($2) IS NULL AS detail, to_regtype($3) IS NULL AS type',
+      [mainCopy, detailsCopy, enumeration])).rows).toEqual([{ main: true, detail: true, type: true }]);
+    await button(text.preview).click();
+    await expect(alert).toContainText('目标枚举类型或成员顺序不兼容');
+    await right.query(`DROP TYPE ${enumeration}`);
+    await absent();
+    const review = batch.getByRole('group', { name: text.preview, exact: true });
+    async function plan() {
+      await button(text.preview).click();
+      await expect(review.or(alert).first()).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await review.getByText(text.sql, { exact: true }).click();
+      const sql = await review.locator('pre').innerText();
+      expect(sql.split('CREATE TYPE ' + enumeration)).toHaveLength(2);
+      expect(sql.indexOf('CREATE TYPE ' + enumeration)).toBeLessThan(sql.indexOf('CREATE TABLE ' + mainCopy));
+      expect(sql.indexOf('CREATE TYPE ' + enumeration)).toBeLessThan(sql.indexOf('CREATE TABLE ' + detailsCopy));
+      await absent();
+      await review.getByLabel(text.confirm, { exact: true }).fill(target);
+    }
+    await plan();
+    await left.query(`ALTER TYPE ${enumeration} ADD VALUE '新排' BEFORE '有,逗号'`);
+    await button(text.apply).click();
+    await expect(alert).toContainText('批内两端定义或记录范围已变化');
+    await absent();
+    await plan();
+    await button(text.apply).click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表并核对 4 行' })).toBeVisible();
+    expect((await right.query('SELECT enumlabel FROM pg_enum WHERE enumtypid=$1::regtype ORDER BY enumsortorder', [enumeration])).rows.map(row => row.enumlabel))
+      .toEqual(['待排', '新排', '有,逗号', "已'归档", '']);
+    expect((await right.query("SELECT obj_description($1::regtype,'pg_type') AS comment", [enumeration])).rows)
+      .toEqual([{ comment: '工序含义及排序' }]);
+    const orderRows = async (client: Client, table: string) => (await client.query(
+      `SELECT code::text, trail::text, note FROM ${table} ORDER BY code`)).rows;
+    const sourceRows = await orderRows(left, main);
+    expect(await orderRows(right, mainCopy)).toEqual(sourceRows);
+    expect((await right.query(`SELECT id,phase::text,history::text FROM ${detailsCopy} ORDER BY id`)).rows)
+      .toEqual((await left.query(`SELECT id,phase::text,history::text FROM ${details} ORDER BY id`)).rows);
+    await batch.getByRole('button', { name: text.close, exact: true }).click();
+
+    await right.query(`CREATE TABLE ${existing}(code ${enumeration} PRIMARY KEY, trail ${enumeration}[], note text);
+      INSERT INTO ${existing} VALUES ('待排','{}','旧值');`);
+    await open();
+    await choose(modal, single.source, '枚举传输来源', database);
+    await modal.getByLabel(single.source + endpoint.table, { exact: true }).selectOption(main);
+    await choose(modal, single.target, '枚举传输目标', target);
+    await modal.getByLabel(single.target + endpoint.table, { exact: true }).selectOption(existing);
+    await modal.getByLabel(single.mode, { exact: true }).selectOption('merge');
+    const mergePreview = modal.getByRole('button', { name: single.preview, exact: true });
+    const merge = modal.getByRole('button', { name: single.applyMerge, exact: true });
+    await mergePreview.click();
+    await expect(modal.getByText(single.counts({ inserted: 1, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 0 }), { exact: false })).toBeVisible();
+    await modal.getByLabel(single.confirm, { exact: true }).fill(target + '.' + existing);
+    await merge.click();
+    await expect(modal.getByRole('status')).toContainText('已确认合并');
+    expect(await orderRows(right, existing)).toEqual(sourceRows);
+
+    await mergePreview.click();
+    await modal.getByLabel(single.confirm, { exact: true }).fill(target + '.' + existing);
+    await right.query(`ALTER TYPE ${enumeration} ADD VALUE '仅目标'`);
+    await merge.click();
+    await expect(modal.getByRole('alert')).toContainText('枚举名称、成员顺序或数组类型不兼容');
+    expect(await orderRows(right, existing)).toEqual(sourceRows);
+    expect(pageErrors).toEqual([]);
+    await modal.getByRole('button', { name: single.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('批量写入已有表，核对逐表映射、按键策略、替换顺序及整批回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const parent = '"public"."z 来源父表"', child = '"public"."a 来源子表"';

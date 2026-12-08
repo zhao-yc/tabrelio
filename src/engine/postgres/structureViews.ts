@@ -2,6 +2,7 @@ import { postgresIdentifier as quote, postgresRelationName } from '../../shared/
 import type { PostgresViewCompareInput, PostgresViewStaged } from '../../shared/postgresViewCompare';
 import type { PostgresConnection } from './connection';
 import { orderPostgresViews } from './viewBatch';
+import type { TransferEnumPlan } from './tableTransferEnums';
 import { preparePostgresViewSync, readPostgresViewComparison, type PostgresViewDependency } from './viewCompare';
 import { postgresViewLockSql } from './viewDefinition';
 
@@ -16,7 +17,8 @@ const small = { rows: 2, bytes: 8192 };
 
 /** 表和父视图就绪后安装视图。只对源目录确认且清单明确配对的依赖改写查询。 */
 export async function preparePostgresStructureViews(source: PostgresConnection, target: PostgresConnection, input: Batch,
-  bindings: ReadonlyMap<string, string>, tables: Relation[], reserved: ReadonlySet<string>, writing: boolean, check: () => void) {
+  bindings: ReadonlyMap<string, string>, tables: Relation[], reserved: ReadonlySet<string>, writing: boolean, check: () => void,
+  enumPlans: readonly TransferEnumPlan[] = []) {
   const views = input.views ?? [];
   if (!views.length) return [];
   if (writing) {
@@ -62,6 +64,7 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
   const ordered = orderPostgresViews(entries.map(entry => ({ ...entry, source: entry.view.source,
     dependencies: [...new Set(entry.dependencies.flatMap(dep => dep.relation ? sourcesByOid.get(dep.relation) ?? [] : []))],
   })));
+  const pendingTypes = new Set(enumPlans.flatMap(({ source, existing }) => existing ? [] : [source.oid, source.arrayOid]));
   const plans: { view: typeof views[number]; plan: Awaited<ReturnType<typeof preparePostgresViewSync>> }[] = [];
   for (const { view, snapshot } of ordered) {
     const plan = await preparePostgresViewSync(target, view.target, snapshot, view.selected, check, dep => {
@@ -77,7 +80,7 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
         throw Error('异名依赖需要普通表或视图的目录地址：' + name);
       return { source: name, target: destination, oid: planned?.oid, pending: !!planned,
         address: { ...dep.address, names: [mapped.schema, mapped.name, ...addressNames.slice(2)] } };
-    });
+    }, dep => dep.address.kind === 'type' && pendingTypes.has(dep.binding[1]));
     plans.push({ view, plan });
   }
   return plans;

@@ -14,6 +14,7 @@ import type { PostgresStructureTablePair } from '../../shared/postgresStructureC
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
 import { bindPostgresPolicyRoles, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
+import { preparePostgresTransferEnums, readPostgresTransferEnumColumns, verifyPostgresCreatedEnums } from './tableTransferEnums';
 import { postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
@@ -30,6 +31,8 @@ export function containsPostgresSequenceCall(expression: string) {
 /** 只重建已经完整辨认的普通堆表。带用户对象依赖的表达式不能在目标实例重新解释。 */
 async function readPortableStructure(connection: PostgresConnection, table: string, oid: string) {
   const sequences = await readPostgresOwnedSequences(connection, oid);
+  const enumColumns = await readPostgresTransferEnumColumns(connection, oid);
+  const enumOids = [...new Set([...enumColumns.values()].flatMap(({ type }) => [type.oid, type.arrayOid]))];
   const guard = await connection.query(`
     WITH objects(classid, objid, parent, parent_index) AS (
       SELECT 'pg_catalog.pg_class'::regclass::oid, $1::oid, 0::oid, 0::oid
@@ -42,6 +45,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
       WHERE d.refobjid >= 16384
         AND NOT (d.refclassid = 'pg_catalog.pg_class'::regclass
           AND (d.refobjid IN (o.parent, o.parent_index) OR d.refobjid = ANY($2::oid[])))
+        AND NOT (d.refclassid = 'pg_catalog.pg_type'::regclass AND d.refobjid = ANY($3::oid[]))
         AND NOT EXISTS (SELECT FROM objects local WHERE local.classid = d.refclassid AND local.objid = d.refobjid)
         AND NOT (d.refclassid = 'pg_catalog.pg_namespace'::regclass AND d.refobjid = n.oid)
     ), pg_catalog.format('%I.%I', n.nspname, c.relname)
@@ -56,9 +60,9 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
         WHERE x.indrelid = c.oid AND (i.reltablespace <> 0 OR x.indisclustered))
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-          AND (t.oid >= 16384 OR a.attstorage <> t.typstorage OR a.attoptions IS NOT NULL OR a.attstattarget >= 0
+          AND ((t.oid >= 16384 AND NOT t.oid=ANY($3::oid[])) OR a.attstorage <> t.typstorage OR a.attoptions IS NOT NULL OR a.attstattarget >= 0
             OR COALESCE(pg_catalog.to_jsonb(a)->>'attcompression', '') <> ''))
-  `, [oid, [...sequences.values()].map(sequence => sequence.oid)], budget());
+  `, [oid, [...sequences.values()].map(sequence => sequence.oid), enumOids], budget());
   const schemaOid = guard.rows[0]?.c0, deparsedTable = guard.rows[0]?.c2;
   if (guard.truncated || typeof schemaOid !== 'string' || typeof deparsedTable !== 'string')
     throw Error('新建传输需要普通堆表，且不含自定义存储、统计或复制标识设置');
@@ -79,7 +83,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     const { position: _position, ...shape } = column;
     return { ...shape, defaultExpression: sequence && !sequence.identity ? null : column.defaultExpression };
   });
-  return { output, schemaOid, columns, sequences, indexes, constraints, triggers };
+  return { output, schemaOid, columns, sequences, indexes, constraints, triggers, enumColumns };
 }
 
 export async function readPostgresDatabaseCollation(connection: PostgresConnection) {
@@ -189,6 +193,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   tablePairs?: readonly PostgresStructureTablePair[], batchTargets?: ReadonlySet<string>, projectedParents?: PostgresStructureBatchParents) {
   const left = await readPortableStructure(source, sourceTable, sourceOid);
   check();
+  const enumPlans = await preparePostgresTransferEnums(target, left.enumColumns);
+  check();
   const name = postgresRelationName(targetTable);
   const sourceCollation = left.columns.some(column => column.collation === 'pg_catalog."default"') ? await readPostgresDatabaseCollation(source) : undefined;
   if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('两端数据库的默认排序规则不一致');
@@ -296,16 +302,18 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
   return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, policySql: policyPlan.statements, advance, referencedParents,
+    enumPlans, enumColumns: left.enumColumns,
     relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
     stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),
     [...pendingParents].map(([name, parent]) => [name, parent.key, parent.oid, [...parent.fields]]),
-    beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, policyPlan.statements, policyPlan.stamp, expected])).digest('hex'),
+    enumPlans, beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, policyPlan.statements, policyPlan.stamp, expected])).digest('hex'),
   async verify() {
     const { oid, foreignIds } = await readPostgresStructureFacts(target, targetTable);
     const actual = await readPortableStructure(target, targetTable, oid);
     if (actual.schemaOid !== schemaOid || fingerprint(actual.output, actual.columns, actual.sequences, actual.constraints, actual.indexes) !== expected)
       throw Error('新建目标表结构回读与来源不同，整批未提交');
+    verifyPostgresCreatedEnums(left.enumColumns, actual.enumColumns, enumPlans);
     triggerPlan.verify(actual.triggers);
     for (const [name, parent] of foreignKeys) {
       const bound = foreignIds.get(name);

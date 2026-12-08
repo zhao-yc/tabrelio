@@ -17,6 +17,7 @@ import { assertDistinctPostgresRelations } from './pairIdentity';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
+import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresTransferEnumColumns } from './tableTransferEnums';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
@@ -65,12 +66,13 @@ const exactText = (name: string) => name + '::pg_catalog.text COLLATE pg_catalog
 
 /** 各按键策略都使用目标的完整非空唯一键。更新保留原主键、序列字段和业务键。 */
 async function prepareKeyed(connection: PostgresConnection, target: Awaited<ReturnType<typeof readRelation>>,
-  columns: Awaited<ReturnType<typeof readRelation>>['columns'], desired: string[], mode: PostgresTableTransferMode, writes: TransferWrites) {
+  columns: Awaited<ReturnType<typeof readRelation>>['columns'], desired: string[], mode: PostgresTableTransferMode, writes: TransferWrites,
+  verifiedEnumTypes: readonly string[]) {
   const keys = desired.length ? desired : target.keys;
   if (!keys.length || keys.some(name => !columns.some(column => column.name === name)))
     throw Error('匹配键的全部字段都须参与映射');
   const fields = new Map(target.columns.map(column => [column.key, column.name]));
-  const allowed = await readPostgresImportKeys(connection, target, writes.update ? 'UPDATE' : 'INSERT');
+  const allowed = await readPostgresImportKeys(connection, target, writes.update ? 'UPDATE' : 'INSERT', verifiedEnumTypes);
   const key = allowed.find(candidate => candidate.columns.length === keys.length && candidate.columns.every(id => keys.includes(fields.get(id)!)));
   if (!key) throw Error('按键传输需要当前方式允许的完整、非空、立即生效的唯一键');
   const match = keys.map(name => 'destination.' + quote(name) + ' OPERATOR(pg_catalog.=) source.' + quote(name)).join(' AND ');
@@ -163,17 +165,30 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const sourceColumns = mappedColumns(left.columns, mapping, 'source');
   const targetColumns = destination ? mappedColumns(destination.columns, mapping, 'target') : sourceColumns;
   const leftTypes = new Set(left.syncColumns), rightTypes = destination ? new Set(destination.syncColumns) : leftTypes;
+  const [leftEnums, rightEnums] = await Promise.all([
+    creation?.enumColumns ?? readPostgresTransferEnumColumns(source, left.oid),
+    destination ? readPostgresTransferEnumColumns(target, destination.oid) : undefined,
+  ]);
+  check();
+  const verifiedEnumTypes = new Set<string>();
   const columns = sourceColumns.map((column, index) => {
     const match = targetColumns[index];
-    if (copiesData && (match.type !== column.type || !leftTypes.has(column.name) || !rightTypes.has(match.name)))
-      throw Error('映射字段需要同声明类型的内置字段：' + column.name + ' → ' + match.name);
+    const sourceEnum = leftEnums.get(column.name), targetEnum = rightEnums?.get(match.name);
+    if (copiesData && (sourceEnum || targetEnum)) {
+      if (destination && !compatiblePostgresTransferEnums(sourceEnum, targetEnum))
+        throw Error('映射字段的枚举名称、成员顺序或数组类型不兼容：' + column.name + ' → ' + match.name);
+      if (targetEnum) verifiedEnumTypes.add(targetEnum.typeOid);
+    } else if (copiesData && (match.type !== column.type || !leftTypes.has(column.name) || !rightTypes.has(match.name))) {
+      throw Error('映射字段需要同声明类型的内置字段或兼容枚举：' + column.name + ' → ' + match.name);
+    }
     return { name: match.name, source: column.name, type: match.type, generated: match.generated && !match.identityAlways };
   });
   const names = columns.map(column => quote(column.name)).join(', ');
   const sourceNames = columns.map(column => quote(column.source)).join(', ');
   const writable = columns.filter(column => !column.generated).map(column => quote(column.name)).join(', ');
   if (writes.insert && !writable) throw Error('目标表没有可写入的对应字段');
-  const merge = keyed && destination ? await prepareKeyed(target, destination, targetColumns, mappedKeyNames(mapping, 'target'), mode, writes) : undefined;
+  const merge = keyed && destination
+    ? await prepareKeyed(target, destination, targetColumns, mappedKeyNames(mapping, 'target'), mode, writes, [...verifiedEnumTypes]) : undefined;
   const condition = transferCondition(left, input.sourceFilter, '来源');
   const sourceScope = `FROM ONLY ${left.sql}` + (condition ? ' WHERE ' + condition : '');
   const replacement = input.replacement && destination ? await prepareReplacement(target, destination, input.replacement) : undefined;
@@ -188,14 +203,20 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const incoming = writes.insert && merge ? `SELECT source.* FROM ${stage} AS source
   WHERE NOT EXISTS (SELECT 1 FROM ONLY ${targetSql} AS destination WHERE ${merge.match})` : undefined;
   const insert = writes.insert ? `INSERT INTO ${targetSql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
-  const sql = [...(creation?.beforeData ?? []), merge?.update, replacement?.deleteSql,
+  const enumSql = creation ? postgresTransferEnumSql(creation.enumPlans, [targetSql]) : [];
+  const sql = [...enumSql, ...(creation?.beforeData ?? []), merge?.update, replacement?.deleteSql,
     insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert,
     ...(creation?.afterData ?? []), ...(creation?.foreignSql ?? []), ...(creation?.triggerSql ?? []), ...(rows ? creation?.advance ?? [] : []),
     ...(creation?.policySql ?? [])]
     .filter(Boolean).join(';\n\n');
+  const targetEnumStamp = JSON.stringify([...(rightEnums ?? [])]);
   return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, target: targetSql, confirmation: input.target.database + '.' + targetSql,
-    stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp]), sourceVersion: sourceVersion?.stamp,
-    sql, insert, incoming, merge, mode, replacement, creation };
+    stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp, [...leftEnums], targetEnumStamp]), sourceVersion: sourceVersion?.stamp,
+    sql, insert, incoming, merge, mode, replacement, creation, enumSql, async verifyExistingEnums() {
+      if (!destination || !rightEnums?.size) return;
+      const current = await readPostgresTransferEnumColumns(target, destination.oid);
+      if (JSON.stringify([...current]) !== targetEnumStamp) throw Error('目标枚举定义或身份已变化，整批未提交');
+    } };
 }
 
 export async function preparePostgresTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput, check: () => void, writing: boolean) {
@@ -334,11 +355,13 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
   plan: TransferPlan, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
   if (plan.creation) {
     await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
+    await executeTransferDdl(target, plan.enumSql, check);
     await executeTransferDdl(target, plan.creation.beforeData, check);
   }
   const counts = await stageExpectedTransfer(source, target, plan, expected, check);
   if (plan.replacement) await deleteTransferRows(target, plan.replacement, check);
   await writeTransferRows(target, plan, counts, check);
+  await plan.verifyExistingEnums();
   if (plan.creation) {
     await executeTransferDdl(target, [...plan.creation.afterData, ...plan.creation.foreignSql, ...plan.creation.triggerSql], check);
     await plan.creation.verify();
@@ -409,13 +432,15 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     plans.push({ ...plan, creation: plan.creation });
   }
   validateTransferParents(input.parentPairs, plans.map(plan => plan.creation.referencedParents));
+  const enumPlans = plans.flatMap(plan => plan.creation.enumPlans);
+  const enumSql = postgresTransferEnumSql(enumPlans, [...tablePairs, ...(input.views ?? [])].map(pair => pair.target));
   // 视图沿用结构比较的依赖解析。待建表和父视图须在本事务可见后才创建并回读。
   const views = await preparePostgresStructureViews(source, target, {
     source: input.source, target: input.target,
     views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
-  }, postgresStructurePairBindings(foreignPairs), plans.map(({ sourceOid, target }) => ({ sourceOid, target })), occupied, writing, check);
+  }, postgresStructurePairBindings(foreignPairs), plans.map(({ sourceOid, target }) => ({ sourceOid, target })), occupied, writing, check, enumPlans);
   const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') => plans.flatMap(plan => plan.creation[phase]);
-  const sql = [...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
+  const sql = [...enumSql, ...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
     ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : []),
     ...ddl('policySql'), ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
   if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
@@ -424,6 +449,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     ...(views.length ? { views: views.map(({ view, plan }) => ({ source: view.source, target: view.target, mappedRelations: plan.mappedRelations })) } : {}),
     async apply(committing: () => void) {
       await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
+      await executeTransferDdl(target, enumSql, check);
       await executeTransferDdl(target, ddl('beforeData'), check);
       const bytes = { remaining: limits.bytes };
       for (const plan of plans) {
@@ -496,6 +522,7 @@ async function prepareExistingTransferBatch(source: PostgresConnection, target: 
         check();
         affected += counts ? counts.inserted + counts.matchedUpdates : plan.rows;
       }
+      for (const plan of plans) await plan.verifyExistingEnums();
       return commitTransfer(source, target, check, committing, { outcome: 'committed', affected,
         message: `已确认传输 ${plans.length} 张目标表，写入 ${affected - deleted} 行` + (deleted ? `，删除 ${deleted} 行` : '') });
     },
