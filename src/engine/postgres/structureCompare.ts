@@ -13,6 +13,8 @@ import { postgresForeignReferenceSql, postgresStructurePairBindings, postgresStr
   readPostgresStructureDefinitions } from './structureDefinitions';
 import { assertDistinctPostgresRelations } from './pairIdentity';
 import { containsPostgresSequenceCall, readPostgresDatabaseCollation } from './tableTransferCreate';
+import { compatiblePostgresTransferEnums, postgresTransferEnumSql, preparePostgresTransferEnums,
+  readPostgresTransferEnumColumns, verifyPostgresCreatedEnums, type TransferEnumColumn } from './tableTransferEnums';
 import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostgresStructureConversions,
   verifyPostgresStructureConvertedDefault, type PostgresStructureConversionCheck } from './structureTypeChange';
 import { postgresGenerationFormula, postgresStructureGenerationChange, readPostgresGenerationInputs,
@@ -35,7 +37,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment', 'identity']);
-const phase = { dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
+const phase = { enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
   policy: 14, comment: 15, rowSecurity: 16 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
@@ -71,7 +73,12 @@ function declaration(column: Column) {
 }
 
 /** 依赖校验按单个字段、约束或索引处理，表中其它对象的依赖不影响本次所选差异。 */
-async function readDependencies(connection: PostgresConnection, oid: string) {
+async function readDependencies(connection: PostgresConnection, oid: string, enums: ReadonlyMap<string, TransferEnumColumn>, columns: Column[]) {
+  // 字段声明和默认值仅放行自身的原生枚举依赖。生成表达式和其它对象继续走原依赖核对。
+  const allowed = Object.fromEntries(columns.flatMap(column => {
+    const field = enums.get(column.name);
+    return field && !column.generation ? [[column.name, [field.type.oid, field.typeOid]]] : [];
+  }));
   const result = await connection.query(`
     WITH objects(kind, name, classid, objid, objsubid, parent, parent_index) AS (
       SELECT 'column', a.attname, 'pg_catalog.pg_class'::regclass::oid, a.attrelid, a.attnum::int, 0::oid, 0::oid
@@ -88,11 +95,13 @@ async function readDependencies(connection: PostgresConnection, oid: string) {
         AND d.refobjid>=16384
         AND NOT (d.refclassid='pg_catalog.pg_class'::regclass AND (
           (d.refobjid=$1::oid AND (d.refobjsubid>0 OR d.deptype IN ('a','i'))) OR d.refobjid IN (o.parent,o.parent_index)))
+        AND NOT (o.kind='column' AND d.refclassid='pg_catalog.pg_type'::regclass
+          AND COALESCE(($2::jsonb -> o.name::text) ? d.refobjid::text, false))
         AND NOT EXISTS (SELECT FROM objects local WHERE local.classid=d.refclassid AND local.objid=d.refobjid
           AND local.objsubid=d.refobjsubid AND local.objid<>$1::oid)
     ))
     FROM objects o GROUP BY o.kind,o.name
-  `, [oid], budget());
+  `, [oid, JSON.stringify(allowed)], budget());
   if (result.truncated) throw Error('PostgreSQL 结构依赖目录超过预算');
   return new Set(result.rows.flatMap(row => row.c2 === 't' ? [JSON.stringify([row.c0, row.c1])] : []));
 }
@@ -103,7 +112,10 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const output = facts.output;
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
   const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output);
-  const dependencies = await readDependencies(connection, facts.oid);
+  const enumColumns = await readPostgresTransferEnumColumns(connection, facts.oid);
+  const dependencies = await readDependencies(connection, facts.oid, enumColumns, output.columns);
+  const enumTypes = new Map([...enumColumns.values()].map(({ type }) => [type.oid, type]));
+  const enumLabels = new Map([...enumTypes].map(([oid, type]) => [oid, digest(type.labels)]));
   const expressions = output.columns.filter(column => column.generation);
   const generationInputs = expressions.length ? await readPostgresGenerationInputs(connection, facts.oid) : new Map<string, string[]>();
   if (expressions.some(column => !generationInputs.has(column.name))) throw Error('生成列的表达式依赖未完整返回');
@@ -124,7 +136,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const indexes = new Map(definitions.indexes.map(index => [index.name, index]));
   const constraints = new Map(definitions.constraints.map(constraint => [constraint.name, constraint]));
   for (const column of columns.values()) {
-    addEntry(entries, 'column', column.name, declaration(column));
+    const definition = declaration(column), field = enumColumns.get(column.name);
+    addEntry(entries, 'column', column.name, definition, field ? [definition, enumLabels.get(field.type.oid)] : definition);
     if (column.identity) {
       const identity = identities.get(column.name);
       addEntry(entries, 'identity', column.name, identity ? postgresStructureIdentitySql(identity) :
@@ -153,8 +166,9 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const stamp = digest([facts.oid, state.c0, output.editStamp, order, [...entries], [...dependencies].sort(), databaseCollation,
     expressions.map(column => generationInputs.get(column.name)),
     [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta]),
-    [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external]), [...identities]]);
-  return { facts, sql: tableName(table), entries, columns, identities, indexes, constraints, triggers, policies, dependencies, generationInputs, order, stamp, databaseCollation };
+    [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external]), [...identities],
+    [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid])]);
+  return { facts, sql: tableName(table), entries, columns, enumColumns, identities, indexes, constraints, triggers, policies, dependencies, generationInputs, order, stamp, databaseCollation };
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
@@ -196,6 +210,7 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
     return category === 'policy' ? postgresStructurePolicyBlocked(source.policies.get(name), target.policies.get(name)) : undefined;
   }
   const left = source.columns.get(name), right = target.columns.get(name);
+  const leftEnum = source.enumColumns.get(name), rightEnum = target.enumColumns.get(name);
   if (category === 'identity') {
     const from = source.identities.get(name), to = target.identities.get(name);
     if (!left || !right || left.type !== right.type || left.generation || right.generation)
@@ -217,6 +232,8 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
       if (target.facts.output.triggers?.some(trigger => !trigger.internal)) return '删除字段前需核对目标用户触发器';
       return undefined;
     }
+    if (right && (leftEnum || rightEnum) && !compatiblePostgresTransferEnums(leftEnum, rightEnum))
+      return '两侧字段的枚举类型或成员顺序不兼容';
     if (left.generation || right?.generation) {
       const generation = postgresStructureGenerationChange(left, right);
       if (!generation) return '此生成方式、类型或排序规则变更需单独核对';
@@ -240,6 +257,8 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
       if (left.generation || (right.generation && (
           postgresStructureGenerationChange(left, right)?.operation !== 'detach' || (target.facts.output.serverVersion ?? 0) < 130000)))
         return '字段由生成表达式管理';
+      if (left.defaultExpression !== null && (leftEnum || rightEnum) && !compatiblePostgresTransferEnums(leftEnum, rightEnum))
+        return '两侧字段的枚举类型或成员顺序不兼容';
       if (left.defaultExpression !== null && !source.dependencies.has(id('column', name))) return dependencyError;
     }
   }
@@ -366,6 +385,14 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   };
   const alter = 'ALTER TABLE ONLY ' + right.sql + ' ';
   const newColumns = new Set(entries.filter(entry => entry.category === 'column' && !right.columns.has(entry.name)).map(entry => entry.name));
+  const syncedEnums = new Map<string, TransferEnumColumn>();
+  for (const { category, name } of entries) {
+    const field = left.enumColumns.get(name);
+    if (field && (newColumns.has(name) || (category === 'default' && left.entries.has(id('default', name)))))
+      syncedEnums.set(name, field);
+  }
+  const enumPlans = await preparePostgresTransferEnums(target, syncedEnums);
+  if (!batch) for (const sql of postgresTransferEnumSql(enumPlans, [right.sql])) add(phase.enumType, sql);
   const additionOrder = new Map<string, number>();
   // 按来源顺序追加字段。只有尚未新增的公式依赖需要提前。
   for (const name of left.order.filter(name => newColumns.has(name))) {
@@ -624,8 +651,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   check();
   const firstDrop = updates.findIndex(item => item.phase === phase.dropGenerated || item.phase === phase.dropColumn);
   const firstSecuritySwitch = updates.findIndex(item => item.phase === phase.rowSecurity);
-  return { statements, generationEdits, columnDrops, steps: updates, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
-    stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings]]),
+  return { statements, generationEdits, columnDrops, steps: updates, enumPlans, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
+    stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
@@ -649,6 +676,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     },
     async verify() {
       const final = await readSnapshot(target, right.sql);
+      const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));
+      verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);
       if (final.facts.oid !== right.facts.oid || JSON.stringify(final.order) !== JSON.stringify(order) ||
           final.entries.size !== expected.size)
         throw Error('目标实际结构与所选变更不一致，事务未提交');

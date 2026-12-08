@@ -2163,6 +2163,8 @@ SQLite 结构同步预览可「另存同步 SQL」，将本次语句按顺序写
 
 从「工具 → PostgreSQL 结构比较与同步」选择两张表，查看字段、默认值、约束和索引等差异。勾选受支持的差异后预览 SQL，输入准确目标全名即可在同一事务同步。执行时重读两端目录，提交前核对所选变更和未选定义。[PostgreSQL 结构比较与同步](development/postgres-structure-compare-20261202.md)
 
+已有表缺少枚举或枚举数组字段时，在「字段定义」勾选字段。缺少的类型会先创建，已有同名枚举须有相同的成员及顺序。兼容字段也可单独同步默认值。[补建枚举字段](development/postgres-structure-compare-20261202.md#补建枚举字段)
+
 点击「比较视图」可同步两端普通视图的定义、备注和选项，也可补建目标视图。预览会检查目标依赖并显示 SQL，供确认后写入。[普通视图比较与同步](development/postgres-structure-compare-20261202.md#普通视图比较与同步)
 
 迁移多个相互依赖的 PostgreSQL 普通视图时，可在「比较视图」里打开「批量补建视图」。填写各视图的目标位置，核对依赖顺序及 SQL，再确认目标库。[批量补建普通视图](development/postgres-structure-compare-20261202.md#批量补建普通视图)

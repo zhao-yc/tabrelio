@@ -119,7 +119,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     plans.push({ name, plan });
     check();
   }
-  const enumPlans = newPlans.flatMap(({ plan }) => plan.enumPlans);
+  const enumPlans = [...plans, ...newPlans].flatMap(({ plan }) => plan.enumPlans);
   const enumSql = postgresTransferEnumSql(enumPlans, operations.map(item => item.target));
   const viewPlans = await preparePostgresStructureViews(source, target, input, bindings, [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
@@ -137,7 +137,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     newPlans.flatMap(({ name, plan }) => plan[stage].map(sql => createStep(name, sql)));
   // 已有表先解除旧外键并建立新键。两类表的结构和键就绪后再建立所有新外键。
   const early = existingSteps.filter(step => step.phase < postgresStructureForeignPhase);
-  const remaining = [...enumSql.map(sql => createStep(input.target.database, sql)), ...ddl('beforeData'), ...ddl('afterData'),
+  const remaining = [...ddl('beforeData'), ...ddl('afterData'),
     ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql'), ...ddl('triggerSql'), ...ddl('policySql')];
   // 显式重置建表所在表空间，并把这个会话设置纳入可单独执行的预览。
   const tablespaceSql = "SET LOCAL default_tablespace = ''";
@@ -145,7 +145,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     check();
     await target.query(tablespaceSql, undefined, small);
   } };
-  const steps = [...early, ...(newPlans.length ? [tablespace] : []), ...remaining];
+  // 已有表的新增列、新表与后续视图可能共用同一个待建枚举类型。
+  const steps = [...enumSql.map(sql => createStep(input.target.database, sql)), ...early, ...(newPlans.length ? [tablespace] : []), ...remaining];
   const statements = [...steps.map(({ name, sql }) => ({ target: name, sql })),
     ...viewPlans.flatMap(({ view, plan }) => plan.sql.map(sql => ({ target: view.target, sql })))];
   const effects = plans.map(({ name, plan }) => ({ target: name, checkedColumns: plan.checkedColumns,

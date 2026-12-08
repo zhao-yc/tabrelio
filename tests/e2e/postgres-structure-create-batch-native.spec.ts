@@ -88,6 +88,93 @@ test('另存结构同步 SQL，取消保留原文件，可在核对目标库后�
   } finally { await Promise.allSettled([left.end(), right.end(), wrong.end()]); }
 });
 
+test('已有表补建原生枚举字段并复用兼容类型，目录漂移使预览失效', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const table = '"public"."枚举结构"', stage = '"public"."结构阶段"', status = '"public"."结构状态"';
+  const modal = page.getByRole('dialog', { name: structure.title, exact: true });
+  const compare = modal.getByRole('button', { name: structure.run, exact: true });
+  const preview = modal.getByRole('button', { name: structure.preview, exact: true });
+  const plan = modal.getByRole('group', { name: structure.statements, exact: true });
+  const alert = modal.getByRole('alert');
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TYPE ${stage} AS ENUM ('待审','已完成');
+      COMMENT ON TYPE ${stage} IS '阶段说明';
+      CREATE TYPE ${status} AS ENUM ('旧','新');
+      CREATE FUNCTION public.enum_structure_default() RETURNS ${stage} LANGUAGE sql IMMUTABLE AS 'SELECT ''待审''::${stage}';
+      CREATE TABLE ${table}(id integer PRIMARY KEY, status ${status} DEFAULT '新',
+        stage ${stage} NOT NULL DEFAULT '待审', trail ${stage}[] DEFAULT '[0:1]={已完成,NULL}',
+        external_default ${stage} DEFAULT public.enum_structure_default());
+      COMMENT ON COLUMN ${table}.stage IS '评审字段';`);
+    await right.query(`CREATE TYPE ${stage} AS ENUM ('已完成','待审');
+      CREATE TYPE ${status} AS ENUM ('旧','新');
+      CREATE TABLE ${table}(id integer PRIMARY KEY, status ${status} DEFAULT '旧');
+      INSERT INTO ${table}(id) VALUES (1);`);
+    const typeOid = async () => (await right.query('SELECT $1::regtype::oid::text AS oid', [status])).rows[0].oid;
+    const originalOid = await typeOid();
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('枚举来源', database, port), profile('枚举目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('同步窗口归属已变化'); })).click();
+    for (const [side, connection, db] of [[structure.source, '枚举来源', database], [structure.target, '枚举目标', destination]]) {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(table);
+    }
+    const select = async () => {
+      await compare.click();
+      for (const name of ['字段定义 stage', '字段定义 trail', '默认值 status'])
+        await modal.getByRole('checkbox', { name, exact: true }).check();
+      await expect(modal.getByRole('row').filter({ has: page.getByRole('cell', { name: 'external_default', exact: true }) }))
+        .toContainText('依赖目标库尚未核对');
+    };
+    await select();
+    await preview.click();
+    await expect(alert).toContainText('目标枚举类型或成员顺序不兼容');
+    await right.query(`DROP TYPE ${stage}`);
+    const prepare = async () => {
+      await preview.click();
+      const sql = await plan.locator('pre').innerText();
+      expect(sql.match(/CREATE TYPE/g)).toHaveLength(1);
+      expect(sql.indexOf('CREATE TYPE ' + stage)).toBeLessThan(sql.indexOf('ADD COLUMN "stage"'));
+      expect(sql).toContain('COMMENT ON TYPE ' + stage);
+      await plan.getByLabel(structure.confirmation, { exact: true }).fill(destination + '.' + table);
+    };
+    const apply = modal.getByRole('button', { name: structure.apply, exact: true });
+    await prepare();
+    await left.query(`ALTER TYPE ${stage} ADD VALUE '退回' BEFORE '已完成'`);
+    await apply.click();
+    await expect(alert).toContainText(structure.stale);
+    expect((await right.query('SELECT to_regtype($1) AS created', [stage])).rows).toEqual([{ created: null }]);
+    expect((await right.query(`SELECT * FROM ${table}`)).rows).toEqual([{ id: 1, status: '旧' }]);
+    await select();
+    await prepare();
+    await apply.click();
+    await expect(modal.getByRole('status')).toContainText('已同步并核对 3 项结构差异');
+    expect(await typeOid()).toBe(originalOid);
+    expect((await right.query(`SELECT id,status::text,stage::text,array_dims(trail) AS dims,
+      trail[0]::text AS first,trail[1]::text AS second FROM ${table}`)).rows)
+      .toEqual([{ id: 1, status: '旧', stage: '待审', dims: '[0:1]', first: '已完成', second: null }]);
+    expect((await right.query(`INSERT INTO ${table}(id) VALUES (2) RETURNING status::text,stage::text`)).rows)
+      .toEqual([{ status: '新', stage: '待审' }]);
+    expect((await right.query(`SELECT enum_range(NULL::${stage})::text AS members, obj_description($1::regtype,'pg_type') AS note,
+      col_description($2::regclass,3) AS field_note`, [stage, table])).rows)
+      .toEqual([{ members: '{待审,退回,已完成}', note: '阶段说明', field_note: '评审字段' }]);
+    expect(pageErrors).toEqual([]);
+    await modal.getByRole('button', { name: structure.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('从多表比较批量补建，既有父表和同批父表按各自配对绑定', async ({}, info) => {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const catalogue = '"public"."原目录"', pairedCatalogue = '"部署 区"."异名目录"';
@@ -226,6 +313,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL);
       CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
       CREATE TYPE ${enumeration} AS ENUM ('已新建','完成');
+      ALTER TABLE ${base} ADD COLUMN trail ${enumeration}[] DEFAULT '{完成,NULL}';
       CREATE TABLE ${missing}(id int PRIMARY KEY, stage ${enumeration} DEFAULT '已新建');
       ${triggerSql};
       CREATE TRIGGER "随结构补建" BEFORE INSERT ON ${missing} FOR EACH ROW EXECUTE FUNCTION ${triggerFunction}();
@@ -279,6 +367,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await baseRow.getByRole('button', { name: compare.inspect, exact: true }).click();
     await main.getByRole('button', { name: structure.run, exact: true }).click();
     await main.getByRole('checkbox', { name: '字段定义 amount', exact: true }).check();
+    await main.getByRole('checkbox', { name: '字段定义 trail', exact: true }).check();
     await main.getByRole('button', { name: compare.stage, exact: true }).click();
 
     const stageView = async (source: string, createMissing: boolean) => {
@@ -320,12 +409,13 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     };
     await plan();
     const sql = await review.locator('pre').innerText();
-    const names = ['ALTER TABLE ONLY ' + base + ' ADD COLUMN', "SET LOCAL default_tablespace = ''", 'CREATE TYPE ' + enumeration, 'CREATE TABLE ' + alias,
+    const names = ['CREATE TYPE ' + enumeration, 'ALTER TABLE ONLY ' + base + ' ADD COLUMN', "SET LOCAL default_tablespace = ''", 'CREATE TABLE ' + alias,
       'CREATE TRIGGER "随结构补建"', 'CREATE POLICY "补建行级策略"', 'FORCE ROW LEVEL SECURITY',
       'CREATE OR REPLACE VIEW ' + parentTarget, 'CREATE VIEW ' + child];
     const positions = names.map(name => sql.indexOf(name));
     expect(positions.every(position => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    expect(sql.match(/CREATE TYPE/g)).toHaveLength(1);
     expect(sql).toContain('FROM ' + alias);
     expect(sql).toContain('FROM ' + parentTarget);
     expect(sql).toContain('FROM ' + lookupTarget);
@@ -351,7 +441,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await right.query(`ALTER TABLE ${external} ALTER COLUMN extra TYPE integer`);
     await plan();
     await apply.click();
-    await expect(comparison.getByRole('status')).toContainText('已同步并核对 5 项结构差异');
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 6 项结构差异');
     await expect(queue).toHaveCount(0);
     expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
     expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{
@@ -361,6 +451,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     expect((await right.query(`SELECT * FROM ${missing}`)).rows).toEqual([{ id: 999 }]);
     expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 999, amount: 555 }]);
     expect((await right.query(`SELECT * FROM ${lookup}`)).rows).toEqual([{ code: 999 }]);
+    expect((await right.query(`SELECT trail::text FROM ${base}`)).rows).toEqual([{ trail: '{完成,NULL}' }]);
     const dependencies = await right.query("SELECT count(DISTINCT d.refobjid)::int AS bound FROM pg_rewrite r JOIN pg_depend d ON " +
       "d.classid='pg_rewrite'::regclass AND d.objid=r.oid WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass " +
       'AND d.refobjid=ANY($2::regclass[])', [child, [parentTarget, alias, external, lookupTarget]]);
