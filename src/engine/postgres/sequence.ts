@@ -9,6 +9,11 @@ export const postgresSequenceVisibleSql = `CASE WHEN c.relkind = 'S' THEN pg_cat
   OR pg_catalog.pg_has_role(c.relowner, 'USAGE') ELSE false END`;
 const catalogSchema = postgresSequenceInfoSchema.omit({ stamp: true, canManage: true, owner: true });
 
+/** 以限定表名和字段名生成不会截断的独立序列名。 */
+export function postgresOwnedSequenceName(table: string, column: string) {
+  return 'tabrelio_' + createHash('sha256').update(table + '\0' + column).digest('hex').slice(0, 24);
+}
+
 /** 从目录读取序列的精确参数、可见分配值和所属字段。 */
 export async function readPostgresSequence(connection: PostgresConnection, table: string, verifyingOid?: string) {
   const { schema, name } = postgresRelationName(table);

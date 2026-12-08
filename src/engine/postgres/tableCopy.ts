@@ -2,9 +2,13 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableCopyInput } from '../../shared/postgresTableCopy';
 import type { PostgresConnection } from './connection';
+import { postgresOwnedSequenceName, readPostgresSequenceAllocation } from './sequence';
+import { readPostgresOwnedSequences, type PostgresOwnedSequence } from './tableBackup';
 
-const factsBudget = { rows: 1601, bytes: 512 * 1024 };
-interface CopyColumn { name: string; signature: string; generated: boolean; identity: boolean; cycle: boolean; sequenceDefault: boolean; }
+interface CopyColumn {
+  name: string; signature: string; generated: boolean; identity: boolean; cycle: boolean;
+  sequenceDefault: boolean; defaultExpression: string | null; defaultDependencies?: string;
+}
 
 /** 目录原文以 OID 和目录行版本共同签名。数据提交不参与结构代次。 */
 export async function readPostgresCopySource(connection: PostgresConnection, input: PostgresTableCopyInput) {
@@ -39,15 +43,21 @@ export async function readPostgresCopySource(connection: PostgresConnection, inp
       typeof row?.c0 !== 'string' || typeof row.c2 !== 'string')
     throw Error('来源必须是可读取的普通 PostgreSQL 持久表，分区和继承表暂不支持');
   if (input.mode === 'data' && row.c3 !== 'f') throw Error('启用了行级安全策略的表仅支持复制结构');
-  const columns = await readPostgresCopyColumns(connection, row.c0);
-  if (columns.some(column => column.sequenceDefault)) throw Error('来源默认值引用序列，请先转换为独立标识列或显式移除该默认值');
-  if (input.mode === 'data' && columns.some(column => column.cycle)) throw Error('循环标识序列仅支持复制结构');
+  const fields = await readPostgresCopyColumns(connection, row.c0);
+  const serials = fields.some(column => column.sequenceDefault)
+    ? await readPostgresOwnedSequences(connection, row.c0, true) : new Map<string, PostgresOwnedSequence>();
+  const unsupported = fields.find(column => column.sequenceDefault && !serials.has(column.name));
+  if (unsupported) throw Error('来源字段引用外部、共享或无法独立复制的序列：' + unsupported.name);
+  if (input.mode === 'data' && (fields.some(column => column.cycle) || [...serials.values()].some(serial => serial.cycle)))
+    throw Error('循环序列仅支持复制结构');
+  const columns = serials.size ? await readPostgresCopyColumns(connection, row.c0, true) : fields;
   const comment = typeof row.c1 === 'string' ? row.c1 : null;
-  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment]), columns };
+  const defaults = serials.size ? columns.map(column => [column.defaultExpression, column.defaultDependencies]) : [];
+  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment, [...serials], defaults]), columns, serials };
 }
 
 /** 比较字段类型、修饰、排序规则、空值约束、标识和生成方式。 */
-export async function readPostgresCopyColumns(connection: PostgresConnection, oid: string): Promise<CopyColumn[]> {
+export async function readPostgresCopyColumns(connection: PostgresConnection, oid: string, includeDefaults = false): Promise<CopyColumn[]> {
   const result = await connection.query(`
     SELECT a.attname,
       pg_catalog.jsonb_build_array(a.attname, a.atttypid::text, a.atttypmod, a.attcollation::text,
@@ -56,20 +66,30 @@ export async function readPostgresCopyColumns(connection: PostgresConnection, oi
       COALESCE(q.seqcycle, false),
       COALESCE(a.attgenerated = '' AND (pg_catalog.pg_get_expr(f.adbin, f.adrelid) ~* '\\mnextval\\M'
         OR EXISTS (SELECT FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class seq ON seq.oid = d.refobjid AND seq.relkind = 'S'
-          WHERE d.classid = 'pg_catalog.pg_attrdef'::regclass AND d.objid = f.oid AND d.refclassid = 'pg_catalog.pg_class'::regclass)), false)
+          WHERE d.classid = 'pg_catalog.pg_attrdef'::regclass AND d.objid = f.oid AND d.refclassid = 'pg_catalog.pg_class'::regclass)), false),
+      CASE WHEN $2::boolean AND a.attidentity = '' AND a.attgenerated = '' THEN pg_catalog.pg_get_expr(f.adbin, f.adrelid) END,
+      CASE WHEN $2::boolean AND a.attidentity = '' AND a.attgenerated = '' AND f.oid IS NOT NULL THEN
+        (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(d.refclassid::text,d.refobjid::text,d.refobjsubid)
+          ORDER BY d.refclassid,d.refobjid,d.refobjsubid)::text FROM pg_catalog.pg_depend d
+        WHERE d.classid='pg_catalog.pg_attrdef'::regclass AND d.objid=f.oid
+          AND NOT (d.deptype='a' AND d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=a.attrelid AND d.refobjsubid=a.attnum))
+      END
     FROM pg_catalog.pg_attribute a
     LEFT JOIN pg_catalog.pg_attrdef f ON f.adrelid = a.attrelid AND f.adnum = a.attnum
     LEFT JOIN pg_catalog.pg_sequence q ON q.seqrelid = CASE WHEN a.attidentity <> '' THEN
       pg_catalog.pg_get_serial_sequence(a.attrelid::regclass::text, a.attname)::regclass END
     WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
     ORDER BY a.attnum
-  `, [oid], factsBudget);
+  `, [oid, includeDefaults], { rows: 1601, bytes: (includeDefaults ? 4 : 0.5) * 1024 * 1024 });
   if (result.truncated || !result.rows.length || result.rows.length > 1600 ||
-      result.rows.some(row => typeof row.c0 !== 'string' || typeof row.c1 !== 'string'))
+      result.rows.some(row => typeof row.c0 !== 'string' || typeof row.c1 !== 'string' ||
+        (row.c6 !== null && typeof row.c6 !== 'string') || (row.c7 !== null && typeof row.c7 !== 'string')))
     throw Error('来源字段回包不完整或超过复制预算');
   return result.rows.map(row => ({
     name: String(row.c0), signature: String(row.c1), generated: row.c2 === 't', identity: row.c3 === 't',
     cycle: row.c4 === 't', sequenceDefault: row.c5 === 't',
+    defaultExpression: typeof row.c6 === 'string' ? row.c6 : null,
+    defaultDependencies: typeof row.c7 === 'string' ? row.c7 : undefined,
   }));
 }
 
@@ -92,12 +112,31 @@ SELECT pg_catalog.setval(oid, (LEAST(candidate, bound) * dir)::bigint, candidate
 }
 
 /** SQL 只使用目录字段、受限标识符和固定运算，生成列由目标表计算。 */
-export function postgresTableCopySql(input: PostgresTableCopyInput, columns: CopyColumn[], comment: string | null) {
+export function postgresTableCopySql(input: PostgresTableCopyInput, columns: CopyColumn[], comment: string | null,
+  serials: ReadonlyMap<string, PostgresOwnedSequence> = new Map()) {
   const original = postgresRelationName(input.source);
   const source = postgresIdentifier(original.schema) + '.' + postgresIdentifier(original.name);
   const target = postgresIdentifier(input.schema) + '.' + postgresIdentifier(input.name);
   const lock = 'LOCK TABLE ONLY ' + source + ' IN ACCESS SHARE MODE';
-  const statements = ['CREATE TABLE ' + target + ' (LIKE ' + source + ' INCLUDING ALL)'];
+  const statements = ['CREATE TABLE ' + target + ' (LIKE ' + source + (serials.size ? ' INCLUDING ALL EXCLUDING DEFAULTS)' : ' INCLUDING ALL)')];
+  const sequences = new Map<string, { name: string; qualified: string }>();
+  if (serials.size) {
+    // 先排除默认值，随后恢复普通默认值并绑定副本序列，建表期间也不会引用来源序列。
+    for (const column of columns) {
+      const field = postgresIdentifier(column.name), sequence = serials.get(column.name);
+      let expression = column.defaultExpression;
+      if (sequence) {
+        const name = postgresOwnedSequenceName(target, column.name);
+        const qualified = postgresIdentifier(input.schema) + '.' + postgresIdentifier(name);
+        sequences.set(column.name, { name, qualified });
+        statements.push(`CREATE ${sequence.persistence === 'u' ? 'UNLOGGED ' : ''}SEQUENCE ${qualified} AS ${sequence.type} ${sequence.options}
+  OWNED BY ${target}.${field}`);
+        if (sequence.comment !== null) statements.push('COMMENT ON SEQUENCE ' + qualified + ' IS ' + postgresDdlLiteral(sequence.comment));
+        expression = 'pg_catalog.nextval(' + postgresDdlLiteral(qualified) + '::pg_catalog.regclass)';
+      }
+      if (expression !== null) statements.push('ALTER TABLE ONLY ' + target + ' ALTER COLUMN ' + field + ' SET DEFAULT (' + expression + ')');
+    }
+  }
   if (comment !== null) statements.push('COMMENT ON TABLE ' + target + ' IS ' + postgresDdlLiteral(comment));
   if (input.mode === 'data') {
     const writable = columns.filter(column => !column.generated).map(column => postgresIdentifier(column.name));
@@ -106,7 +145,32 @@ export function postgresTableCopySql(input: PostgresTableCopyInput, columns: Cop
       'INSERT INTO ' + target + ' (' + writable.join(', ') + ')' +
       (columns.some(column => column.identity) ? ' OVERRIDING SYSTEM VALUE' : '') +
       ' SELECT ' + writable.join(', ') + ' FROM ONLY ' + source);
-    statements.push(...columns.filter(column => column.identity).map(column => advancePostgresCopySequence(target, column.name)));
+    statements.push(...columns.filter(column => column.identity || sequences.has(column.name))
+      .map(column => advancePostgresCopySequence(target, column.name)));
   }
-  return { table: target, lock, statements };
+  return { table: target, lock, statements, sequences };
+}
+
+/** 当复制步骤重放默认值时，确认副本配置、序列身份和绑定均符合预览。 */
+export async function verifyPostgresCopyDefaults(connection: PostgresConnection, oid: string, original: Awaited<ReturnType<typeof readPostgresCopySource>>,
+  columns: CopyColumn[], sequences: ReturnType<typeof postgresTableCopySql>['sequences'], structureOnly: boolean) {
+  if (!sequences.size) return;
+  const bindings = await readPostgresOwnedSequences(connection, oid, true);
+  for (const [index, source] of original.columns.entries()) {
+    const planned = sequences.get(source.name);
+    if (!planned) {
+      const actual = columns[index];
+      if (actual?.defaultExpression !== source.defaultExpression || actual?.defaultDependencies !== source.defaultDependencies)
+        throw Error('副本默认值或其目录绑定与来源不同：' + source.name);
+      continue;
+    }
+    const previous = original.serials.get(source.name)!, actual = bindings.get(source.name);
+    if (!actual || actual.oid === previous.oid || actual.name !== planned.qualified ||
+        actual.type !== previous.type || actual.options !== previous.options || actual.persistence !== previous.persistence || actual.comment !== previous.comment)
+      throw Error('未确认副本独立序列的参数或字段绑定：' + source.name);
+    if (structureOnly) {
+      const allocation = await readPostgresSequenceAllocation(connection, planned.qualified);
+      if (allocation.called || allocation.value !== previous.settings.start) throw Error('副本序列起始值与预览不同：' + source.name);
+    }
+  }
 }

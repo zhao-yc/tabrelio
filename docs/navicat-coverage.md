@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 同库整表复制支持为传统 `serial` 字段重建独立序列。普通默认值和序列备注随副本复制，数据模式按副本的实际值继续取号。M01 继续为部分覆盖。[PostgreSQL 整表复制](development/postgres-table-copy-20261106.md)
+
 PostgreSQL 结构同步支持同类型的传统自增列与标识列互转。应用保留现有记录，并用目标数据和原序列分配边界计算新序列的首个编号。M02 继续为部分覆盖。[同步标识列](development/postgres-structure-compare-20261202.md#同步标识列)
 
 PostgreSQL 结构同步支持补建 `serial` 字段、为同类型普通整数列设置自增默认值，以及原位同步已绑定的自增序列参数。原位同步保留目标绑定和已分配的编号。M02 继续为部分覆盖。[同步自增字段](development/postgres-structure-compare-20261202.md#同步自增字段)

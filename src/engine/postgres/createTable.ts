@@ -19,7 +19,7 @@ import { postgresRoutineCreateSchema, postgresRoutineManageSchema, type Postgres
   type PostgresRoutineManageInput } from '../../shared/postgresRoutine';
 import { compilePostgresRoutineManage } from './routine';
 import { postgresTableCopyPreviewSchema, type PostgresTableCopyInput } from '../../shared/postgresTableCopy';
-import { postgresTableCopySql, readPostgresCopyColumns, readPostgresCopySource } from './tableCopy';
+import { postgresTableCopySql, readPostgresCopyColumns, readPostgresCopySource, verifyPostgresCopyDefaults } from './tableCopy';
 import { postgresTableManagePreviewSchema, type PostgresTableManageInput } from '../../shared/postgresTableManage';
 import { readPostgresTableManageFacts } from './tableManage';
 import { postgresTableTruncatePlan } from './tableTruncate';
@@ -311,14 +311,14 @@ export class PostgresCreateTableWorkspace {
     const draft = postgresTableCopyPreviewSchema.parse(raw);
     return this.prepareRelation(input, 'tableCopy', connect, () => async connection => {
       const original = await readPostgresCopySource(connection, draft);
-      const sql = postgresTableCopySql(draft, original.columns, original.comment);
+      const sql = postgresTableCopySql(draft, original.columns, original.comment, original.serials);
       return {
         ...sql, protocol: 'extended', statementTimeout: '120s', success: 'PostgreSQL 表副本已确认创建',
         commands: sql.statements.map(statement => statement.startsWith('WITH ') ? { tag: 'SELECT', rows: 1 } : { tag: statement.split(' ', 1)[0] }),
         async preflight(current) {
           const actual = await readPostgresCopySource(current, draft);
           if (actual.stamp !== original.stamp) throw Error('来源表结构已变化，请重新预览');
-          return preflight(current, draft, draft.name, [], '表');
+          return preflight(current, draft, draft.name, [], '表', [...sql.sequences.values()].map(sequence => sequence.name));
         },
         async verify(current, schemaOid, insertedRows) {
           const result = await current.query(`
@@ -329,9 +329,10 @@ export class PostgresCreateTableWorkspace {
           const row = result.rows[0];
           if (result.truncated || result.rows.length !== 1 || typeof row?.c0 !== 'string' || row.c0 === original.oid || row.c1 !== original.comment)
             throw Error('未确认新表的独立身份或注释');
-          const columns = await readPostgresCopyColumns(current, row.c0);
+          const columns = await readPostgresCopyColumns(current, row.c0, original.serials.size > 0);
           if (JSON.stringify(columns.map(column => column.signature)) !== JSON.stringify(original.columns.map(column => column.signature)))
             throw Error('实际副本字段与来源结构不同，未提交');
+          await verifyPostgresCopyDefaults(current, row.c0, original, columns, sql.sequences, draft.mode === 'structure');
           if (draft.mode === 'data') {
             const count = await current.query('SELECT pg_catalog.count(*)::text FROM ONLY ' + sql.table, undefined, budget());
             if (!Number.isSafeInteger(insertedRows) || count.rows[0]?.c0 !== String(insertedRows))

@@ -1,10 +1,9 @@
-import { createHash } from 'node:crypto';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './createTable';
-import { readPostgresSequence, readPostgresSequenceAllocation } from './sequence';
+import { postgresOwnedSequenceName, readPostgresSequence, readPostgresSequenceAllocation } from './sequence';
 import { preparePostgresSequenceAttachment } from './structureIdentity';
 import type { preparePostgresSequenceTransition } from './structureSequenceTransition';
 import { readPostgresOwnedSequences, type PostgresOwnedSequence } from './tableBackup';
@@ -71,8 +70,7 @@ export async function preparePostgresStructureSerial(target: PostgresConnection,
   column: string, serial: PostgresOwnedSequence, destination?: Column,
   replacement?: Awaited<ReturnType<typeof preparePostgresSequenceTransition>>) {
   const { schema } = postgresRelationName(table);
-  const relationName = replacement?.original.info.name ??
-    'tabrelio_' + createHash('sha256').update(table + '\0' + column).digest('hex').slice(0, 24);
+  const relationName = replacement?.original.info.name ?? postgresOwnedSequenceName(table, column);
   const name = quote(schema) + '.' + quote(relationName);
   const namespace = replacement?.original.schemaOid ??
     await preflightPostgresNewRelation(target, { database: target.database, schema }, relationName, [], '序列');

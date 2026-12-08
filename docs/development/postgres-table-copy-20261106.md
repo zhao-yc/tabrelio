@@ -4,9 +4,11 @@
 
 向另一数据库的新表或已有表迁移时，可使用[PostgreSQL 数据传输](postgres-table-transfer-20261202.md)。
 
-结构按 PostgreSQL `LIKE INCLUDING ALL` 创建，额外保留表注释。范围包括字段类型、默认值、生成表达式、检查约束、索引和注释。外键、触发器、行级安全策略、授权和所有者需单独设置。分区、继承、临时表和 UNLOGGED 表暂不可复制。检测到默认值直接引用序列时拒绝，避免副本复用来源序列。启用行级安全或循环标识序列的表只开放结构复制。[PostgreSQL CREATE TABLE](https://www.postgresql.org/docs/18/sql-createtable.html)
+结构按 PostgreSQL `LIKE INCLUDING ALL` 创建，额外保留表注释。范围包括字段类型、默认值、生成表达式、检查约束、索引和注释。外键、触发器、行级安全策略、授权和所有者需单独设置。分区、继承、临时表和 UNLOGGED 表暂不可复制。[PostgreSQL CREATE TABLE](https://www.postgresql.org/docs/18/sql-createtable.html)
 
-确认时在服务器事务内取来源 `ACCESS SHARE` 锁，复核来源结构和目标名称。普通写入可以继续。数据模式通过一条 `INSERT … SELECT` 读取该语句可见的已提交行，覆盖整表，不受网格的筛选和分页限制。生成列由服务器重新计算，标识列保留已有值，新表的独立序列按副本实际值、步长和边界推进。提交前核对新表身份、字段、实际行数和来源结构。目标同名或来源结构变更须重新预览。确认后的语句超时为 120 秒，锁等待超时为 5 秒。若连接中断导致提交结果未知，应先核对目标 schema。[PostgreSQL LOCK](https://www.postgresql.org/docs/18/sql-lock.html) · [PostgreSQL 序列函数](https://www.postgresql.org/docs/18/functions-sequence.html)
+标识列和字段自身独占的 `serial` 序列随表独立复制。传统自增序列的类型、步长、起始值、范围、缓存、循环、日志属性和备注沿用来源。含传统自增列时，副本先排除来源默认值，再恢复普通默认值并绑定新序列。应用会核对恢复后的默认表达式及其目录绑定。只复制结构时，新序列从声明的起始值开始。引用外部或共享序列的默认值会阻止复制。启用行级安全或循环序列的表只开放结构复制。[PostgreSQL CREATE SEQUENCE](https://www.postgresql.org/docs/18/sql-createsequence.html)
+
+确认时在服务器事务内取来源 `ACCESS SHARE` 锁，复核来源结构和目标名称。普通写入可以继续。数据模式通过一条 `INSERT … SELECT` 读取该语句可见的已提交行，覆盖整表，不受网格的筛选和分页限制。生成列由服务器重新计算，自增列保留已有值，新表的独立序列按副本实际值、步长和边界推进。提交前核对新表身份、字段、自增绑定、实际行数和来源结构。目标表或待建序列同名、来源定义变化时须重新预览。确认后的语句超时为 120 秒，锁等待超时为 5 秒。若连接中断导致提交结果未知，应先核对目标 schema。[PostgreSQL LOCK](https://www.postgresql.org/docs/18/sql-lock.html) · [PostgreSQL 序列函数](https://www.postgresql.org/docs/18/functions-sequence.html)
 
 ## 验收
 
@@ -15,3 +17,5 @@
 - macOS Electron 原生窗口专项通过。独立客户端在预览时确认目标表尚未创建，提交后读取六条副本记录，核对有符号 64 位整数上下界、定点数、字节、NULL、空文本和生成列。副本新增行取得 `9007199254740999`，原表仍为六行。窗口正常退出，临时配置和本轮独占实库资源均已清理。
 - 首轮实库的 zsh 包装在测试和清理结束后尝试给只读变量赋值，外层退出码为 1。定稿前调整了 SQL 预览样式，并修正了集成测试夹具的 `pg` 类型检查错误。原始结果和日志均保留。
 - 跨引擎的新建表复制，以及本文同库新建副本的任务取消待实现。Windows、安装包及其他 PostgreSQL 版本待验。
+
+2026-12-08，macOS arm64 原生 Electron 与 Server-200 的 PostgreSQL 18.6 实库首轮通过 12 项结构及迁移回归，最终构建通过整表复制和跨库传输 2 项复测。独立读回核对了升序与降序自增、标识列和原字段默认值、来源序列不受影响、同名序列拦截、来源参数和函数改名后的预览失效，以及复制数据失败时表和新序列一起回滚。最终构建、类型检查及 60 项相关单测通过，两轮独占实例和匿名数据卷均已回收。Windows 和安装包待验。

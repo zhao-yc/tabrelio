@@ -1,0 +1,162 @@
+import { expect, test as base } from '@playwright/test';
+import { Client } from 'pg';
+import type { PostgresConnectionProfile } from '../../src/shared/contracts';
+import { postgresTableCopyZh as text } from '../../src/renderer/locales/postgresTableCopy.zh-CN';
+
+type Runtime = typeof import('./desktop-fixture');
+const enabled = !process.argv.includes('--list') && process.env.DBARK_POSTGRES_TABLE_COPY_NATIVE === '1';
+const test: typeof base = enabled ? (require('./desktop-fixture') as Runtime).test : base;
+test.skip(!enabled, '仅使用本轮独占 PostgreSQL 普通表复制实例');
+test.use({ trace: 'off', screenshot: 'off', video: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
+test.describe.configure({ timeout: 120000, retries: 0 });
+
+test('复制 PostgreSQL 表时重建独占串联序列，保留普通默认值并按实际副本继续取号', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', user = process.env.DBARK_POSTGRES_TEST_USER ?? '';
+  const password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '', port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin','win32'].includes(process.platform) ||
+      info.retry || info.config.workers !== 1 || user !== database || !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) ||
+      !/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535 ||
+      ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]))
+    throw Error('仅允许本轮独占的回环 PostgreSQL 和源码 Electron');
+  const client = new Client({ host: '127.0.0.1', port, database, user, password, connectionTimeoutMillis: 4000 });
+  const source = '"整表 源"."订单""原"', serial = '"整表 源"."票号"', reverse = '"整表 源"."倒号"';
+  const target = '"整表 目标"."数据副本"', structure = '"整表 目标"."空副本"';
+  const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+  const alert = dialog.getByRole('alert');
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const openCopy = () => page.locator('.postgres-table-tab:visible').getByRole('button', { name: text.open, exact: true }).click();
+  const loadCopy = async (name: string, mode: 'structure' | 'data') => {
+    await openCopy();
+    await dialog.getByLabel(text.schema, { exact: true }).selectOption('整表 目标');
+    await dialog.getByLabel(text.name, { exact: true }).fill(name);
+    await dialog.getByLabel(text.mode, { exact: true }).selectOption(mode);
+  };
+  const preview = async () => {
+    await action(text.preview).click();
+    const sql = dialog.locator('pre');
+    await expect(sql.or(alert).first()).toBeVisible();
+    expect(await alert.allTextContents()).toEqual([]);
+    return sql.innerText();
+  };
+  const apply = async () => {
+    await dialog.getByRole('checkbox', { name: text.confirm, exact: true }).check();
+    await action(text.apply).click();
+  };
+  const serialsOf = async (table: string) => (await client.query(`
+    SELECT a.attname AS field, q.seqrelid::text AS oid, n.nspname AS schema, q.seqincrement::text AS step,
+      q.seqcache::text AS cache, obj_description(q.seqrelid,'pg_class') AS note
+    FROM pg_attribute a
+    JOIN pg_sequence q ON q.seqrelid=pg_get_serial_sequence($1::text,a.attname)::regclass
+    JOIN pg_class c ON c.oid=q.seqrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE a.attrelid=$1::text::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum`, [table])).rows;
+  const emptyTarget = async () => {
+    expect((await client.query("SELECT to_regclass($1) AS target", [target])).rows).toEqual([{ target: null }]);
+    expect((await client.query(`SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='整表 目标' AND c.relkind='S' AND c.relname LIKE 'tabrelio_%'`)).rows).toEqual([{ n: 2 }]);
+  };
+  const sourceState = async () => (await client.query(`SELECT (SELECT last_value::text FROM ${serial}) AS ticket,
+    (SELECT last_value::text FROM ${reverse}) AS backward`)).rows[0];
+  try {
+    await client.connect();
+    await client.query(`CREATE SCHEMA "整表 源"; CREATE SCHEMA "整表 目标";
+      CREATE SEQUENCE ${serial} AS bigint START WITH 9007199254740993 INCREMENT BY 7;
+      CREATE SEQUENCE ${reverse} AS integer START WITH -3 INCREMENT BY -3 MINVALUE -999 MAXVALUE -1;
+      CREATE FUNCTION "整表 源".memo_default() RETURNS text LANGUAGE sql AS 'SELECT ''保留''''默认值''';
+      CREATE TABLE ${source}(
+        id bigint GENERATED ALWAYS AS IDENTITY (START WITH 500) PRIMARY KEY,
+        ticket bigint NOT NULL UNIQUE DEFAULT nextval('${serial}'),
+        backward integer NOT NULL DEFAULT nextval('${reverse}'),
+        memo text DEFAULT "整表 源".memo_default(),
+        generated text GENERATED ALWAYS AS (memo || '·生成') STORED
+      );
+      ALTER SEQUENCE ${serial} OWNED BY ${source}.ticket;
+      ALTER SEQUENCE ${reverse} OWNED BY ${source}.backward;
+      COMMENT ON SEQUENCE ${serial} IS '原序列备注';
+      COMMENT ON TABLE ${source} IS '复制表备注';
+      INSERT INTO ${source} DEFAULT VALUES;
+      CREATE TABLE "整表 源"."共享默认"(ticket bigint DEFAULT nextval('${serial}'));`);
+    const profile = { dialect: 'postgresql', id: '', name: '整表复制隔离库', host: '127.0.0.1',
+      port, database, user, password, group: '', color: '#426381', rememberPassword: false } satisfies PostgresConnectionProfile;
+    await page.evaluate(input => window.dbark.invoke('connections.save', input), profile);
+    await page.reload();
+    const connection = page.locator('.connection-row').filter({ hasText: profile.name });
+    await connection.locator('.tree-label').click();
+    await page.locator('.database-row').getByRole('button', { name: database, exact: true }).click();
+    const sourceItem = page.locator('.object-row .tree-label').getByText(source, { exact: true });
+    await sourceItem.click();
+    await loadCopy('空副本', 'structure');
+    await action(text.preview).click();
+    await expect(alert).toContainText('来源字段引用外部、共享或无法独立复制的序列');
+    await client.query(`DROP TABLE "整表 源"."共享默认"; ALTER SEQUENCE ${reverse} CYCLE;`);
+    await dialog.getByLabel(text.mode, { exact: true }).selectOption('data');
+    await action(text.preview).click();
+    await expect(alert).toContainText('循环序列仅支持复制结构');
+    await dialog.getByLabel(text.mode, { exact: true }).selectOption('structure');
+    const structureSql = await preview();
+    expect(structureSql).toContain('INCLUDING ALL EXCLUDING DEFAULTS');
+    expect(structureSql).toContain('ALTER COLUMN "memo" SET DEFAULT');
+    expect(structureSql).not.toContain('INSERT INTO');
+    expect(structureSql).not.toContain(serial);
+    await apply();
+    await expect(dialog).toBeHidden();
+    const sourceSerials = await serialsOf(source), structureSerials = await serialsOf(structure);
+    expect(structureSerials).toHaveLength(3);
+    expect(structureSerials.map(({ oid, schema }) => ({ independent: sourceSerials.every(item => item.oid !== oid), schema })))
+      .toEqual(Array.from({ length: 3 }, () => ({ independent: true, schema: '整表 目标' })));
+    expect(structureSerials.find(item => item.field === 'ticket')?.note).toBe('原序列备注');
+    expect((await client.query(`SELECT count(*)::int AS n FROM ${structure}`)).rows).toEqual([{ n: 0 }]);
+    expect((await client.query(`INSERT INTO ${structure} DEFAULT VALUES RETURNING id::text,ticket::text,backward,memo,generated`)).rows)
+      .toEqual([{ id: '500', ticket: '9007199254740993', backward: -3, memo: "保留'默认值", generated: "保留'默认值·生成" }]);
+    expect(await sourceState()).toEqual({ ticket: '9007199254740993', backward: '-3' });
+    await sourceItem.click();
+    await client.query(`ALTER SEQUENCE ${reverse} NO CYCLE`);
+    await loadCopy('数据副本', 'data');
+    await preview();
+    await client.query(`ALTER SEQUENCE ${reverse} CACHE 2`);
+    await apply();
+    await expect(alert).toContainText('来源表结构已变化');
+    await emptyTarget();
+    await preview();
+    await client.query(`ALTER FUNCTION "整表 源".memo_default() RENAME TO renamed_default;
+      CREATE FUNCTION "整表 源".memo_default() RETURNS text LANGUAGE sql AS 'SELECT ''同名替换''';`);
+    await apply();
+    await expect(alert).toContainText('来源表结构已变化');
+    await emptyTarget();
+    const dataSql = await preview();
+    const collision = dataSql.match(/CREATE SEQUENCE ("整表 目标"\."tabrelio_[a-f0-9]{24}")/)?.[1];
+    expect(collision).toBeTruthy();
+    await client.query(`CREATE SEQUENCE ${collision}`);
+    await apply();
+    await expect(alert).toContainText('目标 schema 已存在同名关系');
+    await client.query(`DROP SEQUENCE ${collision}`);
+    await emptyTarget();
+    await client.query(`INSERT INTO ${source}(id,ticket,backward,memo) OVERRIDING SYSTEM VALUE VALUES (599,42,-42,'拒绝副本');
+      ALTER TABLE ${source} ADD CONSTRAINT copy_block CHECK (memo <> '拒绝副本') NOT VALID;`);
+    const beforeFailure = await sourceState();
+    await preview();
+    await apply();
+    await expect(alert).toContainText('copy_block');
+    await emptyTarget();
+    expect(await sourceState()).toEqual(beforeFailure);
+    await client.query(`DELETE FROM ${source} WHERE id=599; ALTER TABLE ${source} DROP CONSTRAINT copy_block;`);
+    await preview();
+    await client.query(`INSERT INTO ${source}(memo) VALUES ('预览后写入')`);
+    const savedAllocation = await sourceState();
+    await apply();
+    await expect(dialog).toBeHidden();
+    const rows = (table: string) => client.query(`SELECT id::text,ticket::text,backward,memo,generated FROM ${table} ORDER BY id`);
+    expect((await rows(target)).rows).toEqual((await rows(source)).rows);
+    expect((await serialsOf(target)).find(item => item.field === 'backward')).toMatchObject({ step: '-3', cache: '2' });
+    expect((await client.query(`INSERT INTO ${target} DEFAULT VALUES RETURNING id::text,ticket::text,backward,memo,generated`)).rows)
+      .toEqual([{ id: '502', ticket: '9007199254741007', backward: -9, memo: "保留'默认值", generated: "保留'默认值·生成" }]);
+    expect(await sourceState()).toEqual(savedAllocation);
+    expect((await rows(source)).rows).toHaveLength(2);
+    expect(runtime.pageErrors).toEqual([]);
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    runtime.retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await client.end(); }
+});
