@@ -16,7 +16,9 @@ const sequence = z.object({
 }).strict();
 const catalogue = z.object({ column: z.string(), fieldType: oid, mode, settings, sequence }).strict();
 export type StructureIdentity = z.infer<typeof catalogue>;
-const budget = { rows: 2001, bytes: 4 * 1024 * 1024 };
+type SequenceBounds = Pick<StructureIdentity['settings'], 'start' | 'increment' | 'minimum' | 'maximum'>;
+type SequenceBackfill = { column: string; settings: SequenceBounds; label?: string };
+const budget = () => ({ rows: 2001, bytes: 4 * 1024 * 1024 });
 const sequenceName = (identity: StructureIdentity) =>
   postgresIdentifier(identity.sequence.schema) + '.' + postgresIdentifier(identity.sequence.name);
 
@@ -40,7 +42,7 @@ export async function readPostgresStructureIdentities(connection: PostgresConnec
     JOIN pg_catalog.pg_sequence q ON q.seqrelid=s.oid
     WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped AND a.attidentity<>''
     ORDER BY a.attnum
-  `, [tableOid], budget);
+  `, [tableOid], budget());
   if (result.truncated || result.rows.length > fields.length) throw Error('PostgreSQL 标识列或关联序列目录未完整返回');
   const identities = new Map<string, StructureIdentity>();
   for (const row of result.rows) {
@@ -67,7 +69,7 @@ export function postgresStructureIdentitySql(identity: StructureIdentity): strin
 }
 
 /** 启用标识属性时沿来源的等差序列越过目标存量编号，始终使用精确整数。 */
-export function postgresIdentityStartAfter(settings: StructureIdentity['settings'], extreme: string | null): string {
+export function postgresIdentityStartAfter(settings: SequenceBounds, extreme: string | null): string {
   const start = BigInt(settings.start), increment = BigInt(settings.increment);
   const distance = extreme === null ? -1n : increment > 0n ? BigInt(extreme) - start : start - BigInt(extreme);
   const next = distance < 0n ? start : start + (distance / (increment > 0n ? increment : -increment) + 1n) * increment;
@@ -79,22 +81,28 @@ export function postgresIdentityStartAfter(settings: StructureIdentity['settings
 /** 普通列必须没有原属序列，读出准确的全表边界后才能安全初始化新序列。 */
 export async function preparePostgresIdentityAttachment(target: PostgresConnection, table: string, tableOid: string,
   position: number, source: StructureIdentity): Promise<string> {
+  return preparePostgresSequenceAttachment(target, table, tableOid, position, source, true);
+}
+
+/** 已有列加默认值时保留 NULL 和编号，新序列从越过现有编号的位置起步。 */
+export async function preparePostgresSequenceAttachment(target: PostgresConnection, table: string, tableOid: string,
+  position: number, source: SequenceBackfill, requireNotNull: boolean): Promise<string> {
   const owned = await target.query(`
     SELECT EXISTS (SELECT FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON c.oid=d.objid AND c.relkind='S'
       WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=$1::oid AND d.refobjsubid=$2::int
         AND d.classid='pg_catalog.pg_class'::regclass AND d.objsubid=0 AND d.deptype IN ('a','i'))
-  `, [tableOid, position], budget);
+  `, [tableOid, position], budget());
   if (owned.truncated || owned.rows.length !== 1 || owned.rows[0]?.c0 !== 'f')
     throw Error('目标普通列仍有关联序列或其目录未能核对：' + source.column);
-  await target.query('SET LOCAL row_security = off', undefined, budget);
+  await target.query('SET LOCAL row_security = off', undefined, budget());
   const field = postgresIdentifier(source.column);
   const extremum = BigInt(source.settings.increment) > 0n ? 'max' : 'min';
   const result = await target.query(`SELECT pg_catalog.${extremum}(${field})::text,
-    EXISTS (SELECT 1 FROM ONLY ${table} WHERE ${field} IS NULL) FROM ONLY ${table}`, undefined, budget);
+    ${requireNotNull ? `EXISTS (SELECT 1 FROM ONLY ${table} WHERE ${field} IS NULL)` : 'false'} FROM ONLY ${table}`, undefined, budget());
   const row = result.rows[0];
   if (result.truncated || result.rows.length !== 1 || (row.c0 !== null && !postgresSequenceInteger.safeParse(row.c0).success) ||
       (row.c1 !== 't' && row.c1 !== 'f')) throw Error('目标已有编号的范围未完整返回');
-  if (row.c1 === 't') throw Error('目标标识字段仍有 NULL，需先补齐：' + source.column);
+  if (requireNotNull && row.c1 === 't') throw Error('目标标识字段仍有 NULL，需先补齐：' + source.column);
   return postgresIdentityStartAfter(source.settings, row.c0 as string | null);
 }
 
@@ -109,25 +117,25 @@ export async function verifyPostgresIdentityAttachment(target: PostgresConnectio
 export async function validatePostgresIdentityDetachment(target: PostgresConnection, identity: StructureIdentity): Promise<void> {
   const result = await target.query(`
     SELECT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE refclassid='pg_catalog.pg_class'::regclass AND refobjid=$1::oid)
-  `, [identity.sequence.oid], budget);
+  `, [identity.sequence.oid], budget());
   if (result.truncated || result.rows.length !== 1 || result.rows[0]?.c0 !== 'f')
     throw Error('原标识序列仍被其它对象引用或依赖未能核对：' + identity.column);
 }
 
 /** 补列会替已有行分配新值，必须确认原生序列在首轮分配中不会耗尽或循环。 */
-export async function validatePostgresIdentityBackfill(target: PostgresConnection, table: string,
-  identities: readonly StructureIdentity[]): Promise<void> {
-  if (!identities.length) return;
-  await target.query('SET LOCAL row_security = off', undefined, budget);
-  const result = await target.query('SELECT count(*)::text FROM ONLY ' + table, undefined, budget);
+export async function validatePostgresSequenceBackfill(target: PostgresConnection, table: string,
+  sequences: readonly SequenceBackfill[]): Promise<void> {
+  if (!sequences.length) return;
+  await target.query('SET LOCAL row_security = off', undefined, budget());
+  const result = await target.query('SELECT count(*)::text FROM ONLY ' + table, undefined, budget());
   const rows = result.rows[0]?.c0;
   if (result.truncated || result.rows.length !== 1 || typeof rows !== 'string' || !/^\d+$/.test(rows))
     throw Error('未核对目标表待补编号的行数');
-  for (const { column, settings } of identities) {
+  for (const { column, settings, label = '标识序列' } of sequences) {
     const increment = BigInt(settings.increment), start = BigInt(settings.start);
     const capacity = increment > 0n ? (BigInt(settings.maximum) - start) / increment + 1n
       : (start - BigInt(settings.minimum)) / -increment + 1n;
-    if (BigInt(rows) > capacity) throw Error('标识序列可分配的编号不足以补齐目标已有行：' + column);
+    if (BigInt(rows) > capacity) throw Error(label + '可分配的编号不足以补齐目标已有行：' + column);
   }
 }
 

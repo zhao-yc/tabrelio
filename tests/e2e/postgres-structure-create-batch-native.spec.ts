@@ -198,6 +198,99 @@ test('已有表同步枚举字段、检查约束和部分索引，核对已绑�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('结构同步补建独占 serial 并为已有整数列绑定自增默认值', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const source = '"来源 区"."自增账目"', table = '"public"."既有账目"';
+  const modal = page.getByRole('dialog', { name: structure.title, exact: true });
+  const action = (name: string) => modal.getByRole('button', { name, exact: true });
+  const select = (name: string) => modal.getByRole('checkbox', { name, exact: true });
+  const preview = modal.getByRole('group', { name: structure.statements, exact: true });
+  const alert = modal.getByRole('alert');
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE SCHEMA "来源 区";
+      CREATE SEQUENCE "来源 区".shared_counter;
+      CREATE TABLE ${source}(id int PRIMARY KEY, number bigserial UNIQUE, ticket smallserial, narrow smallserial,
+        external bigint DEFAULT nextval('"来源 区".shared_counter'), shared serial);
+      ALTER TABLE ${source} ADD COLUMN another int DEFAULT nextval('"来源 区"."自增账目_shared_seq"');
+      ALTER SEQUENCE "来源 区"."自增账目_number_seq" START WITH 9007199254740993 INCREMENT BY 7 CACHE 2;
+      ALTER SEQUENCE "来源 区"."自增账目_ticket_seq" MINVALUE -100 MAXVALUE 1 START WITH -1 INCREMENT BY -2 RESTART WITH -1;
+      ALTER SEQUENCE "来源 区"."自增账目_narrow_seq" MINVALUE 0 MAXVALUE 1 CYCLE;`);
+    await right.query(`CREATE TABLE ${table}(id int PRIMARY KEY, number bigint DEFAULT 17 UNIQUE);
+      INSERT INTO ${table} VALUES (1,9007199254740995),(2,NULL);`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('序列来源', database, port), profile('序列目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('同步窗口归属已变化'); })).click();
+    for (const [side, connection, db, relation] of [[structure.source, '序列来源', database, source], [structure.target, '序列目标', destination, table]]) {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(relation);
+    }
+    await action(structure.run).click();
+    for (const field of ['external', 'shared', 'another']) {
+      await expect(modal.getByRole('row').filter({ has: page.getByRole('cell', { name: field, exact: true }) }))
+        .toContainText('源字段依赖独立序列');
+    }
+    await select('字段定义 narrow').check();
+    await action(structure.preview).click();
+    await expect(alert).toContainText('自增序列可分配的编号不足');
+    const bind = async () => {
+      await select('字段定义 ticket').check();
+      await select('默认值 number').check();
+    };
+    const prepare = async (initial: string) => {
+      await action(structure.preview).click();
+      await expect(preview.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      const sql = await preview.locator('pre').innerText();
+      expect(sql.match(/CREATE SEQUENCE/g)).toHaveLength(2);
+      expect(sql.indexOf('CREATE SEQUENCE')).toBeLessThan(sql.indexOf('ADD COLUMN "ticket"'));
+      expect(sql).toContain('OWNED BY ' + table + '."ticket"');
+      expect(sql).toContain('RESTART WITH ' + initial);
+      await preview.getByLabel(structure.confirmation, { exact: true }).fill(destination + '.' + table);
+    };
+    await select('字段定义 narrow').uncheck();
+    await bind();
+    await prepare('9007199254741000');
+    await right.query(`INSERT INTO ${table} VALUES (3,9007199254741002)`);
+    await action(structure.apply).click();
+    await expect(alert).toContainText(structure.stale);
+    expect((await right.query("SELECT pg_get_serial_sequence($1,'number') AS sequence", [table])).rows).toEqual([{ sequence: null }]);
+
+    await action(structure.run).click();
+    await bind();
+    await prepare('9007199254741007');
+    await action(structure.apply).click();
+    await expect(modal.getByRole('status')).toContainText('已同步并核对 2 项结构差异');
+    const rows = (await right.query(`SELECT id,number::text,ticket FROM ${table} ORDER BY id`)).rows;
+    expect(rows.map(({ id, number }) => ({ id, number })))
+      .toEqual([{ id: 1, number: '9007199254740995' }, { id: 2, number: null }, { id: 3, number: '9007199254741002' }]);
+    expect(rows.map(row => row.ticket).sort((a, b) => a - b)).toEqual([-5, -3, -1]);
+    expect((await right.query(`INSERT INTO ${table}(id) VALUES (4) RETURNING number::text,ticket`)).rows)
+      .toEqual([{ number: '9007199254741007', ticket: -7 }]);
+    expect((await right.query(`SELECT s.seqstart::text AS start, s.seqincrement::text AS step, s.seqcache::text AS cache
+      FROM pg_sequence s WHERE s.seqrelid=pg_get_serial_sequence($1,'number')::regclass`, [table])).rows)
+      .toEqual([{ start: '9007199254740993', step: '7', cache: '2' }]);
+    await action(structure.run).click();
+    await expect(modal.getByRole('row').filter({ has: page.getByRole('cell', { name: 'narrow', exact: true }) })).toBeVisible();
+    await expect(select('默认值 number')).toHaveCount(0);
+    await expect(select('字段定义 ticket')).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+    await action(structure.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('从多表比较批量补建，既有父表和同批父表按各自配对绑定', async ({}, info) => {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const catalogue = '"public"."原目录"', pairedCatalogue = '"部署 区"."异名目录"';
@@ -337,6 +430,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
       CREATE TYPE ${enumeration} AS ENUM ('已新建','完成');
       ALTER TABLE ${base} ADD COLUMN trail ${enumeration}[] DEFAULT '{完成,NULL}';
+      ALTER TABLE ${base} ADD COLUMN ticket smallserial;
       ALTER TABLE ${base} ADD CONSTRAINT trail_required CHECK (trail @> ARRAY['完成'::${enumeration}]);
       CREATE TABLE ${missing}(id int PRIMARY KEY, stage ${enumeration} DEFAULT '已新建');
       ${triggerSql};
@@ -392,6 +486,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await main.getByRole('button', { name: structure.run, exact: true }).click();
     await main.getByRole('checkbox', { name: '字段定义 amount', exact: true }).check();
     await main.getByRole('checkbox', { name: '字段定义 trail', exact: true }).check();
+    await main.getByRole('checkbox', { name: '字段定义 ticket', exact: true }).check();
     await main.getByRole('checkbox', { name: '约束 trail_required', exact: true }).check();
     await main.getByRole('button', { name: compare.stage, exact: true }).click();
 
@@ -428,7 +523,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     const plan = async () => {
       await prepare.click();
       await expect(review.or(alert).first()).toBeVisible();
-      await expect(alert).toHaveCount(0);
+      expect(await alert.allTextContents()).toEqual([]);
       await expect(apply).toBeDisabled();
       await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
     };
@@ -442,6 +537,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     expect(positions.every(position => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
     expect(sql.match(/CREATE TYPE/g)).toHaveLength(1);
+    const ownSequence = sql.match(/CREATE SEQUENCE ("public"\."tabrelio_[a-f0-9]{24}")/)?.[1];
+    expect(ownSequence).toBeTruthy();
     expect(sql).toContain('FROM ' + alias);
     expect(sql).toContain('FROM ' + parentTarget);
     expect(sql).toContain('FROM ' + lookupTarget);
@@ -455,6 +552,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await right.query('ROLLBACK');
     await right.query(`DROP VIEW ${child}`);
     await unchanged();
+    expect((await right.query('SELECT to_regclass($1) AS created', [ownSequence])).rows).toEqual([{ created: null }]);
     await right.query(`DROP TABLE ${external}; CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);`);
     await apply.click();
     await expect(alert).toContainText(structure.stale);
@@ -467,7 +565,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await right.query(`ALTER TABLE ${external} ALTER COLUMN extra TYPE integer`);
     await plan();
     await apply.click();
-    await expect(comparison.getByRole('status')).toContainText('已同步并核对 7 项结构差异');
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 8 项结构差异');
     await expect(queue).toHaveCount(0);
     expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
     expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{
@@ -478,6 +576,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 999, amount: 555 }]);
     expect((await right.query(`SELECT * FROM ${lookup}`)).rows).toEqual([{ code: 999 }]);
     expect((await right.query(`SELECT trail::text FROM ${base}`)).rows).toEqual([{ trail: '{完成,NULL}' }]);
+    expect((await right.query(`SELECT ticket, pg_get_serial_sequence($1,'ticket') AS sequence FROM ${base}`, [base])).rows)
+      .toEqual([{ ticket: 1, sequence: ownSequence?.replaceAll('"', '') }]);
     await expect(right.query(`UPDATE ${base} SET trail='{}' WHERE id=2`))
       .rejects.toMatchObject({ code: '23514', constraint: 'trail_required' });
     const dependencies = await right.query("SELECT count(DISTINCT d.refobjid)::int AS bound FROM pg_rewrite r JOIN pg_depend d ON " +

@@ -25,12 +25,16 @@ export async function readPostgresBackupCatalogue(connection: PostgresConnection
   return result.rows.map(row => qualify(String(row.c0), String(row.c1)));
 }
 
-/** 读取表自身序列的声明。备份另外读取状态，跨库复制则按新表数据推进。 */
-export async function readPostgresOwnedSequences(connection: PostgresConnection, oid: string) {
+export type PostgresOwnedSequence = { name: string; relationName: string; identity: boolean; type: string; options: string;
+  oid: string; cycle: boolean; defaultExpression: string; persistence: string;
+  settings: { start: string; increment: string; maximum: string; minimum: string } };
+
+/** 读取表自身序列的声明。单列同步只接受本字段独占的直接 nextval 默认值。 */
+export async function readPostgresOwnedSequences(connection: PostgresConnection, oid: string, serialOnly = false) {
   const result = await connection.query(`
     SELECT a.attname, n.nspname, c.relname, pg_catalog.format_type(s.seqtypid, NULL),
       s.seqstart::text, s.seqincrement::text, s.seqmax::text, s.seqmin::text, s.seqcache::text, s.seqcycle, d.deptype,
-      c.oid::text, pg_catalog.format('nextval(%L::regclass)', c.oid::regclass::text)
+      c.oid::text, pg_catalog.format('nextval(%L::regclass)', c.oid::regclass::text), c.relpersistence
     FROM pg_catalog.pg_depend d
     JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
     JOIN pg_catalog.pg_sequence s ON s.seqrelid = d.objid
@@ -38,23 +42,38 @@ export async function readPostgresOwnedSequences(connection: PostgresConnection,
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE d.refobjid = $1::oid AND d.classid = 'pg_catalog.pg_class'::regclass
       AND d.refclassid = 'pg_catalog.pg_class'::regclass AND d.deptype IN ('a', 'i')
+      ${serialOnly ? `AND d.deptype='a' AND a.attidentity='' AND a.attgenerated='' AND NOT a.attisdropped
+        AND s.seqtypid=a.atttypid AND c.relpersistence IN ('p','u')
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend other JOIN pg_catalog.pg_sequence seq ON seq.seqrelid=other.objid
+          WHERE other.classid=d.classid AND other.refclassid=d.refclassid AND other.refobjid=d.refobjid
+            AND other.refobjsubid=d.refobjsubid AND other.deptype IN ('a','i') AND other.objid<>d.objid)
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend ext WHERE ext.classid=d.classid
+          AND ext.objid=c.oid AND ext.deptype IN ('e','x'))
+        AND EXISTS (SELECT FROM pg_catalog.pg_attrdef ad JOIN pg_catalog.pg_depend ref
+          ON ref.classid='pg_catalog.pg_attrdef'::regclass AND ref.objid=ad.oid AND ref.objsubid=0
+            AND ref.refclassid=d.classid AND ref.refobjid=c.oid AND ref.refobjsubid=0
+          WHERE ad.adrelid=a.attrelid AND ad.adnum=a.attnum
+            AND pg_catalog.pg_get_expr(ad.adbin,ad.adrelid)=pg_catalog.format('nextval(%L::regclass)', c.oid::regclass::text)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend other WHERE other.refclassid=d.classid AND other.refobjid=c.oid
+              AND NOT (other.classid=ref.classid AND other.objid=ad.oid AND other.objsubid=0)))` : ''}
     ORDER BY a.attnum, s.seqrelid
   `, [oid], budget());
   if (result.truncated) throw Error('PostgreSQL 备份序列目录超出预算');
-  const sequences = new Map<string, { name: string; relationName: string; identity: boolean; type: string; options: string;
-    oid: string; cycle: boolean; defaultExpression: string }>();
+  const sequences = new Map<string, PostgresOwnedSequence>();
   for (const row of result.rows) {
     const { c0: column, c1: schema, c2: sequence, c3: type, c4: start, c5: increment, c6: max, c7: min, c8: cache,
-      c9: cycle, c10: dependency, c11: sequenceOid, c12: defaultExpression } = row;
+      c9: cycle, c10: dependency, c11: sequenceOid, c12: defaultExpression, c13: persistence } = row;
     if (typeof column !== 'string' || typeof schema !== 'string' || typeof sequence !== 'string' ||
       typeof type !== 'string' || !['smallint', 'integer', 'bigint'].includes(type) || !['t', 'f'].includes(String(cycle)) ||
       ![start, increment, max, min, cache].every(value => typeof value === 'string' && integer.test(value)) ||
-      typeof sequenceOid !== 'string' || !/^\d+$/.test(sequenceOid) || typeof defaultExpression !== 'string' || sequences.has(column))
+      typeof sequenceOid !== 'string' || !/^\d+$/.test(sequenceOid) || typeof defaultExpression !== 'string' ||
+      typeof persistence !== 'string' || sequences.has(column))
       throw Error('PostgreSQL 备份无法完整辨认字段所属序列');
     const name = qualify(schema, sequence);
     const options = `START WITH ${start} INCREMENT BY ${increment} MINVALUE ${min} MAXVALUE ${max} CACHE ${cache} ${cycle === 't' ? 'CYCLE' : 'NO CYCLE'}`;
     sequences.set(column, { name, relationName: sequence, identity: dependency === 'i', type, options, oid: sequenceOid,
-      cycle: cycle === 't', defaultExpression });
+      cycle: cycle === 't', defaultExpression, persistence,
+      settings: { start: String(start), increment: String(increment), maximum: String(max), minimum: String(min) } });
   }
   return sequences;
 }

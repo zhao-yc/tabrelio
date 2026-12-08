@@ -114,13 +114,19 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     check();
   }
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
+  const serialRelations = new Set<string>();
   for (const [name, item] of snapshots) {
     const plan = await preparePostgresStructureSync(target, item.snapshot, item.selected, check, parents);
+    for (const relation of plan.serialRelations) {
+      if (reservedNames.has(relation)) throw Error('待建目标表、索引或序列名称冲突 ' + relation);
+      reservedNames.add(relation);
+      serialRelations.add(relation);
+    }
     plans.push({ name, plan });
     check();
   }
   const enumPlans = [...plans, ...newPlans].flatMap(({ plan }) => plan.enumPlans);
-  const enumSql = postgresTransferEnumSql(enumPlans, operations.map(item => item.target));
+  const enumSql = postgresTransferEnumSql(enumPlans, [...operations.map(item => item.target), ...serialRelations]);
   const viewPlans = await preparePostgresStructureViews(source, target, input, bindings, [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
     ...Array.from(sources, ([target, origin]) => ({ sourceOid: origin.oid, target })),
