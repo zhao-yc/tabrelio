@@ -177,10 +177,10 @@ export async function readPostgresCopyColumns(connection: PostgresConnection, oi
 }
 
 /** 新序列按实际副本极值推进，方向与步长不变，使用 numeric 避免 int64 中间运算溢出。 */
-export function advancePostgresCopySequence(target: string, column: string): string {
+export function advancePostgresCopySequence(target: string, column: string, partitioned = false): string {
   const name = postgresIdentifier(column);
   return `WITH seq AS (SELECT pg_catalog.pg_get_serial_sequence(${postgresDdlLiteral(target)}, ${postgresDdlLiteral(column)})::regclass AS oid),
-extreme AS (SELECT pg_catalog.max(${name})::numeric AS hi, pg_catalog.min(${name})::numeric AS lo FROM ONLY ${target}),
+extreme AS (SELECT pg_catalog.max(${name})::numeric AS hi, pg_catalog.min(${name})::numeric AS lo FROM ${partitioned ? '' : 'ONLY '}${target}),
 settings AS (
   SELECT seq.oid, pg_catalog.sign(q.seqincrement::numeric) AS dir, pg_catalog.abs(q.seqincrement::numeric) AS step,
     CASE WHEN q.seqincrement > 0 THEN extreme.hi ELSE -extreme.lo END AS edge,

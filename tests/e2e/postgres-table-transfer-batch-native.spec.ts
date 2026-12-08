@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Locator, TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
+import type { PostgresStructureBatchPreviewInput } from '../../src/shared/postgresStructureCompare';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchInput,
   type PostgresTableTransferInput, type PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
@@ -31,6 +32,108 @@ function transferFixture(info: TestInfo) {
   const right = new Client({ ...options, port: targetPort, database: target });
   return { page, left, right, database, target, port, targetPort, user, password };
 }
+
+test('迁移声明式分区树，保留分区路由、约束、序列与视图绑定', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = '"public"."迁移 分区"', dataCopy = '"分区 接收"."新 台账"', structureCopy = '"分区 结构"."空 台账"';
+  const sourceView = '"public"."叶片视图"', targetView = '"分区 结构"."目标视图"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${origin} (
+        bucket integer, id bigint GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 3),
+        score integer DEFAULT 1, note text COLLATE "C",
+        PRIMARY KEY(bucket,id), CONSTRAINT positive_score CHECK(score>=0)
+      ) PARTITION BY RANGE(bucket);
+      CREATE TABLE public.transfer_tree_cold PARTITION OF ${origin} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE public.transfer_tree_leaf PARTITION OF public.transfer_tree_cold DEFAULT;
+      CREATE TABLE public.transfer_tree_hot PARTITION OF ${origin} FOR VALUES FROM (10) TO (20);
+      CREATE TABLE public.transfer_tree_other PARTITION OF ${origin} DEFAULT;
+      CREATE INDEX transfer_tree_note ON ${origin} (lower(note)) WHERE note IS NOT NULL;
+      ALTER TABLE ${origin} ADD CONSTRAINT tree_self FOREIGN KEY (bucket,id) REFERENCES ${origin}(bucket,id);
+      COMMENT ON TABLE public.transfer_tree_leaf IS '叶分区';
+      COMMENT ON COLUMN public.transfer_tree_leaf.note IS '叶字段';
+      CREATE VIEW ${sourceView} AS SELECT bucket,id,note FROM public.transfer_tree_leaf;
+      INSERT INTO ${origin}(bucket,id,note) OVERRIDING SYSTEM VALUE VALUES (1,40,'冷区'),(12,43,'热区'),(25,22,'默认区');`);
+    await right.query('CREATE SCHEMA "分区 接收"; CREATE SCHEMA "分区 结构"');
+    const [sourceId, targetId] = await page.evaluate(async profiles => {
+      const ids: string[] = [];
+      for (const item of profiles) ids.push((await window.dbark.invoke('connections.save', item)).id);
+      return ids;
+    }, [profile('迁移树源', database, port), profile('迁移树目标', target, targetPort)]);
+    await page.reload();
+    const source = { connectionId: sourceId, database }, destination = { connectionId: targetId, database: target };
+    const create = { source: { ...source, table: origin }, target: { ...destination, table: dataCopy },
+      mode: 'create-data', taskId: randomUUID() } satisfies PostgresTableTransferInput;
+    const prepare = (request: PostgresTableTransferInput) => page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.preview', input), request);
+    const apply = (request: PostgresTableTransferInput, preview: PostgresTableTransferPreview) =>
+      page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.apply', input),
+        { ...request, taskId: randomUUID(), token: preview.token, confirmation: preview.confirmation });
+    const previous = await prepare(create);
+    expect(previous.rows).toBe(3);
+    expect(previous.sql).toContain('PARTITION BY RANGE (bucket)');
+    expect(previous.sql).toContain(' PARTITION BY LIST (id)');
+    await left.query('CREATE TABLE public.transfer_tree_future PARTITION OF ' + origin + ' FOR VALUES FROM (30) TO (40)');
+    expect(await apply(create, previous)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    expect((await right.query('SELECT to_regclass($1)::text AS relation', [dataCopy])).rows).toEqual([{ relation: null }]);
+    expect(await apply(create, await prepare({ ...create, taskId: randomUUID() }))).toMatchObject({ outcome: 'committed', affected: 3 });
+    const rows = await right.query(`SELECT bucket,id::text,score,note,pg_get_expr(c.relpartbound,c.oid) AS leaf
+      FROM ${dataCopy} d JOIN pg_class c ON c.oid=d.tableoid ORDER BY bucket`);
+    expect(rows.rows).toEqual([
+      { bucket: 1, id: '40', score: 1, note: '冷区', leaf: 'DEFAULT' },
+      { bucket: 12, id: '43', score: 1, note: '热区', leaf: 'FOR VALUES FROM (10) TO (20)' },
+      { bucket: 25, id: '22', score: 1, note: '默认区', leaf: 'DEFAULT' },
+    ]);
+    const parents = await right.query(`SELECT t.level, pg_get_partkeydef(t.relid) AS key, obj_description(t.relid,'pg_class') AS note,
+      col_description(t.relid,4) AS field FROM pg_partition_tree($1::regclass) t ORDER BY t.level, t.relid`, [dataCopy]);
+    expect(parents.rows).toEqual(expect.arrayContaining([
+      { level: 0, key: 'RANGE (bucket)', note: null, field: null },
+      { level: 1, key: 'LIST (id)', note: null, field: null },
+      { level: 2, key: null, note: '叶分区', field: '叶字段' },
+    ]));
+    expect((await right.query(`INSERT INTO ${dataCopy}(bucket,note) VALUES (12,'续号') RETURNING id::text`)).rows).toEqual([{ id: '46' }]);
+
+    const groupedCopy = '"分区 接收"."批量 台账"', marker = '"public"."分区迁移标记"';
+    await left.query(`CREATE TABLE ${marker}(id int PRIMARY KEY); INSERT INTO ${marker} VALUES (1)`);
+    const grouped = { source, target: destination, mode: 'create-data', tables: [
+      { source: origin, target: groupedCopy, sourceFilter: { mode: 'all', rules: [{ column: 'bucket', operator: '=', value: '12' }] } },
+      { source: marker, target: '"分区 接收"."标记副本"' },
+    ], taskId: randomUUID() } satisfies PostgresTableTransferBatchInput;
+    const group = await page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.preview', input), grouped);
+    expect(group.tables.map(table => table.rows)).toEqual([1, 1]);
+    expect(await page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.apply', input),
+      { ...grouped, taskId: randomUUID(), token: group.token, confirmation: group.confirmation })).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect((await right.query(`SELECT bucket,note FROM ${groupedCopy}`)).rows).toEqual([{ bucket: 12, note: '热区' }]);
+
+    const view = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.view.read', input), {
+      source: { ...source, table: sourceView }, target: { ...destination, table: targetView }, create: true, taskId: randomUUID(),
+    });
+    const sync = { source, target: destination, tables: [], createTables: [{ source: origin, target: structureCopy }],
+      views: [{ source: sourceView, target: targetView, create: true, comparison: view.stamp, selected: ['create'] }],
+      taskId: randomUUID() } satisfies PostgresStructureBatchPreviewInput;
+    const structure = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.preview', input), sync);
+    const leaf = structure.views?.[0]?.mappedRelations.find(pair => pair.source === '"public"."transfer_tree_leaf"')?.target;
+    expect(leaf).toMatch(/^"分区 结构"\."tabrelio_part_/);
+    expect(await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.apply', input),
+      { ...sync, taskId: randomUUID(), token: structure.token, confirmation: structure.confirmation })).toMatchObject({ outcome: 'committed' });
+    expect((await right.query(`SELECT count(*)::int AS rows FROM ${structureCopy}`)).rows).toEqual([{ rows: 0 }]);
+    await right.query(`INSERT INTO ${structureCopy}(bucket,note) VALUES (1,'目标叶片')`);
+    expect((await right.query(`SELECT note FROM ${targetView}`)).rows).toEqual([{ note: '目标叶片' }]);
+
+    await left.query('ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 9');
+    const rejected = { ...create, target: { ...destination, table: '"分区 接收"."应拒绝"' }, taskId: randomUUID() };
+    await expect(prepare(rejected)).rejects.toThrow('分区包含不兼容的本地定义');
+    expect((await right.query('SELECT to_regclass($1)::text AS relation', [rejected.target.table])).rows).toEqual([{ relation: null }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
 
 test('已有分区表传输支持按键写入、筛选替换和同批回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);

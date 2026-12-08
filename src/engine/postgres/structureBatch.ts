@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { postgresStructureCompareZh, type PostgresStructureBatchPreviewInput } from '../../shared/postgresStructureCompare';
 import { postgresTableTransferLimits } from '../../shared/postgresTableTransfer';
-import { postgresRelationName } from '../../shared/postgresSql';
+import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
@@ -10,7 +10,7 @@ import { commitPostgresStructureSync, postgresStructureForeignPhase, preparePost
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './pairIdentity';
-import { preparePostgresTransferCreate } from './tableTransferCreate';
+import { collectPostgresTransferPartitions, preparePostgresTransferCreate } from './tableTransferCreate';
 import { postgresTransferEnumSql } from './tableTransferEnums';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;
@@ -126,10 +126,15 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     check();
   }
   const enumPlans = [...plans, ...newPlans].flatMap(({ plan }) => plan.enumPlans);
-  const enumSql = postgresTransferEnumSql(enumPlans, [...operations.map(item => item.target), ...serialRelations]);
-  const viewPlans = await preparePostgresStructureViews(source, target, input, bindings, [
+  const existingReferences = [...snapshots.values()].flatMap(({ snapshot, selected }) =>
+    snapshot.left.facts.output.constraints.flatMap(({ name, foreign }) => foreign && selected.includes(JSON.stringify(['constraint', name]))
+      ? [postgresIdentifier(foreign.schema) + '.' + postgresIdentifier(foreign.table)] : []));
+  const partitionBindings = collectPostgresTransferPartitions(newPlans.map(({ plan }) => plan), existingReferences);
+  const enumSql = postgresTransferEnumSql(enumPlans, [...operations.map(item => item.target), ...partitionBindings.map(item => item.target), ...serialRelations]);
+  const viewPlans = await preparePostgresStructureViews(source, target, input, postgresStructurePairBindings([...allPairs, ...partitionBindings]), [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
     ...Array.from(sources, ([target, origin]) => ({ sourceOid: origin.oid, target })),
+    ...partitionBindings,
   ], reservedNames, writing, check, enumPlans);
   const existingSteps = plans.flatMap(({ name, plan }) => plan.steps.map(({ sql, phase }, index) => ({ name, sql, phase, execute: () => plan.execute(index) })))
     .sort((a, b) => a.phase - b.phase);

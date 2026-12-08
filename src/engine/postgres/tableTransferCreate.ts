@@ -14,6 +14,7 @@ import type { PostgresStructureTablePair } from '../../shared/postgresStructureC
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
 import { preparePostgresTransferEnums, readPostgresTransferEnumColumns, verifyPostgresCreatedEnums } from './tableTransferEnums';
+import { preparePostgresTransferPartitions } from './tableTransferPartitions';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
@@ -26,7 +27,7 @@ export function containsPostgresSequenceCall(expression: string) {
     /^(nextval|setval|currval|lastval)$/i.test(token.text) && tokens[index + 1]?.text === '(');
 }
 
-/** 只重建已经完整辨认的普通堆表。带用户对象依赖的表达式不能在目标实例重新解释。 */
+/** 只重建已完整辨认的普通堆表或分区父表。带未知用户依赖的表达式不能在目标实例重新解释。 */
 async function readPortableStructure(connection: PostgresConnection, table: string, oid: string) {
   const sequences = await readPostgresOwnedSequences(connection, oid);
   const enumColumns = await readPostgresTransferEnumColumns(connection, oid);
@@ -35,7 +36,8 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     WITH objects(classid, objid, parent, parent_index) AS (
       SELECT 'pg_catalog.pg_class'::regclass::oid, $1::oid, 0::oid, 0::oid
       UNION ALL SELECT 'pg_catalog.pg_attrdef'::regclass::oid, oid, 0, 0 FROM pg_catalog.pg_attrdef WHERE adrelid = $1::oid
-      UNION ALL SELECT 'pg_catalog.pg_constraint'::regclass::oid, oid, confrelid, conindid FROM pg_catalog.pg_constraint WHERE conrelid = $1::oid
+      UNION ALL SELECT 'pg_catalog.pg_constraint'::regclass::oid, oid, confrelid, conindid FROM pg_catalog.pg_constraint
+        WHERE conrelid = $1::oid AND conparentid=0
       UNION ALL SELECT 'pg_catalog.pg_class'::regclass::oid, indexrelid, 0, 0 FROM pg_catalog.pg_index WHERE indrelid = $1::oid
     )
     SELECT n.oid::text, NOT EXISTS (
@@ -48,11 +50,12 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
         AND NOT (d.refclassid = 'pg_catalog.pg_namespace'::regclass AND d.refobjid = n.oid)
     ), pg_catalog.format('%I.%I', n.nspname, c.relname)
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    JOIN pg_catalog.pg_am am ON am.oid = c.relam
-    WHERE c.oid = $1::oid AND c.relkind = 'r' AND c.relpersistence = 'p' AND am.amname = 'heap'
+    LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+    WHERE c.oid = $1::oid AND c.relpersistence = 'p'
+      AND (c.relkind = 'r' AND am.amname = 'heap' OR c.relkind = 'p' AND (c.relam = 0 OR am.amname = 'heap'))
       AND NOT c.relispartition AND NOT c.relhasrules
       AND c.relreplident = 'd' AND c.reloptions IS NULL AND c.reltablespace = 0
-      AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE c.oid IN (h.inhrelid, h.inhparent))
+      AND (c.relkind='p' OR NOT EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE c.oid IN (h.inhrelid, h.inhparent)))
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_statistic_ext s WHERE s.stxrelid = c.oid)
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
         WHERE x.indrelid = c.oid AND (i.reltablespace <> 0 OR x.indisclustered))
@@ -63,9 +66,12 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
   `, [oid, [...sequences.values()].map(sequence => sequence.oid), enumOids], budget());
   const schemaOid = guard.rows[0]?.c0, deparsedTable = guard.rows[0]?.c2;
   if (guard.truncated || typeof schemaOid !== 'string' || typeof deparsedTable !== 'string')
-    throw Error('新建传输需要普通堆表，且不含自定义存储、统计或复制标识设置');
+    throw Error('新建传输需要普通堆表或声明式分区父表，且不含自定义存储、统计或复制标识设置');
   if (guard.rows[0]?.c1 !== 't') throw Error('来源定义依赖自定义类型、排序规则、函数或其他数据库对象');
-  const { output, oid: relationOid } = await readPostgresStructureFacts(connection, table);
+  const { output: rawOutput, oid: relationOid } = await readPostgresStructureFacts(connection, table);
+  // 引用分区表的外键有服务器生成的分区子约束，根表只重建原逻辑外键。
+  const output = rawOutput.kind === 'p' ? { ...rawOutput,
+    constraints: rawOutput.constraints.filter(item => item.kind !== 'f' || !item.inherited) } : rawOutput;
   if (oid !== relationOid ||
       output.indexes.some(index => !index.ready || !index.valid) ||
       output.constraints.some(item => item.inherited || (item.kind === 'n' && (!item.validated || item.definition.endsWith('NO INHERIT')))))
@@ -125,6 +131,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   check();
   const enumPlans = await preparePostgresTransferEnums(target, left.enumColumns);
   check();
+  const partitionPlan = left.output.kind === 'p'
+    ? await preparePostgresTransferPartitions(source, target, sourceOid, sourceTable, targetTable, check) : undefined;
   const name = postgresRelationName(targetTable);
   const sourceCollation = left.columns.some(column => column.collation === 'pg_catalog."default"') ? await readPostgresDatabaseCollation(source) : undefined;
   if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('两端数据库的默认排序规则不一致');
@@ -150,7 +158,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     if (!item.reference) throw Error('无法核对外键父表在来源定义中的引用位置：' + item.name);
     return { ...copied, reference: { ...item.reference, ...postgresRelationName(destination) } };
   });
-  const children = [...indexes.map(index => index.name), ...[...copySequences.values()].map(sequence => sequence.relationName)];
+  const children = [...indexes.map(index => index.name), ...[...copySequences.values()].map(sequence => sequence.relationName),
+    ...(partitionPlan?.names ?? [])];
   if (new Set([name.name, ...children]).size !== children.length + 1 || new Set(constraints.map(item => item.name)).size !== constraints.length)
     throw Error('目标表、索引、约束或序列的名称冲突');
   const schemaOid = await preflightPostgresNewRelation(target, { schema: name.schema, database: target.database },
@@ -188,6 +197,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     if (parent) parents.set(key, parent);
     check();
   }
+  if (partitionPlan?.bindings.some(part => referencedParents.has(part.source)))
+    throw Error('外键直接引用本次待建的子分区，请改为引用分区父表后再迁移');
   const beforeData: string[] = [];
   const afterData: string[] = [];
   const columnSql = left.columns.map(column => {
@@ -207,12 +218,13 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     afterData.push(...commentSql('COLUMN', targetTable + '.' + identifier, column.comment));
     return declaration.join(' ');
   });
-  beforeData.push(`CREATE TABLE ${targetTable} (\n  ${columnSql.join(',\n  ')}\n) USING heap`);
+  beforeData.push(`CREATE TABLE ${targetTable} (\n  ${columnSql.join(',\n  ')}\n)` + (partitionPlan?.clause ?? ' USING heap'));
+  beforeData.push(...(partitionPlan?.beforeData ?? []));
   afterData.push(...commentSql('TABLE', targetTable, left.output.comment));
   const addConstraint = (item: typeof constraints[number]) => {
     const identifier = quote(item.name);
     const definition = item.self ? item.self.prefix + targetTable + item.self.tail : item.reference ? postgresForeignReferenceSql(item.reference) : item.definition;
-    return [`ALTER TABLE ONLY ${targetTable} ADD CONSTRAINT ${identifier} ${definition}`,
+    return [`ALTER TABLE ${partitionPlan ? '' : 'ONLY '}${targetTable} ADD CONSTRAINT ${identifier} ${definition}`,
       ...commentSql('CONSTRAINT', identifier + ' ON ' + targetTable, item.comment)];
   };
   afterData.push(...constraints.filter(item => item.kind !== 'f').flatMap(addConstraint));
@@ -220,12 +232,13 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     if (!index.constraint) afterData.push(`CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${quote(index.name)} ON ${targetTable} ${index.definition}`);
     afterData.push(...commentSql('INDEX', qualified(name.schema, index.name), index.comment));
   }
+  afterData.push(...(partitionPlan?.afterData ?? []));
   const foreignSql = constraints.filter(item => item.kind === 'f').flatMap(addConstraint);
   const triggerPlan = await preparePostgresCopiedTriggers(target, targetTable, left.triggers, check);
   const policies = await readPostgresStructurePolicies(source, sourceOid, left.output.policies ?? []);
   const policyPlan = await preparePostgresCopiedPolicies(target, targetTable, left.output, policies, { check });
 
-  const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column)) : [];
+  const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column, !!partitionPlan)) : [];
   const sequenceSignature = (sequences: typeof copySequences) => [...sequences].map(([column, seq]) =>
     [column, seq.relationName, seq.type, seq.identity, seq.options]);
   const fingerprint = (facts: Pick<PostgresStructureResult, 'comment'>, columns: typeof left.columns,
@@ -233,17 +246,19 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
   return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, policySql: policyPlan.statements, advance, referencedParents,
-    enumPlans, enumColumns: left.enumColumns,
+    enumPlans, enumColumns: left.enumColumns, partitionBindings: partitionPlan?.bindings ?? [],
     relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
     stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),
     [...pendingParents].map(([name, parent]) => [name, parent.key, parent.oid, [...parent.fields]]),
-    enumPlans, beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, policyPlan.statements, policyPlan.stamp, expected])).digest('hex'),
+    enumPlans, beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, policyPlan.statements, policyPlan.stamp,
+    partitionPlan?.stamp, expected])).digest('hex'),
   async verify() {
     const { oid, foreignIds } = await readPostgresStructureFacts(target, targetTable);
     const actual = await readPortableStructure(target, targetTable, oid);
     if (actual.schemaOid !== schemaOid || fingerprint(actual.output, actual.columns, actual.sequences, actual.constraints, actual.indexes) !== expected)
       throw Error('新建目标表结构回读与来源不同，整批未提交');
+    await partitionPlan?.verify(oid);
     verifyPostgresCreatedEnums(left.enumColumns, actual.enumColumns, enumPlans);
     triggerPlan.verify(actual.triggers);
     for (const [name, parent] of foreignKeys) {
@@ -266,4 +281,14 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     const { oid, output } = await readPostgresStructureFacts(target, targetTable);
     await policyPlan.verify(target, oid, output);
   } };
+}
+
+/** 视图会重绑物理子分区。外键计划的键和权限以显式的表配对核对，防止误绑到目标库的同名旧子分区。 */
+export function collectPostgresTransferPartitions(plans: readonly Pick<Awaited<ReturnType<typeof preparePostgresTransferCreate>>,
+  'partitionBindings' | 'referencedParents'>[], otherReferences: readonly string[] = []) {
+  const parts = plans.flatMap(plan => plan.partitionBindings);
+  const references = new Set([...plans.flatMap(plan => [...plan.referencedParents]), ...otherReferences]);
+  if (parts.some(part => references.has(part.source)))
+    throw Error('外键直接引用同批待建的子分区，请改为引用分区父表后再迁移');
+  return parts;
 }

@@ -16,7 +16,7 @@ import { indexPostgresImportStage, readPostgresImportKeys } from './importConfli
 import { assertDistinctPostgresRelations } from './pairIdentity';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
-import { preparePostgresTransferCreate } from './tableTransferCreate';
+import { collectPostgresTransferPartitions, preparePostgresTransferCreate } from './tableTransferCreate';
 import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresTransferEnumColumns } from './tableTransferEnums';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
@@ -36,7 +36,7 @@ async function start(connection: PostgresConnection, sql: string, check: () => v
 }
 
 /** 只接受本地持久分区树，同时为预览冻结边界、叶分区、约束和索引的目录版本。 */
-async function readTransferPartitions(connection: PostgresConnection, root: string, writing: boolean) {
+async function readTransferPartitions(connection: PostgresConnection, root: string, writing: boolean, allowRowSecurity: boolean) {
   const result = await connection.query(`
     WITH RECURSIVE tree(oid, parent, pending) AS (
       SELECT $1::oid, 0::oid, false
@@ -45,7 +45,7 @@ async function readTransferPartitions(connection: PostgresConnection, root: stri
       FROM pg_catalog.pg_inherits i JOIN tree p ON i.inhparent = p.oid
     ), bounded AS MATERIALIZED (SELECT * FROM tree LIMIT ${partitionLimit + 1})
     SELECT c.oid::text, c.relkind::text,
-      c.relpersistence='p' AND c.relkind IN ('r','p') AND NOT c.relhasrules AND NOT c.relrowsecurity
+      c.relpersistence='p' AND c.relkind IN ('r','p') AND NOT c.relhasrules AND (NOT c.relrowsecurity OR $3::boolean AND p.parent=0)
         AND NOT p.pending AND c.relispartition=(p.parent<>0)
         AND (NOT $2::boolean OR NOT EXISTS (
           SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgenabled<>'D'
@@ -55,26 +55,26 @@ async function readTransferPartitions(connection: PostgresConnection, root: stri
         ARRAY(SELECT pg_catalog.jsonb_build_array(k.oid, k.xmin::text) FROM pg_catalog.pg_constraint k
           WHERE k.conrelid=c.oid ORDER BY k.oid),
         ARRAY(SELECT pg_catalog.jsonb_build_array(i.indexrelid, i.xmin::text) FROM pg_catalog.pg_index i
-          WHERE i.indrelid=c.oid ORDER BY i.indexrelid))::text)
+          WHERE i.indrelid=c.oid ORDER BY i.indexrelid))::text), pg_catalog.row_security_active(c.oid)
     FROM bounded p LEFT JOIN pg_catalog.pg_class c ON c.oid=p.oid ORDER BY p.oid
-  `, [root, writing], { rows: partitionLimit + 1, bytes: 128 * 1024 });
+  `, [root, writing, allowRowSecurity], { rows: partitionLimit + 1, bytes: 128 * 1024 });
   if (result.truncated || result.rows.length > partitionLimit) throw Error('分区树超过单表传输的目录预算');
-  const valid = result.rows.some(row => row.c0 === root && row.c1 === 'p') && result.rows.every(row =>
+  const parent = result.rows.find(row => row.c0 === root && row.c1 === 'p');
+  const valid = (parent?.c4 === 't' || parent?.c4 === 'f') && result.rows.every(row =>
     typeof row.c0 === 'string' && /^\d+$/.test(row.c0) && row.c2 === 't' && typeof row.c3 === 'string');
   if (!valid) throw Error('传输需要完整的本地持久分区树；外部分区、待分离分区、规则、行级安全及有效目标触发器须先处理');
   return { members: result.rows.map(row => String(row.c0)), leaves: result.rows.filter(row => row.c1 === 'r').map(row => String(row.c0)),
-    stamp: JSON.stringify(result.rows) };
+    stamp: JSON.stringify(result.rows), rowSecurityActive: parent?.c4 === 't' };
 }
 
 async function relation(connection: PostgresConnection, table: string, writes: TransferWrites | undefined,
   lock?: 'ACCESS SHARE' | 'ROW EXCLUSIVE' | 'SHARE ROW EXCLUSIVE', allowRowSecurity = false) {
   const current = await readRelation(connection, table, { partitionTransfer: true });
-  if (current.kind === 'p' && allowRowSecurity) throw Error('新建传输暂不重建分区树，请先准备目标表或选择普通表');
   if (current.kind !== 'r' && current.kind !== 'p') throw Error('数据传输需要可读取的 PostgreSQL 普通表或分区父表');
   if (writes && ((writes.insert && !current.syncCapabilities.insert) || (writes.update && !current.syncCapabilities.update) ||
       (writes.delete && !current.syncCapabilities.delete)))
     throw Error('目标表需要当前传输方式对应的读取和写入权限');
-  const partitions = current.kind === 'p' ? await readTransferPartitions(connection, current.oid, !!writes) : undefined;
+  const partitions = current.kind === 'p' ? await readTransferPartitions(connection, current.oid, !!writes, allowRowSecurity) : undefined;
   if (lock) {
     // 目标锁与 ATTACH/DETACH 冲突，防止新接入的叶分区跳过数据、触发器和约束门槛。
     if (partitions && writes) {
@@ -87,9 +87,9 @@ async function relation(connection: PostgresConnection, table: string, writes: T
   const locked = lock ? await readRelation(connection, table, { partitionTransfer: true }) : current;
   if (locked.oid !== current.oid || locked.fingerprint !== current.fingerprint) throw Error('读取期间表结构已变化，请重新预览');
   if (partitions) {
-    if (lock && (await readTransferPartitions(connection, locked.oid, !!writes)).stamp !== partitions.stamp)
+    if (lock && (await readTransferPartitions(connection, locked.oid, !!writes, allowRowSecurity)).stamp !== partitions.stamp)
       throw Error('读取期间分区树已变化，请重新预览');
-    return { ...locked, partitions, rowSecurityActive: false, stamp: JSON.stringify([locked.fingerprint, partitions.stamp]) };
+    return { ...locked, partitions, rowSecurityActive: partitions.rowSecurityActive, stamp: JSON.stringify([locked.fingerprint, partitions.stamp]) };
   }
   const guard = await connection.query(`
     SELECT c.xmin::text, pg_catalog.md5(pg_catalog.jsonb_build_array(
@@ -268,7 +268,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const incoming = writes.insert && merge ? `SELECT source.* FROM ${stage} AS source
   WHERE NOT EXISTS (SELECT 1 FROM ${targetRange} AS destination WHERE ${merge.match})` : undefined;
   const insert = writes.insert ? `INSERT INTO ${targetSql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
-  const enumSql = creation ? postgresTransferEnumSql(creation.enumPlans, [targetSql]) : [];
+  const enumSql = creation ? postgresTransferEnumSql(creation.enumPlans, [targetSql, ...creation.partitionBindings.map(part => part.target)]) : [];
   const sql = [...enumSql, ...(creation?.beforeData ?? []), merge?.update, replacement?.deleteSql,
     insert && (incoming ? `WITH incoming AS MATERIALIZED (${incoming})\n` : '') + insert,
     ...(creation?.afterData ?? []), ...(creation?.foreignSql ?? []), ...(creation?.triggerSql ?? []), ...(rows ? creation?.advance ?? [] : []),
@@ -498,12 +498,14 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
   }
   validateTransferParents(input.parentPairs, plans.map(plan => plan.creation.referencedParents));
   const enumPlans = plans.flatMap(plan => plan.creation.enumPlans);
-  const enumSql = postgresTransferEnumSql(enumPlans, [...tablePairs, ...(input.views ?? [])].map(pair => pair.target));
+  const partitionBindings = collectPostgresTransferPartitions(plans.map(plan => plan.creation));
+  const enumSql = postgresTransferEnumSql(enumPlans, [...tablePairs, ...partitionBindings, ...(input.views ?? [])].map(pair => pair.target));
   // 视图沿用结构比较的依赖解析。待建表和父视图须在本事务可见后才创建并回读。
   const views = await preparePostgresStructureViews(source, target, {
     source: input.source, target: input.target,
     views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
-  }, postgresStructurePairBindings(foreignPairs), plans.map(({ sourceOid, target }) => ({ sourceOid, target })), occupied, writing, check, enumPlans);
+  }, postgresStructurePairBindings([...foreignPairs, ...partitionBindings]),
+  [...plans.map(({ sourceOid, target }) => ({ sourceOid, target })), ...partitionBindings], occupied, writing, check, enumPlans);
   const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') => plans.flatMap(plan => plan.creation[phase]);
   const sql = [...enumSql, ...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
     ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : []),
