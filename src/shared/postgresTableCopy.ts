@@ -11,5 +11,8 @@ export const postgresTableCopyPreviewSchema = postgresCreateTableSchemasSchema.e
   name: postgresNewIdentifier,
   mode: z.enum(['structure', 'data']),
 }).strict();
-export const postgresTableCopyApplySchema = postgresCreateTableApplySchema.extend({ confirmed: z.literal(true) }).strict();
+export const postgresTableCopyApplySchema = postgresCreateTableApplySchema.extend({
+  confirmed: z.literal(true), taskId: z.uuid().optional(),
+}).strict();
 export type PostgresTableCopyInput = z.infer<typeof postgresTableCopyPreviewSchema>;
+export type PostgresTableCopyApplyInput = z.infer<typeof postgresTableCopyApplySchema>;

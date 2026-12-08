@@ -1086,7 +1086,7 @@ const mysqlViewRenamePlans = new Map<string, {
 const postgresImportTaskOwners = new Map<string, ColumnsInvocation>();
 const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
-const postgresPairOwners = new Map<string, MainInvocation>();
+const postgresScopedTaskOwners = new Map<string, MainInvocation>();
 const postgresStructureScripts = new PostgresStructureScripts();
 const sqliteStructureScripts = new SqliteStructureScripts();
 const structureScriptChoosing = new WeakSet<object>();
@@ -1109,7 +1109,7 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
   input: Pick<import('../shared/postgresStructureCompare').PostgresStructureBatchPreviewInput, 'source' | 'target' | 'taskId'>,
   owner: MainInvocation | undefined) {
   columnsMain.assertCapturedOwner(owner);
-  if (shuttingDown || tasks.has(input.taskId) || postgresPairOwners.has(input.taskId) || postgresPairOwners.size >= 32)
+  if (shuttingDown || tasks.has(input.taskId) || postgresScopedTaskOwners.has(input.taskId) || postgresScopedTaskOwners.size >= 32)
     throw Error('PostgreSQL 双端任务繁忙或编号重复');
   const connectionRevision = store.connectionRevision();
   connectionConfig.assertAvailable(input.source.connectionId);
@@ -1118,7 +1118,7 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
   if (sourceProfile.dialect !== 'postgresql' || targetProfile.dialect !== 'postgresql') throw Error('双端任务需要已保存的 PostgreSQL 连接');
   const publish = command.startsWith('postgres.structureCompare.')
     ? postgresStructureScripts.begin(owner!.owner.document, connectionRevision, input.source.connectionId, input.target) : undefined;
-  postgresPairOwners.set(input.taskId, owner!);
+  postgresScopedTaskOwners.set(input.taskId, owner!);
   try {
     const result = await broker.request(command, { ...input, sourceProfile, targetProfile, connectionRevision, owner: networkCompareOwner(owner!) });
     // 提交回执在原文档撤销后仍交付。读取计划须绑定当前连接修订及文档。
@@ -1133,7 +1133,7 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
       else if ('statements' in result) publish(result.token, result.statements.map((item: string | { sql: string }) => typeof item === 'string' ? item : item.sql));
     }
     return result;
-  } finally { postgresPairOwners.delete(input.taskId); }
+  } finally { postgresScopedTaskOwners.delete(input.taskId); }
 }
 
 /** 文件位置只来自原窗口的原生对话框，前置校验与原子替换使用同一份预览约束。 */
@@ -1215,11 +1215,11 @@ async function exportMysqlStructureSql(input: SchemaCompareExportSqlInput, owner
   } finally { mysqlStructureScriptExports.delete(document); }
 }
 
-async function cancelPostgresPair(taskId: string, owner: MainInvocation | undefined) {
-  const original = postgresPairOwners.get(taskId);
+async function cancelPostgresScopedTask(taskId: string, owner: MainInvocation | undefined) {
+  const original = postgresScopedTaskOwners.get(taskId);
   if (!original) return;
   columnsMain.assertCapturedOwner(owner);
-  if (!columnsMain.sharesDocumentOwner(original, owner!)) throw Error('取消请求与原双端任务窗口不符');
+  if (!columnsMain.sharesDocumentOwner(original, owner!)) throw Error('取消请求与原 PostgreSQL 任务窗口不符');
   await broker.request('query.cancel', { taskId });
 }
 
@@ -1528,6 +1528,14 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     connectionConfig.assertAvailable(input.connectionId);
     const profile = store.resolveConnection(input.connectionId);
     if (profile.dialect !== 'postgresql') throw Error('结构操作需要已保存的 PostgreSQL 连接');
+    if (command === 'postgres.createTable.copy.apply' && typeof input.taskId === 'string') {
+      const { taskId } = input;
+      if (tasks.has(taskId) || broker.isSqliteTask(taskId) || postgresScopedTaskOwners.has(taskId) || postgresScopedTaskOwners.size >= 32)
+        throw Error('PostgreSQL 表复制任务繁忙或编号重复');
+      postgresScopedTaskOwners.set(taskId, columns!);
+      try { return await broker.request(command, { ...input, profile, owner, connectionRevision }); }
+      finally { postgresScopedTaskOwners.delete(taskId); }
+    }
     const result = await broker.request(command, { ...input, profile, owner, connectionRevision });
     // 写入一旦发送，原事务回执必须交付，即使原文档已失效。
     if (!command.endsWith('.apply')) {
@@ -2857,7 +2865,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       finally{completionTasks.delete(input.taskId);}
     }
     case 'query.cancel': {
-      if (postgresPairOwners.has(input.taskId)) return cancelPostgresPair(input.taskId, columns);
+      if (postgresScopedTaskOwners.has(input.taskId)) return cancelPostgresScopedTask(input.taskId, columns);
       const importCheck = postgresImportChecks.get(input.taskId);
       if (importCheck) {
         columnsMain.assertCapturedOwner(columns);
@@ -3163,7 +3171,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.structureCompare.apply': return runPostgresPair(command, input, columns);
     case 'postgres.structureCompare.exportSql': return exportPostgresStructureSql(input.token, columns);
     case 'sqlite.structureCompare.exportSql': return exportSqliteStructureSql(input.previewId, columns);
-    case 'postgres.tableTransfer.cancel': return cancelPostgresPair(input.taskId, columns);
+    case 'postgres.tableTransfer.cancel': return cancelPostgresScopedTask(input.taskId, columns);
     case 'mysql.compareData.syncPreview': return previewNetworkSync('mysql', input, columns);
     case 'mysql.compareData.syncApply': return applyNetworkSync('mysql', input, columns);
     case 'postgres.compareData.batchPreview': return previewNetworkBatchSync('postgres', input, columns);
@@ -4161,7 +4169,7 @@ else {
         if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
         if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') || payload.command === 'sqlite.structureCompare.exportSql' ||
-            payload.command === 'query.cancel' && postgresPairOwners.has((input as { taskId: string }).taskId)) columns = columnsMain.capture(event);
+            payload.command === 'query.cancel' && postgresScopedTaskOwners.has((input as { taskId: string }).taskId)) columns = columnsMain.capture(event);
         if (payload.command === 'app.menuState' || payload.command.startsWith('postgres.backup.') || payload.command.startsWith('mysql.backup.') ||
             payload.command === 'query.cancel' && (postgresImportChecks.has((input as { taskId: string }).taskId) || ['postgres.table.import', 'postgres.compareData', 'mysql.compareData', 'postgres.compareData.batchPreview', 'mysql.compareData.batchPreview'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') ||
               ['postgres.table.export', 'postgres.sqlFile.execute', 'postgres.backup.database', 'mysql.sqlFile.execute', 'mysql.backup.database'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') && sqlFileTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PostgresCreateTablePreview, PostgresCreateTableTarget } from '../../shared/postgresCreateTable';
 import { postgresTableCopyPreviewSchema, type PostgresTableCopyInput } from '../../shared/postgresTableCopy';
-import { errorMessage, invoke } from '../lib';
+import { errorMessage, invoke, uid } from '../lib';
 import { postgresTableCopyZh as text } from '../locales/postgresTableCopy.zh-CN';
 import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal, Spinner } from './ui';
@@ -21,7 +21,10 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
   const [busy, setBusy] = useState(false), [loading, setLoading] = useState(true);
   const [preview, setPreview] = useState<PostgresCreateTablePreview>(), [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState(''), [unknown, setUnknown] = useState(false);
+  const [copying, setCopying] = useState(false), [cancelling, setCancelling] = useState(false);
+  const [message, setMessage] = useState('');
   const lifecycle = useRef<object | undefined>(undefined), operation = useRef(false);
+  const activeCopy = useRef<{ id: string; cancelRequested: boolean } | undefined>(undefined);
   useEffect(() => {
     const owner = {};
     lifecycle.current = owner;
@@ -39,7 +42,7 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
   const current = () => !!lifecycle.current && (useWorkspace.getState().connectionVersions[connectionId] ?? 0) === version;
   function edit(change: () => void) {
     if (operation.current || unknown || !current()) return;
-    setPreview(undefined); setConfirmed(false); setError(''); change();
+    setPreview(undefined); setConfirmed(false); setError(''); setMessage(''); change();
   }
 
   async function prepare() {
@@ -47,7 +50,7 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
     const input = postgresTableCopyPreviewSchema.safeParse({ connectionId, database, source, schema, name, mode });
     if (!input.success) { setError(input.error.issues[0]?.message ?? text.changed); return; }
     const owner = lifecycle.current;
-    operation.current = true; setBusy(true); setError(''); setPreview(undefined); setConfirmed(false);
+    operation.current = true; setBusy(true); setError(''); setMessage(''); setPreview(undefined); setConfirmed(false);
     try {
       const result = await invoke('postgres.createTable.copy.preview', input.data);
       if (lifecycle.current === owner && current()) setPreview(result);
@@ -57,17 +60,36 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
 
   async function apply() {
     if (operation.current || !confirmed || !preview || !current()) return;
-    operation.current = true; setBusy(true); setError(''); setPreview(undefined); setConfirmed(false);
+    const task = activeCopy.current = { id: uid(), cancelRequested: false };
+    operation.current = true; setBusy(true); setCopying(true); setError(''); setMessage(''); setPreview(undefined); setConfirmed(false);
     try {
-      const result = await invoke('postgres.createTable.copy.apply', { connectionId, database, token: preview.token, confirmed: true });
+      const result = await invoke('postgres.createTable.copy.apply', { connectionId, database, token: preview.token, confirmed: true, taskId: task.id });
       if (result.outcome === 'committed' && result.table) {
         const message = result.copiedRows === undefined ? result.message : result.message + '。' + text.copied(result.copiedRows);
         onCreated(result.table, version, message); onClose();
+      } else if (result.cancelled) {
+        setError(''); setMessage(result.message);
       } else {
         setUnknown(result.outcome === 'unknown'); setError(result.outcome === 'unknown' ? text.unknown + ' ' + result.message : result.message);
       }
     } catch (reason) { setUnknown(true); setError(text.unknown + ' ' + errorMessage(reason)); }
-    finally { operation.current = false; setBusy(false); }
+    finally {
+      activeCopy.current = undefined;
+      operation.current = false; setBusy(false); setCopying(false); setCancelling(false);
+    }
+  }
+
+  async function cancel() {
+    const task = activeCopy.current;
+    if (!task || task.cancelRequested) return;
+    task.cancelRequested = true;
+    setCancelling(true); setError('');
+    try { await invoke('query.cancel', { taskId: task.id }); }
+    catch (reason) {
+      if (activeCopy.current !== task) return;
+      task.cancelRequested = false;
+      setCancelling(false); setError(errorMessage(reason));
+    }
   }
 
   const close = () => { if (!operation.current) onClose(); };
@@ -87,8 +109,10 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
       {preview && <><pre className="pg-create-sql">{preview.statements.join(';\n\n')};</pre>
         <label><input type="checkbox" aria-label={text.confirm} checked={confirmed} onChange={event => setConfirmed(event.target.checked)}/> {text.confirm}</label></>}
       <ErrorBox message={error}/>
+      {(copying || message) && <p role="status">{copying ? (cancelling ? text.cancelling : text.copying) : message}</p>}
     </div>
     <footer className="modal-footer"><button disabled={busy} onClick={close}>{text.close}</button>
+      {copying && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={busy || loading || unknown || !name || !schema} onClick={() => void prepare()}>{text.preview}</button>
       <button className="primary" disabled={busy || !preview || !confirmed || unknown} onClick={() => void apply()}>{text.apply}</button></footer>
   </Modal>;

@@ -1,4 +1,4 @@
-import { expect, test as base } from '@playwright/test';
+import { expect, test as base, type TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresTableCopyZh as text } from '../../src/renderer/locales/postgresTableCopy.zh-CN';
@@ -10,9 +10,7 @@ test.skip(!enabled, '仅使用本轮独占 PostgreSQL 普通表复制实例');
 test.use({ trace: 'off', screenshot: 'off', video: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('复制 PostgreSQL 表时重建独占串联序列，保留普通默认值并按实际副本继续取号', async ({}, info) => {
-  const runtime = require('./desktop-fixture') as Runtime;
-  const { page } = runtime.ownedDesktopResources(info);
+function isolatedCopyDatabase(info: TestInfo) {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', user = process.env.DBARK_POSTGRES_TEST_USER ?? '';
   const password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '', port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin','win32'].includes(process.platform) ||
@@ -20,7 +18,14 @@ test('复制 PostgreSQL 表时重建独占串联序列，保留普通默认值�
       !/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535 ||
       ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]))
     throw Error('仅允许本轮独占的回环 PostgreSQL 和源码 Electron');
-  const client = new Client({ host: '127.0.0.1', port, database, user, password, connectionTimeoutMillis: 4000 });
+  return { host: '127.0.0.1', port, database, user, password, connectionTimeoutMillis: 4000 };
+}
+
+test('复制 PostgreSQL 表时重建独占串联序列，保留普通默认值并按实际副本继续取号', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const options = isolatedCopyDatabase(info), { database, user, password, port } = options;
+  const client = new Client(options);
   const source = '"整表 源"."订单""原"', serial = '"整表 源"."票号"', reverse = '"整表 源"."倒号"';
   const target = '"整表 目标"."数据副本"', structure = '"整表 目标"."空副本"';
   const dialog = page.getByRole('dialog', { name: text.title, exact: true });
@@ -159,4 +164,85 @@ test('复制 PostgreSQL 表时重建独占串联序列，保留普通默认值�
     runtime.retainOwnedDesktopResources(info);
     throw reason;
   } finally { await client.end(); }
+});
+
+test('取消等待来源锁和正在插入的 PostgreSQL 复制，确认目标回滚后可重新复制', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const options = isolatedCopyDatabase(info), { database, user, password, port } = options;
+  const observe = new Client(options), blocker = new Client(options);
+  const source = '"public"."copy_cancel_source"', target = '"copy_cancel_target"."copy_cancel_result"';
+  const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const prepare = async () => {
+    await action(text.preview).click();
+    await expect(dialog.locator('pre')).toContainText('INSERT INTO');
+    await dialog.getByRole('checkbox', { name: text.confirm, exact: true }).check();
+  };
+  const assertRolledBack = async () => {
+    await expect(dialog.getByRole('status')).toHaveText('已取消 PostgreSQL 表复制，目标事务已回滚');
+    await expect(action(text.preview)).toBeEnabled();
+    await expect(action(text.apply)).toBeDisabled();
+    expect((await observe.query(`SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='copy_cancel_target'`)).rows).toEqual([]);
+    expect((await observe.query(`SELECT id, note FROM ${source}`)).rows).toEqual([{ id: 1, note: '来源数据' }]);
+    expect((await observe.query('SELECT last_value, is_called FROM public.copy_cancel_source_id_seq')).rows)
+      .toEqual([{ last_value: '1', is_called: true }]);
+  };
+  const lockWait = async (condition: string) => (await observe.query(`SELECT count(*)::int AS waiting
+    FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE a.datname=current_database()
+      AND NOT l.granted AND ${condition}`)).rows[0].waiting;
+
+  try {
+    await observe.connect();
+    await blocker.connect();
+    // 检查约束随表复制。目标插入时会等测试会话的专用事务锁。
+    await observe.query(`CREATE SCHEMA copy_cancel_target;
+      CREATE FUNCTION public.copy_cancel_gate(value text) RETURNS boolean LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(892314, 5); RETURN value <> ''; END; $$;
+      CREATE TABLE ${source}(id serial PRIMARY KEY, note text CHECK (public.copy_cancel_gate(note)));
+      INSERT INTO ${source}(note) VALUES ('来源数据');`);
+    const profile = { dialect: 'postgresql', id: '', name: '复制取消隔离库', host: '127.0.0.1',
+      port, database, user, password, group: '', color: '#426381', rememberPassword: false } satisfies PostgresConnectionProfile;
+    await page.evaluate(input => window.dbark.invoke('connections.save', input), profile);
+    await page.reload();
+    await page.locator('.connection-row').filter({ hasText: profile.name }).locator('.tree-label').click();
+    await page.locator('.database-row').getByRole('button', { name: database, exact: true }).click();
+    await page.locator('.object-row .tree-label').getByText(source, { exact: true }).click();
+    await page.locator('.postgres-table-tab:visible').getByRole('button', { name: text.open, exact: true }).click();
+    await dialog.getByLabel(text.schema, { exact: true }).selectOption('copy_cancel_target');
+    await dialog.getByLabel(text.name, { exact: true }).fill('copy_cancel_result');
+    await dialog.getByLabel(text.mode, { exact: true }).selectOption('data');
+
+    await prepare();
+    await blocker.query(`BEGIN; LOCK TABLE ${source} IN ACCESS EXCLUSIVE MODE`);
+    await action(text.apply).click();
+    const sourceLock = `l.relation='public.copy_cancel_source'::regclass AND l.mode='AccessShareLock' AND a.query LIKE 'LOCK TABLE%'`;
+    await expect.poll(() => lockWait(sourceLock), { timeout: 3500 }).toBe(1);
+    await action(text.cancel).click();
+    await expect(dialog.getByRole('status')).toContainText('目标事务已回滚');
+    expect(await lockWait(sourceLock)).toBe(0);
+    await blocker.query('ROLLBACK');
+    await assertRolledBack();
+
+    await prepare();
+    await blocker.query('BEGIN; SELECT pg_advisory_xact_lock(892314, 5)');
+    await action(text.apply).click();
+    const insertLock = `l.locktype='advisory' AND l.classid=892314 AND l.objid=5 AND a.query LIKE 'INSERT INTO %copy_cancel_result%'`;
+    await expect.poll(() => lockWait(insertLock), { timeout: 3500 }).toBe(1);
+    await action(text.cancel).click();
+    await assertRolledBack();
+    expect(await lockWait(insertLock)).toBe(0);
+    await blocker.query('ROLLBACK');
+
+    await prepare();
+    await action(text.apply).click();
+    await expect(dialog).toBeHidden();
+    expect((await observe.query(`SELECT id, note FROM ${target}`)).rows).toEqual([{ id: 1, note: '来源数据' }]);
+    expect(runtime.pageErrors).toEqual([]);
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    runtime.retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.all([blocker.end(), observe.end()]); }
 });

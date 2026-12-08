@@ -433,7 +433,7 @@ export interface CommandMap {
   'postgres.createTable.preview': { input: import('./postgresCreateTable').PostgresCreateTableInput; output: import('./postgresCreateTable').PostgresCreateTablePreview };
   'postgres.createTable.apply': { input: import('./postgresCreateTable').PostgresCreateTableApply; output: import('./postgresCreateTable').PostgresCreateTableOutcome };
   'postgres.createTable.copy.preview': { input: import('./postgresTableCopy').PostgresTableCopyInput; output: import('./postgresCreateTable').PostgresCreateTablePreview };
-  'postgres.createTable.copy.apply': { input: import('./postgresCreateTable').PostgresCreateTableApply & { confirmed: true }; output: import('./postgresCreateTable').PostgresCreateTableOutcome };
+  'postgres.createTable.copy.apply': { input: import('./postgresTableCopy').PostgresTableCopyApplyInput; output: import('./postgresCreateTable').PostgresCreateTableOutcome };
   'postgres.createView.preview': { input: import('./postgresCreateView').PostgresCreateViewInput; output: import('./postgresCreateTable').PostgresCreateTablePreview };
   'postgres.createView.apply': { input: import('./postgresCreateTable').PostgresCreateTableApply; output: import('./postgresCreateTable').PostgresCreateTableOutcome };
   'postgres.createView.inspectQuery': { input: import('./postgresCreateView').PostgresViewQueryInspectInput; output: QueryOutcome };

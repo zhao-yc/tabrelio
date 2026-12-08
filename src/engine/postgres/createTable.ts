@@ -41,6 +41,11 @@ import { postgresDatabaseManagePreviewSchema, type PostgresDatabaseManageInput }
 
 type Scoped<T> = T & { owner: string; connectionRevision: number };
 type Connect = <T>(action: (connection: PostgresConnection) => Promise<T>, writing?: boolean) => Promise<T>;
+export interface PostgresTableCopyControl {
+  check(): void;
+  beginCommit(): void;
+  beforeRollback(): Promise<boolean>;
+}
 type RelationKind = 'relationMaintenance' | 'partitionManage' | 'extensionManage' | 'databaseManage' | 'schemaManage' | 'table' | 'tableCopy' | 'tableManage' | 'view' | 'viewEdit' | 'viewManage' | 'materializedRefresh' | 'sequence' | 'sequenceManage' | 'routineCreate' | 'routineManage';
 interface Plan {
   table: string;
@@ -737,7 +742,8 @@ export class PostgresCreateTableWorkspace {
   }
 
   /** 只消费一次原预览，真实提交结果优先于后续连接关闭。 */
-  async apply(input: Scoped<PostgresCreateTableApply> & { dropName?: string }, connect: Connect, kind: RelationKind = 'table'): Promise<PostgresCreateTableOutcome> {
+  async apply(input: Scoped<PostgresCreateTableApply> & { dropName?: string }, connect: Connect,
+    kind: RelationKind = 'table', copy?: PostgresTableCopyControl): Promise<PostgresCreateTableOutcome> {
     const key = this.key(input, kind), prepared = this.plans.get(key);
     if (this.pending.has(key)) throw Error('目标已有关系创建操作');
     if (!prepared || prepared.token !== input.token || prepared.expires <= Date.now() ||
@@ -769,7 +775,7 @@ export class PostgresCreateTableWorkspace {
             else throw reason;
           }
         }, true);
-      } else await connect(async connection => { receipt = await this.execute(connection, prepared); }, true);
+      } else await connect(async connection => { receipt = await this.execute(connection, prepared, copy); }, true);
       return receipt!;
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
@@ -778,7 +784,7 @@ export class PostgresCreateTableWorkspace {
   }
 
   /** 创建、注释和核对属于同一事务，断线且终态无法确认时保留未知。 */
-  private async execute(connection: PostgresConnection, prepared: Prepared): Promise<PostgresCreateTableOutcome> {
+  private async execute(connection: PostgresConnection, prepared: Prepared, copy?: PostgresTableCopyControl): Promise<PostgresCreateTableOutcome> {
     if (prepared.plan.autocommit) return this.executeAutocommit(connection, prepared, prepared.plan.autocommit);
     let sent = false, committing = false;
     try {
@@ -786,8 +792,10 @@ export class PostgresCreateTableWorkspace {
       const { plan, targetStamp } = prepared;
       if (plan.guard || plan.truncateScope || plan.readCommitted)
         await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED', undefined, budget());
+      copy?.check();
       if (plan.lock && (await connection.query(plan.lock, undefined, budget(), undefined, 'extended')).postgresCommand !== 'LOCK')
         throw Error('服务器未确认锁定来源表');
+      copy?.check();
       if (plan.guard) {
         // 先取目标锁，再读取会取得共享锁的反编译定义，避免并发替换时先阻塞在读路径。
         if (plan.guard.parseOnly) {
@@ -800,11 +808,13 @@ export class PostgresCreateTableWorkspace {
       }
       if (await plan.preflight(connection) !== targetStamp)
         throw Error(plan.guard ? plan.guard.changed ?? '原视图已变化，请刷新结构后继续' : '原 schema 已被替换，请重新预览');
+      copy?.check();
       if (plan.statementTimeout) await connection.query(
         "SELECT pg_catalog.set_config('statement_timeout', $1, true)", [plan.statementTimeout], budget());
       if (plan.requireNoWarnings) await connection.query('SET LOCAL client_min_messages = warning', undefined, budget());
       let insertedRows: number | undefined;
       for (const [index, statement] of plan.statements.entries()) {
+        copy?.check();
         sent = true;
         let warned = false;
         const result = await connection.query(statement, undefined, budget(), undefined, plan.protocol,
@@ -817,7 +827,9 @@ export class PostgresCreateTableWorkspace {
         }
         if (command === 'INSERT') insertedRows = result.affectedRows;
       }
+      copy?.check();
       await prepared.plan.verify(connection, prepared.targetStamp, insertedRows);
+      copy?.beginCommit();
       committing = true;
       const result = await connection.query('COMMIT', undefined, budget());
       if (result.postgresCommand === 'ROLLBACK') return { outcome: 'rolledBack', message: '服务器已回滚结构操作' };
@@ -828,18 +840,25 @@ export class PostgresCreateTableWorkspace {
         ...(plan.identity ? { identity: plan.identity } : {}),
         ...(insertedRows === undefined ? {} : { copiedRows: String(insertedRows) }) };
     } catch (reason) {
+      const cancelled = copy ? await copy.beforeRollback() : false;
       const message = connection.error(reason).message;
-      if (!sent) return { outcome: 'notSent', message };
-      if (!connection.state().transactionKnown) return { outcome: 'unknown', message };
+      const notSent: PostgresCreateTableOutcome = cancelled
+        ? { outcome: 'notSent', cancelled: true, message: '已取消 PostgreSQL 表复制' }
+        : { outcome: 'notSent', message };
+      if (!sent && !cancelled) return notSent;
+      if (!connection.state().transactionKnown) return sent ? { outcome: 'unknown', message } : notSent;
+      const rolledBack: PostgresCreateTableOutcome = cancelled
+        ? { outcome: 'rolledBack', cancelled: true, message: '已取消 PostgreSQL 表复制，目标事务已回滚' }
+        : { outcome: 'rolledBack', message };
       try {
         if (connection.state().transactionOpen) {
           const rollback = await connection.query('ROLLBACK', undefined, budget());
           if (rollback.postgresCommand === 'ROLLBACK' && connection.state().transactionKnown && !connection.state().transactionOpen)
-            return { outcome: 'rolledBack', message };
+            return rolledBack;
         }
-        if (!committing && connection.state().transactionKnown && !connection.state().transactionOpen) return { outcome: 'rolledBack', message };
+        if (!committing && connection.state().transactionKnown && !connection.state().transactionOpen) return sent ? rolledBack : notSent;
       } catch { /* 连接异常由原回执保留，禁止重放。 */ }
-      return { outcome: 'unknown', message };
+      return sent ? { outcome: 'unknown', message } : notSent;
     }
   }
 

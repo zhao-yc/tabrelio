@@ -37,7 +37,8 @@ import {
 } from '../../shared/postgresSql';
 import { PostgresConnection } from './connection';
 import { readRelation, PostgresTableWorkspace, type PostgresTableImportRequest } from './tableWorkspace';
-import { parsePostgresColumnStatements, PostgresCreateTableWorkspace, postgresCreateSchemas, validatePostgresDefaultPresets } from './createTable';
+import { parsePostgresColumnStatements, PostgresCreateTableWorkspace, postgresCreateSchemas, validatePostgresDefaultPresets, type PostgresTableCopyControl } from './createTable';
+import type { PostgresTableCopyApplyInput } from '../../shared/postgresTableCopy';
 import { inspectPostgresViewQuery } from './viewQueryInspect';
 import { describePostgresQueryBuilder, describePostgresQueryBuilderJoin, inspectPostgresQueryBuilder, postgresQueryBuilderCatalogue, readPostgresQueryBuilderJoinKeys } from './queryBuilder';
 import { postgresQueryBuilderCatalogueSchema, postgresQueryBuilderDescribeJoinSchema, postgresQueryBuilderInspectSchema, postgresQueryBuilderJoinKeysSchema, postgresQueryBuilderTargetSchema } from '../../shared/postgresQueryBuilder';
@@ -404,6 +405,51 @@ export class PostgresEngine {
     });
     void task.cancelPending.catch(() => undefined);
     return task.cancelPending;
+  }
+
+  /** 复制在独占连接上执行。请求取消后先等信号投递收尾，再向原连接发送回滚。 */
+  private async copyTable(input: PostgresTableCopyApplyInput & { owner: string; connectionRevision: number }, profile: PostgresConnectionProfile) {
+    const { taskId, database } = input;
+    if (!taskId) return this.creations.apply(input, (action, writing) => this.use(profile, database, action, false, false, writing), 'tableCopy');
+    if (this.stopping || this.closing.has(profile.id) || this.ownsTask(taskId) || this.transfers.size >= 32)
+      throw Error('PostgreSQL 表复制任务已存在、连接关闭中或已达并发上限');
+    let opening: PostgresConnection | undefined, started = false;
+    const task: TransferTask = { connectionId: profile.id, cancelled: false, publishing: false, gracefulCancel: true,
+      processAbort: () => opening?.abort() };
+    const check = () => { if (task.cancelled) throw Error('已取消 PostgreSQL 表复制'); };
+    const control: PostgresTableCopyControl = {
+      check,
+      beginCommit: () => {
+        check();
+        task.publishing = true;
+        task.commandActive = false;
+      },
+      beforeRollback: async () => {
+        const cancelled = task.cancelled;
+        task.commandActive = false;
+        await task.cancelPending?.catch(() => undefined);
+        return cancelled;
+      },
+    };
+    this.transfers.set(taskId, task);
+    const done = this.creations.apply(input, (action, writing) => this.use(profile, database, managed => {
+      opening = undefined;
+      check();
+      started = true;
+      task.connection = managed;
+      task.commandActive = true;
+      return action(managed);
+    }, false, false, writing, managed => { opening = managed; }), 'tableCopy', control);
+    task.done = done;
+    try {
+      const result = await done;
+      if (!started && task.cancelled && result.outcome === 'notSent')
+        return { ...result, cancelled: true as const, message: '已取消 PostgreSQL 表复制' };
+      return result;
+    } finally {
+      this.transfers.delete(taskId);
+      this.rememberCompleted(taskId);
+    }
   }
 
   /** 短读独占连接。建连阶段中止原传输，读取阶段按原后端身份取消并等待原资源结束。 */
@@ -1777,8 +1823,10 @@ export class PostgresEngine {
           const { profile: _profile, ...draft } = input;
           return this.creations.prepareTableCopy(draft as Parameters<PostgresCreateTableWorkspace['prepareTableCopy']>[0], connect);
         }
-        if (command === 'postgres.createTable.copy.apply' && input.confirmed !== true)
-          throw Error('请明确确认 PostgreSQL 表复制');
+        if (command === 'postgres.createTable.copy.apply') {
+          if (input.confirmed !== true) throw Error('请明确确认 PostgreSQL 表复制');
+          return this.copyTable(input as Parameters<PostgresEngine['copyTable']>[0], profile);
+        }
         if (command === 'postgres.createView.preview') return this.creations.prepareView(input as Parameters<PostgresCreateTableWorkspace['prepareView']>[0], connect);
         if (command === 'postgres.createView.inspectQuery') {
           const { profile: _profile, owner: _owner, connectionRevision: _revision, ...request } = input;
@@ -1802,7 +1850,7 @@ export class PostgresEngine {
           return this.creations.prepareSequenceManage(draft as Parameters<PostgresCreateTableWorkspace['prepareSequenceManage']>[0], connect);
         }
         return this.creations.apply(input as Parameters<PostgresCreateTableWorkspace['apply']>[0], connect,
-          command === 'postgres.createTable.copy.apply' ? 'tableCopy' : command === 'postgres.routine.manage.apply' ? 'routineManage' : command === 'postgres.routine.create.apply' ? 'routineCreate' : command === 'postgres.sequence.manage.apply' ? 'sequenceManage' : command === 'postgres.sequence.apply' ? 'sequence' : command === 'postgres.materializedRefresh.apply' ? 'materializedRefresh' : command === 'postgres.viewManage.apply' ? 'viewManage' : command === 'postgres.editView.apply' ? 'viewEdit' : command === 'postgres.createView.apply' ? 'view' : 'table');
+          command === 'postgres.routine.manage.apply' ? 'routineManage' : command === 'postgres.routine.create.apply' ? 'routineCreate' : command === 'postgres.sequence.manage.apply' ? 'sequenceManage' : command === 'postgres.sequence.apply' ? 'sequence' : command === 'postgres.materializedRefresh.apply' ? 'materializedRefresh' : command === 'postgres.viewManage.apply' ? 'viewManage' : command === 'postgres.editView.apply' ? 'viewEdit' : command === 'postgres.createView.apply' ? 'view' : 'table');
       }
       case 'postgres.queryBuilder.catalogue':
       case 'postgres.queryBuilder.describe':

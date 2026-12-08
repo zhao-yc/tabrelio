@@ -462,6 +462,8 @@ PostgreSQL 表页的「按当前筛选删除」会预览目标表中所有匹配
 
 在 PostgreSQL 普通持久表点「复制 PostgreSQL 表」，选择同库可写 schema、填写新表名，再选择「仅结构」或「结构和数据」。先预览 SQL，再勾选确认创建并点击「确认复制」。完整复制读取确认时服务器可见的全部来源行。标识列和使用本字段独占序列的 `serial` 字段会在副本独立取号。成功后会刷新对象树并打开副本。外键、触发器、行级安全策略和授权可在新表单独配置。[PostgreSQL 整表复制](development/postgres-table-copy-20261106.md)
 
+正在复制时可点「取消复制」，等待数据库确认结果。回滚会撤销副本表和副本序列。再次执行前需要重新预览。
+
 在 PostgreSQL 可写表单中用[外键选值](development/postgres-reference-picker-20261106.md)搜索引用记录，并将单列或复合键一并带入当前表单。
 
 在 PostgreSQL 记录页可[精确计数、跳页或定位末页](development/postgres-table-pagination-20261106.md)。计数沿用当前筛选，末页在同一读取快照内定位。

@@ -189,6 +189,7 @@ export interface PostgresCreateTablePreview {
 export interface PostgresCreateTableOutcome {
   outcome: 'committed' | 'notSent' | 'rolledBack' | 'unknown';
   message: string;
+  cancelled?: true;
   table?: string;
   copiedRows?: string;
   identity?: string;
