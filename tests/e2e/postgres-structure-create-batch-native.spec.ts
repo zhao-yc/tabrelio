@@ -291,6 +291,102 @@ test('结构同步补建独占 serial 并为已有整数列绑定自增默认值
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('原位同步自增序列的参数和日志属性，保留编号、权限和字段绑定', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const table = '"public"."序列维护"', narrow = '"public"."序列窄范围"';
+  const sequence = '"public"."目标自增编号"', template = '"public"."来源自增编号"';
+  const first = '9007199254740993';
+  const modal = page.getByRole('dialog', { name: structure.title, exact: true });
+  const action = (name: string) => modal.getByRole('button', { name, exact: true });
+  const select = (name: string) => modal.getByRole('checkbox', { name, exact: true });
+  const review = modal.getByRole('group', { name: structure.statements, exact: true });
+  const alert = modal.getByRole('alert');
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE UNLOGGED SEQUENCE ${template} AS bigint START WITH 101 INCREMENT BY 3 CACHE 2 CYCLE;
+      CREATE TABLE ${table}(number bigint DEFAULT nextval('${template}'), reserved serial, CONSTRAINT 序列主键 PRIMARY KEY(number));
+      ALTER SEQUENCE ${template} OWNED BY ${table}.number;
+      ALTER SEQUENCE public."序列维护_reserved_seq" START WITH 100 INCREMENT BY 5;
+      CREATE TABLE ${narrow}(number bigserial PRIMARY KEY, reserved serial);
+      ALTER SEQUENCE public."序列窄范围_number_seq" MAXVALUE 100;`);
+    await right.query(`CREATE SEQUENCE ${sequence} AS bigint START WITH ${first} INCREMENT BY 2;
+      CREATE TABLE ${table}(number bigint DEFAULT nextval('${sequence}'), reserved serial, CONSTRAINT 序列主键 PRIMARY KEY(number));
+      ALTER SEQUENCE ${sequence} OWNED BY ${table}.number;
+      GRANT USAGE,SELECT ON SEQUENCE ${sequence} TO PUBLIC;
+      ALTER SEQUENCE public."序列维护_reserved_seq" RESTART WITH 41;
+      INSERT INTO ${table}(reserved) VALUES (10);
+      INSERT INTO ${table} VALUES (9007199254740996,11);`);
+    const readAllocation = async () => (await right.query(`SELECT last_value::text AS value,is_called AS called FROM ${sequence}`)).rows[0];
+    const readBinding = async () => (await right.query(`
+      SELECT c.oid::text, c.relowner::text AS owner, c.relacl::text AS acl, c.relpersistence AS persistence,
+        pg_get_serial_sequence($1::text,'number') AS bound, pg_get_expr(d.adbin,d.adrelid) AS expression,
+        q.seqincrement::text AS step, q.seqstart::text AS start, q.seqcache::text AS cache, q.seqcycle AS cycle
+      FROM pg_class c JOIN pg_sequence q ON q.seqrelid=c.oid
+      JOIN pg_attribute a ON a.attrelid=$1::text::regclass AND a.attname='number'
+      JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+      WHERE c.oid=$2::regclass`, [table, sequence])).rows[0];
+    const before = await readBinding();
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('参数来源', database, port), profile('参数目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('同步窗口归属已变化'); })).click();
+    for (const [side, connection, db, relation] of [[structure.source, '参数来源', database, narrow], [structure.target, '参数目标', destination, table]]) {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(relation);
+    }
+    await action(structure.run).click();
+    await select('默认值 number').check();
+    await action(structure.preview).click();
+    await expect(alert).toContainText('目标当前编号超出来源序列范围');
+    await modal.getByLabel(structure.source + endpoint.table, { exact: true }).selectOption(table);
+    await action(structure.run).click();
+    await select('默认值 number').check();
+    await select('默认值 reserved').check();
+    await action(structure.preview).click();
+    await expect(alert).toContainText('变更后的下一自增编号已被目标记录使用');
+    expect(await readBinding()).toEqual(before);
+    expect(await readAllocation()).toEqual({ value: first, called: true });
+    await right.query(`DELETE FROM ${table} WHERE number=9007199254740996`);
+    await action(structure.preview).click();
+    await expect(review.or(alert).first()).toBeVisible();
+    expect(await alert.allTextContents()).toEqual([]);
+    const sql = await review.locator('pre').innerText();
+    expect(sql).toContain('ALTER SEQUENCE ' + sequence + ' START WITH 101 INCREMENT BY 3');
+    expect(sql).toContain('ALTER SEQUENCE ' + sequence + ' SET UNLOGGED');
+    expect(sql).not.toMatch(/RESTART|CREATE SEQUENCE|DROP SEQUENCE|SET DEFAULT/i);
+    await review.getByLabel(structure.confirmation, { exact: true }).fill(destination + '.' + table);
+    expect((await right.query(`INSERT INTO ${table}(reserved) VALUES (12) RETURNING number::text`)).rows)
+      .toEqual([{ number: '9007199254740995' }]);
+    await action(structure.apply).click();
+    await expect(modal.getByRole('status').or(alert).first()).toBeVisible();
+    expect(await alert.allTextContents()).toEqual([]);
+    await expect(modal.getByRole('status')).toContainText('已同步并核对 2 项结构差异');
+    expect(await readBinding()).toEqual({ ...before, persistence: 'u', start: '101', step: '3', cache: '2', cycle: true });
+    expect(await readAllocation()).toEqual({ value: '9007199254740995', called: true });
+    const allocation = await right.query(`SELECT last_value::text AS value,is_called AS called FROM public."序列维护_reserved_seq"`);
+    expect(allocation.rows).toEqual([{ value: '41', called: false }]);
+    expect((await right.query(`SELECT number::text,reserved FROM ${table} ORDER BY number`)).rows)
+      .toEqual([{ number: first, reserved: 10 }, { number: '9007199254740995', reserved: 12 }]);
+    expect((await right.query(`INSERT INTO ${table} DEFAULT VALUES RETURNING number::text,reserved`)).rows)
+      .toEqual([{ number: '9007199254740998', reserved: 41 }]);
+    await action(structure.run).click();
+    await expect(modal.getByText(structure.noDiff, { exact: true })).toBeVisible();
+    expect(pageErrors).toEqual([]);
+    await action(structure.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('从多表比较批量补建，既有父表和同批父表按各自配对绑定', async ({}, info) => {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const catalogue = '"public"."原目录"', pairedCatalogue = '"部署 区"."异名目录"';
@@ -426,7 +522,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     "SELECT oid::text,relacl::text,pg_catalog.obj_description(oid,'pg_class') AS note FROM pg_class WHERE oid=to_regclass($1)", [parentTarget])).rows[0];
   try {
     await left.connect(); await right.connect();
-    await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL);
+    await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL, counter smallserial);
+      ALTER SEQUENCE public."联动基表_counter_seq" INCREMENT BY 2;
       CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
       CREATE TYPE ${enumeration} AS ENUM ('已新建','完成');
       ALTER TABLE ${base} ADD COLUMN trail ${enumeration}[] DEFAULT '{完成,NULL}';
@@ -444,7 +541,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       CREATE VIEW ${child} AS SELECT id,amount,(SELECT count(*) FROM ${missing}) AS empty_count,
         (SELECT extra FROM ${external} LIMIT 1) AS extra, (SELECT code FROM ${lookup} LIMIT 1) AS mapped_code,
         'public."联动缺表"'::text AS original_literal, '已新建'::${enumeration} AS stage FROM ${parent};`);
-    await right.query(`CREATE SCHEMA "迁移 区"; CREATE TABLE ${base}(id int PRIMARY KEY); INSERT INTO ${base} VALUES (2);
+    await right.query(`CREATE SCHEMA "迁移 区"; CREATE TABLE ${base}(id int PRIMARY KEY, counter smallserial); INSERT INTO ${base}(id) VALUES (2);
       CREATE TABLE ${external}(extra bigint); INSERT INTO ${external} VALUES (42);
       CREATE TABLE ${lookup}(code int); INSERT INTO ${lookup} VALUES (999);
       CREATE TABLE ${lookupTarget}(code int); INSERT INTO ${lookupTarget} VALUES (21);
@@ -452,9 +549,12 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       CREATE VIEW ${parentTarget} AS SELECT id FROM ${base}; GRANT SELECT ON ${parentTarget} TO PUBLIC;
       CREATE VIEW ${downstream} AS SELECT id FROM ${parentTarget}; ${triggerSql};`);
     const before = await viewIdentity();
+    const readStep = async () => (await right.query(`SELECT seqincrement::text AS step FROM pg_sequence
+      WHERE seqrelid=pg_get_serial_sequence($1,'counter')::regclass`, [base])).rows[0].step;
     const unchanged = async () => {
       expect(await viewIdentity()).toEqual(before);
-      expect((await right.query(`SELECT * FROM ${base}`)).rows).toEqual([{ id: 2 }]);
+      expect((await right.query(`SELECT * FROM ${base}`)).rows).toEqual([{ id: 2, counter: 1 }]);
+      expect(await readStep()).toBe('1');
       expect((await right.query(`SELECT * FROM ${parentTarget}`)).rows).toEqual([{ id: 2 }]);
       expect((await right.query('SELECT to_regclass($1) AS created_table,to_regclass($2) AS created_view', [alias, child])).rows)
         .toEqual([{ created_table: null, created_view: null }]);
@@ -487,6 +587,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await main.getByRole('checkbox', { name: '字段定义 amount', exact: true }).check();
     await main.getByRole('checkbox', { name: '字段定义 trail', exact: true }).check();
     await main.getByRole('checkbox', { name: '字段定义 ticket', exact: true }).check();
+    await main.getByRole('checkbox', { name: '默认值 counter', exact: true }).check();
     await main.getByRole('checkbox', { name: '约束 trail_required', exact: true }).check();
     await main.getByRole('button', { name: compare.stage, exact: true }).click();
 
@@ -565,7 +666,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await right.query(`ALTER TABLE ${external} ALTER COLUMN extra TYPE integer`);
     await plan();
     await apply.click();
-    await expect(comparison.getByRole('status')).toContainText('已同步并核对 8 项结构差异');
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 9 项结构差异');
     await expect(queue).toHaveCount(0);
     expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
     expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{
@@ -576,6 +677,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 999, amount: 555 }]);
     expect((await right.query(`SELECT * FROM ${lookup}`)).rows).toEqual([{ code: 999 }]);
     expect((await right.query(`SELECT trail::text FROM ${base}`)).rows).toEqual([{ trail: '{完成,NULL}' }]);
+    expect(await readStep()).toBe('2');
     expect((await right.query(`SELECT ticket, pg_get_serial_sequence($1,'ticket') AS sequence FROM ${base}`, [base])).rows)
       .toEqual([{ ticket: 1, sequence: ownSequence?.replaceAll('"', '') }]);
     await expect(right.query(`UPDATE ${base} SET trail='{}' WHERE id=2`))

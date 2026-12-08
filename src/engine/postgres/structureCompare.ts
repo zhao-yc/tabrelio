@@ -28,7 +28,7 @@ import { bindPostgresPolicyRoles, postgresAlterPolicySql, postgresCreatePolicySq
 import { postgresIdentityMode, postgresStructureIdentitySql, preparePostgresIdentityAttachment, preparePostgresIdentityOptions,
   readPostgresStructureIdentities, validatePostgresSequenceBackfill, validatePostgresIdentityDetachment,
   verifyPostgresIdentityAttachment, type StructureIdentity } from './structureIdentity';
-import { postgresStructureSerialShape, preparePostgresStructureSerial, readPostgresStructureSerials } from './structureSerial';
+import { postgresStructureSerialShape, preparePostgresSerialOptions, preparePostgresStructureSerial, readPostgresStructureSerials } from './structureSerial';
 import type { PostgresOwnedSequence } from './tableBackup';
 
 const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
@@ -185,7 +185,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
     }
     if (column.defaultExpression !== null) {
       const serial = serials.get(column.name);
-      if (serial) addEntry(entries, 'default', column.name, column.defaultExpression + '\n' + serial.options, postgresStructureSerialShape(serial));
+      if (serial) addEntry(entries, 'default', column.name, column.defaultExpression + '\n' + serial.options +
+        (serial.persistence === 'u' ? ' · UNLOGGED' : ' · LOGGED'), postgresStructureSerialShape(serial));
       else addEntry(entries, 'default', column.name, column.defaultExpression);
     }
     addEntry(entries, 'nullability', column.name, column.nullable ? '允许 NULL' : 'NOT NULL');
@@ -299,6 +300,11 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
   }
   if (category === 'default' || category === 'nullability') {
     if (!left || !right) return browseOnly;
+    if (category === 'default' && leftSerial && rightSerial) {
+      if (left.type !== right.type) return '自增序列同步需要两侧相同的整数类型';
+      if (!rightSerial.canManage) return '目标需要有自增序列管理权限';
+      return serialBlocked;
+    }
     if (category === 'default' && leftSerial && !rightSerial && left.type === right.type && !right.identity && !right.generation &&
         !(right.defaultExpression && containsPostgresSequenceCall(right.defaultExpression)))
       return serialBlocked;
@@ -481,6 +487,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const policyBindings = new Map<string, { oid?: string; roles: string[] }>();
   const newIdentities: StructureIdentity[] = [];
   const newSerials = new Map<string, Awaited<ReturnType<typeof preparePostgresStructureSerial>>>();
+  const serialUpdates = new Map<string, Awaited<ReturnType<typeof preparePostgresSerialOptions>>>();
   const serialBackfill: { column: string; settings: PostgresOwnedSequence['settings']; label: string }[] = [];
   const addSerial = async (name: string, destination?: Column) => {
     const serial = left.serials.get(name)!;
@@ -559,7 +566,15 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       if (source.type !== destination.type && !selected.includes(id('column', name))) throw Error('同步默认值前请同步兼容的字段定义 ' + name);
       if (destination.generation && !selected.includes(id('column', name))) throw Error('请一并选择转为普通字段的生成列 ' + name);
       if (destination.identity && !selectedIds.has(id('identity', name))) throw Error('请一并选择移除标识属性 ' + name);
-      const sequence = left.serials.has(name) ? await addSerial(name, destination) : undefined;
+      const sourceSerial = left.serials.get(name), targetSerial = right.serials.get(name);
+      if (sourceSerial && targetSerial) {
+        const plan = await preparePostgresSerialOptions(target, right.sql, name, sourceSerial, targetSerial);
+        check();
+        for (const sql of plan.sql) add(phase.columnAttribute, sql);
+        serialUpdates.set(name, plan);
+        continue;
+      }
+      const sequence = sourceSerial ? await addSerial(name, destination) : undefined;
       const defaultExpression = sequence?.expression ?? source.defaultExpression;
       if (defaultExpression !== null || !droppedDefaults.has(name))
         add(phase.columnAttribute, alter + 'ALTER COLUMN ' + identifier + (defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + defaultExpression + ')'));
@@ -763,6 +778,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));
       verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);
       for (const [name, plan] of newSerials) { await plan.verify(final.serials.get(name)); check(); }
+      for (const [name, plan] of serialUpdates) { await plan.verify(final.serials.get(name)); check(); }
       if (final.facts.oid !== right.facts.oid || JSON.stringify(final.order) !== JSON.stringify(order) ||
           final.entries.size !== expected.size)
         throw Error('目标实际结构与所选变更不一致，事务未提交');

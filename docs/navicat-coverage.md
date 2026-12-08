@@ -1,6 +1,6 @@
 # Navicat 全功能覆盖目标
 
-PostgreSQL 结构同步支持为已有表补建 `serial` 字段，也可同步同类型普通整数列的自增默认值。新增列为目标已有行补号，已有列保留记录并从避开原编号的位置继续分配。M02 继续为部分覆盖。[同步自增字段](development/postgres-structure-compare-20261202.md#同步自增字段)
+PostgreSQL 结构同步支持补建 `serial` 字段、为同类型普通整数列设置自增默认值，以及原位同步已绑定的自增序列参数。原位同步保留目标绑定和已分配的编号。M02 继续为部分覆盖。[同步自增字段](development/postgres-structure-compare-20261202.md#同步自增字段)
 
 PostgreSQL 结构同步支持为已有表补建枚举和枚举数组字段，并可同批同步引用这些字段的检查约束和部分索引。已有兼容枚举字段可同步默认值，已有表、待建表和普通视图可在同批引用同一个新枚举。M02 继续为部分覆盖。[补建枚举字段](development/postgres-structure-compare-20261202.md#补建枚举字段)
 

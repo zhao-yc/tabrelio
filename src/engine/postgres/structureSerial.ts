@@ -20,6 +20,51 @@ export function postgresStructureSerialShape(serial: PostgresOwnedSequence) {
   return [serial.type, serial.options, serial.persistence];
 }
 
+/** 按 PostgreSQL 的分配规则计算未预取会话的下一编号，不调用 nextval。 */
+function nextSerialValue(serial: PostgresOwnedSequence, last: bigint, called: boolean) {
+  if (!called) return last;
+  const step = BigInt(serial.settings.increment);
+  const candidate = last + step;
+  if (candidate >= BigInt(serial.settings.minimum) && candidate <= BigInt(serial.settings.maximum)) return candidate;
+  if (serial.cycle) return BigInt(step > 0n ? serial.settings.minimum : serial.settings.maximum);
+}
+
+/** 原位更新已有序列。保留其身份、权限及实际分配值，并核对因变更产生的下一编号。 */
+export async function preparePostgresSerialOptions(target: PostgresConnection, table: string, column: string,
+  source: PostgresOwnedSequence, current: PostgresOwnedSequence) {
+  if (!current.canManage) throw Error('当前角色没有目标自增序列的管理权限：' + column);
+  const allocation = await readPostgresSequenceAllocation(target, current.name);
+  const last = BigInt(allocation.value);
+  if (last < BigInt(source.settings.minimum) || last > BigInt(source.settings.maximum))
+    throw Error('目标当前编号超出来源序列范围：' + column);
+  const candidate = nextSerialValue(source, last, allocation.called);
+  if (candidate !== nextSerialValue(current, last, allocation.called)) {
+    if (candidate === undefined) throw Error('变更后目标自增序列没有可分配的下一编号：' + column);
+    await target.query('SET LOCAL row_security = off', undefined, { rows: 2, bytes: 8192 });
+    const duplicate = await target.query(`SELECT EXISTS (SELECT FROM ONLY ${table} WHERE ${quote(column)}=$1::${source.type})`,
+      [String(candidate)], { rows: 2, bytes: 8192 });
+    if (duplicate.truncated || duplicate.rows.length !== 1 || (duplicate.rows[0]?.c0 !== 't' && duplicate.rows[0]?.c0 !== 'f'))
+      throw Error('未能核对目标自增序列的下一编号：' + column);
+    if (duplicate.rows[0].c0 === 't') throw Error('变更后的下一自增编号已被目标记录使用：' + column);
+  }
+  const sql: string[] = [];
+  if (source.options !== current.options) sql.push(`ALTER SEQUENCE ${current.name} ${source.options}`);
+  if (source.persistence !== current.persistence)
+    sql.push(`ALTER SEQUENCE ${current.name} SET ${source.persistence === 'u' ? 'UNLOGGED' : 'LOGGED'}`);
+  return {
+    sql,
+    async verify(actual: PostgresOwnedSequence | undefined) {
+      if (!actual || actual.oid !== current.oid || actual.name !== current.name || actual.owner !== current.owner ||
+          actual.acl !== current.acl || actual.defaultExpression !== current.defaultExpression ||
+          JSON.stringify(postgresStructureSerialShape(actual)) !== JSON.stringify(postgresStructureSerialShape(source)))
+        throw Error('目标自增序列定义、所属字段或权限与预览不同：' + column);
+      const value = await readPostgresSequenceAllocation(target, current.name);
+      if (value.value !== allocation.value || value.called !== allocation.called)
+        throw Error('目标自增序列分配状态已变化，事务未提交：' + column);
+    },
+  };
+}
+
 /** 每个目标字段创建独立序列。已有字段保留原值，按目标数据计算下一次分配。 */
 export async function preparePostgresStructureSerial(target: PostgresConnection, table: string, oid: string,
   column: string, serial: PostgresOwnedSequence, destination?: Column) {

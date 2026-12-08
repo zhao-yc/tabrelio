@@ -26,7 +26,7 @@ export async function readPostgresBackupCatalogue(connection: PostgresConnection
 }
 
 export type PostgresOwnedSequence = { name: string; relationName: string; identity: boolean; type: string; options: string;
-  oid: string; cycle: boolean; defaultExpression: string; persistence: string;
+  oid: string; cycle: boolean; defaultExpression: string; persistence: string; owner: string; acl: string | null; canManage: boolean;
   settings: { start: string; increment: string; maximum: string; minimum: string } };
 
 /** 读取表自身序列的声明。单列同步只接受本字段独占的直接 nextval 默认值。 */
@@ -34,7 +34,8 @@ export async function readPostgresOwnedSequences(connection: PostgresConnection,
   const result = await connection.query(`
     SELECT a.attname, n.nspname, c.relname, pg_catalog.format_type(s.seqtypid, NULL),
       s.seqstart::text, s.seqincrement::text, s.seqmax::text, s.seqmin::text, s.seqcache::text, s.seqcycle, d.deptype,
-      c.oid::text, pg_catalog.format('nextval(%L::regclass)', c.oid::regclass::text), c.relpersistence
+      c.oid::text, pg_catalog.format('nextval(%L::regclass)', c.oid::regclass::text), c.relpersistence,
+      c.relowner::text, c.relacl::text, pg_catalog.pg_has_role(c.relowner, 'USAGE')
     FROM pg_catalog.pg_depend d
     JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
     JOIN pg_catalog.pg_sequence s ON s.seqrelid = d.objid
@@ -62,17 +63,19 @@ export async function readPostgresOwnedSequences(connection: PostgresConnection,
   const sequences = new Map<string, PostgresOwnedSequence>();
   for (const row of result.rows) {
     const { c0: column, c1: schema, c2: sequence, c3: type, c4: start, c5: increment, c6: max, c7: min, c8: cache,
-      c9: cycle, c10: dependency, c11: sequenceOid, c12: defaultExpression, c13: persistence } = row;
+      c9: cycle, c10: dependency, c11: sequenceOid, c12: defaultExpression, c13: persistence,
+      c14: owner, c15: acl, c16: canManage } = row;
     if (typeof column !== 'string' || typeof schema !== 'string' || typeof sequence !== 'string' ||
       typeof type !== 'string' || !['smallint', 'integer', 'bigint'].includes(type) || !['t', 'f'].includes(String(cycle)) ||
       ![start, increment, max, min, cache].every(value => typeof value === 'string' && integer.test(value)) ||
       typeof sequenceOid !== 'string' || !/^\d+$/.test(sequenceOid) || typeof defaultExpression !== 'string' ||
-      typeof persistence !== 'string' || sequences.has(column))
+      typeof persistence !== 'string' || typeof owner !== 'string' || (acl !== null && typeof acl !== 'string') ||
+      (canManage !== 't' && canManage !== 'f') || sequences.has(column))
       throw Error('PostgreSQL 备份无法完整辨认字段所属序列');
     const name = qualify(schema, sequence);
     const options = `START WITH ${start} INCREMENT BY ${increment} MINVALUE ${min} MAXVALUE ${max} CACHE ${cache} ${cycle === 't' ? 'CYCLE' : 'NO CYCLE'}`;
     sequences.set(column, { name, relationName: sequence, identity: dependency === 'i', type, options, oid: sequenceOid,
-      cycle: cycle === 't', defaultExpression, persistence,
+      cycle: cycle === 't', defaultExpression, persistence, owner, acl, canManage: canManage === 't',
       settings: { start: String(start), increment: String(increment), maximum: String(max), minimum: String(min) } });
   }
   return sequences;
