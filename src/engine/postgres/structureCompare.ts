@@ -73,37 +73,73 @@ function declaration(column: Column) {
 }
 
 /** 依赖校验按单个字段、约束或索引处理，表中其它对象的依赖不影响本次所选差异。 */
-async function readDependencies(connection: PostgresConnection, oid: string, enums: ReadonlyMap<string, TransferEnumColumn>, columns: Column[]) {
-  // 字段声明和默认值仅放行自身的原生枚举依赖。生成表达式和其它对象继续走原依赖核对。
-  const allowed = Object.fromEntries(columns.flatMap(column => {
-    const field = enums.get(column.name);
-    return field && !column.generation ? [[column.name, [field.type.oid, field.typeOid]]] : [];
-  }));
+async function readDependencies(connection: PostgresConnection, oid: string, enums: ReadonlyMap<string, TransferEnumColumn>) {
+  // 普通表比较沿用原依赖查询。只有表确实含枚举时才解析额外目录和枚举 OID。
+  const hasEnums = enums.size > 0;
+  // 列键数组覆盖普通键和包含列，目录依赖补齐检查表达式、索引表达式及部分索引的谓词。
+  const enumCatalogs = `, enum_fields(attnum, attname, plain, types) AS (
+      SELECT a.attnum, a.attname, a.attgenerated='', $2::jsonb -> a.attname::text
+      FROM pg_catalog.pg_attribute a
+      WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped AND $2::jsonb ? a.attname::text
+    ), referenced_enums AS (
+      SELECT o.kind, o.name, e.attname AS field, e.types
+      FROM objects o
+      CROSS JOIN LATERAL (
+        SELECT pg_catalog.unnest(o.fields)::int AS attnum
+        UNION
+        SELECT d.refobjsubid FROM pg_catalog.pg_depend d
+        WHERE d.classid=o.classid AND d.objid=o.objid AND d.objsubid=o.objsubid
+          AND d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=$1::oid AND d.refobjsubid>0
+      ) field
+      JOIN enum_fields e ON e.attnum=field.attnum
+      WHERE o.kind IN ('constraint','index')
+    )`;
+  const enumAllowed = `AND NOT (d.refclassid='pg_catalog.pg_type'::regclass AND (
+          (o.kind='column' AND EXISTS (SELECT FROM enum_fields e
+            WHERE e.attname=o.name AND e.plain AND e.types ? d.refobjid::text))
+          OR EXISTS (SELECT FROM referenced_enums e WHERE e.kind=o.kind AND e.name=o.name AND e.types ? d.refobjid::text)))`;
+  const enumColumns = `, pg_catalog.to_json(ARRAY(SELECT DISTINCT e.field FROM referenced_enums e
+      WHERE e.kind=o.kind AND e.name=o.name ORDER BY e.field))::text`;
+  const parameters = [oid];
+  if (hasEnums) {
+    const types = Object.fromEntries([...enums].map(([name, { type }]) => [name, [type.oid, type.arrayOid]]));
+    parameters.push(JSON.stringify(types));
+  }
   const result = await connection.query(`
-    WITH objects(kind, name, classid, objid, objsubid, parent, parent_index) AS (
-      SELECT 'column', a.attname, 'pg_catalog.pg_class'::regclass::oid, a.attrelid, a.attnum::int, 0::oid, 0::oid
+    WITH objects(kind, name, classid, objid, objsubid, parent, parent_index, fields) AS (
+      SELECT 'column', a.attname, 'pg_catalog.pg_class'::regclass::oid, a.attrelid, a.attnum::int, 0::oid, 0::oid, NULL::smallint[]
       FROM pg_catalog.pg_attribute a WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped
-      UNION ALL SELECT 'column', a.attname, 'pg_catalog.pg_attrdef'::regclass::oid, d.oid, 0, 0, 0
+      UNION ALL SELECT 'column', a.attname, 'pg_catalog.pg_attrdef'::regclass::oid, d.oid, 0, 0, 0, NULL
       FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum WHERE d.adrelid=$1::oid
-      UNION ALL SELECT 'constraint', conname, 'pg_catalog.pg_constraint'::regclass::oid, oid, 0, confrelid, conindid
+      UNION ALL SELECT 'constraint', conname, 'pg_catalog.pg_constraint'::regclass::oid, oid, 0, confrelid, conindid, conkey
       FROM pg_catalog.pg_constraint WHERE conrelid=$1::oid
-      UNION ALL SELECT 'index', c.relname, 'pg_catalog.pg_class'::regclass::oid, c.oid, 0, 0, 0
+      UNION ALL SELECT 'index', c.relname, 'pg_catalog.pg_class'::regclass::oid, c.oid, 0, 0, 0, x.indkey::smallint[]
       FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class c ON c.oid=x.indexrelid WHERE x.indrelid=$1::oid
-    )
+    )${hasEnums ? enumCatalogs : ''}
     SELECT o.kind, o.name, pg_catalog.bool_and(NOT EXISTS (
       SELECT FROM pg_catalog.pg_depend d WHERE d.classid=o.classid AND d.objid=o.objid AND d.objsubid=o.objsubid
         AND d.refobjid>=16384
         AND NOT (d.refclassid='pg_catalog.pg_class'::regclass AND (
           (d.refobjid=$1::oid AND (d.refobjsubid>0 OR d.deptype IN ('a','i'))) OR d.refobjid IN (o.parent,o.parent_index)))
-        AND NOT (o.kind='column' AND d.refclassid='pg_catalog.pg_type'::regclass
-          AND COALESCE(($2::jsonb -> o.name::text) ? d.refobjid::text, false))
+        ${hasEnums ? enumAllowed : ''}
         AND NOT EXISTS (SELECT FROM objects local WHERE local.classid=d.refclassid AND local.objid=d.refobjid
           AND local.objsubid=d.refobjsubid AND local.objid<>$1::oid)
-    ))
+    ))${hasEnums ? enumColumns : ''}
     FROM objects o GROUP BY o.kind,o.name
-  `, [oid, JSON.stringify(allowed)], budget());
+    ${hasEnums ? 'ORDER BY o.kind COLLATE pg_catalog."C", o.name' : ''}
+  `, parameters, budget());
   if (result.truncated) throw Error('PostgreSQL 结构依赖目录超过预算');
-  return new Set(result.rows.flatMap(row => row.c2 === 't' ? [JSON.stringify([row.c0, row.c1])] : []));
+  const allowed = new Set<string>(), enumReferences = new Map<string, string[]>();
+  for (const row of result.rows) {
+    const key = JSON.stringify([row.c0, row.c1]);
+    if (row.c2 === 't') allowed.add(key);
+    if (!hasEnums) continue;
+    const fields: unknown = JSON.parse(String(row.c3));
+    if (!Array.isArray(fields) || fields.some(name => typeof name !== 'string' || !enums.has(name)))
+      throw Error('PostgreSQL 枚举引用目录未完整返回');
+    if (fields.length) enumReferences.set(key, fields);
+  }
+  return { allowed, enumReferences };
 }
 
 /** 用服务器目录比较真实定义。全表字段顺序同时用于提交前的目标回读。 */
@@ -113,7 +149,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
   const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output);
   const enumColumns = await readPostgresTransferEnumColumns(connection, facts.oid);
-  const dependencies = await readDependencies(connection, facts.oid, enumColumns, output.columns);
+  const { allowed: dependencies, enumReferences } = await readDependencies(connection, facts.oid, enumColumns);
   const enumTypes = new Map([...enumColumns.values()].map(({ type }) => [type.oid, type]));
   const enumLabels = new Map([...enumTypes].map(([oid, type]) => [oid, digest(type.labels)]));
   const expressions = output.columns.filter(column => column.generation);
@@ -167,8 +203,9 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
     expressions.map(column => generationInputs.get(column.name)),
     [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta]),
     [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external]), [...identities],
-    [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid])]);
-  return { facts, sql: tableName(table), entries, columns, enumColumns, identities, indexes, constraints, triggers, policies, dependencies, generationInputs, order, stamp, databaseCollation };
+    [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid]), [...enumReferences]]);
+  return { facts, sql: tableName(table), entries, columns, enumColumns, enumReferences, identities, indexes, constraints, triggers, policies,
+    dependencies, generationInputs, order, stamp, databaseCollation };
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
@@ -348,9 +385,13 @@ export async function startPostgresStructureTransactions(source: PostgresConnect
 
 export async function readPostgresStructureSnapshots(source: PostgresConnection, target: PostgresConnection,
   leftTable: string, rightTable: string, check: () => void, bindings?: ReadonlyMap<string, string>) {
-  const { snapshot: left, redirected } = projectForeignTargets(await readSnapshot(source, leftTable), bindings);
+  // 两端连接独立。等目录读取都结束后再处理错误，避免回滚与另一端正在读取的查询交错。
+  const [origin, destination] = await Promise.allSettled([readSnapshot(source, leftTable), readSnapshot(target, rightTable)]);
+  if (origin.status === 'rejected') throw origin.reason;
+  if (destination.status === 'rejected') throw destination.reason;
   check();
-  const right = await readSnapshot(target, rightTable);
+  const { snapshot: left, redirected } = projectForeignTargets(origin.value, bindings);
+  const right = destination.value;
   const drops = await readPostgresColumnDropEffects(target, right.facts.oid,
     right.facts.output.editStamp ? right.order.filter(name => !left.columns.has(name)) : []);
   check();
@@ -391,8 +432,6 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     if (field && (newColumns.has(name) || (category === 'default' && left.entries.has(id('default', name)))))
       syncedEnums.set(name, field);
   }
-  const enumPlans = await preparePostgresTransferEnums(target, syncedEnums);
-  if (!batch) for (const sql of postgresTransferEnumSql(enumPlans, [right.sql])) add(phase.enumType, sql);
   const additionOrder = new Map<string, number>();
   // 按来源顺序追加字段。只有尚未新增的公式依赖需要提前。
   for (const name of left.order.filter(name => newColumns.has(name))) {
@@ -416,6 +455,12 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const selectedIds = new Set(selected);
   const releasedSequences = new Set<string>();
   const expressionFields: { kind: string; name: string; fields: string[] }[] = [];
+  const trackEnumFields = (category: 'constraint' | 'index', name: string, backingIndex?: string) => {
+    const fields = [...new Set([...(left.enumReferences.get(id(category, name)) ?? []),
+      ...(backingIndex ? left.enumReferences.get(id('index', backingIndex)) ?? [] : [])])];
+    if (fields.length) expressionFields.push({ kind: category === 'constraint' ? '约束' : '索引', name, fields });
+    for (const field of fields) syncedEnums.set(field, left.enumColumns.get(field)!);
+  };
   const triggerBindings = new Map<string, { oid?: string; functionOid: string; argsHex: string; fingerprint: string }>();
   const policyBindings = new Map<string, { oid?: string; roles: string[] }>();
   const newIdentities: StructureIdentity[] = [];
@@ -587,6 +632,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       }
       if (before) add(before.kind === 'f' ? phase.dropForeignKey : phase.dropDependency, alter + 'DROP CONSTRAINT ' + identifier + ' RESTRICT');
       if (!after) continue;
+      trackEnumFields(category, name, backing?.name);
       const details = left.facts.output.constraints.find(item => item.name === name)!;
       if (after.kind === 'p' && details.keyColumns?.some(column => expected.get(id('nullability', column))?.value !== 'NOT NULL'))
         throw Error('请一并选择主键所用字段及非空设置 ' + name);
@@ -619,6 +665,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       }
       if (before) add(phase.dropDependency, 'DROP INDEX ' + schemaIndex + ' RESTRICT');
       if (after) {
+        trackEnumFields(category, name);
         add(phase.addIndex, 'CREATE ' + (after.unique ? 'UNIQUE ' : '') + 'INDEX ' + identifier + ' ON ' + right.sql + ' ' + after.definition);
         if (typeof after.comment === 'string') add(phase.comment, comment('INDEX ' + schemaIndex, after.comment));
       }
@@ -644,6 +691,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         throw Error('请一并同步' + kind + '引用字段 ' + field + '（' + name + '）');
     }
   }
+  const enumPlans = await preparePostgresTransferEnums(target, syncedEnums);
+  if (!batch) for (const sql of postgresTransferEnumSql(enumPlans, [right.sql])) add(phase.enumType, sql);
   const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
   if (!statements.length) throw Error('没有可执行的结构变更');
   await validatePostgresStructureConversions(target, right.sql, conversions, check);

@@ -21,7 +21,8 @@ type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
 type Catalogue = [string[], string[]];
 type Result = { total: number; selectable: number } | { error: string };
-type Active = { stopped: boolean; taskId?: string };
+type Active = { stopped: boolean; taskIds: Set<string> };
+const compareConcurrency = 2;
 const emptyPair = { source: '', target: '' };
 const scope = ({ connectionId, database }: Sides['source']) => ({ connectionId, database });
 const profileScope = { family: 'postgresql', area: 'structure' } as const;
@@ -127,7 +128,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   async function load() {
     if (active.current || !hasScopes) return;
-    active.current = { stopped: false };
+    active.current = { stopped: false, taskIds: new Set() };
     setRunning('catalogue'); setError(''); setNotice('');
     try {
       const left = await invoke('postgres.compareData.catalogue', scope(source));
@@ -145,7 +146,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   /** 两端表目录和方案修订均有效后才替换当前比较。目录校验失败时保留原清单和预览。 */
   async function applyProfile(selected: DataCompareProfileSummary) {
     if (active.current) return false;
-    const work: Active = { stopped: false };
+    const work: Active = { stopped: false, taskIds: new Set() };
     active.current = work;
     setRunning('catalogue');
     const request = { ...profileScope, selected };
@@ -231,23 +232,30 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   const endpoints = (pair: ComparePair): Sides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
 
-  /** 只取消当前文档的在途任务。已完成的统计保留，停止后不派发下一对。 */
+  /** 只读配对可并行，限制连接数量。取消当前文档的在途任务，保留已经完成的统计。 */
   async function compare() {
     if (active.current || !catalogue || !pairs.length) return;
-    const work: Active = { stopped: false };
+    const work: Active = { stopped: false, taskIds: new Set() };
     active.current = work;
     setRunning('compare'); setResults(new Map()); setNotice(''); setError('');
     clearPreview(); setUnknown(false);
+    async function readPair(pair: ComparePair) {
+      const taskId = uid();
+      work.taskIds.add(taskId);
+      let result: Result;
+      try {
+        const { differences } = await invoke('postgres.structureCompare.read', { ...endpoints(pair), tablePairs: projectedPairs, taskId });
+        result = { total: differences.length, selectable: differences.filter(item => !item.blocked).length };
+      } catch (reason) {
+        result = { error: errorMessage(reason) };
+      } finally {
+        work.taskIds.delete(taskId);
+      }
+      if (!work.stopped) setResults(previous => new Map(previous).set(pair.source, result));
+    }
     try {
-      for (const pair of pairs) {
-        if (work.stopped) break;
-        work.taskId = uid();
-        let result: Result;
-        try {
-          const { differences } = await invoke('postgres.structureCompare.read', { ...endpoints(pair), tablePairs: projectedPairs, taskId: work.taskId });
-          result = { total: differences.length, selectable: differences.filter(item => !item.blocked).length };
-        } catch (reason) { result = { error: errorMessage(reason) }; }
-        if (!work.stopped) setResults(previous => new Map(previous).set(pair.source, result));
+      for (let offset = 0; offset < pairs.length && !work.stopped; offset += compareConcurrency) {
+        await Promise.all(pairs.slice(offset, offset + compareConcurrency).map(readPair));
       }
     } finally {
       active.current = undefined; setRunning(undefined); setStopping(false);
@@ -257,14 +265,15 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   function stop() {
     const work = active.current;
-    if (!work?.taskId || work.stopped) return;
+    if (!work?.taskIds.size || work.stopped) return;
     work.stopped = true; setStopping(true);
-    void invoke('query.cancel', { taskId: work.taskId }).catch(reason => { if (active.current === work) setError(errorMessage(reason)); });
+    void Promise.all([...work.taskIds].map(taskId => invoke('query.cancel', { taskId })))
+      .catch(reason => { if (active.current === work) setError(errorMessage(reason)); });
   }
 
   async function sync(write: boolean) {
     if (active.current || unknown || !batchReady || write && (!preview || confirmation !== preview.confirmation)) return;
-    const taskId = uid(), work = { taskId, stopped: false };
+    const taskId = uid(), work: Active = { taskIds: new Set([taskId]), stopped: false };
     const request = { taskId, source: scope(source), target: scope(target), tables: staged,
       tablePairs: tablePairs.length ? tablePairs : undefined, createTables: createTables.length ? createTables : undefined,
       views: stagedViews.length ? stagedViews : undefined };
