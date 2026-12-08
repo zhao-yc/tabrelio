@@ -6,6 +6,14 @@
 
 重复别名按序号选择。未映射字段由目标库处理默认值，目标主键不能接收源 NULL。暂存只新增 SQLite 草稿。需要核对完整 SQL 并明确提交后才写入目标文件，源查询不会重跑。
 
+## 从暂存记录新建 SQLite 表
+
+在「数据库工具 → 传输暂存记录到 PostgreSQL／SQLite」选择 SQLite 和可写连接，点「新建 SQLite 表」。可用 PostgreSQL、MySQL、MariaDB 或 SQLite 的暂存记录。保留原列位置，可编辑新表名和字段名，重复别名自动加后缀。一次最多接收 100 行、128 列。
+
+64 位有符号整数写入 INTEGER，精确小数和超出整数范围的网络值保留原文，字节写入 BLOB。SQLite 暂存中含混合存储类型或 REAL 的列使用 STRICT ANY。预览只显示参数占位符，建表、批量写入和逐格回读在同一事务中完成。目标同名、预览后目录变化或回读不一致时，应用会拦截提交。关闭预览或回滚会保留暂存，确认创建后消费对应批次。[SQLite STRICT 表](https://www.sqlite.org/stricttables.html)
+
+2026-12-08 在 macOS arm64 原生 Electron 和 Server-200 的 PostgreSQL 18.6 上验证 PostgreSQL 跨页记录新建 SQLite 表，以及从 SQLite 暂存新建同文件表。独立回读确认 int64 两端、精确小数原文、空 BLOB、混合列中的数字文本和 REAL 负零。验证了取消保留暂存、目录变化后旧预览回滚、重新预览提交，以及 PostgreSQL 和 SQLite 原有目标映射。首轮修正了 SQL 预览选择器，第二轮修复了消费暂存后误覆盖成功回执的问题，最终复测通过。构建、类型检查和 160 项相关单测通过，三轮 PostgreSQL 独占实例、转发及匿名卷均已回收。MySQL、MariaDB 的新建目标界面、Windows 和安装包待验。
+
 ## 验收范围
 
 - Windows 测试虚拟机不可用，本轮在 macOS arm64 和 Node.js 24.17.0 验收源码及 Electron 窗口。Windows、安装包和旧版 PostgreSQL 留待验证。

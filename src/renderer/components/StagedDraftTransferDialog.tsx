@@ -27,10 +27,11 @@ export function stagedDraftProfiles(connections: readonly ConnectionProfile[], s
     profile.dialect === 'sqlite' && !profile.sqlite.readOnly && !!profile.sqlite.filePath && sqliteTransferEngine(snapshot)));
 }
 
-export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onClose }: {
+export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onNewSqlite, onClose }: {
   snapshot: PostgresRecordTransfer;
   connections: readonly ConnectionProfile[];
   onOpen(target: Target, current: () => boolean): Promise<boolean>;
+  onNewSqlite(connectionId: string): void;
   onClose(): void;
 }) {
   const profiles = stagedDraftProfiles(connections, snapshot);
@@ -83,6 +84,12 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onClo
     }
   }
   const close = () => { request.current = undefined; onClose(); };
+  function createSqlite() {
+    if (dialect !== 'sqlite' || !selected || replaced || request.current || usePostgresRecordTransfer.getState().snapshot !== snapshot ||
+        !content.current || !gridDialogCurrent(content.current, () => content.current?.closest('[role="dialog"]') ?? undefined)) return;
+    try { onNewSqlite(selected.id); }
+    catch (reason) { setError(errorMessage(reason)); }
+  }
   return <Modal title={text.title} wide onClose={close}>
     <div ref={content} className="modal-content">
       {from && <p>{networkTransferSourceLabel(from)} · {postgresRecordTransferZh.rows(snapshot.rows.length)}</p>}
@@ -94,10 +101,11 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onClo
         ? <PostgresEndpoint label={text.target} connections={choices} disabled={busy || stale} dialect="postgres" value={target} change={changeTarget}/>
         : <SqliteCompareEndpoint label={text.target} connections={choices} disabled={busy || stale} selection={target}
           change={next => changeTarget({ ...next, database: 'main' })}/>}
-      <ErrorBox message={stale ? text.stale : same ? text.same : error}/>
+      <ErrorBox message={stale ? text.stale : error || (same ? text.same : '')}/>
     </div>
     <footer className="modal-footer">
       <button onClick={close}>{text.close}</button>
+      {dialect === 'sqlite' && <button disabled={busy || stale || replaced || !selected} onClick={createSqlite}>{text.newSqlite}</button>}
       <button className="primary" disabled={busy || stale || same || replaced || !selected || !target.database || !target.table} onClick={() => void open()}>{text.open}</button>
     </footer>
   </Modal>;

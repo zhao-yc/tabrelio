@@ -2,7 +2,7 @@ import { useDesignerFieldFind } from './DesignerFieldFind';
 import { duplicateNewTableColumn } from '../newTableColumnCopy';
 import { newTableColumnCopyZh as columnCopy } from '../locales/newTableColumnCopy.zh-CN';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { sqliteTableCreateColumnSchema, sqliteTableCreateLimits, sqliteTableCreateDesignSchema, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, type SqliteTableCreateDesign, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateApplyInput, type SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
+import { sqliteTableCreateColumnSchema, sqliteTableCreateLimits, sqliteTableCreateDesignSchema, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, type SqliteStagedTableCreate, type SqliteTableCreateDesign, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateApplyInput, type SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { acquireWorkspaceBusy, useWorkspace, type WorkspaceBusyLease } from '../store';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteTableCreateZh as text } from '../locales/sqliteTableCreate.zh-CN';
@@ -21,6 +21,7 @@ export const sqliteTableCreateServices: SqliteTableCreateServices = {
 };
 interface Props {
   connectionId: string; database: string; initialDesign?: SqliteTableCreateDesign; copySource?: string; unsupportedSeed?: boolean; invalidated?: boolean; isParentCurrent?(): boolean;
+  staged?: { label: string; rows: SqliteStagedTableCreate['rows'] };
   copyDestination?: { sourceId: string; sourceLabel: string; choices: { id: string; label: string }[]; select(id: string): void };
   onClose(): void; onCreated?(result: SqliteTableCreateOutcome, version: number): void; onDirtyChange?(dirty: boolean): void;
   services?: SqliteTableCreateServices;
@@ -32,9 +33,10 @@ const emptyDesign = (): SqliteTableCreateDesign => ({ name: '', columns: [{ name
 function moved<T>(items: T[], index: number, delta: -1 | 1): T[] { const next = [...items], to = index + delta; if (to >= 0 && to < next.length) [next[index], next[to]] = [next[to], next[index]]; return next; }
 
 /** SQLite新表独立设计器：本地草稿→真实只读预览→单次明确提交，不使用MySQL元数据或SQL执行器。 */
-export function SqliteTableCreateDialog({ connectionId, database, initialDesign, copySource, copyDestination, unsupportedSeed = false, invalidated = false, isParentCurrent, onClose, onCreated, onDirtyChange, services = sqliteTableCreateServices }: Props) {
+export function SqliteTableCreateDialog({ connectionId, database, initialDesign, copySource, copyDestination, staged,
+  unsupportedSeed = false, invalidated = false, isParentCurrent, onClose, onCreated, onDirtyChange, services = sqliteTableCreateServices }: Props) {
   const profile = useWorkspace(state => state.connections.find(value => value.id === connectionId)), version = useWorkspace(state => state.connectionVersions[connectionId] ?? 0);
-  const fixed = useRef({ connectionId, database, profile, version, initialDesign, copySource, copySourceId: copyDestination?.sourceId, unsupportedSeed, parent: isParentCurrent, services, onClose, onCreated, onDirtyChange, busyKey: 'sqlite-table-create:' + uid() }).current;
+  const fixed = useRef({ connectionId, database, profile, version, initialDesign, copySource, staged, copySourceId: copyDestination?.sourceId, unsupportedSeed, parent: isParentCurrent, services, onClose, onCreated, onDirtyChange, busyKey: 'sqlite-table-create:' + uid() }).current;
   const closeSourceRef = useRef({ connectionId, database, profile, version, initialDesign, copySource, isParentCurrent, unsupportedSeed, invalidated });
   if (closeSourceRef.current.connectionId !== connectionId || closeSourceRef.current.database !== database || closeSourceRef.current.profile !== profile || closeSourceRef.current.version !== version || closeSourceRef.current.initialDesign !== initialDesign || closeSourceRef.current.copySource !== copySource || closeSourceRef.current.isParentCurrent !== isParentCurrent || closeSourceRef.current.unsupportedSeed !== unsupportedSeed || closeSourceRef.current.invalidated !== invalidated) closeSourceRef.current = { connectionId, database, profile, version, initialDesign, copySource, isParentCurrent, unsupportedSeed, invalidated };
   const closeSource = closeSourceRef.current, sourceEpoch = useRef(0), observed = useRef({ profile, version });
@@ -52,7 +54,7 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   const lifetime = useRef<object | null>(null), operation = useRef<Operation | undefined>(undefined), previews = useRef(new Set<string>()), releasing = useRef(new Map<string, Promise<void>>());
   const renderTicket = {}, committed = useRef<object | undefined>(undefined);
   useLayoutEffect(() => { committed.current = renderTicket; return () => { if (committed.current === renderTicket) committed.current = undefined; }; });
-  if (fixed.connectionId !== connectionId || fixed.database !== database || fixed.profile !== profile || fixed.version !== version || fixed.initialDesign !== initialDesign || fixed.copySource !== copySource || fixed.parent !== isParentCurrent || fixed.unsupportedSeed !== unsupportedSeed || fixed.services !== services || invalidated || seed && !seed.success) invalid.current = true;
+  if (fixed.connectionId !== connectionId || fixed.database !== database || fixed.profile !== profile || fixed.version !== version || fixed.initialDesign !== initialDesign || fixed.copySource !== copySource || fixed.staged !== staged || fixed.parent !== isParentCurrent || fixed.unsupportedSeed !== unsupportedSeed || fixed.services !== services || invalidated || seed && !seed.success) invalid.current = true;
 
   /** 固定原连接对象及修订，父租约首次失效后永久撤权；自己的modal不视为外来modal。 */
   function sourceCurrent(): boolean {
@@ -105,7 +107,8 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   }
   /** 仅取消准确已发送任务；控制响应不表示数据库已回滚或提交被撤销。 */
   function cancel(op = operation.current): void {
-    if (!op || operation.current !== op || op.cancelled) return; op.cancelled = true;
+    // 提交回执到达后会消费暂存批次。由此产生的来源失效不能覆盖成功提示。
+    if (!op || operation.current !== op || op.cancelled || completed.current) return; op.cancelled = true;
     if (op.sent) op.cancel = Promise.resolve().then(() => fixed.services.cancel(op.taskId)).then(() => undefined).catch(report);
     if (lifetime.current) setMessage(text.cancelling);
   }
@@ -113,11 +116,12 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   function prepare(): void {
     if (!editable()) return;
     const sourceConnectionId = fixed.copySourceId === fixed.connectionId ? undefined : fixed.copySourceId;
-    const intent = fixed.copySource === undefined ? { design } : { copy: { source: fixed.copySource, name: design.name, mode: copyMode,
+    const intent = fixed.staged ? { staged: { name: design.name, columns: design.columns.map(column => column.name), rows: fixed.staged.rows } } :
+      fixed.copySource === undefined ? { design } : { copy: { source: fixed.copySource, name: design.name, mode: copyMode,
       ...(sourceConnectionId ? { sourceConnectionId } : {}), ...(includeTriggers ? { includeTriggers: true as const } : {}) } };
     const scope = { connectionId: fixed.connectionId, database: 'main' as const };
     const parsed = sqliteTableCreatePreviewSchema.safeParse({ ...scope, ...intent, taskId: 'validate' });
-    if (!parsed.success) { setError(fixed.copySource === undefined ? text.designInvalid : parsed.error.issues[0]?.message ?? text.designInvalid); return; }
+    if (!parsed.success) { setError(fixed.copySource === undefined && !fixed.staged ? text.designInvalid : parsed.error.issues[0]?.message ?? text.designInvalid); return; }
     revokePreview(); const op = begin('preview'); if (!op) return;
     op.promise = (async () => {
       try {
@@ -186,10 +190,11 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
   const directions = (['asc', 'desc'] as const).map(value => <option key={value} value={value}>{value === 'asc' ? text.ascending : text.descending}</option>);
   const columnOptions = design.columns.map((column, index) => <option key={index} value={column.name}>{column.name}</option>);
   const copying = fixed.copySource !== undefined;
-  const fieldFind = useDesignerFieldFind(design.columns, !copying && canEdit && !preview);
-  return <Modal title={copying ? text.copyTitle : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-create" aria-busy={busy}>
-    {copying ? <><p>{text.copySource} · {copyDestination?.sourceLabel ?? fixed.profile?.name} / {fixed.database} / {fixed.copySource}</p><p>{text.copyHint}</p></> : <><p>{fixed.profile?.name ?? fixed.connectionId} / {fixed.database}</p><UsageHelp><p>{text.affinity}</p><p>{text.defaultHint}</p></UsageHelp></>}
-    {readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid || unsupportedSeed) && <ErrorBox message={unsupportedSeed ? text.unsupportedSeed : text.invalid}/>}
+  const fieldFind = useDesignerFieldFind(design.columns, !copying && !fixed.staged && canEdit && !preview);
+  return <Modal title={fixed.staged ? text.stagedTitle : copying ? text.copyTitle : text.title} wide onClose={() => close()}><div className="modal-content sqlite-table-create" aria-busy={busy}>
+    {fixed.staged ? <><p>{fixed.staged.label} → {fixed.profile?.name}</p><p>{text.stagedScope(fixed.staged.rows.length)}</p></> :
+      copying ? <><p>{text.copySource} · {copyDestination?.sourceLabel ?? fixed.profile?.name} / {fixed.database} / {fixed.copySource}</p><p>{text.copyHint}</p></> : <><p>{fixed.profile?.name ?? fixed.connectionId} / {fixed.database}</p><UsageHelp><p>{text.affinity}</p><p>{text.defaultHint}</p></UsageHelp></>}
+    {readOnly && <p className="warning-text">{text.readonly}</p>}{(!valid && !complete || unsupportedSeed) && <ErrorBox message={unsupportedSeed ? text.unsupportedSeed : text.invalid}/>}
     {copyDestination && <Field label={text.copyDestination}><select aria-label={text.copyDestination} value={connectionId} disabled={!canEdit} onChange={event => { if (editable()) copyDestination.select(event.target.value); }}>
       {copyDestination.choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
     </select><span className="muted small">{text.copyDestinationHint}</span></Field>}
@@ -199,7 +204,11 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
     }}><option value="structure">{text.structureOnly}</option><option value="data">{text.structureAndData}</option></select></Field>
       <label><input type="checkbox" checked={includeTriggers} disabled={!canEdit} onChange={event => {
         if (editable()) { setIncludeTriggers(event.target.checked); change({ ...design }); }
-      }}/>{text.includeTriggers}</label></> : <>
+      }}/>{text.includeTriggers}</label></> : fixed.staged ? <section aria-label={text.columns}>
+        {design.columns.map((column, index) => <Field key={index} label={text.columnName(index + 1) + ' · ' + column.declaredType}>
+          <input aria-label={text.columnName(index + 1)} value={column.name} disabled={!canEdit} onChange={event => columnAt(column, { name: event.target.value })}/>
+        </Field>)}
+      </section> : <>
     <section aria-label={text.columns}><h3>{text.columns}</h3>{fieldFind.controls}<div className="sqlite-create-fields">{design.columns.map((column, index) => <fieldset className="sqlite-create-column" key={index} {...fieldFind.rowProps(index)}><legend>{text.columns} {index + 1}</legend>
       <Field label={text.columnName(index + 1)}><input data-designer-field-name aria-label={text.columnName(index + 1)} value={column.name} disabled={!canEdit} onChange={event => columnAt(column, { name: event.target.value })}/></Field>
       <Field label={text.declaredType(index + 1)}><input aria-label={text.declaredType(index + 1)} value={column.declaredType} disabled={!canEdit} onChange={event => columnAt(column, { declaredType: event.target.value })}/></Field>
@@ -228,9 +237,9 @@ export function SqliteTableCreateDialog({ connectionId, database, initialDesign,
       <label><input type="checkbox" aria-label={text.deferred(index + 1)} checked={item.deferred} disabled={!canEdit} onChange={event => change({ ...design, foreignKeys: design.foreignKeys.map(value => value === item ? { ...item, deferred: event.target.checked } : value) })}/>{text.deferred(index + 1)}</label>{rowActions(text.foreignKeys + ' ' + (index + 1), index, design.foreignKeys.length, delta => change({ ...design, foreignKeys: moved(design.foreignKeys, index, delta) }), () => change({ ...design, foreignKeys: design.foreignKeys.filter(value => value !== item) }))}
     </fieldset>)}<button type="button" disabled={!canEdit} onClick={() => change({ ...design, foreignKeys: [...design.foreignKeys, { name: 'fk_' + (design.foreignKeys.length + 1), columns: [design.columns[0]?.name ?? ''], referencedTable: '', referencedColumns: [''], onDelete: 'NO ACTION', onUpdate: 'NO ACTION', deferred: false }] })}>{text.addForeignKey}</button></section>
     </>}
-    {preview && <section aria-label={text.sql}><h3>{preview.target.database}.{preview.target.table}</h3><p>{text.previewHint}</p><pre className="sqlite-create-sql" tabIndex={0} aria-label={text.sql}>{preview.sql.join('\n\n')}</pre>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<Field label={text.confirmHint(preview.confirmation)}><input aria-label={text.confirmation} value={confirmation} disabled={!canEdit || expired} onChange={event => { if (editable() && accepted.current === preview) { confirmationRef.current = event.target.value; setConfirmation(event.target.value); } }}/></Field>{expired && <ErrorBox message={text.expired}/>}</section>}
+    {preview && <section aria-label={text.sql}><h3>{preview.target.database}.{preview.target.table}</h3><p>{fixed.staged ? text.stagedPreviewHint : text.previewHint}</p><pre className="sqlite-create-sql" tabIndex={0} aria-label={text.sql}>{preview.sql.join('\n\n')}</pre>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<Field label={text.confirmHint(preview.confirmation)}><input aria-label={text.confirmation} value={confirmation} disabled={!canEdit || expired} onChange={event => { if (editable() && accepted.current === preview) { confirmationRef.current = event.target.value; setConfirmation(event.target.value); } }}/></Field>{expired && <ErrorBox message={text.expired}/>}</section>}
     {busy && <Spinner text={text.working}/>}<ErrorBox message={error}/>{message && <p role="status" className={complete ? 'success-box' : 'warning-text'}>{message}</p>}{closing && <p className="warning-text">{copying ? text.copyDiscard : text.discard}</p>}
-  </div><footer className="modal-footer">{closing ? <><button type="button" disabled={busy} onClick={() => { if (localCurrent() && !operation.current) setClosing(false); }}>{text.keep}</button><button type="button" disabled={busy} onClick={() => close(true)}>{text.discardClose}</button></> : <><button type="button" disabled={busy} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && renderedOperation && <button type="button" onClick={() => { if (localCurrent() && operation.current === renderedOperation) cancel(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={!canEdit} onClick={prepare}>{copying ? text.copyPreview : text.preview}</button><button type="button" className="primary" disabled={!canEdit || !preview || expired || readOnly || confirmation !== preview.confirmation || consumed.current.has(preview.previewId)} onClick={apply}>{copying ? text.copyApply : text.apply}</button></>}</footer></Modal>;
+  </div><footer className="modal-footer">{closing ? <><button type="button" disabled={busy} onClick={() => { if (localCurrent() && !operation.current) setClosing(false); }}>{text.keep}</button><button type="button" disabled={busy} onClick={() => close(true)}>{text.discardClose}</button></> : <><button type="button" disabled={busy} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && !complete && renderedOperation && <button type="button" onClick={() => { if (localCurrent() && operation.current === renderedOperation) cancel(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={!canEdit} onClick={prepare}>{copying ? text.copyPreview : text.preview}</button><button type="button" className="primary" disabled={!canEdit || !preview || expired || readOnly || confirmation !== preview.confirmation || consumed.current.has(preview.previewId)} onClick={apply}>{copying ? text.copyApply : text.apply}</button></>}</footer></Modal>;
 }
 
 /** 目标切换会卸载旧事务表单并释放旧预览，来源配置始终绑定最初的普通表。 */

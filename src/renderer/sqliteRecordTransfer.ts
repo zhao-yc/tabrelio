@@ -3,6 +3,8 @@ import type { CellValue } from '../shared/contracts';
 import { sqliteEditValueSchema, type SqliteEditColumn } from '../shared/sqliteTableEdit';
 import { sqliteTableImportAffinity } from '../shared/sqliteTableImport';
 import { sqliteResultCellMatches } from '../shared/sqliteResultStorage';
+import type { SqliteValue } from '../shared/sqliteInsertLiteral';
+import { sqliteStagedTableDesign, sqliteTableCreateColumnSchema, sqliteTableCreateLimits } from '../shared/sqliteTableCreate';
 import { cellText } from './lib';
 import type { PostgresRecordTransfer } from './postgresRecordTransfer';
 import { prepareSqlitePaste, sqliteClipboardLimits, type SqliteClipboardCell, type SqlitePasteMapping } from './sqliteTableClipboard';
@@ -26,8 +28,8 @@ function transferBlob(value: Extract<CellValue, object>, column: string) {
   return sqliteEditValueSchema.parse({ kind: 'blob', value: cellText(value).slice(2) });
 }
 
-/** SQLite 的存储类随行变化，不能用列声明或数字外观推断。无穷大沿编辑器原门槛，仅允许跳过该字段。 */
-function sqliteSourceValues(snapshot: PostgresRecordTransfer): SqliteClipboardCell[][] {
+/** SQLite 的存储类随行变化，以暂存时每格收到的类型为准。 */
+function sqliteSourceValues(snapshot: PostgresRecordTransfer): SqliteValue[][] {
   const storage = snapshot.sqliteStorage;
   if (!storage || storage.length !== snapshot.rows.length) throw Error(text.unavailable);
   return snapshot.rows.map((row, index) => {
@@ -36,19 +38,14 @@ function sqliteSourceValues(snapshot: PostgresRecordTransfer): SqliteClipboardCe
     return snapshot.columns.map((column, position) => {
       const code = codes[position], value = row.get(column.key);
       if (!sqliteResultCellMatches(code, value)) throw Error(text.unavailable);
-      if (code === 'n') return { kind: 'null' };
-      if (code === 'r' && (value === 'Infinity' || value === '-Infinity')) return undefined;
-      if (code === 'b') {
-        if (typeof value !== 'object' || value === null) throw Error(text.unavailable);
-        return transferBlob(value, column.name);
-      }
-      return sqliteEditValueSchema.parse({ kind: code === 'i' ? 'integer' : code === 'r' ? 'real' : 'text', value });
+      if (code === 'n' || code === 'b' || code === 't') return value as SqliteValue;
+      return { type: code === 'i' ? 'integer' : 'real', value: value as string };
     });
   });
 }
 
 /** 整批使用同一整数存储类型；网络整数只要一条超出 int64，就把该列原文统一保留为 TEXT。 */
-export function queryToSqliteValues(snapshot: PostgresRecordTransfer): SqliteClipboardCell[][] {
+function queryToSqliteParameters(snapshot: PostgresRecordTransfer): SqliteValue[][] {
   const engine = sqliteTransferEngine(snapshot);
   if (!engine) throw Error(text.unavailable);
   if (engine === 'SQLite') return sqliteSourceValues(snapshot);
@@ -62,14 +59,41 @@ export function queryToSqliteValues(snapshot: PostgresRecordTransfer): SqliteCli
   return snapshot.rows.map(row => snapshot.columns.map((column, index) => {
     const value = row.get(column.key);
     if (value === undefined) throw Error(text.unavailable);
-    if (value === null) return { kind: 'null' };
-    if (typeof value === 'object') return transferBlob(value, column.name);
+    if (value === null || typeof value === 'object') return value;
     if (integerCandidates[index] && typeof value === 'number' && !Number.isSafeInteger(value)) throw Error(text.unsafeInteger(column.name));
-    return sqliteEditValueSchema.parse({
-      kind: integers[index] ? 'integer' : 'text',
-      value: String(value),
-    });
+    if (!integers[index]) return String(value);
+    const integer = sqliteEditValueSchema.parse({ kind: 'integer', value: String(value) });
+    if (integer.kind !== 'integer') throw Error(text.unavailable);
+    return { type: 'integer', value: BigInt(integer.value).toString() };
   }));
+}
+
+/** 原草稿编辑器沿用对单格长度和非有限 REAL 的限制。 */
+export function queryToSqliteValues(snapshot: PostgresRecordTransfer): SqliteClipboardCell[][] {
+  return queryToSqliteParameters(snapshot).map(row => row.map((value, index) => {
+    if (value === null) return { kind: 'null' };
+    if (typeof value === 'string') return sqliteEditValueSchema.parse({ kind: 'text', value });
+    if (value.type === 'binary') return transferBlob(value, snapshot.columns[index].name);
+    if (value.type === 'real' && (value.value === 'Infinity' || value.value === '-Infinity')) return undefined;
+    return sqliteEditValueSchema.parse({ kind: value.type, value: value.value });
+  }));
+}
+
+/** 结果别名按列位置转换为合法且唯一的初始字段名，源快照不受编辑影响。 */
+export function prepareSqliteStagedTable(snapshot: PostgresRecordTransfer) {
+  const limit = sqliteTableCreateLimits.columns;
+  if (snapshot.columns.length > limit) throw Error(text.stagedColumnLimit(limit));
+  const used = new Set<string>(), fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+  const columns = snapshot.columns.map(({ name }, index) => {
+    const valid = sqliteTableCreateColumnSchema.shape.name.safeParse(name).success;
+    const base = valid ? name : `字段_${index + 1}`;
+    let candidate = base, suffix = 1;
+    while (used.has(fold(candidate))) candidate = [...base].slice(0, 250).join('') + '_' + ++suffix;
+    used.add(fold(candidate));
+    return candidate;
+  });
+  const rows = queryToSqliteParameters(snapshot);
+  return { design: sqliteStagedTableDesign({ name: text.stagedName, columns, rows }), rows };
 }
 
 /** 目标可能隐式转换数值。只接受能够保留原类型的亲和性，STRICT ANY 保留所有非 NULL 类型。 */

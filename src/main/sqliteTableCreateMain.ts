@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
-import { assertSqliteTableCreateFactTransition, buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateFactSchema, sqliteTableCreateLimits as limits, sqliteTableCreateMessages as text, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, sqliteTableCreateReleaseSchema, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateTarget } from '../shared/sqliteTableCreate';
+import { assertSqliteTableCreateFactTransition, buildSqliteStagedTableCreate, buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateFactSchema, sqliteTableCreateLimits as limits, sqliteTableCreateMessages as text, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, sqliteTableCreateReleaseSchema, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateTarget } from '../shared/sqliteTableCreate';
+import { sqliteDriverLimits } from '../engine/sqlite/protocol';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
 import { sqliteTableCopyBatchStatements, sqliteTableCopySingleStatements, sqliteTableCopyTriggerLimit, sqliteTableCreateConfirmation, sqliteTableCreateNames, writesExistingSqliteTables } from '../shared/sqliteTableCreate';
 
@@ -61,7 +62,8 @@ export class SqliteTableCreateMain {
     this.watch(owner); this.observe(); this.ports.assert(owner); this.ports.available(input.connectionId);
     const profile = this.ports.profile(input.connectionId);
     if (!profile || profile.pendingFiles?.length || !profile.sqlite.filePath) throw Error('请先保存并授权准确SQLite文件连接');
-    const plan = 'design' in input ? buildSqliteTableCreate(input.design) : undefined;
+    const plan = 'design' in input ? buildSqliteTableCreate(input.design) : 'staged' in input ?
+      buildSqliteStagedTableCreate(input.staged, sqliteDriverLimits.columns) : undefined;
     const names = sqliteTableCreateNames(input);
     const copy = 'copy' in input ? input.copy : undefined;
     const includeTriggers = !!copy && 'includeTriggers' in copy && copy.includeTriggers === true;

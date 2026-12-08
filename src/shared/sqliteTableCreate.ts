@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { sqliteTablePageSchema, type SqliteTablePageInput } from './sqliteTableBrowse';
+import type { SqliteValue } from './sqliteInsertLiteral';
+import { sqliteResultCellMatches } from './sqliteResultStorage';
 
 /** 可视化新建只生成有界DDL；不接收表达式、查询正文、文件路径或任意SQLite选项。 */
 export const sqliteTableCreateLimits = { columns: 128, indexes: 32, foreignKeys: 32, parts: 32, nameCharacters: 255, typeCharacters: 128, valueBytes: 64 * 1024, designBytes: 2 * 1024 * 1024, inputBytes: 2 * 1024 * 1024, statements: 34, previews: 64, previewBytes: 64 * 1024 * 1024, previewLifetimeMs: 5 * 60 * 1000 } as const;
@@ -100,6 +102,47 @@ const budget = z.unknown().superRefine((value, context) => { if (!withinBudget(v
 export const sqliteTableCreateDesignSchema = budget.pipe(designShape);
 export type SqliteTableCreateDesign = z.infer<typeof sqliteTableCreateDesignSchema>;
 
+const stagedValue = z.union([
+  z.null(), z.string().refine(unicode),
+  z.object({ type: z.literal('integer'), value: z.string() }).strict().refine(value => sqliteResultCellMatches('i', value.value)),
+  z.object({ type: z.literal('real'), value: z.string() }).strict().refine(value => sqliteResultCellMatches('r', value.value)),
+  z.object({ type: z.literal('binary'), base64: z.string() }).strict().refine(value => sqliteResultCellMatches('b', value)),
+]);
+const stagedTable = z.object({ name: objectName, columns: z.array(identifier).min(1).max(sqliteTableCreateLimits.columns),
+  rows: z.array(z.array(stagedValue).min(1).max(sqliteTableCreateLimits.columns)).min(1).max(100),
+}).strict().refine(draft => new Set(draft.columns.map(fold)).size === draft.columns.length, '目标字段名称不能重复')
+  .refine(draft => draft.rows.every(row => row.length === draft.columns.length), '暂存记录和目标字段数量不一致');
+export type SqliteStagedTableCreate = z.infer<typeof stagedTable>;
+
+/** 严格表的 ANY 保留混合存储类型和 REAL 负零。约束不从暂存的部分记录推断。 */
+export function sqliteStagedTableDesign(draft: SqliteStagedTableCreate): SqliteTableCreateDesign {
+  const nativeTypes = draft.columns.map((_, index) => {
+    const types = new Set(draft.rows.flatMap(row => {
+      const value = row[index];
+      return value === null ? [] : [typeof value === 'string' ? 'TEXT' : value.type === 'integer' ? 'INTEGER' : value.type === 'binary' ? 'BLOB' : 'ANY'];
+    }));
+    return types.size === 1 ? [...types][0] : 'ANY';
+  });
+  return { name: draft.name, columns: draft.columns.map((name, index) => ({ name, declaredType: nativeTypes[index], nullable: true, default: { kind: 'none' } })),
+    primaryKey: [], autoIncrement: false, indexes: [], foreignKeys: [], strict: true, withoutRowid: false };
+}
+
+/** SQL 预览只显示参数占位符。分批绑定保留每格类型，整组共享同一写事务。 */
+export function buildSqliteStagedTableCreate(draft: SqliteStagedTableCreate, maximumParameters: number) {
+  const plan = buildSqliteTableCreate(sqliteStagedTableDesign(draft));
+  const parameters: Record<number, SqliteValue[]> = {};
+  const prefix = 'INSERT INTO "main".' + quote(draft.name) + ' (' + draft.columns.map(quote).join(', ') + ') VALUES ';
+  const group = '(' + draft.columns.map(() => '?').join(', ') + ')';
+  const batchRows = Math.floor(maximumParameters / draft.columns.length);
+  if (batchRows < 1) throw Error('暂存字段数超过 SQLite 绑定预算');
+  for (let offset = 0; offset < draft.rows.length; offset += batchRows) {
+    const batch = draft.rows.slice(offset, offset + batchRows);
+    parameters[plan.sql.length] = batch.flat();
+    plan.sql.push(prefix + batch.map(() => group).join(', '));
+  }
+  return { ...plan, parameters };
+}
+
 const target = z.object({ connectionId: id, database: z.literal('main'), table: objectName }).strict();
 export type SqliteTableCreateTarget = z.infer<typeof target>;
 const previewScope = { connectionId: id, database: z.literal('main'), taskId: id };
@@ -197,6 +240,7 @@ export const sqliteTableTransferConfigurationSchema: z.ZodType<SqliteTableTransf
   .refine(value => !('parentTables' in value.copy && value.copy.parentTables), '多表比较的已有父表配对不属于数据传输方案'));
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
+  z.object({ ...previewScope, staged: stagedTable }).strict(),
   z.object({ ...previewScope, copy: z.union([sqliteTableCopyDraftSchema, ...transferDraft.options]) }).strict()
     .refine(value => value.copy.sourceConnectionId !== value.connectionId, '同一连接请选择本文件复制'),
 ]));
@@ -210,6 +254,7 @@ export interface SqliteTableCreatePreviewOutput { previewId: string; target: Sql
 /** 批量结果仍将第一张表用于关联原操作，完整目标名单独交付确认界面。 */
 export function sqliteTableCreateNames(input: SqliteTableCreatePreviewInput): string[] {
   if ('design' in input) return [input.design.name];
+  if ('staged' in input) return [input.staged.name];
   return 'tables' in input.copy ? input.copy.tables.map(table => table.name) : [input.copy.name];
 }
 

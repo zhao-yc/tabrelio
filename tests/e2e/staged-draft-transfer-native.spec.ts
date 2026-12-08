@@ -13,6 +13,7 @@ import { postgresTableZh as pg } from '../../src/renderer/locales/postgresTable.
 import { sqliteTableBrowseZh as sqlite } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { sqliteRecordTransferZh as sqliteTransfer } from '../../src/renderer/locales/sqliteRecordTransfer.zh-CN';
 import { sqliteTableEditZh as edit } from '../../src/renderer/locales/sqliteTableEdit.zh-CN';
+import { sqliteTableCreateZh as create } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
 import { sqliteTableClipboardZh as clipboard } from '../../src/renderer/locales/sqliteTableClipboard.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -43,15 +44,15 @@ test('从数据库工具选择 PostgreSQL 和 SQLite 目标后打开原字段映
   };
   try {
     await remote.connect();
-    await remote.query(`CREATE TABLE ${sourceTable}(id bigint PRIMARY KEY, label text, amount numeric(28,12), payload bytea);
-      INSERT INTO ${sourceTable} VALUES (1,'来源 1',1234567890123456.123456789012,decode('00ff','hex')),
-        (2,'来源 2',NULL,NULL),(3,'来源 3',0.000000000001,decode('','hex'));
+    await remote.query(`CREATE TABLE ${sourceTable}(id bigint PRIMARY KEY, label text, amount numeric(28,12), payload bytea, wide bigint);
+      INSERT INTO ${sourceTable} VALUES (1,'来源 1',1234567890123456.123456789012,decode('00ff','hex'),9223372036854775807),
+        (2,'来源 2',NULL,NULL,NULL),(3,'来源 3',0.000000000001,decode('','hex'),-9223372036854775808);
       CREATE TABLE ${targetTable}(copy_id bigint PRIMARY KEY, message text, amount_copy text, copy_payload bytea);
       INSERT INTO ${targetTable}(copy_id,message) VALUES (9,'原记录')`);
     const file = new DatabaseSync(sqlitePath);
     try {
-      file.exec(`CREATE TABLE source_rows (id INTEGER PRIMARY KEY, label TEXT, amount TEXT, payload BLOB) STRICT;
-        INSERT INTO source_rows VALUES (1,'来源 1','1234567890123456.123456789012',X'00ff'),(2,'来源 2',NULL,NULL),(3,'来源 3','0.000000000001',X'');
+      file.exec(`CREATE TABLE source_rows (id INTEGER PRIMARY KEY, label TEXT, amount TEXT, payload BLOB, mixed ANY) STRICT;
+        INSERT INTO source_rows VALUES (1,'来源 1','1234567890123456.123456789012',X'00ff','001'),(2,'来源 2',NULL,NULL,NULL),(3,'来源 3','0.000000000001',X'',-0.0);
         CREATE TABLE "目标 表" (id INTEGER PRIMARY KEY, label TEXT, amount TEXT, payload BLOB) STRICT;
         INSERT INTO "目标 表"(id,label) VALUES (9,'原记录')`);
     } finally { file.close(); }
@@ -92,6 +93,33 @@ test('从数据库工具选择 PostgreSQL 和 SQLite 目标后打开原字段映
     const targetLabel = transfer.targetPicker.target;
     const open = async () => (await navigationMenuItem(nav, { name: uiCommandLabels['staged-draft-transfer'], exact: true }, check)).click();
     const destination = picker.getByRole('button', { name: transfer.targetPicker.open, exact: true });
+    const newTable = page.getByRole('dialog', { name: create.stagedTitle, exact: true });
+    const newAction = (name: string) => newTable.getByRole('button', { name, exact: true });
+    const newSql = newTable.locator('pre').and(newTable.getByLabel(create.sql, { exact: true }));
+    const openNew = async (name: string) => {
+      await open();
+      await picker.getByLabel(transfer.targetPicker.dialect, { exact: true }).selectOption('sqlite');
+      await picker.getByLabel(targetLabel + sqliteEndpoint.connection, { exact: true }).selectOption({ label: sqliteName });
+      await expect(destination).toBeDisabled();
+      await picker.getByRole('button', { name: transfer.targetPicker.newSqlite, exact: true }).click();
+      await newTable.getByLabel(create.name, { exact: true }).fill(name);
+    };
+    const localRead = (sql: string, ...parameters: string[]) => {
+      const db = new DatabaseSync(sqlitePath, { readOnly: true });
+      try { return db.prepare(sql).all(...parameters); }
+      finally { db.close(); }
+    };
+    const countName = (name: string) => localRead('SELECT name FROM sqlite_schema WHERE name=?', name).length;
+    const newPreview = async () => {
+      await newAction(create.preview).click();
+      await expect(newSql).toContainText('VALUES (?,');
+    };
+    const newApply = async (name: string) => {
+      await newTable.getByLabel(create.confirmation, { exact: true }).fill('main.' + name);
+      await newAction(create.apply).click();
+    };
+    const stageAgain = (isSqlite: boolean) => page.locator(isSqlite ? '.sqlite-table-tab:visible' : '.postgres-table-tab:visible')
+      .getByRole('group', { name: checked.region, exact: true }).getByRole('button', { name: checked.stageTransfer, exact: true }).click();
     async function collect(isSqlite: boolean) {
       const tab = page.locator(isSqlite ? '.sqlite-table-tab:visible' : '.postgres-table-tab:visible');
       const group = tab.getByRole('group', { name: checked.region, exact: true });
@@ -129,6 +157,41 @@ test('从数据库工具选择 PostgreSQL 和 SQLite 目标后打开原字段映
     await picker.getByLabel(targetLabel + pgEndpoint.table, { exact: true }).selectOption(sourceTable);
     await expect(destination).toBeDisabled();
     await picker.getByRole('button', { name: transfer.targetPicker.close, exact: true }).click();
+
+    await openNew('取消的新表');
+    await newPreview();
+    expect(countName('取消的新表')).toBe(0);
+    await newAction(create.close).click();
+    await newAction(create.discardClose).click();
+    await expect(newTable).toBeHidden();
+    expect(countName('取消的新表')).toBe(0);
+
+    const copied = '暂存"新表';
+    await openNew(copied);
+    await newTable.getByLabel(create.columnName(3), { exact: true }).fill('定点数');
+    await newPreview();
+    expect(countName(copied)).toBe(0);
+    expect(await newSql.innerText()).not.toContain('1234567890123456');
+    const concurrent = new DatabaseSync(sqlitePath);
+    try { concurrent.exec('CREATE TABLE concurrent_ddl (id INTEGER)'); }
+    finally { concurrent.close(); }
+    await newApply(copied);
+    await expect(newTable.getByRole('status')).toContainText('已确认回滚');
+    expect(countName(copied)).toBe(0);
+    await newPreview();
+    await newApply(copied);
+    await expect(newTable.getByRole('status')).toContainText('已写入并核对 2 行');
+    expect(localRead(`SELECT id,typeof(id) AS id_type,label,"定点数" AS amount,typeof("定点数") AS amount_type,
+      hex(payload) AS payload,typeof(payload) AS payload_type,CAST(wide AS TEXT) AS wide,typeof(wide) AS wide_type
+      FROM "暂存""新表" ORDER BY id`)).toEqual([
+      { id: 1, id_type: 'integer', label: '来源 1', amount: '1234567890123456.123456789012', amount_type: 'text', payload: '00FF', payload_type: 'blob', wide: '9223372036854775807', wide_type: 'integer' },
+      { id: 3, id_type: 'integer', label: '来源 3', amount: '0.000000000001', amount_type: 'text', payload: '', payload_type: 'blob', wide: '-9223372036854775808', wide_type: 'integer' },
+    ]);
+    await newAction(create.close).click();
+    await expect(newTable).toBeHidden();
+    await page.getByRole('button', { name: 'PostgreSQL 来源页', exact: true }).click();
+    await stageAgain(false);
+
     await open();
     await picker.getByLabel(transfer.targetPicker.dialect, { exact: true }).selectOption('sqlite');
     await picker.getByLabel(targetLabel + sqliteEndpoint.connection, { exact: true }).selectOption({ label: sqliteName });
@@ -173,6 +236,18 @@ test('从数据库工具选择 PostgreSQL 和 SQLite 目标后打开原字段映
     expect(await readRemote()).toEqual(beforeRemote);
     await pgReview.getByRole('button', { name: pg.apply, exact: true }).click();
     await expect.poll(readRemote).toEqual(after.map(row => ({ ...row, id: String(row.id) })));
+
+    await page.getByRole('button', { name: 'SQLite 来源页', exact: true }).click();
+    await stageAgain(true);
+    await openNew('保留类型');
+    await newPreview();
+    await expect(newSql).toContainText('"mixed" "ANY"');
+    await newApply('保留类型');
+    await expect(newTable.getByRole('status')).toContainText('已写入并核对 2 行');
+    const mixed = localRead('SELECT mixed,typeof(mixed) AS storage FROM "保留类型" ORDER BY id');
+    expect(mixed).toEqual([{ mixed: '001', storage: 'text' }, { mixed: -0, storage: 'real' }]);
+    await newAction(create.close).click();
+    await expect(newTable).toBeHidden();
     expect(runtime.pageErrors).toEqual([]);
     await writeFile(info.outputPath('两种目标独立读回.json'), JSON.stringify({ sqlite: readLocal(), postgresql: await readRemote() }, null, 2));
     await runtime.confirmOwnedDesktopExit(info);

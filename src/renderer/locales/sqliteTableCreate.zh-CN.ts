@@ -1,5 +1,8 @@
 /** SQLite新表设计、确认与提交事实的集中中文文案。 */
 export const sqliteTableCreateZh = {
+  stagedTitle: '用暂存记录新建 SQLite 表',
+  stagedScope: (rows: number) => `写入暂存的 ${rows} 行。字段类型按这批值确定，可修改新表和字段名称。`,
+  stagedPreviewHint: '数据以参数绑定。确认后在同一事务建表、写入并核对暂存记录。',
   title: '新建 SQLite 表', name: '表名称', columns: '字段', addColumn: '添加字段',
   copyTitle: '复制 SQLite 表', copyMode: '复制范围', structureOnly: '仅结构', structureAndData: '结构和数据',
   includeTriggers: '复制触发器',

@@ -11,5 +11,7 @@ export const sqliteRecordTransferZh = {
   source: (engine: string) => `${engine} 来源`, target: 'SQLite 目标', sourceColumn: '来源字段', targetColumn: '目标字段',
   skip: '跳过此字段', unavailable: '没有可复制到 SQLite 的暂存查询结果。',
   unsafeInteger: (name: string) => `来源字段「${name}」缺少可验证的精确整数原值。`,
+  stagedName: '暂存记录',
+  stagedColumnLimit: (limit: number) => `SQLite 新表最多接收 ${limit} 个暂存字段，请减少来源的可见字段后重新暂存。`,
   incompatible: (name: string) => `SQLite 目标列「${name}」不能原样保留此批字段的存储类型，请重新映射。`,
 };

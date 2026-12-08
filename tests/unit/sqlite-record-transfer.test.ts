@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { SqliteEditColumn } from '../../src/shared/sqliteTableEdit';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
+import { buildSqliteStagedTableCreate, sqliteTableCreatePreviewSchema } from '../../src/shared/sqliteTableCreate';
 import { captureMysqlQueryTransfer, captureMysqlTableTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
-import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, sqliteTransferEngine, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
+import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, prepareSqliteStagedTable, sqliteTransferEngine, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
 import { sqlitePastePlanValues } from '../../src/renderer/sqliteTableClipboard';
 
 const column = (name: string, declaredType: string, extra: Partial<SqliteEditColumn> = {}): SqliteEditColumn =>
@@ -58,6 +59,25 @@ it('PostgreSQL 表页勾选快照沿查询结果同一映射链路复制到 SQLi
   const mapping = defaultSqliteTransferMapping(snapshot, page, values);
   expect(mapping).toEqual([{ column: 'id', kind: 'preserve' }]);
   expect(sqlitePastePlanValues(prepareSqliteRecordTransfer(snapshot, page, values, mapping), page)).toEqual([[{ kind: 'integer', value: '9223372036854775807' }]]);
+});
+
+it('暂存新表按列位置消除重名，并以原生参数而非 SQL 文本传递精确值', () => {
+  const { design, rows } = prepareSqliteStagedTable(source(['ID', 'id', '', 'id']));
+  expect(design.columns.map(column => [column.name, column.declaredType])).toEqual([
+    ['ID', 'INTEGER'], ['id_2', 'TEXT'], ['字段_3', 'BLOB'], ['id_3', 'TEXT'],
+  ]);
+  const staged = { name: '暂存"表', columns: design.columns.map(column => column.name), rows };
+  const input = sqliteTableCreatePreviewSchema.parse({ connectionId: 'x', database: 'main', taskId: 't', staged });
+  expect(input).toHaveProperty('staged', staged);
+  const plan = buildSqliteStagedTableCreate(staged, 5);
+  expect(plan.sql).toHaveLength(3);
+  expect(plan.sql[1]).toContain('"暂存""表" ("ID", "id_2", "字段_3", "id_3") VALUES (?, ?, ?, ?)');
+  expect(plan.sql.join('\n')).not.toContain('9007199254740993');
+  expect(plan.parameters[1]).toEqual([{ type: 'integer', value: '9223372036854775807' }, '9007199254740993.000000000000000001',
+    { type: 'binary', base64: 'AP8=' }, null]);
+  expect(plan.parameters[2]).toEqual(rows[1]);
+  expect(sqliteTableCreatePreviewSchema.safeParse({ connectionId: 'x', database: 'main', taskId: 't',
+    staged: { ...staged, rows: [[null]] } }).success).toBe(false);
 });
 
 it('MySQL 表页勾选快照保留协议类型并复制到 SQLite', () => {
