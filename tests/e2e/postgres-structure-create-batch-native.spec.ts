@@ -387,6 +387,133 @@ test('原位同步自增序列的参数和日志属性，保留编号、权限�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('传统自增和标识列双向转换，检查原序列的分配与依赖', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const table = '"public"."编号转换"', identity = '"public"."标识模板"', serial = '"public"."自增模板"', plain = '"public"."普通模板"';
+  const oldSequence = '"public"."手动保留序列"', first = '9007199254740993';
+  const modal = page.getByRole('dialog', { name: structure.title, exact: true });
+  const action = (name: string) => modal.getByRole('button', { name, exact: true });
+  const select = (name: string) => modal.getByRole('checkbox', { name, exact: true });
+  const review = modal.getByRole('group', { name: structure.statements, exact: true });
+  const alert = modal.getByRole('alert');
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${identity}(number bigint GENERATED ALWAYS AS IDENTITY (START WITH ${first} INCREMENT BY 5), note text);
+      CREATE TABLE ${serial}(number bigserial, note text);
+      ALTER SEQUENCE public."自增模板_number_seq" START WITH ${first} INCREMENT BY 7;
+      CREATE TABLE ${plain}(number bigint NOT NULL DEFAULT 77, note text);`);
+    await right.query(`CREATE SEQUENCE ${oldSequence} AS bigint START WITH ${first} INCREMENT BY 2 CACHE 3;
+      CREATE TABLE ${table}(number bigint NOT NULL DEFAULT nextval('${oldSequence}'), note text);
+      ALTER SEQUENCE ${oldSequence} OWNED BY ${table}.number;
+      GRANT USAGE ON SEQUENCE ${oldSequence} TO PUBLIC;
+      INSERT INTO ${table}(note) VALUES ('原号');`);
+    const binding = async () => (await right.query(`
+      SELECT a.attidentity AS mode, pg_get_serial_sequence($1::text,'number') AS name,
+        pg_get_serial_sequence($1::text,'number')::regclass::oid::text AS oid
+      FROM pg_attribute a WHERE a.attrelid=$1::text::regclass AND a.attname='number'`, [table])).rows[0];
+    const original = await binding();
+    const oldAcl = (await right.query('SELECT relacl::text AS acl FROM pg_class WHERE oid=$1::regclass', [oldSequence])).rows[0].acl;
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('转换来源', database, port), profile('转换目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('同步窗口归属已变化'); })).click();
+    for (const [side, connection, db, relation] of [[structure.source, '转换来源', database, identity], [structure.target, '转换目标', destination, table]]) {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(relation);
+    }
+    const read = () => action(structure.run).click();
+    const preview = async () => {
+      await action(structure.preview).click();
+      await expect(review.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      const sql = await review.locator('pre').innerText();
+      await review.getByLabel(structure.confirmation, { exact: true }).fill(destination + '.' + table);
+      return sql;
+    };
+    const apply = async (items: number) => {
+      await action(structure.apply).click();
+      const status = modal.getByRole('status');
+      await expect(status.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      await expect(status).toContainText(`已同步并核对 ${items} 项结构差异`);
+    };
+    const selectBoth = async () => {
+      await select('标识列 number').check();
+      await select('默认值 number').check();
+    };
+    await read();
+    await select('默认值 number').check();
+    await action(structure.preview).click();
+    await expect(alert).toContainText('请同时选择启用标识属性');
+    await select('标识列 number').check();
+    expect(await preview()).toContain('RESTART WITH 9007199254740998');
+    for (let i = 0; i < 3; i++) await right.query('SELECT nextval($1::regclass)', [oldSequence]);
+    await action(structure.apply).click();
+    await expect(alert).toContainText(structure.stale);
+    expect(await binding()).toEqual(original);
+    await read();
+    await selectBoth();
+    const toIdentity = await preview();
+    expect(toIdentity).toContain('ALTER SEQUENCE ' + oldSequence + ' OWNED BY NONE');
+    expect(toIdentity).toContain('RESTART WITH 9007199254741008');
+    await apply(2);
+    const middle = await binding();
+    expect(middle.mode).toBe('a');
+    expect(middle.oid).not.toBe(original.oid);
+    expect((await right.query('SELECT relacl::text AS acl FROM pg_class WHERE oid=$1::oid', [original.oid])).rows)
+      .toEqual([{ acl: oldAcl }]);
+    const ownedName = '"public"."' + (middle.name as string).split('.').at(-1)!.replaceAll('"', '') + '"';
+    await right.query(`COMMENT ON SEQUENCE ${ownedName} IS '转换保留备注';`);
+    expect((await right.query(`INSERT INTO ${table}(note) VALUES ('标识号') RETURNING number::text`)).rows)
+      .toEqual([{ number: '9007199254741008' }]);
+    await right.query(`CREATE TABLE public."外部编号" (n bigint DEFAULT nextval('${ownedName}'::regclass))`);
+    const reference = await right.query(`SELECT count(*)::int AS n FROM pg_depend
+      WHERE refclassid='pg_class'::regclass AND refobjid=$1::oid AND classid='pg_attrdef'::regclass`, [middle.oid]);
+    expect(reference.rows).toEqual([{ n: 1 }]);
+    await modal.getByLabel(structure.source + endpoint.table, { exact: true }).selectOption(serial);
+    await read();
+    await selectBoth();
+    await action(structure.preview).click();
+    await expect(alert).toContainText('原标识序列仍被其它对象引用');
+    await right.query('DROP TABLE public."外部编号"');
+    const toSerial = await preview();
+    expect(toSerial.indexOf('DROP IDENTITY')).toBeLessThan(toSerial.indexOf('CREATE SEQUENCE ' + ownedName));
+    expect(toSerial).toContain('RESTART WITH 9007199254741014');
+    await apply(2);
+    const converted = await binding();
+    expect(converted).toMatchObject({ mode: '', name: middle.name });
+    expect(converted.oid).not.toBe(middle.oid);
+    expect((await right.query("SELECT obj_description($1::oid,'pg_class') AS note FROM pg_class WHERE oid=$1::oid", [converted.oid])).rows)
+      .toEqual([{ note: '转换保留备注' }]);
+    expect((await right.query(`INSERT INTO ${table}(note) VALUES ('传统号') RETURNING number::text`)).rows)
+      .toEqual([{ number: '9007199254741014' }]);
+    await modal.getByLabel(structure.source + endpoint.table, { exact: true }).selectOption(plain);
+    await read();
+    await select('默认值 number').check();
+    expect(await preview()).toContain('OWNED BY NONE');
+    await apply(1);
+    expect(await binding()).toEqual({ mode: '', name: null, oid: null });
+    expect((await right.query(`INSERT INTO ${table}(note) VALUES ('普通号') RETURNING number::text`)).rows)
+      .toEqual([{ number: '77' }]);
+    expect((await right.query(`SELECT number::text,note FROM ${table} WHERE note<>'普通号' ORDER BY number`)).rows)
+      .toEqual([{ number: first, note: '原号' }, { number: '9007199254741008', note: '标识号' },
+        { number: '9007199254741014', note: '传统号' }]);
+    expect(pageErrors).toEqual([]);
+    await action(structure.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('从多表比较批量补建，既有父表和同批父表按各自配对绑定', async ({}, info) => {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const catalogue = '"public"."原目录"', pairedCatalogue = '"部署 区"."异名目录"';
@@ -522,8 +649,8 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     "SELECT oid::text,relacl::text,pg_catalog.obj_description(oid,'pg_class') AS note FROM pg_class WHERE oid=to_regclass($1)", [parentTarget])).rows[0];
   try {
     await left.connect(); await right.connect();
-    await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL, counter smallserial);
-      ALTER SEQUENCE public."联动基表_counter_seq" INCREMENT BY 2;
+    await left.query(`CREATE TABLE ${base}(id int PRIMARY KEY, amount int DEFAULT 7 NOT NULL,
+      counter smallint GENERATED BY DEFAULT AS IDENTITY (INCREMENT BY 2));
       CREATE TABLE ${external}(extra int); INSERT INTO ${external} VALUES (42);
       CREATE TYPE ${enumeration} AS ENUM ('已新建','完成');
       ALTER TABLE ${base} ADD COLUMN trail ${enumeration}[] DEFAULT '{完成,NULL}';
@@ -588,6 +715,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await main.getByRole('checkbox', { name: '字段定义 trail', exact: true }).check();
     await main.getByRole('checkbox', { name: '字段定义 ticket', exact: true }).check();
     await main.getByRole('checkbox', { name: '默认值 counter', exact: true }).check();
+    await main.getByRole('checkbox', { name: '标识列 counter', exact: true }).check();
     await main.getByRole('checkbox', { name: '约束 trail_required', exact: true }).check();
     await main.getByRole('button', { name: compare.stage, exact: true }).click();
 
@@ -666,7 +794,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await right.query(`ALTER TABLE ${external} ALTER COLUMN extra TYPE integer`);
     await plan();
     await apply.click();
-    await expect(comparison.getByRole('status')).toContainText('已同步并核对 9 项结构差异');
+    await expect(comparison.getByRole('status')).toContainText('已同步并核对 10 项结构差异');
     await expect(queue).toHaveCount(0);
     expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
     expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{

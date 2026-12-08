@@ -4,8 +4,9 @@ import { postgresIdentifier as quote, postgresRelationName } from '../../shared/
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './createTable';
-import { readPostgresSequenceAllocation } from './sequence';
+import { readPostgresSequence, readPostgresSequenceAllocation } from './sequence';
 import { preparePostgresSequenceAttachment } from './structureIdentity';
+import type { preparePostgresSequenceTransition } from './structureSequenceTransition';
 import { readPostgresOwnedSequences, type PostgresOwnedSequence } from './tableBackup';
 
 type Column = PostgresStructureResult['columns'][number];
@@ -67,38 +68,63 @@ export async function preparePostgresSerialOptions(target: PostgresConnection, t
 
 /** 每个目标字段创建独立序列。已有字段保留原值，按目标数据计算下一次分配。 */
 export async function preparePostgresStructureSerial(target: PostgresConnection, table: string, oid: string,
-  column: string, serial: PostgresOwnedSequence, destination?: Column) {
+  column: string, serial: PostgresOwnedSequence, destination?: Column,
+  replacement?: Awaited<ReturnType<typeof preparePostgresSequenceTransition>>) {
   const { schema } = postgresRelationName(table);
-  const relationName = 'tabrelio_' + createHash('sha256').update(table + '\0' + column).digest('hex').slice(0, 24);
+  const relationName = replacement?.original.info.name ??
+    'tabrelio_' + createHash('sha256').update(table + '\0' + column).digest('hex').slice(0, 24);
   const name = quote(schema) + '.' + quote(relationName);
-  const namespace = await preflightPostgresNewRelation(target, { database: target.database, schema }, relationName, [], '序列');
+  const namespace = replacement?.original.schemaOid ??
+    await preflightPostgresNewRelation(target, { database: target.database, schema }, relationName, [], '序列');
   const owner = await target.query(`
     SELECT c.relowner::text, pg_catalog.pg_get_userbyid(c.relowner), pg_catalog.pg_get_userbyid(c.relowner)=current_user,
       caller.rolsuper OR (pg_catalog.has_schema_privilege(c.relowner,c.relnamespace,'CREATE') AND
-        pg_catalog.pg_has_role(c.relowner, CASE WHEN pg_catalog.current_setting('server_version_num')::int>=160000 THEN 'SET' ELSE 'MEMBER' END))
+        pg_catalog.pg_has_role(c.relowner, CASE WHEN pg_catalog.current_setting('server_version_num')::int>=160000 THEN 'SET' ELSE 'MEMBER' END)),
+      pg_catalog.has_schema_privilege(c.relnamespace,'CREATE')
     FROM pg_catalog.pg_class c CROSS JOIN pg_catalog.pg_roles caller
     WHERE c.oid=$1::oid AND c.relnamespace=$2::oid AND c.relkind='r' AND caller.rolname=current_user
   `, [oid, namespace], { rows: 2, bytes: 8192 });
   const row = owner.rows[0];
   if (owner.truncated || owner.rows.length !== 1 || typeof row.c0 !== 'string' || typeof row.c1 !== 'string' ||
-      (row.c2 !== 't' && row.c3 !== 't')) throw Error('无法将新序列绑定到目标表所有者：' + column);
+      (row.c2 !== 't' && row.c3 !== 't') || row.c4 !== 't') throw Error('无法在目标 schema 创建并绑定新序列：' + column);
   const next = destination
-    ? await preparePostgresSequenceAttachment(target, table, oid, destination.position, { column, settings: serial.settings }, false)
+    ? await preparePostgresSequenceAttachment(target, table, oid, destination.position, { column, settings: serial.settings }, false, replacement)
     : undefined;
   const before = [`CREATE ${serial.persistence === 'u' ? 'UNLOGGED ' : ''}SEQUENCE ${name} AS ${serial.type} ${serial.options}`];
   if (next !== undefined && next !== serial.settings.start) before.push(`ALTER SEQUENCE ${name} RESTART WITH ${next}`);
   const after = [];
   if (row.c2 !== 't') after.push(`ALTER SEQUENCE ${name} OWNER TO ${quote(row.c1)}`);
   after.push(`ALTER SEQUENCE ${name} OWNED BY ${table}.${quote(column)}`);
+  const oldComment = replacement?.original.info.comment;
+  if (typeof oldComment === 'string') after.push(`COMMENT ON SEQUENCE ${name} IS ${postgresDdlLiteral(oldComment)}`);
   return {
     name, before, after, stamp: [namespace, row.c0, next],
     expression: 'pg_catalog.nextval(' + postgresDdlLiteral(name) + '::pg_catalog.regclass)',
     async verify(actual: PostgresOwnedSequence | undefined) {
       if (actual?.name !== name || JSON.stringify(postgresStructureSerialShape(actual)) !== JSON.stringify(postgresStructureSerialShape(serial)))
         throw Error('目标字段所属序列或默认值与预览不同：' + column);
+      if (replacement) {
+        const created = await readPostgresSequence(target, name, actual.oid);
+        if (created.oid === replacement.oid || created.ownerOid !== replacement.original.ownerOid ||
+            actual.acl !== null || created.info.comment !== oldComment)
+          throw Error('新自增序列的所有者、权限或备注与原序列不同：' + column);
+      }
       if (next === undefined) return;
       const allocation = await readPostgresSequenceAllocation(target, name);
       if (allocation.called || allocation.value !== next) throw Error('目标新序列的首次分配值与预览不同：' + column);
     },
   };
+}
+
+/** 移除自增默认值时解除所属关系，保留原序列及其现有身份和授权。 */
+export async function verifyPostgresDetachedSerial(target: PostgresConnection, serial: PostgresOwnedSequence) {
+  const result = await target.query(`
+    SELECT c.relowner::text,c.relacl::text,NOT EXISTS (
+      SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.oid AND d.objsubid=0
+        AND d.refclassid='pg_catalog.pg_class'::regclass AND d.deptype IN ('a','i') AND d.refobjsubid>0
+    ) FROM pg_catalog.pg_class c WHERE c.oid=$1::oid AND c.oid=pg_catalog.to_regclass($2) AND c.relkind='S'
+  `, [serial.oid, serial.name], { rows: 2, bytes: 8192 });
+  const row = result.rows[0];
+  if (result.truncated || result.rows.length !== 1 || row.c0 !== serial.owner || row.c1 !== serial.acl || row.c2 !== 't')
+    throw Error('原自增序列仍有关联字段或身份已变化：' + serial.name);
 }

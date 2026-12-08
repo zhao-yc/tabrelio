@@ -18,6 +18,7 @@ const catalogue = z.object({ column: z.string(), fieldType: oid, mode, settings,
 export type StructureIdentity = z.infer<typeof catalogue>;
 type SequenceBounds = Pick<StructureIdentity['settings'], 'start' | 'increment' | 'minimum' | 'maximum'>;
 type SequenceBackfill = { column: string; settings: SequenceBounds; label?: string };
+export type PostgresSequenceReplacementBound = { oid: string; bound: bigint };
 const budget = () => ({ rows: 2001, bytes: 4 * 1024 * 1024 });
 const sequenceName = (identity: StructureIdentity) =>
   postgresIdentifier(identity.sequence.schema) + '.' + postgresIdentifier(identity.sequence.name);
@@ -80,18 +81,19 @@ export function postgresIdentityStartAfter(settings: SequenceBounds, extreme: st
 
 /** 普通列必须没有原属序列，读出准确的全表边界后才能安全初始化新序列。 */
 export async function preparePostgresIdentityAttachment(target: PostgresConnection, table: string, tableOid: string,
-  position: number, source: StructureIdentity): Promise<string> {
-  return preparePostgresSequenceAttachment(target, table, tableOid, position, source, true);
+  position: number, source: StructureIdentity, previous?: PostgresSequenceReplacementBound): Promise<string> {
+  return preparePostgresSequenceAttachment(target, table, tableOid, position, source, true, previous);
 }
 
 /** 已有列加默认值时保留 NULL 和编号，新序列从越过现有编号的位置起步。 */
 export async function preparePostgresSequenceAttachment(target: PostgresConnection, table: string, tableOid: string,
-  position: number, source: SequenceBackfill, requireNotNull: boolean): Promise<string> {
+  position: number, source: SequenceBackfill, requireNotNull: boolean, previous?: PostgresSequenceReplacementBound): Promise<string> {
   const owned = await target.query(`
     SELECT EXISTS (SELECT FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON c.oid=d.objid AND c.relkind='S'
       WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=$1::oid AND d.refobjsubid=$2::int
-        AND d.classid='pg_catalog.pg_class'::regclass AND d.objsubid=0 AND d.deptype IN ('a','i'))
-  `, [tableOid, position], budget());
+        AND d.classid='pg_catalog.pg_class'::regclass AND d.objsubid=0 AND d.deptype IN ('a','i')
+        AND ($3::oid IS NULL OR d.objid<>$3::oid))
+  `, [tableOid, position, previous?.oid ?? null], budget());
   if (owned.truncated || owned.rows.length !== 1 || owned.rows[0]?.c0 !== 'f')
     throw Error('目标普通列仍有关联序列或其目录未能核对：' + source.column);
   await target.query('SET LOCAL row_security = off', undefined, budget());
@@ -103,7 +105,10 @@ export async function preparePostgresSequenceAttachment(target: PostgresConnecti
   if (result.truncated || result.rows.length !== 1 || (row.c0 !== null && !postgresSequenceInteger.safeParse(row.c0).success) ||
       (row.c1 !== 't' && row.c1 !== 'f')) throw Error('目标已有编号的范围未完整返回');
   if (requireNotNull && row.c1 === 't') throw Error('目标标识字段仍有 NULL，需先补齐：' + source.column);
-  return postgresIdentityStartAfter(source.settings, row.c0 as string | null);
+  let boundary = row.c0 as string | null;
+  if (previous && (boundary === null || (extremum === 'max' ? previous.bound > BigInt(boundary) : previous.bound < BigInt(boundary))))
+    boundary = String(previous.bound);
+  return postgresIdentityStartAfter(source.settings, boundary);
 }
 
 /** 回读新序列初次分配值，确认建列和显式起点在同一事务内生效。 */

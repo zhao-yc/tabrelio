@@ -28,7 +28,9 @@ import { bindPostgresPolicyRoles, postgresAlterPolicySql, postgresCreatePolicySq
 import { postgresIdentityMode, postgresStructureIdentitySql, preparePostgresIdentityAttachment, preparePostgresIdentityOptions,
   readPostgresStructureIdentities, validatePostgresSequenceBackfill, validatePostgresIdentityDetachment,
   verifyPostgresIdentityAttachment, type StructureIdentity } from './structureIdentity';
-import { postgresStructureSerialShape, preparePostgresSerialOptions, preparePostgresStructureSerial, readPostgresStructureSerials } from './structureSerial';
+import { postgresStructureSerialShape, preparePostgresSerialOptions, preparePostgresStructureSerial,
+  readPostgresStructureSerials, verifyPostgresDetachedSerial } from './structureSerial';
+import { preparePostgresSequenceTransition, validatePostgresSequenceReplacement } from './structureSequenceTransition';
 import type { PostgresOwnedSequence } from './tableBackup';
 
 const budget = () => ({ rows: 8192, bytes: 4 * 1024 * 1024 });
@@ -39,7 +41,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment', 'identity']);
-const phase = { enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
+const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
   policy: 14, comment: 15, rowSecurity: 16 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
@@ -268,7 +270,7 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
     if ((from && from.fieldType !== from.settings.type) || (to && to.fieldType !== to.settings.type) ||
         (from && to && from.fieldType !== to.fieldType))
       return '标识列或序列的数据类型不同';
-    if (from && !to && right.defaultExpression && containsPostgresSequenceCall(right.defaultExpression))
+    if (from && !to && !rightSerial?.canManage && right.defaultExpression && containsPostgresSequenceCall(right.defaultExpression))
       return '目标字段由独立序列生成，需先核对原序列';
     return undefined;
   }
@@ -305,11 +307,14 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
       if (!rightSerial.canManage) return '目标需要有自增序列管理权限';
       return serialBlocked;
     }
-    if (category === 'default' && leftSerial && !rightSerial && left.type === right.type && !right.identity && !right.generation &&
+    if (category === 'default' && leftSerial && !rightSerial && left.type === right.type && !right.generation &&
+        (!right.identity || target.identities.has(name)) &&
         !(right.defaultExpression && containsPostgresSequenceCall(right.defaultExpression)))
       return serialBlocked;
+    const detachSerial = rightSerial && left.type === right.type && !left.generation;
+    if (category === 'default' && detachSerial && !rightSerial.canManage) return '目标需要有自增序列管理权限';
     if ((category === 'default' || !leftSerial) && left.defaultExpression && containsPostgresSequenceCall(left.defaultExpression) ||
-        (category === 'default' || !rightSerial) && right.defaultExpression && containsPostgresSequenceCall(right.defaultExpression))
+        !detachSerial && right.defaultExpression && containsPostgresSequenceCall(right.defaultExpression))
       return '字段由生成表达式或序列管理';
     if (category === 'default') {
       if (left.generation || (right.generation && (
@@ -488,14 +493,19 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const newIdentities: StructureIdentity[] = [];
   const newSerials = new Map<string, Awaited<ReturnType<typeof preparePostgresStructureSerial>>>();
   const serialUpdates = new Map<string, Awaited<ReturnType<typeof preparePostgresSerialOptions>>>();
+  const detachedSerials = new Map<string, PostgresOwnedSequence>();
   const serialBackfill: { column: string; settings: PostgresOwnedSequence['settings']; label: string }[] = [];
-  const addSerial = async (name: string, destination?: Column) => {
+  const addSerial = async (name: string, destination?: Column, replacement?: Awaited<ReturnType<typeof preparePostgresSequenceTransition>>) => {
     const serial = left.serials.get(name)!;
-    const plan = await preparePostgresStructureSerial(target, right.sql, right.facts.oid, name, serial, destination);
+    const plan = await preparePostgresStructureSerial(target, right.sql, right.facts.oid, name, serial, destination, replacement);
     check();
     newSerials.set(name, plan);
     for (const sql of plan.before) add(phase.prepareGeneration, sql);
     return plan;
+  };
+  const detachSerial = (name: string, serial: PostgresOwnedSequence) => {
+    add(phase.sequenceGuard, 'ALTER SEQUENCE ' + serial.name + ' OWNED BY NONE');
+    detachedSerials.set(name, serial);
   };
   const identityBindings = new Map<string, { sequence: StructureIdentity['sequence']; verifyAllocation?: () => Promise<void> }>();
   const attachedIdentities = new Map<string, string>();
@@ -574,7 +584,21 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         serialUpdates.set(name, plan);
         continue;
       }
-      const sequence = sourceSerial ? await addSerial(name, destination) : undefined;
+      if (targetSerial) {
+        if (source.identity && !selectedIds.has(id('identity', name))) throw Error('请同时选择启用标识属性：' + name);
+        if (!source.identity) detachSerial(name, targetSerial);
+      }
+      const oldIdentity = sourceSerial ? right.identities.get(name) : undefined;
+      let replacement: Awaited<ReturnType<typeof preparePostgresSequenceTransition>> | undefined;
+      if (oldIdentity && sourceSerial) {
+        const oldName = qualified(oldIdentity.sequence.schema, oldIdentity.sequence.name);
+        await validatePostgresSequenceReplacement(target, oldIdentity.sequence.oid);
+        replacement = await preparePostgresSequenceTransition(target, oldName, oldIdentity.sequence.oid,
+          right.facts.oid, destination.position, true, sourceSerial.settings.increment);
+        add(phase.sequenceGuard, 'ALTER SEQUENCE ' + oldName + ' CACHE ' + oldIdentity.settings.cache);
+        add(phase.sequenceGuard, replacement.guard);
+      }
+      const sequence = sourceSerial ? await addSerial(name, destination, replacement) : undefined;
       const defaultExpression = sequence?.expression ?? source.defaultExpression;
       if (defaultExpression !== null || !droppedDefaults.has(name))
         add(phase.columnAttribute, alter + 'ALTER COLUMN ' + identifier + (defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + defaultExpression + ')'));
@@ -593,6 +617,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       const previous = right.identities.get(name), after = left.identities.get(name);
       const column = alter + 'ALTER COLUMN ' + identifier + ' ';
       if (!after && previous) {
+        if (left.serials.has(name) && !selectedIds.has(id('default', name)))
+          throw Error('转换为传统自增前请同时选择自增默认值：' + name);
         await validatePostgresIdentityDetachment(target, previous);
         check();
         add(phase.dropDependency, column + 'DROP IDENTITY');
@@ -604,8 +630,15 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
           throw Error('启用标识列前请一并选择非空设置：' + name);
         if (destination.defaultExpression !== null && !selectedIds.has(id('default', name)))
           throw Error('启用标识列前请一并选择移除原默认值：' + name);
-        const first = await preparePostgresIdentityAttachment(target, right.sql, right.facts.oid, destination.position, after);
+        const oldSerial = right.serials.get(name);
+        const previousSerial = oldSerial ? await preparePostgresSequenceTransition(target, oldSerial.name, oldSerial.oid,
+          right.facts.oid, destination.position, false, after.settings.increment) : undefined;
+        const first = await preparePostgresIdentityAttachment(target, right.sql, right.facts.oid, destination.position, after, previousSerial);
         check();
+        if (oldSerial && previousSerial) {
+          detachSerial(name, oldSerial);
+          add(phase.sequenceGuard, previousSerial.guard);
+        }
         add(phase.attachIdentity, column + 'ADD ' + postgresStructureIdentitySql(after));
         if (first !== after.settings.start) add(phase.attachIdentity, column + 'RESTART WITH ' + first);
         attachedIdentities.set(name, first);
@@ -779,6 +812,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);
       for (const [name, plan] of newSerials) { await plan.verify(final.serials.get(name)); check(); }
       for (const [name, plan] of serialUpdates) { await plan.verify(final.serials.get(name)); check(); }
+      for (const serial of detachedSerials.values()) { await verifyPostgresDetachedSerial(target, serial); check(); }
       if (final.facts.oid !== right.facts.oid || JSON.stringify(final.order) !== JSON.stringify(order) ||
           final.entries.size !== expected.size)
         throw Error('目标实际结构与所选变更不一致，事务未提交');
