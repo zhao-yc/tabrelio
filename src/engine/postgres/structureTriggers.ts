@@ -1,7 +1,9 @@
 import type { PostgresStructureResult, PostgresStructureTrigger } from '../../shared/postgresStructure';
+import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
+import { postgresIdentifier } from '../../shared/postgresSql';
 import { postgresTriggerEditorDraft, postgresTriggerReplaceMinimum } from '../../shared/postgresTrigger';
 import type { PostgresConnection } from './connection';
-import { bindTriggerFunction } from './tableTriggers';
+import { bindTriggerFunction, postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 
 const fingerprintSql = `pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
   pg_catalog.jsonb_build_array(pg_catalog.pg_get_functiondef(p.oid),
@@ -92,4 +94,36 @@ export async function bindPostgresStructureTrigger(connection: PostgresConnectio
   const fingerprint = await postgresTriggerFunctionFingerprint(connection, binding.oid);
   if (fingerprint !== meta.fingerprint) throw Error('目标触发器函数定义与来源不同：' + native.name);
   return { ...binding, fingerprint, draft, columns: meta.columns };
+}
+
+/** 复制流程在历史记录写入后安装普通触发器，并从目录确认定义和函数绑定。 */
+export async function preparePostgresCopiedTriggers(target: PostgresConnection, table: string,
+  triggers: ReadonlyMap<string, StructureTrigger>, check?: () => void) {
+  const statements: string[] = [];
+  const expected: { source: StructureTrigger; binding: Awaited<ReturnType<typeof bindPostgresStructureTrigger>> }[] = [];
+  for (const [name, trigger] of triggers) {
+    const blocked = postgresStructureTriggerBlocked(trigger);
+    if (blocked) throw Error('无法随表迁移触发器 ' + name + '：' + blocked);
+    const binding = await bindPostgresStructureTrigger(target, trigger);
+    check?.();
+    const { native } = trigger;
+    statements.push(postgresTriggerDefinitionSql(table, name, binding.draft, false));
+    if (native.mode !== 'O') statements.push(postgresTriggerModeSql(table, name, native.mode));
+    if (native.comment !== null) statements.push('COMMENT ON TRIGGER ' + postgresIdentifier(name) + ' ON ' + table + ' IS ' + postgresDdlLiteral(native.comment));
+    expected.push({ source: trigger, binding });
+  }
+  const stamp = expected.map(({ source, binding }) =>
+    [source.native.oid, source.native.functionOid, binding.oid, binding.argsHex, binding.fingerprint, binding.columns]);
+  return { statements, stamp, verify(actual: ReadonlyMap<string, StructureTrigger>) {
+    if (actual.size !== expected.length) throw Error('目标触发器数量与预览不同，整批未提交');
+    for (const { source, binding } of expected) {
+      const { native } = source;
+      const trigger = actual.get(native.name);
+      if (!trigger?.meta || trigger.meta.labeled || trigger.meta.customDependency || trigger.definitionKey !== source.definitionKey ||
+          trigger.native.mode !== native.mode || trigger.native.comment !== native.comment || trigger.native.functionOid !== binding.oid ||
+          trigger.native.argsHex !== binding.argsHex || trigger.meta.fingerprint !== binding.fingerprint ||
+          JSON.stringify(trigger.meta.columns) !== JSON.stringify(binding.columns))
+        throw Error('目标触发器定义、模式、备注或函数绑定与预览不同：' + native.name);
+    }
+  } };
 }

@@ -2,8 +2,10 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableCopyInput } from '../../shared/postgresTableCopy';
 import type { PostgresConnection } from './connection';
+import { readPostgresStructureFacts } from './relationStructure';
 import { postgresOwnedSequenceName, readPostgresSequenceAllocation } from './sequence';
 import { postgresForeignDefinitionPrefix, postgresForeignReferenceSql } from './structureDefinitions';
+import { readPostgresStructureTriggers } from './structureTriggers';
 import { readPostgresOwnedSequences, type PostgresOwnedSequence } from './tableBackup';
 
 interface CopyColumn {
@@ -71,6 +73,13 @@ export async function verifyPostgresCopyForeignKeys(connection: PostgresConnecti
   }
 }
 
+/** 只在选中触发器时载入定义和函数摘要，并防止同名表被替换。 */
+export async function readPostgresCopyTriggers(connection: PostgresConnection, table: string, oid: string) {
+  const facts = await readPostgresStructureFacts(connection, table);
+  if (facts.oid !== oid) throw Error('触发器所属表的身份已变化');
+  return readPostgresStructureTriggers(connection, oid, facts.output, table);
+}
+
 /** 目录原文以 OID 和目录行版本共同签名。数据提交不参与结构代次。 */
 export async function readPostgresCopySource(connection: PostgresConnection, input: PostgresTableCopyInput) {
   const { schema, name } = postgresRelationName(input.source);
@@ -115,8 +124,10 @@ export async function readPostgresCopySource(connection: PostgresConnection, inp
   const comment = typeof row.c1 === 'string' ? row.c1 : null;
   const defaults = serials.size ? columns.map(column => [column.defaultExpression, column.defaultDependencies]) : [];
   const foreignKeys = input.includeForeignKeys ? await readPostgresCopyForeignKeys(connection, row.c0) : [];
-  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment, [...serials], defaults, foreignKeys]),
-    columns, serials, foreignKeys };
+  const triggers = input.includeTriggers ? await readPostgresCopyTriggers(connection, input.source, row.c0) : undefined;
+  const triggerStamp = triggers && [...triggers.values()].map(({ native, meta }) => [native, meta]);
+  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment, [...serials], defaults, foreignKeys, triggerStamp]),
+    columns, serials, foreignKeys, triggers };
 }
 
 /** 比较字段类型、修饰、排序规则、空值约束、标识和生成方式。 */

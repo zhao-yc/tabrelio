@@ -381,3 +381,134 @@ test('复制 PostgreSQL 外键时重绑自引用，保留原父表、动作和�
     throw reason;
   } finally { await Promise.all([blocker.end(), client.end()]); }
 });
+
+test('复制 PostgreSQL 普通触发器时保留函数、模式和备注，历史数据不触发业务动作', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const options = isolatedCopyDatabase(info), { database, user, password, port } = options;
+  const client = new Client(options);
+  const source = '"public"."copy_trigger_source"', target = '"触发器 副本"."数据副本"';
+  const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const triggers = dialog.getByRole('checkbox', { name: text.triggers, exact: true });
+  const alert = dialog.getByRole('alert');
+  const audit = () => client.query('SELECT relation, event, detail FROM public.copy_trigger_audit ORDER BY detail COLLATE "C"');
+  const markFunction = (version: '原版' | '更新') => `CREATE OR REPLACE FUNCTION public.copy_trigger_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.note := TG_ARGV[0] || '${version}:' || NEW.note;
+      INSERT INTO public.copy_trigger_audit VALUES (TG_TABLE_NAME, TG_OP, NEW.note);
+      RETURN NEW;
+    END; $$`;
+  const preview = async () => {
+    await action(text.preview).click();
+    const sql = dialog.locator('pre');
+    await expect(sql.or(alert).first()).toBeVisible();
+    expect(await alert.allTextContents()).toEqual([]);
+    return sql.innerText();
+  };
+  const apply = async () => {
+    await dialog.getByRole('checkbox', { name: text.confirm, exact: true }).check();
+    await action(text.apply).click();
+  };
+  const open = async (name: string, range: 'structure' | 'data') => {
+    await page.locator('.object-row .tree-label').getByText(source, { exact: true }).click();
+    await page.locator('.postgres-table-tab:visible').getByRole('button', { name: text.open, exact: true }).click();
+    await dialog.getByLabel(text.schema, { exact: true }).selectOption('触发器 副本');
+    await dialog.getByLabel(text.name, { exact: true }).fill(name);
+    await dialog.getByLabel(text.mode, { exact: true }).selectOption(range);
+  };
+  const definitions = async (relation: string) => (await client.query(`SELECT tgname, tgenabled::text, tgfoid::text,
+    encode(tgargs,'hex') AS args, tgtype::int, tgnewtable, obj_description(oid,'pg_trigger') AS note
+    FROM pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal ORDER BY tgname COLLATE "C"`, [relation])).rows;
+
+  try {
+    await client.connect();
+    await client.query(`CREATE SCHEMA "触发器 副本";
+      CREATE TABLE public.copy_trigger_audit(relation text, event text, detail text);
+      CREATE TABLE public.copy_trigger_flag(flag boolean PRIMARY KEY);
+      INSERT INTO public.copy_trigger_flag VALUES (true), (false);
+      CREATE TABLE ${source}(id serial PRIMARY KEY, note text, flag boolean DEFAULT false REFERENCES public.copy_trigger_flag(flag));
+      INSERT INTO ${source}(note,flag) VALUES ('历史原值',true);
+      ${markFunction('原版')};
+      CREATE FUNCTION public.copy_trigger_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO public.copy_trigger_audit SELECT TG_TABLE_NAME, TG_OP, '计数:' || count(*) FROM copied_rows;
+        RETURN NULL;
+      END; $$;
+      CREATE TRIGGER mark BEFORE INSERT ON ${source} FOR EACH ROW WHEN (NEW.flag)
+        EXECUTE FUNCTION public.copy_trigger_mark('进''新：');
+      COMMENT ON TRIGGER mark ON ${source} IS '有条件的业务触发器';
+      CREATE TRIGGER disabled BEFORE INSERT ON ${source} FOR EACH ROW EXECUTE FUNCTION public.copy_trigger_mark('已停用');
+      ALTER TABLE ${source} DISABLE TRIGGER disabled;
+      CREATE TRIGGER replica BEFORE UPDATE OF note ON ${source} FOR EACH ROW EXECUTE FUNCTION public.copy_trigger_mark('仅复制');
+      ALTER TABLE ${source} ENABLE REPLICA TRIGGER replica;
+      CREATE TRIGGER summary AFTER INSERT ON ${source} REFERENCING NEW TABLE AS copied_rows
+        FOR EACH STATEMENT EXECUTE FUNCTION public.copy_trigger_batch();
+      ALTER TABLE ${source} ENABLE ALWAYS TRIGGER summary;`);
+    const profile = { dialect: 'postgresql', id: '', name: '触发器复制隔离库', host: '127.0.0.1',
+      port, database, user, password, group: '', color: '#426381', rememberPassword: false } satisfies PostgresConnectionProfile;
+    await page.evaluate(input => window.dbark.invoke('connections.save', input), profile);
+    await page.reload();
+    await page.locator('.connection-row').filter({ hasText: profile.name }).locator('.tree-label').click();
+    await page.locator('.database-row').getByRole('button', { name: database, exact: true }).click();
+
+    await open('数据副本', 'data');
+    await expect(triggers).not.toBeChecked();
+    expect(await preview()).not.toContain('CREATE TRIGGER');
+    await triggers.check();
+    await expect(action(text.apply)).toBeDisabled();
+    await dialog.getByRole('checkbox', { name: text.foreignKeys, exact: true }).check();
+    const triggerSql = await preview();
+    expect(triggerSql.indexOf('INSERT INTO')).toBeLessThan(triggerSql.indexOf('CREATE TRIGGER'));
+    expect(triggerSql.indexOf('ADD CONSTRAINT')).toBeGreaterThan(triggerSql.indexOf('INSERT INTO'));
+    expect(triggerSql.indexOf('ADD CONSTRAINT')).toBeLessThan(triggerSql.indexOf('CREATE TRIGGER'));
+    expect(triggerSql).toContain('ENABLE REPLICA TRIGGER "replica"');
+    expect(triggerSql).toContain('ENABLE ALWAYS TRIGGER "summary"');
+    expect(triggerSql).toContain('COMMENT ON TRIGGER "mark" ON ' + target);
+    await client.query(markFunction('更新'));
+    await apply();
+    await expect(alert).toContainText('来源表结构已变化');
+    expect((await client.query('SELECT to_regclass($1) AS target', [target])).rows).toEqual([{ target: null }]);
+    expect((await audit()).rows).toEqual([]);
+
+    await preview();
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect((await client.query(`SELECT * FROM ${target}`)).rows).toEqual([{ id: 1, note: '历史原值', flag: true }]);
+    expect((await audit()).rows).toEqual([]);
+    expect(await definitions(target)).toEqual(await definitions(source));
+    const write = await client.query(`INSERT INTO ${target}(note,flag) VALUES ('新行',true) RETURNING id, note`);
+    expect(write.rows).toEqual([{ id: 2, note: "进'新：更新:新行" }]);
+    expect((await audit()).rows).toEqual([
+      { relation: '数据副本', event: 'INSERT', detail: '计数:1' },
+      { relation: '数据副本', event: 'INSERT', detail: "进'新：更新:新行" },
+    ]);
+    expect((await client.query(`SELECT * FROM ${source}`)).rows).toEqual([{ id: 1, note: '历史原值', flag: true }]);
+
+    await open('结构副本', 'structure');
+    await triggers.check();
+    const structureTarget = '"触发器 副本"."结构副本"';
+    expect(await preview()).not.toContain('INSERT INTO');
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect(await definitions(structureTarget)).toEqual(await definitions(source));
+    expect((await client.query(`SELECT * FROM ${structureTarget}`)).rows).toEqual([]);
+
+    await client.query(`CREATE CONSTRAINT TRIGGER special AFTER INSERT ON ${source} DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION public.copy_trigger_mark('特殊')`);
+    await open('普通结构', 'structure');
+    await triggers.check();
+    await action(text.preview).click();
+    await expect(alert).toContainText('无法随表迁移触发器 special');
+    await triggers.uncheck();
+    expect(await preview()).not.toContain('CREATE TRIGGER');
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect(await definitions('"触发器 副本"."普通结构"')).toEqual([]);
+    expect(runtime.pageErrors).toEqual([]);
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    runtime.retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await client.end(); }
+});

@@ -19,6 +19,7 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
   const [schemas, setSchemas] = useState<string[]>([]), [schema, setSchema] = useState('');
   const [name, setName] = useState(''), [mode, setMode] = useState<PostgresTableCopyInput['mode']>('structure');
   const [includeForeignKeys, setIncludeForeignKeys] = useState(false);
+  const [includeTriggers, setIncludeTriggers] = useState(false);
   const [busy, setBusy] = useState(false), [loading, setLoading] = useState(true);
   const [preview, setPreview] = useState<PostgresCreateTablePreview>(), [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState(''), [unknown, setUnknown] = useState(false);
@@ -48,7 +49,7 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
 
   async function prepare() {
     if (operation.current || loading || unknown || !current()) return;
-    const input = postgresTableCopyPreviewSchema.safeParse({ connectionId, database, source, schema, name, mode, includeForeignKeys });
+    const input = postgresTableCopyPreviewSchema.safeParse({ connectionId, database, source, schema, name, mode, includeForeignKeys, includeTriggers });
     if (!input.success) { setError(input.error.issues[0]?.message ?? text.changed); return; }
     const owner = lifecycle.current;
     operation.current = true; setBusy(true); setError(''); setMessage(''); setPreview(undefined); setConfirmed(false);
@@ -110,6 +111,9 @@ export function PostgresTableCopyDialog({ target, source, onDirtyChange, onCreat
       {!loading && <label><input type="checkbox" aria-label={text.foreignKeys} disabled={busy || unknown}
         checked={includeForeignKeys} onChange={event => edit(() => setIncludeForeignKeys(event.target.checked))}/> {text.foreignKeys}</label>}
       {includeForeignKeys && <p>{text.foreignKeysScope}</p>}
+      {!loading && <label><input type="checkbox" aria-label={text.triggers} disabled={busy || unknown}
+        checked={includeTriggers} onChange={event => edit(() => setIncludeTriggers(event.target.checked))}/> {text.triggers}</label>}
+      {includeTriggers && <p>{text.triggersScope}</p>}
       {preview && <><pre className="pg-create-sql">{preview.statements.join(';\n\n')};</pre>
         <label><input type="checkbox" aria-label={text.confirm} checked={confirmed} onChange={event => setConfirmed(event.target.checked)}/> {text.confirm}</label></>}
       <ErrorBox message={error}/>

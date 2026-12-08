@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 同库整表复制可选保留普通触发器的原函数绑定、参数、条件、模式和备注。数据模式先写入历史记录，再安装触发器。M01 继续为部分覆盖。[PostgreSQL 整表复制](development/postgres-table-copy-20261106.md)
+
 PostgreSQL 同库整表复制可选保留普通外键。自引用绑定到副本，其他外键保留原父表，支持延迟约束和未验证状态。M01 继续为部分覆盖。[PostgreSQL 整表复制](development/postgres-table-copy-20261106.md)
 
 PostgreSQL 同库整表复制支持执行中取消。等待来源锁或写入副本时请求取消，会等待服务器确认目标事务回滚。M01 继续为部分覆盖。[PostgreSQL 整表复制](development/postgres-table-copy-20261106.md)

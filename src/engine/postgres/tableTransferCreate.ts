@@ -9,13 +9,12 @@ import { readPostgresStructureFacts } from './relationStructure';
 import type { PostgresStructureBatchParents } from './structureCompare';
 import { postgresForeignReferenceSql, postgresStructurePairBindings, readPostgresStructureDefinitions } from './structureDefinitions';
 import { postgresStructurePolicyBlocked, readPostgresStructurePolicies, type StructurePolicy } from './structurePolicies';
-import { bindPostgresStructureTrigger, postgresStructureTriggerBlocked, readPostgresStructureTriggers, type StructureTrigger } from './structureTriggers';
+import { preparePostgresCopiedTriggers, readPostgresStructureTriggers } from './structureTriggers';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
 import { bindPostgresPolicyRoles, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
 import { preparePostgresTransferEnums, readPostgresTransferEnumColumns, verifyPostgresCreatedEnums } from './tableTransferEnums';
-import { postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
@@ -117,38 +116,6 @@ function boundForeignKey(parent: ForeignTarget | undefined, key: string, fields:
   const indexes = parent.keys.filter(index => index.columns.length === fields.size && index.columns.every(column => fields.has(column.name)));
   if (!indexes.length) throw Error('目标外键父表缺少匹配的唯一键 ' + key);
   return { oid: parent.oid, indexes: indexes.map(index => index.oid) };
-}
-
-/** 只复制可完整重建的普通触发器。安装放在历史记录写入之后，避免重新触发业务逻辑。 */
-async function prepareTransferTriggers(target: PostgresConnection, table: string, triggers: ReadonlyMap<string, StructureTrigger>,
-  check: () => void) {
-  const statements: string[] = [];
-  const expected: { source: StructureTrigger; binding: Awaited<ReturnType<typeof bindPostgresStructureTrigger>> }[] = [];
-  for (const [name, trigger] of triggers) {
-    const blocked = postgresStructureTriggerBlocked(trigger);
-    if (blocked) throw Error('无法随表迁移触发器 ' + name + '：' + blocked);
-    const binding = await bindPostgresStructureTrigger(target, trigger);
-    check();
-    const { native } = trigger;
-    statements.push(postgresTriggerDefinitionSql(table, name, binding.draft, false));
-    if (native.mode !== 'O') statements.push(postgresTriggerModeSql(table, name, native.mode));
-    statements.push(...commentSql('TRIGGER', quote(name) + ' ON ' + table, native.comment));
-    expected.push({ source: trigger, binding });
-  }
-  const stamp = expected.map(({ source, binding }) =>
-    [source.native.oid, source.native.functionOid, binding.oid, binding.argsHex, binding.fingerprint, binding.columns]);
-  return { statements, stamp, verify(actual: ReadonlyMap<string, StructureTrigger>) {
-    if (actual.size !== expected.length) throw Error('目标触发器数量与预览不同，整批未提交');
-    for (const { source, binding } of expected) {
-      const { native } = source;
-      const trigger = actual.get(native.name);
-      if (!trigger?.meta || trigger.meta.labeled || trigger.meta.customDependency || trigger.definitionKey !== source.definitionKey ||
-          trigger.native.mode !== native.mode || trigger.native.comment !== native.comment || trigger.native.functionOid !== binding.oid ||
-          trigger.native.argsHex !== binding.argsHex || trigger.meta.fingerprint !== binding.fingerprint ||
-          JSON.stringify(trigger.meta.columns) !== JSON.stringify(binding.columns))
-        throw Error('目标触发器定义、模式、备注或函数绑定与预览不同：' + native.name);
-    }
-  } };
 }
 
 /** 在全量写入和序列推进后才启用策略。角色按目标库的真实目录身份绑定。 */
@@ -291,7 +258,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     afterData.push(...commentSql('INDEX', qualified(name.schema, index.name), index.comment));
   }
   const foreignSql = constraints.filter(item => item.kind === 'f').flatMap(addConstraint);
-  const triggerPlan = await prepareTransferTriggers(target, targetTable, left.triggers, check);
+  const triggerPlan = await preparePostgresCopiedTriggers(target, targetTable, left.triggers, check);
   const policyPlan = await prepareTransferPolicies(source, target, sourceOid, left.output, targetTable, check);
 
   const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column)) : [];
