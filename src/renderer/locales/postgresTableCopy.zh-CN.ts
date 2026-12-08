@@ -1,6 +1,14 @@
 export const postgresTableCopyZh = {
   open: '复制 PostgreSQL 表',
   title: '复制 PostgreSQL 表到新表',
+  stagedTitle: '用暂存记录新建 PostgreSQL 表',
+  stagedScope: '在同一事务中创建新表、写入并核对暂存记录。SQLite 混合类型值用带类型的 JSON 保留。',
+  stagedColumnLimit: (limit: number) => `暂存新表最多支持 ${limit} 个字段。`,
+  stagedPreview: '预览建表和写入',
+  stagedApply: '确认创建并写入',
+  stagedWriting: '正在创建 PostgreSQL 表并写入暂存记录…',
+  stagedCancel: '取消写入',
+  stagedChanged: '暂存来源已变化，请重新选择目标。',
   schema: '目标 schema',
   name: '新表名',
   mode: '复制范围',
@@ -24,4 +32,5 @@ export const postgresTableCopyZh = {
   unknown: '提交结果未知，请核对目标 schema 中的新表。',
   close: '关闭',
   copied: (rows: string) => `已确认复制 ${rows} 行`,
+  stagedRows: (rows: string) => `已写入并核对 ${rows} 行`,
 };

@@ -45,7 +45,7 @@ function sqliteSourceValues(snapshot: PostgresRecordTransfer): SqliteValue[][] {
 }
 
 /** 整批使用同一整数存储类型；网络整数只要一条超出 int64，就把该列原文统一保留为 TEXT。 */
-function queryToSqliteParameters(snapshot: PostgresRecordTransfer): SqliteValue[][] {
+export function queryToSqliteParameters(snapshot: PostgresRecordTransfer): SqliteValue[][] {
   const engine = sqliteTransferEngine(snapshot);
   if (!engine) throw Error(text.unavailable);
   if (engine === 'SQLite') return sqliteSourceValues(snapshot);

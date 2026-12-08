@@ -9,6 +9,7 @@ import { postgresDataCompareZh as pgEndpoint } from '../../src/shared/postgresDa
 import { sqliteDataCompareZh as sqliteEndpoint } from '../../src/shared/sqliteDataCompare';
 import { tableCheckedExportZh as checked } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 import { postgresRecordTransferZh as transfer } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
+import { postgresTableCopyZh as pgCreate } from '../../src/renderer/locales/postgresTableCopy.zh-CN';
 import { postgresTableZh as pg } from '../../src/renderer/locales/postgresTable.zh-CN';
 import { sqliteTableBrowseZh as sqlite } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { sqliteRecordTransferZh as sqliteTransfer } from '../../src/renderer/locales/sqliteRecordTransfer.zh-CN';
@@ -248,8 +249,67 @@ test('从数据库工具选择 PostgreSQL 和 SQLite 目标后打开原字段映
     expect(mixed).toEqual([{ mixed: '001', storage: 'text' }, { mixed: -0, storage: 'real' }]);
     await newAction(create.close).click();
     await expect(newTable).toBeHidden();
+
+    const pgNew = page.getByRole('dialog', { name: pgCreate.stagedTitle, exact: true });
+    const pgNewAction = (name: string) => pgNew.getByRole('button', { name, exact: true });
+    const pgNewSql = pgNew.locator('pre');
+    const openPgNew = async (name: string) => {
+      await open();
+      await picker.getByLabel(targetLabel + pgEndpoint.connection, { exact: true }).selectOption({ label: pgName });
+      await picker.getByLabel(targetLabel + pgEndpoint.database, { exact: true }).selectOption(database);
+      await picker.getByRole('button', { name: transfer.targetPicker.newPostgres, exact: true }).click();
+      await pgNew.getByLabel(pgCreate.schema, { exact: true }).selectOption('public');
+      await pgNew.getByLabel(pgCreate.name, { exact: true }).fill(name);
+    };
+    const pgPreview = async () => {
+      await pgNewAction(pgCreate.stagedPreview).click();
+      await expect(pgNewSql).toContainText('VALUES');
+      await expect(pgNewSql).toContainText('$1::bigint');
+      await expect(pgNewSql).not.toContainText('1234567890123456');
+    };
+    const pgApply = async () => {
+      await pgNew.getByRole('checkbox', { name: pgCreate.confirm, exact: true }).check();
+      await pgNewAction(pgCreate.stagedApply).click();
+    };
+    const sqliteToPg = '"public"."暂存""PG副本"';
+    await page.getByRole('button', { name: 'SQLite 来源页', exact: true }).click();
+    await stageAgain(true);
+    await openPgNew('暂存"PG副本');
+    await pgPreview();
+    await expect(pgNewSql).toContainText('"mixed" json');
+    expect((await remote.query('SELECT to_regclass($1) AS name', [sqliteToPg])).rows).toEqual([{ name: null }]);
+    await remote.query(`CREATE TABLE ${sqliteToPg}(sentinel text); INSERT INTO ${sqliteToPg} VALUES ('外部新表')`);
+    await pgApply();
+    await expect(pgNew.getByRole('alert')).toContainText('已存在同名关系');
+    expect((await remote.query(`SELECT sentinel FROM ${sqliteToPg}`)).rows).toEqual([{ sentinel: '外部新表' }]);
+    await remote.query(`DROP TABLE ${sqliteToPg}`);
+    await pgPreview();
+    await pgApply();
+    await expect(pgNew).toBeHidden();
+    const stagedFromSqlite = (await remote.query(`SELECT id::text, pg_typeof(id)::text AS id_type, amount, pg_typeof(amount)::text AS amount_type,
+      encode(payload,'hex') AS payload, mixed::text FROM ${sqliteToPg} ORDER BY id`)).rows;
+    expect(stagedFromSqlite).toEqual([
+      { id: '1', id_type: 'bigint', amount: after[0].amount, amount_type: 'text', payload: '00ff', mixed: '{"type":"text","value":"001"}' },
+      { id: '3', id_type: 'bigint', amount: after[1].amount, amount_type: 'text', payload: '', mixed: '{"type":"real","value":"-0"}' },
+    ]);
+
+    await page.getByRole('button', { name: 'PostgreSQL 来源页', exact: true }).click();
+    await stageAgain(false);
+    await openPgNew('精确小数副本');
+    await pgPreview();
+    await expect(pgNewSql).toContainText('"amount" numeric');
+    await pgApply();
+    await expect(pgNew).toBeHidden();
+    const stagedFromPg = (await remote.query(`SELECT id::text, amount::text, pg_typeof(amount)::text AS amount_type, wide::text
+      FROM "精确小数副本" ORDER BY id`)).rows;
+    expect(stagedFromPg).toEqual([
+      { id: '1', amount: after[0].amount, amount_type: 'numeric', wide: '9223372036854775807' },
+      { id: '3', amount: after[1].amount, amount_type: 'numeric', wide: '-9223372036854775808' },
+    ]);
     expect(runtime.pageErrors).toEqual([]);
-    await writeFile(info.outputPath('两种目标独立读回.json'), JSON.stringify({ sqlite: readLocal(), postgresql: await readRemote() }, null, 2));
+    await writeFile(info.outputPath('两种目标独立读回.json'), JSON.stringify({
+      sqlite: readLocal(), postgresql: await readRemote(), stagedFromSqlite, stagedFromPg,
+    }, null, 2));
     await runtime.confirmOwnedDesktopExit(info);
   } catch (reason) {
     runtime.retainOwnedDesktopResources(info);

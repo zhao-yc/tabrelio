@@ -408,16 +408,20 @@ export class PostgresEngine {
   }
 
   /** 复制在独占连接上执行。请求取消后先等信号投递收尾，再向原连接发送回滚。 */
-  private async copyTable(input: PostgresTableCopyApplyInput & { owner: string; connectionRevision: number }, profile: PostgresConnectionProfile) {
+  private async applyTrackedTableCreate(input: PostgresTableCopyApplyInput & { owner: string; connectionRevision: number },
+    profile: PostgresConnectionProfile, kind: 'tableCopy' | 'stagedTable') {
     const { taskId, database } = input;
-    if (!taskId) return this.creations.apply(input, (action, writing) => this.use(profile, database, action, false, false, writing), 'tableCopy');
+    const label = kind === 'tableCopy' ? '表复制' : '暂存建表';
+    const cancelledMessage = '已取消 PostgreSQL ' + label;
+    if (!taskId) return this.creations.apply(input, (action, writing) => this.use(profile, database, action, false, false, writing), kind);
     if (this.stopping || this.closing.has(profile.id) || this.ownsTask(taskId) || this.transfers.size >= 32)
-      throw Error('PostgreSQL 表复制任务已存在、连接关闭中或已达并发上限');
+      throw Error('PostgreSQL ' + label + '任务已存在、连接关闭中或已达并发上限');
     let opening: PostgresConnection | undefined, started = false;
     const task: TransferTask = { connectionId: profile.id, cancelled: false, publishing: false, gracefulCancel: true,
       processAbort: () => opening?.abort() };
-    const check = () => { if (task.cancelled) throw Error('已取消 PostgreSQL 表复制'); };
+    const check = () => { if (task.cancelled) throw Error(cancelledMessage); };
     const control: PostgresTableCopyControl = {
+      cancelledMessage,
       check,
       beginCommit: () => {
         check();
@@ -439,12 +443,12 @@ export class PostgresEngine {
       task.connection = managed;
       task.commandActive = true;
       return action(managed);
-    }, false, false, writing, managed => { opening = managed; }), 'tableCopy', control);
+    }, false, false, writing, managed => { opening = managed; }), kind, control);
     task.done = done;
     try {
       const result = await done;
       if (!started && task.cancelled && result.outcome === 'notSent')
-        return { ...result, cancelled: true as const, message: '已取消 PostgreSQL 表复制' };
+        return { ...result, cancelled: true as const, message: cancelledMessage };
       return result;
     } finally {
       this.transfers.delete(taskId);
@@ -1742,6 +1746,9 @@ export class PostgresEngine {
       case 'postgres.createTable.apply':
       case 'postgres.createTable.copy.preview':
       case 'postgres.createTable.copy.apply':
+      case 'postgres.createTable.staged.preview':
+      case 'postgres.createTable.staged.apply':
+      case 'postgres.createTable.staged.release':
       case 'postgres.createView.preview':
       case 'postgres.createView.apply':
       case 'postgres.createView.inspectQuery':
@@ -1825,7 +1832,18 @@ export class PostgresEngine {
         }
         if (command === 'postgres.createTable.copy.apply') {
           if (input.confirmed !== true) throw Error('请明确确认 PostgreSQL 表复制');
-          return this.copyTable(input as Parameters<PostgresEngine['copyTable']>[0], profile);
+          return this.applyTrackedTableCreate(input as Parameters<PostgresEngine['applyTrackedTableCreate']>[0], profile, 'tableCopy');
+        }
+        if (command === 'postgres.createTable.staged.preview') {
+          const { profile: _profile, ...draft } = input;
+          return this.creations.prepareStagedTable(draft as Parameters<PostgresCreateTableWorkspace['prepareStagedTable']>[0], connect);
+        }
+        if (command === 'postgres.createTable.staged.release') {
+          return this.creations.releaseStagedTable(input as Parameters<PostgresCreateTableWorkspace['releaseStagedTable']>[0]);
+        }
+        if (command === 'postgres.createTable.staged.apply') {
+          if (input.confirmed !== true || typeof input.taskId !== 'string') throw Error('请明确确认 PostgreSQL 暂存建表');
+          return this.applyTrackedTableCreate(input as Parameters<PostgresEngine['applyTrackedTableCreate']>[0], profile, 'stagedTable');
         }
         if (command === 'postgres.createView.preview') return this.creations.prepareView(input as Parameters<PostgresCreateTableWorkspace['prepareView']>[0], connect);
         if (command === 'postgres.createView.inspectQuery') {

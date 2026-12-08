@@ -3,14 +3,16 @@ import type { SqliteEditColumn } from '../../src/shared/sqliteTableEdit';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
 import { buildSqliteStagedTableCreate, sqliteTableCreatePreviewSchema } from '../../src/shared/sqliteTableCreate';
+import { buildPostgresStagedTable, postgresStagedTablePreviewSchema } from '../../src/shared/postgresStagedTable';
 import { captureMysqlQueryTransfer, captureMysqlTableTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
+import { preparePostgresStagedTable } from '../../src/renderer/postgresStagedTable';
 import { defaultSqliteTransferMapping, queryToSqliteValues, prepareSqliteRecordTransfer, prepareSqliteStagedTable, sqliteTransferEngine, sqliteTransferTargets } from '../../src/renderer/sqliteRecordTransfer';
 import { sqlitePastePlanValues } from '../../src/renderer/sqliteTableClipboard';
 
 const column = (name: string, declaredType: string, extra: Partial<SqliteEditColumn> = {}): SqliteEditColumn =>
   ({ name, declaredType, nullable: true, generated: false, hasDefault: false, ...extra });
 const source = (names = ['exact', 'precise', 'raw', 'missing']) => {
-  const columns = ['BIGINT', 'NUMERIC', 'BYTEA', 'TEXT'].map((type, index) => ({ key: 'c' + index, name: names[index], type }));
+  const columns = ['BIGINT', 'NUMERIC(36,18)', 'BYTEA', 'TEXT'].map((type, index) => ({ key: 'c' + index, name: names[index], type }));
   return capturePostgresQueryTransfer({ connectionId: 'pg', label: 'PG', database: 'postgres', title: '源', result: 1 }, {
     columns, rows: [{ c0: '9223372036854775807', c1: '9007199254740993.000000000000000001', c2: { type: 'binary', base64: 'AP8=' }, c3: null },
       { c0: '-9223372036854775808', c1: '0.000000000000000001', c2: { type: 'binary', base64: '' }, c3: '' }],
@@ -22,6 +24,47 @@ const tableSource = () => {
   const page: PostgresTablePage = { exportToken: 'page', columns, rows: [{ c0: '9223372036854775807' }], capabilities: { insert: false, update: false, delete: false }, hasNext: false, truncated: false, order: 'primary', relationKind: 'r' };
   return capturePostgresRecordTransfer({ connectionId: 'pg', database: 'postgres', table: 'public.source', label: 'PG' }, page, columns, new Set([0]));
 };
+
+it('PostgreSQL 暂存建表使用带类型的参数，保留精确小数、二进制和引号名称', () => {
+  const staged = preparePostgresStagedTable(source(['Id', 'id', 'ctid', 'id']));
+  expect(staged.columns).toEqual([
+    { name: 'Id', type: 'bigint' }, { name: 'id', type: 'numeric' },
+    { name: '字段_3', type: 'bytea' }, { name: 'id_2', type: 'text' },
+  ]);
+  const input = { connectionId: 'pg', database: 'db', schema: 'public', name: '暂存"结果', ...staged };
+  const plan = buildPostgresStagedTable(postgresStagedTablePreviewSchema.parse(input));
+  expect(plan.statements.join('\n')).toContain('"public"."暂存""结果"');
+  expect(plan.statements[1]).toContain("($1::bigint, $2::numeric, pg_catalog.decode($3::text, 'base64'), $4::text)");
+  expect(plan.statements.join('\n')).not.toContain('9007199254740993');
+  expect(plan.parameters.slice(0, 4)).toEqual(['9223372036854775807', '9007199254740993.000000000000000001', 'AP8=', null]);
+  expect(postgresStagedTablePreviewSchema.safeParse({ ...input, rows: [[null]] }).success).toBe(false);
+});
+
+it('PostgreSQL 暂存建表保留混合 SQLite 值的类型、文本 NUL 和 SQL NULL', () => {
+  const columns = ['mixed', 'embedded_null'].map((name, index) => ({ key: 'c' + index, name, type: 'SQLITE' }));
+  const snapshot = captureSqliteQueryTransfer({ connectionId: 'src', label: 'SQLite', title: '源', result: 1 }, {
+    columns, rows: [{ c0: '-0', c1: 'a\0b' }, { c0: '0007', c1: null }, { c0: { type: 'binary', base64: '' }, c1: '😀' }],
+    sqliteStorage: { version: 1, rows: ['rt', 'tn', 'bt'] }, truncated: false, elapsedMs: 0, statement: '',
+  });
+  const staged = preparePostgresStagedTable(snapshot);
+  expect(staged.columns.map(column => column.type)).toEqual(['json', 'json']);
+  expect(staged.rows).toEqual([
+    ['{"type":"real","value":"-0"}', '{"type":"text","value":"a\\u0000b"}'],
+    ['{"type":"text","value":"0007"}', null],
+    ['{"type":"binary","base64":""}', '{"type":"text","value":"😀"}'],
+  ]);
+});
+
+it('PostgreSQL 暂存建表使用 numeric 保存超出有符号范围的 MySQL 整数', () => {
+  const columns = [{ key: 'c0', name: 'wide', type: 'LONGLONG' }, { key: 'c1', name: 'amount', type: 'NEWDECIMAL' }];
+  const snapshot = captureMysqlQueryTransfer({ connectionId: 'src', label: 'MySQL', title: '源', result: 1 }, 'mysql', {
+    columns, rows: [{ c0: '18446744073709551615', c1: '1.2300' }, { c0: '2', c1: null }],
+    truncated: false, elapsedMs: 0, statement: '',
+  }, columns);
+  const staged = preparePostgresStagedTable(snapshot);
+  expect(staged.columns.map(column => column.type)).toEqual(['numeric', 'numeric']);
+  expect(staged.rows).toEqual([['18446744073709551615', '1.2300'], ['2', null]]);
+});
 function destination(columns: SqliteEditColumn[], strict?: true): SqliteTablePage {
   return { target: { connectionId: 'sqlite', database: 'main', table: '目标', kind: 'table' }, schemaKey: 'schema',
     columns, result: { columns: [], rows: [], truncated: false, elapsedMs: 0, statement: '' }, offset: 0, limit: 10, hasMore: false,

@@ -16,6 +16,7 @@ export const postgresRecordTransferZh = {
   targetPicker: {
     title: '选择 PostgreSQL 或 SQLite 传输目标', dialect: '目标数据库类型', target: '目标',
     newSqlite: '新建 SQLite 表',
+    newPostgres: '新建 PostgreSQL 表',
     open: '打开目标并映射字段', close: '取消',
     same: '请选择另一张目标表。',
     unavailable: '当前目标表无法接收追加草稿。暂存记录已保留。',

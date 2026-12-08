@@ -67,6 +67,7 @@ import { postgresTableManageApplySchema, postgresTableManagePreviewSchema } from
 import { postgresCreateViewPreviewSchema, postgresEditViewPreviewSchema, postgresViewManagePreviewSchema, postgresViewQueryInspectSchema } from './postgresCreateView';
 import { postgresCreateTableApplySchema, postgresCreateTablePreviewSchema, postgresCreateTableSchemasSchema } from './postgresCreateTable';
 import { postgresTableCopyApplySchema, postgresTableCopyPreviewSchema } from './postgresTableCopy';
+import { postgresStagedTablePreviewSchema, postgresStagedTableReleaseSchema } from './postgresStagedTable';
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
   postgresTableTransferPreviewSchema } from './postgresTableTransfer';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema,
@@ -365,6 +366,9 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.createTable.apply': postgresCreateTableApplySchema,
   'postgres.createTable.copy.preview': postgresTableCopyPreviewSchema,
   'postgres.createTable.copy.apply': postgresTableCopyApplySchema,
+  'postgres.createTable.staged.preview': postgresStagedTablePreviewSchema,
+  'postgres.createTable.staged.apply': postgresTableCopyApplySchema.required({ taskId: true }),
+  'postgres.createTable.staged.release': postgresStagedTableReleaseSchema,
   'postgres.createView.preview': postgresCreateViewPreviewSchema,
   'postgres.createView.apply': postgresCreateTableApplySchema,
   'postgres.createView.inspectQuery': postgresViewQueryInspectSchema,

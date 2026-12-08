@@ -1528,10 +1528,10 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     connectionConfig.assertAvailable(input.connectionId);
     const profile = store.resolveConnection(input.connectionId);
     if (profile.dialect !== 'postgresql') throw Error('结构操作需要已保存的 PostgreSQL 连接');
-    if (command === 'postgres.createTable.copy.apply' && typeof input.taskId === 'string') {
+    if ((command === 'postgres.createTable.copy.apply' || command === 'postgres.createTable.staged.apply') && typeof input.taskId === 'string') {
       const { taskId } = input;
       if (tasks.has(taskId) || broker.isSqliteTask(taskId) || postgresScopedTaskOwners.has(taskId) || postgresScopedTaskOwners.size >= 32)
-        throw Error('PostgreSQL 表复制任务繁忙或编号重复');
+        throw Error('PostgreSQL 建表任务繁忙或编号重复');
       postgresScopedTaskOwners.set(taskId, columns!);
       try { return await broker.request(command, { ...input, profile, owner, connectionRevision }); }
       finally { postgresScopedTaskOwners.delete(taskId); }

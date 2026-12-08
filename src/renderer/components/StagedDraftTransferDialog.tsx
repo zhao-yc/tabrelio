@@ -27,11 +27,11 @@ export function stagedDraftProfiles(connections: readonly ConnectionProfile[], s
     profile.dialect === 'sqlite' && !profile.sqlite.readOnly && !!profile.sqlite.filePath && sqliteTransferEngine(snapshot)));
 }
 
-export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onNewSqlite, onClose }: {
+export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCreate, onClose }: {
   snapshot: PostgresRecordTransfer;
   connections: readonly ConnectionProfile[];
   onOpen(target: Target, current: () => boolean): Promise<boolean>;
-  onNewSqlite(connectionId: string): void;
+  onCreate(target: Pick<Target, 'connectionId' | 'database'>, dialect: Dialect): void;
   onClose(): void;
 }) {
   const profiles = stagedDraftProfiles(connections, snapshot);
@@ -84,10 +84,10 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onNew
     }
   }
   const close = () => { request.current = undefined; onClose(); };
-  function createSqlite() {
-    if (dialect !== 'sqlite' || !selected || replaced || request.current || usePostgresRecordTransfer.getState().snapshot !== snapshot ||
+  function createTarget() {
+    if (!selected || !target.database || replaced || request.current || usePostgresRecordTransfer.getState().snapshot !== snapshot ||
         !content.current || !gridDialogCurrent(content.current, () => content.current?.closest('[role="dialog"]') ?? undefined)) return;
-    try { onNewSqlite(selected.id); }
+    try { onCreate({ connectionId: selected.id, database: target.database }, dialect); }
     catch (reason) { setError(errorMessage(reason)); }
   }
   return <Modal title={text.title} wide onClose={close}>
@@ -105,7 +105,9 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onNew
     </div>
     <footer className="modal-footer">
       <button onClick={close}>{text.close}</button>
-      {dialect === 'sqlite' && <button disabled={busy || stale || replaced || !selected} onClick={createSqlite}>{text.newSqlite}</button>}
+      <button disabled={busy || stale || replaced || !selected || !target.database} onClick={createTarget}>
+        {dialect === 'sqlite' ? text.newSqlite : text.newPostgres}
+      </button>
       <button className="primary" disabled={busy || stale || same || replaced || !selected || !target.database || !target.table} onClick={() => void open()}>{text.open}</button>
     </footer>
   </Modal>;

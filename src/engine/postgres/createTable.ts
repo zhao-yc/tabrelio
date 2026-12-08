@@ -19,6 +19,7 @@ import { postgresRoutineCreateSchema, postgresRoutineManageSchema, type Postgres
   type PostgresRoutineManageInput } from '../../shared/postgresRoutine';
 import { compilePostgresRoutineManage } from './routine';
 import { postgresTableCopyPreviewSchema, type PostgresTableCopyInput } from '../../shared/postgresTableCopy';
+import { buildPostgresStagedTable, postgresStagedTablePreviewSchema, type PostgresStagedTableInput } from '../../shared/postgresStagedTable';
 import { postgresTableCopySql, readPostgresCopyColumns, readPostgresCopySource, readPostgresCopyStructure,
   verifyPostgresCopyDefaults, verifyPostgresCopyForeignKeys } from './tableCopy';
 import { preparePostgresCopiedPolicies } from './structurePolicies';
@@ -45,14 +46,17 @@ import { postgresDatabaseManagePreviewSchema, type PostgresDatabaseManageInput }
 type Scoped<T> = T & { owner: string; connectionRevision: number };
 type Connect = <T>(action: (connection: PostgresConnection) => Promise<T>, writing?: boolean) => Promise<T>;
 export interface PostgresTableCopyControl {
+  cancelledMessage: string;
   check(): void;
   beginCommit(): void;
   beforeRollback(): Promise<boolean>;
 }
-type RelationKind = 'relationMaintenance' | 'partitionManage' | 'extensionManage' | 'databaseManage' | 'schemaManage' | 'table' | 'tableCopy' | 'tableManage' | 'view' | 'viewEdit' | 'viewManage' | 'materializedRefresh' | 'sequence' | 'sequenceManage' | 'routineCreate' | 'routineManage';
+type RelationKind = 'relationMaintenance' | 'partitionManage' | 'extensionManage' | 'databaseManage' | 'schemaManage' | 'table' | 'tableCopy' | 'stagedTable' | 'tableManage' | 'view' | 'viewEdit' | 'viewManage' | 'materializedRefresh' | 'sequence' | 'sequenceManage' | 'routineCreate' | 'routineManage';
 interface Plan {
   table: string;
   statements: string[];
+  parameters?: Record<number, (string | null)[]>;
+  dataBytes?: number;
   autocommit?: { tag: 'CREATE' | 'VACUUM'; partial?: true; guard?: { sql: string; parseOnly?: true } };
   requireNoWarnings?: true;
   dropConfirmation?: string;
@@ -361,6 +365,41 @@ export class PostgresCreateTableWorkspace {
         },
       };
     });
+  }
+
+  /** 同一事务建表并写入冻结的暂存参数。用服务器的类型转换后的多重集合核对记录，保留重复行。 */
+  async prepareStagedTable(input: Scoped<PostgresStagedTableInput>, connect: Connect): Promise<PostgresCreateTablePreview> {
+    const { owner: _owner, connectionRevision: _revision, ...raw } = input;
+    const draft = postgresStagedTablePreviewSchema.parse(raw);
+    const { table, names, statements, parameters, values } = buildPostgresStagedTable(draft);
+    const projection = names.map(name => `${name}::text COLLATE pg_catalog."C"`).join(', ');
+    return this.prepareRelation(input, 'stagedTable', connect, () => ({
+      table, statements, parameters: { 1: parameters }, dataBytes: Buffer.byteLength(JSON.stringify(draft.rows)),
+      protocol: 'extended', readCommitted: true, success: 'PostgreSQL 新表已确认创建并核对记录',
+      preflight: connection => preflight(connection, draft, draft.name, [], '表'),
+      async verify(connection, schemaOid, insertedRows) {
+        if (insertedRows !== draft.rows.length) throw Error('实际插入行数与暂存记录不同');
+        const definition = await connection.query(`SELECT a.attname::text, pg_catalog.format_type(a.atttypid,a.atttypmod)
+          FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+          WHERE c.relnamespace=$1::oid AND c.relname::text=$2 AND c.relkind='r' AND c.relpersistence='p'
+            AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum`, [schemaOid, draft.name], { rows: 201, bytes: 64 * 1024 });
+        if (definition.truncated || definition.rows.length !== draft.columns.length || draft.columns.some((field, index) =>
+          definition.rows[index].c0 !== field.name || definition.rows[index].c1 !== field.type))
+          throw Error('实际副本字段与暂存计划不同');
+        await connection.query('SET LOCAL extra_float_digits = 3', undefined, budget());
+        const result = await connection.query(`WITH expected_values(${names.join(', ')}) AS (VALUES ${values}),
+          expected AS (SELECT ${projection} FROM expected_values), actual AS (SELECT ${projection} FROM ONLY ${table})
+          SELECT NOT EXISTS ((TABLE expected EXCEPT ALL TABLE actual) UNION ALL (TABLE actual EXCEPT ALL TABLE expected))`,
+        parameters, budget(), undefined, 'extended');
+        if (result.rows.length !== 1 || result.rows[0].c0 !== 't') throw Error('目标记录与暂存计划不同，未提交');
+      },
+    }));
+  }
+
+  /** 只释放原文档的对应预览，迟到的释放不能撤销新批次。 */
+  releaseStagedTable(input: Scoped<PostgresCreateTableApply>) {
+    const key = this.key(input, 'stagedTable'), plan = this.plans.get(key);
+    if (plan?.token === input.token && plan.input.connectionRevision === input.connectionRevision) this.plans.delete(key);
   }
 
   /** 新序列在同一事务核对类型、范围、缓存和注释，且保持未分配状态。 */
@@ -745,6 +784,8 @@ export class PostgresCreateTableWorkspace {
       const now = Date.now();
       for (const [id, old] of this.plans) if (old.expires <= now) this.plans.delete(id);
       if (this.plans.size >= 128) throw Error('PostgreSQL 关系创建预览已满，请稍后重试');
+      if (plan.dataBytes && plan.dataBytes + [...this.plans.values()].reduce((sum, item) => sum + (item.plan.dataBytes ?? 0), 0) > 16 * 1024 * 1024)
+        throw Error('PostgreSQL 暂存新表预览超出内存预算，请先关闭其他预览');
       const token = randomUUID();
       this.plans.set(key, { input: { connectionId, database, owner, connectionRevision }, token, targetStamp, plan, expires: now + 300_000 });
       const autocommitGuard = plan.autocommit?.guard;
@@ -831,7 +872,7 @@ export class PostgresCreateTableWorkspace {
         copy?.check();
         sent = true;
         let warned = false;
-        const result = await connection.query(statement, undefined, budget(), undefined, plan.protocol,
+        const result = await connection.query(statement, plan.parameters?.[index], budget(), undefined, plan.protocol,
           plan.requireNoWarnings ? () => { warned = true; } : undefined);
         if (warned) throw Error('服务器发出维护警告，未确认完成');
         const expected = plan.commands?.[index];
@@ -856,13 +897,13 @@ export class PostgresCreateTableWorkspace {
     } catch (reason) {
       const cancelled = copy ? await copy.beforeRollback() : false;
       const message = connection.error(reason).message;
-      const notSent: PostgresCreateTableOutcome = cancelled
-        ? { outcome: 'notSent', cancelled: true, message: '已取消 PostgreSQL 表复制' }
+      const notSent: PostgresCreateTableOutcome = cancelled && copy
+        ? { outcome: 'notSent', cancelled: true, message: copy.cancelledMessage }
         : { outcome: 'notSent', message };
       if (!sent && !cancelled) return notSent;
       if (!connection.state().transactionKnown) return sent ? { outcome: 'unknown', message } : notSent;
-      const rolledBack: PostgresCreateTableOutcome = cancelled
-        ? { outcome: 'rolledBack', cancelled: true, message: '已取消 PostgreSQL 表复制，目标事务已回滚' }
+      const rolledBack: PostgresCreateTableOutcome = cancelled && copy
+        ? { outcome: 'rolledBack', cancelled: true, message: copy.cancelledMessage + '，目标事务已回滚' }
         : { outcome: 'rolledBack', message };
       try {
         if (connection.state().transactionOpen) {

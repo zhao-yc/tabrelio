@@ -125,6 +125,7 @@ import { tableCopyDataZh } from './locales/tableCopyData.zh-CN';
 import type { TableCreateApplyOutput } from '../shared/tableCreate';
 import { SqliteTableCopyDialog, SqliteTableCreateDialog } from './components/SqliteTableCreateDialog';
 import { prepareSqliteStagedTable } from './sqliteRecordTransfer';
+import { preparePostgresStagedTable } from './postgresStagedTable';
 import { postgresRecordTransferZh } from './locales/postgresRecordTransfer.zh-CN';
 import type { SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
 import { sqliteTableCreateZh } from './locales/sqliteTableCreate.zh-CN';
@@ -394,6 +395,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [tableCreateEdits, setTableCreateEdits] = useState(false);
   const [schema, setSchema] = useState<{ connectionId: string; database: string; table?: string; copyPostgresTable?: string; copySqliteTable?: string;
     stagedSqlite?: ReturnType<typeof prepareSqliteStagedTable> & { snapshot: PostgresRecordTransfer; label: string; current(): boolean };
+    stagedPostgres?: ReturnType<typeof preparePostgresStagedTable> & { snapshot: PostgresRecordTransfer; label: string; current(): boolean };
     createView?: PostgresCreateViewKind | 'sequence' | 'routine'; viewSeed?: ViewQuerySeed } | null>(null);
   const [ddl, setDdl] = useState<{ connectionId: string; database?: string; object?: DatabaseObject; readOnly?:boolean; definitionSearch?:DefinitionSearchOpen; sqliteIndex?:string; structureSearchFocus?:PostgresStructureSearchFocus; management?: 'extensions' | 'storage'; viewSeed?: ViewQuerySeed } | null>(null);
   const [databaseCreateEdits, setDatabaseCreateEdits] = useState(false);
@@ -1289,12 +1291,14 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     return true;
   }
   /** 新建表单持有准确暂存批次，替换批次后旧预览不能再写入。 */
-  function openStagedSqliteTable(snapshot: PostgresRecordTransfer, connectionId: string): void {
+  function openStagedTable(snapshot: PostgresRecordTransfer, target: { connectionId: string; database: string }, dialect: 'postgresql' | 'sqlite'): void {
     const workspace = useWorkspace.getState(), from = networkTransferSource(snapshot);
-    const profile = stagedDraftProfiles(workspace.connections, snapshot).find(item => item.id === connectionId && item.dialect === 'sqlite');
-    if (!from || !profile || readIncomingQuery() !== snapshot) throw Error(postgresRecordTransferZh.targetPicker.stale);
-    setSchema({ connectionId, database: 'main', stagedSqlite: { ...prepareSqliteStagedTable(snapshot), snapshot,
-      label: networkTransferSourceLabel(from), current: () => readIncomingQuery() === snapshot } });
+    const profile = stagedDraftProfiles(workspace.connections, snapshot).find(item => item.id === target.connectionId && item.dialect === dialect);
+    if (!from || !profile || !target.database || readIncomingQuery() !== snapshot) throw Error(postgresRecordTransferZh.targetPicker.stale);
+    const staged = { snapshot, label: networkTransferSourceLabel(from), current: () => readIncomingQuery() === snapshot };
+    setSchema(dialect === 'sqlite'
+      ? { ...target, database: 'main', stagedSqlite: { ...prepareSqliteStagedTable(snapshot), ...staged } }
+      : { ...target, stagedPostgres: { ...preparePostgresStagedTable(snapshot), ...staged } });
     setStagedDraftChoice(undefined);
   }
   /** 指针拖动即时调整宽度，持久化由工作空间存储层合并处理。 */
@@ -1618,7 +1622,13 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       : schema.copySqliteTable ? <SqliteTableCopyDialog key={JSON.stringify([schema.connectionId, schema.copySqliteTable])}
       connectionId={schema.connectionId} database={schema.database} copySource={schema.copySqliteTable}
       onDirtyChange={setTableCreateEdits} onCreated={finishSqliteTableCreate}
-      onClose={() => { setSchema(null); setTableCreateEdits(false); }}/> : schema.copyPostgresTable ? <PostgresTableCopyDialog key={JSON.stringify([schema.connectionId, schema.database, schema.copyPostgresTable])}
+      onClose={() => { setSchema(null); setTableCreateEdits(false); }}/> : schema.stagedPostgres ? <PostgresTableCopyDialog key={JSON.stringify([schema.connectionId, schema.database, 'staged-table'])}
+      target={schema} source={schema.stagedPostgres.label} staged={schema.stagedPostgres}
+      onDirtyChange={setTableCreateEdits} onCreated={(table, version, message) => {
+        finishPostgresTableCreate(schema, table, version, message);
+        if (schema.stagedPostgres) consumeIncomingQuery(schema.stagedPostgres.snapshot);
+      }} onClose={() => { setSchema(null); setTableCreateEdits(false); }}/>
+      : schema.copyPostgresTable ? <PostgresTableCopyDialog key={JSON.stringify([schema.connectionId, schema.database, schema.copyPostgresTable])}
       target={{ connectionId: schema.connectionId, database: schema.database }} source={schema.copyPostgresTable}
       onDirtyChange={setTableCreateEdits} onCreated={(table, version, message) => finishPostgresTableCreate({ connectionId: schema.connectionId, database: schema.database }, table, version, message)}
       onClose={() => { setSchema(null); setTableCreateEdits(false); }}/> : schema.createView ? <PostgresCreateViewDialog key={JSON.stringify([schema.connectionId, schema.database, schema.createView])} kind={schema.createView}
@@ -1707,7 +1717,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       onClose={() => closeStagedNetworkTransfer(stagedNetwork)}/>}
     {stagedDraftChoice && <StagedDraftTransferDialog snapshot={stagedDraftChoice} connections={connections}
       onOpen={(target, current) => openStagedDraftTarget(stagedDraftChoice, target, current)}
-      onNewSqlite={connectionId => openStagedSqliteTable(stagedDraftChoice, connectionId)}
+      onCreate={(target, dialect) => openStagedTable(stagedDraftChoice, target, dialect)}
       onClose={() => setStagedDraftChoice(undefined)}/>}
     {postgresStructureCompare && <PostgresStructureCompareDialog connections={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}

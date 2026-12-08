@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+跨引擎暂存记录可新建 PostgreSQL 表。确认后在同一事务创建、写入并核对，支持精确数字、二进制及 SQLite 混合存储类型。M01 继续为部分覆盖。[从暂存记录新建 PostgreSQL 表](development/postgres-record-transfer-20261106.md#从暂存记录新建-postgresql-表)
+
 跨引擎暂存记录可直接新建 SQLite 表。按本批值推断字段类型，在同一事务内创建、写入并回读，核对原值和原生存储类型。M01 继续为部分覆盖。[从暂存记录新建 SQLite 表](development/postgres-sqlite-record-transfer-20261106.md#从暂存记录新建-sqlite-表)
 
 PostgreSQL 同库整表复制可选保留行级安全策略和强制状态。复制受保护表的数据须选中策略并由当前账号读取全表。提交前核对策略角色及同库对象依赖。M01 继续为部分覆盖。[PostgreSQL 整表复制](development/postgres-table-copy-20261106.md)
