@@ -118,7 +118,7 @@ const pageScope = ({ filter, sort }: Snapshot['options']) =>
 
 /** 每次从实际库读取关系、主键顺序、列权限与结构；标识符及类型显示均来自目录。 */
 export async function readRelation(connection: PostgresConnection, table: string,
-  { catalogueOnly = false, headerComments = false, referenceHints = false, enumHints = false } = {}): Promise<Relation> {
+  { catalogueOnly = false, headerComments = false, referenceHints = false, enumHints = false, partitionTransfer = false } = {}): Promise<Relation> {
   const { schema, name } = postgresRelationName(table);
   const header = await connection.query(`
     SELECT c.oid, pg_catalog.pg_relation_filenode(c.oid), c.relkind, c.relispartition, c.relhasrules,
@@ -211,7 +211,9 @@ export async function readRelation(connection: PostgresConnection, table: string
     .map(item => columns[item.index].name);
   const kind = info.c2 as Relation['kind'];
   const editable = kind === 'r' && info.c3 === 'f' && info.c4 === 'f';
-  const syncEligible = editable && info.c12 === 't' && info.c10 === 'f';
+  // 分区传输会锁定并单独核对整棵树。常规网格写入与比较仍绑定原物理表。
+  const syncEligible = (editable || (partitionTransfer && kind === 'p' && info.c3 === 'f' && info.c4 === 'f')) &&
+    info.c12 === 't' && info.c10 === 'f';
   const syncColumns = columns.filter((_, index) => fields.rows[index].c6 === '114' ||
     valueOptionTypes.has(String(fields.rows[index].c6))).map(column => column.name);
   const { c13: _enumPrivilege, ...identity } = info;

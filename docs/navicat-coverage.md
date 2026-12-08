@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 已有表传输支持本地声明式分区父表，可跨分区追加、按键写入和筛选替换。执行时复核目标分区树，目标无匹配分区时整批回滚。M01 继续为部分覆盖。[已有分区表传输](development/postgres-table-transfer-20261202.md#向已有分区表传输或从分区表取数)
+
 MySQL 和 MariaDB 可在统一入口从暂存记录新建 InnoDB 表。独占临时表先核对字段和记录，确认后发布正式名称。同名冲突保留原表和暂存。M01 继续为部分覆盖。[从暂存记录新建 MySQL 或 MariaDB 表](development/query-network-record-transfer-20261106.md#从暂存记录新建-mysql-或-mariadb-表)
 
 「数据库工具 → 传输暂存记录」统一选择 PostgreSQL、SQLite、MySQL 和 MariaDB 目标。MySQL 和 MariaDB 选择已有 InnoDB 表后进入锁定目标的字段映射流程。M04 继续为部分覆盖。[跨库记录传输](development/query-network-record-transfer-20261106.md)

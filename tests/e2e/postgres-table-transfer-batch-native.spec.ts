@@ -3,7 +3,8 @@ import type { Locator, TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfiguration } from '../../src/shared/postgresTableTransfer';
+import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchInput,
+  type PostgresTableTransferInput, type PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
 import { dataCompareMappingZh as mappingText } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { postgresBatchDataTransferProfilesZh as profileText } from '../../src/renderer/locales/postgresDataTransferProfiles.zh-CN';
 import { postgresTableTransferBatchZh as text } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
@@ -30,6 +31,111 @@ function transferFixture(info: TestInfo) {
   const right = new Client({ ...options, port: targetPort, database: target });
   return { page, left, right, database, target, port, targetPort, user, password };
 }
+
+test('已有分区表传输支持按键写入、筛选替换和同批回滚', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = '"public"."事件源"', destination = '"public"."事件 目标"', auxiliary = '"public"."传输标记"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  const definition = '(bucket int, id int, note text, PRIMARY KEY (bucket,id)) PARTITION BY RANGE(bucket)';
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${origin} ${definition};
+      CREATE TABLE event_source_cold PARTITION OF ${origin} FOR VALUES FROM (0) TO (10) PARTITION BY HASH(id);
+      CREATE TABLE event_source_cold_0 PARTITION OF event_source_cold FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+      CREATE TABLE event_source_cold_1 PARTITION OF event_source_cold FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+      CREATE TABLE event_source_hot PARTITION OF ${origin} FOR VALUES FROM (10) TO (30);
+      INSERT INTO ${origin} VALUES (1,1,'冷区'),(11,1,'热区');
+      CREATE TABLE ${auxiliary}(id int PRIMARY KEY); INSERT INTO ${auxiliary} VALUES (2)`);
+    await right.query(`CREATE TABLE ${destination} ${definition};
+      CREATE TABLE event_target_cold PARTITION OF ${destination} FOR VALUES FROM (0) TO (10);
+      CREATE TABLE event_target_hot PARTITION OF ${destination} FOR VALUES FROM (10) TO (20);
+      INSERT INTO ${destination} VALUES (1,1,'旧冷区'),(11,1,'旧热区'),(2,9,'范围外');
+      CREATE TABLE ${auxiliary}(id int PRIMARY KEY); INSERT INTO ${auxiliary} VALUES (1)`);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const item of profiles) saved.push((await window.dbark.invoke('connections.save', item)).id);
+      return saved;
+    }, [profile('分区来源', database, port), profile('分区目标', target, targetPort)]);
+    await page.reload();
+    const source = { connectionId: ids[0], database, table: origin };
+    const dest = { connectionId: ids[1], database: target, table: '事件 目标' };
+    const list = await page.evaluate(input => window.dbark.invoke('postgres.compareData.catalogue', input), { connectionId: ids[1], database: target });
+    expect(list).toContain(destination);
+    const prepare = (request: PostgresTableTransferInput) => page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.preview', input), request);
+    const submit = async (request: PostgresTableTransferInput, preview?: PostgresTableTransferPreview) => {
+      const plan = preview ?? await prepare(request);
+      return page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.apply', input),
+        { ...request, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    };
+    const bucket = (value: string) => ({ mode: 'all' as const, rules: [{ column: 'bucket', operator: '=' as const, value }] });
+    const readRows = async () => (await right.query(`SELECT bucket,id,note,tableoid::regclass::text AS leaf FROM ${destination} ORDER BY bucket,id`)).rows;
+
+    const merge = { source, target: dest, mode: 'merge', taskId: randomUUID() } satisfies PostgresTableTransferInput;
+    const stale = await prepare(merge);
+    expect(stale.merge?.counts).toMatchObject({ matchedUpdates: 2, inserted: 0 });
+    await right.query(`CREATE TABLE event_target_future PARTITION OF ${destination} FOR VALUES FROM (30) TO (40)`);
+    const refused = await submit(merge, stale);
+    expect(refused).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    expect((await readRows()).map(row => row.note)).toEqual(['旧冷区', '范围外', '旧热区']);
+    expect(await submit({ ...merge, taskId: randomUUID() })).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect((await readRows()).map(row => [row.note, row.leaf])).toEqual([
+      ['冷区', 'event_target_cold'], ['范围外', 'event_target_cold'], ['热区', 'event_target_hot'],
+    ]);
+
+    await left.query(`INSERT INTO ${origin} VALUES (11,3,'仅补入')`);
+    const skip = { ...merge, mode: 'skip-existing', taskId: randomUUID() } satisfies PostgresTableTransferInput;
+    expect((await prepare(skip)).merge?.counts).toMatchObject({ skippedExisting: 2, inserted: 1 });
+    expect(await submit({ ...skip, taskId: randomUUID() })).toMatchObject({ outcome: 'committed', affected: 1 });
+    await left.query(`UPDATE ${origin} SET note='仅更新' WHERE bucket=11 AND id=3`);
+    expect(await submit({ ...merge, mode: 'update-existing', sourceFilter: bucket('11'), taskId: randomUUID() }))
+      .toMatchObject({ outcome: 'committed', affected: 2 });
+
+    const replace = { ...merge, mode: 'replace', sourceFilter: bucket('11'), replacement: { scope: 'filtered', filter: bucket('11') },
+      taskId: randomUUID() } satisfies PostgresTableTransferInput;
+    const oldRows = await prepare(replace);
+    expect(oldRows.replacement?.deleted).toBe(2);
+    await right.query(`UPDATE ${destination} SET note='外部改动' WHERE bucket=11 AND id=1`);
+    expect(await submit(replace, oldRows)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('目标记录已变化') });
+    expect(await submit({ ...replace, taskId: randomUUID() })).toMatchObject({ outcome: 'committed', affected: 4 });
+    expect((await readRows()).map(row => row.note)).toEqual(['冷区', '范围外', '热区', '仅更新']);
+
+    await right.query(`CREATE FUNCTION event_target_guard() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+      CREATE TRIGGER leaf_guard BEFORE INSERT ON event_target_hot FOR EACH ROW EXECUTE FUNCTION event_target_guard()`);
+    await expect(prepare({ ...merge, mode: 'append', taskId: randomUUID() })).rejects.toThrow('有效目标触发器');
+    await right.query('DROP TRIGGER leaf_guard ON event_target_hot');
+    await left.query(`INSERT INTO ${origin} VALUES (25,2,'待路由')`);
+    const batch = { source: { connectionId: ids[0], database }, target: { connectionId: ids[1], database: target },
+      mode: 'append', tables: [{ source: auxiliary, target: auxiliary }, { source: origin, target: destination, sourceFilter: bucket('25') }],
+      taskId: randomUUID() } satisfies PostgresTableTransferBatchInput;
+    const submitBatch = async (draft: PostgresTableTransferBatchInput, rows = [1, 1]) => {
+      const plan = await page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.preview', input), draft);
+      expect(plan.tables.map(entry => entry.rows)).toEqual(rows);
+      return page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.apply', input),
+        { ...draft, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    };
+    const before = await readRows();
+    expect((await submitBatch(batch)).outcome).not.toBe('committed');
+    expect(await readRows()).toEqual(before);
+    expect((await right.query(`SELECT id FROM ${auxiliary} ORDER BY id`)).rows).toEqual([{ id: 1 }]);
+    await right.query(`CREATE TABLE event_target_latest PARTITION OF ${destination} FOR VALUES FROM (20) TO (30)`);
+    expect(await submitBatch({ ...batch, taskId: randomUUID() })).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect((await readRows()).at(-1)).toEqual({ bucket: 25, id: 2, note: '待路由', leaf: 'event_target_latest' });
+    expect((await right.query(`SELECT id FROM ${auxiliary} ORDER BY id`)).rows).toEqual([{ id: 1 }, { id: 2 }]);
+    await left.query(`INSERT INTO ${auxiliary} VALUES (3); INSERT INTO ${origin} VALUES (25,3,'批量补入')`);
+    expect(await submitBatch({ ...batch, mode: 'skip-existing', taskId: randomUUID() }, [2, 2]))
+      .toMatchObject({ outcome: 'committed', affected: 2 });
+    expect((await readRows()).at(-1)).toEqual({ bucket: 25, id: 3, note: '批量补入', leaf: 'event_target_latest' });
+    expect((await right.query(`SELECT id FROM ${auxiliary} ORDER BY id`)).rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
 
 test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);

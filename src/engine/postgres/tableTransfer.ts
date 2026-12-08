@@ -22,6 +22,8 @@ import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresT
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
 type TransferWrites = { insert: boolean; update: boolean; delete: boolean };
+const partitionLimit = 1024;
+const relationRange = (table: { kind: string; sql: string }) => (table.kind === 'p' ? '' : 'ONLY ') + table.sql;
 
 async function start(connection: PostgresConnection, sql: string, check: () => void) {
   await connection.query(sql, undefined, budget());
@@ -33,16 +35,62 @@ async function start(connection: PostgresConnection, sql: string, check: () => v
   }
 }
 
+/** 只接受本地持久分区树，同时为预览冻结边界、叶分区、约束和索引的目录版本。 */
+async function readTransferPartitions(connection: PostgresConnection, root: string, writing: boolean) {
+  const result = await connection.query(`
+    WITH RECURSIVE tree(oid, parent, pending) AS (
+      SELECT $1::oid, 0::oid, false
+      UNION ALL
+      SELECT i.inhrelid, i.inhparent, COALESCE((pg_catalog.to_jsonb(i)->>'inhdetachpending')::boolean, false)
+      FROM pg_catalog.pg_inherits i JOIN tree p ON i.inhparent = p.oid
+    ), bounded AS MATERIALIZED (SELECT * FROM tree LIMIT ${partitionLimit + 1})
+    SELECT c.oid::text, c.relkind::text,
+      c.relpersistence='p' AND c.relkind IN ('r','p') AND NOT c.relhasrules AND NOT c.relrowsecurity
+        AND NOT p.pending AND c.relispartition=(p.parent<>0)
+        AND (NOT $2::boolean OR NOT EXISTS (
+          SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgenabled<>'D'
+        )),
+      pg_catalog.md5(pg_catalog.jsonb_build_array(p.parent, c.xmin::text, pg_catalog.pg_relation_filenode(c.oid),
+        pg_catalog.pg_get_expr(c.relpartbound,c.oid), pg_catalog.pg_get_partkeydef(c.oid),
+        ARRAY(SELECT pg_catalog.jsonb_build_array(k.oid, k.xmin::text) FROM pg_catalog.pg_constraint k
+          WHERE k.conrelid=c.oid ORDER BY k.oid),
+        ARRAY(SELECT pg_catalog.jsonb_build_array(i.indexrelid, i.xmin::text) FROM pg_catalog.pg_index i
+          WHERE i.indrelid=c.oid ORDER BY i.indexrelid))::text)
+    FROM bounded p LEFT JOIN pg_catalog.pg_class c ON c.oid=p.oid ORDER BY p.oid
+  `, [root, writing], { rows: partitionLimit + 1, bytes: 128 * 1024 });
+  if (result.truncated || result.rows.length > partitionLimit) throw Error('分区树超过单表传输的目录预算');
+  const valid = result.rows.some(row => row.c0 === root && row.c1 === 'p') && result.rows.every(row =>
+    typeof row.c0 === 'string' && /^\d+$/.test(row.c0) && row.c2 === 't' && typeof row.c3 === 'string');
+  if (!valid) throw Error('传输需要完整的本地持久分区树；外部分区、待分离分区、规则、行级安全及有效目标触发器须先处理');
+  return { members: result.rows.map(row => String(row.c0)), leaves: result.rows.filter(row => row.c1 === 'r').map(row => String(row.c0)),
+    stamp: JSON.stringify(result.rows) };
+}
+
 async function relation(connection: PostgresConnection, table: string, writes: TransferWrites | undefined,
   lock?: 'ACCESS SHARE' | 'ROW EXCLUSIVE' | 'SHARE ROW EXCLUSIVE', allowRowSecurity = false) {
-  const current = await readRelation(connection, table);
-  if (current.kind !== 'r') throw Error('数据传输需要可读取的 PostgreSQL 普通表');
+  const current = await readRelation(connection, table, { partitionTransfer: true });
+  if (current.kind === 'p' && allowRowSecurity) throw Error('新建传输暂不重建分区树，请先准备目标表或选择普通表');
+  if (current.kind !== 'r' && current.kind !== 'p') throw Error('数据传输需要可读取的 PostgreSQL 普通表或分区父表');
   if (writes && ((writes.insert && !current.syncCapabilities.insert) || (writes.update && !current.syncCapabilities.update) ||
       (writes.delete && !current.syncCapabilities.delete)))
     throw Error('目标表需要当前传输方式对应的读取和写入权限');
-  if (lock) await connection.query('LOCK TABLE ONLY ' + current.sql + ' IN ' + lock + ' MODE', undefined, budget());
-  const locked = lock ? await readRelation(connection, table) : current;
+  const partitions = current.kind === 'p' ? await readTransferPartitions(connection, current.oid, !!writes) : undefined;
+  if (lock) {
+    // 目标锁与 ATTACH/DETACH 冲突，防止新接入的叶分区跳过数据、触发器和约束门槛。
+    if (partitions && writes) {
+      const isolation = await connection.query('SHOW transaction_isolation', undefined, budget());
+      if (isolation.rows[0]?.c0 !== 'read committed') throw Error('目标分区类型已变化，请重新预览');
+    }
+    const mode = partitions && writes ? 'SHARE ROW EXCLUSIVE' : lock;
+    await connection.query('LOCK TABLE ' + relationRange(current) + ' IN ' + mode + ' MODE', undefined, budget());
+  }
+  const locked = lock ? await readRelation(connection, table, { partitionTransfer: true }) : current;
   if (locked.oid !== current.oid || locked.fingerprint !== current.fingerprint) throw Error('读取期间表结构已变化，请重新预览');
+  if (partitions) {
+    if (lock && (await readTransferPartitions(connection, locked.oid, !!writes)).stamp !== partitions.stamp)
+      throw Error('读取期间分区树已变化，请重新预览');
+    return { ...locked, partitions, rowSecurityActive: false, stamp: JSON.stringify([locked.fingerprint, partitions.stamp]) };
+  }
   const guard = await connection.query(`
     SELECT c.xmin::text, pg_catalog.md5(pg_catalog.jsonb_build_array(
       ARRAY(SELECT pg_catalog.jsonb_build_array(k.oid, k.xmin::text) FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid ORDER BY k.oid),
@@ -59,7 +107,7 @@ async function relation(connection: PostgresConnection, table: string, writes: T
     : '来源须为可读取的普通持久表。带行级安全的来源须使用新建传输');
   const rowSecurity = guard.rows[0].c2;
   if (rowSecurity !== 't' && rowSecurity !== 'f') throw Error('无法核对当前账号的行级安全状态');
-  return { ...locked, rowSecurityActive: rowSecurity === 't', stamp: JSON.stringify([locked.fingerprint, guard.rows[0]]) };
+  return { ...locked, partitions: undefined, rowSecurityActive: rowSecurity === 't', stamp: JSON.stringify([locked.fingerprint, guard.rows[0]]) };
 }
 
 const exactText = (name: string) => name + '::pg_catalog.text COLLATE pg_catalog."C"';
@@ -85,7 +133,7 @@ async function prepareKeyed(connection: PostgresConnection, target: Awaited<Retu
     return '(' + exactText('destination.' + name) + ' IS NOT DISTINCT FROM ' + exactText('source.' + name) + ')';
   }).join(' AND ');
   const update = writable.length
-    ? `UPDATE ONLY ${target.sql} AS destination SET ${assignments} FROM ${stage} AS source WHERE ${match} RETURNING (${verified}) AS verified`
+    ? `UPDATE ${relationRange(target)} AS destination SET ${assignments} FROM ${stage} AS source WHERE ${match} RETURNING (${verified}) AS verified`
     : undefined;
   return { id: key.id, name: key.name, keys, match, update };
 }
@@ -111,8 +159,8 @@ async function readTransferScopeVersion(connection: PostgresConnection, scope: s
   const result = await connection.query(`
     SELECT pg_catalog.count(*)::text,
       pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE(
-        pg_catalog.string_agg(ctid::text || '/' || xmin::text, ',' ORDER BY ctid), ''), 'UTF8')), 'hex')
-    FROM (SELECT ctid, xmin ${scope} LIMIT ${limits.rows + 1}) AS scoped
+        pg_catalog.string_agg(tableoid::text || '/' || ctid::text || '/' || xmin::text, ',' ORDER BY tableoid, ctid), ''), 'UTF8')), 'hex')
+    FROM (SELECT tableoid, ctid, xmin ${scope} LIMIT ${limits.rows + 1}) AS scoped
   `, undefined, budget());
   const row = result.rows[0];
   if (result.truncated || typeof row?.c1 !== 'string' || !/^[a-f0-9]{64}$/.test(row.c1)) throw Error('无法复核' + side + '记录版本');
@@ -123,25 +171,37 @@ async function readTransferScopeVersion(connection: PostgresConnection, scope: s
 async function prepareReplacement(connection: PostgresConnection, target: Awaited<ReturnType<typeof relation>>,
   replacement: NonNullable<PostgresTableTransferInput['replacement']>) {
   const guard = await connection.query(`SELECT EXISTS (
-    SELECT FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = $1::oid AND confdeltype IN ('c', 'n', 'd')
-  )`, [target.oid], budget());
+    SELECT FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = ANY($1::oid[]) AND confdeltype IN ('c', 'n', 'd')
+  )`, [target.partitions?.members ?? [target.oid]], budget());
   if (guard.truncated || guard.rows[0]?.c0 !== 'f') throw Error('目标存在可能级联删除、清空或重设引用列的外键');
   const condition = transferCondition(target, replacement.scope === 'filtered' ? replacement.filter : undefined, '目标');
-  const scope = `FROM ONLY ${target.sql}` + (condition ? ' WHERE ' + condition : '');
+  const scope = `FROM ${relationRange(target)}` + (condition ? ' WHERE ' + condition : '');
   const snapshot = await readTransferScopeVersion(connection, scope, '目标');
   return { deleted: snapshot.rows, stamp: snapshot.stamp, deleteSql: 'DELETE ' + scope, condition };
 }
 
-async function beginTransfer(source: PostgresConnection, target: PostgresConnection, mode: PostgresTableTransferMode, check: () => void, writing: boolean) {
+async function beginTransfer(source: PostgresConnection, target: PostgresConnection, mode: PostgresTableTransferMode,
+  check: () => void, writing: boolean, targets: string[]) {
   await start(source, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', check);
-  // 仅补入账号可以只有 INSERT。固定目标快照，普通写锁配合唯一约束保护并发插入。
-  const targetBegin = !writing || mode === 'skip-existing' ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN';
+  let partitioned = false;
+  if (writing && !postgresTableTransferCreatesTable(mode)) {
+    const names = targets.map(postgresStructureTableName);
+    const scope = await target.query(`SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS name
+      JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(name) WHERE c.relkind='p')`, [names], budget());
+    check();
+    if (scope.rows[0]?.c0 !== 't' && scope.rows[0]?.c0 !== 'f') throw Error('无法核对目标分区类型');
+    partitioned = scope.rows[0].c0 === 't';
+  }
+  // 普通表保存原事务隔离语义。分区树通过写锁冻结，并在锁内读取最新目录。
+  const targetBegin = partitioned ? 'BEGIN ISOLATION LEVEL READ COMMITTED'
+    : !writing || mode === 'skip-existing' ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN';
   await start(target, !writing && !postgresTableTransferUsesKey(mode) ? targetBegin + ' READ ONLY' : targetBegin, check);
+  return partitioned && mode === 'skip-existing';
 }
 
 /** 检查两端声明后按映射顺序投影。目标可有额外字段，由目标默认规则和约束处理。 */
 async function planTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput,
-  check: () => void, writing: boolean, batchTargets?: ReadonlySet<string>) {
+  check: () => void, writing: boolean, batchTargets?: ReadonlySet<string>, lockSkipRange = false) {
   const mode = input.mode ?? 'append', keyed = postgresTableTransferUsesKey(mode);
   const copiesData = mode !== 'create-structure';
   const creating = postgresTableTransferCreatesTable(mode);
@@ -157,10 +217,11 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
     const right = await relation(target, input.target.table, writes);
     if (source.database === target.database && left.sql === right.sql) await assertDistinctPostgresRelations(source, target);
     destination = writing ? await relation(target, input.target.table, writes,
-      writes.update || writes.delete ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
+      writes.update || writes.delete || lockSkipRange ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
   }
   check();
   const targetSql = destination?.sql ?? input.target.table;
+  const targetRange = destination ? relationRange(destination) : 'ONLY ' + targetSql;
   const mapping = input.mapping ?? left.columns.map(({ name }) => ({ source: name, target: name, key: false }));
   const sourceColumns = mappedColumns(left.columns, mapping, 'source');
   const targetColumns = destination ? mappedColumns(destination.columns, mapping, 'target') : sourceColumns;
@@ -190,7 +251,11 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const merge = keyed && destination
     ? await prepareKeyed(target, destination, targetColumns, mappedKeyNames(mapping, 'target'), mode, writes, [...verifiedEnumTypes]) : undefined;
   const condition = transferCondition(left, input.sourceFilter, '来源');
-  const sourceScope = `FROM ONLY ${left.sql}` + (condition ? ' WHERE ' + condition : '');
+  // 原读事务可保留快照式权限。并发接入的新分区不进入已核对的叶分区集合。
+  const leafCondition = left.partitions && (left.partitions.leaves.length
+    ? `tableoid IN (${left.partitions.leaves.map(oid => oid + '::oid').join(', ')})` : 'false');
+  const sourceCondition = leafCondition ? [condition && '(' + condition + ')', leafCondition].filter(Boolean).join(' AND ') : condition;
+  const sourceScope = `FROM ${relationRange(left)}` + (sourceCondition ? ' WHERE ' + sourceCondition : '');
   const replacement = input.replacement && destination ? await prepareReplacement(target, destination, input.replacement) : undefined;
   check();
   const sourceVersion = replacement ? await readTransferScopeVersion(source, sourceScope, '来源') : undefined;
@@ -201,7 +266,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   if (count?.truncated) throw Error('无法核对来源行数');
   const rows = !copiesData ? 0 : sourceVersion?.rows ?? transferRowCount(count?.rows[0]?.c0, '来源');
   const incoming = writes.insert && merge ? `SELECT source.* FROM ${stage} AS source
-  WHERE NOT EXISTS (SELECT 1 FROM ONLY ${targetSql} AS destination WHERE ${merge.match})` : undefined;
+  WHERE NOT EXISTS (SELECT 1 FROM ${targetRange} AS destination WHERE ${merge.match})` : undefined;
   const insert = writes.insert ? `INSERT INTO ${targetSql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;
   const enumSql = creation ? postgresTransferEnumSql(creation.enumPlans, [targetSql]) : [];
   const sql = [...enumSql, ...(creation?.beforeData ?? []), merge?.update, replacement?.deleteSql,
@@ -210,7 +275,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
     ...(creation?.policySql ?? [])]
     .filter(Boolean).join(';\n\n');
   const targetEnumStamp = JSON.stringify([...(rightEnums ?? [])]);
-  return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, target: targetSql, confirmation: input.target.database + '.' + targetSql,
+  return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, target: targetSql, targetRange, confirmation: input.target.database + '.' + targetSql,
     stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp, [...leftEnums], targetEnumStamp]), sourceVersion: sourceVersion?.stamp,
     sql, insert, incoming, merge, mode, replacement, creation, enumSql, async verifyExistingEnums() {
       if (!destination || !rightEnums?.size) return;
@@ -220,9 +285,9 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
 }
 
 export async function preparePostgresTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput, check: () => void, writing: boolean) {
-  await beginTransfer(source, target, input.mode ?? 'append', check, writing);
+  const lockSkipRange = await beginTransfer(source, target, input.mode ?? 'append', check, writing, [input.target.table]);
   const plan = await planTransfer(source, target, input.parentPairs
-    ? { ...input, tablePairs: [...(input.tablePairs ?? []), ...input.parentPairs] } : input, check, writing);
+    ? { ...input, tablePairs: [...(input.tablePairs ?? []), ...input.parentPairs] } : input, check, writing, undefined, lockSkipRange);
   if (plan.creation) validateTransferParents(input.parentPairs, [plan.creation.referencedParents]);
   return plan;
 }
@@ -278,7 +343,7 @@ export async function stagePostgresTransfer(source: PostgresConnection, target: 
   await indexPostgresImportStage(target, stage, plan.merge.keys);
   check();
   const result = await target.query(`SELECT pg_catalog.count(*)::text FROM ${stage} AS source
-    JOIN ONLY ${plan.target} AS destination ON ${plan.merge.match}`, undefined, budget());
+    JOIN ${plan.targetRange} AS destination ON ${plan.merge.match}`, undefined, budget());
   check();
   const value = result.rows[0]?.c0;
   const matched = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
@@ -408,8 +473,8 @@ type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'views' | 's
 /** 全批使用同一个来源快照和目标事务。已有表共用单表暂存、写入和核对逻辑。 */
 export async function preparePostgresTransferBatch(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferBatchInput,
   check: () => void, writing: boolean): Promise<BatchPlan> {
-  await beginTransfer(source, target, input.mode, check, writing);
-  if (!postgresTableTransferCreatesTable(input.mode)) return prepareExistingTransferBatch(source, target, input, check, writing);
+  const lockSkipRange = await beginTransfer(source, target, input.mode, check, writing, input.tables.map(({ target: table }) => table));
+  if (!postgresTableTransferCreatesTable(input.mode)) return prepareExistingTransferBatch(source, target, input, check, writing, lockSkipRange);
 
   // 先核对目标关系命名空间，再按建表、数据、键和外键分段。
   const tablePairs = input.tables.map(({ source, target }) => ({ source, target }));
@@ -479,7 +544,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
 }
 
 async function prepareExistingTransferBatch(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferBatchInput,
-  check: () => void, writing: boolean): Promise<BatchPlan> {
+  check: () => void, writing: boolean, lockSkipRange: boolean): Promise<BatchPlan> {
   const plans: TransferPlan[] = [];
   let rows = 0, deleted = 0;
   // 按目标限定名固定锁顺序。数据仍按用户在预览中看到的表顺序写入。
@@ -487,7 +552,7 @@ async function prepareExistingTransferBatch(source: PostgresConnection, target: 
     const plan = await planTransfer(source, target, { taskId: input.taskId, mode: input.mode,
       source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target },
       sourceFilter: entry.sourceFilter, mapping: entry.mapping, replacement: entry.replacement,
-    }, check, writing);
+    }, check, writing, undefined, lockSkipRange);
     rows += plan.rows;
     deleted += plan.replacement?.deleted ?? 0;
     if (rows > limits.rows || deleted > limits.rows) throw Error('同一批次最多读取 100,000 行、删除 100,000 行');
