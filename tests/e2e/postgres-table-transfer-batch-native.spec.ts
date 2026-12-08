@@ -52,12 +52,18 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
       CREATE TABLE public.transfer_tree_leaf PARTITION OF public.transfer_tree_cold DEFAULT;
       CREATE TABLE public.transfer_tree_hot PARTITION OF ${origin} FOR VALUES FROM (10) TO (20);
       CREATE TABLE public.transfer_tree_other PARTITION OF ${origin} DEFAULT;
+      ALTER TABLE ONLY public.transfer_tree_cold ALTER COLUMN score SET DEFAULT 7;
+      ALTER TABLE ONLY public.transfer_tree_leaf ALTER COLUMN score DROP DEFAULT;
+      ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 8;
       CREATE INDEX transfer_tree_note ON ${origin} (lower(note)) WHERE note IS NOT NULL;
       ALTER TABLE ${origin} ADD CONSTRAINT tree_self FOREIGN KEY (bucket,id) REFERENCES ${origin}(bucket,id);
       COMMENT ON TABLE public.transfer_tree_leaf IS '叶分区';
       COMMENT ON COLUMN public.transfer_tree_leaf.note IS '叶字段';
       CREATE VIEW ${sourceView} AS SELECT bucket,id,note FROM public.transfer_tree_leaf;
-      INSERT INTO ${origin}(bucket,id,note) OVERRIDING SYSTEM VALUE VALUES (1,40,'冷区'),(12,43,'热区'),(25,22,'默认区');`);
+      INSERT INTO ${origin}(bucket,id,note) OVERRIDING SYSTEM VALUE VALUES (1,40,'冷区'),(12,43,'热区'),(25,22,'默认区');
+      ALTER TABLE public.transfer_tree_cold ADD CONSTRAINT "冷区备注" CHECK (char_length(note) > 1);
+      ALTER TABLE public.transfer_tree_hot ADD CONSTRAINT "热区旧值" CHECK (note <> '热区') NOT VALID;
+      COMMENT ON CONSTRAINT "热区旧值" ON public.transfer_tree_hot IS '只检查新写入';`);
     await right.query('CREATE SCHEMA "分区 接收"; CREATE SCHEMA "分区 结构"');
     const [sourceId, targetId] = await page.evaluate(async profiles => {
       const ids: string[] = [];
@@ -76,8 +82,16 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
     expect(previous.rows).toBe(3);
     expect(previous.sql).toContain('PARTITION BY RANGE (bucket)');
     expect(previous.sql).toContain(' PARTITION BY LIST (id)');
+    expect(previous.sql).toContain('ALTER COLUMN "score" DROP DEFAULT');
+    expect(previous.sql).toContain('ALTER COLUMN "score" SET DEFAULT (7)');
+    expect(previous.sql).toContain('ADD CONSTRAINT "热区旧值" CHECK');
+    expect(previous.sql).toContain('NOT VALID');
     await left.query('CREATE TABLE public.transfer_tree_future PARTITION OF ' + origin + ' FOR VALUES FROM (30) TO (40)');
     expect(await apply(create, previous)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    expect((await right.query('SELECT to_regclass($1)::text AS relation', [dataCopy])).rows).toEqual([{ relation: null }]);
+    const beforeDefaultChange = await prepare({ ...create, taskId: randomUUID() });
+    await left.query('ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 9');
+    expect(await apply(create, beforeDefaultChange)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
     expect((await right.query('SELECT to_regclass($1)::text AS relation', [dataCopy])).rows).toEqual([{ relation: null }]);
     expect(await apply(create, await prepare({ ...create, taskId: randomUUID() }))).toMatchObject({ outcome: 'committed', affected: 3 });
     const rows = await right.query(`SELECT bucket,id::text,score,note,pg_get_expr(c.relpartbound,c.oid) AS leaf
@@ -94,7 +108,21 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
       { level: 1, key: 'LIST (id)', note: null, field: null },
       { level: 2, key: null, note: '叶分区', field: '叶字段' },
     ]));
-    expect((await right.query(`INSERT INTO ${dataCopy}(bucket,note) VALUES (12,'续号') RETURNING id::text`)).rows).toEqual([{ id: '46' }]);
+    expect((await right.query(`INSERT INTO ${dataCopy}(bucket,note) VALUES (12,'续号') RETURNING id::text,score`)).rows)
+      .toEqual([{ id: '46', score: 1 }]);
+    const { hot, cold, coldLeaf } = (await right.query(`SELECT
+      max(format('%I.%I',n.nspname,c.relname)) FILTER (WHERE pg_get_expr(c.relpartbound,c.oid)='FOR VALUES FROM (10) TO (20)') AS hot,
+      max(format('%I.%I',n.nspname,c.relname)) FILTER (WHERE t.level=1 AND NOT t.isleaf) AS cold,
+      max(format('%I.%I',n.nspname,c.relname)) FILTER (WHERE t.level=2) AS "coldLeaf"
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid JOIN pg_namespace n ON n.oid=c.relnamespace`, [dataCopy])).rows[0];
+    expect((await right.query(`INSERT INTO ${hot}(bucket,note) VALUES (12,'直写热区') RETURNING score`)).rows).toEqual([{ score: 9 }]);
+    expect((await right.query(`INSERT INTO ${cold}(bucket,note) VALUES (1,'直写冷区') RETURNING score`)).rows).toEqual([{ score: 7 }]);
+    expect((await right.query(`INSERT INTO ${coldLeaf}(bucket,note) VALUES (1,'直写叶片') RETURNING score`)).rows).toEqual([{ score: null }]);
+    expect((await right.query(`SELECT convalidated, obj_description(oid,'pg_constraint') AS note
+      FROM pg_constraint WHERE conrelid=$1::regclass AND conname='热区旧值'`, [hot])).rows)
+      .toEqual([{ convalidated: false, note: '只检查新写入' }]);
+    await expect(right.query(`INSERT INTO ${dataCopy}(bucket,note) VALUES (1,'短')`)).rejects.toMatchObject({ constraint: '冷区备注' });
+    await expect(right.query(`INSERT INTO ${hot}(bucket,note) VALUES (12,'热区')`)).rejects.toMatchObject({ constraint: '热区旧值' });
 
     const groupedCopy = '"分区 接收"."批量 台账"', marker = '"public"."分区迁移标记"';
     await left.query(`CREATE TABLE ${marker}(id int PRIMARY KEY); INSERT INTO ${marker} VALUES (1)`);
@@ -123,9 +151,13 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
     await right.query(`INSERT INTO ${structureCopy}(bucket,note) VALUES (1,'目标叶片')`);
     expect((await right.query(`SELECT note FROM ${targetView}`)).rows).toEqual([{ note: '目标叶片' }]);
 
-    await left.query('ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 9');
     const rejected = { ...create, target: { ...destination, table: '"分区 接收"."应拒绝"' }, taskId: randomUUID() };
+    await left.query(`CREATE FUNCTION public.transfer_tree_default() RETURNS int LANGUAGE sql AS 'SELECT 10';
+      ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT public.transfer_tree_default()`);
     await expect(prepare(rejected)).rejects.toThrow('分区包含不兼容的本地定义');
+    await left.query(`ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 9;
+      ALTER TABLE public.transfer_tree_hot ADD CONSTRAINT "自定义检查" CHECK (score < public.transfer_tree_default()) NOT VALID`);
+    await expect(prepare({ ...rejected, taskId: randomUUID() })).rejects.toThrow('分区包含不兼容的本地定义');
     expect((await right.query('SELECT to_regclass($1)::text AS relation', [rejected.target.table])).rows).toEqual([{ relation: null }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

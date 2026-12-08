@@ -1,11 +1,18 @@
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
-import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
+import { postgresIdentifier, postgresRelationName, scanPostgresEditorTokens } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
 
 export function postgresStructureTableName(table: string) {
   const { schema, name } = postgresRelationName(table);
   return postgresIdentifier(schema) + '.' + postgresIdentifier(name);
+}
+
+export function containsPostgresSequenceCall(expression: string) {
+  const tokens = scanPostgresEditorTokens(expression, 16384, true);
+  if (!tokens) throw Error('表达式超过新建传输的解析预算');
+  return tokens.some((token, index) => (token.kind === 'word' || token.kind === 'identifier') &&
+    /^(nextval|setval|currval|lastval)$/i.test(token.text) && tokens[index + 1]?.text === '(');
 }
 
 export function postgresStructurePairBindings(pairs: readonly PostgresStructureTablePair[]) {

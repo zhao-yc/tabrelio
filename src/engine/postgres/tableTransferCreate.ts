@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
-import { postgresIdentifier as quote, postgresRelationName, scanPostgresEditorTokens } from '../../shared/postgresSql';
+import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import type { PostgresStructureBatchParents } from './structureCompare';
-import { postgresForeignReferenceSql, postgresStructurePairBindings, readPostgresStructureDefinitions } from './structureDefinitions';
+import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, readPostgresStructureDefinitions } from './structureDefinitions';
 import { preparePostgresCopiedPolicies, readPostgresStructurePolicies } from './structurePolicies';
 import { preparePostgresCopiedTriggers, readPostgresStructureTriggers } from './structureTriggers';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
@@ -19,13 +19,6 @@ import { preparePostgresTransferPartitions } from './tableTransferPartitions';
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
 const byName = (a: { name: string }, b: { name: string }) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-
-export function containsPostgresSequenceCall(expression: string) {
-  const tokens = scanPostgresEditorTokens(expression, 16384, true);
-  if (!tokens) throw Error('默认表达式超过新建传输的解析预算');
-  return tokens.some((token, index) => (token.kind === 'word' || token.kind === 'identifier') &&
-    /^(nextval|setval|currval|lastval)$/i.test(token.text) && tokens[index + 1]?.text === '(');
-}
 
 /** 只重建已完整辨认的普通堆表或分区父表。带未知用户依赖的表达式不能在目标实例重新解释。 */
 async function readPortableStructure(connection: PostgresConnection, table: string, oid: string) {

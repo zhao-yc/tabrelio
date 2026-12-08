@@ -9,10 +9,10 @@ import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
-import { postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
+import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
   readPostgresStructureDefinitions } from './structureDefinitions';
 import { assertDistinctPostgresRelations } from './pairIdentity';
-import { containsPostgresSequenceCall, readPostgresDatabaseCollation } from './tableTransferCreate';
+import { readPostgresDatabaseCollation } from './tableTransferCreate';
 import { compatiblePostgresTransferEnums, postgresTransferEnumSql, preparePostgresTransferEnums,
   readPostgresTransferEnumColumns, verifyPostgresCreatedEnums, type TransferEnumColumn } from './tableTransferEnums';
 import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostgresStructureConversions,
