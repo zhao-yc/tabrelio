@@ -12,6 +12,7 @@ export const postgresTableCopyPreviewSchema = postgresCreateTableSchemasSchema.e
   mode: z.enum(['structure', 'data']),
   includeForeignKeys: z.boolean().optional(),
   includeTriggers: z.boolean().optional(),
+  includePolicies: z.boolean().optional(),
 }).strict();
 export const postgresTableCopyApplySchema = postgresCreateTableApplySchema.extend({
   confirmed: z.literal(true), taskId: z.uuid().optional(),

@@ -8,12 +8,11 @@ import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import type { PostgresStructureBatchParents } from './structureCompare';
 import { postgresForeignReferenceSql, postgresStructurePairBindings, readPostgresStructureDefinitions } from './structureDefinitions';
-import { postgresStructurePolicyBlocked, readPostgresStructurePolicies, type StructurePolicy } from './structurePolicies';
+import { preparePostgresCopiedPolicies, readPostgresStructurePolicies } from './structurePolicies';
 import { preparePostgresCopiedTriggers, readPostgresStructureTriggers } from './structureTriggers';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
-import { bindPostgresPolicyRoles, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
 import { preparePostgresTransferEnums, readPostgresTransferEnumColumns, verifyPostgresCreatedEnums } from './tableTransferEnums';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
@@ -116,42 +115,6 @@ function boundForeignKey(parent: ForeignTarget | undefined, key: string, fields:
   const indexes = parent.keys.filter(index => index.columns.length === fields.size && index.columns.every(column => fields.has(column.name)));
   if (!indexes.length) throw Error('目标外键父表缺少匹配的唯一键 ' + key);
   return { oid: parent.oid, indexes: indexes.map(index => index.oid) };
-}
-
-/** 在全量写入和序列推进后才启用策略。角色按目标库的真实目录身份绑定。 */
-async function prepareTransferPolicies(source: PostgresConnection, target: PostgresConnection, sourceOid: string,
-  output: PostgresStructureResult, table: string, check: () => void) {
-  const policies = await readPostgresStructurePolicies(source, sourceOid, output.policies ?? []);
-  const expected: { policy: StructurePolicy; roles: string[] }[] = [];
-  const statements: string[] = [];
-  for (const [name, policy] of policies) {
-    const blocked = postgresStructurePolicyBlocked(policy, undefined);
-    if (blocked) throw Error('无法随表迁移策略 ' + name + '：' + blocked);
-    const definition = policy.definition;
-    if (!definition || !target.standardStrings) throw Error('策略定义或字符串模式未核对：' + name);
-    const roles = await bindPostgresPolicyRoles(target, definition.roles);
-    check();
-    const qualifiedPolicy = quote(name) + ' ON ' + table;
-    statements.push(postgresCreatePolicySql(qualifiedPolicy, definition), ...commentSql('POLICY', qualifiedPolicy, policy.native.comment));
-    expected.push({ policy, roles });
-  }
-  statements.push(...postgresRowSecuritySql(table, { rowSecurity: false, forceRowSecurity: false },
-    { enabled: output.rowSecurity, forced: output.forceRowSecurity }));
-  const stamp = expected.map(({ policy, roles }) => [policy.native.oid, policy.native.roles, policy.columns, roles]);
-  return { statements, stamp, async verify(oid: string, actual: PostgresStructureResult) {
-    if (actual.rowSecurity !== output.rowSecurity || actual.forceRowSecurity !== output.forceRowSecurity ||
-        (actual.policies?.length ?? 0) !== expected.length)
-      throw Error('目标行级安全状态或策略数量与预览不同，整批未提交');
-    const current = await readPostgresStructurePolicies(target, oid, actual.policies ?? []);
-    for (const { policy, roles } of expected) {
-      const item = current.get(policy.native.name);
-      if (!item?.definition || item.native.rebuildBlocked || item.external || JSON.stringify(item.shape) !== JSON.stringify(policy.shape) ||
-          JSON.stringify(item.columns) !== JSON.stringify(policy.columns) ||
-          JSON.stringify(item.native.roles.map(role => role.oid).sort()) !== JSON.stringify(roles))
-        throw Error('目标行级策略定义或角色绑定与预览不同：' + policy.native.name);
-    }
-    check();
-  } };
 }
 
 /** 建表计划按目标限定名重放。新增数据后再安装原约束，保留未验证约束和自引用键的语义。 */
@@ -259,7 +222,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   }
   const foreignSql = constraints.filter(item => item.kind === 'f').flatMap(addConstraint);
   const triggerPlan = await preparePostgresCopiedTriggers(target, targetTable, left.triggers, check);
-  const policyPlan = await prepareTransferPolicies(source, target, sourceOid, left.output, targetTable, check);
+  const policies = await readPostgresStructurePolicies(source, sourceOid, left.output.policies ?? []);
+  const policyPlan = await preparePostgresCopiedPolicies(target, targetTable, left.output, policies, { check });
 
   const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column)) : [];
   const sequenceSignature = (sequences: typeof copySequences) => [...sequences].map(([column, seq]) =>
@@ -295,11 +259,11 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
       check();
     }
     if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('目标默认排序规则已变化');
-    if (!policyPlan.statements.length) await policyPlan.verify(oid, actual.output);
+    if (!policyPlan.statements.length) await policyPlan.verify(target, oid, actual.output);
   },
   async verifyPolicies() {
     if (!policyPlan.statements.length) return;
     const { oid, output } = await readPostgresStructureFacts(target, targetTable);
-    await policyPlan.verify(oid, output);
+    await policyPlan.verify(target, oid, output);
   } };
 }

@@ -512,3 +512,139 @@ test('复制 PostgreSQL 普通触发器时保留函数、模式和备注，历�
     throw reason;
   } finally { await client.end(); }
 });
+
+test('复制 PostgreSQL 行级安全策略时保留依赖和权限范围，拒绝只读到部分记录的账号', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const options = isolatedCopyDatabase(info), { database, user, password, port } = options;
+  const migrationRole = user + '_rls_copy', readerRole = user + '_writer';
+  const owner = new Client(options), migration = new Client({ ...options, user: migrationRole });
+  const reader = new Client({ ...options, user: readerRole });
+  const schema = '策略 副本', source = '"public"."copy_policy_source"';
+  const empty = '"策略 副本"."空策略副本"', target = '"策略 副本"."完整策略副本"';
+  const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const policyOption = dialog.getByRole('checkbox', { name: text.policies, exact: true });
+  const mode = dialog.getByLabel(text.mode, { exact: true });
+  const alert = dialog.getByRole('alert');
+  const preview = async () => {
+    await action(text.preview).click();
+    const sql = dialog.locator('pre');
+    await expect(sql.or(alert).first()).toBeVisible();
+    expect(await alert.allTextContents()).toEqual([]);
+    return sql.innerText();
+  };
+  const apply = async () => {
+    await dialog.getByRole('checkbox', { name: text.confirm, exact: true }).check();
+    await action(text.apply).click();
+  };
+  const open = async (profileName: string, table: string) => {
+    const connection = page.locator('.connection-node').filter({ has: page.getByRole('button', { name: profileName, exact: true }) });
+    const connectionLabel = connection.locator('.connection-row .tree-label');
+    if (await connectionLabel.getAttribute('aria-expanded') !== 'true') await connectionLabel.click();
+    const databaseLabel = connection.locator('.database-row').getByRole('button', { name: database, exact: true });
+    if (await databaseLabel.getAttribute('aria-expanded') !== 'true') await databaseLabel.click();
+    await connection.locator('.object-row .tree-label').getByText(source, { exact: true }).click();
+    await page.locator('.postgres-table-tab:visible').getByRole('button', { name: text.open, exact: true }).click();
+    await dialog.getByLabel(text.schema, { exact: true }).selectOption(schema);
+    await dialog.getByLabel(text.name, { exact: true }).fill(table);
+    await mode.selectOption('data');
+  };
+  const exists = async (relation: string) => (await owner.query('SELECT to_regclass($1) IS NOT NULL AS present', [relation])).rows[0].present;
+  const rules = async (relation: string) => (await owner.query(`SELECT p.polname,
+    ARRAY(SELECT role_oid FROM unnest(p.polroles) AS roles(role_oid) ORDER BY role_oid)::text AS polroles, p.polpermissive, p.polcmd::text,
+    pg_get_expr(p.polqual,p.polrelid) AS predicate, pg_get_expr(p.polwithcheck,p.polrelid) AS "withCheck", obj_description(p.oid,'pg_policy') AS note,
+    ARRAY(SELECT d.refobjid::text FROM pg_depend d WHERE d.classid='pg_policy'::regclass AND d.objid=p.oid
+      AND d.refclassid='pg_proc'::regclass ORDER BY d.refobjid)::text AS functions
+    FROM pg_policy p WHERE p.polrelid=$1::regclass ORDER BY p.polname COLLATE "C"`, [relation])).rows;
+  const flags = async (relation: string) => (await owner.query(`SELECT relrowsecurity AS enabled, relforcerowsecurity AS forced
+    FROM pg_class WHERE oid=$1::regclass`, [relation])).rows[0];
+
+  try {
+    await owner.connect();
+    await migration.connect();
+    await reader.connect();
+    await owner.query(`CREATE SCHEMA "策略 副本";
+      GRANT USAGE, CREATE ON SCHEMA "策略 副本" TO ${migrationRole};
+      GRANT USAGE ON SCHEMA "策略 副本" TO ${readerRole};
+      CREATE FUNCTION public.copy_policy_allowed(tenant integer) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT tenant = 1';
+      CREATE TABLE ${source}(id serial PRIMARY KEY, tenant integer NOT NULL, note text);
+      INSERT INTO ${source}(tenant,note) VALUES (1,'甲租户'),(2,'乙租户');
+      CREATE POLICY "基本规则" ON ${source} FOR ALL TO PUBLIC USING (tenant > 0) WITH CHECK (tenant > 0);
+      CREATE POLICY "租户规则" ON ${source} AS RESTRICTIVE FOR ALL TO ${readerRole}, ${user}
+        USING (public.copy_policy_allowed(tenant)) WITH CHECK (public.copy_policy_allowed(tenant));
+      COMMENT ON POLICY "租户规则" ON ${source} IS '只允许甲租户';
+      ALTER TABLE ${source} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ${source} FORCE ROW LEVEL SECURITY;
+      GRANT SELECT ON ${source} TO ${migrationRole}, ${readerRole};`);
+    expect((await reader.query(`SELECT tenant FROM ${source}`)).rows).toEqual([{ tenant: 1 }]);
+    expect((await owner.query(`SELECT tenant FROM ${source}`)).rows).toEqual([{ tenant: 1 }]);
+    const profile = (name: string, login: string): PostgresConnectionProfile => ({ dialect: 'postgresql', id: '', name,
+      host: '127.0.0.1', port, database, user: login, password, group: '', color: '#426381', rememberPassword: false });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('受强制策略的所有者', user), profile('准许全量的策略迁移', migrationRole)]);
+    await page.reload();
+
+    await open('受强制策略的所有者', '空策略副本');
+    await policyOption.check();
+    await action(text.preview).click();
+    await expect(alert).toContainText('当前账号受行级安全策略限制');
+    expect(await exists(empty)).toBe(false);
+    await mode.selectOption('structure');
+    expect(await preview()).not.toContain('INSERT INTO');
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect(await flags(empty)).toEqual({ enabled: true, forced: true });
+    expect(await rules(empty)).toEqual(await rules(source));
+    expect((await owner.query(`SELECT * FROM ${empty}`)).rows).toEqual([]);
+
+    await open('准许全量的策略迁移', '完整策略副本');
+    await expect(policyOption).not.toBeChecked();
+    await action(text.preview).click();
+    await expect(alert).toContainText('需要勾选复制行级安全策略');
+    await policyOption.check();
+    const sql = await preview();
+    const steps = ['INSERT INTO', 'pg_catalog.setval(', 'CREATE POLICY', 'ENABLE ROW LEVEL SECURITY', 'FORCE ROW LEVEL SECURITY']
+      .map(step => sql.indexOf(step));
+    expect(steps[0]).toBeGreaterThanOrEqual(0);
+    for (let index = 1; index < steps.length; index++) expect(steps[index]).toBeGreaterThan(steps[index - 1]);
+    expect(sql).toContain('public.copy_policy_allowed(tenant)');
+    await owner.query(`COMMENT ON POLICY "租户规则" ON ${source} IS '只允许甲租户新版'`);
+    await apply();
+    await expect(alert).toContainText('来源表结构已变化');
+    expect(await exists(target)).toBe(false);
+
+    await preview();
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect(await flags(target)).toEqual({ enabled: true, forced: true });
+    expect(await rules(target)).toEqual(await rules(source));
+    expect((await migration.query(`SELECT * FROM ${target} ORDER BY id`)).rows).toEqual([
+      { id: 1, tenant: 1, note: '甲租户' }, { id: 2, tenant: 2, note: '乙租户' },
+    ]);
+    await expect(reader.query(`SELECT * FROM ${target}`)).rejects.toMatchObject({ code: '42501' });
+    await migration.query(`GRANT SELECT, INSERT ON ${target} TO ${readerRole}`);
+    expect((await reader.query(`SELECT tenant FROM ${target}`)).rows).toEqual([{ tenant: 1 }]);
+    await expect(reader.query(`INSERT INTO ${target}(id,tenant,note) VALUES (11,2,'禁止新增')`)).rejects.toMatchObject({ code: '42501' });
+    await reader.query(`INSERT INTO ${target}(id,tenant,note) VALUES (12,1,'允许新增')`);
+    expect((await reader.query(`SELECT id FROM ${target} ORDER BY id`)).rows).toEqual([{ id: 1 }, { id: 12 }]);
+    expect((await migration.query(`SELECT id FROM ${source} ORDER BY id`)).rows).toEqual([{ id: 1 }, { id: 2 }]);
+
+    expect(await flags(source)).toEqual({ enabled: true, forced: true });
+    await owner.query(`ALTER TABLE ${source} NO FORCE ROW LEVEL SECURITY`);
+    await open('受强制策略的所有者', '表所有者副本');
+    await policyOption.check();
+    expect(await preview()).toContain('ENABLE ROW LEVEL SECURITY');
+    await apply();
+    await expect(dialog).toBeHidden();
+    const ownerCopy = '"策略 副本"."表所有者副本"';
+    expect(await flags(ownerCopy)).toEqual({ enabled: true, forced: false });
+    expect((await owner.query(`SELECT id FROM ${ownerCopy} ORDER BY id`)).rows).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(runtime.pageErrors).toEqual([]);
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    runtime.retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.all([owner.end(), migration.end(), reader.end()]); }
+});

@@ -5,6 +5,7 @@ import type { PostgresConnection } from './connection';
 import { readPostgresStructureFacts } from './relationStructure';
 import { postgresOwnedSequenceName, readPostgresSequenceAllocation } from './sequence';
 import { postgresForeignDefinitionPrefix, postgresForeignReferenceSql } from './structureDefinitions';
+import { readPostgresStructurePolicies } from './structurePolicies';
 import { readPostgresStructureTriggers } from './structureTriggers';
 import { readPostgresOwnedSequences, type PostgresOwnedSequence } from './tableBackup';
 
@@ -73,11 +74,11 @@ export async function verifyPostgresCopyForeignKeys(connection: PostgresConnecti
   }
 }
 
-/** 只在选中触发器时载入定义和函数摘要，并防止同名表被替换。 */
-export async function readPostgresCopyTriggers(connection: PostgresConnection, table: string, oid: string) {
+/** 触发器和策略的目录快照属于同一张表。 */
+export async function readPostgresCopyStructure(connection: PostgresConnection, table: string, oid: string) {
   const facts = await readPostgresStructureFacts(connection, table);
-  if (facts.oid !== oid) throw Error('触发器所属表的身份已变化');
-  return readPostgresStructureTriggers(connection, oid, facts.output, table);
+  if (facts.oid !== oid) throw Error('复制表的目录身份已变化');
+  return facts.output;
 }
 
 /** 目录原文以 OID 和目录行版本共同签名。数据提交不参与结构代次。 */
@@ -99,7 +100,7 @@ export async function readPostgresCopySource(connection: PostgresConnection, inp
           FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_sequence q ON q.seqrelid = d.objid
           WHERE d.refclassid = 'pg_catalog.pg_class'::regclass AND d.refobjid = c.oid
             AND d.classid = 'pg_catalog.pg_class'::regclass AND d.deptype = 'i' ORDER BY q.seqrelid)
-      )::text), c.relrowsecurity
+      )::text), c.relrowsecurity, pg_catalog.row_security_active(c.oid)
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname::text = $1 AND c.relname::text = $2
       AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
@@ -112,7 +113,10 @@ export async function readPostgresCopySource(connection: PostgresConnection, inp
   if (connection.database !== input.database || result.truncated || result.rows.length !== 1 ||
       typeof row?.c0 !== 'string' || typeof row.c2 !== 'string')
     throw Error('来源必须是可读取的普通 PostgreSQL 持久表，分区和继承表暂不支持');
-  if (input.mode === 'data' && row.c3 !== 'f') throw Error('启用了行级安全策略的表仅支持复制结构');
+  if (input.mode === 'data' && row.c3 !== 'f') {
+    if (!input.includePolicies) throw Error('复制受行级安全保护的表及数据需要勾选复制行级安全策略');
+    if (row.c4 !== 'f') throw Error('当前账号受行级安全策略限制，无法完整复制数据');
+  }
   const fields = await readPostgresCopyColumns(connection, row.c0);
   const serials = fields.some(column => column.sequenceDefault)
     ? await readPostgresOwnedSequences(connection, row.c0, true) : new Map<string, PostgresOwnedSequence>();
@@ -124,10 +128,15 @@ export async function readPostgresCopySource(connection: PostgresConnection, inp
   const comment = typeof row.c1 === 'string' ? row.c1 : null;
   const defaults = serials.size ? columns.map(column => [column.defaultExpression, column.defaultDependencies]) : [];
   const foreignKeys = input.includeForeignKeys ? await readPostgresCopyForeignKeys(connection, row.c0) : [];
-  const triggers = input.includeTriggers ? await readPostgresCopyTriggers(connection, input.source, row.c0) : undefined;
+  const structure = input.includeTriggers || input.includePolicies ? await readPostgresCopyStructure(connection, input.source, row.c0) : undefined;
+  const triggers = input.includeTriggers && structure ? await readPostgresStructureTriggers(connection, row.c0, structure, input.source) : undefined;
   const triggerStamp = triggers && [...triggers.values()].map(({ native, meta }) => [native, meta]);
-  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment, [...serials], defaults, foreignKeys, triggerStamp]),
-    columns, serials, foreignKeys, triggers };
+  const policyState = input.includePolicies && structure ? { rowSecurity: structure.rowSecurity, forceRowSecurity: structure.forceRowSecurity,
+    policies: await readPostgresStructurePolicies(connection, row.c0, structure.policies ?? [], true) } : undefined;
+  const policyStamp = policyState && [policyState.rowSecurity, policyState.forceRowSecurity,
+    [...policyState.policies.values()].map(({ native, columns, bindings }) => [native, columns, bindings])];
+  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment, [...serials], defaults, foreignKeys, triggerStamp, policyStamp]),
+    columns, serials, foreignKeys, triggers, policyState };
 }
 
 /** 比较字段类型、修饰、排序规则、空值约束、标识和生成方式。 */

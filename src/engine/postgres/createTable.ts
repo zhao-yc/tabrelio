@@ -19,9 +19,10 @@ import { postgresRoutineCreateSchema, postgresRoutineManageSchema, type Postgres
   type PostgresRoutineManageInput } from '../../shared/postgresRoutine';
 import { compilePostgresRoutineManage } from './routine';
 import { postgresTableCopyPreviewSchema, type PostgresTableCopyInput } from '../../shared/postgresTableCopy';
-import { postgresTableCopySql, readPostgresCopyColumns, readPostgresCopySource, readPostgresCopyTriggers,
+import { postgresTableCopySql, readPostgresCopyColumns, readPostgresCopySource, readPostgresCopyStructure,
   verifyPostgresCopyDefaults, verifyPostgresCopyForeignKeys } from './tableCopy';
-import { preparePostgresCopiedTriggers } from './structureTriggers';
+import { preparePostgresCopiedPolicies } from './structurePolicies';
+import { preparePostgresCopiedTriggers, readPostgresStructureTriggers } from './structureTriggers';
 import { postgresTableManagePreviewSchema, type PostgresTableManageInput } from '../../shared/postgresTableManage';
 import { readPostgresTableManageFacts } from './tableManage';
 import { postgresTableTruncatePlan } from './tableTruncate';
@@ -320,10 +321,12 @@ export class PostgresCreateTableWorkspace {
       const original = await readPostgresCopySource(connection, draft);
       const sql = postgresTableCopySql(draft, original.columns, original.comment, original.serials, original.foreignKeys);
       const triggers = original.triggers && await preparePostgresCopiedTriggers(connection, sql.table, original.triggers);
-      const statements = [...sql.statements, ...(triggers?.statements ?? [])];
+      const policies = original.policyState && await preparePostgresCopiedPolicies(connection, sql.table,
+        original.policyState, original.policyState.policies, { sameDatabase: true });
+      const statements = [...sql.statements, ...(triggers?.statements ?? []), ...(policies?.statements ?? [])];
       return {
         ...sql, statements, protocol: 'extended', statementTimeout: '120s', success: 'PostgreSQL 表副本已确认创建',
-        ...(draft.includeForeignKeys || draft.includeTriggers ? { readCommitted: true as const } : {}),
+        ...(draft.includeForeignKeys || draft.includeTriggers || draft.includePolicies ? { readCommitted: true as const } : {}),
         commands: statements.map(statement => statement.startsWith('WITH ') ? { tag: 'SELECT', rows: 1 } : { tag: statement.split(' ', 1)[0] }),
         async preflight(current) {
           const actual = await readPostgresCopySource(current, draft);
@@ -344,7 +347,11 @@ export class PostgresCreateTableWorkspace {
             throw Error('实际副本字段与来源结构不同，未提交');
           await verifyPostgresCopyDefaults(current, row.c0, original, columns, sql.sequences, draft.mode === 'structure');
           if (draft.includeForeignKeys) await verifyPostgresCopyForeignKeys(current, row.c0, draft, original.foreignKeys);
-          if (triggers) triggers.verify(await readPostgresCopyTriggers(current, sql.table, row.c0));
+          if (triggers || policies) {
+            const structure = await readPostgresCopyStructure(current, sql.table, row.c0);
+            if (triggers) triggers.verify(await readPostgresStructureTriggers(current, row.c0, structure, sql.table));
+            await policies?.verify(current, row.c0, structure);
+          }
           if (draft.mode === 'data') {
             const count = await current.query('SELECT pg_catalog.count(*)::text FROM ONLY ' + sql.table, undefined, budget());
             if (!Number.isSafeInteger(insertedRows) || count.rows[0]?.c0 !== String(insertedRows))
