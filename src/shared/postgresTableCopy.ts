@@ -10,6 +10,7 @@ export const postgresTableCopyPreviewSchema = postgresCreateTableSchemasSchema.e
   schema: postgresNewIdentifier.refine(value => !value.startsWith('pg_') && value !== 'information_schema', '请选择普通用户 schema'),
   name: postgresNewIdentifier,
   mode: z.enum(['structure', 'data']),
+  includeForeignKeys: z.boolean().optional(),
 }).strict();
 export const postgresTableCopyApplySchema = postgresCreateTableApplySchema.extend({
   confirmed: z.literal(true), taskId: z.uuid().optional(),

@@ -246,3 +246,138 @@ test('取消等待来源锁和正在插入的 PostgreSQL 复制，确认目标�
     throw reason;
   } finally { await Promise.all([blocker.end(), observe.end()]); }
 });
+
+test('复制 PostgreSQL 外键时重绑自引用，保留原父表、动作和未验证状态', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const options = isolatedCopyDatabase(info), { database, user, password, port } = options;
+  const client = new Client(options), blocker = new Client(options);
+  const source = '"public"."copy_fk_source"', parent = '"public"."copy_fk_parent"';
+  const schema = '副本 外键', targetName = '结构"数据', target = '"副本 外键"."结构""数据"';
+  const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const checked = () => dialog.getByRole('checkbox', { name: text.foreignKeys, exact: true });
+  const preview = async () => {
+    await action(text.preview).click();
+    const sql = dialog.locator('pre');
+    await expect(sql.or(dialog.getByRole('alert')).first()).toBeVisible();
+    expect(await dialog.getByRole('alert').allTextContents()).toEqual([]);
+    return sql.innerText();
+  };
+  const apply = async () => {
+    await dialog.getByRole('checkbox', { name: text.confirm, exact: true }).check();
+    await action(text.apply).click();
+  };
+  const load = async (name: string, mode: 'structure' | 'data') => {
+    await page.locator('.object-row .tree-label').getByText(source, { exact: true }).click();
+    await page.locator('.postgres-table-tab:visible').getByRole('button', { name: text.open, exact: true }).click();
+    await dialog.getByLabel(text.schema, { exact: true }).selectOption(schema);
+    await dialog.getByLabel(text.name, { exact: true }).fill(name);
+    await dialog.getByLabel(text.mode, { exact: true }).selectOption(mode);
+  };
+  const copiedKeys = async (relation: string) => (await client.query(`SELECT conname, confrelid=$2::regclass AS self,
+    confrelid=$3::regclass AS "originalParent", convalidated, condeferrable, condeferred, confmatchtype::text,
+    confupdtype::text, confdeltype::text, obj_description(oid,'pg_constraint') AS note
+    FROM pg_constraint WHERE conrelid=$1::regclass AND contype='f' ORDER BY conname`, [relation, target, parent])).rows;
+  const targetAbsent = async () => {
+    expect((await client.query('SELECT to_regclass($1) AS target', [target])).rows).toEqual([{ target: null }]);
+    expect((await client.query(`SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname=$1 AND c.relkind='S'`, [schema])).rows).toEqual([]);
+  };
+
+  try {
+    await client.connect();
+    await blocker.connect();
+    await client.query(`CREATE SCHEMA "副本 外键";
+      CREATE TABLE ${parent}(tenant int, id int, PRIMARY KEY(tenant,id));
+      INSERT INTO ${parent} VALUES (3,7);
+      CREATE TABLE ${source}(id serial PRIMARY KEY, manager int, tenant int, parent_id int, legacy int,
+        CONSTRAINT "self key" FOREIGN KEY(manager) REFERENCES ${source}(id) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED,
+        CONSTRAINT "parent key" FOREIGN KEY(tenant,parent_id) REFERENCES ${parent}(tenant,id)
+          MATCH FULL ON UPDATE CASCADE ON DELETE RESTRICT);
+      INSERT INTO ${source}(manager,tenant,parent_id,legacy) VALUES (2,3,7,404),(NULL,3,7,7);`);
+    await client.query(`ALTER TABLE ${source} ADD CONSTRAINT "legacy key" FOREIGN KEY(tenant,legacy) REFERENCES ${parent}(tenant,id) NOT VALID;
+      COMMENT ON CONSTRAINT "parent key" ON ${source} IS '引用原''父表';
+      CREATE TABLE public.copy_fk_incoming(child int REFERENCES ${source}(id));
+      INSERT INTO public.copy_fk_incoming VALUES(2);`);
+    const profile = { dialect: 'postgresql', id: '', name: '外键复制隔离库', host: '127.0.0.1',
+      port, database, user, password, group: '', color: '#426381', rememberPassword: false } satisfies PostgresConnectionProfile;
+    await page.evaluate(input => window.dbark.invoke('connections.save', input), profile);
+    await page.reload();
+    await page.locator('.connection-row').filter({ hasText: profile.name }).locator('.tree-label').click();
+    await page.locator('.database-row').getByRole('button', { name: database, exact: true }).click();
+
+    await load('无外键', 'structure');
+    expect(await preview()).not.toContain('FOREIGN KEY');
+    await checked().check();
+    await expect(dialog.locator('pre')).toBeHidden();
+    expect(await preview()).toContain('FOREIGN KEY');
+    await checked().uncheck();
+    await expect(action(text.apply)).toBeDisabled();
+    expect(await preview()).not.toContain('FOREIGN KEY');
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect((await client.query(`SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid='"副本 外键"."无外键"'::regclass AND contype='f'`)).rows)
+      .toEqual([{ n: 0 }]);
+    // 前一步仅验证默认范围，移除它的独立序列后再核对取消回滚的目标命名空间。
+    await client.query('DROP TABLE "副本 外键"."无外键"');
+
+    await load(targetName, 'data');
+    await checked().check();
+    const sql = await preview();
+    expect(sql).toContain('REFERENCES ' + target + '(id)');
+    expect(sql).toContain('REFERENCES ' + parent + '(tenant, id) MATCH FULL ON UPDATE CASCADE ON DELETE RESTRICT');
+    expect(sql).toContain('NOT VALID');
+    expect(sql.indexOf('INSERT INTO')).toBeLessThan(sql.indexOf('ADD CONSTRAINT'));
+    await client.query(`ALTER TABLE ${parent} RENAME TO copy_fk_moved; CREATE TABLE ${parent} (tenant int, id int, PRIMARY KEY(tenant,id));`);
+    await apply();
+    await expect(dialog.getByRole('alert')).toContainText('来源表结构已变化');
+    await targetAbsent();
+    await client.query(`DROP TABLE ${parent}; ALTER TABLE public.copy_fk_moved RENAME TO copy_fk_parent`);
+
+    await preview();
+    await blocker.query(`BEGIN; LOCK TABLE ${parent} IN SHARE ROW EXCLUSIVE MODE`);
+    await apply();
+    await expect.poll(async () => (await client.query(`SELECT count(*)::int AS n FROM pg_locks l
+      JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.relation=$1::regclass AND l.mode='ShareRowExclusiveLock'
+        AND NOT l.granted AND a.query LIKE 'ALTER TABLE ONLY %ADD CONSTRAINT%'`, [parent])).rows[0].n,
+    { timeout: 3500 }).toBe(1);
+    await action(text.cancel).click();
+    await expect(dialog.getByRole('status')).toContainText('目标事务已回滚');
+    await targetAbsent();
+    await blocker.query('ROLLBACK');
+
+    await preview();
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect(await copiedKeys(target)).toEqual([
+      { conname: 'legacy key', self: false, originalParent: true, convalidated: false, condeferrable: false, condeferred: false,
+        confmatchtype: 's', confupdtype: 'a', confdeltype: 'a', note: null },
+      { conname: 'parent key', self: false, originalParent: true, convalidated: true, condeferrable: false, condeferred: false,
+        confmatchtype: 'f', confupdtype: 'c', confdeltype: 'r', note: "引用原'父表" },
+      { conname: 'self key', self: true, originalParent: false, convalidated: true, condeferrable: true, condeferred: true,
+        confmatchtype: 's', confupdtype: 'a', confdeltype: 'n', note: null },
+    ]);
+    const rows = await client.query(`SELECT * FROM ${source} ORDER BY id`);
+    expect((await client.query(`SELECT * FROM ${target} ORDER BY id`)).rows).toEqual(rows.rows);
+    await client.query(`DELETE FROM ${target} WHERE id=2`);
+    expect((await client.query(`SELECT id, manager FROM ${target}`)).rows).toEqual([{ id: 1, manager: null }]);
+    await expect(client.query(`INSERT INTO ${target}(manager,tenant,parent_id) VALUES (2,3,7)`)).rejects.toMatchObject({ code: '23503' });
+    expect((await client.query(`SELECT * FROM ${source} ORDER BY id`)).rows).toEqual(rows.rows);
+    expect((await client.query('SELECT child FROM public.copy_fk_incoming')).rows).toEqual([{ child: 2 }]);
+
+    await load('仅结构', 'structure');
+    await checked().check();
+    expect(await preview()).not.toContain('INSERT INTO');
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect((await client.query('SELECT * FROM "副本 外键"."仅结构"')).rows).toEqual([]);
+    expect((await client.query(`SELECT count(*)::int AS n FROM pg_constraint
+      WHERE conrelid='"副本 外键"."仅结构"'::regclass AND contype='f'`)).rows).toEqual([{ n: 3 }]);
+    expect(runtime.pageErrors).toEqual([]);
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    runtime.retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.all([blocker.end(), client.end()]); }
+});

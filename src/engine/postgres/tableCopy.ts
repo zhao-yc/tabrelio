@@ -3,11 +3,72 @@ import { postgresIdentifier, postgresRelationName } from '../../shared/postgresS
 import type { PostgresTableCopyInput } from '../../shared/postgresTableCopy';
 import type { PostgresConnection } from './connection';
 import { postgresOwnedSequenceName, readPostgresSequenceAllocation } from './sequence';
+import { postgresForeignDefinitionPrefix, postgresForeignReferenceSql } from './structureDefinitions';
 import { readPostgresOwnedSequences, type PostgresOwnedSequence } from './tableBackup';
 
 interface CopyColumn {
   name: string; signature: string; generated: boolean; identity: boolean; cycle: boolean;
   sequenceDefault: boolean; defaultExpression: string | null; defaultDependencies?: string;
+}
+
+interface CopyForeignKey {
+  name: string; oid: string; parentOid: string; indexOid: string; self: boolean;
+  reference: Parameters<typeof postgresForeignReferenceSql>[0];
+  comment: string | null; semantics: string;
+}
+
+/** 只读取来源表声明的外键。保留服务器反编译的列、动作和验证状态，改写准确的表名位置。 */
+async function readPostgresCopyForeignKeys(connection: PostgresConnection, oid: string): Promise<CopyForeignKey[]> {
+  const result = await connection.query(`
+    SELECT c.conname::text, c.oid::text, c.confrelid::text, c.conindid::text,
+      n.nspname::text, r.relname::text, pg_catalog.pg_get_constraintdef(c.oid, false),
+      ${postgresForeignDefinitionPrefix}, pg_catalog.format('%I.%I', n.nspname, r.relname),
+      pg_catalog.obj_description(c.oid, 'pg_constraint'),
+      pg_catalog.jsonb_build_array(c.conpfeqop::text, c.conppeqop::text, c.conffeqop::text,
+        c.convalidated, c.condeferrable, c.condeferred, COALESCE((pg_catalog.to_jsonb(c)->>'conenforced')::boolean, true))::text,
+      c.conislocal AND c.conparentid = 0 AND NOT COALESCE((pg_catalog.to_jsonb(c)->>'conperiod')::boolean, false)
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t WHERE t.tgconstraint = c.oid AND t.tgenabled <> 'O'),
+      c.confrelid = c.conrelid OR (pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND NOT EXISTS (
+        SELECT FROM pg_catalog.unnest(c.confkey) AS a(attnum)
+        WHERE NOT pg_catalog.has_column_privilege(c.confrelid, a.attnum, 'REFERENCES')))
+    FROM pg_catalog.pg_constraint c
+    JOIN pg_catalog.pg_class r ON r.oid = c.confrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace
+    WHERE c.conrelid = $1::oid AND c.contype = 'f'
+    ORDER BY c.conname::text COLLATE "C", c.oid LIMIT 2001
+  `, [oid], { rows: 2001, bytes: 2 * 1024 * 1024 });
+  if (result.truncated || result.rows.length > 2000) throw Error('外键目录不完整或超过复制预算');
+  return result.rows.map(row => {
+    const { c0: name, c1: constraintOid, c2: parentOid, c3: indexOid, c4: schema, c5: parent,
+      c6: declaration, c7: prefix, c8: deparsedParent, c9: comment, c10: semantics, c11: ordinary, c12: permitted } = row;
+    if (typeof name !== 'string' || typeof constraintOid !== 'string' || typeof parentOid !== 'string' || typeof indexOid !== 'string' ||
+        typeof schema !== 'string' || typeof parent !== 'string' || typeof declaration !== 'string' || typeof prefix !== 'string' ||
+        typeof deparsedParent !== 'string' || (comment !== null && typeof comment !== 'string') || typeof semantics !== 'string')
+      throw Error('外键目录不完整，无法复制');
+    const head = prefix + deparsedParent;
+    if (ordinary !== 't' || !declaration.startsWith(head + '(')) throw Error('无法按原定义复制特殊外键 ' + name);
+    if (permitted !== 't') throw Error('缺少复制外键所需的父表引用权限：' + schema + '.' + parent);
+    return { name, oid: constraintOid, parentOid, indexOid, self: parentOid === oid,
+      reference: { prefix, schema, name: parent, tail: declaration.slice(head.length) }, comment, semantics };
+  });
+}
+
+/** 自引用替换限定名，普通外键保留原父表。 */
+function foreignKeyReference(key: CopyForeignKey, target: Pick<PostgresTableCopyInput, 'schema' | 'name'>) {
+  return postgresForeignReferenceSql(key.self ? { ...key.reference, schema: target.schema, name: target.name } : key.reference);
+}
+
+export async function verifyPostgresCopyForeignKeys(connection: PostgresConnection, oid: string, input: PostgresTableCopyInput,
+  expected: readonly CopyForeignKey[]) {
+  const actual = await readPostgresCopyForeignKeys(connection, oid);
+  if (actual.length !== expected.length) throw Error('副本外键数量与预览不同');
+  for (const [index, key] of expected.entries()) {
+    const copy = actual[index];
+    if (copy.name !== key.name || copy.oid === key.oid || copy.parentOid !== (key.self ? oid : key.parentOid) ||
+        copy.comment !== key.comment || copy.semantics !== key.semantics ||
+        postgresForeignReferenceSql(copy.reference) !== foreignKeyReference(key, input))
+      throw Error('副本外键定义或父表绑定与预览不同：' + key.name);
+  }
 }
 
 /** 目录原文以 OID 和目录行版本共同签名。数据提交不参与结构代次。 */
@@ -53,7 +114,9 @@ export async function readPostgresCopySource(connection: PostgresConnection, inp
   const columns = serials.size ? await readPostgresCopyColumns(connection, row.c0, true) : fields;
   const comment = typeof row.c1 === 'string' ? row.c1 : null;
   const defaults = serials.size ? columns.map(column => [column.defaultExpression, column.defaultDependencies]) : [];
-  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment, [...serials], defaults]), columns, serials };
+  const foreignKeys = input.includeForeignKeys ? await readPostgresCopyForeignKeys(connection, row.c0) : [];
+  return { oid: row.c0, comment, stamp: JSON.stringify([row.c0, row.c2, comment, [...serials], defaults, foreignKeys]),
+    columns, serials, foreignKeys };
 }
 
 /** 比较字段类型、修饰、排序规则、空值约束、标识和生成方式。 */
@@ -113,7 +176,7 @@ SELECT pg_catalog.setval(oid, (LEAST(candidate, bound) * dir)::bigint, candidate
 
 /** SQL 只使用目录字段、受限标识符和固定运算，生成列由目标表计算。 */
 export function postgresTableCopySql(input: PostgresTableCopyInput, columns: CopyColumn[], comment: string | null,
-  serials: ReadonlyMap<string, PostgresOwnedSequence> = new Map()) {
+  serials: ReadonlyMap<string, PostgresOwnedSequence> = new Map(), foreignKeys: readonly CopyForeignKey[] = []) {
   const original = postgresRelationName(input.source);
   const source = postgresIdentifier(original.schema) + '.' + postgresIdentifier(original.name);
   const target = postgresIdentifier(input.schema) + '.' + postgresIdentifier(input.name);
@@ -147,6 +210,12 @@ export function postgresTableCopySql(input: PostgresTableCopyInput, columns: Cop
       ' SELECT ' + writable.join(', ') + ' FROM ONLY ' + source);
     statements.push(...columns.filter(column => column.identity || sequences.has(column.name))
       .map(column => advancePostgresCopySequence(target, column.name)));
+  }
+  // 记录与唯一键就绪后再建立外键，把父表写入被阻塞的时间限制在验证及提交阶段。
+  for (const key of foreignKeys) {
+    const identifier = postgresIdentifier(key.name);
+    statements.push('ALTER TABLE ONLY ' + target + ' ADD CONSTRAINT ' + identifier + ' ' + foreignKeyReference(key, input));
+    if (key.comment !== null) statements.push('COMMENT ON CONSTRAINT ' + identifier + ' ON ' + target + ' IS ' + postgresDdlLiteral(key.comment));
   }
   return { table: target, lock, statements, sequences };
 }

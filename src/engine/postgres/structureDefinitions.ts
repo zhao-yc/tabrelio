@@ -18,6 +18,11 @@ export function postgresForeignReferenceSql({ prefix, schema, name, tail }: { pr
   return prefix + postgresIdentifier(schema) + '.' + postgresIdentifier(name) + tail;
 }
 
+// 与 pg_get_constraintdef 的前缀一致，用目录字段定位外键实际引用目标。
+export const postgresForeignDefinitionPrefix = `'FOREIGN KEY (' || (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY k.pos)
+  FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
+  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) || ') REFERENCES '`;
+
 /** 从目录定义去掉原表限定名，同时保留约束原文、索引后缀和外键的准确引用位置。 */
 export async function readPostgresStructureDefinitions(connection: PostgresConnection, oid: string, output: PostgresStructureResult) {
   const definitions = await connection.query(`
@@ -29,11 +34,7 @@ export async function readPostgresStructureDefinitions(connection: PostgresConne
     JOIN pg_catalog.pg_class t ON t.oid = x.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
     WHERE x.indrelid = $1::oid
     UNION ALL
-    SELECT 'c', c.conname, CASE WHEN c.contype = 'f' THEN
-      'FOREIGN KEY (' || (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY k.pos)
-        FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
-        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) ||
-        ') REFERENCES ' END,
+    SELECT 'c', c.conname, CASE WHEN c.contype = 'f' THEN ${postgresForeignDefinitionPrefix} END,
       pg_catalog.obj_description(c.oid, 'pg_constraint'), CASE WHEN c.contype = 'f' THEN pg_catalog.format('%I.%I', rn.nspname, r.relname) END,
       CASE WHEN c.contype = 'f' THEN pg_catalog.jsonb_build_array(c.conpfeqop::text, c.conppeqop::text, c.conffeqop::text,
         (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(pg_catalog.format_type(a.atttypid, a.atttypmod),
