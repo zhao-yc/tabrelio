@@ -56,6 +56,11 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
       ALTER TABLE ONLY public.transfer_tree_leaf ALTER COLUMN score DROP DEFAULT;
       ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 8;
       CREATE INDEX transfer_tree_note ON ${origin} (lower(note)) WHERE note IS NOT NULL;
+      CREATE INDEX transfer_tree_hot_local ON public.transfer_tree_hot (lower(note)) WHERE note IS NOT NULL;
+      CREATE UNIQUE INDEX transfer_tree_hot_unique ON public.transfer_tree_hot (lower(note)) INCLUDE (score) WHERE note IS NOT NULL;
+      CREATE INDEX transfer_tree_cold_local ON public.transfer_tree_cold (score DESC NULLS LAST);
+      CREATE INDEX transfer_tree_leaf_local ON public.transfer_tree_leaf (score DESC NULLS LAST);
+      COMMENT ON INDEX public.transfer_tree_hot_local IS '热区独立索引';
       ALTER TABLE ${origin} ADD CONSTRAINT tree_self FOREIGN KEY (bucket,id) REFERENCES ${origin}(bucket,id);
       COMMENT ON TABLE public.transfer_tree_leaf IS '叶分区';
       COMMENT ON COLUMN public.transfer_tree_leaf.note IS '叶字段';
@@ -86,6 +91,7 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
     expect(previous.sql).toContain('ALTER COLUMN "score" SET DEFAULT (7)');
     expect(previous.sql).toContain('ADD CONSTRAINT "热区旧值" CHECK');
     expect(previous.sql).toContain('NOT VALID');
+    expect(previous.sql).toMatch(/CREATE UNIQUE INDEX "tabrelio_part_idx_[a-f0-9]+" ON "分区 接收"."tabrelio_part_[a-f0-9]+" USING btree \(lower\(note\)\) INCLUDE \(score\)/);
     await left.query('CREATE TABLE public.transfer_tree_future PARTITION OF ' + origin + ' FOR VALUES FROM (30) TO (40)');
     expect(await apply(create, previous)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
     expect((await right.query('SELECT to_regclass($1)::text AS relation', [dataCopy])).rows).toEqual([{ relation: null }]);
@@ -93,6 +99,9 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
     await left.query('ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 9');
     expect(await apply(create, beforeDefaultChange)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
     expect((await right.query('SELECT to_regclass($1)::text AS relation', [dataCopy])).rows).toEqual([{ relation: null }]);
+    const beforeIndexChange = await prepare({ ...create, taskId: randomUUID() });
+    await left.query("COMMENT ON INDEX public.transfer_tree_hot_local IS '热区索引说明'");
+    expect(await apply(create, beforeIndexChange)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
     expect(await apply(create, await prepare({ ...create, taskId: randomUUID() }))).toMatchObject({ outcome: 'committed', affected: 3 });
     const rows = await right.query(`SELECT bucket,id::text,score,note,pg_get_expr(c.relpartbound,c.oid) AS leaf
       FROM ${dataCopy} d JOIN pg_class c ON c.oid=d.tableoid ORDER BY bucket`);
@@ -123,6 +132,25 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
       .toEqual([{ convalidated: false, note: '只检查新写入' }]);
     await expect(right.query(`INSERT INTO ${dataCopy}(bucket,note) VALUES (1,'短')`)).rejects.toMatchObject({ constraint: '冷区备注' });
     await expect(right.query(`INSERT INTO ${hot}(bucket,note) VALUES (12,'热区')`)).rejects.toMatchObject({ constraint: '热区旧值' });
+    await expect(right.query(`INSERT INTO ${hot}(bucket,note) VALUES (12,'直写热区')`)).rejects.toMatchObject({ code: '23505' });
+    const localIndexes = (await right.query(`SELECT x.indrelid::text AS table, idx.relname AS name, idx.relkind AS kind,
+      x.indisunique AS unique, obj_description(idx.oid,'pg_class') AS note, pg_get_indexdef(idx.oid) AS definition
+      FROM pg_index x JOIN pg_class idx ON idx.oid=x.indexrelid
+      LEFT JOIN pg_inherits h ON h.inhrelid=idx.oid
+      WHERE x.indrelid IN ($1::regclass,$2::regclass,$3::regclass) AND h.inhparent IS NULL`,
+    [hot, cold, coldLeaf])).rows;
+    expect(localIndexes).toHaveLength(4);
+    expect(localIndexes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'i', unique: false, note: '热区索引说明', definition: expect.stringContaining('lower(note)) WHERE') }),
+      expect.objectContaining({ kind: 'i', unique: true, note: null, definition: expect.stringContaining('INCLUDE (score)') }),
+      expect.objectContaining({ kind: 'I', unique: false, note: null, definition: expect.stringContaining('score DESC NULLS LAST') }),
+      expect.objectContaining({ kind: 'i', unique: false, note: null, definition: expect.stringContaining('score DESC NULLS LAST') }),
+    ]));
+    const branchIndex = localIndexes.find(index => index.kind === 'I')!;
+    expect((await right.query(`SELECT x.indrelid=$2::regclass AS leaf
+      FROM pg_inherits h JOIN pg_index x ON x.indexrelid=h.inhrelid
+      WHERE h.inhparent=to_regclass(format('%I.%I', '分区 接收', $1::text))`, [branchIndex.name, coldLeaf])).rows)
+      .toEqual([{ leaf: true }]);
 
     const groupedCopy = '"分区 接收"."批量 台账"', marker = '"public"."分区迁移标记"';
     await left.query(`CREATE TABLE ${marker}(id int PRIMARY KEY); INSERT INTO ${marker} VALUES (1)`);
@@ -157,6 +185,10 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
     await expect(prepare(rejected)).rejects.toThrow('分区包含不兼容的本地定义');
     await left.query(`ALTER TABLE ONLY public.transfer_tree_hot ALTER COLUMN score SET DEFAULT 9;
       ALTER TABLE public.transfer_tree_hot ADD CONSTRAINT "自定义检查" CHECK (score < public.transfer_tree_default()) NOT VALID`);
+    await expect(prepare({ ...rejected, taskId: randomUUID() })).rejects.toThrow('分区包含不兼容的本地定义');
+    await left.query(`ALTER TABLE public.transfer_tree_hot DROP CONSTRAINT "自定义检查";
+      CREATE FUNCTION public.transfer_tree_index(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+      CREATE INDEX transfer_tree_function_idx ON public.transfer_tree_hot (public.transfer_tree_index(note))`);
     await expect(prepare({ ...rejected, taskId: randomUUID() })).rejects.toThrow('分区包含不兼容的本地定义');
     expect((await right.query('SELECT to_regclass($1)::text AS relation', [rejected.target.table])).rows).toEqual([{ relation: null }]);
     expect(pageErrors).toEqual([]);

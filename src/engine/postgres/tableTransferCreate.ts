@@ -127,7 +127,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   const partitionPlan = left.output.kind === 'p'
     ? await preparePostgresTransferPartitions(source, target, sourceOid, sourceTable, targetTable, check) : undefined;
   const name = postgresRelationName(targetTable);
-  const sourceCollation = left.columns.some(column => column.collation === 'pg_catalog."default"') ? await readPostgresDatabaseCollation(source) : undefined;
+  const usesDatabaseCollation = partitionPlan?.usesDatabaseCollation || left.columns.some(column => column.collation === 'pg_catalog."default"');
+  const sourceCollation = usesDatabaseCollation ? await readPostgresDatabaseCollation(source) : undefined;
   if (sourceCollation && sourceCollation !== await readPostgresDatabaseCollation(target)) throw Error('两端数据库的默认排序规则不一致');
   if (withData && [...left.sequences.values()].some(sequence => sequence.cycle)) throw Error('循环序列仅支持新建结构');
 

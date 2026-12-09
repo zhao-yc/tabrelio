@@ -2,20 +2,21 @@ import { createHash } from 'node:crypto';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
-import { containsPostgresSequenceCall } from './structureDefinitions';
+import { containsPostgresSequenceCall, postgresIndexDefinitionPrefix } from './structureDefinitions';
 
 const limit = 1024;
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
 type Comments = [name: string, comment: string][];
 type DefaultChange = [column: string, expression: string | null];
 type PartitionCheck = [name: string, definition: string, validated: boolean, comment: string | null];
+type PartitionIndex = [name: string, unique: boolean, definition: string, comment: string | null, usesDatabaseCollation: boolean];
 interface Partition {
   oid: string; parent: string; schema: string; name: string; bound: string | null; key: string | null;
   heap: boolean; comment: string | null; columns: Comments;
-  defaults: DefaultChange[]; checks: PartitionCheck[];
+  defaults: DefaultChange[]; checks: PartitionCheck[]; indexes: PartitionIndex[];
 }
 
-/** 按直接父级区分可重放的默认值和 CHECK。生成列、标识列及附属索引仍须与上级定义兼容。 */
+/** 区分各级可重放的本地定义和附属对象。附属索引必须挂在直接父分区的索引下。 */
 async function readTree(connection: PostgresConnection, oid: string): Promise<Partition[]> {
   const result = await connection.query(`
     WITH RECURSIVE tree(oid, parent, depth, pending) AS (
@@ -63,30 +64,49 @@ async function readTree(connection: PostgresConnection, oid: string): Promise<Pa
       FROM bounded t JOIN pg_catalog.pg_constraint k ON k.conrelid=t.oid AND k.contype='c'
       LEFT JOIN pg_catalog.pg_constraint p ON p.conrelid=t.parent AND p.contype='c' AND p.conname=k.conname
       WHERE t.depth>0 GROUP BY k.conrelid
+    ), indexes AS (
+      SELECT tree.oid, pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(i.relname, x.indisunique,
+        pg_catalog.substring(d.definition, pg_catalog.length(d.prefix)+1), d.note,
+        x.indexprs IS NOT NULL OR x.indpred IS NOT NULL OR 'pg_catalog."default"'::regcollation::oid=ANY(x.indcollation))
+        ORDER BY i.relname COLLATE pg_catalog."C") FILTER (WHERE h.inhparent IS NULL) AS definitions,
+        pg_catalog.bool_and(x.indisvalid AND x.indisready AND x.indislive AND NOT x.indisclustered
+          AND i.reloptions IS NULL AND i.reltablespace=0 AND CASE
+          WHEN h.inhparent IS NOT NULL THEN p.indrelid IS NOT DISTINCT FROM tree.parent AND d.note IS NULL
+          ELSE NOT x.indisprimary AND NOT x.indisexclusion AND x.indimmediate AND NOT x.indisreplident
+            AND i.relam<16384 AND pg_catalog.starts_with(d.definition, d.prefix)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=i.oid AND a.attstattarget>=0)
+            AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend dep
+              WHERE dep.classid='pg_catalog.pg_class'::regclass AND dep.objid=i.oid
+                AND (dep.deptype='e' OR dep.refobjid>=16384
+                  AND NOT (dep.refclassid='pg_catalog.pg_class'::regclass AND dep.refobjid=tree.oid
+                    AND (dep.deptype='a' OR dep.deptype='n' AND dep.refobjsubid>0))))
+          END) AS portable
+      FROM bounded tree JOIN pg_catalog.pg_index x ON x.indrelid=tree.oid
+      JOIN pg_catalog.pg_class i ON i.oid=x.indexrelid JOIN pg_catalog.pg_class t ON t.oid=tree.oid
+      JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      LEFT JOIN pg_catalog.pg_inherits h ON h.inhrelid=i.oid
+      LEFT JOIN pg_catalog.pg_index p ON p.indexrelid=h.inhparent
+      CROSS JOIN LATERAL (SELECT ${postgresIndexDefinitionPrefix} AS prefix,
+        pg_catalog.pg_get_indexdef(i.oid) AS definition, pg_catalog.obj_description(i.oid,'pg_class') AS note) d
+      WHERE tree.depth>0 GROUP BY tree.oid
     )
     SELECT pg_catalog.jsonb_build_object('oid', c.oid::text, 'parent', t.parent::text,
       'schema', n.nspname, 'name', c.relname, 'bound', pg_catalog.pg_get_expr(c.relpartbound,c.oid),
       'key', pg_catalog.pg_get_partkeydef(c.oid), 'heap', COALESCE(am.amname = 'heap', false),
       'comment', pg_catalog.obj_description(c.oid, 'pg_class'), 'columns', COALESCE(a.notes, '[]'::jsonb),
-      'defaults', COALESCE(df.definitions, '[]'::jsonb), 'checks', COALESCE(ck.definitions, '[]'::jsonb))::text,
+      'defaults', COALESCE(df.definitions, '[]'::jsonb), 'checks', COALESCE(ck.definitions, '[]'::jsonb),
+      'indexes', COALESCE(ix.definitions, '[]'::jsonb))::text,
       c.relpersistence='p' AND NOT t.pending AND NOT c.relhasrules AND c.relispartition=(t.depth>0)
         AND c.reloptions IS NULL AND c.reltablespace=0 AND c.relreplident='d'
         AND (c.relkind='p' AND (c.relam=0 OR am.amname='heap') OR t.depth>0 AND c.relkind='r' AND am.amname='heap')
         AND NOT EXISTS (SELECT FROM pg_catalog.pg_statistic_ext s WHERE s.stxrelid=c.oid)
         AND (t.depth=0 OR (
           NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND a.shape IS NOT DISTINCT FROM parent.shape
-          AND COALESCE(df.portable,true) AND COALESCE(ck.portable,true)
+          AND COALESCE(df.portable,true) AND COALESCE(ck.portable,true) AND COALESCE(ix.portable,true)
           AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal
             AND COALESCE((pg_catalog.to_jsonb(g)->>'tgparentid')::oid,0)=0)
           AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype<>'c'
             AND (k.conislocal OR k.coninhcount=0 OR pg_catalog.obj_description(k.oid,'pg_constraint') IS NOT NULL))
-          AND NOT EXISTS (
-            SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
-            LEFT JOIN pg_catalog.pg_inherits h ON h.inhrelid=i.indexrelid
-            LEFT JOIN pg_catalog.pg_index p ON p.indexrelid=h.inhparent
-            WHERE i.indrelid=c.oid AND (p.indrelid IS DISTINCT FROM t.parent OR NOT i.indisvalid OR NOT i.indisready
-              OR NOT i.indislive OR i.indisclustered OR idx.reloptions IS NOT NULL OR idx.reltablespace<>0
-              OR pg_catalog.obj_description(idx.oid,'pg_class') IS NOT NULL))
           AND NOT EXISTS (
             SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.oid
               AND d.refobjid>=16384
@@ -95,7 +115,7 @@ async function readTree(connection: PostgresConnection, oid: string): Promise<Pa
         ))
     FROM bounded t JOIN pg_catalog.pg_class c ON c.oid=t.oid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
     LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam LEFT JOIN shapes a ON a.oid=c.oid LEFT JOIN shapes parent ON parent.oid=t.parent
-    LEFT JOIN defaults df ON df.oid=c.oid LEFT JOIN checks ck ON ck.conrelid=c.oid
+    LEFT JOIN defaults df ON df.oid=c.oid LEFT JOIN checks ck ON ck.conrelid=c.oid LEFT JOIN indexes ix ON ix.oid=c.oid
     ORDER BY t.depth, pg_catalog.pg_get_expr(c.relpartbound,c.oid)='DEFAULT', n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"
   `, [oid], { rows: limit + 1, bytes: 2 * 1024 * 1024 });
   if (result.truncated || !result.rows.length || result.rows.length > limit)
@@ -105,7 +125,8 @@ async function readTree(connection: PostgresConnection, oid: string): Promise<Pa
     const part = JSON.parse(row.c0) as Partition;
     if (row.c1 !== 't') throw Error('分区包含不兼容的本地定义、外部关系或自定义依赖：' + qualified(part.schema, part.name));
     if (part.defaults.some(([, expression]) => expression !== null && containsPostgresSequenceCall(expression)) ||
-        part.checks.some(([, definition]) => containsPostgresSequenceCall(definition)))
+        part.checks.some(([, definition]) => containsPostgresSequenceCall(definition)) ||
+        part.indexes.some(([, , definition]) => containsPostgresSequenceCall(definition)))
       throw Error('子分区定义依赖无法重建的序列：' + qualified(part.schema, part.name));
     if (part.parent === '0' && (!part.key || part.bound) ||
         part.parent !== '0' && (!part.bound || !/^(?:DEFAULT$|FOR VALUES )/.test(part.bound)) ||
@@ -115,7 +136,7 @@ async function readTree(connection: PostgresConnection, oid: string): Promise<Pa
 }
 
 const storage = (part: Partition) => part.heap ? ' USING heap' : '';
-const comment = (kind: 'TABLE' | 'COLUMN' | 'CONSTRAINT', sql: string, value: string) =>
+const comment = (kind: 'TABLE' | 'COLUMN' | 'CONSTRAINT' | 'INDEX', sql: string, value: string) =>
   'COMMENT ON ' + kind + ' ' + sql + ' IS ' + postgresDdlLiteral(value);
 
 /** 目标子分区跟随选定的 schema。异名根表使用稳定名称，避免同库占名和批内歧义。 */
@@ -136,14 +157,19 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     const to = qualified(schema, childName), parent = byOid.get(part.parent);
     if (!parent) throw Error('分区树缺少上级关系');
     byOid.set(part.oid, to);
-    return { part, from, to, parent, childName };
+    // 本地索引使用独立名称，避免与 PostgreSQL 为上级索引生成的附属索引争用名称。
+    const indexes = part.indexes.map(([original, ...shape]): PartitionIndex => [
+      'tabrelio_part_idx_' + createHash('sha256').update(to + '\0' + qualified(part.schema, original)).digest('hex').slice(0, 24), ...shape,
+    ]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    return { part, from, to, parent, childName, indexes };
   });
   const signature = (part: Partition, table: string, parent: string | undefined) =>
-    JSON.stringify([table, parent ?? null, part.key, part.bound, part.heap, part.comment, part.columns, part.defaults, part.checks]);
-  const expected = parts.map(({ part, to, parent }) => signature(part, to, parent)).sort();
+    JSON.stringify([table, parent ?? null, part.key, part.bound, part.heap, part.comment, part.columns, part.defaults, part.checks, part.indexes]);
+  const expected = parts.map(({ part, to, parent, indexes }) => signature({ ...part, indexes }, to, parent)).sort();
   return {
     clause: ' PARTITION BY ' + root.key + storage(root),
-    names: parts.map(({ childName }) => childName),
+    names: parts.flatMap(({ childName, indexes }) => [childName, ...indexes.map(([index]) => index)]),
+    usesDatabaseCollation: children.some(part => part.indexes.some(index => index[4])),
     bindings: parts.map(({ part, from, to }) => ({ sourceOid: part.oid, source: from, target: to })),
     // 在创建下一级前设置分区默认值，保证后代继承的起点与来源一致。
     beforeData: parts.flatMap(({ part, to, parent }) => [
@@ -152,13 +178,18 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
         (expression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + expression + ')')),
     ]),
     // 后装 CHECK 可保留 NOT VALID 约束建立前已存在的记录。分区父级的本地约束会由 PostgreSQL 继承。
-    afterData: parts.flatMap(({ part, to }) => [
+    afterData: parts.flatMap(({ part, to, indexes }) => [
       ...part.checks.flatMap(([name, definition, , note]) => [
         `ALTER TABLE ${to} ADD CONSTRAINT ${quote(name)} ${definition}`,
         ...(note === null ? [] : [comment('CONSTRAINT', quote(name) + ' ON ' + to, note)]),
       ]),
       ...(part.comment === null ? [] : [comment('TABLE', to, part.comment)]),
       ...part.columns.map(([column, note]) => comment('COLUMN', to + '.' + quote(column), note)),
+      // 上级索引先创建。即使本地索引定义相同，也保持独立的挂接身份。
+      ...indexes.flatMap(([index, unique, definition, note]) => [
+        `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${quote(index)} ON ${to} ${definition}`,
+        ...(note === null ? [] : [comment('INDEX', qualified(schema, index), note)]),
+      ]),
     ]),
     stamp: JSON.stringify([root, children, expected]),
     async verify(oid: string) {

@@ -25,6 +25,11 @@ export function postgresForeignReferenceSql({ prefix, schema, name, tail }: { pr
   return prefix + postgresIdentifier(schema) + '.' + postgresIdentifier(name) + tail;
 }
 
+// 目录别名与 pg_get_indexdef 的前缀保持一致，调用方只重放访问方法、字段、表达式及谓词。
+export const postgresIndexDefinitionPrefix = `pg_catalog.format('CREATE %sINDEX %I ON %s%I.%I ',
+  CASE WHEN x.indisunique THEN 'UNIQUE ' ELSE '' END, i.relname,
+  CASE WHEN t.relkind='p' THEN 'ONLY ' ELSE '' END, n.nspname, t.relname)`;
+
 // 与 pg_get_constraintdef 的前缀一致，用目录字段定位外键实际引用目标。
 export const postgresForeignDefinitionPrefix = `'FOREIGN KEY (' || (SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY k.pos)
   FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
@@ -33,9 +38,7 @@ export const postgresForeignDefinitionPrefix = `'FOREIGN KEY (' || (SELECT pg_ca
 /** 从目录定义去掉原表限定名，同时保留约束原文、索引后缀和外键的准确引用位置。 */
 export async function readPostgresStructureDefinitions(connection: PostgresConnection, oid: string, output: PostgresStructureResult) {
   const definitions = await connection.query(`
-    SELECT 'i', i.relname, pg_catalog.format('CREATE %sINDEX %I ON %s%I.%I ',
-      CASE WHEN x.indisunique THEN 'UNIQUE ' ELSE '' END, i.relname,
-      CASE WHEN t.relkind='p' THEN 'ONLY ' ELSE '' END, n.nspname, t.relname),
+    SELECT 'i', i.relname, ${postgresIndexDefinitionPrefix},
       pg_catalog.obj_description(i.oid, 'pg_class'), NULL::text, NULL::text
     FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
     JOIN pg_catalog.pg_class t ON t.oid = x.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace

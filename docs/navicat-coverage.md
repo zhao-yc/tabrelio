@@ -1,6 +1,6 @@
 # Navicat 全功能覆盖目标
 
-PostgreSQL 单表、批量新建和缺表结构同步可重建声明式分区树，保留分区策略、边界、继承约束、子分区备注，以及可移植的本地默认值和 CHECK。M01 和 M02 继续为部分覆盖。[迁移声明式分区树](development/postgres-table-transfer-20261202.md#迁移声明式分区树)
+PostgreSQL 单表、批量新建和缺表结构同步可重建声明式分区树，保留分区策略、边界、继承约束、子分区备注，以及可移植的本地默认值、CHECK 和独立索引。M01 和 M02 继续为部分覆盖。[迁移声明式分区树](development/postgres-table-transfer-20261202.md#迁移声明式分区树)
 
 PostgreSQL 已有表传输支持本地声明式分区父表，可跨分区追加、按键写入和筛选替换。执行时复核目标分区树，目标无匹配分区时整批回滚。M01 继续为部分覆盖。[已有分区表传输](development/postgres-table-transfer-20261202.md#向已有分区表传输或从分区表取数)
 
