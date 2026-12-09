@@ -6,7 +6,7 @@ import { postgresTableCopyZh as text } from '../../src/renderer/locales/postgres
 type Runtime = typeof import('./desktop-fixture');
 const enabled = !process.argv.includes('--list') && process.env.DBARK_POSTGRES_TABLE_COPY_NATIVE === '1';
 const test: typeof base = enabled ? (require('./desktop-fixture') as Runtime).test : base;
-test.skip(!enabled, '仅使用本轮独占 PostgreSQL 普通表复制实例');
+test.skip(!enabled, '仅使用本轮独占 PostgreSQL 表复制实例');
 test.use({ trace: 'off', screenshot: 'off', video: 'off', ...(enabled ? { preserveOnUnconfirmedExit: true } : {}) });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
@@ -20,6 +20,110 @@ function isolatedCopyDatabase(info: TestInfo) {
     throw Error('仅允许本轮独占的回环 PostgreSQL 和源码 Electron');
   return { host: '127.0.0.1', port, database, user, password, connectionTimeoutMillis: 4000 };
 }
+
+test('在同库复制 PostgreSQL 分区父表，保留路由和选定的关联对象', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page } = runtime.ownedDesktopResources(info);
+  const options = isolatedCopyDatabase(info), { database, user, password, port } = options;
+  const client = new Client(options);
+  const source = '"复制 源"."分区原表"', shape = '"复制 目标"."结构 副本"', copy = '"复制 目标"."数据 副本"';
+  const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+  const alert = dialog.getByRole('alert');
+  const action = (name: string) => dialog.getByRole('button', { name, exact: true });
+  const open = async (name: string, mode: 'structure' | 'data') => {
+    await page.locator('.object-row .tree-label').getByText(source, { exact: true }).click();
+    await page.locator('.postgres-table-tab:visible').getByRole('button', { name: text.open, exact: true }).click();
+    await dialog.getByLabel(text.schema, { exact: true }).selectOption('复制 目标');
+    await dialog.getByLabel(text.name, { exact: true }).fill(name);
+    await dialog.getByLabel(text.mode, { exact: true }).selectOption(mode);
+  };
+  const preview = async () => {
+    await action(text.preview).click();
+    const sql = dialog.locator('pre');
+    await expect(sql.or(alert).first()).toBeVisible();
+    expect(await alert.allTextContents()).toEqual([]);
+    return sql.innerText();
+  };
+  const apply = async () => {
+    await dialog.getByRole('checkbox', { name: text.confirm, exact: true }).check();
+    await action(text.apply).click();
+  };
+  try {
+    await client.connect();
+    await client.query(`CREATE SCHEMA "复制 源"; CREATE SCHEMA "复制 目标";
+      CREATE TABLE ${source} (bucket int, id bigint GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 2),
+        parent_id bigint, note text DEFAULT '父默认', PRIMARY KEY (bucket,id)) PARTITION BY RANGE(bucket);
+      CREATE TABLE "复制 源".copy_cold PARTITION OF ${source} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE "复制 源".copy_leaf PARTITION OF "复制 源".copy_cold DEFAULT;
+      CREATE TABLE "复制 源".copy_hot PARTITION OF ${source} DEFAULT;
+      ALTER TABLE ONLY "复制 源".copy_hot ALTER COLUMN note SET DEFAULT '热默认';
+      CREATE INDEX copy_leaf_note ON "复制 源".copy_leaf (note);
+      COMMENT ON INDEX "复制 源".copy_leaf_note IS '叶索引';
+      ALTER TABLE ${source} ADD CONSTRAINT "自引用" FOREIGN KEY (bucket,parent_id) REFERENCES ${source} (bucket,id);
+      INSERT INTO ${source}(bucket,id,parent_id,note) OVERRIDING SYSTEM VALUE
+        VALUES (1,40,NULL,'已有冷行'),(1,42,40,'已有子行'),(20,44,NULL,'已有热行');
+      CREATE FUNCTION "复制 源".stamp_note() RETURNS trigger LANGUAGE plpgsql
+        AS $$BEGIN NEW.note := NEW.note || '·触发'; RETURN NEW; END$$;
+      CREATE TRIGGER stamp_note BEFORE INSERT ON ${source} FOR EACH ROW EXECUTE FUNCTION "复制 源".stamp_note();
+      CREATE POLICY "租户条件" ON ${source} USING (bucket > 0);
+      ALTER TABLE ${source} ENABLE ROW LEVEL SECURITY;`);
+    const profile = { dialect: 'postgresql', id: '', name: '同库分区复制隔离库', host: '127.0.0.1', port, database, user, password,
+      group: '', color: '#426381', rememberPassword: false } satisfies PostgresConnectionProfile;
+    await page.evaluate(input => window.dbark.invoke('connections.save', input), profile);
+    await page.reload();
+    await page.locator('.connection-row').filter({ hasText: profile.name }).locator('.tree-label').click();
+    await page.locator('.database-row').getByRole('button', { name: database, exact: true }).click();
+    await open('结构 副本', 'structure');
+    const structure = await preview();
+    expect(structure).toContain('PARTITION BY RANGE (bucket)');
+    expect(structure).toContain('PARTITION BY LIST (id)');
+    expect(structure).toContain('叶索引');
+    expect(structure).not.toMatch(/INSERT INTO|ADD CONSTRAINT "自引用"|CREATE TRIGGER|CREATE POLICY/);
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect((await client.query(`SELECT count(*)::int AS rows FROM ${shape}`)).rows).toEqual([{ rows: 0 }]);
+    expect((await client.query('SELECT count(*)::int AS nodes FROM pg_partition_tree($1::regclass)', [shape])).rows).toEqual([{ nodes: 4 }]);
+
+    await open('数据 副本', 'data');
+    await action(text.preview).click();
+    await expect(alert).toContainText('需要勾选复制行级安全策略');
+    for (const label of [text.foreignKeys, text.triggers, text.policies]) await dialog.getByRole('checkbox', { name: label }).check();
+    const sql = await preview();
+    expect(sql).toContain('OVERRIDING SYSTEM VALUE');
+    expect(sql).toContain('REFERENCES ' + copy);
+    expect(sql.indexOf('CREATE TRIGGER')).toBeGreaterThan(sql.indexOf('INSERT INTO'));
+    await client.query(`ALTER TABLE ONLY "复制 源".copy_hot ALTER COLUMN note SET DEFAULT '新热默认'`);
+    await apply();
+    await expect(alert).toContainText('来源分区或目标目录已变化');
+    expect((await client.query('SELECT to_regclass($1) AS created', [copy])).rows).toEqual([{ created: null }]);
+    expect(await preview()).toContain('新热默认');
+    await apply();
+    await expect(dialog).toBeHidden();
+    expect((await client.query(`SELECT bucket,id::text,parent_id::text,note FROM ${copy} ORDER BY id`)).rows).toEqual([
+      { bucket: 1, id: '40', parent_id: null, note: '已有冷行' },
+      { bucket: 1, id: '42', parent_id: '40', note: '已有子行' },
+      { bucket: 20, id: '44', parent_id: null, note: '已有热行' },
+    ]);
+    const flags = await client.query(`SELECT c.relrowsecurity AS enabled,
+      EXISTS(SELECT FROM pg_constraint k WHERE k.conrelid=c.oid AND k.confrelid=c.oid AND k.conname='自引用') AS self,
+      EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='租户条件') AS policy
+      FROM pg_class c WHERE c.oid=$1::regclass`, [copy]);
+    expect(flags.rows).toEqual([{ enabled: true, self: true, policy: true }]);
+    expect((await client.query(`INSERT INTO ${copy}(bucket,parent_id) VALUES (1,40) RETURNING id::text,note`)).rows)
+      .toEqual([{ id: '46', note: '父默认·触发' }]);
+    const hot = (await client.query(`SELECT format('%I.%I',n.nspname,c.relname) AS leaf
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE t.level=1 AND pg_get_expr(c.relpartbound,c.oid)='DEFAULT'`, [copy])).rows[0].leaf;
+    expect((await client.query(`INSERT INTO ${hot}(bucket) VALUES (20) RETURNING id::text,note`)).rows)
+      .toEqual([{ id: '48', note: '新热默认·触发' }]);
+    expect((await client.query(`SELECT count(*)::int AS rows FROM ${source}`)).rows).toEqual([{ rows: 3 }]);
+    expect(runtime.pageErrors).toEqual([]);
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    runtime.retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await client.end(); }
+});
 
 test('复制 PostgreSQL 表时重建独占串联序列，保留普通默认值并按实际副本继续取号', async ({}, info) => {
   const runtime = require('./desktop-fixture') as Runtime;

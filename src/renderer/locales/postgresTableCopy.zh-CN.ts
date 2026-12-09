@@ -14,7 +14,7 @@ export const postgresTableCopyZh = {
   mode: '复制范围',
   structure: '仅结构',
   data: '结构和数据',
-  scope: '在同一数据库创建新表。复制字段、默认值、检查约束、索引和注释。授权需在副本单独配置。',
+  scope: '在同一数据库创建新表。复制字段、默认值、检查约束、索引和注释。分区父表会重建子分区。授权需在副本单独配置。',
   foreignKeys: '复制外键',
   foreignKeysScope: '自引用会指向副本，其他外键仍引用原父表。',
   triggers: '复制普通触发器',

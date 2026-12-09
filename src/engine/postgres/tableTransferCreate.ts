@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
+import type { PostgresTableCopyInput } from '../../shared/postgresTableCopy';
 import type { PostgresConnection } from './connection';
-import { preflightPostgresNewRelation } from './createTable';
+import { preflightPostgresNewRelation } from './relationPreflight';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import type { PostgresStructureBatchParents } from './structureCompare';
@@ -21,7 +22,7 @@ const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(
 const byName = (a: { name: string }, b: { name: string }) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 
 /** 只重建已完整辨认的普通堆表或分区父表。带未知用户依赖的表达式不能在目标实例重新解释。 */
-async function readPortableStructure(connection: PostgresConnection, table: string, oid: string) {
+async function readPortableStructure(connection: PostgresConnection, table: string, oid: string, includeTriggers = true) {
   const sequences = await readPostgresOwnedSequences(connection, oid);
   const enumColumns = await readPostgresTransferEnumColumns(connection, oid);
   const enumOids = [...new Set([...enumColumns.values()].flatMap(({ type }) => [type.oid, type.arrayOid]))];
@@ -71,7 +72,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     throw Error('新建传输遇到未就绪索引或特殊非空约束');
 
   const { indexes, constraints } = await readPostgresStructureDefinitions(connection, oid, output);
-  const triggers = await readPostgresStructureTriggers(connection, oid, output, deparsedTable);
+  const triggers = includeTriggers ? await readPostgresStructureTriggers(connection, oid, output, deparsedTable) : new Map();
   const columns = output.columns.map(column => {
     const sequence = sequences.get(column.name);
     if (sequence && (sequence.identity ? !column.identity || sequence.type !== column.type : column.defaultExpression !== sequence.defaultExpression) ||
@@ -109,6 +110,12 @@ function constraintsSignature(constraints: Awaited<ReturnType<typeof readPortabl
 
 type ForeignTarget = NonNullable<Awaited<ReturnType<typeof readPostgresForeignTarget>>>;
 type ForeignReference = { schema: string; name: string };
+interface TransferCreateOptions {
+  tablePairs?: readonly PostgresStructureTablePair[];
+  batchTargets?: ReadonlySet<string>;
+  projectedParents?: PostgresStructureBatchParents;
+  copy?: Pick<PostgresTableCopyInput, 'includeForeignKeys' | 'includeTriggers' | 'includePolicies'>;
+}
 function boundForeignKey(parent: ForeignTarget | undefined, key: string, fields: ReadonlySet<string>) {
   if (!parent || parent.keys.length > 128) throw Error('目标数据库缺少可引用的外键父表 ' + key);
   const indexes = parent.keys.filter(index => index.columns.length === fields.size && index.columns.every(column => fields.has(column.name)));
@@ -119,8 +126,8 @@ function boundForeignKey(parent: ForeignTarget | undefined, key: string, fields:
 /** 建表计划按目标限定名重放。新增数据后再安装原约束，保留未验证约束和自引用键的语义。 */
 export async function preparePostgresTransferCreate(source: PostgresConnection, target: PostgresConnection,
   sourceTable: string, sourceOid: string, targetTable: string, withData: boolean, check: () => void,
-  tablePairs?: readonly PostgresStructureTablePair[], batchTargets?: ReadonlySet<string>, projectedParents?: PostgresStructureBatchParents) {
-  const left = await readPortableStructure(source, sourceTable, sourceOid);
+  { tablePairs, batchTargets, projectedParents, copy }: TransferCreateOptions = {}) {
+  const left = await readPortableStructure(source, sourceTable, sourceOid, !copy || !!copy.includeTriggers);
   check();
   const enumPlans = await preparePostgresTransferEnums(target, left.enumColumns);
   check();
@@ -143,7 +150,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   const bindings = tablePairs && postgresStructurePairBindings(tablePairs);
   const foreignDefinitions = new Map(left.output.constraints.flatMap(item => item.foreign ? [[item.name, item.foreign] as const] : []));
   // 缺表补建沿用多表配对。自引用永远指向即将创建的表。
-  const constraints = left.constraints.map(item => {
+  const constraints = left.constraints.filter(item => item.kind !== 'f' || !copy || copy.includeForeignKeys).map(item => {
     const copied = { ...item, name: constraintNames.get(item.name) ?? item.name };
     const foreign = foreignDefinitions.get(item.name);
     if (!foreign || item.self || !bindings) return copied;
@@ -229,8 +236,10 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   afterData.push(...(partitionPlan?.afterData ?? []));
   const foreignSql = constraints.filter(item => item.kind === 'f').flatMap(addConstraint);
   const triggerPlan = await preparePostgresCopiedTriggers(target, targetTable, left.triggers, check);
-  const policies = await readPostgresStructurePolicies(source, sourceOid, left.output.policies ?? []);
-  const policyPlan = await preparePostgresCopiedPolicies(target, targetTable, left.output, policies, { check });
+  const copyPolicies = !copy || copy.includePolicies;
+  const policies = copyPolicies ? await readPostgresStructurePolicies(source, sourceOid, left.output.policies ?? [], !!copy) : new Map();
+  const states = copyPolicies ? left.output : { rowSecurity: false, forceRowSecurity: false };
+  const policyPlan = await preparePostgresCopiedPolicies(target, targetTable, states, policies, { check, sameDatabase: !!copy });
 
   const advance = withData ? [...copySequences.keys()].map(column => advancePostgresCopySequence(targetTable, column, !!partitionPlan)) : [];
   const sequenceSignature = (sequences: typeof copySequences) => [...sequences].map(([column, seq]) =>
@@ -240,7 +249,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
   return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, policySql: policyPlan.statements, advance, referencedParents,
-    enumPlans, enumColumns: left.enumColumns, partitionBindings: partitionPlan?.bindings ?? [],
+    schemaOid, columns: left.columns, enumPlans, enumColumns: left.enumColumns, partitionBindings: partitionPlan?.bindings ?? [],
+    verifySourcePartitions: partitionPlan?.verifySource,
     relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
     stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),

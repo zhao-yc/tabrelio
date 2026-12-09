@@ -105,7 +105,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const newPlans: { name: string; sourceOid: string; plan: Awaited<ReturnType<typeof preparePostgresTransferCreate>> }[] = [];
   const reservedNames = new Set<string>();
   for (const [name, origin] of sources) {
-    const plan = await preparePostgresTransferCreate(source, target, origin.name, origin.oid, name, false, check, allPairs, undefined, parents);
+    const plan = await preparePostgresTransferCreate(source, target, origin.name, origin.oid, name, false, check,
+      { tablePairs: allPairs, projectedParents: parents });
     for (const relation of plan.relations) {
       if (reservedNames.has(relation)) throw Error('待建目标表、索引或序列名称冲突 ' + relation);
       reservedNames.add(relation);

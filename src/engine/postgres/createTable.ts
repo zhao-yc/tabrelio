@@ -20,8 +20,10 @@ import { postgresRoutineCreateSchema, postgresRoutineManageSchema, type Postgres
 import { compilePostgresRoutineManage } from './routine';
 import { postgresTableCopyPreviewSchema, type PostgresTableCopyInput } from '../../shared/postgresTableCopy';
 import { buildPostgresStagedTable, postgresStagedTablePreviewSchema, type PostgresStagedTableInput } from '../../shared/postgresStagedTable';
-import { postgresTableCopySql, readPostgresCopyColumns, readPostgresCopySource, readPostgresCopyStructure,
+import { postgresTableCopySql, readPostgresCopyColumns, readPostgresCopyRelation, readPostgresCopySource, readPostgresCopyStructure,
   verifyPostgresCopyDefaults, verifyPostgresCopyForeignKeys } from './tableCopy';
+import { preparePostgresPartitionCopy } from './tableCopyPartitioned';
+import { preflightPostgresNewRelation as preflight } from './relationPreflight';
 import { preparePostgresCopiedPolicies } from './structurePolicies';
 import { preparePostgresCopiedTriggers, readPostgresStructureTriggers } from './structureTriggers';
 import { postgresTableManagePreviewSchema, type PostgresTableManageInput } from '../../shared/postgresTableManage';
@@ -60,6 +62,7 @@ interface Plan {
   autocommit?: { tag: 'CREATE' | 'VACUUM'; partial?: true; guard?: { sql: string; parseOnly?: true } };
   requireNoWarnings?: true;
   dropConfirmation?: string;
+  preparedStamp?: string;
   preflight(connection: PostgresConnection): Promise<string>;
   validate?(connection: PostgresConnection): Promise<void>;
   verify(connection: PostgresConnection, schemaOid: string, insertedRows?: number): Promise<void>;
@@ -110,30 +113,7 @@ export async function startPostgresDdl(connection: PostgresConnection, readOnly:
   ]) await connection.query(sql, undefined, budget());
 }
 
-/** 通过服务器真实目录验证 schema、权限及名称，保留 OID 识别同名替换。 */
-async function preflight(connection: PostgresConnection, input: { database: string; schema: string }, name: string,
-  fields: string[], label: string, children: string[] = []): Promise<string> {
-  if (connection.database !== input.database) throw Error('PostgreSQL 原数据库已变化');
-  const result = await connection.query(`
-    SELECT n.oid,
-      (SELECT c.relname::text FROM pg_catalog.pg_class c WHERE c.relnamespace = n.oid
-        AND c.relname::text COLLATE pg_catalog."C" = ANY($2::text[]) LIMIT 1),
-      pg_catalog.current_setting('max_identifier_length')::int
-    FROM pg_catalog.pg_namespace n
-    WHERE n.nspname::text = $1 AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-      AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_schema_privilege(n.oid, 'CREATE')
-  `, [input.schema, [name, ...children]], budget());
-  const schema = result.rows[0];
-  if (typeof schema?.c0 !== 'string') throw Error('PostgreSQL schema 不存在或缺少建' + label + '权限');
-  if (schema.c1 !== null) throw Error('目标 schema 已存在同名关系' +
-    (children.length && typeof schema.c1 === 'string' ? ' ' + postgresIdentifier(schema.c1) : ''));
-  const max = Number(schema.c2);
-  if (!Number.isInteger(max) || [name, ...fields, ...children].some(identifier => Buffer.byteLength(identifier) > max)) {
-    throw Error(label + '名或字段名超过目标服务器标识符长度');
-  }
-  return schema.c0;
-}
-export { preflight as preflightPostgresNewRelation };
+export { preflightPostgresNewRelation } from './relationPreflight';
 
 /** 同 schema 的操作仅锁原视图，避免 LOCK TABLE 递归锁底层关系。 */
 function viewGuard(schema: string, name: string, table: string, stamp: string, kind: 'v' | 'm' = 'v'): Pick<Plan, 'guard' | 'preflight' | 'protocol'> {
@@ -322,7 +302,9 @@ export class PostgresCreateTableWorkspace {
     const { owner: _owner, connectionRevision: _revision, ...raw } = input;
     const draft = postgresTableCopyPreviewSchema.parse(raw);
     return this.prepareRelation(input, 'tableCopy', connect, () => async connection => {
-      const original = await readPostgresCopySource(connection, draft);
+      const relation = await readPostgresCopyRelation(connection, draft);
+      if (relation.kind === 'p') return preparePostgresPartitionCopy(connection, draft, relation);
+      const original = await readPostgresCopySource(connection, draft, relation);
       const sql = postgresTableCopySql(draft, original.columns, original.comment, original.serials, original.foreignKeys);
       const triggers = original.triggers && await preparePostgresCopiedTriggers(connection, sql.table, original.triggers);
       const policies = original.policyState && await preparePostgresCopiedPolicies(connection, sql.table,
@@ -776,7 +758,7 @@ export class PostgresCreateTableWorkspace {
       const { plan, targetStamp } = await connect(async connection => {
         await startPostgresDdl(connection, true);
         const plan = typeof compiled === 'function' ? await compiled(connection) : compiled;
-        const targetStamp = plan.guard?.stamp ?? await plan.preflight(connection);
+        const targetStamp = plan.guard?.stamp ?? plan.preparedStamp ?? await plan.preflight(connection);
         await plan.validate?.(connection);
         if ((await connection.query('COMMIT', undefined, budget())).postgresCommand !== 'COMMIT') throw Error('预览读取未完成');
         return { plan, targetStamp };

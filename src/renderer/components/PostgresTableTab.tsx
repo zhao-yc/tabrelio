@@ -1852,7 +1852,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
       <button type="button" disabled={columnChooserBlocked} {...columnChooser.toggleProps}>{tableColumnChooserZh.title}</button>
       <button type="button" disabled={!active || busy} {...readHistory.toggleProps}>{tableReadHistoryZh.title}</button>
       <button disabled={blocked} onClick={onInspect}>{postgresStructureZh.open}</button>
-      {onCopyTable && <button disabled={blocked || requiresRefresh || page?.relationKind !== 'r' || !!draft.length} onClick={onCopyTable}>{postgresTableCopyZh.open}</button>}
+      {onCopyTable && <button disabled={blocked || requiresRefresh || (page?.relationKind !== 'r' && page?.relationKind !== 'p') || !!draft.length} onClick={onCopyTable}>{postgresTableCopyZh.open}</button>}
       <button disabled={!canBrowseReference} onClick={() => browseReference('parent')}>{referenceText.browse}</button>
       <button disabled={!canBrowseReference} onClick={() => browseReference('children')}>{referenceText.children}</button>
       <button disabled={!canReadStatistics} onClick={() => openColumnReader('statistics')}>{postgresColumnStatisticsZh.title}</button>

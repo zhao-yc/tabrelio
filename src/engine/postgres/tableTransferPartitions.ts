@@ -192,6 +192,10 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
       ]),
     ]),
     stamp: JSON.stringify([root, children, expected]),
+    async verifySource() {
+      if (JSON.stringify(await readTree(source, sourceOid)) !== JSON.stringify([root, ...children]))
+        throw Error('来源分区树在复制期间变化，未提交');
+    },
     async verify(oid: string) {
       const [actualRoot, ...children] = await readTree(target, oid);
       const names = new Map([[actualRoot.oid, targetTable], ...children.map(part => [part.oid, qualified(part.schema, part.name)] as const)]);

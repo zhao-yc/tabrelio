@@ -212,7 +212,8 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   check();
   let destination: Awaited<ReturnType<typeof relation>> | undefined;
   const creation = creating
-    ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check, input.tablePairs, batchTargets) : undefined;
+    ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check,
+      { tablePairs: input.tablePairs, batchTargets }) : undefined;
   if (!creation) {
     const right = await relation(target, input.target.table, writes);
     if (source.database === target.database && left.sql === right.sql) await assertDistinctPostgresRelations(source, target);
