@@ -65,7 +65,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   check();
   if (writing) {
     for (const table of tables.map(pair => pair.target).sort()) {
-      await target.query(`LOCK TABLE ONLY ${table} IN ACCESS EXCLUSIVE MODE`, undefined, small);
+      await target.query(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`, undefined, small);
       check();
     }
     await target.query("SET LOCAL statement_timeout = '120s'", undefined, small);
@@ -118,6 +118,10 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const serialRelations = new Set<string>();
   for (const [name, item] of snapshots) {
     const plan = await preparePostgresStructureSync(target, item.snapshot, item.selected, check, parents);
+    for (const relation of plan.partitionRelations) {
+      if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
+      reservedNames.add(relation);
+    }
     for (const relation of plan.serialRelations) {
       if (reservedNames.has(relation)) throw Error('待建目标表、索引或序列名称冲突 ' + relation);
       reservedNames.add(relation);
@@ -130,7 +134,10 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const existingReferences = [...snapshots.values()].flatMap(({ snapshot, selected }) =>
     snapshot.left.facts.output.constraints.flatMap(({ name, foreign }) => foreign && selected.includes(JSON.stringify(['constraint', name]))
       ? [postgresIdentifier(foreign.schema) + '.' + postgresIdentifier(foreign.table)] : []));
-  const partitionBindings = collectPostgresTransferPartitions(newPlans.map(({ plan }) => plan), existingReferences);
+  const partitionBindings = collectPostgresTransferPartitions([
+    ...newPlans.map(({ plan }) => plan),
+    ...plans.map(({ plan }) => ({ partitionBindings: plan.partitionBindings, referencedParents: new Set<string>() })),
+  ], existingReferences);
   const enumSql = postgresTransferEnumSql(enumPlans, [...operations.map(item => item.target), ...partitionBindings.map(item => item.target), ...serialRelations]);
   const viewPlans = await preparePostgresStructureViews(source, target, input, postgresStructurePairBindings([...allPairs, ...partitionBindings]), [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),

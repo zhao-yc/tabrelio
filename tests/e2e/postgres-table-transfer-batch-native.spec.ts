@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Locator, TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
-import type { PostgresStructureBatchPreviewInput } from '../../src/shared/postgresStructureCompare';
+import type { PostgresStructureBatchPreviewInput, PostgresStructureSyncPreview, PostgresStructureSyncPreviewInput } from '../../src/shared/postgresStructureCompare';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchInput,
   type PostgresTableTransferInput, type PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
@@ -32,6 +32,134 @@ function transferFixture(info: TestInfo) {
   const right = new Client({ ...options, port: targetPort, database: target });
   return { page, left, right, database, target, port, targetPort, user, password };
 }
+
+test('同步已有 PostgreSQL 分区树，按边界补建缺失分区并回滚冲突', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = '"public"."分区对比源"', destination = '"public"."分区对比目标"', marker = '"public"."分区同步标记"';
+  const sourceView = '"public"."新子分区视图"', targetView = '"public"."目标分区视图"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  const definition = '(bucket int, id int, note text COLLATE "C" DEFAULT \'根默认\', PRIMARY KEY(bucket,id)) PARTITION BY RANGE(bucket)';
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${origin} ${definition};
+      CREATE TABLE p_sync_src_branch PARTITION OF ${origin} FOR VALUES FROM (0) TO (10) PARTITION BY RANGE(id);
+      CREATE TABLE p_sync_src_old PARTITION OF p_sync_src_branch FOR VALUES FROM (0) TO (10);
+      CREATE TABLE p_sync_src_new PARTITION OF p_sync_src_branch FOR VALUES FROM (10) TO (20);
+      ALTER TABLE ONLY p_sync_src_new ALTER COLUMN note SET DEFAULT '叶默认';
+      ALTER TABLE p_sync_src_new ADD CONSTRAINT p_sync_note CHECK (char_length(note)>1);
+      CREATE INDEX p_sync_note_idx ON p_sync_src_new (note);
+      COMMENT ON INDEX p_sync_note_idx IS '分区独立索引';
+      CREATE TABLE p_sync_src_add_first PARTITION OF ${origin} FOR VALUES FROM (20) TO (30);
+      CREATE TABLE p_sync_src_future PARTITION OF ${origin} FOR VALUES FROM (10) TO (20) PARTITION BY RANGE(id);
+      CREATE TABLE p_sync_src_future_leaf PARTITION OF p_sync_src_future DEFAULT;
+      CREATE TABLE p_sync_src_default PARTITION OF ${origin} DEFAULT;
+      ALTER TABLE ${origin} ADD CONSTRAINT p_sync_self FOREIGN KEY(bucket,id) REFERENCES ${origin}(bucket,id);
+      CREATE VIEW ${sourceView} AS SELECT bucket,id FROM p_sync_src_future_leaf;
+      CREATE TABLE ${marker}(id int);
+      COMMENT ON TABLE ${marker} IS '分区同步完成';
+      INSERT INTO ${origin}(bucket,id) VALUES (1,12),(14,2);`);
+    await right.query(`CREATE TABLE ${destination} ${definition};
+      CREATE TABLE p_sync_tgt_branch PARTITION OF ${destination} FOR VALUES FROM (0) TO (10) PARTITION BY RANGE(id);
+      CREATE TABLE p_sync_tgt_old PARTITION OF p_sync_tgt_branch FOR VALUES FROM (0) TO (10);
+      CREATE TABLE p_sync_tgt_extra PARTITION OF ${destination} FOR VALUES FROM (30) TO (40);
+      CREATE TABLE p_sync_tgt_default PARTITION OF ${destination} DEFAULT;
+      ALTER TABLE ${destination} ADD CONSTRAINT p_sync_self FOREIGN KEY(bucket,id) REFERENCES ${destination}(bucket,id);
+      CREATE TABLE ${marker}(id int);
+      INSERT INTO ${destination}(bucket,id,note) VALUES (1,1,'原冷区'),(14,7,'冲突行'),(35,2,'原额外区');`);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const item of profiles) saved.push((await window.dbark.invoke('connections.save', item)).id);
+      return saved;
+    }, [profile('分区比较来源', database, port), profile('分区比较目标', target, targetPort)]);
+    await page.reload();
+    const source = { connectionId: ids[0], database }, dest = { connectionId: ids[1], database: target };
+    const pair = { source: { ...source, table: origin }, target: { ...dest, table: destination } };
+    const compare = () => page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input),
+      { ...pair, taskId: randomUUID() });
+    const prepare = (input: PostgresStructureSyncPreviewInput) =>
+      page.evaluate(request => window.dbark.invoke('postgres.structureCompare.preview', request), input);
+    const apply = (input: PostgresStructureSyncPreviewInput, preview: PostgresStructureSyncPreview) =>
+      page.evaluate(request => window.dbark.invoke('postgres.structureCompare.apply', request),
+        { ...input, taskId: randomUUID(), token: preview.token, confirmation: preview.confirmation });
+    const partitions = (report: Awaited<ReturnType<typeof compare>>) => report.differences.filter(diff => diff.category === 'partition');
+    const tree = async () => (await right.query(`SELECT c.relname AS name, c.oid::text, t.level
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON t.relid=c.oid ORDER BY name`, [destination])).rows;
+    const existing = await tree();
+    const firstReport = await compare();
+    const first = partitions(firstReport);
+    expect(first.filter(diff => !diff.blocked).map(diff => diff.name).sort()).toEqual([
+      '"public"."p_sync_src_add_first"', '"public"."p_sync_src_future"', '"public"."p_sync_src_future_leaf"', '"public"."p_sync_src_new"',
+    ]);
+    expect(first.find(diff => diff.name === '"public"."p_sync_tgt_extra"')?.blocked).toContain('目标独有分区');
+    const selected = first.filter(diff => !diff.blocked).map(diff => diff.id);
+    const futureLeaf = first.find(diff => diff.name.endsWith('"p_sync_src_future_leaf"'))!;
+    await expect(prepare({ ...pair, comparison: firstReport.stamp, selected: [futureLeaf.id], taskId: randomUUID() }))
+      .rejects.toThrow('请一并选择待建的上级分区');
+    const attempt = { ...pair, comparison: firstReport.stamp, selected, taskId: randomUUID() };
+    const preview = await prepare(attempt);
+    expect(preview.statements.find(sql => sql.startsWith('CREATE TABLE'))).toContain('FOR VALUES FROM (20) TO (30)');
+    expect(preview.statements.some(sql => sql.includes('PARTITION OF "public"."p_sync_tgt_branch"'))).toBe(true);
+    expect(preview.statements.some(sql => sql.includes('分区独立索引'))).toBe(true);
+    expect(await apply(attempt, preview)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('default partition') });
+    expect(await tree()).toEqual(existing);
+    expect((await right.query(`SELECT note FROM ${destination} ORDER BY bucket`)).rows)
+      .toEqual([{ note: '原冷区' }, { note: '冲突行' }, { note: '原额外区' }]);
+
+    await right.query(`DELETE FROM ${destination} WHERE bucket=14`);
+    const second = await compare();
+    const request = { ...pair, comparison: second.stamp,
+      selected: partitions(second).filter(diff => !diff.blocked).map(diff => diff.id), taskId: randomUUID() };
+    const stale = await prepare(request);
+    await right.query("COMMENT ON TABLE public.p_sync_tgt_old IS '并发修改'");
+    expect(await apply(request, stale)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('结构已变化') });
+    expect(await tree()).toEqual(existing);
+    const current = await compare();
+    const singleRequest = { ...pair, comparison: current.stamp, taskId: randomUUID(),
+      selected: [partitions(current).find(diff => diff.name.endsWith('"p_sync_src_new"'))!.id] };
+    expect(await apply(singleRequest, await prepare(singleRequest))).toMatchObject({ outcome: 'committed', affected: 1 });
+    const afterSingle = await compare();
+    const mark = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), {
+      source: { ...source, table: marker }, target: { ...dest, table: marker }, taskId: randomUUID(),
+    });
+    const view = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.view.read', input), {
+      source: { ...source, table: sourceView }, target: { ...dest, table: targetView }, create: true, taskId: randomUUID(),
+    });
+    const batch = { source, target: dest, tables: [
+      { source: origin, target: destination, comparison: afterSingle.stamp, selected: partitions(afterSingle).filter(diff => !diff.blocked).map(diff => diff.id) },
+      { source: marker, target: marker, comparison: mark.stamp, selected: [JSON.stringify(['table-comment', ''])] },
+    ], views: [{ source: sourceView, target: targetView, comparison: view.stamp, create: true, selected: ['create'] }],
+    taskId: randomUUID() } satisfies PostgresStructureBatchPreviewInput;
+    const plan = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.preview', input), batch);
+    expect(plan.views?.[0].mappedRelations).toContainEqual({ source: '"public"."p_sync_src_future_leaf"',
+      target: expect.stringMatching(/^"public"\."tabrelio_part_/) });
+    expect(await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.apply', input),
+      { ...batch, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation })).toMatchObject({ outcome: 'committed', affected: 5 });
+    expect(await tree()).toEqual(expect.arrayContaining(existing));
+    expect(await tree()).toHaveLength(existing.length + 4);
+    expect(partitions(await compare()).map(diff => diff.name)).toEqual(['"public"."p_sync_tgt_extra"']);
+    const newLeaf = (await right.query(`SELECT format('%I.%I',n.nspname,c.relname) AS name
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE t.parentrelid='public.p_sync_tgt_branch'::regclass AND pg_get_expr(c.relpartbound,c.oid)='FOR VALUES FROM (10) TO (20)'`,
+    [destination])).rows[0].name;
+    expect((await right.query(`INSERT INTO ${newLeaf}(bucket,id) VALUES (2,12) RETURNING note`)).rows).toEqual([{ note: '叶默认' }]);
+    await expect(right.query(`INSERT INTO ${destination}(bucket,id,note) VALUES (2,13,'短')`)).rejects.toMatchObject({ constraint: 'p_sync_note' });
+    expect((await right.query(`SELECT obj_description(indexrelid,'pg_class') AS note FROM pg_index WHERE indrelid=$1::regclass`, [newLeaf])).rows)
+      .toContainEqual({ note: '分区独立索引' });
+    expect((await right.query(`INSERT INTO ${destination}(bucket,id) VALUES (14,5) RETURNING tableoid::regclass::text AS leaf`)).rows[0].leaf)
+      .toMatch(/^tabrelio_part_/);
+    expect((await right.query(`SELECT bucket,id FROM ${targetView}`)).rows).toEqual([{ bucket: 14, id: 5 }]);
+    expect((await right.query('SELECT obj_description($1::regclass, \'pg_class\') AS note', [marker])).rows)
+      .toEqual([{ note: '分区同步完成' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
 
 test('迁移声明式分区树，保留分区路由、约束、序列与视图绑定', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);

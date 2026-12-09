@@ -8,6 +8,8 @@ import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
+import { postgresPartitionDifferences, preparePostgresPartitionAdditions } from './structurePartitions';
+import { readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
   readPostgresStructureDefinitions } from './structureDefinitions';
@@ -43,7 +45,7 @@ const dependencyError = '来源定义依赖目标库尚未核对的自定义对�
 const columnCategories = new Set(['default', 'nullability', 'column-comment', 'identity']);
 const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
-  policy: 14, comment: 15, rowSecurity: 16 };
+  policy: 14, comment: 15, rowSecurity: 16, partition: 17 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
@@ -151,7 +153,10 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const facts = await readPostgresStructureFacts(connection, table);
   const output = facts.output;
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
-  const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output);
+  const partitions = output.kind === 'p' && !output.partitionBound ? await readPostgresPartitionTree(connection, facts.oid) : undefined;
+  // 引用分区父表时 PostgreSQL 派生的子外键随新分区变动。比较逻辑外键，避免把派生对象当成额外定义。
+  const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p'
+    ? { ...output, constraints: output.constraints.filter(item => item.kind !== 'f' || !item.inherited) } : output);
   const enumColumns = await readPostgresTransferEnumColumns(connection, facts.oid);
   const { allowed: dependencies, enumReferences } = await readDependencies(connection, facts.oid, enumColumns);
   const enumTypes = new Map([...enumColumns.values()].map(({ type }) => [type.oid, type]));
@@ -209,13 +214,13 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
     addEntry(entries, 'trigger', name, trigger.value, [trigger.definitionKey, trigger.native.mode, trigger.native.comment]);
   for (const [name, { shape }] of policies) addEntry(entries, 'policy', name, JSON.stringify(shape, null, 2), shape);
   const order = [...columns.keys()];
-  const stamp = digest([facts.oid, state.c0, output.editStamp, order, [...entries], [...dependencies].sort(), databaseCollation,
+  const stamp = digest([facts.oid, state.c0, output.editStamp, order, [...entries], [...dependencies].sort(), databaseCollation, partitions,
     expressions.map(column => generationInputs.get(column.name)),
     [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta]),
     [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external]), [...identities],
     [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid]), [...enumReferences], [...serials]]);
   return { facts, sql: tableName(table), entries, columns, enumColumns, enumReferences, identities, serials, indexes, constraints, triggers, policies,
-    dependencies, generationInputs, order, stamp, databaseCollation };
+    dependencies, generationInputs, order, stamp, databaseCollation, partitions };
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
@@ -381,6 +386,17 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
   if (JSON.stringify(shared(source, target)) !== JSON.stringify(shared(target, source)))
     differences.push({ id: id('column-order', ''), category: 'column-order', name: '',
       source: source.order.join('、'), target: target.order.join('、'), blocked: '字段顺序需单独核对' });
+  if (source.partitions && target.partitions) {
+    const sameColumns = source.order.length === target.order.length && source.order.every(name =>
+      (['column', 'default', 'nullability', 'identity'] as const).every(category =>
+        source.entries.get(id(category, name))?.signature === target.entries.get(id(category, name))?.signature));
+    const issue = !sameColumns ? '补建分区前需核对两侧父表字段和默认值'
+      : source.databaseCollation !== target.databaseCollation ? '两端数据库默认排序规则不同' : undefined;
+    differences.push(...postgresPartitionDifferences(source.partitions, target.partitions, issue));
+  } else if (source.facts.output.kind === 'p' && !source.facts.output.partitionBound &&
+      target.facts.output.kind === 'p' && !target.facts.output.partitionBound) {
+    differences.push({ id: id('partition', ''), category: 'partition', name: '分区目录', blocked: '分区树目录不完整或超过同步预算' });
+  }
   return { stamp: digest([source.stamp, target.stamp, [...drops]]), differences };
 }
 
@@ -396,7 +412,7 @@ export async function readPostgresStructurePair(source: PostgresConnection, targ
     await assertDistinctPostgresRelations(source, target);
   check();
   if (writing) {
-    await target.query('LOCK TABLE ONLY ' + tableName(input.target.table) + ' IN ACCESS EXCLUSIVE MODE', undefined, small());
+    await target.query('LOCK TABLE ' + tableName(input.target.table) + ' IN ACCESS EXCLUSIVE MODE', undefined, small());
     await target.query("SET LOCAL statement_timeout = '120s'", undefined, small());
   }
   return readPostgresStructureSnapshots(source, target, input.source.table, input.target.table, check, bindings);
@@ -407,7 +423,12 @@ export async function startPostgresStructureTransactions(source: PostgresConnect
   await source.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', undefined, small());
   await startPostgresDdl(target, !writing);
   await target.query('SET TRANSACTION ISOLATION LEVEL ' + (writing ? 'READ COMMITTED' : 'REPEATABLE READ'), undefined, small());
-  for (const connection of [source, target]) await connection.query('SET LOCAL quote_all_identifiers = off', undefined, small());
+  for (const connection of [source, target]) {
+    await connection.query('SET LOCAL quote_all_identifiers = off', undefined, small());
+    // 分区边界反编译受会话时区、日期及间隔格式影响。两侧用相同格式比较目录。
+    await connection.query(`SELECT pg_catalog.set_config('TimeZone', 'UTC', true),
+      pg_catalog.set_config('DateStyle', 'ISO, YMD', true), pg_catalog.set_config('IntervalStyle', 'iso_8601', true)`, undefined, small());
+  }
 }
 
 export async function readPostgresStructureSnapshots(source: PostgresConnection, target: PostgresConnection,
@@ -443,6 +464,9 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     if (!diff || diff.blocked) throw Error('所选差异不可同步 ' + (diff?.name ?? ''));
     return diff;
   });
+  const partitions = entries.some(entry => entry.category === 'partition') && left.partitions && right.partitions
+    ? await preparePostgresPartitionAdditions(target, right.sql, left.partitions, right.partitions, new Set(selected)) : undefined;
+  check();
   const expected = new Map(right.entries), order = [...right.order];
   const updates: { phase: number; sql: string; foreign?: string }[] = [];
   const add = (phase: number, sql: string, foreign?: string) => updates.push({ phase, sql, foreign });
@@ -451,6 +475,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     if (value) expected.set(key, value);
     else expected.delete(key);
   };
+  for (const sql of partitions?.statements ?? []) add(phase.partition, sql);
   const alter = 'ALTER TABLE ONLY ' + right.sql + ' ';
   const newColumns = new Set(entries.filter(entry => entry.category === 'column' && !right.columns.has(entry.name)).map(entry => entry.name));
   const syncedEnums = new Map<string, TransferEnumColumn>();
@@ -784,6 +809,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const firstSecuritySwitch = updates.findIndex(item => item.phase === phase.rowSecurity);
   return { statements, generationEdits, columnDrops, steps: updates, enumPlans, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
     serialRelations: [...newSerials.values()].map(plan => plan.name),
+    partitionRelations: partitions?.names ?? [],
+    partitionBindings: partitions?.bindings ?? [],
     stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans, [...newSerials.values()].map(plan => plan.stamp)]),
     async execute(index: number) {
       const step = updates[index];
@@ -808,6 +835,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     },
     async verify() {
       const final = await readSnapshot(target, right.sql);
+      partitions?.verify(final.partitions);
       const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));
       verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);
       for (const [name, plan] of newSerials) { await plan.verify(final.serials.get(name)); check(); }

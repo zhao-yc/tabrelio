@@ -10,14 +10,15 @@ type Comments = [name: string, comment: string][];
 type DefaultChange = [column: string, expression: string | null];
 type PartitionCheck = [name: string, definition: string, validated: boolean, comment: string | null];
 type PartitionIndex = [name: string, unique: boolean, definition: string, comment: string | null, usesDatabaseCollation: boolean];
-interface Partition {
+export interface PostgresPartitionMember {
   oid: string; parent: string; schema: string; name: string; bound: string | null; key: string | null;
   heap: boolean; comment: string | null; columns: Comments;
   defaults: DefaultChange[]; checks: PartitionCheck[]; indexes: PartitionIndex[];
+  owned: boolean; issue?: string;
 }
 
 /** 区分各级可重放的本地定义和附属对象。附属索引必须挂在直接父分区的索引下。 */
-async function readTree(connection: PostgresConnection, oid: string): Promise<Partition[]> {
+export async function readPostgresPartitionTree(connection: PostgresConnection, oid: string): Promise<PostgresPartitionMember[] | undefined> {
   const result = await connection.query(`
     WITH RECURSIVE tree(oid, parent, depth, pending) AS (
       SELECT $1::oid, 0::oid, 0, false
@@ -93,6 +94,7 @@ async function readTree(connection: PostgresConnection, oid: string): Promise<Pa
     SELECT pg_catalog.jsonb_build_object('oid', c.oid::text, 'parent', t.parent::text,
       'schema', n.nspname, 'name', c.relname, 'bound', pg_catalog.pg_get_expr(c.relpartbound,c.oid),
       'key', pg_catalog.pg_get_partkeydef(c.oid), 'heap', COALESCE(am.amname = 'heap', false),
+      'owned', pg_catalog.pg_has_role(c.relowner, 'USAGE'),
       'comment', pg_catalog.obj_description(c.oid, 'pg_class'), 'columns', COALESCE(a.notes, '[]'::jsonb),
       'defaults', COALESCE(df.definitions, '[]'::jsonb), 'checks', COALESCE(ck.definitions, '[]'::jsonb),
       'indexes', COALESCE(ix.definitions, '[]'::jsonb))::text,
@@ -118,26 +120,66 @@ async function readTree(connection: PostgresConnection, oid: string): Promise<Pa
     LEFT JOIN defaults df ON df.oid=c.oid LEFT JOIN checks ck ON ck.conrelid=c.oid LEFT JOIN indexes ix ON ix.oid=c.oid
     ORDER BY t.depth, pg_catalog.pg_get_expr(c.relpartbound,c.oid)='DEFAULT', n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"
   `, [oid], { rows: limit + 1, bytes: 2 * 1024 * 1024 });
-  if (result.truncated || !result.rows.length || result.rows.length > limit)
-    throw Error('分区树目录不完整或超过新建传输预算');
+  if (result.truncated || !result.rows.length || result.rows.length > limit) return;
   return result.rows.map(row => {
     if (typeof row.c0 !== 'string') throw Error('无法读取分区目录');
-    const part = JSON.parse(row.c0) as Partition;
-    if (row.c1 !== 't') throw Error('分区包含不兼容的本地定义、外部关系或自定义依赖：' + qualified(part.schema, part.name));
-    if (part.defaults.some(([, expression]) => expression !== null && containsPostgresSequenceCall(expression)) ||
+    const part = JSON.parse(row.c0) as PostgresPartitionMember;
+    if (row.c1 !== 't') part.issue = '分区包含不兼容的本地定义、外部关系或自定义依赖';
+    else if (part.defaults.some(([, expression]) => expression !== null && containsPostgresSequenceCall(expression)) ||
         part.checks.some(([, definition]) => containsPostgresSequenceCall(definition)) ||
         part.indexes.some(([, , definition]) => containsPostgresSequenceCall(definition)))
-      throw Error('子分区定义依赖无法重建的序列：' + qualified(part.schema, part.name));
-    if (part.parent === '0' && (!part.key || part.bound) ||
+      part.issue = '子分区定义依赖无法重建的序列';
+    else if (part.parent === '0' && (!part.key || part.bound) ||
         part.parent !== '0' && (!part.bound || !/^(?:DEFAULT$|FOR VALUES )/.test(part.bound)) ||
-        part.key && !/^(?:RANGE|LIST|HASH) \(/.test(part.key)) throw Error('无法核对分区策略或边界');
+        part.key && !/^(?:RANGE|LIST|HASH) \(/.test(part.key)) part.issue = '无法核对分区策略或边界';
     return part;
   });
 }
 
-const storage = (part: Partition) => part.heap ? ' USING heap' : '';
+async function readTree(connection: PostgresConnection, oid: string) {
+  const parts = await readPostgresPartitionTree(connection, oid);
+  if (!parts) throw Error('分区树目录不完整或超过新建传输预算');
+  for (const part of parts) if (part.issue) throw Error(part.issue + '：' + qualified(part.schema, part.name));
+  return parts;
+}
+
+const storage = (part: PostgresPartitionMember) => part.heap ? ' USING heap' : '';
 const comment = (kind: 'TABLE' | 'COLUMN' | 'CONSTRAINT' | 'INDEX', sql: string, value: string) =>
   'COMMENT ON ' + kind + ' ' + sql + ' IS ' + postgresDdlLiteral(value);
+
+export function postgresPartitionSignature(part: PostgresPartitionMember, table: string, parent: string | undefined) {
+  return JSON.stringify([table, parent ?? null, part.key, part.bound, part.heap, part.comment, part.columns, part.defaults, part.checks, part.indexes]);
+}
+
+/** 默认值先于下一级分区设置，约束和索引在历史数据就绪后再建。 */
+export function postgresPartitionCreation(part: PostgresPartitionMember, to: string, parent: string) {
+  const { schema, name } = postgresRelationName(to);
+  const indexes = part.indexes.map(([original, ...shape]): PartitionIndex => [
+    'tabrelio_part_idx_' + createHash('sha256').update(to + '\0' + qualified(part.schema, original)).digest('hex').slice(0, 24), ...shape,
+  ]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return {
+    names: [name, ...indexes.map(([index]) => index)],
+    expected: postgresPartitionSignature({ ...part, indexes }, to, parent),
+    beforeData: [
+      `CREATE TABLE ${to} PARTITION OF ${parent} ${part.bound}` + (part.key ? ' PARTITION BY ' + part.key : '') + storage(part),
+      ...part.defaults.map(([column, expression]) => 'ALTER TABLE ONLY ' + to + ' ALTER COLUMN ' + quote(column) +
+        (expression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + expression + ')')),
+    ],
+    afterData: [
+      ...part.checks.flatMap(([constraint, definition, , note]) => [
+        `ALTER TABLE ${to} ADD CONSTRAINT ${quote(constraint)} ${definition}`,
+        ...(note === null ? [] : [comment('CONSTRAINT', quote(constraint) + ' ON ' + to, note)]),
+      ]),
+      ...(part.comment === null ? [] : [comment('TABLE', to, part.comment)]),
+      ...part.columns.map(([column, note]) => comment('COLUMN', to + '.' + quote(column), note)),
+      // 上级索引先创建。即使本地索引定义相同，也保持独立的挂接身份。
+      ...indexes.flatMap(([index, unique, definition, note]) => [
+        `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${quote(index)} ON ${to} ${definition}`,
+        ...(note === null ? [] : [comment('INDEX', qualified(schema, index), note)]),
+      ]),
+    ],
+  };
+}
 
 /** 目标子分区跟随选定的 schema。异名根表使用稳定名称，避免同库占名和批内歧义。 */
 export async function preparePostgresTransferPartitions(source: PostgresConnection, target: PostgresConnection,
@@ -157,40 +199,16 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     const to = qualified(schema, childName), parent = byOid.get(part.parent);
     if (!parent) throw Error('分区树缺少上级关系');
     byOid.set(part.oid, to);
-    // 本地索引使用独立名称，避免与 PostgreSQL 为上级索引生成的附属索引争用名称。
-    const indexes = part.indexes.map(([original, ...shape]): PartitionIndex => [
-      'tabrelio_part_idx_' + createHash('sha256').update(to + '\0' + qualified(part.schema, original)).digest('hex').slice(0, 24), ...shape,
-    ]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    return { part, from, to, parent, childName, indexes };
+    return { part, from, to, ...postgresPartitionCreation(part, to, parent) };
   });
-  const signature = (part: Partition, table: string, parent: string | undefined) =>
-    JSON.stringify([table, parent ?? null, part.key, part.bound, part.heap, part.comment, part.columns, part.defaults, part.checks, part.indexes]);
-  const expected = parts.map(({ part, to, parent, indexes }) => signature({ ...part, indexes }, to, parent)).sort();
+  const expected = parts.map(part => part.expected).sort();
   return {
     clause: ' PARTITION BY ' + root.key + storage(root),
-    names: parts.flatMap(({ childName, indexes }) => [childName, ...indexes.map(([index]) => index)]),
+    names: parts.flatMap(part => part.names),
     usesDatabaseCollation: children.some(part => part.indexes.some(index => index[4])),
     bindings: parts.map(({ part, from, to }) => ({ sourceOid: part.oid, source: from, target: to })),
-    // 在创建下一级前设置分区默认值，保证后代继承的起点与来源一致。
-    beforeData: parts.flatMap(({ part, to, parent }) => [
-      `CREATE TABLE ${to} PARTITION OF ${parent} ${part.bound}` + (part.key ? ' PARTITION BY ' + part.key : '') + storage(part),
-      ...part.defaults.map(([column, expression]) => 'ALTER TABLE ONLY ' + to + ' ALTER COLUMN ' + quote(column) +
-        (expression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + expression + ')')),
-    ]),
-    // 后装 CHECK 可保留 NOT VALID 约束建立前已存在的记录。分区父级的本地约束会由 PostgreSQL 继承。
-    afterData: parts.flatMap(({ part, to, indexes }) => [
-      ...part.checks.flatMap(([name, definition, , note]) => [
-        `ALTER TABLE ${to} ADD CONSTRAINT ${quote(name)} ${definition}`,
-        ...(note === null ? [] : [comment('CONSTRAINT', quote(name) + ' ON ' + to, note)]),
-      ]),
-      ...(part.comment === null ? [] : [comment('TABLE', to, part.comment)]),
-      ...part.columns.map(([column, note]) => comment('COLUMN', to + '.' + quote(column), note)),
-      // 上级索引先创建。即使本地索引定义相同，也保持独立的挂接身份。
-      ...indexes.flatMap(([index, unique, definition, note]) => [
-        `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${quote(index)} ON ${to} ${definition}`,
-        ...(note === null ? [] : [comment('INDEX', qualified(schema, index), note)]),
-      ]),
-    ]),
+    beforeData: parts.flatMap(part => part.beforeData),
+    afterData: parts.flatMap(part => part.afterData),
     stamp: JSON.stringify([root, children, expected]),
     async verifySource() {
       if (JSON.stringify(await readTree(source, sourceOid)) !== JSON.stringify([root, ...children]))
@@ -199,7 +217,7 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     async verify(oid: string) {
       const [actualRoot, ...children] = await readTree(target, oid);
       const names = new Map([[actualRoot.oid, targetTable], ...children.map(part => [part.oid, qualified(part.schema, part.name)] as const)]);
-      const verified = children.map(part => signature(part, names.get(part.oid)!, names.get(part.parent))).sort();
+      const verified = children.map(part => postgresPartitionSignature(part, names.get(part.oid)!, names.get(part.parent))).sort();
       if (actualRoot.key !== root.key || actualRoot.heap !== root.heap || JSON.stringify(verified) !== JSON.stringify(expected))
         throw Error('目标分区树回读与预览不同，整批未提交');
     },

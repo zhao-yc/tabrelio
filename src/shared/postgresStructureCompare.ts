@@ -49,7 +49,7 @@ export type PostgresStructureBatchPreviewInput = z.infer<typeof postgresStructur
 export type PostgresStructureBatchApplyInput = z.infer<typeof postgresStructureBatchApplySchema>;
 export type PostgresStructureTablePair = z.infer<typeof tablePair>;
 export type PostgresStructureDifferenceCategory = 'column' | 'default' | 'nullability' | 'column-comment' | 'column-order' |
-  'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy' | 'row-security' | 'identity';
+  'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy' | 'row-security' | 'identity' | 'partition';
 export interface PostgresStructureColumnDrop {
   name: string;
   required: string[];
@@ -93,7 +93,7 @@ export interface PostgresStructureBatchPreview {
 
 export const postgresStructureCompareZh = {
   title: 'PostgreSQL 结构比较与同步', source: '来源', target: '目标',
-  direction: '同步方向为来源到目标。按名称比较字段、约束、索引、触发器和策略。',
+  direction: '同步方向为来源到目标。比较字段、约束、索引、触发器、策略和分区。',
   run: '比较结构', preview: '预览所选同步', apply: '确认同步结构', cancel: '取消', close: '关闭',
   comparing: '正在核对 PostgreSQL 结构', applying: '正在同步 PostgreSQL 结构',
   confirmation: '输入准确的目标名', statements: '同步 SQL',
@@ -109,6 +109,6 @@ export const postgresStructureCompareZh = {
   categories: {
     column: '字段定义', default: '默认值', nullability: '可空性', 'column-comment': '字段备注', 'column-order': '字段顺序',
     constraint: '约束', index: '索引', 'table-comment': '表备注', 'table-options': '表选项', trigger: '触发器', policy: '行级策略',
-    'row-security': '行级安全状态', identity: '标识列',
+    'row-security': '行级安全状态', identity: '标识列', partition: '分区',
   } satisfies Record<PostgresStructureDifferenceCategory, string>,
 } as const;
