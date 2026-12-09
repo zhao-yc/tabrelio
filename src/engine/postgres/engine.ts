@@ -821,7 +821,7 @@ export class PostgresEngine {
         return snapshots.report;
       }
       if (snapshots.report.stamp !== sync.comparison) throw Error(postgresStructureCompareZh.stale);
-      const plan = await preparePostgresStructureSync(target, snapshots, sync.selected, check);
+      const plan = await preparePostgresStructureSync(source, target, snapshots, sync.selected, check);
       if (writing) {
         if (previous!.stamp !== plan.stamp) throw Error(postgresStructureCompareZh.stale);
         return remember(await applyPostgresStructureSync(source, target, plan, sync.selected.length, check, committing));

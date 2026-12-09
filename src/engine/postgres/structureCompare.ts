@@ -11,6 +11,7 @@ import { readPostgresStructureFacts } from './relationStructure';
 import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPartitionDifferences,
   preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion } from './structurePartitions';
 import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
+import { readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
 import { readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
@@ -273,6 +274,8 @@ function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string
 
 const dropDependencyLabel = ({ category, name }: PostgresColumnDropEffects['required'][number]) =>
   ({ column: '生成列', constraint: '约束', index: '索引' })[category] + ' ' + name;
+const isPartitionKeyConstraint = (kind: string | undefined): kind is PostgresPartitionConstraintKind =>
+  kind === 'p' || kind === 'u' || kind === 'f';
 
 /** 对分区父表开放 PostgreSQL 能递归重建且能完整回读的变更。 */
 function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snapshot) {
@@ -293,9 +296,13 @@ function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snaps
     return;
   }
   if (category === 'constraint') {
-    const checks = [source, target].flatMap(side => side.facts.output.constraints.filter(item => item.name === name));
-    if (checks.some(item => item.kind !== 'c' || !item.check?.enforced || item.check.noInherit))
-      return '分区父表支持可继承且生效的 CHECK 约束';
+    const constraints = [source, target].flatMap(side => side.facts.output.constraints.filter(item => item.name === name && !item.inherited));
+    if (constraints.some(item => item.kind === 'c' ? !item.check?.enforced || item.check.noInherit
+      : !isPartitionKeyConstraint(item.kind) || item.kind === 'f' && !item.foreign?.enforced))
+      return '分区父表支持生效的 CHECK、主键、唯一键和外键约束';
+    const wanted = source.constraints.get(name);
+    if (wanted?.kind === 'f' && !wanted.validated && (target.facts.output.serverVersion ?? 0) < 180000)
+      return '分区父表的未验证外键需要目标 PostgreSQL 18 或更新版本';
     if (target.partitions.some(part => part.checks.some(([constraint]) => constraint === name)))
       return '目标子分区已有同名的本地 CHECK';
     return;
@@ -522,7 +529,8 @@ export type PostgresStructureBatchParents = {
 const matchesForeignFields = (key: string[], fields: string[]) => key.length === fields.length && key.every(name => fields.includes(name));
 
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
-export async function preparePostgresStructureSync(target: PostgresConnection, pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
+export async function preparePostgresStructureSync(sourceConnection: PostgresConnection, target: PostgresConnection,
+  pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
   selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents) {
   const { left, right, drops, report } = pair;
   const diffs = new Map(report.differences.map(item => [item.id, item]));
@@ -545,6 +553,9 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     ? postgresPartitionDefaults(parentChanges, rootDefaults(right, convertedFields)) : undefined;
   const partitionDefaults: ReturnType<typeof preparePostgresPartitionDefaultConversion>[] = [];
   const partitionIndexes = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionIndex>>>();
+  type ConstraintFamily = Awaited<ReturnType<typeof readPostgresPartitionConstraintFamily>>;
+  const partitionConstraints = new Map<string, { before?: ConstraintFamily; after?: ConstraintFamily;
+    kind?: PostgresPartitionConstraintKind; commentsOnly: boolean }>();
   check();
   const expected = new Map(right.entries), order = [...right.order];
   const updates: { phase: number; sql: string; foreign?: string }[] = [];
@@ -818,8 +829,18 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       const before = right.constraints.get(name), after = left.constraints.get(name);
       const backing = [...left.indexes.values()].find(index => index.constraint === name);
       const oldBacking = [...right.indexes.values()].find(index => index.constraint === name);
-      if (before && after && constraintDefinition(before) === constraintDefinition(after) && before.validated === after.validated &&
-          before.foreignTypes === after.foreignTypes && backing?.definition === oldBacking?.definition) {
+      const commentsOnly = !!before && !!after && constraintDefinition(before) === constraintDefinition(after) && before.validated === after.validated &&
+        before.foreignTypes === after.foreignTypes && backing?.definition === oldBacking?.definition;
+      if (parentChanges && (isPartitionKeyConstraint(before?.kind) || isPartitionKeyConstraint(after?.kind))) {
+        const original = before && isPartitionKeyConstraint(before.kind)
+          ? await readPostgresPartitionConstraintFamily(target, right.facts.oid, name, before.kind, parentChanges) : undefined;
+        check();
+        const kind = after && isPartitionKeyConstraint(after.kind) ? after.kind : undefined;
+        const desired = kind && await readPostgresPartitionConstraintFamily(sourceConnection, left.facts.oid, name, kind, left.partitions);
+        check();
+        partitionConstraints.set(name, { before: original, after: desired, kind, commentsOnly });
+      }
+      if (commentsOnly) {
         if (before.comment !== after.comment) add(phase.comment, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
         if (backing && backing.comment !== oldBacking?.comment)
           add(phase.comment, comment('INDEX ' + qualified(right.facts.output.schema, backing.name), backing.comment));
@@ -832,10 +853,16 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       if (parentChanges && (left.references.get(key) ?? []).some(column =>
         left.entries.get(id('column', column))?.signature !== expected.get(id('column', column))?.signature ||
         (left.columns.get(column)?.collation === 'pg_catalog."default"' && left.databaseCollation !== right.databaseCollation)))
-        throw Error('请一并同步 CHECK 引用的兼容字段 ' + name);
+        throw Error('请一并同步分区约束引用的兼容字段 ' + name);
       if (after.kind === 'p' && details.keyColumns?.some(column => expected.get(id('nullability', column))?.value !== 'NOT NULL'))
         throw Error('请一并选择主键所用字段及非空设置 ' + name);
-      if (details.foreign && !after.self) {
+      if (details.foreign && after.self && parentChanges) {
+        const fields = [...new Set(details.foreign.pairs.map(pair => pair.remote))];
+        if (fields.some(field => left.entries.get(id('column', field))?.signature !== expected.get(id('column', field))?.signature))
+          throw Error('请一并同步自引用外键父字段 ' + name);
+        foreignParents.set(name, { oid: right.facts.oid, indexes: [],
+          afterKeys: { ...postgresRelationName(right.sql), fields } });
+      } else if (details.foreign && !after.self) {
         const { schema, name: table } = after.reference ?? { schema: details.foreign.schema, name: details.foreign.table };
         const qualifier = qualified(schema, table), { pairs } = details.foreign;
         const fields = [...new Set(pairs.map(pair => pair.remote))];
@@ -918,7 +945,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     partitionRelations: [...(partitions?.names ?? []), ...[...partitionIndexes.values()].flatMap(item => item.names)],
     partitionBindings: partitions?.bindings ?? [],
     stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans,
-      [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp])]),
+      [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp]), [...partitionConstraints]]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
@@ -952,6 +979,20 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       }
       if (final.partitions) for (const [name, plan] of partitionIndexes) {
         await plan.verify(final.partitions, final.facts.indexIds.get(name), !!convertedFields.size);
+        check();
+      }
+      if (final.partitions) for (const [name, { before, after, kind, commentsOnly }] of partitionConstraints) {
+        if (after && kind) {
+          const actual = await readPostgresPartitionConstraintFamily(target, final.facts.oid, name, kind, final.partitions);
+          if (actual.root.validated !== after.root.validated || actual.root.deferrable !== after.root.deferrable ||
+              actual.root.deferred !== after.root.deferred || commentsOnly && !convertedFields.size && actual.root.oid !== before?.root.oid)
+            throw Error('分区约束回读状态与同步预览不同：' + name);
+        }
+        if (before && !commentsOnly) {
+          const remaining = await target.query('SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE oid=ANY($1::oid[]))',
+            [before.family.map(item => item.oid)], small());
+          if (remaining.truncated || remaining.rows[0]?.c0 !== 't') throw Error('旧分区约束仍存在：' + name);
+        }
         check();
       }
       const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));

@@ -117,7 +117,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
   const serialRelations = new Set<string>();
   for (const [name, item] of snapshots) {
-    const plan = await preparePostgresStructureSync(target, item.snapshot, item.selected, check, parents);
+    const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents);
     for (const relation of plan.partitionRelations) {
       if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
       reservedNames.add(relation);

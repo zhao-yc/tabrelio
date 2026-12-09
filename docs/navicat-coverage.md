@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构同步可增删和替换已有分区父表的主键、唯一键与外键，按表配对绑定自引用和跨表外键，并在提交前核对各级分区的实际约束。M02 继续为部分覆盖。[同步分区父表的主键、唯一键和外键](development/postgres-structure-compare-20261202.md#同步分区父表的主键唯一键和外键)
+
 PostgreSQL 结构同步可更新已有分区父表的独立索引，按层建立附属索引并保留同定义的本地索引。M02 继续为部分覆盖。[同步分区父表的索引](development/postgres-structure-compare-20261202.md#同步分区父表的索引)
 
 PostgreSQL 结构同步支持已有分区父表上非分区键字段的兼容文本和精确数值类型转换，检查各叶分区存量值及需要保留的默认值。M02 继续为部分覆盖。[同步字段缩容和精确数值类型](development/postgres-structure-compare-20261202.md#同步字段缩容和精确数值类型)

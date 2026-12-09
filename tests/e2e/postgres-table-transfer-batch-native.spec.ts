@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Locator, TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
-import type { PostgresStructureBatchPreviewInput, PostgresStructureSyncPreview, PostgresStructureSyncPreviewInput } from '../../src/shared/postgresStructureCompare';
+import type { PostgresStructureBatchPreviewInput, PostgresStructureComparison,
+  PostgresStructureSyncPreview, PostgresStructureSyncPreviewInput } from '../../src/shared/postgresStructureCompare';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresTableTransferZh as single, type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchInput,
   type PostgresTableTransferInput, type PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
@@ -32,6 +33,105 @@ function transferFixture(info: TestInfo) {
   const right = new Client({ ...options, port: targetPort, database: target });
   return { page, left, right, database, target, port, targetPort, user, password };
 }
+
+test('同步 PostgreSQL 分区表主键、唯一键与外键，核对按表配对和整批回滚', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const fromOwners = '"public"."分区账户来源"', toOwners = '"public"."分区账户目标"';
+  const fromOrders = '"public"."分区订单来源"', toOrders = '"public"."分区订单目标"';
+  const reference = 'public.p_rel_codes';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    const init = async (client: Client, owner: string, order: string, side: string) => client.query(`
+      CREATE TABLE ${reference}(id int PRIMARY KEY);
+      INSERT INTO ${reference} VALUES (7);
+      CREATE TABLE ${owner}(region int NOT NULL, account int NOT NULL, previous int, code int) PARTITION BY RANGE(region);
+      CREATE TABLE p_rel_${side}_owner_branch PARTITION OF ${owner} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(account);
+      CREATE TABLE p_rel_${side}_owner_leaf PARTITION OF p_rel_${side}_owner_branch DEFAULT;
+      CREATE TABLE p_rel_${side}_owner_default PARTITION OF ${owner} DEFAULT;
+      CREATE TABLE ${order}(region int, sale int, owner int, audit int, legacy int) PARTITION BY RANGE(region);
+      CREATE TABLE p_rel_${side}_order_branch PARTITION OF ${order} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(sale);
+      CREATE TABLE p_rel_${side}_order_leaf PARTITION OF p_rel_${side}_order_branch DEFAULT;
+      CREATE TABLE p_rel_${side}_order_default PARTITION OF ${order} DEFAULT;`);
+    await init(left, fromOwners, fromOrders, 'src');
+    await init(right, toOwners, toOrders, 'tgt');
+    await left.query(`ALTER TABLE ${fromOwners} ADD CONSTRAINT p_rel_pk PRIMARY KEY(region,account);
+      ALTER TABLE ${fromOwners} ADD CONSTRAINT p_rel_code_unique UNIQUE(region,account,code);
+      ALTER TABLE ${fromOwners} ADD CONSTRAINT p_rel_self FOREIGN KEY(region,previous) REFERENCES ${fromOwners}(region,account) DEFERRABLE INITIALLY DEFERRED;
+      ALTER TABLE ${fromOrders} ADD CONSTRAINT p_rel_owner FOREIGN KEY(region,owner) REFERENCES ${fromOwners}(region,account) ON UPDATE CASCADE;
+      ALTER TABLE ${fromOrders} ADD CONSTRAINT p_rel_legacy FOREIGN KEY(legacy) REFERENCES ${reference}(id) NOT VALID;
+      COMMENT ON CONSTRAINT p_rel_owner ON ${fromOrders} IS '来源配对外键';`);
+    await right.query(`CREATE UNIQUE INDEX p_rel_local_unique ON p_rel_tgt_owner_leaf(region,account);
+      ALTER TABLE ${toOrders} ADD CONSTRAINT p_rel_owner FOREIGN KEY(audit) REFERENCES ${reference}(id);
+      ALTER TABLE ${toOrders} ADD CONSTRAINT p_rel_remove FOREIGN KEY(audit) REFERENCES ${reference}(id);
+      INSERT INTO ${toOwners} VALUES (1,1,NULL,11),(20,1,NULL,2),(20,1,NULL,3);
+      INSERT INTO ${toOrders} VALUES (1,1,99,7,99),(20,2,1,7,7);`);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const item of profiles) saved.push((await window.dbark.invoke('connections.save', item)).id);
+      return saved;
+    }, [profile('关系约束来源', database, port), profile('关系约束目标', target, targetPort)]);
+    await page.reload();
+    const source = { connectionId: ids[0], database }, dest = { connectionId: ids[1], database: target };
+    const pairs = [{ source: fromOwners, target: toOwners }, { source: fromOrders, target: toOrders }];
+    const reports: PostgresStructureComparison[] = [];
+    for (const pair of pairs) reports.push(await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), {
+      source: { ...source, table: pair.source }, target: { ...dest, table: pair.target }, tablePairs: pairs, taskId: randomUUID(),
+    }));
+    expect(reports[1].differences.find(item => item.name === 'p_rel_owner')?.foreignBinding)
+      .toEqual({ source: fromOwners, target: toOwners });
+    const tables = pairs.map((pair, index) => ({ ...pair, comparison: reports[index].stamp,
+      selected: reports[index].differences.filter(item => item.category === 'constraint' && !item.blocked).map(item => item.id) }));
+    expect(tables.map(table => table.selected.length)).toEqual([3, 3]);
+    const batch = { source, target: dest, tables, tablePairs: pairs, taskId: randomUUID() } satisfies PostgresStructureBatchPreviewInput;
+    const run = async () => {
+      const plan = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.preview', input), { ...batch, taskId: randomUUID() });
+      const primary = plan.statements.findIndex(step => step.sql.includes('ADD CONSTRAINT "p_rel_pk"'));
+      const foreign = plan.statements.findIndex(step => step.sql.includes('ADD CONSTRAINT "p_rel_owner"'));
+      expect(primary).toBeGreaterThanOrEqual(0);
+      expect(foreign).toBeGreaterThan(primary);
+      expect(plan.statements[foreign].sql).toContain('REFERENCES ' + toOwners);
+      return page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.apply', input),
+        { ...batch, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    };
+    const roots = async () => (await right.query(`SELECT conname AS name, oid::text, conrelid::text AS relation
+      FROM pg_constraint WHERE conrelid IN ($1::regclass,$2::regclass) AND conparentid=0 AND contype IN ('p','u','f')
+      ORDER BY conrelid,conname`, [toOwners, toOrders])).rows;
+    const original = await roots();
+    const localIndex = (await right.query("SELECT 'public.p_rel_local_unique'::regclass::oid::text AS oid")).rows[0].oid;
+    expect(await run()).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('could not create unique index') });
+    expect(await roots()).toEqual(original);
+    await right.query(`DELETE FROM ${toOwners} WHERE region=20 AND code=3`);
+    expect(await run()).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('p_rel_owner') });
+    expect(await roots()).toEqual(original);
+    await right.query(`UPDATE ${toOrders} SET owner=1 WHERE region=1`);
+    expect(await run()).toMatchObject({ outcome: 'committed', affected: 6 });
+
+    expect((await right.query(`SELECT c.oid::text, EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid) AS attached
+      FROM pg_class c WHERE c.oid='public.p_rel_local_unique'::regclass`)).rows).toEqual([{ oid: localIndex, attached: false }]);
+    const owners = await right.query(`SELECT conname, confrelid=$1::regclass AS self, condeferred AS deferred
+      FROM pg_constraint WHERE conrelid=$1::regclass AND conparentid=0 AND conname='p_rel_self'`, [toOwners]);
+    expect(owners.rows).toEqual([{ conname: 'p_rel_self', self: true, deferred: true }]);
+    const legacy = await right.query(`SELECT c.conrelid=$1::regclass AS parent,c.convalidated AS validated
+      FROM pg_constraint c WHERE c.contype='f' AND c.conname='p_rel_legacy' AND c.conrelid IN
+        (SELECT relid FROM pg_partition_tree($1::regclass)) ORDER BY c.conrelid`, [toOrders]);
+    expect(legacy.rows).toHaveLength(4);
+    expect(legacy.rows.every(item => !item.validated)).toBe(true);
+    expect((await right.query(`SELECT legacy FROM ${toOrders} WHERE region=1`)).rows).toEqual([{ legacy: 99 }]);
+    await expect(right.query(`INSERT INTO ${toOrders} VALUES (1,3,1,7,99)`)).rejects.toMatchObject({ code: '23503' });
+    await right.query(`UPDATE ${toOwners} SET account=4 WHERE region=1 AND account=1`);
+    expect((await right.query(`SELECT owner FROM ${toOrders} WHERE region=1`)).rows).toEqual([{ owner: 4 }]);
+    expect((await roots()).map(item => item.name).sort()).toEqual(['p_rel_code_unique','p_rel_legacy','p_rel_owner','p_rel_pk','p_rel_self']);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
 
 test('同步 PostgreSQL 分区父表索引，显式挂接并保留同定义的本地索引', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
