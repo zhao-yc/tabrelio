@@ -12,6 +12,7 @@ type PartitionCheck = [name: string, definition: string, validated: boolean, com
 type PartitionIndex = [name: string, unique: boolean, definition: string, comment: string | null, usesDatabaseCollation: boolean];
 export interface PostgresPartitionMember {
   oid: string; parent: string; schema: string; name: string; bound: string | null; key: string | null;
+  keyFields: string[];
   heap: boolean; comment: string | null; columns: Comments;
   defaults: DefaultChange[]; checks: PartitionCheck[]; indexes: PartitionIndex[];
   owned: boolean; issue?: string;
@@ -94,6 +95,12 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
     SELECT pg_catalog.jsonb_build_object('oid', c.oid::text, 'parent', t.parent::text,
       'schema', n.nspname, 'name', c.relname, 'bound', pg_catalog.pg_get_expr(c.relpartbound,c.oid),
       'key', pg_catalog.pg_get_partkeydef(c.oid), 'heap', COALESCE(am.amname = 'heap', false),
+      'keyFields', ARRAY(SELECT a.attname::text FROM pg_catalog.pg_attribute a
+        WHERE pt.partrelid IS NOT NULL AND a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+          AND (a.attnum=ANY(pt.partattrs) OR pt.partexprs IS NOT NULL AND EXISTS (
+            SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.oid
+              AND d.objsubid=a.attnum AND d.refclassid=d.classid AND d.refobjid=c.oid AND d.refobjsubid=0 AND d.deptype='i'))
+        ORDER BY a.attnum),
       'owned', pg_catalog.pg_has_role(c.relowner, 'USAGE'),
       'comment', pg_catalog.obj_description(c.oid, 'pg_class'), 'columns', COALESCE(a.notes, '[]'::jsonb),
       'defaults', COALESCE(df.definitions, '[]'::jsonb), 'checks', COALESCE(ck.definitions, '[]'::jsonb),
@@ -116,6 +123,7 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
               AND NOT (d.refclassid='pg_catalog.pg_namespace'::regclass AND d.refobjid=n.oid))
         ))
     FROM bounded t JOIN pg_catalog.pg_class c ON c.oid=t.oid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+    LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid=c.oid
     LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam LEFT JOIN shapes a ON a.oid=c.oid LEFT JOIN shapes parent ON parent.oid=t.parent
     LEFT JOIN defaults df ON df.oid=c.oid LEFT JOIN checks ck ON ck.conrelid=c.oid LEFT JOIN indexes ix ON ix.oid=c.oid
     ORDER BY t.depth, pg_catalog.pg_get_expr(c.relpartbound,c.oid)='DEFAULT', n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"

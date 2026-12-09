@@ -69,6 +69,7 @@ export function postgresStructureTypeChange(source: ColumnType, target: ColumnTy
 
 type Conversion = NonNullable<ReturnType<typeof postgresStructureTypeChange>>;
 export type PostgresStructureConversionCheck = { name: string; field: string; change: Conversion; retainedDefault?: string };
+export type PostgresStructureDefaultConversion = { name: string; change: Conversion; retainedDefault: string };
 const budget = () => ({ rows: 2, bytes: 8192 });
 const constantValue = String.raw`(?:NULL|[+-]?\s*(?:¤|(?:\d+(?:\.\d*)?|\.\d+)(?:E[+-]?\d+)?))`;
 const constantType = String.raw`(?:smallint|integer|bigint|int2|int4|int8|text|(?:numeric|varchar|character\s+varying)(?:\s*\(\s*\d+(?:\s*,\s*-?\s*\d+)?\s*\))?)`;
@@ -85,7 +86,8 @@ export function isPostgresStructureConstant(expression: string) {
 
 /** 检查所选字段共用一次目标扫描。预览和持锁执行各自读取目标当前数据。 */
 export async function validatePostgresStructureConversions(connection: PostgresConnection, table: string,
-  conversions: readonly PostgresStructureConversionCheck[], check: () => void) {
+  conversions: readonly PostgresStructureConversionCheck[], check: () => void,
+  { partitioned = false, partitionDefaults = [] }: { partitioned?: boolean; partitionDefaults?: readonly PostgresStructureDefaultConversion[] } = {}) {
   const guarded = conversions.filter(item => item.change.invalid);
   if (!guarded.length) return;
   // FORCE ROW LEVEL SECURITY 的表可能隐藏记录，不能以筛选后的数据通过无损检查。
@@ -94,7 +96,7 @@ export async function validatePostgresStructureConversions(connection: PostgresC
   check();
   const predicates = guarded.map(item => item.change.invalid!(item.field));
   const cases = predicates.map((predicate, index) => `WHEN (${predicate}) THEN ${index}`).join(' ');
-  const result = await connection.query(`SELECT (CASE ${cases} END)::text FROM ONLY ${table}
+  const result = await connection.query(`SELECT (CASE ${cases} END)::text FROM ${partitioned ? '' : 'ONLY '}${table}
     WHERE ${predicates.map(predicate => '(' + predicate + ')').join(' OR ')} LIMIT 1`, undefined, budget());
   check();
   if (result.truncated) throw Error('目标数据无损检查回包不完整');
@@ -105,14 +107,17 @@ export async function validatePostgresStructureConversions(connection: PostgresC
       ? '目标存量文本超出新长度：' + field.name
       : '目标存量数值超出新范围或需要舍入：' + field.name);
   }
-  const defaults = guarded.filter(item => item.retainedDefault !== undefined);
-  if (!defaults.length) return;
-  const expressions = defaults.map(({ change, retainedDefault }) => `(${change.invalid!(`(${retainedDefault})::${change.current}`)}) IS NOT TRUE`);
-  const values = await connection.query('SELECT ' + expressions.join(', '), undefined, budget(), undefined, 'extended');
-  check();
-  if (values.truncated || values.rows.length !== 1) throw Error('目标默认值无损检查回包不完整');
-  const incompatible = defaults.findIndex((_, index) => values.rows[0]['c' + index] !== 't');
-  if (incompatible >= 0) throw Error('目标原默认值无法无损转换，请同批同步默认值：' + defaults[incompatible].name);
+  const defaults = [...guarded, ...partitionDefaults].filter(item => item.change.invalid && item.retainedDefault !== undefined);
+  for (let start = 0; start < defaults.length; start += 128) {
+    const batch = defaults.slice(start, start + 128);
+    const expressions = batch.map(({ change, retainedDefault }) => `(${change.invalid!(`(${retainedDefault})::${change.current}`)}) IS NOT TRUE`);
+    const values = await connection.query('SELECT ' + expressions.join(', '), undefined, budget(), undefined, 'extended');
+    check();
+    if (values.truncated || values.rows.length !== 1) throw Error('目标默认值无损检查回包不完整');
+    const incompatible = batch.findIndex((_, index) => values.rows[0]['c' + index] !== 't');
+    if (incompatible >= 0) throw Error((partitioned ? '目标分区默认值无法无损转换：'
+      : '目标原默认值无法无损转换，请同批同步默认值：') + batch[incompatible].name);
+  }
 }
 
 /** ALTER TYPE 可能改写字面量的显式转换。只在原值和新值由服务器判定完全相等时接受这种改写。 */

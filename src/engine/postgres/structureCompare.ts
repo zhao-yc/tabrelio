@@ -8,7 +8,8 @@ import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
-import { postgresPartitionAttributeState, postgresPartitionDifferences, preparePostgresPartitionAdditions } from './structurePartitions';
+import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPartitionDifferences,
+  preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion } from './structurePartitions';
 import { readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
@@ -264,8 +265,10 @@ function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snaps
   if (category === 'table-comment' || category === 'column-comment') return;
   const left = source.columns.get(name), right = target.columns.get(name);
   if (category === 'column') {
-    if (!left || right) return '删除或修改已有分区字段类型需单独处理';
-    if (left.identity || source.serials.has(name)) return '分区表的标识列或序列字段需单独处理';
+    if (!left) return '删除已有分区字段需单独处理';
+    if (left.identity || right?.identity || source.serials.has(name) || target.serials.has(name)) return '分区表的标识列或序列字段需单独处理';
+    if (right && target.partitions.some(part => part.keyFields.includes(name))) return '此字段参与目标分区键或子分区键';
+    if (right && !postgresStructureTypeChange(left, right)) return '此分区字段类型或排序规则变更需单独处理';
     return;
   }
   if (category === 'default' || category === 'nullability') {
@@ -506,9 +509,15 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     ? await preparePostgresPartitionAdditions(target, right.sql, left.partitions, right.partitions, new Set(selected)) : undefined;
   const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition') ? right.partitions : undefined;
   const existingPartitions = new Set(parentChanges?.map(part => part.oid));
-  const defaultFields = entries.filter(entry => entry.category === 'default').map(entry => entry.name);
-  const directDefaults = (snapshot: Snapshot) => new Map(defaultFields.map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
-  const originalPartitionState = parentChanges && postgresPartitionAttributeState(parentChanges, directDefaults(right));
+  const convertedFields = new Set(parentChanges ? entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name) : []);
+  const defaultFields = entries.filter(entry => entry.category === 'default' && !convertedFields.has(entry.name)).map(entry => entry.name);
+  const rootDefaults = (snapshot: Snapshot, names: Iterable<string>) =>
+    new Map([...names].map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
+  const directDefaults = (snapshot: Snapshot) => rootDefaults(snapshot, defaultFields);
+  const originalPartitionState = parentChanges && postgresPartitionAttributeState(parentChanges, directDefaults(right), undefined, convertedFields);
+  const originalTypeDefaults = parentChanges && convertedFields.size
+    ? postgresPartitionDefaults(parentChanges, rootDefaults(right, convertedFields)) : undefined;
+  const partitionDefaults: ReturnType<typeof preparePostgresPartitionDefaultConversion>[] = [];
   check();
   const expected = new Map(right.entries), order = [...right.order];
   const updates: { phase: number; sql: string; foreign?: string }[] = [];
@@ -624,7 +633,15 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
         if (!change) throw Error('字段类型无法同步：' + name);
         const conversion: PostgresStructureConversionCheck = { name, field: identifier, change };
         const defaultKey = id('default', name);
-        if (destination.defaultExpression !== null) {
+        if (parentChanges && originalTypeDefaults) {
+          const replaceRoot = selectedIds.has(defaultKey);
+          const partition = preparePostgresPartitionDefaultConversion(parentChanges, originalTypeDefaults, conversion, replaceRoot);
+          if (partition.drop) add(phase.dropDependency, partition.drop);
+          for (const sql of partition.restore) add(phase.columnAttribute, sql);
+          partitionDefaults.push(partition);
+          if (!replaceRoot && destination.defaultExpression !== null)
+            retainedDefaults.set(defaultKey, { ...conversion, retainedDefault: destination.defaultExpression });
+        } else if (destination.defaultExpression !== null) {
           if (selected.includes(defaultKey)) {
             // 当旧默认值与新声明不兼容时，同批选择的新默认值应直接使用新类型。
             add(phase.dropDependency, alter + 'ALTER COLUMN ' + identifier + ' DROP DEFAULT');
@@ -850,7 +867,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   if (!batch) for (const sql of postgresTransferEnumSql(enumPlans, [right.sql])) add(phase.enumType, sql);
   const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
   if (!statements.length) throw Error('没有可执行的结构变更');
-  await validatePostgresStructureConversions(target, right.sql, conversions, check);
+  await validatePostgresStructureConversions(target, right.sql, conversions, check,
+    { partitioned: !!parentChanges, partitionDefaults: partitionDefaults.flatMap(item => item.checks) });
   await validatePostgresSequenceBackfill(target, right.sql, [...newIdentities, ...serialBackfill]);
   check();
   const firstDrop = updates.findIndex(item => item.phase === phase.dropGenerated || item.phase === phase.dropColumn);
@@ -885,8 +903,12 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       const final = await readSnapshot(target, right.sql);
       partitions?.verify(final.partitions);
       if (parentChanges && (!final.partitions ||
-          postgresPartitionAttributeState(final.partitions, directDefaults(final), partitions ? existingPartitions : undefined) !== originalPartitionState))
+          postgresPartitionAttributeState(final.partitions, directDefaults(final), partitions ? existingPartitions : undefined, convertedFields) !== originalPartitionState))
         throw Error('目标分区树或子分区本地定义与预览不同，事务未提交');
+      if (final.partitions && partitionDefaults.length) {
+        const actual = postgresPartitionDefaults(final.partitions, rootDefaults(final, convertedFields));
+        for (const item of partitionDefaults) await item.verify(target, actual, check);
+      }
       const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));
       verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);
       for (const [name, plan] of newSerials) { await plan.verify(final.serials.get(name)); check(); }

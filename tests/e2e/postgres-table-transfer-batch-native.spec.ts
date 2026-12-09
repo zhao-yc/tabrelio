@@ -33,6 +33,93 @@ function transferFixture(info: TestInfo) {
   return { page, left, right, database, target, port, targetPort, user, password };
 }
 
+test('无损同步 PostgreSQL 分区字段类型，核对全部叶片和直接写入默认值', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = '"public"."分区类型来源"', destination = '"public"."分区类型目标"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${origin} (bucket smallint, segment integer, amount numeric(6,1) DEFAULT 8,
+      label varchar(5) COLLATE "C" DEFAULT '新入口') PARTITION BY RANGE(bucket);
+      CREATE TABLE pc_src_part PARTITION OF ${origin} DEFAULT;`);
+    await right.query(`CREATE TABLE ${destination} (bucket integer, segment bigint, amount numeric(8,2) DEFAULT 12.30,
+      label text COLLATE "C" DEFAULT '根 ') PARTITION BY RANGE(bucket);
+      CREATE TABLE pc_tgt_branch PARTITION OF ${destination} FOR VALUES FROM (0) TO (10) PARTITION BY LIST ((segment % 2));
+      ALTER TABLE ONLY pc_tgt_branch ALTER COLUMN label SET DEFAULT '支 ';
+      CREATE TABLE pc_tgt_even PARTITION OF pc_tgt_branch FOR VALUES IN (0);
+      ALTER TABLE ONLY pc_tgt_even ALTER COLUMN label DROP DEFAULT;
+      CREATE TABLE pc_tgt_odd PARTITION OF pc_tgt_branch DEFAULT;
+      CREATE TABLE pc_tgt_outside PARTITION OF ${destination} DEFAULT;
+      ALTER TABLE ONLY pc_tgt_outside ALTER COLUMN amount SET DEFAULT 3.14;
+      CREATE INDEX pc_tgt_leaf_label ON pc_tgt_odd(label);
+      COMMENT ON INDEX pc_tgt_leaf_label IS '子分区原索引';
+      INSERT INTO ${destination} VALUES (1,2,9.10,'超长内容ABC'),(1,3,4.20,'甲  '),(20,0,5.00,'外层');`);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const item of profiles) saved.push((await window.dbark.invoke('connections.save', item)).id);
+      return saved;
+    }, [profile('类型来源', database, port), profile('类型目标', target, targetPort)]);
+    await page.reload();
+    const pair = { source: { connectionId: ids[0], database, table: origin }, target: { connectionId: ids[1], database: target, table: destination } };
+    const compare = () => page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), { ...pair, taskId: randomUUID() });
+    const fields = ['label', 'amount'].map(name => JSON.stringify(['column', name]));
+    const selected = [...fields, JSON.stringify(['default', 'label'])];
+    const draft = (comparison: string) => ({ ...pair, comparison, selected, taskId: randomUUID() });
+    const preview = (input: PostgresStructureSyncPreviewInput) =>
+      page.evaluate(data => window.dbark.invoke('postgres.structureCompare.preview', data), input);
+    const apply = (input: PostgresStructureSyncPreviewInput, plan: PostgresStructureSyncPreview) =>
+      page.evaluate(data => window.dbark.invoke('postgres.structureCompare.apply', data),
+        { ...input, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    const definitions = async () => (await right.query(`SELECT attname, pg_catalog.format_type(atttypid,atttypmod) AS type, count(*)::int AS n
+      FROM pg_attribute WHERE attrelid IN (SELECT relid FROM pg_partition_tree($1::regclass)) AND attname IN ('label','amount')
+      GROUP BY attname, type ORDER BY attname`, [destination])).rows;
+    const initial = await compare();
+    for (const name of ['bucket', 'segment']) expect(initial.differences.find(diff => diff.category === 'column' && diff.name === name)?.blocked)
+      .toContain('参与目标分区键或子分区键');
+    expect(initial.differences.filter(diff => fields.includes(diff.id)).every(diff => !diff.blocked)).toBe(true);
+    const original = await definitions();
+    await expect(preview(draft(initial.stamp))).rejects.toThrow('目标存量文本超出新长度：label');
+    await right.query(`UPDATE ${destination} SET label='热  ' WHERE bucket=1 AND segment=2`);
+    await expect(preview(draft(initial.stamp))).rejects.toThrow('目标分区默认值无法无损转换："public"."pc_tgt_outside"."amount"');
+    expect(await definitions()).toEqual(original);
+    await right.query('ALTER TABLE ONLY public.pc_tgt_outside ALTER COLUMN amount SET DEFAULT 3.10');
+    const current = await compare();
+    const request = draft(current.stamp);
+    const plan = await preview(request);
+    expect(plan.checkedColumns.sort()).toEqual(['amount', 'label']);
+    expect(plan.statements.some(sql => sql.startsWith(`ALTER TABLE ${destination} ALTER COLUMN "amount" TYPE`))).toBe(true);
+    expect(plan.statements.some(sql => sql.startsWith('ALTER TABLE "public"."pc_tgt_outside" ALTER COLUMN "amount" SET DEFAULT'))).toBe(true);
+    await right.query(`UPDATE ${destination} SET amount=4.25 WHERE bucket=1 AND segment=3`);
+    expect(await apply(request, plan)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('目标存量数值超出新范围或需要舍入：amount') });
+    expect(await definitions()).toEqual(original);
+    await right.query(`UPDATE ${destination} SET amount=4.20 WHERE bucket=1 AND segment=3`);
+    expect(await apply(request, await preview(draft(current.stamp)))).toMatchObject({ outcome: 'committed', affected: 3 });
+    expect(await definitions()).toEqual([{ attname: 'amount', type: 'numeric(6,1)', n: 5 },
+      { attname: 'label', type: 'character varying(5)', n: 5 }]);
+    expect((await right.query(`SELECT bucket,segment::text,amount::text,label FROM ${destination} ORDER BY bucket,segment`)).rows).toEqual([
+      { bucket: 1, segment: '2', amount: '9.1', label: '热  ' }, { bucket: 1, segment: '3', amount: '4.2', label: '甲  ' },
+      { bucket: 20, segment: '0', amount: '5.0', label: '外层' },
+    ]);
+    for (const [table, bucket, segment, label, amount] of [
+      [destination, 1, 4, '新入口', '12.3'], ['public.pc_tgt_even', 1, 6, null, '12.3'],
+      ['public.pc_tgt_odd', 1, 5, '支 ', '12.3'], ['public.pc_tgt_outside', 20, 1, '根 ', '3.1'],
+    ]) {
+      expect((await right.query(`INSERT INTO ${table}(bucket,segment) VALUES ($1,$2) RETURNING label,amount::text`, [bucket, segment])).rows)
+        .toEqual([{ label, amount }]);
+    }
+    expect((await right.query("SELECT obj_description('public.pc_tgt_leaf_label'::regclass,'pg_class') AS note")).rows)
+      .toEqual([{ note: '子分区原索引' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
+
 test('同步 PostgreSQL 分区父表字段、默认值与约束，核对各级现有分区', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const origin = '"public"."字段分区源"', destination = '"public"."字段分区目标"', marker = '"public"."字段分区标记"';

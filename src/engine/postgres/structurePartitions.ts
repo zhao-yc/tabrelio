@@ -4,6 +4,8 @@ import type { PostgresStructureDifference } from '../../shared/postgresStructure
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './relationPreflight';
 import { postgresPartitionCreation, postgresPartitionSignature, readPostgresPartitionTree, type PostgresPartitionMember } from './tableTransferPartitions';
+import { isPostgresStructureConstant, verifyPostgresStructureConvertedDefault,
+  type PostgresStructureConversionCheck, type PostgresStructureDefaultConversion } from './structureTypeChange';
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const tableName = (part: PostgresPartitionMember) => quote(part.schema) + '.' + quote(part.name);
@@ -98,16 +100,70 @@ export async function preparePostgresPartitionAdditions(connection: PostgresConn
   };
 }
 
-/** 父表默认值用 ONLY 修改。把相对默认值还原为每级直接插入时的实际定义，核对原子分区未被改写。 */
-export function postgresPartitionAttributeState(tree: readonly PostgresPartitionMember[],
-  rootDefaults: ReadonlyMap<string, string | null>, existing?: ReadonlySet<string>) {
+/** 分区目录以相对父级的差异表示默认值，逐级还原直接写入时生效的定义。 */
+export function postgresPartitionDefaults(tree: readonly PostgresPartitionMember[], rootDefaults: ReadonlyMap<string, string | null>) {
   const defaults = new Map<string, ReadonlyMap<string, string | null>>();
-  return JSON.stringify(tree.flatMap(part => {
+  for (const part of tree) {
     const values = new Map(defaults.get(part.parent) ?? rootDefaults);
     for (const [name, expression] of part.defaults) if (values.has(name)) values.set(name, expression);
     defaults.set(part.oid, values);
+  }
+  return defaults;
+}
+
+/** 父表默认值用 ONLY 修改。类型转换的默认值另按转换前后的实际值核对。 */
+export function postgresPartitionAttributeState(tree: readonly PostgresPartitionMember[],
+  rootDefaults: ReadonlyMap<string, string | null>, existing?: ReadonlySet<string>, converted: ReadonlySet<string> = new Set()) {
+  const defaults = postgresPartitionDefaults(tree, rootDefaults);
+  return JSON.stringify(tree.flatMap(part => {
     if (existing && !existing.has(part.oid)) return [];
-    const state = { ...memberState(part), defaults: part.defaults.filter(([name]) => !values.has(name)) };
-    return [[state, part.parent === '0' ? [] : [...values]]];
+    const state = { ...memberState(part), defaults: part.defaults.filter(([name]) => !rootDefaults.has(name) && !converted.has(name)) };
+    return [[state, part.parent === '0' ? [] : [...defaults.get(part.oid)!]]];
   }));
+}
+
+/** 递归改类型前解除旧默认值。重放时先恢复共享值，再按层恢复原本的覆盖与移除。 */
+export function preparePostgresPartitionDefaultConversion(tree: readonly PostgresPartitionMember[],
+  defaults: ReturnType<typeof postgresPartitionDefaults>, conversion: PostgresStructureConversionCheck, replaceRoot: boolean) {
+  const [root, ...children] = tree;
+  const { name, field, change } = conversion;
+  const before = new Map(tree.map(part => [part.oid, defaults.get(part.oid)!.get(name) ?? null]));
+  const rootDefault = before.get(root.oid)!;
+  const baseline = replaceRoot && !children.some(part => before.get(part.oid) === rootDefault) ? null : rootDefault;
+  const checks = new Map<string, PostgresStructureDefaultConversion>();
+  for (const part of replaceRoot ? children : tree) {
+    const expression = before.get(part.oid)!;
+    if (expression === null || checks.has(expression)) continue;
+    const location = tableName(part) + '.' + field;
+    if (!isPostgresStructureConstant(expression)) throw Error('无法核对目标分区默认表达式的无损转换：' + location);
+    checks.set(expression, { change, retainedDefault: expression, name: location });
+  }
+  const restore: string[] = [];
+  const restored = new Map<string, string | null>();
+  for (const part of tree) {
+    const value = part.parent === '0' ? baseline : before.get(part.oid)!;
+    restored.set(part.oid, value);
+    if (value === (restored.get(part.parent) ?? null)) continue;
+    restore.push('ALTER TABLE ' + tableName(part) + ' ALTER COLUMN ' + field +
+      (value === null ? ' DROP DEFAULT' : ` SET DEFAULT ((${value})::${change.current})`));
+  }
+  return {
+    checks: [...checks.values()],
+    drop: [...before.values()].some(value => value !== null) ? 'ALTER TABLE ' + tableName(root) + ' ALTER COLUMN ' + field + ' DROP DEFAULT' : undefined,
+    restore,
+    async verify(connection: PostgresConnection, actual: ReturnType<typeof postgresPartitionDefaults>, check: () => void) {
+      const verified = new Set<string>();
+      for (const part of children) {
+        const old = before.get(part.oid)!;
+        const value = actual.get(part.oid)?.get(name);
+        const key = JSON.stringify([old, value]);
+        if (verified.has(key)) continue;
+        const matches = old === null ? value === null : typeof value === 'string' &&
+          await verifyPostgresStructureConvertedDefault(connection, { ...conversion, retainedDefault: old }, value);
+        if (!matches) throw Error('子分区默认值与原值不同，事务未提交：' + tableName(part) + '.' + field);
+        verified.add(key);
+        check();
+      }
+    },
+  };
 }
