@@ -8,7 +8,7 @@ import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
-import { postgresPartitionDifferences, preparePostgresPartitionAdditions } from './structurePartitions';
+import { postgresPartitionAttributeState, postgresPartitionDifferences, preparePostgresPartitionAdditions } from './structurePartitions';
 import { readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
@@ -130,22 +130,30 @@ async function readDependencies(connection: PostgresConnection, oid: string, enu
         ${hasEnums ? enumAllowed : ''}
         AND NOT EXISTS (SELECT FROM objects local WHERE local.classid=d.refclassid AND local.objid=d.refobjid
           AND local.objsubid=d.refobjsubid AND local.objid<>$1::oid)
-    ))${hasEnums ? enumColumns : ''}
+    ))${hasEnums ? enumColumns : ', NULL::text'},
+      CASE WHEN o.kind='constraint' THEN (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY a.attnum)::text
+        FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=ANY(k.conkey)
+        WHERE k.conrelid=$1::oid AND k.contype='c' AND k.conname=o.name AND a.attnum>0 AND NOT a.attisdropped) END
     FROM objects o GROUP BY o.kind,o.name
-    ${hasEnums ? 'ORDER BY o.kind COLLATE pg_catalog."C", o.name' : ''}
+    ORDER BY o.kind COLLATE pg_catalog."C", o.name COLLATE pg_catalog."C"
   `, parameters, budget());
   if (result.truncated) throw Error('PostgreSQL 结构依赖目录超过预算');
-  const allowed = new Set<string>(), enumReferences = new Map<string, string[]>();
+  const allowed = new Set<string>(), enumReferences = new Map<string, string[]>(), checkReferences = new Map<string, string[]>();
   for (const row of result.rows) {
     const key = JSON.stringify([row.c0, row.c1]);
     if (row.c2 === 't') allowed.add(key);
+    if (typeof row.c1 === 'string' && typeof row.c4 === 'string') {
+      const fields: unknown = JSON.parse(row.c4);
+      if (!Array.isArray(fields) || fields.some(name => typeof name !== 'string')) throw Error('PostgreSQL CHECK 引用目录未完整返回');
+      checkReferences.set(row.c1, fields);
+    }
     if (!hasEnums) continue;
     const fields: unknown = JSON.parse(String(row.c3));
     if (!Array.isArray(fields) || fields.some(name => typeof name !== 'string' || !enums.has(name)))
       throw Error('PostgreSQL 枚举引用目录未完整返回');
     if (fields.length) enumReferences.set(key, fields);
   }
-  return { allowed, enumReferences };
+  return { allowed, enumReferences, checkReferences };
 }
 
 /** 用服务器目录比较真实定义。全表字段顺序同时用于提交前的目标回读。 */
@@ -158,7 +166,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p'
     ? { ...output, constraints: output.constraints.filter(item => item.kind !== 'f' || !item.inherited) } : output);
   const enumColumns = await readPostgresTransferEnumColumns(connection, facts.oid);
-  const { allowed: dependencies, enumReferences } = await readDependencies(connection, facts.oid, enumColumns);
+  const { allowed: dependencies, enumReferences, checkReferences } = await readDependencies(connection, facts.oid, enumColumns);
   const enumTypes = new Map([...enumColumns.values()].map(({ type }) => [type.oid, type]));
   const enumLabels = new Map([...enumTypes].map(([oid, type]) => [oid, digest(type.labels)]));
   const expressions = output.columns.filter(column => column.generation);
@@ -218,8 +226,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
     expressions.map(column => generationInputs.get(column.name)),
     [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta]),
     [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external]), [...identities],
-    [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid]), [...enumReferences], [...serials]]);
-  return { facts, sql: tableName(table), entries, columns, enumColumns, enumReferences, identities, serials, indexes, constraints, triggers, policies,
+    [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid]), [...enumReferences], [...checkReferences], [...serials]]);
+  return { facts, sql: tableName(table), entries, columns, enumColumns, enumReferences, checkReferences, identities, serials, indexes, constraints, triggers, policies,
     dependencies, generationInputs, order, stamp, databaseCollation, partitions };
 }
 
@@ -248,9 +256,39 @@ function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string
 const dropDependencyLabel = ({ category, name }: PostgresColumnDropEffects['required'][number]) =>
   ({ column: '生成列', constraint: '约束', index: '索引' })[category] + ' ' + name;
 
+/** 对分区父表开放 PostgreSQL 能递归重建且能完整回读的变更。 */
+function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snapshot) {
+  const { category, name } = entry;
+  if (!target.partitions?.[0].owned) return '目标需要有修改权限的声明式分区父表';
+  if (target.partitions.some(part => part.issue || !part.owned)) return '目标分区树含需单独处理的关系或本地定义';
+  if (category === 'table-comment' || category === 'column-comment') return;
+  const left = source.columns.get(name), right = target.columns.get(name);
+  if (category === 'column') {
+    if (!left || right) return '删除或修改已有分区字段类型需单独处理';
+    if (left.identity || source.serials.has(name)) return '分区表的标识列或序列字段需单独处理';
+    return;
+  }
+  if (category === 'default' || category === 'nullability') {
+    if (left?.identity || right?.identity || source.serials.has(name) || target.serials.has(name)) return '分区表的标识列或序列字段需单独处理';
+    return;
+  }
+  if (category === 'constraint') {
+    const checks = [source, target].flatMap(side => side.facts.output.constraints.filter(item => item.name === name));
+    if (checks.some(item => item.kind !== 'c' || !item.check?.enforced || item.check.noInherit))
+      return '分区父表支持可继承且生效的 CHECK 约束';
+    if (target.partitions.some(part => part.checks.some(([constraint]) => constraint === name)))
+      return '目标子分区已有同名的本地 CHECK';
+    return;
+  }
+  return browseOnly;
+}
+
 function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: PostgresColumnDropEffects) {
   const { category, name } = entry;
-  if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
+  if (target.facts.output.kind === 'p') {
+    const problem = partitionAttributeBlocked(entry, source, target);
+    if (problem) return problem;
+  } else if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
   if (category === 'trigger') {
     if (source.facts.output.kind !== 'r') return '触发器同步需要普通来源表';
     if (target.facts.output.triggers?.some(trigger => trigger.name === name && trigger.internal))
@@ -466,6 +504,11 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   });
   const partitions = entries.some(entry => entry.category === 'partition') && left.partitions && right.partitions
     ? await preparePostgresPartitionAdditions(target, right.sql, left.partitions, right.partitions, new Set(selected)) : undefined;
+  const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition') ? right.partitions : undefined;
+  const existingPartitions = new Set(parentChanges?.map(part => part.oid));
+  const defaultFields = entries.filter(entry => entry.category === 'default').map(entry => entry.name);
+  const directDefaults = (snapshot: Snapshot) => new Map(defaultFields.map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
+  const originalPartitionState = parentChanges && postgresPartitionAttributeState(parentChanges, directDefaults(right));
   check();
   const expected = new Map(right.entries), order = [...right.order];
   const updates: { phase: number; sql: string; foreign?: string }[] = [];
@@ -476,7 +519,8 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     else expected.delete(key);
   };
   for (const sql of partitions?.statements ?? []) add(phase.partition, sql);
-  const alter = 'ALTER TABLE ONLY ' + right.sql + ' ';
+  const alterOnly = 'ALTER TABLE ONLY ' + right.sql + ' ';
+  const alter = parentChanges ? 'ALTER TABLE ' + right.sql + ' ' : alterOnly;
   const newColumns = new Set(entries.filter(entry => entry.category === 'column' && !right.columns.has(entry.name)).map(entry => entry.name));
   const syncedEnums = new Map<string, TransferEnumColumn>();
   for (const { category, name } of entries) {
@@ -626,7 +670,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       const sequence = sourceSerial ? await addSerial(name, destination, replacement) : undefined;
       const defaultExpression = sequence?.expression ?? source.defaultExpression;
       if (defaultExpression !== null || !droppedDefaults.has(name))
-        add(phase.columnAttribute, alter + 'ALTER COLUMN ' + identifier + (defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + defaultExpression + ')'));
+        add(phase.columnAttribute, alterOnly + 'ALTER COLUMN ' + identifier + (defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + defaultExpression + ')'));
       for (const sql of sequence?.after ?? []) add(phase.columnAttribute, sql);
     } else if (category === 'nullability' && source) {
       if (source.nullable && destination?.identity && !selectedIds.has(id('identity', name)))
@@ -741,6 +785,10 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       if (!after) continue;
       trackEnumFields(category, name, backing?.name);
       const details = left.facts.output.constraints.find(item => item.name === name)!;
+      if (parentChanges && (left.checkReferences.get(name) ?? []).some(column =>
+        left.entries.get(id('column', column))?.signature !== expected.get(id('column', column))?.signature ||
+        (left.columns.get(column)?.collation === 'pg_catalog."default"' && left.databaseCollation !== right.databaseCollation)))
+        throw Error('请一并同步 CHECK 引用的兼容字段 ' + name);
       if (after.kind === 'p' && details.keyColumns?.some(column => expected.get(id('nullability', column))?.value !== 'NOT NULL'))
         throw Error('请一并选择主键所用字段及非空设置 ' + name);
       if (details.foreign && !after.self) {
@@ -816,7 +864,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
       // 切换之前核对全部目标行，避免新强制策略隐藏正在审计的既有值。
-      if (enableForcedSecurity && index === firstSecuritySwitch) await verifyPostgresGenerationValues(target, right.sql, recomputed);
+      if (enableForcedSecurity && index === firstSecuritySwitch) await verifyPostgresGenerationValues(target, right.sql, recomputed, !!parentChanges);
       const binding = step.foreign ? foreignParents.get(step.foreign) : undefined;
       if (binding?.afterKeys) {
         const native = await readPostgresForeignTarget(target, binding.afterKeys);
@@ -836,6 +884,9 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     async verify() {
       const final = await readSnapshot(target, right.sql);
       partitions?.verify(final.partitions);
+      if (parentChanges && (!final.partitions ||
+          postgresPartitionAttributeState(final.partitions, directDefaults(final), partitions ? existingPartitions : undefined) !== originalPartitionState))
+        throw Error('目标分区树或子分区本地定义与预览不同，事务未提交');
       const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));
       verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);
       for (const [name, plan] of newSerials) { await plan.verify(final.serials.get(name)); check(); }
@@ -888,7 +939,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
           [[...releasedSequences]], small());
         if (result.truncated || result.rows[0]?.c0 !== 't') throw Error('字段所属序列仍存在，事务未提交');
       }
-      if (!enableForcedSecurity) await verifyPostgresGenerationValues(target, right.sql, recomputed);
+      if (!enableForcedSecurity) await verifyPostgresGenerationValues(target, right.sql, recomputed, !!parentChanges);
     } };
 
   async function verifyDropDependencies() {

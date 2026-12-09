@@ -55,7 +55,7 @@ export function postgresGenerationFormula(column: Column) {
 }
 
 /** 在同一目标事务核对整个列的计算值。强制行级安全不能令检查静默漏过目标记录。 */
-export async function verifyPostgresGenerationValues(connection: PostgresConnection, table: string, columns: readonly Column[]) {
+export async function verifyPostgresGenerationValues(connection: PostgresConnection, table: string, columns: readonly Column[], partitioned = false) {
   if (!columns.length) return;
   await connection.query('SET LOCAL row_security = off', undefined, budget());
   const canonical = (expression: string) => `(${expression})::pg_catalog.text COLLATE pg_catalog."C"`;
@@ -65,7 +65,7 @@ export async function verifyPostgresGenerationValues(connection: PostgresConnect
     return `${actual} IS DISTINCT FROM ${expected}`;
   });
   const result = await connection.query(`
-    SELECT EXISTS (SELECT 1 FROM ONLY ${table} WHERE ${mismatches.map(sql => '(' + sql + ')').join(' OR ')})
+    SELECT EXISTS (SELECT 1 FROM ${partitioned ? '' : 'ONLY '}${table} WHERE ${mismatches.map(sql => '(' + sql + ')').join(' OR ')})
   `, undefined, budget(), undefined, 'extended');
   if (result.truncated || result.rows[0]?.c0 !== 'f') throw Error('目标生成列的计算值与预览不同，事务未提交');
 }

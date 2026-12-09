@@ -33,6 +33,105 @@ function transferFixture(info: TestInfo) {
   return { page, left, right, database, target, port, targetPort, user, password };
 }
 
+test('同步 PostgreSQL 分区父表字段、默认值与约束，核对各级现有分区', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = '"public"."字段分区源"', destination = '"public"."字段分区目标"', marker = '"public"."字段分区标记"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${origin} (bucket int, id int, state text COLLATE "C" DEFAULT '父级新',
+      note text COLLATE "C" NOT NULL, relax int, score int, quota int DEFAULT 7 NOT NULL,
+      doubled int GENERATED ALWAYS AS (score * 2) STORED, CONSTRAINT p_attr_score CHECK (score>=0)) PARTITION BY RANGE(bucket);
+      CREATE TABLE p_attr_src_leaf PARTITION OF ${origin} DEFAULT;
+      COMMENT ON TABLE ${origin} IS '父表新注释';
+      COMMENT ON COLUMN ${origin}.state IS '状态新注释';
+      CREATE TABLE ${marker}(id int);
+      COMMENT ON TABLE ${marker} IS '同批确认';`);
+    await right.query(`CREATE TABLE ${destination} (bucket int, id int, state text COLLATE "C" DEFAULT '父级旧',
+      note text COLLATE "C", relax int NOT NULL, score int, legacy text,
+      CONSTRAINT p_attr_score CHECK (score>=-10), CONSTRAINT p_attr_legacy CHECK (score<500)) PARTITION BY RANGE(bucket);
+      CREATE TABLE p_attr_tgt_branch PARTITION OF ${destination} FOR VALUES FROM (0) TO (10) PARTITION BY RANGE(id);
+      CREATE TABLE p_attr_tgt_leaf PARTITION OF p_attr_tgt_branch DEFAULT;
+      CREATE TABLE p_attr_tgt_default PARTITION OF ${destination} DEFAULT;
+      ALTER TABLE ONLY p_attr_tgt_leaf ALTER COLUMN state SET DEFAULT '叶子默认';
+      COMMENT ON COLUMN p_attr_tgt_leaf.state IS '叶子注释';
+      CREATE TABLE ${marker}(id int);
+      INSERT INTO ${destination}(bucket,id,note,relax,score) VALUES (1,1,NULL,1,2),(20,2,'已有',2,-1);`);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const item of profiles) saved.push((await window.dbark.invoke('connections.save', item)).id);
+      return saved;
+    }, [profile('字段比较来源', database, port), profile('字段比较目标', target, targetPort)]);
+    await page.reload();
+    const source = { connectionId: ids[0], database }, dest = { connectionId: ids[1], database: target };
+    const pair = { source: { ...source, table: origin }, target: { ...dest, table: destination } };
+    const compare = () => page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input),
+      { ...pair, taskId: randomUUID() });
+    const initial = await compare();
+    expect(initial.differences.find(diff => diff.name === 'legacy')?.blocked).toContain('删除');
+    const selected = initial.differences.filter(diff => !diff.blocked && diff.category !== 'partition').map(diff => diff.id);
+    expect(selected).toHaveLength(9);
+    const request = { ...pair, comparison: initial.stamp, selected, taskId: randomUUID() };
+    const preview = (input: PostgresStructureSyncPreviewInput) =>
+      page.evaluate(data => window.dbark.invoke('postgres.structureCompare.preview', data), input);
+    const apply = (input: PostgresStructureSyncPreviewInput, plan: PostgresStructureSyncPreview) =>
+      page.evaluate(data => window.dbark.invoke('postgres.structureCompare.apply', data),
+        { ...input, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    const empty = async () => {
+      const columns = await right.query(`SELECT count(*)::int AS fields FROM pg_attribute
+        WHERE attrelid IN (SELECT relid FROM pg_partition_tree($1::regclass)) AND attname IN ('quota','doubled')`, [destination]);
+      expect(columns.rows).toEqual([{ fields: 0 }]);
+      expect((await right.query(`SELECT state FROM ${destination} ORDER BY id`)).rows).toEqual([{ state: '父级旧' }, { state: '父级旧' }]);
+    };
+    const plan = await preview(request);
+    expect(plan.statements).toContain(`ALTER TABLE ONLY ${destination} ALTER COLUMN "state" SET DEFAULT ('父级新'::text)`);
+    expect(plan.statements.some(sql => sql.startsWith(`ALTER TABLE ${destination} ADD COLUMN "quota"`))).toBe(true);
+    expect(await apply(request, plan)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('contains null values') });
+    await empty();
+    await right.query(`UPDATE ${destination} SET note='补全' WHERE note IS NULL`);
+    expect(await apply(request, await preview({ ...request, taskId: randomUUID() })))
+      .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('p_attr_score') });
+    await empty();
+    await right.query(`UPDATE ${destination} SET score=3 WHERE score<0`);
+    const mark = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), {
+      source: { ...source, table: marker }, target: { ...dest, table: marker }, taskId: randomUUID(),
+    });
+    const batch = { source, target: dest, tables: [
+      { source: origin, target: destination, comparison: initial.stamp, selected },
+      { source: marker, target: marker, comparison: mark.stamp, selected: [JSON.stringify(['table-comment', ''])] },
+    ], taskId: randomUUID() } satisfies PostgresStructureBatchPreviewInput;
+    const grouped = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.preview', input), batch);
+    expect(await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.apply', input),
+      { ...batch, taskId: randomUUID(), token: grouped.token, confirmation: grouped.confirmation })).toMatchObject({ outcome: 'committed', affected: 10 });
+    expect((await right.query(`SELECT id,state,quota,doubled FROM ${destination} ORDER BY id`)).rows).toEqual([
+      { id: 1, state: '父级旧', quota: 7, doubled: 4 }, { id: 2, state: '父级旧', quota: 7, doubled: 6 },
+    ]);
+    expect((await right.query(`INSERT INTO ${destination}(bucket,id,note,score) VALUES (1,3,'父级写入',2) RETURNING state,relax,doubled`)).rows)
+      .toEqual([{ state: '父级新', relax: null, doubled: 4 }]);
+    expect((await right.query(`INSERT INTO public.p_attr_tgt_leaf(bucket,id,note,score) VALUES (1,4,'叶级写入',2) RETURNING state,quota`)).rows)
+      .toEqual([{ state: '叶子默认', quota: 7 }]);
+    expect((await right.query(`INSERT INTO public.p_attr_tgt_default(bucket,id,note,score) VALUES (20,5,'默认分区写入',2) RETURNING state`)).rows)
+      .toEqual([{ state: '父级旧' }]);
+    const contents = await right.query(`SELECT count(*) FILTER (WHERE conname='p_attr_score' AND convalidated)::int AS current,
+      count(*) FILTER (WHERE conname='p_attr_legacy')::int AS legacy FROM pg_constraint
+      WHERE conrelid IN (SELECT relid FROM pg_partition_tree($1::regclass))`, [destination]);
+    expect(contents.rows).toEqual([{ current: 4, legacy: 0 }]);
+    expect((await right.query(`SELECT col_description('public.p_attr_tgt_leaf'::regclass,3) AS leaf,
+      col_description($1::regclass,3) AS root, obj_description($1::regclass,'pg_class') AS table`, [destination])).rows)
+      .toEqual([{ leaf: '叶子注释', root: '状态新注释', table: '父表新注释' }]);
+    expect((await right.query("SELECT obj_description($1::regclass,'pg_class') AS note", [marker])).rows)
+      .toEqual([{ note: '同批确认' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
+
 test('同步已有 PostgreSQL 分区树，按边界补建缺失分区并回滚冲突', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const origin = '"public"."分区对比源"', destination = '"public"."分区对比目标"', marker = '"public"."分区同步标记"';

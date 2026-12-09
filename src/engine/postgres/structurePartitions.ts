@@ -8,6 +8,8 @@ import { postgresPartitionCreation, postgresPartitionSignature, readPostgresPart
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const tableName = (part: PostgresPartitionMember) => quote(part.schema) + '.' + quote(part.name);
 const differenceId = (key: string) => JSON.stringify(['partition', key]);
+// 父表注释由通用结构回读核对。分区投影独立核对实际树及子分区定义。
+const memberState = (part: PostgresPartitionMember) => part.parent === '0' ? { ...part, comment: null, columns: [] } : part;
 
 /** 按上一级路径和 PostgreSQL 的边界定义配对，分区短名可以不同。 */
 function byBound(tree: readonly PostgresPartitionMember[] | undefined) {
@@ -89,9 +91,23 @@ export async function preparePostgresPartitionAdditions(connection: PostgresConn
         const creation = creations.get(key);
         const matches = creation
           ? !part.issue && postgresPartitionSignature(part, tableName(part), names.get(parent)) === creation.expected
-          : JSON.stringify(part) === JSON.stringify(right.get(key)?.part);
+          : right.has(key) && JSON.stringify(memberState(part)) === JSON.stringify(memberState(right.get(key)!.part));
         if (!matches) throw Error('实际分区或本地定义与同步预览不同：' + tableName(part));
       }
     },
   };
+}
+
+/** 父表默认值用 ONLY 修改。把相对默认值还原为每级直接插入时的实际定义，核对原子分区未被改写。 */
+export function postgresPartitionAttributeState(tree: readonly PostgresPartitionMember[],
+  rootDefaults: ReadonlyMap<string, string | null>, existing?: ReadonlySet<string>) {
+  const defaults = new Map<string, ReadonlyMap<string, string | null>>();
+  return JSON.stringify(tree.flatMap(part => {
+    const values = new Map(defaults.get(part.parent) ?? rootDefaults);
+    for (const [name, expression] of part.defaults) if (values.has(name)) values.set(name, expression);
+    defaults.set(part.oid, values);
+    if (existing && !existing.has(part.oid)) return [];
+    const state = { ...memberState(part), defaults: part.defaults.filter(([name]) => !values.has(name)) };
+    return [[state, part.parent === '0' ? [] : [...values]]];
+  }));
 }

@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构同步可向已有分区父表新增字段和生成列，同步可空性、父表默认值、备注及 CHECK，并验证目标分区树。M02 继续为部分覆盖。[同步分区父表的字段和约束](development/postgres-structure-compare-20261202.md#同步分区父表的字段和约束)
+
 PostgreSQL 结构比较按层级和边界配对已有分区，可在目标父表下补建缺失分区，并在同一事务核对新定义与原有分区。M02 继续为部分覆盖。[补建缺失的子分区](development/postgres-structure-compare-20261202.md#补建缺失的子分区)
 
 PostgreSQL 同库「复制表」支持声明式分区父表，可重建整棵树或同时复制数据，并按选项复制外键、触发器和行级安全策略。M01 继续为部分覆盖。[PostgreSQL 整表复制](development/postgres-table-copy-20261106.md)
