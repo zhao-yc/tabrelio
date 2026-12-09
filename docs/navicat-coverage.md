@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构同步可更新已有分区父表的独立索引，按层建立附属索引并保留同定义的本地索引。M02 继续为部分覆盖。[同步分区父表的索引](development/postgres-structure-compare-20261202.md#同步分区父表的索引)
+
 PostgreSQL 结构同步支持已有分区父表上非分区键字段的兼容文本和精确数值类型转换，检查各叶分区存量值及需要保留的默认值。M02 继续为部分覆盖。[同步字段缩容和精确数值类型](development/postgres-structure-compare-20261202.md#同步字段缩容和精确数值类型)
 
 PostgreSQL 结构同步可向已有分区父表新增字段和生成列，同步可空性、父表默认值、备注及 CHECK，并验证目标分区树。M02 继续为部分覆盖。[同步分区父表的字段和约束](development/postgres-structure-compare-20261202.md#同步分区父表的字段和约束)

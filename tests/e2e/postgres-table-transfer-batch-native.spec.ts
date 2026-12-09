@@ -33,6 +33,101 @@ function transferFixture(info: TestInfo) {
   return { page, left, right, database, target, port, targetPort, user, password };
 }
 
+test('同步 PostgreSQL 分区父表索引，显式挂接并保留同定义的本地索引', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = '"public"."分区索引源"', destination = '"public"."分区索引目标"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  const definition = '(bucket int, id int, note text COLLATE "C") PARTITION BY RANGE(bucket)';
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${origin} ${definition};
+      CREATE TABLE pi_src_branch PARTITION OF ${origin} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE pi_src_leaf PARTITION OF pi_src_branch DEFAULT;
+      CREATE TABLE pi_src_default PARTITION OF ${origin} DEFAULT;
+      CREATE TABLE pi_src_future PARTITION OF ${origin} FOR VALUES FROM (30) TO (40);
+      CREATE INDEX pi_lookup ON ${origin} (lower(note)) WHERE note IS NOT NULL;
+      CREATE INDEX pi_replace ON ${origin} (id) INCLUDE (note);
+      CREATE INDEX pi_comment ON ${origin} (bucket);
+      COMMENT ON INDEX pi_comment IS '父索引新备注';
+      CREATE UNIQUE INDEX pi_unique ON ${origin} (bucket,id);`);
+    await right.query(`CREATE TABLE ${destination} ${definition};
+      CREATE TABLE pi_tgt_branch PARTITION OF ${destination} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE pi_tgt_leaf PARTITION OF pi_tgt_branch DEFAULT;
+      CREATE TABLE pi_tgt_default PARTITION OF ${destination} DEFAULT;
+      CREATE INDEX pi_local ON pi_tgt_leaf (lower(note)) WHERE note IS NOT NULL;
+      COMMENT ON INDEX pi_local IS '保留独立索引';
+      CREATE INDEX pi_replace ON ${destination} (note);
+      CREATE INDEX pi_comment ON ${destination} (bucket);
+      CREATE INDEX pi_remove ON ${destination} (id DESC);
+      INSERT INTO ${destination} VALUES (1,1,'原行'),(1,1,'重号'),(20,2,'原默认区');`);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const item of profiles) saved.push((await window.dbark.invoke('connections.save', item)).id);
+      return saved;
+    }, [profile('索引比较来源', database, port), profile('索引比较目标', target, targetPort)]);
+    await page.reload();
+    const pair = { source: { connectionId: ids[0], database, table: origin }, target: { connectionId: ids[1], database: target, table: destination } };
+    const compare = () => page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), { ...pair, taskId: randomUUID() });
+    const preview = (input: PostgresStructureSyncPreviewInput) =>
+      page.evaluate(data => window.dbark.invoke('postgres.structureCompare.preview', data), input);
+    const apply = (input: PostgresStructureSyncPreviewInput, plan: PostgresStructureSyncPreview) =>
+      page.evaluate(data => window.dbark.invoke('postgres.structureCompare.apply', data),
+        { ...input, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    const family = async (name: string) => (await right.query(`SELECT t.relid::oid::text AS oid,t.parentrelid::oid::text AS parent,
+      format('%I.%I',n.nspname,c.relname) AS name,x.indisvalid AS valid
+      FROM pg_partition_tree($1::regclass) t JOIN pg_index x ON x.indexrelid=t.relid
+      JOIN pg_class c ON c.oid=t.relid JOIN pg_namespace n ON n.oid=c.relnamespace ORDER BY t.level,t.relid`, [name])).rows;
+    const local = async () => (await right.query(`SELECT c.oid::text, obj_description(c.oid,'pg_class') AS note,
+      EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid) AS attached FROM pg_class c WHERE c.oid='public.pi_local'::regclass`)).rows[0];
+    const initialLocal = await local();
+    const report = await compare();
+    const selected = report.differences.filter(diff => (diff.category === 'index' || diff.category === 'partition') && !diff.blocked).map(diff => diff.id);
+    expect(selected).toHaveLength(6);
+    const request = { ...pair, comparison: report.stamp, selected, taskId: randomUUID() };
+    const stale = await preview(request);
+    expect(stale.statements.some(sql => sql.startsWith(`CREATE INDEX "pi_lookup" ON ONLY ${destination}`))).toBe(true);
+    expect(stale.statements.filter(sql => sql.startsWith('ALTER INDEX') && sql.includes(' ATTACH PARTITION '))).toHaveLength(9);
+    const commentFamily = await family('public.pi_comment');
+    await right.query(`ALTER INDEX ${commentFamily[1].name} RENAME TO pi_tgt_comment_renamed`);
+    expect(await apply(request, stale)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('结构已变化') });
+    const current = { ...request, comparison: (await compare()).stamp, taskId: randomUUID() };
+    const existingComments = await family('public.pi_comment'), oldReplace = await family('public.pi_replace'), oldRemove = await family('public.pi_remove');
+    expect(await apply(current, await preview(current))).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('could not create unique index') });
+    expect(await family('public.pi_comment')).toEqual(existingComments);
+    expect(await family('public.pi_replace')).toEqual(oldReplace);
+    expect(await family('public.pi_remove')).toEqual(oldRemove);
+    expect(await local()).toEqual(initialLocal);
+    expect((await right.query("SELECT to_regclass('public.pi_lookup') AS lookup, to_regclass('public.pi_unique') AS unique")).rows)
+      .toEqual([{ lookup: null, unique: null }]);
+
+    await right.query(`DELETE FROM ${destination} WHERE note='重号'`);
+    expect(await apply(current, await preview({ ...current, taskId: randomUUID() }))).toMatchObject({ outcome: 'committed', affected: 6 });
+    expect(await local()).toEqual(initialLocal);
+    expect((await family('public.pi_comment')).map(item => item.oid)).toEqual(expect.arrayContaining(existingComments.map(item => item.oid)));
+    for (const name of ['pi_lookup', 'pi_unique', 'pi_replace', 'pi_comment']) {
+      const members = await family('public.' + name);
+      expect(members).toHaveLength(5);
+      expect(members.every(member => member.valid)).toBe(true);
+    }
+    expect((await right.query(`SELECT to_regclass('public.pi_remove') AS removed,
+      pg_get_indexdef('public.pi_replace'::regclass) AS replaced,
+      obj_description('public.pi_comment'::regclass,'pg_class') AS note`)).rows[0])
+      .toMatchObject({ removed: null, replaced: expect.stringContaining('INCLUDE (note)'), note: '父索引新备注' });
+    await expect(right.query(`INSERT INTO ${destination} VALUES (1,1,'再次重号')`)).rejects.toMatchObject({ code: '23505' });
+    expect((await right.query(`INSERT INTO ${destination} VALUES (35,6,'新分区') RETURNING tableoid::regclass::text AS leaf`)).rows[0].leaf)
+      .toMatch(/^tabrelio_part_/);
+    expect((await compare()).differences.filter(diff => diff.category === 'index' || diff.category === 'partition')).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
+
 test('无损同步 PostgreSQL 分区字段类型，核对全部叶片和直接写入默认值', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const origin = '"public"."分区类型来源"', destination = '"public"."分区类型目标"';

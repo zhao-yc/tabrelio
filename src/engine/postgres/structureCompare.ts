@@ -10,6 +10,7 @@ import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPartitionDifferences,
   preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion } from './structurePartitions';
+import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
 import { readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
@@ -132,21 +133,37 @@ async function readDependencies(connection: PostgresConnection, oid: string, enu
         AND NOT EXISTS (SELECT FROM objects local WHERE local.classid=d.refclassid AND local.objid=d.refobjid
           AND local.objsubid=d.refobjsubid AND local.objid<>$1::oid)
     ))${hasEnums ? enumColumns : ', NULL::text'},
-      CASE WHEN o.kind='constraint' THEN (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY a.attnum)::text
-        FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=ANY(k.conkey)
-        WHERE k.conrelid=$1::oid AND k.contype='c' AND k.conname=o.name AND a.attnum>0 AND NOT a.attisdropped) END
+      CASE WHEN o.kind IN ('constraint','index') THEN (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY a.attnum)::text
+        FROM pg_catalog.pg_attribute a WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped
+          AND EXISTS (SELECT FROM objects b WHERE b.kind=o.kind AND b.name=o.name AND
+            (a.attnum=ANY(b.fields) OR b.kind='index' AND EXISTS (SELECT FROM pg_catalog.pg_depend d
+              WHERE d.classid=b.classid AND d.objid=b.objid AND d.objsubid=b.objsubid
+                AND d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=$1::oid AND d.refobjsubid=a.attnum)))) END,
+      CASE WHEN o.kind='index' THEN (SELECT pg_catalog.jsonb_build_array(
+        i.reltablespace=0 AND i.reloptions IS NULL AND x.indislive AND x.indimmediate AND NOT x.indisclustered AND NOT x.indisexclusion
+          AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=i.oid AND d.deptype='e'),
+        x.indexprs IS NOT NULL OR x.indpred IS NOT NULL OR 'pg_catalog."default"'::regcollation::oid=ANY(x.indcollation)
+      )::text FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid=x.indexrelid
+        WHERE x.indrelid=$1::oid AND i.relname=o.name) END
     FROM objects o GROUP BY o.kind,o.name
     ORDER BY o.kind COLLATE pg_catalog."C", o.name COLLATE pg_catalog."C"
   `, parameters, budget());
   if (result.truncated) throw Error('PostgreSQL 结构依赖目录超过预算');
-  const allowed = new Set<string>(), enumReferences = new Map<string, string[]>(), checkReferences = new Map<string, string[]>();
+  const allowed = new Set<string>(), enumReferences = new Map<string, string[]>(), references = new Map<string, string[]>();
+  const indexTraits = new Map<string, { portable: boolean; usesDatabaseCollation: boolean }>();
   for (const row of result.rows) {
     const key = JSON.stringify([row.c0, row.c1]);
     if (row.c2 === 't') allowed.add(key);
     if (typeof row.c1 === 'string' && typeof row.c4 === 'string') {
       const fields: unknown = JSON.parse(row.c4);
-      if (!Array.isArray(fields) || fields.some(name => typeof name !== 'string')) throw Error('PostgreSQL CHECK 引用目录未完整返回');
-      checkReferences.set(row.c1, fields);
+      if (!Array.isArray(fields) || fields.some(name => typeof name !== 'string')) throw Error('PostgreSQL 表达式引用目录未完整返回');
+      references.set(key, fields);
+    }
+    if (typeof row.c1 === 'string' && typeof row.c5 === 'string') {
+      const traits: unknown = JSON.parse(row.c5);
+      if (!Array.isArray(traits) || traits.length !== 2 || traits.some(value => typeof value !== 'boolean'))
+        throw Error('PostgreSQL 索引属性未完整返回');
+      indexTraits.set(row.c1, { portable: traits[0], usesDatabaseCollation: traits[1] });
     }
     if (!hasEnums) continue;
     const fields: unknown = JSON.parse(String(row.c3));
@@ -154,7 +171,7 @@ async function readDependencies(connection: PostgresConnection, oid: string, enu
       throw Error('PostgreSQL 枚举引用目录未完整返回');
     if (fields.length) enumReferences.set(key, fields);
   }
-  return { allowed, enumReferences, checkReferences };
+  return { allowed, enumReferences, references, indexTraits };
 }
 
 /** 用服务器目录比较真实定义。全表字段顺序同时用于提交前的目标回读。 */
@@ -167,7 +184,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p'
     ? { ...output, constraints: output.constraints.filter(item => item.kind !== 'f' || !item.inherited) } : output);
   const enumColumns = await readPostgresTransferEnumColumns(connection, facts.oid);
-  const { allowed: dependencies, enumReferences, checkReferences } = await readDependencies(connection, facts.oid, enumColumns);
+  const { allowed: dependencies, enumReferences, references, indexTraits } = await readDependencies(connection, facts.oid, enumColumns);
   const enumTypes = new Map([...enumColumns.values()].map(({ type }) => [type.oid, type]));
   const enumLabels = new Map([...enumTypes].map(([oid, type]) => [oid, digest(type.labels)]));
   const expressions = output.columns.filter(column => column.generation);
@@ -227,8 +244,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
     expressions.map(column => generationInputs.get(column.name)),
     [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta]),
     [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external]), [...identities],
-    [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid]), [...enumReferences], [...checkReferences], [...serials]]);
-  return { facts, sql: tableName(table), entries, columns, enumColumns, enumReferences, checkReferences, identities, serials, indexes, constraints, triggers, policies,
+    [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid]), [...enumReferences], [...references], [...indexTraits], [...serials]]);
+  return { facts, sql: tableName(table), entries, columns, enumColumns, enumReferences, references, indexTraits, identities, serials, indexes, constraints, triggers, policies,
     dependencies, generationInputs, order, stamp, databaseCollation, partitions };
 }
 
@@ -281,6 +298,15 @@ function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snaps
       return '分区父表支持可继承且生效的 CHECK 约束';
     if (target.partitions.some(part => part.checks.some(([constraint]) => constraint === name)))
       return '目标子分区已有同名的本地 CHECK';
+    return;
+  }
+  if (category === 'index') {
+    const before = target.indexTraits.get(name), after = source.indexTraits.get(name);
+    if ((target.indexes.has(name) && !before?.portable) || (source.indexes.has(name) && !after?.portable))
+      return '分区索引包含扩展依赖或特殊存储设置';
+    const current = target.indexes.get(name), desired = source.indexes.get(name);
+    if (after?.usesDatabaseCollation && source.databaseCollation !== target.databaseCollation &&
+        (current?.definition !== desired?.definition || current?.unique !== desired?.unique)) return '两端数据库默认排序规则不同';
     return;
   }
   return browseOnly;
@@ -518,6 +544,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const originalTypeDefaults = parentChanges && convertedFields.size
     ? postgresPartitionDefaults(parentChanges, rootDefaults(right, convertedFields)) : undefined;
   const partitionDefaults: ReturnType<typeof preparePostgresPartitionDefaultConversion>[] = [];
+  const partitionIndexes = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionIndex>>>();
   check();
   const expected = new Map(right.entries), order = [...right.order];
   const updates: { phase: number; sql: string; foreign?: string }[] = [];
@@ -802,7 +829,7 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       if (!after) continue;
       trackEnumFields(category, name, backing?.name);
       const details = left.facts.output.constraints.find(item => item.name === name)!;
-      if (parentChanges && (left.checkReferences.get(name) ?? []).some(column =>
+      if (parentChanges && (left.references.get(key) ?? []).some(column =>
         left.entries.get(id('column', column))?.signature !== expected.get(id('column', column))?.signature ||
         (left.columns.get(column)?.collation === 'pg_catalog."default"' && left.databaseCollation !== right.databaseCollation)))
         throw Error('请一并同步 CHECK 引用的兼容字段 ' + name);
@@ -831,14 +858,27 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
     } else if (category === 'index') {
       const before = right.indexes.get(name), after = left.indexes.get(name);
       const schemaIndex = qualified(right.facts.output.schema, name);
-      if (before && after && before.unique === after.unique && before.definition === after.definition) {
+      const commentsOnly = !!before && !!after && before.unique === after.unique && before.definition === after.definition;
+      let partitionIndex: Awaited<ReturnType<typeof preparePostgresPartitionIndex>> | undefined;
+      if (parentChanges) {
+        if (after && !commentsOnly && (left.references.get(key) ?? []).some(column =>
+          left.entries.get(id('column', column))?.signature !== expected.get(id('column', column))?.signature))
+          throw Error('请一并同步分区索引引用的兼容字段 ' + name);
+        const beforeOid = right.facts.indexIds.get(name);
+        if (before && !beforeOid) throw Error('无法核对目标父索引身份 ' + name);
+        partitionIndex = await preparePostgresPartitionIndex(target, parentChanges, beforeOid, commentsOnly ? undefined : after, commentsOnly);
+        partitionIndexes.set(name, partitionIndex);
+        check();
+      }
+      if (commentsOnly) {
         add(phase.comment, comment('INDEX ' + schemaIndex, after.comment));
         continue;
       }
       if (before) add(phase.dropDependency, 'DROP INDEX ' + schemaIndex + ' RESTRICT');
       if (after) {
         trackEnumFields(category, name);
-        add(phase.addIndex, 'CREATE ' + (after.unique ? 'UNIQUE ' : '') + 'INDEX ' + identifier + ' ON ' + right.sql + ' ' + after.definition);
+        if (partitionIndex) for (const sql of partitionIndex.statements) add(phase.addIndex, sql);
+        else add(phase.addIndex, 'CREATE ' + (after.unique ? 'UNIQUE ' : '') + 'INDEX ' + identifier + ' ON ' + right.sql + ' ' + after.definition);
         if (typeof after.comment === 'string') add(phase.comment, comment('INDEX ' + schemaIndex, after.comment));
       }
     }
@@ -875,9 +915,10 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
   const firstSecuritySwitch = updates.findIndex(item => item.phase === phase.rowSecurity);
   return { statements, generationEdits, columnDrops, steps: updates, enumPlans, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
     serialRelations: [...newSerials.values()].map(plan => plan.name),
-    partitionRelations: partitions?.names ?? [],
+    partitionRelations: [...(partitions?.names ?? []), ...[...partitionIndexes.values()].flatMap(item => item.names)],
     partitionBindings: partitions?.bindings ?? [],
-    stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans, [...newSerials.values()].map(plan => plan.stamp)]),
+    stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans,
+      [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp])]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
@@ -908,6 +949,10 @@ export async function preparePostgresStructureSync(target: PostgresConnection, p
       if (final.partitions && partitionDefaults.length) {
         const actual = postgresPartitionDefaults(final.partitions, rootDefaults(final, convertedFields));
         for (const item of partitionDefaults) await item.verify(target, actual, check);
+      }
+      if (final.partitions) for (const [name, plan] of partitionIndexes) {
+        await plan.verify(final.partitions, final.facts.indexIds.get(name), !!convertedFields.size);
+        check();
       }
       const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));
       verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);
