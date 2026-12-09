@@ -34,6 +34,105 @@ function transferFixture(info: TestInfo) {
   return { page, left, right, database, target, port, targetPort, user, password };
 }
 
+test('原位验证 PostgreSQL 普通表与分区表的 CHECK 和外键', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const names = (side: string) => ['flat', 'tree', 'lookup'].map(item => `"public"."verify_${side}_${item}"`);
+  const [leftFlat, leftTree, leftLookup] = names('src'), [rightFlat, rightTree, rightLookup] = names('tgt');
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    const setup = async (client: Client, side: string, flat: string, tree: string, lookup: string, late: boolean) => {
+      const state = late ? ' NOT VALID' : '';
+      await client.query(`
+        CREATE TABLE ${lookup}(id int PRIMARY KEY) PARTITION BY RANGE(id);
+        CREATE TABLE verify_${side}_lookup_leaf PARTITION OF ${lookup} DEFAULT;
+        INSERT INTO ${lookup} VALUES (7);
+        CREATE TABLE ${flat}(qty int, item int);
+        CREATE TABLE ${tree}(bucket int, qty int, item int) PARTITION BY RANGE(bucket);
+        CREATE TABLE verify_${side}_branch PARTITION OF ${tree} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(bucket);
+        CREATE TABLE verify_${side}_leaf PARTITION OF verify_${side}_branch DEFAULT;
+        CREATE TABLE verify_${side}_default PARTITION OF ${tree} DEFAULT;
+        INSERT INTO ${flat} VALUES (2,7);
+        INSERT INTO ${tree} VALUES (1,3,${late ? 99 : 7}),(20,4,7);
+        ALTER TABLE ${flat} ADD CONSTRAINT verify_flat_check CHECK (qty > 0)${state};
+        ALTER TABLE ${tree} ADD CONSTRAINT verify_tree_check CHECK (qty > 0)${state};
+        ALTER TABLE ${flat} ADD CONSTRAINT verify_flat_fk FOREIGN KEY (item) REFERENCES ${lookup}(id)${state};
+        ALTER TABLE ${tree} ADD CONSTRAINT verify_tree_fk FOREIGN KEY (item) REFERENCES ${lookup}(id) DEFERRABLE${state};`);
+    };
+    await setup(left, 'src', leftFlat, leftTree, leftLookup, false);
+    await setup(right, 'tgt', rightFlat, rightTree, rightLookup, true);
+    await left.query(`COMMENT ON CONSTRAINT verify_tree_fk ON ${leftTree} IS '已核对历史数据'`);
+    await right.query(`COMMENT ON CONSTRAINT verify_flat_check ON ${rightFlat} IS '等待核对'`);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const item of profiles) saved.push((await window.dbark.invoke('connections.save', item)).id);
+      return saved;
+    }, [profile('验证约束来源', database, port), profile('验证约束目标', target, targetPort)]);
+    await page.reload();
+    const source = { connectionId: ids[0], database }, dest = { connectionId: ids[1], database: target };
+    const tablePairs = [{ source: leftFlat, target: rightFlat }, { source: leftTree, target: rightTree }, { source: leftLookup, target: rightLookup }];
+    const reports: PostgresStructureComparison[] = [];
+    for (const pair of tablePairs.slice(0, 2)) reports.push(await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), {
+      source: { ...source, table: pair.source }, target: { ...dest, table: pair.target }, tablePairs, taskId: randomUUID(),
+    }));
+    const tables = tablePairs.slice(0, 2).map((pair, index) => ({ ...pair, comparison: reports[index].stamp,
+      selected: reports[index].differences.filter(item => item.category === 'constraint' && !item.blocked).map(item => item.id) }));
+    expect(tables.map(table => table.selected.length)).toEqual([2, 2]);
+    expect(reports.flatMap(report => report.differences.filter(item => item.category === 'constraint'))).toHaveLength(4);
+    const batch = { source, target: dest, tables, tablePairs, taskId: randomUUID() } satisfies PostgresStructureBatchPreviewInput;
+    const run = async () => {
+      const plan = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.preview', input), { ...batch, taskId: randomUUID() });
+      expect(plan.statements.filter(step => step.sql.includes('VALIDATE CONSTRAINT')).map(step => step.sql)).toEqual([
+        `ALTER TABLE ONLY ${rightFlat} VALIDATE CONSTRAINT "verify_flat_check"`,
+        `ALTER TABLE ${rightTree} VALIDATE CONSTRAINT "verify_tree_check"`,
+        `ALTER TABLE ONLY ${rightFlat} VALIDATE CONSTRAINT "verify_flat_fk"`,
+        `ALTER TABLE ${rightTree} VALIDATE CONSTRAINT "verify_tree_fk"`,
+      ]);
+      expect(plan.statements.some(step => /(?:ADD|DROP) CONSTRAINT/.test(step.sql))).toBe(false);
+      return page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.apply', input),
+        { ...batch, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    };
+    const snapshot = async () => (await right.query(`
+      WITH RECURSIVE family AS (
+        SELECT c.* FROM pg_constraint c WHERE conrelid IN ($1::regclass,$2::regclass) AND conparentid=0 AND contype='f'
+        UNION ALL
+        SELECT c.* FROM family f JOIN pg_constraint c ON c.conparentid=f.oid
+      ), members AS (
+        SELECT * FROM family
+        UNION ALL
+        SELECT c.* FROM pg_constraint c WHERE contype='c' AND
+          (conrelid=$1::regclass OR conrelid IN (SELECT relid FROM pg_partition_tree($2::regclass)))
+      )
+      SELECT oid::text,conrelid::text,conindid::text,conparentid::text,confrelid::text,conname,
+        convalidated AS validated,contype='c' OR confrelid=$3::regclass AS checks_rows,
+        obj_description(oid,'pg_constraint') AS note,
+        (SELECT array_agg(t.oid::text ORDER BY t.oid) FROM pg_trigger t WHERE t.tgconstraint=members.oid) AS triggers
+      FROM members ORDER BY oid`, [rightFlat, rightTree, rightLookup])).rows;
+    const original = await snapshot();
+    expect(original.filter(item => item.checks_rows)).toHaveLength(10);
+    expect(original.filter(item => item.checks_rows).every(item => !item.validated)).toBe(true);
+    expect(await run()).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('verify_tree_fk') });
+    expect(await snapshot()).toEqual(original);
+    await right.query(`UPDATE ${rightTree} SET item=7 WHERE bucket=1`);
+    const applied = await run();
+    expect(applied, applied.message).toMatchObject({ outcome: 'committed', affected: 4 });
+    const actual = await snapshot();
+    const identities = (rows: typeof actual) => rows.map(({ validated, note, ...identity }) => identity);
+    expect(identities(actual)).toEqual(identities(original));
+    expect(actual.every(item => item.validated)).toBe(true);
+    expect(actual.filter(item => item.note).map(item => item.note)).toEqual(['已核对历史数据']);
+    await expect(right.query(`INSERT INTO ${rightTree} VALUES (1,3,99)`)).rejects.toMatchObject({ code: '23503' });
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await left.end(); await right.end(); }
+});
+
 test('同步 PostgreSQL 分区表主键、唯一键与外键，核对按表配对和整批回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const fromOwners = '"public"."分区账户来源"', toOwners = '"public"."分区账户目标"';

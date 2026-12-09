@@ -11,7 +11,7 @@ import { readPostgresStructureFacts } from './relationStructure';
 import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPartitionDifferences,
   preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion } from './structurePartitions';
 import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
-import { readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
+import { readPostgresPartitionCheckIds, readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
 import { readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
@@ -181,8 +181,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const output = facts.output;
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
   const partitions = output.kind === 'p' && !output.partitionBound ? await readPostgresPartitionTree(connection, facts.oid) : undefined;
-  // 引用分区父表时 PostgreSQL 派生的子外键随新分区变动。比较逻辑外键，避免把派生对象当成额外定义。
-  const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p'
+  // 普通表引用分区父表也会生成派生外键。根表按逻辑定义比较，派生项随其所属约束一同修改。
+  const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p' || !output.partitionBound
     ? { ...output, constraints: output.constraints.filter(item => item.kind !== 'f' || !item.inherited) } : output);
   const enumColumns = await readPostgresTransferEnumColumns(connection, facts.oid);
   const { allowed: dependencies, enumReferences, references, indexTraits } = await readDependencies(connection, facts.oid, enumColumns);
@@ -543,7 +543,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     ? await preparePostgresPartitionAdditions(target, right.sql, left.partitions, right.partitions, new Set(selected)) : undefined;
   const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition') ? right.partitions : undefined;
   const existingPartitions = new Set(parentChanges?.map(part => part.oid));
-  const convertedFields = new Set(parentChanges ? entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name) : []);
+  const changedFields = new Set(entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name));
+  const convertedFields = parentChanges ? changedFields : new Set<string>();
   const defaultFields = entries.filter(entry => entry.category === 'default' && !convertedFields.has(entry.name)).map(entry => entry.name);
   const rootDefaults = (snapshot: Snapshot, names: Iterable<string>) =>
     new Map([...names].map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
@@ -554,8 +555,9 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   const partitionDefaults: ReturnType<typeof preparePostgresPartitionDefaultConversion>[] = [];
   const partitionIndexes = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionIndex>>>();
   type ConstraintFamily = Awaited<ReturnType<typeof readPostgresPartitionConstraintFamily>>;
-  const partitionConstraints = new Map<string, { before?: ConstraintFamily; after?: ConstraintFamily;
-    kind?: PostgresPartitionConstraintKind; commentsOnly: boolean }>();
+  const constraintFamilies = new Map<string, { before?: ConstraintFamily; after?: ConstraintFamily;
+    kind?: PostgresPartitionConstraintKind; commentsOnly: boolean; validateInPlace: boolean }>();
+  const validateChecks = new Map<string, { oid: string; partitions?: [string, string][] }>();
   check();
   const expected = new Map(right.entries), order = [...right.order];
   const updates: { phase: number; sql: string; foreign?: string }[] = [];
@@ -831,14 +833,20 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       const oldBacking = [...right.indexes.values()].find(index => index.constraint === name);
       const commentsOnly = !!before && !!after && constraintDefinition(before) === constraintDefinition(after) && before.validated === after.validated &&
         before.foreignTypes === after.foreignTypes && backing?.definition === oldBacking?.definition;
-      if (parentChanges && (isPartitionKeyConstraint(before?.kind) || isPartitionKeyConstraint(after?.kind))) {
+      // 原位验证保留约束身份。字段定义变化时由普通重建流程重新绑定依赖。
+      const validateInPlace = !!before && !!after && (after.kind === 'c' || after.kind === 'f') && before.kind === after.kind &&
+        !before.validated && after.validated && before.foreignTypes === after.foreignTypes &&
+        constraintDefinition(before) === constraintDefinition(after) + ' NOT VALID' &&
+        !(right.references.get(key) ?? []).some(field => changedFields.has(field));
+      if ((parentChanges && (isPartitionKeyConstraint(before?.kind) || isPartitionKeyConstraint(after?.kind))) ||
+          (validateInPlace && after.kind === 'f')) {
         const original = before && isPartitionKeyConstraint(before.kind)
           ? await readPostgresPartitionConstraintFamily(target, right.facts.oid, name, before.kind, parentChanges) : undefined;
         check();
         const kind = after && isPartitionKeyConstraint(after.kind) ? after.kind : undefined;
         const desired = kind && await readPostgresPartitionConstraintFamily(sourceConnection, left.facts.oid, name, kind, left.partitions);
         check();
-        partitionConstraints.set(name, { before: original, after: desired, kind, commentsOnly });
+        constraintFamilies.set(name, { before: original, after: desired, kind, commentsOnly, validateInPlace });
       }
       if (commentsOnly) {
         if (before.comment !== after.comment) add(phase.comment, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
@@ -846,7 +854,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
           add(phase.comment, comment('INDEX ' + qualified(right.facts.output.schema, backing.name), backing.comment));
         continue;
       }
-      if (before) add(before.kind === 'f' ? phase.dropForeignKey : phase.dropDependency, alter + 'DROP CONSTRAINT ' + identifier + ' RESTRICT');
+      if (before && !validateInPlace)
+        add(before.kind === 'f' ? phase.dropForeignKey : phase.dropDependency, alter + 'DROP CONSTRAINT ' + identifier + ' RESTRICT');
       if (!after) continue;
       trackEnumFields(category, name, backing?.name);
       const details = left.facts.output.constraints.find(item => item.name === name)!;
@@ -856,6 +865,13 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         throw Error('请一并同步分区约束引用的兼容字段 ' + name);
       if (after.kind === 'p' && details.keyColumns?.some(column => expected.get(id('nullability', column))?.value !== 'NOT NULL'))
         throw Error('请一并选择主键所用字段及非空设置 ' + name);
+      if (validateInPlace && after.kind === 'c') {
+        const oid = right.facts.checkIds.get(name);
+        if (!oid) throw Error('无法核对待验证 CHECK 的身份：' + name);
+        const partitions = parentChanges && [...await readPostgresPartitionCheckIds(target, name, parentChanges, false)];
+        validateChecks.set(name, { oid, partitions });
+        check();
+      }
       if (details.foreign && after.self && parentChanges) {
         const fields = [...new Set(details.foreign.pairs.map(pair => pair.remote))];
         if (fields.some(field => left.entries.get(id('column', field))?.signature !== expected.get(id('column', field))?.signature))
@@ -878,9 +894,11 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         }
         check();
       }
-      add(after.kind === 'f' ? phase.addForeignKey : phase.addConstraint, alter + 'ADD CONSTRAINT ' + identifier + ' ' +
-        (after.self ? after.self.prefix + right.sql + after.self.tail : constraintDefinition(after)), after.kind === 'f' ? name : undefined);
-      if (typeof after.comment === 'string') add(phase.comment, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
+      const action = validateInPlace ? 'VALIDATE CONSTRAINT ' + identifier : 'ADD CONSTRAINT ' + identifier + ' ' +
+        (after.self ? after.self.prefix + right.sql + after.self.tail : constraintDefinition(after));
+      add(after.kind === 'f' ? phase.addForeignKey : phase.addConstraint, alter + action, after.kind === 'f' ? name : undefined);
+      if (after.comment !== (validateInPlace ? before.comment : null))
+        add(phase.comment, comment('CONSTRAINT ' + identifier + ' ON ' + right.sql, after.comment));
       if (typeof backing?.comment === 'string') add(phase.comment, comment('INDEX ' + qualified(right.facts.output.schema, backing.name), backing.comment));
     } else if (category === 'index') {
       const before = right.indexes.get(name), after = left.indexes.get(name);
@@ -945,7 +963,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     partitionRelations: [...(partitions?.names ?? []), ...[...partitionIndexes.values()].flatMap(item => item.names)],
     partitionBindings: partitions?.bindings ?? [],
     stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans,
-      [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp]), [...partitionConstraints]]),
+      [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp]),
+      [...constraintFamilies], [...validateChecks]]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
@@ -981,19 +1000,33 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         await plan.verify(final.partitions, final.facts.indexIds.get(name), !!convertedFields.size);
         check();
       }
-      if (final.partitions) for (const [name, { before, after, kind, commentsOnly }] of partitionConstraints) {
+      for (const [name, { before, after, kind, commentsOnly, validateInPlace }] of constraintFamilies) {
         if (after && kind) {
           const actual = await readPostgresPartitionConstraintFamily(target, final.facts.oid, name, kind, final.partitions);
           if (actual.root.validated !== after.root.validated || actual.root.deferrable !== after.root.deferrable ||
               actual.root.deferred !== after.root.deferred || commentsOnly && !convertedFields.size && actual.root.oid !== before?.root.oid)
             throw Error('分区约束回读状态与同步预览不同：' + name);
+          if (validateInPlace) {
+            const verified = new Map(actual.family.filter(member => member.validated).map(member => [member.oid, member.index]));
+            if (verified.size !== actual.family.length || !before || before.family.some(member => verified.get(member.oid) !== member.index))
+              throw Error('外键派生项未验证，或身份及支持索引发生变化：' + name);
+          }
         }
-        if (before && !commentsOnly) {
+        if (before && !commentsOnly && !validateInPlace) {
           const remaining = await target.query('SELECT NOT EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE oid=ANY($1::oid[]))',
             [before.family.map(item => item.oid)], small());
           if (remaining.truncated || remaining.rows[0]?.c0 !== 't') throw Error('旧分区约束仍存在：' + name);
         }
         check();
+      }
+      for (const [name, { oid, partitions }] of validateChecks) {
+        if (final.facts.checkIds.get(name) !== oid) throw Error('验证后 CHECK 身份发生变化：' + name);
+        if (partitions && final.partitions) {
+          const actual = await readPostgresPartitionCheckIds(target, name, final.partitions, true);
+          if (partitions.some(([table, member]) => actual.get(table) !== member))
+            throw Error('验证后分区 CHECK 身份发生变化：' + name);
+          check();
+        }
       }
       const appliedEnums = new Map([...final.enumColumns].filter(([name]) => syncedEnums.has(name)));
       verifyPostgresCreatedEnums(syncedEnums, appliedEnums, enumPlans);

@@ -52,3 +52,22 @@ export async function readPostgresPartitionConstraintFamily(connection: Postgres
 }
 
 export type PostgresPartitionConstraintKind = Kind;
+
+/** CHECK 在各级分区按名称继承。验证时核对原对象身份和全树的验证状态。 */
+export async function readPostgresPartitionCheckIds(connection: PostgresConnection, name: string,
+  tree: readonly PostgresPartitionMember[], validated: boolean) {
+  const result = await connection.query(`
+    SELECT conrelid::text, oid::text, convalidated
+    FROM pg_catalog.pg_constraint WHERE conrelid=ANY($1::oid[]) AND conname=$2 AND contype='c'
+    ORDER BY conrelid
+  `, [tree.map(part => part.oid), name], { rows: tree.length + 1, bytes: 128 * 1024 });
+  const ids = new Map<string, string>();
+  for (const { c0, c1, c2 } of result.rows) {
+    if (typeof c0 !== 'string' || typeof c1 !== 'string' || c2 !== (validated ? 't' : 'f'))
+      throw Error('分区 CHECK 的验证状态不同：' + name);
+    ids.set(c0, c1);
+  }
+  if (result.truncated || result.rows.length !== tree.length || ids.size !== tree.length)
+    throw Error('分区 CHECK 目录不完整：' + name);
+  return ids;
+}
