@@ -154,6 +154,29 @@ it('已有表方案保留逐表映射和替换范围，拒绝嵌套目标条件'
   } })).toThrow();
 });
 
+it('批量已有表可逐表覆盖默认方式，方案重开后保留方式与各自的写入选项', async () => {
+  const [first, second] = batchConfiguration.tables;
+  const options: PostgresTableTransferBatchConfiguration = { ...batchConfiguration, mode: 'append', tables: [
+    { ...first, mode: 'merge', mapping: [{ source: '批次号', target: 'id', key: true }] },
+    { ...second, mode: 'replace', replacement: configuration.replacement },
+  ] };
+  const request = { ...options, taskId: randomUUID() };
+  expect(validateCommand('postgres.tableTransfer.batch.preview', request)).toEqual(request);
+  const approval = { ...request, token: randomUUID(), confirmation: options.target.database };
+  expect(validateCommand('postgres.tableTransfer.batch.apply', approval)).toEqual(approval);
+  for (const invalid of [
+    { ...options, mode: 'create-data' },
+    { ...options, tables: [{ ...options.tables[0], mode: 'create-structure' }, options.tables[1]] },
+    { ...options, tables: [{ ...options.tables[0], mode: 'append' }, options.tables[1]] },
+    { ...options, tables: [options.tables[0], { ...options.tables[1], mode: 'skip-existing' }] },
+    { ...options, tables: [options.tables[0], { ...options.tables[1], replacement: undefined }] },
+  ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', { ...invalid, taskId: request.taskId })).toThrow();
+  const [saved] = store.mutatePostgresBatchDataTransferProfiles({ ...addBatch, profile: { ...addBatch.profile, configuration: options } });
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.readPostgresBatchDataTransferProfile({ selected: saved })).toEqual(options);
+});
+
 it('批量补建可继承不同的已有配对，执行态配对不能混入存盘方案', () => {
   const binding = { source: '"public"."父关系"', target: '"归档 区"."父关系副本"' };
   const request = { ...batchConfiguration, taskId: randomUUID(), tablePairs: [binding] };

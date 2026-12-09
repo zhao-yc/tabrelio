@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 批量数据传输可逐表指定写入已有表的方式，同一目标事务可组合追加、合并、仅更新、仅补入和替换。批量方案保存各表选项。M01 继续为部分覆盖。[批量写入已有表](development/postgres-table-transfer-20261202.md#批量写入已有表)
+
 PostgreSQL 结构同步可原位验证普通表及分区父表的同定义 CHECK 和外键，保留约束身份及外键绑定。M02 继续为部分覆盖。[原位验证已有 CHECK 和外键](development/postgres-structure-compare-20261202.md#原位验证已有-check-和外键)
 
 PostgreSQL 结构同步可增删和替换已有分区父表的主键、唯一键与外键，按表配对绑定自引用和跨表外键，并在提交前核对各级分区的实际约束。M02 继续为部分覆盖。[同步分区父表的主键、唯一键和外键](development/postgres-structure-compare-20261202.md#同步分区父表的主键唯一键和外键)

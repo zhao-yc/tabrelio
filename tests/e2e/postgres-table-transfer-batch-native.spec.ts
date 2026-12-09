@@ -1508,6 +1508,127 @@ test('批量写入已有表，核对逐表映射、按键策略、替换顺序�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('混合 PostgreSQL 逐表写入方式，恢复方案并在并发替换和约束失败时回滚', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const parent = '"public"."mixed_parent"', child = '"public"."mixed_child"';
+  const report = '"public"."mixed_report"', stock = '"public"."mixed_stock"';
+  const tables = [parent, child, report, stock];
+  const modal = page.getByRole('dialog', { name: single.title, exact: true });
+  const batch = page.getByRole('dialog', { name: text.title, exact: true });
+  const review = batch.getByRole('group', { name: text.preview, exact: true });
+  const apply = review.getByRole('button', { name: text.applyBatchMixedReplace, exact: true });
+  const alert = batch.getByRole('alert');
+  const selectMode = (table: string) => batch.getByLabel(text.modeFor(table), { exact: true });
+  const snapshot = async () => {
+    const results = [];
+    for (const table of tables) results.push((await right.query('SELECT * FROM ' + table + ' ORDER BY id')).rows);
+    return results;
+  };
+  try {
+    await left.connect(); await right.connect();
+    for (const client of [left, right]) {
+      await client.query(`
+        CREATE TABLE ${parent}(id int PRIMARY KEY, label text);
+        CREATE TABLE ${child}(id int PRIMARY KEY, parent_id int REFERENCES ${parent}(id), label text);
+        CREATE TABLE ${report}(id int PRIMARY KEY, label text);
+        CREATE TABLE ${stock}(id int PRIMARY KEY, label text);`);
+    }
+    await left.query(`INSERT INTO ${parent} VALUES(1,'更新父项'),(2,'新父项');
+      INSERT INTO ${child} VALUES(20,2,'拒绝内容');
+      INSERT INTO ${report} VALUES(61,'新报表'); INSERT INTO ${stock} VALUES(1,'保留目标'),(2,'新库存');`);
+    await right.query(`ALTER TABLE ${child} ADD CONSTRAINT mixed_child_valid CHECK(label<>'拒绝内容');
+      INSERT INTO ${parent} VALUES(1,'旧父项'); INSERT INTO ${child} VALUES(10,1,'旧子项');
+      INSERT INTO ${report} VALUES(60,'旧报表'); INSERT INTO ${stock} VALUES(1,'旧库存');`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('逐表写入来源', database, port), profile('逐表写入目标', target, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('逐表写入窗口归属已变化'); })).click();
+    await modal.getByRole('button', { name: text.open, exact: true }).click();
+    for (const [side, connection, db] of [[text.source, '逐表写入来源', database], [text.target, '逐表写入目标', target]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    const defaultMode = batch.getByLabel(text.mode, { exact: true });
+    await defaultMode.selectOption('append');
+    await batch.getByRole('button', { name: text.load, exact: true }).click();
+    for (const table of tables) {
+      await batch.getByLabel(text.tables, { exact: true }).selectOption(table);
+      await batch.getByRole('button', { name: text.add, exact: true }).click();
+    }
+    await selectMode(parent).selectOption('merge');
+    await selectMode(report).selectOption('replace');
+    await selectMode(stock).selectOption('skip-existing');
+    const replacement = batch.getByRole('group', { name: report, exact: true }).getByLabel(text.targetScope, { exact: true });
+    await expect(batch.getByRole('button', { name: text.preview, exact: true })).toBeDisabled();
+    await replacement.selectOption('all');
+
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    const saved = '按表选择写入方式';
+    await profiles.getByText(profileText.title, { exact: true }).click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill(saved);
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    const plan = async () => {
+      await batch.getByRole('button', { name: text.preview, exact: true }).click();
+      await expect(review.or(alert).first()).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      for (const [table, label] of [[parent, text.merge], [child, text.append], [report, text.replace], [stock, text.skipExisting]]) {
+        await expect(review.getByRole('listitem').filter({ hasText: table + ' → ' + table })).toContainText(label);
+      }
+      await review.getByLabel(text.confirm, { exact: true }).fill(target);
+    };
+    await plan();
+    await defaultMode.selectOption('update-existing');
+    await expect(review).toHaveCount(0);
+    await expect(selectMode(parent)).toHaveValue('merge');
+    await expect(replacement).toHaveValue('all');
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption(saved);
+    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(defaultMode).toHaveValue('append');
+    for (const [table, value] of [[parent, 'merge'], [child, ''], [report, 'replace'], [stock, 'skip-existing']])
+      await expect(selectMode(table)).toHaveValue(value);
+    await expect(replacement).toHaveValue('all');
+
+    const original = await snapshot();
+    await plan();
+    await apply.click();
+    await expect(alert).toContainText(/check constraint/i);
+    expect(await snapshot()).toEqual(original);
+    await left.query(`UPDATE ${child} SET label='新子项'`);
+
+    await plan();
+    await right.query(`BEGIN; INSERT INTO ${report} VALUES(62,'并发提交')`);
+    await apply.click();
+    await expect.poll(async () => (await right.query(`SELECT EXISTS(SELECT FROM pg_locks
+      WHERE relation=$1::regclass AND mode='ShareRowExclusiveLock' AND NOT granted) AS waiting`, [report])).rows[0].waiting).toBe(true);
+    await right.query('COMMIT');
+    await expect(alert).toContainText('记录范围已变化');
+    expect(await snapshot()).toEqual([original[0], original[1], [...original[2], { id: 62, label: '并发提交' }], original[3]]);
+
+    await plan();
+    await apply.click();
+    await expect(batch.getByRole('status')).toHaveText('已确认传输 4 张目标表，写入 5 行，删除 2 行');
+    expect(await snapshot()).toEqual([
+      [{ id: 1, label: '更新父项' }, { id: 2, label: '新父项' }],
+      [{ id: 10, parent_id: 1, label: '旧子项' }, { id: 20, parent_id: 2, label: '新子项' }],
+      [{ id: 61, label: '新报表' }],
+      [{ id: 1, label: '旧库存' }, { id: 2, label: '新库存' }],
+    ]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('同批迁移表数据与依赖视图，复核异名绑定并在视图失败后回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const sourceTable = '"混合 来源"."账目"', parent = '"混合 来源"."明细视图"', child = '"混合 来源"."汇总视图"';

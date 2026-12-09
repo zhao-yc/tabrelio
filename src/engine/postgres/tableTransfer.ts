@@ -180,23 +180,27 @@ async function prepareReplacement(connection: PostgresConnection, target: Awaite
   return { deleted: snapshot.rows, stamp: snapshot.stamp, deleteSql: 'DELETE ' + scope, condition };
 }
 
-async function beginTransfer(source: PostgresConnection, target: PostgresConnection, mode: PostgresTableTransferMode,
-  check: () => void, writing: boolean, targets: string[]) {
+async function beginTransfer(source: PostgresConnection, target: PostgresConnection,
+  targets: readonly { table: string; mode: PostgresTableTransferMode }[], check: () => void, writing: boolean) {
   await start(source, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', check);
+  const skipExisting = targets.some(({ mode }) => mode === 'skip-existing');
+  const keyed = targets.some(({ mode }) => postgresTableTransferUsesKey(mode));
   let partitioned = false;
-  if (writing && !postgresTableTransferCreatesTable(mode)) {
-    const names = targets.map(postgresStructureTableName);
+  if (writing && targets.some(({ mode }) => !postgresTableTransferCreatesTable(mode))) {
+    const names = targets.map(({ table }) => postgresStructureTableName(table));
     const scope = await target.query(`SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS name
       JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(name) WHERE c.relkind='p')`, [names], budget());
     check();
     if (scope.rows[0]?.c0 !== 't' && scope.rows[0]?.c0 !== 'f') throw Error('无法核对目标分区类型');
     partitioned = scope.rows[0].c0 === 't';
   }
-  // 普通表保存原事务隔离语义。分区树通过写锁冻结，并在锁内读取最新目录。
-  const targetBegin = partitioned ? 'BEGIN ISOLATION LEVEL READ COMMITTED'
-    : !writing || mode === 'skip-existing' ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN';
-  await start(target, !writing && !postgresTableTransferUsesKey(mode) ? targetBegin + ' READ ONLY' : targetBegin, check);
-  return partitioned && mode === 'skip-existing';
+  // 替换须在锁内看到新提交的范围记录。分区目标也须在锁内读最新目录，二者均用 READ COMMITTED。
+  const lockLatest = writing && (partitioned || targets.some(({ mode }) => mode === 'replace'));
+  // 任一按键预览都要写目标临时表。
+  const targetBegin = lockLatest ? 'BEGIN ISOLATION LEVEL READ COMMITTED'
+    : !writing || skipExisting ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN';
+  await start(target, !writing && !keyed ? targetBegin + ' READ ONLY' : targetBegin, check);
+  return lockLatest && skipExisting;
 }
 
 /** 检查两端声明后按映射顺序投影。目标可有额外字段，由目标默认规则和约束处理。 */
@@ -217,8 +221,9 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   if (!creation) {
     const right = await relation(target, input.target.table, writes);
     if (source.database === target.database && left.sql === right.sql) await assertDistinctPostgresRelations(source, target);
+    // 使用 READ COMMITTED 的批次里，仅补入的表也须通过写锁冻结匹配范围。
     destination = writing ? await relation(target, input.target.table, writes,
-      writes.update || writes.delete || lockSkipRange ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
+      writes.update || writes.delete || (mode === 'skip-existing' && lockSkipRange) ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE') : right;
   }
   check();
   const targetSql = destination?.sql ?? input.target.table;
@@ -286,7 +291,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
 }
 
 export async function preparePostgresTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput, check: () => void, writing: boolean) {
-  const lockSkipRange = await beginTransfer(source, target, input.mode ?? 'append', check, writing, [input.target.table]);
+  const lockSkipRange = await beginTransfer(source, target, [{ table: input.target.table, mode: input.mode ?? 'append' }], check, writing);
   const plan = await planTransfer(source, target, input.parentPairs
     ? { ...input, tablePairs: [...(input.tablePairs ?? []), ...input.parentPairs] } : input, check, writing, undefined, lockSkipRange);
   if (plan.creation) validateTransferParents(input.parentPairs, [plan.creation.referencedParents]);
@@ -474,7 +479,8 @@ type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'views' | 's
 /** 全批使用同一个来源快照和目标事务。已有表共用单表暂存、写入和核对逻辑。 */
 export async function preparePostgresTransferBatch(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferBatchInput,
   check: () => void, writing: boolean): Promise<BatchPlan> {
-  const lockSkipRange = await beginTransfer(source, target, input.mode, check, writing, input.tables.map(({ target: table }) => table));
+  const targets = input.tables.map(({ target: table, mode }) => ({ table, mode: mode ?? input.mode }));
+  const lockSkipRange = await beginTransfer(source, target, targets, check, writing);
   if (!postgresTableTransferCreatesTable(input.mode)) return prepareExistingTransferBatch(source, target, input, check, writing, lockSkipRange);
 
   // 先核对目标关系命名空间，再按建表、数据、键和外键分段。
@@ -552,7 +558,7 @@ async function prepareExistingTransferBatch(source: PostgresConnection, target: 
   let rows = 0, deleted = 0;
   // 按目标限定名固定锁顺序。数据仍按用户在预览中看到的表顺序写入。
   for (const [index, entry] of [...input.tables.entries()].sort(([, a], [, b]) => a.target < b.target ? -1 : 1)) {
-    const plan = await planTransfer(source, target, { taskId: input.taskId, mode: input.mode,
+    const plan = await planTransfer(source, target, { taskId: input.taskId, mode: entry.mode ?? input.mode,
       source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target },
       sourceFilter: entry.sourceFilter, mapping: entry.mapping, replacement: entry.replacement,
     }, check, writing, undefined, lockSkipRange);
@@ -572,12 +578,13 @@ async function prepareExistingTransferBatch(source: PostgresConnection, target: 
       await target.query(dropStageSql, undefined, budget());
       check();
     }
-    tables.push({ source: input.tables[index].source, target: plan.target, rows: plan.rows,
+    const entry = input.tables[index];
+    tables.push({ source: entry.source, target: plan.target, rows: plan.rows, ...(entry.mode ? { mode: entry.mode } : {}),
       ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
       ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}),
     });
   }
-  return { rows, stamp: JSON.stringify(plans.map(plan => [plan.stamp, plan.rows, plan.sourceVersion, plan.replacement?.stamp])), sql, tables,
+  return { rows, stamp: JSON.stringify(plans.map(plan => [plan.mode, plan.stamp, plan.rows, plan.sourceVersion, plan.replacement?.stamp])), sql, tables,
     async apply(committing, expected) {
       // 先逆序移除子表范围，再按清单写入父表和子表。提交前由 PostgreSQL 核对延迟约束。
       for (const replacement of deletions) await deleteTransferRows(target, replacement, check);
