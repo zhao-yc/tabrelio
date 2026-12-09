@@ -1,3 +1,4 @@
+import { extractMainCancellationOwners } from './main-production-function';
 import { networkBrokerRamPort } from './network-broker-ram-port';
 import { emptyTableFilteredDeleteOwners } from './table-filtered-delete-owner-fixture';
 import { randomUUID } from 'node:crypto';
@@ -33,7 +34,7 @@ function productionParts() {
   }
   visit(tree);
   if (functions.size !== names.length || bindings.size !== 4 || !callback) throw Error('未提取到结果插入真实Main入口');
-  return [...functions.values(), bindings.get('columnsMain'), bindings.get('tableChecksMain'), bindings.get('resultInserts'), bindings.get('filteredUpdates'), 'globalThis.handleRequest = ' + callback.getText(tree) + ';', 'globalThis.actual = {runResultInsert,dispatch,taskEvent,engineExited,columnsMain,resultInserts};'].join('\n');
+  return [extractMainCancellationOwners(source), ...functions.values(), bindings.get('columnsMain'), bindings.get('tableChecksMain'), bindings.get('resultInserts'), bindings.get('filteredUpdates'), 'globalThis.handleRequest = ' + callback.getText(tree) + ';', 'globalThis.actual = {runResultInsert,dispatch,taskEvent,engineExited,columnsMain,resultInserts};'].join('\n');
 }
 
 /** 真实归属器与文档能力读取RAM原生句柄；只有broker与存储被替代，不加载Electron或数据库。 */

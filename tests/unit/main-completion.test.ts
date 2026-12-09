@@ -1,4 +1,4 @@
-import { extractMainProductionFunction } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction } from './main-production-function';
 import { emptyTableFilteredDeleteOwners } from './table-filtered-delete-owner-fixture';
 import { emptyTableFilteredUpdateOwners } from './table-filtered-update-owner-fixture';
 import{SavedQuerySearchCancelled}from'../../src/main/savedQuerySearch';
@@ -14,7 +14,7 @@ function fixture(){
   const saves=vi.fn(),history=vi.fn(),send=vi.fn(),assertAvailable=vi.fn(),request=vi.fn(async()=>({entries:[],incomplete:false}));
   const context=createContext({ postgresImportChecks: new Map(), postgresPairOwners: new Map(), filteredDeletes: emptyTableFilteredDeleteOwners(), filteredUpdates: emptyTableFilteredUpdateOwners(),SavedQuerySearchCancelled,savedQuerySearches:{has:()=>false},savedQueryPages:undefined,historyPages:undefined,Date,Error,Map,Set,tasks:new Map(),completionTasks:new Set(),tablePresetReads:new Map(),shuttingDown:false,structureTokens:new Map(),structureProgress:new Map(),exportProgress:new Map(),preparingTasks:new Map(),sessions:new Map(),lastPersist:new Map(),
     window:{isDestroyed:()=>false,webContents:{send}},connectionConfig:{assertAvailable},store:{saveTask:saves,addHistory:history,resolveConnection:(id:string)=>({id,password:'仅主进程测试秘密'})},broker:{request},persistAuxiliary:(action:()=>void)=>action(),persistedTaskMessage:()=>'',});
-  runInContext(ts.transpileModule(event+dispatch+'\nglobalThis.handlers={dispatch,taskEvent};',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + event+dispatch+'\nglobalThis.handlers={dispatch,taskEvent};',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
   return{context,saves,history,send,request,assertAvailable,handlers:context.handlers as{dispatch:(command:string,input:unknown)=>Promise<any>;taskEvent:(event:TaskEvent)=>void}};
 }
 const input=(taskId='completion')=>({kind:'columns',connectionId:'connection',database:'db',table:'subject',prefix:'',taskId});

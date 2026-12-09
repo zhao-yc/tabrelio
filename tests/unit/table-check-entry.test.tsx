@@ -32,7 +32,7 @@ function entry() {
   const source = readFileSync(new URL('../../src/renderer/App.tsx', import.meta.url), 'utf8'), file = ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX), app = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'WorkspaceApp') as ts.FunctionDeclaration;
   const declarations: string[] = [], methods: string[] = []; let dirty = '', modal = '';
   const visit = (node: ts.Node) => {
-    if (ts.isVariableStatement(node)) {
+    if (node.parent === (app as ts.FunctionDeclaration).body && ts.isVariableStatement(node)) {
       if (node.declarationList.declarations.some(item => ['state', '[tableChecksDialog, setTableChecksDialog]', 'tableChecksRef', '[checksEdits, setChecksEdits]'].includes(item.name.getText(file)) || ts.isObjectBindingPattern(item.name) && item.initializer?.getText(file) === 'state' && item.name.elements.some(element => element.name.getText(file) === 'settings'))) declarations.push(node.getText(file));
       if (node.declarationList.declarations.some(item => item.name.getText(file) === 'hasDirty')) dirty = node.getText(file);
     }
@@ -42,7 +42,7 @@ function entry() {
   };
   visit(app); expect(declarations).toHaveLength(5); expect(methods).toHaveLength(3); expect(dirty.includes('checksEdits')).toBe(true); expect(modal).not.toBe('');
   // 其它功能的修改标志是外界false端口；checksEdits、workspace flags和完整hasDirty表达式均保留正式源码。
-  const otherFlags = Object.fromEntries(['postgresTableTransferBusy', 'postgresStructureCompareBusy', 'dataSearchEditDirty', 'importNewTable', 'importNewTableEdits', 'databaseDropEdits', 'copyDataEdits', 'tableCreateEdits', 'copyStructureEdits', 'databaseCreateEdits', 'dropEdits', 'truncateEdits', 'counterEdits', 'renameEdits', 'encodingEdits', 'databaseEncodingEdits', 'commentEdits', 'columnEdits', 'indexEdits', 'sqliteObjectsEdits', 'sqliteMaintenanceEdits', 'sqliteRenameEdits', 'sqliteColumnEdits', 'sqliteIndexEdits', 'sqliteRebuildEdits', 'foreignKeyEdits'].map(key => [key, false]));
+  const otherFlags = Object.fromEntries(['stagedNetworkBusy', 'postgresTableTransferBusy', 'postgresStructureCompareBusy', 'dataSearchEditDirty', 'importNewTable', 'importNewTableEdits', 'databaseDropEdits', 'copyDataEdits', 'tableCreateEdits', 'copyStructureEdits', 'databaseCreateEdits', 'dropEdits', 'truncateEdits', 'counterEdits', 'renameEdits', 'encodingEdits', 'databaseEncodingEdits', 'commentEdits', 'columnEdits', 'indexEdits', 'sqliteObjectsEdits', 'sqliteMaintenanceEdits', 'sqliteRenameEdits', 'sqliteColumnEdits', 'sqliteIndexEdits', 'sqliteRebuildEdits', 'foreignKeyEdits'].map(key => [key, false]));
   let sequence = 0, open!: (value: TableCheckTarget) => void; const invalidate = vi.fn(), mark = vi.fn(), uid = vi.fn(() => `owner-${++sequence}`);
   function DialogPort(props: DialogProps) { views.push(props); return <section role="dialog" aria-label={text.title}/>; }
   const context = createContext({ appModalSelector, exports: {}, ...otherFlags, document, useState, useRef, useWorkspace: store, assertTableChecksTargetAvailable, tableChecksServices, tableCheckMessages, errorMessage, structuredClone, uid, TableCheckConstraintsDialog: DialogPort, workbenchNavigation: { invalidate }, markStructureTarget: mark, captureOpen: (value: typeof open) => { open = value; }, require(name: string) { if (name === 'react/jsx-runtime') return jsxRuntime; throw Error('禁止其它App依赖'); } });

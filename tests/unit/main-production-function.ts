@@ -16,3 +16,9 @@ export function extractMainProductionBinding(source: string, name: string): stri
   if (matches.length !== 1 || matches[0].declarationList.declarations.length !== 1 || !matches[0].declarationList.declarations[0].initializer) throw Error(`生产main必须含唯一且完整的顶层初始化：${name}`);
   return matches[0].getText(tree);
 }
+
+/** IPC 夹具复用生产任务登记表的初始化，保留取消路由及窗口归属检查。 */
+export function extractMainCancellationOwners(source: string): string {
+  return ['postgresScopedTaskOwners', 'mysqlStagedTaskOwners']
+    .map(name => extractMainProductionBinding(source, name)).join('\n') + '\n';
+}

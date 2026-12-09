@@ -37,7 +37,7 @@ function fixture() {
   const app = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'WorkspaceApp')!;
   const declarations: string[] = [], methods: string[] = []; let dirty = '', modal = '', synchronise = '';
   function visit(node: ts.Node): void {
-    if (ts.isVariableStatement(node)) {
+    if (node.parent === (app as ts.FunctionDeclaration).body && ts.isVariableStatement(node)) {
       if (node.declarationList.declarations.some(item => ['state', '[sqliteMaintenanceOwner, setSqliteMaintenanceOwner]', 'sqliteMaintenanceOwnerRef'].includes(item.name.getText(tree)) || ts.isObjectBindingPattern(item.name) && item.initializer?.getText(tree) === 'state' && item.name.elements.some(element => element.name.getText(tree) === 'settings'))) declarations.push(node.getText(tree));
       if (node.declarationList.declarations.some(item => item.name.getText(tree) === 'hasDirty')) dirty = node.getText(tree);
     }
@@ -47,7 +47,7 @@ function fixture() {
     ts.forEachChild(node, visit);
   }
   visit(app); expect(declarations).toHaveLength(4); expect(methods).toHaveLength(5); expect(synchronise).not.toBe(''); expect(modal).not.toBe(''); expect(dirty).toContain('sqliteMaintenanceEdits');
-  const flags = Object.fromEntries(['postgresTableTransferBusy', 'postgresStructureCompareBusy', 'dataSearchEditDirty', 'sqliteObjectsEdits', 'importNewTable', 'importNewTableEdits', 'databaseDropEdits', 'copyDataEdits', 'tableCreateEdits', 'copyStructureEdits', 'databaseCreateEdits', 'dropEdits', 'truncateEdits', 'counterEdits', 'renameEdits', 'encodingEdits', 'databaseEncodingEdits', 'checksEdits', 'commentEdits', 'columnEdits', 'indexEdits', 'sqliteRenameEdits', 'sqliteColumnEdits', 'sqliteIndexEdits', 'foreignKeyEdits'].map(key => [key, false]));
+  const flags = Object.fromEntries(['stagedNetworkBusy', 'postgresTableTransferBusy', 'postgresStructureCompareBusy', 'dataSearchEditDirty', 'sqliteObjectsEdits', 'importNewTable', 'importNewTableEdits', 'databaseDropEdits', 'copyDataEdits', 'tableCreateEdits', 'copyStructureEdits', 'databaseCreateEdits', 'dropEdits', 'truncateEdits', 'counterEdits', 'renameEdits', 'encodingEdits', 'databaseEncodingEdits', 'checksEdits', 'commentEdits', 'columnEdits', 'indexEdits', 'sqliteRenameEdits', 'sqliteColumnEdits', 'sqliteIndexEdits', 'foreignKeyEdits'].map(key => [key, false]));
   const refresh = vi.fn(), mark = vi.fn(), networkGuard = vi.fn(), sqliteRenameOwnerRef: { current: unknown } = { current: null }, sqliteIndexOwnerRef: { current: unknown } = { current: null }, sqliteColumnOwnerRef: { current: unknown } = { current: null };
   const actualNavigation = createWorkbenchNavigation(vi.fn()), navigation = { ...actualNavigation, invalidate: vi.fn(actualNavigation.invalidate), retireTable: vi.fn(actualNavigation.retireTable) }; let open!: (value: SqliteTableMaintenanceTarget, action: SqliteTableMaintenanceAction) => boolean, drop!: (value: SqliteTableMaintenanceTarget) => void, clear!: (value: SqliteTableMaintenanceTarget) => void;
   function DialogPort(props: DialogProps) { views.push(props); return <section role="dialog" aria-label={text.titles[props.action]}/>; }

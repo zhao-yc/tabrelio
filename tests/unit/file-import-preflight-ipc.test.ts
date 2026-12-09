@@ -9,7 +9,7 @@ import type { FileImportPreflightInput, FileImportPreflightReport } from '../../
 import { validateCommand } from '../../src/shared/validation';
 import { resolveFileToken } from '../../src/main/fileTokens';
 import { persistedTaskMessage } from '../../src/main/taskPrivacy';
-import { extractMainProductionFunction } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction } from './main-production-function';
 import { applicationMenuRamPort } from './application-menu-ram-port';
 
 /** 使用合成文件能力和记录，不读取私有配置或真实数据库。 */
@@ -130,7 +130,7 @@ function harness() {
     externalObjectUris: { close: vi.fn() }, app: { quit: vi.fn() }, dialog: { showMessageBox: vi.fn(async () => ({ response: 1 })), showErrorBox: vi.fn() },
   });
   const names = ['taskEvent', 'dispatch', 'cancelFileImportPreflights', 'queryFileOperation'];
-  const source = names.map(name => extractMainProductionFunction(mainSource, name)).join('\n') + `\nvar request=${wrapper!.getText(tree)};var beforeQuit=${quit!.getText(tree)};`;
+  const source = extractMainCancellationOwners(mainSource) + names.map(name => extractMainProductionFunction(mainSource, name)).join('\n') + `\nvar request=${wrapper!.getText(tree)};var beforeQuit=${quit!.getText(tree)};`;
   runInContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText, context);
   return { context, broker, store, tasks, files, event, document, request: context.request as (event: unknown, payload: unknown) => Promise<any>, beforeQuit: context.beforeQuit as (event: unknown) => void };
 }

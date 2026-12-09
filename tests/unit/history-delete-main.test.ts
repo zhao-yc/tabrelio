@@ -12,7 +12,7 @@ import ts from 'typescript';
 import { HistoryDelete } from '../../src/main/historyDelete';
 import { ColumnsMainCapabilities } from '../../src/main/columnsMainCapabilities';
 import { TableChecksMainCapabilities, tableChecksFailureProgress } from '../../src/main/tableChecksMainCapabilities';
-import { extractMainProductionFunction, extractMainProductionBinding } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction, extractMainProductionBinding } from './main-production-function';
 import { SavedQueryMatcher } from '../../src/main/savedQueryMatcher';
 import { summarizeHistoryRecord } from '../../src/main/historyPageMatch';
 import { validateCommand } from '../../src/shared/validation';
@@ -72,7 +72,7 @@ function main(f: ReturnType<typeof fixture>) {
   const assertAvailable = vi.fn((connectionId?: string) => { if (connectionId !== undefined) throw Error('历史清理不应绑定数据库连接'); });
   const context: any = createContext({ filteredDeletes: emptyTableFilteredDeleteOwners(), filteredUpdates: emptyTableFilteredUpdateOwners(), Error, Map, Set, Date, window: f.window, rendererURL: f.frame.url, columnsMain: f.columnsMain, historyDelete: f.service, historyPages: undefined, savedQueryPages: undefined, savedQuerySearches: { has: () => false }, postgresImportChecks: new Map(), postgresPairOwners: new Map(), tasks: new Map(), completionTasks: new Set(), tablePresetReads: new Map(), structureTokens: new Map(), sessions: new Map(), connectionConfig: { assertAvailable }, queryInsertExports: { has: vi.fn(() => false) }, shuttingDown: false, localSearchOperations: new Set(), queryFileOperations: new Set(), store: f.store, broker: { request }, validateMainCommand: validateCommand });
   Object.assign(context, { TableChecksMainCapabilities, tableChecksFailureProgress });
-  runInContext(ts.transpileModule(extractMainProductionBinding(source, 'tableChecksMain') + '\n' + extractMainProductionFunction(source, 'dispatch') + '\nglobalThis.dispatch=dispatch;globalThis.request=' + callback.getText(tree) + ';', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + extractMainProductionBinding(source, 'tableChecksMain') + '\n' + extractMainProductionFunction(source, 'dispatch') + '\nglobalThis.dispatch=dispatch;globalThis.request=' + callback.getText(tree) + ';', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   return { context, request, ipc: (command: string, input: unknown) => context.request(f.event, { command, input }) as Promise<any> };
 }
 

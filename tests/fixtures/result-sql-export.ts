@@ -1,4 +1,4 @@
-import { extractMainProductionFunction } from '../unit/main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction } from '../unit/main-production-function';
 import { emptyTableFilteredDeleteOwners } from '../unit/table-filtered-delete-owner-fixture';
 import { emptyTableFilteredUpdateOwners } from '../unit/table-filtered-update-owner-fixture';
 import { readFileSync } from 'node:fs';
@@ -14,7 +14,7 @@ import type { TaskRecord } from '../../src/shared/contracts';
 const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8');
 const choose = extractMainProductionFunction(source, 'chooseResultSqlFile');
 const dispatch = extractMainProductionFunction(source, 'dispatch');
-const script = ts.transpileModule(choose + dispatch + '\nglobalThis.dispatch = dispatch;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const script = ts.transpileModule(extractMainCancellationOwners(source) + choose + dispatch + '\nglobalThis.dispatch = dispatch;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 export function resultSqlMain(filePath: string, request: (command: string, input: any) => Promise<unknown>, reserve: () => Promise<() => void> = async () => () => {}) {
   const files = new Map<string, SelectedFile>(), previews = new ResultSqlPreviews(files), owner = {}, tasks = new Map<string, TaskRecord>();
   const state = { current: true }, commands: { command: string; input: any }[] = [];

@@ -1,3 +1,4 @@
+import { extractMainCancellationOwners } from '../unit/main-production-function';
 import { emptyTableFilteredDeleteOwners } from '../unit/table-filtered-delete-owner-fixture';
 import { emptyTableFilteredUpdateOwners } from '../unit/table-filtered-update-owner-fixture';
 import {readFileSync} from 'node:fs';
@@ -14,7 +15,7 @@ import {resolveFileToken,type SelectedFile} from '../../src/main/fileTokens';
 const source=readFileSync(new URL('../../src/main/index.ts',import.meta.url),'utf8');
 const parsed=ts.createSourceFile('main.ts',source,ts.ScriptTarget.Latest,true);
 const selected=parsed.statements.filter(node=>ts.isFunctionDeclaration(node)&&['chooseQueryInsertFile','dispatch','taskEvent','engineTaskEvent','persistAuxiliary'].includes(node.name?.text??'')).map(node=>node.getText(parsed)).join('\n');
-const script=ts.transpileModule(selected+';globalThis.actual={dispatch,taskEvent:engineTaskEvent};',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+const script=ts.transpileModule(extractMainCancellationOwners(source) + selected+';globalThis.actual={dispatch,taskEvent:engineTaskEvent};',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 export function queryInsertMain(path:string,sessionId:string,request:(command:string,input:any)=>Promise<any>){
   const state={current:true,revision:1,closing:false},owner={owner:{document:{}}},files=new Map<string,SelectedFile>(),tasks=new Map<string,any>(),events:any[]=[],stored:any[]=[],calls:any[]=[],listeners=new Set<(event:any)=>void>();
   const sessions=new Map([[sessionId,{connectionId:'p'}]]),preparingTasks=new Map<string,any>();

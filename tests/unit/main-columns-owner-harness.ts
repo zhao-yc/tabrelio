@@ -7,7 +7,7 @@ import { vi } from 'vitest';
 import { ColumnsMainCapabilities, type ColumnsInvocation } from '../../src/main/columnsMainCapabilities';
 import { SqliteConnectionFiles } from '../../src/main/sqliteConnectionFiles';
 import { TableChecksMainCapabilities, tableChecksFailureProgress } from '../../src/main/tableChecksMainCapabilities';
-import { extractMainProductionBinding } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionBinding } from './main-production-function';
 import { TablePresetSources } from '../../src/main/tablePresets';
 import { QueryResultPresetSources } from '../../src/main/queryResultPresetSources';
 import { SqliteTablePresetMain } from '../../src/main/sqliteTablePresetMain';
@@ -43,7 +43,7 @@ function productionParts() {
   }
   visit(tree);
   if (parts.length !== names.length || !wrapper || !deletionBinding || !objectUriBinding) throw Error('未提取到真实Main函数、删除/对象链接能力初始化或IPC wrapper');
-  return parts.join('\n') + '\n' + extractMainProductionBinding(source, 'tableChecksMain') + '\n' + deletionBinding + '\nglobalThis.filteredDeletes=filteredDeletes;\n' + objectUriBinding + '\nglobalThis.externalObjectUris=externalObjectUris;\n' + wrapper + ';\nglobalThis.actual = {dispatch,engineExited,createWindow};';
+  return extractMainCancellationOwners(source) + parts.join('\n') + '\n' + extractMainProductionBinding(source, 'tableChecksMain') + '\n' + deletionBinding + '\nglobalThis.filteredDeletes=filteredDeletes;\n' + objectUriBinding + '\nglobalThis.externalObjectUris=externalObjectUris;\n' + wrapper + ';\nglobalThis.actual = {dispatch,engineExited,createWindow};';
 }
 
 /** 只模拟Electron对象与事件，不模拟owner授权；helper逐项读取这些真实边界对象。 */

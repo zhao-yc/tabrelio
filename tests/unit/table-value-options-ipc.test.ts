@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
 import { TableChecksMainCapabilities, tableChecksFailureProgress } from '../../src/main/tableChecksMainCapabilities';
-import { extractMainProductionFunction, extractMainProductionBinding } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction, extractMainProductionBinding } from './main-production-function';
 import { describe, expect, it, vi } from 'vitest';
 import { SavedQuerySearchCancelled } from '../../src/main/savedQuerySearch';
 import { persistedTaskMessage } from '../../src/main/taskPrivacy';
@@ -40,7 +40,7 @@ function fixture() {
     validateMainCommand: validateCommand,
     taskEvent(event: TaskEvent) { events.push(event); tasks.set(event.taskId, { ...tasks.get(event.taskId)!, status: event.status }); },
   });
-  runInContext(ts.transpileModule(extractMainProductionBinding(source, 'tableChecksMain') + '\n' + extractMainProductionFunction(source, 'dispatch') + '\nglobalThis.dispatch=dispatch;\nglobalThis.handleRequest=' + callback.getText(tree) + ';', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + extractMainProductionBinding(source, 'tableChecksMain') + '\n' + extractMainProductionFunction(source, 'dispatch') + '\nglobalThis.dispatch=dispatch;\nglobalThis.handleRequest=' + callback.getText(tree) + ';', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   return { context, owner, request, tasks, events, saves, history, profile, assertAvailable, assertCapturedOwner, revise: () => { revision++; }, navigate: () => { documentCurrent = false; },
     dispatch: (value = input) => (context.dispatch as any)('table.valueOptions', value, owner),
     ipc: (value: unknown = input) => (context.handleRequest as any)({ sender: webContents, senderFrame: frame }, { command: 'table.valueOptions', input: value }),

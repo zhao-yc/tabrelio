@@ -1,4 +1,4 @@
-import { extractMainProductionFunction } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction } from './main-production-function';
 import { emptyTableFilteredDeleteOwners } from './table-filtered-delete-owner-fixture';
 import { emptyTableFilteredUpdateOwners } from './table-filtered-update-owner-fixture';
 import { readFileSync } from 'node:fs';
@@ -11,7 +11,7 @@ function fixture() {
   const text = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8'), dispatch = extractMainProductionFunction(text, 'dispatch');
   const saves = vi.fn(), history = vi.fn(), request = vi.fn(async (_command: string, _input: unknown) => ({ complete: true })), assertAvailable = vi.fn();
   const context = createContext({ filteredDeletes: emptyTableFilteredDeleteOwners(), filteredUpdates: emptyTableFilteredUpdateOwners(), Error, Date, Map, Set, structureTokens: new Map(), structureProgress: new Map(), exportProgress: new Map(), tasks: new Map(), postgresImportChecks: new Map(), postgresPairOwners: new Map(), completionTasks: new Set(), tablePresetReads: new Map(), shuttingDown: false, savedQueryPages: undefined, historyPages: undefined, savedQuerySearches: { has: () => false }, preparingTasks: new Map(), sessions: new Map(), connectionConfig: { assertAvailable }, store: { resolveConnection: (id: string) => ({ id, password: '受控凭据' }), saveTask: saves, addHistory: history }, broker: { request } });
-  runInContext(ts.transpileModule(dispatch + '\nglobalThis.dispatch=dispatch;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(text) + dispatch + '\nglobalThis.dispatch=dispatch;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   return { context, saves, history, request, assertAvailable, dispatch: context.dispatch as (command: string, input: Record<string, unknown>) => Promise<unknown> };
 }
 describe('主进程表复制源瞬时请求', () => {

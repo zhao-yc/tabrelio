@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { ColumnsMainCapabilities } from '../../src/main/columnsMainCapabilities';
 import { TableChecksMainCapabilities, tableChecksFailureProgress } from '../../src/main/tableChecksMainCapabilities';
-import { extractMainProductionFunction, extractMainProductionBinding } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction, extractMainProductionBinding } from './main-production-function';
 import { TableFilteredExportOwners } from '../../src/main/tableFilteredExportOwners';
 import { TableFilteredUpdateOwners } from '../../src/main/tableFilteredUpdateOwners';
 import { SavedQuerySearchCancelled } from '../../src/main/savedQuerySearch';
@@ -47,7 +47,7 @@ function fixture() {
   });
   // 未登记跨页写入能力；仍使用真实owner协调器，意外越界即由原broker哨兵拒绝。
   context.filteredUpdates = new TableFilteredUpdateOwners({ assert: value => columnsMain.assertCapturedOwner(value), same: (left, right) => columnsMain.sharesDocumentOwner(left, right), revision: () => revision, closing: () => false, available: assertAvailable, run: async () => { throw Error('导出夹具不登记填充任务'); }, release: async () => { throw Error('导出夹具不登记填充快照'); }, stop: async () => { throw Error('导出夹具不登记填充取消'); } });
-  runInContext(ts.transpileModule(extractMainProductionBinding(source, 'tableChecksMain') + '\n' + extractMainProductionFunction(source, 'dispatch') + '\nglobalThis.dispatch=dispatch;\nglobalThis.handleRequest=' + callback.getText(tree) + ';', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + extractMainProductionBinding(source, 'tableChecksMain') + '\n' + extractMainProductionFunction(source, 'dispatch') + '\nglobalThis.dispatch=dispatch;\nglobalThis.handleRequest=' + callback.getText(tree) + ';', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   return { context, tasks, events, saves, history, files, profile, request, acquire, releaseTarget, owners, owner, contents, assertAvailable,
     revise() { revision++; owners.observe(); }, lock(value: boolean) { locked = value; }, navigate() { contents.emit('did-navigate'); },
     dispatch: (value: any = input) => context.dispatch('table.exportFiltered', value, owner) as Promise<any>,
