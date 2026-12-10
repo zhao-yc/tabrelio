@@ -9,8 +9,8 @@ import type { FileImportConflictCounts } from './fileImportConflict';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
 export const postgresTableTransferExistingModes = ['append', 'merge', 'update-existing', 'skip-existing', 'replace'] as const;
-const existingMode = z.enum(postgresTableTransferExistingModes);
-const mode = z.enum([...postgresTableTransferExistingModes, 'create-structure', 'create-data']);
+export const postgresTableTransferModes = [...postgresTableTransferExistingModes, 'create-structure', 'create-data'] as const;
+const mode = z.enum(postgresTableTransferModes);
 const activeFilter = postgresAdvancedTableFilterSchema.refine(filter => filter.rules.some(rule => rule.enabled !== false), '请启用至少一条筛选条件');
 const replacement = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('all') }).strict(),
@@ -32,10 +32,10 @@ const validCreation = (input: z.infer<typeof configuration>) => {
 };
 
 const invalidParents = '外键父表配对只用于新建目标表，两侧不得与待建表或其他父表配对重叠';
-function validCreationPairs(mode: PostgresTableTransferMode | undefined, tables: readonly PostgresStructureTablePair[],
+function validCreationPairs(creating: boolean, tables: readonly PostgresStructureTablePair[],
   pairs: readonly PostgresStructureTablePair[] | undefined) {
   if (!pairs?.length) return true;
-  if (!postgresTableTransferCreatesTable(mode)) return false;
+  if (!creating) return false;
   function qualified(value: string) {
     const parsed = parsePostgresCatalogName(value);
     return parsed && postgresIdentifier(parsed.schema) + '.' + postgresIdentifier(parsed.name);
@@ -52,15 +52,14 @@ function validCreationPairs(mode: PostgresTableTransferMode | undefined, tables:
 export const postgresTableTransferConfigurationSchema = configuration.strict().refine(distinct, '请选择不同的来源和目标表')
   .refine(validKeys, '匹配键适用于合并、仅更新和仅补入').refine(validReplacement, '请选择替换的目标范围')
   .refine(validCreation, '请选择可建表的 schema 和有效的新表名。新建表使用来源的字段定义')
-  .refine(input => validCreationPairs(input.mode, [{ source: input.source.table, target: input.target.table }], input.parentPairs), invalidParents);
+  .refine(input => validCreationPairs(postgresTableTransferCreatesTable(input.mode), [{ source: input.source.table, target: input.target.table }], input.parentPairs), invalidParents);
 export const postgresTableTransferPreviewSchema = postgresTableTransferConfigurationSchema.safeExtend({
   taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional(),
 }).refine(input => !input.tablePairs || postgresTableTransferCreatesTable(input.mode), '外键父表配对只用于新建目标表')
-  .refine(input => validCreationPairs(input.mode, input.tablePairs ?? [], input.parentPairs), invalidParents);
+  .refine(input => validCreationPairs(postgresTableTransferCreatesTable(input.mode), input.tablePairs ?? [], input.parentPairs), invalidParents);
 export const postgresTableTransferApplySchema = postgresTableTransferPreviewSchema.safeExtend({ token: z.uuid(), confirmation: z.string().min(1).max(1024) });
 export type PostgresTableTransferConfiguration = z.infer<typeof postgresTableTransferConfigurationSchema>;
 export type PostgresTableTransferMode = z.infer<typeof mode>;
-export type PostgresTableTransferExistingMode = z.infer<typeof existingMode>;
 export function postgresTableTransferUsesKey(mode: PostgresTableTransferMode | undefined): boolean {
   return mode === 'merge' || mode === 'update-existing' || mode === 'skip-existing';
 }
@@ -82,8 +81,10 @@ export interface PostgresTableTransferPreview {
 export const postgresTableTransferLimits = { rows: 100_000, bytes: 256 * 1024 * 1024, lifetimeMs: 5 * 60_000, timeoutMs: 180_000 };
 export const postgresTableTransferBatchLimits = { tables: 16, sqlBytes: 2 * 1024 * 1024 };
 const batchEntry = z.object({ source: endpoint.shape.table, target: endpoint.shape.table, sourceFilter: activeFilter.optional(),
-  mode: existingMode.optional(), mapping: dataFieldMappingSchema.optional(), replacement: replacement.optional(),
+  mode: mode.optional(), mapping: dataFieldMappingSchema.optional(), replacement: replacement.optional(),
 }).strict();
+const batchCreatesTable = (input: { mode: PostgresTableTransferMode; tables: readonly { mode?: PostgresTableTransferMode }[] }) =>
+  input.tables.some(table => postgresTableTransferCreatesTable(table.mode ?? input.mode));
 export const postgresTableTransferBatchConfigurationSchema = z.object({
   source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
   mode, tables: z.array(batchEntry).min(1).max(postgresTableTransferBatchLimits.tables),
@@ -91,15 +92,13 @@ export const postgresTableTransferBatchConfigurationSchema = z.object({
   views: z.array(postgresViewCreationPairSchema).min(1).max(postgresViewBatchLimits.views).optional(),
 }).strict().refine(input => new Set(input.tables.map(table => table.source)).size === input.tables.length &&
   new Set(input.tables.map(table => table.target)).size === input.tables.length, '批量传输含重复来源或目标表')
-  .refine(input => !postgresTableTransferCreatesTable(input.mode) || input.tables.every(table => !table.mode),
-    '只有写入已有表时才可逐表指定写入方式')
   .refine(input => input.tables.every(({ source, target, mode: tableMode, ...options }) =>
     !!parsePostgresCatalogName(source) && !!parsePostgresCatalogName(target) && postgresTableTransferConfigurationSchema.safeParse({
       ...options, source: { ...input.source, table: source }, target: { ...input.target, table: target }, mode: tableMode ?? input.mode,
     }).success), '请为每组选择不同的有效来源和目标表，并检查字段映射、筛选及替换范围')
-  .refine(input => validCreationPairs(input.mode, input.tables, input.parentPairs), invalidParents)
+  .refine(input => validCreationPairs(batchCreatesTable(input), input.tables, input.parentPairs), invalidParents)
   .refine(input => input.tables.length + (input.views?.length ?? 0) >= 2, '至少选择两个来源对象，其中须有一张表')
-  .refine(input => validCreationPairs(input.mode, [...input.tables, ...(input.parentPairs ?? [])], input.views) &&
+  .refine(input => validCreationPairs(batchCreatesTable(input), [...input.tables, ...(input.parentPairs ?? [])], input.views) &&
     (!input.views || input.source.connectionId !== input.target.connectionId || input.source.database !== input.target.database ||
       input.views.every(view => view.source !== view.target)), '视图仅可随新建表传输，两侧名称不得与其他配对冲突');
 export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatchConfigurationSchema.safeExtend({
@@ -107,11 +106,11 @@ export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatc
 }).refine(input => {
   if (!input.tablePairs) return true;
   const sources = new Set(input.tables.map(table => table.source)), targets = new Set(input.tables.map(table => table.target));
-  return postgresTableTransferCreatesTable(input.mode) && input.tablePairs.every(pair =>
+  return batchCreatesTable(input) && input.tablePairs.every(pair =>
     !!parsePostgresCatalogName(pair.source) && !!parsePostgresCatalogName(pair.target) && !sources.has(pair.source) && !targets.has(pair.target));
 }, '已有父表配对只用于批量新建，且不得与待建表配对重叠')
-  .refine(input => validCreationPairs(input.mode, input.tablePairs ?? [], input.parentPairs), invalidParents)
-  .refine(input => validCreationPairs(input.mode, input.tablePairs ?? [], input.views), '待建视图不得与已有父表配对重叠');
+  .refine(input => validCreationPairs(batchCreatesTable(input), input.tablePairs ?? [], input.parentPairs), invalidParents)
+  .refine(input => validCreationPairs(batchCreatesTable(input), input.tablePairs ?? [], input.views), '待建视图不得与已有父表配对重叠');
 export const postgresTableTransferBatchApplySchema = postgresTableTransferBatchPreviewSchema.safeExtend({
   token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database,
 });
@@ -121,7 +120,7 @@ export type PostgresTableTransferBatchApplyInput = z.infer<typeof postgresTableT
 export interface PostgresTableTransferBatchPreview {
   token: string;
   confirmation: string;
-  tables: { source: string; target: string; rows: number; mode?: PostgresTableTransferExistingMode; merge?: PostgresTableTransferPreview['merge'];
+  tables: { source: string; target: string; rows: number; mode?: PostgresTableTransferMode; merge?: PostgresTableTransferPreview['merge'];
     replacement?: PostgresTableTransferPreview['replacement'] }[];
   views?: { source: string; target: string; mappedRelations: PostgresStructureTablePair[] }[];
   sql: string;

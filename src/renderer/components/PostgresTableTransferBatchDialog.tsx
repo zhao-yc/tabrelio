@@ -4,9 +4,8 @@ import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompar
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import {
   postgresTableTransferBatchConfigurationSchema, postgresTableTransferBatchLimits, postgresTableTransferCreatesTable,
-  postgresTableTransferExistingModes, postgresTableTransferUsesKey,
+  postgresTableTransferModes, postgresTableTransferUsesKey,
   type PostgresTableTransferBatchConfiguration, type PostgresTableTransferBatchPreview, type PostgresTableTransferEndpoint,
-  type PostgresTableTransferExistingMode,
 } from '../../shared/postgresTableTransfer';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
@@ -24,9 +23,9 @@ import { ErrorBox, Field, Modal } from './ui';
 type Endpoint = PostgresTableTransferEndpoint;
 type Sides = { source: Endpoint; target: Endpoint };
 type Entry = { table: string; schema: string; name: string; filters: FilterRule[]; filterMode: FilterMode;
-  mode?: PostgresTableTransferExistingMode; mapping: FieldMapping;
+  mode?: Mode; mapping: FieldMapping;
   targetScope: PostgresReplacementScope; targetFilters: FilterRule[]; targetFilterMode: FilterMode };
-type Catalogue = { tables: string[]; targets: string[] };
+type Catalogue = { tables: string[]; targets: string[]; schemas: string[] };
 type Mode = PostgresTableTransferBatchConfiguration['mode'];
 type ComparisonCreation = { candidates: readonly string[]; filter: string; tablePairs: readonly PostgresStructureTablePair[];
   onUncertain(): void; onStage?(tables: PostgresStructureTablePair[]): string | undefined };
@@ -50,12 +49,14 @@ function mutateProfiles(input: NamedProfileChange<PostgresTableTransferBatchConf
   return invoke('postgresBatchDataTransferProfiles.mutate', { ...change, profile: { name, configuration } });
 }
 
-async function readCatalogue(source: PostgresTableTransferBatchConfiguration['source'], target: PostgresTableTransferBatchConfiguration['target'], mode: Mode): Promise<Catalogue> {
-  const [tables, targets] = await Promise.all([
+async function readCatalogue(source: PostgresTableTransferBatchConfiguration['source'], target: PostgresTableTransferBatchConfiguration['target'],
+  includeExisting: boolean): Promise<Catalogue> {
+  const [tables, targets, schemas] = await Promise.all([
     invoke('postgres.compareData.catalogue', source),
-    postgresTableTransferCreatesTable(mode) ? invoke('postgres.createTable.schemas', target) : invoke('postgres.compareData.catalogue', target),
+    includeExisting ? invoke('postgres.compareData.catalogue', target) : Promise.resolve([]),
+    invoke('postgres.createTable.schemas', target),
   ]);
-  return { tables, targets };
+  return { tables, targets, schemas };
 }
 
 /** 一份预览绑定整个清单和目标库。未取得提交回执时保留现场供核对。 */
@@ -93,17 +94,20 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const available = directory?.tables.filter(name => !names.has(name) && name.toLowerCase().includes(search)) ?? [];
   const hasScopes = !!(source.connectionId && source.database && target.connectionId && target.database);
   const creating = postgresTableTransferCreatesTable(mode);
-  const viewEntries = creating && !fromComparison ? views : [];
+  const newEntries = entries.filter(entry => postgresTableTransferCreatesTable(entry.mode ?? mode));
+  const hasCreation = newEntries.length > 0, hasExisting = entries.length > newEntries.length;
+  const viewEntries = hasCreation && !fromComparison ? views : [];
   const replacing = entries.some(entry => (entry.mode ?? mode) === 'replace');
-  const hasTargets = entries.every(entry => directory?.targets.includes(creating ? entry.schema : qualifiedName(entry))) &&
-    viewEntries.every(entry => directory?.targets.includes(entry.schema));
+  const hasTargets = entries.every(entry => postgresTableTransferCreatesTable(entry.mode ?? mode)
+    ? directory?.schemas.includes(entry.schema) : directory?.targets.includes(qualifiedName(entry))) &&
+    viewEntries.every(entry => directory?.schemas.includes(entry.schema));
   const configuration = postgresTableTransferBatchConfigurationSchema.safeParse({ source: scope(source), target: scope(target), mode,
-    ...(creating && parentPairs.length ? { parentPairs } : {}),
+    ...(hasCreation && parentPairs.length ? { parentPairs } : {}),
     ...(viewEntries.length ? { views: viewEntries.map(entry => ({ source: entry.source, target: qualifiedName(entry) })) } : {}),
     tables: entries.map(entry => ({ source: entry.table, target: qualifiedName(entry),
       ...(entry.mode ? { mode: entry.mode } : {}),
-      sourceFilter: mode === 'create-structure' ? undefined : activeFilter(entry.filters, entry.filterMode),
-      mapping: !creating && entry.mapping.length ? entry.mapping : undefined,
+      sourceFilter: (entry.mode ?? mode) === 'create-structure' ? undefined : activeFilter(entry.filters, entry.filterMode),
+      mapping: !postgresTableTransferCreatesTable(entry.mode ?? mode) && entry.mapping.length ? entry.mapping : undefined,
       replacement: (entry.mode ?? mode) !== 'replace' || !entry.targetScope ? undefined : entry.targetScope === 'all' ? { scope: 'all' }
         : { scope: 'filtered', filter: activeFilter(entry.targetFilters, entry.targetFilterMode) },
     })),
@@ -131,10 +135,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   function changeMode(next: Mode) {
     edit(() => {
       setMode(next);
-      const creates = postgresTableTransferCreatesTable(next);
-      if (creating !== creates) { setDirectory(undefined); setSelection([]); }
-      setEntries(previous => previous.map(entry => entry.mode && !creates ? entry
-        : { ...entry, mode: undefined, ...resetWriteOptions(entry, next) }));
+      setEntries(previous => previous.map(entry => entry.mode ? entry : { ...entry, ...writeModeOptions(entry, next) }));
     });
   }
 
@@ -143,7 +144,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     const taskId = uid();
     active.current = taskId; setRunning('catalogue'); clearPreview();
     try {
-      const next = await readCatalogue(scope(source), scope(target), mode);
+      const next = await readCatalogue(scope(source), scope(target), !fromComparison);
       if (active.current !== taskId) return;
       if (fromComparison) {
         const candidates = new Set(fromComparison.candidates);
@@ -164,16 +165,16 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     try {
       const saved = await invoke('postgresBatchDataTransferProfiles.read', request);
       if (active.current !== taskId) return false;
-      const creates = postgresTableTransferCreatesTable(saved.mode);
       const [next, sourceViews] = await Promise.all([
-        readCatalogue(saved.source, saved.target, saved.mode),
+        readCatalogue(saved.source, saved.target, true),
         saved.views ? invoke('postgres.compareData.catalogue', { ...saved.source, views: true }) : Promise.resolve<string[]>([]),
       ]);
       if (active.current !== taskId) return false;
       const restored = saved.tables.map((table): Entry => {
         const { schema, name } = postgresRelationName(table.target);
+        const creates = postgresTableTransferCreatesTable(table.mode ?? saved.mode);
         if (!next.tables.includes(table.source)) throw Error(profileText.sourceMissing + ' ' + table.source);
-        if (!next.targets.includes(creates ? schema : table.target))
+        if (creates ? !next.schemas.includes(schema) : !next.targets.includes(table.target))
           throw Error(creates ? profileText.schemaMissing + ' ' + schema : profileText.targetMissing + ' ' + table.target);
         const filter = table.replacement?.scope === 'filtered' ? table.replacement.filter : undefined;
         return { table: table.source, schema, name, mode: table.mode,
@@ -183,7 +184,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       const restoredViews = (saved.views ?? []).map((view): TransferView => {
         const destination = postgresRelationName(view.target);
         if (!sourceViews.includes(view.source)) throw Error(text.views.sourceMissing + ' ' + view.source);
-        if (!next.targets.includes(destination.schema)) throw Error(profileText.schemaMissing + ' ' + destination.schema);
+        if (!next.schemas.includes(destination.schema)) throw Error(profileText.schemaMissing + ' ' + destination.schema);
         return { source: view.source, ...destination };
       });
       await invoke('postgresBatchDataTransferProfiles.read', request);
@@ -200,7 +201,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     edit(() => {
       const additions = selected.filter(name => available.includes(name)).map(table => {
         const relation = postgresRelationName(table);
-        const schema = creating && !directory.targets.includes(relation.schema) ? directory.targets[0] ?? '' : relation.schema;
+        const schema = creating && !directory.schemas.includes(relation.schema) ? directory.schemas[0] ?? '' : relation.schema;
         return { ...emptyTarget, table, name: relation.name, schema, filters: [], filterMode: 'all' as const };
       });
       setEntries([...entries, ...additions]); setSelection([]);
@@ -211,11 +212,17 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     return edit(() => setEntries(previous => previous.map(entry => entry.table === table ? { ...entry, ...change } : entry)));
   }
 
-  function changeTableMode(table: string, override: PostgresTableTransferExistingMode | undefined) {
+  function writeModeOptions(entry: Entry, next: Mode) {
+    const schema = directory && postgresTableTransferCreatesTable(next) && !directory.schemas.includes(entry.schema)
+      ? directory.schemas[0] ?? '' : entry.schema;
+    return { ...resetWriteOptions(entry, next), schema };
+  }
+
+  function changeTableMode(table: string, override: Mode | undefined) {
     edit(() => setEntries(previous => previous.map(entry => {
       if (entry.table !== table) return entry;
       const next = override ?? mode;
-      return { ...entry, mode: override, ...(next === (entry.mode ?? mode) ? {} : resetWriteOptions(entry, next)) };
+      return { ...entry, mode: override, ...(next === (entry.mode ?? mode) ? {} : writeModeOptions(entry, next)) };
     })));
   }
 
@@ -238,7 +245,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
         const result = await invoke('postgres.tableTransfer.batch.apply', { ...request, token: approval.token, confirmation });
         if (result.outcome === 'committed') {
           setMessage(result.message);
-          if (creating) onCreated(target.connectionId, approval.tables);
+          const created = approval.tables.filter(table => postgresTableTransferCreatesTable(table.mode ?? mode));
+          if (created.length) onCreated(target.connectionId, created);
         } else {
           setUnknown(result.outcome === 'unknown'); setError(result.message);
           if (result.outcome === 'unknown') fromComparison?.onUncertain();
@@ -292,40 +300,42 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
             onClick={() => add(available)}>{text.addMatches}</button>}
           <span>{text.entryLimit(entries.length, limit)}</span>
         </div>
-        {!directory.targets.length && <p>{creating ? text.noWritableSchema : text.noTargetTables}</p>}
+        {creating && !directory.schemas.length && <p>{text.noWritableSchema}</p>}
+        {!creating && !directory.targets.length && <p>{text.noTargetTables}</p>}
       </>}
-      {!creating && entries.length > 1 && <p>{replacing ? text.replaceOrder : text.writeOrder}</p>}
+      {hasExisting && entries.length > 1 && <p>{replacing ? text.replaceOrder : text.writeOrder}</p>}
       {entries.map((entry, index) => {
         const origin = { ...source, table: entry.table }, destination = { ...target, table: qualifiedName(entry) };
         const tableMode = entry.mode ?? mode;
+        const creates = postgresTableTransferCreatesTable(tableMode);
         const widgetKey = JSON.stringify([formVersion, destination]);
         const targetReady = !!directory?.targets.includes(destination.table);
         return <fieldset key={entry.table}>
           <legend>{entry.table}</legend>
-          {creating ? <div className="form-grid">
+          {!fromComparison && <Field label={text.tableMode}><select aria-label={text.modeFor(entry.table)} value={entry.mode ?? ''} disabled={disabled}
+            onChange={event => changeTableMode(entry.table, (event.target.value || undefined) as Entry['mode'])}>
+            <option value="">{text.inheritMode(text.modes[mode])}</option>
+            {postgresTableTransferModes.map(value => <option key={value} value={value}>{text.modes[value]}</option>)}
+          </select></Field>}
+          {creates ? <div className="form-grid">
             <Field label={text.createSchema}><select aria-label={text.schemaFor(entry.table)} value={entry.schema} disabled={disabled}
               onChange={event => update(entry.table, { schema: event.target.value })}>
-              <option value="">—</option>{entry.schema && !directory?.targets.includes(entry.schema) && <option disabled>{entry.schema}</option>}
-              {directory?.targets.map(schema => <option key={schema}>{schema}</option>)}
+              <option value="">—</option>{entry.schema && !directory?.schemas.includes(entry.schema) && <option disabled>{entry.schema}</option>}
+              {directory?.schemas.map(schema => <option key={schema}>{schema}</option>)}
             </select></Field>
             <Field label={text.createName}><input aria-label={text.nameFor(entry.table)} value={entry.name} disabled={disabled}
               maxLength={63} onChange={event => update(entry.table, { name: event.target.value })}/></Field>
-          </div> : <div className="form-grid">
+          </div> :
             <Field label={text.targetTable}><select aria-label={text.targetFor(entry.table)} value={destination.table} disabled={disabled || !directory}
-              onChange={event => update(entry.table, { ...emptyTarget, ...postgresRelationName(event.target.value) })}>
+              onChange={event => update(entry.table, { ...emptyTarget,
+                ...(event.target.value ? postgresRelationName(event.target.value) : { name: '', schema: '' }) })}>
               <option value="">—</option>{destination.table && !targetReady && <option disabled>{destination.table}</option>}
               {directory?.targets.map(table => <option key={table}>{table}</option>)}
-            </select></Field>
-            <Field label={text.tableMode}><select aria-label={text.modeFor(entry.table)} value={entry.mode ?? ''} disabled={disabled}
-              onChange={event => changeTableMode(entry.table, (event.target.value || undefined) as Entry['mode'])}>
-              <option value="">{text.inheritMode(text.modes[mode])}</option>
-              {postgresTableTransferExistingModes.map(value => <option key={value} value={value}>{text.modes[value]}</option>)}
-            </select></Field>
-          </div>}
-          {mode !== 'create-structure' && <PostgresTransferFilter key={formVersion} endpoint={origin} label={text.sourceFilter}
+            </select></Field>}
+          {tableMode !== 'create-structure' && <PostgresTransferFilter key={formVersion} endpoint={origin} label={text.sourceFilter}
             loading={text.filterLoading} filters={entry.filters} mode={entry.filterMode} disabled={disabled}
             onFiltersChange={filters => update(entry.table, { filters })} onModeChange={filterMode => update(entry.table, { filterMode })}/>}
-          {!creating && targetReady && <DataCompareMapping key={widgetKey} family="postgresql" transferMode={tableMode} source={origin} target={destination}
+          {!creates && targetReady && <DataCompareMapping key={widgetKey} family="postgresql" transferMode={tableMode} source={origin} target={destination}
             disabled={disabled} mapping={entry.mapping} change={value => update(entry.table, { mapping: value })}/>}
           {tableMode === 'replace' && targetReady && <PostgresTransferReplacement key={'replace' + widgetKey} endpoint={destination} scope={entry.targetScope}
             filters={entry.targetFilters} mode={entry.targetFilterMode} disabled={disabled}
@@ -339,12 +349,13 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
           </div>
         </fieldset>;
       })}
-      {creating && !fromComparison && directory && entries.length > 0 && <PostgresTransferParents
-        key={JSON.stringify([formVersion, scope(source), scope(target), [...names].sort()])}
-        source={scope(source)} target={scope(target)} tables={[...names]} creating={entries.map(qualifiedName)} pairs={parentPairs}
+      {hasCreation && !fromComparison && directory && <PostgresTransferParents
+        key={JSON.stringify([formVersion, scope(source), scope(target), [...names].sort(), newEntries.map(entry => entry.table).sort()])}
+        source={scope(source)} target={scope(target)} tables={newEntries.map(entry => entry.table)} pairedSources={[...names]}
+        creating={entries.map(qualifiedName)} pairs={parentPairs}
         disabled={disabled} change={value => edit(() => setParentPairs(value))}/>}
-      {creating && !fromComparison && directory && <PostgresTransferViews key={JSON.stringify([formVersion, scope(source)])}
-        source={scope(source)} schemas={directory.targets} entries={views} disabled={disabled} change={value => edit(() => setViews(value))}/>}
+      {(hasCreation || creating && !entries.length) && !fromComparison && directory && <PostgresTransferViews key={JSON.stringify([formVersion, scope(source)])}
+        source={scope(source)} schemas={directory.schemas} entries={views} disabled={disabled} change={value => edit(() => setViews(value))}/>}
       {directory && !ready && <p>{!entries.length || entries.length + viewEntries.length < 2
         ? creating && !fromComparison ? text.mixedMinimum : text.minimum
         : (parentPairs.length || viewEntries.length) && !configuration.success ? configuration.error.issues[0].message : text.invalid}</p>}
@@ -366,7 +377,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
         <details><summary>{text.sql}</summary><pre className="pg-create-sql">{preview.sql}</pre></details>
         <Field label={text.confirm}><input aria-label={text.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         <button className="primary" disabled={disabled || preview.confirmation !== confirmation} onClick={() => void perform(true)}>
-          {creating ? text.apply : replacementCount === preview.tables.length ? text.applyBatchReplace
+          {hasCreation && hasExisting ? replacementCount ? text.applyBatchMixedReplace : text.applyMixed
+            : hasCreation ? text.apply : replacementCount === preview.tables.length ? text.applyBatchReplace
             : replacementCount ? text.applyBatchMixedReplace : text.applyBatchWrite}</button>
       </fieldset>}
       {running && <p role="status">{running === 'catalogue' ? text.loading : text.busy}</p>}

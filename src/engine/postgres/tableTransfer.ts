@@ -281,7 +281,8 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
     ...(creation?.policySql ?? [])]
     .filter(Boolean).join(';\n\n');
   const targetEnumStamp = JSON.stringify([...(rightEnums ?? [])]);
-  return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, target: targetSql, targetRange, confirmation: input.target.database + '.' + targetSql,
+  return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, targetOid: destination?.oid,
+    target: targetSql, targetRange, confirmation: input.target.database + '.' + targetSql,
     stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp, [...leftEnums], targetEnumStamp]), sourceVersion: sourceVersion?.stamp,
     sql, insert, incoming, merge, mode, replacement, creation, enumSql, async verifyExistingEnums() {
       if (!destination || !rightEnums?.size) return;
@@ -476,99 +477,50 @@ type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'views' | 's
   apply(committing: () => void, counts?: readonly (FileImportConflictCounts | undefined)[]): Promise<PostgresTableOutcome>;
 };
 
-/** 全批使用同一个来源快照和目标事务。已有表共用单表暂存、写入和核对逻辑。 */
+/** 全批使用同一个来源快照和目标事务。新表的外键在同批数据写完后建立。 */
 export async function preparePostgresTransferBatch(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferBatchInput,
   check: () => void, writing: boolean): Promise<BatchPlan> {
-  const targets = input.tables.map(({ target: table, mode }) => ({ table, mode: mode ?? input.mode }));
-  const lockSkipRange = await beginTransfer(source, target, targets, check, writing);
-  if (!postgresTableTransferCreatesTable(input.mode)) return prepareExistingTransferBatch(source, target, input, check, writing, lockSkipRange);
-
-  // 先核对目标关系命名空间，再按建表、数据、键和外键分段。
-  const tablePairs = input.tables.map(({ source, target }) => ({ source, target }));
-  const batchTargets = new Set(tablePairs.map(pair => pair.target));
+  const entries = input.tables.map(entry => ({ ...entry, mode: entry.mode ?? input.mode }));
+  const lockSkipRange = await beginTransfer(source, target, entries.map(({ target: table, mode }) => ({ table, mode })), check, writing);
+  const tablePairs = entries.map(({ source, target }) => ({ source, target }));
+  const batchTargets = new Set(entries.filter(entry => postgresTableTransferCreatesTable(entry.mode)).map(entry => entry.target));
   const foreignPairs = [...(input.tablePairs ?? []), ...(input.parentPairs ?? []), ...tablePairs];
-  const occupied = new Set<string>();
-  const plans: (TransferPlan & { creation: NonNullable<TransferPlan['creation']> })[] = [];
-  let rows = 0;
-  for (const entry of input.tables) {
-    const plan = await planTransfer(source, target, { taskId: input.taskId, mode: input.mode,
-      source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target }, sourceFilter: entry.sourceFilter, tablePairs: foreignPairs,
-    }, check, writing, batchTargets);
-    if (!plan.creation) throw Error('批量传输缺少目标建表定义');
-    for (const name of plan.creation.relations) {
+  const occupied = new Set<string>(), plans: TransferPlan[] = [];
+  let rows = 0, deleted = 0;
+  // 按目标限定名加锁，计划及回执仍按用户清单顺序排列。
+  for (const [index, entry] of [...entries.entries()].sort(([, a], [, b]) => a.target < b.target ? -1 : 1)) {
+    const creates = postgresTableTransferCreatesTable(entry.mode);
+    const plan = await planTransfer(source, target, { taskId: input.taskId, mode: entry.mode,
+      source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target },
+      sourceFilter: entry.sourceFilter, mapping: entry.mapping, replacement: entry.replacement,
+      ...(creates ? { tablePairs: foreignPairs } : {}),
+    }, check, writing, batchTargets, lockSkipRange);
+    for (const name of plan.creation?.relations ?? []) {
       if (occupied.has(name)) throw Error('批内目标表、索引或序列名称冲突 ' + name);
       occupied.add(name);
     }
-    rows += plan.rows;
-    if (rows > limits.rows) throw Error('同一批次最多传输 100,000 行');
-    plans.push({ ...plan, creation: plan.creation });
-  }
-  validateTransferParents(input.parentPairs, plans.map(plan => plan.creation.referencedParents));
-  const enumPlans = plans.flatMap(plan => plan.creation.enumPlans);
-  const partitionBindings = collectPostgresTransferPartitions(plans.map(plan => plan.creation));
-  const enumSql = postgresTransferEnumSql(enumPlans, [...tablePairs, ...partitionBindings, ...(input.views ?? [])].map(pair => pair.target));
-  // 视图沿用结构比较的依赖解析。待建表和父视图须在本事务可见后才创建并回读。
-  const views = await preparePostgresStructureViews(source, target, {
-    source: input.source, target: input.target,
-    views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
-  }, postgresStructurePairBindings([...foreignPairs, ...partitionBindings]),
-  [...plans.map(({ sourceOid, target }) => ({ sourceOid, target })), ...partitionBindings], occupied, writing, check, enumPlans);
-  const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') => plans.flatMap(plan => plan.creation[phase]);
-  const sql = [...enumSql, ...ddl('beforeData'), ...plans.flatMap(plan => plan.rows ? stagedTransferSql(plan) : []),
-    ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'), ...plans.flatMap(plan => plan.rows ? plan.creation.advance : []),
-    ...ddl('policySql'), ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
-  if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
-  return { rows, stamp: JSON.stringify([plans.map(plan => [plan.stamp, plan.rows]), views.map(({ plan }) => plan.stamp)]), sql,
-    tables: plans.map((plan, index) => ({ ...tablePairs[index], rows: plan.rows })),
-    ...(views.length ? { views: views.map(({ view, plan }) => ({ source: view.source, target: view.target, mappedRelations: plan.mappedRelations })) } : {}),
-    async apply(committing: () => void) {
-      await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
-      await executeTransferDdl(target, enumSql, check);
-      await executeTransferDdl(target, ddl('beforeData'), check);
-      const bytes = { remaining: limits.bytes };
-      for (const plan of plans) {
-        if (!plan.rows) continue;
-        await stagePostgresTransfer(source, target, plan, check, bytes);
-        await verifyInsert(target, plan, plan.rows);
-        check();
-        await target.query(dropStageSql, undefined, budget());
-      }
-      await executeTransferDdl(target, ddl('afterData'), check);
-      await executeTransferDdl(target, ddl('foreignSql'), check);
-      await executeTransferDdl(target, ddl('triggerSql'), check);
-      for (const plan of plans) {
-        await plan.creation.verify();
-        check();
-        await advanceTransferSequences(target, plan, check);
-      }
-      await executeTransferDdl(target, ddl('policySql'), check);
-      for (const { creation } of plans) await creation.verifyPolicies();
-      for (const { plan } of views) await plan.apply();
-      const objects = plans.length + (input.mode === 'create-structure' ? ' 张目标空表' : ' 张目标表') +
-        (views.length ? `和 ${views.length} 个视图` : '');
-      return commitTransfer(source, target, check, committing, { outcome: 'committed', affected: rows,
-        message: '已确认新建 ' + objects + (input.mode === 'create-structure' ? '' : `并核对 ${rows} 行`) });
-    },
-  };
-}
-
-async function prepareExistingTransferBatch(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferBatchInput,
-  check: () => void, writing: boolean, lockSkipRange: boolean): Promise<BatchPlan> {
-  const plans: TransferPlan[] = [];
-  let rows = 0, deleted = 0;
-  // 按目标限定名固定锁顺序。数据仍按用户在预览中看到的表顺序写入。
-  for (const [index, entry] of [...input.tables.entries()].sort(([, a], [, b]) => a.target < b.target ? -1 : 1)) {
-    const plan = await planTransfer(source, target, { taskId: input.taskId, mode: entry.mode ?? input.mode,
-      source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target },
-      sourceFilter: entry.sourceFilter, mapping: entry.mapping, replacement: entry.replacement,
-    }, check, writing, undefined, lockSkipRange);
     rows += plan.rows;
     deleted += plan.replacement?.deleted ?? 0;
     if (rows > limits.rows || deleted > limits.rows) throw Error('同一批次最多读取 100,000 行、删除 100,000 行');
     plans[index] = plan;
   }
+  const creations = plans.flatMap(plan => plan.creation ? [{ ...plan, creation: plan.creation }] : []);
+  validateTransferParents(input.parentPairs, creations.map(plan => plan.creation.referencedParents));
+  const enumPlans = creations.flatMap(plan => plan.creation.enumPlans);
+  const partitionBindings = collectPostgresTransferPartitions(creations.map(plan => plan.creation));
+  const enumSql = postgresTransferEnumSql(enumPlans, [...tablePairs, ...partitionBindings, ...(input.views ?? [])].map(pair => pair.target));
+  // 已有依赖同时绑定实际目标表身份。视图在所有表及数据都核对后建立。
+  const views = await preparePostgresStructureViews(source, target, {
+    source: input.source, target: input.target,
+    views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
+  }, postgresStructurePairBindings([...foreignPairs, ...partitionBindings]),
+  [...plans.map(({ sourceOid, target, targetOid }) => ({ sourceOid, target, oid: targetOid })), ...partitionBindings], occupied, writing, check, enumPlans);
   const deletions = [...plans].reverse().flatMap(plan => plan.replacement ? [plan.replacement] : []);
-  const sql = [...deletions.map(replacement => replacement.deleteSql), ...plans.flatMap(stagedTransferSql)].join(';\n\n');
+  const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') => creations.flatMap(plan => plan.creation[phase]);
+  const writesData = (plan: TransferPlan) => !plan.creation || plan.rows > 0;
+  const sql = [...enumSql, ...ddl('beforeData'), ...deletions.map(item => item.deleteSql),
+    ...plans.filter(writesData).flatMap(stagedTransferSql), ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'),
+    ...creations.flatMap(plan => plan.rows ? plan.creation.advance : []), ...ddl('policySql'), ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
   if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
   const tables: BatchPlan['tables'] = [];
   const previewBytes = { remaining: limits.bytes };
@@ -584,22 +536,49 @@ async function prepareExistingTransferBatch(source: PostgresConnection, target: 
       ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}),
     });
   }
-  return { rows, stamp: JSON.stringify(plans.map(plan => [plan.mode, plan.stamp, plan.rows, plan.sourceVersion, plan.replacement?.stamp])), sql, tables,
+  const stamp = JSON.stringify([plans.map(plan => [plan.mode, plan.stamp, plan.rows, plan.sourceVersion, plan.replacement?.stamp]), views.map(({ plan }) => plan.stamp)]);
+  return { rows, stamp, sql, tables,
+    ...(views.length ? { views: views.map(({ view, plan }) => ({ source: view.source, target: view.target, mappedRelations: plan.mappedRelations })) } : {}),
     async apply(committing, expected) {
-      // 先逆序移除子表范围，再按清单写入父表和子表。提交前由 PostgreSQL 核对延迟约束。
+      if (creations.length) {
+        await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
+        await executeTransferDdl(target, enumSql, check);
+        await executeTransferDdl(target, ddl('beforeData'), check);
+      }
       for (const replacement of deletions) await deleteTransferRows(target, replacement, check);
       const bytes = { remaining: limits.bytes };
-      let affected = deleted;
+      let written = 0;
       for (const [index, plan] of plans.entries()) {
+        if (!writesData(plan)) continue;
         const counts = await stageExpectedTransfer(source, target, plan, expected?.[index], check, bytes);
         await writeTransferRows(target, plan, counts, check);
         await target.query(dropStageSql, undefined, budget());
         check();
-        affected += counts ? counts.inserted + counts.matchedUpdates : plan.rows;
+        written += counts ? counts.inserted + counts.matchedUpdates : plan.rows;
       }
+      await executeTransferDdl(target, ddl('afterData'), check);
+      await executeTransferDdl(target, ddl('foreignSql'), check);
+      await executeTransferDdl(target, ddl('triggerSql'), check);
+      for (const plan of creations) {
+        await plan.creation.verify();
+        check();
+        await advanceTransferSequences(target, plan, check);
+      }
+      await executeTransferDdl(target, ddl('policySql'), check);
+      for (const { creation } of creations) await creation.verifyPolicies();
       for (const plan of plans) await plan.verifyExistingEnums();
-      return commitTransfer(source, target, check, committing, { outcome: 'committed', affected,
-        message: `已确认传输 ${plans.length} 张目标表，写入 ${affected - deleted} 行` + (deleted ? `，删除 ${deleted} 行` : '') });
+      for (const { plan } of views) await plan.apply();
+      const message = transferBatchReceipt(plans, creations, views.length, written, deleted);
+      return commitTransfer(source, target, check, committing, { outcome: 'committed', affected: written + deleted, message });
     },
   };
+}
+
+function transferBatchReceipt(plans: readonly TransferPlan[], creations: readonly TransferPlan[], views: number, written: number, deleted: number) {
+  const writes = `写入 ${written} 行` + (deleted ? `，删除 ${deleted} 行` : '');
+  if (!creations.length) return `已确认传输 ${plans.length} 张目标表，${writes}`;
+  const empty = creations.every(plan => plan.mode === 'create-structure');
+  const objects = creations.length + (empty ? ' 张目标空表' : ' 张目标表') + (views ? `和 ${views} 个视图` : '');
+  const existing = plans.length - creations.length;
+  return '已确认新建 ' + objects + (existing ? `，同步 ${existing} 张已有目标表，共${writes}` : empty ? '' : `并核对 ${written} 行`);
 }

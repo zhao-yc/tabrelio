@@ -1629,6 +1629,101 @@ test('混合 PostgreSQL 逐表写入方式，恢复方案并在并发替换和�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('同批新建并写入已有 PostgreSQL 表，保留异名依赖并在外键失败后回滚', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const parent = '"public"."mix_new_parent_src"', child = '"public"."mix_new_child_src"';
+  const targetParent = '"public"."mix_new_parent_dst"', targetChild = '"public"."mix_new_child_dst"';
+  const view = '"public"."mix_new_report_src"', targetView = '"public"."mix_new_report_dst"';
+  const modal = page.getByRole('dialog', { name: single.title, exact: true });
+  const batch = page.getByRole('dialog', { name: text.title, exact: true });
+  const button = (name: string) => batch.getByRole('button', { name, exact: true });
+  const review = batch.getByRole('group', { name: text.preview, exact: true });
+  const alert = batch.getByRole('alert');
+  const defaultMode = batch.getByLabel(text.mode, { exact: true });
+  const childMode = batch.getByLabel(text.modeFor(child), { exact: true });
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`
+      CREATE TABLE ${parent}(id int PRIMARY KEY, note text);
+      INSERT INTO ${parent} VALUES(1, '更新父项'), (2, '新父项');
+      CREATE TABLE ${child}(id int PRIMARY KEY, parent_id int REFERENCES ${parent}(id));
+      INSERT INTO ${child} VALUES(20, 2);
+      CREATE VIEW ${view} AS SELECT c.id, p.note FROM ${child} AS c JOIN ${parent} AS p ON p.id = c.parent_id;`);
+    await right.query(`
+      CREATE TABLE ${targetParent}(id int PRIMARY KEY, note text);
+      INSERT INTO ${targetParent} VALUES(1, '旧父项');
+      CREATE TABLE ${parent}(id int PRIMARY KEY, note text);
+      INSERT INTO ${parent} VALUES(2, '目标库中未配对的同名父项');`);
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('混合建表来源', database, port), profile('混合建表目标', target, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('批量传输窗口归属已变化'); })).click();
+    await modal.getByRole('button', { name: text.open, exact: true }).click();
+    for (const [side, connection, db] of [[text.source, '混合建表来源', database], [text.target, '混合建表目标', target]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await defaultMode.selectOption('update-existing');
+    await button(text.load).click();
+    for (const table of [parent, child]) {
+      await batch.getByLabel(text.tables, { exact: true }).selectOption(table);
+      await button(text.add).click();
+    }
+    await batch.getByLabel(text.targetFor(parent), { exact: true }).selectOption(targetParent);
+    await childMode.selectOption('create-data');
+    await batch.getByLabel(text.nameFor(child), { exact: true }).fill('mix_new_child_dst');
+    await batch.getByText(text.views.title, { exact: true }).click();
+    await button(text.views.load).click();
+    await batch.getByLabel(text.views.available, { exact: true }).selectOption(view);
+    await button(text.views.add).click();
+    await batch.getByLabel(text.views.nameFor(view), { exact: true }).fill('mix_new_report_dst');
+
+    const plan = async (parentMode: string) => {
+      await button(text.preview).click();
+      await expect(review.or(alert).first()).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(review.getByRole('listitem').filter({ hasText: parent + ' → ' + targetParent })
+        .filter({ hasText: parentMode })).toBeVisible();
+      await expect(review.getByRole('listitem').filter({ hasText: child + ' → ' + targetChild })
+        .filter({ hasText: text.createData })).toBeVisible();
+      await expect(review.getByText(view + ' → ' + targetView + ' · ' + text.views.planned, { exact: true })).toBeVisible();
+      await expect(review.getByText(parent + ' → ' + targetParent, { exact: true })).toBeVisible();
+      await expect(review.getByText(child + ' → ' + targetChild, { exact: true })).toBeVisible();
+      await review.getByLabel(text.confirm, { exact: true }).fill(target);
+    };
+    // 仅更新时缺失父项，子表外键在写入两表后失败。独立会话核对 DDL 和数据一同回滚。
+    await plan(text.updateExisting);
+    await button(text.applyMixed).click();
+    await expect(alert).toContainText(/foreign key constraint/i);
+    expect((await right.query(`SELECT * FROM ${targetParent}`)).rows).toEqual([{ id: 1, note: '旧父项' }]);
+    expect((await right.query('SELECT to_regclass($1) AS child, to_regclass($2) AS view', [targetChild, targetView])).rows)
+      .toEqual([{ child: null, view: null }]);
+
+    await defaultMode.selectOption('merge');
+    await expect(childMode).toHaveValue('create-data');
+    await plan(text.merge);
+    await button(text.applyMixed).click();
+    await expect(batch.getByRole('status')).toHaveText('已确认新建 1 张目标表和 1 个视图，同步 1 张已有目标表，共写入 3 行');
+    expect((await right.query(`SELECT * FROM ${targetParent} ORDER BY id`)).rows)
+      .toEqual([{ id: 1, note: '更新父项' }, { id: 2, note: '新父项' }]);
+    expect((await right.query(`SELECT * FROM ${targetView}`)).rows).toEqual([{ id: 20, note: '新父项' }]);
+    expect((await right.query(`SELECT confrelid = $2::regclass AS paired FROM pg_constraint
+      WHERE conrelid = $1::regclass AND contype = 'f'`, [targetChild, targetParent])).rows).toEqual([{ paired: true }]);
+    expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 2, note: '目标库中未配对的同名父项' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('同批迁移表数据与依赖视图，复核异名绑定并在视图失败后回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const sourceTable = '"混合 来源"."账目"', parent = '"混合 来源"."明细视图"', child = '"混合 来源"."汇总视图"';

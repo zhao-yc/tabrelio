@@ -165,7 +165,7 @@ it('批量已有表可逐表覆盖默认方式，方案重开后保留方式与�
   const approval = { ...request, token: randomUUID(), confirmation: options.target.database };
   expect(validateCommand('postgres.tableTransfer.batch.apply', approval)).toEqual(approval);
   for (const invalid of [
-    { ...options, mode: 'create-data' },
+    { ...options, mode: 'create-data', tables: [options.tables[0], { ...options.tables[1], mode: undefined }] },
     { ...options, tables: [{ ...options.tables[0], mode: 'create-structure' }, options.tables[1]] },
     { ...options, tables: [{ ...options.tables[0], mode: 'append' }, options.tables[1]] },
     { ...options, tables: [options.tables[0], { ...options.tables[1], mode: 'skip-existing' }] },
@@ -175,6 +175,21 @@ it('批量已有表可逐表覆盖默认方式，方案重开后保留方式与�
   store.close();
   store = await LocalStore.open(file, wasm, protector);
   expect(store.readPostgresBatchDataTransferProfile({ selected: saved })).toEqual(options);
+});
+
+it('同批可保存已有表写入、新建表、库外父表配对及视图', () => {
+  const [first, second] = batchConfiguration.tables;
+  const input: PostgresTableTransferBatchConfiguration = { ...batchConfiguration, mode: 'merge',
+    tables: [first, { ...second, mode: 'create-data' }],
+    parentPairs: [{ source: '"public"."独立引用"', target: '"归档 区"."已有引用"' }],
+    views: [{ source: '"public"."概况"', target: '"归档 区"."概况"' }] };
+  expect(validateCommand('postgres.tableTransfer.batch.preview', { ...input, taskId: randomUUID() })).toMatchObject(input);
+  const [saved] = store.mutatePostgresBatchDataTransferProfiles({ ...addBatch, profile: { ...addBatch.profile, configuration: input } });
+  expect(store.readPostgresBatchDataTransferProfile({ selected: saved })).toEqual(input);
+  for (const change of [
+    { tables: [first, second] }, { parentPairs: [{ source: first.source, target: '"public"."无关目标"' }] },
+    { tables: [first, { ...input.tables[1], mapping: [{ source: 'a', target: 'b', key: false }] }] },
+  ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', { ...input, ...change, taskId: randomUUID() })).toThrow();
 });
 
 it('批量补建可继承不同的已有配对，执行态配对不能混入存盘方案', () => {

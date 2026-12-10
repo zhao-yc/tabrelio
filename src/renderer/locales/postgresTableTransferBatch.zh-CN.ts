@@ -20,6 +20,7 @@ export const postgresTableTransferBatchZh = {
   replaceOrder: '选了替换的表按清单从下到上删除，然后所有表从上到下写入。涉及外键时，将被引用表移到引用表之前。',
   confirm: '输入准确的目标数据库名', apply: '确认新建整批目标表', applyBatchWrite: '确认写入整批目标表', applyBatchReplace: '确认替换整批目标数据',
   applyBatchMixedReplace: '确认整批写入（含替换）',
+  applyMixed: '确认新建并写入整批目标表',
   rows: (count: number) => `${count} 行`,
   atomic: '整批在同一个目标事务中执行。两端可位于不同数据库或实例。',
   mixedMinimum: '至少选择两个来源对象，其中须有一张表。',

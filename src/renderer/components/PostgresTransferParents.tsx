@@ -9,10 +9,11 @@ import { ErrorBox, Field } from './ui';
 type Scope = Omit<PostgresTableTransferEndpoint, 'table'>;
 type Catalogue = { parents: string[]; targets: string[]; truncated: boolean };
 
-export function PostgresTransferParents({ source, target, tables, creating, pairs, disabled, change }: {
+export function PostgresTransferParents({ source, target, tables, pairedSources = tables, creating, pairs, disabled, change }: {
   source: Scope;
   target: Scope;
   tables: readonly string[];
+  pairedSources?: readonly string[];
   creating: readonly string[];
   pairs: readonly PostgresStructureTablePair[];
   disabled: boolean;
@@ -36,7 +37,7 @@ export function PostgresTransferParents({ source, target, tables, creating, pair
         Promise.all(tables.map(table => invoke('postgres.structure.read', { ...source, table }))),
         invoke('postgres.foreignEdit.targets', { ...target, search: search.trim() }),
       ]);
-      const pending = new Set(tables);
+      const pending = new Set(pairedSources);
       const references = structures.flatMap(structure => structure.constraints.flatMap(({ foreign }) =>
         foreign ? [postgresIdentifier(foreign.schema) + '.' + postgresIdentifier(foreign.table)] : []));
       const targets = result.targets.map(({ schema, name }) => postgresIdentifier(schema) + '.' + postgresIdentifier(name));
