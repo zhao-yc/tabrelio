@@ -10,6 +10,103 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
+test('逐表混合写入并复核保留子行的外键', async ({}, info) => {
+  test.setTimeout(115000);
+  const targetDialect = process.env.DBARK_TRANSFER_TARGET_DIALECT ?? dialect;
+  const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      dialect !== 'mysql' && dialect !== 'mariadb' || targetDialect !== 'mysql' && targetDialect !== 'mariadb' ||
+      !/^tabrelio_js_[a-f0-9]{12}$/.test(sourceDb) || targetDb !== sourceDb + '_copy' ||
+      !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+    throw Error('本例只允许两套独占回环数据库');
+  const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDb, database, password, charset: 'utf8mb4_bin' });
+  const source = await connect(ports[0], sourceDb);
+  let target: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    target = await connect(ports[1], targetDb);
+    for (const connection of [source, target]) {
+      await connection.query('CREATE TABLE a_mix_parent (id INT PRIMARY KEY, note VARCHAR(80)) ENGINE=InnoDB');
+      await connection.query('CREATE TABLE b_mix_append (id INT PRIMARY KEY, parent_id INT, FOREIGN KEY(parent_id) REFERENCES a_mix_parent(id)) ENGINE=InnoDB');
+      await connection.query('CREATE TABLE c_mix_replace (id INT PRIMARY KEY, tenant INT, note VARCHAR(80)) ENGINE=InnoDB');
+      await connection.query('CREATE TABLE d_mix_keep (id INT PRIMARY KEY, parent_id INT, FOREIGN KEY(parent_id) REFERENCES c_mix_replace(id) ON DELETE CASCADE) ENGINE=InnoDB');
+    }
+    await source.query("INSERT INTO a_mix_parent VALUES (1,'新值'),(2,'新增')");
+    await source.query('INSERT INTO b_mix_append VALUES (20,2)');
+    await source.query("INSERT INTO c_mix_replace VALUES (2,1,'新范围记录')");
+    await source.query('INSERT INTO d_mix_keep VALUES (10,2),(11,2)');
+    await target.query("INSERT INTO a_mix_parent VALUES (1,'原值')");
+    await target.query('INSERT INTO b_mix_append VALUES (10,1)');
+    await target.query("INSERT INTO c_mix_replace VALUES (1,1,'被引用的原记录'),(8,2,'范围外')");
+    await target.query('INSERT INTO d_mix_keep VALUES (10,1)');
+    await target.query('CREATE TABLE other_mix_parent_refs (id INT PRIMARY KEY, parent_id INT, FOREIGN KEY(parent_id) REFERENCES a_mix_parent(id)) ENGINE=InnoDB');
+    await target.query('INSERT INTO other_mix_parent_refs VALUES (1,1)');
+    const profile = (port: number, database: string, name: string, family: typeof dialect): NetworkConnectionProfile => ({
+      id: '', dialect: family, name, group: '', color: '#123456',
+      host: '127.0.0.1', port, database, user: sourceDb, password, rememberPassword: false });
+    const ids = await page.evaluate(async profiles => {
+      const result: string[] = [];
+      for (const item of profiles) result.push((await window.dbark.invoke('connections.save', item)).id);
+      return result;
+    }, [profile(ports[0], sourceDb, '逐表方式来源', dialect), profile(ports[1], targetDb, '逐表方式目标', targetDialect)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
+    await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
+    await dialog.getByRole('button', { name: transfer.load, exact: true }).click();
+    const tables = ['b_mix_append', 'd_mix_keep', 'c_mix_replace', 'a_mix_parent'];
+    for (const table of tables) await dialog.getByRole('checkbox', { name: table, exact: true }).check();
+    await dialog.getByRole('combobox', { name: transfer.mode, exact: true }).selectOption('append');
+    const tableChoice = dialog.getByRole('combobox', { name: transfer.mappingTable, exact: true });
+    for (const [table, content] of [['a_mix_parent', 'merge'], ['c_mix_replace', 'replaceRange'], ['d_mix_keep', 'insertMissing']]) {
+      await tableChoice.selectOption(table);
+      await dialog.getByLabel(transfer.tableModeFor(table), { exact: true }).selectOption(content);
+    }
+    const filters = dialog.locator('details').filter({ has: page.getByText(transfer.targetFilters, { exact: true }) });
+    await filters.locator('summary').click();
+    await expect(filters.getByRole('option')).toHaveCount(1);
+    await filters.getByRole('button', { name: transfer.readTargetFilterFields, exact: true }).click();
+    await filters.getByLabel(zh.table.text009, { exact: true }).selectOption('tenant');
+    await filters.getByLabel(zh.table.filterOperatorLabel, { exact: true }).selectOption('=');
+    await filters.getByLabel(zh.table.text011, { exact: true }).fill('1');
+    await filters.getByRole('button', { name: zh.table.text013, exact: true }).click();
+    const snapshot = async () => Promise.all(tables.map(async table => (await target!.query('SELECT * FROM ' + table + ' ORDER BY id'))[0]));
+    const apply = dialog.getByRole('button', { name: transfer.apply, exact: true });
+    const review = async (inserted: number) => {
+      await dialog.getByRole('button', { name: transfer.preview, exact: true }).click();
+      await expect(dialog.getByText(transfer.replaceRangeCount('c_mix_replace', 1, inserted), { exact: true })).toBeVisible();
+      await expect(dialog.getByText('b_mix_append · ' + transfer.append, { exact: true })).toBeVisible();
+      await expect(dialog.getByText(transfer.mergeCount('a_mix_parent', ['id'], 1, 1, 0), { exact: true })).toBeVisible();
+      await dialog.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+      await dialog.getByRole('checkbox', { name: transfer.mixedReplaceAcknowledge, exact: true }).check();
+    };
+    const original = await snapshot();
+    await review(1);
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '整批写入已回滚' })).toContainText('缺少父记录');
+    expect(await snapshot()).toEqual(original);
+
+    await source.query("INSERT INTO c_mix_replace VALUES (1,1,'保留引用')");
+    await review(2);
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: transfer.completed })).toContainText(transfer.replacedRows(1));
+    expect(await snapshot()).toEqual([
+      [{ id: 10, parent_id: 1 }, { id: 20, parent_id: 2 }],
+      [{ id: 10, parent_id: 1 }, { id: 11, parent_id: 2 }],
+      [{ id: 1, tenant: 1, note: '保留引用' }, { id: 2, tenant: 1, note: '新范围记录' }, { id: 8, tenant: 2, note: '范围外' }],
+      [{ id: 1, note: '新值' }, { id: 2, note: '新增' }],
+    ]);
+    expect((await target.query('SELECT * FROM other_mix_parent_refs'))[0]).toEqual([{ id: 1, parent_id: 1 }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await source.end(); await target?.end(); }
+});
+
 test('按目标范围替换数据，保留未命中记录并校验其外键', async ({}, info) => {
   test.setTimeout(115000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';

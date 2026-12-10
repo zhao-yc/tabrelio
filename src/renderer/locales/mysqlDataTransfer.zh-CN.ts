@@ -14,6 +14,13 @@ const transferKeySummary = (keys: string[], name?: string) => name ? '匹配键 
 export const mysqlDataTransferZh = {
   source: '源端', target: '目标端', connection: '连接', database: '数据库',
   load: '读取源表', tables: '选择要传输的表', mode: '传输内容', structure: '仅结构', all: '结构及数据', append: '向现有表追加数据', replace: '替换现有表数据',
+  tableMode: '表写入方式', tableModeFor: (table: string) => table + ' 的写入方式',
+  inheritMode: (mode: string) => '使用批次默认（' + mode + '）',
+  mixedLimits: '同一批次可对不同的现有 InnoDB 表使用各自的写入方式。',
+  mixedConsequences: '应用按目标外键顺序处理各表，核对记录和约束后整批提交。',
+  mixedSql: '查看逐表写入 SQL 模板',
+  mixedAcknowledge: '确认按每张表的预览方式写入目标数据',
+  mixedReplaceAcknowledge: '确认删除预览列出的待替换记录，并按每张表的方式写入',
   loadViews: '读取源视图', views: '选择要传输的视图', view: '视图', noViews: '源库无可选视图',
   viewAcknowledge: '确认在目标库创建所选表或视图',
   viewLimits: '表和视图合计最多 32 个。视图依赖必须已在目标库存在，或与视图一同传输。',

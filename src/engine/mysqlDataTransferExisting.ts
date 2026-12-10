@@ -1,5 +1,6 @@
-import { isMysqlDataTransferPrimaryMode, mysqlDataTransferLimits as limits, type MysqlDataTransferConfiguration, type MysqlDataTransferFieldMapping,
-  type MysqlDataTransferPreview, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
+import { isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, mysqlDataTransferLimits as limits,
+  mysqlDataTransferTableContents, type MysqlDataTransferConfiguration, type MysqlDataTransferExistingMode, type MysqlDataTransferFieldMapping,
+  type MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
 import { compatibleMysqlTransferModes, readTransferTable, transferCreateSql, type TransferRows, type TransferRowTable, type TransferTable } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
@@ -14,6 +15,10 @@ export interface ExistingTransferTarget {
   mapping: NonNullable<MysqlDataTransferPreview['mappings']>[number];
   requiredForInsert?: string;
 }
+
+export const transferWriteOperation: Record<MysqlDataTransferExistingMode, string> = {
+  append: '追加', merge: '合并', updateExisting: '更新', insertMissing: '补入', replace: '替换', replaceRange: '替换',
+};
 
 /** 保持源字段顺序，与加密暂存、参数序号及目标回读的摘要一致。 */
 export function selectTransferSourceColumns(table: TransferTable, mapping?: MysqlDataTransferFieldMapping): TransferRowTable {
@@ -61,25 +66,28 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
 
 /** 复用已有表前按目录、触发器可见性、完整定义和原生表编号绑定目标。执行路径先取得事务内 MDL。 */
 export async function readExistingTransferTargets(context: StructureTaskContext,
-  request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'mappings'>,
-  definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, mode: 'append' | 'replace' | MysqlDataTransferPrimaryMode,
-  lock: boolean): Promise<ExistingTransferTarget[]> {
+  request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'mappings' | 'content' | 'tables' | 'tableContents'>,
+  definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, lock: boolean): Promise<ExistingTransferTarget[]> {
   const { source, target, mappings } = request;
-  const operation = mode === 'replace' ? '替换' : mode === 'merge' ? '合并' : mode === 'updateExisting' ? '更新' : mode === 'insertMissing' ? '补入' : '追加';
+  const modes = mysqlDataTransferTableContents(request);
+  const batchAction = isMysqlDataTransferExistingTableMode(request.content) ? transferWriteOperation[request.content] : '写入';
   const raw = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
-  if (raw.length > 256) throw Error('无法核对' + operation + '目标的触发器权限');
+  if (raw.length > 256) throw Error('无法核对' + batchAction + '目标的触发器权限');
   let bytes = 0;
   const grants = raw.map(row => {
     const values = Object.values(row);
-    if (values.length !== 1 || typeof values[0] !== 'string') throw Error('无法核对' + operation + '目标的触发器权限');
+    if (values.length !== 1 || typeof values[0] !== 'string') throw Error('无法核对' + batchAction + '目标的触发器权限');
     bytes += Buffer.byteLength(values[0]);
-    if (bytes > 512 * 1024) throw Error(operation + '目标的权限目录超过核验上限');
+    if (bytes > 512 * 1024) throw Error(batchAction + '目标的权限目录超过核验上限');
     return values[0];
   });
   const output: ExistingTransferTarget[] = [];
   const index = new Map(mappings?.map(mapping => [mapping.table, mapping]));
   let definitionBytes = 0;
   for (const table of definitions) {
+    const mode = modes.get(table.name);
+    if (!mode || !isMysqlDataTransferExistingTableMode(mode)) throw Error('缺少目标表的写入方式');
+    const operation = transferWriteOperation[mode];
     const targetName = names.get(table.name)!;
     const parameters = [target.database, targetName];
     const { rows } = await completionQuery<{ kind: string; engine: string }[]>(context.managed, context,

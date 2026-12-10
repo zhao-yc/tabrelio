@@ -1,9 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { isMysqlDataTransferPrimaryMode, mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferFieldMappingSchema, mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableKey, mysqlDataTransferTitle,
+import { isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, isMysqlDataTransferReplacement,
+  mysqlDataTransferConfigurationSchema, mysqlDataTransferEndpointSchema, mysqlDataTransferExistingModes, mysqlDataTransferFieldMappingSchema,
+  mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableContents, mysqlDataTransferTableKey, mysqlDataTransferTitle,
   type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferPreview, type MysqlDataTransferResult,
   type MysqlDataTransferCollationChoices, type MysqlDataTransferCollationMapping,
   type MysqlDataTransferFieldMapping, type MysqlDataTransferMatchKey, type MysqlDataTransferParentMapping, type MysqlDataTransferRowFilter, type MysqlDataTransferStructureSelection,
-  type MysqlDataTransferTableName, type MysqlDataTransferTableReference, type MysqlDataTransferTriggerMapping, type MysqlDataTransferViewMapping } from '../../shared/mysqlDataTransfer';
+  type MysqlDataTransferTableContent, type MysqlDataTransferTableName, type MysqlDataTransferTableReference,
+  type MysqlDataTransferTriggerMapping, type MysqlDataTransferViewMapping } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { errorMessage, invoke, uid } from '../lib';
@@ -57,6 +60,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? []), [tableSearch, setTableSearch] = useState('');
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
   const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>('all');
+  const [tableContents, setTableContents] = useState<MysqlDataTransferTableContent[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(false);
   const [externalTriggers, setExternalTriggers] = useState<MysqlDataTransferTableReference[]>([]);
   const [triggerMappings, setTriggerMappings] = useState<MysqlDataTransferTriggerMapping[]>([]);
@@ -67,11 +71,15 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [filterTables, setFilterTables] = useState({ source: '', target: '' });
   const [filterEditors, setFilterEditors] = useState<Partial<Record<FilterSide, { table: string; columns: string[] }>>>({});
   const synchronizeViews = initialStructure?.synchronizeViews === true;
+  const existingTableMode = !initialStructure && isMysqlDataTransferExistingTableMode(content);
+  const currentContents = existingTableMode ? tableContents.filter(item => tables.includes(item.table)) : [];
+  const overrides = currentContents.length > 0;
+  const contents = mysqlDataTransferTableContents({ tables, content, tableContents: currentContents });
+  const rangeTables = tables.filter(table => contents.get(table) === 'replaceRange');
   const append = !initialStructure && content === 'append';
   const primaryMode = !initialStructure && isMysqlDataTransferPrimaryMode(content) ? content : undefined;
-  const rangeReplace = !initialStructure && content === 'replaceRange';
-  const replace = !initialStructure && (content === 'replace' || rangeReplace);
-  const existingTableMode = append || replace || !!primaryMode;
+  const rangeReplace = rangeTables.length > 0 || !initialStructure && !overrides && content === 'replaceRange';
+  const replace = existingTableMode && (overrides ? [...contents.values()].some(isMysqlDataTransferReplacement) : isMysqlDataTransferReplacement(content));
   const currentViews = existingTableMode ? [] : views;
   const triggerOption = !synchronizeViews && !existingTableMode && tables.length > 0;
   const filterOption = !initialStructure && content !== 'schema' && tables.length > 0;
@@ -116,6 +124,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     const taskId = uid();
     void run(async () => {
       invalidate(); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames(items => items.filter(item => views.includes(item.source))); setFieldEditor(null);
+      setTableContents([]);
       clearCollationChoices();
       setExternalParents(null); setParentMappings([]);
       setSourceFilters([]); setTargetFilters([]); setFilterEditors({});
@@ -157,6 +166,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       if (!alive.current || active.current?.cancelled) return false;
       invalidate();
       setSource(configuration.source); setTarget(configuration.target); setContent(configuration.content);
+      setTableContents(configuration.tableContents ?? []);
       setCatalogue(names); setTables(configuration.tables); setTableSearch('');
       setIncludeTriggers(configuration.includeTriggers === true);
       setExternalTriggers([]); setTriggerMappings(configuration.triggerMappings ?? []);
@@ -169,14 +179,17 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     }, taskId);
   }
   const currentTable = objects.includes(mappingTable) ? mappingTable : objects[0] ?? '';
-  const currentFilterTable = (side: FilterSide) => tables.includes(filterTables[side]) ? filterTables[side] : tables[0] ?? '';
+  const currentFilterTable = (side: FilterSide) => {
+    const choices = side === 'target' ? rangeTables : tables;
+    return choices.includes(filterTables[side]) ? filterTables[side] : choices[0] ?? '';
+  };
   const selectedFilters = filterOption ? sourceFilters.filter(filter => filter.filters.length && tables.includes(filter.table)) : [];
-  const selectedTargetFilters = rangeReplace ? targetFilters.filter(filter => filter.filters.length && tables.includes(filter.table)) : [];
+  const selectedTargetFilters = targetFilters.filter(filter => filter.filters.length && rangeTables.includes(filter.table));
   const targetTableOf = (table: string) => tableNames.find(item => item.source === table)?.target ?? table;
   const targetName = tableNames.find(item => item.source === currentTable)?.target ?? '';
   const currentTableNames = initialStructure ? [] : tableNames.filter(item => objects.includes(item.source));
   const currentMappings = existingTableMode ? mappings.filter(item => tables.includes(item.table))
-    .map(({ table, fields, matchKey }) => ({ table, fields, ...(primaryMode && matchKey ? { matchKey } : {}) })) : [];
+    .map(({ table, fields, matchKey }) => ({ table, fields, ...(isMysqlDataTransferPrimaryMode(contents.get(table)) && matchKey ? { matchKey } : {}) })) : [];
   const currentMatchKey = currentMappings.find(item => item.table === currentTable)?.matchKey;
   const draftMatchKey = fieldEditor?.matchKey;
   const staleMatchKey = !!draftMatchKey && !fieldEditor?.matchKeys.some(key =>
@@ -197,6 +210,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const boundViewMappings = currentViewMappings.filter(item => item.target.database && item.target.table);
   const canMapCollations = !existingTableMode && objects.length > 0;
   const selectedConfiguration = { source, target, tables, content: synchronizeViews ? 'syncViews' as const : initialStructure ? 'schema' as const : content,
+    ...(overrides ? { tableContents: currentContents } : {}),
     ...(triggerOption && includeTriggers ? { includeTriggers: true as const } : {}),
     ...(currentTriggerMappings.length ? { triggerMappings: currentTriggerMappings } : {}),
     ...(currentViews.length ? { views: currentViews } : {}),
@@ -318,7 +332,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     if (!fieldEditor.fields.some(field => field.target !== null && writable.has(field.target))) {
       setError(text.noWritableMapping); return;
     }
-    const matchKey = primaryMode ? fieldEditor.matchKey : undefined;
+    const matchKey = isMysqlDataTransferPrimaryMode(contents.get(fieldEditor.table)) ? fieldEditor.matchKey : undefined;
     if (matchKey) {
       const current = fieldEditor.matchKeys.find(candidate => candidate.name === matchKey.name);
       if (!current || JSON.stringify(current.columns) !== JSON.stringify(matchKey.columns)) {
@@ -389,8 +403,23 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   }
   function clearTables() {
     invalidate(); setTables([]); setMappings([]); setTableNames(items => items.filter(item => views.includes(item.source))); setFieldEditor(null); setExternalParents(null); setParentMappings([]);
+    setTableContents([]);
     clearCollationChoices();
     setSourceFilters([]); setTargetFilters([]); setFilterEditors({});
+  }
+  /** 重新选择写入方式后，已经失效的替换条件不再沿用。 */
+  function changeTableContent(next: string) {
+    if (!currentTable || active.current) return;
+    const choice = isMysqlDataTransferExistingTableMode(next) ? next : undefined;
+    invalidate(); setFieldEditor(null);
+    setTableContents(items => {
+      const kept = items.filter(item => item.table !== currentTable);
+      return choice ? [...kept, { table: currentTable, content: choice }] : kept;
+    });
+    if ((choice ?? content) !== contents.get(currentTable)) {
+      setTargetFilters(items => items.filter(item => item.table !== currentTable));
+      setFilterEditors(items => items.target?.table === currentTable ? { ...items, target: undefined } : items);
+    }
   }
   function endpoint(label: string, value: MysqlDataTransferEndpoint, update: (value: MysqlDataTransferEndpoint) => void) {
     return <fieldset disabled={busy}><legend>{label}</legend>
@@ -417,7 +446,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <Field label={choiceLabel}><select aria-label={choiceLabel} value={table} disabled={busy} onChange={event => {
         setFilterTables(items => ({ ...items, [side]: event.target.value }));
         setFilterEditors(items => ({ ...items, [side]: undefined }));
-      }}>{tables.map(name => <option key={name} value={name}>{caption(name)}</option>)}</select></Field>
+      }}>{(targetSide ? rangeTables : tables).map(name => <option key={name} value={name}>{caption(name)}</option>)}</select></Field>
       <button type="button" disabled={busy} onClick={() => loadFilterFields(side)}>{targetSide ? text.readTargetFilterFields : text.readFilterFields}</button>
       {editor?.table === table && <TableFilterPanel key={table} columns={editor.columns}
         filters={current?.filters ?? []} mode={current?.filterMode ?? 'all'} disabled={busy} applyOnInputEnter
@@ -430,14 +459,15 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     (connections.find(item => item.id === value.connectionId)?.name ?? value.connectionId) + ' · ' + value.database;
   const configuration = mysqlDataTransferConfigurationSchema.safeParse(selectedConfiguration);
   const filteredDestinations = new Set(preview?.sourceSelection?.filter(item => item.filtered).map(item => item.name));
+  const shownSourceRows = preview?.sourceSelection?.filter(item => overrides ? item.content === 'append' : !preview.replacement && !preview.merge) ?? [];
   const sqlSteps = preview ? [...preview.replacement?.deletes ?? [], ...preview.merge?.flatMap(item => item.updateSql ? [{ sql: item.updateSql }] : []) ?? [],
     ...preview.tables.filter(item => item.kind !== 'view'), ...preview.foreignKeyStatements, ...preview.tables.filter(item => item.kind === 'view')]
     .filter(item => item.sql) : [];
   return <Modal title={title} wide onClose={close}><div className="modal-content schema-compare-content">
-    <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure ? text.structureLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
+    <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure ? text.structureLimits : overrides ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
       {existingTableMode && <p>{text.existingVersionLimits}</p>}
-      <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure ? text.structureConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
+      <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure ? text.structureConsequences : overrides ? text.mixedConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
         rangeReplace ? text.replaceRangeConsequences : replace ? text.replaceConsequences : text.consequences}</p></UsageHelp><ErrorBox message={error}/>
     {initialStructure ? <>
       <p>{endpointName(source)} → {endpointName(target)}</p>
@@ -447,6 +477,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <div className="schema-compare-endpoints">
       {endpoint(text.source, source, value => {
         invalidate(); setSource(value); setCatalogue(null); setTables([]); setTableSearch(''); setMappings([]); setTableNames([]);
+        setTableContents([]);
         clearCollationChoices();
         setExternalTriggers([]); setTriggerMappings([]);
         setViewCatalogue(null); setViews([]);
@@ -472,6 +503,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           invalidate(); setTables(event.target.checked ? [...tables, name] : tables.filter(table => table !== name)); setExternalParents(null);
           setCollationChoices([]);
           if (!event.target.checked) {
+            setTableContents(items => items.filter(item => item.table !== name));
             setCollationMappings([]);
             setMappings(items => items.filter(item => item.table !== name)); setTableNames(items => items.filter(item => item.source !== name));
             setSourceFilters(items => items.filter(item => item.table !== name));
@@ -497,7 +529,10 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <Field label={text.mode}><select disabled={busy} value={content} onChange={event => {
       invalidate(); setFieldEditor(null);
       const mode = event.target.value;
-      setContent(mode === 'schema' || mode === 'append' || isMysqlDataTransferPrimaryMode(mode) || mode === 'replace' || mode === 'replaceRange' ? mode : 'all');
+      if (!isMysqlDataTransferExistingTableMode(mode)) setTableContents([]);
+      setTargetFilters(items => items.filter(item => currentContents.some(choice => choice.table === item.table && choice.content === 'replaceRange')));
+      setFilterEditors(items => ({ ...items, target: undefined }));
+      setContent(mode === 'schema' || isMysqlDataTransferExistingTableMode(mode) ? mode : 'all');
     }}>
       <option value="all">{text.all}</option><option value="schema">{text.structure}</option><option value="append">{text.append}</option>
       <option value="merge">{text.merge}</option>
@@ -514,6 +549,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         </select></Field>
         <Field label={text.targetTable}><input value={targetName} placeholder={currentTable} list={targetOptions}
           onChange={event => changeTargetName(event.target.value)}/></Field>
+        {existingTableMode && <Field label={text.tableMode}><select aria-label={text.tableModeFor(currentTable)}
+          value={currentContents.find(item => item.table === currentTable)?.content ?? ''} onChange={event => changeTableContent(event.target.value)}>
+          <option value="">{text.inheritMode(isMysqlDataTransferExistingTableMode(content) ? text[content] : '')}</option>
+          {mysqlDataTransferExistingModes.map(mode => <option key={mode} value={mode}>{text[mode]}</option>)}
+        </select></Field>}
         {existingTableMode && <button type="button" onClick={loadTargetTables}>{text.loadTargets}</button>}
         <datalist id={targetOptions}>{targetCatalogue.map(name => <option key={name} value={name}/>)}</datalist>
       </div>
@@ -530,7 +570,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         </> : <span>{text.mappingDefault}</span>}
       </div>}
       {fieldEditor?.table === currentTable && <>
-        {primaryMode && <Field label={text.matchKey}><select
+        {isMysqlDataTransferPrimaryMode(contents.get(currentTable)) && <Field label={text.matchKey}><select
           value={staleMatchKey ? 'stale' : fieldEditor.matchKey ? 'key:' + fieldEditor.matchKey.name : ''} onChange={event => {
           const name = event.target.value.slice(4);
           setFieldEditor({ ...fieldEditor, matchKey: fieldEditor.matchKeys.find(key => key.name === name) });
@@ -627,25 +667,26 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {preview.parentMappings && <ul>{preview.parentMappings.map(item =>
         <li key={mysqlDataTransferTableKey(item.source)}>{text.tablePair(parentCaption(item.source), parentCaption(item.target))}</li>)}</ul>}
       {preview.foreignKeyStatements.length > 0 && <p>{text.deferredSteps}</p>}
-      {preview.verifyForeignKeysBeforeCommit && <p>{rangeReplace ? text.verifyRangeForeignKeys : text.verifyForeignKeysBeforeCommit}</p>}
+      {preview.verifyForeignKeysBeforeCommit && <p>{overrides || rangeReplace ? text.verifyRangeForeignKeys : text.verifyForeignKeysBeforeCommit}</p>}
       {!synchronizeViews && preview.tables.some(item => item.kind === 'view') && <p>{text.viewDefiner}</p>}
-      {!preview.replacement && !preview.merge && preview.tables.some(table => table.sourceName) && <ul>
+      {overrides && <ul>{preview.tables.map(table => <li key={table.name}>{tableCaption(table)}{table.content && ' · ' + text[table.content]}</li>)}</ul>}
+      {!overrides && !preview.replacement && !preview.merge && preview.tables.some(table => table.sourceName) && <ul>
         {preview.tables.filter(table => table.sourceName).map(table => <li key={table.name}>{tableCaption(table)}</li>)}
       </ul>}
       {preview.replacement && <ul>{preview.replacement.tables.map(table =>
-        <li key={table.name}>{(rangeReplace ? text.replaceRangeCount : text.replaceCount)(tableCaption(table), table.targetRows, table.sourceRows)}
+        <li key={table.name}>{((table.content ?? content) === 'replaceRange' ? text.replaceRangeCount : text.replaceCount)(tableCaption(table), table.targetRows, table.sourceRows)}
           {filteredDestinations.has(table.name) && <> · {text.filteredRows}
-            {!rangeReplace && !table.sourceRows && <p className="warning-text">{text.emptyFilteredReplacement(table.name)}</p>}</>}
+            {(table.content ?? content) === 'replace' && !table.sourceRows && <p className="warning-text">{text.emptyFilteredReplacement(table.name)}</p>}</>}
         </li>)}</ul>}
       {preview.merge && <ul>{preview.merge.map(table => <li key={table.name}>
-        {primaryMode === 'updateExisting' ? text.updateExistingCount(tableCaption(table), table.keys, table.matchedRows, table.retainedRows, table.matchKeyName) :
-          primaryMode === 'insertMissing' ? text.insertMissingCount(tableCaption(table), table.keys, table.insertedRows, table.retainedRows, table.matchKeyName) :
+        {(table.content ?? content) === 'updateExisting' ? text.updateExistingCount(tableCaption(table), table.keys, table.matchedRows, table.retainedRows, table.matchKeyName) :
+          (table.content ?? content) === 'insertMissing' ? text.insertMissingCount(tableCaption(table), table.keys, table.insertedRows, table.retainedRows, table.matchKeyName) :
             text.mergeCount(tableCaption(table), table.keys, table.matchedRows, table.insertedRows, table.retainedRows, table.matchKeyName)}
         {!!table.skippedSourceRows && <> · {text.skippedSourceRows(table.skippedSourceRows)}</>}
         {filteredDestinations.has(table.name) && <> · {text.filteredRows}</>}
       </li>)}</ul>}
-      {preview.sourceSelection && !preview.replacement && !preview.merge && <section aria-label={text.sourceSelection}>
-        <h4>{text.sourceSelection}</h4><ul>{preview.sourceSelection.map(table => <li key={table.name}>
+      {!!shownSourceRows.length && <section aria-label={text.sourceSelection}>
+        <h4>{text.sourceSelection}</h4><ul>{shownSourceRows.map(table => <li key={table.name}>
           {text.sourceRowCount(tableCaption(table), table.rows)} · {table.filtered ? text.filteredRows : text.allSourceRows}
         </li>)}</ul>
       </section>}
@@ -653,8 +694,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         {preview.mappings.map(mapping => <section key={mapping.table}>
           <h4>{tableCaption({ name: mapping.targetTable ?? mapping.table, sourceName: mapping.targetTable ? mapping.table : undefined })}</h4>
           <ul>{mapping.fields.map(field => <li key={field.source}>{field.source} → {field.target ?? text.skipField}</li>)}</ul>
-          {!!mapping.defaultFields.length && <p>{(primaryMode === 'merge' ? text.mergeDefaultFields :
-            primaryMode === 'updateExisting' ? text.updateExistingDefaultFields : text.defaultFields)(mapping.defaultFields)}</p>}
+          {!!mapping.defaultFields.length && <p>{(contents.get(mapping.table) === 'merge' ? text.mergeDefaultFields :
+            contents.get(mapping.table) === 'updateExisting' ? text.updateExistingDefaultFields : text.defaultFields)(mapping.defaultFields)}</p>}
           {!!mapping.generatedFields?.length && <p>{text.generatedFields(mapping.generatedFields)}</p>}
         </section>)}
       </details>}
@@ -666,7 +707,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           {!view.same && <><p>{text.desiredViewSql}</p><pre>{view.desiredSql}</pre></>}
         </details>)}
       </section>}
-      {!synchronizeViews && !!sqlSteps.length && <details><summary>{append ? text.appendSql : primaryMode ? text.mergeSql : replace ? text.replaceSql : text.sql}</summary>
+      {!synchronizeViews && !!sqlSteps.length && <details><summary>{overrides ? text.mixedSql : append ? text.appendSql : primaryMode ? text.mergeSql : replace ? text.replaceSql : text.sql}</summary>
         <pre>{sqlSteps.map(step => step.sql + ';').join('\n\n')}</pre>
       </details>}
       {preview.triggerStatements && (preview.triggerStatements.length ? <details><summary>{text.triggerSteps}</summary>
@@ -679,7 +720,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {preview.viewDependencies?.some(item => !item.target) && <p role="status">{text.viewMappingMissing}</p>}
       {!!preview.tables.length && <>
         <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>
-        <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {synchronizeViews ? preview.collationMappings?.length ? text.collationViewAcknowledge : text.viewSyncAcknowledge : append ? text.appendAcknowledge : primaryMode ? text[`${primaryMode}Acknowledge`] : rangeReplace ? text.replaceRangeAcknowledge : replace ?
+        <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {synchronizeViews ? preview.collationMappings?.length ? text.collationViewAcknowledge : text.viewSyncAcknowledge
+          : overrides ? preview.replacement ? text.mixedReplaceAcknowledge : text.mixedAcknowledge : append ? text.appendAcknowledge : primaryMode ? text[`${primaryMode}Acknowledge`] : rangeReplace ? text.replaceRangeAcknowledge : replace ?
           (filteredDestinations.size ? text.replaceFilteredAcknowledge : text.replaceAcknowledge) : preview.collationMappings?.length ? text.collationMappingAcknowledge :
           currentViews.length ? text.viewAcknowledge : text.acknowledge}</label>
       </>}
@@ -688,11 +730,12 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <p>{synchronizeViews && result.status === 'completed' ? text.viewsUpdated : synchronizeViews && result.status === 'incomplete' ? text.viewsIncomplete : text[result.status]}</p>{result.message && <p>{result.message}</p>}
       <ul>{result.tables.map(table => <li key={table.name}>{tableCaption(table)} · {synchronizeViews && table.structure === 'pending' ? text.viewPending :
         synchronizeViews && table.structure === 'submitted' ? text.viewSubmitted : synchronizeViews && table.structure === 'existing' ? text.sameView : text[table.structure]}
+        {table.content && ' · ' + text[table.content]}
         {table.foreignKeys ? ' · ' + text.foreignKeys[table.foreignKeys] : ''}
         {table.replacedRows === undefined ? '' : ' · ' + text.replacedRows(table.replacedRows)}
         {table.matchedRows === undefined ? (table.rows === null ? '' : ' · ' + text.rows(table.rows)) :
-          ' · ' + (primaryMode === 'updateExisting' ? text.updateExistingReceipt(table.matchedRows) :
-            primaryMode === 'insertMissing' ? text.insertMissingReceipt(table.insertedRows ?? 0) : text.mergeReceipt(table.matchedRows, table.insertedRows ?? 0))}
+          ' · ' + ((table.content ?? content) === 'updateExisting' ? text.updateExistingReceipt(table.matchedRows) :
+            (table.content ?? content) === 'insertMissing' ? text.insertMissingReceipt(table.insertedRows ?? 0) : text.mergeReceipt(table.matchedRows, table.insertedRows ?? 0))}
         {!!table.skippedSourceRows && <> · {text.skippedSourceRows(table.skippedSourceRows)}</>}</li>)}</ul>
       {result.triggers && <ul>{result.triggers.map(item => <li key={item.name}>{item.table} · {item.name} · {text.triggerReceipt[item.status]}</li>)}</ul>}
     </section>}

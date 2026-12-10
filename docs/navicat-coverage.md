@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+MySQL／MariaDB 批量传输可逐表指定写入已有 InnoDB 表的方式，预览及方案保留各表选项，同一事务核对替换范围和保留子行的外键。M01 继续为部分覆盖。[逐表选择写入方式](development/mysql-data-transfer-catalogue-cancel-20261128.md#逐表选择写入方式)
+
 PostgreSQL 批量数据传输可逐表指定写入已有表的方式，同一目标事务可组合追加、合并、仅更新、仅补入和替换。批量方案保存各表选项。M01 继续为部分覆盖。[批量写入已有表](development/postgres-table-transfer-20261202.md#批量写入已有表)
 
 PostgreSQL 结构同步可原位验证普通表及分区父表的同定义 CHECK 和外键，保留约束身份及外键绑定。M02 继续为部分覆盖。[原位验证已有 CHECK 和外键](development/postgres-structure-compare-20261202.md#原位验证已有-check-和外键)

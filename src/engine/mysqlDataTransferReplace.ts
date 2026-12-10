@@ -6,25 +6,24 @@ import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 
 /** 使用完整原生及逻辑目录，不能把账号看不到的外键误当作没有引用。 */
 export async function assertTransferReplacementBoundary(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
-  tables: readonly TransferTable[]): Promise<void> {
+  replacing: readonly TransferTable[], tables: readonly TransferTable[]): Promise<void> {
   const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');
   if (rows.length !== 1 || rows[0].enabled !== 1 && rows[0].enabled !== '1')
     throw Error('目标外键检查未启用，未确认数据替换');
   const { evidence } = await readForeignKeyNamespace(context);
   if (evidence.kind !== 'complete') throw Error('无法完整核对替换目标的入向外键');
   const selected = new Set(tables.map(table => table.name));
-  const outside = evidence.entries.find(key => key.parent.database === target.database && selected.has(key.parent.table) &&
+  const parents = new Set(replacing.map(table => table.name));
+  const outside = evidence.entries.find(key => key.parent.database === target.database && parents.has(key.parent.table) &&
     (key.child.database !== target.database || !selected.has(key.child.table)));
   if (outside) throw Error(`替换目标表 ${outside.parent.table} 被批次外的表 ${outside.child.database}.${outside.child.table} 引用`);
 }
 
 /** 预览读取快照，执行以当前读锁定和复核相同的内容及键范围。缺省范围沿用整表替换。 */
 export async function readReplacementTargetRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint,
-  definitions: readonly TransferTable[], key: Buffer, lock?: 'update', ranges?: readonly string[]): Promise<TransferRows[]> {
+  replacements: readonly { table: TransferTable; where?: string }[], key: Buffer, lock?: 'update'): Promise<TransferRows[]> {
   const remaining = { rows: limits.rows as number, bytes: limits.bytes as number }, output: TransferRows[] = [];
-  for (const [index, table] of definitions.entries()) {
-    const where = ranges?.[index];
-    if (ranges && !where) throw Error('目标表缺少已确认的替换范围');
+  for (const { table, where } of replacements) {
     const rows = await readTransferRows(context, endpoint, table, remaining, key, { lock, where });
     remaining.rows -= rows.records; remaining.bytes -= rows.bytes;
     output.push(rows);

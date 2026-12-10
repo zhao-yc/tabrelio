@@ -1,12 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
-import { isMysqlDataTransferPrimaryMode, mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTargetNames,
+import { isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, isMysqlDataTransferReplacement,
+  mysqlDataTransferApplySchema, mysqlDataTransferLimits as limits, mysqlDataTransferPreviewSchema, mysqlDataTransferTableContents, mysqlDataTransferTargetNames,
   type MysqlDataTransferEndpoint, type MysqlDataTransferPreviewInput,
   type MysqlDataTransferPreview, type MysqlDataTransferResult } from '../shared/mysqlDataTransfer';
 import { assertTransferJsonVersion, matchesTransferDefinition, mysqlDataTransferServerSeries, orderTransferTables, readTransferAutoIncrement, readTransferRows, readTransferTable, relocateTransferTables, transferAddForeignKeysSql, transferCreateSql, transferDestination,
   transferInsertSql, transferRowsWhere, writeTransferRows,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
-import { appendTransferSummary, readExistingTransferTargets, selectTransferSourceColumns, type ExistingTransferTarget } from './mysqlDataTransferExisting';
+import { appendTransferSummary, readExistingTransferTargets, selectTransferSourceColumns, transferWriteOperation,
+  type ExistingTransferTarget } from './mysqlDataTransferExisting';
 import { planTransferForeignKeyChecks, setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
 import { readExistingTransferParents, readTransferTableId } from './mysqlDataTransferParents';
 import { assertTransferReplacementBoundary, readReplacementTargetRows, transferDeleteSql } from './mysqlDataTransferReplace';
@@ -31,8 +33,9 @@ interface Plan {
   triggerDestination?: Awaited<ReturnType<typeof preflightTransferTriggers>>;
   existing?: ExistingTransferTarget[];
   sourceSnapshot?: { key: Buffer; rows: TransferRows[] };
-  replacement?: { target: TransferRows[]; ranges?: string[] };
-  merge?: ReturnType<typeof transferMergeFacts>[];
+  replacement: { index: number; table: TransferTable; where?: string; before: TransferRows }[];
+  merge: Map<number, ReturnType<typeof transferMergeFacts>>;
+  deferForeignKeyWrites: boolean;
   expires: number; revision: number; owner: string;
 }
 interface Ports {
@@ -43,14 +46,28 @@ interface Ports {
 const endpointMatches = (left: MysqlDataTransferEndpoint, right: MysqlDataTransferEndpoint) =>
   left.connectionId === right.connectionId && left.database === right.database;
 const tableLabel = (sourceName: string, name: string) => ({ name, ...(sourceName === name ? {} : { sourceName }) });
-const status = (plan: Plan): MysqlDataTransferResult => ({
-  status: 'incomplete', tables: [...plan.destinations.map((table, i): MysqlDataTransferResult['tables'][number] => ({ ...tableLabel(plan.definitions[i].name, table.name),
+type Contents = ReturnType<typeof mysqlDataTransferTableContents>;
+const writeLabel = (request: MysqlDataTransferPreviewInput, contents: Contents, sourceName: string, name: string) => {
+  const content = contents.get(sourceName);
+  return { ...tableLabel(sourceName, name), ...(request.tableContents && content && isMysqlDataTransferExistingTableMode(content) ? { content } : {}) };
+};
+/** 目标按外键排序后，按源表名重新查找各自的键策略。 */
+function transferMergePlans(definitions: readonly TransferTable[], targets: readonly ExistingTransferTarget[] | undefined, contents: Contents) {
+  return definitions.flatMap((table, index) => {
+    const mode = contents.get(table.name);
+    return targets && isMysqlDataTransferPrimaryMode(mode) ? [{ index, columns: planTransferMerge(table, targets[index], mode) }] : [];
+  });
+}
+function status(plan: Plan): MysqlDataTransferResult {
+  const contents = mysqlDataTransferTableContents(plan.request);
+  return { status: 'incomplete', tables: [...plan.destinations.map((table, i): MysqlDataTransferResult['tables'][number] => ({ ...writeLabel(plan.request, contents, plan.definitions[i].name, table.name),
     structure: plan.existing ? 'existing' : 'pending', rows: null,
     ...(plan.deferred.has(table.name) ? { foreignKeys: 'pending' as const } : {}) })), ...plan.views.map(view => ({
       ...tableLabel(view.sourceName, view.name), kind: 'view' as const, structure: view.same ? 'existing' as const : 'pending' as const, rows: null,
     }))],
-  ...(plan.triggers.definitions.length ? { triggers: plan.triggers.definitions.map(({ name, table }) => ({ name, table, status: 'pending' as const })) } : {}),
-});
+    ...(plan.triggers.definitions.length ? { triggers: plan.triggers.definitions.map(({ name, table }) => ({ name, table, status: 'pending' as const })) } : {}),
+  };
+}
 
 /** 一次性预览保留目录、定义及待传输记录摘要，原始记录只在执行时写入加密暂存。 */
 export class MysqlDataTransferTasks {
@@ -69,14 +86,17 @@ export class MysqlDataTransferTasks {
   /** 两侧均为专用连接；所有选中对象通过检查后才发布可确认的预览。 */
   async preview(input: unknown, revision: number, owner: string): Promise<MysqlDataTransferPreview> {
     const request = mysqlDataTransferPreviewSchema.parse(input);
-    const rangeReplace = request.content === 'replaceRange';
-    const primaryMode = isMysqlDataTransferPrimaryMode(request.content) ? request.content : undefined;
-    const write = request.content === 'append' ? 'append' : request.content === 'replace' || rangeReplace ? 'replace' : primaryMode;
+    const contents = mysqlDataTransferTableContents(request), modes = [...contents.values()];
+    const rangeReplace = modes.includes('replaceRange');
+    const primaryMode = modes.some(isMysqlDataTransferPrimaryMode);
+    const replacing = modes.some(isMysqlDataTransferReplacement);
+    const write = isMysqlDataTransferExistingTableMode(request.content);
     const viewSync = request.content === 'syncViews';
     const names = mysqlDataTransferTargetNames(request);
     this.prune();
     if (!owner || this.running || this.previews.size >= 8) throw Error('数据传输任务繁忙或预览已达上限');
-    const reviewingRows = write === 'replace' || !!primaryMode || !!request.sourceFilters?.length;
+    const reviewingTarget = replacing || primaryMode;
+    const reviewingRows = reviewingTarget || !!request.sourceFilters?.length || !!request.tableContents;
     const snapshotKey = reviewingRows ? randomBytes(32) : undefined;
     this.running = true;
     try {
@@ -84,13 +104,13 @@ export class MysqlDataTransferTasks {
         const sourceRows: TransferRows[] = [];
         const source = await this.readSource(request, target, snapshotKey ? { rows: sourceRows, previewKey: snapshotKey } : undefined);
         await structureTaskQuery(target, 'SET SESSION lock_wait_timeout = 10');
-        if (write === 'replace' || primaryMode) {
+        if (reviewingTarget) {
           await structureTaskQuery(target, "SET SESSION time_zone = '+00:00'");
           await structureTaskQuery(target, target.managed.status.dialect === 'mysql' ? 'SET SESSION max_execution_time = 120000' : 'SET SESSION max_statement_time = 120');
           await structureTaskQuery(target, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
           await structureTaskQuery(target, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
         }
-        const existing = write ? await readExistingTransferTargets(target, request, source.definitions, names, write, reviewingRows && write !== 'append') : undefined;
+        const existing = write ? await readExistingTransferTargets(target, request, source.definitions, names, reviewingTarget) : undefined;
         // 写现有表时由目标实际约束决定顺序。源端仅负责提供对应的记录和定义。
         const order = orderTransferTables(existing?.map(item => item.table) ?? source.relocated ?? [], request.target.database);
         const viewNames = (request.views ?? []).map(name => names.get(name)!);
@@ -108,41 +128,48 @@ export class MysqlDataTransferTasks {
         const sourceSnapshot = snapshotKey ? { key: snapshotKey, rows: definitions.map(table => sourceRows[request.tables.indexOf(table.name)]) } : undefined;
         const existingByName = new Map(existing?.map(item => [item.table.name, item]));
         const targets = existing && destinations.map(table => existingByName.get(table.name)!);
-        if (request.content !== 'schema') assertTransferJsonVersion(destination.version, write === 'append' ? targets!.map(item => item.write) : destinations);
-        let replacement: Plan['replacement'];
-        if (write === 'replace' && snapshotKey) {
-          await assertTransferReplacementBoundary(target, request.target, destinations);
+        if (request.content !== 'schema') assertTransferJsonVersion(destination.version, destinations.map((table, index) =>
+          contents.get(definitions[index].name) === 'append' ? targets![index].write : table));
+        let replacement: Plan['replacement'] = [];
+        if (replacing && snapshotKey) {
           const filters = new Map(request.targetFilters?.map(condition => [condition.table, condition]));
-          const ranges = rangeReplace ? destinations.map((table, index) => {
+          const entries = destinations.flatMap<{ index: number; table: TransferTable; where?: string }>((table, index) => {
+            const mode = contents.get(definitions[index].name);
+            if (!isMysqlDataTransferReplacement(mode)) return [];
+            if (mode === 'replace') return [{ index, table, where: undefined }];
             const condition = filters.get(definitions[index].name);
             if (!condition) throw Error('目标表「' + table.name + '」缺少替换范围');
-            return transferRowsWhere(table, condition);
-          }) : undefined;
-          replacement = { target: await readReplacementTargetRows(target, request.target, destinations, snapshotKey, undefined, ranges), ranges };
+            return [{ index, table, where: transferRowsWhere(table, condition) }];
+          });
+          await assertTransferReplacementBoundary(target, request.target, entries.map(entry => entry.table), destinations);
+          const before = await readReplacementTargetRows(target, request.target, entries, snapshotKey);
+          replacement = entries.map((entry, index) => ({ ...entry, before: before[index] }));
         }
-        const merged = primaryMode ? definitions.map((table, index) => planTransferMerge(table, targets![index], primaryMode)) : undefined;
-        const mergeFacts: Plan['merge'] = merged && [];
-        if (merged && mergeFacts) {
+        const merged = transferMergePlans(definitions, targets, contents);
+        const mergeFacts: Plan['merge'] = new Map();
+        if (merged.length) {
           const budget = newTransferMergeBudget();
-          for (const [index, item] of merged.entries()) {
+          for (const { index, columns: item } of merged) {
             const rows = await readTransferMergeTarget(target, request.target, item, source.mergeKeys.get(definitions[index].name)!, snapshotKey!, budget);
             if (rows.insertedRows && item.target.requiredForInsert)
               throw Error('合并将新增记录，表「' + item.target.table.name + '」的目标字段「' + item.target.requiredForInsert + '」没有默认值，必须映射');
-            mergeFacts.push(transferMergeFacts(rows));
+            mergeFacts.set(index, transferMergeFacts(rows));
           }
-          if (mergeFacts.reduce((count, item) => count + item.before.records + item.insertedRows, 0) > limits.rows)
+          if ([...mergeFacts.values()].reduce((count, item) => count + item.before.records + item.insertedRows, 0) > limits.rows)
             throw Error('主键合并后的目标记录超过本次数据传输的行数上限');
-          await assertTransferMergeBoundary(target, request.target, merged, mergeFacts);
+          await assertTransferMergeBoundary(target, request.target, merged.map(item => item.columns), [...mergeFacts.values()]);
         }
-        if (write === 'replace' || primaryMode) await structureTaskQuery(target, 'ROLLBACK');
+        if (reviewingTarget) await structureTaskQuery(target, 'ROLLBACK');
         const cycle = order.deferred.size > 0 || destinations.some(table => table.foreignKeys.some(key =>
           key.parent.database === request.target.database && key.parent.table === table.name));
-        // 条件替换会保留未命中的子表记录。即使没有循环，也要复核这些记录是否仍能找到父行。
-        const checks = request.content !== 'schema' && !primaryMode && (cycle || rangeReplace)
+        // 条件替换和混合写入可能保留旧子行，必须回读其外键。循环写入也靠提交前的回读核对引用。
+        const defer = request.content !== 'schema' && (rangeReplace || cycle && (!primaryMode || new Set(modes).size > 1));
+        const checks = defer || replacing && replacement.length !== destinations.length
           ? planTransferForeignKeyChecks(request.target, destinations, destination.parents) : [];
         return { definitions, destinations, sourceVersion: definitions[0]?.version ?? source.viewSession!.version, viewSource: source.viewSource, views, viewDependencies,
           triggers: source.triggers, triggerDestination, triggerBlocked,
-          deferred: write ? new Map<string, Set<string>>() : order.deferred, destination, checks, existing: targets, sourceSnapshot, replacement, merged, mergeFacts };
+          deferred: write ? new Map<string, Set<string>>() : order.deferred, destination, checks, deferForeignKeyWrites: defer && checks.length > 0,
+          existing: targets, sourceSnapshot, replacement, merged, mergeFacts };
       });
       if (result.pendingCollations) {
         snapshotKey?.fill(0);
@@ -151,12 +178,14 @@ export class MysqlDataTransferTasks {
           targetVersion: result.pendingCollations.version, reusedParents: [], tables: [], foreignKeyStatements: [],
           verifyForeignKeysBeforeCommit: false, collationSelectionRequired: true, collationChoices: result.pendingCollations.collationChoices };
       }
-      const { definitions, destinations, sourceVersion, views, viewSource, viewDependencies, triggers, triggerDestination, triggerBlocked, deferred, destination, checks, existing, sourceSnapshot, replacement, merged, mergeFacts } = result;
+      const { definitions, destinations, sourceVersion, views, viewSource, viewDependencies, triggers, triggerDestination, triggerBlocked, deferred, destination, checks,
+        deferForeignKeyWrites, existing, sourceSnapshot, replacement, merged, mergeFacts } = result;
       const incompleteBindings = triggerBlocked || viewDependencies.some(dependency => !dependency.target);
       const tables: MysqlDataTransferPreview['tables'] = incompleteBindings ? [] : destinations.map((table, i) => {
-        const sql = existing ? (mergeFacts && !mergeFacts[i].insertedRows ? '' : transferInsertSql(request.target, existing[i].write, 1))
+        const facts = mergeFacts.get(i);
+        const sql = existing ? (facts && !facts.insertedRows ? '' : transferInsertSql(request.target, existing[i].write, 1))
           : transferCreateSql(request.target, table, deferred.get(table.name));
-        return { ...tableLabel(definitions[i].name, table.name), sql };
+        return { ...writeLabel(request, contents, definitions[i].name, table.name), sql };
       });
       if (!incompleteBindings && !views.some(view => view.blocked))
         tables.push(...views.filter(view => !view.same).map(view => ({ ...tableLabel(view.sourceName, view.name), kind: 'view' as const, sql: view.sql })));
@@ -168,12 +197,12 @@ export class MysqlDataTransferTasks {
       });
       const triggerStatements = incompleteBindings ? [] : (triggerDestination?.definitions ?? [])
         .map(({ name, table, sql, mode, collation, databaseCollation }) => ({ name, table, sql, mode, collation, databaseCollation }));
-      const deletes = replacement ? destinations.flatMap((table, i) => replacement.target[i].records
-        ? [{ name: table.name, sql: transferDeleteSql(request.target, table, replacement.ranges?.[i]) }] : []).reverse() : [];
-      const mergePreview = merged?.map((item, index) => {
-        const { matchedRows, insertedRows, retainedRows, skippedSourceRows } = mergeFacts![index];
+      const deletes = replacement.flatMap(({ table, where, before }) => before.records
+        ? [{ name: table.name, sql: transferDeleteSql(request.target, table, where) }] : []).reverse();
+      const mergePreview = merged.map(({ index, columns: item }) => {
+        const { matchedRows, insertedRows, retainedRows, skippedSourceRows } = mergeFacts.get(index)!;
         const updateSql = matchedRows ? transferMergeUpdateSql(request.target, item) : undefined;
-        return { ...tableLabel(definitions[index].name, item.target.table.name), matchedRows, insertedRows, retainedRows,
+        return { ...writeLabel(request, contents, definitions[index].name, item.target.table.name), matchedRows, insertedRows, retainedRows,
           ...(skippedSourceRows !== undefined ? { skippedSourceRows } : {}),
           keys: item.targetKeys.map(slot => item.target.table.columns[slot].name),
           ...(item.target.mapping.matchKey ? { matchKeyName: item.target.mapping.matchKey.name } : {}), ...(updateSql ? { updateSql } : {}) };
@@ -183,7 +212,8 @@ export class MysqlDataTransferTasks {
       const reviewBytes = comparedViews?.reduce((bytes, view) => bytes + Buffer.byteLength(view.currentSql) + Buffer.byteLength(view.desiredSql), 0) ?? 0;
       if (sqlBytes + reviewBytes > limits.definitionBytes) throw Error('所选对象定义超过传输上限');
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
-      this.previews.set(previewId, { request, definitions, destinations, views, viewSource, viewDependencies, triggers, triggerDestination, deferred, checks, existing, sourceSnapshot, replacement, merge: mergeFacts, stamp: destination.stamp, expires, owner, revision });
+      this.previews.set(previewId, { request, definitions, destinations, views, viewSource, viewDependencies, triggers, triggerDestination,
+        deferred, checks, deferForeignKeyWrites, existing, sourceSnapshot, replacement, merge: mergeFacts, stamp: destination.stamp, expires, owner, revision });
       const filteredTables = new Set(request.sourceFilters?.map(item => item.table));
       return { previewId, expiresAt: new Date(expires).toISOString(), sourceVersion,
         targetVersion: destination.version, reusedParents: destination.parents.map(parent =>
@@ -197,13 +227,13 @@ export class MysqlDataTransferTasks {
         ...(request.includeTriggers ? { triggerDependencies: triggers.dependencies.map(({ source, target }) => ({ source, ...(target ? { target } : {}) })) } : {}),
         ...(request.parentMappings ? { parentMappings: request.parentMappings } : {}),
         ...(existing ? { mappings: existing.map(item => item.mapping) } : {}),
-        ...(mergePreview ? { merge: mergePreview } : {}),
-        ...(sourceSnapshot && filteredTables.size && !incompleteBindings ? { sourceSelection: destinations.map((table, i) => ({
-          ...tableLabel(definitions[i].name, table.name), rows: sourceSnapshot.rows[i].records, filtered: filteredTables.has(definitions[i].name),
+        ...(mergePreview.length ? { merge: mergePreview } : {}),
+        ...(sourceSnapshot && (filteredTables.size || request.tableContents) && !incompleteBindings ? { sourceSelection: destinations.map((table, i) => ({
+          ...writeLabel(request, contents, definitions[i].name, table.name), rows: sourceSnapshot.rows[i].records, filtered: filteredTables.has(definitions[i].name),
         })) } : {}),
-        verifyForeignKeysBeforeCommit: checks.length > 0, ...(replacement ? { replacement: {
-          tables: destinations.map((table, i) => ({ ...tableLabel(definitions[i].name, table.name),
-            sourceRows: sourceSnapshot!.rows[i].records, targetRows: replacement.target[i].records })),
+        verifyForeignKeysBeforeCommit: checks.length > 0, ...(replacement.length ? { replacement: {
+          tables: replacement.map(({ index, table, before }) => ({ ...writeLabel(request, contents, definitions[index].name, table.name),
+            sourceRows: sourceSnapshot!.rows[index].records, targetRows: before.records })),
           deletes,
         } } : {}) };
     } catch (error) {
@@ -237,6 +267,7 @@ export class MysqlDataTransferTasks {
       const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
       const mappings = new Map(request.mappings?.map(mapping => [mapping.table, mapping]));
       const filters = new Map(request.sourceFilters?.map(filter => [filter.table, filter]));
+      const contents = mysqlDataTransferTableContents(request);
       let definitionsBytes = 0;
       for (const name of request.tables) {
         // 先获取读取元数据锁，防止 SHOW CREATE 与本快照中的 SELECT 观察到不同定义。
@@ -260,7 +291,7 @@ export class MysqlDataTransferTasks {
         const mapping = mappings.get(table.name);
         const selected = selectTransferSourceColumns(table, mapping);
         const mergeKey = stage?.staging?.digestKey ?? stage?.previewKey;
-        const primary = isMysqlDataTransferPrimaryMode(request.content) ? transferMergeSourceKey(table, selected, mapping) : undefined;
+        const primary = isMysqlDataTransferPrimaryMode(contents.get(name)) ? transferMergeSourceKey(table, selected, mapping) : undefined;
         const observed = new Set<string>();
         const observe = primary && mergeKey ? (row: Parameters<typeof transferMergeKey>[1]) => {
           const key = transferMergeKey(mergeKey, row, primary);
@@ -305,11 +336,12 @@ export class MysqlDataTransferTasks {
     if (plan.triggers.dependencies.some(item => !item.target)) throw Error('请先配对全部批次外触发器依赖，再重新预览');
     if (plan.viewDependencies.some(item => !item.target)) throw Error('请先配对全部库外视图依赖，再重新预览');
     if (viewSync && (plan.views.some(view => view.blocked) || !plan.views.some(view => !view.same))) throw Error('所选视图没有可执行的同步计划');
-    const append = plan.request.content === 'append', { replacement, merge, sourceSnapshot } = plan;
-    const primaryMode = isMysqlDataTransferPrimaryMode(plan.request.content) ? plan.request.content : undefined;
-    const write = append ? 'append' : replacement ? 'replace' : primaryMode;
-    const existingAction = replacement ? '替换' : primaryMode === 'merge' ? '合并' : primaryMode === 'updateExisting' ? '更新' :
-      primaryMode === 'insertMissing' ? '补入' : '追加';
+    const { replacement, merge, sourceSnapshot } = plan;
+    const contents = mysqlDataTransferTableContents(plan.request);
+    const write = isMysqlDataTransferExistingTableMode(plan.request.content);
+    const existingAction = isMysqlDataTransferExistingTableMode(plan.request.content) && !plan.request.tableContents
+      ? transferWriteOperation[plan.request.content] : '写入';
+    const append = (index: number) => contents.get(plan.definitions[index].name) === 'append';
     const staging = plan.request.content !== 'schema' && plan.destinations.length ? new MysqlDataTransferStaging(sourceSnapshot?.key) : undefined;
     this.previews.delete(checked.previewId);
     this.running = true;
@@ -336,7 +368,7 @@ export class MysqlDataTransferTasks {
           await structureTaskQuery(context, 'START TRANSACTION');
         }
         if (write) {
-          const current = await readExistingTransferTargets(context, request, plan.definitions, mysqlDataTransferTargetNames(request), write, true);
+          const current = await readExistingTransferTargets(context, request, plan.definitions, mysqlDataTransferTargetNames(request), true);
           if (current.some((item, index) => item.id !== plan.existing?.[index].id)) throw Error(existingAction + '目标表已重建，请重新预览');
           if (JSON.stringify(current) !== JSON.stringify(plan.existing)) throw Error(existingAction + '目标表定义已变化，请重新预览');
         }
@@ -444,13 +476,14 @@ export class MysqlDataTransferTasks {
             await recheckParents();
           }
           const baseline: TransferRows[] = [];
-          const merged = primaryMode ? plan.definitions.map((table, index) => planTransferMerge(table, plan.existing![index], primaryMode)) : undefined;
-          const merging: Awaited<ReturnType<typeof readTransferMergeTarget>>[] = [];
+          const merged = transferMergePlans(plan.definitions, plan.existing, contents);
+          const merging = new Map<number, { columns: ReturnType<typeof planTransferMerge>; state: Awaited<ReturnType<typeof readTransferMergeTarget>> }>();
+          const replacementByIndex = new Map(replacement.map(entry => [entry.index, entry]));
           const remaining = staged.reduce((budget, rows) => ({ rows: budget.rows - rows.records, bytes: budget.bytes - rows.bytes }),
             { rows: limits.rows as number, bytes: limits.bytes as number });
           // 已核对的目标数据范围和元数据锁保留到事务末尾；替换模式另按预览复核原行。
-          for (const [index, table] of (replacement || merge ? [] : writable).entries()) {
-            if (append) {
+          for (const [index, table] of writable.entries()) {
+            if (append(index)) {
               stage = '核对追加前的目标记录 ' + table.name;
               const before = await readTransferRows(context, target, table, remaining, staging.digestKey, { lock: 'share' });
               const definition = plan.destinations[index];
@@ -458,9 +491,10 @@ export class MysqlDataTransferTasks {
               const original = definition.columns.length === table.columns.length ? before :
                 await readTransferRows(context, target, definition, remaining, staging.digestKey, { lock: 'share' });
               remaining.rows -= original.records; remaining.bytes -= original.bytes;
-              baseline.push(before);
+              baseline[index] = before;
               continue;
             }
+            if (write) continue;
             stage = '重新核对空表 ' + table.name;
             const lock = context.managed.status.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE';
             const { rows } = await structureTaskQuery<{ records: string | number }[]>(context,
@@ -476,48 +510,48 @@ export class MysqlDataTransferTasks {
             await assertTransferTriggerTargetsEmpty(context, target.database, creations.map(table => table.name));
             await assertTransferTriggerCompilations(context, target, creations, plan.triggerDestination!.definitions, true);
           }
-          if (replacement) {
+          if (replacement.length) {
             stage = '锁定并核对待替换的记录';
-            const before = await readReplacementTargetRows(context, target, plan.destinations, staging.digestKey, 'update', replacement.ranges);
-            if (JSON.stringify(before) !== JSON.stringify(replacement.target)) throw Error('目标原有数据已变化，请重新预览替换');
-            await assertTransferReplacementBoundary(context, target, plan.destinations);
+            const before = await readReplacementTargetRows(context, target, replacement, staging.digestKey, 'update');
+            if (JSON.stringify(before) !== JSON.stringify(replacement.map(item => item.before))) throw Error('目标原有数据已变化，请重新预览替换');
+            await assertTransferReplacementBoundary(context, target, replacement.map(item => item.table), plan.destinations);
           }
-          if (merge && merged) {
+          if (merged.length) {
             stage = '锁定并核对待合并的目标记录';
             const budget = newTransferMergeBudget();
             await setTransferForeignKeyChecks(context, true);
-            for (const [index, item] of merged.entries()) {
-              const rows = await readTransferMergeTarget(context, target, item, source.mergeKeys.get(plan.definitions[index].name)!,
+            for (const { index, columns } of merged) {
+              const state = await readTransferMergeTarget(context, target, columns, source.mergeKeys.get(plan.definitions[index].name)!,
                 staging.digestKey, budget, true);
-              merging.push(rows);
+              if (JSON.stringify(transferMergeFacts(state)) !== JSON.stringify(merge.get(index))) {
+                const key = columns.target.mapping.matchKey ? '匹配键' : '主键配对';
+                throw Error('目标数据或' + key + '已变化，请重新预览' + existingAction);
+              }
+              merging.set(index, { columns, state });
             }
-            if (JSON.stringify(merging.map(transferMergeFacts)) !== JSON.stringify(merge)) {
-              const key = request.mappings?.some(mapping => mapping.matchKey) ? '匹配键' : '主键配对';
-              throw Error('目标数据或' + key + '已变化，请重新预览' + existingAction);
-            }
-            await assertTransferMergeBoundary(context, target, merged, merge);
+            await assertTransferMergeBoundary(context, target, merged.map(item => item.columns), [...merge.values()]);
           }
-          if (replacement || verifyForeignKeys) {
-            stage = replacement ? '准备替换已核对的数据' : '准备写入循环引用数据';
+          if (replacement.length || plan.deferForeignKeyWrites) {
+            stage = replacement.length ? '准备替换已核对的数据' : '准备写入循环引用数据';
             await setTransferForeignKeyChecks(context, false);
           }
-          if (replacement) {
-            for (let index = plan.destinations.length - 1; index >= 0; index--) {
-              const table = plan.destinations[index];
-              if (!replacement.target[index].records) continue;
+          if (replacement.length) {
+            for (const { table, where, before } of [...replacement].reverse()) {
+              if (!before.records) continue;
               stage = '删除目标原有记录 ' + table.name;
-              const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferDeleteSql(target, table, replacement.ranges?.[index]),
+              const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferDeleteSql(target, table, where),
                 () => { existingWritesStarted = true; });
-              if (rows.warningStatus !== 0 || rows.affectedRows !== replacement.target[index].records)
+              if (rows.warningStatus !== 0 || rows.affectedRows !== before.records)
                 throw Error('删除的记录数与替换预览不一致');
             }
-            if (!verifyForeignKeys) await setTransferForeignKeyChecks(context, true);
+            if (!plan.deferForeignKeyWrites) await setTransferForeignKeyChecks(context, true);
           }
           for (const [index, table] of writable.entries()) {
             stage = '写入数据 ' + table.name;
+            const matched = merging.get(index);
             for await (const batch of staging.read(index, table, staged[index], context.checkCancelled)) {
               try {
-                if (merged) await writeTransferMergeRows(context, target, merged[index], merging[index], batch, staging.digestKey, () => { existingWritesStarted = true; });
+                if (matched) await writeTransferMergeRows(context, target, matched.columns, matched.state, batch, staging.digestKey, () => { existingWritesStarted = true; });
                 else {
                   if (write) existingWritesStarted = true;
                   await writeTransferRows(context, target, table, batch);
@@ -531,19 +565,20 @@ export class MysqlDataTransferTasks {
               }
             }
           }
-          if (verifyForeignKeys) {
+          if (plan.deferForeignKeyWrites) {
             stage = '恢复传输会话的外键检查';
             await setTransferForeignKeyChecks(context, true);
           }
           const finalMergeBudget = newTransferMergeBudget();
           for (const [index, table] of writable.entries()) {
-            const rows = append ? appendTransferSummary(baseline[index], staged[index]) : staged[index];
+            const rows = append(index) ? appendTransferSummary(baseline[index], staged[index]) : staged[index];
             stage = (table.columns.some(column => column.generated) ? '回读数据和生成值 ' : '回读数据 ') + table.name;
-            const where = replacement?.ranges?.[index];
+            const where = replacementByIndex.get(index)?.where;
             if (where) stage = '核对写入记录均命中目标条件 ' + table.name;
             try {
-              if (merged) {
-                await verifyTransferMergeTarget(context, target, merged[index], merging[index], finalMergeBudget, staging.digestKey);
+              const matched = merging.get(index);
+              if (matched) {
+                await verifyTransferMergeTarget(context, target, matched.columns, matched.state, finalMergeBudget, staging.digestKey);
                 continue;
               }
               const actual = await readTransferRows(context, target, table, { rows: rows.records, bytes: rows.bytes }, staging.digestKey,
@@ -569,13 +604,13 @@ export class MysqlDataTransferTasks {
               throw Error('存在未满足的外键约束');
             }
           }
-          if (replacement) {
+          if (replacement.length) {
             stage = '提交前核对替换目标的入向外键';
-            await assertTransferReplacementBoundary(context, target, plan.destinations);
+            await assertTransferReplacementBoundary(context, target, replacement.map(item => item.table), plan.destinations);
           }
-          if (merge && merged) {
+          if (merged.length) {
             stage = '提交前核对合并目标的入向外键';
-            await assertTransferMergeBoundary(context, target, merged, merge);
+            await assertTransferMergeBoundary(context, target, merged.map(item => item.columns), [...merge.values()]);
           }
           for (const table of creations) {
             if (!table.autoIncrement) continue;
@@ -590,12 +625,13 @@ export class MysqlDataTransferTasks {
           await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; });
           committing = false; protectedCommand = false;
           staged.forEach((rows, index) => {
-            const skippedSourceRows = merge?.[index].skippedSourceRows;
+            const matched = merge.get(index), replaced = replacementByIndex.get(index);
+            const skippedSourceRows = matched?.skippedSourceRows;
             result.tables[index].rows = rows.records - (skippedSourceRows ?? 0);
-            if (replacement) result.tables[index].replacedRows = replacement.target[index].records;
-            if (merge) {
-              result.tables[index].matchedRows = merge[index].matchedRows;
-              result.tables[index].insertedRows = merge[index].insertedRows;
+            if (replaced) result.tables[index].replacedRows = replaced.before.records;
+            if (matched) {
+              result.tables[index].matchedRows = matched.matchedRows;
+              result.tables[index].insertedRows = matched.insertedRows;
               if (skippedSourceRows !== undefined) result.tables[index].skippedSourceRows = skippedSourceRows;
             }
           });

@@ -51,18 +51,29 @@ export type MysqlDataTransferViewMapping = z.infer<typeof parentMapping>;
 export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransferTableReference): string => JSON.stringify([database, table]);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferFieldsSchema = mysqlDataTransferEndpointSchema.extend({ table: mysqlBackupTableName, taskId: z.uuid() });
+export const mysqlDataTransferExistingModes = ['append', 'merge', 'updateExisting', 'insertMissing', 'replace', 'replaceRange'] as const;
+const existingMode = z.enum(mysqlDataTransferExistingModes);
+const existingModes = new Set<string>(mysqlDataTransferExistingModes);
+const transferContent = z.enum(['schema', 'all', ...mysqlDataTransferExistingModes, 'syncViews']);
+const tableContent = z.object({ table: mysqlBackupTableName, content: existingMode }).strict();
+export type MysqlDataTransferExistingMode = z.infer<typeof existingMode>;
+export type MysqlDataTransferTableContent = z.infer<typeof tableContent>;
 export type MysqlDataTransferPrimaryMode = 'merge' | 'updateExisting' | 'insertMissing';
-export function isMysqlDataTransferPrimaryMode(content: string): content is MysqlDataTransferPrimaryMode {
+export function isMysqlDataTransferPrimaryMode(content: string | undefined): content is MysqlDataTransferPrimaryMode {
   return content === 'merge' || content === 'updateExisting' || content === 'insertMissing';
 }
-export function isMysqlDataTransferExistingTableMode(content: string): boolean {
-  return content === 'append' || content === 'replace' || content === 'replaceRange' || isMysqlDataTransferPrimaryMode(content);
+export function isMysqlDataTransferExistingTableMode(content: string): content is MysqlDataTransferExistingMode {
+  return existingModes.has(content);
+}
+export function isMysqlDataTransferReplacement(content: string | undefined): content is 'replace' | 'replaceRange' {
+  return content === 'replace' || content === 'replaceRange';
 }
 export const mysqlDataTransferConfigurationSchema = z.object({
   source: mysqlDataTransferEndpointSchema, target: mysqlDataTransferEndpointSchema,
   tables: z.array(mysqlBackupTableName).max(mysqlDataTransferLimits.tables),
   views: z.array(mysqlBackupTableName).min(1).max(mysqlDataTransferLimits.tables).optional(),
-  content: z.enum(['schema', 'all', 'append', 'merge', 'updateExisting', 'insertMissing', 'replace', 'replaceRange', 'syncViews']),
+  content: transferContent,
+  tableContents: z.array(tableContent).min(1).max(mysqlDataTransferLimits.tables).optional(),
   includeTriggers: z.literal(true).optional(),
   mappings: z.array(mysqlDataTransferFieldMappingSchema).min(1).max(mysqlDataTransferLimits.tables).optional(),
   tableNames: z.array(tableNameMapping).min(1).max(mysqlDataTransferLimits.tables).optional(),
@@ -78,6 +89,11 @@ export const mysqlDataTransferConfigurationSchema = z.object({
     input.mappings.every(item => input.tables.includes(item.table)), '字段映射必须对应已选择的现有目标表')
   .superRefine((input, context) => {
     const objects = [...input.tables, ...input.views ?? []];
+    const contents = mysqlDataTransferTableContents(input);
+    if (input.tableContents && (!isMysqlDataTransferExistingTableMode(input.content) ||
+        new Set(input.tableContents.map(item => item.table)).size !== input.tableContents.length ||
+        input.tableContents.some(item => !input.tables.includes(item.table))))
+      context.addIssue({ code: 'custom', path: ['tableContents'], message: '写入方式覆盖只用于已选的已有目标表，每个源表只能设置一次。' });
     if (!objects.length || objects.length > mysqlDataTransferLimits.tables || new Set(objects.map(name => name.toLowerCase())).size !== objects.length ||
         input.views && input.content !== 'schema' && input.content !== 'all' && input.content !== 'syncViews')
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
@@ -87,17 +103,18 @@ export const mysqlDataTransferConfigurationSchema = z.object({
         !objects.length ||
         new Set(input.collationMappings.map(item => item.charset + '/' + item.sourceCollation)).size !== input.collationMappings.length))
       context.addIssue({ code: 'custom', path: ['collationMappings'], message: '排序规则映射只用于跨系列结构迁移，每个源规则只能设置一次。' });
-    if (input.mappings?.some(mapping => mapping.matchKey) && !isMysqlDataTransferPrimaryMode(input.content))
+    if (input.mappings?.some(mapping => mapping.matchKey && !isMysqlDataTransferPrimaryMode(contents.get(mapping.table) ?? input.content)))
       context.addIssue({ code: 'custom', path: ['mappings'], message: '匹配键只用于按键合并、更新或补入。' });
     if (input.sourceFilters && (input.content === 'schema' || input.content === 'syncViews' ||
         new Set(input.sourceFilters.map(item => item.table)).size !== input.sourceFilters.length ||
         input.sourceFilters.some(item => !input.tables.includes(item.table)) ||
         new TextEncoder().encode(JSON.stringify(input.sourceFilters)).byteLength > mysqlDataTransferLimits.filterBytes))
       context.addIssue({ code: 'custom', path: ['sourceFilters'], message: '筛选须用于已选源表的数据传输，每表一组且合计不超过 256 KiB。' });
-    if (input.content === 'replaceRange') {
+    const ranges = input.tables.filter(name => contents.get(name) === 'replaceRange');
+    if (ranges.length) {
       const conditions = new Set(input.targetFilters?.map(item => item.table));
-      if (!input.targetFilters || conditions.size !== input.targetFilters.length || conditions.size !== input.tables.length ||
-          input.tables.some(name => !conditions.has(name)) ||
+      if (!input.targetFilters || conditions.size !== input.targetFilters.length || conditions.size !== ranges.length ||
+          ranges.some(name => !conditions.has(name)) ||
           new TextEncoder().encode(JSON.stringify(input.targetFilters)).byteLength > mysqlDataTransferLimits.filterBytes)
         context.addIssue({ code: 'custom', path: ['targetFilters'], message: '每个配对必须有一组目标条件，合计不超过 256 KiB。' });
     } else if (input.targetFilters) context.addIssue({ code: 'custom', path: ['targetFilters'], message: '目标条件仅用于按条件替换。' });
@@ -133,12 +150,18 @@ export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferCon
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
 export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views'> & { synchronizeViews?: true };
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
+/** 未覆盖的表使用批次默认方式，按源表名关联以保留按外键重排后的设置。 */
+export function mysqlDataTransferTableContents(input: { content: z.infer<typeof transferContent>; tables: readonly string[];
+  tableContents?: readonly MysqlDataTransferTableContent[] }) {
+  const overrides = new Map(input.tableContents?.map(({ table, content }) => [table, content]));
+  return new Map(input.tables.map(table => [table, overrides.get(table) ?? input.content]));
+}
 /** 未配置别名的表沿用源名，预览与执行使用同一份完整配对。 */
 export function mysqlDataTransferTargetNames(input: { tables: readonly string[]; views?: readonly string[]; tableNames?: readonly MysqlDataTransferTableName[] }): Map<string, string> {
   const configured = new Map(input.tableNames?.map(item => [item.source, item.target]));
   return new Map([...input.tables, ...input.views ?? []].map(name => [name, configured.get(name) ?? name]));
 }
-interface MysqlDataTransferTableLabel { name: string; sourceName?: string; kind?: 'view'; }
+interface MysqlDataTransferTableLabel { name: string; sourceName?: string; kind?: 'view'; content?: MysqlDataTransferExistingMode; }
 export interface MysqlDataTransferPreview {
   previewId: string; expiresAt: string; sourceVersion: string; targetVersion: string;
   reusedParents: string[];
