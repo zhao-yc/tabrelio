@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.35 — 批量数据传输与 PostgreSQL 分区结构同步
+
+SQLite、PostgreSQL、MySQL 和 MariaDB 可在同一传输任务中逐表选择新建目标或写入已有表。跨库暂存记录可直接新建目标表。PostgreSQL 扩展声明式分区树迁移及已有分区父表的字段、索引和约束同步。见[版本说明](docs/releases/v0.29.35.md)。
+
 ## 0.29.34 — 跨页记录传输与结构同步阶段预览
 
 表页可跨页收集记录并暂存到受支持的目标数据库。MySQL 与 MariaDB 也可直接将已收集记录复制到已有表。本版包含 SQLite、PostgreSQL 和 MySQL／MariaDB 的现有结构比较与同步功能。见[版本说明](docs/releases/v0.29.34.md)。
