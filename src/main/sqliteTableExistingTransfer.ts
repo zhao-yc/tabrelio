@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteCopySourceSchema, sqliteDriverLimits, type SqliteValue } from '../engine/sqlite/protocol';
-import { sameSqliteTableTransferMatchKey, sqliteTableExistingTransferLimits as limits,
+import { sameSqliteTableTransferMatchKey, sqliteTableExistingTransferLimits as limits, type SqliteExistingTransferMode,
   type SqliteTableExistingTransferDraft, type SqliteTableTransferMatchKey } from '../shared/sqliteTableCreate';
 import { readSqliteSchemaRows as read } from './sqliteSchemaExport';
 import { assertSqliteTransferForeignKeyCheck, prepareSqliteTransferForeignKeys,
@@ -20,6 +20,7 @@ const project = (fields: string[]) => fields.flatMap(column => [
 interface TransferTable {
   source: string;
   target: string;
+  mode: SqliteExistingTransferMode;
   rows: number;
   matched: number;
   updated: number;
@@ -38,7 +39,8 @@ interface TransferWrite {
   targetScopeParameters?: SqliteValue[];
 }
 type Mapping = { expression: string; right: string; sourceField?: string }[];
-type Replacement = { table: string; parents: string[]; remove: TransferWrite; insert: TransferWrite; checks?: TransferChecks };
+type Replacement = { table: string; parents: string[]; remove: TransferWrite };
+type TransferStep = { sql: string; write?: TransferWrite; checks?: TransferChecks; keyCheck?: 'primary' | 'unique'; parameters?: SqliteValue[] };
 
 interface TransferChecks {
   foreignKeys: SqliteTransferForeignKeyCheck[];
@@ -128,20 +130,17 @@ async function businessKey(driver: SqliteDriverSession, table: string, catalogue
 /** 编译已有普通表的列配对。已有记录的写入和新记录的插入分开，保留已有列及原主键。 */
 export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession, input: SqliteTableExistingTransferDraft, control: SqliteTableBrowseControl) {
   if (!driver.copySourceIdentity) throw Error('SQLite 数据传输缺少已核验的只读来源');
-  const sql = ['PRAGMA defer_foreign_keys = ON'];
-  const tables: TransferTable[] = [], writes: Record<number, TransferWrite> = {}, keyChecks: Record<number, 'primary' | 'unique'> = {};
+  const tables: TransferTable[] = [], steps: TransferStep[] = [];
   const replacements: Replacement[] = [];
-  const bound: Record<number, SqliteValue[]> = {};
   const fingerprints: unknown[] = [await read(driver, 'PRAGMA ' + sqliteCopySourceSchema + '.schema_version', [], 1, control)];
-  function write(statement: TransferWrite) {
-    writes[sql.length] = statement;
-    sql.push(statement.sql);
+  function write(write: TransferWrite) {
+    steps.push({ sql: write.sql, write });
   }
   const parentWrites = new Map<string, SqliteTransferParentWrite>();
-  const checks: Record<number, TransferChecks> = {};
   const originalOrder = new Map(input.tables.map((pair, index) => [pair.name, index]));
   let total = 0, totalDeleted = 0;
   for (const [position, pair] of orderTransferPairs(input.tables).entries()) {
+    const mode = pair.mode ?? input.mode, firstStep = steps.length;
     const from = qualify(sqliteCopySourceSchema, pair.source), into = qualify('main', pair.name);
     const relation = await read(driver, `SELECT schema,CAST(strict AS TEXT),CAST(wr AS TEXT) FROM pragma_table_list WHERE type='table' AND
       (schema='${sqliteCopySourceSchema}' AND name=? COLLATE BINARY OR schema='main' AND name=? COLLATE BINARY)`, [pair.source, pair.name], 2, control);
@@ -165,9 +164,8 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       throw Error(`单批 SQLite 传输最多 ${limits.rows} 行`);
     const rows = Number(count);
     const links = await prepareSqliteTransferForeignKeys(driver, pair.source, pair.name, pair.foreignKeyRemaps ?? [],
-      parentWrites, input.mode !== 'update-existing', from + ' AS s', where, parameters, control, position);
+      parentWrites, from + ' AS s', where, parameters, control, position);
     const tableChecks: TransferChecks | undefined = links.deferred.length ? { foreignKeys: links.deferred } : undefined;
-    if (tableChecks && input.mode !== 'replace') checks[sql.length] = tableChecks;
     // 业务键配对让目标主键按本库规则生成。转换过的外键字段优先使用目标父键。
     const mapping = pair.columns ?? source.columns.filter(column => {
       if (column.generated) return false;
@@ -184,7 +182,8 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
     const included = new Set(mapped.map(column => fold(column.right)));
     for (const [name, { expression }] of links.columns) if (!included.has(name)) mapped.push({ right: targetNames.get(name)!, expression });
     if (!mapped.length || mapped.length > limits.columns) throw Error(`每张 SQLite 表须映射 1 至 ${limits.columns} 个字段`);
-    parentWrites.set(fold(pair.name), { source: pair.source, sourceFilter: pair.sourceFilter, from: links.from, converted: links.columns,
+    parentWrites.set(fold(pair.name), { source: pair.source, sourceFilter: pair.sourceFilter, mayInsert: mode !== 'update-existing',
+      from: links.from, converted: links.columns,
       fields: new Map(mapped.flatMap(column => column.sourceField ? [[fold(column.right), column.sourceField]] : [])) });
     const left = mapped.map(column => column.expression), right = mapped.map(column => quote(column.right));
     if (links.columns.size) fingerprints.push([links.fingerprints,
@@ -193,7 +192,7 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       `INSERT OR ABORT INTO ${into} (${right.join(', ')}) SELECT ${left.join(', ')} FROM ${links.from}${filter} RETURNING ${returning}`;
     const selected = `SELECT ${project(left)} FROM ${links.from}${where()}`;
     let matched = 0, updated = 0, inserted = rows, deleted = 0;
-    if (input.mode === 'replace') {
+    if (mode === 'replace') {
       const targetFilter = pair.targetFilter && buildSqliteTransferPredicate(pair.targetFilter, target.columns, 'target');
       const targetWhere = targetFilter ? ' WHERE ' + targetFilter.sql : '';
       const targetParameters = targetFilter?.parameters ?? [];
@@ -221,12 +220,12 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       }).filter(name => name !== fold(pair.name));
       // 在目标原生值上判断新增记录，覆盖未映射字段的默认值和生成列。
       const returning = targetFilter ? `${project(right)}, CASE WHEN ${targetFilter.sql} THEN 1 ELSE 0 END` : undefined;
-      replacements.push({ table: pair.name, parents, checks: tableChecks,
+      replacements.push({ table: pair.name, parents,
         remove: { sql: `DELETE FROM ${into}${targetWhere} RETURNING ${targetFilter ? existing : '1'}`,
-          select: targetFilter ? targetSelect : `SELECT 1 FROM ${into}`, rows: deleted, parameters: targetParameters },
-        insert: { sql: insert(where(), returning), select: selected, rows, parameters,
-          ...(targetFilter ? { targetScopeParameters: targetParameters } : {}) } });
-    } else if (input.mode === 'append') write({ sql: insert(where()), select: selected, rows, parameters });
+          select: targetFilter ? targetSelect : `SELECT 1 FROM ${into}`, rows: deleted, parameters: targetParameters } });
+      write({ sql: insert(where(), returning), select: selected, rows, parameters,
+        ...(targetFilter ? { targetScopeParameters: targetParameters } : {}) });
+    } else if (mode === 'append') write({ sql: insert(where()), select: selected, rows, parameters });
     else {
       const keys = pair.matchKey ? await businessKey(driver, pair.name, target, pair.matchKey, mapped, control) :
         await primaryKey(driver, pair.name, target, mapped, control);
@@ -252,18 +251,17 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
       const keyColumns = keys.map((_, index) => quote(`key_${index + 1}`));
       const definitions = keys.map((key, index) => keyColumns[index] + (key.type ? ' ' + quote(key.type) : '') + ' COLLATE ' + quote(key.collation) + ' NOT NULL');
       const strict = relation.some(([schema, value]) => schema === 'main' && value === '1');
-      sql.push(`CREATE TEMP TABLE ${keyTable} (${definitions.join(', ')}, PRIMARY KEY (${keyColumns.join(', ')})) WITHOUT ROWID${strict ? ', STRICT' : ''}`);
-      keyChecks[sql.length] = pair.matchKey ? 'unique' : 'primary';
-      if (parameters.length) bound[sql.length] = parameters;
-      sql.push(`INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => key.expression).join(', ')} FROM ${links.from}${where()}`);
-      sql.push(`DROP TABLE ${keyTable}`);
+      steps.push({ sql: `CREATE TEMP TABLE ${keyTable} (${definitions.join(', ')}, PRIMARY KEY (${keyColumns.join(', ')})) WITHOUT ROWID${strict ? ', STRICT' : ''}` },
+        { sql: `INSERT OR ABORT INTO ${keyTable} SELECT ${keys.map(key => key.expression).join(', ')} FROM ${links.from}${where()}`,
+          keyCheck: pair.matchKey ? 'unique' : 'primary', parameters },
+        { sql: `DROP TABLE ${keyTable}` });
 
       const nonKey = mapped.filter(column => !keep.has(column.right));
-      const update = input.mode !== 'skip-existing' && nonKey.length > 0;
+      const update = mode !== 'skip-existing' && nonKey.length > 0;
       // 未映射的业务表主键也要参与回读，防止原匹配键关联到另一条内部记录。
       const extraPrimary = pair.matchKey ? [...primaryNames].filter(name => !mapped.some(column => column.right === name)) : [];
       const extraExpected = extraPrimary.map(name => `d.${quote(name)}`);
-      if (pair.matchKey || input.mode !== 'merge') {
+      if (pair.matchKey || mode !== 'merge') {
         // 将匹配标记与准确来源值一起核对，匹配总数不变也不能换一批记录。更新额外按目标原键复核会覆盖的字段。
         const scope = await fingerprintRows(driver, `SELECT ${targetMatch}, ${project(left)} FROM ${links.from}${where()}`, parameters, rows, control);
         const originals = update ? await fingerprintRows(driver,
@@ -278,26 +276,33 @@ export async function prepareSqliteExistingTransfer(driver: SqliteDriverSession,
         write({ sql: `UPDATE OR ABORT ${into} AS d SET ${assignments} FROM ${links.from}${where(byKey)} RETURNING ${project([...right, ...extraPrimary.map(quote)])}`,
           select: `SELECT ${project([...expected, ...extraExpected])} FROM ${links.from} JOIN ${into} AS d ON ${byKey}${where()}`, rows: updated, parameters });
       }
-      inserted = input.mode === 'update-existing' ? 0 : rows - matched;
-      if (input.mode !== 'update-existing') {
+      inserted = mode === 'update-existing' ? 0 : rows - matched;
+      if (mode !== 'update-existing') {
         const missing = where(`NOT ${targetMatch}`);
         write({ sql: insert(missing), select: `SELECT ${project(left)} FROM ${links.from}${missing}`, rows: inserted, parameters });
       }
       fingerprints.push([keys, matched, pair.matchKey]);
     }
-    tables.push({ source: pair.source, target: pair.name, rows, matched, updated, inserted, deleted,
+    if (tableChecks) steps[firstStep].checks = tableChecks;
+    tables.push({ source: pair.source, target: pair.name, mode, rows, matched, updated, inserted, deleted,
       ...(pair.matchKey ? { matchKey: pair.matchKey } : {}), ...(pair.targetFilter ? { filteredTarget: true } : {}),
       ...(pair.foreignKeyRemaps?.length ? { foreignKeyRemaps: pair.foreignKeyRemaps.length } : {}),
       ...(tableChecks ? { waitsForParents: true } : {}) });
-    fingerprints.push([source.schemaKey, target.schemaKey, mapped, count]);
+    fingerprints.push([mode, source.schemaKey, target.schemaKey, mapped, count]);
   }
-  for (const { remove } of replacementDeleteOrder(replacements)) write(remove);
-  for (const replacement of replacements) {
-    if (replacement.checks) checks[sql.length] = replacement.checks;
-    write(replacement.insert);
+  // 先按删除动作处理所有替换范围，随后按父键依赖写入，校验始终跟随对应语句。
+  const ordered: TransferStep[] = [{ sql: 'PRAGMA defer_foreign_keys = ON' },
+    ...replacementDeleteOrder(replacements).map(({ remove }) => ({ sql: remove.sql, write: remove })), ...steps];
+  const writes: Record<number, TransferWrite> = {}, keyChecks: Record<number, 'primary' | 'unique'> = {};
+  const checks: Record<number, TransferChecks> = {}, bound: Record<number, SqliteValue[]> = {};
+  for (const [index, step] of ordered.entries()) {
+    if (step.write) writes[index] = step.write;
+    if (step.checks) checks[index] = step.checks;
+    if (step.keyCheck) keyChecks[index] = step.keyCheck;
+    if (step.parameters?.length) bound[index] = step.parameters;
   }
   tables.sort((left, right) => originalOrder.get(left.target)! - originalOrder.get(right.target)!);
-  return { compiled: { sql, storedSql: [], parameters: bound }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'),
+  return { compiled: { sql: ordered.map(step => step.sql), storedSql: [], parameters: bound }, sourceKey: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'),
     tables, writes, keyChecks, checks };
 }
 

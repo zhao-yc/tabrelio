@@ -317,6 +317,120 @@ test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 
   }
 });
 
+test('SQLite 逐表替换、补入和追加，按替换后的父键写入并整批回滚', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '逐表写入来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '逐表写入目标.sqlite');
+  const source = new DatabaseSync(sourcePath);
+  const target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE source_parent(id INTEGER PRIMARY KEY, code TEXT);
+      INSERT INTO source_parent VALUES(7,'new-account');
+      CREATE TABLE source_child(id INTEGER PRIMARY KEY, ref INTEGER REFERENCES source_parent(id), note TEXT);
+      INSERT INTO source_child VALUES(20,7,'blocked');
+      CREATE TABLE source_stock(id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO source_stock VALUES(1,'来源库存'),(2,'新库存');`);
+    target.exec(`CREATE TABLE target_parent(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL);
+      CREATE UNIQUE INDEX parent_business ON target_parent(code);
+      INSERT INTO target_parent VALUES(100,'old-account');
+      CREATE TABLE target_child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES target_parent(id),
+        note TEXT CHECK(note<>'blocked'));
+      INSERT INTO target_child VALUES(10,NULL,'原有明细');
+      CREATE TABLE target_stock(id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO target_stock VALUES(1,'原库存');`);
+  } finally { source.close(); target.close(); }
+  const inspect = () => {
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      return { parents: db.prepare('SELECT * FROM target_parent ORDER BY id').all(),
+        children: db.prepare('SELECT * FROM target_child ORDER BY id').all(),
+        stock: db.prepare('SELECT * FROM target_stock ORDER BY id').all(),
+        sequence: db.prepare("SELECT seq FROM sqlite_sequence WHERE name='target_parent'").get()?.seq,
+        violations: db.prepare('PRAGMA foreign_key_check').all() };
+    } finally { db.close(); }
+  };
+  const before = inspect();
+  try {
+    await openTransferConnections(sourcePath, targetPath);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const defaultMode = dialog.getByLabel(text.scope, { exact: true });
+    const modeFor = (table: string) => dialog.getByLabel(text.tableMode(table), { exact: true });
+    await dialog.getByLabel(text.source, { exact: true }).selectOption('transfer-source');
+    await dialog.getByLabel(text.target, { exact: true }).selectOption('transfer-target');
+    await defaultMode.selectOption('append');
+    await dialog.getByLabel(text.tables, { exact: true }).selectOption(['source_child', 'source_parent', 'source_stock']);
+    await button(text.add).click();
+    for (const name of ['child', 'parent', 'stock']) {
+      await dialog.getByLabel(text.name('source_' + name), { exact: true }).selectOption('target_' + name);
+    }
+    await modeFor('source_parent').selectOption('replace');
+    await modeFor('source_stock').selectOption('skip-existing');
+    await dialog.getByText(text.mapping('source_parent'), { exact: true }).click();
+    await dialog.getByLabel(text.mapColumn('source_parent', 'id'), { exact: true }).selectOption('');
+    await dialog.getByText(text.mapping('source_child'), { exact: true }).click();
+    await dialog.getByLabel(text.foreignKey('target_parent', ['parent_id']), { exact: true })
+      .selectOption({ label: text.foreignKey('source_parent', ['ref']) });
+    await dialog.getByLabel(text.parentMatchKey('target_parent'), { exact: true }).selectOption('key:parent_business');
+
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('逐表传输');
+    await button(profileText.add).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await defaultMode.selectOption('merge');
+    await expect(modeFor('source_parent')).toHaveValue('replace');
+    await expect(modeFor('source_stock')).toHaveValue('skip-existing');
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('逐表传输');
+    await button(profileText.apply).click();
+    await expect(defaultMode).toHaveValue('append');
+    await expect(modeFor('source_parent')).toHaveValue('replace');
+    await expect(modeFor('source_stock')).toHaveValue('skip-existing');
+
+    const plan = async () => {
+      await button(text.preview).click();
+      const preview = dialog.getByRole('group', { name: text.preview, exact: true });
+      await expect(preview.getByText('source_parent → target_parent · 替换 · 删除 1 行，写入 1 行', { exact: true })).toBeVisible();
+      await expect(preview.getByText('source_child → target_child · 追加 · 1 行', { exact: true })).toBeVisible();
+      await expect(preview.getByText('source_stock → target_stock · 补入 · 匹配 1 行，插入 1 行，跳过 1 行', { exact: true })).toBeVisible();
+      const sql = await preview.locator('pre').innerText();
+      const indexes = ['DELETE FROM main."target_parent"', 'INSERT OR ABORT INTO main."target_parent"',
+        'INSERT OR ABORT INTO main."target_child"'].map(fragment => sql.indexOf(fragment));
+      expect(indexes[0]).toBeGreaterThanOrEqual(0);
+      expect(indexes[1]).toBeGreaterThan(indexes[0]);
+      expect(indexes[2]).toBeGreaterThan(indexes[1]);
+      const input = preview.getByLabel(text.confirmReplace, { exact: true });
+      await input.fill('main');
+      await expect(button(text.applyMixedReplace)).toBeDisabled();
+      await input.fill('替换 main');
+      expect(inspect()).toEqual(before);
+    };
+    await plan();
+    await button(text.applyMixedReplace).click();
+    await expect(dialog.getByText(/SQLite 传输（含替换）未提交，整批已回滚/)).toBeVisible();
+    expect(inspect()).toEqual(before);
+
+    const corrected = new DatabaseSync(sourcePath);
+    try { corrected.exec("UPDATE source_child SET note='新明细'"); }
+    finally { corrected.close(); }
+    const sourceBytes = readFileSync(sourcePath);
+    await plan();
+    await button(text.applyMixedReplace).click();
+    await expect(dialog.getByText('已传输 3 张 SQLite 表，删除 1 行，更新 0 行，写入 3 行', { exact: true })).toBeVisible();
+    expect(inspect()).toEqual({ parents: [{ id: 101, code: 'new-account' }],
+      children: [...before.children, { id: 20, parent_id: 101, note: '新明细' }],
+      stock: [...before.stock, { id: 2, note: '新库存' }], sequence: 101, violations: [] });
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 传输按业务键转换已有父键，并沿订单、明细和序列号传递新键', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

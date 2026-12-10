@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import { sqliteSynchronizedTriggerDefinition } from '../shared/sqliteObjects';
-import { buildSqliteStagedTableCreate, buildSqliteTableCreate, sqliteExistingTransferAction, sqliteTableCreateApplySchema, sqliteTableCreateConfirmation, sqliteTableCreateNames, sqliteTableCreateLimits as limits, writesExistingSqliteTables, type SqliteTableExistingTransferDraft, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
+import { buildSqliteStagedTableCreate, buildSqliteTableCreate, isSqliteExistingTransferDraft, sqliteExistingTransferAction, sqliteExistingTransferBatchAction, sqliteTableCreateApplySchema, sqliteTableCreateConfirmation, sqliteTableCreateNames, sqliteTableCreateLimits as limits, sqliteTransferIncludesReplacement, type SqliteTableExistingTransferDraft, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteDriverLimits, sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier as quote, type SqliteTableBrowseControl } from './sqliteTableBrowse';
@@ -16,16 +16,19 @@ export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInp
 export interface SqliteTableCreateControl extends SqliteTableBrowseControl { beginCommit(): void; }
 type CopyGroup = Awaited<ReturnType<typeof prepareSqliteCopyGroup>>;
 type ExistingGroup = Awaited<ReturnType<typeof prepareSqliteExistingTransfer>>;
-type ExistingWrites = Pick<ExistingGroup, 'tables' | 'writes' | 'keyChecks' | 'checks'> & { mode: SqliteTableExistingTransferDraft['mode'] };
-const existingTransferHints: Record<ExistingWrites['mode'], string> = {
+type ExistingWrites = Pick<ExistingGroup, 'tables' | 'writes' | 'keyChecks' | 'checks'> & { action: NonNullable<SqliteTableCreateFact['action']> };
+const existingTransferHints: Record<ExistingWrites['action'], string> = {
   append: '仅追加记录。核对映射后的原生存储值，发生冲突或值变化时整批回滚。',
   merge: '按所选目标键匹配。保留目标原主键及未映射字段，遇重复键、类型转换或关联写入时整批回滚。',
   'update-existing': '按所选目标键匹配，只更新匹配记录的已映射非主键字段。跳过缺失记录，提交前复核匹配范围、来源值和待覆盖的目标原值。',
   'skip-existing': '按所选目标键匹配，只插入目标缺失的记录。匹配记录保留原值，提交前复核来源值及匹配范围。',
   replace: '按每张目标表选择的范围删除旧记录，再写入来源记录。条件替换会核对新增记录也满足目标条件。',
+  mixed: '逐表使用预览所示的方式写入，整批在一个目标事务中执行。',
+  'mixed-replace': '先删除选定的替换范围，再按配对写入。条件替换会核对新增记录也满足目标条件。',
 };
-const existingTransferScopeChanged: Partial<Record<ExistingWrites['mode'], string>> = {
+const existingTransferScopeChanged: Partial<Record<ExistingWrites['action'], string>> = {
   replace: '来源选中记录、目标原记录或两端定义已变化，请重新预览',
+  'mixed-replace': '来源选中记录、目标原记录或两端定义已变化，请重新预览',
   'update-existing': '来源记录、主键匹配范围、将覆盖的目标字段或两端定义已变化，请重新预览',
   'skip-existing': '来源记录、主键匹配范围或两端定义已变化，请重新预览',
 };
@@ -39,8 +42,8 @@ function existingTransferKeyNotice(table: ExistingWrites['tables'][number]): str
   return [detail.length <= 4096 ? detail : `${prefix}（${columns.length} 个字段）`];
 }
 
-function existingTransferCounts(table: ExistingWrites['tables'][number], mode: ExistingWrites['mode']): string {
-  switch (mode) {
+function existingTransferCounts(table: ExistingWrites['tables'][number]): string {
+  switch (table.mode) {
     case 'merge': return `匹配 ${table.matched} 行，更新 ${table.updated} 行，插入 ${table.inserted} 行`;
     case 'update-existing': return `匹配 ${table.matched} 行，更新 ${table.updated} 行，跳过 ${table.rows - table.updated} 行`;
     case 'skip-existing': return `匹配 ${table.matched} 行，插入 ${table.inserted} 行，跳过 ${table.matched} 行`;
@@ -53,7 +56,6 @@ function existingTransferCounts(table: ExistingWrites['tables'][number], mode: E
 
 type Compiled = Omit<CopyGroup['compiled'], 'parameters'> & { parameters?: Record<number, SqliteValue[]> };
 type TransferDraft = SqliteCopyInput | SqliteTableExistingTransferDraft;
-const writesExisting = (input: TransferDraft): input is SqliteTableExistingTransferDraft => writesExistingSqliteTables(input.mode);
 export interface SqliteCreateSnapshot {
   target: SqliteTableCreatePreviewOutput['target']; profile: SqliteConnectionProfile; identity: SqliteFileIdentity;
   schemaVersion: string; version: string; compiled: Compiled;
@@ -120,10 +122,12 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
       compiled = buildSqliteStagedTableCreate(input.staged, sqliteDriverLimits.columns);
       staged = { columns: [...input.staged.columns], count: input.staged.rows.length };
     }
-    else if (writesExisting(input.copy)) {
+    else if (isSqliteExistingTransferDraft(input.copy)) {
       const plan = await prepareSqliteExistingTransfer(driver, input.copy, control);
       compiled = plan.compiled;
-      copy = { draft: structuredClone(input.copy), sourceKey: plan.sourceKey, tables: [], existing: { mode: input.copy.mode, tables: plan.tables, writes: plan.writes, keyChecks: plan.keyChecks, checks: plan.checks }, attachment };
+      copy = { draft: structuredClone(input.copy), sourceKey: plan.sourceKey, tables: [], existing: {
+        action: sqliteExistingTransferBatchAction(input.copy), tables: plan.tables, writes: plan.writes, keyChecks: plan.keyChecks, checks: plan.checks,
+      }, attachment };
     } else {
       const plan = await prepareSqliteCopyGroup(driver, input.copy, control);
       compiled = plan.compiled;
@@ -140,16 +144,18 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
   if (failed) throw failure; control.check(); return snapshot!;
 }
 
-function existingTransferSuccess({ mode, tables }: ExistingWrites, copiedRows?: string): string {
+function existingTransferSuccess({ action, tables }: ExistingWrites, copiedRows?: string): string {
   const updated = tables.reduce((sum, table) => sum + table.updated, 0);
   const inserted = tables.reduce((sum, table) => sum + table.inserted, 0);
   const scope = `${tables.length} 张 SQLite 表`;
-  switch (mode) {
+  switch (action) {
     case 'merge': return `已合并 ${scope}，更新 ${updated} 行，插入 ${inserted} 行`;
     case 'update-existing': return `已处理 ${scope}，更新 ${updated} 行，跳过 ${tables.reduce((sum, table) => sum + table.rows, 0) - updated} 行`;
     case 'skip-existing': return `已处理 ${scope}，插入 ${inserted} 行，跳过 ${tables.reduce((sum, table) => sum + table.matched, 0)} 行`;
     case 'replace': return `已替换 ${scope}的数据，删除 ${tables.reduce((sum, table) => sum + table.deleted, 0)} 行，写入 ${inserted} 行`;
     case 'append': return `已向 ${scope}追加 ${copiedRows ?? '0'} 行`;
+    case 'mixed': return `已传输 ${scope}，更新 ${updated} 行，写入 ${inserted} 行`;
+    case 'mixed-replace': return `已传输 ${scope}，删除 ${tables.reduce((sum, table) => sum + table.deleted, 0)} 行，更新 ${updated} 行，写入 ${inserted} 行`;
   }
 }
 
@@ -164,10 +170,11 @@ export class SqliteTableCreates {
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify(snapshot)); if (this.previews.size >= limits.previews || this.bytes + bytes > limits.previewBytes) throw Error('SQLite建表预览预算已满，请释放旧预览');
     const existing = snapshot.copy?.existing;
     const names = existing?.tables.map(table => table.target) ?? snapshot.copy?.tables.map(({ draft }) => draft.name) ?? [snapshot.target.table], batch = names.length > 1;
-    const value = { ...snapshot, id: randomUUID(), confirmation: sqliteTableCreateConfirmation(names, existing?.mode), expires: Date.now() + limits.previewLifetimeMs, bytes }; this.previews.set(value.id, value); this.bytes += bytes;
-    const warnings = existing ? [existingTransferHints[existing.mode],
+    const value = { ...snapshot, id: randomUUID(), confirmation: sqliteTableCreateConfirmation(names, existing?.action), expires: Date.now() + limits.previewLifetimeMs, bytes }; this.previews.set(value.id, value); this.bytes += bytes;
+    const mixed = existing?.action === 'mixed' || existing?.action === 'mixed-replace';
+    const warnings = existing ? [existingTransferHints[existing.action],
       ...existing.tables.flatMap(table => [
-        `${table.source} → ${table.target} · ${existingTransferCounts(table, existing.mode)}`,
+        `${table.source} → ${table.target} · ${mixed ? sqliteExistingTransferAction[table.mode] + ' · ' : ''}${existingTransferCounts(table)}`,
         ...existingTransferKeyNotice(table),
         ...(table.foreignKeyRemaps ? [`${table.target} · 按${table.waitsForParents ? '同批写入后的' : '已有'}父记录转换 ${table.foreignKeyRemaps} 项外键`] : []),
       ])] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
@@ -181,7 +188,7 @@ export class SqliteTableCreates {
     }
     for (const parent of value.copy?.parents ?? []) warnings.push(`使用已有父表 ${parent.source} → ${parent.target}`);
     const filtered = draft && 'tables' in draft && draft.tables.some(table => table.sourceFilter);
-    if (existing?.mode === 'replace') warnings.push('重新核对选中来源值与目标原记录。任一端变化、约束冲突或删除波及其它记录时须重新预览或修正配对。');
+    if (sqliteTransferIncludesReplacement(existing?.action)) warnings.push('重新核对选中来源值与目标原记录。任一端变化、约束冲突或删除波及其它记录时须重新预览或修正配对。');
     else if (filtered) warnings.push('来源筛选条件使用类型绑定。确认后读取本次事务的筛选结果，所选行数变化时需要重新预览。');
     if (draft?.mode === 'data') {
       if (!filtered) warnings.push('确认时读取完整来源。');
@@ -220,7 +227,7 @@ async function verifySqliteStagedRows(driver: SqliteDriverSession, claim: Sqlite
 
 /** 原BEGIN之前拒绝也给明确事实；同步持久回调失败只添warning，不擅自补发任何SQL。 */
 export function sqliteCreateNotSent(claim: SqliteCreateClaim, input: SqliteTableCreateApplyRequest): SqliteTableCreateOutcome {
-  const fact: SqliteTableCreateFact = { operationId: input.operationId, target: { ...claim.target }, ...(claim.copy?.existing ? { action: claim.copy.existing.mode } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false };
+  const fact: SqliteTableCreateFact = { operationId: input.operationId, target: { ...claim.target }, ...(claim.copy?.existing ? { action: claim.copy.existing.action } : {}), phase: 'not-sent', requestedStatements: claim.compiled.sql.length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false };
   let warning = false; try { const result: unknown = input.recordCreateFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite建表事实必须同步持久化'); } catch { warning = true; }
   return { operationId: input.operationId, target: { ...claim.target }, outcome: 'not-sent', definitionVerified: false, fact, message: 'SQLite新建表未发送，连接或预览事实已变化，请重新明确预览', ...(warning ? { cleanupWarning: true } : {}) };
 }
@@ -234,7 +241,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
   // 复制计划把触发器集中在末尾，仅为对应的 CREATE 语句授予对象创建能力。
   const triggers = claim.compiled.storedSql.filter(item => item.type === 'trigger');
   const firstTrigger = claim.compiled.sql.length - triggers.length;
-  const fact = (phase: SqliteTableCreateFact['phase']): SqliteTableCreateFact => ({ operationId: input.operationId, target: { ...claim.target }, ...(existing ? { action: existing.mode } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: commitSent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
+  const fact = (phase: SqliteTableCreateFact['phase']): SqliteTableCreateFact => ({ operationId: input.operationId, target: { ...claim.target }, ...(existing ? { action: existing.action } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: commitSent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteTableCreateFact['phase']) => { const value: unknown = input.recordCreateFact(fact(phase)); if (value && typeof (value as { then?: unknown }).then === 'function') throw Error('SQLite建表事实必须同步持久化'); };
   try {
     control.check(); if (driver.readOnly || JSON.stringify(driver.identity) !== JSON.stringify(claim.identity) || driver.version !== claim.version) throw Error('SQLite建表实际连接或版本已变化');
@@ -247,13 +254,13 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     control.check(); await assertSqliteCreateFile(claim, control); if (attachment) await assertSqliteCreateFile(attachment, control);
     if (integer((await read(driver, 'PRAGMA main.schema_version', [], 1, control))[0]?.[0]) !== claim.schemaVersion) throw Error('SQLite目录版本已变化，请重新预览');
     if (copy) {
-      const current = writesExisting(copy.draft) ? await prepareSqliteExistingTransfer(driver, copy.draft, control) : await prepareSqliteCopyGroup(driver, copy.draft, control);
+      const current = isSqliteExistingTransferDraft(copy.draft) ? await prepareSqliteExistingTransfer(driver, copy.draft, control) : await prepareSqliteCopyGroup(driver, copy.draft, control);
       if (current.sourceKey !== copy.sourceKey) {
         if (existing?.tables.some(table => table.foreignKeyRemaps))
           throw new SqliteExistingTransferMismatch('来源记录、父键配对结果或两端定义已变化，请重新预览');
         if (existing) throw new SqliteExistingTransferMismatch(existing.tables.some(table => table.matchKey) ?
           '来源记录、唯一键匹配范围、目标原值或两端定义已变化，请重新预览' :
-          existingTransferScopeChanged[existing.mode] ?? '来源记录数、匹配数量、字段映射或两端定义已变化');
+          existingTransferScopeChanged[existing.action] ?? '来源记录数、匹配数量、字段映射或两端定义已变化');
         throw Error('SQLite复制来源定义或筛选行数已变化');
       }
     }
@@ -304,7 +311,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       const foreignKeys = await driver.execute('EXPLAIN INSERT INTO "main".' + quote(table) + ' DEFAULT VALUES', { parameters: [], maxRows: 1 }); control.check();
       if (foreignKeys.statements.length !== 1 || !foreignKeys.transaction) throw Error('SQLite外键编译检查未确认');
       if ((batch || existing || copy?.parents?.length) && (await read(driver, 'PRAGMA main.foreign_key_check(' + quote(table) + ')', [], 1, control)).length) {
-        if (existing?.mode === 'replace') throw new SqliteExistingTransferMismatch('替换后的目标记录违反外键约束');
+        if (sqliteTransferIncludesReplacement(existing?.action)) throw new SqliteExistingTransferMismatch('替换后的目标记录违反外键约束');
         throw Error('SQLite 批量复制的目标数据违反外键约束');
       }
     }
@@ -325,7 +332,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
     if (existing && (reason instanceof SqliteExistingTransferMismatch || reason instanceof SqliteTransferForeignKeyError)) writeError = reason.message;
-    if (existing?.mode === 'replace' && reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_787') writeError = '替换后的记录违反外键约束';
+    if (sqliteTransferIncludesReplacement(existing?.action) && reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_787')
+      writeError = existing?.action === 'replace' ? '替换后的记录违反外键约束' : '目标记录违反外键约束';
     // 单条COMMIT的statementEnd是真实ACK；不能因最终completed/进程随后丢失而冒充unknown。
     if (commitSent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 只报告warning，不抹已确认COMMIT。 */ } }
   }
@@ -341,7 +349,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       (copiedRows === undefined ? '' : `，已复制 ${copiedRows} 行`) +
       (triggers.length ? `，已复制 ${triggers.length} 个触发器` : '') : claim.staged ?
     `SQLite 新表已确认创建，已写入并核对 ${claim.staged.count} 行` : 'SQLite表和索引已确认创建';
-  const action = existing && sqliteExistingTransferAction[existing.mode];
+  const action = existing && sqliteExistingTransferAction[existing.action];
   const failure = existing ? outcome === 'unknown' ? `SQLite ${action}结果未知，请独立核对目标表` : outcome === 'rolled-back' ?
     `${writeError ? writeError + '。' : ''}SQLite ${action}未提交，整批已回滚` : `SQLite ${action}未发送，请重新预览` :
     outcome === 'unknown' ? 'SQLite建表结果未知，禁止重放，请独立核对原数据库' : outcome === 'rolled-back' ?

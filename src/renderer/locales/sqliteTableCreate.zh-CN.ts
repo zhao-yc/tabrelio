@@ -38,6 +38,7 @@ export const sqliteTableCreateZh = {
   discard: '草稿尚未提交。关闭会放弃当前字段、索引和外键设计。', keep: '继续设计', discardClose: '放弃草稿并关闭',
   unsupportedSeed: 'SQLite 新建表不能使用 MySQL 导入结构草稿；请在此独立设计，不会转换或执行原草稿。',
   updateExistingTask: 'SQLite 更新已有记录事务', skipExistingTask: 'SQLite 缺失记录补入事务',
+  mixedTransferTask: 'SQLite 批量传输事务', mixedReplaceTask: 'SQLite 批量传输事务（含替换）',
   previewTask: 'SQLite 新建表只读预览', applyTask: 'SQLite 新建表事务', appendTask: 'SQLite 记录追加事务', mergeTask: 'SQLite 合并事务', replaceTask: 'SQLite 数据替换事务',
   previewTaskMessages: { running: '正在只读准备 SQLite 建表预览，尚未执行 DDL。', completed: 'SQLite 建表只读预览已完成，尚未执行 DDL。', cancelled: 'SQLite 建表预览已取消，未执行 DDL。', failed: 'SQLite 建表预览未交付，未执行 DDL。' },
   factTitle: 'SQLite 新建表事务回执', factOperation: '操作编号', factTarget: '准确目标', factRequested: '请求的写入语句数', factCompleted: '已处理的写入语句数',

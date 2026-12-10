@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite 批量传输可逐表组合向已有表追加、按键合并、仅更新、仅补入和替换。含替换的批次要求专用确认文字，并在同一事务中使用父表写入后的实际键值。M01 继续为部分覆盖。[逐表选择写入方式](development/sqlite-cross-file-table-copy-20261106.md#逐表选择写入方式)
+
 PostgreSQL 批量数据传输可同批新建缺失表、写入已有表并创建依赖视图。新表的外键和随批视图使用配对后的目标表名，整批共用一个目标事务。M01 继续为部分覆盖。[同批新建并写入已有表](development/postgres-table-transfer-20261202.md#同批新建并写入已有表)
 
 MySQL／MariaDB 批量传输可逐表指定写入已有 InnoDB 表的方式，预览及方案保留各表选项，同一事务核对替换范围和保留子行的外键。M01 继续为部分覆盖。[逐表选择写入方式](development/mysql-data-transfer-catalogue-cancel-20261128.md#逐表选择写入方式)

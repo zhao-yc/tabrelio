@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { LocalStore } from '../../src/main/storage';
 import type { SqliteConnectionProfile } from '../../src/shared/contracts';
-import type { SqliteTableTransferConfiguration } from '../../src/shared/sqliteTableCreate';
+import { sqliteExistingTransferBatchAction, sqliteTableCreateConfirmation, type SqliteTableTransferConfiguration } from '../../src/shared/sqliteTableCreate';
 import { validateCommand } from '../../src/shared/validation';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
@@ -53,6 +53,25 @@ it.each(['update-existing', 'skip-existing'] as const)('保存并读回单向主
   const [selected] = store.mutateSqliteDataTransferProfiles(validateCommand('sqliteDataTransferProfiles.mutate',
     { ...add, profile: { ...add.profile, configuration: options } }));
   expect(store.readSqliteDataTransferProfile({ selected })).toEqual(options);
+});
+
+it('保存逐表写入方式并按实际含替换的表确定确认文字', () => {
+  const [first, second] = configuration.copy.tables;
+  const targetFilter = { mode: 'and' as const, filters: [{ column: 'state', operator: 'eq' as const,
+    value: { kind: 'text' as const, value: '归档' } }] };
+  const copy = { sourceConnectionId: 'source', mode: 'append' as const, tables: [
+    { ...first, mode: 'replace' as const, targetFilter },
+    { ...second, mode: 'skip-existing' as const },
+  ] };
+  const options = { ...configuration, copy };
+  const mutation = (tables: unknown[]) => ({ ...add, profile: { ...add.profile, configuration: { ...options, copy: { ...copy, tables } } } });
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate', mutation([{ ...copy.tables[0], mode: undefined }, copy.tables[1]]))).toThrow();
+  const [saved] = store.mutateSqliteDataTransferProfiles(validateCommand('sqliteDataTransferProfiles.mutate', mutation(copy.tables)));
+  expect(store.readSqliteDataTransferProfile({ selected: saved })).toEqual(options);
+  const names = copy.tables.map(({ name }) => name);
+  expect(sqliteTableCreateConfirmation(names, sqliteExistingTransferBatchAction(copy))).toBe('替换 main');
+  const overrides = { ...copy, mode: 'replace' as const, tables: [copy.tables[1], { ...first, mode: 'append' as const }] };
+  expect(sqliteTableCreateConfirmation(names, sqliteExistingTransferBatchAction(overrides))).toBe('main');
 });
 
 it('保存有序唯一键配对，拒绝不适用模式和漏映射的唯一键', () => {

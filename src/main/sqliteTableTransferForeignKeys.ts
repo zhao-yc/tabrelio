@@ -28,6 +28,7 @@ function exactTuple(fields: string[]) {
 export interface SqliteTransferParentWrite {
   source: string;
   sourceFilter?: SqliteTransferSourceFilter;
+  mayInsert: boolean;
   fields: ReadonlyMap<string, string>;
   from: string;
   converted: ReadonlyMap<string, ConvertedField>;
@@ -48,7 +49,7 @@ export async function assertSqliteTransferForeignKeyCheck(driver: SqliteDriverSe
 
 /** 预览核对已存在的父键；同批缺失键由已选父记录提供，父表写入后再核对实际键值。 */
 export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSession, source: string, target: string,
-  remaps: readonly SqliteTransferForeignKeyRemap[], parentWrites: ReadonlyMap<string, SqliteTransferParentWrite>, mayInsert: boolean, from: string, where: (extra?: string) => string,
+  remaps: readonly SqliteTransferForeignKeyRemap[], parentWrites: ReadonlyMap<string, SqliteTransferParentWrite>, from: string, where: (extra?: string) => string,
   parameters: SqliteValue[], control: SqliteTableBrowseControl, position: number) {
   const columns = new Map<string, ConvertedField>(), fingerprints: string[] = [], sourceKeys: string[] = [];
   const deferred: SqliteTransferForeignKeyCheck[] = [];
@@ -115,7 +116,7 @@ export async function prepareSqliteTransferForeignKeys(driver: SqliteDriverSessi
       message: `SQLite 多条来源父记录匹配同一目标父记录 ${pairName}`,
     };
     if ((await read(driver, targetMissing.sql, parameters, 1, control)).length) {
-      if (!parentWrite || !mayInsert) throw new SqliteTransferForeignKeyError(targetMissing.message);
+      if (!parentWrite?.mayInsert) throw new SqliteTransferForeignKeyError(targetMissing.message);
       const filter = parentWrite.sourceFilter && buildSqliteTransferPredicate(parentWrite.sourceFilter, readParent.columns);
       const bindings = [...parameters, ...(filter?.parameters ?? [])];
       if (bindings.length > sqliteDriverLimits.columns) throw new SqliteTransferForeignKeyError('SQLite 同批父子表的筛选参数合计超限');

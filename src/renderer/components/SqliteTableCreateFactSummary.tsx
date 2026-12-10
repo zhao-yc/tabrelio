@@ -4,6 +4,7 @@ import { sqliteTableCreateZh as text } from '../locales/sqliteTableCreate.zh-CN'
 const transferTaskTitles = {
   append: text.appendTask, merge: text.mergeTask, 'update-existing': text.updateExistingTask,
   'skip-existing': text.skipExistingTask, replace: text.replaceTask,
+  mixed: text.mixedTransferTask, 'mixed-replace': text.mixedReplaceTask,
 };
 
 /** 只展示严格最小事务事实；DDL语句数量不能冒充数据行数或提交确认。 */

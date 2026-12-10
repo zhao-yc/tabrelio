@@ -174,7 +174,9 @@ export const sqliteTableCopyBatchDraftSchema = z.object({
   .refine(value => value.mode === 'data' || value.tables.every(table => !table.sourceFilter), '仅结构传输不能指定来源筛选');
 const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).max(sqliteTableExistingTransferLimits.columns)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, '目标字段不能重复');
-const existingTransferMode = z.enum(['append', 'merge', 'update-existing', 'skip-existing', 'replace']);
+export const sqliteExistingTransferModes = ['append', 'merge', 'update-existing', 'skip-existing', 'replace'] as const;
+const existingTransferMode = z.enum(sqliteExistingTransferModes);
+export type SqliteExistingTransferMode = z.infer<typeof existingTransferMode>;
 export function writesExistingSqliteTables(mode: string): mode is z.infer<typeof existingTransferMode> {
   return existingTransferMode.safeParse(mode).success;
 }
@@ -214,20 +216,35 @@ export type SqliteTransferForeignKeyRemap = z.infer<typeof transferForeignKeys>[
 
 export const sqliteExistingTransferAction = {
   append: '追加', merge: '合并', 'update-existing': '更新', 'skip-existing': '补入', replace: '替换',
-} satisfies Record<z.infer<typeof existingTransferMode>, string>;
+  mixed: '传输', 'mixed-replace': '传输（含替换）',
+} satisfies Record<SqliteExistingTransferMode | 'mixed' | 'mixed-replace', string>;
+type SqliteExistingTransferAction = keyof typeof sqliteExistingTransferAction;
 
 export const sqliteTableExistingTransferDraftSchema = z.object({ sourceConnectionId: id, mode: existingTransferMode,
-  tables: z.array(copyPair.extend({ columns: appendColumns.optional(), matchKey: sqliteTableTransferMatchKeySchema.optional(), targetFilter: transferFilter.optional(), foreignKeyRemaps: transferForeignKeys.optional() })).min(1).max(sqliteTableCopyBatchLimit),
+  tables: z.array(copyPair.extend({ mode: existingTransferMode.optional(), columns: appendColumns.optional(), matchKey: sqliteTableTransferMatchKeySchema.optional(), targetFilter: transferFilter.optional(), foreignKeyRemaps: transferForeignKeys.optional() })).min(1).max(sqliteTableCopyBatchLimit),
 }).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复')
   .refine(value => value.tables.every(table => table.columns?.length !== 0 || table.foreignKeyRemaps?.length), '每张目标表须映射至少一个字段')
-  .refine(value => value.mode === 'replace' || value.tables.every(table => !table.targetFilter), '目标筛选仅适用于替换现有表数据')
-  .refine(value => sqliteTableTransferUsesKey(value.mode) || value.tables.every(table => !table.matchKey), '匹配键仅适用于合并、仅更新和仅补入')
+  .refine(value => value.tables.every(table => !table.targetFilter || (table.mode ?? value.mode) === 'replace'), '目标筛选仅适用于替换现有表数据')
+  .refine(value => value.tables.every(table => !table.matchKey || sqliteTableTransferUsesKey(table.mode ?? value.mode)), '匹配键仅适用于合并、仅更新和仅补入')
   .refine(value => value.tables.every(table => !table.matchKey || !table.columns ||
     table.matchKey.columns.every(name => table.columns!.some(column => fold(column.name) === fold(name)) ||
       table.foreignKeyRemaps?.some(link => link.target.pairs.some(pair => fold(pair.local) === fold(name))))), '请映射所选匹配键的全部字段');
 export type SqliteTableCopyDraft = z.infer<typeof sqliteTableCopyDraftSchema>;
 export type SqliteTableCopyBatchDraft = z.infer<typeof sqliteTableCopyBatchDraftSchema>;
 export type SqliteTableExistingTransferDraft = z.infer<typeof sqliteTableExistingTransferDraftSchema>;
+export function isSqliteExistingTransferDraft(copy: { mode: string }): copy is SqliteTableExistingTransferDraft {
+  return writesExistingSqliteTables(copy.mode);
+}
+
+/** 主进程和执行器使用实际逐表方式绑定回执。只要有替换就使用更明确的确认文字。 */
+export function sqliteExistingTransferBatchAction(input: SqliteTableExistingTransferDraft): SqliteExistingTransferAction {
+  const modes = new Set(input.tables.map(table => table.mode ?? input.mode));
+  return modes.size > 1 ? modes.has('replace') ? 'mixed-replace' : 'mixed' : input.tables[0]?.mode ?? input.mode;
+}
+
+export function sqliteTransferIncludesReplacement(action?: SqliteExistingTransferAction): boolean {
+  return action === 'replace' || action === 'mixed-replace';
+}
 export interface SqliteTableTransferConfiguration {
   targetConnectionId: string;
   copy: SqliteTableCopyBatchDraft | SqliteTableExistingTransferDraft;
@@ -258,12 +275,12 @@ export function sqliteTableCreateNames(input: SqliteTableCreatePreviewInput): st
   return 'tables' in input.copy ? input.copy.tables.map(table => table.name) : [input.copy.name];
 }
 
-export function sqliteTableCreateConfirmation(names: readonly string[], action?: SqliteTableExistingTransferDraft['mode']): string {
+export function sqliteTableCreateConfirmation(names: readonly string[], action?: SqliteExistingTransferAction): string {
   const scope = names.length > 1 ? 'main' : 'main.' + names[0];
-  return action === 'replace' ? '替换 ' + scope : scope;
+  return sqliteTransferIncludesReplacement(action) ? '替换 ' + scope : scope;
 }
 export const sqliteTableCreateFactSchema = z.object({
-  operationId: id, target, action: existingTransferMode.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
+  operationId: id, target, action: z.enum([...sqliteExistingTransferModes, 'mixed', 'mixed-replace']).optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']),
   requestedStatements: z.number().int().min(1).max(sqliteTableCopyBatchStatements), completedStatements: z.number().int().min(0).max(sqliteTableCopyBatchStatements),
   commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean(),
 }).strict().superRefine((fact, context) => {
