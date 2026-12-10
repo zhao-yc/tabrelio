@@ -317,6 +317,119 @@ test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 
   }
 });
 
+test('SQLite 同批建表与写入已有表，双向绑定外键并在外键失败时回滚', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '混合建表来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '混合建表目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE source_parent(id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO source_parent VALUES(1,'更新父项'),(2,'新父项');
+      CREATE TABLE new_detail(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES source_parent(id));
+      INSERT INTO new_detail VALUES(20,2),(21,1);
+      CREATE TRIGGER guard_detail BEFORE INSERT ON new_detail WHEN NEW.id>=20
+        BEGIN SELECT RAISE(ABORT,'限制后续写入'); END;
+      CREATE TABLE source_link(id INTEGER PRIMARY KEY, detail_id INTEGER REFERENCES new_detail(id));
+      INSERT INTO source_link VALUES(4,20);
+      CREATE TABLE scratch_old(id INTEGER PRIMARY KEY);
+      INSERT INTO scratch_old VALUES(5);`);
+    target.exec(`CREATE TABLE target_parent(id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO target_parent VALUES(1,'旧父项');
+      CREATE TABLE source_parent(id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO source_parent VALUES(2,'未配对同名表');
+      CREATE TABLE target_link(id INTEGER PRIMARY KEY, detail_id INTEGER REFERENCES detail_copy(id));`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  const inspect = () => {
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      const names = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all().map(row => row.name);
+      return { names, parents: db.prepare('SELECT * FROM target_parent ORDER BY id').all(),
+        unpaired: db.prepare('SELECT * FROM source_parent').all(), links: db.prepare('SELECT * FROM target_link').all(),
+        details: names.includes('detail_copy') ? db.prepare('SELECT * FROM detail_copy').all() : [],
+        emptyCopy: names.includes('scratch_copy') ? db.prepare('SELECT * FROM scratch_copy').all() : undefined,
+        references: db.prepare("SELECT \"table\" FROM pragma_foreign_key_list('detail_copy')").all() };
+    } finally { db.close(); }
+  };
+  const before = inspect();
+  try {
+    await openTransferConnections(sourcePath, targetPath);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const modeFor = (table: string) => dialog.getByLabel(text.tableMode(table), { exact: true });
+    const defaultMode = dialog.getByLabel(text.scope, { exact: true });
+    await dialog.getByLabel(text.source, { exact: true }).selectOption('transfer-source');
+    await dialog.getByLabel(text.target, { exact: true }).selectOption('transfer-target');
+    await defaultMode.selectOption('update-existing');
+    await dialog.getByLabel(text.tables, { exact: true }).selectOption(['new_detail', 'scratch_old', 'source_link', 'source_parent']);
+    await button(text.add).click();
+    await modeFor('scratch_old').selectOption('structure');
+    await modeFor('new_detail').selectOption('data');
+    await modeFor('source_link').selectOption('append');
+    await dialog.getByLabel(text.name('source_parent'), { exact: true }).selectOption('target_parent');
+    await dialog.getByLabel(text.name('source_link'), { exact: true }).selectOption('target_link');
+    await dialog.getByLabel(text.name('scratch_old'), { exact: true }).fill('scratch_copy');
+    await dialog.getByLabel(text.name('new_detail'), { exact: true }).fill('detail_copy');
+    await dialog.getByRole('checkbox', { name: text.includeTriggers, exact: true }).check();
+    await dialog.getByText(text.sourceFilter('new_detail'), { exact: true }).click();
+    const filter = dialog.getByRole('group', { name: text.sourceFilter('new_detail'), exact: true });
+    await filter.getByRole('button', { name: filters.addFilter, exact: true }).click();
+    await filter.getByLabel(filters.filterColumn(1), { exact: true }).selectOption('id');
+    await filter.getByLabel(filters.filterKind(1), { exact: true }).selectOption('integer');
+    await filter.getByLabel(filters.filterValue(1), { exact: true }).fill('20');
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('建表并写入已有表');
+    await button(profileText.add).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await modeFor('scratch_old').selectOption('append');
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('建表并写入已有表');
+    await button(profileText.apply).click();
+    await expect(modeFor('scratch_old')).toHaveValue('structure');
+    await expect(modeFor('new_detail')).toHaveValue('data');
+    await expect(modeFor('source_link')).toHaveValue('append');
+
+    const plan = async () => {
+      await button(text.preview).click();
+      const preview = dialog.getByRole('group', { name: text.preview, exact: true });
+      await expect(preview.getByText('new_detail → detail_copy · 新建结构和数据', { exact: true })).toBeVisible();
+      await expect(preview.getByText('scratch_old → scratch_copy · 新建空表', { exact: true })).toBeVisible();
+      await expect(preview.getByText('使用已有父表 source_parent → target_parent', { exact: true })).toBeVisible();
+      await expect(preview.locator('pre')).toContainText('REFERENCES "target_parent"(id)');
+      await expect(preview.getByText('new_detail → detail_copy · 筛选后 1 行', { exact: true })).toBeVisible();
+      await preview.getByLabel(text.confirm, { exact: true }).fill('main');
+      expect(inspect()).toEqual(before);
+    };
+    await plan();
+    await button(text.apply).click();
+    await expect(dialog.getByText(/目标表 detail_copy 的记录违反外键约束.*整批已回滚/)).toBeVisible();
+    expect(inspect()).toEqual(before);
+    await defaultMode.selectOption('merge');
+    await plan();
+    await button(text.apply).click();
+    await expect(dialog.getByText('已确认创建 2 张 SQLite 表，已复制 1 行，已复制 1 个触发器。已传输 2 张 SQLite 表，更新 1 行，写入 2 行',
+      { exact: true })).toBeVisible();
+    expect(inspect()).toEqual({ names: ['detail_copy', 'scratch_copy', ...before.names], links: [{ id: 4, detail_id: 20 }],
+      parents: [{ id: 1, note: '更新父项' }, { id: 2, note: '新父项' }], unpaired: before.unpaired,
+      details: [{ id: 20, parent_id: 2 }], emptyCopy: [], references: [{ table: 'target_parent' }] });
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(() => db.exec('INSERT INTO detail_copy VALUES(22,2)')).toThrow('限制后续写入');
+    } finally { db.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await modeFor('scratch_old').selectOption('append');
+    await expect(dialog.getByLabel(text.name('scratch_old'), { exact: true })).toHaveValue('scratch_copy');
+    await button(text.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 逐表替换、补入和追加，按替换后的父键写入并整批回滚', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

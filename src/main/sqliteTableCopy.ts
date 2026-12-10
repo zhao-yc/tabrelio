@@ -9,7 +9,9 @@ import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 
 type SqliteCopyDraft = SqliteTableCopyDraft & { sourceFilter?: SqliteTransferSourceFilter };
 type SourceScope = ReturnType<typeof buildSqliteTransferPredicate>;
-export type SqliteCopyInput = SqliteTableCopyDraft | SqliteTableCopyBatchDraft;
+export type SqliteCopyBatch = Omit<SqliteTableCopyBatchDraft, 'tables'> & {
+  tables: (SqliteTableCopyBatchDraft['tables'][number] & { mode?: SqliteTableCopyDraft['mode'] })[];
+};
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const sourceSchema = (copy: SqliteCopyDraft) => copy.sourceConnectionId ? sqliteCopySourceSchema : 'main';
 const qualified = (name: string, schema = 'main') => schema + '.' + quote(name);
@@ -104,23 +106,24 @@ async function prepareSqliteCopyTriggers(driver: SqliteDriverSession, tables: re
 }
 
 /** 先建表和索引，再传递原生行，最后安装触发器，避免历史数据触发目标端业务逻辑。 */
-export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteCopyInput, control: SqliteTableBrowseControl, deferParents = false) {
+export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input: SqliteTableCopyDraft | SqliteCopyBatch,
+  control: SqliteTableBrowseControl, deferParents = false) {
   const batch = 'tables' in input;
-  const drafts: SqliteCopyDraft[] = batch ? input.tables.map(pair => ({ ...pair, sourceConnectionId: input.sourceConnectionId, mode: input.mode })) : [input];
+  const drafts: SqliteCopyDraft[] = batch ? input.tables.map(pair => ({ ...pair, sourceConnectionId: input.sourceConnectionId, mode: pair.mode ?? input.mode })) : [input];
   const bindings = batch || input.parentTables ? new Map(drafts.map(({ source, name }) => [fold(source), name])) : undefined;
   for (const pair of input.parentTables ?? []) bindings!.set(fold(pair.source), pair.target);
-  const data = input.mode === 'data';
-  const sql: string[] = batch && data ? ['PRAGMA defer_foreign_keys = ON'] : [];
+  const deferForeignKeys = batch && drafts.some(draft => draft.mode === 'data');
+  const sql: string[] = deferForeignKeys ? ['PRAGMA defer_foreign_keys = ON'] : [];
   const storedSql: ({ type: 'table' | 'index'; name: string; sql: string; table?: string })[] = [];
-  const inserts: string[] = [], fingerprints: string[] = [];
-  const scopes: { predicate?: SourceScope; sourceRows?: string }[] = [];
+  const inserts: string[] = [], fingerprints: [SqliteCopyDraft['mode'], string][] = [];
+  const scopes: { predicate?: SourceScope; sourceRows?: string; insertOffset?: number }[] = [];
   for (const draft of drafts) {
     const plan = await prepareSqliteTableCopy(driver, draft, control, bindings);
-    if (data) inserts.push(plan.sql.at(-1)!);
-    scopes.push({ predicate: plan.predicate, sourceRows: plan.sourceRows });
+    const insertOffset = draft.mode === 'data' ? inserts.push(plan.sql.at(-1)!) - 1 : undefined;
+    scopes.push({ predicate: plan.predicate, sourceRows: plan.sourceRows, insertOffset });
     sql.push(...plan.sql.slice(0, plan.storedSql.length));
     storedSql.push(...plan.storedSql.map(item => batch ? { ...item, table: draft.name } : item));
-    fingerprints.push(plan.sourceKey);
+    fingerprints.push([draft.mode, plan.sourceKey]);
   }
   const firstInsert = sql.length;
   sql.push(...inserts);
@@ -131,10 +134,14 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
   if ((batch || input.includeTriggers) && (sql.length > maxStatements || Buffer.byteLength(JSON.stringify(definitions)) > sqliteSchemaExportLimits.definitionBytes))
     throw Error('SQLite 复制定义超过预览预算');
   const parameters: Record<number, SqliteValue[]> = {};
-  scopes.forEach(({ predicate }, index) => { if (predicate?.parameters.length) parameters[firstInsert + index] = predicate.parameters; });
+  const tables = scopes.map(({ insertOffset, predicate, sourceRows }, index) => {
+    const insertAt = insertOffset === undefined ? undefined : firstInsert + insertOffset;
+    if (insertAt !== undefined && predicate?.parameters.length) parameters[insertAt] = predicate.parameters;
+    return { draft: drafts[index], predicate, sourceRows, insertAt };
+  });
   const parents = input.parentTables && !deferParents ? await verifySqliteCopyParents(driver, drafts.map(draft => draft.source), input.parentTables, control) : [];
-  return { compiled: { sql, storedSql: definitions, parameters }, sourceKey: createHash('sha256').update(JSON.stringify([fingerprints, parents, triggers])).digest('hex'), parents,
-    tables: drafts.map((draft, index) => ({ draft, insertAt: data ? firstInsert + index : undefined, ...scopes[index] })) };
+  return { compiled: { sql, storedSql: definitions, parameters }, sourceKey: createHash('sha256').update(JSON.stringify([fingerprints, parents, triggers])).digest('hex'),
+    parents, tables, firstInsert, deferForeignKeys };
 }
 
 /** 复核两端行数以及本批原生写入回执，避免约束策略或异常表定义留下部分副本。 */

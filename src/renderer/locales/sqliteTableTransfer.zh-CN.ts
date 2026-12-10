@@ -11,6 +11,7 @@ export const sqliteTableTransferZh = {
   tableMode: (table: string) => '写入方式 ' + table,
   defaultMode: (mode: string) => `使用批次默认（${mode}）`,
   mixedHint: '按逐表方式写入。整批在一个目标事务中提交或回滚。',
+  mixedCreationHint: '新建表和已有表的记录变更一同提交。新表外键按清单中的目标表名绑定。',
   includeTriggers: '复制所选表的触发器',
   append: '向已有表追加', appendHint: '选择已有目标表。默认逐个匹配来源普通字段，可手动映射异名字段或跳过。',
   merge: '按键合并', mergeHint: '默认按目标主键匹配。可在字段映射中选择目标唯一键，更新匹配记录并插入缺失记录。',

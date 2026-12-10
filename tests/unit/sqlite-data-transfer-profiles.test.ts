@@ -74,6 +74,21 @@ it('保存逐表写入方式并按实际含替换的表确定确认文字', () =
   expect(sqliteTableCreateConfirmation(names, sqliteExistingTransferBatchAction(overrides))).toBe('main');
 });
 
+it('同批保存更新已有表、新建空表和建表传数据，校验逐表选项', () => {
+  const [parent] = configuration.copy.tables;
+  const tables = [parent, { source: '空表来源', name: '空表目标', mode: 'structure' },
+    { source: '明细来源', name: '新明细', mode: 'data', sourceFilter: parent.sourceFilter }];
+  const mutation = (entries: unknown[]) => ({ ...add, profile: { ...add.profile, configuration: { ...configuration,
+    copy: { ...configuration.copy, mode: 'update-existing', includeTriggers: true, tables: entries },
+  } } });
+  const [saved] = store.mutateSqliteDataTransferProfiles(validateCommand('sqliteDataTransferProfiles.mutate', mutation(tables)));
+  expect(store.readSqliteDataTransferProfile({ selected: saved })).toEqual(mutation(tables).profile.configuration);
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate',
+    mutation([parent, { ...tables[1], sourceFilter: parent.sourceFilter }, tables[2]]))).toThrow();
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate',
+    mutation([parent, tables[1], { ...tables[2], columns: parent.columns }]))).toThrow();
+});
+
 it('保存有序唯一键配对，拒绝不适用模式和漏映射的唯一键', () => {
   const [first, second] = configuration.copy.tables;
   const keyed = { ...first, matchKey: { name: '有效记录键', columns: ['state', 'id'] } };
