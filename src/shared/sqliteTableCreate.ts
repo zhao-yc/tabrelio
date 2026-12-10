@@ -225,13 +225,16 @@ type SqliteExistingTransferAction = keyof typeof sqliteExistingTransferAction;
 
 const transferPair = copyPair.extend({ mode: transferMode.optional(), columns: appendColumns.optional(),
   matchKey: sqliteTableTransferMatchKeySchema.optional(), targetFilter: transferFilter.optional(), foreignKeyRemaps: transferForeignKeys.optional() });
+const transferView = z.object({ source: objectName, name: objectName }).strict();
 const transferDraft = z.object({ sourceConnectionId: id, mode: transferMode,
-  tables: z.array(transferPair).min(1).max(sqliteTableCopyBatchLimit), parentTables, includeTriggers: z.literal(true).optional(),
-}).strict().refine(value => uniquePairs(value.tables), '传输的来源和目标表分别不能重复')
-  .refine(value => value.tables.length >= 2 || writesExistingSqliteTables(value.tables[0]?.mode ?? value.mode), '批量新建至少需要两张来源表')
+  tables: z.array(transferPair).max(sqliteTableCopyBatchLimit), views: z.array(transferView).min(1).max(sqliteTableCopyBatchLimit).optional(),
+  parentTables, includeTriggers: z.literal(true).optional(),
+}).strict().refine(value => value.tables.length + (value.views?.length ?? 0) <= sqliteTableCopyBatchLimit, '表和视图总数超过 SQLite 批量传输上限')
+  .refine(value => !!value.views || value.tables.length >= 2 || value.tables.length === 1 &&
+    writesExistingSqliteTables(value.tables[0].mode ?? value.mode), '批量新建至少需要两张来源表或加入普通视图')
   .refine(value => !(value.parentTables || value.includeTriggers) || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),
     '已有父表配对和复制触发器仅用于新建表')
-  .refine(value => distinctBindings(value.tables, value.parentTables), 'SQLite 批内表与已有父表的来源和目标分别不能重复')
+  .refine(value => distinctBindings([...value.tables, ...(value.views ?? [])], value.parentTables), 'SQLite 批内表、视图和已有父表的来源和目标分别不能重复')
   .refine(value => value.tables.every(table => (table.mode ?? value.mode) !== 'structure' || !table.sourceFilter), '仅结构传输不能指定来源筛选')
   .refine(value => value.tables.every(table => !table.columns && !table.foreignKeyRemaps || writesExistingSqliteTables(table.mode ?? value.mode)),
     '字段映射和外键转换仅适用于写入已有表')
@@ -281,13 +284,13 @@ export const sqliteTableCreateReleaseSchema = z.object({ previewId: id }).strict
 export type SqliteTableCreatePreviewInput = z.infer<typeof sqliteTableCreatePreviewSchema>;
 export type SqliteTableCreateApplyInput = z.infer<typeof sqliteTableCreateApplySchema>;
 export type SqliteTableCreateReleaseInput = z.infer<typeof sqliteTableCreateReleaseSchema>;
-export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; triggerCount?: number; }
+export interface SqliteTableCreatePreviewOutput { previewId: string; target: SqliteTableCreateTarget; expiresAt: string; confirmation: string; sql: string[]; warnings: string[]; tables?: string[]; views?: string[]; triggerCount?: number; }
 
-/** 批量结果仍将第一张表用于关联原操作，完整目标名单独交付确认界面。 */
+/** 按表、视图的顺序绑定确认范围，仅迁移视图时使用首个视图关联原操作。 */
 export function sqliteTableCreateNames(input: SqliteTableCreatePreviewInput): string[] {
   if ('design' in input) return [input.design.name];
   if ('staged' in input) return [input.staged.name];
-  return 'tables' in input.copy ? input.copy.tables.map(table => table.name) : [input.copy.name];
+  return 'tables' in input.copy ? [...input.copy.tables, ...(input.copy.views ?? [])].map(object => object.name) : [input.copy.name];
 }
 
 export function sqliteTableCreateConfirmation(names: readonly string[], action?: SqliteExistingTransferAction): string {

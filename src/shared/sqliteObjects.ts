@@ -289,10 +289,11 @@ function sqliteViewDraftParts(raw: string, expectedName: string) {
     if (end !== undefined) throw Error('SQLite 视图预览只接受一条 CREATE VIEW 定义');
     end = last;
   });
-  const query = sql.slice(offset(), end);
+  const queryStart = offset();
+  const query = sql.slice(queryStart, end);
   if (!['SELECT', 'WITH', 'VALUES'].includes(sqliteLeadingKeyword(query) ?? ''))
     throw Error('SQLite 视图预览需要 SELECT、WITH 或 VALUES 查询');
-  return { query, aliases, list, nameStart, nameEnd };
+  return { query, queryStart, aliases, list, nameStart, nameEnd };
 }
 
 export function sqliteViewDraftQuery(raw: string, expectedName: string): { query: string; columns: string[] } {
@@ -301,12 +302,14 @@ export function sqliteViewDraftQuery(raw: string, expectedName: string): { query
 }
 
 const quote = (value: string) => '"' + value.replaceAll('"', '""') + '"';
-/** 保留列清单和查询原文，只改写单条 CREATE VIEW 的准确目标。允许跨文件沿用原名。 */
-export function bindSqliteViewDefinition(sql: string, sourceName: string, targetName: string): string {
+/** 保留列清单及未替换的原文，跨文件传输可精确改写同批依赖。 */
+export function bindSqliteViewDefinition(sql: string, sourceName: string, targetName: string, rewrite?: (query: string) => string): string {
   sqliteObjectsTargetSchema.shape.name.parse(targetName);
-  const { nameStart, nameEnd } = sqliteViewDraftParts(sql, sourceName);
-  const next = sql.slice(0, nameStart) + 'main.' + quote(targetName) + sql.slice(nameEnd);
+  const { nameStart, nameEnd, queryStart, query } = sqliteViewDraftParts(sql, sourceName);
+  const next = sql.slice(0, nameStart) + 'main.' + quote(targetName) + (rewrite ?
+    sql.slice(nameEnd, queryStart) + rewrite(query) + sql.slice(queryStart + query.length) : sql.slice(nameEnd));
   if (encoder.encode(next).length > sqliteObjectsLimits.ddlBytes) throw Error('SQLite 视图定义超过 2 MiB');
+  if (rewrite) sqliteViewDraftParts(next, targetName);
   return next;
 }
 

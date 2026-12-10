@@ -18,7 +18,7 @@ class ViewReferences {
   private readonly pairs = new Map<number, number>();
   private readonly refs = new Map<string, ViewReference>();
   constructor(private readonly tokens: Token[], private readonly database: string, private readonly sqlite = false,
-    private readonly relation?: (value: ViewRelation) => void) {
+    private readonly relation?: (value: ViewRelation, scope: ReadonlySet<string>) => void) {
     const stack: number[] = [];
     for (let i = 0; i < tokens.length; i++) {
       if (tokens[i].kind === 'executable' || tokens[i].value === ';' && tokens[i].kind === 'symbol') throw Error('视图含不受控可执行内容或语句分隔符');
@@ -157,7 +157,7 @@ class ViewReferences {
         else if (i < end && (this.tokens[i]?.kind === 'identifier' || this.sqlite && this.tokens[i]?.kind === 'string' ||
             word(this.tokens[i]) && !this.isJoin(this.tokens[i]) && !['ON', 'USING', 'USE', 'FORCE', 'IGNORE', 'PARTITION'].includes(this.tokens[i].value.toUpperCase()) &&
             !(this.sqlite && (word(this.tokens[i], 'INDEXED') || word(this.tokens[i], 'NOT'))))) i++;
-        if (reference) this.relation?.({ ...reference, ...(i !== aliasAt ? { alias: this.tokens[i - 1].value } : {}) });
+        if (reference) this.relation?.({ ...reference, ...(i !== aliasAt ? { alias: this.tokens[i - 1].value } : {}) }, scope);
         if (this.sqlite && word(this.tokens[i], 'INDEXED')) {
           if (!word(this.tokens[++i], 'BY') || !this.isName(this.tokens[++i])) throw Error('视图索引提示未知');
           i++;
@@ -191,11 +191,35 @@ export function readViewReferences(tokens: Token[], database: string, relation?:
   return new ViewReferences(tokens, database, false, relation).read();
 }
 
-/** 解析 SQLite 已保存的视图查询，标识符规则与关系扫描使用同一方言。 */
-export function sqliteViewReferences(query: string): ViewReference[] {
-  const tokens: Token[] = sqliteDefinitionTokens(query).map(token => ({
+function sqliteReferenceTokens(tokens: ReturnType<typeof sqliteDefinitionTokens>): Token[] {
+  return tokens.map(token => ({
     value: token.value,
     kind: token.kind === 'id' ? token.quoted ? 'identifier' : 'word' : token.kind === 'parameter' ? 'executable' : token.kind,
   }));
-  return new ViewReferences(tokens, 'main', true).read();
+}
+
+/** 解析 SQLite 已保存的视图查询，标识符规则与关系扫描使用同一方言。 */
+export function sqliteViewReferences(query: string): ViewReference[] {
+  return new ViewReferences(sqliteReferenceTokens(sqliteDefinitionTokens(query)), 'main', true).read();
+}
+
+/** 仅重绑定真实关系。保留原关联名，并避免写入使目标文件无法 ATTACH 的 schema 限定。 */
+export function remapSqliteViewQuery(query: string, destination: (relation: ViewReference) => string): string {
+  const tokens = sqliteDefinitionTokens(query);
+  const edits: { start: number; end: number; text: string }[] = [];
+  const quote = (name: string) => '"' + name.replaceAll('"', '""') + '"';
+  new ViewReferences(sqliteReferenceTokens(tokens), 'main', true, (relation, scope) => {
+    const name = destination(relation);
+    if (relation.table === name && relation.end === relation.start + 1) return;
+    if (scope.has(foldSqliteCompletionName(name))) throw Error(`目标对象 ${name} 与视图内的公共表表达式同名`);
+    edits.push({ start: tokens[relation.start].start, end: tokens[relation.end - 1].end,
+      text: quote(name) + (relation.alias === undefined && relation.table !== name ? ' AS ' + quote(relation.table) : '') });
+  }).read();
+  let end = 0;
+  const parts: string[] = [];
+  for (const edit of edits.sort((left, right) => left.start - right.start)) {
+    parts.push(query.slice(end, edit.start), edit.text);
+    end = edit.end;
+  }
+  return parts.join('') + query.slice(end);
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sqliteViewReferences } from '../../src/shared/viewReferences';
+import { remapSqliteViewQuery, sqliteViewReferences } from '../../src/shared/viewReferences';
 
 const main = (...tables: string[]) => tables.map(table => ({ database: 'main', table }));
 
@@ -26,5 +26,23 @@ describe('SQLite 已保存视图的直接引用', () => {
     expect(() => sqliteViewReferences("SELECT * FROM json_each('[]')")).toThrow('视图表函数');
     expect(() => sqliteViewReferences('SELECT :arg FROM t')).toThrow();
     expect(() => sqliteViewReferences('SELECT 1; SELECT * FROM t')).toThrow();
+  });
+});
+
+describe('SQLite 批量传输视图关系改写', () => {
+  it('保留 CTE、限定列、显式别名和查询中的文字', () => {
+    const query = `WITH shadow AS (VALUES(0))
+      SELECT [源表].id, p.id, 'FROM 源表' FROM [源表] JOIN parent AS p ON p.id=[源表].id
+      WHERE EXISTS (SELECT 1 FROM shadow)`;
+    const names: Record<string, string> = { 源表: '新"表', parent: '新父表', shadow: '不可替换' };
+    const rewritten = remapSqliteViewQuery(query, ({ table }) => names[table] ?? table);
+    expect(rewritten).toBe(`WITH shadow AS (VALUES(0))
+      SELECT [源表].id, p.id, 'FROM 源表' FROM "新""表" AS "源表" JOIN "新父表" AS p ON p.id=[源表].id
+      WHERE EXISTS (SELECT 1 FROM shadow)`);
+    expect(sqliteViewReferences(rewritten)).toEqual(main('新"表', '新父表'));
+  });
+
+  it('拦截被 CTE 遮蔽的目标新名', () => {
+    expect(() => remapSqliteViewQuery('WITH trapped AS (VALUES(0)) SELECT * FROM origin', () => 'TRAPPED')).toThrow('公共表表达式同名');
   });
 });

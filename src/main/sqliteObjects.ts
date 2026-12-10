@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
-import { sqliteExportTextFunction, type SqliteCreateGuard, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
+import { sqliteCopySourceSchema, sqliteExportTextFunction, type SqliteCreateGuard, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { buildSqliteObjectsPlan, buildSqliteObjectsBatchPlan, parseSqliteTriggerBinding, sqliteObjectsConfirmation, sqliteObjectsInspectionSchema, sqliteObjectsLimits as limits, sqliteObjectsMessages as text, sqliteSynchronizedTriggerDefinition, sqliteViewColumnLimit, type SqliteObjectsInspectInput, type SqliteObjectsInspectOutput, type SqliteObjectsPreviewInput, type SqliteObjectsPreviewOutput, type SqliteObjectsApplyInput, type SqliteObjectsReleaseInput, type SqliteObjectsFact, type SqliteObjectsOutcome } from '../shared/sqliteObjects';
 
@@ -70,8 +70,8 @@ async function snapshotRead<T>(driver: SqliteDriverSession, control: SqliteTable
 }
 
 /** SQLite原生解析视图列名，保留通配符展开、命名及列顺序，不读取任何数据行。 */
-export async function readViewColumns(driver: SqliteDriverSession, view: string, control: SqliteTableBrowseControl): Promise<string[]> {
-  const columns = await read(driver, 'SELECT ' + exact('name') + ' FROM pragma_table_xinfo(?,\'main\') ORDER BY cid LIMIT ' + (sqliteViewColumnLimit + 1), [view], sqliteViewColumnLimit + 1, control);
+export async function readViewColumns(driver: SqliteDriverSession, view: string, control: SqliteTableBrowseControl, schema: 'main' | typeof sqliteCopySourceSchema = 'main'): Promise<string[]> {
+  const columns = await read(driver, 'SELECT ' + exact('name') + ' FROM pragma_table_xinfo(?,?) ORDER BY cid LIMIT ' + (sqliteViewColumnLimit + 1), [view, schema], sqliteViewColumnLimit + 1, control);
   if (!columns.length || columns.length > sqliteViewColumnLimit || columns.some(([name]) => typeof name !== 'string' || !name)) throw Error('SQLite 无法核对完整视图输出列');
   return columns.map(([name]) => name as string);
 }

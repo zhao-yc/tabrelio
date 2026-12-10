@@ -164,3 +164,12 @@ it('IPC 和存储拒绝文件路径、任务确认、目标同端或仅结构的
   }
   expect(readFileSync(configFile)).toEqual(before);
 });
+
+it('保存仅迁移视图的方案，拦截表和视图的同名占用', () => {
+  const options = { ...configuration, copy: { ...configuration.copy, tables: [], views: [{ source: '统计', name: '统计档案' }] } };
+  const input = validateCommand('sqliteDataTransferProfiles.mutate', { ...add, profile: { ...add.profile, configuration: options } });
+  const [selected] = store.mutateSqliteDataTransferProfiles(input);
+  expect(store.readSqliteDataTransferProfile({ selected })).toEqual(options);
+  const conflict = { ...options, copy: { ...options.copy, tables: [{ source: '原表', name: '统计档案' }] } };
+  expect(() => validateCommand('sqliteDataTransferProfiles.mutate', { ...add, profile: { ...add.profile, configuration: conflict } })).toThrow();
+});

@@ -34,6 +34,105 @@ async function openTransferConnections(sourcePath: string, targetPath: string) {
   await page.reload();
 }
 
+test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '视图传输来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '视图传输目标.sqlite');
+  const source = new DatabaseSync(sourcePath);
+  try {
+    source.exec(`CREATE TABLE carrier(id INTEGER PRIMARY KEY, label TEXT);
+      INSERT INTO carrier VALUES(7,'源记录');
+      CREATE TABLE detail(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES carrier(id));
+      INSERT INTO detail VALUES(15,7);
+      CREATE TABLE common(value TEXT);
+      CREATE VIEW z_parent("记录", "标签") AS SELECT carrier.id, carrier.label FROM [carrier];
+      CREATE VIEW a_child AS WITH carrier(id) AS (VALUES(99))
+        SELECT p."记录" AS parent_id, d.id, p."标签" AS label, (SELECT id FROM carrier) AS marker
+        FROM z_parent p JOIN detail AS d ON p."记录"=d.parent;
+      CREATE VIEW b_wrong_shape AS SELECT * FROM common;
+      CREATE VIEW static_view(value) AS VALUES(42);`);
+  } finally { source.close(); }
+  const target = new DatabaseSync(targetPath);
+  try {
+    target.exec(`CREATE TABLE carrier_archive(id INTEGER PRIMARY KEY, label TEXT);
+      INSERT INTO carrier_archive VALUES(1,'旧记录');
+      CREATE TABLE common(value TEXT, extra TEXT);`);
+  } finally { target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  const targetBytes = readFileSync(targetPath);
+  try {
+    await openTransferConnections(sourcePath, targetPath);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+    await dialog.getByLabel(text.source, { exact: true }).selectOption('transfer-source');
+    await dialog.getByLabel(text.target, { exact: true }).selectOption('transfer-target');
+    await dialog.getByLabel(text.tables, { exact: true }).selectOption(['carrier', 'detail']);
+    await dialog.getByRole('button', { name: text.add, exact: true }).click();
+    await dialog.getByLabel(text.tableMode('carrier'), { exact: true }).selectOption('append');
+    await dialog.getByLabel(text.name('carrier'), { exact: true }).selectOption('carrier_archive');
+    await dialog.getByLabel(text.name('detail'), { exact: true }).fill('detail_archive');
+    const viewList = dialog.getByLabel(text.views, { exact: true });
+    const addViews = dialog.getByRole('button', { name: text.addViews, exact: true });
+    await viewList.selectOption(['a_child', 'b_wrong_shape', 'z_parent']);
+    await addViews.click();
+    await dialog.getByLabel(text.viewName('a_child'), { exact: true }).fill('归档汇总');
+    await dialog.getByLabel(text.viewName('z_parent'), { exact: true }).fill('归档父视图');
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('归档表和视图');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await dialog.getByLabel(text.viewName('z_parent'), { exact: true }).fill('临时名称');
+    await dialog.getByLabel(profileText.select, { exact: true }).selectOption('归档表和视图');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(dialog.getByLabel(text.viewName('z_parent'), { exact: true })).toHaveValue('归档父视图');
+    const preview = dialog.getByRole('button', { name: text.preview, exact: true });
+    const apply = dialog.getByRole('button', { name: text.apply, exact: true });
+    await preview.click();
+    await expect(dialog.locator('pre')).toContainText('FROM "归档父视图" p JOIN "detail_archive" AS d');
+    await expect(dialog.locator('pre')).toContainText('FROM "carrier_archive" AS "carrier"');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '输出列与来源不一致' })).toContainText('整批已回滚');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await dialog.getByRole('button', { name: text.remove('b_wrong_shape'), exact: true }).click();
+    await preview.click();
+    await expect(dialog.getByText('a_child → 归档汇总 · 新建视图，核对 4 个输出列', { exact: true })).toBeVisible();
+    await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 2 个 SQLite 视图' })).toBeVisible();
+    const readback = new DatabaseSync(':memory:');
+    try {
+      // 再次作为附件打开目标文件，证明持久视图仍然可跨文件读取，并且没有绑定到错误库。
+      readback.prepare('ATTACH ? AS dst').run(targetPath);
+      expect(readback.prepare('SELECT * FROM dst."归档汇总"').all()).toEqual([{ parent_id: 7, id: 15, label: '源记录', marker: 99 }]);
+      expect(readback.prepare('SELECT id FROM dst.carrier_archive ORDER BY id').all()).toEqual([{ id: 1 }, { id: 7 }]);
+      expect(readback.prepare('PRAGMA dst.foreign_key_check').all()).toEqual([]);
+    } finally { readback.close(); }
+
+    for (const name of ['carrier', 'detail', 'a_child', 'z_parent'])
+      await dialog.getByRole('button', { name: text.remove(name), exact: true }).click();
+    await viewList.selectOption('static_view');
+    await addViews.click();
+    await preview.click();
+    await dialog.getByLabel(text.confirmView, { exact: true }).fill('main.static_view');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 1 个 SQLite 视图' })).toBeVisible();
+    const final = new DatabaseSync(targetPath, { readOnly: true });
+    try { expect(final.prepare('SELECT * FROM static_view').all()).toEqual([{ value: 42 }]); }
+    finally { final.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 记录', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

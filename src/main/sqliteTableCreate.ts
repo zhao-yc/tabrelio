@@ -10,6 +10,7 @@ import { prepareSqliteCopyGroup, verifySqliteTableCopy, type SqliteCopyBatch } f
 import { prepareSqliteExistingTransfer, runSqliteExistingTransferChecks, runSqliteVerifiedTransfer, SqliteExistingTransferMismatch } from './sqliteTableExistingTransfer';
 import { compileTriggerEvents } from './sqliteObjects';
 import { SqliteTransferForeignKeyError } from './sqliteTableTransferForeignKeys';
+import { prepareSqliteTransferViews, verifySqliteTransferView, type SqliteTransferView } from './sqliteTableTransferViews';
 
 export type SqliteTableCreatePreviewRequest = SqliteTableCreatePreviewInput & { assertCurrent(): void };
 export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInput { operationId: string; assertCurrent(): void; recordCreateFact(fact: SqliteTableCreateFact): void; }
@@ -60,11 +61,11 @@ export interface SqliteCreateSnapshot {
   target: SqliteTableCreatePreviewOutput['target']; profile: SqliteConnectionProfile; identity: SqliteFileIdentity;
   schemaVersion: string; version: string; compiled: Compiled;
   staged?: { columns: string[]; count: number };
-  copy?: { draft: TransferDraft; sourceKey: string; tables: CopyGroup['tables']; parents?: CopyGroup['parents']; existing?: ExistingWrites; attachment?: { profile: SqliteConnectionProfile; identity: SqliteFileIdentity } };
+  copy?: { draft: TransferDraft; sourceKey: string; tables: CopyGroup['tables']; parents?: CopyGroup['parents']; existing?: ExistingWrites; views?: SqliteTransferView[]; attachment?: { profile: SqliteConnectionProfile; identity: SqliteFileIdentity } };
 }
 export interface SqliteCreateClaim extends SqliteCreateSnapshot { id: string; expires: number; confirmation: string; bytes: number; }
 
-const copyTargetNames = ({ target, copy }: Pick<SqliteCreateSnapshot, 'target' | 'copy'>) =>
+const copyTableNames = ({ target, copy }: Pick<SqliteCreateSnapshot, 'target' | 'copy'>) =>
   copy && 'tables' in copy.draft ? copy.draft.tables.map(table => table.name) : [target.table];
 
 function offsetStatements<T>(values: Record<number, T>, offset: number): Record<number, T> {
@@ -72,7 +73,7 @@ function offsetStatements<T>(values: Record<number, T>, offset: number): Record<
 }
 
 /** 混合批次先建空表，再执行已有表的校验和写入，最后复制新表数据并安装触发器。 */
-async function prepareTransfer(driver: SqliteDriverSession, draft: TransferDraft, control: SqliteTableBrowseControl):
+async function prepareTableTransfer(driver: SqliteDriverSession, draft: TransferDraft, control: SqliteTableBrowseControl):
   Promise<Omit<NonNullable<SqliteCreateSnapshot['copy']>, 'draft' | 'attachment'> & { compiled: Compiled }> {
   if (!('tables' in draft)) return prepareSqliteCopyGroup(driver, draft, control);
   const copies: (SqliteCopyBatch['tables'][number] & { mode: SqliteTableCopyDraft['mode'] })[] = [];
@@ -109,6 +110,18 @@ async function prepareTransfer(driver: SqliteDriverSession, draft: TransferDraft
       checks: offsetStatements(plan.checks, definitions.length), keyChecks: offsetStatements(plan.keyChecks, definitions.length) } };
 }
 
+/** 表记录写完后登记视图，供后续安装的触发器解析。视图失败时回滚此前的建表和写入。 */
+async function prepareTransfer(driver: SqliteDriverSession, draft: TransferDraft, control: SqliteTableBrowseControl): ReturnType<typeof prepareTableTransfer> {
+  if (!('tables' in draft) || !draft.views) return prepareTableTransfer(driver, draft, control);
+  const tables = draft.tables.length ? await prepareTableTransfer(driver, draft, control) : undefined;
+  const { views, sourceKey } = await prepareSqliteTransferViews(driver, draft, control);
+  const original = tables?.compiled ?? { sql: [], storedSql: [] };
+  const firstTrigger = original.sql.length - original.storedSql.filter(item => item.type === 'trigger').length;
+  const sql = [...original.sql.slice(0, firstTrigger), ...views.map(view => view.sql), ...original.sql.slice(firstTrigger)];
+  return { ...tables, tables: tables?.tables ?? [], views, compiled: { ...original, sql },
+    sourceKey: JSON.stringify([tables?.sourceKey, sourceKey]) };
+}
+
 const stale = 'SQLite建表预览已失效，请重新读取并明确预览';
 const integer = (value: SqliteValue | undefined): string => { if (!value || typeof value !== 'object' || value.type !== 'integer') throw Error('SQLite建表目录整数事实无效'); return value.value; };
 
@@ -131,16 +144,18 @@ async function read(driver: SqliteDriverSession, sql: string, parameters: Sqlite
   control.check(); if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== values.length) throw Error('SQLite建表元数据未完整返回'); return values;
 }
 /** table/view/index共用SQLite ASCII NOCASE命名空间，trigger名称不占该空间。 */
-export async function assertSqliteCreateNamesAvailable(driver: SqliteDriverSession, compiled: Compiled, control: Pick<SqliteTableBrowseControl, 'check'>): Promise<void> {
+export async function assertSqliteCreateNamesAvailable(driver: SqliteDriverSession, compiled: Compiled, control: Pick<SqliteTableBrowseControl, 'check'>, views: readonly SqliteTransferView[] = []): Promise<void> {
   for (const trigger of [false, true]) {
     const names = compiled.storedSql.filter(value => (value.type === 'trigger') === trigger).map(value => value.name);
+    if (!trigger) names.push(...views.map(view => view.name));
     if (!names.length) continue;
     if (new Set(names.map(name => name.replace(/[A-Z]/g, letter => letter.toLowerCase()))).size !== names.length)
-      throw Error(trigger ? 'SQLite 计划中的触发器名称重复' : '本次 SQLite 计划中的新表或索引名称重复');
+      throw Error(trigger ? 'SQLite 计划中的触发器名称重复' : views.length ? 'SQLite 计划中的表、视图或索引名称重复' : '本次 SQLite 计划中的新表或索引名称重复');
     const kinds = trigger ? "type='trigger'" : "type IN ('table','view','index')";
     const occupied = await read(driver, 'SELECT name FROM main.sqlite_schema WHERE ' + kinds +
       ' AND name COLLATE NOCASE IN (' + names.map(() => '?').join(',') + ') LIMIT 1', names, 1, control);
-    if (occupied.length) throw Error(trigger ? `SQLite 目标触发器名称已被占用：${occupied[0][0]}` : 'SQLite计划的表或索引名称已被占用，请修改设计并重新预览');
+    if (occupied.length) throw Error(trigger ? `SQLite 目标触发器名称已被占用：${occupied[0][0]}` : views.length ?
+      `SQLite 目标名称「${occupied[0][0]}」已被占用` : 'SQLite计划的表或索引名称已被占用，请修改设计并重新预览');
   }
 }
 
@@ -169,13 +184,13 @@ export async function prepareSqliteCreateSnapshot(driver: SqliteDriverSession, i
       staged = { columns: [...input.staged.columns], count: input.staged.rows.length };
     }
     else {
-      const { compiled: statements, sourceKey, tables, parents, existing } = await prepareTransfer(driver, input.copy, control);
+      const { compiled: statements, ...plan } = await prepareTransfer(driver, input.copy, control);
       compiled = statements;
-      copy = { draft: structuredClone(input.copy), sourceKey, tables, parents, existing, attachment };
+      copy = { draft: structuredClone(input.copy), ...plan, attachment };
     }
     snapshot = { ...context, target: { connectionId: profile.id, database: 'main', table }, schemaVersion, version: driver.version,
       compiled: immutable(compiled), copy: immutable(copy), staged: immutable(staged) };
-    await assertSqliteCreateNamesAvailable(driver, snapshot.compiled, control); await assertSqliteCreateFile(snapshot, control);
+    await assertSqliteCreateNamesAvailable(driver, snapshot.compiled, control, copy?.views); await assertSqliteCreateFile(snapshot, control);
     if (attachment) await assertSqliteCreateFile(attachment, control);
   } catch (reason) { failed = true; failure = reason; }
   control.beginCleanup();
@@ -209,7 +224,8 @@ export class SqliteTableCreates {
   publish(snapshot: SqliteCreateSnapshot): SqliteTableCreatePreviewOutput {
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify(snapshot)); if (this.previews.size >= limits.previews || this.bytes + bytes > limits.previewBytes) throw Error('SQLite建表预览预算已满，请释放旧预览');
     const existing = snapshot.copy?.existing;
-    const names = copyTargetNames(snapshot), batch = names.length > 1;
+    const tables = copyTableNames(snapshot), views = snapshot.copy?.views ?? [];
+    const viewNames = views.map(view => view.name), names = [...tables, ...viewNames], batch = names.length > 1;
     const value = { ...snapshot, id: randomUUID(), confirmation: sqliteTableCreateConfirmation(names, existing?.action), expires: Date.now() + limits.previewLifetimeMs, bytes }; this.previews.set(value.id, value); this.bytes += bytes;
     const mixed = existing?.action === 'mixed' || existing?.action === 'mixed-replace';
     const warnings = existing ? [existingTransferHints[existing.action],
@@ -217,7 +233,7 @@ export class SqliteTableCreates {
         `${table.source} → ${table.target} · ${mixed ? sqliteExistingTransferAction[table.mode] + ' · ' : ''}${existingTransferCounts(table)}`,
         ...existingTransferKeyNotice(table),
         ...(table.foreignKeyRemaps ? [`${table.target} · 按${table.waitsForParents ? '同批写入后的' : '已有'}父记录转换 ${table.foreignKeyRemaps} 项外键`] : []),
-      ])] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
+      ])] : views.length && !tables.length ? ['来源文件只读打开。'] : batch ? ['来源文件只读打开。批内外键按目标表名重新绑定，显式索引使用新名称。'] :
       value.copy ? [value.copy.attachment ? '来源文件只读打开。自引用改为副本，显式索引生成新名称。' : '外键保留原引用，自引用改为副本。显式索引生成新名称。'] : [];
     const draft = value.copy?.draft;
     const copies = value.copy?.tables ?? [];
@@ -230,6 +246,7 @@ export class SqliteTableCreates {
         draft && 'includeTriggers' in draft && draft.includeTriggers ? '所选来源表没有触发器。' : '本次不复制触发器。');
       if (triggerCount && !value.copy?.attachment) warnings.push('本文件使用新触发器名称。请核对正文中仍指向来源表的引用。');
     }
+    for (const view of views) warnings.push(`${view.source} → ${view.name} · 新建视图，核对 ${view.columns.length} 个输出列`);
     for (const parent of value.copy?.parents ?? []) warnings.push(`使用已有父表 ${parent.source} → ${parent.target}`);
     const filtered = draft && 'tables' in draft && draft.tables.some(table => table.sourceFilter);
     if (sqliteTransferIncludesReplacement(existing?.action)) warnings.push('重新核对选中来源值与目标原记录。任一端变化、约束冲突或删除波及其它记录时须重新预览或修正配对。');
@@ -243,7 +260,8 @@ export class SqliteTableCreates {
     if (value.staged) warnings.push(`写入已暂存的 ${value.staged.count} 行，提交前核对每格的值及存储类型。`);
     if (value.profile.sqlite.readOnly) warnings.push('当前 SQLite 连接为只读，仅可预览');
     return { previewId: value.id, target: { ...value.target }, expiresAt: new Date(value.expires).toISOString(), confirmation: value.confirmation,
-      sql: [...value.compiled.sql], warnings, ...(batch ? { tables: names } : {}), ...(triggerCount ? { triggerCount } : {}) };
+      sql: [...value.compiled.sql], warnings, ...(batch && tables.length ? { tables } : {}),
+      ...(views.length ? { views: viewNames } : {}), ...(triggerCount ? { triggerCount } : {}) };
   }
   release(id: string): void { this.drop(id); }
   releaseConnection(id: string): void { for (const value of this.previews.values()) if (value.target.connectionId === id || value.copy?.draft.sourceConnectionId === id) this.drop(value.id); }
@@ -281,10 +299,12 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
   let begun = false, commitSent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false;
   let copiedRows: string | undefined, writeError: string | undefined;
   const changes = new Map<number, string>();
-  const copy = claim.copy, existing = copy?.existing, batch = (copy?.tables.length ?? 0) > 1;
+  const copy = claim.copy, existing = copy?.existing, views = copy?.views ?? [];
+  const batch = (copy?.tables.length ?? 0) + views.length > 1;
   // 复制计划把触发器集中在末尾，仅为对应的 CREATE 语句授予对象创建能力。
   const triggers = claim.compiled.storedSql.filter(item => item.type === 'trigger');
   const firstTrigger = claim.compiled.sql.length - triggers.length;
+  const firstView = firstTrigger - views.length;
   const fact = (phase: SqliteTableCreateFact['phase']): SqliteTableCreateFact => ({ operationId: input.operationId, target: { ...claim.target }, ...(existing ? { action: existing.action } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: commitSent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
   const record = (phase: SqliteTableCreateFact['phase']) => { const value: unknown = input.recordCreateFact(fact(phase)); if (value && typeof (value as { then?: unknown }).then === 'function') throw Error('SQLite建表事实必须同步持久化'); };
   try {
@@ -308,7 +328,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
         throw Error('SQLite复制来源定义或筛选行数已变化');
       }
     }
-    await assertSqliteCreateNamesAvailable(driver, claim.compiled, control); record('writing');
+    await assertSqliteCreateNamesAvailable(driver, claim.compiled, control, views); record('writing');
     for (const [index, sql] of claim.compiled.sql.entries()) {
       control.check();
       try {
@@ -316,9 +336,10 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
         if (checks) await runSqliteExistingTransferChecks(driver, checks, control);
         const write = existing?.writes[index];
         const checked = write ? await runSqliteVerifiedTransfer(driver, write, control) : undefined;
-        const trigger = triggers[index - firstTrigger];
+        const trigger = triggers[index - firstTrigger], view = views[index - firstView];
         const result = checked?.result ?? await driver.execute(sql, { parameters: claim.compiled.parameters?.[index] ?? [],
-          ...(trigger ? { createGuard: { kind: 'trigger', name: trigger.name, allowedRelations: [trigger.table] } } : {}) });
+          ...(trigger ? { createGuard: { kind: 'trigger', name: trigger.name, allowedRelations: [trigger.table] } } :
+            view ? { createGuard: { kind: 'view', name: view.name, allowedRelations: [] } } : {}) });
         if (result.statements.length !== 1 || result.statements[0].truncated) throw Error('SQLite建表缺少完整原生事实');
         completedStatements++;
         if (write || copy?.tables.some(table => table.insertAt === index)) changes.set(index, result.statements[0].changes);
@@ -337,6 +358,15 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       }
       record('writing'); control.check();
     }
+    for (const view of views) {
+      try { await verifySqliteTransferView(driver, view, control); }
+      catch (reason) {
+        control.check();
+        writeError = reason instanceof SqliteDriverError ? `目标视图「${view.name}」无法编译，请核对目标表和字段` :
+          reason instanceof Error ? reason.message : 'SQLite 目标视图核验失败';
+        throw reason;
+      }
+    }
     const triggerDefinitions = new Map<string, string[]>();
     for (const trigger of triggers) {
       const definitions = triggerDefinitions.get(trigger.table) ?? [];
@@ -351,7 +381,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       }
     }
     // 只编译被解释的INSERT检查FK；EXPLAIN输出可截断为一行，但绝不执行原INSERT/默认值。
-    for (const table of copyTargetNames(claim)) {
+    for (const table of copyTableNames(claim)) {
       const foreignKeys = await driver.execute('EXPLAIN INSERT INTO "main".' + quote(table) + ' DEFAULT VALUES', { parameters: [], maxRows: 1 }); control.check();
       if (foreignKeys.statements.length !== 1 || !foreignKeys.transaction) throw Error('SQLite外键编译检查未确认');
       if ((batch || existing || copy?.parents?.length) && (await read(driver, 'PRAGMA main.foreign_key_check(' + quote(table) + ')', [], 1, control)).length) {
@@ -394,7 +424,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
   const creationReceipt = copiedTables.length ? (batch || existing ? `已确认创建 ${copiedTables.length} 张 SQLite 表` : 'SQLite表副本已确认创建') +
     (copyCounts.length ? `，已复制 ${copyCounts.reduce((total, rows) => total + rows, 0n)} 行` : '') +
     (triggers.length ? `，已复制 ${triggers.length} 个触发器` : '') : '';
-  const success = [creationReceipt, existing ? existingTransferSuccess(existing, copiedRows) : ''].filter(Boolean).join('。') ||
+  const success = [creationReceipt, existing ? existingTransferSuccess(existing, copiedRows) : '',
+    views.length ? `已确认创建 ${views.length} 个 SQLite 视图` : ''].filter(Boolean).join('。') ||
     (claim.staged ? `SQLite 新表已确认创建，已写入并核对 ${claim.staged.count} 行` : 'SQLite表和索引已确认创建');
   const action = existing && sqliteExistingTransferAction[existing.action];
   const failure = existing ? outcome === 'unknown' ? `SQLite ${action}结果未知，请独立核对目标表` : outcome === 'rolled-back' ?

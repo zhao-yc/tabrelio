@@ -23,8 +23,9 @@ const transferModeLabels: Record<SqliteTableTransferMode, string> = {
   append: text.append, merge: text.merge, 'update-existing': text.updateExisting, 'skip-existing': text.skipExisting, replace: text.replace,
 };
 type Pair = { source: string; name: string; mode?: SqliteTableTransferMode; columns?: SqliteTransferColumns; matchKey?: SqliteTableTransferMatchKey; filter?: SqliteTransferFilterDraft; targetFilter?: SqliteTransferFilterDraft; foreignKeyRemaps?: SqliteForeignKeyDraft[] };
+type ViewPair = Pick<Pair, 'source' | 'name'>;
 type Preview = { plan: SqliteTableCreatePreviewOutput; sourceVersion: number; targetVersion: number };
-type Catalogue = { id: string; version: number; names: string[] };
+type Catalogue = { id: string; version: number; names: string[]; views: string[] };
 const emptyFilter = (): SqliteTransferFilterDraft => ({ mode: 'and', filters: [] });
 const hasActiveFilter = (draft: SqliteTransferFilterDraft) => draft.filters.some(rule => rule.enabled !== false);
 
@@ -45,7 +46,8 @@ function mutateProfiles(input: NamedProfileChange<SqliteTableTransferConfigurati
 async function readCatalogue(id: string, version: number): Promise<Catalogue> {
   const objects = await invoke('metadata.objects', { connectionId: id, database: 'main', tableDetails: true });
   return { id, version, names: objects.filter(item => item.kind === 'table' &&
-    (item.details?.relation === 'rowid' || item.details?.relation === 'withoutRowid')).map(item => item.name) };
+    (item.details?.relation === 'rowid' || item.details?.relation === 'withoutRowid')).map(item => item.name),
+    views: objects.filter(item => item.kind === 'view').map(item => item.name) };
 }
 
 export function SqliteTableTransferDialog({ connections, versions, onCommitted, onClose }: {
@@ -56,11 +58,12 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const [objects, setObjects] = useState<Catalogue>();
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
   const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<SqliteTableTransferMode>('data');
+  const [views, setViews] = useState<ViewPair[]>([]), [selectedViews, setSelectedViews] = useState<string[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(false);
   const modes = new Set(tables.length ? tables.map(pair => pair.mode ?? mode) : [mode]);
   const hasWrites = [...modes].some(writesExistingSqliteTables);
   const hasCopies = modes.has('structure') || modes.has('data');
-  const replacing = modes.has('replace'), mixed = modes.size > 1;
+  const replacing = tables.length > 0 && modes.has('replace'), mixed = modes.size > 1;
   const [targets, setTargets] = useState<Catalogue>();
   const [preview, setPreview] = useState<Preview>();
   const [confirmation, setConfirmation] = useState('');
@@ -106,11 +109,16 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const matches = (value: Preview) => validEndpoints && value.sourceVersion === (versions[source] ?? 0) &&
     value.targetVersion === (versions[target] ?? 0) && value.plan.target.connectionId === target;
   const currentPreview = preview && matches(preview) ? preview : undefined;
-  const names = objects?.id === source && objects.version === (versions[source] ?? 0) ? objects.names : [];
+  const catalogue = objects?.id === source && objects.version === (versions[source] ?? 0) ? objects : undefined;
+  const names = catalogue?.names ?? [];
   const available = names.filter(name => name.toLowerCase().includes(filter.trim().toLowerCase()) && !tables.some(pair => pair.source === name));
+  const viewNames = catalogue?.views ?? [];
+  const availableViews = viewNames.filter(name => !views.some(pair => pair.source === name));
+  const objectCount = tables.length + views.length;
   const disabled = busy || unknown || loadingProfile;
   const targetNames = targets?.id === target && targets.version === (versions[target] ?? 0) ? targets.names : undefined;
-  const tableReady = tables.length >= (hasWrites ? 1 : 2) && tables.every(pair => names.includes(pair.source) &&
+  const planReady = (views.length > 0 || tables.length >= (hasWrites ? 1 : 2)) &&
+    views.every(pair => viewNames.includes(pair.source)) && tables.every(pair => names.includes(pair.source) &&
     (!writesExistingSqliteTables(pair.mode ?? mode) ||
       targetNames?.includes(pair.name) && (pair.columns?.length !== 0 || !!pair.foreignKeyRemaps?.length)));
 
@@ -118,7 +126,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
 
   /** 保存和预览共用同一份校验配置，方案没有确认能力。 */
   const configuration = useMemo(() => {
-    if (!validEndpoints || !tableReady || !targetFiltersReady) return undefined;
+    if (!validEndpoints || !planReady || !targetFiltersReady) return undefined;
     try {
       const pairs = tables.map(({ source: table, name, mode: override, columns, matchKey, filter, targetFilter, foreignKeyRemaps }) => {
         const tableMode = override ?? mode;
@@ -134,10 +142,10 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         };
       });
       const parsed = sqliteTableTransferConfigurationSchema.safeParse({ targetConnectionId: target, copy: { sourceConnectionId: source, mode, tables: pairs,
-        ...(hasCopies && includeTriggers ? { includeTriggers: true } : {}) } });
+        ...(views.length ? { views } : {}), ...(tables.length && hasCopies && includeTriggers ? { includeTriggers: true } : {}) } });
       return parsed.success ? { value: parsed.data } : { error: parsed.error.issues[0]?.message ?? text.hint };
     } catch (reason) { return { error: errorMessage(reason) }; }
-  }, [validEndpoints, tableReady, targetFiltersReady, tables, mode, source, target, hasCopies, includeTriggers]);
+  }, [validEndpoints, planReady, targetFiltersReady, tables, views, mode, source, target, hasCopies, includeTriggers]);
 
   function clearPreview() {
     const previous = ownedPreview.current;
@@ -171,6 +179,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         readCatalogue(left, leftVersion), readCatalogue(right, rightVersion),
       ]);
       if (!alive.current) return false;
+      const restoredViews = saved.copy.views ?? [];
+      for (const pair of restoredViews) if (!foundSource.views.includes(pair.source)) throw Error(profileText.viewMissing(pair.source));
       const restored = saved.copy.tables.map((pair): Pair => {
         if (!foundSource.names.includes(pair.source)) throw Error(profileText.sourceMissing(pair.source));
         if (writesExistingSqliteTables(pair.mode ?? saved.copy.mode) && !foundTarget.names.includes(pair.name))
@@ -193,6 +203,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       if (leftVersion !== version(left) || rightVersion !== version(right)) throw Error(text.changed);
       clearPreview(); setError(''); setReceipt('');
       setSource(left); setTarget(right); setMode(saved.copy.mode); setTables(restored);
+      setViews(restoredViews); setSelectedViews([]);
       setIncludeTriggers(saved.copy.includeTriggers === true);
       setObjects(foundSource); setTargets(foundTarget); setSelected([]); setFilter(''); setLoading(false);
       return true;
@@ -204,7 +215,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
 
   /** 所有文件写入仍通过原建表应用令牌，迟到的只读预览必须释放。 */
   async function run(apply: boolean) {
-    if (active.current || readingProfile.current || !validEndpoints || unknown || !apply && !tableReady) return;
+    if (active.current || readingProfile.current || !validEndpoints || unknown || !apply && !planReady) return;
     const reviewed = currentPreview, taskId = uid();
     if (apply && (!reviewed || reviewed !== ownedPreview.current || confirmation !== reviewed.plan.confirmation)) return;
     if (apply && Date.parse(reviewed!.plan.expiresAt) <= Date.now()) { clearPreview(); setError(text.changed); return; }
@@ -258,6 +269,9 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   }
 
   const close = () => { if (!active.current && !readingProfile.current) onClose(); };
+  const plan = currentPreview?.plan;
+  const confirmationLabel = replacing ? text.confirmReplace : plan?.tables || (plan?.views?.length ?? 0) > 1 ? text.confirm :
+    plan?.views ? text.confirmView : text.confirmTable;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content">
       <NamedProfiles options={configuration?.value} disabled={disabled} limits={dataTransferProfileLimits} text={profileText}
@@ -267,6 +281,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           <Field label={text.source}><select aria-label={text.source} value={source} onChange={event => edit(() => {
             const id = event.target.value;
             setSource(id); setObjects(undefined); setSelected([]); setTables([]); setFilter('');
+            setViews([]); setSelectedViews([]);
             if (target === id) setTarget('');
           })}><option value="">—</option>{connections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
           <Field label={text.target}><select aria-label={text.target} value={target} onChange={event => edit(() => {
@@ -283,7 +298,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         </select></Field>
         <p>{hasCopies && hasWrites ? text.mixedCreationHint : mixed ? text.mixedHint
           : writesExistingSqliteTables(mode) ? transferHints[mode] : text.hint}</p>
-        {hasCopies && <label className="inline-field"><input type="checkbox" checked={includeTriggers}
+        {hasCopies && (tables.length > 0 || !views.length) && <label className="inline-field"><input type="checkbox" checked={includeTriggers}
           onChange={event => edit(() => setIncludeTriggers(event.target.checked))}/>{text.includeTriggers}</label>}
         <Field label={text.filter}><input disabled={!source || loading} value={filter} onChange={event => { setFilter(event.target.value); setSelected([]); }}/></Field>
         <Field label={text.tables}><select aria-label={text.tables} multiple size={6} value={selected} disabled={loading || !available.length}
@@ -291,7 +306,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           {available.map(name => <option key={name} value={name}>{name}</option>)}
         </select></Field>
         {loading ? <p role="status">{text.catalogue}</p> : !!source && !available.length && <p>{text.noTables}</p>}
-        <button type="button" disabled={!selected.length || tables.length + selected.length > sqliteTableCopyBatchLimit} onClick={() => edit(() => {
+        <button type="button" disabled={!selected.length || objectCount + selected.length > sqliteTableCopyBatchLimit} onClick={() => edit(() => {
           setTables([...tables, ...selected.filter(name => available.includes(name)).map(name => ({ source: name, name }))]); setSelected([]);
         })}>{text.add}</button>
         {tables.map(pair => {
@@ -342,15 +357,36 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
             onChange={columns => edit(() => setTables(tables.map(item => item === pair ? { ...item, columns } : item)))}/>}
         </div>;
         })}
+        {viewNames.length > 0 && <>
+          <Field label={text.views}><select aria-label={text.views} multiple size={Math.min(6, Math.max(2, availableViews.length))}
+            value={selectedViews} disabled={loading || !availableViews.length} onChange={event =>
+              setSelectedViews(Array.from(event.target.selectedOptions, option => option.value))}>
+            {availableViews.map(name => <option key={name} value={name}>{name}</option>)}
+          </select></Field>
+          <button type="button" disabled={!selectedViews.length || objectCount + selectedViews.length > sqliteTableCopyBatchLimit}
+            onClick={() => edit(() => {
+              setViews(previous => [...previous, ...selectedViews.filter(name => availableViews.includes(name)).map(name => ({ source: name, name }))]);
+              setSelectedViews([]);
+            })}>{text.addViews}</button>
+        </>}
+        {views.length > 0 && <p>{text.viewHint}</p>}
+        {views.map(pair => <div className="inline-field" key={pair.source}>
+          <Field label={text.viewName(pair.source)}><input aria-label={text.viewName(pair.source)} value={pair.name} maxLength={510}
+            onChange={event => {
+              const name = event.target.value;
+              edit(() => setViews(previous => previous.map(item => item === pair ? { ...item, name } : item)));
+            }}/></Field>
+          <button type="button" onClick={() => edit(() => setViews(previous => previous.filter(item => item !== pair)))}>{text.remove(pair.source)}</button>
+        </div>)}
       </fieldset>
-      {currentPreview && <fieldset disabled={disabled}>
+      {plan && <fieldset disabled={disabled}>
         <legend>{text.preview}</legend>
         <p>{connections.find(item => item.id === target)?.name} / main</p>
-        <ol>{(currentPreview.plan.tables ?? [currentPreview.plan.target.table]).map(name => <li key={name}>{name}</li>)}</ol>
-        {currentPreview.plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
-        <pre className="pg-create-sql">{currentPreview.plan.sql.join(';\n\n') + ';'}</pre>
-        <Field label={replacing ? text.confirmReplace : currentPreview.plan.tables ? text.confirm : text.confirmTable}><input
-          aria-label={replacing ? text.confirmReplace : currentPreview.plan.tables ? text.confirm : text.confirmTable} value={confirmation} placeholder={currentPreview.plan.confirmation}
+        <ol>{[...(plan.tables ?? (plan.views ? [] : [plan.target.table])), ...(plan.views ?? [])].map(name => <li key={name}>{name}</li>)}</ol>
+        {plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
+        <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
+        <Field label={confirmationLabel}><input
+          aria-label={confirmationLabel} value={confirmation} placeholder={plan.confirmation}
           onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {preview && !currentPreview && <p role="alert">{text.changed}</p>}
@@ -362,7 +398,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     <footer className="modal-footer">
       <button disabled={busy || loadingProfile} onClick={close}>{text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
-      <button disabled={disabled || loading || !validEndpoints || !tableReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>
+      <button disabled={disabled || loading || !validEndpoints || !planReady || !targetFiltersReady} onClick={() => void run(false)}>{text.preview}</button>
       <button className="primary" disabled={disabled || !currentPreview || confirmation !== currentPreview.plan.confirmation}
         onClick={() => void run(true)}>{replacing ? mixed ? text.applyMixedReplace : text.applyReplace : text.apply}</button>
     </footer>

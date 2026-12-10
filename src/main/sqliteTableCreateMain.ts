@@ -14,7 +14,7 @@ interface Ports {
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void;
   event(event: TaskEvent): void;
 }
-interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; maxStatements: number; includeTriggers: boolean; action?: SqliteTableCreateFact['action']; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
+interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; views?: string[]; maxStatements: number; includeTriggers: boolean; action?: SqliteTableCreateFact['action']; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
 interface Preview extends Source { id: string; statements: number; }
 interface Operation { owner: ColumnsInvocation; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** 摘要只比较来源，不把路径或完整SQL复制到Main预览表。 */
@@ -66,6 +66,7 @@ export class SqliteTableCreateMain {
       buildSqliteStagedTableCreate(input.staged, sqliteDriverLimits.columns) : undefined;
     const names = sqliteTableCreateNames(input);
     const copy = 'copy' in input ? input.copy : undefined;
+    const views = copy && 'tables' in copy ? copy.views?.map(view => view.name) : undefined;
     const includeTriggers = !!copy && 'includeTriggers' in copy && copy.includeTriggers === true;
     const maxStatements = names.length > 1 ? sqliteTableCopyBatchStatements :
       includeTriggers ? sqliteTableCopySingleStatements : limits.statements;
@@ -78,7 +79,7 @@ export class SqliteTableCreateMain {
       attachment = { id: sourceId, epoch: this.ports.epoch(sourceId), profile: profileKey(original) };
     }
     const source: Source = { owner, revision: this.ports.revision(), epoch: this.ports.epoch(input.connectionId), profile: profileKey(profile), target: { connectionId: input.connectionId, database: 'main', table: names[0] }, names, maxStatements, expires: Date.now() + limits.previewLifetimeMs,
-      includeTriggers, action: copy && 'tables' in copy ? sqliteExistingTransferBatchAction(copy) : undefined,
+      includeTriggers, views, action: copy && 'tables' in copy ? sqliteExistingTransferBatchAction(copy) : undefined,
       attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
     this.valid(source); return source;
   }
@@ -133,7 +134,9 @@ export class SqliteTableCreateMain {
     const expires = Date.parse(preview?.expiresAt);
     const batch = source.names.length > 1, { maxStatements } = source;
     if (!preview || typeof preview.previewId !== 'string' || !preview.previewId || preview.previewId.length > 200 || this.previews.has(preview.previewId) || this.previews.size >= limits.previews || !preview.target || !sameTarget(preview.target, source.target) || !Number.isFinite(expires) || expires <= Date.now() || expires > source.expires + 5000 || preview.confirmation !== sqliteTableCreateConfirmation(source.names, source.action) || !Array.isArray(preview.sql) || preview.sql.length < 1 || preview.sql.length > maxStatements || preview.sql.some(statement => typeof statement !== 'string' || !statement || statement.includes('\0')) || !Array.isArray(preview.warnings) || preview.warnings.length > 64 || preview.warnings.some(item => typeof item !== 'string' || item.length > 4096)) throw Error(text.stale);
-    if (batch ? JSON.stringify(preview.tables) !== JSON.stringify(source.names) : preview.tables !== undefined) throw Error(text.stale);
+    const tables = source.names.slice(0, source.names.length - (source.views?.length ?? 0));
+    if (JSON.stringify(preview.tables) !== JSON.stringify(batch && tables.length ? tables : undefined) ||
+      JSON.stringify(preview.views) !== JSON.stringify(source.views)) throw Error(text.stale);
     if (preview.triggerCount !== undefined && (!source.includeTriggers || !Number.isInteger(preview.triggerCount) ||
       preview.triggerCount < 1 || preview.triggerCount > sqliteTableCopyTriggerLimit || preview.triggerCount >= preview.sql.length)) throw Error(text.stale);
     // 复制 SQL 来自同一 Main 内的运行时目录，表单创建仍需与预编译摘要逐字匹配。
