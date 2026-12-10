@@ -117,7 +117,8 @@ async function readTriggerDependency(context: StructureTaskContext, endpoint: My
 
 export async function readTransferTriggers(context: StructureTaskContext,
   request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'triggerMappings'>,
-  tables: readonly TransferTable[], names: ReadonlyMap<string, string>, crossVersion = false, crossFamily = false): Promise<TransferTriggerSource> {
+  tables: readonly TransferTable[], names: ReadonlyMap<string, string>, crossVersion = false, crossFamily = false,
+  existingSources: ReadonlySet<string> = new Set()): Promise<TransferTriggerSource> {
   const { source, target, triggerMappings } = request;
   const dialect = tables[0].dialect, tableNames = tables.map(table => table.name);
   const renames = new Map(tableNames.map(name => [name, names.get(name)!]));
@@ -125,7 +126,8 @@ export async function readTransferTriggers(context: StructureTaskContext,
   const destinationNames = new Set([...names.values()].map(name => name.toLowerCase()));
   const depends = new Map<string, TriggerDependency>();
   const selected = (ref: MysqlDataTransferTableReference) => ref.database === source.database && renames.has(ref.table);
-  const targetOf = (ref: MysqlDataTransferTableReference) => selected(ref) ? { database: target.database, table: renames.get(ref.table)! } :
+  const selectedExisting = (ref: MysqlDataTransferTableReference) => ref.database === source.database && existingSources.has(ref.table);
+  const targetOf = (ref: MysqlDataTransferTableReference) => selected(ref) || selectedExisting(ref) ? { database: target.database, table: names.get(ref.table)! } :
     explicit.get(mysqlDataTransferTableKey(ref));
   await assertTriggerGrants(context, source, tableNames, dialect);
   const rows = await triggerRows(context, source.database, tableNames);
@@ -150,7 +152,8 @@ export async function readTransferTriggers(context: StructureTaskContext,
     for (const reference of original.references) {
       if (selected(reference.source)) continue;
       const key = mysqlDataTransferTableKey(reference.source), before = depends.get(key), mapped = targetOf(reference.source);
-      if (mapped && mapped.database.toLowerCase() === target.database.toLowerCase() && destinationNames.has(mapped.table.toLowerCase()))
+      if (selectedExisting(reference.source) && explicit.has(key)) throw Error('批内触发器依赖使用表名配对，请移除重复的独立映射');
+      if (mapped && !selectedExisting(reference.source) && mapped.database.toLowerCase() === target.database.toLowerCase() && destinationNames.has(mapped.table.toLowerCase()))
         throw Error('触发器依赖必须映射到已有表，不能占用本批要创建的名称');
       depends.set(key, { ...reference, privileges: [...new Set([...(before?.privileges ?? []), ...reference.privileges])].sort(), ...(mapped ? { target: mapped } : {}) });
     }

@@ -291,7 +291,8 @@ function transferForeignKeyDefinitionKey(key: Pick<TransferForeignKey, 'parent' 
 
 /** 批内引用随表名映射迁移。跨源库的引用须明确指定已有的目标父表。 */
 export function relocateTransferTables(tables: readonly TransferTable[], names: ReadonlyMap<string, string>,
-  request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'parentMappings'>): TransferTable[] {
+  request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'parentMappings'>,
+  existingSources: ReadonlySet<string> = new Set()): TransferTable[] {
   const sourceDatabase = request.source.database, targetDatabase = request.target.database;
   const mappings = new Map(request.parentMappings?.map(item => [mysqlDataTransferTableKey(item.source), item]));
   const used = new Set<string>();
@@ -308,7 +309,7 @@ export function relocateTransferTables(tables: readonly TransferTable[], names: 
       if (selected === undefined && parent.database.toLowerCase() === targetDatabase.toLowerCase() && reserved.has(parent.table.toLowerCase()))
         throw Error(`目标表名「${parent.table}」与未选入批次的父表冲突，无法保留外键「${key.name}」的引用`);
       if (mapping) used.add(original);
-      const moved = { ...key, parent, ...(selected === undefined ? { sourceParent: key.parent } : {}) };
+      const moved = { ...key, parent, ...(selected === undefined || existingSources.has(key.parent.table) ? { sourceParent: key.parent } : {}) };
       return { ...moved, definitionKey: transferForeignKeyDefinitionKey(moved, table.context) };
     });
     return { ...table, name: names.get(table.name)!, foreignKeys };

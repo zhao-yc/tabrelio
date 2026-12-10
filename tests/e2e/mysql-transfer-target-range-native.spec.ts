@@ -10,6 +10,106 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 const dialect = process.env.DBARK_TRANSFER_DIALECT;
 test.skip(!dialect, '需要两套独占回环数据库');
 
+test('同批新建并写入已有 InnoDB 表，外键失败后保留已建结构', async ({}, info) => {
+  test.setTimeout(115000);
+  const targetDialect = process.env.DBARK_TRANSFER_TARGET_DIALECT ?? dialect;
+  const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
+      dialect !== 'mysql' && dialect !== 'mariadb' || targetDialect !== 'mysql' && targetDialect !== 'mariadb' ||
+      !/^tabrelio_js_[a-f0-9]{12}$/.test(sourceDb) || targetDb !== sourceDb + '_copy' ||
+      !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
+    throw Error('本例只允许两套独占回环数据库');
+  const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDb, database, password, charset: 'utf8mb4_bin' });
+  const source = await connect(ports[0], sourceDb);
+  let target: Awaited<ReturnType<typeof connect>> | undefined;
+  const parent = 'a_build_parent', child = 'b_build_child', empty = 'c_build_empty';
+  const targetParent = 'p_build_archive';
+  try {
+    target = await connect(ports[1], targetDb);
+    await source.query(`CREATE TABLE ${parent}(id INT NOT NULL PRIMARY KEY, note INT NOT NULL)
+      ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+    await source.query(`CREATE TABLE ${child}(id INT NOT NULL PRIMARY KEY, parent_id INT NOT NULL,
+      CONSTRAINT mixed_build_parent_fk FOREIGN KEY(parent_id) REFERENCES ${parent}(id))
+      ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+    await source.query(`CREATE TABLE ${empty}(id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+    await source.query(`INSERT INTO ${parent} VALUES (1,11),(2,22)`);
+    await source.query(`INSERT INTO ${child} VALUES (20,2)`);
+    await source.query(`INSERT INTO ${empty} VALUES (30)`);
+    for (const name of [parent, targetParent]) await target.query(`CREATE TABLE ${name}(id INT NOT NULL PRIMARY KEY, note INT NOT NULL)
+      ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+    await target.query(`INSERT INTO ${parent} VALUES (2,99)`);
+    await target.query(`INSERT INTO ${targetParent} VALUES (1,1)`);
+    const profile = (port: number, database: string, name: string, family: typeof dialect): NetworkConnectionProfile => ({
+      id: '', dialect: family, name, group: '', color: '#123456',
+      host: '127.0.0.1', port, database, user: sourceDb, password, rememberPassword: false });
+    const ids = await page.evaluate(async profiles => {
+      const result: string[] = [];
+      for (const item of profiles) result.push((await window.dbark.invoke('connections.save', item)).id);
+      return result;
+    }, [profile(ports[0], sourceDb, '同批建表来源', dialect), profile(ports[1], targetDb, '同批建表目标', targetDialect)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: mysqlDataTransferTitle, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: mysqlDataTransferTitle, exact: true });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const defaultMode = dialog.getByRole('combobox', { name: transfer.mode, exact: true });
+    const table = dialog.getByRole('combobox', { name: transfer.mappingTable, exact: true });
+    const modeFor = (name: string) => dialog.getByLabel(transfer.tableModeFor(name), { exact: true });
+    await dialog.getByLabel('源端 连接', { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
+    await button(transfer.load).click();
+    for (const name of [child, empty, parent]) await dialog.getByRole('checkbox', { name, exact: true }).check();
+    await defaultMode.selectOption('updateExisting');
+    await table.selectOption(parent);
+    await dialog.getByLabel(transfer.targetTable, { exact: true }).fill(targetParent);
+    await table.selectOption(child);
+    await modeFor(child).selectOption('all');
+    await table.selectOption(empty);
+    await modeFor(empty).selectOption('schema');
+    await button(transfer.preview).click();
+    await expect(dialog.getByText(child + ' · ' + transfer.all, { exact: true })).toBeVisible();
+    await expect(dialog.getByText(empty + ' · ' + transfer.structure, { exact: true })).toBeVisible();
+    await dialog.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+    await dialog.getByRole('checkbox', { name: transfer.mixedCreationAcknowledge, exact: true }).check();
+    const [createdBeforeApproval] = await target.query(
+      'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME IN (?,?)', [targetDb, child, empty]);
+    expect(createdBeforeApproval).toEqual([]);
+    await button(transfer.apply).click();
+    const receipt = dialog.getByRole('status').filter({ hasText: '整批数据已回滚' });
+    await expect(receipt).toContainText('已建表和外键保留');
+    const rows = async (name: string) => (await target!.query(`SELECT * FROM ${name} ORDER BY id`))[0];
+    expect(await rows(targetParent)).toEqual([{ id: 1, note: 1 }]);
+    expect(await rows(child)).toEqual([]);
+    expect(await rows(empty)).toEqual([]);
+    const [keys] = await target.query(
+      'SELECT REFERENCED_TABLE_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND REFERENCED_TABLE_NAME IS NOT NULL', [targetDb, child]);
+    expect(keys).toEqual([{ parent: targetParent }]);
+
+    // 首轮 DDL 已提交。第二轮继续补建另一张空表，并把已创建的明细改为追加目标。
+    await defaultMode.selectOption('merge');
+    await table.selectOption(child);
+    await modeFor(child).selectOption('append');
+    await table.selectOption(empty);
+    await dialog.getByLabel(transfer.targetTable, { exact: true }).fill('c_build_next');
+    await button(transfer.preview).click();
+    await expect(dialog.getByText(child + ' · ' + transfer.append, { exact: true })).toBeVisible();
+    await dialog.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+    await dialog.getByRole('checkbox', { name: transfer.mixedCreationAcknowledge, exact: true }).check();
+    await button(transfer.apply).click();
+    await expect(dialog.getByRole('status').filter({ hasText: transfer.completed })).toContainText('c_build_next');
+    expect(await rows(targetParent)).toEqual([{ id: 1, note: 11 }, { id: 2, note: 22 }]);
+    expect(await rows(child)).toEqual([{ id: 20, parent_id: 2 }]);
+    expect(await rows(parent)).toEqual([{ id: 2, note: 99 }]);
+    expect(await rows('c_build_next')).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await source.end(); await target?.end(); }
+});
+
 test('逐表混合写入并复核保留子行的外键', async ({}, info) => {
   test.setTimeout(115000);
   const targetDialect = process.env.DBARK_TRANSFER_TARGET_DIALECT ?? dialect;

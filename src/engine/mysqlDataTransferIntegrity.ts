@@ -24,10 +24,13 @@ export async function setTransferForeignKeyChecks(context: StructureTaskContext,
 /** MATCH SIMPLE 跳过部分 NULL 元组。锁定当前读会保护命中的父记录，直到本批事务结束。 */
 export function planTransferForeignKeyChecks(endpoint: MysqlDataTransferEndpoint, tables: readonly TransferTable[],
   parents: readonly TransferParentProof[]): { table: string; key: string; sql: string }[] {
-  const columnsByTable = new Map([
-    ...tables.map(table => ({ database: endpoint.database, table: table.name, columns: table.columns })),
-    ...parents,
-  ].map(table => [mysqlDataTransferTableKey(table), new Map(table.columns.map(column => [column.name, column.typeName]))]));
+  const columnsByTable = new Map<string, Map<string, string>>();
+  for (const table of [...parents, ...tables.map(table => ({ database: endpoint.database, table: table.name, columns: table.columns }))]) {
+    const key = mysqlDataTransferTableKey(table);
+    const columns = columnsByTable.get(key) ?? new Map<string, string>();
+    for (const column of table.columns) columns.set(column.name, column.typeName);
+    columnsByTable.set(key, columns);
+  }
   const lock = tables[0].dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE';
   return tables.flatMap(table => table.foreignKeys.map(key => {
     const childTypes = columnsByTable.get(mysqlDataTransferTableKey({ database: endpoint.database, table: table.name }));

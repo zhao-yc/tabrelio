@@ -152,13 +152,29 @@ it('批次默认追加时可独立保存按键和条件替换选项', async () =
   store.close();
   store = await LocalStore.open(file, wasm, protector);
   expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+  expect(validateCommand('mysql.dataTransfer.preview', { ...request, content: 'all' })).toMatchObject({ tableContents: mapped.tableContents });
   for (const invalid of [
-    { ...request, content: 'all' }, { ...request, targetFilters: undefined },
+    { ...request, targetFilters: undefined },
     { ...request, tableContents: [...mapped.tableContents, mapped.tableContents[0]] },
     { ...request, tableContents: [{ table: '未选择', content: 'merge' }, mapped.tableContents[1]] },
     { ...request, tableContents: [{ table: '历史入库', content: 'append' }, mapped.tableContents[1]] },
     { ...request, targetFilters: [{ ...mapped.targetFilters[0], table: '历史入库' }] },
   ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
+});
+
+it('同批保存新建表及已有表的配对，限制字段映射和筛选适用范围', () => {
+  const payload = { ...configuration, content: 'merge', tableContents: [{ table: 'z_receipts', content: 'schema' }],
+    tableNames: [{ source: '历史入库', target: '写入目标' }, { source: 'z_receipts', target: '空表副本' }],
+    mappings: [{ table: '历史入库', fields: [{ source: '编号', target: 'id' }] }], includeTriggers: true,
+    views: ['inventory_view'] };
+  const request = { ...payload, taskId: 'mixed' };
+  expect(validateCommand('mysql.dataTransfer.preview', request)).toEqual(request);
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: payload } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(payload);
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, mappings: [{ ...payload.mappings[0], table: 'z_receipts' }] })).toThrow();
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...request,
+    sourceFilters: [{ table: 'z_receipts', filterMode: 'all', filters: [{ column: 'id', operator: '>', value: '5' }] }],
+  })).toThrow();
 });
 
 it('传输方案保存目标匹配索引的字段顺序，并拒绝超出字段映射的匹配键', async () => {

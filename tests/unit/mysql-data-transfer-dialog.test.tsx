@@ -71,6 +71,32 @@ describe('MySQL／MariaDB 数据传输源表选择', () => {
   });
 });
 
+it('全部逐表覆盖为建表时使用结构预览和建表确认', async () => {
+  await mount(['orders']);
+  const target = document.querySelectorAll('select')[1];
+  target.value = 'target';
+  await act(async () => target.dispatchEvent(new MemoryEvent('change')));
+  await click(text.selectAll);
+  const mode = document.querySelectorAll('select').find(node => !node.getAttribute('aria-label') &&
+    node.querySelectorAll('option').some(option => option.value === 'append'))!;
+  mode.value = 'append';
+  await act(async () => mode.dispatchEvent(new MemoryEvent('change')));
+  const override = document.querySelectorAll('select').find(node => node.getAttribute('aria-label') === text.tableModeFor('orders'))!;
+  override.value = 'schema';
+  await act(async () => override.dispatchEvent(new MemoryEvent('change')));
+  invoke.mockImplementation(async command => command === 'mysql.dataTransfer.preview' ? {
+    previewId: '00000000-0000-4000-8000-000000000002', sourceVersion: '8.4.11', targetVersion: '8.4.11',
+    tables: [{ name: 'orders', sql: 'CREATE TABLE orders (id INT)', content: 'schema' }],
+    reusedParents: [], foreignKeyStatements: [], verifyForeignKeysBeforeCommit: false,
+  } : undefined);
+  await click(text.preview);
+  expect(invoke).toHaveBeenLastCalledWith('mysql.dataTransfer.preview', expect.objectContaining({
+    content: 'append', tableContents: [{ table: 'orders', content: 'schema' }],
+  }));
+  expect(document.body.textContent).toContain(text.acknowledge);
+  expect(document.body.textContent).not.toContain(text.appendAcknowledge);
+});
+
 it.each(['schema', 'syncViews'] as const)('%s 窗口选择目标排序规则，映射变更须重新预览', async content => {
   const source = { connectionId: 'source', database: 'source_db' };
   const target = { connectionId: 'target', database: 'target_db' };
