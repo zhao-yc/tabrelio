@@ -1,7 +1,7 @@
 import { networkBrokerRamPort } from './network-broker-ram-port';
 import { TableFilteredDeleteOwners } from '../../src/main/tableFilteredDeleteOwners';
 import { readFileSync } from 'node:fs';
-import { createContext, runInContext } from 'node:vm';
+import { createContext, Script } from 'node:vm';
 import ts from 'typescript';
 import { vi } from 'vitest';
 import { ColumnsMainCapabilities, type ColumnsInvocation } from '../../src/main/columnsMainCapabilities';
@@ -45,6 +45,9 @@ function productionParts() {
   if (parts.length !== names.length || !wrapper || !deletionBinding || !objectUriBinding) throw Error('未提取到真实Main函数、删除/对象链接能力初始化或IPC wrapper');
   return extractMainCancellationOwners(source) + parts.join('\n') + '\n' + extractMainProductionBinding(source, 'tableChecksMain') + '\n' + deletionBinding + '\nglobalThis.filteredDeletes=filteredDeletes;\n' + objectUriBinding + '\nglobalThis.externalObjectUris=externalObjectUris;\n' + wrapper + ';\nglobalThis.actual = {dispatch,engineExited,createWindow};';
 }
+
+// 生产入口编译一次，每个场景仍在独立上下文执行并重新初始化所有权状态。
+let productionScript: Script | undefined;
 
 /** 只模拟Electron对象与事件，不模拟owner授权；helper逐项读取这些真实边界对象。 */
 function fakeWindow() {
@@ -132,7 +135,8 @@ export function mainColumnsHarness() {
     available: id => context.connectionConfig.assertAvailable(id), shuttingDown: () => context.shuttingDown,
   }, { get: target => context.store.postgresTableLayout(target), save: (input, reset, check) => context.store.savePostgresTableLayout(input, reset, check) }, postgresLayoutSchemas, 'PostgreSQL');
   context.resultPresetSources = new QueryResultPresetSources({ assert: value => capabilities.assertCapturedOwner(value), same: (left, right) => capabilities.sharesDocumentOwner(left, right) });
-  runInContext(ts.transpileModule(productionParts(), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  productionScript ??= new Script(ts.transpileModule(productionParts(), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText);
+  productionScript.runInContext(context);
   // createWindow在首个await前同步建立窗口及真实owner监听，RAM loadURL不操作GUI。
   void context.actual.createWindow();
   const event = () => ({ sender: context.window.webContents, senderFrame: context.window.webContents.mainFrame, frameId: 1, processId: 3, type: 'frame' as const, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });

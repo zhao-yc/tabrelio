@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { runInContext } from 'node:vm';
+import { runInContext, Script } from 'node:vm';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { mainColumnsHarness, deferred } from './main-columns-owner-harness';
@@ -15,21 +15,29 @@ const current = { charset: 'utf8mb4', collation: 'utf8mb4_0900_ai_ci' };
 const selection = { charset: 'utf8mb4', collation: 'utf8mb4_bin' };
 /** 清空微任务只观察原Promise进度，不启动定时器或新请求。 */
 async function flush() { for (let index = 0; index < 12; index++) await Promise.resolve(); }
-/** 附加真实Main声明与记录器；dispatch、IPC、Window和capability仍由既有AST夹具提取生产原文。 */
-function fixture() {
-  const f = mainColumnsHarness(), source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8');
+/** 提取真实编码声明和任务记录器，编译结果可在不同测试上下文中复用。 */
+function compileEncodingScript() {
+  const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8');
   const tree = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS), parts: string[] = [];
   for (const statement of tree.statements) {
     if (ts.isVariableStatement(statement) && statement.declarationList.declarations.some(item => item.name.getText(tree) === 'databaseEncodingOwners')) parts.push(statement.getText(tree));
     if (ts.isFunctionDeclaration(statement) && ['taskEvent', 'persistAuxiliary', 'releaseDatabaseEncoding'].includes(statement.name?.text ?? '')) parts.push(statement.getText(tree));
   }
   if (parts.length !== 4) throw Error('缺少真实数据库编码owner、释放或任务记录入口');
+  return new Script(ts.transpileModule(parts.join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText);
+}
+
+let encodingScript: Script | undefined;
+/** 每次执行真实 Main 声明都使用独立记录器和原窗口身份。 */
+function fixture() {
+  const f = mainColumnsHarness();
   const emitted: any[] = [], persisted: any[] = [], afterEvent = { action: undefined as (() => void) | undefined };
   Object.assign(f.context, { DatabaseDefaultEncodingOwners, persistedTaskMessage, lastPersist: new Map(), lastStorageWarning: 0 });
   f.context.store.saveTask = vi.fn((record: any) => persisted.push(structuredClone(record)));
   f.context.store.addHistory = vi.fn();
   f.context.window.webContents.send = (_channel: string, event: any) => { emitted.push(event); afterEvent.action?.(); };
-  runInContext(ts.transpileModule(parts.join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, f.context);
+  encodingScript ??= compileEncodingScript();
+  encodingScript.runInContext(f.context);
   const owners = runInContext('databaseEncodingOwners', f.context) as DatabaseDefaultEncodingOwners;
   let issued = 0, tasks = 0;
   const read = (id = token(++issued)) => ({ target: { ...target }, snapshotId: id, expiresAt: new Date(Date.now() + 120000).toISOString(), definitionHash: 'a'.repeat(64), catalogDigest: 'b'.repeat(64), current: { ...current }, candidates: [{ ...current }, { ...selection }], writable: true, reasons: [], warnings: [], serverVersion: '8.4.11' });
