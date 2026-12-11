@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from './dataCompareFilterScope';
 import type { CellValue } from './contracts';
+import { parsePostgresCatalogName } from './postgresSql';
 import { postgresQuickTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
@@ -12,9 +13,16 @@ export const postgresDataCompareSchema = tableDataCompareRequestSchema.refine(({
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table,
 '请选择不同的 PostgreSQL 比较目标');
 
-export const postgresDataCompareCatalogueSchema = endpoint.partial({ database: true, table: true }).extend({ views: z.literal(true).optional() })
+const creationTarget = endpoint.shape.table.refine(value => {
+  const name = parsePostgresCatalogName(value);
+  return !!name?.schema && !!name.name && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
+});
+export const postgresDataCompareCatalogueSchema = endpoint.partial({ database: true, table: true }).extend({
+  views: z.literal(true).optional(), checkCreation: z.array(creationTarget).min(1).max(32).optional(),
+})
   .refine(value => !value.table || !!value.database, '读取字段目录须指定数据库')
-  .refine(value => !value.views || (!!value.database && !value.table), '读取视图目录须指定数据库');
+  .refine(value => !value.views || (!!value.database && !value.table), '读取视图目录须指定数据库')
+  .refine(value => !value.checkCreation || (!!value.database && !value.table && !value.views), '核对补建目标须指定数据库和限定对象名');
 export type PostgresDataCompareCatalogueInput = z.infer<typeof postgresDataCompareCatalogueSchema>;
 
 export type PostgresDataCompareInput = z.infer<typeof postgresDataCompareSchema>;

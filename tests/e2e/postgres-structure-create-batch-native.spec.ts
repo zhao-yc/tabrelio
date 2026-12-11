@@ -5,7 +5,7 @@ import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresStructureCompareZh as structure } from '../../src/shared/postgresStructureCompare';
 import { postgresTableTransferZh as transfer } from '../../src/shared/postgresTableTransfer';
-import { postgresStructureBatchZh as compare } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
+import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as compare } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { postgresTableTransferBatchZh as create } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { postgresViewCompareZh as viewText } from '../../src/renderer/locales/postgresViewCompare.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
@@ -632,6 +632,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
   const base = '"public"."联动基表"', missing = '"public"."联动缺表"', alias = '"迁移 区"."联动异名"';
   const parent = '"public"."联动父视图"', child = '"public"."联动子视图"', external = '"public"."联动外部"';
   const parentTarget = '"迁移 区"."父视图副本"', lookup = '"public"."联动查找"', lookupTarget = '"迁移 区"."联动查找"';
+  const renamedParent = '"迁移 区"."父视图暂存"';
   const downstream = '"public"."原有下游"';
   const enumeration = '"public"."联动阶段"';
   const triggerFunction = 'public."补建字段写入"';
@@ -641,6 +642,7 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
   const main = page.getByRole('dialog', { name: structure.title, exact: true });
   const comparison = page.getByRole('dialog', { name: compare.title, exact: true });
   const queue = comparison.getByRole('group', { name: compare.batchTitle, exact: true });
+  const pending = comparison.getByRole('group', { name: compare.pendingViews, exact: true });
   const review = comparison.getByRole('group', { name: compare.batchSql, exact: true });
   const prepare = queue.getByRole('button', { name: compare.batchPlan, exact: true });
   const apply = review.getByRole('button', { name: compare.batchApply, exact: true });
@@ -709,25 +711,42 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       await comparison.getByRole('button', { name: compare.add, exact: true }).click();
     }
     const baseRow = comparison.getByRole('row').filter({ has: page.getByRole('cell', { name: base, exact: true }) });
-    await baseRow.getByRole('button', { name: compare.inspect, exact: true }).click();
-    await main.getByRole('button', { name: structure.run, exact: true }).click();
-    await main.getByRole('checkbox', { name: '字段定义 amount', exact: true }).check();
-    await main.getByRole('checkbox', { name: '字段定义 trail', exact: true }).check();
-    await main.getByRole('checkbox', { name: '字段定义 ticket', exact: true }).check();
-    await main.getByRole('checkbox', { name: '默认值 counter', exact: true }).check();
-    await main.getByRole('checkbox', { name: '标识列 counter', exact: true }).check();
-    await main.getByRole('checkbox', { name: '约束 trail_required', exact: true }).check();
-    await main.getByRole('button', { name: compare.stage, exact: true }).click();
+    const stageBase = async () => {
+      await baseRow.getByRole('button', { name: compare.inspect, exact: true }).click();
+      await main.getByRole('button', { name: structure.run, exact: true }).click();
+      for (const name of ['字段定义 amount', '字段定义 trail', '字段定义 ticket', '默认值 counter', '标识列 counter', '约束 trail_required']) {
+        await main.getByRole('checkbox', { name, exact: true }).check();
+      }
+      await main.getByRole('button', { name: compare.stage, exact: true }).click();
+    };
+    await stageBase();
 
-    const stageView = async (source: string, createMissing: boolean) => {
-      await comparison.getByRole('button', { name: compare.addView, exact: true }).click();
+    const stageView = async (source: string, createMissing: boolean, restored = false) => {
+      if (restored) {
+        await pending.getByRole('listitem').filter({ hasText: source + ' → ' }).getByRole('button', { name: compare.reviewView, exact: true }).click();
+      } else await comparison.getByRole('button', { name: compare.addView, exact: true }).click();
       const dialog = page.getByRole('dialog', { name: viewText.title, exact: true });
       await expect(dialog.getByLabel(viewText.source + endpoint.connection, { exact: true })).toBeDisabled();
-      await dialog.getByLabel(viewText.source + viewText.view, { exact: true }).selectOption(source);
-      if (createMissing) {
+      if (restored) {
+        await expect(dialog.getByLabel(viewText.source + viewText.view, { exact: true })).toHaveValue(source);
+        await expect(dialog.getByRole('button', { name: viewText.stage, exact: true })).toBeDisabled();
+        if (createMissing) {
+          await expect(dialog.getByLabel(viewText.mode, { exact: true })).toHaveValue('create');
+          await expect(dialog.getByLabel(viewText.schema, { exact: true })).toHaveValue('public');
+          await expect(dialog.getByLabel(viewText.viewName, { exact: true })).toHaveValue('联动子视图');
+        } else await expect(dialog.getByLabel(viewText.target + viewText.view, { exact: true })).toHaveValue(parentTarget);
+      } else if (createMissing) {
+        await dialog.getByLabel(viewText.source + viewText.view, { exact: true }).selectOption(source);
         await dialog.getByLabel(viewText.mode, { exact: true }).selectOption('create');
         await dialog.getByLabel(viewText.schema, { exact: true }).selectOption('public');
-      } else await dialog.getByLabel(viewText.target + viewText.view, { exact: true }).selectOption(parentTarget);
+      } else {
+        await dialog.getByLabel(viewText.source + viewText.view, { exact: true }).selectOption(source);
+        await dialog.getByLabel(viewText.target + viewText.view, { exact: true }).selectOption(parentTarget);
+        await dialog.getByRole('button', { name: viewText.remember, exact: true }).click();
+        await expect(comparison.getByRole('status')).toContainText(compare.viewPairKept);
+        await expect(queue).not.toContainText(parentTarget);
+        await pending.getByRole('listitem').filter({ hasText: parentTarget }).getByRole('button', { name: compare.reviewView, exact: true }).click();
+      }
       await dialog.getByRole('button', { name: viewText.run, exact: true }).click();
       for (const action of createMissing ? ['create'] as const : ['definition', 'comment'] as const)
         await dialog.getByRole('checkbox', { name: viewText.actions[action], exact: true }).check();
@@ -756,6 +775,51 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
       await expect(apply).toBeDisabled();
       await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
     };
+    const profiles = comparison.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    const selectProfile = profiles.getByLabel(profileText.select, { exact: true });
+    const loadProfile = profiles.getByRole('button', { name: profileText.apply, exact: true });
+    const profileName = '重复部署结构核对';
+    await profiles.locator('summary').click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill(profileName);
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await plan();
+
+    // 序列占名不会出现在表或视图列表，载入仍须识别并保留当前预览。
+    await right.query(`CREATE SEQUENCE ${alias}`);
+    await loadProfile.click();
+    await expect(profiles.getByRole('alert')).toContainText(compare.unavailableCreation(alias));
+    await expect(review).toBeVisible();
+    await right.query(`DROP SEQUENCE ${alias}`);
+    await right.query(`ALTER VIEW ${parentTarget} RENAME TO "父视图暂存"; CREATE TABLE ${parentTarget}(id int)`);
+    await loadProfile.click();
+    await expect(profiles.getByRole('alert')).toContainText(compare.unavailableProfileView(parent, parentTarget));
+    await expect(review).toBeVisible();
+    await right.query(`DROP TABLE ${parentTarget}; ALTER VIEW ${renamedParent} RENAME TO "父视图副本"`);
+
+    await comparison.getByRole('button', { name: compare.swap, exact: true }).click();
+    await expect(comparison.getByRole('status')).toContainText(compare.swappedWithCreations(2));
+    await expect(queue).toHaveCount(0);
+    await expect(review).toHaveCount(0);
+    await expect(pending.getByRole('listitem')).toHaveCount(1);
+    await expect(pending.getByRole('listitem')).toContainText(parentTarget + ' → ' + parent);
+
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true })).click();
+    await main.getByRole('button', { name: compare.open, exact: true }).click();
+    await profiles.locator('summary').click();
+    await selectProfile.selectOption(profileName);
+    await loadProfile.click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(pending.getByRole('listitem')).toHaveText([
+      /联动子视图.*联动子视图.*待建视图/, /联动父视图.*父视图副本.*同步视图/,
+    ]);
+    await expect(queue).toContainText(missing + ' → ' + alias);
+    await expect(prepare).toBeDisabled();
+    await pending.screenshot({ path: info.outputPath('载入表和视图配对.png') });
+    await stageBase();
+    await stageView(child, true, true);
+    await stageView(parent, false, true);
     await plan();
     const sql = await review.locator('pre').innerText();
     const names = ['CREATE TYPE ' + enumeration, 'ALTER TABLE ONLY ' + base + ' ADD COLUMN', 'ADD CONSTRAINT "trail_required"',

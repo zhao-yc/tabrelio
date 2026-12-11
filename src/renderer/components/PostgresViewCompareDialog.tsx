@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { postgresViewCompareSchema, type PostgresViewCompareDetail, type PostgresViewCompareInput,
+import { postgresViewCompareSchema, type PostgresViewCompareDetail, type PostgresViewCompareInput, type PostgresViewPair,
   type PostgresViewComparison, type PostgresViewStaged, type PostgresViewSyncAction, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresViewBatchZh as batchText, postgresViewCompareZh as text } from '../locales/postgresViewCompare.zh-CN';
@@ -22,15 +22,17 @@ function Definition({ label, view }: { label: string; view?: PostgresViewCompare
 }
 
 /** 选择和确认跟随比较快照。提交回执不明时保留现场供核对。 */
-export function PostgresViewCompareDialog({ connections, initial, onBack, onClose, onDirtyChange, onRefresh, onStage, staged }: {
+export function PostgresViewCompareDialog({ connections, initial, onBack, onClose, onDirtyChange, onRefresh, onStage, onRemember, initialPair, staged }: {
   connections: readonly { id: string; name: string }[]; initial: Sides;
   onBack(): void; onClose(): void; onDirtyChange(value: boolean): void; onRefresh(connectionId: string): void;
-  onStage?(view: PostgresViewStaged): string | undefined; staged?: PostgresViewStaged;
+  onStage?(view: PostgresViewStaged): string | undefined; onRemember?(view: PostgresViewPair): string | undefined;
+  initialPair?: PostgresViewPair; staged?: PostgresViewStaged;
 }) {
-  const initialName = staged?.create ? postgresRelationName(staged.target) : undefined;
-  const [source, setSource] = useState<Endpoint>({ ...initial.source, table: staged?.source ?? '' });
-  const [target, setTarget] = useState<Endpoint>({ ...initial.target, table: staged && !staged.create ? staged.target : '' });
-  const [create, setCreate] = useState(staged?.create ?? false), [schema, setSchema] = useState(initialName?.schema ?? ''), [name, setName] = useState(initialName?.name ?? '');
+  const pair = staged ?? initialPair;
+  const initialName = pair?.create ? postgresRelationName(pair.target) : undefined;
+  const [source, setSource] = useState<Endpoint>({ ...initial.source, table: pair?.source ?? '' });
+  const [target, setTarget] = useState<Endpoint>({ ...initial.target, table: pair && !pair.create ? pair.target : '' });
+  const [create, setCreate] = useState(pair?.create ?? false), [schema, setSchema] = useState(initialName?.schema ?? ''), [name, setName] = useState(initialName?.name ?? '');
   const [schemas, setSchemas] = useState<string[]>(), [schemaError, setSchemaError] = useState('');
   const [report, setReport] = useState<PostgresViewComparison>(), [selected, setSelected] = useState<PostgresViewSyncAction[]>([]);
   const [preview, setPreview] = useState<PostgresViewSyncPreview>(), [confirmation, setConfirmation] = useState('');
@@ -58,6 +60,13 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
   function edit(change: () => void) {
     if (active.current || unknown) return;
     change(); setReport(undefined); setSelected([]); clearPreview();
+  }
+
+  function remember() {
+    if (active.current || unknown || !ready || !onRemember) return;
+    const request = postgresViewCompareSchema.safeParse({ source, target: destination, taskId: uid(), create });
+    if (!request.success) { setError(request.error.issues[0]?.message ?? text.stale); return; }
+    setError(onRemember({ source: source.table, target: destination.table, create }) ?? '');
   }
 
   async function run(operation: 'read' | 'preview' | 'apply') {
@@ -151,6 +160,7 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
       </>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
+      {onRemember && <button disabled={disabled || !ready} onClick={remember}>{text.remember}</button>}
       {onStage ? <button className="primary" disabled={disabled || !report || !selected.length} onClick={() => {
         if (!active.current && report) setError(onStage({ source: source.table, target: destination.table, create, selected, comparison: report.stamp }) ?? '');
       }}>{text.stage}</button> : <>

@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构比较方案可复用已有表、待建空表及已有或待建视图的限定名配对。载入前核对对象类型和补建目标占用，视图恢复后重新比较再暂存。M02 继续为部分覆盖。[结构比较方案和换向](development/postgres-structure-compare-20261202.md#结构比较方案和换向)
+
 MySQL 和 MariaDB 的结构比较方案可保存纯视图或表与视图的组合配对。载入时核对对象类型和连接绑定，换向时一并交换表与视图。M02 继续为部分覆盖。[保存和载入结构比较方案](development/schema-compare-connected-preview.md#保存和载入结构比较方案)
 
 MySQL 和 MariaDB 的已有视图结构同步可手动配对异名目标。批内依赖按配对更新，先同步被引用的视图，并保留各目标定义者及已有输出列。M02 继续为部分覆盖。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)

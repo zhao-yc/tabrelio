@@ -23,13 +23,16 @@ const selection = {
 const validSelection = (input: { create: boolean; selected: z.infer<typeof action>[] }) =>
   input.create ? input.selected.length === 1 && input.selected[0] === 'create' : !input.selected.includes('create');
 export const postgresViewSyncPreviewSchema = postgresViewCompareSchema.safeExtend(selection).refine(validSelection);
-export const postgresViewStagedSchema = z.object({ source: viewName, target: viewName, create: z.boolean(), ...selection }).strict()
-  .refine(input => validDestination(input.target, input.create) && validSelection(input), '请选择有效的视图目标和可同步差异');
+export const postgresViewPairSchema = z.object({ source: viewName, target: viewName, create: z.boolean() }).strict()
+  .refine(input => validDestination(input.target, input.create), '请选择有效的视图目标');
+export const postgresViewStagedSchema = postgresViewPairSchema.safeExtend(selection)
+  .refine(validSelection, '请选择有效的视图目标和可同步差异');
 export const postgresViewSyncApplySchema = postgresViewSyncPreviewSchema.safeExtend({ token: z.uuid(), confirmation: z.string().min(1).max(1024) });
 export type PostgresViewCompareInput = z.infer<typeof postgresViewCompareSchema>;
 export type PostgresViewSyncPreviewInput = z.infer<typeof postgresViewSyncPreviewSchema>;
 export type PostgresViewSyncApplyInput = z.infer<typeof postgresViewSyncApplySchema>;
 export type PostgresViewSyncAction = z.infer<typeof action>;
+export type PostgresViewPair = z.infer<typeof postgresViewPairSchema>;
 export type PostgresViewStaged = z.infer<typeof postgresViewStagedSchema>;
 export type PostgresViewCompareDetail = {
   definition: string; columns: { name: string; type: string }[]; options: string[]; comment: string | null;

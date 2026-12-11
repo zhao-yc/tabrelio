@@ -229,6 +229,9 @@ describe('PostgreSQL 多表结构比较方案', () => {
   const configuration = { ...scope, source: { connectionId: 'pg', database: 'staging' }, target: { connectionId: 'pg', database: 'dev' },
     pairs: [{ source: '"public"."账簿.明细"', target: '"对照 区"."账簿"' }, { source: '"public"."流水"', target: '"public"."流水"' }] };
   const request = { ...scope, kind: 'add', profile: { name: '月末核对', configuration } };
+  const createTables = [{ source: '"public"."产品"', target: '"对照 区"."产品副本"' }];
+  const viewPairs = [{ source: '"public"."日报"', target: '"对照 区"."日报副本"', create: true },
+    { source: '"public"."汇总"', target: '"对照 区"."已有汇总"', create: false }];
 
   it('沿用旧存储格式并隔离同名的 MySQL 结构方案和 PostgreSQL 数据方案', async () => {
     store.saveConnection(connection);
@@ -264,12 +267,38 @@ describe('PostgreSQL 多表结构比较方案', () => {
       { ...configuration, pairs: [{ ...first, comparison: 'a'.repeat(64), selected: ['字段'] }] },
       { ...configuration, source: { ...configuration.source, password: '凭据' } },
       { ...configuration, confirmation: 'dev' },
+      { ...configuration, pairs: [] },
+      { ...configuration, createTables: [{ ...createTables[0], target: first.target }] },
+      { ...configuration, createTables, viewPairs: [{ ...viewPairs[0], source: createTables[0].source }] },
+      { ...configuration, viewPairs: [{ ...viewPairs[0], comparison: 'a'.repeat(64), selected: ['create'] }] },
     ]) {
       const input = { ...request, profile: { ...request.profile, configuration: bad } };
       expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
       expect(() => store.mutateDataCompareProfiles(input)).toThrow();
     }
     expect(readFileSync(file)).toEqual(before);
+  });
+
+  it('持久化补建表和有序视图配对，并允许只保存视图', async () => {
+    store.saveConnection(connection);
+    const mixed = { ...configuration, createTables, viewPairs };
+    const viewsOnly = { ...configuration, pairs: [], viewPairs };
+    store.mutateDataCompareProfiles({ ...request, profile: { name: '表和视图', configuration: mixed } });
+    store.mutateDataCompareProfiles({ ...request, profile: { name: '仅视图', configuration: viewsOnly } });
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    const selections = store.listDataCompareProfiles(scope);
+    expect(selections.map(selected => store.readDataCompareProfile({ ...scope, selected }))).toEqual([mixed, viewsOnly]);
+  });
+
+  it('补建目标查询只接受有数据库范围的限定关系名', () => {
+    const parameters = { connectionId: 'pg', database: 'dev', checkCreation: [createTables[0].target] };
+    expect(validateCommand('postgres.compareData.catalogue', parameters)).toEqual(parameters);
+    for (const input of [{ ...parameters, database: undefined }, { ...parameters, views: true },
+      { ...parameters, table: createTables[0].target }, { ...parameters, checkCreation: ['产品'] },
+      { ...parameters, checkCreation: ['"pg_catalog"."pg_class"'] }]) {
+      expect(() => validateCommand('postgres.compareData.catalogue', input)).toThrow();
+    }
   });
 });
 

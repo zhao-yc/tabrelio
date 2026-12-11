@@ -7,7 +7,8 @@ import { parsePostgresCatalogName } from './postgresSql';
 import { postgresViewBatchLimits, postgresViewStagedSchema } from './postgresViewCompare';
 
 const endpoint = postgresTableTargetSchema.omit({ tabId: true });
-const tablePair = z.object({ source: endpoint.shape.table, target: endpoint.shape.table }).strict();
+export const postgresStructureTablePairSchema = z.object({ source: endpoint.shape.table, target: endpoint.shape.table }).strict();
+const tablePair = postgresStructureTablePairSchema;
 const distinctTables = (tables: readonly z.infer<typeof tablePair>[]) =>
   new Set(tables.map(table => table.source)).size === tables.length && new Set(tables.map(table => table.target)).size === tables.length;
 export const postgresStructureTablePairsSchema = z.array(tablePair).min(1).max(batchPairLimit).refine(distinctTables, '结构同步含重复表配对');
@@ -25,7 +26,7 @@ export const postgresStructureSyncApplySchema = pair.extend({ ...selection, toke
   .strict().refine(distinct, distinctMessage);
 export const postgresStructureScopeSchema = endpoint.omit({ table: true });
 export const postgresStructureBatchCreateLimit = 16;
-const creationPair = tablePair.refine(({ source, target }) => {
+export const postgresStructureCreationPairSchema = tablePair.refine(({ source, target }) => {
   const name = parsePostgresCatalogName(target);
   return !!parsePostgresCatalogName(source) && !!name && postgresNewIdentifier.safeParse(name.schema).success &&
     postgresNewIdentifier.safeParse(name.name).success && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
@@ -33,7 +34,7 @@ const creationPair = tablePair.refine(({ source, target }) => {
 export const postgresStructureBatchPreviewSchema = z.object({
   taskId: z.uuid(), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
   tables: z.array(tablePair.extend(selection)).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
-  createTables: z.array(creationPair).min(1).max(postgresStructureBatchCreateLimit).optional(),
+  createTables: z.array(postgresStructureCreationPairSchema).min(1).max(postgresStructureBatchCreateLimit).optional(),
   views: z.array(postgresViewStagedSchema).min(1).max(postgresViewBatchLimits.views).optional(),
   tablePairs: postgresStructureTablePairsSchema.optional(),
 }).strict().refine(input => {

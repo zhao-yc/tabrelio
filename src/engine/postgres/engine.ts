@@ -33,6 +33,7 @@ import {
   firstPostgresStatement,
   currentPostgresStatement,
   postgresIdentifier,
+  postgresRelationName,
   postgresSqlContentStart,
 } from '../../shared/postgresSql';
 import { PostgresConnection } from './connection';
@@ -2024,6 +2025,23 @@ export class PostgresEngine {
             const relation = await readRelation(managed, input.table);
             if (!['r', 'p'].includes(relation.kind)) throw Error('字段映射只支持 PostgreSQL 普通表或分区表');
             return relation.columns.map(column => column.name);
+          }
+          if (Array.isArray(input.checkCreation)) {
+            // 按准确限定名检查所有关系占用，覆盖普通目录未列出的索引、序列及物化视图。
+            const targets = (input.checkCreation as string[]).map(label => {
+              const { schema, name } = postgresRelationName(label);
+              return { label, schema_name: schema, relation_name: name };
+            });
+            const result = await managed.query(`
+              SELECT item.label
+              FROM pg_catalog.jsonb_to_recordset($1::jsonb) AS item(label text, schema_name text, relation_name text)
+              LEFT JOIN pg_catalog.pg_namespace n ON n.nspname::text = item.schema_name
+              WHERE n.oid IS NULL OR NOT pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+                OR NOT pg_catalog.has_schema_privilege(n.oid, 'CREATE')
+                OR EXISTS (SELECT FROM pg_catalog.pg_class c WHERE c.relnamespace = n.oid AND c.relname::text = item.relation_name)
+            `, [JSON.stringify(targets)], { rows: targets.length, bytes: 128 * 1024 });
+            if (result.truncated || result.rows.some(row => typeof row.c0 !== 'string')) throw Error('补建目标目录回包不完整');
+            return result.rows.map(row => String(row.c0));
           }
           const sql = input.database ? `
             SELECT n.nspname, c.relname

@@ -1,4 +1,9 @@
-import { schemaCompareBatchZh } from './schemaCompareBatch.zh-CN';
+import { schemaCompareBatchProfilesZh, schemaCompareBatchZh } from './schemaCompareBatch.zh-CN';
+
+export const postgresStructureBatchProfilesZh = {
+  ...schemaCompareBatchProfilesZh,
+  hint: '在本机保存两侧数据库、表与视图配对及补建目标。载入后请重新比较。',
+};
 
 export const postgresStructureBatchZh = {
   ...schemaCompareBatchZh,
@@ -23,6 +28,10 @@ export const postgresStructureBatchZh = {
   plannedCreation: '待建空表', stagedCreation: '已加入待建表。已有外键引用这些表时，请重新核对相关差异。',
   creationLimit: (limit: number) => `一个结构同步清单最多暂存 ${limit} 张待建表`,
   creationConflict: '待建表的来源已配对或目标名称已使用，请调整后重试',
+  unavailableCreation: (name: string) => `方案中的补建目标「${name}」已被占用或所在 schema 不可创建。`,
+  swappedWithCreations: (count: number) => `已交换现有对象的配对方向，移除 ${count} 项补建配对。请重新比较。`,
+  pendingViews: '待比较视图',
+  viewPairKept: '已保留视图配对',
   addView: '比较或补建视图', reviewView: '核对视图差异', plannedView: '待建视图', alterView: '同步视图',
   viewDependencies: '视图依赖配对',
   viewLimit: (limit: number) => `一个结构同步清单最多暂存 ${limit} 个视图`,

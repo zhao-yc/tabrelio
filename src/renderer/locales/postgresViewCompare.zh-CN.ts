@@ -8,6 +8,7 @@ export const postgresViewCompareZh = {
   noSchemas: '目标库中没有可建视图的 schema', noDiff: '两侧视图定义、备注和选项一致',
   definition: '视图定义', outputs: '输出列', options: '视图选项', comment: '视图备注',
   stage: '将视图加入同步清单', backToQueue: '返回同步清单',
+  remember: '保留视图配对',
   actions: { create: '创建目标视图', definition: '同步视图定义', options: '同步视图选项', comment: '同步视图备注' },
 };
 
