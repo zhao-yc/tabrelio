@@ -64,12 +64,15 @@ it('重名与写盘失败均保留旧版本，同一修订可重试', () => {
   expect(next.revision).not.toBe(selected.revision);
 });
 
-it('已有视图同步只接受同名视图的预览，不能和建表或保存方案混用', () => {
+it('已有视图同步可配对异名目标，拒绝非选中来源和重复目标', () => {
   const comparison = { ...configuration, tables: [], views: ['visible_orders'], content: 'syncViews' as const };
   const preview = { ...comparison, taskId: '视图比较任务' };
   expect(validateCommand('mysql.dataTransfer.preview', preview)).toEqual(preview);
   expect(() => validateCommand('mysql.dataTransfer.preview', { ...preview, tables: ['orders'] })).toThrow();
-  expect(() => validateCommand('mysql.dataTransfer.preview', { ...preview, tableNames: [{ source: 'visible_orders', target: 'other' }] })).toThrow();
+  const aliased = { ...preview, tableNames: [{ source: 'visible_orders', target: 'other' }] };
+  expect(validateCommand('mysql.dataTransfer.preview', aliased)).toEqual(aliased);
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...aliased, views: ['visible_orders', 'OTHER'] })).toThrow();
+  expect(() => validateCommand('mysql.dataTransfer.preview', { ...preview, tableNames: [{ source: 'unselected', target: 'other' }] })).toThrow();
   expect(() => store.mutateMysqlDataTransferProfiles({ kind: 'add', profile: { name: '已有视图', configuration: comparison } })).toThrow();
 });
 

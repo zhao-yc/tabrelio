@@ -40,6 +40,12 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
     for (const connection of [source, target]) await connection.query('CREATE VIEW consumer AS SELECT id,label FROM shared_feed');
     await source.query('CREATE VIEW incompatible AS SELECT id FROM compatible');
     await target.query('CREATE VIEW incompatible AS SELECT id,label FROM compatible');
+    await source.query('CREATE VIEW base_publish AS SELECT id,label FROM compatible WHERE id=1');
+    await source.query('CREATE VIEW report_publish AS SELECT base_publish.id,base_publish.label FROM base_publish');
+    for (const name of ['base_archive', 'report_archive'])
+      await target.query('CREATE VIEW ?? AS SELECT id,label FROM compatible WHERE id=8', [name]);
+    await target.query('CREATE TABLE base_publish (marker INT PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('INSERT INTO base_publish VALUES (47)');
 
     const profile = (port: number, database: string, name: string): NetworkConnectionProfile => ({ id: '', dialect, name, group: '', color: '#123456',
       host: '127.0.0.1', port, database, user: sourceDb, password, rememberPassword: false });
@@ -128,7 +134,7 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
       const category = differences.getByLabel(batchText.catalogueCategory);
       await batch.getByRole('button', { name: batchText.load, exact: true }).click();
       if (!await category.isVisible()) await differences.locator('summary').click();
-      await category.selectOption('commonViews');
+      await category.selectOption('viewPairs');
       for (const name of names) await differences.getByRole('checkbox', { name: name + ' · 视图', exact: true }).check();
       await differences.getByRole('button', { name: batchText.compareViews, exact: true }).click();
       return page.getByRole('dialog', { name: batchText.viewComparisonTitle, exact: true });
@@ -171,6 +177,53 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
     await expect(sync.getByText('shared_feed · ' + transfer.sameView, { exact: true })).toBeVisible();
     await expect(syncButton).toBeDisabled();
     await sync.getByRole('button', { name: batchText.back, exact: true }).click();
+
+    await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+    const category = differences.getByLabel(batchText.catalogueCategory);
+    if (!await category.isVisible()) await differences.locator('summary').click();
+    await category.selectOption('viewPairs');
+    const openAliases = differences.getByRole('button', { name: batchText.compareViews, exact: true });
+    for (const name of ['report_publish', 'base_publish'])
+      await differences.getByRole('checkbox', { name: name + ' · 视图', exact: true }).check();
+    await expect(openAliases).toBeDisabled();
+    const viewTarget = (name: string) => differences.getByLabel(batchText.viewTarget(name), { exact: true });
+    await differences.getByRole('button', { name: batchText.pairView('base_publish'), exact: true }).click();
+    await viewTarget('base_publish').selectOption('base_archive');
+    await differences.getByRole('button', { name: batchText.pairView('report_publish'), exact: true }).click();
+    await viewTarget('report_publish').selectOption('base_archive');
+    await expect(differences.getByText(batchText.duplicateViewTarget, { exact: true })).toBeVisible();
+    await expect(openAliases).toBeDisabled();
+    await viewTarget('report_publish').selectOption('report_archive');
+    const aliasDefiners = () => target!.query("SELECT TABLE_NAME AS name,DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('base_archive','report_archive') ORDER BY TABLE_NAME");
+    const [beforeAliases] = await aliasDefiners();
+    const [beforeSource] = await source.query('SHOW CREATE VIEW report_publish');
+    await openAliases.click();
+    const aliased = page.getByRole('dialog', { name: batchText.viewComparisonTitle, exact: true });
+    const reviewAliases = aliased.getByRole('button', { name: transfer.compareViews, exact: true });
+    const aliasSummary = transfer.tablePair('report_publish', 'report_archive');
+    await reviewAliases.click();
+    await aliased.getByText(aliasSummary + ' · ' + transfer.changedView, { exact: true }).click();
+    const viewReview = aliased.getByRole('region', { name: transfer.comparedViews, exact: true });
+    const summaries = viewReview.locator('summary');
+    await expect(summaries).toHaveText([
+      transfer.tablePair('base_publish', 'base_archive') + ' · ' + transfer.changedView,
+      aliasSummary + ' · ' + transfer.changedView,
+    ]);
+    const changedSql = (await viewReview.locator('pre:visible').allTextContents())[1];
+    expect(changedSql).toContain(`VIEW \`${targetDb}\`.\`report_archive\``);
+    expect(changedSql).toContain(`\`${targetDb}\`.\`base_archive\``);
+    expect((await target.query('SELECT * FROM report_archive'))[0]).toEqual([]);
+    await aliased.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+    await aliased.getByRole('checkbox', { name: transfer.viewSyncAcknowledge, exact: true }).check();
+    await aliased.getByRole('button', { name: transfer.applyViews, exact: true }).click();
+    await expect(aliased.getByRole('status')).toContainText(transfer.viewsUpdated);
+    expect((await target.query('SELECT * FROM report_archive'))[0]).toEqual([{ id: 1, label: '目标原有记录' }]);
+    expect((await target.query('SELECT * FROM base_publish'))[0]).toEqual([{ marker: 47 }]);
+    expect((await aliasDefiners())[0]).toEqual(beforeAliases);
+    expect((await source.query('SHOW CREATE VIEW report_publish'))[0]).toEqual(beforeSource);
+    await reviewAliases.click();
+    await expect(aliased.getByText(aliasSummary + ' · ' + transfer.sameView, { exact: true })).toBeVisible();
+    await aliased.getByRole('button', { name: batchText.back, exact: true }).click();
 
     await source.query('CREATE TABLE current_ledger (id INT PRIMARY KEY, added INT DEFAULT 17) ENGINE=InnoDB');
     await target.query('CREATE TABLE archived_ledger (id INT PRIMARY KEY) ENGINE=InnoDB');

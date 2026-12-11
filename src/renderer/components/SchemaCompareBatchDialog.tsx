@@ -246,16 +246,17 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     return added || removed || changed || unknown ? text.summaryCounts(added, removed, changed, unknown) : text.same;
   }
 
-  /** 复用传输的严格输入门槛。实际同名检查和建表依据仍由原引擎生成。 */
-  function openObjectTransfer(tables: string[], views: string[], synchronizeViews = false) {
+  /** 目录配对随候选对象一并交给引擎，预览时重新核对具体目标视图及其依赖。 */
+  function openObjectTransfer(tables: string[], views: string[], viewPairs?: ComparePair[]) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
+    const tableNames = viewPairs?.filter(pair => pair.source !== pair.target);
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
       source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}),
-      content: synchronizeViews ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
+      ...(tableNames?.length ? { tableNames } : {}), content: viewPairs ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
     });
     if (!parsed.success) { setError(mysqlDataTransferZh.invalid); return; }
     setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views,
-      ...(synchronizeViews ? { synchronizeViews: true as const } : {}) });
+      ...(parsed.data.tableNames ? { tableNames: parsed.data.tableNames } : {}), ...(viewPairs ? { synchronizeViews: true as const } : {}) });
   }
 
   function updateStages(items: SchemaCompareStagedPlan[]) {
@@ -373,7 +374,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       {catalogue && <>
         <p>{text.directories(sourceNames.length, targetNames.length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
         {services.objectCatalogue && <SchemaCompareCatalogueDifferences catalogue={catalogue} pairs={pairs} disabled={busy}
-          create={openObjectTransfer} compareViews={views => openObjectTransfer([], views, true)}/>}
+          create={openObjectTransfer} compareViews={pairs => openObjectTransfer([], pairs.map(pair => pair.source), pairs)}/>}
         <fieldset className="schema-compare-pair-form" disabled={busy}>
           <Field label={text.filter}><input type="search" aria-label={text.filter} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); setNotice(''); }}/></Field>
           <button type="button" onClick={() => append(suggestComparePairs(sources, targets, false, sameScope))}>{text.pairSame}</button>

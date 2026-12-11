@@ -220,7 +220,7 @@ export class MysqlDataTransferTasks {
       });
       if (!incompleteBindings && !views.some(view => view.blocked))
         tables.push(...views.filter(view => !view.same).map(view => ({ ...tableLabel(view.sourceName, view.name), kind: 'view' as const, sql: view.sql })));
-      const comparedViews = viewSync && !incompleteBindings ? views.map(view => ({ name: view.name, currentSql: view.currentSql!, desiredSql: view.sql, same: !!view.same,
+      const comparedViews = viewSync && !incompleteBindings ? views.map(view => ({ ...tableLabel(view.sourceName, view.name), currentSql: view.currentSql!, desiredSql: view.sql, same: !!view.same,
         ...(view.blocked ? { blocked: view.blocked } : {}) })) : undefined;
       const foreignKeyStatements = incompleteBindings ? [] : destinations.flatMap(table => {
         const keys = deferred.get(table.name);

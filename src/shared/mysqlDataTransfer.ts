@@ -101,8 +101,8 @@ export const mysqlDataTransferConfigurationSchema = z.object({
       context.addIssue({ code: 'custom', path: ['mappings'], message: '字段映射必须对应已选择的现有目标表' });
     if (!objects.length || objects.length > mysqlDataTransferLimits.tables || new Set(objects.map(name => name.toLowerCase())).size !== objects.length)
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
-    if (input.content === 'syncViews' && (input.tables.length || !input.views?.length || input.tableNames))
-      context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });
+    if (input.content === 'syncViews' && (input.tables.length || !input.views?.length))
+      context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步须选择视图。' });
     if (input.collationMappings && (!creates && !input.views ||
         new Set(input.collationMappings.map(item => item.charset + '/' + item.sourceCollation)).size !== input.collationMappings.length))
       context.addIssue({ code: 'custom', path: ['collationMappings'], message: '排序规则映射只用于跨系列结构迁移，每个源规则只能设置一次。' });
@@ -151,7 +151,7 @@ export const mysqlDataTransferReleaseSchema = z.object({ previewId: z.uuid() }).
 export type MysqlDataTransferEndpoint = z.infer<typeof mysqlDataTransferEndpointSchema>;
 export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferConfigurationSchema>;
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
-export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views'> & { synchronizeViews?: true };
+export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views' | 'tableNames'> & { synchronizeViews?: true };
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
 /** 未覆盖的表使用批次默认方式，按源表名关联以保留按外键重排后的设置。 */
 export function mysqlDataTransferTableContents(input: { content: z.infer<typeof transferContent>; tables: readonly string[];
@@ -178,7 +178,7 @@ export interface MysqlDataTransferPreview {
   triggerDependencies?: { source: MysqlDataTransferTableReference; target?: MysqlDataTransferTableReference }[];
   viewDependencies?: { source: MysqlDataTransferTableReference; target?: MysqlDataTransferTableReference }[];
   verifyForeignKeysBeforeCommit: boolean;
-  comparedViews?: { name: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
+  comparedViews?: { name: string; sourceName?: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];
   sourceSelection?: (MysqlDataTransferTableLabel & { rows: number; filtered: boolean })[];
   merge?: (MysqlDataTransferTableLabel & { matchedRows: number; insertedRows: number; retainedRows: number; skippedSourceRows?: number;

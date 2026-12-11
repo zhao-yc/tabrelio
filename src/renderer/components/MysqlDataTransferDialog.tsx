@@ -192,9 +192,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   };
   const selectedFilters = filterOption ? sourceFilters.filter(filter => filter.filters.length && dataTables.includes(filter.table)) : [];
   const selectedTargetFilters = targetFilters.filter(filter => filter.filters.length && rangeTables.includes(filter.table));
-  const targetTableOf = (table: string) => tableNames.find(item => item.source === table)?.target ?? table;
-  const targetName = tableNames.find(item => item.source === currentTable)?.target ?? '';
-  const currentTableNames = initialStructure ? [] : tableNames.filter(item => objects.includes(item.source));
+  const currentTableNames = initialStructure ? initialStructure.tableNames ?? [] : tableNames.filter(item => objects.includes(item.source));
+  const targetTableOf = (table: string) => currentTableNames.find(item => item.source === table)?.target ?? table;
+  const targetName = currentTableNames.find(item => item.source === currentTable)?.target ?? '';
   const currentMappings = mappings.filter(item => isMysqlDataTransferExistingTableMode(contents.get(item.table)))
     .map(({ table, fields, matchKey }) => ({ table, fields, ...(isMysqlDataTransferPrimaryMode(contents.get(table)) && matchKey ? { matchKey } : {}) }));
   const currentMatchKey = currentMappings.find(item => item.table === currentTable)?.matchKey;
@@ -483,7 +483,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     {initialStructure ? <>
       <p>{endpointName(source)} → {endpointName(target)}</p>
       <fieldset><legend>{synchronizeViews ? text.viewSelection : text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}
-        {views.map(name => <li key={name}>{text.view} {name}</li>)}</ul></fieldset>
+        {views.map(name => <li key={name}>{text.view} {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}</ul></fieldset>
     </> : <>
     <div className="schema-compare-endpoints">
       {endpoint(text.source, source, value => {
@@ -712,7 +712,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       </details>}
       {preview.comparedViews && <section aria-label={text.comparedViews}>
         {preview.comparedViews.map(view => <details key={view.name}>
-          <summary>{view.name} · {view.blocked ? text.blockedView : view.same ? text.sameView : text.changedView}</summary>
+          <summary>{view.sourceName ? text.tablePair(view.sourceName, view.name) : view.name} · {view.blocked ? text.blockedView : view.same ? text.sameView : text.changedView}</summary>
           {view.blocked && <p>{view.blocked}</p>}
           <p>{text.currentViewSql}</p><pre>{view.currentSql}</pre>
           {!view.same && <><p>{text.desiredViewSql}</p><pre>{view.desiredSql}</pre></>}

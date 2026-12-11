@@ -260,22 +260,23 @@ test('MySQL 与 MariaDB 迁移表、视图和附属触发器，核对实际查�
     await target.query('CREATE TABLE portable_view_base' + viewBase + chosenCollation);
     await target.query("INSERT INTO portable_view_base VALUES (1,'目标数据')");
     await target.query('SET NAMES utf8mb4 COLLATE ' + chosenCollation);
-    await target.query('CREATE VIEW portable_view_sync AS SELECT id FROM portable_view_base');
-    await target.query('CREATE VIEW portable_view_consumer AS SELECT id FROM portable_view_sync');
+    await target.query('CREATE VIEW portable_view_archive AS SELECT id FROM portable_view_base');
+    await target.query('CREATE VIEW portable_view_consumer AS SELECT id FROM portable_view_archive');
     await source.query('CREATE SQL SECURITY INVOKER VIEW portable_view_sync AS SELECT id,caption FROM portable_view_base');
     const sync: MysqlDataTransferConfiguration = { ...config, content: 'syncViews', tables: [], views: ['portable_view_sync'],
+      tableNames: [{ source: 'portable_view_sync', target: 'portable_view_archive' }],
       collationMappings: explicit.collationMappings };
     expect((await transfer({ ...sync, collationMappings: undefined }, false)).preview)
       .toMatchObject({ collationSelectionRequired: true, tables: [] });
-    const [definer] = await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_view_sync'");
-    expect((await transfer(sync)).result).toMatchObject({ status: 'completed', tables: [{ name: 'portable_view_sync', structure: 'updated' }] });
-    expect((await target.query('SELECT * FROM portable_view_sync'))[0]).toEqual([{ id: 1, caption: '目标数据' }]);
+    const [definer] = await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_view_archive'");
+    expect((await transfer(sync)).result).toMatchObject({ status: 'completed', tables: [{ name: 'portable_view_archive', sourceName: 'portable_view_sync', structure: 'updated' }] });
+    expect((await target.query('SELECT * FROM portable_view_archive'))[0]).toEqual([{ id: 1, caption: '目标数据' }]);
     expect((await target.query('SELECT * FROM portable_view_consumer'))[0]).toEqual([{ id: 1 }]);
-    expect((await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_view_sync'"))[0]).toEqual(definer);
-    expect((await transfer(sync, false)).preview.comparedViews).toMatchObject([{ name: 'portable_view_sync', same: true }]);
+    expect((await target.query("SELECT DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_view_archive'"))[0]).toEqual(definer);
+    expect((await transfer(sync, false)).preview.comparedViews).toMatchObject([{ name: 'portable_view_archive', sourceName: 'portable_view_sync', same: true }]);
     await source.query('CREATE OR REPLACE VIEW portable_view_sync AS SELECT caption FROM portable_view_base');
-    expect((await transfer(sync, false)).preview.comparedViews).toMatchObject([{ name: 'portable_view_sync', blocked: expect.stringContaining('已有输出列') }]);
-    expect((await target.query('SELECT * FROM portable_view_sync'))[0]).toEqual([{ id: 1, caption: '目标数据' }]);
+    expect((await transfer(sync, false)).preview.comparedViews).toMatchObject([{ name: 'portable_view_archive', blocked: expect.stringContaining('已有输出列') }]);
+    expect((await target.query('SELECT * FROM portable_view_archive'))[0]).toEqual([{ id: 1, caption: '目标数据' }]);
 
     await source.query('ALTER DATABASE ?? DEFAULT CHARACTER SET utf8mb4 COLLATE ' + originalCollation, [sourceDb]);
     await source.query("CREATE TABLE portable_trigger_base (id INT PRIMARY KEY, label VARCHAR(60) NOT NULL, " +

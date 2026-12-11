@@ -39,7 +39,7 @@ export const mysqlDataTransferZh = {
   compareViews: '比较定义', applyViews: '确认同步视图', comparedViews: '视图定义差异',
   currentViewSql: '目标当前定义', desiredViewSql: '同步后的目标定义', sameView: '定义相同', changedView: '定义有差异', blockedView: '暂不能同步',
   viewSelection: '所选视图', viewSyncAcknowledge: '确认按预览修改这些目标视图',
-  viewSyncLimits: '受支持的 MySQL 和 MariaDB 版本可同步兼容的同名视图，在现有输出列末尾新增字段，并保留目标定义者。',
+  viewSyncLimits: '受支持的 MySQL 和 MariaDB 版本可同步已配对的兼容视图，在现有输出列末尾新增字段，并保留目标定义者。',
   viewSyncConsequences: '每条 ALTER VIEW 独立提交。应用会在发送前复核定义，服务器在执行时获取元数据锁。请在同步期间避免外部修改目标视图。',
   includeTriggers: '一并迁移所选表的触发器', triggerSteps: '查看触发器安装预览', noTriggers: '所选表没有触发器',
   triggerConsequences: '触发器在表结构完成且数据提交后安装。新触发器使用目标连接账号作为定义者。',

@@ -110,7 +110,7 @@ test('传输和同步跨库视图时按完整依赖标识配对到现有对象',
     await batch.getByRole('button', { name: batchText.load, exact: true }).click();
     const differences = batch.locator('.schema-compare-catalogue-differences');
     await differences.locator('summary').click();
-    await differences.getByLabel(batchText.catalogueCategory).selectOption('commonViews');
+    await differences.getByLabel(batchText.catalogueCategory).selectOption('viewPairs');
     await differences.getByRole('checkbox', { name: 'current_feed · 视图', exact: true }).check();
     await differences.getByRole('button', { name: batchText.compareViews, exact: true }).click();
     const sync = page.getByRole('dialog', { name: batchText.viewComparisonTitle, exact: true });
