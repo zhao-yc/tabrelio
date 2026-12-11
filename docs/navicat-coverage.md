@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+MySQL 和 MariaDB 的结构比较方案可保存纯视图或表与视图的组合配对。载入时核对对象类型和连接绑定，换向时一并交换表与视图。M02 继续为部分覆盖。[保存和载入结构比较方案](development/schema-compare-connected-preview.md#保存和载入结构比较方案)
+
 MySQL 和 MariaDB 的已有视图结构同步可手动配对异名目标。批内依赖按配对更新，先同步被引用的视图，并保留各目标定义者及已有输出列。M02 继续为部分覆盖。[比较与同步已有视图](development/schema-compare-connected-preview.md#比较与同步已有视图)
 
 SQLite 批量视图同步可手动配对异名目标及补建新名称，并重绑批内视图依赖。替换保留目标附属触发器，冲突配对在预览时拦截。M02 继续为部分覆盖。[批量同步异名视图](development/sqlite-indexes-20261101.md#批量同步异名视图)

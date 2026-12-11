@@ -4,6 +4,8 @@ import { batchPairLimit, dataCompareBatchConfigurationSchema, sameCompareScope }
 import { tableDataCompareRequestSchema } from './postgresDataCompare';
 import { postgresStructureScopeSchema, postgresStructureTablePairsSchema } from './postgresStructureCompare';
 import { schemaCompareScopeSchema, schemaCompareTargetSchema } from './schemaCompare';
+import { mysqlBackupTableName } from './mysqlDatabaseBackup';
+import { mysqlDataTransferLimits } from './mysqlDataTransfer';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { sqliteTableFilterSchema } from './sqliteTableBrowse';
 import { sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit } from './sqliteTableCreate';
@@ -33,12 +35,17 @@ const name = z.string().trim().min(1).max(dataCompareProfileLimits.name).refine(
 const structureTable = schemaCompareTargetSchema.shape.table;
 export const schemaCompareBatchConfigurationSchema = z.object({
   family: z.literal('mysql'), area: z.literal('structure'), source: schemaCompareScopeSchema, target: schemaCompareScopeSchema,
-  pairs: z.array(z.object({ source: structureTable, target: structureTable }).strict()).min(1).max(batchPairLimit),
-}).strict().refine(({ source, target, pairs }) =>
-  new Set(pairs.map(pair => pair.source)).size === pairs.length &&
-  new Set(pairs.map(pair => pair.target)).size === pairs.length &&
-  (!sameCompareScope(source, target) || pairs.every(pair => pair.source !== pair.target)),
-'结构比较方案含重复映射或将表与自身比较');
+  pairs: z.array(z.object({ source: structureTable, target: structureTable }).strict()).max(batchPairLimit),
+  viewPairs: z.array(z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict()).min(1).max(mysqlDataTransferLimits.tables).optional(),
+}).strict().refine(({ source, target, pairs, viewPairs = [] }) => {
+  const allPairs = [...pairs, ...viewPairs];
+  const sameViewDatabase = source.connectionId === target.connectionId && source.database.toLowerCase() === target.database.toLowerCase();
+  return allPairs.length > 0 && (['source', 'target'] as const).every(side =>
+    new Set(allPairs.map(pair => pair[side])).size === allPairs.length &&
+    new Set(viewPairs.map(pair => pair[side].toLowerCase())).size === viewPairs.length) &&
+    (!sameCompareScope(source, target) || pairs.every(pair => pair.source !== pair.target)) &&
+    (!sameViewDatabase || viewPairs.every(pair => pair.source.toLowerCase() !== pair.target.toLowerCase()));
+}, '结构比较方案须包含不同对象的有效配对，且名称不能重复');
 export type SchemaCompareBatchConfiguration = z.infer<typeof schemaCompareBatchConfigurationSchema>;
 export const postgresStructureBatchConfigurationSchema = z.object({
   family: z.literal('postgresql'), area: z.literal('structure'), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,

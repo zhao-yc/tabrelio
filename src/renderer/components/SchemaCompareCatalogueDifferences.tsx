@@ -22,19 +22,21 @@ function differences(left: SchemaCompareCatalogueObject[], right: SchemaCompareC
   return { missing, conflicts };
 }
 
-export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, create, compareViews }: {
+export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs, onViewPairsChange, disabled, create, compareViews }: {
   catalogue: [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
   pairs: readonly ComparePair[];
+  viewPairs: readonly ComparePair[];
+  onViewPairsChange(views: ComparePair[]): void;
   disabled: boolean;
   create(tables: string[], views: string[]): void;
-  compareViews(views: ComparePair[]): void;
+  compareViews(views: readonly ComparePair[]): void;
 }) {
-  const [category, setCategory] = useState<Category>('sourceOnly');
+  const [categoryChoice, setCategory] = useState<Category>();
+  const category = categoryChoice ?? (viewPairs.length ? 'viewPairs' : 'sourceOnly');
   const [filter, setFilter] = useState('');
   const [page, setPage] = useState(0);
   const [selection, setSelection] = useState<string[]>([]);
-  const [viewSelection, setViewSelection] = useState<string[]>([]);
-  const [viewOverrides, setViewOverrides] = useState(() => new Map<string, string>());
+  const [uncheckedTargets, setUncheckedTargets] = useState(() => new Map<string, string>());
   const [editingView, setEditingView] = useState('');
   const [left, right] = catalogue;
   const views = new Set(left.filter(object => object.view).map(object => object.name));
@@ -44,17 +46,12 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
   const target = differences(right, left, new Set(pairs.map(pair => pair.target)));
   const names = { sourceOnly: source.missing, targetOnly: target.missing, conflicts: [...new Set([...source.conflicts, ...target.conflicts])], viewPairs: [...views] };
   const comparing = category === 'viewPairs';
-  const candidates = comparing ? views : new Set(source.missing);
-  const selected = (comparing ? viewSelection : selection).filter(name => candidates.has(name));
-  const setSelected = comparing ? setViewSelection : setSelection;
+  const candidates = new Set(source.missing);
+  const selected = comparing ? viewPairs.map(pair => pair.source) : selection.filter(name => candidates.has(name));
   const selectedViews = selected.filter(name => views.has(name));
   const selectedNames = new Set(selected.map(name => name.toLowerCase()));
-  const targetFor = (name: string) => {
-    const target = viewOverrides.get(name) ?? name;
-    return targets.has(target) ? target : '';
-  };
-  const viewPairs = comparing ? selected.map(source => ({ source, target: targetFor(source) })) : [];
-  const pairError = viewPairs.some(pair => !pair.target) ? text.viewTargetRequired :
+  const chosenTargets = new Map(viewPairs.map(pair => [pair.source, pair.target]));
+  const pairError = viewPairs.some(pair => !views.has(pair.source) || !targets.has(pair.target)) ? text.viewTargetRequired :
     new Set(viewPairs.map(pair => pair.target.toLowerCase())).size !== viewPairs.length ? text.duplicateViewTarget : '';
   const matching = names[category].filter(name => name.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()));
   const pageCount = Math.max(1, Math.ceil(matching.length / pageSize));
@@ -75,26 +72,29 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
       </div>
       {!matching.length ? <p>{text.noDifferences}</p> : <ul>{matching.slice(current * pageSize, (current + 1) * pageSize).map(name => {
         const checked = selected.includes(name), supported = mysqlBackupTableName.safeParse(name).success;
-        const targetView = comparing ? targetFor(name) : '';
+        const targetView = comparing ? chosenTargets.get(name) ?? '' : '';
+        const targetAvailable = targets.has(targetView);
         return <li key={name}>{category === 'sourceOnly' || comparing ? <><label>
           <input type="checkbox" checked={checked} disabled={!supported || !checked && (selected.length >= limit || selectedNames.has(name.toLowerCase()))}
             onChange={event => {
               const next = event.target.checked;
-              setSelected(next ? [...selected, name] : selected.filter(value => value !== name));
+              if (comparing && next) {
+                const remembered = uncheckedTargets.get(name);
+                onViewPairsChange([...viewPairs, { source: name, target: remembered || (targets.has(name) ? name : '') }]);
+              } else if (comparing) {
+                setUncheckedTargets(previous => new Map(previous).set(name, targetView));
+                onViewPairsChange(viewPairs.filter(pair => pair.source !== name));
+              } else setSelection(next ? [...selected, name] : selected.filter(value => value !== name));
               if (!next && editingView === name) setEditingView('');
             }}/>
           {' '}{name}{views.has(name) && ' · ' + text.view}{!supported && ' · ' + text.cannotCreateName}
         </label>{comparing && checked && <>
           {' '}<button type="button" aria-label={text.pairView(name)} aria-expanded={editingView === name}
-            onClick={() => setEditingView(editingView === name ? '' : name)}>{targetView || text.chooseViewTarget}</button>
+            onClick={() => setEditingView(editingView === name ? '' : name)}>{targetAvailable ? targetView : text.chooseViewTarget}</button>
           {editingView === name && <Field label={text.viewTarget(name)}><select aria-label={text.viewTarget(name)}
-            value={viewOverrides.has(name) ? targetView : ''} onChange={event => {
-              const value = event.target.value;
-              setViewOverrides(previous => {
-                const next = new Map(previous);
-                if (value) next.set(name, value); else next.delete(name);
-                return next;
-              });
+            value={targetAvailable && targetView !== name ? targetView : ''} onChange={event => {
+              const target = event.target.value || (targets.has(name) ? name : '');
+              onViewPairsChange(viewPairs.map(pair => pair.source === name ? { source: name, target } : pair));
             }}>
             <option value="">{text.automaticViewTarget}</option>
             {targetViews.map(target => <option key={target} value={target}>{target}</option>)}
@@ -106,7 +106,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, disabled, 
         <span>{text.page(current + 1, pageCount)}</span>
         <button disabled={current === pageCount - 1} onClick={() => setPage(current + 1)}>{text.next}</button>
       </div>}
-      {pairError && <p role="alert">{pairError}</p>}
+      {comparing && pairError && <p role="alert">{pairError}</p>}
       <div className="schema-compare-pair-actions">
         {comparing ? <button disabled={!viewPairs.length || !!pairError} onClick={() => compareViews(viewPairs)}>{text.compareViews}</button> :
           <button disabled={!selected.length} onClick={() => create(selected.filter(name => !views.has(name)), selectedViews)}>{selectedViews.length ? text.createObjects : text.create}</button>}

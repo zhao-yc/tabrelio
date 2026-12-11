@@ -1,10 +1,10 @@
-import mysql from 'mysql2/promise';
+import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
 import { schemaCompareZh as compare } from '../../src/renderer/locales/schemaCompare.zh-CN';
-import { schemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as batchText } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -114,6 +114,23 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
     const batch = page.getByRole('dialog', { name: batchText.title, exact: true });
     await batch.getByRole('button', { name: batchText.load, exact: true }).click();
     const differences = batch.locator('.schema-compare-catalogue-differences');
+    const category = differences.getByLabel(batchText.catalogueCategory);
+    const openCatalogue = async () => {
+      if (!await category.isVisible()) await differences.locator('summary').click();
+    };
+    const clearViewSelection = async () => {
+      const checked = differences.getByRole('checkbox', { checked: true });
+      for (let remaining = await checked.count(); remaining > 0; remaining--) await checked.first().uncheck();
+    };
+    const pairView = (name: string) => differences.getByRole('button', { name: batchText.pairView(name), exact: true });
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    const chooseProfile = profiles.getByLabel(profileText.select, { exact: true });
+    const profileNameInput = profiles.getByLabel(profileText.name, { exact: true });
+    const saveProfile = profiles.getByRole('button', { name: profileText.add, exact: true });
+    const openProfiles = async () => {
+      if (!await chooseProfile.isVisible()) await profiles.locator('summary').click();
+    };
+    const applyProfile = () => profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
     await differences.locator('summary').click();
     await differences.getByRole('checkbox', { name: /only_structure/ }).check();
     await differences.getByRole('button', { name: batchText.createObjects, exact: true }).click();
@@ -131,10 +148,10 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
     await creation.getByRole('button', { name: batchText.back, exact: true }).click();
 
     const openViewComparison = async (names: string[]) => {
-      const category = differences.getByLabel(batchText.catalogueCategory);
       await batch.getByRole('button', { name: batchText.load, exact: true }).click();
-      if (!await category.isVisible()) await differences.locator('summary').click();
+      await openCatalogue();
       await category.selectOption('viewPairs');
+      await clearViewSelection();
       for (const name of names) await differences.getByRole('checkbox', { name: name + ' · 视图', exact: true }).check();
       await differences.getByRole('button', { name: batchText.compareViews, exact: true }).click();
       return page.getByRole('dialog', { name: batchText.viewComparisonTitle, exact: true });
@@ -179,21 +196,27 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
     await sync.getByRole('button', { name: batchText.back, exact: true }).click();
 
     await batch.getByRole('button', { name: batchText.load, exact: true }).click();
-    const category = differences.getByLabel(batchText.catalogueCategory);
-    if (!await category.isVisible()) await differences.locator('summary').click();
+    await openCatalogue();
     await category.selectOption('viewPairs');
+    await clearViewSelection();
     const openAliases = differences.getByRole('button', { name: batchText.compareViews, exact: true });
     for (const name of ['report_publish', 'base_publish'])
       await differences.getByRole('checkbox', { name: name + ' · 视图', exact: true }).check();
     await expect(openAliases).toBeDisabled();
     const viewTarget = (name: string) => differences.getByLabel(batchText.viewTarget(name), { exact: true });
-    await differences.getByRole('button', { name: batchText.pairView('base_publish'), exact: true }).click();
+    await pairView('base_publish').click();
     await viewTarget('base_publish').selectOption('base_archive');
-    await differences.getByRole('button', { name: batchText.pairView('report_publish'), exact: true }).click();
+    await pairView('report_publish').click();
     await viewTarget('report_publish').selectOption('base_archive');
     await expect(differences.getByText(batchText.duplicateViewTarget, { exact: true })).toBeVisible();
     await expect(openAliases).toBeDisabled();
+    const viewProfileName = '报表视图核对';
+    await openProfiles();
+    await profileNameInput.fill(viewProfileName);
+    await expect(saveProfile).toBeDisabled();
     await viewTarget('report_publish').selectOption('report_archive');
+    await saveProfile.click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
     const aliasDefiners = () => target!.query("SELECT TABLE_NAME AS name,DEFINER AS owner FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('base_archive','report_archive') ORDER BY TABLE_NAME");
     const [beforeAliases] = await aliasDefiners();
     const [beforeSource] = await source.query('SHOW CREATE VIEW report_publish');
@@ -234,16 +257,13 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
       await batch.getByLabel(batchText.targetTable, { exact: true }).selectOption(right);
       await batch.getByRole('button', { name: batchText.add, exact: true }).click();
     }
-    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
-    const openProfiles = () => profiles.locator('summary').click();
-    const applyProfile = () => profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
     const pairRows = batch.getByRole('table', { name: batchText.title, exact: true }).locator('tbody tr');
     const runPairs = () => batch.getByRole('button', { name: batchText.run, exact: true }).click();
     const labels = (index: number) => pairRows.nth(index).getByRole('cell').allTextContents();
     const profileName = '月末结构核对';
     await openProfiles();
-    await profiles.getByLabel(profileText.name, { exact: true }).fill(profileName);
-    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await profileNameInput.fill(profileName);
+    await saveProfile.click();
     await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
     await runPairs();
     await expect(pairRows.nth(1)).toContainText('新增 1，删除 0');
@@ -257,34 +277,63 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
     await expect(batch.getByRole('group', { name: batchText.batchTitle, exact: true })).toHaveCount(0);
     await expect(pairRows.nth(1)).toContainText(batchText.pending);
     expect((await labels(1)).slice(0, 2)).toEqual(['archived_ledger', 'current_ledger']);
+    await openCatalogue();
+    await expect(category).toHaveValue('viewPairs');
+    await expect(pairView('report_archive')).toHaveText('report_publish');
+    await expect(pairView('base_archive')).toHaveText('base_publish');
     await runPairs();
     await expect(pairRows.nth(1)).toContainText('新增 0，删除 1');
 
     await target.query('RENAME TABLE archived_ledger TO archived_ledger_hidden');
     await openProfiles();
-    await profiles.getByLabel(profileText.select, { exact: true }).selectOption(profileName);
+    await chooseProfile.selectOption(profileName);
     await applyProfile();
     await expect(profiles.getByRole('alert')).toContainText(batchText.unavailableProfile('current_ledger', 'archived_ledger'));
     await expect(pairRows.nth(1)).toContainText('新增 0，删除 1');
     await expect(batch.getByLabel(batchText.source + ' ' + compare.connection, { exact: true })).toHaveValue(ids[1]);
     await target.query('RENAME TABLE archived_ledger_hidden TO archived_ledger');
 
+    const [definitions] = await target.query<RowDataPacket[]>('SHOW CREATE VIEW report_archive');
+    await target.query('DROP VIEW report_archive');
+    await target.query('CREATE TABLE report_archive (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await applyProfile();
+    await expect(profiles.getByRole('alert')).toContainText(batchText.unavailableProfileView('report_publish', 'report_archive'));
+    await expect(pairRows.nth(1)).toContainText('新增 0，删除 1');
+    await expect(pairView('report_archive')).toHaveText('report_publish');
+    await target.query('DROP TABLE report_archive');
+    await target.query(String(definitions[0]['Create View']));
+
     await page.reload();
     await (await command(uiCommandLabels['schema-compare'])).click();
     await comparison.getByRole('button', { name: batchText.open, exact: true }).click();
     await openProfiles();
-    await profiles.getByLabel(profileText.select, { exact: true }).selectOption(profileName);
+    await chooseProfile.selectOption(profileName);
     await applyProfile();
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
     await expect(batch.getByLabel(batchText.source + ' ' + compare.connection, { exact: true })).toHaveValue(ids[0]);
     await expect(batch.getByLabel(batchText.target + ' ' + compare.connection, { exact: true })).toHaveValue(ids[1]);
     expect((await labels(0)).slice(0, 2)).toEqual(['compatible', 'compatible']);
     expect((await labels(1)).slice(0, 2)).toEqual(['current_ledger', 'archived_ledger']);
+    await openCatalogue();
+    await expect(pairView('report_publish')).toHaveText('report_archive');
+    await expect(pairView('base_publish')).toHaveText('base_archive');
     await expect(pairRows.nth(1)).toContainText(batchText.pending);
     await runPairs();
     await expect(pairRows.nth(1)).toContainText('新增 1，删除 0');
     expect((await target.query('SELECT * FROM archived_ledger'))[0]).toEqual([{ id: 71 }]);
     await batch.screenshot({ path: info.outputPath('载入结构比较方案.png') });
+
+    await chooseProfile.selectOption(viewProfileName);
+    await applyProfile();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(pairRows).toHaveCount(0);
+    await openCatalogue();
+    await openAliases.click();
+    await expect(aliased.getByRole('group', { name: transfer.viewSelection, exact: true }).getByRole('listitem')).toHaveText([
+      transfer.view + ' ' + aliasSummary, transfer.view + ' ' + transfer.tablePair('base_publish', 'base_archive'),
+    ]);
+    await reviewAliases.click();
+    await expect(aliased.getByText(aliasSummary + ' · ' + transfer.sameView, { exact: true })).toBeVisible();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

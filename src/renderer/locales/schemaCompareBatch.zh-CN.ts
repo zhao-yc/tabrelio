@@ -7,6 +7,11 @@ export const schemaCompareBatchProfilesZh = {
   applied: '已载入结构比较方案，请重新比较',
 };
 
+export const mysqlSchemaCompareBatchProfilesZh = {
+  ...schemaCompareBatchProfilesZh,
+  hint: '在本机保存两侧数据库、表配对和视图配对。载入后请重新比较。',
+};
+
 export const schemaCompareBatchZh = {
   open: '多表比较', title: '多表结构比较', source: '源库', target: '目标库',
   single: '单表比较', back: '返回多表比较', inspect: '打开单表比较',
@@ -21,6 +26,8 @@ export const schemaCompareBatchZh = {
   swap: '交换源库与目标库',
   swapped: '已交换比较方向，请重新比较。',
   unavailableProfile: (source: string, target: string) => `方案中的表配对「${source} → ${target}」当前不可用。`,
+  unavailableProfileView: (source: string, target: string) => `方案中的视图配对「${source} → ${target}」当前不可用。`,
+  unpairedViewsSwap: '请先补全或取消选中无效的视图配对，再交换方向。',
   run: '比较已配对的表', stop: '停止批量比较', stopping: '正在等待当前比较结束…',
   progress: (completed: number, total: number) => `已完成 ${completed} / ${total} 对表的比较`,
   finished: '批量结构比较已结束。',

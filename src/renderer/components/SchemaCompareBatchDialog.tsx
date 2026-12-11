@@ -7,7 +7,7 @@ import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke } from '../lib';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
-import { schemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
+import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
@@ -31,6 +31,11 @@ function mutateProfiles(input: NamedProfileChange<SchemaCompareBatchConfiguratio
 }
 
 const innoDBNames = (objects: SchemaCompareCatalogueObject[]) => objects.filter(object => object.innoDB).map(object => object.name);
+const viewNames = (objects: SchemaCompareCatalogueObject[]) => new Set(objects.filter(object => object.view).map(object => object.name));
+function unavailableViewPair(pairs: readonly ComparePair[], [left, right]: Catalogue) {
+  const sources = viewNames(left), targets = viewNames(right);
+  return pairs.find(pair => !sources.has(pair.source) || !targets.has(pair.target));
+}
 
 /** 停止只取消在途的比较；已经返回的快照仍由批次负责释放。 */
 function stopBatch(work: Work, cancel: SchemaCompareServices['cancel']): void {
@@ -54,8 +59,10 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 }) {
   const [{ source, target }, setSides] = useState(initial);
   const [catalogue, setCatalogue] = useState<Catalogue>();
+  const [catalogueRevision, setCatalogueRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [pairs, setPairs] = useState<ComparePair[]>([]);
+  const [viewPairs, setViewPairs] = useState<ComparePair[]>([]);
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
   const [results, setResults] = useState(new Map<ComparePair, Result>());
@@ -84,7 +91,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const sameScope = sameCompareScope(source, target);
   const busy = loading || running || applying || planning || exporting;
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
-    source: sourceScope.data, target: targetScope.data, pairs });
+    source: sourceScope.data, target: targetScope.data, pairs, ...(viewPairs.length ? { viewPairs } : {}) });
+  const missingView = catalogue && viewPairs.length ? unavailableViewPair(viewPairs, catalogue) : undefined;
   const readNames = services.catalogue;
   const readCatalogue = services.objectCatalogue ?? (readNames && (async (scope: SchemaCompareScope) =>
     [...new Set(await readNames(scope))].map(name => ({ name, innoDB: true }))));
@@ -101,7 +109,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }, [services]);
 
   function resetCatalogue() {
-    setCatalogue(undefined); setPairs([]); setResults(new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
+    // 载入另一份目录时清除目录面板的临时勾选与筛选，避免沿用旧对象。
+    setCatalogueRevision(previous => previous + 1);
+    setCatalogue(undefined); setPairs([]); setViewPairs([]); setResults(new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
     setReceipt(undefined); discardStages();
   }
 
@@ -122,7 +132,10 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       const right = sameScope ? left : await readCatalogue(targetScope.data);
       if (directoryOwner.current === owner) {
         const leftNames = new Set(innoDBNames(left)), rightNames = new Set(innoDBNames(right));
+        const leftViews = viewNames(left), rightViews = viewNames(right);
         setPairs(previous => previous.filter(pair => leftNames.has(pair.source) && rightNames.has(pair.target)));
+        setViewPairs(previous => previous.filter(pair => leftViews.has(pair.source)).map(pair => ({ ...pair,
+          target: pair.target || (rightViews.has(pair.source) ? pair.source : '') })));
         setCatalogue([left, right]);
       }
     } catch (reason) {
@@ -139,7 +152,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     directoryOwner.current = owner;
     setLoading(true);
     try {
-      const next = schemaCompareBatchConfigurationSchema.parse(await invoke('dataCompareProfiles.read', { ...profileScope, selected }));
+      const request = { ...profileScope, selected };
+      const next = schemaCompareBatchConfigurationSchema.parse(await invoke('dataCompareProfiles.read', request));
       if (directoryOwner.current !== owner) return false;
       const left = await readCatalogue(next.source);
       if (directoryOwner.current !== owner) return false;
@@ -148,9 +162,14 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       const leftNames = new Set(innoDBNames(left)), rightNames = new Set(innoDBNames(right));
       const unavailable = next.pairs.find(pair => !leftNames.has(pair.source) || !rightNames.has(pair.target));
       if (unavailable) throw Error(text.unavailableProfile(unavailable.source, unavailable.target));
+      const missingView = next.viewPairs && unavailableViewPair(next.viewPairs, [left, right]);
+      if (missingView) throw Error(text.unavailableProfileView(missingView.source, missingView.target));
+      // 目录读取期间方案或连接可能已被修改。替换当前清单前再次核对所选修订和连接绑定。
+      await invoke('dataCompareProfiles.read', request);
+      if (directoryOwner.current !== owner) return false;
       resetCatalogue();
       setSides({ source: { ...next.source, table: '' }, target: { ...next.target, table: '' } });
-      setCatalogue([left, right]); setPairs(next.pairs);
+      setCatalogue([left, right]); setPairs(next.pairs); setViewPairs(next.viewPairs ?? []);
       return true;
     } finally {
       if (directoryOwner.current === owner) { directoryOwner.current = null; setLoading(false); }
@@ -160,10 +179,14 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   /** 换向保留配对顺序，旧方向的结果和写入预览全部失效。 */
   function swap() {
     if (!catalogue || active.current || directoryOwner.current || writeOwner.current) return;
+    if (viewPairs.length && (!profileOptions.success || missingView)) {
+      setError(text.unpairedViewsSwap); return;
+    }
     resetCatalogue();
     setSides({ source: target, target: source });
     setCatalogue([catalogue[1], catalogue[0]]);
     setPairs(pairs.map(pair => ({ source: pair.target, target: pair.source })));
+    setViewPairs(viewPairs.map(pair => ({ source: pair.target, target: pair.source })));
     setNotice(text.swapped);
   }
 
@@ -247,7 +270,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   /** 目录配对随候选对象一并交给引擎，预览时重新核对具体目标视图及其依赖。 */
-  function openObjectTransfer(tables: string[], views: string[], viewPairs?: ComparePair[]) {
+  function openObjectTransfer(tables: string[], views: string[], viewPairs?: readonly ComparePair[]) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
     const tableNames = viewPairs?.filter(pair => pair.source !== pair.target);
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
@@ -368,12 +391,12 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </div>
       <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
       <button onClick={swap} disabled={busy || !catalogue}>{text.swap}</button>
-      <NamedProfiles options={catalogue ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
+      <NamedProfiles options={catalogue && !missingView ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <ErrorBox message={error}/>
       {catalogue && <>
         <p>{text.directories(sourceNames.length, targetNames.length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
-        {services.objectCatalogue && <SchemaCompareCatalogueDifferences catalogue={catalogue} pairs={pairs} disabled={busy}
+        {services.objectCatalogue && <SchemaCompareCatalogueDifferences key={catalogueRevision} catalogue={catalogue} pairs={pairs} viewPairs={viewPairs} onViewPairsChange={setViewPairs} disabled={busy}
           create={openObjectTransfer} compareViews={pairs => openObjectTransfer([], pairs.map(pair => pair.source), pairs)}/>}
         <fieldset className="schema-compare-pair-form" disabled={busy}>
           <Field label={text.filter}><input type="search" aria-label={text.filter} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); setNotice(''); }}/></Field>

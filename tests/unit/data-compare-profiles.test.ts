@@ -152,6 +152,7 @@ describe('多表结构比较方案', () => {
   const configuration = { ...scope, source: { connectionId: 'mysql', database: 'staging' },
     target: { connectionId: 'mysql', database: 'dev' }, pairs: [{ source: '新账簿', target: '账簿' }, { source: '流水', target: '流水' }] };
   const request = { ...scope, kind: 'add', profile: { name: '账簿核对', configuration } };
+  const viewPairs = [{ source: '报表', target: '归档报表' }, { source: '明细', target: '归档明细' }];
 
   it('与数据比较方案独立，重开后保留两侧及配对顺序，连接变更禁止沿用旧绑定', async () => {
     store.saveConnection(network);
@@ -181,6 +182,40 @@ describe('多表结构比较方案', () => {
         { ...configuration, plans: [{ sql: 'ALTER TABLE 表' }] },
       ].map(configuration => ({ ...request, profile: { ...request.profile, configuration } })),
     ]) {
+      expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
+      expect(() => store.mutateDataCompareProfiles(input)).toThrow();
+    }
+    expect(readFileSync(file)).toEqual(before);
+  });
+
+  it('重开存储后分别恢复纯表、纯视图和混合方案及配对顺序', async () => {
+    store.saveConnection(network);
+    const saved = [{ name: '纯表', configuration },
+      { name: '纯视图', configuration: { ...configuration, pairs: [], viewPairs } },
+      { name: '表和视图', configuration: { ...configuration, viewPairs } }];
+    for (const profile of saved) store.mutateDataCompareProfiles({ ...request, profile });
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    const selections = store.listDataCompareProfiles(scope);
+    expect(selections.map(item => item.name)).toEqual(saved.map(item => item.name));
+    expect(selections.map(selected => store.readDataCompareProfile({ ...scope, selected }))).toEqual(saved.map(item => item.configuration));
+  });
+
+  it('拒绝空方案、同侧名称冲突、无效视图名和视图自比较', () => {
+    store.saveConnection(network);
+    const before = readFileSync(file);
+    const first = configuration.pairs[0];
+    for (const invalid of [
+      { ...configuration, pairs: [] },
+      { ...configuration, viewPairs: [] },
+      { ...configuration, viewPairs: [{ source: first.source, target: '各月明细' }] },
+      { ...configuration, viewPairs: [{ source: '月报', target: first.target }] },
+      { ...configuration, viewPairs: [{ source: 'a', target: 'report' }, { source: 'b', target: 'REPORT' }] },
+      { ...configuration, viewPairs: [{ source: 'report', target: 'a' }, { source: 'REPORT', target: 'b' }] },
+      { ...configuration, viewPairs: [{ source: '源库.月报', target: '月报' }] },
+      { ...configuration, target: { ...configuration.source, database: 'STAGING' }, pairs: [], viewPairs: [{ source: 'report', target: 'REPORT' }] },
+    ]) {
+      const input = { ...request, profile: { ...request.profile, configuration: invalid } };
       expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
       expect(() => store.mutateDataCompareProfiles(input)).toThrow();
     }
