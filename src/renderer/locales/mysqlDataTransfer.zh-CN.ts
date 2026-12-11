@@ -24,6 +24,8 @@ export const mysqlDataTransferZh = {
   mixedCreationLimits: '同一批次可创建缺失的 InnoDB 表并写入已有表。',
   mixedCreationConsequences: '新表结构先独立提交，新表数据和已有表的记录变更共用一个事务。数据回滚后，已创建的结构会保留。',
   mixedCreationSql: '查看建表和数据写入 SQL',
+  viewWriteSql: '查看视图创建和数据写入 SQL',
+  viewWriteConsequences: '视图结构先独立提交。随后在一个事务内写入数据，回滚后已创建的视图会保留。',
   mixedCreationAcknowledge: '确认先创建新对象，再按预览方式传输各表数据',
   mixedCreationReplaceAcknowledge: '确认先创建新对象，并按预览范围删除及写入目标记录',
   loadViews: '读取源视图', views: '选择要传输的视图', view: '视图', noViews: '源库无可选视图',

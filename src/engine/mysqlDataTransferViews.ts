@@ -14,6 +14,8 @@ import { renameViewLimits, tableRenameShowViewBody } from './tableRenameViewDepe
 import { portableTransferInteger } from './mysqlTransferPortableTable';
 import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 import { portableViewSignature } from './mysqlTransferViewSignature';
+import type { ExistingTransferTarget } from './mysqlDataTransferExisting';
+import { readTransferTableId } from './mysqlDataTransferParents';
 
 const mode = { ansiQuotes: false, noBackslashEscapes: false };
 const nameToken = (token: ReturnType<typeof tableDefinitionTokens>[number] | undefined) => token?.kind === 'identifier' || token?.kind === 'word';
@@ -28,7 +30,7 @@ interface ViewDefinition { name: string; body: string; header: ViewHeader; colla
 interface ViewPlan extends ViewDefinition { sourceName: string; sql: string; before?: ViewDefinition; currentSql?: string; same?: true; blocked?: string;
   requires: string[]; crossFamily?: true; }
 type ViewDependency = { source: MysqlDataTransferTableReference; relation: Relation };
-type ViewBinding = ViewDependency & { target?: MysqlDataTransferTableReference };
+type ViewBinding = ViewDependency & { target?: MysqlDataTransferTableReference; tableId?: string };
 export interface TransferViewSource { definitions: ViewDefinition[]; dependencies: ViewDependency[]; }
 export class ViewProjectionError extends Error {}
 
@@ -242,7 +244,7 @@ function transferViewSql(database: string, view: ViewDefinition, alter: boolean)
 /** 所有已存在依赖在任何 DDL 前核对；本批依赖先建表，再按视图引用拓扑顺序创建。 */
 export async function planTransferViews(context: StructureTaskContext, sourceDb: string, target: MysqlDataTransferEndpoint,
   source: TransferViewSource, names: ReadonlyMap<string, string>, synchronize: boolean, mappings: readonly MysqlDataTransferViewMapping[] = [],
-  targetCollations?: ReadonlyMap<string, string>):
+  targetCollations?: ReadonlyMap<string, string>, existingTargets: readonly ExistingTransferTarget[] = []):
   Promise<{ views: ViewPlan[]; dependencies: ViewBinding[] }> {
   if (!source.definitions.length) return { views: [], dependencies: [] };
   const explicit = new Map(mappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
@@ -253,13 +255,18 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
   });
   const crossFamily = targetCollations !== undefined;
   const occupied = new Set([...names.values()].map(name => name.toLowerCase()));
+  const pairedTables = new Map(existingTargets.map(entry => [entry.mapping.table, entry]));
   const dependencies = source.dependencies.map((dependency): ViewBinding => {
     const ref = dependency.source;
-    const binding = ref.database === sourceDb ? { database: target.database, table: ref.table } : explicit.get(mysqlDataTransferTableKey(ref));
-    if (binding && binding.database.toLowerCase() === target.database.toLowerCase() && occupied.has(binding.table.toLowerCase()))
+    const paired = ref.database === sourceDb ? pairedTables.get(ref.table) : undefined;
+    // 视图只重绑关系名。写入字段异名时无法证明原视图仍读取所写入的对应字段。
+    if (paired?.mapping.fields.some(field => field.target !== null && field.target !== field.source))
+      throw Error('视图依赖「' + ref.table + '」的写入字段须保持同名');
+    const binding = ref.database === sourceDb ? { database: target.database, table: paired?.table.name ?? ref.table } : explicit.get(mysqlDataTransferTableKey(ref));
+    if (!paired && binding && binding.database.toLowerCase() === target.database.toLowerCase() && occupied.has(binding.table.toLowerCase()))
       throw Error('已有视图依赖不能映射到本批选中的目标表或视图');
     const relation = crossFamily ? { ...dependency.relation, columns: mapColumns(dependency.relation.columns) } : dependency.relation;
-    return { ...dependency, relation, ...(binding ? { target: binding } : {}) };
+    return { ...dependency, relation, ...(binding ? { target: binding } : {}), ...(paired ? { tableId: paired.id } : {}) };
   });
   if (dependencies.some(dependency => !dependency.target)) return { views: [], dependencies };
   const existing = new Map(dependencies.map(dependency => [mysqlDataTransferTableKey(dependency.source), dependency.target!]));
@@ -276,7 +283,7 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
   const account = accounts[0];
   if (accounts.length !== 1 || account.charset !== 'utf8mb4' || !collationName.test(account.collation) || typeof account.account !== 'string' || !account.account)
     throw Error('无法确认目标视图的账号或连接编码');
-  for (const dependency of dependencies) await assertViewBinding(context, target.database, dependency, crossFamily);
+  for (const dependency of dependencies) await assertViewBinding(context, target, dependency, crossFamily);
   // 跨系列规则已由同一结构会话的完整目录核对，含 MariaDB 多字符集规则的完整名称。
   for (const collation of new Set(crossFamily ? [] : source.definitions.map(view => view.collation))) {
     const { rows } = await query<{ charset: string }>(context,
@@ -302,7 +309,8 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
         ...(keepsOutput ? sameView(before, expected, target.database, viewContext, crossFamily) ? { same: true as const } : {} :
           { blocked: '所选变更会删除、调整或改型已有输出列，可能使依赖对象失效。' }) } : {};
       // 批内依赖要等目标建好或更新后才能编译。其余视图在预览时即可核对。
-      if (view.projection && !comparison.blocked && !comparison.same && !references.some(ref => ref.database === sourceDb && names.has(ref.table)))
+      if (view.projection && !comparison.blocked && !comparison.same && !references.some(ref =>
+        ref.database === sourceDb && names.has(ref.table) && !existing.has(mysqlDataTransferTableKey(ref))))
         await withViewSettings(context, expected.collation, () => assertViewProjection(context, expected));
       result.push({ ...expected, ...comparison, sourceName: view.name, sql: transferViewSql(target.database, expected, synchronize),
         requires: references.map(mysqlDataTransferTableKey).filter(key => existing.has(key)) });
@@ -312,13 +320,15 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
   return { views: result, dependencies };
 }
 
-async function assertViewBinding(context: StructureTaskContext, database: string, { target, relation }: ViewBinding, crossFamily: boolean): Promise<void> {
+async function assertViewBinding(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, { target, relation, tableId }: ViewBinding, crossFamily: boolean): Promise<void> {
   if (!target) throw Error('请先配对全部库外视图依赖');
   const actual = await readRelation(context, target.database, target.table);
   if (actual.kind !== relation.kind || !viewColumnsMatch(actual.columns, relation.columns, crossFamily)) {
-    const name = target.database === database ? target.table : target.database + '.' + target.table;
+    const name = target.database === endpoint.database ? target.table : target.database + '.' + target.table;
     throw Error('目标视图依赖「' + name + '」的类型或字段与来源不一致');
   }
+  if (tableId && await readTransferTableId(context, { ...endpoint, database: target.database }, target.table) !== tableId)
+    throw Error('目标视图依赖「' + target.table + '」已重建，请重新预览');
 }
 
 /** 关闭结果转码后再读取字段包，比较原始排序规则而非客户端接收字符集的排序规则。 */
@@ -436,7 +446,7 @@ export async function writeTransferView(context: StructureTaskContext, target: M
     if (view.before && JSON.stringify(view.before) !== JSON.stringify(await readView(context, target.database, view.name, definition)))
       throw Error('目标视图「' + view.name + '」已变化，请重新比较');
     for (const dependency of dependencies) if (view.requires.includes(mysqlDataTransferTableKey(dependency.source)))
-      await assertViewBinding(context, target.database, dependency, !!view.crossFamily);
+      await assertViewBinding(context, target, dependency, !!view.crossFamily);
     if (view.projection) await assertViewProjection(context, view);
     const { rows } = await structureTaskQuery<ResultSetHeader>(context, view.sql, submitting);
     returned();
@@ -445,4 +455,16 @@ export async function writeTransferView(context: StructureTaskContext, target: M
     if (!sameView(actual, view, target.database, definition, !!view.crossFamily))
       throw new ViewProjectionError('视图「' + view.name + '」的定义或输出回读与预览不一致');
   });
+}
+
+/** DDL 已独立提交。进入数据事务后取得视图的元数据锁，避免目标在写入期间被换成另一份定义。 */
+export async function lockTransferViews(context: StructureTaskContext, target: MysqlDataTransferEndpoint, views: readonly ViewPlan[]): Promise<void> {
+  if (!views.length) return;
+  const definition = await readViewContext(context);
+  for (const view of views) {
+    await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(target.database, view.name) + ' LIMIT 0');
+    const actual = await readView(context, target.database, view.name, definition);
+    if (!sameView(actual, view, target.database, definition, !!view.crossFamily))
+      throw new ViewProjectionError('视图「' + view.name + '」在数据事务开始前已变化。');
+  }
 }

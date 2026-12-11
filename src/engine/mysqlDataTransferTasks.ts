@@ -18,7 +18,7 @@ import { assertTransferMergeBoundary, newTransferMergeBudget, planTransferMerge,
 import { qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { requireInnoDbStrictMode } from './schemaCompareRowFormat';
-import { planTransferViews, readTransferViews, ViewProjectionError, writeTransferView, type TransferViewSource } from './mysqlDataTransferViews';
+import { lockTransferViews, planTransferViews, readTransferViews, ViewProjectionError, writeTransferView, type TransferViewSource } from './mysqlDataTransferViews';
 import { assertTransferTriggerCompilations, assertTransferTriggerTargetsEmpty, preflightTransferTriggers, readTransferTriggers,
   TriggerCompilationError, writeTransferTrigger, type TransferTriggerSource } from './mysqlDataTransferTriggers';
 
@@ -146,7 +146,7 @@ export class MysqlDataTransferTasks {
         if (prepared.pendingCollations) return { pendingCollations: prepared.pendingCollations, sourceVersion: source.definitions[0]?.version ?? source.viewSession!.version };
         const { destination, creations, deferred } = prepared;
         const { views, dependencies: viewDependencies } = await planTransferViews(target, request.source.database, request.target,
-          source.viewSource, names, viewSync, request.viewMappings, destination.collationRules);
+          source.viewSource, names, viewSync, request.viewMappings, destination.collationRules, existing);
         const destinations = destination.tables;
         const triggerBlocked = source.triggers.dependencies.some(item => !item.target);
         const triggerDestination = request.includeTriggers && !triggerBlocked ?
@@ -291,7 +291,9 @@ export class MysqlDataTransferTasks {
       await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
       await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
-      const viewSource = await readTransferViews(context, request.source.database, request.views ?? [], request.tables, crossVersion, crossFamily);
+      const contents = mysqlDataTransferTableContents(request);
+      const newTables = request.tables.filter(name => createsMysqlDataTransferTable(contents.get(name)));
+      const viewSource = await readTransferViews(context, request.source.database, request.views ?? [], newTables, crossVersion, crossFamily);
       const viewSession = viewSource.definitions.length ? {
         dialect: context.managed.status.dialect, version: context.managed.status.version,
         mode: (await structureTaskQuery<{ mode: string }[]>(context, 'SELECT @@SESSION.sql_mode AS mode')).rows[0]?.mode,
@@ -301,7 +303,6 @@ export class MysqlDataTransferTasks {
       const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
       const mappings = new Map(request.mappings?.map(mapping => [mapping.table, mapping]));
       const filters = new Map(request.sourceFilters?.map(filter => [filter.table, filter]));
-      const contents = mysqlDataTransferTableContents(request);
       let definitionsBytes = 0;
       for (const name of request.tables) {
         const mode = contents.get(name);
@@ -383,6 +384,8 @@ export class MysqlDataTransferTasks {
     const contents = mysqlDataTransferTableContents(plan.request);
     const write = plan.existing.some(Boolean);
     const onlyExisting = write && plan.existing.every(Boolean);
+    // CREATE VIEW 同样会隐式提交。只在本批没有 DDL 时提前开启写入事务。
+    const locksBeforeStructure = onlyExisting && !plan.views.length;
     const existingAction = isMysqlDataTransferExistingTableMode(plan.request.content) && !plan.request.tableContents
       ? transferWriteOperation[plan.request.content] : '写入';
     const append = (index: number) => contents.get(plan.definitions[index].name) === 'append';
@@ -406,7 +409,7 @@ export class MysqlDataTransferTasks {
         if (sourceSnapshot && JSON.stringify(staged) !== JSON.stringify(sourceSnapshot.rows))
           throw Error(request.sourceFilters?.length ? '来源待传输记录已变化，请重新预览筛选范围' : '来源数据已变化，请重新预览' + existingAction);
         await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
-        if (onlyExisting) {
+        if (locksBeforeStructure) {
           // 触发器/定义核对和锁定原行都在实际写入事务中，MDL 保持至事务末尾。
           await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
           await structureTaskQuery(context, 'START TRANSACTION');
@@ -420,8 +423,7 @@ export class MysqlDataTransferTasks {
           if (JSON.stringify(current) !== JSON.stringify(existing)) throw Error(existingAction + '目标表定义已变化，请重新预览');
           return current;
         };
-        // 混合批次建表会隐式提交，已有表的元数据锁必须在数据事务开始后重新取得。
-        const current = await recheckExisting(onlyExisting);
+        const current = await recheckExisting(locksBeforeStructure);
         const prepared = await this.prepareDestination(context, request, source, current);
         if (prepared.pendingCollations)
           throw Error('目标排序规则映射或建表定义已变化，请重新预览');
@@ -429,8 +431,9 @@ export class MysqlDataTransferTasks {
         if (JSON.stringify(destination.tables) !== JSON.stringify(plan.destinations))
           throw Error('目标排序规则映射或建表定义已变化，请重新预览');
         const { views, dependencies: viewDependencies } = await planTransferViews(context, request.source.database, target,
-          source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings, destination.collationRules);
-        if (JSON.stringify(views) !== JSON.stringify(plan.views)) throw Error('目标视图计划已变化，请重新预览');
+          source.viewSource, mysqlDataTransferTargetNames(request), viewSync, request.viewMappings, destination.collationRules, current);
+        if (JSON.stringify([views, viewDependencies]) !== JSON.stringify([plan.views, plan.viewDependencies]))
+          throw Error('目标视图计划已变化，请重新预览');
         if (request.includeTriggers && JSON.stringify(await preflightTransferTriggers(context, target, creations,
           source.triggers, destination.collationRules)) !== JSON.stringify(plan.triggerDestination))
           throw Error('目标触发器连接账号或依赖表已变化，请重新预览');
@@ -502,7 +505,7 @@ export class MysqlDataTransferTasks {
             const proof = await readExistingTransferParents(context, target, creations, destination.sourceParents, false, !!creations[0]?.portableSql);
             if (JSON.stringify(proof) !== JSON.stringify(creationParents)) throw Error('现有父表已变化');
           }
-          if (!onlyExisting && existingParents.length) {
+          if (!locksBeforeStructure && existingParents.length) {
             stage = '重新核对已有表的外部父表';
             const proof = await readExistingTransferParents(context, target, existing.map(item => item.table), undefined, true);
             if (JSON.stringify(proof) !== JSON.stringify(existingParents)) throw Error('现有父表已变化');
@@ -520,11 +523,15 @@ export class MysqlDataTransferTasks {
         if (staging) {
           stage = '准备目标事务';
           const verifyForeignKeys = plan.checks.length > 0;
-          if (!onlyExisting) {
+          if (!locksBeforeStructure) {
             await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
             await structureTaskQuery(context, 'START TRANSACTION');
             await recheckExisting(true);
             await recheckParents();
+          }
+          if (write && views.length) {
+            stage = '在数据事务内核对已创建的视图';
+            await lockTransferViews(context, target, views);
           }
           // MariaDB 的会话可能包含 MySQL 无法识别的模式，写入沿用已复核的目标配置。
           const modes = plan.destinations[0].mode.split(',').filter(Boolean);
@@ -731,11 +738,12 @@ export class MysqlDataTransferTasks {
       const code = (error as { code?: unknown })?.code;
       const serverCode = typeof code === 'string' && /^(?:ER_[A-Z0-9_]{1,80}|ECONNRESET|ETIMEDOUT)$/.test(code) ? '（' + code + '）' : '';
       const detail = error instanceof ViewProjectionError || error instanceof TriggerCompilationError ? error.message + '。' : '';
+      const retainedViews = result.tables.some(table => table.kind === 'view' && table.structure === 'created') ? '已核对创建的视图保留。' : '';
       result.message = stage + serverCode + '。' + detail + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
         dataRolledBack ? onlyExisting ? '整批' + existingAction + '已回滚。' : '整批数据已回滚，已建表和外键保留。' :
           result.triggers?.length && result.tables.some(table => table.rows !== null) ? '已验证提交的数据保留，请核对未装配的触发器。' :
           onlyExisting ? existingAction + '事务未确认提交。' : staging ? '已确认创建的表保留，数据事务未确认提交。' :
-            viewSync ? '已核对的视图变更保留。' : '已确认建表及补齐的外键保留。');
+            viewSync ? '已核对的视图变更保留。' : !plan.destinations.length ? '' : '已确认建表及补齐的外键保留。') + retainedViews;
       return result;
     } finally {
       try { await staging?.dispose(); }

@@ -177,6 +177,19 @@ it('同批保存新建表及已有表的配对，限制字段映射和筛选适�
   })).toThrow();
 });
 
+it('保存只写入已有表并同时创建视图的方案', () => {
+  const mapped = { ...configuration, content: 'append', views: ['orders_view'], tableNames: [
+    { source: '历史入库', target: '已存在的归档表' }, { source: 'orders_view', target: 'orders_archive' },
+  ] };
+  expect(validateCommand('mysql.dataTransfer.preview', { ...mapped, taskId: 'with-views' })).toMatchObject(mapped);
+  const [selected] = store.mutateMysqlDataTransferProfiles({ ...add, profile: { ...add.profile, configuration: mapped } });
+  expect(store.readMysqlDataTransferProfile({ selected })).toEqual(mapped);
+  for (const request of [
+    { ...mapped, tableNames: [{ source: 'orders_view', target: 'z_receipts' }] },
+    { ...mapped, includeTriggers: true },
+  ]) expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, taskId: 'invalid' })).toThrow();
+});
+
 it('传输方案保存目标匹配索引的字段顺序，并拒绝超出字段映射的匹配键', async () => {
   const fields = [{ source: '来源订单号', target: 'order_no' }, { source: '来源店号', target: 'store_no' }];
   const matchKey = { name: 'uq_store_order', columns: ['store_no', 'order_no'] };

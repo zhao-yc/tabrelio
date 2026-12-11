@@ -92,7 +92,6 @@ export const mysqlDataTransferConfigurationSchema = z.object({
     const objects = [...input.tables, ...input.views ?? []];
     const contents = mysqlDataTransferTableContents(input);
     const creates = [...contents.values()].some(createsMysqlDataTransferTable);
-    const createsViews = creates || !input.tables.length && createsMysqlDataTransferTable(input.content);
     if (input.tableContents && (input.content === 'syncViews' ||
         new Set(input.tableContents.map(item => item.table)).size !== input.tableContents.length ||
         input.tableContents.some(item => !input.tables.includes(item.table))))
@@ -100,8 +99,7 @@ export const mysqlDataTransferConfigurationSchema = z.object({
     if (input.mappings && (new Set(input.mappings.map(item => item.table)).size !== input.mappings.length ||
         input.mappings.some(item => !isMysqlDataTransferExistingTableMode(contents.get(item.table)))))
       context.addIssue({ code: 'custom', path: ['mappings'], message: '字段映射必须对应已选择的现有目标表' });
-    if (!objects.length || objects.length > mysqlDataTransferLimits.tables || new Set(objects.map(name => name.toLowerCase())).size !== objects.length ||
-        input.views && !createsViews && input.content !== 'syncViews')
+    if (!objects.length || objects.length > mysqlDataTransferLimits.tables || new Set(objects.map(name => name.toLowerCase())).size !== objects.length)
       context.addIssue({ code: 'custom', path: ['tables'], message: '请选择传输方式支持且名称不重复的对象。' });
     if (input.content === 'syncViews' && (input.tables.length || !input.views?.length || input.tableNames))
       context.addIssue({ code: 'custom', path: ['views'], message: '已有视图同步只接受已配对的同名视图。' });

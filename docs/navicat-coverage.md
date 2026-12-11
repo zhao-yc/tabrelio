@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+MySQL／MariaDB 批量传输可在同批写入已有 InnoDB 表和迁移普通视图，并按已有表及父视图的配对更新依赖。先独立提交并核对视图，再在写入事务内重新锁定和核对目标。M01 继续为部分覆盖。[写入已有表时迁移视图](development/mysql-data-transfer-catalogue-cancel-20261128.md#写入已有表时迁移视图)
+
 SQLite 批量数据传输可同批创建普通视图、新建表和写入已有表。视图按本批对象配对重绑依赖，原生核对定义和输出列，失败时整批回滚。M01 继续为部分覆盖。[随批迁移普通视图](development/sqlite-cross-file-table-copy-20261106.md#随批迁移普通视图)
 
 MySQL／MariaDB 批量传输可同批新建缺失表和写入已有 InnoDB 表。新表外键支持绑定同批配对的已有父表，结构提交与数据事务分别回执。M01 继续为部分覆盖。[同批新建并写入已有表](development/mysql-data-transfer-catalogue-cancel-20261128.md#同批新建并写入已有表)
