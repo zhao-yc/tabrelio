@@ -23,7 +23,8 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
       CREATE VIEW a_summary AS SELECT note FROM z_detail;
       CREATE VIEW z_detail AS SELECT upper(note) AS note FROM items;
       CREATE VIEW Batch_Base AS SELECT id, '批次-' || note AS note FROM items;
-      CREATE VIEW EXISTING(id,note) AS SELECT id,note FROM Batch_Base;`);
+      CREATE VIEW EXISTING(id,note) AS SELECT Batch_Base.id,Batch_Base.note FROM main.Batch_Base;
+      CREATE VIEW Archive_Source AS SELECT upper(note) AS note FROM items;`);
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
@@ -31,7 +32,11 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
       CREATE TABLE audit(message TEXT);
       INSERT INTO items VALUES(7,'alpha','target only');
       CREATE VIEW existing(id,note) AS SELECT id,note FROM items;
-      CREATE TRIGGER existing_insert INSTEAD OF INSERT ON existing BEGIN INSERT INTO audit VALUES(NEW.note); END;`);
+      CREATE TRIGGER existing_insert INSTEAD OF INSERT ON existing BEGIN INSERT INTO audit VALUES(NEW.note); END;
+      CREATE VIEW archived_report(id,note) AS SELECT id,'旧定义' FROM items;
+      CREATE TRIGGER archive_insert INSTEAD OF INSERT ON archived_report BEGIN INSERT INTO audit VALUES('归档-' || NEW.note); END;
+      CREATE TABLE Archive_Source(flag TEXT);
+      INSERT INTO Archive_Source VALUES('目标现有表');`);
   } finally { target.close(); }
   const originalSource = readFileSync(sourcePath);
   function inspect() {
@@ -203,6 +208,65 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     try { mixedDb.exec("INSERT INTO existing(id,note) VALUES(9,'mixed')"); }
     finally { mixedDb.close(); }
     expect(inspect().audit).toEqual([{ message: 'checked' }, { message: 'mixed' }]);
+
+    const beforeAliases = inspect();
+    const select = (name: string) => batchDialog.getByRole('checkbox', { name, exact: true });
+    const pair = (name: string) => batchDialog.getByRole('button', { name: batch.pair(name), exact: true });
+    const choice = (name: string) => batchDialog.getByLabel(batch.targetChoice(name), { exact: true });
+    const newName = (name: string) => batchDialog.getByLabel(batch.newTargetName(name), { exact: true });
+    const statements = batchDialog.locator('pre');
+    await batchDialog.getByRole('button', { name: batch.read, exact: true }).click();
+    await select('a_summary').check();
+    await select('Batch_Base').check();
+    await pair('Batch_Base').click();
+    await choice('Batch_Base').selectOption({ label: 'z_detail' });
+    await previewBatch.click();
+    await expect(batchDialog.getByText(batch.dependencyConflict('a_summary', 'z_detail'), { exact: true })).toBeVisible();
+    await expect(applyBatch).toBeDisabled();
+    expect(inspect()).toEqual(beforeAliases);
+
+    await select('a_summary').uncheck();
+    await select('EXISTING').check();
+    await select('Archive_Source').check();
+    await expect(batchDialog.getByText(batch.blocked, { exact: true })).toBeVisible();
+    await expect(previewBatch).toBeDisabled();
+    await choice('Batch_Base').selectOption('new');
+    await newName('Batch_Base').fill('archive_base');
+    await pair('EXISTING').click();
+    await choice('EXISTING').selectOption({ label: 'archived_report' });
+    await pair('Archive_Source').click();
+    await choice('Archive_Source').selectOption('new');
+    await newName('Archive_Source').fill('ITEMS');
+    await expect(batchDialog.getByText(batch.invalidTarget('Archive_Source'), { exact: true })).toBeVisible();
+    await newName('Archive_Source').fill('ARCHIVE_BASE');
+    await expect(batchDialog.getByText(batch.duplicateTargets, { exact: true })).toBeVisible();
+    await expect(previewBatch).toBeDisabled();
+    await newName('Archive_Source').fill('archive_extra');
+    await previewBatch.click();
+    await expect(statements).toContainText('DROP VIEW main."archived_report"');
+    await expect(statements).toContainText('FROM "archive_base" AS "Batch_Base"');
+    await pair('Batch_Base').click();
+    await newName('Batch_Base').fill('archive_history');
+    await expect(statements).toHaveCount(0);
+    await expect(applyBatch).toBeDisabled();
+    await previewBatch.click();
+    await expect(statements).toContainText('FROM "archive_history" AS "Batch_Base"');
+    expect(inspect()).toEqual(beforeAliases);
+    await submitBatch(beforeAliases, true);
+    await expect(batchDialog.getByText('已同步 3 个视图，并核对其依赖与输出列。', { exact: true })).toBeVisible();
+    const aliasDb = new DatabaseSync(targetPath);
+    try {
+      expect(aliasDb.prepare('SELECT * FROM archived_report').all()).toEqual([{ id: 7, note: '批次-alpha' }]);
+      expect(aliasDb.prepare('SELECT * FROM archive_extra').all()).toEqual([{ note: 'ALPHA' }]);
+      expect(aliasDb.prepare('SELECT * FROM Archive_Source').all()).toEqual([{ flag: '目标现有表' }]);
+      expect(aliasDb.prepare("SELECT sql FROM sqlite_schema WHERE name='existing'").get()?.sql).toBe(beforeAliases.schema.find(item => item.name === 'existing')?.sql);
+      expect(aliasDb.prepare("SELECT sql FROM sqlite_schema WHERE name='archive_insert'").get()?.sql).toBe(beforeAliases.schema.find(item => item.name === 'archive_insert')?.sql);
+      aliasDb.exec("INSERT INTO archived_report(id,note) VALUES(10,'映射')");
+    } finally { aliasDb.close(); }
+    expect(inspect().audit).toEqual([{ message: 'checked' }, { message: 'mixed' }, { message: '归档-映射' }]);
+    const fact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.objects.apply')?.sqliteObjects);
+    expect(fact).toMatchObject({ views: ['archive_history', 'archived_report', 'archive_extra'], commitAcknowledged: true });
     expect(readFileSync(sourcePath)).toEqual(originalSource);
     expect(pageErrors).toEqual([]);
     await batchDialog.getByRole('button', { name: text.close, exact: true }).click();
