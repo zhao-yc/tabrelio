@@ -354,7 +354,6 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const viewError = !views.length ? '' : occupiedView ? text.newTargetOccupied(occupiedView.name) :
     views.some(view => !sqliteTableCopyDraftSchema.shape.name.safeParse(view.name).success) ? text.invalidViewTarget :
       new Set(missingNames).size !== missingNames.length ? text.duplicateObjectTargets : '';
-  const canCreateTables = missing.length > 0 && !createError && !targetProfile?.sqlite.readOnly;
   const canCreate = !!directory && source !== target && (missing.length > 0 || views.length > 0) && !createError && !viewError && !targetProfile?.sqlite.readOnly;
   const differences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
   const pairFor = (row: Row): SqliteStructurePair => ({ source: { connectionId: source, table: row.source }, target: { connectionId: target, table: row.target } });
@@ -385,7 +384,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const triggerCount = triggerGroups.reduce((count, group) => count + group.changes.length, 0);
   const kinds = [indexGroups.length, rebuildGroups.length, triggerCount].filter(count => count > 0).length;
   const canPreviewCombined = kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !targetProfile?.sqlite.readOnly;
-  const canPreviewMixed = canCreateTables && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns;
+  const canPreviewMixed = canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns;
   const canPreviewTriggers = triggerCount > 0 && triggerCount <= sqliteTriggerBatchLimit && !targetProfile?.sqlite.readOnly;
   const reviewed = directory ? preview : undefined, plan = reviewed?.data;
   const requiredAcknowledgements = reviewed?.kind === 'triggers' || reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild'
@@ -510,6 +509,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
       kind === 'compare' && !comparable.length || kind === 'preview' && !canCreate ||
+      kind === 'preview-mixed' && !canPreviewMixed ||
       kind === 'preview-indexes' && (!indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-columns' && !canPreviewColumns ||
       kind === 'preview-combined' && !canPreviewCombined ||
@@ -524,12 +524,13 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       if (!current()) await releasePreview(candidate);
       else { ownedPreview.current = candidate; setPreview(candidate); }
     };
-    async function refreshCreated(pairs: readonly NewTablePair[]) {
+    async function refreshCreated(pairs: readonly NewTablePair[], createdViews?: readonly string[]) {
       setOverrides(previous => {
         const next = new Map(previous);
         for (const { source, name } of pairs) if (source !== name || next.has(source)) next.set(source, name);
         return next;
       });
+      if (createdViews?.length) setSelectedViews(new Map());
       clearComparison(); setDirectory(undefined); setSelected(new Set());
       const refreshed = await readDirectory(source, target, scope);
       if (current()) setDirectory(refreshed);
@@ -562,9 +563,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             if (pair) parents.set(name, pair);
           }
         }
-        const creatingViews = kind === 'preview' ? views : [];
         const renamed = new Map([...pairs].filter(([name, pair]) => name !== fold(pair.target)));
-        for (const view of renamed.size ? creatingViews : []) {
+        for (const view of renamed.size ? views : []) {
           if (!current()) return;
           const dependency = await invoke('sqlite.view.dependencies', { connectionId: source, database: 'main', name: view.source });
           for (const relation of dependency.referenced) {
@@ -576,14 +576,14 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         const base = { sourceConnectionId: source, mode: 'structure' as const,
           ...(tables.length && includeMissingTriggers ? { includeTriggers: true as const } : {}),
           ...(parents.size ? { parentTables: [...parents.values()] } : {}) };
-        const copy = tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables };
+        const copy = views.length ? { ...base, tables, views }
+          : tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables };
         if (kind === 'preview-mixed') {
           const groups = selectedChanges.filter(group => group.columns.length || group.checks.length || group.uniques.length || group.primary.length || group.foreign.length || group.indexes.length || group.triggers.length);
           if (needsRebuild) await publish({ createdPairs: tables, ...await previewSelectedRebuild(groups, nextTask, copy, parentTables) });
           else await publish({ kind: 'columns', createdPairs: tables, ...await previewCombinedStructure(groups, nextTask, copy, parentTables) });
         } else {
-          const draft = creatingViews.length ? { ...base, tables, views: creatingViews } : copy;
-          const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(), copy: draft });
+          const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(), copy });
           await publish({ kind: 'create', data: output, pairs: tables });
         }
       } else if (kind === 'preview-indexes') {
@@ -640,7 +640,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
               if (result.fact.triggers) onCombinedTriggersApplied(result.target, result.fact.triggers, targetVersion, verified);
               onStructureApplied(result.target, targetVersion, verified, 'rebuild');
-              if (verified && reviewed.createdPairs) await refreshCreated(reviewed.createdPairs);
+              if (verified && reviewed.createdPairs) await refreshCreated(reviewed.createdPairs, result.fact.createdViews);
             }
             return;
           }
@@ -669,7 +669,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                 onCombinedTriggersApplied(result.target, reviewed.data.triggers, targetVersion, verified);
               for (const table of result.fact.tables ?? [result.target.table]) onStructureApplied({ ...result.target, table }, targetVersion,
                 verified, reviewed.kind);
-              if (verified && reviewed.kind === 'columns' && reviewed.createdPairs) await refreshCreated(reviewed.createdPairs);
+              if (verified && reviewed.kind === 'columns' && reviewed.createdPairs) await refreshCreated(reviewed.createdPairs, reviewed.data.createdViews);
             }
             return;
           }
@@ -678,8 +678,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           setReceipt(result.message); setUnknown(result.outcome === 'unknown');
           if (result.outcome === 'committed' && result.fact.commitAcknowledged) {
             onCreated(result, targetVersion);
-            if (reviewed.data.views) setSelectedViews(new Map());
-            await refreshCreated(reviewed.pairs);
+            await refreshCreated(reviewed.pairs, reviewed.data.views);
           }
         } finally { await releasePreview(reviewed); }
       }
@@ -719,9 +718,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const combinedTriggers = reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.triggers : undefined;
   const removedColumns = reviewed?.kind === 'rebuild' ? reviewed.data.removedColumns :
     reviewed?.kind === 'columns' && reviewed.data.confirmDrop ? reviewed.data.removed : undefined;
-  const createdViews = reviewed?.kind === 'create' ? reviewed.data.views : undefined;
+  const createdViews = reviewed?.kind === 'create' ? reviewed.data.views :
+    reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.createdViews : undefined;
   const reviewText = (reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild') && reviewed.createdPairs
-    ? { confirmation: text.mixedConfirmation, apply: text.applyMixed, hint: text.mixedTarget } :
+    ? { confirmation: text.mixedConfirmation, apply: createdViews ? text.applyMixedObjects : text.applyMixed,
+      hint: createdViews ? text.mixedObjectsTarget : text.mixedTarget } :
     combinedTriggers ? { confirmation: text.structureConfirmation, apply: text.applyStructure, hint: text.structureTarget } :
     combined ? { confirmation: text.combinedConfirmation, apply: text.applyCombined, hint: text.combinedTarget } : {
     create: createdViews ? { confirmation: text.objectConfirmation, apply: text.applyObjects, hint: text.objectHint } :
@@ -758,7 +759,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             setError(''); setReceipt(''); setIncludeMissingTriggers(event.target.checked);
           }}/>{text.includeMissingTriggers}</label>}
         <button disabled={locked || !canCreate} onClick={() => void run('preview')}>{views.length ? text.previewObjects : text.preview}</button>
-        {missing.length > 0 && <button disabled={locked || !canPreviewMixed} onClick={() => void run('preview-mixed')}>{text.previewMixed}</button>}
+        {(missing.length > 0 || views.length > 0) && <button disabled={locked || !canPreviewMixed} onClick={() => void run('preview-mixed')}>
+          {views.length ? text.previewMixedObjects : text.previewMixed}</button>}
         <button disabled={locked || !indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
         <button disabled={locked || !canPreviewColumns} onClick={() => void run('preview-columns')}>{text.previewColumns}</button>
         <button disabled={locked || !canPreviewCombined} onClick={() => void run('preview-combined')}>{triggerCount > 0 ? text.previewStructure : text.previewCombined}</button>
@@ -865,7 +867,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         {removedColumns !== undefined && <p>{common.dropColumnWarning(removedColumns)}</p>}
         {reviewed.kind === 'triggers' ? <ol>{reviewed.data.triggers?.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>) ??
           <li>{reviewed.data.target.name} · {actionLabels[reviewed.data.action]}</li>}</ol> :
-          <ol>{(reviewed.data.tables ?? (createdViews ? [] : [reviewed.data.target.table])).map(name => <li key={name}>{name}</li>)}
+          <ol>{(reviewed.data.tables ?? (reviewed.kind === 'create' && createdViews ? [] : [reviewed.data.target.table])).map(name => <li key={name}>{name}</li>)}
             {createdViews?.map(name => <li key={name}>{text.createViewName(name)}</li>)}</ol>}
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         {reviewed.kind === 'rebuild' && <p>{common.rebuildExportHint}</p>}

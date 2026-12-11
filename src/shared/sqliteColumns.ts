@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTableCopyBatchLimit, sqliteTableCopyBatchDraftSchema,
-  sqliteTableCopyBatchStatements, sqliteTableCopyDraftSchema, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
+  sqliteStructureViewsCopySchema, sqliteTableCopyBatchStatements, sqliteTableCopyDraftSchema, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
 import type { SqliteTableCreateDefault } from './sqliteTableCreate';
 import { buildSqliteIndexesGroupPlan, sqliteIndexesActionsSchema, type SqliteIndexesAction } from './sqliteIndexes';
 import { assertSqliteObjectPlanAcknowledgements, buildSqliteStructureTriggerPlan, sqliteObjectsAcknowledgementsSchema,
@@ -73,11 +73,22 @@ export const sqliteColumnsInspectionSchema = budget.pipe(z.object({ catalogueId:
 const columnSelection = z.object({ catalogueId: id, actions: z.union([sqliteColumnsActionsSchema, z.tuple([])]),
   indexActions: sqliteIndexesActionsSchema.optional(), triggerActions: sqliteTriggerSyncActionsSchema.optional() }).strict();
 export type SqliteColumnsSelection = z.infer<typeof columnSelection>;
-export const sqliteStructureCopySchema = z.union([sqliteTableCopyBatchDraftSchema, sqliteTableCopyDraftSchema]).refine(
-  copy => copy.mode === 'structure' && copy.sourceConnectionId !== undefined, '联合结构同步仅支持跨文件补建表结构');
+export const sqliteStructureCopySchema = z.union([sqliteTableCopyBatchDraftSchema, sqliteTableCopyDraftSchema, sqliteStructureViewsCopySchema]).refine(
+  copy => copy.mode === 'structure' && copy.sourceConnectionId !== undefined, '联合结构同步仅支持跨文件补建结构');
 export type SqliteStructureCopy = z.infer<typeof sqliteStructureCopySchema>;
-export const sqliteStructureCopyNames = (copy: SqliteStructureCopy): string[] =>
-  'tables' in copy ? copy.tables.map(table => table.name) : [copy.name];
+export function sqliteStructureCopyObjects(copy: SqliteStructureCopy) {
+  const tables = 'tables' in copy ? copy.tables.map(table => table.name) : [copy.name];
+  return { createdTables: tables.length ? tables : undefined,
+    createdViews: 'views' in copy ? copy.views.map(view => view.name) : undefined };
+}
+export function sqliteStructureCopyNames(copy: SqliteStructureCopy): string[] {
+  const { createdTables, createdViews } = sqliteStructureCopyObjects(copy);
+  return [...(createdTables ?? []), ...(createdViews ?? [])];
+}
+export function sqliteStructureCopySource(copy: SqliteStructureCopy): string {
+  if ('views' in copy) return copy.tables[0]?.source ?? copy.views[0].source;
+  return 'tables' in copy ? copy.tables[0].source : copy.source;
+}
 export const sqliteColumnsPreviewSchema = budget.pipe(columnSelection.extend({
   taskId: id, additional: z.array(columnSelection).min(1).max(sqliteTableCopyBatchLimit - 1).optional(), confirmDrop: z.literal(true).optional(),
   create: sqliteStructureCopySchema.optional(),
@@ -108,12 +119,15 @@ function validColumnGroup(actions: readonly SqliteColumnsAction[], batch: boolea
 }
 const batchTables = z.array(name).min(2).max(sqliteTableCopyBatchLimit)
   .refine(tables => new Set(tables.map(fold)).size === tables.length).optional();
-export const sqliteStructureCreatedTablesSchema = z.array(name).min(1).max(sqliteTableCopyBatchLimit - 1).optional();
-export const sqliteStructureCreatedStatementsSchema = z.number().int().min(1).max(sqliteTableCopyBatchStatements).optional();
+const createdNamesSchema = z.array(name).min(1).max(sqliteTableCopyBatchLimit - 1).optional();
+export const sqliteStructureCreatedShape = { createdTables: createdNamesSchema, createdViews: createdNamesSchema,
+  createdStatements: z.number().int().min(1).max(sqliteTableCopyBatchStatements).optional() };
 const mixedStatements = sqliteColumnsLimits.statements + sqliteTableCopyBatchStatements;
-export function validSqliteStructureCreatedScope(target: SqliteColumnsTarget, tables?: readonly string[], createdTables?: readonly string[], createdStatements?: number) {
-  const names = [...(tables ?? [target.table]), ...(createdTables ?? [])];
-  return !!createdTables === (createdStatements !== undefined) && (!createdTables || createdTables.length <= createdStatements!) &&
+export function validSqliteStructureCreatedScope(target: SqliteColumnsTarget, tables?: readonly string[], createdTables?: readonly string[],
+  createdStatements?: number, createdViews?: readonly string[]) {
+  const created = [...(createdTables ?? []), ...(createdViews ?? [])];
+  const names = [...(tables ?? [target.table]), ...created];
+  return (created.length > 0) === (createdStatements !== undefined) && created.length <= (createdStatements ?? 0) &&
     names.length <= sqliteTableCopyBatchLimit && new Set(names.map(fold)).size === names.length;
 }
 export function sqliteColumnsConfirmation(target: SqliteColumnsTarget, tables?: readonly string[], confirmDrop?: true, createdTables?: readonly string[]): string {
@@ -128,7 +142,7 @@ function triggerTablesMatch(target: SqliteColumnsTarget, tables: readonly string
 }
 export const sqliteColumnsPreviewOutputSchema = budget.pipe(z.object({
   previewId: id, catalogueId: id, target: sqliteColumnsTargetSchema, tables: batchTables, confirmDrop: z.literal(true).optional(),
-  createdTables: sqliteStructureCreatedTablesSchema, createdStatements: sqliteStructureCreatedStatementsSchema,
+  ...sqliteStructureCreatedShape,
   sql: z.array(sqlText.min(1)).min(1).max(mixedStatements), confirmation: z.string().min(1).max(1024),
   added: z.number().int().min(0).max(sqliteColumnsLimits.actions), renamed: z.number().int().min(0).max(sqliteColumnsLimits.actions),
   removed: z.number().int().min(0).max(sqliteColumnsLimits.actions), nullabilityChanged: z.number().int().min(0).max(sqliteColumnsLimits.actions),
@@ -139,14 +153,15 @@ export const sqliteColumnsPreviewOutputSchema = budget.pipe(z.object({
   const indexes = (value.indexes?.added ?? 0) + (value.indexes?.removed ?? 0);
   const triggers = value.triggers ?? [];
   const required = value.triggers && sqliteTriggerBatchAcknowledgements(triggers);
-  if (!hasStructureChanges(fields, indexes, triggers.length, !!value.createdTables) ||
-    !validSqliteStructureCreatedScope(value.target, value.tables, value.createdTables, value.createdStatements) ||
+  const created = value.createdTables ?? value.createdViews;
+  if (!hasStructureChanges(fields, indexes, triggers.length, !!created) ||
+    !validSqliteStructureCreatedScope(value.target, value.tables, value.createdTables, value.createdStatements, value.createdViews) ||
     fields + indexes + triggerStatements(triggers) > sqliteColumnsLimits.statements ||
     value.sql.length !== fields + indexes + triggerStatements(triggers) + (value.createdStatements ?? 0) ||
     !triggerTablesMatch(value.target, value.tables, triggers) || JSON.stringify(required) !== JSON.stringify(value.requiredAcknowledgements) ||
-    value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.confirmDrop, value.createdTables) ||
+    value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.confirmDrop, created) ||
     value.tables && value.tables[0] !== value.target.table || value.confirmDrop && (!value.removed || value.renamed) ||
-    (value.tables || value.createdTables || indexes || triggers.length) && (value.renamed || value.removed && !value.confirmDrop))
+    (value.tables || created || indexes || triggers.length) && (value.renamed || value.removed && !value.confirmDrop))
     context.addIssue({ code: 'custom', message: 'SQLite字段预览数量或准确确认目标矛盾' });
 }));
 export const sqliteColumnsApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024),
@@ -169,13 +184,13 @@ export type SqliteColumnsPreviewOutput = z.infer<typeof sqliteColumnsPreviewOutp
 export type SqliteColumnsApplyInput = z.infer<typeof sqliteColumnsApplySchema>;
 export type SqliteColumnsReleaseInput = z.infer<typeof sqliteColumnsReleaseSchema>;
 export const sqliteColumnsFactSchema = z.object({ operationId: id, target: sqliteColumnsTargetSchema, tables: batchTables, indexes: indexCounts.optional(),
-  createdTables: sqliteStructureCreatedTablesSchema, createdStatements: sqliteStructureCreatedStatementsSchema,
+  ...sqliteStructureCreatedShape,
   triggers: sqliteSynchronizedTriggersSchema.optional(), phase: z.enum(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'unknown']), requestedStatements: z.number().int().min(1).max(mixedStatements), completedStatements: z.number().int().min(0).max(mixedStatements), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean() }).strict().superRefine((fact, context) => {
   const triggers = fact.triggers ?? [], indexStatements = (fact.indexes?.added ?? 0) + (fact.indexes?.removed ?? 0);
   const existing = fact.requestedStatements - (fact.createdStatements ?? 0);
   const fields = existing - indexStatements - triggerStatements(triggers);
-  if (fields < 0 || existing > sqliteColumnsLimits.statements || !hasStructureChanges(fields, indexStatements, triggers.length, !!fact.createdTables) ||
-    !validSqliteStructureCreatedScope(fact.target, fact.tables, fact.createdTables, fact.createdStatements) || !triggerTablesMatch(fact.target, fact.tables, triggers) ||
+  if (fields < 0 || existing > sqliteColumnsLimits.statements || !hasStructureChanges(fields, indexStatements, triggers.length, !!(fact.createdTables || fact.createdViews)) ||
+    !validSqliteStructureCreatedScope(fact.target, fact.tables, fact.createdTables, fact.createdStatements, fact.createdViews) || !triggerTablesMatch(fact.target, fact.tables, triggers) ||
     fact.tables && (fact.tables[0] !== fact.target.table || fact.tables.length > fact.requestedStatements) || fact.completedStatements > fact.requestedStatements || fact.commitAcknowledged !== (fact.phase === 'committed') || fact.rollbackAcknowledged !== (fact.phase === 'rolled-back') || fact.commitAcknowledged && !fact.commitMayHaveBeenSent || ['commit-pending', 'committed'].includes(fact.phase) && (!fact.commitMayHaveBeenSent || fact.completedStatements !== fact.requestedStatements) || ['not-sent', 'writing'].includes(fact.phase) && fact.commitMayHaveBeenSent || fact.phase === 'not-sent' && fact.completedStatements !== 0) context.addIssue({ code: 'custom', message: 'SQLite字段事务阶段、数量或确认事实矛盾' });
 });
 export type SqliteColumnsFact = z.infer<typeof sqliteColumnsFactSchema>;
@@ -184,7 +199,8 @@ export function assertSqliteColumnsFactTransition(previous: SqliteColumnsFact, n
   const before = sqliteColumnsFactSchema.parse(previous), after = sqliteColumnsFactSchema.parse(next);
   const phases: Record<SqliteColumnsFact['phase'], readonly SqliteColumnsFact['phase'][]> = { 'not-sent': ['not-sent', 'writing', 'rolled-back', 'unknown'], writing: ['writing', 'commit-pending', 'rolled-back', 'unknown'], 'commit-pending': ['commit-pending', 'committed', 'rolled-back', 'unknown'], committed: ['committed'], 'rolled-back': ['rolled-back'], unknown: ['unknown', 'committed', 'rolled-back'] };
   if (before.operationId !== after.operationId || JSON.stringify(before.target) !== JSON.stringify(after.target) || JSON.stringify(before.tables) !== JSON.stringify(after.tables) ||
-    JSON.stringify(before.createdTables) !== JSON.stringify(after.createdTables) || before.createdStatements !== after.createdStatements ||
+    JSON.stringify(before.createdTables) !== JSON.stringify(after.createdTables) || JSON.stringify(before.createdViews) !== JSON.stringify(after.createdViews) ||
+    before.createdStatements !== after.createdStatements ||
     JSON.stringify(before.indexes) !== JSON.stringify(after.indexes) || JSON.stringify(before.triggers) !== JSON.stringify(after.triggers) || before.requestedStatements !== after.requestedStatements || after.completedStatements < before.completedStatements || before.commitMayHaveBeenSent && !after.commitMayHaveBeenSent && !after.rollbackAcknowledged || !phases[before.phase].includes(after.phase)) throw Error('SQLite字段事务事实身份变化或倒退');
 }
 export const sqliteColumnsOutcomeSchema = budget.pipe(z.object({ operationId: id, target: sqliteColumnsTargetSchema, outcome: z.enum(['committed', 'rolled-back', 'not-sent', 'unknown']), fact: sqliteColumnsFactSchema, message: z.string().min(1).max(4096).refine(unicode), definitionVerified: z.boolean().optional(), cleanupWarning: z.boolean().optional() }).strict().superRefine((value, context) => { if (value.operationId !== value.fact.operationId || JSON.stringify(value.target) !== JSON.stringify(value.fact.target) || value.outcome !== value.fact.phase || value.definitionVerified && value.outcome !== 'committed') context.addIssue({ code: 'custom', message: 'SQLite字段结果与原操作或确认事实矛盾' }); }));

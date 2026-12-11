@@ -73,6 +73,8 @@ export const sqliteStructureBatchZh = {
   objectHint: '在一个事务中补建缺失对象。视图按本批配对重绑依赖，提交前复核定义及输出列。',
   createViewName: (name: string) => '补建视图 ' + name,
   previewMixed: '预览补建缺表与已有表变更', applyMixed: '确认补建缺表与已有表变更',
+  previewMixedObjects: '预览补建与已有表同步', applyMixedObjects: '确认补建与已有表同步',
+  mixedObjectsTarget: '先同步已有表，再补建缺失的表和视图。SQLite 核对视图输出后整批提交。',
   mixedConfirmation: '输入联合同步确认名称',
   mixedTarget: '在同一事务修改已有表、补建缺表并安装选中的触发器。请核对触发器正文在目标库的引用。',
   mixedCreateNames: (names: readonly string[]) => '补建表 ' + names.join('、'),

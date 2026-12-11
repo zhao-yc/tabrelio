@@ -10,7 +10,8 @@ import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import type { SqliteIndexesAction } from '../shared/sqliteIndexes';
 import { assertSqliteStructureTriggerOwners, sqliteSynchronizedTriggerDefinition, type SqliteTriggerSyncAction } from '../shared/sqliteObjects';
 import { assertSqliteCreateFile, assertSqliteCreateNamesAvailable } from './sqliteTableCreate';
-import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, verifySqliteStructureCreatedTables,
+import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, sqliteStructureCopyFacts, sqliteStructureCopyGuard,
+  SqliteStructureViewVerificationError, verifySqliteStructureCreatedObjects,
   type SqliteStructureCopySnapshot as CopySnapshot } from './sqliteStructureCopy';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 import { assertSqliteColumnsAcknowledgements, buildSqliteColumnsGroupPlan, sqliteColumnsConfirmation, sqliteColumnsDefaultSql, sqliteColumnsInspectionSchema, sqliteColumnsLimits as limits, sqliteColumnsMessages as text, sqliteStructureCopyNames, type SqliteStructureCopy, type SqliteColumnsInspectInput, type SqliteColumnsInspectOutput, type SqliteColumnsPreviewInput, type SqliteColumnsPreviewOutput, type SqliteColumnsApplyInput, type SqliteColumnsReleaseInput, type SqliteColumnsFact, type SqliteColumnsOutcome, type SqliteColumnsAction } from '../shared/sqliteColumns';
@@ -147,15 +148,11 @@ function compile(changes: readonly ColumnChanges[], confirmDrop?: true, copy?: C
   return plan;
 }
 
-/** 先完成已有表字段和索引，再补建缺表，最后安装全部触发器。 */
+/** 先完成已有表字段和索引，再补建缺表与视图，最后安装全部触发器。 */
 function structureSql(compiled: Compiled, copy?: CopySnapshot) {
   const start = compiled.sql.length - (compiled.storedTriggers?.length ?? 0);
   return copy ? [...compiled.sql.slice(0, start), ...copy.plan.compiled.sql, ...compiled.sql.slice(start)] : compiled.sql;
 }
-function creationFact(copy?: CopySnapshot) {
-  return copy ? { createdTables: sqliteStructureCopyNames(copy.draft), createdStatements: copy.plan.compiled.sql.length } : {};
-}
-
 function verifyCombinedIndexes(driver: SqliteDriverSession, changes: readonly ColumnChanges[], control: SqliteTableBrowseControl) {
   return verifySqliteStructureIndexes(driver, changes.flatMap(({ catalogue, actions, indexActions }) => indexActions ? [{
     target: catalogue.target, actions: indexActions, columns: expectedFacts(catalogue, actions).columns.map(column => column.name),
@@ -192,7 +189,7 @@ export class SqliteColumns {
   preview(changes: ColumnChanges[], confirmDrop?: true, copy?: CopySnapshot): SqliteColumnsPreviewOutput {
     if (changes.some(change => this.revoked.has(change.catalogue))) throw Error(stale);
     const compiled = compile(changes, confirmDrop, copy), catalogue = changes[0].catalogue;
-    const sql = structureSql(compiled, copy), created = creationFact(copy);
+    const sql = structureSql(compiled, copy), created = sqliteStructureCopyFacts(copy);
     if (sql.reduce((bytes, statement) => bytes + Buffer.byteLength(statement), 0) > limits.ddlBytes) throw Error('SQLite联合结构同步超过2MiB预算');
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ changes, compiled, copy })); if (this.previews.size >= limits.previews || this.previewBytes + bytes > limits.previewBytes) throw Error('SQLite字段预览能力预算已满');
     const value: SqliteColumnsClaim = { id: randomUUID(), catalogue, compiled, copy, changes: changes.map(change => ({ catalogue: change.catalogue,
@@ -205,12 +202,13 @@ export class SqliteColumns {
       sql: [...sql], ...created, added, renamed, removed, nullabilityChanged, ...(indexes ? { indexes: { ...indexes } } : {}),
       ...(triggers && requiredAcknowledgements ? { triggers: structuredClone(triggers), requiredAcknowledgements: [...requiredAcknowledgements] } : {}),
       ...(confirmDrop ? { confirmDrop } : {}),
-      confirmation: sqliteColumnsConfirmation(catalogue.target, tables, confirmDrop, created.createdTables), expiresAt: new Date(value.expires).toISOString() };
+      confirmation: sqliteColumnsConfirmation(catalogue.target, tables, confirmDrop, created.createdTables ?? created.createdViews), expiresAt: new Date(value.expires).toISOString() };
   }
   /** 确认错误也消费准确编号，防止同一次明确操作被自动重放。 */
   claim(input: SqliteColumnsApplyInput): SqliteColumnsClaim {
     this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(stale); this.dropPreview(value.id);
-    let confirmed = input.confirmation === sqliteColumnsConfirmation(value.catalogue.target, value.compiled.tables, value.confirmDrop, creationFact(value.copy).createdTables);
+    const created = value.copy && sqliteStructureCopyNames(value.copy.draft);
+    let confirmed = input.confirmation === sqliteColumnsConfirmation(value.catalogue.target, value.compiled.tables, value.confirmDrop, created);
     try { assertSqliteColumnsAcknowledgements(value.compiled.requiredAcknowledgements, input.acknowledgements); }
     catch { confirmed = false; }
     return { ...value, confirmed };
@@ -239,7 +237,7 @@ export async function verifySqliteColumns(driver: SqliteDriverSession, changes: 
 export function sqliteColumnsNotSent(claim: SqliteColumnsClaim, input: SqliteColumnsApplyRequest): SqliteColumnsOutcome {
   const { tables, indexes, triggers } = claim.compiled;
   const fact: SqliteColumnsFact = { operationId: input.operationId, target: { ...claim.catalogue.target }, ...(tables ? { tables: [...tables] } : {}),
-    ...creationFact(claim.copy),
+    ...sqliteStructureCopyFacts(claim.copy),
     ...(indexes ? { indexes: { ...indexes } } : {}), ...(triggers ? { triggers: structuredClone(triggers) } : {}),
     phase: 'not-sent', requestedStatements: structureSql(claim.compiled, claim.copy).length, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false }; let warning = false;
   try { const result: unknown = input.recordColumnsFact(fact); if (result && typeof (result as { then?: unknown }).then === 'function') throw Error('SQLite字段事实必须同步持久化'); } catch { warning = true; }
@@ -249,7 +247,7 @@ export function sqliteColumnsNotSent(claim: SqliteColumnsClaim, input: SqliteCol
 /** 全部原DDL在一个独立写事务内，FK前后及完整目录后验成功才发送唯一COMMIT。 */
 export async function applySqliteColumns(driver: SqliteDriverSession, claim: SqliteColumnsClaim, input: SqliteColumnsApplyRequest, control: SqliteColumnsControl): Promise<SqliteColumnsOutcome> {
   const snapshot = claim.catalogue, { tables, indexes, triggers, storedTriggers = [] } = claim.compiled, copy = claim.copy;
-  const sql = structureSql(claim.compiled, copy), created = creationFact(copy);
+  const sql = structureSql(claim.compiled, copy), created = sqliteStructureCopyFacts(copy);
   const allCreatedTriggers = [...(copy?.plan.compiled.storedSql.filter(item => item.type === 'trigger') ?? []), ...storedTriggers];
   const startCreate = claim.compiled.sql.length - storedTriggers.length;
   let begun = false, sent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false, rollbackMessage: string = text.rolledBack;
@@ -274,14 +272,14 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     for (const [index, statement] of sql.entries()) {
       control.check();
       if (copy && index === startCreate) {
-        await assertSqliteCreateNamesAvailable(driver, copy.plan.compiled, control);
+        await assertSqliteCreateNamesAvailable(driver, copy.plan.compiled, control, copy.plan.views);
         if (copy.draft.parentTables) await verifySqliteCopyParents(driver, copy.plan.tables.map(({ draft }) => draft.source), copy.draft.parentTables, control);
       }
       const trigger = allCreatedTriggers[index - (sql.length - allCreatedTriggers.length)];
+      const createGuard = trigger ? { kind: 'trigger' as const, name: trigger.name, allowedRelations: [trigger.table] }
+        : copy && sqliteStructureCopyGuard(copy, index - startCreate);
       try {
-        const result = await driver.execute(statement, { parameters: [], ...(trigger ? { createGuard: {
-          kind: 'trigger', name: trigger.name, allowedRelations: [trigger.table],
-        } } : {}) });
+        const result = await driver.execute(statement, { parameters: [], ...(createGuard ? { createGuard } : {}) });
         if (result.statements.length !== 1 || result.statements[0].truncated || result.statements[0].rows !== 0) throw Error('SQLite原结构DDL缺少完整回执');
         completedStatements++;
       } catch (reason) {
@@ -294,7 +292,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     }
     const after = await readFileFacts(driver, control);
     const createdNames = new Set(created.createdTables);
-    let existingObjects = copy ? await verifySqliteStructureCreatedTables(driver, copy, after.objects, control) : after.objects;
+    let existingObjects = copy ? await verifySqliteStructureCreatedObjects(driver, copy, after.objects, control) : after.objects;
     // 第一个 AUTOINCREMENT 表由 SQLite 原生创建标准序列表；已有序列表仍参与目录核对。
     if (copy && !before.objects.some(object => object.type === 'table' && object.name === 'sqlite_sequence'))
       existingObjects = existingObjects.filter(object => object.type !== 'table' || object.name !== 'sqlite_sequence' ||
@@ -326,7 +324,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
         .map(({ type, name, table, sql }) => JSON.stringify([type, name, table, sql])).sort();
       if (!equal(untouched(expected), untouched(existingObjects))) throw Error('SQLite非目标目录定义或所选索引与原计划不同');
     }
-    if (originalViews && originalViews !== await sqliteViewShapeKey(driver, after.objects, control)) throw new ColumnDropDependencyFailure();
+    if (originalViews && originalViews !== await sqliteViewShapeKey(driver, existingObjects, control)) throw new ColumnDropDependencyFailure();
     if (originalViews || triggers || allCreatedTriggers.length) {
       try {
         const targetTables = new Set([...(triggers?.map(trigger => fold(trigger.table)) ?? []), ...allCreatedTriggers.map(trigger => fold(trigger.table))]);
@@ -345,6 +343,7 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 原COMMIT ACK不能被末回包/通知失败抹去。 */ } }
     else if (reason instanceof ColumnForeignKeyFailure) rollbackMessage = 'SQLite字段修改未通过外键保护，原整批事务已确认回滚。';
     else if (reason instanceof ColumnTriggerSyncFailure) rollbackMessage = text.triggerRollback;
+    else if (reason instanceof SqliteStructureViewVerificationError) rollbackMessage = reason.message + text.rolledBack;
     else if (claim.confirmDrop && (reason instanceof ColumnDropDependencyFailure || reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_1'))
       rollbackMessage = '删除字段会使视图输出或依赖对象无法保持，原整批事务已确认回滚。';
     else if (reason instanceof SqliteDriverError && /^SQLITE_NATIVE_\d+$/.test(reason.code) && Number(reason.code.slice('SQLITE_NATIVE_'.length)) % 256 === 19)

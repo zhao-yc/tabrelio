@@ -226,6 +226,13 @@ type SqliteExistingTransferAction = keyof typeof sqliteExistingTransferAction;
 const transferPair = copyPair.extend({ mode: transferMode.optional(), columns: appendColumns.optional(),
   matchKey: sqliteTableTransferMatchKeySchema.optional(), targetFilter: transferFilter.optional(), foreignKeyRemaps: transferForeignKeys.optional() });
 const transferView = z.object({ source: objectName, name: objectName }).strict();
+/** 联合同步的补建清单只接受结构定义，沿用传输中的对象配对及名称规则。 */
+export const sqliteStructureViewsCopySchema = z.object({
+  sourceConnectionId: id, mode: z.literal('structure'), tables: z.array(transferView).max(sqliteTableCopyBatchLimit),
+  views: z.array(transferView).min(1).max(sqliteTableCopyBatchLimit), parentTables, includeTriggers: z.literal(true).optional(),
+}).strict().refine(value => value.tables.length + value.views.length <= sqliteTableCopyBatchLimit &&
+  (!value.includeTriggers || value.tables.length > 0) && distinctBindings([...value.tables, ...value.views], value.parentTables),
+'SQLite 批内表、视图和已有表的来源及目标分别不能重复，且须符合批次预算');
 const transferDraft = z.object({ sourceConnectionId: id, mode: transferMode,
   tables: z.array(transferPair).max(sqliteTableCopyBatchLimit), views: z.array(transferView).min(1).max(sqliteTableCopyBatchLimit).optional(),
   parentTables, includeTriggers: z.literal(true).optional(),

@@ -8,7 +8,8 @@ import { sqliteViewShapeKey, verifyStructureTriggers } from './sqliteObjects';
 import { assertSqliteObjectPlanAcknowledgements, sqliteSynchronizedTriggerDefinition } from '../shared/sqliteObjects';
 import { verifySqliteStructureIndexes } from './sqliteIndexes';
 import { assertSqliteCreateFile, assertSqliteCreateNamesAvailable } from './sqliteTableCreate';
-import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, verifySqliteStructureCreatedTables,
+import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, sqliteStructureCopyFacts, sqliteStructureCopyGuard,
+  SqliteStructureViewVerificationError, verifySqliteStructureCreatedObjects,
   type SqliteStructureCopyRequest, type SqliteStructureCopySnapshot } from './sqliteStructureCopy';
 import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 import { sqliteColumnsConfirmation, sqliteStructureCopyNames } from '../shared/sqliteColumns';
@@ -204,9 +205,6 @@ export function compileSqliteTableRebuildGroup(selections: readonly RebuildSelec
   return buildSqliteTableRebuildGroupPlan(selections.map(({ catalogue, names, ...edits }) =>
     ({ source: publicSource(catalogue), names, edits })), createdTables);
 }
-function rebuildCreated(copy?: SqliteStructureCopySnapshot) {
-  return copy ? { createdTables: sqliteStructureCopyNames(copy.draft), createdStatements: copy.plan.compiled.sql.length } : {};
-}
 function rebuildSql(group: Group, copy?: SqliteStructureCopySnapshot) {
   const sql = group.summary.sql, start = sql.length - (group.triggerPlan?.stored.length ?? 0);
   return copy ? [...sql.slice(0, start), ...copy.plan.compiled.sql, ...sql.slice(start)] : sql;
@@ -277,7 +275,7 @@ export class SqliteTableRebuild {
       ...(indexPlan ? { indexPlan } : {}), ...(triggerPlan ? { triggerPlan } : {}), ...(columnDrops.length ? { columnDrops } : {}), ...(copy ? { copy } : {}),
       id: randomUUID(), expires: Date.now() + limits.previewLifetimeMs, bytes, confirmed: false };
     const output = sqliteTableRebuildPreviewOutputSchema.parse({ previewId: value.id, catalogueId: first.catalogue.id,
-      target: { ...first.catalogue.target }, ...summary, ...rebuildCreated(copy), sql: rebuildSql(group, copy),
+      target: { ...first.catalogue.target }, ...summary, ...sqliteStructureCopyFacts(copy), sql: rebuildSql(group, copy),
       expiresAt: new Date(value.expires).toISOString() });
     this.previews.set(value.id, value); this.previewBytes += bytes;
     return output;
@@ -288,7 +286,7 @@ export class SqliteTableRebuild {
     this.dropPreview(value.id);
     const tables = value.additional ? selectedPlans(value).map(plan => plan.catalogue.target.table) : undefined;
     let confirmed = input.confirmation === sqliteColumnsConfirmation(value.catalogue.target, tables,
-      value.columnDrops ? true : undefined, rebuildCreated(value.copy).createdTables);
+      value.columnDrops ? true : undefined, value.copy && sqliteStructureCopyNames(value.copy.draft));
     try {
       if (value.triggerPlan) assertSqliteObjectPlanAcknowledgements(value.triggerPlan.requiredAcknowledgements, input.acknowledgements ?? []);
       else if (input.acknowledgements) confirmed = false;
@@ -467,7 +465,7 @@ function comparison(source: string, candidate: string, ordinal: string, columns:
   return { source, candidate, candidateOrdinal: ordinal, columns, sourceOrder: identity.kind === 'rowid' ? [identity.source] : [...identity.columns], ...(identity.kind === 'rowid' && candidateIdentity.kind === 'rowid' ? { rowid: { source: identity.source, candidate: candidateIdentity.source } } : {}), losslessColumns, ...(sourceOrdinal ? { sourceOrdinal } : {}), ...(candidateOrder ? { candidateOrder } : {}), ...(regeneratedColumns?.length ? { regeneratedColumns } : {}) };
 }
 function rebuildScope(claim: SqliteTableRebuildClaim) {
-  const plans = selectedPlans(claim), created = rebuildCreated(claim.copy);
+  const plans = selectedPlans(claim), created = sqliteStructureCopyFacts(claim.copy);
   const removedColumns = claim.columnDrops?.reduce((total, plan) => total + plan.columns.length, 0);
   return { target: { ...claim.catalogue.target },
     ...(claim.additional ? { tables: plans.map(plan => plan.catalogue.target.table) } : {}),
@@ -512,7 +510,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
   try {
     check();
     if (!claim.confirmed || driver.readOnly || !driver.isRebuildWriter || driver.transaction !== false) throw Error(stale);
-    const group = compileSqliteTableRebuildGroup(plans, scope.createdTables), { indexPlan, triggerPlan, columnDrops } = group;
+    const group = compileSqliteTableRebuildGroup(plans, copy && sqliteStructureCopyNames(copy.draft)), { indexPlan, triggerPlan, columnDrops } = group;
     if (!equal(group.compiled, plans.map(plan => plan.compiled)) || !equal(indexPlan, claim.indexPlan) ||
       !equal(triggerPlan, claim.triggerPlan) || !equal(columnDrops, claim.columnDrops ?? [])) throw Error(stale);
     for (const { catalogue } of plans) {
@@ -631,11 +629,10 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
     if (indexPlan) await verifyRebuildIndexes(driver, indexPlan, original, finalControl);
     if (copy) {
       const { compiled, tables } = copy.plan;
-      await assertSqliteCreateNamesAvailable(driver, compiled, finalControl);
+      await assertSqliteCreateNamesAvailable(driver, compiled, finalControl, copy.plan.views);
       for (const [index, sql] of compiled.sql.entries()) {
-        const object = compiled.storedSql[index];
-        await execute(sql, { parameters: [], ...(object.type === 'trigger'
-          ? { createGuard: { kind: 'trigger', name: object.name, allowedRelations: [object.table] } } : {}) });
+        const createGuard = sqliteStructureCopyGuard(copy, index);
+        await execute(sql, { parameters: [], ...(createGuard ? { createGuard } : {}) });
         record('writing');
       }
       // 重建writer临时关闭FK动作。显式核对新表、已有表与自引用中每个实际父键。
@@ -650,11 +647,12 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
     }
     if (copy || columnDrops.length) {
       const final = await readFacts(driver, claim.catalogue.target.table, finalControl);
+      let existingObjects = final.objects;
       if (copy) {
-        await verifySqliteStructureCreatedTables(driver, copy, final.objects, finalControl);
+        existingObjects = await verifySqliteStructureCreatedObjects(driver, copy, final.objects, finalControl);
         await assertSqliteCreateFile(copy, finalControl);
       }
-      if (originalViews && originalViews !== await sqliteViewShapeKey(driver, final.objects, finalControl))
+      if (originalViews && originalViews !== await sqliteViewShapeKey(driver, existingObjects, finalControl))
         throw new RebuildColumnDropError('删除字段会改变原视图的输出列，已撤销联合变更。');
       if (!triggerPlan) try { await verifyStructureTriggers(driver, final.objects, finalControl); }
       catch {
@@ -666,7 +664,8 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
     if (indexPlan || copy || columnDrops.length) await verifyRebuildForeignKeys(driver, original, plans, finalControl);
     verified = true; await assertFile(claim.catalogue, control); record('commit-pending'); check(); control.beginCommit(); sent = true; await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
-    if (reason instanceof RebuildTriggerVerificationError || reason instanceof RebuildColumnDropError) diagnostic = reason.message;
+    if (reason instanceof RebuildTriggerVerificationError || reason instanceof RebuildColumnDropError ||
+      reason instanceof SqliteStructureViewVerificationError) diagnostic = reason.message;
     if ((claim.indexPlan || claim.columnDrops || copy || activePlan.foreignKeyEdits || activePlan.primaryKeyEdit || activePlan.uniqueEdits) && reason instanceof ForeignKeyVerificationError) diagnostic = reason.message;
     if (sent && reason instanceof SqliteDriverError && reason.completedStatements === 1 && reason.completedResults.length === 1 && reason.completedResults[0].index === 0 && reason.completedResults[0].rows === 0 && !reason.completedResults[0].truncated && reason.completedResults[0].transaction === false) { committed = true; warning = true; try { record('committed'); } catch { /* 真实COMMIT statementEnd不能因末回包丢失被抹去。 */ } }
   }

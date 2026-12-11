@@ -726,6 +726,123 @@ test('SQLite 多表结构比较同批补建表和依赖视图', async ({}, info)
   }
 });
 
+test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建均原子提交', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '联合结构来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '联合结构目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE orders(id INTEGER PRIMARY KEY, memo TEXT DEFAULT '同步');
+      CREATE VIEW order_summary AS SELECT id, memo FROM orders;
+      CREATE TABLE totals(id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 12);
+      CREATE TABLE labels(id INTEGER PRIMARY KEY, label TEXT);
+      CREATE VIEW total_summary AS SELECT t.amount, l.label FROM totals t JOIN labels l ON t.id=l.id;
+      CREATE TABLE skew(value TEXT);
+      CREATE VIEW wrong_shape AS SELECT * FROM skew;`);
+    target.exec(`CREATE TABLE orders_target(id INTEGER PRIMARY KEY);
+      INSERT INTO orders_target VALUES(7);
+      CREATE TABLE totals(id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 6);
+      INSERT INTO totals VALUES(1,5);
+      CREATE VIEW stable_total AS SELECT amount FROM totals;
+      CREATE TABLE skew(value TEXT, extra TEXT);`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  function inspect() {
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      return { objects: db.prepare('SELECT type,name,sql FROM sqlite_schema ORDER BY name').all(),
+        orders: db.prepare('SELECT * FROM orders_target').all(), totals: db.prepare('SELECT * FROM totals').all() };
+    } finally { db.close(); }
+  }
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
+    const table = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
+    const view = (name: string) => dialog.getByRole('checkbox', { name: batch.selectView(name), exact: true });
+    const preview = dialog.getByRole('button', { name: batch.previewMixedObjects, exact: true });
+    const apply = dialog.getByRole('button', { name: batch.applyMixedObjects, exact: true });
+    const confirmation = dialog.getByLabel(batch.mixedConfirmation, { exact: true });
+    const sql = dialog.locator('pre');
+    const status = dialog.getByRole('status');
+    async function chooseColumn(name: string, field: string) {
+      await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+      const row = dialog.getByRole('row').filter({ has: page.getByRole('button', { name: batch.pair(name), exact: true }) });
+      await row.getByText(batch.columnChanges, { exact: true }).click();
+      await row.getByRole('checkbox', { name: batch.selectColumn(name, field), exact: true }).check();
+    }
+    async function commit() {
+      await expect(apply).toBeDisabled();
+      await confirmation.fill('main');
+      await apply.click();
+    }
+    await pair('orders').click();
+    await dialog.getByLabel(batch.targetChoice, { exact: true }).selectOption('orders_target');
+    await table('orders').check();
+    await chooseColumn('orders', 'memo');
+    await dialog.getByText(batch.missingViews, { exact: true }).click();
+    await view('order_summary').check();
+    await view('wrong_shape').check();
+    const original = inspect();
+    await preview.click();
+    await expect(sql).toContainText('FROM "orders_target" AS "orders"');
+    expect(inspect()).toEqual(original);
+    await commit();
+    await expect(status.filter({ hasText: 'wrong_shape' })).toContainText('已确认整批回滚');
+    expect(inspect()).toEqual(original);
+
+    await view('wrong_shape').uncheck();
+    await preview.click();
+    await expect(sql).toContainText('ALTER TABLE main."orders_target" ADD COLUMN "memo"');
+    expect(await saveSqliteStructureScript(dialog, info, '更改字段并补建视图.sql')).toContain('-- CREATE VIEW main."order_summary"');
+    await commit();
+    await expect(status.filter({ hasText: 'SQLite结构同步事务已确认提交。' })).toBeVisible();
+    const columnFact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns);
+    expect(columnFact).toMatchObject({ createdViews: ['order_summary'], createdStatements: 1, completedStatements: 2, commitAcknowledged: true });
+
+    await table('totals').check();
+    await table('labels').check();
+    await chooseColumn('totals', 'amount');
+    await dialog.getByText(batch.missingViews, { exact: true }).click();
+    await view('total_summary').check();
+    await view('wrong_shape').check();
+    const beforeRebuild = inspect();
+    await preview.click();
+    await expect(sql).toContainText('CREATE TABLE main."labels"');
+    await expect(sql).toContainText('CREATE VIEW main."total_summary"');
+    await commit();
+    await expect(status.filter({ hasText: 'wrong_shape' })).toContainText('已确认整批回滚');
+    expect(inspect()).toEqual(beforeRebuild);
+
+    await view('wrong_shape').uncheck();
+    await preview.click();
+    await expect(dialog.getByText(batch.createViewName('total_summary'), { exact: true })).toBeVisible();
+    await commit();
+    await expect(status.filter({ hasText: 'SQLite重建事务已确认提交。' })).toBeVisible();
+    const rebuildFact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.tableRebuild.apply')?.sqliteTableRebuild);
+    expect(rebuildFact).toMatchObject({ createdTables: ['labels'], createdViews: ['total_summary'],
+      createdStatements: 2, verifiedRows: '1', commitAcknowledged: true });
+    const saved = new DatabaseSync(targetPath);
+    try {
+      expect(saved.prepare('SELECT * FROM order_summary').all()).toEqual([{ id: 7, memo: '同步' }]);
+      expect(saved.prepare('SELECT * FROM stable_total').all()).toEqual([{ amount: 5 }]);
+      expect(saved.prepare('SELECT * FROM labels').all()).toEqual([]);
+      saved.exec("INSERT INTO labels VALUES(1,'保留'); INSERT INTO totals(id) VALUES(2)");
+      expect(saved.prepare('SELECT * FROM total_summary').all()).toEqual([{ amount: 5, label: '保留' }]);
+      expect(saved.prepare('SELECT amount FROM totals WHERE id=2').get()?.amount).toBe(12);
+    } finally { saved.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 对照普通表，事务同步所选索引、字段和触发器', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

@@ -26,6 +26,23 @@ describe('SQLite普通表原生字段管理合同', () => {
     expect(() => buildSqliteColumnsGroupPlan(selected, undefined, [target.table])).toThrow('不同表');
   });
 
+  it('联合补建视图沿用对象总数、名称和准确确认门槛', () => {
+    const views = [{ source: 'summary', name: 'new_summary' }];
+    const create = { sourceConnectionId: 'source', mode: 'structure', tables: [], views };
+    const input = { catalogueId: 'catalogue', taskId: 'preview', actions: [{ kind: 'add', column: column() }], create };
+    expect(validateCommand('sqlite.columns.preview', input)).toEqual(input);
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, includeTriggers: true } })).toThrow();
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, tables: [{ source: 'child', name: 'NEW_SUMMARY' }] } })).toThrow();
+    const overLimit = Array.from({ length: 16 }, (_, index) => ({ source: `view_${index}`, name: `view_${index}` }));
+    expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, views: overLimit } })).toThrow();
+    const plan = { target, previewId: 'preview', catalogueId: 'catalogue', added: 1, renamed: 0, removed: 0, nullabilityChanged: 0,
+      confirmation: 'main', expiresAt: '2030-01-01T00:00:00Z', createdViews: ['new_summary'], createdStatements: 1,
+      sql: ['ALTER TABLE subject ADD COLUMN memo TEXT', 'CREATE VIEW new_summary AS SELECT memo FROM subject'] };
+    expect(sqliteColumnsPreviewOutputSchema.parse(plan)).toEqual(plan);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...plan, createdViews: [target.table] }).success).toBe(false);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...plan, confirmation: 'main.' + target.table }).success).toBe(false);
+  });
+
   it('四命令严格公开边界，不接受任意SQL、路径、profile或内部持久化回调', () => {
     const input = { ...target, taskId: 'inspect' }, preview = { catalogueId: 'c', taskId: 'preview', actions: [{ kind: 'add', column: column() }] }, apply = { previewId: 'p', taskId: 'apply', confirmation: 'main.' + target.table };
     for (const command of ['sqlite.columns.inspect', 'sqlite.columns.preview', 'sqlite.columns.apply', 'sqlite.columns.release'] as const) expect(publicCommands[command]).toBe(true);

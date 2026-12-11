@@ -5,7 +5,7 @@ export const sqliteStructurePreviewKinds = {
   'sqlite.tableCreate.preview': 'create', 'sqlite.tableRebuild.preview': 'rebuild',
 } as const;
 type Kind = typeof sqliteStructurePreviewKinds[keyof typeof sqliteStructurePreviewKinds];
-type PublishedPlan = { previewId: string; sql: readonly string[]; confirmDrop?: true; triggers?: readonly unknown[]; triggerCount?: number; createdTables?: readonly string[]; views?: readonly string[] };
+type PublishedPlan = { previewId: string; sql: readonly string[]; confirmDrop?: true; triggers?: readonly unknown[]; triggerCount?: number; createdTables?: readonly string[]; createdViews?: readonly string[]; views?: readonly string[] };
 type Entry = { previewId: string; sql: readonly string[]; reviewOnly?: true; assertCurrent(): void };
 const stale = 'SQLite 结构同步预览已过期或变更，请重新预览。';
 
@@ -18,7 +18,7 @@ export class SqliteStructureScripts {
     entries.delete(kind);
     if (plan.sql.reduce((total, statement) => total + Buffer.byteLength(statement), 0) >= queryFileLimit) return;
     entries.set(kind, { previewId: plan.previewId, sql: [...plan.sql],
-      ...(kind === 'columns' && (plan.confirmDrop || plan.triggers?.length || plan.createdTables?.length) ||
+      ...(kind === 'columns' && (plan.confirmDrop || plan.triggers?.length || plan.createdTables?.length || plan.createdViews?.length) ||
         kind === 'create' && plan.triggerCount || (kind === 'create' || kind === 'objects') && plan.views?.length
         ? { reviewOnly: true } : {}), assertCurrent });
     this.documents.set(document, entries);

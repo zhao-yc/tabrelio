@@ -18,18 +18,18 @@ const q = (value: string) => '"' + value.replaceAll('"', '""') + '"', fold = (va
 
 const retainedObjectsWarning = '原索引、触发器、外键及视图定义保持；复制不执行原表的数据修改触发器。';
 
-/** 重建并核验原行后执行原生删列，再按顺序安装新索引、补建表及触发器。 */
+/** 重建并核验原行后执行原生删列，再依次安装索引、补建表与视图、安装触发器。 */
 export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   source: SqliteTableRebuildPlanSource; names: SqliteTableRebuildNames; edits: SqliteTableRebuildEdits;
-}[], createdTables?: readonly string[]) {
+}[], createdObjects?: readonly string[]) {
   const [first, ...rest] = selections;
   const tableNames = selections.map(({ source }) => source.target.table);
   const tables = rest.length ? tableNames : undefined;
   const names = selections.flatMap(selection => Object.values(copySqliteTableRebuildNames(selection.names)));
-  const allTables = [...tableNames, ...(createdTables ?? [])];
+  const allNames = [...tableNames, ...(createdObjects ?? [])];
   if (!first || selections.some(({ source }) => source.target.connectionId !== first.source.target.connectionId) ||
-    allTables.length > sqliteTableCopyBatchLimit || new Set(allTables.map(fold)).size !== allTables.length || new Set(names).size !== names.length ||
-    createdTables?.some(name => names.includes(fold(name))))
+    allNames.length > sqliteTableCopyBatchLimit || new Set(allNames.map(fold)).size !== allNames.length || new Set(names).size !== names.length ||
+    createdObjects?.some(name => names.includes(fold(name))))
     throw Error('SQLite重建批次须使用同一连接和不同目标表');
   const columnDrops = selections.flatMap(({ source, edits }) => {
     if (!edits.dropColumns) return [];
@@ -67,7 +67,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const compile = ({ source, names, edits }: (typeof selections)[number]) => {
     const { changes, additions, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits } = edits;
     const advanced = columnOrder || foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
-    if (advanced && (tables || indexes || triggerPlan || createdTables || removedColumns)) throw Error('SQLite字段重建联合批次包含其它表约束编辑');
+    if (advanced && (tables || indexes || triggerPlan || createdObjects || removedColumns)) throw Error('SQLite字段重建联合批次包含其它表约束编辑');
     if (!changes.length && !additions && !advanced && (edits.indexActions || edits.triggerActions || edits.dropColumns)) return undefined;
     const target = indexes || triggerPlan ? { ...source, relatedObjects: source.relatedObjects.filter(object =>
       !(object.type === 'index' && removed.has(fold(object.name)) || object.type === 'trigger' && removedTriggers.has(fold(object.name)))) } : source;
@@ -89,7 +89,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const changedNotNull = sum(plan => plan.changedNotNull ?? 0), changedGenerated = sum(plan => plan.changedGenerated ?? 0), addedColumns = sum(plan => plan.additions?.length ?? 0);
   const warnings = [...new Set(plans.flatMap(plan => plan.warnings))];
   const summary = { sql, ...(tables ? { tables } : {}),
-    confirmation: sqliteColumnsConfirmation(first.source.target, tables, removedColumns ? true : undefined, createdTables),
+    confirmation: sqliteColumnsConfirmation(first.source.target, tables, removedColumns ? true : undefined, createdObjects),
     changedTypes: sum(plan => plan.changedTypes), changedDefaults: sum(plan => plan.changedDefaults),
     ...(changedGenerated ? { changedGenerated } : {}),
     ...(addedColumns ? { addedColumns } : {}), ...(changedNotNull ? { changedNotNull } : {}),
@@ -99,7 +99,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
     ...(changedForeignKeys ? { changedForeignKeys } : {}),
     ...(indexes ? { indexes: { added: indexes.added, removed: indexes.removed } } : {}),
     ...(triggerPlan ? { triggers: triggerPlan.triggers, requiredAcknowledgements: triggerPlan.requiredAcknowledgements } : {}),
-    warnings: [...(createdTables ? ['先完成已有表重建及所选索引，再补建空表。提交前复核两端父键和最终触发器。'] : []),
+    warnings: [...(createdObjects ? ['重建已有表及索引后补建所选对象。提交前核对外键、视图输出和触发器。'] : []),
       ...(triggerPlan ? ['先移除所选旧触发器，字段及索引就位后安装所选触发器，并编译事件和正文。'] : []),
       ...(indexes ? ['同一事务先移除所选旧索引，再重建字段和创建所选索引，提交前复核最终外键。'] :
         tables ? ['按预览顺序重建所选表，同一事务提交或整批回滚。'] : []),
