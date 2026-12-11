@@ -11,6 +11,36 @@ import { structureScriptExportZh } from '../../src/shared/structureScriptExport'
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
 
+/** 只返回本例的两份独占文件，正常执行文件授权、保存连接和结构比较入口。 */
+async function openBatchFromFiles(sourcePath: string, targetPath: string) {
+  await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
+    const original = dialog.showOpenDialog;
+    dialog.showOpenDialog = (async (...args: unknown[]) => {
+      if (args[0] !== BrowserWindow.getAllWindows()[0] || !paths.length || !(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite'))
+        throw Error('只允许选择本例两个合成 SQLite 文件');
+      const path = paths.shift()!;
+      if (!paths.length) dialog.showOpenDialog = original;
+      return { canceled: false, filePaths: [path] };
+    }) as typeof original;
+  }, [sourcePath, targetPath]);
+  await page.evaluate(async () => {
+    for (const [id, readOnly] of [['batch-source', true], ['batch-target', false]] as const) {
+      const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+      if (!file) throw Error('本例文件未获授权');
+      await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
+        sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
+    }
+  });
+  await page.reload();
+  await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+  await page.getByRole('dialog', { name: text.title, exact: true }).getByRole('button', { name: batch.open, exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: batch.title, exact: true });
+  await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('batch-source');
+  await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('batch-target');
+  await dialog.getByRole('button', { name: batch.read, exact: true }).click();
+  return dialog;
+}
+
 test('SQLite 多表核对支持字段、索引与触发器原子同步及批量补建', async ({}, info) => {
   test.setTimeout(60_000);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
@@ -77,34 +107,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     } finally { db.close(); }
   };
   try {
-    await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
-      const original = dialog.showOpenDialog;
-      // 只返回本例的两份独占文件，正常执行授权和保存连接。
-      dialog.showOpenDialog = (async (...args: unknown[]) => {
-        if (args[0] !== BrowserWindow.getAllWindows()[0] || !paths.length || !(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite'))
-          throw Error('只允许选择本例两个合成 SQLite 文件');
-        const path = paths.shift()!;
-        if (!paths.length) dialog.showOpenDialog = original;
-        return { canceled: false, filePaths: [path] };
-      }) as typeof original;
-    }, [sourcePath, targetPath]);
-    await page.evaluate(async () => {
-      for (const [id, readOnly] of [['batch-source', true], ['batch-target', false]] as const) {
-        const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
-        if (!file) throw Error('本例文件未获授权');
-        await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
-          sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
-      }
-    });
-    await page.reload();
-    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
-    const single = page.getByRole('dialog', { name: text.title, exact: true });
-    await single.getByRole('button', { name: batch.open, exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: batch.title, exact: true });
-    await expect(dialog).toBeVisible();
-    await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('batch-source');
-    await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('batch-target');
-    await dialog.getByRole('button', { name: batch.read, exact: true }).click();
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
     const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
     const select = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
     const newTarget = dialog.getByLabel(batch.newTargetName, { exact: true });
@@ -263,6 +266,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await expect(dialog.getByText(batch.counts(1, 0, 2), { exact: true })).toBeVisible();
     await expect(dialog.getByText(batch.counts(0, 0, 2), { exact: true })).toBeVisible();
     await row('sku').getByRole('button', { name: batch.detail, exact: true }).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
     await expect(single.getByLabel(text.source + text.table, { exact: true })).toHaveValue('sku');
     await expect(single.getByLabel(text.target + text.table, { exact: true })).toHaveValue('SKU');
     await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
@@ -614,6 +618,104 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       fireRebuildTrigger.exec("UPDATE rebuild_a_parent SET loaded_at='回写' WHERE id=19");
       expect(fireRebuildTrigger.prepare('SELECT message FROM rebuild_audit').all()).toEqual([{ message: '回写:2' }]);
     } finally { fireRebuildTrigger.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 多表结构比较同批补建表和依赖视图', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '表和视图来源.sqlite'), targetPath = join(realpathSync(dataDir), '表和视图目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE records(id INTEGER PRIMARY KEY, code_id INTEGER);
+      INSERT INTO records VALUES(9,7);
+      CREATE TABLE codes(id INTEGER PRIMARY KEY,label TEXT);
+      INSERT INTO codes VALUES(7,'来源标签');
+      CREATE TABLE shared(value TEXT);
+      CREATE VIEW detail("条目", "备注") AS SELECT r.id,codes.label FROM records r JOIN codes ON r.code_id=codes.id;
+      CREATE VIEW overview AS SELECT "条目", "备注" FROM detail;
+      CREATE VIEW wrong_shape AS SELECT * FROM shared;`);
+    target.exec(`CREATE TABLE codes_archive(id INTEGER PRIMARY KEY,label TEXT);
+      INSERT INTO codes_archive VALUES(7,'目标标签');
+      CREATE TABLE shared(value TEXT,extra TEXT);
+      CREATE VIEW overview AS SELECT 0 AS unrelated;`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
+    await pair('codes').click();
+    await dialog.getByLabel(batch.targetChoice, { exact: true }).selectOption('codes_archive');
+    await pair('records').click();
+    await dialog.getByLabel(batch.newTargetName, { exact: true }).fill('records_archive');
+    await dialog.getByRole('button', { name: batch.useNewTarget, exact: true }).click();
+    await dialog.getByRole('checkbox', { name: batch.select('records'), exact: true }).check();
+    await dialog.getByText(batch.missingViews, { exact: true }).click();
+    const view = (name: string) => dialog.getByRole('checkbox', { name: batch.selectView(name), exact: true });
+    for (const name of ['overview', 'detail', 'wrong_shape']) await view(name).check();
+    const newView = (name: string) => dialog.getByLabel(batch.newViewName(name), { exact: true });
+    await newView('overview').fill('overview_archive');
+    await newView('detail').fill('records_archive');
+    const preview = dialog.getByRole('button', { name: batch.previewObjects, exact: true });
+    await expect(preview).toBeDisabled();
+    await expect(dialog.getByText(batch.duplicateObjectTargets, { exact: true })).toBeVisible();
+    await newView('detail').fill('detail_archive');
+
+    await dialog.getByText(profiles.title, { exact: true }).click();
+    await dialog.getByLabel(profiles.name, { exact: true }).fill('归档表与视图');
+    await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
+    await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    await view('detail').uncheck();
+    await dialog.getByLabel(profiles.select, { exact: true }).selectOption('归档表与视图');
+    await dialog.getByRole('button', { name: profiles.apply, exact: true }).click();
+    await expect(newView('detail')).toHaveValue('detail_archive');
+    await expect(pair('codes')).toHaveText('codes_archive');
+
+    const apply = dialog.getByRole('button', { name: batch.applyObjects, exact: true });
+    const confirmation = dialog.getByLabel(batch.objectConfirmation, { exact: true });
+    await preview.click();
+    await expect(dialog.locator('pre')).toContainText('JOIN "codes_archive" AS "codes"');
+    await expect(dialog.locator('pre')).toContainText('FROM "detail_archive" AS "detail"');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    await confirmation.fill('main');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '输出列与来源不一致' })).toContainText('已确认回滚');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await view('wrong_shape').uncheck();
+    await preview.click();
+    await expect(dialog.getByText(batch.createViewName('overview_archive'), { exact: true })).toBeVisible();
+    const script = await saveSqliteStructureScript(dialog, info, '表和视图同步.sql');
+    expect(script).toContain('-- CREATE VIEW main."overview_archive"');
+    await confirmation.fill('main');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 2 个 SQLite 视图' })).toBeVisible();
+    await expect(pair('records')).toHaveText('records_archive');
+    const check = new DatabaseSync(targetPath);
+    try {
+      expect(check.prepare('SELECT * FROM records_archive').all()).toEqual([]);
+      check.exec('INSERT INTO records_archive VALUES(18,7)');
+      expect(check.prepare('SELECT * FROM overview_archive').all()).toEqual([{ 条目: 18, 备注: '目标标签' }]);
+      expect(check.prepare('SELECT * FROM overview').all()).toEqual([{ unrelated: 0 }]);
+    } finally { check.close(); }
+
+    await dialog.getByText(batch.missingViews, { exact: true }).click();
+    await view('detail').check();
+    await newView('detail').fill('detail_extra');
+    await preview.click();
+    await confirmation.fill('main.detail_extra');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 1 个 SQLite 视图' })).toBeVisible();
+    const readBack = new DatabaseSync(targetPath, { readOnly: true });
+    try { expect(readBack.prepare('SELECT * FROM detail_extra').all()).toEqual([{ 条目: 18, 备注: '目标标签' }]); }
+    finally { readBack.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();

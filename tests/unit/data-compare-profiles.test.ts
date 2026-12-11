@@ -247,6 +247,21 @@ describe('SQLite 多表结构比较方案', () => {
       { source: '父表', target: '归档父表', selected: false }] };
   const input = { ...scope, kind: 'add', profile: { name: profile.name, configuration } };
 
+  it('保存补建表和视图的配对，校验共享命名空间和总数', () => {
+    const views = [{ source: '统计', name: '归档统计' }];
+    const combined = { ...configuration, views };
+    const request = (value: unknown) => ({ ...input, profile: { ...input.profile, configuration: value } });
+    const [selected] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', request(combined)));
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(combined);
+    expect(validateCommand('dataCompareProfiles.mutate', request({ ...combined, pairs: [], includeMissingTriggers: undefined }))).toBeTruthy();
+    for (const invalid of [
+      { ...combined, views: [{ source: '统计', name: '归档明细' }] },
+      { ...combined, views: [{ source: '明细', name: '归档统计' }] },
+      { ...combined, views: [...views, ...Array.from({ length: 13 }, (_, index) => ({ source: 'v' + index, name: 'new' + index }))] },
+      { ...combined, target: combined.source, pairs: [], includeMissingTriggers: undefined },
+    ]) expect(() => validateCommand('dataCompareProfiles.mutate', request(invalid))).toThrow();
+  });
+
   it('重开后保留缺表与未选父表配对，和同名数据比较方案独立', async () => {
     const [data] = store.mutateDataCompareProfiles(add);
     const [selected] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', input));

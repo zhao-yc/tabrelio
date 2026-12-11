@@ -18,7 +18,8 @@ export class SqliteStructureScripts {
     entries.delete(kind);
     if (plan.sql.reduce((total, statement) => total + Buffer.byteLength(statement), 0) >= queryFileLimit) return;
     entries.set(kind, { previewId: plan.previewId, sql: [...plan.sql],
-      ...(kind === 'columns' && (plan.confirmDrop || plan.triggers?.length || plan.createdTables?.length) || kind === 'create' && plan.triggerCount || kind === 'objects' && plan.views?.length
+      ...(kind === 'columns' && (plan.confirmDrop || plan.triggers?.length || plan.createdTables?.length) ||
+        kind === 'create' && plan.triggerCount || (kind === 'create' || kind === 'objects') && plan.views?.length
         ? { reviewOnly: true } : {}), assertCurrent });
     this.documents.set(document, entries);
   }

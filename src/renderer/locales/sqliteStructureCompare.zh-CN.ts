@@ -64,7 +64,15 @@ export const sqliteStructureBatchZh = {
   changed: '目录或连接已变化，请重新读取和比较。',
   missingHint: '补建时同步表结构和显式索引。缺失的父表需一并选入，已有父表沿用目录配对。',
   includeMissingTriggers: '补建时同步触发器',
-  previewMixed: '预览补建与已有表变更', applyMixed: '确认补建与已有表变更',
+  missingViews: '待补建视图', searchViews: '筛选来源视图', noViews: '当前筛选没有来源视图。',
+  moreViews: (count: number) => `显示前 ${count} 个结果，可缩小筛选范围。`,
+  selectedViews: (count: number) => `已选择 ${count} 个视图`, selectView: (name: string) => '选择来源视图 ' + name,
+  newViewName: (name: string) => '新目标视图名 ' + name, invalidViewTarget: '请输入有效的新目标视图名。',
+  maximumObjects: (count: number) => `表和视图合计最多选择 ${count} 个。`, duplicateObjectTargets: '待补建的表和视图不能使用同一个目标名称。',
+  previewObjects: '预览补建表和视图', applyObjects: '确认补建表和视图', objectConfirmation: '输入补建对象的确认名称',
+  objectHint: '在一个事务中补建缺失对象。视图按本批配对重绑依赖，提交前复核定义及输出列。',
+  createViewName: (name: string) => '补建视图 ' + name,
+  previewMixed: '预览补建缺表与已有表变更', applyMixed: '确认补建缺表与已有表变更',
   mixedConfirmation: '输入联合同步确认名称',
   mixedTarget: '在同一事务修改已有表、补建缺表并安装选中的触发器。请核对触发器正文在目标库的引用。',
   mixedCreateNames: (names: readonly string[]) => '补建表 ' + names.join('、'),
@@ -97,8 +105,9 @@ export const sqliteStructureBatchZh = {
 
 export const sqliteStructureBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '保存两端连接、选表、目标配对、新表名和补建触发器选项。载入后请重新比较或预览。',
+  hint: '保存两端连接、表配对、待补建表和视图的名称及触发器选项。载入后请重新比较或预览。',
   sourceMissing: (name: string) => `方案中的来源表 ${name} 不存在或不是普通表。`,
+  sourceViewMissing: (name: string) => `方案中的来源视图 ${name} 已不存在。`,
   targetMissing: (name: string) => `方案中的目标表 ${name} 不存在或不是普通表。`,
   occupied: (name: string) => `方案待补建的目标名称 ${name} 已被占用。请核对后更新方案。`,
 };

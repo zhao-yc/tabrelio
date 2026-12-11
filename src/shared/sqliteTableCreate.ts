@@ -232,8 +232,10 @@ const transferDraft = z.object({ sourceConnectionId: id, mode: transferMode,
 }).strict().refine(value => value.tables.length + (value.views?.length ?? 0) <= sqliteTableCopyBatchLimit, '表和视图总数超过 SQLite 批量传输上限')
   .refine(value => !!value.views || value.tables.length >= 2 || value.tables.length === 1 &&
     writesExistingSqliteTables(value.tables[0].mode ?? value.mode), '批量新建至少需要两张来源表或加入普通视图')
-  .refine(value => !(value.parentTables || value.includeTriggers) || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),
-    '已有父表配对和复制触发器仅用于新建表')
+  .refine(value => !value.includeTriggers || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),
+    '复制触发器仅用于新建表')
+  .refine(value => !value.parentTables || !!value.views || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),
+    '已有关系配对用于新建表或视图')
   .refine(value => distinctBindings([...value.tables, ...(value.views ?? [])], value.parentTables), 'SQLite 批内表、视图和已有父表的来源和目标分别不能重复')
   .refine(value => value.tables.every(table => (table.mode ?? value.mode) !== 'structure' || !table.sourceFilter), '仅结构传输不能指定来源筛选')
   .refine(value => value.tables.every(table => !table.columns && !table.foreignKeyRemaps || writesExistingSqliteTables(table.mode ?? value.mode)),

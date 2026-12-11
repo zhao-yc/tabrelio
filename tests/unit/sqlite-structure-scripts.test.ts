@@ -67,3 +67,18 @@ it('含触发器的补建预览导出为审阅稿，保留多种换行的正文'
     expect(db.prepare('SELECT name FROM sqlite_schema').all()).toEqual([]);
   } finally { db.close(); }
 });
+
+it('联合补建视图的导出保留完整定义，执行审阅稿时不创建对象', () => {
+  const scripts = new SqliteStructureScripts(), document = {};
+  const sql = ['CREATE TABLE main.stock(id INTEGER PRIMARY KEY)', 'CREATE VIEW main.stock_view AS\nSELECT id FROM stock'];
+  scripts.remember(document, 'create', { previewId: 'copy', sql, views: ['stock_view'] }, () => {});
+  const plan = scripts.read(document, 'copy');
+  expect(plan.reviewOnly).toBe(true);
+  const script = sqliteStructureScript(plan.kind, plan.sql, plan.reviewOnly);
+  expect(script).toContain('-- CREATE VIEW main.stock_view AS\n-- SELECT id FROM stock');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(script);
+    expect(db.prepare('SELECT name FROM sqlite_schema').all()).toEqual([]);
+  } finally { db.close(); }
+});

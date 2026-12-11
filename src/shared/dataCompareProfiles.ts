@@ -55,20 +55,25 @@ const sqliteNameKey = (value: string) => value.replace(/[A-Z]/g, letter => lette
 /** 选中且没有目标的行表示待补建。未选中的配对仍可作为新表的外键映射。 */
 export const sqliteStructureBatchConfigurationSchema = z.object({
   family: z.literal('sqlite'), area: z.literal('structure'), source: sqliteStructureScope, target: sqliteStructureScope,
-  pairs: z.array(sqliteStructurePair).min(1).max(sqliteTableCopyBatchLimit + sqliteTableCopyParentLimit),
+  pairs: z.array(sqliteStructurePair).max(sqliteTableCopyBatchLimit + sqliteTableCopyParentLimit),
+  views: z.array(z.object({ source: sqliteTableCopyDraftSchema.shape.source, name: sqliteTableCopyDraftSchema.shape.name }).strict())
+    .min(1).max(sqliteTableCopyBatchLimit).optional(),
   includeMissingTriggers: z.literal(true).optional(),
-}).strict().superRefine(({ source, target, pairs, includeMissingTriggers }, context) => {
+}).strict().superRefine(({ source, target, pairs, views = [], includeMissingTriggers }, context) => {
   const selected = pairs.filter(pair => pair.selected);
+  const count = selected.length + views.length;
+  const sources = [...pairs, ...views].map(pair => sqliteNameKey(pair.source));
   // 已有表配对和待补建表都占用同一目标名称，旧方案的缺表继续沿用来源名。
   const targets = pairs.flatMap(pair => {
     const name = pair.target ?? pair.newTarget ?? (pair.selected ? pair.source : undefined);
     return name === undefined ? [] : [sqliteNameKey(name)];
   });
-  if (!selected.length || selected.length > sqliteTableCopyBatchLimit || pairs.length - selected.length > sqliteTableCopyParentLimit)
-    context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案的选表或额外配对超出范围' });
-  if (new Set(pairs.map(pair => sqliteNameKey(pair.source))).size !== pairs.length || new Set(targets).size !== targets.length ||
-    sameCompareScope(source, target) && pairs.some(pair => pair.target === null ? pair.selected || pair.newTarget !== undefined :
-      sqliteNameKey(pair.source) === sqliteNameKey(pair.target)))
+  targets.push(...views.map(view => sqliteNameKey(view.name)));
+  if (!count || count > sqliteTableCopyBatchLimit || pairs.length - selected.length > sqliteTableCopyParentLimit)
+    context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案的选中对象或额外配对超出范围' });
+  if (new Set(sources).size !== sources.length || new Set(targets).size !== targets.length ||
+    sameCompareScope(source, target) && (views.length > 0 || pairs.some(pair => pair.target === null ? pair.selected || pair.newTarget !== undefined :
+      sqliteNameKey(pair.source) === sqliteNameKey(pair.target))))
     context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案含重复配对、同表比较或同库缺表' });
   if (includeMissingTriggers && !selected.some(pair => pair.target === null))
     context.addIssue({ code: 'custom', path: ['includeMissingTriggers'], message: '请先选择需要补建的来源表' });

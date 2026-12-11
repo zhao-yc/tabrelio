@@ -14,10 +14,11 @@ export interface SqliteTransferView { source: string; name: string; sql: string;
 /** 只通过已绑定的表和视图改写关系。清单外的依赖须在两端同名且同类型，避免异名配对占用依赖名。 */
 export async function prepareSqliteTransferViews(driver: SqliteDriverSession, draft: SqliteTableTransferBatchDraft, control: SqliteTableBrowseControl) {
   if (!driver.copySourceIdentity) throw Error('SQLite 视图迁移缺少已核验的只读来源');
-  const pairs = [...draft.tables, ...(draft.views ?? []), ...(draft.parentTables ?? []).map(({ source, target }) => ({ source, name: target }))];
+  const parents = new Map(draft.parentTables?.map(pair => [fold(pair.source), pair]));
+  const pairs = [...draft.tables, ...(draft.views ?? []), ...[...parents.values()].map(({ source, target }) => ({ source, name: target }))];
   const bindings = new Map(pairs.map(({ source, name }) => [fold(source), name]));
   const destinations = new Set(pairs.map(({ name }) => fold(name)));
-  const external = new Map<string, string>();
+  const external = new Map<string, { source: string; target: string; pairedTable: boolean }>();
   const views: SqliteTransferView[] = [];
   const signature = createHash('sha256');
   let bytes = 0;
@@ -29,11 +30,12 @@ export async function prepareSqliteTransferViews(driver: SqliteDriverSession, dr
     const sql = bindSqliteViewDefinition(definition, source, name, query => remapSqliteViewQuery(query, relation => {
       if (fold(relation.database) !== 'main') throw Error(`视图「${source}」的依赖须位于来源主库`);
       const key = fold(relation.table), bound = bindings.get(key);
-      if (bound !== undefined) return bound;
-      if (destinations.has(key)) throw Error(`视图「${source}」的依赖「${relation.table}」须加入本批配对`);
-      external.set(key, relation.table);
+      const parent = parents.get(key);
+      if (bound !== undefined && !parent) return bound;
+      if (bound === undefined && destinations.has(key)) throw Error(`视图「${source}」的依赖「${relation.table}」须加入本批配对`);
+      external.set(key, { source: relation.table, target: bound ?? relation.table, pairedTable: !!parent });
       if (external.size > limits.objects) throw Error('SQLite 视图依赖超过批量迁移预算');
-      return relation.table;
+      return bound ?? relation.table;
     }));
     bytes += Buffer.byteLength(sql);
     if (bytes > limits.definitionBytes) throw Error('SQLite 批量视图定义超过复制预算');
@@ -42,15 +44,17 @@ export async function prepareSqliteTransferViews(driver: SqliteDriverSession, dr
     views.push({ source, name, sql, columns });
   }
   if (external.size) {
-    const names = [...external.values()];
+    const names = [...new Set([...external.values()].flatMap(({ source, target }) => [fold(source), fold(target)]))];
     const rows = await read(driver, `SELECT schema,type,name FROM pragma_table_list
       WHERE schema IN ('main',?) AND name COLLATE NOCASE IN (${names.map(() => '?').join(',')})`,
     [sqliteCopySourceSchema, ...names], names.length * 2, control);
     const kinds = new Map(rows.map(([schema, type, name]) => [`${schema}.${fold(String(name))}`, type]));
-    for (const [key, name] of external) {
-      const source = kinds.get(`${sqliteCopySourceSchema}.${key}`), target = kinds.get(`main.${key}`);
+    for (const [key, pair] of external) {
+      const source = kinds.get(`${sqliteCopySourceSchema}.${key}`), target = kinds.get(`main.${fold(pair.target)}`);
+      if (pair.pairedTable && (source !== 'table' || target !== 'table'))
+        throw Error(`视图依赖「${pair.source} → ${pair.target}」须配对为两端已有普通表`);
       if ((source !== 'table' && source !== 'view') || source !== target)
-        throw Error(`请将视图依赖「${name}」加入本批配对，或在目标库准备同名同类型对象`);
+        throw Error(`请将视图依赖「${pair.source}」加入本批配对，或在目标库准备同名同类型对象`);
     }
   }
   return { views, sourceKey: signature.digest('hex') };
