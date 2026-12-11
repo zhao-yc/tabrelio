@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.36 — 随批迁移视图与 SQLite 结构同步
+
+SQLite 批量数据传输可同批迁移普通视图、新建表和写入已有表。MySQL 和 MariaDB 可在批量写入已有表时迁移普通视图。SQLite 多表结构比较可同批补建缺表和普通视图，并保存视图配对。见[版本说明](docs/releases/v0.29.36.md)。
+
 ## 0.29.35 — 批量数据传输与 PostgreSQL 分区结构同步
 
 SQLite、PostgreSQL、MySQL 和 MariaDB 可在同一传输任务中逐表选择新建目标或写入已有表。跨库暂存记录可直接新建目标表。PostgreSQL 扩展声明式分区树迁移及已有分区父表的字段、索引和约束同步。见[版本说明](docs/releases/v0.29.35.md)。
