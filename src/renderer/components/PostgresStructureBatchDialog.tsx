@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type PostgresStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { postgresStructureBatchCreateLimit, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
+import { postgresStructureBatchCreateLimit, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput, type PostgresStructureCatalogueObject,
   type PostgresStructureCompareInput, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { postgresViewBatchLimits, type PostgresViewPair, type PostgresViewStaged } from '../../shared/postgresViewCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
@@ -13,12 +13,12 @@ import { CompareEndpoint } from './ServerDataCompareDialog';
 import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
 import { PostgresTableTransferDialog } from './PostgresTableTransferDialog';
 import { PostgresViewCompareDialog } from './PostgresViewCompareDialog';
+import { postgresDirectoryDifferences, PostgresStructureCatalogueDifferences, type PostgresDirectoryCandidate, type PostgresStructureCatalogue } from './PostgresStructureCatalogueDifferences';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
-type Catalogue = [string[], string[]];
 type Result = { total: number; selectable: number } | { error: string };
 type Active = { stopped: boolean; taskIds: Set<string> };
 const compareConcurrency = 2;
@@ -26,6 +26,29 @@ const emptyPair = { source: '', target: '' };
 const scope = ({ connectionId, database }: Sides['source']) => ({ connectionId, database });
 const profileScope = { family: 'postgresql', area: 'structure' } as const;
 const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
+
+function updateTargetCatalogue(catalogue: PostgresStructureCatalogue | undefined, additions: PostgresStructureCatalogueObject[]): PostgresStructureCatalogue | undefined {
+  if (!catalogue || !additions.length) return catalogue;
+  const objects = new Map(catalogue[1].map(item => [item.name, item]));
+  for (const item of additions) objects.set(item.name, item);
+  return [catalogue[0], [...objects.values()].sort((a, b) => a.name.localeCompare(b.name))];
+}
+
+async function readCatalogue(source: Sides['source'], target: Sides['target']): Promise<PostgresStructureCatalogue> {
+  const readLeft = invoke('postgres.structureCompare.catalogue', scope(source));
+  if (sameCompareScope(source, target)) {
+    const left = await readLeft;
+    return [left, left];
+  }
+  const [left, right] = await Promise.all([readLeft, invoke('postgres.structureCompare.catalogue', scope(target))]);
+  const readOccupants = (side: Sides['source'], own: PostgresStructureCatalogueObject[], other: PostgresStructureCatalogueObject[]) => {
+    const current = new Set(own.map(item => item.name));
+    const occupiedNames = other.map(item => item.name).filter(name => !current.has(name));
+    return occupiedNames.length ? invoke('postgres.structureCompare.catalogue', { ...scope(side), occupiedNames }) : [];
+  };
+  const [leftOccupants, rightOccupants] = await Promise.all([readOccupants(source, left, right), readOccupants(target, right, left)]);
+  return [[...left, ...leftOccupants], [...right, ...rightOccupants]];
+}
 
 function mutateProfiles(input: NamedProfileChange<PostgresStructureBatchConfiguration>) {
   if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...profileScope, ...input });
@@ -62,7 +85,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const { source, target } = sides;
   const sameScope = sameCompareScope(source, target);
   const hasScopes = !!(source.connectionId && source.database && target.connectionId && target.database);
-  const [catalogue, setCatalogue] = useState<Catalogue>();
+  const [catalogue, setCatalogue] = useState<PostgresStructureCatalogue>();
   const [pairs, setPairs] = useState<ComparePair[]>([]);
   const tablePairs = pairs.map(({ source, target }) => ({ source, target }));
   const [draft, setDraft] = useState(emptyPair);
@@ -100,7 +123,12 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   const needle = filter.trim().toLowerCase();
   const matches = (name: string) => name.toLowerCase().includes(needle);
-  const [left, right] = catalogue ?? [[], []];
+  const [left, right] = (catalogue ?? [[], []]).map(objects => objects.filter(item => item.kind === 'table').map(item => item.name));
+  const directoryRows = useMemo(() => {
+    if (!catalogue || sameScope) return undefined;
+    const paired = [...pairs, ...createTables, ...viewPairs];
+    return postgresDirectoryDifferences(catalogue, new Set(paired.map(item => item.source)), new Set(paired.map(item => item.target)));
+  }, [catalogue, sameScope, pairs, createTables, viewPairs]);
   const usedSource = new Set(pairs.map(pair => pair.source)), usedTarget = new Set(pairs.map(pair => pair.target));
   const [availableSource, availableTarget] = [left.filter(name => !usedSource.has(name) && !createTables.some(pair => pair.source === name)),
     right.filter(name => !usedTarget.has(name) && !createTables.some(pair => pair.target === name))];
@@ -115,7 +143,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     setStaged([]); setCreateTables([]); setStagedViews([]); setResults(new Map()); clearPreview(); setNotice(message);
   }
 
-  function replaceComparison(next: Sides, directories: Catalogue, nextPairs: ComparePair[], nextViews: PostgresViewPair[],
+  function replaceComparison(next: Sides, directories: PostgresStructureCatalogue, nextPairs: ComparePair[], nextViews: PostgresViewPair[],
     nextCreations: PostgresStructureTablePair[], message = '') {
     setSides(next); setCatalogue(directories); setPairs(nextPairs);
     setDraft(emptyPair); setFilter(''); setError(''); setUnknown(false);
@@ -132,16 +160,18 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   async function load() {
     if (active.current || !hasScopes) return;
-    active.current = { stopped: false, taskIds: new Set() };
+    const work: Active = { stopped: false, taskIds: new Set() };
+    active.current = work;
     setRunning('catalogue'); setError(''); setNotice('');
     try {
-      const left = await invoke('postgres.compareData.catalogue', scope(source));
-      const right = sameScope ? left : await invoke('postgres.compareData.catalogue', scope(target));
-      const retained = pairs.filter(pair => left.includes(pair.source) && right.includes(pair.target));
-      if (!catalogue && !pairs.length && left.includes(source.table) && right.includes(target.table) && (!sameScope || source.table !== target.table))
+      const directories = await readCatalogue(source, target);
+      if (work.stopped) return;
+      const [left, right] = directories.map(objects => new Set(objects.filter(item => item.kind === 'table').map(item => item.name)));
+      const retained = pairs.filter(pair => left.has(pair.source) && right.has(pair.target));
+      if (!catalogue && !pairs.length && left.has(source.table) && right.has(target.table) && (!sameScope || source.table !== target.table))
         retained.push({ source: source.table, target: target.table });
       if (retained.length < pairs.length) setNotice(text.pairRemoved(pairs.length - retained.length));
-      setCatalogue([left, right]); setPairs(retained); setDraft(emptyPair); setResults(new Map());
+      setCatalogue(directories); setPairs(retained); setDraft(emptyPair); setResults(new Map());
       setStaged([]); setCreateTables([]); clearPreview(); setUnknown(false);
     } catch (reason) { setError(errorMessage(reason)); }
     finally { active.current = undefined; setRunning(undefined); }
@@ -157,27 +187,25 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     try {
       const next = postgresStructureBatchConfigurationSchema.parse(await invoke('dataCompareProfiles.read', request));
       if (work.stopped) return false;
-      const same = sameCompareScope(next.source, next.target), views = next.viewPairs ?? [], creations = next.createTables ?? [];
+      const sides = { source: { ...next.source, table: '' }, target: { ...next.target, table: '' } };
+      const views = next.viewPairs ?? [], creations = next.createTables ?? [];
       const creationTargets = [...creations, ...views.filter(pair => pair.create)].map(pair => pair.target);
-      const readTables = invoke('postgres.compareData.catalogue', next.source);
-      const readViews = views.length ? invoke('postgres.compareData.catalogue', { ...next.source, views: true }) : [];
-      const [left, right, sourceViews, targetViews, blocked] = await Promise.all([
-        readTables, same ? readTables : invoke('postgres.compareData.catalogue', next.target), readViews,
-        same ? readViews : views.some(pair => !pair.create) ? invoke('postgres.compareData.catalogue', { ...next.target, views: true }) : [],
+      const [directories, blocked] = await Promise.all([
+        readCatalogue(sides.source, sides.target),
         creationTargets.length ? invoke('postgres.compareData.catalogue', { ...next.target, checkCreation: creationTargets }) : [],
       ]);
       if (work.stopped) return false;
-      const leftTables = new Set(left), rightTables = new Set(right), leftViews = new Set(sourceViews), rightViews = new Set(targetViews);
-      const unavailable = next.pairs.find(pair => !leftTables.has(pair.source) || !rightTables.has(pair.target));
+      const [left, right] = directories.map(objects => new Map(objects.map(item => [item.name, item.kind])));
+      const unavailable = next.pairs.find(pair => left.get(pair.source) !== 'table' || right.get(pair.target) !== 'table');
       if (unavailable) throw Error(text.unavailableProfile(unavailable.source, unavailable.target));
-      const missingTable = creations.find(pair => !leftTables.has(pair.source));
+      const missingTable = creations.find(pair => left.get(pair.source) !== 'table');
       if (missingTable) throw Error(text.unavailableProfile(missingTable.source, missingTable.target));
-      const missingView = views.find(pair => !leftViews.has(pair.source) || !pair.create && !rightViews.has(pair.target));
+      const missingView = views.find(pair => left.get(pair.source) !== 'view' || !pair.create && right.get(pair.target) !== 'view');
       if (missingView) throw Error(text.unavailableProfileView(missingView.source, missingView.target));
       if (blocked.length) throw Error(text.unavailableCreation(blocked[0]));
       await invoke('dataCompareProfiles.read', request);
       if (work.stopped) return false;
-      replaceComparison({ source: { ...next.source, table: '' }, target: { ...next.target, table: '' } }, [left, right], next.pairs, views, creations);
+      replaceComparison(sides, directories, next.pairs, views, creations);
       return true;
     } finally { active.current = undefined; setRunning(undefined); }
   }
@@ -194,7 +222,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   function rememberCreated(created: readonly PostgresStructureTablePair[], message?: string) {
     // 只将提交回读确认的表补入目录。自动配对用剩余额度，不替换已有配对。
     const paired = created.filter(pair => !usedSource.has(pair.source) && !usedTarget.has(pair.target)).slice(0, batchPairLimit - pairs.length);
-    setCatalogue(previous => previous && [previous[0], [...new Set([...previous[1], ...created.map(pair => pair.target)])].sort()]);
+    setCatalogue(previous => updateTargetCatalogue(previous, created.map(pair => ({ name: pair.target, kind: 'table' }))));
     if (paired.length) setPairs([...pairs, ...paired]);
     const name = created[0].target;
     invalidate(message ?? (created.length > 1 ? text.createdBatch(created.length, paired.length) : paired.length ? text.createdAndPaired(name) : text.created(name)));
@@ -213,6 +241,38 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       return text.creationConflict;
     setCreateTables(next); setResults(new Map()); clearPreview(); setNotice(text.stagedCreation);
     setCreation(undefined); setBatchCreation(undefined);
+  }
+
+  /** 同名候选先形成一份完整配置，准确核对补建目标可用后再一并加入。 */
+  async function addCatalogueObjects(items: PostgresDirectoryCandidate[]) {
+    if (active.current || !catalogue || sameScope || unknown || !items.length) return false;
+    const paired = (name: string) => ({ source: name, target: name });
+    const selectedTables = items.filter(item => item.kind === 'table');
+    const created = selectedTables.filter(item => item.create).map(item => paired(item.name));
+    const views = items.filter(item => item.kind === 'view').map(item => ({ ...paired(item.name), create: item.create }));
+    const nextPairs = [...tablePairs, ...selectedTables.filter(item => !item.create).map(item => paired(item.name))];
+    const nextCreations = [...createTables, ...created], nextViews = [...viewPairs, ...views];
+    const configuration = postgresStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: scope(source), target: scope(target),
+      pairs: nextPairs, ...(nextCreations.length ? { createTables: nextCreations } : {}), ...(nextViews.length ? { viewPairs: nextViews } : {}) });
+    if (!configuration.success) { setError(text.objectSelectionUnavailable); return false; }
+
+    const work: Active = { stopped: false, taskIds: new Set() };
+    active.current = work;
+    setError(''); setNotice(''); setRunning('catalogue');
+    try {
+      const checkCreation = [...created, ...views.filter(pair => pair.create)].map(pair => pair.target);
+      if (checkCreation.length) {
+        const blocked = await invoke('postgres.compareData.catalogue', { ...scope(target), checkCreation });
+        if (blocked.length) throw Error(text.unavailableCreation(blocked[0]));
+      }
+      if (work.stopped) return false;
+      setPairs(nextPairs); setCreateTables(nextCreations); setViewPairs(nextViews);
+      setDraft(emptyPair); setResults(new Map()); clearPreview(); setNotice(text.catalogueObjectsAdded(items.length));
+      return true;
+    } catch (reason) {
+      if (!work.stopped) setError(errorMessage(reason));
+      return false;
+    } finally { active.current = undefined; setRunning(undefined); }
   }
 
   function keepViewPair(pair: PostgresViewPair, staged?: PostgresViewStaged) {
@@ -318,8 +378,10 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       } else {
         const result = await invoke('postgres.structureCompare.batch.apply', { ...request, token: preview!.token, confirmation });
         if (result.outcome === 'committed') {
-          const createdViews = new Set(preview?.views?.filter(view => view.create).map(view => view.source));
+          const newViews = preview?.views?.filter(view => view.create) ?? [];
+          const createdViews = new Set(newViews.map(view => view.source));
           setViewPairs(current => current.map(pair => createdViews.has(pair.source) ? { ...pair, create: false } : pair));
+          setCatalogue(previous => updateTargetCatalogue(previous, newViews.map(view => ({ name: view.target, kind: 'view' }))));
           if (preview?.createTables?.length) rememberCreated(preview.createTables, result.message);
           else { invalidate(result.message); onRefresh(target.connectionId); }
         } else {
@@ -367,6 +429,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       {catalogue && <>
         <p>{text.directories(left.length, right.length)} · {text.pairCount(pairs.length, batchPairLimit)}</p>
         <Field label={text.filter}><input disabled={busy} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); }}/></Field>
+        {directoryRows && <PostgresStructureCatalogueDifferences key={JSON.stringify([scope(source), scope(target)])} rows={directoryRows}
+          filter={needle} disabled={busy || unknown} capacity={{ tables: batchPairLimit - projectedPairs.length,
+            creations: postgresStructureBatchCreateLimit - createTables.length, views: postgresViewBatchLimits.views - viewPairs.length }} add={addCatalogueObjects}/>}
         <UnpairedTables names={onlySource} label={text.sourceOnly(onlySource.length)} disabled={busy || unknown}
           createBatch={missingSource.length > 1 ? () => { if (!active.current && !unknown) { clearPreview(); setBatchCreation(missingSource); } } : undefined}
           create={name => { if (!active.current && !unknown) { clearPreview(); setCreation(name); } }}/>

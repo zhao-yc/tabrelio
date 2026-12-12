@@ -1,5 +1,7 @@
 import { schemaCompareBatchProfilesZh, schemaCompareBatchZh } from './schemaCompareBatch.zh-CN';
 
+const objectKind = { table: '表', view: '视图', occupied: '已占用' };
+
 export const postgresStructureBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
   hint: '在本机保存两侧数据库、表与视图配对及补建目标。载入后请重新比较。',
@@ -8,6 +10,8 @@ export const postgresStructureBatchProfilesZh = {
 export const postgresStructureBatchZh = {
   ...schemaCompareBatchZh,
   title: 'PostgreSQL 多表结构比较',
+  load: '读取两侧对象目录',
+  filter: '筛选对象名称',
   single: '返回单表比较',
   scope: '按两端可见的表目录配对。在单表详情重新比较后，可同步单表或将所选差异加入批次。',
   pairSame: '添加同名配对',
@@ -32,6 +36,15 @@ export const postgresStructureBatchZh = {
   swappedWithCreations: (count: number) => `已交换现有对象的配对方向，移除 ${count} 项补建配对。请重新比较。`,
   pendingViews: '待比较视图',
   viewPairKept: '已保留视图配对',
+  objectCatalogue: '对象目录差异',
+  objectCategories: { matched: '同名待配对', sourceOnly: '仅来源可见', targetOnly: '仅目标可见', conflicts: '同名占用' },
+  objectKind,
+  objectTypes: (source?: keyof typeof objectKind, target?: keyof typeof objectKind) =>
+    `来源 ${objectKind[source ?? 'occupied']} / 目标 ${objectKind[target ?? 'occupied']}`,
+  selectObjectPage: '选择本页可加入项', clearObjects: '清空勾选', addCatalogueObjects: '加入清单',
+  selectedObjects: (count: number) => `已勾选 ${count} 个对象`,
+  objectSelectionUnavailable: '所选对象与现有配对冲突或超出清单容量，请调整后重试。',
+  catalogueObjectsAdded: (count: number) => `已加入 ${count} 个对象，请比较后生成同步预览。`,
   addView: '比较或补建视图', reviewView: '核对视图差异', plannedView: '待建视图', alterView: '同步视图',
   viewDependencies: '视图依赖配对',
   viewLimit: (limit: number) => `一个结构同步清单最多暂存 ${limit} 个视图`,

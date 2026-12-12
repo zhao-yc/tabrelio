@@ -1,6 +1,9 @@
 import { act } from 'react';
 import { afterAll, expect, it, vi } from 'vitest';
 import { PostgresStructureBatchDialog } from '../../src/renderer/components/PostgresStructureBatchDialog';
+import { postgresDirectoryDifferences } from '../../src/renderer/components/PostgresStructureCatalogueDifferences';
+import type { PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
+import { validateCommand } from '../../src/shared/validation';
 import { postgresStructureBatchZh as text } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { memoryDocument, MemoryEvent } from '../fixtures/memory-dom';
 
@@ -30,6 +33,7 @@ it('并行比较至多两对表，取消全部在途请求并保留完成结果'
   invoke.mockImplementation(async (command: string, input: { taskId: string; database?: string }) => {
     if (command === 'dataCompareProfiles.list') return [];
     if (command === 'postgres.compareData.catalogue') return input.database ? tables : ['source_db', 'target_db'];
+    if (command === 'postgres.structureCompare.catalogue') return tables.map(name => ({ name, kind: 'table' }));
     if (command === 'postgres.structureCompare.read')
       return new Promise(resolve => waiting.set(input.taskId, resolve));
     if (command === 'query.cancel') { cancelled.push(input.taskId); return; }
@@ -75,5 +79,33 @@ it('并行比较至多两对表，取消全部在途请求并保留完成结果'
     expect(results.filter(value => value === text.pending)).toHaveLength(3);
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+it('目录按限定名和类型区分配对、缺失和占用，并保留手动配对占用的方向', () => {
+  const entry = (name: string, kind: PostgresStructureCatalogueObject['kind'] = 'table'): PostgresStructureCatalogueObject => ({ name, kind });
+  const rows = postgresDirectoryDifferences([
+    [entry('"public"."same"'), entry('"public"."feed"', 'view'), entry('"other"."source"'), entry('"public"."cross"'),
+      entry('"public"."blocked"', 'view'), entry('"public"."manual"'), entry('"public"."only_source"')],
+    [entry('"public"."same"'), entry('"public"."feed"', 'view'), entry('"public"."source"'), entry('"public"."cross"', 'view'),
+      entry('"public"."blocked"', 'occupied'), entry('"public"."manual"'), entry('"public"."only_target"')],
+  ], new Set(['"public"."manual"']), new Set(['"public"."only_target"']));
+  expect(rows.matched.map(row => row.name)).toEqual(['"public"."same"', '"public"."feed"']);
+  expect(rows.sourceOnly.map(row => row.name)).toEqual(['"other"."source"', '"public"."only_source"']);
+  expect(rows.targetOnly.map(row => row.name)).toEqual(['"public"."source"']);
+  expect(rows.conflicts).toEqual([
+    { name: '"public"."cross"', source: 'table', target: 'view' },
+    { name: '"public"."blocked"', source: 'view', target: 'occupied' },
+  ]);
+});
+
+it('名称占用查询只接受指定数据库中的普通 schema 限定名', () => {
+  const scope = { connectionId: 'target', database: 'target_db' };
+  expect(validateCommand('postgres.structureCompare.catalogue', scope)).toEqual(scope);
+  const request = { ...scope, occupiedNames: ['"public"."报表"'] };
+  expect(validateCommand('postgres.structureCompare.catalogue', request)).toEqual(request);
+  for (const invalid of [{ ...request, database: '' }, { ...request, occupiedNames: ['报表'] },
+    { ...request, occupiedNames: ['"pg_catalog"."pg_class"'] }, { ...request, profile: {} }]) {
+    expect(() => validateCommand('postgres.structureCompare.catalogue', invalid)).toThrow();
   }
 });

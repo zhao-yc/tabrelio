@@ -31,6 +31,7 @@ export const publicCommands: Record<Command, true> = {
   'mysql.compareData': true, 'mysql.compareData.catalogue': true, 'mysql.compareData.cancel': true,
   'mysql.schemaCompare.catalogue': true,
   'postgres.compareData': true, 'postgres.compareData.catalogue': true, 'postgres.compareData.cancel': true,
+  'postgres.structureCompare.catalogue': true,
   'postgres.tableTransfer.preview': true, 'postgres.tableTransfer.apply': true, 'postgres.tableTransfer.cancel': true,
   'postgres.tableTransfer.batch.preview': true, 'postgres.tableTransfer.batch.apply': true,
   'postgres.structureCompare.read': true, 'postgres.structureCompare.preview': true, 'postgres.structureCompare.apply': true,

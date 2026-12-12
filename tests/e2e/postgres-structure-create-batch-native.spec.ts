@@ -1023,3 +1023,111 @@ test('已有表与缺表统一同步，双向外键和新增唯一键同批生�
     throw reason;
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
+
+test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时保留原清单', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const qualified = (name: string) => `"public"."目录_${name}"`;
+  const sameTable = qualified('相同表'), sameView = qualified('相同视图');
+  const newTable = qualified('待建表'), newView = qualified('待建视图');
+  const occupied = qualified('序列占用'), reverseOccupied = qualified('来源占用');
+  const mismatched = qualified('类型冲突'), targetOnly = qualified('目标独有');
+  const main = page.getByRole('dialog', { name: structure.title, exact: true });
+  const batch = page.getByRole('dialog', { name: compare.title, exact: true });
+  const objects = batch.locator('.schema-compare-catalogue-differences');
+  const category = objects.getByLabel(compare.catalogueCategory, { exact: true });
+  const selectPage = objects.getByRole('button', { name: compare.selectObjectPage, exact: true });
+  const add = objects.getByRole('button', { name: compare.addCatalogueObjects, exact: true });
+  const pending = batch.getByRole('group', { name: compare.pendingViews, exact: true });
+  const queue = batch.getByRole('group', { name: compare.batchTitle, exact: true });
+  const review = batch.getByRole('group', { name: compare.batchSql, exact: true });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY);
+      CREATE VIEW ${sameView} AS SELECT id FROM ${sameTable} WHERE id > 0;
+      CREATE TABLE ${newTable}(id int PRIMARY KEY); INSERT INTO ${newTable} VALUES (7);
+      CREATE VIEW ${newView} AS SELECT count(*) FROM ${newTable};
+      CREATE TABLE ${occupied}(id int);
+      CREATE SEQUENCE ${reverseOccupied};
+      CREATE VIEW ${mismatched} AS SELECT 1 AS id`);
+    await right.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY); INSERT INTO ${sameTable} VALUES (31);
+      CREATE VIEW ${sameView} AS SELECT id FROM ${sameTable} WHERE id < 0;
+      CREATE SEQUENCE ${occupied}; CREATE VIEW ${reverseOccupied} AS SELECT 2 AS id;
+      CREATE TABLE ${mismatched}(id int); CREATE TABLE ${targetOnly}(id int PRIMARY KEY)`);
+
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('对象目录来源', database, port), profile('对象目录目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true })).click();
+    await main.getByRole('button', { name: compare.open, exact: true }).click();
+    for (const [side, connection, db] of [[compare.source, '对象目录来源', database], [compare.target, '对象目录目标', destination]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await batch.getByRole('button', { name: compare.load, exact: true }).click();
+    await batch.getByLabel(compare.filter, { exact: true }).fill('目录_');
+    await objects.locator('summary').click();
+
+    await category.selectOption('targetOnly');
+    await expect(objects.getByRole('listitem')).toHaveText([targetOnly + ' · ' + compare.objectKind.table]);
+    await category.selectOption('conflicts');
+    await expect(objects.getByRole('listitem').filter({ hasText: occupied })).toContainText(compare.objectTypes('table', 'occupied'));
+    await expect(objects.getByRole('listitem').filter({ hasText: reverseOccupied })).toContainText(compare.objectTypes('occupied', 'view'));
+    await expect(objects.getByRole('listitem').filter({ hasText: mismatched })).toContainText(compare.objectTypes('view', 'table'));
+    await expect(objects.getByRole('checkbox')).toHaveCount(0);
+    await objects.locator('fieldset').screenshot({ path: info.outputPath('对象目录名称占用.png') });
+
+    await category.selectOption('matched');
+    await expect(objects.getByRole('checkbox')).toHaveCount(2);
+    await selectPage.click();
+    await category.selectOption('sourceOnly');
+    await expect(objects.getByRole('checkbox')).toHaveCount(2);
+    await selectPage.click();
+    await expect(objects.getByText(compare.selectedObjects(4), { exact: true })).toBeVisible();
+
+    // 目录读取后出现占名时，原勾选保留，任何一项都不加入。
+    await right.query(`CREATE SEQUENCE ${newTable}`);
+    await add.click();
+    await expect(batch.getByRole('alert')).toContainText(compare.unavailableCreation(newTable));
+    await expect(queue).toHaveCount(0);
+    await expect(pending).toHaveCount(0);
+    await expect(batch.getByRole('table')).toHaveCount(0);
+    await right.query(`DROP SEQUENCE ${newTable}`);
+    await add.click();
+    await expect(batch.getByRole('status')).toContainText(compare.catalogueObjectsAdded(4));
+    await expect(batch.getByRole('row').filter({ hasText: sameTable })).toBeVisible();
+    await expect(queue).toContainText(newTable + ' → ' + newTable);
+    await expect(pending.getByRole('listitem')).toHaveCount(2);
+    expect((await right.query('SELECT to_regclass($1) AS table_name,to_regclass($2) AS view_name', [newTable, newView])).rows)
+      .toEqual([{ table_name: null, view_name: null }]);
+
+    const viewDialog = page.getByRole('dialog', { name: viewText.title, exact: true });
+    for (const [name, action] of [[sameView, 'definition'], [newView, 'create']] as const) {
+      await pending.getByRole('listitem').filter({ hasText: name }).getByRole('button', { name: compare.reviewView, exact: true }).click();
+      await expect(viewDialog.getByLabel(viewText.source + viewText.view, { exact: true })).toHaveValue(name);
+      await viewDialog.getByRole('button', { name: viewText.run, exact: true }).click();
+      await viewDialog.getByRole('checkbox', { name: viewText.actions[action], exact: true }).check();
+      await viewDialog.getByRole('button', { name: viewText.stage, exact: true }).click();
+    }
+    await queue.getByRole('button', { name: compare.batchPlan, exact: true }).click();
+    await expect(review.locator('pre')).toContainText('CREATE TABLE ' + newTable);
+    await expect(review.locator('pre')).toContainText('CREATE VIEW ' + newView);
+    await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
+    await review.getByRole('button', { name: compare.batchApply, exact: true }).click();
+    await expect(queue).toHaveCount(0);
+    await expect(batch.getByRole('alert')).toHaveCount(0);
+    expect((await right.query(`SELECT * FROM ${sameView}`)).rows).toEqual([{ id: 31 }]);
+    expect((await right.query(`SELECT * FROM ${newView}`)).rows).toEqual([{ count: '0' }]);
+    expect((await right.query('SELECT relkind FROM pg_class WHERE oid=to_regclass($1)', [occupied])).rows).toEqual([{ relkind: 'S' }]);
+    expect((await right.query(`SELECT * FROM ${targetOnly}`)).rows).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});

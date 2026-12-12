@@ -104,6 +104,7 @@ import { postgresMembershipApplySchema, postgresMembershipPreviewSchema, postgre
 import { readPostgresServerMonitor, signalPostgresMonitorTarget, type PostgresMonitorSignalTarget } from './serverMonitor';
 import { StructureSearches } from '../structureSearch';
 import { readPostgresStructureSearchPage } from './structureSearch';
+import { readPostgresStructureCatalogue, readPostgresStructureOccupants } from './structureCatalogue';
 import { preparePostgresSearchConnection, readPostgresDefinitionText, readPostgresQueryObjectDefinition } from './definitionSearch';
 import { postgresQueryObjectDefinitionSchema, type PostgresQueryObjectDefinition } from '../../shared/postgresStructure';
 import { postgresDefinitionReadSchema } from '../../shared/databaseSearch';
@@ -2065,6 +2066,12 @@ export class PostgresEngine {
       case 'postgres.tableTransfer.apply': return this.transferTable(input, command.endsWith('.apply'));
       case 'postgres.tableTransfer.batch.preview':
       case 'postgres.tableTransfer.batch.apply': return this.transferTableBatch(input, command.endsWith('.apply'));
+      case 'postgres.structureCompare.catalogue': {
+        const profile = input.profile as PostgresConnectionProfile;
+        if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId) throw Error('缺少可信的 PostgreSQL 比较连接');
+        return this.use(profile, input.database, connection => Array.isArray(input.occupiedNames)
+          ? readPostgresStructureOccupants(connection, input.occupiedNames as string[]) : readPostgresStructureCatalogue(connection));
+      }
       case 'postgres.structureCompare.read': return this.compareStructure(input, 'read');
       case 'postgres.structureCompare.preview': return this.compareStructure(input, 'preview');
       case 'postgres.structureCompare.apply': return this.compareStructure(input, 'apply');

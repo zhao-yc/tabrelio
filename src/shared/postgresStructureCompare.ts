@@ -25,6 +25,13 @@ export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict(
 export const postgresStructureSyncApplySchema = pair.extend({ ...selection, token: z.uuid(), confirmation: z.string().min(1).max(1024) })
   .strict().refine(distinct, distinctMessage);
 export const postgresStructureScopeSchema = endpoint.omit({ table: true });
+export const postgresStructureCatalogueLimit = 20000;
+export const postgresStructureCatalogueSchema = postgresStructureScopeSchema.extend({ occupiedNames: z.array(endpoint.shape.table.refine(value => {
+  const name = parsePostgresCatalogName(value);
+  return !!name?.schema && !!name.name && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
+})).min(1).max(postgresStructureCatalogueLimit).optional() });
+export interface PostgresStructureCatalogueObject { name: string; kind: 'table' | 'view' | 'occupied'; }
+export type PostgresStructureCatalogueInput = z.infer<typeof postgresStructureCatalogueSchema>;
 export const postgresStructureBatchCreateLimit = 16;
 export const postgresStructureCreationPairSchema = tablePair.refine(({ source, target }) => {
   const name = parsePostgresCatalogName(target);

@@ -71,7 +71,7 @@ import { postgresTableCopyApplySchema, postgresTableCopyPreviewSchema } from './
 import { postgresStagedTablePreviewSchema, postgresStagedTableReleaseSchema } from './postgresStagedTable';
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
   postgresTableTransferPreviewSchema } from './postgresTableTransfer';
-import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema,
+import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCatalogueSchema, postgresStructureCompareSchema,
   postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
 import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
@@ -498,6 +498,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.compareData.cancel': z.object({ taskId: z.uuid() }).strict(),
   'postgres.compareData': postgresDataCompareSchema,
   'postgres.compareData.catalogue': postgresDataCompareCatalogueSchema,
+  'postgres.structureCompare.catalogue': postgresStructureCatalogueSchema,
   'postgres.tableTransfer.preview': postgresTableTransferPreviewSchema,
   'postgres.tableTransfer.apply': postgresTableTransferApplySchema,
   'postgres.tableTransfer.batch.preview': postgresTableTransferBatchPreviewSchema,

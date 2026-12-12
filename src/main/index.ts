@@ -3295,6 +3295,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     }
     case 'mysql.compareData.catalogue':
     case 'mysql.schemaCompare.catalogue':
+    case 'postgres.structureCompare.catalogue':
     case 'mysql.dataTransfer.fields':
     case 'mysql.backup.tables':
     case 'postgres.backup.catalogue':
@@ -3312,7 +3313,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       const result = await broker.request(command, { ...input, profile });
       columnsMain.assertCapturedOwner(columns);
       if (shuttingDown || revision !== store.connectionRevision()) {
-        const subject = backup ? '备份目录' : transferFields ? '传输字段目录' : command === 'mysql.schemaCompare.catalogue' ? '结构比较目录' : '表数据比较';
+        const subject = backup ? '备份目录' : transferFields ? '传输字段目录' : command.endsWith('structureCompare.catalogue') || command === 'mysql.schemaCompare.catalogue' ? '结构比较目录' : '表数据比较';
         throw Error(subject + '的连接已变化');
       }
       connectionConfig.assertAvailable(input.connectionId);
