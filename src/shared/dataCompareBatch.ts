@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { dataCompareMappingSchema, reverseDataCompareMapping, type DataCompareMapping } from './dataCompareMapping';
 import { tableDataCompareRequestSchema, type PostgresDataCompareEndpoint } from './postgresDataCompare';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
-import { networkCompareFilterSchema, sqliteCompareFilterSchema, type DataComparePairFilter } from './dataComparePairFilter';
+import { networkCompareFilterSchema, reverseCompareFilter, sqliteCompareFilterSchema, type DataComparePairFilter } from './dataComparePairFilter';
 
 const network = tableDataCompareRequestSchema.shape.source;
 const sqlite = sqliteDataCompareSchema.shape.source;
@@ -45,5 +45,5 @@ export type DataCompareBatchConfiguration = z.infer<typeof dataCompareBatchConfi
 
 export function reverseComparePair(pair: ComparePair): ComparePair {
   return { source: pair.target, target: pair.source, ...(pair.mapping ? { mapping: reverseDataCompareMapping(pair.mapping) } : {}),
-    ...(pair.filter ? { filter: pair.filter } : {}) };
+    ...(pair.filter ? { filter: reverseCompareFilter(pair.filter) } : {}) };
 }

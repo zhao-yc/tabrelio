@@ -8,6 +8,7 @@ import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
@@ -65,8 +66,10 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
   let right: FixtureConnection | undefined;
   try {
     right = await open(1);
-    const ddl = '(id INTEGER PRIMARY KEY, region INTEGER NOT NULL, note VARCHAR(32))' + (sqlite || postgres ? '' : ' ENGINE=InnoDB');
-    for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma']) await db.exec('CREATE TABLE ' + table + ddl);
+    const ddl = (column: string) => '(id INTEGER PRIMARY KEY, ' + column + ' INTEGER NOT NULL, note VARCHAR(32))' +
+      (sqlite || postgres ? '' : ' ENGINE=InnoDB');
+    for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma'])
+      await db.exec('CREATE TABLE ' + table + ddl(db === right && table === 'alpha' ? 'district' : 'region'));
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
@@ -75,7 +78,10 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       const rows = Array.from({ length: Math.min(500, 10002 - start) }, (_, index) => '(' + (start + index) + ",0,'未命中')");
       await left.exec('INSERT INTO gamma VALUES ' + rows.join(','));
     }
-    const data = async (db: FixtureConnection) => Promise.all(['alpha', 'beta'].map(table => db.read('SELECT id,region,note FROM ' + table + ' ORDER BY id')));
+    const data = async (db: FixtureConnection) => Promise.all([
+      db.read('SELECT id,' + (db === right ? 'district AS region' : 'region') + ',note FROM alpha ORDER BY id'),
+      db.read('SELECT id,region,note FROM beta ORDER BY id'),
+    ]);
     const sourceSnapshot = await data(left), targetSnapshot = await data(right);
     if (sqlite) {
       await application.evaluate(({ dialog }, paths) => {
@@ -117,6 +123,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await single.getByLabel(side + text.table, { exact: true }).selectOption(relation('alpha'));
     }
     await single.getByLabel(text.filterColumn, { exact: true }).fill('region');
+    await single.getByLabel(text.filterTargetColumn, { exact: true }).fill('district');
     if (sqlite) {
       await single.getByLabel(sqliteDataCompareZh.filterType, { exact: true }).selectOption('integer');
       await single.getByLabel(text.filterValue, { exact: true }).fill('无效整数');
@@ -125,12 +132,26 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await openBatch.click();
     await expect(single.getByRole('alert')).toContainText(batch.invalidFilter);
     await single.getByLabel(text.filterValue, { exact: true }).fill('41');
+    await single.getByText(mapping.title, { exact: true }).click();
+    for (const [source, target] of [['id', 'id'], ['region', 'district'], ['note', 'note']]) {
+      await single.getByLabel(mapping.source, { exact: true }).selectOption(source);
+      await single.getByLabel(mapping.target, { exact: true }).selectOption(target);
+      await single.getByRole('button', { name: mapping.add, exact: true }).click();
+    }
+    await single.getByRole('checkbox', { name: mapping.key + ' id', exact: true }).check();
+    const singleSwap = single.getByRole('button', { name: profileText.swap, exact: true });
+    await singleSwap.click();
+    await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveValue('district');
+    await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('region');
+    await singleSwap.click();
+    await single.getByRole('button', { name: text.run, exact: true }).click();
+    await expect(single.getByText(text.matchedScope, { exact: true })).toBeVisible();
     await openBatch.click();
     const overview = page.getByRole('dialog', { name: batch.title, exact: true });
     await overview.getByRole('button', { name: batch.match, exact: true }).click();
     const rows = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr');
     const pair = (name: string) => rows.filter({ has: page.getByRole('cell', { name: relation(name), exact: true }) });
-    await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
+    await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
     for (const [table, value] of [['beta', '73'], ['gamma', '99']]) {
       await pair(table).getByRole('button', { name: batch.editFilter, exact: true }).click();
       const editor = overview.getByRole('region', { name: batch.filterEditor(relation(table), relation(table)), exact: true });
@@ -159,13 +180,15 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
     await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
     await overview.getByRole('button', { name: profileText.swap, exact: true }).click();
+    await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('district', 'region'), exact: true })).toBeVisible();
     await expect(pair('beta').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
     await profiles.getByLabel(profileText.select, { exact: true }).selectOption('按表核对范围');
     await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
-    await pair('beta').getByRole('button', { name: batch.review, exact: true }).click();
+    await pair('alpha').getByRole('button', { name: batch.review, exact: true }).click();
     await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveValue('region');
-    await expect(single.getByLabel(text.filterValue, { exact: true })).toHaveValue('73');
+    await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('district');
+    await expect(single.getByLabel(text.filterValue, { exact: true })).toHaveValue('41');
     if (sqlite) await expect(single.getByLabel(sqliteDataCompareZh.filterType, { exact: true })).toHaveValue('integer');
     await single.getByRole('button', { name: text.close, exact: true }).click();
 

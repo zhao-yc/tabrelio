@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../sqliteDataCompareValues';
 import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareKind, type SqliteDataCompareOutput, type SqliteDataCompareRow } from '../../shared/sqliteDataCompare';
-import { sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
+import { reverseCompareFilter, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
 import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
 import { DataCompareProfiles } from './DataCompareProfiles';
@@ -82,12 +82,13 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   };
   const available = (side: Selection) => !!side.table && connections.some(profile => profile.id === side.connectionId);
   const distinct = available(source) && available(target) && (source.connectionId !== target.connectionId || source.table !== target.table);
-  const ready = distinct && (!mapping.length || mapping.some(item => item.key));
+  const ready = distinct && (!filter.targetColumn || !!filter.column) && (!mapping.length || mapping.some(item => item.key));
+  const hasFilter = !!(filter.column || filter.targetColumn);
   const family = 'sqlite';
   const configuration = dataCompareConfigurationSchema.safeParse({
     family, source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
     ...(mapping.length ? { mapping } : {}),
-    ...(filter.column ? { filter } : {}),
+    ...(hasFilter ? { filter } : {}),
   });
   const canConfigure = () => !running.current && !syncRunning.current && !preview && version === configurationVersion.current;
 
@@ -104,6 +105,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     if (!canConfigure() || !ready) return;
     setSource(target); setTarget(source);
     setMapping(reverseDataCompareMapping(mapping));
+    setFilter(reverseCompareFilter(filter));
     clear();
   }
 
@@ -112,7 +114,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     const taskId = uid();
     running.current = taskId; setBusy(true); clear();
     try { setOutput(await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
-      ...sqliteCompareCondition(filter.column ? filter : undefined), ...(mapping.length ? { mapping } : {}) })); }
+      ...sqliteCompareCondition(hasFilter ? filter : undefined), ...(mapping.length ? { mapping } : {}) })); }
     catch (reason) { setError(errorMessage(reason)); }
     finally { running.current = undefined; setBusy(false); }
   }
@@ -204,7 +206,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
       <span className="grow"/>
       {!initialPair && <button disabled={locked} onClick={() => {
         if (!canConfigure()) return;
-        if (filter.column && !sqliteCompareFilterSchema.safeParse(filter).success) {
+        if (hasFilter && !sqliteCompareFilterSchema.safeParse(filter).success) {
           setError(batchText.invalidFilter); return;
         }
         clear(); setBatch(true);

@@ -1,4 +1,5 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
+import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
 import { batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncFilterScope, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
@@ -89,9 +90,9 @@ async function readTable(context: Context, target: Endpoint, filter: Input['filt
   const params: string[] = [];
   let where = '';
   if (filter?.text) {
-    const column = before.columns.find(column => column.name === filter.column);
-    if (!column) throw Error('两侧表均须存在筛选列');
-    where = ' WHERE LOCATE(CAST(? AS BINARY), CAST(CONVERT(' + identifier(column.name) + ' USING utf8mb4) AS BINARY)) > 0';
+    const column = compareFilterColumn(filter, side);
+    if (!before.columns.some(item => item.name === column)) throw Error((side === 'source' ? '左侧' : '右侧') + '表缺少筛选列「' + column + '」');
+    where = ' WHERE LOCATE(CAST(? AS BINARY), CAST(CONVERT(' + identifier(column) + ' USING utf8mb4) AS BINARY)) > 0';
     params.push(filter.text);
   }
   // 只在原快照取得完整凭据。超出已有预算时保留两侧独立筛选结果，避免把过滤掉的匹配行当作缺行。

@@ -13,7 +13,7 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
-import { networkCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
+import { networkCompareFilterSchema, reverseCompareFilter, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
@@ -117,11 +117,11 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   };
   const distinct = [source, target].every(side => side.table && connections.some(profile => profile.id === side.connectionId)) &&
     (source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table) &&
-    (!filter.text || !!filter.column);
+    (!(filter.text || filter.targetColumn) || !!filter.column);
   const ready = distinct && (!mapping.length || mapping.some(item => item.key));
   const rows = report?.differences.filter(row => kind === 'all' || row.kind === kind) ?? [];
   const family = postgres ? 'postgresql' : 'mysql';
-  const options = { source, target, ...(filter.text ? { filter } : {}), ...(mapping.length ? { mapping } : {}) };
+  const options = { source, target, ...((filter.text || filter.targetColumn) ? { filter } : {}), ...(mapping.length ? { mapping } : {}) };
   const configuration = dataCompareConfigurationSchema.safeParse({ family, ...options });
   const canConfigure = () => !task.current && !syncing.current && !preview && version === configurationVersion.current;
 
@@ -138,11 +138,13 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     if (!canConfigure() || !ready) return;
     setSource(target); setTarget(source);
     setMapping(reverseDataCompareMapping(mapping));
+    setFilter(reverseCompareFilter(filter));
     clear();
   }
 
   async function compare() {
     if (!ready || !canConfigure()) return;
+    if (filter.targetColumn && !filter.text) { setError(batchText.invalidFilter); return; }
     const parsed = (postgres ? postgresDataCompareSchema : mysqlDataCompareSchema).safeParse({ ...options, taskId: uid() });
     if (!parsed.success) { setError(errorMessage(parsed.error)); return; }
     const active = { id: parsed.data.taskId, cancelled: false };
@@ -261,7 +263,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       <span className="grow"/>
       {!initialPair && <button disabled={locked} onClick={() => {
         if (!canConfigure()) return;
-        if ((filter.column || filter.text) && !networkCompareFilterSchema.safeParse(filter).success) {
+        if ((filter.column || filter.targetColumn || filter.text) && !networkCompareFilterSchema.safeParse(filter).success) {
           setError(batchText.invalidFilter); return;
         }
         clear(); setBatch(true);

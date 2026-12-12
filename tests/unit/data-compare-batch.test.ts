@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { dataCompareBatchConfigurationSchema, reverseComparePair } from '../../src/shared/dataCompareBatch';
+import { sqliteCompareCondition } from '../../src/shared/dataComparePairFilter';
 import { filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../../src/renderer/dataCompareBatch';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -84,6 +85,28 @@ describe('多表数据比较', () => {
       expect(dataCompareBatchConfigurationSchema.safeParse({
         ...configuration, pairs: [{ ...pair, filter: invalidFilter }],
       }).success).toBe(false);
+    }
+  });
+
+  it('异名筛选随表对换向，SQLite 右侧列按条件顺序校验', () => {
+    const pair = { source: '订单', target: '归档',
+      filter: { column: '地区', targetColumn: '分区', value: { kind: 'integer' as const, value: '41' } } };
+    expect(reverseComparePair(pair)).toEqual({ source: '归档', target: '订单',
+      filter: { ...pair.filter, column: '分区', targetColumn: '地区' } });
+    expect(reverseComparePair(reverseComparePair(pair))).toEqual(pair);
+    const source = { connectionId: 'left', database: 'main', table: pair.source };
+    const target = { connectionId: 'right', database: 'main', table: pair.target };
+    const taskId = '31f0759b-9e09-4eb3-ac92-a1b50f6000d3';
+    const condition = sqliteCompareCondition(pair.filter);
+    expect(condition).toEqual({ mode: 'and', filters: [{ column: '地区', operator: 'eq', value: pair.filter.value }], targetFilterColumns: ['分区'] });
+    expect(() => validateCommand('sqlite.compareData', { source, target, taskId, ...condition })).not.toThrow();
+    expect(() => validateCommand('sqlite.compareData', {
+      source, target, taskId, ...condition, targetFilterColumns: ['分区', '多余列'],
+    })).toThrow();
+    for (const command of ['postgres.compareData', 'mysql.compareData'] as const) {
+      const filter = { column: pair.filter.column, targetColumn: pair.filter.targetColumn, text: '41' };
+      expect(validateCommand(command, { source, target, taskId, filter })).toMatchObject({ filter });
+      expect(() => validateCommand(command, { source, target, taskId, filter: { ...filter, text: '' } })).toThrow();
     }
   });
 });

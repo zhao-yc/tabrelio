@@ -71,8 +71,13 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
 
   const sourceKeys = mapping ? mappedKeyNames(mapping, 'source') : source.key;
   const targetKeys = mapping ? mappedKeyNames(mapping, 'target') : source.key;
+  // 右侧只替换列名，沿用相同原值、类型和运算符，完整键回查仍读取两侧未筛选的快照。
+  const targetFilterColumns = input.targetFilterColumns;
+  const targetInput = targetFilterColumns
+    ? { ...input, filters: input.filters.map((filter, index) => ({ ...filter, column: targetFilterColumns[index] })) }
+    : input;
   let a = await data(left, input.source, source, columns, sourceKeys, input, control);
-  let b = await data(right, input.target, target, targetColumns, targetKeys, input, control);
+  let b = await data(right, input.target, target, targetColumns, targetKeys, targetInput, control);
   const differences: SqliteDataCompareRow[] = [];
   const syncRows: SqliteSyncEvidence['rows'] = [];
   const identity = right.identity;

@@ -1,6 +1,6 @@
 # MySQL／MariaDB 表数据比较
 
-从「工具 → 比较 MySQL／MariaDB 表数据」分别选择连接、数据库和表。两侧可选同一连接下的两张表，也可选择不同连接。可按同一字段的文本包含条件缩小范围，结果按相同、仅左侧、仅右侧及字段值不同分类。差异可分页并逐列核对原值。
+从「工具 → 比较 MySQL／MariaDB 表数据」分别选择连接、数据库和表。两侧可选同一连接下的两张表，也可选择不同连接。两侧共用文本包含条件，可分别指定筛选列名。结果按相同、仅左侧、仅右侧及字段值不同分类。差异可分页并逐列核对原值。
 
 同一连接中的两张 InnoDB 表使用一个只读可重复读快照。跨连接逐侧读取并显示快照可能处于不同时间点。读取使用原生协议保留整数、DECIMAL、浮点、微秒和字节。时间戳以 UTC 对照，NULL、空字符串和整行缺失分别显示。[MySQL 一致性读取](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html) · [MariaDB 一致性快照](https://mariadb.com/docs/server/ha-and-performance/standard-replication/enhancements-for-start-transaction-with-consistent-snapshot)
 

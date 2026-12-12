@@ -3,7 +3,7 @@ import { batchSyncActions, batchSyncLimits, batchSyncSelectionIssue, resolveBatc
   type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
-import { networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
+import { compareFilterColumn, networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { displaySqliteCompareValue } from '../sqliteDataCompareValues';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
 import { displayServerCompareValue } from '../serverDataCompareValues';
@@ -192,8 +192,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             mappedColumns(left.map(name => ({ name })), pair.mapping, 'source');
             mappedColumns(right.map(name => ({ name })), pair.mapping, 'target');
           }
-          if (pair.filter && (!left.includes(pair.filter.column) || !right.includes(pair.filter.column)))
-            throw Error(text.filterColumnMissing(pair.filter.column));
+          if (pair.filter) {
+            const sourceColumn = compareFilterColumn(pair.filter, 'source');
+            const targetColumn = compareFilterColumn(pair.filter, 'target');
+            if (!left.includes(sourceColumn)) throw Error(text.filterColumnMissing('左侧', sourceColumn));
+            if (!right.includes(targetColumn)) throw Error(text.filterColumnMissing('右侧', targetColumn));
+          }
         } catch (reason) { throw Error(text.invalidFields(pair.source, pair.target, errorMessage(reason))); }
         if (!mounted.current) return false;
       }
@@ -406,7 +410,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                 </button>
                 <button disabled={locked} aria-expanded={editor === 'filter'} onClick={() => {
                   generation.current++; setEditing(editor === 'filter' ? undefined : { table: pair.source, kind: 'filter' });
-                }}>{pair.filter ? text.configuredFilter(pair.filter.column) : text.editFilter}</button>
+                }}>{pair.filter ? text.configuredFilter(pair.filter.column, pair.filter.targetColumn) : text.editFilter}</button>
                 <button disabled={locked} onClick={() => {
                   generation.current++; setPairs(pairs.filter(item => item !== pair)); forget(pair);
                   if (editor) setEditing(undefined);

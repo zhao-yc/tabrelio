@@ -1,4 +1,5 @@
 import { mappedColumns, mappedKeyNames, type CompareSide, type DataCompareMapping } from '../../shared/dataCompareMapping';
+import { compareFilterColumn } from '../../shared/dataComparePairFilter';
 import type { CellValue } from '../../shared/contracts';
 import { postgresDataCompareLimits as limits, type PostgresDataCompareEndpoint, type PostgresDataCompareInput, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import { postgresIdentifier } from '../../shared/postgresSql';
@@ -67,8 +68,8 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
   const columns = mapping ? mappedColumns(fullColumns, mapping, side) : fullColumns;
   const keys = mapping ? mappedKeyNames(mapping, side) : relation.keys;
   const args: unknown[] = [limits.rows + 1];
-  const condition = postgresTableCondition(filter, name => {
-    if (!fullColumns.some(column => column.name === name)) throw Error('两侧表均须存在筛选列');
+  const condition = postgresTableCondition(filter && { column: compareFilterColumn(filter, side), text: filter.text }, name => {
+    if (!fullColumns.some(column => column.name === name)) throw Error((side === 'source' ? '左侧' : '右侧') + '表缺少筛选列「' + name + '」');
     return postgresIdentifier(name);
   }, value => '$' + args.push(value));
   const withVersion = capture && side === 'target' && (mapping
