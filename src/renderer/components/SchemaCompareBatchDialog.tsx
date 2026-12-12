@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferPreviewSchema, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
@@ -84,7 +84,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   onClose(): void;
   onSingle(sides: SchemaCompareSides): void;
   onRefresh?(connectionId: string): void;
-  renderPair(sides: SchemaCompareSides, back: () => void, invalidate: () => void, stage?: (plan: SchemaCompareStagedPlan) => boolean): ReactNode;
+  renderPair(sides: SchemaCompareSides & { parentPairs: SchemaCompareTablePair[] }, back: () => void, invalidate: () => void, stage?: (plan: SchemaCompareStagedPlan) => boolean): ReactNode;
   renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: () => void): ReactNode;
 }) {
   const [{ source, target }, setSides] = useState(initial);
@@ -239,13 +239,21 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const sources = sourceNames.filter(name => !usedSource.has(name) && name.toLocaleLowerCase().includes(query));
   const targets = targetNames.filter(name => !usedTarget.has(name) && name.toLocaleLowerCase().includes(query));
   const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
-  const endpoints = (pair: ComparePair): SchemaCompareSides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
+  const parentPairs = pairs.map(({ source, target }) => ({ source, target }));
+  const endpoints = (pair: ComparePair) => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target }, parentPairs });
+
+  /** 任一表对都可能是其它表的父表。调整表对时撤销绑定旧关系的差异和预览。 */
+  function resetPairResults() {
+    const compared = resultsRef.current.size || stagedRef.current.length;
+    updateResults(() => new Map()); discardStages(); setReceipt(undefined); setError('');
+    setNotice(compared ? text.pairsChanged : '');
+  }
 
   function append(additions: ComparePair[]) {
     if (active.current || directoryOwner.current || writeOwner.current) return;
     if (!additions.length) { setNotice(text.noMatches); return; }
     if (pairs.length + additions.length > batchPairLimit) { setNotice(text.limit(batchPairLimit)); return; }
-    setPairs([...pairs, ...additions]); setDraft(emptyPair); setNotice('');
+    resetPairResults(); setPairs([...pairs, ...additions]); setDraft(emptyPair);
   }
 
   /** 串行读取，每对先释放原始快照。结果区有独立预算，用尽后仍显示余下表的计数。 */
@@ -310,10 +318,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 
   function remove(pair: ComparePair) {
     if (active.current || directoryOwner.current || writeOwner.current) return;
-    discardStages(item => item.target.table === pair.target);
+    resetPairResults();
     setPairs(previous => previous.filter(item => item !== pair));
-    updateResults(previous => { const next = new Map(previous); next.delete(pair); return next; });
-    setNotice('');
   }
 
   function summarize(result: Result | undefined): ReactNode {

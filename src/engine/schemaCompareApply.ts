@@ -12,7 +12,7 @@ import { assertSchemaCapacityIndexes, assertSchemaColumnValues, schemaCapacityWa
 import { comparisonRowKey } from './schemaCompareNamespace';
 import { assertSchemaIndexAndColumnDependencies } from './schemaCompareIndexes';
 import { assertSchemaColumnDropTriggers, isSchemaColumnDrop } from './schemaCompareColumnDrops';
-import { addsSchemaForeignKey, assertSchemaForeignKeySwaps, readSchemaCompareForeignKeys, schemaForeignKeyFinalSql, schemaForeignKeyLockTables } from './schemaCompareForeignKeys';
+import { addsSchemaForeignKey, assertPairedSchemaForeignKeyParents, assertSchemaForeignKeySwaps, readSchemaCompareForeignKeys, schemaForeignKeyFinalSql, schemaForeignKeyLockTables } from './schemaCompareForeignKeys';
 import { readTableCommentTail, tableTailWithoutComment } from './tableCommentSql';
 import { readTableCommentBudget } from './tableCommentRead';
 import { validateTableComment } from '../shared/tableComment';
@@ -119,7 +119,7 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
 
 /** 使用执行连接复核完整定义和名称目录，所有检查完成前不能提交 ALTER。 */
 export async function checkSchemaSynchronizationTarget(context: StructureTaskContext, source: SchemaComparisonSnapshot,
-  target: SchemaComparisonSnapshot, preview: SchemaComparePreview): Promise<void> {
+  target: SchemaComparisonSnapshot, preview: SchemaComparePreview, plannedTables?: ReadonlySet<string>): Promise<void> {
   const columnCollation = preview.statements.some(statement => statement.columnCollation);
   const generated = preview.statements.some(statement => statement.generatedColumn) || columnCollation && !!target.generatedColumns?.length;
   const storage = preview.statements.find(isSchemaRowFormat);
@@ -180,6 +180,7 @@ export async function checkSchemaSynchronizationTarget(context: StructureTaskCon
       throw Error('同批要创建的外键名称冲突，未发送结构同步');
     const availability = await readSchemaForeignKeyAvailability(context, target.target.database, addedKeys);
     if (addedKeys.some(name => availability?.[name] !== 'available')) throw Error('目标外键名称已被占用或目录未能完整核验，未发送结构同步');
+    await assertPairedSchemaForeignKeyParents(context, source, current, preview.statements, plannedTables);
   }
   const required = preview.statements.filter(statement => statement.nullability === 'required').map(statement => statement.name);
   if (required.length) {

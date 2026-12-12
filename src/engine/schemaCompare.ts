@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { schemaCompareLimits, schemaCompareScopeSchema, schemaCompareTargetSchema, type SchemaCompareCatalogueObject, type SchemaCompareTarget } from '../shared/schemaCompare';
+import { schemaCompareLimits, schemaCompareScopeSchema, schemaCompareTargetSchema, type SchemaCompareCatalogueObject, type SchemaCompareTablePair, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { readStructureDefinition, assertStructureDefinitionUnchanged, structureDocumentOf, structureTaskQuery, type StructureDefinitionRead, type StructureTaskContext } from './structureDefinition';
 import { compareForeignKeyNames, readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
@@ -13,6 +13,8 @@ import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 
 export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   target: SchemaCompareTarget;
+  /** 仅源快照附带本次比较已指定的表对，执行时沿同一映射回读。 */
+  parentPairs?: readonly SchemaCompareTablePair[];
   /** 只留在引擎内：跨保存连接识别同一服务器，不能用连接编号或认证身份替代。 */
   namespace?: { serverIdentity: string; identifierCase: 0 | 1 | 2 };
   /** 只缓存候选名称的判定，完整目录和其它表的名称留在读取会话内。 */

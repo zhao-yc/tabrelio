@@ -28,7 +28,8 @@ function lexical(sql: string, context: TableDefinitionContext): unknown {
 }
 
 /** 投影来自同一 SHOW CREATE 文档与校验目录；保留全部未覆盖片段并使未知性显式传播。 */
-function project(snapshot: SchemaComparisonSnapshot, portableDefinitions = false, crossFamily = false, destination?: SchemaComparisonSnapshot): Projection {
+function project(snapshot: SchemaComparisonSnapshot, portableDefinitions = false, crossFamily = false,
+  destination?: SchemaComparisonSnapshot, compareForeignKeySemantics = portableDefinitions): Projection {
   const document = structureDocumentOf(snapshot), context = document.context;
   if (document.table !== snapshot.target.table || document.database !== undefined && document.database !== snapshot.target.database) throw new Error('比较快照目标与原定义不一致');
   const indexes = readSchemaCompareIndexes(document), foreignKeys = readTableForeignKeyDefinition(document, snapshot.target.database, snapshot.serverVersion);
@@ -90,11 +91,11 @@ function project(snapshot: SchemaComparisonSnapshot, portableDefinitions = false
     const parent = destination ? schemaForeignKeyParentForTarget(snapshot, destination, key.parentTarget) : key.parentTarget;
     const reasons = destination && key.parentTarget && !parent ? [...key.opaqueReasons, '配对会将其它父表指向目标子表自身'] : [...key.opaqueReasons];
     items.foreignKeys.push({ name: key.name || `未命名外键@${key.range.start}`, rawSql: key.rawSql, reasons,
-      properties: { childColumns: key.childColumnNames, parent: portableDefinitions ? portableForeignKeyParentKey(destination ?? snapshot, parent) : parent,
+      properties: { childColumns: key.childColumnNames, parent: compareForeignKeySemantics ? portableForeignKeyParentKey(destination ?? snapshot, parent) : parent,
         parentColumns: key.parentColumnNames,
-        onUpdate: portableDefinitions ? portableForeignKeyAction(key.onUpdate) : key.onUpdate,
-        onDelete: portableDefinitions ? portableForeignKeyAction(key.onDelete) : key.onDelete,
-        ...(!portableDefinitions ? { definition: lexical(key.rawSql, context) } : {}) } });
+        onUpdate: compareForeignKeySemantics ? portableForeignKeyAction(key.onUpdate) : key.onUpdate,
+        onDelete: compareForeignKeySemantics ? portableForeignKeyAction(key.onDelete) : key.onDelete,
+        ...(!compareForeignKeySemantics ? { definition: lexical(key.rawSql, context) } : {}) } });
   }
   const classified = new Set([...indexes.indexes, ...foreignKeys.foreignKeys, ...tableChecks].map(item => item.range.start));
   for (const constraint of document.items.filter(value => value.kind === 'constraint' && !classified.has(value.range.start))) items.unclassified.push({ name: `其它约束@${constraint.range.start}`, rawSql: constraint.raw, properties: {}, reasons: ['CHECK 或其它约束不在首阶段可可靠比较范围内'] });
@@ -156,8 +157,9 @@ export function schemaComparePortableDmlProof(snapshot: SchemaComparisonSnapshot
 export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot): SchemaCompareReport {
   const crossDialect = source.context.dialect !== target.context.dialect;
   const portableDefinitions = usesPortableSchemaDefinitions(source, target);
-  const left = project(source, portableDefinitions, crossDialect, portableDefinitions ? target : undefined);
-  const right = project(target, portableDefinitions, crossDialect), rows: SchemaCompareDifference[] = [];
+  const compareForeignKeySemantics = portableDefinitions || !!source.parentPairs?.length;
+  const left = project(source, portableDefinitions, crossDialect, compareForeignKeySemantics ? target : undefined, compareForeignKeySemantics);
+  const right = project(target, portableDefinitions, crossDialect, undefined, compareForeignKeySemantics), rows: SchemaCompareDifference[] = [];
   const commentsComparable = !left.comment.reasons.length && !right.comment.reasons.length;
   const compareComment = !!(left.comment.range || right.comment.range) && (commentsComparable || left.tail !== right.tail);
   const defaultEncodingChanged = !sameTableEncodingPair(source.tableEncoding, target.tableEncoding) ||

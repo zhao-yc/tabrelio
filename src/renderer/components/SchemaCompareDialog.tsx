@@ -27,6 +27,7 @@ export interface SchemaCompareServices {
 export interface SchemaCompareDialogProps {
   connections: readonly { id: string; name: string; database?: string }[]; services: SchemaCompareServices;
   initialSource?: SchemaCompareTarget; initialTarget?: SchemaCompareTarget; fixedPair?: boolean; closeLabel?: string;
+  parentPairs?: SchemaCompareInput['parentPairs'];
   onClose(): void; onRefresh?(connectionId: string): void; onBatch?(sides: SchemaCompareSides): void;
   onStage?(plan: SchemaCompareStagedPlan): boolean;
 }
@@ -39,7 +40,7 @@ interface AcceptedSelection extends SchemaCompareSelection {
   report: SchemaCompareResult; revision: number;
 }
 /** 通过注入服务接线，渲染侧只提交连接引用和表名，不能持有凭据或自行借用查询会话。 */
-export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, closeLabel = text.close }: SchemaCompareDialogProps) {
+export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, parentPairs, closeLabel = text.close }: SchemaCompareDialogProps) {
   const fallback = { connectionId: '', database: '', table: '' };
   const [source, setSource] = useState<SchemaCompareTarget>(initialSource ?? fallback), [target, setTarget] = useState<SchemaCompareTarget>(initialTarget ?? fallback);
   const [report, setReport] = useState<SchemaCompareResult | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false);
@@ -59,7 +60,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
   /** 同一轮固定输入和服务；取消后即使读取晚到成功，也不能把结果重新显示为已完成。 */
   function compare(): void {
     if (active.current || closeRequested.current) return;
-    const parsed = schemaCompareInputSchema.safeParse({ source, target, taskId: crypto.randomUUID() });
+    const parsed = schemaCompareInputSchema.safeParse({ source, target, taskId: crypto.randomUUID(), ...(parentPairs ? { parentPairs } : {}) });
     if (!parsed.success) { setError(text.invalid); return; }
     const taskId = parsed.data.taskId, current = service.current;
     if (snapshot.current) void current.release(snapshot.current).catch(() => undefined);

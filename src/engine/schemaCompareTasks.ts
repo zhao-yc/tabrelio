@@ -8,7 +8,7 @@ import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSyn
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
-import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
+import { addsSchemaForeignKey, schemaForeignKeyRelationKey, schemaForeignKeyTableNameKey } from './schemaCompareForeignKeys';
 import { schemaCollationChoices, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { schemaColumnCollationChoices } from './schemaCompareColumnCollation';
 import { schemaCompareExportSqlSchema, type SchemaCompareScript } from '../shared/schemaCompare';
@@ -60,11 +60,15 @@ export class SchemaCompareTasks {
     };
     try {
       this.emit({ taskId: input.taskId, status: 'running', progress: 0, message: '只读比较结构：读取源表' });
-      const source = await read(input.source);
+      const sourceRead = await read(input.source);
+      const source = input.parentPairs ? { ...sourceRead, parentPairs: input.parentPairs } : sourceRead;
       this.emit({ taskId: input.taskId, status: 'running', progress: 50, message: '只读比较结构：读取目标表' });
       const foreignKeyCandidates = readTableForeignKeyDefinition(structureDocumentOf(source), input.source.database, source.serverVersion)
         .foreignKeys.flatMap(key => key.name && !key.opaqueReasons.length ? [key.name] : []);
       const target = await read(input.target, foreignKeyCandidates, source); check();
+      if (source.parentPairs && (new Set(source.parentPairs.map(pair => schemaForeignKeyTableNameKey(source, pair.source))).size !== source.parentPairs.length ||
+          new Set(source.parentPairs.map(pair => schemaForeignKeyTableNameKey(target, pair.target))).size !== source.parentPairs.length))
+        throw Error('表配对在服务器名称规则下重复，请调整配对');
       const comparison = compareSchemaSnapshots(source, target);
       const defaultCollationChoices = schemaCollationChoices(source.tableEncoding, target.defaultCollations, source.context.dialect !== target.context.dialect);
       const columnCollationChoices = schemaColumnCollationChoices(source, target, comparison);
@@ -188,6 +192,7 @@ export class SchemaCompareTasks {
     const result: SchemaCompareBatchApplyResult = { status: 'incomplete',
       tables: targets.map(target => ({ target, status: 'not-sent', changed: 0, warningCount: null })) };
     const expires = Math.min(...entries.map(({ snapshot }) => Date.parse(snapshot.report.expiresAt)));
+    const plannedTables = new Set(targets.map(target => schemaForeignKeyRelationKey(first, target)));
     const check = () => { if (expires <= this.now()) throw Error('批量预览已过期，已停止后续 ALTER'); };
     let current: number | undefined, submitted = false;
     // 消费后执行闭包仍持有原定义，继续计入结构比较的全局内存预算。
@@ -202,7 +207,7 @@ export class SchemaCompareTasks {
           check();
           // 首次读取会规范执行连接的 SQL 模式，后续比较应核对这个已确认的模式。
           const target = index ? { ...snapshot.target, originalMode: first.normalizedMode } : snapshot.target;
-          await checkSchemaSynchronizationTarget(context, snapshot.source, target, plan.preview);
+          await checkSchemaSynchronizationTarget(context, snapshot.source, target, plan.preview, plannedTables);
         }
         for (const [index, { snapshot, plan }] of entries.entries()) {
           current = index;

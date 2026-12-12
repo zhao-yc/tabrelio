@@ -98,7 +98,15 @@ macOS 源码 Electron 在 MySQL 8.4 和 MariaDB 11.4 上验证了异名表配对
 
 批量预览支持同一目标连接和数据库的 2 至 8 张表。也可从单表窗口勾选差异、生成可执行预览，再点「加入批量同步」。清单展示执行顺序、实际 ALTER 和逐表风险。改变选择或清单后须重新预览。预览沿用两分钟的快照有效期，以最早过期的表为准。移除配对、刷新目录或关闭窗口会释放不再使用的快照。
 
-新增外键依赖同批父表新建支持索引时，预览会将父表排到子表之前。已有合适父键时保留原顺序。缺少已选父键或形成循环时，批量预览停止并提示先处理父键。MySQL 8.4 的排序使用完整唯一键或主键，MariaDB 和 MySQL 8.0 使用已解析的 BTREE 完整前导字段。批次外的父表继续由服务器在执行新增外键时核验。 [MySQL 8.4 外键规则](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html) · [MySQL 8.0 外键规则](https://dev.mysql.com/doc/refman/8.0/en/create-table-foreign-keys.html) · [MariaDB 外键规则](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/optimization-and-indexes/foreign-keys)
+### 配对已有外键父表
+
+先在多表清单把来源父表和目标库中的实际父表配对，名称可以不同。比较子表时会按该配对判断外键差异。从批量结果或清单打开的单表详情生成预览时，SQL 使用配对后的目标库和父表名。调整配对会撤销原结果及预览。
+
+如果目标父索引也需要同步，把该索引和子表外键一起勾选。预览会把需要补建支持索引的父表排在子表前。如果目标父表已具有支持索引，可只同步子表。执行整批之前会核对配对父表实际存在且为 InnoDB 基本表，并对无需同批变更的父表核对完整支持索引。发送子表 ALTER 前再核对实际索引，执行后回读外键引用。对子表记录的外键检查仍由服务器执行。
+
+新增外键依赖同批父表新建支持索引时，预览会将父表排到子表之前。已有合适父键时保留原顺序。缺少已选父键或形成循环时，批量预览停止并提示先处理父键。MySQL 8.4 的排序使用完整唯一键或主键，MariaDB 和 MySQL 8.0 使用已解析的 BTREE 完整前导字段。[MySQL 8.4 外键规则](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html) · [MySQL 8.0 外键规则](https://dev.mysql.com/doc/refman/8.0/en/create-table-foreign-keys.html) · [MariaDB 外键规则](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/optimization-and-indexes/foreign-keys)
+
+2026-12-12 在 macOS arm64 通过类型检查、生产构建、223 项定向单测和 8 项 Electron 实库用例。MySQL 8.4.11 与 MariaDB 11.4.13 的两个同系列组合及跨系列双向均通过。验证了清单详情与批量预览使用异名父表，未选父索引且目标缺键时整批零 ALTER，同批新建父索引后按顺序执行。独立连接回读实际外键和级联更新，核对旧父表、目标库中与来源同名的表以及来源记录。八个独占容器和对应数据卷、转发均已回收。Windows 和安装包专项待验。
 
 核对清单后输入准确目标库名并确认。引擎复核执行顺序，随后一次消费本窗口的全部令牌，保留所有目标表的应用内操作锁，先复核全部目标定义和外键名称，再在每条 ALTER 前重核。每条 ALTER 单独提交和回读。发送失败、回读未确认、过期或目标变化时停止后续操作，逐表回执区分已回读验证、执行待核对和未发送；已经确认的操作保留。整库其它对象依赖待做。
 

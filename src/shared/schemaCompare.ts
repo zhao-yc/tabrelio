@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { batchPairLimit } from './dataCompareBatch';
 import type { TableEncodingPair } from './tableDefaultEncoding';
 
 export const schemaCompareDefaultEncoding = 'DEFAULT CHARACTER SET';
@@ -11,7 +12,14 @@ export const schemaCompareScopeSchema = schemaCompareTargetSchema.omit({ table: 
 export type SchemaCompareScope = z.infer<typeof schemaCompareScopeSchema>;
 export const schemaCompareCatalogueSchema = schemaCompareScopeSchema.extend({ taskId: z.string().min(1).max(200).optional() });
 export interface SchemaCompareCatalogueObject { name: string; innoDB: boolean; view?: true; }
-export const schemaCompareInputSchema = z.object({ taskId: z.string().min(1).max(200), source: schemaCompareTargetSchema, target: schemaCompareTargetSchema }).strict();
+const schemaCompareTablePair = z.object({ source: name, target: name }).strict();
+export type SchemaCompareTablePair = z.infer<typeof schemaCompareTablePair>;
+export const schemaCompareInputSchema = z.object({ taskId: z.string().min(1).max(200), source: schemaCompareTargetSchema, target: schemaCompareTargetSchema,
+  parentPairs: z.array(schemaCompareTablePair).min(1).max(batchPairLimit).optional(),
+}).strict().refine(({ source, target, parentPairs }) => !parentPairs || (
+  new Set(parentPairs.map(pair => pair.source)).size === parentPairs.length &&
+  new Set(parentPairs.map(pair => pair.target)).size === parentPairs.length &&
+  parentPairs.some(pair => pair.source === source.table && pair.target === target.table)), '父表配对重复或不包含正在比较的表对');
 export type SchemaCompareTarget = z.infer<typeof schemaCompareTargetSchema>;
 export type SchemaCompareInput = z.infer<typeof schemaCompareInputSchema>;
 export const schemaCompareLimits = { active: 2, snapshots: 8, snapshotMs: 120_000, definitionBytes: 2 * 1024 * 1024, objects: 4608, reportBytes: 12 * 1024 * 1024, cacheBytes: 32 * 1024 * 1024, selections: 100 } as const;

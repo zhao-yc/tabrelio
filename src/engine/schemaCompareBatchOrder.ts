@@ -4,7 +4,7 @@ import type { SchemaComparisonSnapshot } from './schemaCompare';
 import { structureDocumentOf } from './structureDefinition';
 import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
 import { readSchemaCompareIndexes, schemaCompareFinalIndexes } from './schemaCompareIndexes';
-import { addsSchemaForeignKey, schemaForeignKeyParentForTarget } from './schemaCompareForeignKeys';
+import { addsSchemaForeignKey, schemaForeignKeyPairForSource, schemaForeignKeyParentForTarget, schemaForeignKeyRelationKey } from './schemaCompareForeignKeys';
 
 interface Entry {
   source: SchemaComparisonSnapshot;
@@ -14,11 +14,9 @@ interface Entry {
 
 /** 只排列已选 ALTER。父键已经存在时不虚构依赖，也不拆分或补加未获确认的语句。 */
 export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: number[]; dependencies: SchemaCompareBatchPlan['dependencies'] } {
-  const namespace = entries[0].target.namespace;
-  if (!namespace) throw Error('批量结构同步无法确认目标命名空间');
-  const relation = (database: string, table: string) =>
-    JSON.stringify(namespace.identifierCase === 0 ? [database, table] : [database.toLowerCase(), table.toLowerCase()]);
-  const indices = new Map(entries.map(({ target }, i) => [relation(target.target.database, target.target.table), i]));
+  const first = entries[0].target;
+  if (!first.namespace) throw Error('批量结构同步无法确认目标命名空间');
+  const indices = new Map(entries.map(({ target }, i) => [schemaForeignKeyRelationKey(first, target.target), i]));
   const required = entries.map(() => new Set<number>());
   const dependencies: SchemaCompareBatchPlan['dependencies'] = [];
   const targetIndexes = entries.map(({ target }) => readSchemaCompareIndexes(structureDocumentOf(target)).indexes);
@@ -33,8 +31,12 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
       const key = keys.find(item => item.name === name);
       const parentTarget = schemaForeignKeyParentForTarget(source, target, key?.parentTarget);
       if (!key || !parentTarget || key.opaqueReasons.length) throw Error('无法从可信预览确认新增外键的父表');
-      const parent = indices.get(relation(parentTarget.database, parentTarget.table));
+      const parent = indices.get(schemaForeignKeyRelationKey(first, parentTarget));
       if (parent === undefined || parent === index) continue;
+      const pair = schemaForeignKeyPairForSource(source, key.parentTarget), parentSource = entries[parent].source.target;
+      if (pair && (parentSource.connectionId !== source.target.connectionId ||
+          schemaForeignKeyRelationKey(source, parentSource) !== schemaForeignKeyRelationKey(source, { database: source.target.database, table: pair.source })))
+        throw Error(`批次内目标父表 ${JSON.stringify(parentTarget.table)} 的来源与外键配对不一致`);
       const strict = target.context.dialect === 'mysql' && /^8\.4\./.test(target.serverVersion);
       const supports = (candidate: ParsedIndex) => supportsForeignKeyParentIndex(candidate, key.parentColumnNames, strict);
       if (!finalIndexes[parent].some(supports)) throw Error(`新增外键 ${JSON.stringify(name)} 需要父表 ${JSON.stringify(parentTarget.table)} 的完整支持索引，请先选择父键后重新预览`);

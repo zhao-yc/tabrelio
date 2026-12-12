@@ -15,7 +15,7 @@ import { tableCheckLimits } from '../shared/tableChecks';
 import { readTableCheckDefinition } from './tableCheckDefinition';
 import { portableSchemaCheckExpression, planSchemaCheck } from './schemaCompareChecks';
 import { isSchemaColumnDrop, schemaColumnDropBlocks } from './schemaCompareColumnDrops';
-import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalSql, schemaForeignKeyParentForTarget, schemaForeignKeyTemporaryName } from './schemaCompareForeignKeys';
+import { addsSchemaForeignKey, schemaForeignKeyAddClause, schemaForeignKeyFinalSql, schemaForeignKeyPairForSource, schemaForeignKeyParentForTarget, schemaForeignKeyTemporaryName } from './schemaCompareForeignKeys';
 import { portableSchemaGeneratedColumn, isSchemaGeneratedColumn, schemaGeneratedColumnReasons, schemaGeneratedDependencyBlocks } from './schemaCompareGenerated';
 import { planSchemaColumnCollation, schemaColumnCollationIndexBlocks } from './schemaCompareColumnCollation';
 import { isSchemaRowFormat, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
@@ -328,13 +328,14 @@ export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, targ
       if (row.status === 'removed') { clause = `DROP FOREIGN KEY ${identifier(row.name)}`; destructive = true; }
       else {
         const original = sourceKeys.foreignKeys.find(item => item.name === row.name);
+        const pairedParent = schemaForeignKeyPairForSource(source, original?.parentTarget);
         const parentTarget = schemaForeignKeyParentForTarget(source, target, original?.parentTarget);
         const key = original && { ...original, parentTarget };
         if (!key?.parentTarget || !key.onDelete || !key.onUpdate || key.opaqueReasons.length || key.childColumnNames.some(name =>
           !availableColumns.has(name) || portableDefinitions && !portableColumns.has(name))) reasons.push('外键定义或字段依赖不完整');
-        else if (!portableDefinitions && source.target.database !== target.target.database) reasons.push('跨库外键不能自动映射父库或父表，请单独核对引用');
+        else if (!portableDefinitions && !pairedParent && source.target.database !== target.target.database) reasons.push('跨库外键不能自动映射父库或父表，请在多表清单中配对父表');
         else if (row.status === 'changed' && !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(row.name)) reasons.push('原外键名称不在可完整核验范围');
-        else if (!portableDefinitions && row.status === 'changed' && key.parentTarget.database === source.target.database &&
+        else if (!portableDefinitions && !pairedParent && row.status === 'changed' && key.parentTarget.database === source.target.database &&
             key.parentTarget.table === source.target.table && source.target.table !== target.target.table)
           reasons.push('异名表之间的自引用外键请先明确父表映射');
         else {

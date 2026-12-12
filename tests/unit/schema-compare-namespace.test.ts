@@ -63,6 +63,16 @@ describe('结构比较命名空间与整批预览保护', () => {
     const { preview } = compare(source, target, [{ category: 'foreignKeys', name: 'source_fk' }, { category: 'foreignKeys', name: 'target_fk' }]);
     expect(preview.statements).toEqual([]); expect(preview.blocked.find(row => row.name === 'source_fk')?.reasons.join('')).toContain('跨库外键不能自动映射');
   });
+  it('跨库的异名父表与自引用按已配对名称比较，第三方库引用保留原限定名', () => {
+    const source = snapshot(columns + key('fk_parent') + key('fk_self').replace('`parent`', '`source`') +
+      key('fk_other').replace('`parent`', '`third`.`parent`'), 'source');
+    const target = snapshot(columns + key('fk_parent').replace('`parent`', '`archived`') + key('fk_self').replace('`parent`', '`target`') +
+      key('fk_other').replace('`parent`', '`third`.`parent`'), 'target');
+    target.target.database = 'dest';
+    source.parentPairs = [{ source: 'source', target: 'target' }, { source: 'parent', target: 'archived' }];
+    expect(compareSchemaSnapshots(source, target).rows.filter(row => row.category === 'foreignKeys').map(({ name, status }) => [name, status]))
+      .toEqual([['fk_parent', 'same'], ['fk_self', 'same'], ['fk_other', 'same']]);
+  });
   it('库名大小写使用实际表名规则，字段/索引规则不被误套到库上', () => {
     const { source, target } = targets('mysql', '8.4.11'); source.target.database = 'Db'; target.target.database = 'db';
     const selection = [{ category: 'foreignKeys' as const, name: 'source_fk' }];

@@ -618,7 +618,9 @@ export class Engine {
           if (!this.profiles.has(profile.id)) this.profiles.set(profile.id, profile);
         }
         if (this.taskIdInUse(input.taskId)) throw new Error('任务编号已使用');
-        return this.withConnectionUse(input.source.connectionId, () => this.withConnectionUse(input.target.connectionId, () => this.schemaComparisons.compare({ taskId: input.taskId, source: input.source, target: input.target }, input.connectionRevision, input.owner)));
+        const { taskId, source, target, parentPairs } = input;
+        return this.withConnectionUse(source.connectionId, () => this.withConnectionUse(target.connectionId, () =>
+          this.schemaComparisons.compare({ taskId, source, target, parentPairs }, input.connectionRevision, input.owner)));
       }
       case 'schema.comparePreview': {
         const { snapshotId, selections, targetDefaultCollation, targetColumnCollations, connectionRevision, owner } = input;

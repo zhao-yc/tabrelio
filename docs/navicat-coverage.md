@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+MySQL 和 MariaDB 多表结构同步支持将外键绑定到清单中已配对的异名目标父表。在同批新增父索引时按依赖排序，执行前核对实际父表和索引，提交后回读引用。M02 继续为部分覆盖。[配对已有外键父表](development/schema-compare-connected-preview.md#配对已有外键父表)
+
 MySQL 和 MariaDB 可从多表比较结果展开表差异，直接选择需要同步的变更。生成批量预览前会重读所选表对，定义或目录变化时保留仍有效的选择并提示重新比较。M02 继续为部分覆盖。[批量同步现有表](development/schema-compare-connected-preview.md#批量同步现有表)
 
 PostgreSQL 可以一轮比较已配对的表和普通视图，直接从同一结果区勾选差异并生成批量预览。重新比较时按对象核对摘要并保留仍有效的选择。M02 继续为部分覆盖。[多表结构比较](development/postgres-structure-compare-20261202.md#多表结构比较)

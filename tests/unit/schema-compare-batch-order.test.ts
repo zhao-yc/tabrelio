@@ -56,6 +56,20 @@ describe('批量结构同步外键依赖', () => {
     });
   });
 
+  it('同系列跨库为异名父表排序，并拒绝用其它来源的预览替代父表配对', () => {
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
+    const parent = entry('parent', [unique], [], [['indexes', 'uq']]);
+    child.target.target.database = parent.target.target.database = 'destination';
+    parent.target.target.table = 'archive';
+    parent.source.target.connectionId = child.source.target.connectionId;
+    child.source.parentPairs = [{ source: 'child', target: 'child' }, { source: 'parent', target: 'archive' }];
+    expect(orderSchemaCompareBatch([child, parent])).toEqual({
+      order: [1, 0], dependencies: [{ table: 'child', parentTable: 'archive', foreignKey: 'fk_child' }],
+    });
+    parent.source.target.connectionId = '另一个来源';
+    expect(() => orderSchemaCompareBatch([child, parent])).toThrow('来源与外键配对不一致');
+  });
+
   it('父表批次移除当前唯一支持索引时阻止新增依赖该键的外键', () => {
     const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
     const parent = entry('parent', [], [unique], [['indexes', 'uq']]);
