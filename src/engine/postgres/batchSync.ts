@@ -3,9 +3,9 @@ import type { PostgresBatchSyncPreview, PostgresBatchSyncPreviewInput } from '..
 import type { PostgresDataCompareInput, PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import type { PostgresSyncEvidence } from './dataCompare';
 import type { PostgresSyncGroup } from './tableWorkspace';
-import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget } from '../../shared/dataCompareBatchSync';
+import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
 
-type Compare = (input: Pick<PostgresDataCompareInput, 'source' | 'target' | 'mapping'>, capture: boolean) =>
+type Compare = (input: Pick<PostgresDataCompareInput, 'source' | 'target' | 'mapping' | 'filter'>, capture: boolean) =>
   Promise<{ report: PostgresDataCompareOutput; evidence?: PostgresSyncEvidence }>;
 
 /** 保留已选操作的可信快照证据。各表依次读取，累计行数及字节共用批次预算。 */
@@ -17,7 +17,9 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
   for (const pair of input.pairs) {
     const { report, evidence } = await compare({
       source: { ...input.source, table: pair.source }, target: { ...input.target, table: pair.target }, mapping: pair.mapping,
+      ...(pair.filter ? { filter: pair.filter } : {}),
     }, true);
+    if (pair.filter) requireBatchSyncFilterScope(pair.target, report.filterScope);
     const selected = report.differences.flatMap((row, index) => {
       const action = actions[row.kind];
       return input.actions.includes(action) ? [{ action, row, index }] : [];

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../sqliteDataCompareValues';
 import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareKind, type SqliteDataCompareOutput, type SqliteDataCompareRow } from '../../shared/sqliteDataCompare';
-import type { SqliteTableFilter } from '../../shared/sqliteTableBrowse';
+import { sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
 import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
 import { DataCompareProfiles } from './DataCompareProfiles';
@@ -9,6 +9,7 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
+import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
@@ -50,12 +51,12 @@ export function SqliteCompareEndpoint({ label, connections, disabled, selection,
   </fieldset>;
 }
 
-export function SqliteDataCompareDialog({ connections, onClose, initialPair }: { connections: readonly Connection[]; onClose(): void; initialPair?: { source: Selection; target: Selection; mapping?: Mapping } }) {
+export function SqliteDataCompareDialog({ connections, onClose, initialPair }: { connections: readonly Connection[]; onClose(): void; initialPair?: { source: Selection; target: Selection; mapping?: Mapping; filter?: DataComparePairFilter } }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Selection>(initialPair?.source ?? initial), [target, setTarget] = useState<Selection>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
-  const [filter, setFilter] = useState({ column: '', kind: 'text' as keyof typeof text.types, value: '' });
+  const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [output, setOutput] = useState<SqliteDataCompareOutput>(), [kind, setKind] = useState<SqliteDataCompareKind | 'all'>('all');
   const [page, setPage] = useState(0), [selected, setSelected] = useState<SqliteDataCompareRow>();
@@ -86,7 +87,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const configuration = dataCompareConfigurationSchema.safeParse({
     family, source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
     ...(mapping.length ? { mapping } : {}),
-    ...(filter.column ? { filter: { column: filter.column, value: { kind: filter.kind, value: filter.value } } } : {}),
+    ...(filter.column ? { filter } : {}),
   });
   const canConfigure = () => !running.current && !syncRunning.current && !preview && version === configurationVersion.current;
 
@@ -94,7 +95,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   function applyConfiguration(next: DataCompareConfiguration) {
     if (!mounted.current || !canConfigure() || next.family !== family) return false;
     setSource(next.source); setTarget(next.target); setMapping(next.mapping ?? []);
-    setFilter(next.filter ? { column: next.filter.column, ...next.filter.value } : { column: '', kind: 'text', value: '' });
+    setFilter(next.filter ?? emptySqliteCompareFilter);
     clear();
     return true;
   }
@@ -109,9 +110,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   async function compare() {
     if (!ready || !canConfigure()) return;
     const taskId = uid();
-    const filters: SqliteTableFilter[] = filter.column ? [{ column: filter.column, operator: 'eq', value: { kind: filter.kind, value: filter.value } }] : [];
     running.current = taskId; setBusy(true); clear();
-    try { setOutput(await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId, mode: 'and', filters, ...(mapping.length ? { mapping } : {}) })); }
+    try { setOutput(await invoke('sqlite.compareData', { source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
+      ...sqliteCompareCondition(filter.column ? filter : undefined), ...(mapping.length ? { mapping } : {}) })); }
     catch (reason) { setError(errorMessage(reason)); }
     finally { running.current = undefined; setBusy(false); }
   }
@@ -138,7 +139,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   }
   const locked = busy || syncBusy || !!preview;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
-  if (batch) return <DataCompareBatchDialog family={family} initial={{ source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, ...(mapping.length ? { mapping } : {}) }} connections={connections} onClose={() => setBatch(false)}
+  if (batch) return <DataCompareBatchDialog family={family} initial={{ source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
+    ...(mapping.length ? { mapping } : {}), filter: sqliteCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
     renderPair={(pair, back) => <SqliteDataCompareDialog connections={connections} onClose={back} initialPair={pair}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
@@ -147,13 +149,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
         <SqliteCompareEndpoint label={text.source} connections={connections} disabled={locked} selection={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
         <SqliteCompareEndpoint label={text.target} connections={connections} disabled={locked} selection={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
       </div>
-      <fieldset disabled={locked} className="sqlite-data-compare-filter">
-        <legend>{text.filter}</legend>
-        <Field label={text.filterColumn}><input aria-label={text.filterColumn} value={filter.column} maxLength={512} onChange={event => { setFilter({ ...filter, column: event.target.value }); clear(); }}/></Field>
-        <Field label={text.filterType}><select aria-label={text.filterType} value={filter.kind} onChange={event => { setFilter({ ...filter, kind: event.target.value as typeof filter.kind }); clear(); }}>
-          {Object.entries(text.types).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
-        <Field label={text.filterValue}><input aria-label={text.filterValue} value={filter.value} disabled={!filter.column} maxLength={65536} onChange={event => { setFilter({ ...filter, value: event.target.value }); clear(); }}/></Field>
-      </fieldset>
+      <SqliteCompareFilterFields value={filter} disabled={locked} change={next => { setFilter(next); clear(); }}/>
       {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.table, target.connectionId, target.table])} family={family} source={{ ...source, database: 'main' }} target={{ ...target, database: 'main' }}
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
       <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
@@ -207,7 +203,11 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
       </> : output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
       <span className="grow"/>
       {!initialPair && <button disabled={locked} onClick={() => {
-        if (canConfigure()) { clear(); setBatch(true); }
+        if (!canConfigure()) return;
+        if (filter.column && !sqliteCompareFilterSchema.safeParse(filter).success) {
+          setError(batchText.invalidFilter); return;
+        }
+        clear(); setBatch(true);
       }}>{batchText.open}</button>}
       <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button><button disabled={busy || syncBusy} onClick={close}>{text.close}</button></footer>
   </Modal>;

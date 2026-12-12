@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
+import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
+import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
 import type { SqliteDataCompareEndpoint, SqliteDataCompareInput, SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteDataSyncLimits as limits } from '../shared/sqliteDataCompare';
 import type { SqliteFileIdentity, SqliteValue } from '../engine/sqlite/protocol';
@@ -75,8 +76,9 @@ export async function buildSqliteBatchSync(
     const output = await compare({
       source: { connectionId: input.sourceConnectionId, database: 'main', table: pair.source },
       target: { connectionId: input.targetConnectionId, database: 'main', table: pair.target },
-      taskId: input.taskId, mode: 'and', filters: [], mapping: pair.mapping,
+      taskId: input.taskId, ...sqliteCompareCondition(pair.filter), mapping: pair.mapping,
     }, value => { evidence = value; });
+    if (pair.filter) requireBatchSyncFilterScope(pair.target, output.filterScope);
     const requested = input.actions.reduce((count, action) => count + output.counts[byDifference[action]], 0);
     if (!requested) continue;
     if (!evidence) throw Error('右侧表不能生成完整同步证据：' + pair.target);

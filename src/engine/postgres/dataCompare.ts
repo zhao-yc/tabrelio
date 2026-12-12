@@ -47,7 +47,7 @@ export async function inPostgresCompareSnapshot<T>(connection: PostgresConnectio
 
 /** 列名和表名取自真实目录。同侧的筛选结果、完整行及行版本均来自同一个只读事务。 */
 export async function readPostgresCompareTable(connection: PostgresConnection, endpoint: PostgresDataCompareEndpoint, filter: PostgresDataCompareInput['filter'], check: () => void,
-  { capture, mapping, side }: { capture: boolean; mapping?: DataCompareMapping; side: CompareSide }): Promise<TableDataRead<Snapshot>> {
+  { capture, verifyFilterScope = capture, mapping, side }: { capture: boolean; verifyFilterScope?: boolean; mapping?: DataCompareMapping; side: CompareSide }): Promise<TableDataRead<Snapshot>> {
   check();
   const relation = await readRelation(connection, endpoint.table);
   check();
@@ -103,7 +103,7 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
   if (!filtered && !condition && withVersion && mapping) filtered = await read(false);
   if (!filtered) throw Error('PostgreSQL 比较超过每侧 10,000 行或 8 MiB，请缩小筛选范围');
   // 仅成功结束但超限的完整查询可降级。SQL 错误会使当前事务失效，须交给上层收尾。
-  const complete = condition && capture ? await read(withVersion) : undefined;
+  const complete = condition && verifyFilterScope ? await read(withVersion) : undefined;
   return { filtered, complete };
 }
 

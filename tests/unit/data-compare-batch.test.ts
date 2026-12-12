@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { reverseComparePair } from '../../src/shared/dataCompareBatch';
+import { dataCompareBatchConfigurationSchema, reverseComparePair } from '../../src/shared/dataCompareBatch';
 import { filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../../src/renderer/dataCompareBatch';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -67,5 +67,23 @@ describe('多表数据比较', () => {
     expect(() => validateCommand('dataCompareProfiles.mutate', { family: 'mysql', kind: 'add',
       profile: { name: '库存', configuration: { family: 'mysql', source, target, summaryOnly: true } },
     })).toThrow();
+  });
+
+  it('保存方案时保留各表对的筛选，换向保留原值并拒绝其它驱动的筛选类型', () => {
+    const source = { connectionId: 'left', database: 'main' };
+    const target = { ...source, connectionId: 'right' };
+    const network = { column: '地区', text: '41' };
+    const sqlite = { column: '地区', value: { kind: 'integer' as const, value: '9223372036854775807' } };
+    for (const [family, filter, invalidFilter] of [
+      ['sqlite', sqlite, network], ['postgresql', network, sqlite], ['mysql', network, sqlite],
+    ] as const) {
+      const pair = { source: '订单', target: '归档', filter };
+      const configuration = { family, source, target, pairs: [pair] };
+      expect(dataCompareBatchConfigurationSchema.parse(configuration)).toEqual(configuration);
+      expect(reverseComparePair(pair)).toEqual({ ...pair, source: '归档', target: '订单' });
+      expect(dataCompareBatchConfigurationSchema.safeParse({
+        ...configuration, pairs: [{ ...pair, filter: invalidFilter }],
+      }).success).toBe(false);
+    }
   });
 });

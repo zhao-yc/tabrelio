@@ -1,7 +1,7 @@
 import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataCompareMapping';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
-import { batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncFilterScope, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { mysqlDataCompareSchema, mysqlDataCompareZh as text, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
 import { postgresDataCompareLimits as limits, postgresDataSyncLimits as syncLimits,
@@ -162,7 +162,7 @@ export class MysqlDataCompareTasks {
   private async readPair(input: Input, work: Work, check: () => void, capture: boolean) {
     let metadata: MysqlSyncTarget | undefined;
     const filtered = !!input.filter?.text;
-    const verifyFilterScope = capture && filtered && !input.summaryOnly;
+    const verifyFilterScope = filtered && (capture || input.summaryOnly === true);
     const read = async (targets: Endpoint[]) => {
       check();
       work.childId = randomUUID();
@@ -237,9 +237,10 @@ export class MysqlDataCompareTasks {
       for (const pair of input.pairs) {
         const target = { ...input.target, table: pair.target };
         const { result, evidence } = await this.readPair({
-          source: { ...input.source, table: pair.source }, target, taskId: input.taskId, mapping: pair.mapping,
+          source: { ...input.source, table: pair.source }, target, taskId: input.taskId, mapping: pair.mapping, filter: pair.filter,
         }, work, check, true);
         const table = qualified(target.database, target.table);
+        if (pair.filter) requireBatchSyncFilterScope(table, result.filterScope);
         const tableCounts = { insert: 0, update: 0, delete: 0 };
         const rows: MysqlSyncGroup['rows'] = [], details: BatchSyncPreview<CellValue>['tables'][number]['rows'] = [];
         const columns = result.columns.map(column => column.name);

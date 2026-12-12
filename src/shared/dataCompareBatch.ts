@@ -2,19 +2,25 @@ import { z } from 'zod';
 import { dataCompareMappingSchema, reverseDataCompareMapping, type DataCompareMapping } from './dataCompareMapping';
 import { tableDataCompareRequestSchema, type PostgresDataCompareEndpoint } from './postgresDataCompare';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
+import { networkCompareFilterSchema, sqliteCompareFilterSchema, type DataComparePairFilter } from './dataComparePairFilter';
 
 const network = tableDataCompareRequestSchema.shape.source;
 const sqlite = sqliteDataCompareSchema.shape.source;
 export const batchPairLimit = 32;
-export type ComparePair = { source: string; target: string; mapping?: DataCompareMapping };
+export type ComparePair = { source: string; target: string; mapping?: DataCompareMapping; filter?: DataComparePairFilter };
 export type ComparePairEndpoints = {
   source: PostgresDataCompareEndpoint;
   target: PostgresDataCompareEndpoint;
   mapping?: DataCompareMapping;
+  filter?: DataComparePairFilter;
 };
 export type CompareScope = Omit<z.infer<typeof network>, 'table'>;
 const networkScope = network.omit({ table: true });
 const sqliteScope = sqlite.omit({ table: true });
+export const networkDataComparePairSchema = z.object({ source: network.shape.table, target: network.shape.table,
+  mapping: dataCompareMappingSchema.optional(), filter: networkCompareFilterSchema.optional() }).strict();
+export const sqliteDataComparePairSchema = z.object({ source: sqlite.shape.table, target: sqlite.shape.table,
+  mapping: dataCompareMappingSchema.optional(), filter: sqliteCompareFilterSchema.optional() }).strict();
 
 export function sameCompareScope(source: CompareScope, target: CompareScope): boolean {
   return source.connectionId === target.connectionId && source.database === target.database;
@@ -24,11 +30,11 @@ export function sameCompareScope(source: CompareScope, target: CompareScope): bo
 export const dataCompareBatchConfigurationSchema = z.discriminatedUnion('family', [
   z.object({
     family: z.enum(['mysql', 'postgresql']), source: networkScope, target: networkScope,
-    pairs: z.array(z.object({ source: network.shape.table, target: network.shape.table, mapping: dataCompareMappingSchema.optional() }).strict()).min(1).max(batchPairLimit),
+    pairs: z.array(networkDataComparePairSchema).min(1).max(batchPairLimit),
   }).strict(),
   z.object({
     family: z.literal('sqlite'), source: sqliteScope, target: sqliteScope,
-    pairs: z.array(z.object({ source: sqlite.shape.table, target: sqlite.shape.table, mapping: dataCompareMappingSchema.optional() }).strict()).min(1).max(batchPairLimit),
+    pairs: z.array(sqliteDataComparePairSchema).min(1).max(batchPairLimit),
   }).strict(),
 ]).refine(({ source, target, pairs }) =>
   new Set(pairs.map(pair => pair.source)).size === pairs.length &&
@@ -38,5 +44,6 @@ export const dataCompareBatchConfigurationSchema = z.discriminatedUnion('family'
 export type DataCompareBatchConfiguration = z.infer<typeof dataCompareBatchConfigurationSchema>;
 
 export function reverseComparePair(pair: ComparePair): ComparePair {
-  return { source: pair.target, target: pair.source, ...(pair.mapping ? { mapping: reverseDataCompareMapping(pair.mapping) } : {}) };
+  return { source: pair.target, target: pair.source, ...(pair.mapping ? { mapping: reverseDataCompareMapping(pair.mapping) } : {}),
+    ...(pair.filter ? { filter: pair.filter } : {}) };
 }

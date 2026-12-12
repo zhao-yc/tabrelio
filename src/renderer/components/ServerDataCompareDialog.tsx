@@ -13,6 +13,8 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
+import { networkCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
+import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
@@ -81,13 +83,13 @@ function keyLabel(row: PostgresDataCompareRow, dialect: Dialect) {
   return label.length <= 200 ? label : label.slice(0, 200) + '…';
 }
 
-export function ServerDataCompareDialog({ connections, onClose, initialPair, dialect }: { connections: readonly Connection[]; onClose(): void; dialect: Dialect; initialPair?: { source: Endpoint; target: Endpoint; mapping?: Mapping } }) {
+export function ServerDataCompareDialog({ connections, onClose, initialPair, dialect }: { connections: readonly Connection[]; onClose(): void; dialect: Dialect; initialPair?: { source: Endpoint; target: Endpoint; mapping?: Mapping; filter?: DataComparePairFilter } }) {
   const text = compareLabels[dialect], postgres = dialect === 'postgres';
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
   const [source, setSource] = useState<Endpoint>(initialPair?.source ?? initial), [target, setTarget] = useState<Endpoint>(initialPair?.target ?? initial);
   const [batch, setBatch] = useState(false);
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
-  const [filter, setFilter] = useState({ column: '', text: '' });
+  const [filter, setFilter] = useState(initialPair?.filter && 'text' in initialPair.filter ? initialPair.filter : emptyNetworkCompareFilter);
   const [report, setReport] = useState<PostgresDataCompareOutput>(), [error, setError] = useState('');
   const [kind, setKind] = useState<PostgresDataCompareKind | 'all'>('all'), [page, setPage] = useState(0);
   const [selected, setSelected] = useState<PostgresDataCompareRow>(), [busy, setBusy] = useState(false);
@@ -127,7 +129,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   function applyConfiguration(next: DataCompareConfiguration) {
     if (!mounted.current || !canConfigure() || next.family !== family) return false;
     setSource(next.source); setTarget(next.target); setMapping(next.mapping ?? []);
-    setFilter(next.filter ?? { column: '', text: '' });
+    setFilter(next.filter ?? emptyNetworkCompareFilter);
     clear();
     return true;
   }
@@ -183,7 +185,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const locked = busy || syncBusy || !!preview;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.key;
   const close = () => { if (!task.current && !syncing.current) onClose(); };
-  if (batch) return <DataCompareBatchDialog family={family} initial={{ source, target, ...(mapping.length ? { mapping } : {}) }} connections={connections} onClose={() => setBatch(false)}
+  if (batch) return <DataCompareBatchDialog family={family} initial={{ source, target, ...(mapping.length ? { mapping } : {}),
+    filter: networkCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
     renderPair={(pair, back) => <ServerDataCompareDialog dialect={dialect} connections={connections} onClose={back} initialPair={pair}/>}/>;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content sqlite-data-compare">
@@ -192,11 +195,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         <CompareEndpoint dialect={dialect} label={text.source} connections={connections} disabled={locked} value={source} change={next => { setSource(next); setMapping([]); clear(); }}/>
         <CompareEndpoint dialect={dialect} label={text.target} connections={connections} disabled={locked} value={target} change={next => { setTarget(next); setMapping([]); clear(); }}/>
       </div>
-      <fieldset disabled={locked} className="sqlite-data-compare-filter">
-        <legend>{text.filter}</legend>
-        <Field label={text.filterColumn}><input aria-label={text.filterColumn} value={filter.column} maxLength={512} onChange={event => { setFilter({ ...filter, column: event.target.value }); clear(); }}/></Field>
-        <Field label={text.filterValue}><input aria-label={text.filterValue} value={filter.text} maxLength={4096} onChange={event => { setFilter({ ...filter, text: event.target.value }); clear(); }}/></Field>
-      </fieldset>
+      <NetworkCompareFilterFields value={filter} labels={text} disabled={locked} change={next => { setFilter(next); clear(); }}/>
       {distinct && <DataCompareMapping key={JSON.stringify([source.connectionId, source.database, source.table, target.connectionId, target.database, target.table])} family={family} source={source} target={target}
         disabled={locked} mapping={mapping} change={next => { setMapping(next); clear(); }}/>}
       <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
@@ -261,7 +260,11 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       </> : report?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{sync.preview}</button>}
       <span className="grow"/>
       {!initialPair && <button disabled={locked} onClick={() => {
-        if (canConfigure()) { clear(); setBatch(true); }
+        if (!canConfigure()) return;
+        if ((filter.column || filter.text) && !networkCompareFilterSchema.safeParse(filter).success) {
+          setError(batchText.invalidFilter); return;
+        }
+        clear(); setBatch(true);
       }}>{batchText.open}</button>}
       <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button><button disabled={busy || syncBusy} onClick={close}>{text.close}</button>
     </footer>

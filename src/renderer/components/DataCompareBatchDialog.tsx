@@ -2,17 +2,21 @@ import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode }
 import { batchSyncActions, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
   type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
+import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
+import { networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { displaySqliteCompareValue } from '../sqliteDataCompareValues';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
 import { displayServerCompareValue } from '../serverDataCompareValues';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
-import type { PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
+import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
+import { mysqlDataCompareZh } from '../../shared/mysqlDataCompare';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, reverseComparePair, sameCompareScope, type ComparePair, type ComparePairEndpoints, type CompareScope,
   type DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { filterBatchPreview, indexBatchPreview, suggestComparePairs, type BatchPreviewFilter } from '../dataCompareBatch';
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
+import { emptyNetworkCompareFilter, emptySqliteCompareFilter, NetworkCompareFilterFields, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareBatchZh as text } from '../locales/dataCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal } from './ui';
@@ -21,8 +25,9 @@ import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProf
 
 type Scopes = { source: CompareScope; target: CompareScope };
 type Catalogue = [string[], string[]];
-type Result = { counts: PostgresDataCompareOutput['counts']; equal: number } | { error: string };
+type Result = { counts: PostgresDataCompareOutput['counts']; equal: number; filterScope?: DataCompareFilterScope } | { error: string };
 type Active = { stopped: boolean; taskId?: string };
+type PairEditor = { table: string; kind: 'mapping' | 'filter' };
 const emptyPreviewFilter: BatchPreviewFilter = { table: '', action: '', key: '' };
 
 async function catalogue(family: DataCompareProfileFamily, scope: CompareScope) {
@@ -39,17 +44,41 @@ async function readCatalogues(family: DataCompareProfileFamily, source: CompareS
 
 function endpoints(scopes: Scopes, pair: ComparePair): ComparePairEndpoints {
   return { source: { ...scopes.source, table: pair.source }, target: { ...scopes.target, table: pair.target },
-    ...(pair.mapping ? { mapping: pair.mapping } : {}) };
+    ...(pair.mapping ? { mapping: pair.mapping } : {}), ...(pair.filter ? { filter: pair.filter } : {}) };
 }
 
-function compare(family: DataCompareProfileFamily, { source, target, mapping }: ComparePairEndpoints, taskId: string) {
+function compare(family: DataCompareProfileFamily, { source, target, mapping, filter }: ComparePairEndpoints, taskId: string) {
   if (family === 'sqlite') {
     return invoke('sqlite.compareData', {
       source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
-      summaryOnly: true, mode: 'and', filters: [], mapping,
+      summaryOnly: true, ...sqliteCompareCondition(filter && 'value' in filter ? filter : undefined), mapping,
     });
   }
-  return invoke(family === 'postgresql' ? 'postgres.compareData' : 'mysql.compareData', { source, target, taskId, summaryOnly: true, mapping });
+  return invoke(family === 'postgresql' ? 'postgres.compareData' : 'mysql.compareData', { source, target, taskId, summaryOnly: true, mapping,
+    ...(filter && 'text' in filter ? { filter } : {}) });
+}
+
+function BatchPairFilterEditor({ family, initial, disabled, apply }: {
+  family: DataCompareProfileFamily; initial?: DataComparePairFilter; disabled: boolean; apply(filter?: DataComparePairFilter): void;
+}) {
+  const empty = family === 'sqlite' ? emptySqliteCompareFilter : emptyNetworkCompareFilter;
+  const [draft, setDraft] = useState(initial ?? empty);
+  const [error, setError] = useState('');
+  function save() {
+    const parsed = (family === 'sqlite' ? sqliteCompareFilterSchema : networkCompareFilterSchema).safeParse(draft);
+    if (!parsed.success) { setError(text.invalidFilter); return; }
+    setError(''); apply(parsed.data);
+  }
+  return <>
+    {'value' in draft ? <SqliteCompareFilterFields value={draft} disabled={disabled} change={next => { setDraft(next); setError(''); }}/>
+      : <NetworkCompareFilterFields value={draft} disabled={disabled} labels={family === 'postgresql' ? postgresDataCompareZh : mysqlDataCompareZh}
+        change={next => { setDraft(next); setError(''); }}/>}
+    <ErrorBox message={error}/>
+    <div className="inline-field">
+      <button type="button" disabled={disabled} onClick={save}>{text.applyPairFilter}</button>
+      {initial && <button type="button" disabled={disabled} onClick={() => { setDraft(empty); setError(''); apply(); }}>{text.clearPairFilter}</button>}
+    </div>
+  </>;
 }
 
 function displayBatchValues<Key>(preview: BatchSyncPreview<Key> | null, display: (value: Key | undefined) => string): BatchSyncPreview<string> | null {
@@ -72,13 +101,13 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [{ source, target }, setScopes] = useState<Scopes>({
     source: { connectionId: leftId, database: leftDb }, target: { connectionId: rightId, database: rightDb },
   });
-  const initialMapping = initial.mapping;
+  const { mapping: initialMapping, filter: initialFilter } = initial;
   const sameScope = sameCompareScope(source, target);
   const hasScope = !!(source.connectionId && source.database && target.connectionId && target.database);
   const [catalogues, setCatalogues] = useState<Catalogue>();
   const [pairs, setPairs] = useState<ComparePair[]>([]);
   const [draft, setDraft] = useState<ComparePair>({ source: '', target: '' });
-  const [editing, setEditing] = useState<string>();
+  const [editing, setEditing] = useState<PairEditor>();
   const [review, setReview] = useState<ComparePair>();
   const [results, setResults] = useState<Map<ComparePair, Result>>(() => new Map());
   const [error, setError] = useState('');
@@ -124,10 +153,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       setCatalogues(result);
       if (result[0].includes(initialSource) && result[1].includes(initialTarget) &&
         (!sameCompareScope(leftScope, rightScope) || initialSource !== initialTarget))
-        setPairs([{ source: initialSource, target: initialTarget, ...(initialMapping ? { mapping: initialMapping } : {}) }]);
+        setPairs([{ source: initialSource, target: initialTarget, ...(initialMapping ? { mapping: initialMapping } : {}),
+          ...(initialFilter ? { filter: initialFilter } : {}) }]);
     }).catch(reason => { if (current && requestVersion === generation.current) setCatalogueError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping]);
+  }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter]);
 
   const configuration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs });
   const label = (scope: CompareScope) => {
@@ -152,14 +182,18 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       const missing = next.pairs.find(pair => !names[0].includes(pair.source) || !names[1].includes(pair.target));
       if (missing) throw Error(text.missing(missing.source, missing.target));
       for (const pair of next.pairs) {
-        if (!pair.mapping) continue;
+        if (!pair.mapping && !pair.filter) continue;
         const targets = endpoints(next, pair);
         try {
           const [left, right] = await Promise.all([
             readDataCompareFields(family, targets.source), readDataCompareFields(family, targets.target),
           ]);
-          mappedColumns(left.map(name => ({ name })), pair.mapping, 'source');
-          mappedColumns(right.map(name => ({ name })), pair.mapping, 'target');
+          if (pair.mapping) {
+            mappedColumns(left.map(name => ({ name })), pair.mapping, 'source');
+            mappedColumns(right.map(name => ({ name })), pair.mapping, 'target');
+          }
+          if (pair.filter && (!left.includes(pair.filter.column) || !right.includes(pair.filter.column)))
+            throw Error(text.filterColumnMissing(pair.filter.column));
         } catch (reason) { throw Error(text.invalidFields(pair.source, pair.target, errorMessage(reason))); }
         if (!mounted.current) return false;
       }
@@ -197,8 +231,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         work.taskId = uid();
         let result: Result;
         try {
-          const { counts, equal } = await compare(family, endpoints({ source, target }, pair), work.taskId);
-          result = { counts, equal };
+          const { counts, equal, filterScope } = await compare(family, endpoints({ source, target }, pair), work.taskId);
+          result = { counts, equal, filterScope };
         } catch (reason) { result = { error: errorMessage(reason) }; }
         if (!work.stopped) setResults(previous => new Map(previous).set(pair, result));
       }
@@ -225,10 +259,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     });
   }
 
-  function updateMapping(pair: ComparePair, mapping: Mapping) {
-    if (active.current || applying.current || syncWork.current || syncPreview) return;
+  /** 替换单对配置时保留其它表的结果，并废弃此表对使用旧字段或筛选计算的结果。 */
+  function updatePair(pair: ComparePair, next: ComparePair) {
+    if (!mounted.current || generation.current !== version || active.current || applying.current || syncWork.current || syncPreview) return;
     generation.current++;
-    const next: ComparePair = { source: pair.source, target: pair.target, ...(mapping.length ? { mapping } : {}) };
     setPairs(pairs.map(item => item === pair ? next : item)); forget(pair);
   }
 
@@ -288,11 +322,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     syncWork.current = { taskId, phase: 'preview' }; setSyncPhase('preview');
     setError(''); setNotice(''); setConfirmation('');
     try {
-      const request = { taskId, pairs, actions };
-      const preview = family === 'sqlite'
-        ? displayBatchValues(await invoke('sqlite.compareSync.batchPreview', { ...request, sourceConnectionId: source.connectionId,
-          targetConnectionId: target.connectionId }), displaySqliteCompareValue)
-        : displayBatchValues(await invoke(`${networkDialect}.compareData.batchPreview`, { ...request, source, target }),
+      const selected = configuration.data;
+      const preview = selected.family === 'sqlite'
+        ? displayBatchValues(await invoke('sqlite.compareSync.batchPreview', { taskId, actions, pairs: selected.pairs,
+          sourceConnectionId: source.connectionId, targetConnectionId: target.connectionId }), displaySqliteCompareValue)
+        : displayBatchValues(await invoke(`${networkDialect}.compareData.batchPreview`, { taskId, actions, pairs: selected.pairs, source, target }),
           key => displayServerCompareValue(key, networkDialect));
       if (preview) {
         const scope = resolveBatchSyncSelection(preview.tables);
@@ -353,30 +387,43 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         <thead><tr><th>{text.source}</th><th>{text.target}</th><th>{text.result}</th><th>{text.review}</th></tr></thead>
         <tbody>{pairs.map(pair => {
           const result = results.get(pair);
-          const isEditing = editing === pair.source;
+          const editor = editing?.table === pair.source ? editing.kind : undefined;
           const needsKey = pair.mapping && !pair.mapping.some(item => item.key);
           const targets = endpoints({ source, target }, pair);
           return <Fragment key={pair.source}>
             <tr><td>{pair.source}</td><td>{pair.target}</td>
               <td>{needsKey ? text.needsKey : !result ? text.pending : 'error' in result ? <>{text.failed} · {result.error}</> :
                 [text.equal + ' ' + result.equal, text.leftOnly + ' ' + result.counts['source-only'],
-                  text.rightOnly + ' ' + result.counts['target-only'], text.different + ' ' + result.counts.different].join(' · ')}</td>
+                  text.rightOnly + ' ' + result.counts['target-only'], text.different + ' ' + result.counts.different].join(' · ')}
+                {result && 'counts' in result && result.filterScope && <p>{result.filterScope === 'either-side' ? dataCompareFilterScopeZh.matchedScope : dataCompareFilterScopeZh.independentScope}</p>}
+              </td>
               <td>
                 <button disabled={locked || needsKey} onClick={() => { generation.current++; setReview(pair); }}>{text.review}</button>
-                <button disabled={locked} aria-expanded={isEditing} onClick={() => { generation.current++; setEditing(isEditing ? undefined : pair.source); }}>
-                  {isEditing ? text.finishFields : pair.mapping ? text.customFields(pair.mapping.length) : text.editFields}
+                <button disabled={locked} aria-expanded={editor === 'mapping'} onClick={() => {
+                  generation.current++; setEditing(editor === 'mapping' ? undefined : { table: pair.source, kind: 'mapping' });
+                }}>
+                  {editor === 'mapping' ? text.finishFields : pair.mapping ? text.customFields(pair.mapping.length) : text.editFields}
                 </button>
+                <button disabled={locked} aria-expanded={editor === 'filter'} onClick={() => {
+                  generation.current++; setEditing(editor === 'filter' ? undefined : { table: pair.source, kind: 'filter' });
+                }}>{pair.filter ? text.configuredFilter(pair.filter.column) : text.editFilter}</button>
                 <button disabled={locked} onClick={() => {
                   generation.current++; setPairs(pairs.filter(item => item !== pair)); forget(pair);
-                  if (isEditing) setEditing(undefined);
+                  if (editor) setEditing(undefined);
                 }}>{text.remove}</button>
               </td>
             </tr>
-            {isEditing && <tr><td colSpan={4}>
+            {editor === 'mapping' && <tr><td colSpan={4}>
               <section aria-label={text.fieldEditor(pair.source, pair.target)}>
                 <h3>{text.fieldEditor(pair.source, pair.target)}</h3>
                 <DataCompareMapping inline family={family} source={targets.source} target={targets.target}
-                  mapping={pair.mapping ?? []} disabled={locked} change={mapping => updateMapping(pair, mapping)}/>
+                  mapping={pair.mapping ?? []} disabled={locked} change={mapping => updatePair(pair, { ...pair, mapping: mapping.length ? mapping : undefined })}/>
+              </section>
+            </td></tr>}
+            {editor === 'filter' && <tr><td colSpan={4}>
+              <section aria-label={text.filterEditor(pair.source, pair.target)}>
+                <BatchPairFilterEditor family={family} initial={pair.filter} disabled={locked}
+                  apply={filter => updatePair(pair, { ...pair, filter })}/>
               </section>
             </td></tr>}
           </Fragment>;

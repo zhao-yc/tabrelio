@@ -1,0 +1,189 @@
+import { mkdir } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import mysql, { type RowDataPacket } from 'mysql2/promise';
+import { Client } from 'pg';
+import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
+import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
+import { postgresDataCompareZh } from '../../src/shared/postgresDataCompare';
+import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
+import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
+import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
+import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
+import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
+import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
+test.skip(!dialect, '需要显式启用隔离的多表筛选实库专项');
+test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
+
+type FixtureConnection = { exec(sql: string): Promise<void>; read(sql: string): Promise<unknown>; close(): Promise<void> };
+
+test('多表同步使用各表筛选，既核对同键行也拒绝不完整范围', async ({}, info) => {
+  test.setTimeout(90000);
+  const sqlite = dialect === 'sqlite', postgres = dialect === 'postgresql';
+  const targetDialect = process.env.DBARK_BATCH_FILTER_TARGET_DIALECT ?? dialect;
+  const user = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
+  const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
+  if (!['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
+      ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]) ||
+      process.env.DBARK_INTEGRATION_ENABLED !== (sqlite ? '0' : '1') ||
+      !(sqlite && targetDialect === 'sqlite' || postgres && targetDialect === 'postgresql' ||
+        (dialect === 'mysql' || dialect === 'mariadb') && (targetDialect === 'mysql' || targetDialect === 'mariadb')) ||
+      !sqlite && (!/^tabrelio_js_[a-f0-9]{12}$/.test(user) || targetDb !== user + '_copy' || !/^[a-f0-9]{64}$/.test(password) ||
+        ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535)))
+    throw Error('只允许隔离的源码 Electron 与临时文件或 SSH 回环实例');
+  const text = sqlite ? sqliteDataCompareZh : postgres ? postgresDataCompareZh : mysqlDataCompareZh;
+  const sync = sqlite ? sqliteBatchSyncZh : postgres ? postgresBatchSyncZh : mysqlBatchSyncZh;
+  const { page, application } = ownedDesktopResources(info);
+  const own = () => { if (ownedDesktopResources(info).page !== page) throw Error('本例窗口归属已变化'); };
+  const command = (name: string) => navigationMenuItem(page.locator('.navigation-toolbar'), { name, exact: true }, own);
+  const directory = join(dataDir, 'batch-filter'), names = ['筛选来源', '筛选目标'];
+  const files = [join(directory, 'left.sqlite'), join(directory, 'right.sqlite')];
+  const databases = [user, targetDb];
+  async function open(index: number): Promise<FixtureConnection> {
+    if (sqlite) {
+      const run = <T>(operation: (db: DatabaseSync) => T) => {
+        const db = new DatabaseSync(files[index]);
+        try { return operation(db); } finally { db.close(); }
+      };
+      return { async exec(sql) { run(db => db.exec(sql)); }, async read(sql) { return run(db => db.prepare(sql).all()); }, async close() {} };
+    }
+    const options = { host: '127.0.0.1', port: ports[index], database: databases[index], user, password };
+    if (postgres) {
+      const client = new Client({ ...options, ssl: false, connectionTimeoutMillis: 2000 }); await client.connect();
+      return { async exec(sql) { await client.query(sql); }, async read(sql) { return (await client.query(sql)).rows; }, async close() { await client.end(); } };
+    }
+    const client = await mysql.createConnection({ ...options, charset: 'utf8mb4_bin', connectTimeout: 2000 });
+    return { async exec(sql) { await client.query(sql); }, async read(sql) { return (await client.query<RowDataPacket[]>(sql))[0]; }, async close() { await client.end(); } };
+  }
+  if (sqlite) await mkdir(directory);
+  const left = await open(0);
+  let right: FixtureConnection | undefined;
+  try {
+    right = await open(1);
+    const ddl = '(id INTEGER PRIMARY KEY, region INTEGER NOT NULL, note VARCHAR(32))' + (sqlite || postgres ? '' : ' ENGINE=InnoDB');
+    for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma']) await db.exec('CREATE TABLE ' + table + ddl);
+    await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
+    await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
+    await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
+    await right.exec("INSERT INTO beta VALUES(11,73,'右原值二'),(13,73,'右删除二'),(16,41,'另一范围保留')");
+    for (let start = 1; start <= 10001; start += 500) {
+      const rows = Array.from({ length: Math.min(500, 10002 - start) }, (_, index) => '(' + (start + index) + ",0,'未命中')");
+      await left.exec('INSERT INTO gamma VALUES ' + rows.join(','));
+    }
+    const data = async (db: FixtureConnection) => Promise.all(['alpha', 'beta'].map(table => db.read('SELECT id,region,note FROM ' + table + ' ORDER BY id')));
+    const sourceSnapshot = await data(left), targetSnapshot = await data(right);
+    if (sqlite) {
+      await application.evaluate(({ dialog }, paths) => {
+        const original = dialog.showOpenDialog;
+        dialog.showOpenDialog = (async (...args: unknown[]) => {
+          const options = args.at(-1) as Electron.OpenDialogOptions;
+          if (options.title !== '选择SQLite数据库文件' || !paths.length) throw Error('非本例 SQLite 文件选择');
+          const path = paths.shift()!;
+          if (!paths.length) dialog.showOpenDialog = original;
+          return { canceled: false, filePaths: [path] };
+        }) as typeof original;
+      }, files);
+      for (const [index, file] of files.entries()) {
+        await (await command(zh.common.newConnection)).click();
+        const form = page.getByRole('dialog', { name: zh.common.newConnection, exact: true });
+        await form.getByLabel(zh.connections.text006, { exact: true }).fill(names[index]);
+        await form.locator('select').selectOption('sqlite');
+        await form.getByRole('button', { name: sqliteZh.choose, exact: true }).click();
+        await expect(form.locator('input[readonly]')).toHaveValue(basename(file));
+        if (index === 1) await form.getByRole('checkbox', { name: sqliteZh.readOnly, exact: true }).uncheck();
+        await form.getByRole('button', { name: zh.connections.text036, exact: true }).click();
+        await expect(form).toBeHidden();
+      }
+    } else {
+      const profiles = [dialect, targetDialect].map((value, index): NetworkConnectionProfile | PostgresConnectionProfile => ({
+        id: '', dialect: value as 'mysql' | 'mariadb' | 'postgresql', name: names[index], group: '', color: '#123456',
+        host: '127.0.0.1', port: ports[index], database: databases[index], user, password, rememberPassword: false,
+      }));
+      await page.evaluate(async profiles => { for (const profile of profiles) await window.dbark.invoke('connections.save', profile); }, profiles);
+      await page.reload();
+    }
+
+    await (await command(text.title)).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    const relation = (name: string) => postgres ? '"public"."' + name + '"' : name;
+    for (const [index, side] of [text.source, text.target].entries()) {
+      await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
+      if (!sqlite) await single.getByLabel(side + postgresDataCompareZh.database, { exact: true }).selectOption(databases[index]);
+      await single.getByLabel(side + text.table, { exact: true }).selectOption(relation('alpha'));
+    }
+    await single.getByLabel(text.filterColumn, { exact: true }).fill('region');
+    if (sqlite) {
+      await single.getByLabel(sqliteDataCompareZh.filterType, { exact: true }).selectOption('integer');
+      await single.getByLabel(text.filterValue, { exact: true }).fill('无效整数');
+    }
+    const openBatch = single.getByRole('button', { name: batch.open, exact: true });
+    await openBatch.click();
+    await expect(single.getByRole('alert')).toContainText(batch.invalidFilter);
+    await single.getByLabel(text.filterValue, { exact: true }).fill('41');
+    await openBatch.click();
+    const overview = page.getByRole('dialog', { name: batch.title, exact: true });
+    await overview.getByRole('button', { name: batch.match, exact: true }).click();
+    const rows = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr');
+    const pair = (name: string) => rows.filter({ has: page.getByRole('cell', { name: relation(name), exact: true }) });
+    await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
+    for (const [table, value] of [['beta', '73'], ['gamma', '99']]) {
+      await pair(table).getByRole('button', { name: batch.editFilter, exact: true }).click();
+      const editor = overview.getByRole('region', { name: batch.filterEditor(relation(table), relation(table)), exact: true });
+      await editor.getByLabel(text.filterColumn, { exact: true }).fill('region');
+      if (sqlite) await editor.getByLabel(sqliteDataCompareZh.filterType, { exact: true }).selectOption('integer');
+      await editor.getByLabel(text.filterValue, { exact: true }).fill(value);
+      await editor.getByRole('button', { name: batch.applyPairFilter, exact: true }).click();
+    }
+    const run = overview.getByRole('button', { name: batch.run, exact: true });
+    const prepare = overview.getByRole('button', { name: sync.preview, exact: true });
+    await run.click();
+    for (const table of ['alpha', 'beta']) {
+      await expect(pair(table)).toContainText(text.matchedScope);
+      await expect(pair(table)).toContainText('仅左侧 1 · 仅右侧 1 · 字段值不同 1');
+    }
+    await expect(pair('gamma')).toContainText(text.independentScope);
+    await expect(pair('gamma')).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 0');
+    await prepare.click();
+    await expect(overview.getByRole('alert')).toContainText('筛选范围无法完整核对，不能生成批量同步预览');
+    expect(await data(right)).toEqual(targetSnapshot);
+    await pair('gamma').getByRole('button', { name: batch.remove, exact: true }).click();
+
+    const profiles = overview.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await profiles.locator('summary').click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill('按表核对范围');
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await overview.getByRole('button', { name: profileText.swap, exact: true }).click();
+    await expect(pair('beta').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption('按表核对范围');
+    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await pair('beta').getByRole('button', { name: batch.review, exact: true }).click();
+    await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveValue('region');
+    await expect(single.getByLabel(text.filterValue, { exact: true })).toHaveValue('73');
+    if (sqlite) await expect(single.getByLabel(sqliteDataCompareZh.filterType, { exact: true })).toHaveValue('integer');
+    await single.getByRole('button', { name: text.close, exact: true }).click();
+
+    await overview.getByRole('checkbox', { name: sqliteDataSyncZh.delete, exact: true }).check();
+    await prepare.click();
+    const preview = overview.getByRole('group', { name: sync.previewTitle, exact: true });
+    await expect(preview).toContainText('插入 2 · 更新 2 · 删除 2');
+    const first = sqlite ? 'main.alpha' : postgres ? targetDb + '."public"."alpha"' : '`' + targetDb + '`.`alpha`';
+    await overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(first + ' 等 2 张表');
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(overview.getByRole('status')).toContainText(sync.confirmed);
+    expect(await data(right)).toEqual([
+      [{ id: 1, region: 41, note: '左更新' }, { id: 2, region: 0, note: '范围外右' }, { id: 3, region: 41, note: '左新增' }, { id: 6, region: 0, note: '外侧右独有' }],
+      [{ id: 11, region: 0, note: '左更新二' }, { id: 12, region: 73, note: '左新增二' }, { id: 16, region: 41, note: '另一范围保留' }],
+    ]);
+    expect(await data(left)).toEqual(sourceSnapshot);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await right?.close(); await left.close(); }
+});

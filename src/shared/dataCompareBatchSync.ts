@@ -1,10 +1,16 @@
 import { z } from 'zod';
 import type { DataCompareMapping } from './dataCompareMapping';
+import type { DataCompareFilterScope } from './dataCompareFilterScope';
 
 export const batchSyncActions = ['insert', 'update', 'delete'] as const;
 export type BatchSyncAction = typeof batchSyncActions[number];
 export type BatchSyncCounts = Record<BatchSyncAction, number>;
 export const batchSyncLimits = { candidates: 2000, previewBytes: 8 * 1024 * 1024, selected: 100, writeBytes: 1024 * 1024, page: 25 } as const;
+
+/** 即使两侧独立筛选恰好显示零差异，也不能据此签发其它表的批量写入预览。 */
+export function requireBatchSyncFilterScope(table: string, scope?: DataCompareFilterScope) {
+  if (scope !== 'either-side') throw Error(`表「${table}」的筛选范围无法完整核对，不能生成批量同步预览`);
+}
 
 interface BatchSyncCell<Value> { sourceColumn: string; targetColumn: string; source?: Value; target?: Value; }
 interface BatchSyncRow<Value> { action: BatchSyncAction; key: Value[]; cells: BatchSyncCell<Value>[]; writeBytes: number; }

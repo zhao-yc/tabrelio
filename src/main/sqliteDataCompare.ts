@@ -82,7 +82,7 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
   const filtered = input.filters.some(filter => filter.enabled !== false);
   const unfiltered = filtered ? { ...input, filters: [] } : input;
   let matched: ReadonlySet<string> | undefined;
-  if (filtered && writableTarget) {
+  if (filtered && (writableTarget || input.summaryOnly)) {
     const scope = new Set([...a.keys(), ...b.keys()]);
     try {
       // 条件外同键行仍存在于原事务。两侧完整核对后才替换结果，以免把未命中误当作缺行。

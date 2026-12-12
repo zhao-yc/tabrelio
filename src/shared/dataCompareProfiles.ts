@@ -9,7 +9,7 @@ import { schemaCompareScopeSchema, schemaCompareTablePairSchema } from './schema
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferLimits } from './mysqlDataTransfer';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
-import { sqliteTableFilterSchema } from './sqliteTableBrowse';
+import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
 import { sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit } from './sqliteTableCreate';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
@@ -19,14 +19,13 @@ export type DataCompareProfileScope = z.infer<typeof dataCompareProfileScope>;
 export type DataCompareProfileFamily = z.infer<typeof family>;
 const network = tableDataCompareRequestSchema.omit({ taskId: true, summaryOnly: true });
 const sqlite = sqliteDataCompareSchema.shape;
-const networkFilter = network.shape.filter.unwrap().refine(value => value.text.length > 0, '请填写要保存的筛选文本');
 
 /** 保存实际用于比较的条件。已有差异、勾选、同步确认及凭据不属于配置。 */
 export const dataCompareConfigurationSchema = z.discriminatedUnion('family', [
-  network.extend({ family: z.enum(['mysql', 'postgresql']), filter: networkFilter.optional() }).strict(),
+  network.extend({ family: z.enum(['mysql', 'postgresql']), filter: networkCompareFilterSchema.optional() }).strict(),
   z.object({
     family: z.literal('sqlite'), source: sqlite.source, target: sqlite.target, mapping: dataCompareMappingSchema.optional(),
-    filter: z.object({ column: sqliteTableFilterSchema.shape.column, value: sqliteTableFilterSchema.shape.value.unwrap() }).strict().optional(),
+    filter: sqliteCompareFilterSchema.optional(),
   }).strict(),
 ]).refine(({ source, target }) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table,
