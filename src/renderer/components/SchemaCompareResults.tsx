@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { schemaCompareLimits, type SchemaCompareDifference, type SchemaCompareResult } from '../../shared/schemaCompare';
 import { schemaCompareZh as labels } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareResultsZh as text } from '../locales/schemaCompareResults.zh-CN';
-import { defaultSchemaCompareResultsFilter, projectSchemaCompareResults, schemaCompareResultsId, type SchemaCompareResultsFilter, type SchemaCompareResultsSelection } from '../schemaCompareResults';
+import { defaultEncodingSelection, defaultSchemaCompareResultsFilter, projectSchemaCompareResults, schemaCompareResultsId, type SchemaCompareCollationChange, type SchemaCompareResultsFilter, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
+import { Field } from './ui';
 import '../schemaCompareResults.css';
 
 export interface SchemaCompareResultsProps {
@@ -10,6 +11,32 @@ export interface SchemaCompareResultsProps {
   selectedIds: readonly string[];
   disabled: boolean;
   onSelectionChange(event: SchemaCompareResultsSelection): void;
+}
+
+export function SchemaCompareCollationFields({ report, selection, disabled, onChange }: {
+  report: SchemaCompareResult; selection: SchemaCompareSelection; disabled: boolean;
+  onChange(change: SchemaCompareCollationChange): void;
+}) {
+  const { defaultCollationChoices, columnCollationChoices } = report;
+  return <>
+    {defaultCollationChoices && selection.ids.includes(defaultEncodingSelection) && <Field label={labels.targetDefaultCollation}>
+      <select aria-label={labels.targetDefaultCollation} disabled={disabled} value={selection.targetDefaultCollation ?? ''}
+        onChange={event => onChange({ kind: 'default', value: event.currentTarget.value })}>
+        <option value="">{labels.chooseDefaultCollation(defaultCollationChoices.source.collation)}</option>
+        {defaultCollationChoices.targets.map(collation => <option key={collation} value={collation}>{collation}</option>)}
+      </select>
+    </Field>}
+    {columnCollationChoices?.columns.filter(({ name }) => selection.ids.includes(schemaCompareResultsId({ category: 'columns', name })))
+      .map(({ name, source, current }) => <Field key={name} label={labels.targetColumnCollation(name)}>
+        <select aria-label={labels.targetColumnCollation(name)} disabled={disabled} value={selection.targetColumnCollations?.get(name) ?? ''}
+          onChange={event => onChange({ kind: 'column', name, value: event.currentTarget.value })}>
+          <option value="">{labels.chooseDefaultCollation(source.collation)}</option>
+          {columnCollationChoices.targetsByCharset[source.charset]
+            ?.filter(collation => source.charset !== current.charset || collation !== current.collation)
+            .map(collation => <option key={collation} value={collation}>{collation}</option>)}
+        </select>
+      </Field>)}
+  </>;
 }
 
 /** 原定义仅在用户展开时挂载，React 按文本转义，NULL 字面值不会与缺失定义混淆。 */

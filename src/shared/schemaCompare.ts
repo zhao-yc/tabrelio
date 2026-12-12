@@ -72,6 +72,8 @@ export interface SchemaCompareBatchApplyResult {
 export type SchemaComparePreviewInput = z.infer<typeof schemaComparePreviewSchema>;
 export interface SchemaCompareResult extends SchemaCompareReport {
   snapshotId: string; expiresAt: string;
+  /** 供批量结果在释放快照后核对新读取，避免把旧选择套到变化后的定义。 */
+  comparisonStamp: string;
   defaultCollationChoices?: { source: TableEncodingPair; targets: string[] };
   columnCollationChoices?: { columns: { name: string; source: TableEncodingPair; current: TableEncodingPair }[];
     targetsByCharset: Record<string, string[]> };

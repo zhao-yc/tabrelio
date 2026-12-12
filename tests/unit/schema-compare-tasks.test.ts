@@ -27,6 +27,22 @@ describe('跨连接比较任务与快照生命周期', () => {
     await h.tasks.compare(input, 7);
     expect(h.host.read.mock.calls.map(([, , names]) => names)).toEqual([undefined, ['fk_source']]);
   });
+  it('重读摘要忽略表级自增计数，仍绑定真实定义、目录身份和连接修订', async () => {
+    const h = harness();
+    const byTarget = async (next: typeof target, revision = 7) => {
+      h.host.read.mockResolvedValueOnce(source).mockResolvedValueOnce(next);
+      return h.tasks.compare(input, revision);
+    };
+    const before = await byTarget(target);
+    h.advance(10);
+    const incremented = await byTarget({ ...target, source: `${target.source} AUTO_INCREMENT=17` });
+    expect(incremented.snapshotId).not.toBe(before.snapshotId);
+    expect(incremented.comparisonStamp).toBe(before.comparisonStamp);
+    const comment = await byTarget({ ...target, source: `${target.source} COMMENT='AUTO_INCREMENT=17'` });
+    expect(comment.comparisonStamp).not.toBe(before.comparisonStamp);
+    expect((await byTarget({ ...target, identity: '另一服务器身份' })).comparisonStamp).not.toBe(before.comparisonStamp);
+    expect((await byTarget(target, 8)).comparisonStamp).not.toBe(before.comparisonStamp);
+  });
   it('取消等待实际释放，晚到成功不缓存，也不启动目标读取', async () => {
     const h = harness(); let done!: () => void, release!: () => void;
     h.host.read.mockImplementationOnce(async () => { await new Promise<void>(resolve => { done = resolve; }); return source; });

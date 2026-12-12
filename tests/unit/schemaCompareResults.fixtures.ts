@@ -3,7 +3,7 @@ import type { SchemaCompareResult } from '../../src/shared/schemaCompare';
 /** 合成报告保留真实契约，包含 NULL 字面值、特殊标识符和无法可靠比较的原定义。 */
 export function schemaCompareResultsFixture(snapshotId = '快照甲'): SchemaCompareResult {
   return {
-    snapshotId, expiresAt: '2026-10-17T10:02:00Z', direction: 'source-to-target', mode: 'read-only-definition',
+    snapshotId, expiresAt: '2026-10-17T10:02:00Z', comparisonStamp: '相同夹具定义', direction: 'source-to-target', mode: 'read-only-definition',
     source: { connectionId: 'a', database: 'db', table: 'source' }, target: { connectionId: 'b', database: 'db', table: 'target' },
     sourceVersion: '8.4.11', targetVersion: '8.4.11', comparable: false, ignored: ['表选项尚未比较'], ignoredFragments: [],
     counts: { added: 1, removed: 1, changed: 2, same: 1, unknown: 1 },

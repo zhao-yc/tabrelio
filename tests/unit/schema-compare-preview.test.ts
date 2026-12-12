@@ -363,7 +363,7 @@ describe('结构比较的保守 SQL 审查稿', () => {
     source.normalizedMode = target.normalizedMode = 'STRICT_TRANS_TABLES';
     const result = preview(source, target);
     expect(result.statements.map(statement => statement.nullability)).toEqual(['nullable', 'required']);
-    const sql = schemaSynchronizationSql(target, { ...compareSchemaSnapshots(source, target), snapshotId: 'id', expiresAt: result.expiresAt }, result);
+    const sql = schemaSynchronizationSql(target, compareSchemaSnapshots(source, target), result);
     expect(sql).toBe("ALTER TABLE `db`.`target` MODIFY COLUMN `optional` int DEFAULT NULL,\n  MODIFY COLUMN `required` int NOT NULL DEFAULT 17 COMMENT '新注释',\n  ALGORITHM=COPY,\n  LOCK=SHARED;");
     expect(result.sql).toContain(sql);
   });

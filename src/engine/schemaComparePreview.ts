@@ -47,7 +47,7 @@ export function schemaCompareAlterOptions(target: SchemaComparisonSnapshot, stat
 }
 
 /** 根据可信原始快照生成审查稿；不提供执行令牌，不绕过依赖与不支持项。 */
-export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, report: SchemaCompareResult,
+export function buildSchemaComparePreview(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot, report: Pick<SchemaCompareResult, 'rows' | 'counts' | 'expiresAt'>,
   selections: SchemaComparePreviewInput['selections'], targetDefaultCollation?: string,
   targetColumnCollations: SchemaComparePreviewInput['targetColumnCollations'] = []): SchemaComparePreview {
   const sourceDoc = structureDocumentOf(source), targetDoc = structureDocumentOf(target);

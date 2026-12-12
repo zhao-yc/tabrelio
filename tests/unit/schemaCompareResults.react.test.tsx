@@ -342,6 +342,49 @@ describe('多表结构比较', () => {
     }));
   });
 
+  it('停止内联预览等待在途比较和取消收尾，释放本轮已获得的快照并保留选择', async () => {
+    const fixture = schemaCompareResultsFixture();
+    const expiresAt = new Date(Date.now() + 120000).toISOString();
+    type Report = typeof fixture;
+    let lateReport!: () => void, finishCancel!: () => void;
+    const compare = vi.fn(async (request: SchemaCompareInput): Promise<Report> => {
+      const number = compare.mock.calls.length;
+      const report = { ...fixture, source: request.source, target: request.target, snapshotId: '原生快照' + number, expiresAt };
+      if (number === 4) return new Promise(resolve => { lateReport = () => resolve(report); });
+      return report;
+    });
+    const sql = 'ALTER TABLE `甲表` ADD COLUMN `NULL` INT;';
+    const services = {
+      catalogue: vi.fn().mockResolvedValue(['甲表', '乙表']), compare, release: vi.fn().mockResolvedValue(undefined), save: vi.fn(),
+      cancel: vi.fn(() => new Promise<void>(resolve => { finishCancel = resolve; })),
+      preview: vi.fn().mockResolvedValue({ direction: 'source-to-target', executable: false, target: { ...fixture.target, table: '甲表' },
+        expiresAt, sql, statements: [], warnings: [], blocked: [], synchronization: { previewId: '甲表预览', sql } }),
+      planBatch: vi.fn(), applyBatch: vi.fn(),
+    };
+    await mount(<SchemaCompareWorkspace services={services} connections={[{ id: 'a', name: '甲', database: 'db' }, { id: 'b', name: '乙', database: 'db' }]} onClose={() => undefined}/>);
+    await input('源表 连接', 'a'); await input('目标表 连接', 'b');
+    await click(button(batchText.open)); await click(button(batchText.load)); await click(button(batchText.pairSame));
+    await click(button(batchText.run));
+    for (const table of ['甲表', '乙表']) {
+      await click(button(batchText.reviewLabel(table, table) + ' · ' + batchText.reviewSelected(0)));
+      const current = captured.props.filter(props => props.report.target.table === table).at(-1)!;
+      await act(async () => current.onSelectionChange({ snapshotId: current.report.snapshotId, kind: 'toggle', id: id(fixture.rows[0]), checked: true }));
+    }
+    expect(services.release.mock.calls.map(([snapshotId]) => snapshotId)).toEqual(['原生快照1', '原生快照2']);
+    await click(button(batchText.batchPlan));
+    expect(services.preview).toHaveBeenCalledExactlyOnceWith({ snapshotId: '原生快照3', selections: [{ category: 'columns', name: 'NULL' }] });
+    await click(button(batchText.stopReview));
+    expect(services.cancel).toHaveBeenCalledExactlyOnceWith(compare.mock.calls[3][0].taskId);
+    await act(async () => lateReport());
+    expect(services.release.mock.calls.map(([snapshotId]) => snapshotId)).toEqual(['原生快照1', '原生快照2', '原生快照3', '原生快照4']);
+    expect(button(batchText.run).disabled).toBe(true);
+    await act(async () => finishCancel());
+    expect(document.body.textContent).toContain(batchText.reviewStopped);
+    expect(document.body.textContent).not.toContain(batchText.staged);
+    expect(services.planBatch).not.toHaveBeenCalled();
+    expect(button(batchText.batchPlan).disabled).toBe(false);
+  });
+
   it('超额配对不截断，串行释放快照，停止后丢弃迟到结果并保留已完成对', async () => {
     const names = ['matched.1', 'matched.2', 'matched.3', ...Array.from({ length: 32 }, (_, index) => 'extra.' + index)];
     const report = schemaCompareResultsFixture('批量快照一');

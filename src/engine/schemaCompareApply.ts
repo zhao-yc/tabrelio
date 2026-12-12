@@ -25,7 +25,7 @@ import { assertSchemaColumnCollationPlans } from './schemaCompareColumnCollation
 import { assertInnoDbCompressionCatalog, isSchemaRowFormat, requireInnoDbCompressedWrites, requireInnoDbStrictMode, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
 
 /** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
-export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: SchemaCompareResult, preview: SchemaComparePreview): string | undefined {
+export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: Pick<SchemaCompareResult, 'rows'>, preview: SchemaComparePreview): string | undefined {
   if (!preview.statements.length || preview.blocked.length || !target.namespace || !/^(?:8\.[04]\.|10\.11\.|11\.4\.)/.test(target.serverVersion)) return;
   const document = structureDocumentOf(target);
   const tail = tableDefinitionTokens(document.tail.raw, target.context);

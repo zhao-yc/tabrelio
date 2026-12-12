@@ -323,6 +323,55 @@ test('跨库传输和同步视图，并复用多表结构比较方案', async ({
     expect((await target.query('SELECT * FROM archived_ledger'))[0]).toEqual([{ id: 71 }]);
     await batch.screenshot({ path: info.outputPath('载入结构比较方案.png') });
 
+    await source.query('CREATE TABLE invoice_snapshot (id INT AUTO_INCREMENT PRIMARY KEY, extra INT DEFAULT 23) ENGINE=InnoDB');
+    await target.query('CREATE TABLE invoice_archive (id INT AUTO_INCREMENT PRIMARY KEY, kept INT) ENGINE=InnoDB');
+    await target.query('INSERT INTO invoice_archive VALUES (82, 991)');
+    await batch.getByRole('button', { name: batchText.load, exact: true }).click();
+    await batch.getByLabel(batchText.sourceTable, { exact: true }).selectOption('invoice_snapshot');
+    await batch.getByLabel(batchText.targetTable, { exact: true }).selectOption('invoice_archive');
+    await batch.getByRole('button', { name: batchText.add, exact: true }).click();
+    const review = (left: string, right: string) => batch.getByRole('region', { name: batchText.reviewLabel(left, right), exact: true });
+    const ledgerReview = review('current_ledger', 'archived_ledger'), invoiceReview = review('invoice_snapshot', 'invoice_archive');
+    const selectLedger = ledgerReview.getByRole('checkbox', { name: '选择 字段 added', exact: true });
+    const selectInvoice = invoiceReview.getByRole('checkbox', { name: '选择 字段 extra', exact: true });
+    const prepareBatch = batch.getByRole('button', { name: batchText.batchPlan, exact: true });
+    await runPairs();
+    await ledgerReview.getByRole('button').click();
+    await selectLedger.check();
+    await expect(prepareBatch).toBeDisabled();
+    await invoiceReview.getByRole('button').click();
+    await selectInvoice.check();
+    await target.query("ALTER TABLE invoice_archive COMMENT = '需要复核的新注释'");
+    await prepareBatch.click();
+    await expect(batch.getByRole('alert')).toContainText(batchText.reviewChanged('invoice_snapshot', 'invoice_archive'));
+    await expect(batch.getByRole('button', { name: batchText.batchApply, exact: true })).toHaveCount(0);
+    expect((await target.query('SELECT * FROM archived_ledger'))[0]).toEqual([{ id: 71 }]);
+    expect((await target.query('SELECT * FROM invoice_archive'))[0]).toEqual([{ id: 82, kept: 991 }]);
+
+    await runPairs();
+    await ledgerReview.getByRole('button').click();
+    await expect(selectLedger).toBeChecked();
+    await invoiceReview.getByRole('button').click();
+    await expect(selectInvoice).not.toBeChecked();
+    await selectInvoice.check();
+    // 来源增量写入推进自增计数，结构选择仍可用于新预览，来源记录不随结构同步复制。
+    await source.query('INSERT INTO invoice_snapshot (extra) VALUES (42)');
+    await prepareBatch.click();
+    const syncList = batch.getByRole('group', { name: batchText.batchTitle, exact: true });
+    await expect(syncList.locator('pre')).toHaveText([/ADD COLUMN `added`/, /ADD COLUMN `extra`/]);
+    await expect(selectLedger).toBeChecked();
+    await expect(selectInvoice).toBeChecked();
+    await batch.screenshot({ path: info.outputPath('多表差异与同步预览.png') });
+    await syncList.getByLabel(batchText.batchConfirm, { exact: true }).fill(targetDb);
+    await syncList.getByRole('checkbox', { name: batchText.batchRisk, exact: true }).check();
+    await syncList.getByRole('button', { name: batchText.batchApply, exact: true }).click();
+    await expect(batch.getByRole('region', { name: batchText.batchReceipt, exact: true })).toContainText(batchText.batchDone);
+    expect((await target.query('SELECT * FROM archived_ledger'))[0]).toEqual([{ id: 71, added: 17 }]);
+    expect((await target.query('SELECT * FROM invoice_archive'))[0]).toEqual([{ id: 82, extra: 23, kept: 991 }]);
+    expect((await source.query('SELECT * FROM invoice_snapshot'))[0]).toEqual([{ id: 1, extra: 42 }]);
+    expect((await target.query('SELECT TABLE_COMMENT AS comment FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?', [targetDb, 'invoice_archive']))[0])
+      .toEqual([{ comment: '需要复核的新注释' }]);
+
     await chooseProfile.selectOption(viewProfileName);
     await applyProfile();
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();

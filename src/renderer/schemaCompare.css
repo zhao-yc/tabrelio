@@ -3,6 +3,8 @@
 .schema-compare-directory{display:flex;flex-wrap:wrap;gap:8px}.schema-compare-directory select{flex:1;min-width:0}
 .schema-compare-pair-form,.schema-compare-pair-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
 .schema-compare-pair-form .field{flex:1 1 175px;min-width:0}
+.schema-compare-batch-review{display:grid;gap:8px;padding-block:4px;min-width:0}
+.schema-compare-batch-review>button{text-align:start;white-space:normal;overflow-wrap:anywhere}
 .schema-compare-catalogue-differences{border:1px solid var(--border);padding:8px}.schema-compare-catalogue-fields{display:grid;gap:8px;border:0}
 .schema-compare-catalogue-fields ul{max-height:220px;overflow:auto;margin:0;padding-inline-start:26px;overflow-wrap:anywhere}
 .schema-compare-count{display:inline-block;margin-right:12px}.schema-compare-direction{overflow-wrap:anywhere}.schema-compare-results{overflow:auto;max-height:42vh;border:1px solid var(--border)}

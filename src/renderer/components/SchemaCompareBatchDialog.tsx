@@ -8,21 +8,51 @@ import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke } from '../lib';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
+import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, schemaComparePreviewInput, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
+import { SchemaCompareCollationFields, SchemaCompareResults } from './SchemaCompareResults';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
-type Result = { counts: SchemaCompareResult['counts'] } | { error: string } | { stale: true };
+type Review = { report: SchemaCompareResult; selection: SchemaCompareSelection };
+type Result = { counts: SchemaCompareResult['counts']; review?: Review; limited?: true } | { error: string } | { stale: true };
 type BatchPreview = { ordered: SchemaCompareStagedPlan[]; dependencies: SchemaCompareBatchPlan['dependencies'] };
 type Work = { stopped: boolean; taskId?: string; cancellation?: Promise<void>; cancelError?: string };
 const emptyPair: ComparePair = { source: '', target: '' };
 const profileScope = { family: 'mysql', area: 'structure' } as const;
 const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
+
+function collectSelectedReviews(pairs: readonly ComparePair[], results: ReadonlyMap<ComparePair, Result>, staged: readonly SchemaCompareStagedPlan[]) {
+  const locked = new Set(staged.map(item => item.target.table.toLowerCase()));
+  return pairs.flatMap(pair => {
+    const result = results.get(pair);
+    const review = result && 'counts' in result ? result.review : undefined;
+    return review?.selection.ids.length && !locked.has(pair.target.toLowerCase()) ? [{ pair, ...review }] : [];
+  });
+}
+
+/** 只在展开后挂载差异行，避免同时渲染本批所有表的定义。 */
+function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollation }: {
+  pair: ComparePair; review: Review; disabled: boolean;
+  onSelect(event: SchemaCompareResultsSelection): void;
+  onCollation(change: SchemaCompareCollationChange): void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return <section className="schema-compare-batch-review" aria-label={text.reviewLabel(pair.source, pair.target)}>
+    <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+      {text.reviewLabel(pair.source, pair.target)} · {text.reviewSelected(review.selection.ids.length)}
+    </button>
+    {expanded && <>
+      <SchemaCompareResults report={review.report} selectedIds={review.selection.ids} disabled={disabled} onSelectionChange={onSelect}/>
+      <SchemaCompareCollationFields report={review.report} selection={review.selection} disabled={disabled} onChange={onCollation}/>
+    </>}
+  </section>;
+}
 
 function mutateProfiles(input: NamedProfileChange<SchemaCompareBatchConfiguration>) {
   if (input.kind === 'delete') return invoke('dataCompareProfiles.mutate', { ...profileScope, ...input });
@@ -65,7 +95,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [viewPairs, setViewPairs] = useState<ComparePair[]>([]);
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
-  const [results, setResults] = useState(new Map<ComparePair, Result>());
+  const [results, setResults] = useState(() => new Map<ComparePair, Result>());
+  const resultsRef = useRef(results);
   const [running, setRunning] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [inspection, setInspection] = useState<ComparePair>();
@@ -75,6 +106,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [staged, setStaged] = useState<SchemaCompareStagedPlan[]>([]);
   const [applying, setApplying] = useState(false);
   const [planning, setPlanning] = useState(false);
+  const [preparing, setPreparing] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [batchPreview, setBatchPreview] = useState<BatchPreview>();
   const [confirmation, setConfirmation] = useState('');
@@ -90,6 +122,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const targetScope = schemaCompareScopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
   const sameScope = sameCompareScope(source, target);
   const busy = loading || running || applying || planning || exporting;
+  const selectedReviews = collectSelectedReviews(pairs, results, staged);
+  const previewSize = staged.length + selectedReviews.length;
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
     source: sourceScope.data, target: targetScope.data, pairs, ...(viewPairs.length ? { viewPairs } : {}) });
   const missingView = catalogue && viewPairs.length ? unavailableViewPair(viewPairs, catalogue) : undefined;
@@ -108,10 +142,17 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     };
   }, [services]);
 
+  /** 同一个事件内提交选择与预览能力，迟到回调不能恢复已经替换的结果。 */
+  function updateResults(change: (previous: ReadonlyMap<ComparePair, Result>) => Map<ComparePair, Result>) {
+    const next = change(resultsRef.current);
+    resultsRef.current = next;
+    setResults(next);
+  }
+
   function resetCatalogue() {
     // 载入另一份目录时清除目录面板的临时勾选与筛选，避免沿用旧对象。
     setCatalogueRevision(previous => previous + 1);
-    setCatalogue(undefined); setPairs([]); setViewPairs([]); setResults(new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
+    setCatalogue(undefined); setPairs([]); setViewPairs([]); updateResults(() => new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
     setReceipt(undefined); discardStages();
   }
 
@@ -125,7 +166,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if (!readCatalogue || active.current || directoryOwner.current || writeOwner.current || !sourceScope.success || !targetScope.success) return;
     const owner = {};
     directoryOwner.current = owner;
-    setLoading(true); setCatalogue(undefined); setDraft(emptyPair); setResults(new Map()); setNotice(''); setError(''); discardStages();
+    setLoading(true); setCatalogue(undefined); setDraft(emptyPair); updateResults(() => new Map()); setNotice(''); setError(''); discardStages();
     try {
       const left = await readCatalogue(sourceScope.data);
       if (directoryOwner.current !== owner) return;
@@ -207,13 +248,18 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     setPairs([...pairs, ...additions]); setDraft(emptyPair); setNotice('');
   }
 
-  /** 串行复用正式比较。每对只保留计数，在派发下一对前释放原始快照。 */
+  /** 串行读取，每对先释放原始快照。结果区有独立预算，用尽后仍显示余下表的计数。 */
   async function run() {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !pairs.length || stagedRef.current.length >= schemaCompareLimits.snapshots) return;
     const work: Work = { stopped: false };
     active.current = work;
     let cleanupError = '';
-    setRunning(true); setStopping(false); setResults(new Map()); setError(''); setNotice('');
+    let remaining = schemaCompareLimits.cacheBytes;
+    const encoder = new TextEncoder();
+    const previousChoices = new Map<ComparePair, { stamp: string; selection: SchemaCompareSelection }>();
+    for (const { pair, report, selection } of collectSelectedReviews(pairs, resultsRef.current, []))
+      previousChoices.set(pair, { stamp: report.comparisonStamp, selection });
+    setRunning(true); setStopping(false); updateResults(() => new Map()); setError(''); setNotice('');
     try {
       for (const pair of pairs) {
         if (work.stopped) break;
@@ -224,6 +270,15 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         try {
           report = await services.compare({ ...endpoints(pair), taskId });
           outcome = { counts: report.counts };
+          const { added, changed, removed, unknown } = report.counts;
+          if (added || changed || removed || unknown) {
+            const size = encoder.encode(JSON.stringify(report)).byteLength;
+            if (size <= remaining) {
+              remaining -= size;
+              const previous = previousChoices.get(pair);
+              outcome.review = { report, selection: previous?.stamp === report.comparisonStamp ? previous.selection : { ids: [] } };
+            } else outcome.limited = true;
+          }
         } catch (reason) { outcome = { error: errorMessage(reason) }; }
         finally { work.taskId = undefined; }
         if (report) {
@@ -233,7 +288,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
             break;
           }
         }
-        if (!work.stopped && alive.current) setResults(previous => new Map(previous).set(pair, outcome));
+        if (!work.stopped && alive.current) updateResults(previous => new Map(previous).set(pair, outcome));
       }
       await work.cancellation;
       if (alive.current) {
@@ -257,7 +312,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if (active.current || directoryOwner.current || writeOwner.current) return;
     discardStages(item => item.target.table === pair.target);
     setPairs(previous => previous.filter(item => item !== pair));
-    setResults(previous => { const next = new Map(previous); next.delete(pair); return next; });
+    updateResults(previous => { const next = new Map(previous); next.delete(pair); return next; });
     setNotice('');
   }
 
@@ -266,7 +321,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if ('stale' in result) return text.stale;
     if ('error' in result) return <>{text.failed} · {result.error}</>;
     const { added, removed, changed, unknown } = result.counts;
-    return added || removed || changed || unknown ? text.summaryCounts(added, removed, changed, unknown) : text.same;
+    return added || removed || changed || unknown ? <>{text.summaryCounts(added, removed, changed, unknown)}{result.limited && <> · {text.reviewLimit}</>}</> : text.same;
   }
 
   /** 目录配对随候选对象一并交给引擎，预览时重新核对具体目标视图及其依赖。 */
@@ -283,7 +338,11 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   function updateStages(items: SchemaCompareStagedPlan[]) {
-    stagedRef.current = items; setStaged(items); setConfirmation(''); setAcknowledge(false);
+    stagedRef.current = items; setStaged(items); invalidateBatchPreview();
+  }
+
+  function invalidateBatchPreview() {
+    setConfirmation(''); setAcknowledge(false);
     approvedBatch.current = undefined; setBatchPreview(undefined);
   }
 
@@ -296,36 +355,111 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     updateStages(retained);
   }
 
+  /** 比较结果可以比引擎快照更长寿，但选择只承认当前配对的同一份报告。 */
+  function changeReview(pair: ComparePair, report: SchemaCompareResult, edit: (selection: SchemaCompareSelection) => SchemaCompareSelection) {
+    if (!alive.current || active.current || directoryOwner.current || writeOwner.current ||
+        stagedRef.current.some(item => item.target.table.toLowerCase() === pair.target.toLowerCase())) return;
+    const result = resultsRef.current.get(pair);
+    if (!result || !('counts' in result) || result.review?.report !== report) return;
+    const selection = edit(result.review.selection);
+    if (selection === result.review.selection) return;
+    updateResults(previous => new Map(previous).set(pair, { ...result, review: { report, selection } }));
+    invalidateBatchPreview(); setReceipt(undefined); setError('');
+  }
+
+  function clearReviewSelections(targets: ReadonlySet<string>) {
+    updateResults(previous => {
+      const next = new Map(previous);
+      for (const [pair, result] of previous) {
+        if (targets.has(pair.target) && 'counts' in result && result.review?.selection.ids.length)
+          next.set(pair, { ...result, review: { report: result.review.report, selection: { ids: [] } } });
+      }
+      return next;
+    });
+  }
+
+  function removePlan(item: SchemaCompareStagedPlan) {
+    if (!alive.current || active.current || directoryOwner.current || writeOwner.current || !stagedRef.current.includes(item)) return;
+    discardStages(plan => plan === item);
+    clearReviewSelections(new Set([item.target.table]));
+  }
+
   /** 快照与已选择的表对绑定，暂存后不能继续在单表窗口改同一份计划。 */
   function stage(pair: ComparePair, plan: SchemaCompareStagedPlan): boolean {
     const expected = endpoints(pair).target;
     const plans = stagedRef.current;
-    if (!alive.current || writeOwner.current || plans.length >= schemaCompareLimits.snapshots ||
+    if (!alive.current || active.current || directoryOwner.current || writeOwner.current || plans.length >= schemaCompareLimits.snapshots ||
         plans.some(item => item.target.table.toLowerCase() === expected.table.toLowerCase()) ||
         plan.target.connectionId !== expected.connectionId || plan.target.database !== expected.database || plan.target.table !== expected.table) return false;
     updateStages([...plans, plan]);
+    clearReviewSelections(new Set([pair.target]));
     setError(''); setReceipt(undefined);
     return true;
   }
 
-  /** 按引擎返回的顺序展示同一批令牌；任何暂存变更都撤销此前确认。 */
+  /** 先完成本轮全部重读和单表预览，再一次性接纳同一批令牌；失败或停止时释放暂存前的所有快照。 */
   async function previewBatch() {
     const plan = services.planBatch, staged = stagedRef.current;
-    if (!plan || writeOwner.current || active.current || directoryOwner.current || !targetScope.success || staged.length < 2) return;
-    approvedBatch.current = undefined; setBatchPreview(undefined); setConfirmation(''); setAcknowledge(false);
-    writeOwner.current = {}; setPlanning(true); setError('');
+    if (!alive.current || !plan || !services.applyBatch || writeOwner.current || active.current || directoryOwner.current || !targetScope.success) return;
+    const selected = collectSelectedReviews(pairs, resultsRef.current, staged);
+    const targets = [...staged.map(item => item.target.table), ...selected.map(item => item.pair.target)];
+    if (targets.length < 2 || targets.length > schemaCompareLimits.snapshots) return;
+    if (new Set(targets.map(name => name.toLowerCase())).size !== targets.length) { setError(text.duplicateBatchTarget); return; }
+    const work: Work = { stopped: false };
+    if (selected.length) active.current = work;
+    const snapshots = new Set<string>();
+    const entries = [...staged];
+    invalidateBatchPreview(); setNotice(''); setReceipt(undefined);
+    writeOwner.current = {}; setPlanning(true); setPreparing(selected.length > 0); setError('');
     try {
-      const response = await plan({ target: targetScope.data, plans: staged.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
-      if (!alive.current || stagedRef.current !== staged) return;
-      const ordered = response.plans.map(({ snapshotId, previewId }) => staged.find(item => item.snapshotId === snapshotId && item.previewId === previewId));
-      if (ordered.length !== staged.length || new Set(ordered).size !== staged.length || ordered.some(item => !item)) throw Error(text.batchOrderMismatch);
+      for (const { pair, report, selection } of selected) {
+        const sides = endpoints(pair), taskId = crypto.randomUUID();
+        work.taskId = taskId;
+        const fresh = await services.compare({ ...sides, taskId }).finally(() => { work.taskId = undefined; });
+        snapshots.add(fresh.snapshotId);
+        if (work.stopped || !alive.current) return;
+        if (!report.comparisonStamp || fresh.comparisonStamp !== report.comparisonStamp) {
+          updateResults(previous => new Map(previous).set(pair, { stale: true }));
+          throw Error(text.reviewChanged(pair.source, pair.target));
+        }
+        const input = schemaComparePreviewInput(fresh, selection);
+        if (input.selections.length !== selection.ids.length) throw Error(text.reviewChanged(pair.source, pair.target));
+        const preview = await services.preview(input);
+        if (work.stopped || !alive.current) return;
+        if (!preview.synchronization || preview.blocked.length) {
+          const reason = preview.blocked.map(item => `${item.name}：${item.reasons.join('；')}`).join('；');
+          throw Error(text.reviewBlocked(pair.target, reason));
+        }
+        const expected = sides.target, actual = preview.target;
+        if (actual.connectionId !== expected.connectionId || actual.database !== expected.database || actual.table !== expected.table)
+          throw Error(text.batchOrderMismatch);
+        entries.push({ snapshotId: fresh.snapshotId, previewId: preview.synchronization.previewId, target: actual,
+          expiresAt: preview.expiresAt, sql: preview.synchronization.sql, warnings: synchronizationWarnings(preview.statements) });
+      }
+      const response = await plan({ target: targetScope.data, plans: entries.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
+      if (work.stopped || !alive.current || stagedRef.current !== staged) return;
+      const ordered = response.plans.map(({ snapshotId, previewId }) => entries.find(item => item.snapshotId === snapshotId && item.previewId === previewId));
+      if (ordered.length !== entries.length || new Set(ordered).size !== entries.length || ordered.some(item => !item)) throw Error(text.batchOrderMismatch);
       const preview = { ordered: ordered.filter(item => item !== undefined), dependencies: response.dependencies };
+      if (selected.length) {
+        updateStages(entries);
+        snapshots.clear();
+      }
       approvedBatch.current = preview; setBatchPreview(preview);
     } catch (reason) {
-      if (alive.current) setError(errorMessage(reason));
+      if (alive.current && !work.stopped) setError(errorMessage(reason));
     } finally {
+      const releases = await Promise.allSettled([...snapshots].map(id => Promise.resolve().then(() => services.release(id))));
+      await work.cancellation;
+      if (active.current === work) active.current = null;
       writeOwner.current = null;
-      if (alive.current) setPlanning(false);
+      if (alive.current) {
+        const failed = releases.find(item => item.status === 'rejected');
+        if (failed) setError(text.cleanupFailed + ' ' + errorMessage(failed.reason));
+        else if (work.cancelError) setError(work.cancelError);
+        else if (work.stopped) setNotice(text.reviewStopped);
+        setPlanning(false); setPreparing(false); setStopping(false);
+      }
     }
   }
 
@@ -349,7 +483,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       await Promise.allSettled(plans.map(item => services.release(item.snapshotId)));
       writeOwner.current = null;
       if (alive.current) {
-        setResults(previous => new Map([...previous, ...pairs.filter(pair => affected.has(pair.target)).map(pair => [pair, { stale: true }] as const)]));
+        updateResults(previous => new Map([...previous, ...pairs.filter(pair => affected.has(pair.target)).map(pair => [pair, { stale: true }] as const)]));
         setApplying(false);
         onRefresh?.(target.connectionId);
       }
@@ -373,12 +507,12 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   if (creation) return renderCreate(creation, () => setCreation(undefined), () => {
-    setCatalogue(undefined); setResults(new Map()); setDraft(emptyPair);
+    setCatalogue(undefined); updateResults(() => new Map()); setDraft(emptyPair);
     discardStages(); setNotice(text.reloadAfterCreate);
   });
 
   if (inspection) return renderPair(endpoints(inspection), () => setInspection(undefined), () => {
-    setResults(previous => new Map(previous).set(inspection, { stale: true }));
+    updateResults(previous => new Map(previous).set(inspection, { stale: true }));
   }, services.planBatch && services.applyBatch ? plan => stage(inspection, plan) : undefined);
 
   const close = () => { if (!active.current && !directoryOwner.current && !writeOwner.current) onClose(); };
@@ -410,7 +544,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           <button type="button" disabled={!canAdd} onClick={() => { if (canAdd) append([draft]); }}>{text.add}</button>
         </fieldset>
       </>}
-      <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : running ? text.progress(results.size, pairs.length) : notice}</div>
+      <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : preparing ? text.preparing : running ? text.progress(results.size, pairs.length) : notice}</div>
       {!!pairs.length && <div className="schema-compare-results">
         <table aria-label={text.title}>
           <thead><tr><th>{singleText.source}</th><th>{singleText.target}</th><th>{text.summary}</th><th></th></tr></thead>
@@ -424,18 +558,37 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           </tr>)}</tbody>
         </table>
       </div>}
-      {!!staged.length && <fieldset className="schema-compare-preview" disabled={busy}>
+      {pairs.some(pair => {
+        const result = results.get(pair);
+        return result && 'counts' in result && result.review;
+      }) && <section aria-label={text.reviewTitle}>
+        <h3>{text.reviewTitle}</h3>
+        {pairs.map(pair => {
+          const result = results.get(pair);
+          const review = result && 'counts' in result ? result.review : undefined;
+          if (!review) return null;
+          const disabled = busy || !services.planBatch || !services.applyBatch || staged.some(item => item.target.table.toLowerCase() === pair.target.toLowerCase());
+          return <SchemaCompareBatchReview key={review.report.snapshotId} pair={pair} review={review} disabled={disabled}
+            onSelect={event => changeReview(pair, review.report, selection => {
+              const ids = applySchemaCompareResultsSelection(review.report, selection.ids, event);
+              if (ids.length === selection.ids.length && ids.every((id, index) => id === selection.ids[index])) return selection;
+              return { ...selection, ids };
+            })}
+            onCollation={change => changeReview(pair, review.report, selection => changeSchemaCompareCollation(review.report, selection, change))}/>;
+        })}
+      </section>}
+      {previewSize > 0 && <fieldset className="schema-compare-preview" disabled={busy}>
         <legend>{text.batchTitle}</legend>
-        <p>{text.batchReady(target.database)} {staged.length === 1 ? text.batchMinimum : text.batchLimit(schemaCompareLimits.snapshots)}</p>
+        <p>{batchPreview ? text.batchReady(target.database) : text.reviewTables(previewSize)} {previewSize === 1 ? text.batchMinimum : text.batchLimit(schemaCompareLimits.snapshots)}</p>
         {!!batchPreview?.dependencies.length && <ul>{batchPreview.dependencies.map(item => <li key={item.foreignKey}>
           {text.dependency(item.parentTable, item.table, item.foreignKey)}
         </li>)}</ul>}
-        <ol>{(batchPreview?.ordered ?? staged).map(item => <li key={item.snapshotId}>
+        {staged.length > 0 && <ol>{(batchPreview?.ordered ?? staged).map(item => <li key={item.snapshotId}>
           <details open><summary>{item.target.database}.{item.target.table}</summary><pre>{item.sql}</pre></details>
           {item.warnings.map(warning => <p key={warning} className="warning-text">{warning}</p>)}
-          <button onClick={() => discardStages(plan => plan === item)}>{text.removePlan}</button>
-        </li>)}</ol>
-        <button disabled={staged.length < 2 || busy} onClick={() => void previewBatch()}>{planning ? text.planning : text.batchPlan}</button>
+          <button onClick={() => removePlan(item)}>{text.removePlan}</button>
+        </li>)}</ol>}
+        <button disabled={previewSize < 2 || previewSize > schemaCompareLimits.snapshots || busy} onClick={() => void previewBatch()}>{planning ? text.planning : text.batchPlan}</button>
         {batchPreview && <>
           {services.exportSql && targetScope.success && <StructureScriptExport
             key={batchPreview.ordered.map(item => item.previewId).join(':')} disabled={busy}
@@ -453,7 +606,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     </div>
     <footer className="modal-footer">
       <button className="primary" disabled={busy || !catalogue || !pairs.length || staged.length >= schemaCompareLimits.snapshots} onClick={() => void run()}>{text.run}</button>
-      <button disabled={!running || stopping} onClick={stop}>{text.stop}</button>
+      <button disabled={(!running && !preparing) || stopping} onClick={stop}>{preparing ? text.stopReview : text.stop}</button>
       <span className="grow"/>
       <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current) onSingle({ source, target }); }}>{text.single}</button>
       <button disabled={busy} onClick={close}>{singleText.close}</button>

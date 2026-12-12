@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { TaskEvent } from '../shared/contracts';
 import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
@@ -9,7 +9,7 @@ import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } fr
 import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
 import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
 import { addsSchemaForeignKey } from './schemaCompareForeignKeys';
-import { schemaCollationChoices } from './schemaCompareTableOptions';
+import { schemaCollationChoices, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { schemaColumnCollationChoices } from './schemaCompareColumnCollation';
 import { schemaCompareExportSqlSchema, type SchemaCompareScript } from '../shared/schemaCompare';
 import { mysqlStructureScript } from './schemaCompareScript';
@@ -26,6 +26,13 @@ interface Work { input: SchemaCompareInput; childId?: string; cancelled: boolean
 interface Snapshot {
   source: SchemaComparisonSnapshot; target: SchemaComparisonSnapshot; report: SchemaCompareResult; revision: number; bytes: number;
   owner?: string; plan?: { id: string; preview: SchemaComparePreview; sql: string };
+}
+
+/** 批量重读沿用结构选项的签名规则，写入记录引起的自增计数变化不影响差异勾选。 */
+function schemaCompareStampInput(snapshot: SchemaComparisonSnapshot) {
+  const { source, ...metadata } = snapshot;
+  const { tail } = structureDocumentOf(snapshot);
+  return { ...metadata, definition: source.slice(0, tail.range.start), options: schemaTableOptionsSignature(tail.raw, snapshot.context).signature };
 }
 
 /** 一个公共任务串行读取两侧，独立短会话逐侧释放；取消必须等待真实终态。 */
@@ -61,7 +68,11 @@ export class SchemaCompareTasks {
       const comparison = compareSchemaSnapshots(source, target);
       const defaultCollationChoices = schemaCollationChoices(source.tableEncoding, target.defaultCollations, source.context.dialect !== target.context.dialect);
       const columnCollationChoices = schemaColumnCollationChoices(source, target, comparison);
+      // 摘要绑定定义、目录和连接修订，保留引擎内的原始身份和执行期核对范围。
+      const comparisonStamp = createHash('sha256')
+        .update(JSON.stringify([schemaCompareStampInput(source), schemaCompareStampInput(target), revision])).digest('hex');
       const report: SchemaCompareResult = { ...comparison, snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString(),
+        comparisonStamp,
         ...(defaultCollationChoices ? { defaultCollationChoices } : {}), ...(columnCollationChoices ? { columnCollationChoices } : {}) };
       const bytes = Buffer.byteLength(JSON.stringify({ source, target, report }));
       if (Buffer.byteLength(JSON.stringify(report)) > schemaCompareLimits.reportBytes || [...this.snapshots.values()].reduce((sum, item) => sum + item.bytes, this.batchBytes + bytes) > schemaCompareLimits.cacheBytes || this.snapshots.size >= schemaCompareLimits.snapshots) throw new Error('结构比较结果超过内存预算，请缩小表结构');

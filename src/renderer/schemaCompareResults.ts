@@ -1,4 +1,5 @@
-import { schemaCompareLimits, type SchemaCompareCategory, type SchemaCompareDifference, type SchemaCompareResult, type SchemaCompareStatus } from '../shared/schemaCompare';
+import { isSchemaPrimaryKeyChange, schemaCompareDefaultEncoding, schemaCompareLimits, type SchemaCompareCategory, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareStatus } from '../shared/schemaCompare';
+import { schemaCompareZh as text } from './locales/schemaCompare.zh-CN';
 
 export interface SchemaCompareResultsFilter {
   category: 'all' | SchemaCompareCategory;
@@ -16,6 +17,58 @@ export type SchemaCompareResultsSelection = { snapshotId: string } & (
 /** 类别和原始名称共同标识差异；搜索大小写归一不影响选择身份。 */
 export function schemaCompareResultsId(row: Pick<SchemaCompareDifference, 'category' | 'name'>): string {
   return JSON.stringify([row.category, row.name]);
+}
+
+export interface SchemaCompareSelection {
+  ids: string[];
+  targetDefaultCollation?: string;
+  targetColumnCollations?: ReadonlyMap<string, string>;
+}
+export type SchemaCompareCollationChange = { value: string } & ({ kind: 'default' } | { kind: 'column'; name: string });
+export const defaultEncodingSelection = schemaCompareResultsId({ category: 'tableOptions', name: schemaCompareDefaultEncoding });
+
+/** 替代排序规则必须属于原报告的候选，且绑定当前选中的差异。 */
+export function changeSchemaCompareCollation(report: SchemaCompareResult, selection: SchemaCompareSelection, change: SchemaCompareCollationChange): SchemaCompareSelection {
+  const { value } = change;
+  if (change.kind === 'default') {
+    if (!selection.ids.includes(defaultEncodingSelection) || value && !report.defaultCollationChoices?.targets.includes(value)) return selection;
+    return { ...selection, targetDefaultCollation: value || undefined };
+  }
+  const { name } = change, options = report.columnCollationChoices;
+  const choice = options?.columns.find(item => item.name === name);
+  if (!choice || !selection.ids.includes(schemaCompareResultsId({ category: 'columns', name })) ||
+      value && (!options?.targetsByCharset[choice.source.charset]?.includes(value) ||
+        choice.source.charset === choice.current.charset && value === choice.current.collation)) return selection;
+  const targetColumnCollations = new Map(selection.targetColumnCollations);
+  if (value) targetColumnCollations.set(name, value); else targetColumnCollations.delete(name);
+  return { ...selection, targetColumnCollations };
+}
+
+/** 单表与批量只提交类别、名称和选中的替代规则，SQL 始终由引擎生成。 */
+export function schemaComparePreviewInput(report: SchemaCompareResult, selection: SchemaCompareSelection): SchemaComparePreviewInput {
+  const ids = new Set(selection.ids);
+  const selections = report.rows.filter(row => ids.has(schemaCompareResultsId(row))).map(({ category, name }) => ({ category, name }));
+  const targetColumnCollations = selections.flatMap(({ category, name }) => {
+    const collation = category === 'columns' ? selection.targetColumnCollations?.get(name) : undefined;
+    return collation ? [{ name, collation }] : [];
+  });
+  return { snapshotId: report.snapshotId, selections, ...(targetColumnCollations.length ? { targetColumnCollations } : {}),
+    ...(selection.targetDefaultCollation && ids.has(defaultEncodingSelection) ? { targetDefaultCollation: selection.targetDefaultCollation } : {}) };
+}
+
+/** 单表和批量确认显示相同的逐表风险提示。 */
+export function synchronizationWarnings(statements: SchemaComparePreview['statements']): string[] {
+  const warnings: string[] = [];
+  if (statements.some(item => item.category === 'foreignKeys' && item.destructive && !item.foreignKeyReplacement)) warnings.push(text.syncDropForeignKeyRisk);
+  if (statements.some(item => item.foreignKeyReplacement)) warnings.push(text.syncReplaceForeignKeyRisk);
+  if (statements.some(item => item.category === 'columns' && item.destructive)) warnings.push(text.syncDropColumnRisk);
+  if (statements.some(isSchemaPrimaryKeyChange)) warnings.push(text.syncPrimaryKeyRisk);
+  if (statements.some(item => item.indexChange && !isSchemaPrimaryKeyChange(item))) warnings.push(text.syncIndexChangeRisk);
+  if (statements.some(item => item.reducesCapacity)) warnings.push(text.syncReduceCapacityRisk);
+  if (statements.some(item => item.numericConversion)) warnings.push(text.syncNumericConversionRisk);
+  if (statements.some(item => item.columnMembers)) warnings.push(text.syncColumnMembersRisk);
+  if (statements.some(item => item.checkChange)) warnings.push(text.syncCheckChangeRisk);
+  return warnings;
 }
 
 /** 只投影当前报告，不排序或修改输入；名称为普通子串，绝不解释为正则或 SQL。 */
