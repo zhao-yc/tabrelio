@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type PostgresStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { postgresStructureBatchCreateLimit, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput, type PostgresStructureCatalogueObject,
-  type PostgresStructureCompareInput, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
-import { postgresViewBatchLimits, type PostgresViewPair, type PostgresViewStaged } from '../../shared/postgresViewCompare';
+import { postgresStructureBatchCreateLimit, postgresStructureCompareZh, postgresStructureSelectionLimit, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput, type PostgresStructureCatalogueObject,
+  type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+import { postgresViewBatchLimits, type PostgresViewComparison, type PostgresViewPair, type PostgresViewStaged, type PostgresViewSyncAction } from '../../shared/postgresViewCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
@@ -13,19 +13,34 @@ import { CompareEndpoint } from './ServerDataCompareDialog';
 import { PostgresTableTransferBatchDialog } from './PostgresTableTransferBatchDialog';
 import { PostgresTableTransferDialog } from './PostgresTableTransferDialog';
 import { PostgresViewCompareDialog } from './PostgresViewCompareDialog';
+import { PostgresTableStructureDifferences, PostgresViewStructureDifferences } from './PostgresStructureDifferences';
 import { postgresDirectoryDifferences, PostgresStructureCatalogueDifferences, type PostgresDirectoryCandidate, type PostgresStructureCatalogue } from './PostgresStructureCatalogueDifferences';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
-type Result = { total: number; selectable: number } | { error: string };
+type ComparedPair = { kind: 'table'; pair: ComparePair } | { kind: 'view'; pair: PostgresViewPair };
+type Result = { kind: 'table'; report: PostgresStructureComparison } | { kind: 'view'; report: PostgresViewComparison } | { error: string };
 type Active = { stopped: boolean; taskIds: Set<string> };
 const compareConcurrency = 2;
 const emptyPair = { source: '', target: '' };
 const scope = ({ connectionId, database }: Sides['source']) => ({ connectionId, database });
 const profileScope = { family: 'postgresql', area: 'structure' } as const;
 const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
+const resultKey = (kind: ComparedPair['kind'], source: string) => `${kind}:${source}`;
+
+function comparisonSummary(result: Result | undefined) {
+  if (!result) return text.pending;
+  if ('error' in result) return `${text.failed} · ${result.error}`;
+  const differences = result.report.differences;
+  return differences.length ? text.counts(differences.length, differences.filter(item => !item.blocked).length) : text.same;
+}
+
+function ComparedObjectDetails({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return <details onToggle={event => setOpen(event.currentTarget.open)}><summary>{label}</summary>{open && children}</details>;
+}
 
 function updateTargetCatalogue(catalogue: PostgresStructureCatalogue | undefined, additions: PostgresStructureCatalogueObject[]): PostgresStructureCatalogue | undefined {
   if (!catalogue || !additions.length) return catalogue;
@@ -111,6 +126,10 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const workCount = staged.length + createTables.length + stagedViews.length;
   const batchReady = workCount >= 2 && workCount <= batchPairLimit;
   const projectedPairs = [...tablePairs, ...createTables];
+  const comparedPairs: ComparedPair[] = [
+    ...(catalogue ? pairs : []).map(pair => ({ kind: 'table' as const, pair })), ...viewPairs.map(pair => ({ kind: 'view' as const, pair })),
+  ];
+  const canCompare = !unknown && hasScopes && comparedPairs.length > 0;
   const pendingViews = viewPairs.filter(pair => !stagedViews.some(item => item.source === pair.source));
   const profileOptions = postgresStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: scope(source), target: scope(target), pairs: tablePairs,
     ...(createTables.length ? { createTables } : {}), ...(viewPairs.length ? { viewPairs } : {}) });
@@ -139,6 +158,16 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const canAdd = sources.includes(draft.source) && targets.includes(draft.target) && (!sameScope || draft.source !== draft.target);
 
   function clearPreview() { setPreview(undefined); setConfirmation(''); }
+
+  function forgetResult(kind: ComparedPair['kind'], source: string, comparison?: string) {
+    setResults(current => {
+      const key = resultKey(kind, source), result = current.get(key);
+      if (!result || comparison && 'report' in result && result.report.stamp === comparison) return current;
+      const next = new Map(current);
+      next.delete(key);
+      return next;
+    });
+  }
   function invalidate(message: string = text.stale) {
     setStaged([]); setCreateTables([]); setStagedViews([]); setResults(new Map()); clearPreview(); setNotice(message);
   }
@@ -283,8 +312,10 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     if (leftNames.has(pair.source) || rightNames.has(pair.target) || projectedPairs.some(item => item.source === pair.source || item.target === pair.target) ||
         others.some(item => item.source === pair.source || item.target === pair.target)) return text.viewConflict;
     setViewPairs(next);
+    const samePair = previous?.source === pair.source && previous.target === pair.target && previous.create === pair.create;
+    if (previous && (!samePair || staged)) forgetResult('view', previous.source, samePair ? staged?.comparison : undefined);
     setStagedViews(current => {
-      if (!staged && previous && previous.source === pair.source && previous.target === pair.target && previous.create === pair.create) return current;
+      if (!staged && samePair) return current;
       const retained = current.filter(item => item.source !== previous?.source);
       return staged ? [...retained, staged] : retained;
     });
@@ -294,6 +325,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   function removeView(pair: PostgresViewPair) {
     setViewPairs(current => current.filter(item => item !== pair));
     setStagedViews(current => current.filter(item => item.source !== pair.source));
+    forgetResult('view', pair.source);
     clearPreview();
   }
 
@@ -324,35 +356,69 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   const endpoints = (pair: ComparePair): Sides => ({ source: { ...source, table: pair.source }, target: { ...target, table: pair.target } });
 
-  /** 只读配对可并行，限制连接数量。取消当前文档的在途任务，保留已经完成的统计。 */
+  /** 表和视图共用并行额度与取消入口。只有已返回的比较才能用于暂存。 */
   async function compare() {
-    if (active.current || !catalogue || !pairs.length) return;
+    if (active.current || !canCompare) return;
     const work: Active = { stopped: false, taskIds: new Set() };
     active.current = work;
     setRunning('compare'); setResults(new Map()); setNotice(''); setError('');
-    clearPreview(); setUnknown(false);
-    async function readPair(pair: ComparePair) {
+    clearPreview();
+    let resetCount = 0;
+    async function readPair(item: ComparedPair) {
       const taskId = uid();
       work.taskIds.add(taskId);
       let result: Result;
       try {
-        const { differences } = await invoke('postgres.structureCompare.read', { ...endpoints(pair), tablePairs: projectedPairs, taskId });
-        result = { total: differences.length, selectable: differences.filter(item => !item.blocked).length };
+        const scope = endpoints(item.pair);
+        result = item.kind === 'table'
+          ? { kind: 'table', report: await invoke('postgres.structureCompare.read', { ...scope, tablePairs: projectedPairs, taskId }) }
+          : { kind: 'view', report: await invoke('postgres.structureCompare.view.read', { ...scope, create: item.pair.create, taskId }) };
       } catch (reason) {
         result = { error: errorMessage(reason) };
       } finally {
         work.taskIds.delete(taskId);
       }
-      if (!work.stopped) setResults(previous => new Map(previous).set(pair.source, result));
+      if (work.stopped) return;
+      setResults(previous => new Map(previous).set(resultKey(item.kind, item.pair.source), result));
+      if ('error' in result) return;
+      const previous = (result.kind === 'table' ? staged : stagedViews).find(plan => plan.source === item.pair.source);
+      if (previous && (previous.target !== item.pair.target || previous.comparison !== result.report.stamp)) {
+        // 比较明确读到结构漂移后撤下对应清单项，其它已暂存对象保留。
+        if (result.kind === 'table') setStaged(current => current.filter(plan => plan !== previous));
+        else setStagedViews(current => current.filter(plan => plan !== previous));
+        resetCount++;
+      }
     }
     try {
-      for (let offset = 0; offset < pairs.length && !work.stopped; offset += compareConcurrency) {
-        await Promise.all(pairs.slice(offset, offset + compareConcurrency).map(readPair));
+      for (let offset = 0; offset < comparedPairs.length && !work.stopped; offset += compareConcurrency) {
+        await Promise.all(comparedPairs.slice(offset, offset + compareConcurrency).map(readPair));
       }
     } finally {
       active.current = undefined; setRunning(undefined); setStopping(false);
-      setNotice(work.stopped ? text.stopped : text.finished);
+      setNotice((work.stopped ? text.stopped : text.finished) + (resetCount ? ' ' + text.comparisonSelectionsReset(resetCount) : ''));
     }
+  }
+
+  function pickTableDifference(pair: ComparePair, report: PostgresStructureComparison, id: string, checked: boolean) {
+    if (active.current || unknown || !report.differences.some(item => item.id === id && !item.blocked)) return;
+    const previous = staged.find(item => item.source === pair.source);
+    const selected = previous?.comparison === report.stamp ? previous.selected : [];
+    if (checked && (selected.length >= postgresStructureSelectionLimit || !previous && workCount >= batchPairLimit)) return;
+    const next = checked ? [...new Set([...selected, id])] : selected.filter(item => item !== id);
+    setStaged(current => [...current.filter(item => item.source !== pair.source), ...(next.length ?
+      [{ source: pair.source, target: pair.target, comparison: report.stamp, selected: next }] : [])]);
+    clearPreview(); setError('');
+  }
+
+  function pickViewDifference(pair: PostgresViewPair, report: PostgresViewComparison, action: PostgresViewSyncAction, checked: boolean) {
+    if (active.current || unknown || !report.differences.some(item => item.action === action && !item.blocked)) return;
+    const previous = stagedViews.find(item => item.source === pair.source);
+    if (checked && !previous && workCount >= batchPairLimit) return;
+    const selected = previous?.comparison === report.stamp ? previous.selected : [];
+    const next = checked ? [...new Set([...selected, action])] : selected.filter(item => item !== action);
+    setStagedViews(current => [...current.filter(item => item.source !== pair.source), ...(next.length ?
+      [{ ...pair, comparison: report.stamp, selected: next }] : [])]);
+    clearPreview(); setError('');
   }
 
   function stop() {
@@ -409,6 +475,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   if (review) return renderPair({ ...review, tablePairs: projectedPairs }, () => setReview(undefined), invalidate, (comparison, selected) => {
     const value = { source: review.source.table, target: review.target.table, comparison, selected };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
+    forgetResult('table', value.source, comparison);
     setNotice(text.staged); setReview(undefined); clearPreview();
   }, staged.find(item => item.source === review.source.table));
   const close = () => { if (!active.current) onClose(); };
@@ -455,14 +522,37 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       {!!pairs.length && <div className="schema-compare-results"><table>
         <thead><tr><th>{text.sourceTable}</th><th>{text.targetTable}</th><th>{text.summary}</th><th>{postgresStructureCompareZh.operation}</th></tr></thead>
         <tbody>{pairs.map(pair => {
-          const result = results.get(pair.source);
+          const result = results.get(resultKey('table', pair.source));
           return <tr key={pair.source}><td>{pair.source}</td><td>{pair.target}</td>
-            <td>{!result ? text.pending : 'error' in result ? `${text.failed} · ${result.error}`
-              : result.total ? text.counts(result.total, result.selectable) : text.same}</td>
+            <td>{comparisonSummary(result)}</td>
             <td><button disabled={!catalogue || busy || unknown} onClick={() => { clearPreview(); setReview(endpoints(pair)); }}>{text.inspect}</button>{' '}
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
+      {!!results.size && <fieldset>
+        <legend>{text.compareDetails}</legend>
+        <p>{text.compareDetailsHint}</p>
+        {comparedPairs.map(item => {
+          const { kind, pair } = item, key = resultKey(kind, pair.source);
+          const result = results.get(key);
+          const label = `${text.objectKind[kind]} · ${pair.source} → ${pair.target} · ${comparisonSummary(result)}`;
+          if (!result || 'error' in result || !result.report.differences.length) return <p key={key}>{label}</p>;
+          const disabled = busy || unknown;
+          if (result.kind === 'table') {
+            const selected = staged.find(plan => plan.source === pair.source && plan.comparison === result.report.stamp);
+            return <ComparedObjectDetails key={key} label={label}>
+              <PostgresTableStructureDifferences key={result.report.stamp} differences={result.report.differences} selected={selected?.selected ?? []}
+                disabled={disabled || !selected && workCount >= batchPairLimit} pick={(id, checked) => pickTableDifference(pair, result.report, id, checked)}/>
+            </ComparedObjectDetails>;
+          }
+          if (item.kind !== 'view') return null;
+          const selected = stagedViews.find(plan => plan.source === pair.source && plan.comparison === result.report.stamp);
+          return <ComparedObjectDetails key={key} label={label}>
+            <PostgresViewStructureDifferences report={result.report} selected={selected?.selected ?? []}
+              disabled={disabled || !selected && workCount >= batchPairLimit} pick={(action, checked) => pickViewDifference(item.pair, result.report, action, checked)}/>
+          </ComparedObjectDetails>;
+        })}
+      </fieldset>}
       {!!pendingViews.length && <fieldset><legend>{text.pendingViews}</legend>
         <ul>{pendingViews.map(pair => <li key={pair.source}>{pair.source} → {pair.target} · {pair.create ? text.plannedView : text.alterView}{' '}
           <button disabled={busy || unknown} onClick={() => { clearPreview(); setViewEditor({ pair }); }}>{text.reviewView}</button>{' '}
@@ -509,7 +599,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           onChange={event => setConfirmation(event.target.value)}/></Field>
         <button className="primary" disabled={busy || unknown || confirmation !== preview.confirmation} onClick={() => void sync(true)}>{text.batchApply}</button>
       </fieldset>}
-      <p role="status">{stopping ? text.stopping : running === 'compare' ? text.progress(results.size, pairs.length)
+      <p role="status">{stopping ? text.stopping : running === 'compare' ? text.progress(results.size, comparedPairs.length)
         : running === 'catalogue' ? text.loading : running === 'preview' ? text.planning : running === 'apply' ? text.batchLoading : notice}</p>
       <ErrorBox message={error}/>
     </div>
@@ -517,7 +607,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       <button disabled={busy} onClick={close}>{postgresStructureCompareZh.close}</button>
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
       {busy && running !== 'catalogue' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
-      <button className="primary" disabled={busy || !catalogue || !pairs.length} onClick={() => void compare()}>{text.run}</button>
+      <button className="primary" disabled={busy || !canCompare} onClick={() => void compare()}>{text.run}</button>
     </footer>
   </Modal>;
 }

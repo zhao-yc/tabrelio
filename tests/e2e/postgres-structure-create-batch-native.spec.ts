@@ -1028,6 +1028,7 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const qualified = (name: string) => `"public"."目录_${name}"`;
   const sameTable = qualified('相同表'), sameView = qualified('相同视图');
+  const preservedView = qualified('保留列视图');
   const newTable = qualified('待建表'), newView = qualified('待建视图');
   const occupied = qualified('序列占用'), reverseOccupied = qualified('来源占用');
   const mismatched = qualified('类型冲突'), targetOnly = qualified('目标独有');
@@ -1038,19 +1039,22 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
   const selectPage = objects.getByRole('button', { name: compare.selectObjectPage, exact: true });
   const add = objects.getByRole('button', { name: compare.addCatalogueObjects, exact: true });
   const pending = batch.getByRole('group', { name: compare.pendingViews, exact: true });
+  const differences = batch.getByRole('group', { name: compare.compareDetails, exact: true });
   const queue = batch.getByRole('group', { name: compare.batchTitle, exact: true });
   const review = batch.getByRole('group', { name: compare.batchSql, exact: true });
   try {
     await left.connect(); await right.connect();
-    await left.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY);
+    await left.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY, note text);
       CREATE VIEW ${sameView} AS SELECT id FROM ${sameTable} WHERE id > 0;
+      CREATE VIEW ${preservedView} AS SELECT 1 AS id;
       CREATE TABLE ${newTable}(id int PRIMARY KEY); INSERT INTO ${newTable} VALUES (7);
       CREATE VIEW ${newView} AS SELECT count(*) FROM ${newTable};
       CREATE TABLE ${occupied}(id int);
       CREATE SEQUENCE ${reverseOccupied};
       CREATE VIEW ${mismatched} AS SELECT 1 AS id`);
-    await right.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY); INSERT INTO ${sameTable} VALUES (31);
+    await right.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY, kept text); INSERT INTO ${sameTable} VALUES (31,'原记录');
       CREATE VIEW ${sameView} AS SELECT id FROM ${sameTable} WHERE id < 0;
+      CREATE VIEW ${preservedView} AS SELECT 1 AS id, '保留'::text AS kept;
       CREATE SEQUENCE ${occupied}; CREATE VIEW ${reverseOccupied} AS SELECT 2 AS id;
       CREATE TABLE ${mismatched}(id int); CREATE TABLE ${targetOnly}(id int PRIMARY KEY)`);
 
@@ -1082,12 +1086,12 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
     await objects.locator('fieldset').screenshot({ path: info.outputPath('对象目录名称占用.png') });
 
     await category.selectOption('matched');
-    await expect(objects.getByRole('checkbox')).toHaveCount(2);
+    await expect(objects.getByRole('checkbox')).toHaveCount(3);
     await selectPage.click();
     await category.selectOption('sourceOnly');
     await expect(objects.getByRole('checkbox')).toHaveCount(2);
     await selectPage.click();
-    await expect(objects.getByText(compare.selectedObjects(4), { exact: true })).toBeVisible();
+    await expect(objects.getByText(compare.selectedObjects(5), { exact: true })).toBeVisible();
 
     // 目录读取后出现占名时，原勾选保留，任何一项都不加入。
     await right.query(`CREATE SEQUENCE ${newTable}`);
@@ -1098,22 +1102,53 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
     await expect(batch.getByRole('table')).toHaveCount(0);
     await right.query(`DROP SEQUENCE ${newTable}`);
     await add.click();
-    await expect(batch.getByRole('status')).toContainText(compare.catalogueObjectsAdded(4));
+    await expect(batch.getByRole('status')).toContainText(compare.catalogueObjectsAdded(5));
     await expect(batch.getByRole('row').filter({ hasText: sameTable })).toBeVisible();
     await expect(queue).toContainText(newTable + ' → ' + newTable);
-    await expect(pending.getByRole('listitem')).toHaveCount(2);
+    await expect(pending.getByRole('listitem')).toHaveCount(3);
     expect((await right.query('SELECT to_regclass($1) AS table_name,to_regclass($2) AS view_name', [newTable, newView])).rows)
       .toEqual([{ table_name: null, view_name: null }]);
 
-    const viewDialog = page.getByRole('dialog', { name: viewText.title, exact: true });
-    for (const [name, action] of [[sameView, 'definition'], [newView, 'create']] as const) {
-      await pending.getByRole('listitem').filter({ hasText: name }).getByRole('button', { name: compare.reviewView, exact: true }).click();
-      await expect(viewDialog.getByLabel(viewText.source + viewText.view, { exact: true })).toHaveValue(name);
-      await viewDialog.getByRole('button', { name: viewText.run, exact: true }).click();
-      await viewDialog.getByRole('checkbox', { name: viewText.actions[action], exact: true }).check();
-      await viewDialog.getByRole('button', { name: viewText.stage, exact: true }).click();
-    }
-    await queue.getByRole('button', { name: compare.batchPlan, exact: true }).click();
+    const compareBatch = () => batch.getByRole('button', { name: compare.run, exact: true }).click();
+    const detailsFor = (name: string) => differences.locator(':scope > details').filter({ hasText: name + ' → ' + name });
+    const openDetails = (name: string) => detailsFor(name).locator(':scope > summary').click();
+    const noteChoice = detailsFor(sameTable).getByRole('checkbox', { name: '字段定义 note', exact: true });
+    const keptChoice = detailsFor(sameTable).getByRole('checkbox', { name: '字段定义 kept', exact: true });
+    const definitionChoice = detailsFor(sameView).getByRole('checkbox', { name: viewText.actions.definition, exact: true });
+    const createChoice = detailsFor(newView).getByRole('checkbox', { name: viewText.actions.create, exact: true });
+    const prepare = () => queue.getByRole('button', { name: compare.batchPlan, exact: true }).click();
+    await compareBatch();
+    await expect(batch.getByRole('status')).toContainText(compare.finished);
+    await openDetails(sameTable);
+    await expect(noteChoice).not.toBeChecked();
+    await expect(keptChoice).not.toBeChecked();
+    await noteChoice.check();
+    await openDetails(sameView);
+    await definitionChoice.check();
+    await openDetails(newView);
+    await createChoice.check();
+    await openDetails(preservedView);
+    await expect(detailsFor(preservedView).getByRole('checkbox', { name: viewText.actions.definition, exact: true })).toBeDisabled();
+    await prepare();
+    await expect(review.locator('pre')).toContainText('ADD COLUMN "note"');
+    await createChoice.uncheck();
+    await expect(review).toHaveCount(0);
+    await createChoice.check();
+
+    // 重读确认目标定义变动后清除该表的旧选择，未变化的视图选择继续可用。
+    await right.query(`COMMENT ON TABLE ${sameTable} IS '比较后的目标备注'`);
+    await compareBatch();
+    await expect(batch.getByRole('status')).toContainText(compare.comparisonSelectionsReset(1));
+    await expect(queue.getByRole('listitem')).toHaveCount(3);
+    await openDetails(sameTable);
+    await expect(noteChoice).not.toBeChecked();
+    await noteChoice.check();
+    await openDetails(sameView);
+    await expect(definitionChoice).toBeChecked();
+    await openDetails(newView);
+    await expect(createChoice).toBeChecked();
+    await detailsFor(sameTable).screenshot({ path: info.outputPath('批量比较中勾选表差异.png') });
+    await prepare();
     await expect(review.locator('pre')).toContainText('CREATE TABLE ' + newTable);
     await expect(review.locator('pre')).toContainText('CREATE VIEW ' + newView);
     await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
@@ -1121,6 +1156,8 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
     await expect(queue).toHaveCount(0);
     await expect(batch.getByRole('alert')).toHaveCount(0);
     expect((await right.query(`SELECT * FROM ${sameView}`)).rows).toEqual([{ id: 31 }]);
+    expect((await right.query(`SELECT id,note,kept FROM ${sameTable}`)).rows).toEqual([{ id: 31, note: null, kept: '原记录' }]);
+    expect((await right.query(`SELECT * FROM ${preservedView}`)).rows).toEqual([{ id: 1, kept: '保留' }]);
     expect((await right.query(`SELECT * FROM ${newView}`)).rows).toEqual([{ count: '0' }]);
     expect((await right.query('SELECT relkind FROM pg_class WHERE oid=to_regclass($1)', [occupied])).rows).toEqual([{ relkind: 'S' }]);
     expect((await right.query(`SELECT * FROM ${targetOnly}`)).rows).toEqual([]);

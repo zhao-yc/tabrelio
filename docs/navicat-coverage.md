@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 可以一轮比较已配对的表和普通视图，直接从同一结果区勾选差异并生成批量预览。重新比较时按对象核对摘要并保留仍有效的选择。M02 继续为部分覆盖。[多表结构比较](development/postgres-structure-compare-20261202.md#多表结构比较)
+
 PostgreSQL 多表结构比较提供表和普通视图的统一目录差异。可跨类别勾选同名对象和源侧独有对象并加入清单，按准确限定名区分类型冲突与序列等名称占用。M02 继续为部分覆盖。[对象目录差异](development/postgres-structure-compare-20261202.md#对象目录差异)
 
 PostgreSQL 结构比较方案可复用已有表、待建空表及已有或待建视图的限定名配对。载入前核对对象类型和补建目标占用，视图恢复后重新比较再暂存。M02 继续为部分覆盖。[结构比较方案和换向](development/postgres-structure-compare-20261202.md#结构比较方案和换向)

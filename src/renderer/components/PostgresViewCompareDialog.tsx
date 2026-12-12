@@ -1,25 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { postgresViewCompareSchema, type PostgresViewCompareDetail, type PostgresViewCompareInput, type PostgresViewPair,
+import { postgresViewCompareSchema, type PostgresViewCompareInput, type PostgresViewPair,
   type PostgresViewComparison, type PostgresViewStaged, type PostgresViewSyncAction, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresViewBatchZh as batchText, postgresViewCompareZh as text } from '../locales/postgresViewCompare.zh-CN';
 import { PostgresViewBatchDialog } from './PostgresViewBatchDialog';
+import { PostgresViewStructureDifferences } from './PostgresStructureDifferences';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 
 type Endpoint = PostgresViewCompareInput['source'];
 type Sides = Pick<PostgresViewCompareInput, 'source' | 'target'>;
-
-function Definition({ label, view }: { label: string; view?: PostgresViewCompareDetail }) {
-  return <fieldset><legend>{label}</legend>{view ? <>
-    <p>{text.comment} · {view.comment ?? text.missing}</p>
-    <p>{text.options} · {view.options.join('、') || text.missing}</p>
-    <details><summary>{text.outputs}</summary><ul>{view.columns.map(column => <li key={column.name}>{column.name} · {column.type}</li>)}</ul></details>
-    <details open><summary>{text.definition}</summary><pre className="pg-create-sql">{view.definition}</pre></details>
-  </> : <p>{text.missing}</p>}</fieldset>;
-}
 
 /** 选择和确认跟随比较快照。提交回执不明时保留现场供核对。 */
 export function PostgresViewCompareDialog({ connections, initial, onBack, onClose, onDirtyChange, onRefresh, onStage, onRemember, initialPair, staged }: {
@@ -130,17 +122,11 @@ export function PostgresViewCompareDialog({ connections, initial, onBack, onClos
         {schemas?.length === 0 && <p>{text.noSchemas}</p>}
         <ErrorBox message={schemaError}/>
       </div>}
-      {report && <>
-        <div className="form-grid"><Definition label={text.source} view={report.source}/><Definition label={text.target} view={report.target}/></div>
-        {!report.differences.length && <p>{text.noDiff}</p>}
-        {report.differences.map(({ action, blocked }) => <label className="check" key={action}>
-          <input type="checkbox" aria-label={text.actions[action]} checked={selected.includes(action)} disabled={disabled || !!blocked} onChange={event => {
-            if (active.current) return;
-            clearPreview();
-            setSelected(event.target.checked ? [...selected, action] : selected.filter(item => item !== action));
-          }}/><span>{text.actions[action]}{blocked && ' · ' + blocked}</span>
-        </label>)}
-      </>}
+      {report && <PostgresViewStructureDifferences report={report} selected={selected} disabled={disabled} pick={(action, checked) => {
+        if (active.current) return;
+        clearPreview();
+        setSelected(current => checked ? [...current, action] : current.filter(item => item !== action));
+      }}/>}
       {preview && <fieldset><legend>{text.statements}</legend>
         <p>{connections.find(connection => connection.id === target.connectionId)?.name} / <strong>{preview.confirmation}</strong></p>
         <pre className="pg-create-sql">{preview.sql.join(';\n\n') + ';'}</pre>

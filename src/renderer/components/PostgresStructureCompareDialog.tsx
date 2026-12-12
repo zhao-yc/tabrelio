@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { postgresStructureCompareZh as text, type PostgresStructureCompareInput,
-  type PostgresStructureColumnDrop, type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
+import { postgresStructureCompareZh as text, postgresStructureSelectionLimit, type PostgresStructureCompareInput,
+  type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresStructureBatchZh as batchText } from '../locales/postgresStructureBatch.zh-CN';
 import { postgresViewCompareZh as viewText } from '../locales/postgresViewCompare.zh-CN';
 import { PostgresStructureBatchDialog } from './PostgresStructureBatchDialog';
+import { ColumnDropEffects, PostgresTableStructureDifferences } from './PostgresStructureDifferences';
 import { PostgresViewCompareDialog } from './PostgresViewCompareDialog';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 
-const pageSize = 25;
 type Endpoint = PostgresStructureCompareInput['source'];
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs'>;
 type Props = {
@@ -19,13 +19,6 @@ type Props = {
   onDirtyChange(value: boolean): void;
   onRefresh(id: string): void;
 };
-
-function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop }) {
-  return <>
-    {!!drop.required.length && <p>{text.dropRequired} · {drop.required.join('、')}</p>}
-    {!!drop.implicit.length && <p>{text.dropImplicit} · {drop.implicit.join('、')}</p>}
-  </>;
-}
 
 export function PostgresStructureCompareDialog(props: Props) {
   const [batch, setBatch] = useState<Sides>();
@@ -52,7 +45,6 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   const [source, setSource] = useState<Endpoint>(sides?.source ?? initial), [target, setTarget] = useState<Endpoint>(sides?.target ?? initial);
   const [report, setReport] = useState<PostgresStructureComparison>();
   const [selected, setSelected] = useState<string[]>([]);
-  const [page, setPage] = useState(0);
   const [preview, setPreview] = useState<PostgresStructureSyncPreview>();
   const [confirmation, setConfirmation] = useState('');
   const [running, setRunning] = useState<'read' | 'preview' | 'apply'>();
@@ -69,10 +61,10 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   }
   function changeEndpoint(set: (value: Endpoint) => void, value: Endpoint) {
     if (active.current || unknown) return;
-    set(value); setReport(undefined); setSelected([]); setPage(0); clearPreview();
+    set(value); setReport(undefined); setSelected([]); clearPreview();
   }
   function pick(id: string, enabled: boolean) {
-    if (active.current || unknown || (enabled && selected.length >= 128)) return;
+    if (active.current || unknown || (enabled && selected.length >= postgresStructureSelectionLimit)) return;
     clearPreview();
     setSelected(current => enabled ? [...current, id] : current.filter(key => key !== id));
   }
@@ -86,7 +78,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     const input = { ...pair, comparison: report?.stamp ?? '', selected };
     try {
       if (operation === 'read') {
-        setReport(undefined); setSelected([]); setPage(0);
+        setReport(undefined); setSelected([]);
         const result = await invoke('postgres.structureCompare.read', pair);
         setReport(result);
         if (staged?.comparison === result.stamp) setSelected(staged.selected);
@@ -117,7 +109,6 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     catch (reason) { if (active.current === taskId) { setError(errorMessage(reason)); setCancelling(false); } }
   }
 
-  const differences = report?.differences ?? [];
   return <Modal title={text.title} wide onClose={() => { if (!active.current) onClose(); }}>
     <div className="modal-content" aria-busy={busy}>
       <p>{text.direction}</p>
@@ -132,33 +123,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
         <CompareEndpoint label={text.target} connections={connections} disabled={disabled} dialect="postgres" value={target}
           change={value => changeEndpoint(setTarget, value)}/>
       </div>}
-      {report && !differences.length && <p>{text.noDiff}</p>}
-      {!!differences.length && <>
-        <p>{text.selected(selected.length)} · {differences.length} 项差异</p>
-        <table>
-          <thead><tr><th>{text.select}</th><th>{text.category}</th><th>{text.name}</th><th>{text.operation}</th></tr></thead>
-          <tbody>{differences.slice(page * pageSize, (page + 1) * pageSize).map(row => {
-            const category = text.categories[row.category];
-            return <tr key={row.id}>
-              <td>{!row.blocked && <input type="checkbox" aria-label={[category, row.name].filter(Boolean).join(' ')}
-                checked={selected.includes(row.id)} disabled={disabled || (selected.length >= 128 && !selected.includes(row.id))}
-                onChange={event => pick(row.id, event.target.checked)}/>}</td>
-              <td>{category}</td><td>{row.name || '—'}</td>
-              <td><details><summary>{row.blocked ?? (row.removal ? text.dropColumn : text.review)}</summary>
-                <div className="form-grid"><div><strong>{text.source}</strong><pre className="pg-create-sql">{row.source ?? text.missing}</pre></div>
-                  <div><strong>{text.target}</strong><pre className="pg-create-sql">{row.target ?? text.missing}</pre></div></div>
-                {row.removal && <ColumnDropEffects drop={row.removal}/>}
-                {row.foreignBinding && <p>{text.foreignBinding} · {row.foreignBinding.source} → {row.foreignBinding.target}</p>}
-              </details></td>
-            </tr>;
-          })}</tbody>
-        </table>
-        {differences.length > pageSize && <div>
-          <button disabled={!page} onClick={() => setPage(page - 1)}>上一页</button>
-          <span>{page + 1} / {Math.ceil(differences.length / pageSize)}</span>
-          <button disabled={(page + 1) * pageSize >= differences.length} onClick={() => setPage(page + 1)}>下一页</button>
-        </div>}
-      </>}
+      {report && <PostgresTableStructureDifferences key={report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}/>}
       {preview && <fieldset>
         <legend>{text.statements}</legend>
         <strong>{preview.confirmation}</strong>

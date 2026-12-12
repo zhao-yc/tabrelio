@@ -16,9 +16,10 @@ const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid(), ta
 const distinct = ({ source, target }: z.infer<typeof pair>) => source.connectionId !== target.connectionId ||
   source.database !== target.database || source.table !== target.table;
 const distinctMessage = '请选择不同的 PostgreSQL 结构比较目标';
+export const postgresStructureSelectionLimit = 128;
 const selection = {
   comparison: z.string().regex(/^[a-f0-9]{64}$/),
-  selected: z.array(z.string().min(1).max(1200)).min(1).max(128).refine(items => new Set(items).size === items.length),
+  selected: z.array(z.string().min(1).max(1200)).min(1).max(postgresStructureSelectionLimit).refine(items => new Set(items).size === items.length),
 };
 export const postgresStructureCompareSchema = pair.strict().refine(distinct, distinctMessage);
 export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict().refine(distinct, distinctMessage);
