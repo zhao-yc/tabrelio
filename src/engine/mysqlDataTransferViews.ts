@@ -5,6 +5,7 @@ import { readViewReferences, type ViewRelation } from '../shared/viewReferences'
 import { mysqlDataTransferLimits, mysqlDataTransferTableKey, type MysqlDataTransferEndpoint,
   type MysqlDataTransferTableReference, type MysqlDataTransferViewMapping } from '../shared/mysqlDataTransfer';
 import type { TableDefinitionContext } from '../shared/tableColumnPatches';
+import type { SchemaCompareTablePair } from '../shared/schemaCompare';
 import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { completionQuery } from './completionQuery';
 import { identifier, qualified } from './sql';
@@ -30,7 +31,7 @@ interface ViewDefinition { name: string; body: string; header: ViewHeader; colla
 interface ViewPlan extends ViewDefinition { sourceName: string; sql: string; before?: ViewDefinition; currentSql?: string; same?: true; blocked?: string;
   requires: string[]; crossFamily?: true; }
 type ViewDependency = { source: MysqlDataTransferTableReference; relation: Relation };
-type ViewBinding = ViewDependency & { target?: MysqlDataTransferTableReference; tableId?: string };
+type ViewBinding = ViewDependency & { target?: MysqlDataTransferTableReference; tableId?: string; tablePair?: true };
 export interface TransferViewSource { definitions: ViewDefinition[]; dependencies: ViewDependency[]; }
 export class ViewProjectionError extends Error {}
 
@@ -243,11 +244,15 @@ function transferViewSql(database: string, view: ViewDefinition, alter: boolean)
 
 /** 所有已存在依赖在任何 DDL 前核对；本批依赖先建表，再按视图引用拓扑顺序创建。 */
 export async function planTransferViews(context: StructureTaskContext, sourceDb: string, target: MysqlDataTransferEndpoint,
-  source: TransferViewSource, names: ReadonlyMap<string, string>, synchronize: boolean, mappings: readonly MysqlDataTransferViewMapping[] = [],
-  targetCollations?: ReadonlyMap<string, string>, existingTargets: readonly ExistingTransferTarget[] = []):
+  source: TransferViewSource, names: ReadonlyMap<string, string>, synchronize: boolean,
+  { mappings = [], tablePairs = [], targetCollations, existingTargets = [] }: {
+    mappings?: readonly MysqlDataTransferViewMapping[]; tablePairs?: readonly SchemaCompareTablePair[];
+    targetCollations?: ReadonlyMap<string, string>; existingTargets?: readonly ExistingTransferTarget[];
+  } = {}):
   Promise<{ views: ViewPlan[]; dependencies: ViewBinding[] }> {
   if (!source.definitions.length) return { views: [], dependencies: [] };
   const explicit = new Map(mappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
+  const tablePairNames = new Map(tablePairs.map(pair => [pair.source, pair.target]));
   const mapCollation = (pair: TableEncodingPair) => targetCollations?.get(pair.charset + '/' + pair.collation) ?? pair.collation;
   const mapColumns = (columns: ViewColumn[]) => columns.map(column => {
     const pair = columnEncoding(column);
@@ -259,14 +264,18 @@ export async function planTransferViews(context: StructureTaskContext, sourceDb:
   const dependencies = source.dependencies.map((dependency): ViewBinding => {
     const ref = dependency.source;
     const paired = ref.database === sourceDb ? pairedTables.get(ref.table) : undefined;
+    const tablePair = ref.database === sourceDb ? tablePairNames.get(ref.table) : undefined;
+    // 此映射来自两侧基本表配对。目录出现同名视图时须返回清单重读，不能换用另一种依赖。
+    if (tablePair && dependency.relation.kind !== 'BASE TABLE')
+      throw Error('视图依赖「' + ref.table + '」已不再是配对的基本表，请重新读取目录');
     // 视图只重绑关系名。写入字段异名时无法证明原视图仍读取所写入的对应字段。
     if (paired?.mapping.fields.some(field => field.target !== null && field.target !== field.source))
       throw Error('视图依赖「' + ref.table + '」的写入字段须保持同名');
-    const binding = ref.database === sourceDb ? { database: target.database, table: paired?.table.name ?? ref.table } : explicit.get(mysqlDataTransferTableKey(ref));
+    const binding = ref.database === sourceDb ? { database: target.database, table: paired?.table.name ?? tablePair ?? ref.table } : explicit.get(mysqlDataTransferTableKey(ref));
     if (!paired && binding && binding.database.toLowerCase() === target.database.toLowerCase() && occupied.has(binding.table.toLowerCase()))
       throw Error('已有视图依赖不能映射到本批选中的目标表或视图');
     const relation = crossFamily ? { ...dependency.relation, columns: mapColumns(dependency.relation.columns) } : dependency.relation;
-    return { ...dependency, relation, ...(binding ? { target: binding } : {}), ...(paired ? { tableId: paired.id } : {}) };
+    return { ...dependency, relation, ...(binding ? { target: binding } : {}), ...(paired ? { tableId: paired.id } : {}), ...(tablePair ? { tablePair: true } : {}) };
   });
   if (dependencies.some(dependency => !dependency.target)) return { views: [], dependencies };
   const existing = new Map(dependencies.map(dependency => [mysqlDataTransferTableKey(dependency.source), dependency.target!]));

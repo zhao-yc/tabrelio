@@ -32,6 +32,7 @@ export const mysqlDataTransferZh = {
   viewAcknowledge: '确认在目标库创建所选表或视图',
   viewLimits: '表和视图合计最多 32 个。视图依赖必须已在目标库存在，或与视图一同传输。',
   viewMappings: '跨库视图依赖映射', viewSourceObject: '源依赖对象', viewTargetDatabase: '视图依赖目标数据库', viewTargetObject: '视图依赖目标对象',
+  pairedViewTables: '视图引用的表配对',
   viewMappingHint: '为每个库外引用指定目标实例上已有的表或视图，应用会核对对象类型和字段。',
   viewMappingMissing: '请配对全部库外视图依赖，再重新预览。',
   invalidViewMapping: '请核对视图依赖的目标数据库和对象名。',

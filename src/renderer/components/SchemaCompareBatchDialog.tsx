@@ -334,13 +334,18 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   function openObjectTransfer(tables: string[], views: string[], viewPairs?: readonly ComparePair[]) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
     const tableNames = viewPairs?.filter(pair => pair.source !== pair.target);
+    const selected = new Set([...tables, ...views]);
+    const viewTablePairs = views.length ? parentPairs.filter(pair => !selected.has(pair.source)) : [];
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
       source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}),
+      ...(viewTablePairs.length ? { viewTablePairs } : {}),
       ...(tableNames?.length ? { tableNames } : {}), content: viewPairs ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
     });
     if (!parsed.success) { setError(mysqlDataTransferZh.invalid); return; }
     setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views,
-      ...(parsed.data.tableNames ? { tableNames: parsed.data.tableNames } : {}), ...(viewPairs ? { synchronizeViews: true as const } : {}) });
+      ...(parsed.data.tableNames ? { tableNames: parsed.data.tableNames } : {}),
+      ...(parsed.data.viewTablePairs ? { viewTablePairs: parsed.data.viewTablePairs } : {}),
+      ...(viewPairs ? { synchronizeViews: true as const } : {}) });
   }
 
   function updateStages(items: SchemaCompareStagedPlan[]) {

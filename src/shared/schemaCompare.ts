@@ -12,10 +12,10 @@ export const schemaCompareScopeSchema = schemaCompareTargetSchema.omit({ table: 
 export type SchemaCompareScope = z.infer<typeof schemaCompareScopeSchema>;
 export const schemaCompareCatalogueSchema = schemaCompareScopeSchema.extend({ taskId: z.string().min(1).max(200).optional() });
 export interface SchemaCompareCatalogueObject { name: string; innoDB: boolean; view?: true; }
-const schemaCompareTablePair = z.object({ source: name, target: name }).strict();
-export type SchemaCompareTablePair = z.infer<typeof schemaCompareTablePair>;
+export const schemaCompareTablePairSchema = z.object({ source: name, target: name }).strict();
+export type SchemaCompareTablePair = z.infer<typeof schemaCompareTablePairSchema>;
 export const schemaCompareInputSchema = z.object({ taskId: z.string().min(1).max(200), source: schemaCompareTargetSchema, target: schemaCompareTargetSchema,
-  parentPairs: z.array(schemaCompareTablePair).min(1).max(batchPairLimit).optional(),
+  parentPairs: z.array(schemaCompareTablePairSchema).min(1).max(batchPairLimit).optional(),
 }).strict().refine(({ source, target, parentPairs }) => !parentPairs || (
   new Set(parentPairs.map(pair => pair.source)).size === parentPairs.length &&
   new Set(parentPairs.map(pair => pair.target)).size === parentPairs.length &&

@@ -267,6 +267,20 @@ it('视图方案按来源库和对象保存依赖映射，拒绝重复、同库�
   ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
 });
 
+it('视图结构预览可接收已有底表配对，拒绝抢用已选对象或重复名称', () => {
+  const viewTablePairs = [{ source: 'orders', target: 'archived_orders' }];
+  const request = { ...configuration, content: 'schema', tables: [], views: ['orders_view'], viewTablePairs, taskId: 'test' };
+  expect(validateCommand('mysql.dataTransfer.preview', request)).toMatchObject({ viewTablePairs });
+  expect(validateCommand('mysql.dataTransfer.preview', { ...request, content: 'syncViews' })).toMatchObject({ viewTablePairs });
+  for (const invalid of [
+    { ...request, tables: ['orders'], views: undefined },
+    { ...request, tables: ['orders'] },
+    { ...request, viewTablePairs: [{ source: 'orders_view', target: 'archived_orders' }] },
+    { ...request, viewTablePairs: [...viewTablePairs, { source: 'orders', target: 'other_archive' }] },
+    { ...request, viewTablePairs: [...viewTablePairs, { source: 'other_orders', target: 'archived_orders' }] },
+  ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
+});
+
 it('在方案中保存源表筛选原值，拒绝全停用条件或仅结构模式的筛选', () => {
   const condition = { table: '历史入库', filterMode: 'any', filters: [
     { column: '金额', operator: '>=', value: '9007199254740993' }, { column: '备注', operator: 'IS NULL' },

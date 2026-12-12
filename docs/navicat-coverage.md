@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+MySQL 和 MariaDB 补建或同步视图时可沿用多表清单中的异名底表配对。预览列出实际绑定，写入前复核目标依赖的类型和列。M02 继续为部分覆盖。[沿用视图底表的配对](development/schema-compare-connected-preview.md#沿用视图底表的配对)
+
 MySQL 和 MariaDB 多表结构同步支持将外键绑定到清单中已配对的异名目标父表。在同批新增父索引时按依赖排序，执行前核对实际父表和索引，提交后回读引用。M02 继续为部分覆盖。[配对已有外键父表](development/schema-compare-connected-preview.md#配对已有外键父表)
 
 MySQL 和 MariaDB 可从多表比较结果展开表差异，直接选择需要同步的变更。生成批量预览前会重读所选表对，定义或目录变化时保留仍有效的选择并提示重新比较。M02 继续为部分覆盖。[批量同步现有表](development/schema-compare-connected-preview.md#批量同步现有表)
