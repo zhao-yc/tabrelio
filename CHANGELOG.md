@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.39 — 多表结构同步与异名依赖配对
+
+MySQL 和 MariaDB 可从多表结果勾选差异并生成同步预览。子表外键和普通视图可按配对引用异名目标表。本版提供 SQLite、PostgreSQL、MySQL 和 MariaDB 的批量数据传输。见[版本说明](docs/releases/v0.29.39.md)。
+
 ## 0.29.38 — 表与视图结构比较
 
 PostgreSQL 可在同一结果区查看和勾选表与普通视图的差异，并生成批量同步预览。PostgreSQL、MySQL 和 MariaDB 的结构比较方案可保存表与视图配对。本版包含四种数据库的批量数据传输。见[版本说明](docs/releases/v0.29.38.md)。
