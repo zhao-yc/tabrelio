@@ -184,22 +184,23 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       for (const pair of next.pairs) {
         if (!pair.mapping && !pair.filter) continue;
         const targets = endpoints(next, pair);
+        let columns: Catalogue;
         try {
-          const [left, right] = await Promise.all([
+          columns = await Promise.all([
             readDataCompareFields(family, targets.source), readDataCompareFields(family, targets.target),
           ]);
           if (pair.mapping) {
-            mappedColumns(left.map(name => ({ name })), pair.mapping, 'source');
-            mappedColumns(right.map(name => ({ name })), pair.mapping, 'target');
-          }
-          if (pair.filter) {
-            const sourceColumn = compareFilterColumn(pair.filter, 'source');
-            const targetColumn = compareFilterColumn(pair.filter, 'target');
-            if (!left.includes(sourceColumn)) throw Error(text.filterColumnMissing('左侧', sourceColumn));
-            if (!right.includes(targetColumn)) throw Error(text.filterColumnMissing('右侧', targetColumn));
+            mappedColumns(columns[0].map(name => ({ name })), pair.mapping, 'source');
+            mappedColumns(columns[1].map(name => ({ name })), pair.mapping, 'target');
           }
         } catch (reason) { throw Error(text.invalidFields(pair.source, pair.target, errorMessage(reason))); }
         if (!mounted.current) return false;
+        if (pair.filter) {
+          const sourceColumn = compareFilterColumn(pair.filter, 'source');
+          const targetColumn = compareFilterColumn(pair.filter, 'target');
+          if (!columns[0].includes(sourceColumn)) throw Error(text.filterColumnMissing('左侧', sourceColumn));
+          if (!columns[1].includes(targetColumn)) throw Error(text.filterColumnMissing('右侧', targetColumn));
+        }
       }
       setBatch({ source: next.source, target: next.target }, next.pairs, names);
       return true;

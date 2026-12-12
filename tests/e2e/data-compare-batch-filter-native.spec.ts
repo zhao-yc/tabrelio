@@ -68,19 +68,30 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     right = await open(1);
     const ddl = (column: string) => '(id INTEGER PRIMARY KEY, ' + column + ' INTEGER NOT NULL, note VARCHAR(32))' +
       (sqlite || postgres ? '' : ' ENGINE=InnoDB');
-    for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma'])
+    for (const db of [left, right]) for (const table of sqlite ? ['alpha', 'beta', 'gamma', 'delta'] : ['alpha', 'beta', 'gamma'])
       await db.exec('CREATE TABLE ' + table + ddl(db === right && table === 'alpha' ? 'district' : 'region'));
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
     await right.exec("INSERT INTO beta VALUES(11,73,'右原值二'),(13,73,'右删除二'),(16,41,'另一范围保留')");
-    for (let start = 1; start <= 10001; start += 500) {
-      const rows = Array.from({ length: Math.min(500, 10002 - start) }, (_, index) => '(' + (start + index) + ",0,'未命中')");
-      await left.exec('INSERT INTO gamma VALUES ' + rows.join(','));
+    if (sqlite) {
+      const series = (start: number, end: number) => `WITH RECURSIVE seq(id) AS (VALUES(${start}) UNION ALL SELECT id+1 FROM seq WHERE id<${end})`;
+      for (const db of [left, right]) {
+        await db.exec(series(1000, 11000) + " INSERT INTO alpha SELECT id,0,'批次外' FROM seq");
+        await db.exec(series(1000, 1129) + " INSERT INTO beta SELECT id,73,'相同' FROM seq");
+        const condition = db === left ? 'id<=5000' : 'id>5000';
+        await db.exec(series(1, 10001) + ` INSERT INTO gamma SELECT id,CASE WHEN ${condition} THEN 99 ELSE 0 END,'预算样本' FROM seq`);
+      }
+      await left.exec(series(1, 10001) + " INSERT INTO delta SELECT id,0,'未命中' FROM seq");
+    } else {
+      for (let start = 1; start <= 10001; start += 500) {
+        const rows = Array.from({ length: Math.min(500, 10002 - start) }, (_, index) => '(' + (start + index) + ",0,'未命中')");
+        await left.exec('INSERT INTO gamma VALUES ' + rows.join(','));
+      }
     }
     const data = async (db: FixtureConnection) => Promise.all([
-      db.read('SELECT id,' + (db === right ? 'district AS region' : 'region') + ',note FROM alpha ORDER BY id'),
-      db.read('SELECT id,region,note FROM beta ORDER BY id'),
+      db.read('SELECT id,' + (db === right ? 'district AS region' : 'region') + ',note FROM alpha WHERE id<1000 ORDER BY id'),
+      db.read('SELECT id,region,note FROM beta WHERE id<1000 ORDER BY id'),
     ]);
     const sourceSnapshot = await data(left), targetSnapshot = await data(right);
     if (sqlite) {
@@ -152,7 +163,8 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const rows = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr');
     const pair = (name: string) => rows.filter({ has: page.getByRole('cell', { name: relation(name), exact: true }) });
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
-    for (const [table, value] of [['beta', '73'], ['gamma', '99']]) {
+    const filterPairs = sqlite ? [['beta', '73'], ['gamma', '99'], ['delta', '99']] : [['beta', '73'], ['gamma', '99']];
+    for (const [table, value] of filterPairs) {
       await pair(table).getByRole('button', { name: batch.editFilter, exact: true }).click();
       const editor = overview.getByRole('region', { name: batch.filterEditor(relation(table), relation(table)), exact: true });
       await editor.getByLabel(text.filterColumn, { exact: true }).fill('region');
@@ -168,7 +180,13 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await expect(pair(table)).toContainText('仅左侧 1 · 仅右侧 1 · 字段值不同 1');
     }
     await expect(pair('gamma')).toContainText(text.independentScope);
-    await expect(pair('gamma')).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 0');
+    await expect(pair('gamma')).toContainText(sqlite
+      ? '仅左侧 5000 · 仅右侧 5001 · 字段值不同 0' : '仅左侧 0 · 仅右侧 0 · 字段值不同 0');
+    if (sqlite) {
+      await expect(pair('beta')).toContainText('相同 130');
+      await expect(pair('delta')).toContainText(text.matchedScope);
+      await expect(pair('delta')).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 0');
+    }
     await prepare.click();
     await expect(overview.getByRole('alert')).toContainText('筛选范围无法完整核对，不能生成批量同步预览');
     expect(await data(right)).toEqual(targetSnapshot);
@@ -183,7 +201,15 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('district', 'region'), exact: true })).toBeVisible();
     await expect(pair('beta').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
     await profiles.getByLabel(profileText.select, { exact: true }).selectOption('按表核对范围');
-    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    const applyProfile = profiles.getByRole('button', { name: profileText.apply, exact: true });
+    if (sqlite) {
+      await right.exec('ALTER TABLE delta RENAME COLUMN region TO removed_filter');
+      await applyProfile.click();
+      await expect(profiles.getByRole('alert')).toHaveText(batch.filterColumnMissing('右侧', 'region'));
+      await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('district', 'region'), exact: true })).toBeVisible();
+      await right.exec('ALTER TABLE delta RENAME COLUMN removed_filter TO region');
+    }
+    await applyProfile.click();
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
     await pair('alpha').getByRole('button', { name: batch.review, exact: true }).click();
     await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveValue('region');
@@ -205,6 +231,10 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       [{ id: 11, region: 0, note: '左更新二' }, { id: 12, region: 73, note: '左新增二' }, { id: 16, region: 41, note: '另一范围保留' }],
     ]);
     expect(await data(left)).toEqual(sourceSnapshot);
+    if (sqlite) {
+      expect(await right.read("SELECT count(*) AS total FROM alpha WHERE id>=1000 AND district=0 AND note='批次外'")).toEqual([{ total: 10001 }]);
+      expect(await right.read("SELECT count(*) AS total FROM beta WHERE id>=1000 AND region=73 AND note='相同'")).toEqual([{ total: 130 }]);
+    }
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

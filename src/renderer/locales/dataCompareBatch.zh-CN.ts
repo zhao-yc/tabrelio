@@ -19,7 +19,7 @@ export const dataCompareBatchZh = {
   invalidFilter: '请核对筛选列名和筛选值。', filterColumnMissing: (side: string, column: string) => `${side}表缺少筛选列「${column}」。`,
   fieldEditor: (source: string, target: string) => `字段映射（${source} → ${target}）`,
   needsKey: '请选择至少一对匹配键',
-  invalidFields: (source: string, target: string, reason: string) => `表对设置已失效（${source} → ${target}）。${reason}`,
+  invalidFields: (source: string, target: string, reason: string) => `字段映射已失效（${source} → ${target}）。${reason}`,
   return: '返回单表比较',
   run: '比较所选表对',
   cancel: '停止批次',

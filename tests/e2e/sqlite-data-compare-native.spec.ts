@@ -302,10 +302,13 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await modal.getByLabel(text.filterType, { exact: true }).selectOption('integer');
     await modal.getByLabel(text.filterValue, { exact: true }).fill('10001');
     await run.click();
-    await expect(modal.getByText(text.independentScope, { exact: true })).toBeVisible();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
     await expect(modal.getByRole('status')).toContainText('仅右侧 1');
-    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toHaveCount(0);
+    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toBeDisabled();
 
+    const series = 'WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id<10001) ';
+    seed(left, series + "INSERT INTO mapped_source SELECT id,X'AB','范围外','未命中' FROM seq");
+    seed(right, series + "INSERT INTO mapped_target SELECT id,X'CD','范围外','未命中' FROM seq");
     await choose(text.source, '比较左库', 'mapped_source');
     await choose(text.target, '比较右库', 'mapped_target');
     await modal.getByLabel(text.filterColumn, { exact: true }).fill('scope');
@@ -316,7 +319,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await mapField('raw', 'payload', false);
     const readMapped = () => {
       const db = new DatabaseSync(right, { readOnly: true });
-      try { return db.prepare('SELECT CAST(identifier AS TEXT) AS id, hex(payload) AS value, local_note FROM mapped_target').get(); }
+      try { return db.prepare('SELECT CAST(identifier AS TEXT) AS id, hex(payload) AS value, local_note FROM mapped_target WHERE identifier=9223372036854775807').get(); }
       finally { db.close(); }
     };
     const prepareMapped = async () => {
@@ -329,7 +332,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
       await modal.getByLabel(sync.confirm, { exact: true }).fill('main.mapped_target');
     };
     await prepareMapped();
-    seed(right, "UPDATE mapped_target SET local_note='预览后编辑'");
+    seed(right, "UPDATE mapped_target SET local_note='预览后编辑' WHERE identifier=9223372036854775807");
     await apply.click();
     await expect(modal.getByRole('alert')).toContainText('原记录已被其他操作修改');
     expect(readMapped()).toEqual({ id: '9223372036854775807', value: '00FF81', local_note: '预览后编辑' });
@@ -338,6 +341,10 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await apply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认提交' })).toBeVisible();
     expect(readMapped()).toEqual({ id: '9223372036854775807', value: '00FF80', local_note: '预览后编辑' });
+    const outside = new DatabaseSync(right, { readOnly: true });
+    try {
+      expect(outside.prepare("SELECT count(*) AS total FROM mapped_target WHERE local_note='范围外' AND payload=X'CD'").get()?.total).toBe(10001);
+    } finally { outside.close(); }
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

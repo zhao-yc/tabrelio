@@ -1,9 +1,14 @@
 import { mappedColumns, mappedKeyNames } from '../shared/dataCompareMapping';
 import type { SqliteSyncEvidence } from './sqliteDataSync';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
-import type { SqliteValue } from '../engine/sqlite/protocol';
+import type { SqliteColumn, SqliteValue } from '../engine/sqlite/protocol';
 import { sqliteDataCompareLimits as limits, type SqliteDataCompareInput, type SqliteDataCompareOutput, type SqliteDataCompareRow, type SqliteDataCompareEndpoint } from '../shared/sqliteDataCompare';
+import { sqliteTableBrowseLimits } from '../shared/sqliteTableBrowse';
+import { sqliteQueryRecordKey } from './sqliteQueryRecord';
 import { buildSqliteTableSelect, readSqliteTableCatalogue, readSqliteTableRows, sqliteExactTextProjection, type SqliteTableBrowseControl } from './sqliteTableBrowse';
+
+type KeyScope = ReadonlyMap<string, SqliteValue[]>;
+const rowLimitError = 'SQLite 比较每侧最多 10,000 行，请缩小筛选范围';
 
 function integer(value: SqliteValue): number {
   if (!value || typeof value !== 'object' || value.type !== 'integer') throw Error('SQLite 主键目录无效');
@@ -29,23 +34,53 @@ function sameValue(left: SqliteValue, right: SqliteValue): boolean {
 }
 
 async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoint, catalogue: Awaited<ReturnType<typeof describe>>,
-  columns: string[], keyColumns: string[], input: SqliteDataCompareInput, control: SqliteTableBrowseControl, scope?: ReadonlySet<string>) {
-  const query = buildSqliteTableSelect({ ...target, taskId: input.taskId, filters: input.filters, mode: input.mode, sort: [], offset: 0, limit: 1 },
-    catalogue.columns, columns, true, sqliteExactTextProjection);
-  const rows = await readSqliteTableRows(driver, query.sql + ' LIMIT ' + (limits.rows + 1), query.parameters, limits.rows + 1, control, actual => {
-    if (actual.length !== columns.length || actual.some((column, index) => column.name !== columns[index])) throw Error('SQLite 比较结果与当前字段目录不同');
-  }, limits.bytes);
-  if (rows.length > limits.rows) throw Error('SQLite 比较每侧最多 10,000 行，请缩小筛选范围');
-  const indexes = keyColumns.map(name => columns.indexOf(name));
+  columns: string[], keyColumns: string[], input: SqliteDataCompareInput, control: SqliteTableBrowseControl, scope?: KeyScope) {
   const indexed = new Map<string, { key: SqliteValue[]; values: SqliteValue[] }>();
-  for (const values of rows) {
-    if (values.length !== columns.length) throw Error('SQLite 比较结果行不完整');
-    const key = indexes.map(index => values[index]);
-    const id = JSON.stringify(key);
-    if (scope && !scope.has(id)) continue;
-    if (key.some(value => value === null || value === undefined)) throw Error('匹配范围含 NULL 主键，无法逐行匹配');
-    if (indexed.has(id)) throw Error('匹配范围含重复主键，无法逐行匹配');
-    indexed.set(id, { key, values });
+  if (scope?.size === 0) return indexed;
+  const query = buildSqliteTableSelect({ ...target, taskId: input.taskId, filters: scope ? [] : input.filters, mode: input.mode, sort: [], offset: 0, limit: 1 },
+    catalogue.columns, columns, true, sqliteExactTextProjection);
+  const header = (actual: SqliteColumn[]) => {
+    if (actual.length !== columns.length || actual.some((column, index) => column.name !== columns[index])) throw Error('SQLite 比较结果与当前字段目录不同');
+  };
+  const indexes = keyColumns.map(name => columns.indexOf(name));
+  let readCount = 0, readBytes = 0;
+  async function append(where: string, parameters: SqliteValue[], keys?: KeyScope) {
+    const limit = limits.rows + 1 - readCount;
+    const rows = await readSqliteTableRows(driver, query.sql + where + ' LIMIT ' + limit, parameters, limit,
+      control, header, Math.max(1, limits.bytes - readBytes));
+    readCount += rows.length;
+    if (readCount > limits.rows) throw Error(rowLimitError);
+    for (const values of rows) {
+      // 每批共享原有字节预算。计量与 SQLite utility 的逐行 JSON 加换行一致。
+      if (keys) {
+        readBytes += Buffer.byteLength(JSON.stringify(values)) + 1;
+        if (readBytes > limits.bytes) throw Error('SQLite 比较结果超过 8 MiB，请缩小筛选范围');
+      }
+      if (values.length !== columns.length) throw Error('SQLite 比较结果行不完整');
+      const key = indexes.map(index => values[index]);
+      const id = JSON.stringify(key);
+      if (keys && !keys.has(id)) continue;
+      if (key.some(value => value === null || value === undefined)) throw Error('匹配范围含 NULL 主键，无法逐行匹配');
+      if (indexed.has(id)) throw Error('匹配范围含重复主键，无法逐行匹配');
+      indexed.set(id, { key, values });
+    }
+  }
+  // 每个键字段绑定存储类型和原值，单批满足 utility 参数预算并限制 OR 表达式深度。
+  const batchSize = Math.min(128, Math.floor(sqliteTableBrowseLimits.parameters / (keyColumns.length * 2)));
+  if (!scope || !batchSize) {
+    await append('', query.parameters, scope);
+    return indexed;
+  }
+  const entries = [...scope];
+  for (let offset = 0; offset < entries.length; offset += batchSize) {
+    const batch = new Map(entries.slice(offset, offset + batchSize));
+    const parameters: SqliteValue[] = [];
+    const conditions = [...batch.values()].map(key => '(' + sqliteQueryRecordKey(
+      new Map(keyColumns.map((name, index) => [name, key[index]])), keyColumns,
+      value => { parameters.push(value); return '?'; },
+    ) + ')');
+    // 实际读回后按比较引擎的精确键再核一次，例如 SQL 认为相等的两个浮点零。
+    await append(' WHERE ' + conditions.join(' OR '), parameters, batch);
   }
   return indexed;
 }
@@ -85,14 +120,16 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
   const writableNames = new Set(writable);
   const writableTarget = !!capture && identity && targetColumns.every(name => writableNames.has(name));
   const filtered = input.filters.some(filter => filter.enabled !== false);
-  const unfiltered = filtered ? { ...input, filters: [] } : input;
-  let matched: ReadonlySet<string> | undefined;
-  if (filtered && (writableTarget || input.summaryOnly)) {
-    const scope = new Set([...a.keys(), ...b.keys()]);
+  let matched: KeyScope | undefined;
+  if (filtered) {
+    const scope = new Map<string, SqliteValue[]>();
+    for (const table of [a, b]) for (const [id, row] of table) scope.set(id, row.key);
     try {
-      // 条件外同键行仍存在于原事务。两侧完整核对后才替换结果，以免把未命中误当作缺行。
-      const sourceRows = await data(left, input.source, source, columns, sourceKeys, unfiltered, control, scope);
-      const targetRows = await data(right, input.target, target, targetColumns, targetKeys, unfiltered, control, scope);
+      // 两侧均保留原快照，只读取命中键并集。条件外同键行仍参与匹配，避免假增删。
+      const sourceRows = await data(left, input.source, source, columns, sourceKeys, input, control, scope);
+      const targetRows = await data(right, input.target, target, targetColumns, targetKeys, input, control, scope);
+      if ([...a.keys()].some(key => !sourceRows.has(key)) || [...b.keys()].some(key => !targetRows.has(key)))
+        throw Error('SQLite 筛选范围内的已知记录未能按原键回读');
       a = sourceRows;
       b = targetRows;
       matched = scope;
@@ -123,13 +160,14 @@ export async function compareSqliteTables(left: SqliteDriverSession, right: Sqli
     const originalColumns = [...targetColumns, ...writable.filter(name => !targetColumns.includes(name))];
     let originals: typeof b | undefined = b;
     if (originalColumns.length !== targetColumns.length && syncRows.some(row => row.before)) {
-      try { originals = await data(right, input.target, target, originalColumns, targetKeys, unfiltered, control, matched); }
+      try { originals = await data(right, input.target, target, originalColumns, targetKeys, input, control, matched); }
       catch { check(); originals = undefined; }
     }
     const version = await readSqliteTableRows(right, 'PRAGMA main.schema_version', [], 1, control);
     if (!version[0]?.[0] || typeof version[0][0] !== 'object' || version[0][0].type !== 'integer') throw Error('SQLite 同步目录版本无效');
-    if (originals) {
-      for (const row of syncRows) if (row.before) row.before = originals.get(JSON.stringify(row.key))!.values;
+    const originalRows = originals;
+    if (originalRows && syncRows.every(row => !row.before || originalRows.has(JSON.stringify(row.key)))) {
+      for (const row of syncRows) if (row.before) row.before = originalRows.get(JSON.stringify(row.key))!.values;
       capture!({ target: input.target, identity, catalogue: target, schemaVersion: version[0][0].value,
         columns: targetColumns, originalColumns, keyColumns: targetKeys, rows: syncRows });
     }
