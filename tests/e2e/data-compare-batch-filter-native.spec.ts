@@ -25,7 +25,7 @@ type FixtureConnection = { exec(sql: string): Promise<void>; read(sql: string): 
 test('多表同步使用各表筛选，既核对同键行也拒绝不完整范围', async ({}, info) => {
   test.setTimeout(90000);
   const sqlite = dialect === 'sqlite', postgres = dialect === 'postgresql';
-  const keyedScope = sqlite || postgres;
+  const mysqlFamily = !sqlite && !postgres;
   const targetDialect = process.env.DBARK_BATCH_FILTER_TARGET_DIALECT ?? dialect;
   const user = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -67,29 +67,31 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
   let right: FixtureConnection | undefined;
   try {
     right = await open(1);
-    const ddl = (column: string) => '(id INTEGER PRIMARY KEY, ' + column + ' INTEGER NOT NULL, note VARCHAR(32))' +
-      (sqlite || postgres ? '' : ' ENGINE=InnoDB');
-    for (const db of [left, right]) for (const table of keyedScope ? ['alpha', 'beta', 'gamma', 'delta'] : ['alpha', 'beta', 'gamma'])
-      await db.exec('CREATE TABLE ' + table + ddl(db === right && table === 'alpha' ? 'district' : 'region'));
+    for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma', 'delta']) {
+      const mappedTarget = db === right && table === 'alpha';
+      await db.exec('CREATE TABLE ' + table + ' (id INTEGER' + (mysqlFamily && mappedTarget ? ' NOT NULL' : ' PRIMARY KEY') +
+        ', ' + (mappedTarget ? 'district' : 'region') + ' INTEGER NOT NULL, note VARCHAR(32))' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
+    }
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
     await right.exec("INSERT INTO beta VALUES(11,73,'右原值二'),(13,73,'右删除二'),(16,41,'另一范围保留')");
-    if (keyedScope) {
-      const series = (start: number, end: number) => `WITH RECURSIVE seq(id) AS (VALUES(${start}) UNION ALL SELECT id+1 FROM seq WHERE id<${end})`;
-      for (const db of [left, right]) {
-        await db.exec(series(1000, 11000) + " INSERT INTO alpha SELECT id,0,'批次外' FROM seq");
-        await db.exec(series(1000, 1129) + " INSERT INTO beta SELECT id,73,'相同' FROM seq");
-        const condition = db === left ? 'id<=5000' : 'id>5000';
-        await db.exec(series(1, 10001) + ` INSERT INTO gamma SELECT id,CASE WHEN ${condition} THEN 99 ELSE 0 END,'预算样本' FROM seq`);
+    const fill = async (db: FixtureConnection, table: string, first: number, last: number, region: (id: number) => number, note: string) => {
+      for (let start = first; start <= last; start += 500) {
+        const rows = Array.from({ length: Math.min(500, last + 1 - start) }, (_, index) => {
+          const id = start + index;
+          return '(' + id + ',' + region(id) + ", '" + note + "')";
+        });
+        await db.exec('INSERT INTO ' + table + ' VALUES ' + rows.join(','));
       }
-      await left.exec(series(1, 10001) + " INSERT INTO delta SELECT id,0,'未命中' FROM seq");
-    } else {
-      for (let start = 1; start <= 10001; start += 500) {
-        const rows = Array.from({ length: Math.min(500, 10002 - start) }, (_, index) => '(' + (start + index) + ",0,'未命中')");
-        await left.exec('INSERT INTO gamma VALUES ' + rows.join(','));
-      }
+    };
+    for (const db of [left, right]) {
+      await fill(db, 'alpha', 1000, 11000, () => 0, '批次外');
+      await fill(db, 'beta', 1000, 1129, () => 73, '相同');
+      await fill(db, 'gamma', 1, 10001, id => (db === left ? id <= 5000 : id > 5000) ? 99 : 0, '预算样本');
     }
+    await fill(left, 'delta', 1, 10001, () => 0, '未命中');
+    if (mysqlFamily) await right.exec("ALTER TABLE alpha ADD COLUMN local_only VARCHAR(32) NOT NULL DEFAULT '保留'");
     const data = async (db: FixtureConnection) => Promise.all([
       db.read('SELECT id,' + (db === right ? 'district AS region' : 'region') + ',note FROM alpha WHERE id<1000 ORDER BY id'),
       db.read('SELECT id,region,note FROM beta WHERE id<1000 ORDER BY id'),
@@ -164,8 +166,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const rows = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr');
     const pair = (name: string) => rows.filter({ has: page.getByRole('cell', { name: relation(name), exact: true }) });
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
-    const filterPairs = keyedScope ? [['beta', '73'], ['gamma', '99'], ['delta', '99']] : [['beta', '73'], ['gamma', '99']];
-    for (const [table, value] of filterPairs) {
+    for (const [table, value] of [['beta', '73'], ['gamma', '99'], ['delta', '99']]) {
       await pair(table).getByRole('button', { name: batch.editFilter, exact: true }).click();
       const editor = overview.getByRole('region', { name: batch.filterEditor(relation(table), relation(table)), exact: true });
       await editor.getByLabel(text.filterColumn, { exact: true }).fill('region');
@@ -181,13 +182,10 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await expect(pair(table)).toContainText('仅左侧 1 · 仅右侧 1 · 字段值不同 1');
     }
     await expect(pair('gamma')).toContainText(text.independentScope);
-    await expect(pair('gamma')).toContainText(keyedScope
-      ? '仅左侧 5000 · 仅右侧 5001 · 字段值不同 0' : '仅左侧 0 · 仅右侧 0 · 字段值不同 0');
-    if (keyedScope) {
-      await expect(pair('beta')).toContainText('相同 130');
-      await expect(pair('delta')).toContainText(text.matchedScope);
-      await expect(pair('delta')).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 0');
-    }
+    await expect(pair('gamma')).toContainText('仅左侧 5000 · 仅右侧 5001 · 字段值不同 0');
+    await expect(pair('beta')).toContainText('相同 130');
+    await expect(pair('delta')).toContainText(text.matchedScope);
+    await expect(pair('delta')).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 0');
     await prepare.click();
     await expect(overview.getByRole('alert')).toContainText('筛选范围无法完整核对，不能生成批量同步预览');
     expect(await data(right)).toEqual(targetSnapshot);
@@ -224,18 +222,37 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const preview = overview.getByRole('group', { name: sync.previewTitle, exact: true });
     await expect(preview).toContainText('插入 2 · 更新 2 · 删除 2');
     const first = sqlite ? 'main.alpha' : postgres ? targetDb + '."public"."alpha"' : '`' + targetDb + '`.`alpha`';
-    await overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(first + ' 等 2 张表');
-    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    const apply = async () => {
+      await overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true }).fill(first + ' 等 2 张表');
+      await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    };
+    if (mysqlFamily) {
+      await right.exec("INSERT INTO alpha(id,district,note) VALUES(1,0,'新增重复键')");
+      const withDuplicate = await data(right);
+      await apply();
+      await expect(overview.getByRole('alert')).toContainText('右侧映射键重复或原值已变化');
+      expect(await data(right)).toEqual(withDuplicate);
+      await right.exec("DELETE FROM alpha WHERE id=1 AND note='新增重复键'");
+      await prepare.click();
+      await expect(preview).toContainText('插入 2 · 更新 2 · 删除 2');
+      await right.exec("UPDATE alpha SET local_only='并发原值' WHERE id=1");
+      await apply();
+      await expect(overview.getByRole('alert')).toContainText('右侧映射键重复或原值已变化');
+      expect(await data(right)).toEqual(targetSnapshot);
+      await prepare.click();
+      await expect(preview).toContainText('插入 2 · 更新 2 · 删除 2');
+    }
+    await apply();
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
     expect(await data(right)).toEqual([
       [{ id: 1, region: 41, note: '左更新' }, { id: 2, region: 0, note: '范围外右' }, { id: 3, region: 41, note: '左新增' }, { id: 6, region: 0, note: '外侧右独有' }],
       [{ id: 11, region: 0, note: '左更新二' }, { id: 12, region: 73, note: '左新增二' }, { id: 16, region: 41, note: '另一范围保留' }],
     ]);
     expect(await data(left)).toEqual(sourceSnapshot);
-    if (keyedScope) {
-      expect(await right.read("SELECT CAST(count(*) AS INTEGER) AS total FROM alpha WHERE id>=1000 AND district=0 AND note='批次外'")).toEqual([{ total: 10001 }]);
-      expect(await right.read("SELECT CAST(count(*) AS INTEGER) AS total FROM beta WHERE id>=1000 AND region=73 AND note='相同'")).toEqual([{ total: 130 }]);
-    }
+    const integer = mysqlFamily ? 'SIGNED' : 'INTEGER';
+    expect(await right.read(`SELECT CAST(count(*) AS ${integer}) AS total FROM alpha WHERE id>=1000 AND district=0 AND note='批次外'`)).toEqual([{ total: 10001 }]);
+    expect(await right.read(`SELECT CAST(count(*) AS ${integer}) AS total FROM beta WHERE id>=1000 AND region=73 AND note='相同'`)).toEqual([{ total: 130 }]);
+    if (mysqlFamily) expect(await right.read('SELECT local_only FROM alpha WHERE id=1')).toEqual([{ local_only: '并发原值' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

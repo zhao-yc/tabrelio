@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { validateCommand } from '../../src/shared/validation';
+import { MysqlCompareBudgetError, readMysqlCompareKeys, type MysqlCompareContext } from '../../src/engine/mysqlCompareRows';
 
 const request = {
   source: { connectionId: 'mysql', database: 'db' },
@@ -32,5 +33,21 @@ describe('MySQL／MariaDB 多表同步合同', () => {
     const apply = { taskId: request.taskId, previewId: request.taskId, confirmation: '`db`.`x.y` 等 2 张表' };
     expect(validateCommand('mysql.compareData.batchApply', apply)).toEqual(apply);
     expect(() => validateCommand('mysql.compareData.batchApply', { ...apply, target: request.target })).toThrow();
+  });
+});
+
+describe('MySQL／MariaDB 按键回读', () => {
+  it('分批回读共享字节预算，并把原行字节和列名一起计入', async () => {
+    const columns = [{ name: 'id', type: 'int' }, { name: 'note', type: 'longtext' }];
+    const keys = new Map(Array.from({ length: 129 }, (_, id) => [JSON.stringify([id]), [id]]));
+    const note = 'x'.repeat(4 * 1024 * 1024);
+    const page = vi.fn().mockResolvedValueOnce({ columns, rows: [{ id: 0, note }], hasMore: false })
+      .mockResolvedValueOnce({ columns, rows: [{ id: 128, note }], hasMore: false });
+    const context = { page, commandStarted: () => () => {}, checkCancelled: () => {} } as unknown as MysqlCompareContext;
+    await expect(readMysqlCompareKeys(context, { ...request.target, table: 'items' }, columns, ['id'], keys))
+      .rejects.toBeInstanceOf(MysqlCompareBudgetError);
+    expect(page.mock.calls.map(([sql, params]) => [sql.match(/LIMIT \d+$/)?.[0], params.length])).toEqual([
+      ['LIMIT 10001', 128], ['LIMIT 10000', 1],
+    ]);
   });
 });

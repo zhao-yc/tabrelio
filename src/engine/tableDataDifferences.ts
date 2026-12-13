@@ -30,6 +30,35 @@ export function tableDataKey(values: CellValue[], types: string[]): string {
   return JSON.stringify(values.map((value, index) => keyValue(value, types[index])));
 }
 
+export type TableCompareKeyScope = ReadonlyMap<string, CellValue[]>;
+
+/** 汇集两侧命中的键并按同一列序对齐。重复键检查限定在各侧，不能把跨侧匹配误判为重复。 */
+export function tableCompareKeyScope(left: TableDataSnapshot, right: TableDataSnapshot, mapped: boolean, dialect: string) {
+  const rightKeys = mapped ? right.keys : left.keys;
+  if (left.keys.length !== right.keys.length || rightKeys.some(name => !right.keys.includes(name))) return;
+  const indexes = (snapshot: TableDataSnapshot, keys: string[]) => keys.map(name => {
+    const index = snapshot.columns.findIndex(column => column.name === name);
+    if (index < 0) throw Error(dialect + ' 比较键不在已核验的投影中');
+    return index;
+  });
+  const a = indexes(left, left.keys), b = indexes(right, rightKeys);
+  const types = a.map(index => left.columns[index].type);
+  if (b.some((index, position) => right.columns[index].type !== types[position])) return;
+  const values = new Map<string, CellValue[]>();
+  for (const [snapshot, positions] of [[left, a], [right, b]] as const) {
+    const seen = new Set<string>();
+    for (const row of snapshot.rows) {
+      const key = positions.map(index => row[index]);
+      if (key.some(value => value == null)) throw Error(dialect + ' 比较发现空主键');
+      const id = tableDataKey(key, types);
+      if (seen.has(id)) throw Error(dialect + ' 比较发现重复的主键表示');
+      seen.add(id);
+      values.set(id, key);
+    }
+  }
+  return { values, rightKeys };
+}
+
 /** 任一侧命中的键纳入比较。保留原快照行号，让写入凭据与每条匹配记录一一对应。 */
 export function matchedTablePositions(source: TableDataRead<TableDataSnapshot>, target: TableDataRead<TableDataSnapshot>, mapped: boolean) {
   if (!source.complete || !target.complete) return;

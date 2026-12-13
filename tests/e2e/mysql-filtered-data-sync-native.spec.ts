@@ -18,22 +18,37 @@ test('按任一侧命中的键同步筛选差异，保留范围外行和未映�
       ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535) ||
       ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key])) throw Error('只允许隔离源码和双端回环实库');
   const database = owner + '_a', overflow = owner + '_b', user = owner + '_writer';
-  const connect = (port: number) => mysql.createConnection({ host: '127.0.0.1', port, user, password });
+  const connect = (port: number) => mysql.createConnection({ host: '127.0.0.1', port, user, password, charset: 'utf8mb4_bin' });
   const left = await connect(ports[0]);
   const right = await connect(ports[1]);
+  const locker = await connect(ports[1]);
   const { page } = ownedDesktopResources(info);
   try {
     const versions = await Promise.all([left, right].map(async client => (await client.query<RowDataPacket[]>('SELECT VERSION() AS version'))[0][0].version));
-    expect(versions[0]).toMatch(/^8\.(0|4)\./);
+    expect(versions[0]).toMatch(/^(?:5\.7|8\.(?:0|4))\./);
     expect(versions[1]).toMatch(/^(10\.11|11\.4)\..*MariaDB/);
     console.log('实库版本', versions.join(' / '));
     const rows = async (client: typeof left) => (await client.query<RowDataPacket[]>(
-      'SELECT CAST(id AS CHAR) AS id,note,HEX(raw) AS bytes,conflict_value AS spare FROM ' + database + '.ledger ORDER BY id'))[0];
+      'SELECT CAST(id AS CHAR) AS id,note,HEX(raw) AS bytes,conflict_value AS spare FROM ' + database + '.ledger WHERE id<1000 ORDER BY id'))[0];
     for (const client of [left, right]) await client.query('DELETE FROM ' + database + '.ledger');
     await left.query('INSERT INTO ' + database + '.ledger (id,note,raw,conflict_value) VALUES ' +
       "(1,'命中-左',X'00FF',NULL),(2,'左未中',X'AA',NULL),(3,'命中-仅左',NULL,NULL),(5,'范围外-左',NULL,NULL),(7,'范围外-仅左',NULL,NULL)");
     await right.query('INSERT INTO ' + database + '.ledger (id,note,raw,conflict_value) VALUES ' +
       "(1,'右未中',X'FF00',NULL),(2,'命中-右',X'BB',NULL),(4,'命中-仅右',NULL,NULL),(5,'范围外-右',NULL,NULL),(6,'范围外-仅右',NULL,NULL)");
+    for (const client of [left, right]) for (let start = 1000; start <= 11000; start += 500) {
+      const values = Array.from({ length: Math.min(500, 11001 - start) }, (_, index) => '(' + (start + index) + ", '范围外批量')");
+      await client.query('INSERT INTO ' + database + '.ledger (id,note) VALUES ' + values.join(','));
+    }
+    const precision = database + '.precision_keys';
+    for (const [client, charset] of [[left, 'utf8mb4'], [right, 'latin1']] as const) {
+      await client.query(`CREATE TABLE ${precision} (id BIGINT UNSIGNED, code VARCHAR(24) CHARACTER SET ${charset} COLLATE ${charset}_bin,
+        amount DECIMAL(38,18), bits BIT(64), elapsed TIME(3), moment DATETIME(3), raw VARBINARY(8), note VARCHAR(32),
+        PRIMARY KEY (id,code,amount,bits,elapsed,moment,raw)) ENGINE=InnoDB`);
+      const key = "18446744073709551615, 'café', 9007199254740993.000000000000000001, CAST(18446744073709551615 AS UNSIGNED), '-27:00:01.120', '2026-09-01 01:00:00.000', X'00FF'";
+      await client.query(`INSERT INTO ${precision} VALUES (${key}, '${client === left ? 'match left' : 'outside right'}')`);
+    }
+    await left.query(`INSERT INTO ${precision} VALUES (18446744073709551614,'🙂',1,0,'00:00:00','2026-09-01 01:00:00',X'01','match left')`);
+    await right.query(`INSERT INTO ${precision} VALUES (18446744073709551614,'résumé',1,0,'00:00:00','2026-09-01 01:00:00',X'01','match right')`);
     const profiles: NetworkConnectionProfile[] = (['mysql', 'mariadb'] as const).map((dialect, index) => ({
       id: '', dialect, name: dialect, group: '', color: '#123456', host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
     }));
@@ -53,8 +68,8 @@ test('按任一侧命中的键同步筛选差异，保留范围外行和未映�
     const preview = modal.getByRole('button', { name: sync.preview, exact: true });
     const column = modal.getByLabel(text.filterColumn, { exact: true });
     const filter = modal.getByLabel(text.filterValue, { exact: true });
-    const commit = async () => {
-      await modal.getByLabel(sync.confirm, { exact: true }).fill('`' + database + '`.`ledger`');
+    const commit = async (target = '`' + database + '`.`ledger`') => {
+      await modal.getByLabel(sync.confirm, { exact: true }).fill(target);
       await modal.getByRole('button', { name: sync.apply, exact: true }).click();
     };
     const markAll = async (count: number) => {
@@ -67,7 +82,28 @@ test('按任一侧命中的键同步筛选差异，保留范围外行和未映�
     await column.fill('note');
     await filter.fill('命中');
     const originalLeft = await rows(left);
-    await run.click();
+    const processes = async (client: typeof left) => (await client.query<RowDataPacket[]>('SHOW FULL PROCESSLIST'))[0];
+    const knownLeft = new Set((await processes(left)).map(row => row.Id));
+    const knownRight = new Set((await processes(right)).map(row => row.Id));
+    const newSessions = async () => [(await processes(left)).filter(row => !knownLeft.has(row.Id)),
+      (await processes(right)).filter(row => !knownRight.has(row.Id))];
+    for (const cancel of [true, false]) {
+      await locker.query('LOCK TABLES ' + database + '.ledger WRITE');
+      try {
+        await run.click();
+        await expect.poll(async () => {
+          const [a, b] = await newSessions();
+          return a.some(row => row.Command === 'Sleep') && b.some(row => /lock/i.test(String(row.State)) && String(row.Info).includes('ledger'));
+        }).toBe(true);
+        if (cancel) {
+          await modal.getByRole('button', { name: text.cancel, exact: true }).click();
+          await expect(modal.getByRole('alert')).toContainText(text.cancelled);
+          await expect.poll(newSessions).toEqual([[], []]);
+        } else {
+          await left.query('UPDATE ' + database + ".ledger SET note='快照建立后修改' WHERE id=2");
+        }
+      } finally { await locker.query('UNLOCK TABLES'); }
+    }
     await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
     await expect(modal.getByRole('status').filter({ hasText: text.key })).toContainText('左侧行数 3 · 右侧行数 3 · 相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 2');
     await markAll(4);
@@ -80,7 +116,10 @@ test('按任一侧命中的键同步筛选差异，保留范围外行和未映�
       { id: '3', note: '命中-仅左', bytes: null, spare: null }, { id: '5', note: '范围外-右', bytes: null, spare: null },
       { id: '6', note: '范围外-仅右', bytes: null, spare: null },
     ]);
-    expect(await rows(left)).toEqual(originalLeft);
+    expect(await rows(left)).toEqual(originalLeft.map(row => row.id === '2' ? { ...row, note: '快照建立后修改' } : row));
+    for (const client of [left, right]) expect(Number((await client.query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS total FROM ' + database + ".ledger WHERE id>=1000 AND note='范围外批量'"))[0][0].total)).toBe(10001);
+    await left.query('UPDATE ' + database + ".ledger SET note='左未中' WHERE id=2");
 
     // 换向使用映射规则。只在右侧命中的行也必须在左侧找到同键原值，且映射外字段保留。
     await right.query('UPDATE ' + database + ".ledger SET note='范围外-新原值',conflict_value=17 WHERE id=1");
@@ -111,12 +150,25 @@ test('按任一侧命中的键同步筛选差异，保留范围外行和未映�
     await column.fill('id');
     await filter.fill('10001');
     await run.click();
-    await expect(modal.getByText(text.independentScope, { exact: true })).toBeVisible();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
     await expect(modal.getByRole('status').filter({ hasText: text.key })).toContainText('左侧行数 1 · 右侧行数 1 · 相同 0 · 仅左侧 0 · 仅右侧 0 · 字段值不同 1');
-    await expect(modal.getByRole('checkbox', { name: new RegExp('^' + sync.select) })).toHaveCount(0);
-    await expect(preview).toHaveCount(0);
+    await markAll(1);
+    await preview.click();
+    await expect(modal.getByRole('group', { name: sync.preview, exact: true })).toContainText('插入 0 · 更新 1 · 删除 0');
+    await commit('`' + overflow + '`.`overflow_rows`');
+    await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
+    expect((await right.query<RowDataPacket[]>('SELECT note FROM ' + overflow + '.overflow_rows WHERE id=10001'))[0])
+      .toEqual((await left.query<RowDataPacket[]>('SELECT note FROM ' + overflow + '.overflow_rows WHERE id=10001'))[0]);
+
+    await choose(text.source, 'mysql', database, 'precision_keys');
+    await choose(text.target, 'mariadb', database, 'precision_keys');
+    await column.fill('note');
+    await filter.fill('match');
+    await run.click();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
+    await expect(modal.getByRole('status').filter({ hasText: text.key })).toContainText('左侧行数 2 · 右侧行数 2 · 相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 1');
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
-  finally { await Promise.allSettled([left.end(), right.end()]); }
+  finally { await Promise.allSettled([left.end(), right.end(), locker.end()]); }
 });

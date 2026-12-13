@@ -2,11 +2,11 @@
 
 从「工具 → 比较 MySQL／MariaDB 表数据」分别选择连接、数据库和表。两侧可选同一连接下的两张表，也可选择不同连接。两侧共用文本包含条件，可分别指定筛选列名。结果按相同、仅左侧、仅右侧及字段值不同分类。差异可分页并逐列核对原值。
 
-同一连接中的两张 InnoDB 表使用一个只读可重复读快照。跨连接逐侧读取并显示快照可能处于不同时间点。读取使用原生协议保留整数、DECIMAL、浮点、微秒和字节。时间戳以 UTC 对照，NULL、空字符串和整行缺失分别显示。[MySQL 一致性读取](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html) · [MariaDB 一致性快照](https://mariadb.com/docs/server/ha-and-performance/standard-replication/enhancements-for-start-transaction-with-consistent-snapshot)
+同一连接中的两张 InnoDB 表使用一个只读可重复读快照。跨连接各自建立快照，筛选比较会保留两侧事务直到同键回读完成。读取使用原生协议保留整数、DECIMAL、浮点、微秒和字节。时间戳以 UTC 对照，NULL、空字符串和整行缺失分别显示。[MySQL 一致性读取](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html) · [MariaDB 一致性快照](https://mariadb.com/docs/server/ha-and-performance/standard-replication/enhancements-for-start-transaction-with-consistent-snapshot)
 
 比较默认要求两侧为有完整主键的 InnoDB 普通表，字段名和声明类型一致，列物理顺序可不同。忽略非 ZEROFILL 整数声明的显示宽度。文本键按精确值匹配，排序规则认定等价的不同字串仍可能分别显示。每侧最多 10,000 行和 8 MiB，超限需缩小范围。亦可选择[自定义匹配键和字段映射](data-compare-column-mapping-20261108.md)。
 
-使用文本筛选时，如果能在各侧原有快照和读取预算内核对完整记录，任一侧命中的键都会取两侧原行。即使另一侧的筛选列值不同，同键记录仍作为两侧已有记录对照。满足右侧写入条件时，可在该范围内选中差异同步。完整范围超出预算或无法读取时，窗口明确提示两侧独立筛选的结果仅供查看。[按差异同步](mysql-data-sync-20261107.md)
+使用文本筛选时，在各侧原快照内按键分批读取任一侧命中的记录。原表可以超过 10,000 行，同键回读仍受每侧 10,000 行和 8 MiB 预算约束。文本键统一为 UTF-8 字节后匹配。未知的扩展键类型沿用有界扫描。满足右侧写入条件时，可选中差异同步。同键回读超出预算时，窗口显示两侧独立筛选结果。[按差异同步](mysql-data-sync-20261107.md)
 
 ## 验收
 
@@ -15,3 +15,9 @@
 - Server-200 上使用 MySQL 8.4.11 和 MariaDB 11.4.13 专用容器，应用账号仅授予测试库 SELECT，经 SSH 回环转发。两种数据库的同连接跨库对照均为 28 行相同。跨驱动对照有仅左、仅右各 1 行及 27 行字段不同。
 - 窗口核对了 BIGINT UNSIGNED 最大值、18 位小数、相邻 DOUBLE、字节和 NULL／空字符串。不同会话默认时区下，同一时间戳未出现假差异。逐列详情、差异翻页和两侧同一条件筛选通过。视图及非事务表不出现在比较列表，类型不一致和 10,001 行均不产生部分结果。
 - 首轮在服务端元数据锁等待期间，连接断开后读取流仍等待。修正后，在测试锁仍持有时确认比较线程退出，窗口收到取消，解锁后可重新比较。两端独立读回保持原值，退出后测试账号连接数均为零，容器与转发均确认释放。
+
+## 大表筛选回归
+
+2026-12-13 在 macOS arm64 通过 Node.js 24.17.0 运行时检查、严格类型检查、生产构建和 42 项定向单测。六项源码 Electron 实库用例覆盖 MySQL 8.4.11 与 MariaDB 11.4.13、MySQL 8.0.46 与 MariaDB 10.11.19、MySQL 5.7.44 与 MariaDB 10.11.19 三组组合。
+
+三组均验证了跨连接等锁取消、源快照建立后的并发修改，以及超过 10,000 行时两侧按键核对和增删改。复合键实测包含无符号 BIGINT 最大值、18 位小数、BIT(64)、带小数的负时间、DATETIME(3) 和二进制字段。带 `café` 的键在 UTF-8 与 LATIN1 两侧匹配，另一侧编码无法表示的键仍按单侧独有报告。单测验证多次回读累加字节预算。Windows 原生窗口和安装包待验。

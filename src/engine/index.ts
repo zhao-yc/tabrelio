@@ -39,7 +39,7 @@ import type { TableApplyEvidence } from '../shared/tableApplyReceipt';
 import type { TableApplyBinding } from '../shared/tableApplyReceipt';
 import { randomUUID } from 'node:crypto';
 import { SchemaCompareTasks } from './schemaCompareTasks';
-import type { MysqlPageParameters } from './mysqlDataSync';
+import { MysqlCompareBudgetError, type MysqlPageParameters } from './mysqlCompareRows';
 import { MysqlDataCompareTasks, mysqlCompareCatalogue } from './mysqlDataCompare';
 import { auditDatabaseBackupTarget } from './databaseBackupTargetAudit';
 import { mysqlDataCompareSchema } from '../shared/mysqlDataCompare';
@@ -1503,12 +1503,13 @@ export class Engine {
     const abort = () => { stream.destroy(new Error('任务已取消')); };
     managed.signal?.addEventListener('abort', abort, { once: true });
     const rows: DataRow[] = []; let bytes = 0;
+    let compareBudgetError: MysqlCompareBudgetError | undefined;
     try {
       for await (const raw of stream) {
         const values = raw as unknown[];
         if (!compareParams && this.rawRowBytes(values) > 256 * 1024) throw new Error('当前页包含超过 256 KiB 的大字段行，未返回可编辑数据；请筛选该行之外的数据，或使用文件导出读取完整内容');
         const row = Object.fromEntries(fields.map((field, index) => [field.name, serializeCell(values[index])])); bytes += Buffer.byteLength(JSON.stringify(row));
-        if (compareParams && bytes > 8 * 1024 * 1024) throw Error('MySQL／MariaDB 比较超过每侧 8 MiB，请缩小筛选范围');
+        if (compareParams && bytes > 8 * 1024 * 1024) { compareBudgetError = new MysqlCompareBudgetError('bytes'); break; }
         if (bytes > 16 * 1024 * 1024) throw new Error('当前页数据超过 16 MiB，未返回可编辑数据；请减小页大小或使用文件导出');
         rows.push(row);
       }
@@ -1517,6 +1518,7 @@ export class Engine {
       if (terminal) { await terminal; query.removeListener('end', commandEnded); query.removeListener('error', commandFailed); managed.connection.removeListener('end', connectionEnded); managed.connection.removeListener('error', commandFailed); managed.signal?.removeEventListener('abort', connectionEnded); }
     }
     if (terminalError) throw terminalError;
+    if (compareBudgetError) throw compareBudgetError;
     return { rows: rows.slice(0, pageSize), columns: this.columns(fields, true), page, pageSize, hasMore: rows.length > pageSize };
   }
 

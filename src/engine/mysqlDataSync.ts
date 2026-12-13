@@ -1,51 +1,25 @@
 import type { CellValue, DataRow, RowChange, TableInfo } from '../shared/contracts';
-import { postgresDataCompareLimits as limits, type PostgresDataCompareEndpoint as Target } from '../shared/postgresDataCompare';
+import type { PostgresDataCompareEndpoint as Target } from '../shared/postgresDataCompare';
 import type { PostgresTableOutcome } from '../shared/postgresTable';
 import { applyTableTransactionGroups, emptyTableApplyEvidence } from './tableApplyTransaction';
 import { command, header, readTarget } from './tableFilteredUpdateProtocol';
 import { configureTableFilteredDeleteForeignKeys, readTableFilteredDeleteTarget } from './tableFilteredDeleteProtocol';
 import { identifier, qualified, deserializeCell, typedCellPlaceholder } from './sql';
-import type { StructureTaskContext } from './structureDefinition';
 import { validateLosslessImport } from './losslessImport';
 import { tableDataKey } from './tableDataDifferences';
 import { structureTaskQuery } from './structureDefinition';
+import { readMysqlCompareKeys, type MysqlCompareColumn, type MysqlCompareContext } from './mysqlCompareRows';
 
 export type MysqlSyncTarget = Awaited<ReturnType<typeof readTarget>>;
 export interface MysqlSyncRow { before?: CellValue[]; after?: CellValue[]; }
-interface CompareColumn { name: string; type: string; }
 export interface MysqlSyncEvidence {
   metadata: MysqlSyncTarget; columns: string[]; rows: MysqlSyncRow[];
-  mapped?: { keys: string[]; originals: CompareColumn[] };
+  mapped?: { keys: string[]; originals: MysqlCompareColumn[] };
 }
-export type MysqlPageParameters = (string | number | boolean | null | Buffer)[];
-export type MysqlSyncContext = StructureTaskContext & {
-  page(sql: string, params: MysqlPageParameters): Promise<{ rows: DataRow[]; columns: { name: string }[]; hasMore: boolean }>;
-};
 export const readMysqlSyncTarget = readTarget;
 
 const types = /^(?:tinyint|smallint|mediumint|int|bigint|decimal|float|double|real|bit|date|year|time|datetime|timestamp|char|varchar|tinytext|text|mediumtext|longtext|binary|varbinary|tinyblob|blob|mediumblob|longblob|json|enum|set)\b/i;
-const geometry = /^(?:geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geometrycollection)\b/i;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-
-/** 比较和事务复核共用真实列名、无损二进制协议与整表预算。 */
-export async function readMysqlCompareRows(context: MysqlSyncContext, target: Target, columns: CompareColumn[],
-  where = '', params: MysqlPageParameters = [], locked = false): Promise<DataRow[]> {
-  const projection = columns.map(({ name, type }) => {
-    const field = identifier(name);
-    return geometry.test(type) ? 'CAST(' + field + ' AS BINARY) AS ' + field : field;
-  });
-  const sql = 'SELECT ' + projection.join(', ') + ' FROM ' + qualified(target.database, target.table) +
-    where + ' LIMIT ' + (limits.rows + 1) + (locked ? ' FOR UPDATE' : '');
-  const end = context.commandStarted();
-  try {
-    const page = await context.page(sql, params);
-    context.checkCancelled();
-    if (page.hasMore) throw Error('MySQL／MariaDB 比较超过每侧 10,000 行，请缩小筛选范围');
-    if (page.columns.length !== columns.length || page.columns.some((column, index) => column.name !== columns[index].name))
-      throw Error('读取期间表结构已变化，请重新比较');
-    return page.rows;
-  } finally { end(); }
-}
 
 export function mysqlSyncSupported(info: TableInfo, names: string[], keys: string[]) {
   return info.columns.length === names.length && info.columns.every(column => names.includes(column.name) && types.test(column.type)) &&
@@ -59,7 +33,7 @@ export function mysqlMappedSyncSupported(info: TableInfo, names: string[]) {
 export interface MysqlSyncGroup { target: Target; evidence: MysqlSyncEvidence; rows: MysqlSyncRow[]; }
 
 /** 每张表使用冻结行生成写入计划，并在同一会话内验证旧值和写入后的完整行。 */
-function prepareGroup(context: MysqlSyncContext, { target, evidence, rows }: MysqlSyncGroup) {
+function prepareGroup(context: MysqlCompareContext, { target, evidence, rows }: MysqlSyncGroup) {
   const { mapped, columns } = evidence;
   const originals = mapped?.originals.map(column => column.name) ?? columns;
   const compileInfo = (base: TableInfo): TableInfo => mapped ? { ...base,
@@ -103,11 +77,16 @@ function prepareGroup(context: MysqlSyncContext, { target, evidence, rows }: Mys
     if (!mapped) return;
     const proofColumns = phase === 'before' ? mapped.originals : mapped.originals.filter(column => columns.includes(column.name));
     const keyTypes = mapped.keys.map(name => mapped.originals.find(column => column.name === name)!.type);
-    const key = (row: DataRow) => tableDataKey(mapped.keys.map(name => row[name]), keyTypes);
+    const values = (row: DataRow) => mapped.keys.map(name => row[name]);
+    const key = (row: DataRow) => tableDataKey(values(row), keyTypes);
+    const scope = new Map(selected.map(row => {
+      const matched = values(row.before ?? row.after!);
+      return [tableDataKey(matched, keyTypes), matched];
+    }));
     const expected = new Map(selected.map(row => [key(row.before ?? row.after!), row[phase]]));
     const actual = new Set<string>();
-    // 无唯一索引时也需要阻止幻行。读尽预算内目标并保留扫描范围的记录锁和间隙锁。
-    const current = await readMysqlCompareRows(context, target, proofColumns, '', [], true);
+    // 在可重复读事务内锁住所选键的扫描范围。没有可用索引时仍扫描并锁住相应间隙，防止幻行。
+    const current = await readMysqlCompareKeys(context, target, proofColumns, mapped.keys, scope, true);
     for (const row of current) {
       const id = key(row);
       if (!expected.has(id)) continue;
@@ -147,7 +126,7 @@ function prepareGroup(context: MysqlSyncContext, { target, evidence, rows }: Mys
 }
 
 /** 一个独立会话只发送一次 COMMIT。按表名顺序锁定全部目标，避免同批反向加锁。 */
-export async function applyMysqlDataSyncGroups(context: MysqlSyncContext, groups: MysqlSyncGroup[],
+export async function applyMysqlDataSyncGroups(context: MysqlCompareContext, groups: MysqlSyncGroup[],
   commitProtected: () => void): Promise<PostgresTableOutcome> {
   const facts = emptyTableApplyEvidence();
   try {

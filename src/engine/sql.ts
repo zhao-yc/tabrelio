@@ -132,7 +132,7 @@ export function buildChanges(info: TableInfo, changes: RowChange[], options?: {
 export const mysqlUnsignedDecimalParameter = 'CAST(CAST(? AS DECIMAL(20,0)) AS UNSIGNED)';
 
 /** BIT 的驱动 Buffer 是位字节而非整数文本；赋值、定位和乐观锁必须统一按无符号整数解码。 */
-export function typedCellPlaceholder(column: ColumnInfo, value: CellValue): string {
+export function typedCellPlaceholder(column: Pick<ColumnInfo, 'name' | 'type'>, value: CellValue): string {
   if (value === null || !/^BIT\b/i.test(column.type)) return '?';
   const width = Number(/^BIT\((\d+)\)/i.exec(column.type)?.[1] ?? 1);
   if (!Number.isInteger(width) || width < 1 || width > 64) throw new Error(`字段 ${column.name} 的 BIT 声明宽度无效`);

@@ -1,11 +1,11 @@
 import type { CellValue, DataRow } from '../../shared/contracts';
 import { postgresDataCompareLimits as limits } from '../../shared/postgresDataCompare';
 import { postgresIdentifier } from '../../shared/postgresSql';
-import { tableDataKey, type TableDataSnapshot } from '../tableDataDifferences';
+import { tableCompareKeyScope, tableDataKey, type TableCompareKeyScope, type TableDataSnapshot } from '../tableDataDifferences';
 import type { PostgresConnection } from './connection';
 
 type KeyColumn = TableDataSnapshot['columns'][number] & { index: number };
-export type PostgresCompareKeyScope = ReadonlyMap<string, CellValue[]>;
+export type PostgresCompareKeyScope = TableCompareKeyScope;
 
 function keyColumns(columns: TableDataSnapshot['columns'], keys: readonly string[]): KeyColumn[] {
   return keys.map(name => {
@@ -16,24 +16,7 @@ function keyColumns(columns: TableDataSnapshot['columns'], keys: readonly string
 }
 
 export function postgresCompareKeyScope(left: TableDataSnapshot, right: TableDataSnapshot, mapped: boolean) {
-  const rightKeys = mapped ? right.keys : left.keys;
-  if (left.keys.length !== right.keys.length || rightKeys.some(name => !right.keys.includes(name))) return;
-  const a = keyColumns(left.columns, left.keys), b = keyColumns(right.columns, rightKeys);
-  if (a.some((column, index) => column.type !== b[index].type)) return;
-  const types = a.map(column => column.type);
-  const values = new Map<string, CellValue[]>();
-  for (const [snapshot, columns] of [[left, a], [right, b]] as const) {
-    const seen = new Set<string>();
-    for (const row of snapshot.rows) {
-      const key = columns.map(column => row[column.index]);
-      if (key.some(value => value == null)) throw Error('PostgreSQL 比较发现空主键');
-      const id = tableDataKey(key, types);
-      if (seen.has(id)) throw Error('PostgreSQL 比较发现重复的主键表示');
-      seen.add(id);
-      values.set(id, key);
-    }
-  }
-  return { values, rightKeys };
+  return tableCompareKeyScope(left, right, mapped, 'PostgreSQL');
 }
 
 /** 常用索引类型沿用原生等值查询。其它文本协议类型用原输出函数，以免 CAST 改写原值。 */
