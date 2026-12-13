@@ -1,6 +1,6 @@
 import type { SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
-import type { SqliteTableCheckEdit, SqliteTableCheckDefinition } from '../shared/sqliteTableChecks';
-import { inspectSqliteTableChecks, sqliteCheckReferencedColumns } from '../shared/sqliteTableRebuildPlan';
+import { sqliteTableCheckDefinitionSchema, type SqliteTableCheckEdit, type SqliteTableCheckDefinition } from '../shared/sqliteTableChecks';
+import { bindSqliteCheckExpression, inspectSqliteTableChecks, sqliteCheckExpressionKey, sqliteCheckReferencedColumns } from '../shared/sqliteTableRebuildPlan';
 import { sqliteStructureConstraintColumns } from './sqliteStructureColumnsCompare';
 
 type Check = ReturnType<typeof inspectSqliteTableChecks>[number];
@@ -19,50 +19,86 @@ function checks(catalogue: SqliteColumnsInspectOutput): readonly Check[] {
   return inspectSqliteTableChecks({ table: catalogue.target.table, tableSql: catalogue.tableSql, columns: catalogue.columns });
 }
 
-function definition(check: Check, column = check.column): SqliteTableCheckDefinition {
-  return check.location === 'column'
-    ? { location: 'column', column: column!, name: check.names[0] ?? null, expression: check.expression }
-    : { location: 'table', name: check.names[0] ?? null, expression: check.expression };
-}
-
-function name(check: Check): string | undefined {
-  return check.names[0];
-}
-
-function same(left: Check, right: Check): boolean {
-  return left.location === right.location && left.column === right.column &&
-    JSON.stringify(left.names) === JSON.stringify(right.names) && left.expression === right.expression && left.legacyConflict === right.legacyConflict;
-}
+const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
 function label(check: Check): string {
   return check.names[0] ?? '匿名检查约束 #' + (check.ordinal + 1);
 }
 
-/** 仅按准确名称或匿名约束序号配对；复杂旧冲突子句不生成可执行补丁。 */
-export function compareSqliteChecks(source: SqliteColumnsInspectOutput, target: SqliteColumnsInspectOutput, additions?: readonly string[]): SqliteCheckDifference[] {
-  const left = checks(source), right = checks(target), byName = new Map<string, Check[]>();
-  for (const check of right) { const value = name(check); if (value) byName.set(value.toLowerCase(), [...(byName.get(value.toLowerCase()) ?? []), check]); }
-  const sourceNameIndex = new Map<string, number>();
-  const used = new Set<number>(), differences: SqliteCheckDifference[] = [];
+function comparisonKey(check: Check, table: string, columns: readonly string[]) {
+  return JSON.stringify([check.location, check.column === undefined ? null : fold(check.column), check.names,
+    sqliteCheckExpressionKey(check.expression, table, columns), check.legacyConflict]);
+}
+
+function boundDefinition(check: Check, source: SqliteColumnsInspectOutput, target: SqliteColumnsInspectOutput,
+  sourceColumns: readonly string[], additions: readonly string[]) {
+  if (check.legacyConflict !== null || check.names.length > 1 || target.readOnly) return;
+  const references = [
+    ...(check.column === undefined ? [] : [check.column]),
+    ...sqliteCheckReferencedColumns(check.expression, source.target.table, sourceColumns),
+  ];
+  const binding = sqliteStructureConstraintColumns(references, target, additions);
+  if (!binding) return;
+  const columns = new Map(references.map((name, index) => [fold(name), binding.names[index]]));
+  const expression = bindSqliteCheckExpression(check.expression, source.target.table, target.target.table, columns);
+  const name = check.names[0] ?? null;
+  const definition: SqliteTableCheckDefinition = check.location === 'column'
+    ? { location: 'column', column: binding.names[0], name, expression }
+    : { location: 'table', name, expression };
+  const parsed = sqliteTableCheckDefinitionSchema.safeParse(definition);
+  if (parsed.success) return { definition: parsed.data, required: binding.required };
+}
+
+/** 先消去完全匹配的声明，再为余下同名或匿名约束生成绑定目标原文的补丁。 */
+export function compareSqliteChecks(source: SqliteColumnsInspectOutput, target: SqliteColumnsInspectOutput,
+  additions: readonly string[] = []): SqliteCheckDifference[] {
+  const left = checks(source), right = checks(target);
   const sourceColumns = source.columns.map(column => column.name);
-  for (const check of left) {
-    const named = name(check), nameKey = named?.toLowerCase(), index = nameKey ? sourceNameIndex.get(nameKey) ?? 0 : 0;
-    if (nameKey) sourceNameIndex.set(nameKey, index + 1);
-    const candidates = nameKey ? byName.get(nameKey) : undefined, current = nameKey ? candidates?.[index] : right[check.ordinal];
-    if (current) used.add(current.ordinal);
-    if (current && same(check, current)) continue;
-    const differenceKey = 'check:' + (current?.ordinal ?? 'add-' + check.ordinal), sourceSql = check.sql, targetSql = current?.sql;
-    const binding = additions === undefined ? undefined : sqliteStructureConstraintColumns([
-      ...(check.column === undefined ? [] : [check.column]), ...sqliteCheckReferencedColumns(check.expression, sourceColumns),
-    ], target, additions);
-    const def = definition(check, check.column === undefined ? undefined : binding?.names[0] ?? check.column);
-    const edit = check.legacyConflict !== null || additions !== undefined && !binding ? undefined : current
-      ? { kind: 'replace' as const, ordinal: current.ordinal, expectedSql: current.sql, definition: def }
-      : { kind: 'add' as const, definition: def };
-    differences.push({ key: differenceKey, name: label(check), source: sourceSql, target: targetSql, ...(edit ? { edit,
-      ...(binding?.required.length ? { requiredColumns: binding.required, dependencyKey: `check:${check.ordinal}` } : {}) } : {}) });
+  const targetColumns = target.columns.map(column => column.name), byDefinition = new Map<string, Check[]>();
+  for (const check of [...right].reverse()) {
+    const key = comparisonKey(check, target.target.table, targetColumns);
+    const matching = byDefinition.get(key) ?? [];
+    matching.push(check);
+    byDefinition.set(key, matching);
   }
-  for (const check of right) if (!used.has(check.ordinal)) differences.push({ key: 'check:drop-' + check.ordinal, name: label(check), target: check.sql,
-    edit: { kind: 'remove', ordinal: check.ordinal, expectedSql: check.sql } });
+  const used = new Set<number>();
+  const unmatched = left.filter(check => {
+    const current = byDefinition.get(comparisonKey(check, source.target.table, sourceColumns))?.pop();
+    if (current) used.add(current.ordinal);
+    return !current;
+  });
+  const remaining = new Map<string | null, Check[]>();
+  for (const check of [...right].reverse()) {
+    if (used.has(check.ordinal)) continue;
+    const key = check.names[0] === undefined ? null : fold(check.names[0]);
+    const matching = remaining.get(key) ?? [];
+    matching.push(check);
+    remaining.set(key, matching);
+  }
+  const differences: SqliteCheckDifference[] = [];
+  for (const check of unmatched) {
+    const nameKey = check.names[0] === undefined ? null : fold(check.names[0]);
+    const current = remaining.get(nameKey)?.pop();
+    if (current) used.add(current.ordinal);
+    const difference: SqliteCheckDifference = {
+      key: 'check:' + (current?.ordinal ?? 'add-' + check.ordinal), name: label(check), source: check.sql, target: current?.sql,
+    };
+    const bound = boundDefinition(check, source, target, sourceColumns, additions);
+    if (bound) {
+      difference.edit = current
+        ? { kind: 'replace', ordinal: current.ordinal, expectedSql: current.sql, definition: bound.definition }
+        : { kind: 'add', definition: bound.definition };
+      if (bound.required.length) {
+        difference.requiredColumns = bound.required;
+        difference.dependencyKey = `check:${check.ordinal}`;
+      }
+    }
+    differences.push(difference);
+  }
+  for (const check of right) {
+    if (used.has(check.ordinal)) continue;
+    differences.push({ key: 'check:drop-' + check.ordinal, name: label(check), target: check.sql,
+      ...(target.readOnly ? {} : { edit: { kind: 'remove', ordinal: check.ordinal, expectedSql: check.sql } }) });
+  }
   return differences;
 }

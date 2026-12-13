@@ -208,10 +208,13 @@ export function normalizeSqliteTableRebuildDefinitionName(input: Pick<SqliteTabl
 type ForeignKeyInput = Pick<SqliteTableRebuildDefinitionInput, 'table' | 'tableSql' | 'columns'>;
 
 /** 提取 CHECK 中可能引用的原字段。函数名、字符串及限定名的前缀不是字段。实际绑定仍由 SQLite 核对。 */
-export function sqliteCheckReferencedColumns(expression: string, columns: readonly string[]): string[] {
-  const aliases = new Map(columns.map(name => [fold(name), name])), parts = tokenize(expression), references = new Set<string>();
+export function sqliteCheckReferencedColumns(expression: string, table: string, columns: readonly string[]): string[] {
+  const aliases = new Map(columns.map(name => [fold(name), name])), parts = tokenize(expression);
+  const references = new Set(qualifiedCheckColumns(parts, table, aliases).map(reference => reference.column));
   for (const [index, token] of parts.entries()) {
-    if (token.kind !== 'word' && token.kind !== 'quoted' || symbol(parts[index + 1], '.') || symbol(parts[index + 1], '(') || word(parts[index - 1], 'COLLATE') || word(parts[index - 1], 'AS')) continue;
+    if (token.kind !== 'word' && token.kind !== 'quoted' || symbol(parts[index - 1], '.') ||
+      symbol(parts[index + 1], '.') || symbol(parts[index + 1], '(') || word(parts[index - 1], 'COLLATE') || word(parts[index - 1], 'AS')) continue;
+    if (word(token, 'X') && parts[index + 1]?.kind === 'string' && token.end === parts[index + 1].start) continue;
     const column = aliases.get(fold(token.value));
     if (column !== undefined) references.add(column);
   }
@@ -227,8 +230,10 @@ export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput, sepa
   const dependencies = separateConstraints ? [
     ...foreignSpans(input, parsed).map((span, index) => ({ span, key: `foreign:${index}`, fields: span.value.columns })),
     ...uniqueSpans(input, parsed).map((span, index) => ({ span, key: `unique:${index}`, fields: span.value.columns.map(term => term.column) })),
-    ...checkSpans(input, parsed).map((span, index) => ({ span, key: `check:${index}`, fields: span.value.column === undefined
-      ? sqliteCheckReferencedColumns(span.value.expression, names) : [span.value.column, ...sqliteCheckReferencedColumns(span.value.expression, names)] })),
+    ...checkSpans(input, parsed).map((span, index) => ({ span, key: `check:${index}`, fields: [
+      ...(span.value.column === undefined ? [] : [span.value.column]),
+      ...sqliteCheckReferencedColumns(span.value.expression, input.table, names),
+    ] })),
     ...(primary ? [{ span: primary, key: 'primary-key', fields: primary.value.columns.map(term => term.column) }] : []),
   ] : [];
   const separatedStarts = new Set(dependencies.map(({ span }) => span.start));
@@ -714,30 +719,89 @@ export interface SqliteTableRebuildCheckedCopyDefinition extends SqliteTableRebu
   privateSql: string;
   qualifiedCheckReferences: number;
 }
-/** 只在真实CHECK表达式跨度内将本表限定字段转为同一准确字段；不扫描字符串或改写其他声明。 */
+type CheckTokenEdit = Span & { sql: string };
+
+/** CHECK 无子查询，只识别指向本 main 表准确列的二段或三段限定名。 */
+function qualifiedCheckColumns(parts: Token[], table: string, columns: ReadonlyMap<string, string>) {
+  const references: { index: number; next: number; tokens: Token[]; column: string }[] = [];
+  for (let index = 0; index < parts.length; index++) {
+    if (identifier(parts[index]) === undefined || !symbol(parts[index + 1], '.') || symbol(parts[index - 1], '.')) continue;
+    const chain = [parts[index]];
+    let next = index + 1;
+    while (symbol(parts[next], '.') && identifier(parts[next + 1]) !== undefined) {
+      chain.push(parts[next], parts[next + 1]);
+      next += 2;
+    }
+    const local = chain.length === 3 && fold(chain[0].value) === fold(table) ||
+      chain.length === 5 && fold(chain[0].value) === 'main' && fold(chain[2].value) === fold(table);
+    const column = local ? columns.get(fold(chain.at(-1)!.value)) : undefined;
+    if (column !== undefined && !symbol(parts[next], '.') && !symbol(parts[next], '(')) references.push({ index, next, tokens: chain, column });
+    index = next - 1;
+  }
+  return references;
+}
+
+function replaceCheckTokens(sql: string, edits: CheckTokenEdit[]): string {
+  if (!edits.length) return sql;
+  edits.sort((left, right) => left.start - right.start);
+  const chunks: string[] = [];
+  let position = 0;
+  for (const edit of edits) {
+    if (edit.start < position) throw invalid();
+    chunks.push(sql.slice(position, edit.start), edit.sql);
+    position = edit.end;
+  }
+  chunks.push(sql.slice(position));
+  const result = chunks.join('');
+  if (encoder.encode(result).length > limits.sqlBytes) throw invalid();
+  return result;
+}
+
+/** 将来源 CHECK 的本表限定名映射到准确目标表和字段，保留表达式里的注释与字面量。 */
+export function bindSqliteCheckExpression(expression: string, sourceTable: string, targetTable: string,
+  columns: ReadonlyMap<string, string>): string {
+  const edits: CheckTokenEdit[] = [];
+  for (const { tokens, column } of qualifiedCheckColumns(tokenize(expression), sourceTable, columns)) {
+    const owner = tokens.at(-3)!, field = tokens.at(-1)!;
+    if (owner.value !== targetTable) edits.push({ ...owner, sql: quote(targetTable) });
+    if (field.value !== column) edits.push({ ...field, sql: quote(column) });
+  }
+  return replaceCheckTokens(expression, edits);
+}
+
+/** 复比忽略编译器加上的空白及本表限定写法。其余表达式逐 token 保留，不能把不同公式判成一致。 */
+export function sqliteCheckExpressionKey(expression: string, table: string, names: readonly string[]): string {
+  const parts = tokenize(expression), columns = new Map(names.map(name => [fold(name), name]));
+  const references = new Map(qualifiedCheckColumns(parts, table, columns).map(reference => [reference.index, reference]));
+  const key: [string, string][] = [];
+  for (let index = 0; index < parts.length; index++) {
+    const reference = references.get(index);
+    if (reference) {
+      key.push(['qualified-column', fold(reference.column)]);
+      index = reference.next - 1;
+    } else key.push([parts[index].kind, parts[index].value]);
+  }
+  return JSON.stringify(key);
+}
+
+/** 仅在私有候选中移除本表前缀，最终建表继续使用预览的真实限定名。 */
 function privateCheckReferences(input: ForeignKeyInput, referencedTable: string): { tableSql: string; references: number } {
-  const source = definition({ ...input, candidateName: '', changes: [] }), edits: (Span & { sql: string })[] = [], columns = new Map(input.columns.map(column => [fold(column.name), column.name])); let references = 0;
+  const source = definition({ ...input, candidateName: '', changes: [] });
+  const columns = new Map(input.columns.map(column => [fold(column.name), column.name])), edits: CheckTokenEdit[] = [];
+  let references = 0;
   for (const span of checkSpans(input, source)) {
-    const parts = tokenize(span.value.sql).map(token => ({ ...token, start: token.start + span.start, end: token.end + span.start })); let open = 0; while (word(parts[open], 'CONSTRAINT')) open += 2; open++; const end = groupEnd(parts, open);
-    for (let index = open + 1; index < end - 1; index++) {
-      if (identifier(parts[index]) === undefined || symbol(parts[index - 1], '.')) continue;
-      const chain: Token[] = [parts[index]]; let next = index + 1;
-      while (symbol(parts[next], '.') && identifier(parts[next + 1]) !== undefined) { chain.push(parts[next], parts[next + 1]); next += 2; }
-      // CHECK不允许子查询；只有本main表的二/三段准确字段可证明等价，其他语义留native拒绝。
-      const qualified = chain.length === 3 && fold(chain[0].value) === fold(referencedTable) || chain.length === 5 && fold(chain[0].value) === 'main' && fold(chain[2].value) === fold(referencedTable);
-      const column = qualified ? columns.get(fold(chain.at(-1)!.value)) : undefined;
-      if (column !== undefined && !symbol(parts[next], '.') && !symbol(parts[next], '(')) {
-        // 仅替换token本身，保留其间注释/换行。末段强制准确标识符，避免单引号字段变成字符串。
-        for (const token of chain.slice(0, -1)) edits.push({ start: token.start, end: token.end, sql: ' ' });
-        const token = chain.at(-1)!; edits.push({ start: token.start, end: token.end, sql: quote(column) }); references++;
-      }
-      if (chain.length > 1) index = next - 1;
+    const parts = tokenize(span.value.sql);
+    let open = 0;
+    while (word(parts[open], 'CONSTRAINT')) open += 2;
+    open++;
+    for (const { tokens, column } of qualifiedCheckColumns(parts.slice(open + 1, groupEnd(parts, open) - 1), referencedTable, columns)) {
+      for (const token of tokens.slice(0, -1)) edits.push({ start: token.start + span.start, end: token.end + span.start, sql: ' ' });
+      const field = tokens.at(-1)!;
+      edits.push({ start: field.start + span.start, end: field.end + span.start, sql: quote(column) });
+      references++;
     }
   }
-  if (!edits.length) return { tableSql: input.tableSql, references: 0 };
-  edits.sort((left, right) => left.start - right.start); const chunks: string[] = []; let position = 0;
-  for (const edit of edits) { if (edit.start < position) throw invalid(); chunks.push(input.tableSql.slice(position, edit.start), edit.sql); position = edit.end; }
-  chunks.push(input.tableSql.slice(position)); const tableSql = chunks.join(''); if (encoder.encode(tableSql).length > limits.sqlBytes) throw invalid(); return { tableSql, references };
+  return { tableSql: replaceCheckTokens(input.tableSql, edits), references };
 }
 /** 分离最终准确定义与私有CHECK求值声明；无数据库访问，也不签发新建/复制最终表的执行权。 */
 export function compileSqliteTableRebuildCheckedCopyDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColumn: string): SqliteTableRebuildCheckedCopyDefinition {

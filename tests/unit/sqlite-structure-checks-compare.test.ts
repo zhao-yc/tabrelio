@@ -39,4 +39,25 @@ describe('SQLite结构比较的CHECK约束', () => {
     expect(compareSqliteChecks(source, target, ['qty'])[0]).toMatchObject({ dependencyKey: 'check:0', requiredColumns: ['qty'],
       edit: { kind: 'add', definition: { location: 'column', column: 'ID', expression: 'qty>0' } } });
   });
+
+  it('异名表配对只重绑限定字段，目标建表换行和注释不重复产生差异', () => {
+    const source = catalogue('source', 'CREATE TABLE "库存"(id INTEGER, qty INTEGER, CONSTRAINT ck_qty CHECK(main."库存" /*保留*/ .\'qty\' >= 0 AND \'库存.qty\' <> \'\'))');
+    source.target.table = '库存';
+    const target = catalogue('target', 'CREATE TABLE "target"(id INTEGER, QTY INTEGER)');
+    target.columns[1].name = 'QTY';
+    const expression = 'main."target" /*保留*/ ."QTY" >= 0 AND \'库存.qty\' <> \'\'';
+    expect(compareSqliteChecks(source, target)).toMatchObject([{ edit: { kind: 'add', definition: { location: 'table', name: 'ck_qty', expression } } }]);
+    const applied = { ...target, tableSql: `CREATE TABLE "target"(id INTEGER, QTY INTEGER, CONSTRAINT "ck_qty" CHECK (\n${expression}\n))` };
+    expect(compareSqliteChecks(source, applied)).toEqual([]);
+    expect(compareSqliteChecks(source, { ...applied, tableSql: applied.tableSql.replace("'库存.qty'", "'target.qty'") })).toHaveLength(1);
+  });
+
+  it('先配对相同的匿名约束和具名约束，改有差异的原目标声明', () => {
+    const source = catalogue('source', 'CREATE TABLE target(id INTEGER, qty INTEGER, CHECK(id > 0), CONSTRAINT ck CHECK (qty < 20), CHECK(qty >= 0))');
+    const target = catalogue('target', 'CREATE TABLE target(id INTEGER, qty INTEGER, CHECK(\nqty>=0\n), CONSTRAINT ck CHECK(qty < 20), CHECK(id > 1))');
+    expect(compareSqliteChecks(source, target)).toMatchObject([{ key: 'check:2', edit: {
+      kind: 'replace', ordinal: 2, expectedSql: 'CHECK(id > 1)', definition: { name: null, expression: 'id > 0' },
+    } }]);
+    expect(compareSqliteChecks(source, { ...target, tableSql: target.tableSql.replace('id > 1', 'id > 0') })).toEqual([]);
+  });
 });

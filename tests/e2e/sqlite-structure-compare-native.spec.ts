@@ -140,6 +140,79 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
   }
 });
 
+test('SQLite 异名表的 CHECK 按目标限定名同步并复比', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '限定检查来源.sqlite'), targetPath = join(realpathSync(dataDir), '限定检查目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE inventory_src(id INTEGER PRIMARY KEY, qty INTEGER, priority INTEGER DEFAULT 1,
+      CONSTRAINT check_available CHECK (main.inventory_src /*绑定注释*/ .qty >= 0
+        AND inventory_src.'priority' > 0 AND 'inventory_src.qty' <> ''));`);
+    target.exec('CREATE TABLE inventory_target(id INTEGER PRIMARY KEY, QTY INTEGER); INSERT INTO inventory_target VALUES (1,-1);');
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const selectName = batch.select('inventory_src');
+    const selection = dialog.getByRole('checkbox', { name: selectName, exact: true });
+    const row = dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: selectName, exact: true }) });
+    await row.getByRole('button', { name: batch.pair('inventory_src'), exact: true }).click();
+    await row.getByLabel(batch.targetChoice, { exact: true }).selectOption('inventory_target');
+    await selection.check();
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    await compare.click();
+    await row.getByText(batch.checkChanges, { exact: true }).click();
+    await row.getByRole('checkbox', { name: batch.selectCheck('inventory_src', 'check_available'), exact: true }).check();
+    const preview = dialog.getByRole('button', { name: batch.previewColumns, exact: true });
+    await expect(preview).toBeDisabled();
+    await row.getByText(batch.columnChanges, { exact: true }).click();
+    await row.getByRole('checkbox', { name: batch.selectColumn('inventory_src', 'priority'), exact: true }).check();
+    const qualifier = 'main."inventory_target" /*绑定注释*/ ."QTY"';
+    const apply = async () => {
+      await preview.click();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText(qualifier);
+      await expect(sql).toContainText("'inventory_src.qty'");
+      const confirmation = dialog.getByLabel(batch.columnConfirmation, { exact: true });
+      await expect(confirmation).toHaveAttribute('placeholder', 'main.inventory_target');
+      await confirmation.fill('main.inventory_target');
+      await dialog.getByRole('button', { name: batch.applyColumns, exact: true }).click();
+    };
+    await apply();
+    await expect(dialog.getByText(/已确认整批回滚/)).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    const repair = new DatabaseSync(targetPath);
+    try { repair.exec('UPDATE inventory_target SET QTY=2 WHERE id=1'); } finally { repair.close(); }
+    await apply();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare("SELECT sql FROM sqlite_schema WHERE name='inventory_target'").get()?.sql).toContain(qualifier);
+      expect(db.prepare('SELECT * FROM inventory_target').get()).toEqual({ id: 1, QTY: 2, priority: 1 });
+      expect(() => db.exec('UPDATE inventory_target SET QTY=-1 WHERE id=1')).toThrow(/CHECK constraint failed/);
+      expect(() => db.exec('UPDATE inventory_target SET priority=0 WHERE id=1')).toThrow(/CHECK constraint failed/);
+    } finally { db.close(); }
+    await selection.check();
+    await compare.click();
+    await expect(row.getByText(batch.different, { exact: true })).toBeVisible();
+    await expect(row.getByText(batch.checkChanges, { exact: true })).toHaveCount(0);
+    await row.getByRole('button', { name: batch.detail, exact: true }).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    await single.getByLabel(text.scope, { exact: true }).selectOption('checks');
+    await single.getByRole('button', { name: text.compare, exact: true }).click();
+    await expect(single.getByText(text.checksSame, { exact: true })).toBeVisible();
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await single.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 多表同步 CHECK、UNIQUE、主外键及补建按最终外键整批提交', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
