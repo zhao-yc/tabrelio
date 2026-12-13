@@ -207,15 +207,45 @@ export function normalizeSqliteTableRebuildDefinitionName(input: Pick<SqliteTabl
 
 type ForeignKeyInput = Pick<SqliteTableRebuildDefinitionInput, 'table' | 'tableSql' | 'columns'>;
 
-/** 按原生列顺序取定义片段。含命名、检查、引用或冲突策略的定义不能降级为普通ADD。 */
-export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput) {
+/** 提取 CHECK 中可能引用的原字段。函数名、字符串及限定名的前缀不是字段。实际绑定仍由 SQLite 核对。 */
+export function sqliteCheckReferencedColumns(expression: string, columns: readonly string[]): string[] {
+  const aliases = new Map(columns.map(name => [fold(name), name])), parts = tokenize(expression), references = new Set<string>();
+  for (const [index, token] of parts.entries()) {
+    if (token.kind !== 'word' && token.kind !== 'quoted' || symbol(parts[index + 1], '.') || symbol(parts[index + 1], '(') || word(parts[index - 1], 'COLLATE') || word(parts[index - 1], 'AS')) continue;
+    const column = aliases.get(fold(token.value));
+    if (column !== undefined) references.add(column);
+  }
+  return [...references];
+}
+
+/** 联合同步可单独规划字段与四类约束。默认仍按完整原声明判断普通字段编辑资格。 */
+export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput, separateConstraints = false) {
   const parsed = definition({ ...input, candidateName: '', changes: [] });
   const segments = parsed.segments.filter(segment => segment.column !== undefined);
-  const constrained = new Set(parsed.segments.filter(segment => segment.column === undefined).flatMap(segment =>
+  const primary = separateConstraints ? primarySpan(input, parsed) : undefined;
+  const names = input.columns.map(column => column.name);
+  const dependencies = separateConstraints ? [
+    ...foreignSpans(input, parsed).map((span, index) => ({ span, key: `foreign:${index}`, fields: span.value.columns })),
+    ...uniqueSpans(input, parsed).map((span, index) => ({ span, key: `unique:${index}`, fields: span.value.columns.map(term => term.column) })),
+    ...checkSpans(input, parsed).map((span, index) => ({ span, key: `check:${index}`, fields: span.value.column === undefined
+      ? sqliteCheckReferencedColumns(span.value.expression, names) : [span.value.column, ...sqliteCheckReferencedColumns(span.value.expression, names)] })),
+    ...(primary ? [{ span: primary, key: 'primary-key', fields: primary.value.columns.map(term => term.column) }] : []),
+  ] : [];
+  const separatedStarts = new Set(dependencies.map(({ span }) => span.start));
+  const separatedSegments = new Set(dependencies.map(({ span }) => span.segment));
+  const required = new Map<string, Set<string>>();
+  for (const { key, fields } of dependencies) for (const name of fields) {
+    const folded = fold(name), keys = required.get(folded) ?? new Set<string>();
+    keys.add(key);
+    required.set(folded, keys);
+  }
+  const constrained = new Set(parsed.segments.filter(segment => segment.column === undefined && !separatedSegments.has(segment)).flatMap(segment =>
     segment.parts.flatMap(token => { const name = identifier(token); return name === undefined ? [] : [fold(name)]; })));
   return parsed.columns.map((column, index) => {
+    const constraints = [...column.primaryKeys, ...column.uniques, ...column.checks, ...column.references];
     const simple = column.simpleConstraints && column.notNulls.length <= 1 && column.defaults.length <= 1 &&
-      !column.names.length && !column.primaryKeys.length && !column.uniques.length && !column.checks.length && !column.references.length &&
+      constraints.every(span => separatedStarts.has(span.start)) &&
+      column.names.every(marker => constraints.some(span => separatedStarts.has(span.start) && marker.start >= span.start && marker.start < span.end)) &&
       !constrained.has(fold(column.name));
     const generation = simple && !column.defaults.length && column.generation ? {
       expression: input.tableSql.slice(column.generation.start, column.generation.end),
@@ -223,7 +253,7 @@ export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput) {
     } : undefined;
     return { name: column.name, sql: input.tableSql.slice(segments[index].parts[0].start, segments[index].parts.at(-1)!.end),
       collation: (column.collation ?? 'BINARY').toUpperCase(), simple: simple && column.hidden === 0,
-      ...(generation ? { generation } : {}) };
+      ...(generation ? { generation } : {}), ...(separateConstraints ? { explicitNotNull: column.notNull, requiredConstraints: [...(required.get(fold(column.name)) ?? [])] } : {}) };
   });
 }
 

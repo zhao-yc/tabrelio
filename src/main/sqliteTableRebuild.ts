@@ -318,9 +318,10 @@ function expectedColumns(snapshot: SqliteTableRebuildSnapshot, changes: SqliteTa
   const original = snapshot.facts.columns.map((column, cid) => { const change = changes.find(change => fold(change.column) === fold(column.name)); return { ...column, cid, ...(keyLayout?.columns.find(value => value.name === column.name) ?? {}), ...(change?.declaredType !== undefined ? { declaredType: change.declaredType } : {}), ...(change?.default !== undefined ? { defaultSql: buildSqliteTableCreateDefault(change.default) ?? null } : {}), ...(change?.generation ? { declaredType: change.generation.declaredType, notNull: !change.generation.nullable, defaultSql: null, hidden: change.generation.generation.storage === 'stored' ? 3 : 2 } : {}), ...(change?.ordinary ? { declaredType: change.ordinary.declaredType, notNull: !change.ordinary.nullable, defaultSql: buildSqliteTableCreateDefault(change.ordinary.default) ?? null, hidden: 0 } : {}) }; });
   for (const column of additions ?? []) {
     const defaultSql = 'default' in column ? buildSqliteTableCreateDefault(column.default) : undefined;
+    const layout = keyLayout?.columns.find(value => value.name === column.name);
     // 原生目录去掉 DEFAULT 表达式最外层的括号，字符串字面量中的括号仍需保留。
-    original.push({ cid: original.length, name: column.name, declaredType: column.declaredType, notNull: !column.nullable,
-      defaultSql: defaultSql?.startsWith('(') ? defaultSql.slice(1, -1) : defaultSql ?? null, primaryKey: 0,
+    original.push({ cid: original.length, name: column.name, declaredType: column.declaredType, notNull: layout?.notNull ?? !column.nullable,
+      defaultSql: defaultSql?.startsWith('(') ? defaultSql.slice(1, -1) : defaultSql ?? null, primaryKey: layout?.primaryKey ?? 0,
       hidden: sqliteTableRebuildAdditionHidden(column) });
   }
   if (!columnOrder) return original;
@@ -611,7 +612,9 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
           const first = comparison(snapshot.target.table, names.candidate, names.ordinal, before.columns.map(column => column.name), before.rowIdentity, identity, tablePlan.compiled.losslessColumns, undefined, tablePlan.compiled.columnOrder, before.columns.filter(column => regenerated.has(fold(column.name))).map(column => column.name));
           if (tablePlan.compiled.additions) first.candidateAddedColumns = tablePlan.compiled.additions.map(column => {
             const hidden = sqliteTableRebuildAdditionHidden(column);
-            return hidden ? { name: column.name, hidden } : column.name;
+            const primaryKey = expected.find(field => field.name === column.name)!.primaryKey;
+            if (hidden) return { name: column.name, hidden };
+            return primaryKey ? { name: column.name, primaryKey } : column.name;
           });
           if (tablePlan.compiled.rowidChanged) { first.rowidTransition = first.rowid; delete first.rowid; }
           await compare(first); verifiedRows = (verifiedBefore + BigInt(tableRows)).toString(); record('writing');

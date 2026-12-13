@@ -16,7 +16,7 @@ import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAd
 import { compareSqliteChecks, type SqliteCheckDifference } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques, type SqliteUniqueDifference } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey, type SqlitePrimaryKeyDifference } from '../sqliteStructurePrimaryKeyCompare';
-import { compareSqliteForeignColumnAdditions, compareSqliteForeignKeys, type SqliteForeignKeyDifference } from '../sqliteStructureForeignKeyCompare';
+import { compareSqliteForeignKeys, type SqliteForeignKeyDifference } from '../sqliteStructureForeignKeyCompare';
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
 import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
@@ -112,12 +112,15 @@ async function comparePair(pair: SqliteStructurePair, nextTask: () => string, ke
       JSON.stringify(indexCatalogue.structure?.triggers) === JSON.stringify(triggers);
   };
   if (!consistent(leftIndexes, leftColumns) || !consistent(rightIndexes, rightColumns)) throw Error(text.changed);
-  const columnDifferences = compareSqliteForeignColumnAdditions(leftColumns, rightColumns, compareSqliteColumns(leftColumns, rightColumns));
-  const addable = sqliteStructureColumnAdditions(columnDifferences).map(column => column.name);
+  const columnDifferences = compareSqliteColumns(leftColumns, rightColumns, true);
+  const additions = sqliteStructureColumnAdditions(columnDifferences);
+  const addable = additions.map(column => column.name);
+  const plainAdditions = additions.filter(column => !('generation' in column)).map(column => column.name);
   const foreign = compareSqliteForeignKeys(leftColumns, rightColumns, parentTables, { columns: addable, parents: newParentTables });
   return { tableChanged: leftColumns.tableSql !== rightColumns.tableSql, columns: columnDifferences,
     sourceOrder: leftColumns.columns.map(column => column.name), targetOrder: rightColumns.columns.map(column => column.name),
-    checks: compareSqliteChecks(leftColumns, rightColumns), uniques: compareSqliteUniques(leftColumns, rightColumns), primary: compareSqlitePrimaryKey(leftColumns, rightColumns), foreign,
+    checks: compareSqliteChecks(leftColumns, rightColumns, addable), uniques: compareSqliteUniques(leftColumns, rightColumns, addable),
+    primary: compareSqlitePrimaryKey(leftColumns, rightColumns, plainAdditions), foreign,
     indexes: compareSqliteIndexes(leftIndexes, rightIndexes, addable), triggers: compareSqliteTriggers(leftIndexes, rightIndexes) };
 }
 
@@ -391,13 +394,14 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const needsRebuild = rebuildGroups.some(group => group.columnOrder || group.checks.length > 0 || group.uniques.length > 0 || group.primary.length > 0 || group.foreign.length > 0 || group.columns.some(change => !change.action && (change.rebuild || change.addition)));
   const requiredForeignParents = rebuildGroups.flatMap(group => group.foreign.flatMap(key => key.requiredParent ? [key.requiredParent] : []));
   const missingForeignParents = requiredForeignParents.some(parent => !missing.some(row => row.source === parent.source && row.createName === parent.target));
-  const missingForeignParts = rebuildGroups.some(({ columns, foreign }) => {
+  const missingConstraintParts = rebuildGroups.some(({ columns, checks, uniques, primary, foreign }) => {
     const additions = new Set(sqliteStructureColumnAdditions(columns).map(column => fold(column.name)));
-    const keys = new Set(foreign.map(key => key.key));
-    return foreign.some(key => key.requiredColumns?.some(column => !additions.has(fold(column)))) ||
-      columns.some(column => column.requiredForeignKeys?.some(key => !keys.has(key)));
+    const keys = new Set([...checks.map(check => check.dependencyKey), ...uniques.map(unique => unique.dependencyKey),
+      ...primary.map(key => key.key), ...foreign.map(key => key.key)]);
+    return [...checks, ...uniques, ...primary, ...foreign].some(key => key.requiredColumns?.some(column => !additions.has(fold(column)))) ||
+      columns.some(column => column.requiredConstraints?.some(key => !keys.has(key)));
   });
-  const canPreviewColumns = rebuildGroups.length > 0 && !missingForeignParts && !requiredForeignParents.length && !targetProfile?.sqlite.readOnly;
+  const canPreviewColumns = rebuildGroups.length > 0 && !missingConstraintParts && !requiredForeignParents.length && !targetProfile?.sqlite.readOnly;
   const indexesNeedColumns = indexGroups.some(group => group.changes.some(index => index.requiredColumns));
   const missingIndexColumns = selectedChanges.some(({ columns, indexes }) => {
     const added = new Set(columns.flatMap(column => column.action?.kind === 'add' ? [fold(column.action.column.name)] :
@@ -408,8 +412,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const triggerCount = triggerGroups.reduce((count, group) => count + group.changes.length, 0);
   const kinds = [indexGroups.length, rebuildGroups.length, triggerCount].filter(count => count > 0).length;
   const canPreviewCombined = kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns &&
-    !missingForeignParts && !requiredForeignParents.length && !targetProfile?.sqlite.readOnly;
-  const canPreviewMixed = canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !missingForeignParts && !missingForeignParents;
+    !missingConstraintParts && !requiredForeignParents.length && !targetProfile?.sqlite.readOnly;
+  const canPreviewMixed = canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !missingConstraintParts && !missingForeignParents;
   const canPreviewTriggers = triggerCount > 0 && triggerCount <= sqliteTriggerBatchLimit && !targetProfile?.sqlite.readOnly;
   const reviewed = directory ? preview : undefined, plan = reviewed?.data;
   const requiredAcknowledgements = reviewed?.kind === 'triggers' || reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild'
@@ -794,7 +798,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         <button disabled={locked || !canPreviewTriggers} onClick={() => void run('preview-triggers')}>{text.previewTriggers}</button>
       </div>
       {missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
-      {missingForeignParts && <p role="status">{text.pickForeignParts}</p>}
+      {missingConstraintParts && <p role="status">{text.pickConstraintParts}</p>}
       {missingForeignParents && <p role="status">{text.pickForeignParents}</p>}
       {(createError || viewError) && <p role="alert">{createError || viewError}</p>}
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
@@ -830,7 +834,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                 {column.name} · {column.addition && 'generation' in column.addition ? common.addGenerated(column.addition.generation.storage) :
                   column.action?.kind === 'add' || column.addition ? common.create : column.action?.kind === 'drop' ? common.dropColumn :
                   column.action?.kind === 'nullable' ? text.nullableColumn : column.rebuild ? common.columnChange(column.rebuild) : text.columnDetail}
-                {column.requiredForeignKeys && <span>{text.foreignColumnNeedsKeys}</span>}
+                {column.requiredConstraints && <span>{text.columnNeedsConstraints}</span>}
               </label>)}</details>}
               {selectedChange?.proposedOrder && <div>
                 <label className="inline-field"><input type="checkbox" checked={!!selectedChange.columnOrder} disabled={locked || targetProfile?.sqlite.readOnly}
@@ -848,22 +852,25 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                 <input type="checkbox" aria-label={text.selectUnique(row.source, unique.name)} checked={picked.uniques?.get(row.source)?.has(unique.key) ?? false}
                   disabled={locked || !selected.has(row.source) || !unique.edit} onChange={event => toggleDifference('uniques', row.source, unique.key, event.target.checked)}/>
                 {unique.name} · {unique.edit?.kind === 'add' ? common.create : unique.edit?.kind === 'remove' ? common.drop : unique.edit ? common.replace : common.unavailable}
+                {unique.requiredColumns && <span>{text.constraintNeedsColumns(unique.requiredColumns)}</span>}
               </label>)}</details>}
               {!!difference.checks.length && <details><summary>{text.checkChanges}</summary>{difference.checks.map(check => <label key={check.key} className="inline-field">
                 <input type="checkbox" aria-label={text.selectCheck(row.source, check.name)} checked={picked.checks?.get(row.source)?.has(check.key) ?? false}
                   disabled={locked || !selected.has(row.source) || !check.edit} onChange={event => toggleDifference('checks', row.source, check.key, event.target.checked)}/>
                 {check.name} · {check.edit?.kind === 'add' ? common.create : check.edit?.kind === 'remove' ? common.drop : check.edit ? common.replace : common.unavailable}
+                {check.requiredColumns && <span>{text.constraintNeedsColumns(check.requiredColumns)}</span>}
               </label>)}</details>}
               {!!difference.primary.length && <details><summary>{text.primaryChanges}</summary>{difference.primary.map(primary => <label key={primary.key} className="inline-field">
                 <input type="checkbox" aria-label={text.selectPrimary(row.source)} checked={picked.primary?.get(row.source)?.has(primary.key) ?? false}
                   disabled={locked || !selected.has(row.source) || !primary.edit} onChange={event => toggleDifference('primary', row.source, primary.key, event.target.checked)}/>
                 {primary.name} · {primary.edit?.kind === 'add' ? common.create : primary.edit?.kind === 'remove' ? common.drop : primary.edit ? common.replace : common.unavailable}
+                {primary.requiredColumns && <span>{text.constraintNeedsColumns(primary.requiredColumns)}</span>}
               </label>)}</details>}
               {!!difference.foreign.length && <details><summary>{text.foreignChanges}</summary>{difference.foreign.map(foreign => <label key={foreign.key} className="inline-field">
                 <input type="checkbox" aria-label={text.selectForeign(row.source, foreign.name)} checked={picked.foreign?.get(row.source)?.has(foreign.key) ?? false}
                   disabled={locked || !selected.has(row.source) || !foreign.edit} onChange={event => toggleDifference('foreign', row.source, foreign.key, event.target.checked)}/>
                 {foreign.name} · {foreign.edit?.kind === 'add' ? common.create : foreign.edit?.kind === 'remove' ? common.drop : foreign.edit ? common.replace : common.unavailable}
-                {foreign.requiredColumns && <span>{text.foreignNeedsColumns(foreign.requiredColumns)}</span>}
+                {foreign.requiredColumns && <span>{text.constraintNeedsColumns(foreign.requiredColumns)}</span>}
                 {foreign.requiredParent && <span>{text.foreignNeedsParent(foreign.requiredParent.target)}</span>}
               </label>)}</details>}
               {!!difference.triggers.length && <details><summary>{text.triggerChanges}</summary>{difference.triggers.map(trigger => <label key={trigger.name} className="inline-field">

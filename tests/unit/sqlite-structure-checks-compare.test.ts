@@ -31,4 +31,12 @@ describe('SQLite结构比较的CHECK约束', () => {
     const target = catalogue('target', 'CREATE TABLE "target"(id INTEGER, qty INTEGER)');
     expect(compareSqliteChecks(source, target)).toEqual([{ key: 'check:add-0', name: 'ck_qty', source: 'CONSTRAINT ck_qty CHECK (qty >= 0) ON CONFLICT FAIL', target: undefined }]);
   });
+
+  it('行内检查约束绑定共有字段并标出表达式中引用的缺列', () => {
+    const source = catalogue('source', 'CREATE TABLE target(id INTEGER CHECK(qty>0), qty INTEGER)');
+    const target = { ...catalogue('target', 'CREATE TABLE target(ID INTEGER)'), columns: [{ ...source.columns[0], name: 'ID' }] };
+    expect(compareSqliteChecks(source, target, [])[0].edit).toBeUndefined();
+    expect(compareSqliteChecks(source, target, ['qty'])[0]).toMatchObject({ dependencyKey: 'check:0', requiredColumns: ['qty'],
+      edit: { kind: 'add', definition: { location: 'column', column: 'ID', expression: 'qty>0' } } });
+  });
 });

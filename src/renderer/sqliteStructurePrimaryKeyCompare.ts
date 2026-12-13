@@ -11,6 +11,7 @@ export interface SqlitePrimaryKeyDifference {
   source?: PrimaryKey;
   target?: PrimaryKey;
   edit?: SqliteTablePrimaryKeyEdit;
+  requiredColumns?: string[];
 }
 
 const fold = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
@@ -24,11 +25,12 @@ function primaryKey(catalogue: Catalogue): PrimaryKey | null | undefined {
   }
 }
 
-function definition(source: PrimaryKey, target: Catalogue): SqliteTablePrimaryKeyDefinition | undefined {
+function definition(source: PrimaryKey, target: Catalogue, additions: readonly string[]): SqliteTablePrimaryKeyDefinition | undefined {
   const columns = source.columns.map(column => {
     const targetColumn = target.columns.find(candidate => fold(candidate.name) === fold(column.column));
-    if (!targetColumn || targetColumn.hidden !== 0) return;
-    return { ...column, column: targetColumn.name };
+    if (targetColumn && targetColumn.hidden !== 0) return;
+    const name = targetColumn?.name ?? additions.find(candidate => fold(candidate) === fold(column.column));
+    if (name !== undefined) return { ...column, column: name };
   });
   if (columns.some(column => column === undefined) || source.names.length > 1) return;
   return {
@@ -52,19 +54,24 @@ function shape(value: PrimaryKey | null | undefined): unknown {
 }
 
 /** 按声明语义比较主键。目标字段名按不区分大小写映射，原目标SQL只用于替换/删除的并发核对。 */
-export function compareSqlitePrimaryKey(source: Catalogue, target: Catalogue): SqlitePrimaryKeyDifference[] {
+export function compareSqlitePrimaryKey(source: Catalogue, target: Catalogue, additions: readonly string[] = []): SqlitePrimaryKeyDifference[] {
   const donor = primaryKey(source), current = primaryKey(target);
   if (donor === undefined || current === undefined)
     return [{ key: 'primary-key', name: donor?.names[0] ?? current?.names[0] ?? '主键', source: donor ?? undefined, target: current ?? undefined }];
   if (donor && current && JSON.stringify(shape(donor)) === JSON.stringify(shape(current))) return [];
   if (!donor && !current) return [];
   let edit: SqliteTablePrimaryKeyEdit | undefined;
+  let requiredColumns: string[] = [];
   if (!target.readOnly) {
     if (!donor && current) edit = { kind: 'remove', expectedSql: current.sql };
     else if (donor) {
-      const mapped = definition(donor, target);
-      if (mapped) edit = current ? { kind: 'replace', expectedSql: current.sql, definition: mapped } : { kind: 'add', definition: mapped };
+      const mapped = definition(donor, target, additions);
+      if (mapped) {
+        requiredColumns = mapped.columns.map(term => term.column).filter(name => additions.includes(name));
+        edit = current ? { kind: 'replace', expectedSql: current.sql, definition: mapped } : { kind: 'add', definition: mapped };
+      }
     }
   }
-  return [{ key: 'primary-key', name: donor?.names[0] ?? current?.names[0] ?? '主键', source: donor ?? undefined, target: current ?? undefined, ...(edit ? { edit } : {}) }];
+  return [{ key: 'primary-key', name: donor?.names[0] ?? current?.names[0] ?? '主键', source: donor ?? undefined, target: current ?? undefined,
+    ...(edit ? { edit, ...(requiredColumns.length ? { requiredColumns } : {}) } : {}) }];
 }

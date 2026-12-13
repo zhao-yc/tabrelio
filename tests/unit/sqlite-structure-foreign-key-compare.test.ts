@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
-import { compareSqliteForeignColumnAdditions, compareSqliteForeignKeys } from '../../src/renderer/sqliteStructureForeignKeyCompare';
+import { compareSqliteForeignKeys } from '../../src/renderer/sqliteStructureForeignKeyCompare';
 import { compareSqliteColumns } from '../../src/renderer/sqliteStructureColumnsCompare';
 
 function catalogue(connectionId: string, tableSql: string, readOnly = false): SqliteColumnsInspectOutput {
@@ -46,18 +46,18 @@ describe('SQLite结构比较的外键', () => {
     expect(compareSqliteForeignKeys(source, { ...target, tableSql: 'CREATE TABLE child(parent_id INTEGER, note TEXT, FOREIGN KEY(parent_id) REFERENCES parent_new(id))' }, pairs)).toEqual([]);
   });
 
-  it('保留缺列的外键依赖及待补建的异名父表，其他约束仍阻止拆分', () => {
+  it('保留缺列的外键依赖及待补建的异名父表，保留无法单独同步的列声明', () => {
     const source = catalogue('source', 'CREATE TABLE child(parent_id INTEGER CONSTRAINT incoming REFERENCES parent, note TEXT)');
     const target = { ...catalogue('target', 'CREATE TABLE child(note TEXT)'), columns: [source.columns[1]], relatedObjects: [] };
-    const compare = (left: SqliteColumnsInspectOutput) => compareSqliteForeignColumnAdditions(left, target, compareSqliteColumns(left, target));
+    const compare = (left: SqliteColumnsInspectOutput) => compareSqliteColumns(left, target, true);
     expect(compare(source)[0]).toMatchObject({ name: 'parent_id', action: undefined,
-      addition: { name: 'parent_id', declaredType: 'INTEGER', default: { kind: 'none' } }, requiredForeignKeys: ['foreign:0'] });
+      addition: { name: 'parent_id', declaredType: 'INTEGER', default: { kind: 'none' } }, requiredConstraints: ['foreign:0'] });
     const parents = new Map([['parent', { source: 'parent', target: 'new_parent' }]]);
     expect(compareSqliteForeignKeys(source, target, undefined, { columns: ['parent_id'], parents })[0]).toMatchObject({
       edit: { kind: 'add', definition: { name: 'incoming', columns: ['parent_id'], referencedTable: 'new_parent', referencedColumns: [] } },
       requiredColumns: ['parent_id'], requiredParent: { source: 'parent', target: 'new_parent' },
     });
     expect(compareSqliteForeignKeys(source, target, undefined, { columns: [], parents })[0].edit).toBeUndefined();
-    expect(compare({ ...source, tableSql: 'CREATE TABLE child(parent_id INTEGER REFERENCES parent CHECK(parent_id > 0), note TEXT)' })[0].addition).toBeUndefined();
+    expect(compare({ ...source, tableSql: 'CREATE TABLE child(parent_id INTEGER CONSTRAINT named_null NOT NULL REFERENCES parent, note TEXT)' })[0].addition).toBeUndefined();
   });
 });

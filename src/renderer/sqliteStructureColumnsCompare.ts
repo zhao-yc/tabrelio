@@ -15,13 +15,21 @@ export interface SqliteColumnDifference {
   action?: SqliteColumnsAction;
   rebuild?: SqliteTableRebuildChange;
   addition?: SqliteTableRebuildAddition;
-  requiredForeignKeys?: readonly string[];
+  requiredConstraints?: readonly string[];
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
 export function sqliteStructureColumnAdditions(changes: readonly SqliteColumnDifference[]): SqliteTableRebuildAddition[] {
   return changes.flatMap(change => change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
+}
+
+/** 绑定准确目标字段名，并标出同批必须勾选的新增字段。 */
+export function sqliteStructureConstraintColumns(references: readonly string[], target: Catalogue, additions: readonly string[]) {
+  const existing = new Map(target.columns.map(column => [fold(column.name), column.name]));
+  const planned = new Map(additions.map(name => [fold(name), name]));
+  const names = references.map(fold).map(name => existing.get(name) ?? planned.get(name));
+  if (names.every(name => name !== undefined)) return { names, required: [...new Set(names.filter(name => !existing.has(fold(name))))] };
 }
 
 /** 共用字段和已选新增字段按来源相对顺序排列。目标独有字段保留原槽位及准确名称。 */
@@ -43,9 +51,9 @@ export function sqliteColumnStructureKey(value: Catalogue | SqliteTableRebuildIn
   return JSON.stringify([value.target, value.columns, value.tableSql, value.relatedObjects, value.strict, value.withoutRowid, value.readOnly]);
 }
 
-function describe(catalogue: Catalogue) {
+function describe(catalogue: Catalogue, separateConstraints = false) {
   let declarations: Declaration[];
-  try { declarations = inspectSqliteTableColumnDefinitions({ table: catalogue.target.table, tableSql: catalogue.tableSql, columns: catalogue.columns }); }
+  try { declarations = inspectSqliteTableColumnDefinitions({ table: catalogue.target.table, tableSql: catalogue.tableSql, columns: catalogue.columns }, separateConstraints); }
   catch { declarations = []; }
   return new Map(catalogue.columns.map((column, index) => [fold(column.name), { column, declaration: declarations[index] }]));
 }
@@ -114,14 +122,16 @@ function existingColumnChange(donor: Column, current: Column, source: Catalogue,
   if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
 }
 
-export function compareSqliteColumns(source: Catalogue, target: Catalogue): SqliteColumnDifference[] {
+export function compareSqliteColumns(source: Catalogue, target: Catalogue, allowConstraintAdditions = false): SqliteColumnDifference[] {
   const left = describe(source), right = describe(target);
+  const separated = allowConstraintAdditions && !target.readOnly && [...left.keys()].some(name => !right.has(name)) ? describe(source, true) : undefined;
   const differences: SqliteColumnDifference[] = [];
   for (const name of new Set([...left.keys(), ...right.keys()])) {
     const donor = left.get(name), current = right.get(name);
     let action: SqliteColumnsAction | undefined;
     let rebuild: SqliteTableRebuildChange | undefined;
     let addition: SqliteTableRebuildAddition | undefined;
+    let requiredConstraints: string[] | undefined;
     const fromGeneration = donor?.declaration?.generation, toGeneration = current?.declaration?.generation;
     if (donor && current && fromGeneration && (toGeneration || current.declaration?.simple)) {
       rebuild = existingGeneratedColumnChange(donor.column, current.column, donor.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', current.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', fromGeneration, toGeneration, source, target);
@@ -144,15 +154,19 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
       compatibleType(donor.column.declaredType, source, target)) continue;
     if (donor && current && donor.declaration?.sql === current.declaration?.sql && attributes(donor.column) === attributes(current.column)) continue;
     if (donor && !current) {
-      const intended = plain(donor.column, donor.declaration);
+      const separatedDeclaration = separated?.get(name)?.declaration;
+      requiredConstraints = separatedDeclaration?.requiredConstraints?.length ? separatedDeclaration.requiredConstraints : undefined;
+      const declaration = requiredConstraints ? separatedDeclaration : donor.declaration;
+      const column = requiredConstraints ? { ...donor.column, primaryKey: 0, notNull: declaration!.explicitNotNull! } : donor.column;
+      const intended = plain(column, declaration);
       if (intended && compatibleType(intended.declaredType, source, target)) {
         const add = { kind: 'add' as const, column: intended };
-        if (sqliteColumnsActionsSchema.safeParse([add]).success) action = add;
+        if (!requiredConstraints && sqliteColumnsActionsSchema.safeParse([add]).success) action = add;
         else addition = intended;
-      } else if (fromGeneration && compatibleType(donor.column.declaredType, source, target)) {
+      } else if (declaration?.generation && compatibleType(column.declaredType, source, target)) {
         const generated = sqliteTableRebuildGeneratedAdditionSchema.safeParse({
-          name: donor.column.name, declaredType: donor.column.declaredType, nullable: !donor.column.notNull,
-          collation: donor.declaration?.collation, generation: fromGeneration,
+          name: column.name, declaredType: column.declaredType, nullable: !column.notNull,
+          collation: declaration.collation, generation: declaration.generation,
         });
         if (generated.success) addition = generated.data;
       }
@@ -163,7 +177,7 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue): Sqli
       (value.column.notNull ? ' NOT NULL' : '') + (value.column.defaultSql === null ? '' : ' DEFAULT ' + value.column.defaultSql));
     differences.push({ name: donor?.column.name ?? current!.column.name, source: display(donor), target: display(current),
       action: target.readOnly ? undefined : action, rebuild: target.readOnly ? undefined : rebuild,
-      ...(addition && !target.readOnly ? { addition } : {}) });
+      ...(addition && !target.readOnly ? { addition, ...(requiredConstraints ? { requiredConstraints } : {}) } : {}) });
   }
   return differences;
 }

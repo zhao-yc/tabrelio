@@ -1,8 +1,7 @@
 import type { SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
 import type { SqliteTableCopyParentPair } from '../shared/sqliteTableCreate';
 import type { SqliteTableForeignKeyDefinition, SqliteTableForeignKeyEdit } from '../shared/sqliteTableForeignKeys';
-import { compileSqliteTableForeignKeys, inspectSqliteTableForeignKeys, type SqliteTableForeignKeySource } from '../shared/sqliteTableRebuildPlan';
-import { compareSqliteColumns, sqliteStructureColumnAdditions, type SqliteColumnDifference } from './sqliteStructureColumnsCompare';
+import { inspectSqliteTableForeignKeys, type SqliteTableForeignKeySource } from '../shared/sqliteTableRebuildPlan';
 
 type Catalogue = SqliteColumnsInspectOutput;
 type ForeignKey = SqliteTableForeignKeySource;
@@ -80,26 +79,4 @@ export function compareSqliteForeignKeys(source: Catalogue, target: Catalogue, p
       ...(edit ? { edit, ...(requiredColumns.length ? { requiredColumns } : {}), ...(requiredParent ? { requiredParent } : {}) } : {}) });
   }
   return differences;
-}
-
-/** 只为联合同步拆出含外键的来源缺列。其它约束仍由原字段规则核对，拆出的列必须连同全部原外键提交。 */
-export function compareSqliteForeignColumnAdditions(source: Catalogue, target: Catalogue, columns: SqliteColumnDifference[]) {
-  if (target.readOnly) return columns;
-  const existing = new Set(target.columns.map(column => fold(column.name)));
-  const keys = foreignKeys(source)?.filter(key => key.columns.some(column => !existing.has(fold(column)))) ?? [];
-  if (!keys.length) return columns;
-  try {
-    const original = { table: source.target.table, tableSql: source.tableSql, columns: source.columns };
-    const { tableSql } = compileSqliteTableForeignKeys(original, keys.map(key => ({ kind: 'remove', ordinal: key.ordinal, expectedSql: key.sql })));
-    const additions = new Map(sqliteStructureColumnAdditions(compareSqliteColumns({ ...source, tableSql }, target)).map(column => [fold(column.name), column]));
-    return columns.map(column => {
-      const name = fold(column.name);
-      const addition = additions.get(name);
-      const requiredForeignKeys = keys.filter(key => key.columns.some(field => fold(field) === name)).map(key => `foreign:${key.ordinal}`);
-      return addition && requiredForeignKeys.length ? { ...column, action: undefined, addition, requiredForeignKeys } : column;
-    });
-  } catch {
-    // 原生声明或拆分超过约束预算时保留原只读差异。
-    return columns;
-  }
 }

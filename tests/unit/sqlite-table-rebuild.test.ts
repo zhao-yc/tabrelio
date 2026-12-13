@@ -139,6 +139,26 @@ it('多表约束重建按定义追踪既有违规，拒绝原编号对应的新�
   noPrivateObjects(profile);
 });
 
+it('WITHOUT ROWID 表同批新增复合主键字段，按真实新键核对列目录和原值', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY,note TEXT) WITHOUT ROWID;
+    INSERT INTO target VALUES(7,'保留'),(9007199254740993,'大整数');`);
+  const snapshot = await inspect(profile), old = inspectSqliteTablePrimaryKey({
+    table: 'target', tableSql: snapshot.facts.catalogue.schemaSql, columns: snapshot.facts.columns,
+  }).primaryKey!;
+  const { claim } = await prepare(profile, [], {
+    additions: [{ name: 'tenant', declaredType: 'TEXT', nullable: true, default: { kind: 'text', value: '本地' } }],
+    primaryKeyEdit: { kind: 'replace', expectedSql: old.sql, definition: {
+      name: 'scoped_pk', location: 'table', autoIncrement: false, conflict: null,
+      columns: [{ column: 'tenant', collation: null, order: null }, { column: 'id', collation: null, order: null }],
+    } },
+  });
+  expect((await apply(profile, claim)).result).toMatchObject({ outcome: 'committed', definitionVerified: true, fact: { verifiedRows: '2' } });
+  expect(typed(profile, 'SELECT tenant,id,note FROM target ORDER BY id')).toEqual([['本地', 7n, '保留'], ['本地', 9007199254740993n, '大整数']]);
+  expect(disk(profile, db => db.prepare('SELECT name,"notnull" AS required,pk FROM pragma_table_xinfo(\'target\') WHERE pk>0 ORDER BY pk').all()))
+    .toEqual([{ name: 'tenant', required: 1, pk: 1 }, { name: 'id', required: 1, pk: 2 }]);
+  noPrivateObjects(profile);
+});
+
 it('同批重建与索引迁移最后核对索引及父键，末步失败撤销所有改动', async () => {
   const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT, amount TEXT);
     CREATE UNIQUE INDEX parent_key ON target(code);

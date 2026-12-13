@@ -55,7 +55,7 @@ const fold = (value: string) => value.replace(/[A-Z]/g, character => character.t
 const quote = (value: string) => '"' + value.replaceAll('"', '""') + '"';
 const fail = (code: SqliteRebuildComparisonErrorCode): never => { throw new SqliteRebuildComparisonError(code); };
 const validName = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= limits.nameCharacters && !value.includes('\0') && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
-type AddedColumn = string | { name: string; hidden: 2 | 3 };
+type AddedColumn = string | { name: string; hidden: 2 | 3 } | { name: string; primaryKey: number };
 const addedName = (column: AddedColumn) => typeof column === 'string' ? column : column.name;
 /** 只读自有数据描述符，拒原型实例、访问器、隐藏键及额外字段。 */
 function own(input: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
@@ -88,9 +88,12 @@ export function copySqliteRebuildComparisonInput(raw: unknown): SqliteRebuildCom
   const candidateOrder = value.candidateOrder === undefined ? undefined : list(value.candidateOrder);
   const candidateAddedColumns = value.candidateAddedColumns === undefined ? undefined : items<AddedColumn>(value.candidateAddedColumns, item => {
     if (typeof item === 'string') return name(item);
-    const added = own(item, ['name', 'hidden']);
-    if (added.hidden !== 2 && added.hidden !== 3) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
-    return { name: name(added.name), hidden: added.hidden };
+    const added = own(item, ['name'], ['hidden', 'primaryKey']), field = name(added.name);
+    if (Object.hasOwn(added, 'hidden') && !Object.hasOwn(added, 'primaryKey') && (added.hidden === 2 || added.hidden === 3))
+      return { name: field, hidden: added.hidden };
+    if (!Object.hasOwn(added, 'hidden') && typeof added.primaryKey === 'number' && Number.isInteger(added.primaryKey) && added.primaryKey > 0 && added.primaryKey <= limits.columns)
+      return { name: field, primaryKey: added.primaryKey };
+    return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
   }, addedName);
   if (candidateAddedColumns) {
     const used = new Set([...columns, candidateOrdinal].map(fold));
@@ -250,8 +253,10 @@ export async function compareSqliteRebuildTables(db: DatabaseSync, raw: SqliteRe
   if (sourceColumns.length !== input.columns.length + (input.sourceOrdinal ? 1 : 0) || sourceColumns.filter(column => column.name !== input.sourceOrdinal).some((column, index) => column.name !== input.columns[index]) ||
     candidateColumns.length !== candidateOrder.length + 1 || candidateFields.some((column, index) => {
       const added = additions.get(column.name);
-      return column.name !== candidateOrder[index] || added !== undefined &&
-        (column.hidden !== (typeof added === 'string' ? 0 : added.hidden) || column.pk !== 0);
+      if (column.name !== candidateOrder[index]) return true;
+      if (added === undefined) return false;
+      if (typeof added === 'string') return column.hidden !== 0 || column.pk !== 0;
+      return 'hidden' in added ? column.hidden !== added.hidden || column.pk !== 0 : column.hidden !== 0 || column.pk !== added.primaryKey;
     })) return fail('SQLITE_REBUILD_COMPARISON_COLUMNS_INVALID');
   const sourceIndexes = indexes(db, input.source, control), candidateIndexes = indexes(db, input.candidate, control);
   /** 源与候选ordinal均由真实NOT NULL INTEGER和准确完整单列唯一索引授权。 */

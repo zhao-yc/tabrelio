@@ -34,4 +34,12 @@ describe('SQLite结构比较的UNIQUE约束', () => {
     expect(compareSqliteUniques(source, target)).toEqual([{ key: 'unique:add-0', name: '匿名唯一约束 #1', source: 'UNIQUE', target: undefined,
       edit: { kind: 'add', definition: { location: 'column', name: null, columns: [{ column: 'id', collation: null, order: null }], conflict: null } } }]);
   });
+
+  it('复合唯一键绑定目标共有字段的准确名称并声明新增字段依赖', () => {
+    const source = catalogue('source', 'CREATE TABLE target(id INTEGER, qty INTEGER, UNIQUE(id,qty))');
+    const target = { ...catalogue('target', 'CREATE TABLE target(ID INTEGER)'), columns: [{ ...source.columns[0], name: 'ID' }] };
+    expect(compareSqliteUniques(source, target, [])[0].edit).toBeUndefined();
+    expect(compareSqliteUniques(source, target, ['qty'])[0]).toMatchObject({ dependencyKey: 'unique:0', requiredColumns: ['qty'],
+      edit: { kind: 'add', definition: { columns: [{ column: 'ID' }, { column: 'qty' }] } } });
+  });
 });

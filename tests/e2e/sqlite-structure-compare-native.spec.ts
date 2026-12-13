@@ -258,7 +258,7 @@ test('SQLite 已有子表同批新增引用列并绑定补建的异名父表', a
     await select('incoming_parent').check();
     const preview = dialog.getByRole('button', { name: batch.previewMixed, exact: true });
     await expect(preview).toBeDisabled();
-    await expect(dialog.getByText(batch.pickForeignParts, { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.pickConstraintParts, { exact: true })).toBeVisible();
     await child.getByText(batch.columnChanges, { exact: true }).click();
     await child.getByRole('checkbox', { name: batch.selectColumn('child', 'new_parent_id'), exact: true }).check();
     await newLink.uncheck();
@@ -303,6 +303,86 @@ test('SQLite 已有子表同批新增引用列并绑定补建的异名父表', a
     await compare.click();
     await expect(child.getByText(batch.different, { exact: true })).toBeVisible();
     await expect(child.getByText(batch.foreignChanges, { exact: true })).toHaveCount(0);
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 同批新增字段和主键、UNIQUE、CHECK，已有子外键使用最终父键', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '约束缺列来源.sqlite'), targetPath = join(realpathSync(dataDir), '约束缺列目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE parent(key_id INTEGER CONSTRAINT parent_pk PRIMARY KEY AUTOINCREMENT, label TEXT,
+        code TEXT CONSTRAINT uq_code UNIQUE, CONSTRAINT ck_code CHECK(code IS NULL OR length(code)>1));
+      CREATE TABLE child(id INTEGER PRIMARY KEY, code_ref TEXT,
+        CONSTRAINT child_code FOREIGN KEY(code_ref) REFERENCES parent(code) ON DELETE SET NULL);`);
+    target.exec(`CREATE TABLE parent(label TEXT);
+      INSERT INTO parent(rowid,label) VALUES(-7,'负行号'),(9007199254740993,'大行号');
+      CREATE INDEX old_label ON parent(label);
+      CREATE TABLE child(id INTEGER PRIMARY KEY, code_ref TEXT); INSERT INTO child VALUES(1,'未匹配');`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(name), exact: true }) });
+    for (const name of ['child', 'parent']) await row(name).getByRole('checkbox', { name: batch.select(name), exact: true }).check();
+    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+    const parent = row('parent');
+    await parent.getByText(batch.columnChanges, { exact: true }).click();
+    const choose = (name: string) => parent.getByRole('checkbox', { name, exact: true });
+    await choose(batch.selectColumn('parent', 'key_id')).check();
+    await choose(batch.selectColumn('parent', 'code')).check();
+    const preview = dialog.getByRole('button', { name: batch.previewColumns, exact: true });
+    await expect(preview).toBeDisabled();
+    await expect(dialog.getByText(batch.pickConstraintParts, { exact: true })).toBeVisible();
+    for (const [section, constraint] of [
+      [batch.primaryChanges, batch.selectPrimary('parent')], [batch.uniqueChanges, batch.selectUnique('parent', 'uq_code')],
+      [batch.checkChanges, batch.selectCheck('parent', 'ck_code')],
+    ]) {
+      await parent.getByText(section, { exact: true }).click();
+      await choose(constraint).check();
+    }
+    await row('child').getByText(batch.foreignChanges, { exact: true }).click();
+    await row('child').getByRole('checkbox', { name: batch.selectForeign('child', 'child_code'), exact: true }).check();
+    await choose(batch.selectColumn('parent', 'code')).uncheck();
+    await expect(preview).toBeDisabled();
+    await choose(batch.selectColumn('parent', 'code')).check();
+    const apply = async () => {
+      await preview.click();
+      await expect(dialog.getByText('新增整数主键使用原物理行号填充目标存量记录。', { exact: true })).toBeVisible();
+      await expect(dialog.locator('.pg-create-sql')).toContainText('"parent_pk" PRIMARY KEY AUTOINCREMENT');
+      await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main');
+      await dialog.getByRole('button', { name: batch.applyColumns, exact: true }).click();
+    };
+    const before = readFileSync(targetPath);
+    await apply();
+    await expect(dialog.getByText(rebuild.rolledBack + ' ' + rebuild.foreignUnavailable, { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(before);
+    const repair = new DatabaseSync(targetPath);
+    try { repair.exec('UPDATE child SET code_ref=NULL WHERE id=1'); } finally { repair.close(); }
+    await apply();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare('SELECT CAST(key_id AS TEXT) AS id,label,code FROM parent ORDER BY key_id').all())
+        .toEqual([{ id: '-7', label: '负行号', code: null }, { id: '9007199254740993', label: '大行号', code: null }]);
+      expect(db.prepare('SELECT label FROM parent INDEXED BY old_label ORDER BY label').all()).toHaveLength(2);
+      db.exec("UPDATE parent SET code='可引用' WHERE key_id=-7; UPDATE child SET code_ref='可引用' WHERE id=1");
+      expect(() => db.exec("INSERT INTO parent(label,code) VALUES('短','x')")).toThrow(/CHECK constraint failed/);
+      expect(() => db.exec("INSERT INTO parent(label,code) VALUES('重复','可引用')")).toThrow(/UNIQUE constraint failed/);
+      db.exec("INSERT INTO parent(label) VALUES('新记录'); DELETE FROM parent WHERE key_id=-7");
+      expect(db.prepare("SELECT CAST(key_id AS TEXT) AS id FROM parent WHERE label='新记录'").get()).toEqual({ id: '9007199254740994' });
+      expect(db.prepare('SELECT code_ref FROM child').get()).toEqual({ code_ref: null });
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally { db.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
