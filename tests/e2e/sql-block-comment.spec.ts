@@ -907,8 +907,16 @@ for (const dialect of ['mysql', 'mariadb', 'sqlite', 'postgresql'] as const) {
     await seed(dialect, sql, other);
     const lines = activeEditor().locator('.view-lines');
     const collapsed = activeEditor().locator('.codicon-folding-collapsed');
-    const show = (marker: string) => expect(lines).toContainText(marker);
-    const hide = (marker: string) => expect(lines).not.toContainText(marker);
+    // Monaco 只绘制视口内的行。先定位原模型中的标记，不移动光标或修改折叠状态。
+    const reveal = (marker: string) => activeEditor().evaluate((element, value) => {
+      const api = (window as Window & { monaco?: typeof import('monaco-editor') }).monaco;
+      const instance = api?.editor.getEditors().find(item => item.getContainerDomNode().contains(element));
+      const line = instance?.getModel()?.getLinesContent().findIndex(text => text.includes(value));
+      if (!api || !instance || line === undefined || line < 0) throw Error('原 SQL 模型缺少折叠核验标记');
+      instance.revealLineInCenterIfOutsideViewport(line + 1, api.editor.ScrollType.Immediate);
+    }, marker);
+    const show = async (marker: string) => { await reveal(marker); await expect(lines).toContainText(marker); };
+    const hide = async (marker: string) => { await reveal(marker); await expect(lines).not.toContainText(marker); };
     await nativeQueryCommand('editor-sql-folding', false);
     await expect(activeEditor().locator('.codicon-folding-expanded')).toHaveCount(2);
     const before = await activeEditor().evaluate(element => {

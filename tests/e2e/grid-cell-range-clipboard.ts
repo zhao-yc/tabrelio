@@ -1,9 +1,21 @@
-import type { Locator, Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
 
 export async function gridCellCenter(cell: Locator) {
   const box = await cell.boundingBox();
   if (!box) throw Error('数据格未显示');
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+/** 紧凑查询窗口可滚动结果区，实际鼠标坐标必须能命中原数据格或列宽手柄。 */
+export async function revealGridMouseTarget(target: Locator) {
+  await target.scrollIntoViewIfNeeded();
+  let point: Awaited<ReturnType<typeof gridCellCenter>> | undefined;
+  await expect.poll(async () => {
+    const center = await gridCellCenter(target);
+    if (await target.evaluate((element, { x, y }) => element.contains(document.elementFromPoint(x, y)), center)) point = center;
+    return point !== undefined;
+  }, { message: '鼠标起点须命中可视的目标数据格或列宽手柄' }).toBe(true);
+  return point!;
 }
 
 /** 在活动数据格走真实复制事件，只把系统写入替换为独立的 DataTransfer。 */

@@ -8,6 +8,7 @@ import { gridColumnWidthBatchZh as batchText } from '../../src/renderer/locales/
 import { gridRowHeightZh as heightText } from '../../src/renderer/locales/gridRowHeight.zh-CN';
 import { gridHeaderMenuZh } from '../../src/renderer/locales/gridHeaderMenu.zh-CN';
 import { dataDir, expect, launchDesktop, page, pageErrors, quitDesktop, test } from './desktop-fixture';
+import { revealGridMouseTarget } from './grid-cell-range-clipboard';
 import { navigationMenuItem } from './navigation-menu';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
@@ -52,11 +53,10 @@ test('SQLite 查询结果拖动和精确输入共享列宽，恢复默认后再�
   await expect.poll(() => width(0)).toBe(280);
   await expect.poll(() => width(1)).toBe(210);
 
-  const handle = await headers.nth(0).locator('.rdg-resize-handle').boundingBox();
-  if (!handle) throw Error('缺少首列原生拖动手柄');
-  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  const handle = await revealGridMouseTarget(headers.nth(0).locator('.rdg-resize-handle'));
+  await page.mouse.move(handle.x, handle.y);
   await page.mouse.down();
-  try { await page.mouse.move(handle.x + handle.width / 2 + 60, handle.y + handle.height / 2, { steps: 5 }); }
+  try { await page.mouse.move(handle.x + 60, handle.y, { steps: 5 }); }
   finally { await page.mouse.up(); }
   await expect.poll(() => width(0)).toBe(340);
   await open();

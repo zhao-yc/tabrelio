@@ -45,7 +45,7 @@ import { tableFindFilterZh } from '../../src/renderer/locales/tableFindFilter.zh
 import { tableCheckedExportZh as collectText } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { navigationMenuItem } from './navigation-menu';
-import { gridCellCenter, pasteGridRangeClipboard, readGridMenuClipboard, readGridRangeClipboard } from './grid-cell-range-clipboard';
+import { gridCellCenter, pasteGridRangeClipboard, readGridMenuClipboard, readGridRangeClipboard, revealGridMouseTarget } from './grid-cell-range-clipboard';
 import { gridRangeCopyZh as rangeCopy } from '../../src/renderer/locales/gridRangeCopy.zh-CN';
 import { gridRangeExportZh as rangeExport } from '../../src/renderer/locales/gridRangeExport.zh-CN';
 import { resultSqlZh as sqlText } from '../../src/shared/resultSql.zh-CN';
@@ -3711,14 +3711,18 @@ test('拖选靠近右边缘会横向滚动并复制屏外列', async () => {
   const query = page.locator('.query-tab:visible'), grid = query.getByRole('grid');
   await query.locator('.query-execute-split > button.primary').click();
   const first = grid.locator('[aria-rowindex="2"] [role="gridcell"][aria-colindex="2"]');
-  await expect(first).toBeVisible();
-  const start = await gridCellCenter(first);
+  const start = await revealGridMouseTarget(first);
   const x = await grid.evaluate(element => element.getBoundingClientRect().left + element.clientLeft + element.clientWidth - 5);
+  expect(await grid.evaluate((element, point) => document.elementFromPoint(point.x, point.y)?.closest('[role="grid"]') === element,
+    { x, y: start.y })).toBe(true);
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
   try {
     await page.mouse.move(x, start.y, { steps: 10 });
     await expect.poll(() => grid.evaluate(element => element.scrollLeft)).toBeGreaterThan(400);
+    // 滚动条先移动，等真实虚拟网格绘出第七个已选数据列再松开。
+    await expect.poll(() => grid.locator('[aria-rowindex="2"] .grid-cell-in-range')
+      .evaluateAll(cells => Math.max(0, ...cells.map(cell => Number(cell.getAttribute('aria-colindex')))))).toBeGreaterThan(7);
   } finally { await page.mouse.up(); }
   const rows = JSON.parse((await readGridRangeClipboard(page)).typed).rows;
   expect(rows).toHaveLength(1);

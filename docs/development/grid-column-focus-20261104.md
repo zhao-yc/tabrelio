@@ -49,3 +49,11 @@ git diff --check
 原始日志与截图在本项目 `.cache/grid-column-focus-macos-20261104/`；原生 JSON 报告在 `test-results/sqlite-table-browse/report.json`、`test-results/query-result-widths/report.json`。交付归档包含本记录、当前用户手册、原始日志／报告和两张功能截图，源文件继续保留于项目，SHA-256 清单随归档保存。备份位置为 `/Users/zhaoyuchen/同步空间/codex重要文件备份/tabrelio/交付文件/2026-11-04-列名搜索与单列适宽-v1/`。
 
 本批未运行全量单元、MySQL／MariaDB 实库窗口、Windows 本增量窗口、Mac Intel 程序、升级后钥匙串读取、正式安装包及系统剪贴板验收。两架构 SQLite 模块编译不等于两架构客户端实际验收。不增加完整 Navicat 工作包或公开发行计数，后续继续按使用频率推进。
+
+## 2026-12-13 紧凑窗口回归
+
+`v0.29.41` 的 Windows x64 和 macOS arm64 常规 CI 中，结果网格横向拖选、首列拖动调宽和 PostgreSQL 折叠各有一项失败。在本机的 1024×640 内容窗口复现相同现象。前两项的鼠标起点在可视区外。折叠全部展开后，紧凑编辑器只渲染了前四行，第二块正文位于第七行。[常规 CI](https://github.com/zhao-yc/tabrelio/actions/runs/49068114595)
+
+鼠标用例先滚动到数据格或列宽手柄，确认实际命中，再执行原拖动。横向拖选仍核对偏移超过 400 像素及复制至少七列，并等待虚拟网格实际绘制所选端点。折叠用例先把原模型中的目标行定位到编辑器视口，保留正文、折叠标记、模型版本和跨标签隔离的检查。
+
+macOS arm64 以 100% 和 125% Electron 页面缩放分别通过六项原生用例，覆盖两种网格操作及四个 SQL 方言的折叠菜单。严格类型检查和原规格七项回归通过，包含纵向拖选。紧凑窗口复现使用单 worker、零重试和独立应用配置。Windows 与安装版结果待后续 CI 核验。
