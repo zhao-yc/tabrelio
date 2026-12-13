@@ -1874,6 +1874,123 @@ test('SQLite 多表批量选择跨页生效，表和视图共享上限与补建�
   }
 });
 
+test('SQLite 多表结构差异按类别跨页选择并联合提交，默认保留目标独有对象', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '批选差异来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '批选差异目标.sqlite');
+  const filler = Array.from({ length: 43 }, (_, index) =>
+    `CREATE TABLE bulk_${String(index + 1).padStart(2, '0')}(id INTEGER PRIMARY KEY);`).join('\n');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`${filler}
+      CREATE TABLE bulk_00(id INTEGER PRIMARY KEY, added TEXT DEFAULT '首页');
+      CREATE TABLE bulk_44(added TEXT DEFAULT '后页', id INTEGER PRIMARY KEY, CONSTRAINT valid_note CHECK (length(added) < 25));
+      CREATE INDEX bulk_added_00 ON bulk_00(added);
+      CREATE INDEX bulk_added_44 ON bulk_44(added);
+      CREATE TABLE outside_main(id INTEGER PRIMARY KEY, outside_note TEXT DEFAULT '另选');`);
+    target.exec(`CREATE TABLE bulk_00(id INTEGER PRIMARY KEY, obsolete TEXT);
+      INSERT INTO bulk_00 VALUES(1,'原记录一');
+      CREATE INDEX bulk_old_00 ON bulk_00(obsolete);
+      CREATE TABLE bulk_44(id INTEGER PRIMARY KEY, obsolete TEXT);
+      INSERT INTO bulk_44 VALUES(2,'原记录二');
+      CREATE TABLE outside_main(id INTEGER PRIMARY KEY);
+      INSERT INTO outside_main VALUES(3);`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const search = dialog.getByLabel(batch.search, { exact: true });
+    const category = dialog.getByLabel(batch.differenceCategory, { exact: true });
+    const selectDifferences = dialog.getByRole('button', { name: batch.selectFilteredDifferences, exact: true });
+    const clearDifferences = dialog.getByRole('button', { name: batch.deselectFilteredDifferences, exact: true });
+    const includeRemoval = dialog.getByRole('checkbox', { name: batch.includeRemoval, exact: true });
+    const selectTable = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(name), exact: true }) });
+    const field = (table: string, name: string) => row(table).getByRole('checkbox', { name: batch.selectColumn(table, name), exact: true });
+    async function reveal(name: string, label: string) {
+      const summary = row(name).getByText(label, { exact: true });
+      if (!await summary.evaluate(element => element.parentElement instanceof HTMLDetailsElement && element.parentElement.open))
+        await summary.click();
+    }
+
+    await search.fill('BULK_');
+    await dialog.getByRole('button', { name: batch.selectPairedTables, exact: true }).click();
+    await expect(dialog.getByText(batch.selected(2), { exact: true })).toBeVisible();
+    await expect(selectTable('bulk_44')).toHaveCount(0);
+    await search.fill('outside_main');
+    await selectTable('outside_main').check();
+    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+    await reveal('outside_main', batch.columnChanges);
+    await field('outside_main', 'outside_note').check();
+
+    await search.fill('bulk_');
+    await category.selectOption('indexes');
+    await selectDifferences.click();
+    await expect(dialog.getByText(batch.differencesSelected(2), { exact: true })).toBeVisible();
+    await expect(dialog.getByText(batch.pickIndexColumns, { exact: true })).toBeVisible();
+    await reveal('bulk_00', batch.indexChanges);
+    await expect(row('bulk_00').getByRole('checkbox', { name: batch.selectIndex('bulk_00', 'bulk_old_00'), exact: true })).not.toBeChecked();
+
+    await category.selectOption('columns');
+    await selectDifferences.click();
+    await reveal('bulk_00', batch.columnChanges);
+    await expect(field('bulk_00', 'added')).toBeChecked();
+    await expect(field('bulk_00', 'obsolete')).not.toBeChecked();
+    await dialog.getByRole('button', { name: batch.next, exact: true }).click();
+    await reveal('bulk_44', batch.columnChanges);
+    await expect(field('bulk_44', 'added')).toBeChecked();
+    await expect(field('bulk_44', 'obsolete')).not.toBeChecked();
+    await includeRemoval.check();
+    await selectDifferences.click();
+    await expect(field('bulk_44', 'obsolete')).toBeChecked();
+    await expect(dialog.getByText(batch.differencesSelected(4), { exact: true })).toBeVisible();
+    await clearDifferences.click();
+    await expect(field('bulk_44', 'added')).not.toBeChecked();
+    await expect(field('bulk_44', 'obsolete')).not.toBeChecked();
+    await search.fill('outside_main');
+    await reveal('outside_main', batch.columnChanges);
+    await expect(field('outside_main', 'outside_note')).toBeChecked();
+
+    await search.fill('bulk_');
+    await includeRemoval.uncheck();
+    await category.selectOption('all');
+    await selectDifferences.click();
+    await dialog.getByRole('button', { name: batch.next, exact: true }).click();
+    await expect(row('bulk_44').getByLabel(text.plannedColumnOrder, { exact: true })).toHaveText('added → obsolete → id');
+    await reveal('bulk_44', batch.checkChanges);
+    await expect(row('bulk_44').getByRole('checkbox', { name: batch.selectCheck('bulk_44', 'valid_note'), exact: true })).toBeChecked();
+    await dialog.getByRole('button', { name: batch.previewCombined, exact: true }).click();
+    const sql = dialog.locator('.pg-create-sql');
+    await expect(sql).toContainText('bulk_added_00');
+    await expect(sql).toContainText('bulk_added_44');
+    await expect(sql).toContainText('valid_note');
+    await expect(sql).toContainText('outside_note');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    await dialog.getByLabel(batch.combinedConfirmation, { exact: true }).fill('main');
+    await dialog.getByRole('button', { name: batch.applyCombined, exact: true }).click();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+
+    const verify = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(verify.prepare('SELECT * FROM bulk_00').get()).toEqual({ id: 1, obsolete: '原记录一', added: '首页' });
+      expect(verify.prepare('SELECT * FROM bulk_44').get()).toEqual({ added: '后页', obsolete: '原记录二', id: 2 });
+      expect(verify.prepare("SELECT name FROM pragma_table_xinfo('bulk_44') ORDER BY cid").all().map(item => item.name))
+        .toEqual(['added', 'obsolete', 'id']);
+      expect(verify.prepare("SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name").all().map(item => item.name))
+        .toEqual(['bulk_added_00', 'bulk_added_44', 'bulk_old_00']);
+      expect(verify.prepare('SELECT * FROM outside_main').get()).toEqual({ id: 3, outside_note: '另选' });
+    } finally { verify.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 对照普通表，事务同步所选索引、字段和触发器', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

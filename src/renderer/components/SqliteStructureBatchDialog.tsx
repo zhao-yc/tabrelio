@@ -39,7 +39,9 @@ type Difference = { tableChanged: boolean; columns: readonly SqliteColumnDiffere
   checks: SqliteCheckDifference[]; uniques: SqliteUniqueDifference[]; primary: SqlitePrimaryKeyDifference[]; foreign: SqliteForeignKeyDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
 type TableWriter = 'indexes' | 'columns' | 'rebuild';
 type Writer = TableWriter | 'triggers';
-type SelectionWriter = Writer | 'checks' | 'uniques' | 'primary' | 'foreign' | 'order';
+type SelectionWriter = typeof differenceWriters[number];
+type DifferenceFilter = SelectionWriter | 'all';
+type DifferenceSelection = Partial<Record<SelectionWriter, Map<string, Set<string>>>>;
 type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[] } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
   { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
@@ -47,6 +49,8 @@ type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: Ne
   { kind: 'triggers'; data: SqliteObjectsPreviewOutput; catalogues: string[] };
 type Job = { scope: string; taskId?: string; cancelled: boolean };
 const pageSize = 40;
+// 字段顺序依赖已选的新增字段，因此放在其它差异之后计算。
+const differenceWriters = ['columns', 'checks', 'uniques', 'primary', 'foreign', 'indexes', 'triggers', 'order'] as const;
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const releaseCommand = { indexes: 'sqlite.indexes.release', columns: 'sqlite.columns.release',
   rebuild: 'sqlite.tableRebuild.release', triggers: 'sqlite.objects.release' } as const;
@@ -143,6 +147,26 @@ type Selection<Action> = { catalogueId: string; actions: Action[] };
 type TableChanges = { pair: SqliteStructurePair; columns: SqliteColumnDifference[]; columnOrder?: string[]; checks: SqliteCheckDifference[]; uniques: SqliteUniqueDifference[]; primary: SqlitePrimaryKeyDifference[]; foreign: SqliteForeignKeyDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
 
 const hasColumnSelection = (group: TableChanges) => !!(group.columnOrder || group.columns.length || group.checks.length || group.uniques.length || group.primary.length || group.foreign.length);
+const selectableColumn = (column: SqliteColumnDifference) => !!(column.action || column.rebuild || column.addition);
+
+/** 批选沿用逐项勾选的有效差异，默认排除只在目标存在的删除项。 */
+function selectableDifferences(writer: SelectionWriter, table: string, difference: Difference,
+  columns: ReadonlySet<string> | undefined, includeRemoval: boolean): string[] {
+  switch (writer) {
+    case 'columns':
+      return difference.columns.filter(column => selectableColumn(column) && (includeRemoval || column.action?.kind !== 'drop')).map(column => column.name);
+    case 'indexes':
+      return difference.indexes.filter(index => index.actions.length && (includeRemoval || index.source)).map(index => index.name);
+    case 'triggers':
+      return difference.triggers.filter(trigger => trigger.action && (includeRemoval || trigger.action !== 'drop')).map(trigger => trigger.name);
+    case 'checks': case 'uniques': case 'primary': case 'foreign':
+      return difference[writer].filter(item => item.edit && (includeRemoval || item.edit.kind !== 'remove')).map(item => item.key);
+    case 'order': {
+      const selected = difference.columns.filter(column => columns?.has(column.name));
+      return sqliteStructureColumnOrder(difference.sourceOrder, difference.targetOrder, sqliteStructureColumnAdditions(selected)) ? [table] : [];
+    }
+  }
+}
 
 function sameSelectedChecks(chosen: readonly SqliteCheckDifference[], latest: readonly SqliteCheckDifference[]) {
   const byKey = new Map(latest.map(item => [item.key, item]));
@@ -329,7 +353,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [targetSearch, setTargetSearch] = useState('');
   const [draftNewTarget, setDraftNewTarget] = useState('');
   const [measured, setMeasured] = useState<{ revision: number; scope: string; counts: Map<string, Difference> }>();
-  const [picked, setPicked] = useState<Partial<Record<SelectionWriter, Map<string, Set<string>>>>>({});
+  const [picked, setPicked] = useState<DifferenceSelection>({});
+  const [differenceFilter, setDifferenceFilter] = useState<DifferenceFilter>('all');
+  const [includeRemoval, setIncludeRemoval] = useState(false);
   const [columnRenames, setColumnRenames] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map());
   const [editingColumnPair, setEditingColumnPair] = useState<{ table: string; column: string }>();
   const [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
@@ -414,12 +440,22 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     }
     return paired;
   }, [rawDifferences, columnRenames, targetProfile?.sqlite.readOnly]);
+  const differenceScope = matches.flatMap(row => {
+    const difference = selected.has(row.source) && differences?.get(row.source);
+    return difference ? [{ table: row.source, difference }] : [];
+  });
+  const bulkWriters: readonly SelectionWriter[] = differenceFilter === 'all' ? differenceWriters : [differenceFilter];
+  const bulkCanClear = bulkWriters.some(writer => differenceScope.some(({ table }) => picked[writer]?.get(table)?.size));
+  const bulkSelectionCount = bulkWriters.reduce((count, writer) => count + differenceScope.reduce((sum, { table, difference }) => {
+    const keys = picked[writer]?.get(table);
+    return keys ? sum + selectableDifferences(writer, table, difference, picked.columns?.get(table), true).filter(key => keys.has(key)).length : sum;
+  }, 0), 0);
   const pairFor = (row: Row): SqliteStructurePair => ({ source: { connectionId: source, table: row.source }, target: { connectionId: target, table: row.target } });
   const parentTables = new Map(rows.filter(row => row.target).map(row => [fold(row.source), row.target]));
   const newParentTables = new Map(rows.filter(row => row.missing).map(row => [fold(row.source), { source: row.source, target: row.createName }]));
   const selectedChanges = comparable.map(row => {
     const compared = differences?.get(row.source);
-    const columns = compared?.columns.filter(column => (column.action || column.rebuild || column.addition) && picked.columns?.get(row.source)?.has(column.name)) ?? [];
+    const columns = compared?.columns.filter(column => selectableColumn(column) && picked.columns?.get(row.source)?.has(column.name)) ?? [];
     const proposedOrder = compared && sqliteStructureColumnOrder(compared.sourceOrder, compared.targetOrder, sqliteStructureColumnAdditions(columns));
     return { pair: pairFor(row),
       indexes: compared?.indexes.filter(index => index.actions.length && picked.indexes?.get(row.source)?.has(index.name)) ?? [],
@@ -485,7 +521,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     if (previous) void releasePreview(previous);
   }
   function clearComparison(keepColumnPairs = false) {
-    setMeasured(undefined); setPicked({}); setEditingColumnPair(undefined);
+    setMeasured(undefined); setPicked({}); setEditingColumnPair(undefined); setIncludeRemoval(false);
     if (!keepColumnPairs) setColumnRenames(new Map());
   }
   function pairColumn(table: string, column: string, targetColumn: string) {
@@ -522,6 +558,32 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       tables.set(table, current);
       return { ...previous, [writer]: tables };
     });
+  }
+
+  /** 批选覆盖筛选命中的已比较表，保留其它表和类别的勾选。 */
+  function chooseDifferences(checked: boolean) {
+    if (running.current || unknown || targetProfile?.sqlite.readOnly || !differenceScope.length) return;
+    const next = { ...picked };
+    let changed = false;
+    for (const writer of bulkWriters) {
+      const tables = new Map(next[writer]);
+      for (const { table, difference } of differenceScope) {
+        if (!checked) {
+          if (tables.delete(table)) changed = true;
+          continue;
+        }
+        const before = tables.get(table);
+        const keys = selectableDifferences(writer, table, difference, next.columns?.get(table), includeRemoval);
+        const after = new Set([...(before ?? []), ...keys]);
+        if (after.size !== (before?.size ?? 0)) {
+          tables.set(table, after);
+          changed = true;
+        }
+      }
+      next[writer] = tables;
+    }
+    if (!changed) return;
+    clearPlan(); setError(''); setReceipt(''); setPicked(next);
   }
   /** 批量补建先核对表和视图的共享目标名及数量，失败时保留当前清单和预览。 */
   function choose(next: Set<string>, nextViews = selectedViews, bulkCreate = false) {
@@ -1003,6 +1065,21 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             onClick={() => chooseFilteredTables('missing')}>{text.selectMissingTables}</button>
           <button disabled={locked || !matchedSelected.length} onClick={() => chooseFilteredTables('clear')}>{text.deselectFilteredTables}</button>
         </div>
+        {differenceScope.length > 0 && <fieldset disabled={locked || targetProfile?.sqlite.readOnly}>
+          <legend>{text.bulkDifferences}</legend>
+          <div className="schema-compare-pair-actions">
+            <Field label={text.differenceCategory}><select aria-label={text.differenceCategory} value={differenceFilter}
+              onChange={event => setDifferenceFilter(event.target.value as DifferenceFilter)}>
+              <option value="all">{text.differenceCategories.all}</option>
+              {differenceWriters.map(writer => <option key={writer} value={writer}>{text.differenceCategories[writer]}</option>)}
+            </select></Field>
+            <label className="inline-field"><input type="checkbox" checked={includeRemoval}
+              onChange={event => setIncludeRemoval(event.target.checked)}/>{text.includeRemoval}</label>
+            <button type="button" onClick={() => chooseDifferences(true)}>{text.selectFilteredDifferences}</button>
+            <button type="button" disabled={!bulkCanClear} onClick={() => chooseDifferences(false)}>{text.deselectFilteredDifferences}</button>
+            <p role="status">{text.differencesSelected(bulkSelectionCount)}</p>
+          </div>
+        </fieldset>}
         <div className="schema-compare-results"><table><thead><tr><th>{common.source + common.table}</th><th>{common.target + common.table}</th><th>{common.compare}</th></tr></thead><tbody>
           {visibleRows.map(row => {
             const difference = differences?.get(row.source);
@@ -1033,7 +1110,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <div key={column.name}>
                 <label className="inline-field">
                   <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
-                    disabled={locked || !selected.has(row.source) || !(column.action || column.rebuild || column.addition)} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
+                    disabled={locked || !selected.has(row.source) || !selectableColumn(column)} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
                   {column.name} · {column.addition && 'generation' in column.addition ? common.addGenerated(column.addition.generation.storage) :
                     column.action?.kind === 'add' || column.addition ? common.create : column.action?.kind === 'drop' ? common.dropColumn :
                     column.action?.kind === 'rename' ? common.renameColumn(column.action.name, column.action.newName) :
