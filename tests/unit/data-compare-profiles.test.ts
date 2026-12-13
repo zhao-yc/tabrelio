@@ -339,6 +339,26 @@ describe('SQLite 多表结构比较方案', () => {
     expect(() => store.readDataCompareProfile({ ...scope, selected })).toThrow('连接配置已变化');
   });
 
+  it('持久化已有表的异名字段配对，不接受重叠名称、缺表或执行能力', async () => {
+    const pair = {
+      ...configuration.pairs[0],
+      columnPairs: [{ source: '订单号', target: 'old_number' }, { source: 'Note', target: 'old_note' }],
+    };
+    const request = (table: unknown) => ({
+      ...input, profile: { ...input.profile, configuration: { ...configuration, pairs: [table, ...configuration.pairs.slice(1)] } },
+    });
+    const [selected] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', request(pair)));
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(request(pair).profile.configuration);
+    for (const invalid of [
+      { ...pair, target: null },
+      { ...pair, columnPairs: [...pair.columnPairs, { source: 'note', target: 'old_misc' }] },
+      { ...pair, columnPairs: [...pair.columnPairs, { source: 'Other', target: 'NOTE' }] },
+      { ...pair, columnPairs: [{ ...pair.columnPairs[0], taskId: '旧任务' }] },
+    ]) expect(() => validateCommand('dataCompareProfiles.mutate', request(invalid))).toThrow();
+  });
+
   it('拒绝 ASCII 重复配对、同文件自比较或缺表、无选表和运行能力', () => {
     const before = readFileSync(file);
     const entry = (source: string, target: string | null, selected = true) => ({ source, target, selected });

@@ -503,6 +503,83 @@ test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时�
   }
 });
 
+test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前比较', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '字段方案来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '字段方案目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec('CREATE TABLE ledger(id INTEGER PRIMARY KEY, sku TEXT, title TEXT);');
+    target.exec("CREATE TABLE ledger(id INTEGER PRIMARY KEY, code TEXT, label TEXT); INSERT INTO ledger VALUES(1,'A','原值');");
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const row = dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select('ledger'), exact: true }) });
+    const check = (name: string) => row.getByRole('checkbox', { name: batch.selectColumn('ledger', name), exact: true });
+    const pairing = (name: string) => row.getByLabel(batch.pairColumn('ledger', name), { exact: true });
+    const showPair = async (name: string) => {
+      const button = row.getByRole('button', { name: batch.openColumnPair('ledger', name), exact: true });
+      if (await button.getAttribute('aria-expanded') !== 'true') await button.click();
+      return pairing(name);
+    };
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    const preview = dialog.getByRole('button', { name: batch.previewColumns, exact: true });
+    const changes = row.getByText(batch.columnChanges, { exact: true });
+    await row.getByRole('checkbox', { name: batch.select('ledger'), exact: true }).check();
+    await compare.click();
+    await changes.click();
+    await (await showPair('sku')).selectOption('code');
+    await check('sku').check();
+    await dialog.getByText(profiles.title, { exact: true }).click();
+    await dialog.getByLabel(profiles.name, { exact: true }).fill('库存字段配对');
+    await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
+    await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    const load = dialog.getByRole('button', { name: profiles.apply, exact: true });
+    await dialog.getByLabel(profiles.select, { exact: true }).selectOption('库存字段配对');
+    await (await showPair('sku')).selectOption('');
+    await expect(check('code')).toBeVisible();
+    await load.click();
+    await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await expect(preview).toBeDisabled();
+    await compare.click();
+    await changes.click();
+    await expect(await showPair('sku')).toHaveValue('code');
+    await expect(check('sku')).not.toBeChecked();
+    await expect(check('code')).toHaveCount(0);
+    await check('sku').check();
+    await preview.click();
+    const sql = dialog.locator('.pg-create-sql');
+    await expect(sql).toContainText('RENAME COLUMN "code" TO "sku"');
+
+    const changed = new DatabaseSync(targetPath);
+    try { changed.exec('ALTER TABLE ledger RENAME COLUMN code TO barcode'); } finally { changed.close(); }
+    const targetBytes = readFileSync(targetPath);
+    await load.click();
+    await expect(dialog.getByText(profiles.columnPairChanged('ledger', 'sku', 'code'), { exact: true })).toBeVisible();
+    await expect(pairing('sku')).toHaveValue('code');
+    await expect(check('sku')).toBeChecked();
+    await expect(sql).toContainText('RENAME COLUMN "code" TO "sku"');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await compare.click();
+    await expect(dialog.getByText(batch.removedColumnPairs, { exact: true })).toBeVisible();
+    await expect(preview).toBeDisabled();
+    await changes.click();
+    await expect(await showPair('sku')).toHaveValue('');
+    await expect(check('sku')).not.toBeChecked();
+    await expect(check('barcode')).toBeVisible();
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 多表同步 CHECK、UNIQUE、主外键及补建按最终外键整批提交', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

@@ -95,6 +95,7 @@ export const sqliteStructureBatchZh = {
   openColumnPair: (table: string, column: string) => `配对 ${table} 的字段「${column}」`,
   pairColumn: (table: string, column: string) => `将 ${table} 的目标已有字段重命名为「${column}」`,
   renameColumnObjects: '请先预览并提交字段重命名，重新比较后再同步索引、触发器或补建对象。',
+  removedColumnPairs: '已移除不再符合当前目录的异名字段配对，请核对新的比较结果。',
   alignColumnOrder: (table: string) => `按来源同步 ${table} 的字段顺序`,
   checkChanges: '选择检查约束差异', selectCheck: (table: string, check: string) => `同步 ${table} 的检查约束 ${check}`,
   uniqueChanges: '选择唯一约束差异', selectUnique: (table: string, unique: string) => `同步 ${table} 的唯一约束 ${unique}`,
@@ -124,11 +125,13 @@ export const sqliteStructureBatchZh = {
 
 export const sqliteStructureBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '保存两端连接、表配对、待补建表和视图的名称及触发器选项。载入后请重新比较或预览。',
+  hint: '保存两端连接、表和异名字段配对、待补建对象及触发器选项。载入后请重新比较或预览。',
   sourceMissing: (name: string) => `方案中的来源表 ${name} 不存在或不是普通表。`,
   sourceViewMissing: (name: string) => `方案中的来源视图 ${name} 已不存在。`,
   targetMissing: (name: string) => `方案中的目标表 ${name} 不存在或不是普通表。`,
   occupied: (name: string) => `方案待补建的目标名称 ${name} 已被占用。请核对后更新方案。`,
+  columnPairChanged: (table: string, source: string, target: string) =>
+    `方案中的 ${table} 字段配对已变化（${target} → ${source}）。请核对两侧字段后更新方案。`,
 };
 
 export const sqliteViewBatchZh = {

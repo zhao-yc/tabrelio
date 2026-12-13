@@ -10,7 +10,8 @@ import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferLimits } from './mysqlDataTransfer';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
-import { sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit } from './sqliteTableCreate';
+import { sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
+import { sqliteColumnsLimits, sqliteColumnsTargetSchema } from './sqliteColumns';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
@@ -60,10 +61,17 @@ export const postgresStructureBatchConfigurationSchema = z.object({
 }, '结构比较方案须包含不同对象的有效配对，且名称不能重复');
 export type PostgresStructureBatchConfiguration = z.infer<typeof postgresStructureBatchConfigurationSchema>;
 const sqliteStructureScope = sqlite.source.omit({ table: true });
+const sqliteNameKey = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+const sqliteStructureColumnPair = z.object({
+  source: sqliteTableCreateColumnSchema.shape.name, target: sqliteColumnsTargetSchema.shape.table,
+}).strict();
 const sqliteStructurePair = z.object({ source: sqlite.source.shape.table, target: sqlite.target.shape.table.nullable(),
   newTarget: sqliteTableCopyDraftSchema.shape.name.optional(), selected: z.boolean(),
-}).strict().refine(pair => pair.newTarget === undefined || pair.target === null, 'SQLite 配对只能使用已有表或新建表');
-const sqliteNameKey = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+  columnPairs: z.array(sqliteStructureColumnPair).min(1).max(sqliteColumnsLimits.actions).optional(),
+}).strict().refine(pair => pair.newTarget === undefined || pair.target === null, 'SQLite 配对只能使用已有表或新建表')
+  .refine(({ target, columnPairs }) => !columnPairs || target !== null &&
+    new Set(columnPairs.flatMap(pair => [sqliteNameKey(pair.source), sqliteNameKey(pair.target)])).size === columnPairs.length * 2,
+  'SQLite 异名字段配对须绑定已有表，字段名称不能重复');
 
 /** 选中且没有目标的行表示待补建。未选中的配对仍可作为新表的外键映射。 */
 export const sqliteStructureBatchConfigurationSchema = z.object({
@@ -84,6 +92,8 @@ export const sqliteStructureBatchConfigurationSchema = z.object({
   targets.push(...views.map(view => sqliteNameKey(view.name)));
   if (!count || count > sqliteTableCopyBatchLimit || pairs.length - selected.length > sqliteTableCopyParentLimit)
     context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案的选中对象或额外配对超出范围' });
+  if (pairs.reduce((sum, pair) => sum + (pair.columnPairs?.length ?? 0), 0) > sqliteColumnsLimits.actions)
+    context.addIssue({ code: 'custom', path: ['pairs'], message: 'SQLite 结构比较方案的异名字段配对超出范围' });
   if (new Set(sources).size !== sources.length || new Set(targets).size !== targets.length ||
     sameCompareScope(source, target) && (views.length > 0 || pairs.some(pair => pair.target === null ? pair.selected || pair.newTarget !== undefined :
       sqliteNameKey(pair.source) === sqliteNameKey(pair.target))))
