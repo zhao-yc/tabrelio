@@ -29,6 +29,7 @@ type ViewComparison = { plannedSql: string; targetSql: string | null; sourceColu
   targetColumns?: readonly string[]; equal: boolean };
 type Plan = { output: SqliteObjectsPreviewOutput; catalogues: string[] };
 type Operation = { taskId?: string; cancelled: boolean };
+const pageSize = 40;
 const targetView = (connectionId: string, name: string): SqliteObjectsTarget => ({ connectionId, database: 'main', kind: 'view', name });
 const release = (input: { previewId?: string; catalogueId?: string }) => invoke('sqlite.objects.release', input).catch(() => {});
 const profileScope = { family: 'sqlite', area: 'view-structure' } as const;
@@ -83,6 +84,20 @@ function automaticTarget(directory: Directory, sourceName: string): TargetChoice
   if (!directory.occupied.has(key)) return { targetName: sourceName, action: 'create' };
 }
 
+function validTargetChoice(directory: Directory, choice: TargetChoice) {
+  const key = fold(choice.targetName);
+  return sqliteObjectsTargetSchema.shape.name.safeParse(choice.targetName).success &&
+    (choice.action === 'create' ? !directory.occupied.has(key) : directory.viewByName.get(key) === choice.targetName);
+}
+
+function selectionError(directory: Directory, count: number, candidates: readonly Candidate[]) {
+  if (candidates.length !== count) return batch.blocked;
+  const invalid = candidates.find(item => !validTargetChoice(directory, item));
+  if (invalid) return batch.invalidTarget(invalid.name);
+  if (new Set(candidates.map(item => fold(item.targetName))).size !== count) return batch.duplicateTargets;
+  return '';
+}
+
 export function SqliteViewBatchSyncDialog({ connections, versions, initial, backLabel = batch.back, onApplied, onUncertain, onBack, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
   initial?: SqliteViewSyncScope; backLabel?: string;
@@ -96,6 +111,7 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   const [selected, setSelected] = useState<string[]>([]);
   const [overrides, setOverrides] = useState(() => new Map<string, TargetChoice>());
   const [editing, setEditing] = useState('');
+  const [search, setSearch] = useState(''), [page, setPage] = useState(0), [targetSearch, setTargetSearch] = useState('');
   const [comparison, setComparison] = useState<Map<string, ViewComparison>>();
   const [preview, setPreview] = useState<Plan>();
   const [checks, setChecks] = useState<SqliteObjectsAcknowledgement[]>([]), [confirmation, setConfirmation] = useState('');
@@ -111,15 +127,21 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   const plan = current ? preview?.output : undefined;
   const locked = busy || unknown;
   const targetFor = (name: string) => overrides.get(name) ?? (current && automaticTarget(current, name));
-  const candidates: Candidate[] = current ? selected.flatMap(name => {
+  const candidateFor = (name: string): Candidate[] => {
     const choice = targetFor(name);
     return choice ? [{ name, ...choice }] : [];
-  }) : [];
-  const invalidPair = candidates.find(item => !sqliteObjectsTargetSchema.shape.name.safeParse(item.targetName).success ||
-    item.action === 'create' && current?.occupied.has(fold(item.targetName)));
-  const names = candidates.map(item => fold(item.targetName));
-  const pairError = !current ? '' : candidates.length !== selected.length ? batch.blocked :
-    invalidPair ? batch.invalidTarget(invalidPair.name) : new Set(names).size !== names.length ? batch.duplicateTargets : '';
+  };
+  const candidates = current ? selected.flatMap(candidateFor) : [];
+  const pairError = current ? selectionError(current, selected.length, candidates) : '';
+  const selectedNames = new Set(selected), query = fold(search.trim());
+  const matches = current?.sourceNames.filter(name => fold(name).includes(query)) ?? [];
+  const pages = Math.max(1, Math.ceil(matches.length / pageSize)), activePage = Math.min(page, pages - 1);
+  const visibleNames = matches.slice(activePage * pageSize, (activePage + 1) * pageSize);
+  const selectedMatches = matches.filter(name => selectedNames.has(name));
+  const availableMatches = current ? matches.filter(name => !selectedNames.has(name)).flatMap(candidateFor)
+    .filter(item => sqliteObjectsTargetSchema.shape.name.safeParse(item.name).success && validTargetChoice(current, item)) : [];
+  const editingTarget = overrides.get(editing)?.targetName, targetQuery = fold(targetSearch.trim());
+  const targetOptions = editing ? current?.targetViews.filter(name => name === editingTarget || fold(name).includes(targetQuery)) ?? [] : [];
   const compareReady = candidates.length > 0 && !pairError;
   const hasDifferences = report && [...report.values()].some(result => !result.equal);
   const previewReady = writable && compareReady && (report ? hasDifferences : candidates.length >= 2);
@@ -161,11 +183,32 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   }
 
   function clearDirectory() {
-    setDirectory(undefined); setSelected([]); setOverrides(new Map()); setEditing(''); setComparison(undefined);
+    setDirectory(undefined); setSelected([]); setOverrides(new Map()); setEditing(''); setPage(0); setComparison(undefined);
   }
 
   function changeEndpoint(update: () => void) {
-    reset(() => { clearDirectory(); setTablePairs([]); update(); });
+    reset(() => { clearDirectory(); setSearch(''); setTablePairs([]); update(); });
+  }
+
+  /** 以整份筛选结果为范围。冲突或超限时保留原选择、配对及已经生成的预览。 */
+  function selectMatches(action: TargetChoice['action']) {
+    if (!current || running.current || unknown) return;
+    const additions = availableMatches.filter(item => item.action === action);
+    if (!additions.length) return;
+    const next = [...selected, ...additions.map(item => item.name)];
+    const issue = next.length > sqliteViewBatchLimit ? batch.selectionLimit(sqliteViewBatchLimit) :
+      selectionError(current, next.length, [...candidates, ...additions]);
+    if (issue) { setError(issue); return; }
+    reset(() => setSelected(next));
+  }
+
+  function deselectMatches() {
+    const names = new Set(selectedMatches);
+    if (!names.size) return;
+    reset(() => {
+      setSelected(previous => previous.filter(name => !names.has(name)));
+      if (names.has(editing)) setEditing('');
+    });
   }
 
   function chooseTarget(name: string, choice?: TargetChoice) {
@@ -182,7 +225,7 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
     setSource(left); setTarget(right); setDirectory(result); setTablePairs(tables);
     setSelected(pairs.map(pair => pair.source));
     setOverrides(new Map(pairs.map(pair => [pair.source, { targetName: pair.target, action: pair.action }])));
-    setComparison(undefined); setEditing(''); setError(''); setReceipt('');
+    setComparison(undefined); setEditing(''); setSearch(''); setPage(0); setError(''); setReceipt('');
   }
 
   /** 在替换当前表单和预览前复核两端目录及方案修订，载入本身不生成写入计划。 */
@@ -362,10 +405,21 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
         onChange={pairs => reset(() => setTablePairs(pairs))}/>}
       {current && (current.sourceNames.length === 0 ? <p>{batch.empty}</p> : <fieldset disabled={locked}>
         <legend>{batch.selection}</legend>
-        <p>{batch.range(sqliteViewBatchLimit)}</p>
-        <div className="schema-compare-results"><table><thead><tr><th scope="col">{text.source + text.view}</th>
-          <th scope="col">{text.target + text.view}</th>{report && <th scope="col">{batch.comparison}</th>}</tr></thead><tbody>{current.sourceNames.map(name => {
-          const checked = selected.includes(name), choice = overrides.get(name), resolved = targetFor(name);
+        <div className="schema-compare-pair-actions">
+          <Field label={batch.searchSource}><input aria-label={batch.searchSource} value={search} onChange={event => {
+            setSearch(event.target.value); setPage(0); setEditing('');
+          }}/></Field>
+          <button type="button" disabled={!availableMatches.some(item => item.action === 'replace')}
+            onClick={() => selectMatches('replace')}>{batch.selectMatched}</button>
+          <button type="button" disabled={!availableMatches.some(item => item.action === 'create')}
+            onClick={() => selectMatches('create')}>{batch.selectMissing}</button>
+          <button type="button" disabled={!selectedMatches.length} onClick={deselectMatches}>{batch.deselectFiltered}</button>
+          <p role="status">{batch.selectedCount(selected.length, sqliteViewBatchLimit)}</p>
+        </div>
+        {!visibleNames.length && <p>{batch.noMatches}</p>}
+        {visibleNames.length > 0 && <div className="schema-compare-results"><table><thead><tr><th scope="col">{text.source + text.view}</th>
+          <th scope="col">{text.target + text.view}</th>{report && <th scope="col">{batch.comparison}</th>}</tr></thead><tbody>{visibleNames.map(name => {
+          const checked = selectedNames.has(name), choice = overrides.get(name), resolved = targetFor(name);
           const compared = report?.get(name);
           const label = !resolved?.targetName ? batch.chooseTarget : compared?.equal ? resolved.targetName :
             `${resolved.targetName} · ${batch.actions[resolved.action]}`;
@@ -379,8 +433,10 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
                 });
               }}/>{name}</label></td>
             <td>{checked ? <button type="button" aria-label={batch.pair(name)} aria-expanded={editing === name}
-              onClick={() => setEditing(editing === name ? '' : name)}>{label}</button> : label}
+              onClick={() => { setEditing(editing === name ? '' : name); setTargetSearch(''); }}>{label}</button> : label}
               {checked && editing === name && <div className="schema-compare-pair-form">
+                {current.targetViews.length > 0 && <Field label={batch.searchTarget}><input aria-label={batch.searchTarget} value={targetSearch}
+                  onChange={event => setTargetSearch(event.target.value)}/></Field>}
                 <Field label={batch.targetChoice(name)}><select aria-label={batch.targetChoice(name)}
                   value={!choice ? 'automatic' : choice.action === 'create' ? 'new' : 'replace:' + choice.targetName}
                   onChange={event => {
@@ -391,7 +447,7 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
                   }}>
                   <option value="automatic">{batch.automatic}</option>
                   <option value="new">{batch.newTarget}</option>
-                  {current.targetViews.length > 0 && <optgroup label={batch.existingTargets}>{current.targetViews.map(targetName =>
+                  {targetOptions.length > 0 && <optgroup label={batch.existingTargets}>{targetOptions.map(targetName =>
                     <option key={targetName} value={'replace:' + targetName}>{targetName}</option>)}</optgroup>}
                 </select></Field>
                 {choice?.action === 'create' && <Field label={batch.newTargetName(name)}><input aria-label={batch.newTargetName(name)}
@@ -407,7 +463,12 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
                 <p>{text.target + text.outputColumns} · {compared.targetColumns?.join('、') ?? text.viewUnavailable}</p>
               </>}
             </details>}</td>}</tr>;
-        })}</tbody></table></div>
+        })}</tbody></table></div>}
+        {pages > 1 && <div className="schema-compare-pair-actions">
+          <button type="button" disabled={activePage === 0} onClick={() => { setPage(activePage - 1); setEditing(''); }}>{batch.previous}</button>
+          <p>{batch.page(activePage + 1, pages)}</p>
+          <button type="button" disabled={activePage + 1 === pages} onClick={() => { setPage(activePage + 1); setEditing(''); }}>{batch.next}</button>
+        </div>}
         {pairError && <ErrorBox message={pairError}/>}
       </fieldset>)}
       {plan && <fieldset disabled={locked}>

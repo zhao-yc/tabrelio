@@ -610,3 +610,108 @@ test('SQLite 批量比较只提交视图差异，保留已匹配的依赖和只�
     throw reason;
   }
 });
+
+test('SQLite 批量视图按筛选结果选择，跨页保留范围外的选择和依赖配对', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '长目录视图来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '长目录视图目标.sqlite');
+  const views = (prefix: string, count: number) => Array.from({ length: count }, (_, index) =>
+    `CREATE VIEW ${prefix}_${String(index).padStart(2, '0')} AS SELECT note FROM items;`).join('\n');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE items(note TEXT);
+      ${views('a', 45)}
+      ${views('over', 17)}
+      CREATE VIEW report_existing AS SELECT note FROM items;
+      CREATE VIEW report_alias AS SELECT note FROM items;
+      CREATE VIEW report_create AS SELECT note FROM report_alias;
+      CREATE VIEW report_blocked AS SELECT note FROM items;`);
+    target.exec(`CREATE TABLE items(note TEXT);
+      ${views('a', 1)}
+      ${views('archive', 45)}
+      CREATE VIEW report_existing AS SELECT upper(note) AS note FROM items;
+      CREATE VIEW archive_actual AS SELECT lower(note) AS note FROM items;
+      CREATE TABLE report_blocked(note TEXT);`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const parent = await openViewCompare(sourcePath, targetPath);
+    await parent.getByRole('button', { name: batch.open, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: batch.title, exact: true });
+    await expect(dialog.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('view-source');
+    await expect(dialog.getByLabel(text.target + text.connection, { exact: true })).toHaveValue('view-target');
+    await dialog.getByRole('button', { name: batch.read, exact: true }).click();
+    const select = (name: string) => dialog.getByRole('checkbox', { name, exact: true });
+    const count = (selected: number) => dialog.getByText(batch.selectedCount(selected, 16), { exact: true });
+    const sourceSearch = dialog.getByLabel(batch.searchSource, { exact: true });
+    const selectMatched = dialog.getByRole('button', { name: batch.selectMatched, exact: true });
+    const selectMissing = dialog.getByRole('button', { name: batch.selectMissing, exact: true });
+    const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
+    const targetChoice = (name: string) => dialog.getByLabel(batch.targetChoice(name), { exact: true });
+    const targetSearch = dialog.getByLabel(batch.searchTarget, { exact: true });
+    await selectMatched.click();
+    await expect(select('a_00')).toBeChecked();
+    await expect(select('report_existing')).toHaveCount(0);
+    await expect(count(2)).toBeVisible();
+    await dialog.getByRole('button', { name: batch.next, exact: true }).click();
+    await expect(select('report_existing')).toBeChecked();
+    await sourceSearch.fill('report_existing');
+    await dialog.getByRole('button', { name: batch.deselectFiltered, exact: true }).click();
+    await expect(count(1)).toBeVisible();
+
+    await sourceSearch.fill('OVER_');
+    await selectMissing.click();
+    await expect(dialog.getByText(batch.selectionLimit(16), { exact: true })).toBeVisible();
+    await expect(count(1)).toBeVisible();
+    await expect(select('over_00')).not.toBeChecked();
+
+    await sourceSearch.fill('RePoRt_');
+    await selectMatched.click();
+    await expect(count(2)).toBeVisible();
+    await selectMissing.click();
+    await expect(count(4)).toBeVisible();
+    await expect(select('report_existing')).toBeChecked();
+    await expect(select('report_create')).toBeChecked();
+    await expect(select('report_blocked')).not.toBeChecked();
+    await pair('report_alias').click();
+    await targetChoice('report_alias').selectOption({ label: 'report_existing' });
+    await select('report_alias').uncheck();
+    await selectMatched.click();
+    await expect(dialog.getByText(batch.duplicateTargets, { exact: true })).toBeVisible();
+    await expect(count(3)).toBeVisible();
+
+    await select('report_alias').check();
+    await pair('report_alias').click();
+    await targetSearch.fill('ARCHIVE_ACTUAL');
+    await expect(targetChoice('report_alias').getByRole('option', { name: 'archive_00', exact: true })).toHaveCount(0);
+    await targetChoice('report_alias').selectOption({ label: 'archive_actual' });
+    await targetSearch.fill('其它视图');
+    await expect(targetChoice('report_alias')).toHaveValue('replace:archive_actual');
+
+    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+    const sql = dialog.locator('.pg-create-sql');
+    await dialog.getByRole('button', { name: batch.preview, exact: true }).click();
+    await expect(sql).toContainText('DROP VIEW main."archive_actual"');
+    await expect(sql).toContainText('FROM "archive_actual" AS "report_alias"');
+    await expect(sql).not.toContainText('DROP VIEW main."a_00"');
+    await sourceSearch.fill('a_00');
+    await expect(select('a_00')).toBeChecked();
+    await expect(sql).toContainText('CREATE VIEW main."report_create"');
+    await sourceSearch.fill('report_');
+    await dialog.getByRole('button', { name: batch.deselectFiltered, exact: true }).click();
+    await expect(sql).toHaveCount(0);
+    await expect(count(1)).toBeVisible();
+    await expect(select('report_create')).not.toBeChecked();
+    await sourceSearch.fill('a_00');
+    await expect(select('a_00')).toBeChecked();
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});

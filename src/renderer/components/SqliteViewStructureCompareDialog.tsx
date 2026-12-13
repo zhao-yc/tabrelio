@@ -176,7 +176,8 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
         <button disabled={locked} onClick={onTables}>{text.compareTables}</button>
         <button disabled={locked} onClick={() => {
           clearComparison(); setError(''); setReceipt('');
-          onBatch(tablePairs.length ? { source: source.connectionId, target: target.connectionId, tablePairs } : undefined);
+          onBatch(action !== 'drop' && tablesReady && source.connectionId !== target.connectionId
+            ? { source: source.connectionId, target: target.connectionId, tablePairs } : undefined);
         }}>{sqliteViewBatchZh.open}</button>
       </div>
       <div className="schema-compare-endpoints">
