@@ -56,6 +56,10 @@ export const sqliteStructureCompareZh = {
 export const sqliteStructureBatchZh = {
   title: 'SQLite 多表结构比较与同步', open: '多表比较', detail: '查看单表详情', back: '返回多表比较',
   read: '读取两端表目录', compare: '比较所选表', search: '筛选来源表', syncPairedViews: '沿用底表配对同步视图',
+  swapBlocked: '交换方向前，请取消选中的未配对表和待补建视图，并将手动指定新目标名的表恢复为默认配对。',
+  swapPairChanged: (source: string, target: string) => `表配对 ${source} → ${target} 已变化。请重新读取两端目录。`,
+  swapColumnPairChanged: (table: string, source: string, target: string) =>
+    `交换后 ${table} 的字段配对 ${target} → ${source} 已失效。请重新比较两端字段。`,
   select: (name: string) => '选择来源表 ' + name, pair: (name: string) => '编辑目标配对 ' + name, targetChoice: '选择配对目标表',
   unpaired: '未配对', missing: '目标缺表', different: '定义文本有差异', same: '定义文本相同',
   newTargetName: '新目标表名', useNewTarget: '使用新表名', resetTarget: '恢复默认配对',

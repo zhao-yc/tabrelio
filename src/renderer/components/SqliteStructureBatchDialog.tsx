@@ -100,6 +100,12 @@ function invalidColumnPairs(columns: readonly SqliteColumnDifference[], pairs: R
   return [...pairs].filter(([source, target]) => !sources.has(source) || !available.has(target));
 }
 
+async function readInvalidColumnPair(pair: SqliteStructurePair, mappings: ReadonlyMap<string, string>, nextTask: () => string) {
+  const source = await readColumns(pair.source, nextTask);
+  const target = await readColumns(pair.target, nextTask);
+  return invalidColumnPairs(compareSqliteColumns(source, target), mappings)[0];
+}
+
 /** 逐个领取并释放只读目录，汇总沿用单表界面对字段、显式索引及触发器的语义。 */
 async function comparePair(pair: SqliteStructurePair, nextTask: () => string, keepTarget?: (catalogue: SqliteColumnsInspectOutput) => void,
   parentTables?: ReadonlyMap<string, string>, newParentTables?: ReadonlyMap<string, SqliteTableCopyParentPair>): Promise<Difference> {
@@ -445,6 +451,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     ? reviewed.data.requiredAcknowledgements : undefined;
   const acknowledged = requiredAcknowledgements?.every(item => acknowledgements.includes(item)) ?? true;
   const locked = busy || unknown;
+  const swapBlocked = chosen.length !== selected.size || chosen.some(row => !row.target) ||
+    selectedViews.size > 0 || rows.some(row => row.newTarget !== undefined);
   const profileOptions = directory && chosen.length === selected.size && chosen.every(row => row.target || row.missing)
     ? sqliteStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
       target: { connectionId: target, database: 'main' }, ...(missing.length && includeMissingTriggers ? { includeMissingTriggers: true } : {}),
@@ -580,11 +588,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         if (pair.newTarget !== undefined) restored.set(pair.source, { newTarget: pair.newTarget });
         else if (pair.target !== null || !pair.selected) restored.set(pair.source, pair.target ?? '');
         if (pair.target !== null && pair.columnPairs) {
-          const sourceColumns = await readColumns({ connectionId: left, table: pair.source }, nextTask);
-          const targetColumns = await readColumns({ connectionId: right, table: pair.target }, nextTask);
-          if (!active()) return false;
           const mappings = new Map(pair.columnPairs.map(column => [column.source, column.target]));
-          const invalid = invalidColumnPairs(compareSqliteColumns(sourceColumns, targetColumns), mappings)[0];
+          const invalid = await readInvalidColumnPair({ source: { connectionId: left, table: pair.source },
+            target: { connectionId: right, table: pair.target } }, mappings, nextTask);
+          if (!active()) return false;
           if (invalid) throw Error(profileText.columnPairChanged(pair.source, ...invalid));
           restoredColumns.set(pair.source, mappings);
         }
@@ -611,9 +618,49 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     } finally { running.current = undefined; if (live.current) { setBusy(false); setStopping(false); } }
   }
 
+  /** 反转已配对的方向和选择，复核成功后才替换原比较并释放旧预览。 */
+  async function swapDirection(current: () => boolean, nextTask: () => string) {
+    const nextScope = connectionScope(target, source, versions);
+    const result = await readDirectory(target, source, nextScope);
+    if (!current()) return;
+    const leftNames = new Set(result.source), rightNames = new Set(result.target);
+    const reversedOverrides = new Map<string, TargetChoice>(), reversedSelected = new Set<string>();
+    const reversedColumns = new Map<string, ReadonlyMap<string, string>>();
+    for (const row of rows) {
+      const mappings = columnRenames.get(row.source), checked = selected.has(row.source), manual = overrides.has(row.source);
+      if (!row.target || !(checked || manual || mappings?.size)) continue;
+      if (!leftNames.has(row.target) || !rightNames.has(row.source)) throw Error(text.swapPairChanged(row.source, row.target));
+      if (checked) reversedSelected.add(row.target);
+      if (manual) reversedOverrides.set(row.target, row.source);
+      if (mappings?.size) {
+        const reversed = new Map([...mappings].map(([left, right]) => [right, left]));
+        const invalid = await readInvalidColumnPair({ source: { connectionId: target, table: row.target },
+          target: { connectionId: source, table: row.source } }, reversed, nextTask);
+        if (!current()) return;
+        if (invalid) throw Error(text.swapColumnPairChanged(row.target, ...invalid));
+        reversedColumns.set(row.target, reversed);
+      }
+    }
+    if (source !== target) {
+      // 显式取消的同名配对在反向目录中也保持取消，已配给其他表的目标除外。
+      const names = new Map(result.source.map(name => [fold(name), name]));
+      for (const row of rows) {
+        const counterpart = names.get(fold(row.source));
+        if (overrides.get(row.source) === '' && counterpart && rightNames.has(row.source) && !pairedTargets.has(counterpart)) {
+          reversedOverrides.set(counterpart, '');
+        }
+      }
+    }
+    if (currentState.current.revision !== revision) throw Error(text.changed);
+    clearPlan(); clearComparison(true); setReceipt(''); setPage(0); setEditingPair(''); setSearch(''); setViewSearch('');
+    setSource(target); setTarget(source); setDirectory(result); setIncludeMissingTriggers(false);
+    setOverrides(reversedOverrides); setSelected(reversedSelected); setColumnRenames(reversedColumns);
+  }
+
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
-  async function run(kind: 'directory' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
+  async function run(kind: 'directory' | 'swap' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
+      kind === 'swap' && swapBlocked ||
       kind === 'compare' && !comparable.length || kind === 'preview' && !canCreate ||
       kind === 'preview-mixed' && !canPreviewMixed ||
       kind === 'preview-indexes' && (!indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly) ||
@@ -623,7 +670,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       kind === 'preview-triggers' && !canPreviewTriggers ||
       kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || !acknowledged || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
-    running.current = job; setBusy(true); setError(''); setReceipt('');
+    running.current = job; setBusy(true); setError(''); if (kind !== 'swap') setReceipt('');
     const current = () => live.current && !job.cancelled && currentState.current.scope === job.scope;
     const nextTask = () => { if (!current()) throw Error(text.changed); return job.taskId = uid(); };
     const publish = async (candidate: Preview) => {
@@ -649,6 +696,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         clearPlan(); clearComparison(); setDirectory(undefined); setSelected(new Set()); setSelectedViews(new Map()); setViewSearch(''); setPage(0); setEditingPair('');
         const result = await readDirectory(source, target, scope);
         if (current()) setDirectory(result);
+      } else if (kind === 'swap') {
+        await swapDirection(current, nextTask);
       } else if (kind === 'compare') {
         clearPlan(); clearComparison(true);
         const counts = new Map<string, Difference>();
@@ -876,6 +925,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <div className="schema-compare-pair-actions">
         <button disabled={locked || !valid} onClick={() => void run('directory')}>{text.read}</button>
+        <button disabled={locked || !directory || swapBlocked} onClick={() => void run('swap')}>{common.swap}</button>
         <Field label={text.search}><input aria-label={text.search} disabled={locked || !directory} value={search} onChange={event => {
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>
@@ -897,6 +947,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         <button disabled={locked || !canPreviewCombined} onClick={() => void run('preview-combined')}>{triggerCount > 0 ? text.previewStructure : text.previewCombined}</button>
         <button disabled={locked || !canPreviewTriggers} onClick={() => void run('preview-triggers')}>{text.previewTriggers}</button>
       </div>
+      {directory && swapBlocked && <p role="status">{text.swapBlocked}</p>}
       {missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
       {missingConstraintParts && <p role="status">{text.pickConstraintParts}</p>}
       {missingForeignParents && <p role="status">{text.pickForeignParents}</p>}

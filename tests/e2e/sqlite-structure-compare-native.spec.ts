@@ -14,7 +14,7 @@ test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedE
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
 
 /** 只返回本例的两份独占文件，正常执行文件授权、保存连接和结构比较入口。 */
-async function openBatchFromFiles(sourcePath: string, targetPath: string) {
+async function openBatchFromFiles(sourcePath: string, targetPath: string, sourceReadOnly = true) {
   await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
     const original = dialog.showOpenDialog;
     dialog.showOpenDialog = (async (...args: unknown[]) => {
@@ -25,14 +25,14 @@ async function openBatchFromFiles(sourcePath: string, targetPath: string) {
       return { canceled: false, filePaths: [path] };
     }) as typeof original;
   }, [sourcePath, targetPath]);
-  await page.evaluate(async () => {
-    for (const [id, readOnly] of [['batch-source', true], ['batch-target', false]] as const) {
+  await page.evaluate(async sourceReadOnly => {
+    for (const [id, readOnly] of [['batch-source', sourceReadOnly], ['batch-target', false]] as const) {
       const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
       if (!file) throw Error('本例文件未获授权');
       await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
         sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
     }
-  });
+  }, sourceReadOnly);
   await page.reload();
   await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
   await page.getByRole('dialog', { name: text.title, exact: true }).getByRole('button', { name: batch.open, exact: true }).click();
@@ -571,6 +571,113 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
     await expect(check('sku')).not.toBeChecked();
     await expect(check('barcode')).toBeVisible();
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 多表结构交换方向沿用表和字段配对，字段漂移时保留原预览', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '反向结构来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '反向结构目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE left_ledger(id INTEGER PRIMARY KEY, sku TEXT);
+      INSERT INTO left_ledger VALUES(1,'来源数据');
+      CREATE TABLE left_parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE shared(id INTEGER PRIMARY KEY);
+      CREATE TABLE source_only(id INTEGER PRIMARY KEY);
+      CREATE VIEW source_view AS SELECT id FROM shared;`);
+    target.exec(`CREATE TABLE right_ledger(id INTEGER PRIMARY KEY, code TEXT);
+      INSERT INTO right_ledger VALUES(2,'目标数据');
+      CREATE TABLE right_parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE shared(id INTEGER PRIMARY KEY);`);
+  } finally { source.close(); target.close(); }
+  const targetBytes = readFileSync(targetPath);
+  const changeSource = (sql: string) => {
+    const db = new DatabaseSync(sourcePath);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath, false);
+    const selectTable = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
+    const row = (name: string) => dialog.getByRole('row').filter({
+      has: page.getByRole('checkbox', { name: batch.select(name), exact: true }),
+    });
+    const tablePair = (name: string) => row(name).getByRole('button', { name: batch.pair(name), exact: true });
+    const selectColumn = (table: string, name: string) => row(table).getByRole('checkbox', { name: batch.selectColumn(table, name), exact: true });
+    const direction = dialog.getByRole('button', { name: text.swap, exact: true });
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    const preview = dialog.getByRole('button', { name: batch.previewColumns, exact: true });
+    const sql = dialog.locator('.pg-create-sql');
+    const confirmation = dialog.getByLabel(batch.columnConfirmation, { exact: true });
+    for (const [from, to] of [['left_ledger', 'right_ledger'], ['left_parent', 'right_parent'], ['shared', '']]) {
+      await tablePair(from).click();
+      await row(from).getByLabel(batch.targetChoice, { exact: true }).selectOption(to);
+    }
+    await selectTable('source_only').check();
+    await expect(direction).toBeDisabled();
+    await expect(dialog.getByText(batch.swapBlocked, { exact: true })).toBeVisible();
+    await selectTable('source_only').uncheck();
+    await dialog.getByText(batch.missingViews, { exact: true }).click();
+    const view = dialog.getByRole('checkbox', { name: batch.selectView('source_view'), exact: true });
+    await view.check();
+    await expect(direction).toBeDisabled();
+    await view.uncheck();
+    await selectTable('left_ledger').check();
+    await compare.click();
+    await row('left_ledger').getByText(batch.columnChanges, { exact: true }).click();
+    await row('left_ledger').getByRole('button', { name: batch.openColumnPair('left_ledger', 'sku'), exact: true }).click();
+    await row('left_ledger').getByLabel(batch.pairColumn('left_ledger', 'sku'), { exact: true }).selectOption('code');
+    await selectColumn('left_ledger', 'sku').check();
+    await preview.click();
+    await expect(sql).toContainText('ALTER TABLE main."right_ledger" RENAME COLUMN "code" TO "sku"');
+    await confirmation.fill('main.right_ledger');
+
+    changeSource('ALTER TABLE left_ledger RENAME COLUMN sku TO barcode');
+    const changedSource = readFileSync(sourcePath);
+    await direction.click();
+    await expect(dialog.getByText(batch.swapColumnPairChanged('right_ledger', 'code', 'sku'), { exact: true })).toBeVisible();
+    await expect(confirmation).toHaveValue('main.right_ledger');
+    await expect(sql).toContainText('ALTER TABLE main."right_ledger" RENAME COLUMN "code" TO "sku"');
+    expect(readFileSync(sourcePath)).toEqual(changedSource);
+
+    changeSource('ALTER TABLE left_ledger RENAME COLUMN barcode TO sku');
+    const restoredSource = readFileSync(sourcePath);
+    await direction.click();
+    await expect(dialog.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('batch-target');
+    await expect(dialog.getByLabel(text.target + text.connection, { exact: true })).toHaveValue('batch-source');
+    await expect(selectTable('right_ledger')).toBeChecked();
+    await expect(tablePair('right_ledger')).toHaveText('left_ledger');
+    await expect(tablePair('right_parent')).toHaveText('left_parent');
+    await expect(selectTable('right_parent')).not.toBeChecked();
+    await expect(tablePair('shared')).toHaveText(batch.unpaired);
+    await expect(sql).toHaveCount(0);
+    await expect(preview).toBeDisabled();
+    expect(readFileSync(sourcePath)).toEqual(restoredSource);
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await compare.click();
+    await row('right_ledger').getByText(batch.columnChanges, { exact: true }).click();
+    const rename = selectColumn('right_ledger', 'code');
+    await expect(rename).not.toBeChecked();
+    await expect(selectColumn('right_ledger', 'sku')).toHaveCount(0);
+    await rename.check();
+    await preview.click();
+    await expect(sql).toContainText('ALTER TABLE main."left_ledger" RENAME COLUMN "sku" TO "code"');
+    await expect(confirmation).toHaveValue('');
+    await confirmation.fill('main.left_ledger');
+    await dialog.getByRole('button', { name: batch.applyColumns, exact: true }).click();
+    await expect(dialog.getByText(columnMessages.committed, { exact: true })).toBeVisible();
+    const verify = new DatabaseSync(sourcePath, { readOnly: true });
+    try { expect(verify.prepare('SELECT * FROM left_ledger').get()).toEqual({ id: 1, code: '来源数据' }); }
+    finally { verify.close(); }
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
