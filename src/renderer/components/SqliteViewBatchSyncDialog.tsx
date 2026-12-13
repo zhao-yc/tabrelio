@@ -22,6 +22,7 @@ import { ErrorBox, Field, Modal } from './ui';
 
 type TargetChoice = { targetName: string; action: 'create' | 'replace' };
 type Candidate = TargetChoice & { name: string };
+type ViewPairs = SqliteViewBatchConfiguration['pairs'];
 type Directory = { key: string; sourceNames: string[]; targetViews: string[]; sourceTables: string[]; targetTables: string[];
   viewByName: Map<string, string>; occupied: Set<string> };
 type Plan = { output: SqliteObjectsPreviewOutput; catalogues: string[] };
@@ -51,6 +52,21 @@ async function readDirectory(source: string, target: string, key: string): Promi
   const [left, right] = await Promise.all([readSqliteViewRelations(source), readSqliteViewRelations(target)]);
   return { key, sourceNames: left.views, targetViews: right.views, sourceTables: left.tables, targetTables: right.tables,
     viewByName: new Map(right.views.map(name => [fold(name), name])), occupied: right.occupied };
+}
+
+/** 区分同名普通表和视图，只有当前目录仍符合配对意图才允许替换表单。 */
+function assertBatchDirectory(directory: Directory, pairs: ViewPairs, tablePairs: readonly SqliteTableCopyParentPair[], operation: 'profile' | 'swap') {
+  for (const pair of pairs) {
+    if (!directory.sourceNames.includes(pair.source))
+      throw Error(operation === 'profile' ? profileText.sourceMissing(pair.source) : batch.swapMissing('左侧', pair.source));
+    if (pair.action === 'replace' && !directory.targetViews.includes(pair.target))
+      throw Error(operation === 'profile' ? profileText.targetMissing(pair.target) : batch.swapMissing('右侧', pair.target));
+    if (pair.action === 'create' && directory.occupied.has(fold(pair.target))) throw Error(profileText.occupied(pair.target));
+  }
+  for (const pair of tablePairs) {
+    if (!directory.sourceTables.includes(pair.source)) throw Error(batch.missingTable('左侧', pair.source));
+    if (!directory.targetTables.includes(pair.target)) throw Error(batch.missingTable('右侧', pair.target));
+  }
 }
 
 async function releasePlan(plan?: Plan) {
@@ -100,6 +116,9 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   const pairError = !current ? '' : candidates.length !== selected.length ? batch.blocked :
     invalidPair ? batch.invalidTarget(invalidPair.name) : new Set(names).size !== names.length ? batch.duplicateTargets : '';
   const previewReady = candidates.length >= 2 && !pairError;
+  const swapError = connections.find(connection => connection.id === source)?.sqlite.readOnly ? batch.swapReadOnly :
+    candidates.some(item => item.action === 'create') ? batch.swapPending : '';
+  const swapReady = !!current && !pairError && !swapError;
   const applyReady = plan && confirmation === plan.confirmation && plan.requiredAcknowledgements.every(item => checks.includes(item));
   const profileOptions = current && previewReady && tablePairs.every(pair =>
     current.sourceTables.includes(pair.source) && current.targetTables.includes(pair.target))
@@ -151,6 +170,15 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
     }));
   }
 
+  /** 只有完整的目录核对完成才切换连接和配对，旧预览与确认文字一同释放。 */
+  function replaceBatch(left: string, right: string, result: Directory, pairs: ViewPairs, tables: SqliteTableCopyParentPair[]) {
+    void releasePlan(takePlan());
+    setSource(left); setTarget(right); setDirectory(result); setTablePairs(tables);
+    setSelected(pairs.map(pair => pair.source));
+    setOverrides(new Map(pairs.map(pair => [pair.source, { targetName: pair.target, action: pair.action }])));
+    setEditing(''); setError(''); setReceipt('');
+  }
+
   /** 在替换当前表单和预览前复核两端目录及方案修订，载入本身不生成写入计划。 */
   async function applyProfile(selected: DataCompareProfileSummary) {
     if (running.current || unknown) return false;
@@ -166,23 +194,11 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
       assertViewScope(left, right, key);
       const result = await readDirectory(left, right, key);
       if (!active()) return false;
-      for (const pair of saved.pairs) {
-        if (!result.sourceNames.includes(pair.source)) throw Error(profileText.sourceMissing(pair.source));
-        if (pair.action === 'replace' && !result.targetViews.includes(pair.target)) throw Error(profileText.targetMissing(pair.target));
-        if (pair.action === 'create' && result.occupied.has(fold(pair.target))) throw Error(profileText.occupied(pair.target));
-      }
-      for (const pair of saved.tablePairs) {
-        if (!result.sourceTables.includes(pair.source)) throw Error(batch.missingTable('左侧', pair.source));
-        if (!result.targetTables.includes(pair.target)) throw Error(batch.missingTable('右侧', pair.target));
-      }
+      assertBatchDirectory(result, saved.pairs, saved.tablePairs, 'profile');
       await invoke('dataCompareProfiles.read', request);
       if (!active()) return false;
       assertViewScope(left, right, key);
-      void releasePlan(takePlan());
-      setSource(left); setTarget(right); setDirectory(result); setTablePairs(saved.tablePairs);
-      setSelected(saved.pairs.map(pair => pair.source));
-      setOverrides(new Map(saved.pairs.map(pair => [pair.source, { targetName: pair.target, action: pair.action }])));
-      setEditing(''); setError(''); setReceipt('');
+      replaceBatch(left, right, result, saved.pairs, saved.tablePairs);
       return true;
     } catch (reason) {
       if (!active()) return false;
@@ -191,10 +207,11 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   }
 
   /** 每次生成计划使用新的两端快照。全部目标目录和预览都归同一批次所有。 */
-  async function run(action: 'read' | 'preview' | 'apply') {
-    if (!ready || unknown || running.current || action === 'preview' && !previewReady || action === 'apply' && !applyReady) return;
+  async function run(action: 'read' | 'swap' | 'preview' | 'apply') {
+    if (!ready || unknown || running.current || action === 'swap' && !swapReady ||
+      action === 'preview' && !previewReady || action === 'apply' && !applyReady) return;
     const job: Operation = { cancelled: false };
-    running.current = job; setBusy(true); setError(''); setReceipt('');
+    running.current = job; setBusy(true); setError(''); if (action !== 'swap') setReceipt('');
     const active = () => live.current && !job.cancelled;
     const checkScope = () => assertViewScope(source, target, key);
     const catalogues: string[] = [];
@@ -208,6 +225,16 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
         if (!active()) return;
         checkScope();
         setDirectory(result);
+      } else if (action === 'swap') {
+        const reversedKey = scopeKey(target, source, versions);
+        assertViewScope(target, source, reversedKey);
+        const result = await readDirectory(target, source, reversedKey);
+        if (!active()) return;
+        assertViewScope(target, source, reversedKey);
+        const reversed = candidates.map(item => ({ source: item.targetName, target: item.name, action: 'replace' as const }));
+        const tables = tablePairs.map(pair => ({ source: pair.target, target: pair.source }));
+        assertBatchDirectory(result, reversed, tables, 'swap');
+        replaceBatch(target, source, result, reversed, tables);
       } else if (action === 'preview') {
         assertSqliteObjectsTargetAvailable(targetView(target, candidates[0].targetName), useWorkspace.getState());
         await releasePlan(takePlan());
@@ -293,7 +320,9 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
         list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <div className="schema-compare-pair-actions">
         <button disabled={locked || !ready} onClick={() => void run('read')}>{batch.read}</button>
+        <button disabled={locked || !swapReady} onClick={() => void run('swap')}>{text.swap}</button>
       </div>
+      {current && swapError && <p role="status">{swapError}</p>}
       {directory && !current && <p role="alert">{text.changed}</p>}
       {current && current.sourceNames.length > 0 && <SqliteViewTablePairs key={key} sourceTables={current.sourceTables}
         targetTables={current.targetTables} pairs={tablePairs} disabled={locked}

@@ -11,6 +11,35 @@ import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN'
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_VIEW_SYNC_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 视图结构同步专项');
 
+/** 限定选择到本例文件，连接保存和文件授权仍走实际 Electron 入口。 */
+async function openViewCompare(sourcePath: string, targetPath: string, sourceReadOnly = true) {
+  await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
+    const original = dialog.showOpenDialog;
+    dialog.showOpenDialog = (async (...args: unknown[]) => {
+      if (args[0] !== BrowserWindow.getAllWindows()[0] || !paths.length || !(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite'))
+        throw Error('只允许选择本例两个合成 SQLite 文件');
+      const path = paths.shift()!;
+      if (!paths.length) dialog.showOpenDialog = original;
+      return { canceled: false, filePaths: [path] };
+    }) as typeof original;
+  }, [sourcePath, targetPath]);
+  await page.evaluate(async sourceReadOnly => {
+    for (const [id, readOnly] of [['view-source', sourceReadOnly], ['view-target', false]] as const) {
+      const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
+      if (!file) throw Error('本例文件未获授权');
+      await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
+        sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
+    }
+  }, sourceReadOnly);
+  await page.reload();
+  await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+  const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+  await dialog.getByRole('button', { name: text.compareViews, exact: true }).click();
+  await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('view-source');
+  await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('view-target');
+  return dialog;
+}
+
 test('SQLite 比较视图时核对输出列、保留目标触发器并原子提交', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
@@ -61,31 +90,7 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
   }
   const before = inspect();
   try {
-    await desktop.evaluate(({ dialog, BrowserWindow }, paths) => {
-      const original = dialog.showOpenDialog;
-      // 两次选择仅定向本例文件，原文件授权和 Electron IPC 正常运行。
-      dialog.showOpenDialog = (async (...args: unknown[]) => {
-        if (args[0] !== BrowserWindow.getAllWindows()[0] || !paths.length || !(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite'))
-          throw Error('只允许选择本例两个合成 SQLite 文件');
-        const path = paths.shift()!;
-        if (!paths.length) dialog.showOpenDialog = original;
-        return { canceled: false, filePaths: [path] };
-      }) as typeof original;
-    }, [sourcePath, targetPath]);
-    await page.evaluate(async () => {
-      for (const [id, readOnly] of [['view-source', true], ['view-target', false]] as const) {
-        const file = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id });
-        if (!file) throw Error('本例文件未获授权');
-        await window.dbark.invoke('connections.save', { id, name: id, dialect: 'sqlite', group: '', color: '#123456',
-          sqlite: { fileToken: file.token, readOnly, busyTimeoutMs: 1000 } });
-      }
-    });
-    await page.reload();
-    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
-    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
-    await dialog.getByRole('button', { name: text.compareViews, exact: true }).click();
-    await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('view-source');
-    await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('view-target');
+    const dialog = await openViewCompare(sourcePath, targetPath);
     const sourceView = dialog.getByLabel(text.source + text.view, { exact: true });
     const targetView = dialog.getByLabel(text.target + text.view, { exact: true });
     const action = dialog.getByLabel(text.viewAction, { exact: true });
@@ -158,6 +163,8 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     await batchDialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('view-source');
     await batchDialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('view-target');
     await batchDialog.getByRole('button', { name: batch.read, exact: true }).click();
+    await expect(batchDialog.getByText(batch.swapReadOnly, { exact: true })).toBeVisible();
+    await expect(batchDialog.getByRole('button', { name: text.swap, exact: true })).toBeDisabled();
     const previewBatch = batchDialog.getByRole('button', { name: batch.preview, exact: true });
     const applyBatch = batchDialog.getByRole('button', { name: batch.apply, exact: true });
     const diskBeforeBatch = inspect();
@@ -378,6 +385,114 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     expect(readFileSync(sourcePath)).toEqual(originalSource);
     expect(pageErrors).toEqual([]);
     await tableDialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 批量视图交换方向后反向绑定底表与视图，保留原方向方案', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '视图换向来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '视图换向目标.sqlite');
+  const prepare = (path: string, sql: string) => {
+    const db = new DatabaseSync(path);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  prepare(sourcePath, `CREATE TABLE left_items(id INTEGER PRIMARY KEY, note TEXT);
+    INSERT INTO left_items VALUES(1,'原来源');
+    CREATE VIEW left_detail AS SELECT id,note FROM left_items;
+    CREATE VIEW left_rollup AS SELECT note FROM left_detail;
+    CREATE VIEW source_only AS SELECT note FROM left_detail;
+    CREATE TABLE audit(note TEXT);
+    CREATE TRIGGER left_insert INSTEAD OF INSERT ON left_detail BEGIN INSERT INTO audit VALUES(NEW.note); END;`);
+  prepare(targetPath, `CREATE TABLE right_items(id INTEGER PRIMARY KEY, note TEXT);
+    INSERT INTO right_items VALUES(2,'原目标');
+    CREATE VIEW right_detail AS SELECT id,'反向-' || note AS note FROM right_items;
+    CREATE VIEW right_rollup AS SELECT note FROM right_detail;`);
+  const sourceBytes = readFileSync(sourcePath);
+  try {
+    const viewDialog = await openViewCompare(sourcePath, targetPath, false);
+    await viewDialog.getByRole('button', { name: batch.open, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: batch.title, exact: true });
+    await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('view-source');
+    await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('view-target');
+    await dialog.getByRole('button', { name: batch.read, exact: true }).click();
+    const direction = dialog.getByRole('button', { name: text.swap, exact: true });
+    const selected = (name: string) => dialog.getByRole('checkbox', { name, exact: true });
+    const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
+    const preview = dialog.getByRole('button', { name: batch.preview, exact: true });
+    const apply = dialog.getByRole('button', { name: batch.apply, exact: true });
+    const confirmation = dialog.getByLabel(batch.confirmation, { exact: true });
+    const sql = dialog.locator('.pg-create-sql');
+    await selected('source_only').check();
+    await expect(direction).toBeDisabled();
+    await expect(dialog.getByText(batch.swapPending, { exact: true })).toBeVisible();
+    await selected('source_only').uncheck();
+    await dialog.getByLabel(batch.sourceTable, { exact: true }).selectOption('left_items');
+    await dialog.getByLabel(batch.targetTable, { exact: true }).selectOption('right_items');
+    await dialog.getByRole('button', { name: batch.addTable, exact: true }).click();
+    for (const [left, right] of [['left_detail', 'right_detail'], ['left_rollup', 'right_rollup']]) {
+      await selected(left).check();
+      await pair(left).click();
+      await dialog.getByLabel(batch.targetChoice(left), { exact: true }).selectOption({ label: right });
+    }
+    await dialog.getByText(profiles.title, { exact: true }).click();
+    await dialog.getByLabel(profiles.name, { exact: true }).fill('原方向');
+    await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
+    await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    await preview.click();
+    await expect(sql).toContainText('DROP VIEW main."right_detail"');
+    await confirmation.fill('main');
+
+    prepare(targetPath, 'ALTER TABLE right_items RENAME TO moved_items');
+    const changedTarget = readFileSync(targetPath);
+    await direction.click();
+    await expect(dialog.getByText(batch.missingTable('左侧', 'right_items'), { exact: true })).toBeVisible();
+    await expect(confirmation).toHaveValue('main');
+    await expect(sql).toContainText('DROP VIEW main."right_detail"');
+    expect(readFileSync(targetPath)).toEqual(changedTarget);
+    prepare(targetPath, 'ALTER TABLE moved_items RENAME TO right_items');
+    const targetBytes = readFileSync(targetPath);
+
+    await direction.click();
+    await expect(dialog.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('view-target');
+    await expect(dialog.getByLabel(text.target + text.connection, { exact: true })).toHaveValue('view-source');
+    await expect(selected('right_detail')).toBeChecked();
+    await expect(selected('right_rollup')).toBeChecked();
+    await expect(pair('right_detail')).toContainText('left_detail');
+    await expect(pair('right_rollup')).toContainText('left_rollup');
+    await expect(dialog.getByRole('button', { name: batch.removeTable('right_items'), exact: true })).toBeVisible();
+    await expect(sql).toHaveCount(0);
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await preview.click();
+    await expect(sql).toContainText('FROM "left_items" AS "right_items"');
+    await expect(sql).toContainText('FROM "left_detail" AS "right_detail"');
+    await expect(confirmation).toHaveValue('');
+    await confirmation.fill('main');
+    await expect(apply).toBeDisabled();
+    for (const reason of ['definition-effects', 'native-validation', 'dependent-objects', 'attached-view-triggers'] as const)
+      await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[reason], exact: true }).check();
+    await apply.click();
+    await expect(dialog.getByText('已同步 2 个视图，并核对其依赖与输出列。', { exact: true })).toBeVisible();
+    const verify = new DatabaseSync(sourcePath);
+    try {
+      expect(verify.prepare('SELECT * FROM left_rollup').all()).toEqual([{ note: '反向-原来源' }]);
+      verify.exec("INSERT INTO left_detail(id,note) VALUES(9,'保留触发器')");
+      expect(verify.prepare('SELECT note FROM audit').all()).toEqual([{ note: '保留触发器' }]);
+    } finally { verify.close(); }
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await dialog.getByRole('button', { name: profiles.apply, exact: true }).click();
+    await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('view-source');
+    await expect(pair('left_detail')).toContainText('right_detail');
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

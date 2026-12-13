@@ -141,6 +141,9 @@ export const sqliteStructureBatchProfilesZh = {
 export const sqliteViewBatchZh = {
   open: '批量同步视图', title: 'SQLite 批量同步视图', back: '返回单视图比较',
   read: '读取两端视图目录', selection: '选择待同步视图', empty: '没有可同步的来源视图。',
+  swapReadOnly: '原来源连接为只读。交换方向需要原来源允许写入。',
+  swapPending: '交换方向前，请取消选中的待补建视图。',
+  swapMissing: (side: string, name: string) => `换向后的${side}视图「${name}」已不存在或类型已变化。请重新读取目录。`,
   actions: { create: '目标缺失，补建', replace: '替换已有定义' },
   range: (limit: number) => `选择 2 至 ${limit} 个视图，可修改同名配对。`,
   pair: (name: string) => `配对来源视图 ${name}`,
