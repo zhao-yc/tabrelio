@@ -553,6 +553,14 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
     const sql = dialog.locator('.pg-create-sql');
     await expect(sql).toContainText('RENAME COLUMN "code" TO "sku"');
 
+    await compare.click();
+    await expect(sql).toHaveCount(0);
+    await changes.click();
+    await expect(check('sku')).toBeChecked();
+    await expect(await showPair('sku')).toHaveValue('code');
+    await preview.click();
+    await expect(sql).toContainText('RENAME COLUMN "code" TO "sku"');
+
     const changed = new DatabaseSync(targetPath);
     try { changed.exec('ALTER TABLE ledger RENAME COLUMN code TO barcode'); } finally { changed.close(); }
     const targetBytes = readFileSync(targetPath);
@@ -1431,7 +1439,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
     await includeMissingTriggers.check();
     const previewRebuiltCols = dialog.getByRole('button', { name: batch.previewMixed, exact: true });
     const applyRebuiltCols = dialog.getByRole('button', { name: batch.applyMixed, exact: true });
-    async function previewBatchRebuild() {
+    async function previewBatchRebuild(expectRetainedFields = false) {
       await compare.click();
       for (const [table, index] of [
         ['rebuild_a_parent', 'rebuild_loaded'], ['rebuild_b_detail', 'rebuild_amount'], ['rebuild_c_aux', 'rebuild_loaded'],
@@ -1442,11 +1450,18 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       await row('rebuild_a_parent').getByRole('checkbox', { name: batch.selectIndex('rebuild_a_parent', 'rebuild_computed'), exact: true }).check();
       await row('rebuild_a_parent').getByText(batch.triggerChanges, { exact: true }).click();
       await row('rebuild_a_parent').getByRole('checkbox', { name: batch.selectTrigger('rebuild_a_parent', 'rebuild_trace'), exact: true }).check();
-      await expect(previewRebuiltCols).toBeDisabled();
-      for (const [table, fields] of [
+      const rebuildFields = [
         ['rebuild_a_parent', ['qty', 'loaded_at', 'computed']], ['rebuild_b_detail', ['amount']], ['rebuild_c_aux', ['obsolete']],
-      ] as const) {
+      ] as const;
+      for (const [table] of rebuildFields)
         await row(table).getByText(batch.columnChanges, { exact: true }).click();
+      if (expectRetainedFields) {
+        const required = row('rebuild_a_parent').getByRole('checkbox', { name: batch.selectColumn('rebuild_a_parent', 'loaded_at'), exact: true });
+        await expect(required).toBeChecked();
+        await required.uncheck();
+      }
+      await expect(previewRebuiltCols).toBeDisabled();
+      for (const [table, fields] of rebuildFields) {
         for (const field of fields) await row(table).getByRole('checkbox', { name: batch.selectColumn(table, field), exact: true }).check();
       }
       const before = inspect();
@@ -1486,7 +1501,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
       expect(installAudit.prepare('SELECT id,hex(obsolete) AS data FROM rebuild_c_aux').all()).toEqual([{ id: 50, data: '00FF' }]);
       installAudit.exec('CREATE TABLE rebuild_audit(message TEXT)');
     } finally { installAudit.close(); }
-    await previewBatchRebuild();
+    await previewBatchRebuild(true);
     await expect(dialog.getByText('SQLite重建事务已确认提交。', { exact: true })).toBeVisible();
     await expect(pair('rebuild_link')).toHaveText('rebuild_link');
     const afterRebuild = new DatabaseSync(targetPath, { readOnly: true });
@@ -1960,6 +1975,10 @@ test('SQLite 多表结构差异按类别跨页选择并联合提交，默认保�
     await expect(row('bulk_44').getByLabel(text.plannedColumnOrder, { exact: true })).toHaveText('added → obsolete → id');
     await reveal('bulk_44', batch.checkChanges);
     await expect(row('bulk_44').getByRole('checkbox', { name: batch.selectCheck('bulk_44', 'valid_note'), exact: true })).toBeChecked();
+    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+    await reveal('bulk_44', batch.checkChanges);
+    await expect(row('bulk_44').getByRole('checkbox', { name: batch.selectCheck('bulk_44', 'valid_note'), exact: true })).toBeChecked();
+    await expect(row('bulk_44').getByLabel(text.plannedColumnOrder, { exact: true })).toHaveText('added → obsolete → id');
     await dialog.getByRole('button', { name: batch.previewCombined, exact: true }).click();
     const sql = dialog.locator('.pg-create-sql');
     await expect(sql).toContainText('bulk_added_00');
@@ -1980,6 +1999,100 @@ test('SQLite 多表结构差异按类别跨页选择并联合提交，默认保�
       expect(verify.prepare("SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name").all().map(item => item.name))
         .toEqual(['bulk_added_00', 'bulk_added_44', 'bulk_old_00']);
       expect(verify.prepare('SELECT * FROM outside_main').get()).toEqual({ id: 3, outside_note: '另选' });
+    } finally { verify.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 多表重新比较只保留仍然有效的勾选，并要求重新预览', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '重新比较来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '重新比较目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE stable(id INTEGER PRIMARY KEY, note TEXT DEFAULT '原选择');
+      CREATE INDEX stable_note ON stable(note);
+      CREATE TABLE drifting(added TEXT DEFAULT '旧定义', id INTEGER PRIMARY KEY);`);
+    target.exec(`CREATE TABLE stable(id INTEGER PRIMARY KEY);
+      INSERT INTO stable VALUES(1);
+      CREATE TABLE drifting(id INTEGER PRIMARY KEY, obsolete TEXT);
+      INSERT INTO drifting VALUES(2, '目标原值');`);
+  } finally { source.close(); target.close(); }
+  const targetBytes = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    const preview = dialog.getByRole('button', { name: batch.previewCombined, exact: true });
+    const sql = dialog.locator('.pg-create-sql');
+    const confirmation = dialog.getByLabel(batch.combinedConfirmation, { exact: true });
+    const field = (table: string, name: string) => dialog.getByRole('checkbox', { name: batch.selectColumn(table, name), exact: true });
+    const index = dialog.getByRole('checkbox', { name: batch.selectIndex('stable', 'stable_note'), exact: true });
+    const order = dialog.getByRole('checkbox', { name: batch.alignColumnOrder('drifting'), exact: true });
+    const shownOrder = dialog.getByLabel(text.plannedColumnOrder, { exact: true });
+    const driftingRow = dialog.getByRole('row').filter({ hasText: 'drifting' });
+    const stableRow = dialog.getByRole('row').filter({ hasText: 'stable' });
+    async function compareAndReveal() {
+      await compare.click();
+      await expect(compare).toBeEnabled();
+      await stableRow.getByText(batch.columnChanges, { exact: true }).click();
+      await stableRow.getByText(batch.indexChanges, { exact: true }).click();
+      await driftingRow.getByText(batch.columnChanges, { exact: true }).click();
+    }
+    for (const table of ['stable', 'drifting'])
+      await dialog.getByRole('checkbox', { name: batch.select(table), exact: true }).check();
+    await compareAndReveal();
+    await field('stable', 'note').check();
+    await index.check();
+    await field('drifting', 'added').check();
+    await order.check();
+    await preview.click();
+    await expect(sql).toContainText('旧定义');
+    await confirmation.fill('main');
+
+    await compareAndReveal();
+    await expect(sql).toHaveCount(0);
+    await expect(confirmation).toHaveCount(0);
+    await expect(field('stable', 'note')).toBeChecked();
+    await expect(index).toBeChecked();
+    await expect(field('drifting', 'added')).toBeChecked();
+    await expect(shownOrder).toHaveText('added → obsolete → id');
+
+    const changed = new DatabaseSync(sourcePath);
+    try {
+      changed.exec("DROP TABLE drifting; CREATE TABLE drifting(added TEXT DEFAULT '新定义', id INTEGER PRIMARY KEY)");
+    } finally { changed.close(); }
+    const sourceBytes = readFileSync(sourcePath);
+    await compareAndReveal();
+    await expect(dialog.getByText(batch.removedSelections(2), { exact: true })).toBeVisible();
+    await expect(field('stable', 'note')).toBeChecked();
+    await expect(index).toBeChecked();
+    await expect(field('drifting', 'added')).not.toBeChecked();
+    await expect(shownOrder).toHaveCount(0);
+    await field('drifting', 'added').check();
+    await expect(order).not.toBeChecked();
+    await field('drifting', 'added').uncheck();
+
+    await preview.click();
+    await expect(sql).toContainText('stable_note');
+    await expect(sql).not.toContainText('drifting');
+    await expect(confirmation).toHaveValue('');
+    await expect(confirmation).toHaveAttribute('placeholder', 'main.stable');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    await confirmation.fill('main.stable');
+    await dialog.getByRole('button', { name: batch.applyCombined, exact: true }).click();
+    await expect(dialog.getByText(columnMessages.combinedCommitted, { exact: true })).toBeVisible();
+    const verify = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(verify.prepare('SELECT * FROM stable').get()).toEqual({ id: 1, note: '原选择' });
+      expect(verify.prepare('SELECT * FROM drifting').get()).toEqual({ id: 2, obsolete: '目标原值' });
+      expect(verify.prepare("SELECT name FROM sqlite_schema WHERE type='index'").all()).toEqual([{ name: 'stable_note' }]);
     } finally { verify.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);

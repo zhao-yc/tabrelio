@@ -149,23 +149,75 @@ type TableChanges = { pair: SqliteStructurePair; columns: SqliteColumnDifference
 const hasColumnSelection = (group: TableChanges) => !!(group.columnOrder || group.columns.length || group.checks.length || group.uniques.length || group.primary.length || group.foreign.length);
 const selectableColumn = (column: SqliteColumnDifference) => !!(column.action || column.rebuild || column.addition);
 
-/** 批选沿用逐项勾选的有效差异，默认排除只在目标存在的删除项。 */
-function selectableDifferences(writer: SelectionWriter, table: string, difference: Difference,
-  columns: ReadonlySet<string> | undefined, includeRemoval: boolean): string[] {
+/** 批选和重新比较都沿用逐项勾选的有效差异。 */
+function selectableItems(writer: Exclude<SelectionWriter, 'order'>, difference: Difference, includeRemoval: boolean) {
   switch (writer) {
     case 'columns':
-      return difference.columns.filter(column => selectableColumn(column) && (includeRemoval || column.action?.kind !== 'drop')).map(column => column.name);
+      return difference.columns.filter(column => selectableColumn(column) && (includeRemoval || column.action?.kind !== 'drop'));
     case 'indexes':
-      return difference.indexes.filter(index => index.actions.length && (includeRemoval || index.source)).map(index => index.name);
+      return difference.indexes.filter(index => index.actions.length && (includeRemoval || index.source));
     case 'triggers':
-      return difference.triggers.filter(trigger => trigger.action && (includeRemoval || trigger.action !== 'drop')).map(trigger => trigger.name);
+      return difference.triggers.filter(trigger => trigger.action && (includeRemoval || trigger.action !== 'drop'));
     case 'checks': case 'uniques': case 'primary': case 'foreign':
-      return difference[writer].filter(item => item.edit && (includeRemoval || item.edit.kind !== 'remove')).map(item => item.key);
-    case 'order': {
-      const selected = difference.columns.filter(column => columns?.has(column.name));
-      return sqliteStructureColumnOrder(difference.sourceOrder, difference.targetOrder, sqliteStructureColumnAdditions(selected)) ? [table] : [];
-    }
+      return difference[writer].filter(item => item.edit && (includeRemoval || item.edit.kind !== 'remove'));
   }
+}
+
+const differenceKey = (item: { name: string } | { key: string }) => 'key' in item ? item.key : item.name;
+
+function selectableDifferences(writer: SelectionWriter, table: string, difference: Difference,
+  columns: ReadonlySet<string> | undefined, includeRemoval: boolean): string[] {
+  if (writer !== 'order') return selectableItems(writer, difference, includeRemoval).map(differenceKey);
+  const selected = difference.columns.filter(column => columns?.has(column.name));
+  return sqliteStructureColumnOrder(difference.sourceOrder, difference.targetOrder, sqliteStructureColumnAdditions(selected)) ? [table] : [];
+}
+
+function withColumnPairs(differences: Map<string, Difference> | undefined, pairs: ReadonlyMap<string, ReadonlyMap<string, string>>) {
+  if (!differences || !pairs.size) return differences;
+  const result = new Map(differences);
+  for (const [table, mappings] of pairs) {
+    const entry = result.get(table);
+    if (entry) result.set(table, { ...entry, columns: sqliteStructureColumnRenames(entry.columns, mappings) });
+  }
+  return result;
+}
+
+/** 字段顺序的选择针对实际目标顺序及增删后的结果，不能只按表名恢复。 */
+function selectedOrderKey(difference: Difference, columns: ReadonlySet<string> | undefined) {
+  const selected = difference.columns.filter(column => columns?.has(column.name));
+  const order = sqliteStructureColumnOrder(difference.sourceOrder, difference.targetOrder, sqliteStructureColumnAdditions(selected));
+  if (!order) return undefined;
+  const drops = new Set(selected.flatMap(column => column.action?.kind === 'drop' ? [column.action.name] : []));
+  return JSON.stringify([difference.targetOrder, order.filter(name => !drops.has(name))]);
+}
+
+/** 仅延续同一表配对下动作和定义都相同的勾选，顺序项使用重新确认过的字段选择。 */
+function retainSelections(picked: DifferenceSelection, previous: Map<string, Difference> | undefined, fresh: Map<string, Difference> | undefined) {
+  const retained: DifferenceSelection = {};
+  let removed = 0;
+  for (const writer of differenceWriters) {
+    const tables = new Map<string, Set<string>>();
+    for (const [table, keys] of picked[writer] ?? []) {
+      if (!keys.size) continue;
+      const before = previous?.get(table), after = fresh?.get(table), kept = new Set<string>();
+      if (before && after) {
+        if (writer === 'order') {
+          const order = selectedOrderKey(before, picked.columns?.get(table));
+          if (keys.has(table) && order && order === selectedOrderKey(after, retained.columns?.get(table))) kept.add(table);
+        } else {
+          const oldItems = new Map(selectableItems(writer, before, true).map(item => [differenceKey(item), item]));
+          for (const item of selectableItems(writer, after, true)) {
+            const key = differenceKey(item);
+            if (keys.has(key) && JSON.stringify(item) === JSON.stringify(oldItems.get(key))) kept.add(key);
+          }
+        }
+      }
+      if (kept.size) tables.set(table, kept);
+      removed += keys.size - kept.size;
+    }
+    if (tables.size) retained[writer] = tables;
+  }
+  return { retained, removed };
 }
 
 function sameSelectedChecks(chosen: readonly SqliteCheckDifference[], latest: readonly SqliteCheckDifference[]) {
@@ -431,15 +483,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const rawDifferences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
   const renameChoicesByTable = useMemo(() => new Map([...(rawDifferences ?? [])]
     .map(([table, difference]) => [table, sqliteStructureColumnRenameChoices(difference.columns)] as const)), [rawDifferences]);
-  const differences = useMemo(() => {
-    if (!rawDifferences || !columnRenames.size || targetProfile?.sqlite.readOnly) return rawDifferences;
-    const paired = new Map(rawDifferences);
-    for (const [table, mappings] of columnRenames) {
-      const entry = paired.get(table);
-      if (entry) paired.set(table, { ...entry, columns: sqliteStructureColumnRenames(entry.columns, mappings) });
-    }
-    return paired;
-  }, [rawDifferences, columnRenames, targetProfile?.sqlite.readOnly]);
+  const differences = useMemo(() => targetProfile?.sqlite.readOnly ? rawDifferences : withColumnPairs(rawDifferences, columnRenames),
+    [rawDifferences, columnRenames, targetProfile?.sqlite.readOnly]);
   const differenceScope = matches.flatMap(row => {
     const difference = selected.has(row.source) && differences?.get(row.source);
     return difference ? [{ table: row.source, difference }] : [];
@@ -805,6 +850,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         const counts = new Map<string, Difference>();
         for (const row of comparable) counts.set(row.source, await comparePair(pairFor(row), nextTask, undefined, parentTables, newParentTables));
         if (current()) {
+          if (currentState.current.revision !== revision) throw Error(text.changed);
           const refreshed = new Map(columnRenames);
           let removed = false;
           for (const [table, difference] of counts) {
@@ -822,6 +868,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             setColumnRenames(refreshed);
             setError(text.removedColumnPairs);
           }
+          const previous = measured?.scope === scope ? withColumnPairs(measured.counts, columnRenames) : undefined;
+          const selection = retainSelections(picked, previous, targetProfile?.sqlite.readOnly ? undefined : withColumnPairs(counts, refreshed));
+          setPicked(selection.retained);
+          if (selection.removed) setReceipt(text.removedSelections(selection.removed));
           setMeasured({ revision, scope, counts });
         }
       } else if (kind === 'preview' || kind === 'preview-mixed') {
