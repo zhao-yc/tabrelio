@@ -12,7 +12,7 @@ import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../sha
 import { mysqlDataCompareZh } from '../../shared/mysqlDataCompare';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, reverseComparePair, sameCompareScope, type ComparePair, type ComparePairEndpoints, type CompareScope,
   type DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
-import { filterBatchPreview, indexBatchPreview, suggestComparePairs, type BatchPreviewFilter } from '../dataCompareBatch';
+import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs, type BatchPreviewFilter } from '../dataCompareBatch';
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
@@ -121,6 +121,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [omitted, setOmitted] = useState<ReadonlySet<number>>(new Set());
   const [previewPage, setPreviewPage] = useState(0);
   const [previewFilter, setPreviewFilter] = useState(emptyPreviewFilter);
+  const [remainingFilter, setRemainingFilter] = useState<BatchPreviewFilter>();
   const [reviewSelection, setReviewSelection] = useState(false);
   const [inspected, setInspected] = useState<number>();
   const [syncPhase, setSyncPhase] = useState<'preview' | 'apply'>();
@@ -155,6 +156,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       if (result[0].includes(initialSource) && result[1].includes(initialTarget) &&
         (!sameCompareScope(leftScope, rightScope) || initialSource !== initialTarget)) {
         setExcludedSyncSources(new Set());
+        setRemainingFilter(undefined);
         setPairs([{ source: initialSource, target: initialTarget, ...(initialMapping ? { mapping: initialMapping } : {}),
           ...(initialFilter ? { filter: initialFilter } : {}) }]);
       }
@@ -173,7 +175,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   function setBatch(scopes: Scopes, mappings: ComparePair[], names: Catalogue) {
     generation.current++;
     setScopes(scopes); setPairs(mappings); setCatalogues(names);
-    setExcludedSyncSources(new Set());
+    setExcludedSyncSources(new Set()); setRemainingFilter(undefined);
     setResults(new Map()); setDraft({ source: '', target: '' }); setEditing(undefined);
     setCatalogueError(''); setError(''); setNotice(''); setActions(['insert', 'update']);
   }
@@ -225,7 +227,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (!next.length) { setNotice(text.noMatches); return; }
     if (next.length + pairs.length > batchPairLimit) { setNotice(text.limit); return; }
     generation.current++;
-    setPairs([...pairs, ...next]); setNotice('');
+    setPairs([...pairs, ...next]); setNotice(''); setRemainingFilter(undefined);
   };
   const close = () => { if (!active.current && !applying.current && !syncWork.current) onClose(); };
 
@@ -274,7 +276,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   function updatePair(pair: ComparePair, next: ComparePair) {
     if (!mounted.current || generation.current !== version || active.current || applying.current || syncWork.current || syncPreview) return;
     generation.current++;
-    setPairs(pairs.map(item => item === pair ? next : item)); forget(pair);
+    setPairs(pairs.map(item => item === pair ? next : item)); forget(pair); setRemainingFilter(undefined);
   }
 
   /** 同步范围只约束本次预览，比较和方案仍使用完整的表对。 */
@@ -288,7 +290,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       }
       return next;
     });
-    setError(''); setNotice('');
+    setError(''); setNotice(''); setRemainingFilter(undefined);
   }
 
   const networkDialect = family === 'postgresql' ? 'postgres' : 'mysql';
@@ -308,11 +310,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const allFit = !!all && !batchSyncSelectionIssue(all);
   const selectionIssue = selection && batchSyncSelectionIssue(selection);
   const detail = syncTables.flatMap(item => item.rows).find(row => row.ordinal === inspected);
-  const matching = matchedTables.flatMap(item => item.rows.map(row => row.ordinal));
-  const unselectedMatches = matching.filter(ordinal => omitted.has(ordinal));
+  const matchedRows = matchedTables.flatMap(item => item.rows);
+  const matching = matchedRows.map(row => row.ordinal);
+  const unselectedRows = matchedRows.filter(row => omitted.has(row.ordinal));
+  const unselectedMatches = unselectedRows.map(row => row.ordinal);
   const hiddenSelected = selected.length - (matching.length - unselectedMatches.length);
   const matchingFit = filterActive && syncPreview
     ? !batchSyncSelectionIssue(resolveBatchSyncSelection(syncPreview.tables, [...selected, ...unselectedMatches])) : allFit;
+  const budgetAdditions = !matchingFit && selection && !reviewSelection ? fillBatchPreviewBudget(unselectedRows, selection) : [];
   const pages = Math.max(1, Math.ceil(matching.length / batchSyncLimits.page));
   const pageStart = previewPage * batchSyncLimits.page;
   const pageOrdinals = matching.slice(pageStart, pageStart + batchSyncLimits.page);
@@ -339,7 +344,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     setConfirmation('');
   }
 
-  async function prepareSync() {
+  async function prepareSync(resumeFilter?: BatchPreviewFilter) {
     if (!actions.length || !syncConfiguration.success || active.current || applying.current || syncWork.current || syncPreview) return;
     const taskId = uid();
     generation.current++;
@@ -352,11 +357,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           sourceConnectionId: source.connectionId, targetConnectionId: target.connectionId }), displaySqliteCompareValue)
         : displayBatchValues(await invoke(`${networkDialect}.compareData.batchPreview`, { taskId, actions, pairs: selected.pairs, source, target }),
           key => displayServerCompareValue(key, networkDialect));
+      if (!resumeFilter || !preview) setRemainingFilter(undefined);
       if (preview) {
         const scope = resolveBatchSyncSelection(preview.tables);
-        // 大批预览先留空，让用户逐页选中，避免默认准备超预算或大批量写入。
-        setOmitted(new Set(batchSyncSelectionIssue(scope) ? Array.from({ length: scope.rowCount }, (_, index) => index) : []));
-        changePreviewFilter(emptyPreviewFilter);
+        // 续批只沿用筛选。新预览从空选择开始，旧序号和确认文字不能跨批沿用。
+        setOmitted(new Set(resumeFilter || batchSyncSelectionIssue(scope) ? Array.from({ length: scope.rowCount }, (_, index) => index) : []));
+        changePreviewFilter(resumeFilter ?? emptyPreviewFilter);
         setReviewSelection(false);
         setSyncPreview(preview);
       } else setNotice(batchSyncText.noChanges);
@@ -371,9 +377,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     try {
       const request = { previewId: syncPreview.previewId, confirmation, taskId, selected };
       const result = await invoke(family === 'sqlite' ? 'sqlite.compareSync.batchApply' : `${networkDialect}.compareData.batchApply`, request);
-      if (result.outcome === 'committed') setNotice(batchSyncText.confirmed + ' · ' + result.message);
-      else setError(result.message);
-    } catch (reason) { setError(errorMessage(reason)); }
+      if (result.outcome === 'committed') {
+        setNotice(batchSyncText.confirmed + ' · ' + result.message);
+        setRemainingFilter(omitted.size ? previewFilter : undefined);
+      } else { setRemainingFilter(undefined); setError(result.message); }
+    } catch (reason) { setRemainingFilter(undefined); setError(errorMessage(reason)); }
     finally {
       syncWork.current = undefined; setSyncPhase(undefined); setSyncPreview(undefined); setConfirmation(''); setResults(new Map());
     }
@@ -434,7 +442,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                   generation.current++; setEditing(editor === 'filter' ? undefined : { table: pair.source, kind: 'filter' });
                 }}>{pair.filter ? text.configuredFilter(pair.filter.column, pair.filter.targetColumn) : text.editFilter}</button>
                 <button disabled={locked} onClick={() => {
-                  generation.current++; setPairs(pairs.filter(item => item !== pair)); forget(pair);
+                  generation.current++; setPairs(pairs.filter(item => item !== pair)); forget(pair); setRemainingFilter(undefined);
                   setSyncIncluded([pair.source], true);
                   if (editor) setEditing(undefined);
                 }}>{text.remove}</button>
@@ -472,6 +480,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           {batchSyncActions.map(action => <label key={action} className="check">
             <input type="checkbox" disabled={!syncPairs.length} checked={actions.includes(action)} onChange={event => {
               setActions(event.target.checked ? [...actions, action] : actions.filter(value => value !== action));
+              setRemainingFilter(undefined);
             }}/>{syncText[action]}
           </label>)}
         </div>
@@ -503,6 +512,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
               <select aria-label={batchSyncText.filterTable} value={previewFilter.table}
                 onChange={event => changePreviewFilter({ ...previewFilter, table: event.target.value })}>
                 <option value="">{batchSyncText.allTables}</option>
+                {previewFilter.table && !syncTables.some(item => item.table === previewFilter.table) &&
+                  <option value={previewFilter.table}>{tableLabel(previewFilter.table)}</option>}
                 {syncTables.map(item => <option key={item.table} value={item.table}>{tableLabel(item.table)}</option>)}
               </select>
             </Field>
@@ -523,6 +534,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           <div className="check-row">
             <button type="button" disabled={!matchingFit || !unselectedMatches.length}
               onClick={() => markPreviewRows(unselectedMatches, true)}>{filterActive ? batchSyncText.selectMatches : batchSyncText.selectAll}</button>
+            {!matchingFit && unselectedMatches.length > 0 && <button type="button" disabled={!budgetAdditions.length}
+              onClick={() => markPreviewRows(budgetAdditions, true)}>{batchSyncText.fillBudget}</button>}
             <button type="button" disabled={!selected.length} onClick={() => markPreviewRows(selected, false)}>{batchSyncText.clearAll}</button>
             {pages > 1 && <button type="button" disabled={pageOrdinals.every(ordinal => !omitted.has(ordinal))}
               onClick={() => markPreviewRows(pageOrdinals, true)}>{batchSyncText.selectPage}</button>}
@@ -588,7 +601,11 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
         <button disabled={!!syncPhase} onClick={() => { setSyncPreview(undefined); setConfirmation(''); }}>{batchSyncText.back}</button>
         <button className="danger" disabled={!!syncPhase || !selection?.groups.length || !!selectionIssue || confirmation !== selection.confirmation}
           onClick={() => void applySync()}>{batchSyncText.apply}</button>
-      </> : pairs.length > 0 && <button disabled={locked || !actions.length || !syncConfiguration.success} onClick={() => void prepareSync()}>{batchSyncText.preview}</button>}
+      </> : pairs.length > 0 && <>
+        <button disabled={locked || !actions.length || !syncConfiguration.success} onClick={() => void prepareSync()}>{batchSyncText.preview}</button>
+        {remainingFilter && <button disabled={locked || !actions.length || !syncConfiguration.success}
+          onClick={() => void prepareSync(remainingFilter)}>{batchSyncText.previewRemaining}</button>}
+      </>}
       <span className="grow"/>
       <button disabled={locked || !catalogues} onClick={swap}>{profileText.swap}</button>
       <button disabled={busy} onClick={close}>{text.return}</button>

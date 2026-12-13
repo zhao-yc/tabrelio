@@ -1,5 +1,5 @@
 import type { ComparePair } from '../shared/dataCompareBatch';
-import type { BatchSyncAction, BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncLimits, type BatchSyncAction, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
 import { postgresRelationName } from '../shared/postgresSql';
 
 /** 先匹配准确全名。PostgreSQL 两端仅在同一个短名各自唯一时才跨 Schema 建议映射。 */
@@ -41,4 +41,18 @@ export function filterBatchPreview(tables: ReturnType<typeof indexBatchPreview>,
       (!key || row.key.join(' / ').toLowerCase().includes(key)));
     return rows.length ? [{ ...table, rows }] : [];
   });
+}
+
+/** 从已筛选的未选行按预览顺序补选。预算起点包含筛选隐藏的勾选，装不下的行留待下一批。 */
+export function fillBatchPreviewBudget(rows: readonly { ordinal: number; writeBytes: number }[],
+  selection: { rowCount: number; writeBytes: number }) {
+  const additions: number[] = [];
+  let writeBytes = selection.writeBytes;
+  for (const row of rows) {
+    if (selection.rowCount + additions.length >= batchSyncLimits.selected) break;
+    if (writeBytes + row.writeBytes > batchSyncLimits.writeBytes) continue;
+    additions.push(row.ordinal);
+    writeBytes += row.writeBytes;
+  }
+  return additions;
 }

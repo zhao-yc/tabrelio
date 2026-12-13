@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { dataCompareBatchConfigurationSchema, reverseComparePair } from '../../src/shared/dataCompareBatch';
+import { batchSyncLimits } from '../../src/shared/dataCompareBatchSync';
 import { sqliteCompareCondition } from '../../src/shared/dataComparePairFilter';
-import { filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../../src/renderer/dataCompareBatch';
+import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../../src/renderer/dataCompareBatch';
 import { validateCommand } from '../../src/shared/validation';
 
 describe('多表数据比较', () => {
@@ -21,6 +22,20 @@ describe('多表数据比较', () => {
     expect(match.map(table => [table.table, table.rows.map(row => row.ordinal)])).toEqual([['main.b', [3]]]);
     expect(filterBatchPreview(tables, { table: 'main.b', action: 'update', key: '项目' })).toEqual([]);
     expect(filterBatchPreview(tables, { table: '', action: '', key: '  ' })).toEqual(tables);
+  });
+
+  it('按原预览顺序补选，已有的隐藏记录同样占用条数预算', () => {
+    const rows = Array.from({ length: 150 }, (_, index) => ({ ordinal: index + 30, writeBytes: 1 }));
+    expect(fillBatchPreviewBudget(rows, { rowCount: 25, writeBytes: 26 })).toEqual(
+      Array.from({ length: 75 }, (_, index) => index + 30));
+    expect(fillBatchPreviewBudget(rows, { rowCount: batchSyncLimits.selected + 1, writeBytes: 1 })).toEqual([]);
+  });
+
+  it('现有写入证据接近上限时跳过过大的记录，并允许填满字节预算', () => {
+    const rows = [{ ordinal: 10, writeBytes: 8 }, { ordinal: 30, writeBytes: 5 },
+      { ordinal: 32, writeBytes: 2 }, { ordinal: 33, writeBytes: 1 }];
+    expect(fillBatchPreviewBudget(rows, { rowCount: 1, writeBytes: batchSyncLimits.writeBytes - 7 })).toEqual([30, 32]);
+    expect(fillBatchPreviewBudget(rows, { rowCount: 1, writeBytes: batchSyncLimits.writeBytes + 1 })).toEqual([]);
   });
 
   it('严格匹配同名对象，跳过相同连接同库的自比较', () => {

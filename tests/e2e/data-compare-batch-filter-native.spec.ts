@@ -280,6 +280,32 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
     expect(await right.read('SELECT note FROM alpha WHERE id=1')).toEqual([{ note: '只同步此表' }]);
     expect(await right.read('SELECT note FROM beta WHERE id=12')).toEqual([{ note: '左新增二' }]);
+
+    await left.exec("UPDATE beta SET note='本轮批选' WHERE id>=1000");
+    await excludeAll.click();
+    await includePair('beta').check();
+    await prepare.click();
+    await expect(preview).toContainText(sync.selectionCount(0, 131));
+    const betaTarget = sqlite ? 'main.beta' : postgres ? targetDb + '."public"."beta"' : '`' + targetDb + '`.`beta`';
+    const targetFilter = preview.getByLabel(sync.filterTable, { exact: true });
+    await targetFilter.selectOption({ label: sqlite ? betaTarget : postgres ? relation('beta') : betaTarget });
+    await preview.getByLabel(sync.filterAction, { exact: true }).selectOption('update');
+    await preview.getByRole('button', { name: sync.fillBudget, exact: true }).click();
+    await expect(preview).toContainText(sync.selectionCount(100, 131));
+    await confirmation.fill(betaTarget);
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(overview.getByRole('status')).toContainText(sync.confirmed);
+
+    await overview.getByRole('button', { name: sync.previewRemaining, exact: true }).click();
+    await expect(preview).toContainText(sync.selectionCount(0, 31));
+    await expect(preview.getByLabel(sync.filterAction, { exact: true })).toHaveValue('update');
+    await expect(confirmation).toHaveValue('');
+    await preview.getByRole('button', { name: sync.selectMatches, exact: true }).click();
+    await confirmation.fill(betaTarget);
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(overview.getByRole('status')).toContainText(sync.confirmed);
+    expect(await right.read(`SELECT CAST(count(*) AS ${integer}) AS total FROM beta WHERE id>=1000 AND note='本轮批选'`)).toEqual([{ total: 130 }]);
+    expect(await right.read('SELECT note FROM beta WHERE id=12')).toEqual([{ note: '留给下一批' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
