@@ -8,6 +8,7 @@ import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as b
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
 import { sqliteTableRebuildMessages as rebuild } from '../../src/shared/sqliteTableRebuild';
+import { sqliteColumnsMessages as columnMessages } from '../../src/shared/sqliteColumns';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
@@ -287,6 +288,123 @@ test('SQLite 同步普通列排序规则，索引与存量唯一性按最终规�
     } finally { readback.close(); }
     await single.getByRole('button', { name: text.compare, exact: true }).click();
     await expect(single.getByText(text.columnsSame, { exact: true })).toBeVisible();
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await single.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 结构比较手动配对异名字段，原位重命名并保留依赖', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '字段配对来源.sqlite'), targetPath = join(realpathSync(dataDir), '字段配对目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec("CREATE TABLE inventory(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, title TEXT, added TEXT DEFAULT '新增');");
+    target.exec(`CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT UNIQUE, label TEXT, retired BLOB);
+      CREATE INDEX inventory_lookup ON inventory(code,label);
+      CREATE VIEW inventory_read AS SELECT code AS current_code,label AS current_label FROM inventory;
+      CREATE TABLE label_lookup(title TEXT);
+      CREATE VIEW inventory_ambiguous AS SELECT label FROM inventory CROSS JOIN label_lookup;
+      CREATE TABLE child(ref TEXT REFERENCES inventory(code));
+      CREATE TABLE audit(code TEXT, label TEXT);
+      CREATE TRIGGER inventory_audit AFTER UPDATE OF label ON inventory
+        BEGIN INSERT INTO audit VALUES(NEW.code,NEW.label); END;
+      INSERT INTO inventory VALUES(9007199254740993,'商品一','原标题',X'00FF80');
+      INSERT INTO child VALUES('商品一');`);
+  } finally { source.close(); target.close(); }
+  const targetBytes = readFileSync(targetPath);
+  try {
+    const overview = await openBatchFromFiles(sourcePath, targetPath);
+    const row = overview.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select('inventory'), exact: true }) });
+    await row.getByRole('button', { name: batch.detail, exact: true }).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
+    const compare = single.getByRole('button', { name: text.compare, exact: true });
+    const preview = single.getByRole('button', { name: text.previewColumns, exact: true });
+    const field = (name: string) => single.getByRole('checkbox', { name: text.selectColumn(name), exact: true });
+    const pair = async (name: string) => {
+      const button = single.getByRole('button', { name: text.openColumnPair(name), exact: true });
+      if (await button.getAttribute('aria-expanded') !== 'true') await button.click();
+      return single.getByLabel(text.pairColumn(name), { exact: true });
+    };
+    const pickRenames = async () => {
+      await (await pair('title')).selectOption('label');
+      await (await pair('sku')).selectOption('code');
+      await field('title').check();
+      await field('sku').check();
+    };
+    await compare.click();
+    await field('title').check();
+    await field('label').check();
+    await (await pair('title')).selectOption('label');
+    await expect(field('title')).not.toBeChecked();
+    await expect(field('label')).toHaveCount(0);
+    await expect((await pair('sku')).locator('option[value="label"]')).toBeDisabled();
+    await expect(single.getByLabel(text.pairColumn('title'), { exact: true })).toHaveCount(0);
+    await pickRenames();
+    await field('retired').check();
+    await expect(preview).toBeDisabled();
+    await expect(single.getByText(text.renameColumnConflict, { exact: true })).toBeVisible();
+    await field('retired').uncheck();
+
+    // 来源在第一次比较之后改变，旧配对应在申请预览之前失效。
+    const changed = new DatabaseSync(sourcePath);
+    try { changed.exec('ALTER TABLE inventory RENAME COLUMN sku TO interim_code'); } finally { changed.close(); }
+    await preview.click();
+    await expect(single.getByText(text.sourceChanged, { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    const restored = new DatabaseSync(sourcePath);
+    try { restored.exec('ALTER TABLE inventory RENAME COLUMN interim_code TO sku'); } finally { restored.close(); }
+    const sourceBytes = readFileSync(sourcePath);
+    const reviewRenames = async () => {
+      await compare.click();
+      await pickRenames();
+      await field('added').check();
+      await preview.click();
+      const sql = single.locator('.pg-create-sql');
+      await expect(sql).toContainText('RENAME COLUMN "code" TO "sku"');
+      await expect(sql).toContainText('RENAME COLUMN "label" TO "title"');
+      await expect(sql).toContainText('ADD COLUMN "added"');
+    };
+    const apply = async () => {
+      await single.getByLabel(text.confirmation, { exact: true }).fill('main.inventory');
+      await single.getByRole('button', { name: text.applyColumns, exact: true }).click();
+    };
+    await reviewRenames();
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    await apply();
+    await expect(single.getByText(columnMessages.rolledBack, { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.sqliteColumns?.phase === 'rolled-back')?.sqliteColumns)).toMatchObject({
+      requestedStatements: 3, completedStatements: 1, rollbackAcknowledged: true,
+    });
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    const repair = new DatabaseSync(targetPath);
+    try {
+      repair.exec('DROP VIEW inventory_ambiguous; CREATE VIEW inventory_ambiguous AS SELECT inventory.label FROM inventory CROSS JOIN label_lookup;');
+    } finally { repair.close(); }
+    await reviewRenames();
+    await apply();
+    await expect(single.getByText(columnMessages.committed, { exact: true })).toBeVisible();
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare('SELECT CAST(id AS TEXT) AS id,sku,title,hex(retired) AS raw,added FROM inventory INDEXED BY inventory_lookup').all())
+        .toEqual([{ id: '9007199254740993', sku: '商品一', title: '原标题', raw: '00FF80', added: '新增' }]);
+      expect(db.prepare('SELECT * FROM inventory_read').get()).toEqual({ current_code: '商品一', current_label: '原标题' });
+      expect(db.prepare("SELECT \"to\" FROM pragma_foreign_key_list('child')").get()).toEqual({ to: 'sku' });
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(db.prepare('SELECT COUNT(*) AS count FROM audit').get()).toEqual({ count: 0 });
+      db.exec("UPDATE inventory SET title='新标题' WHERE sku='商品一'");
+      expect(db.prepare('SELECT * FROM audit').get()).toEqual({ code: '商品一', label: '新标题' });
+    } finally { db.close(); }
+    await compare.click();
+    await expect(field('retired')).toBeVisible();
+    for (const name of ['sku', 'title', 'code', 'label', 'added']) await expect(field(name)).toHaveCount(0);
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await single.getByRole('button', { name: text.close, exact: true }).click();

@@ -20,6 +20,25 @@ export interface SqliteColumnDifference {
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
+/** 只按显式选中的来源独有字段和目标独有字段配对，已配对的目标不再显示删除操作。 */
+export function sqliteStructureColumnRenames(differences: readonly SqliteColumnDifference[],
+  pairs: ReadonlyMap<string, string>): readonly SqliteColumnDifference[] {
+  if (!pairs.size) return differences;
+  const targetOnly = new Map(differences.filter(item => item.source === undefined && item.target !== undefined).map(item => [item.name, item]));
+  const paired = new Set<string>();
+  const merged = differences.map(item => {
+    const targetName = pairs.get(item.name);
+    if (item.source === undefined || item.target !== undefined || targetName === undefined || paired.has(targetName)) return item;
+    const target = targetOnly.get(targetName);
+    if (!target) return item;
+    const action = { kind: 'rename' as const, name: targetName, newName: item.name };
+    if (!sqliteColumnsActionsSchema.safeParse([action]).success) return item;
+    paired.add(targetName);
+    return { name: item.name, source: item.source, target: target.target, action };
+  });
+  return merged.filter(item => !paired.has(item.name));
+}
+
 export function sqliteStructureColumnAdditions(changes: readonly SqliteColumnDifference[]): SqliteTableRebuildAddition[] {
   return changes.flatMap(change => change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
 }

@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsPreviewOutput } from '../../shared/sqliteColumns';
+import { sqliteTableCreateColumnSchema } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
 import type { SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
-import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder } from '../sqliteStructureColumnsCompare';
+import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
+  sqliteStructureColumnRenames } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey } from '../sqliteStructurePrimaryKeyCompare';
@@ -91,6 +93,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const [source, setSource] = useState(initial?.source ?? empty), [target, setTarget] = useState(initial?.target ?? empty);
   const [scope, setScope] = useState<Scope>('indexes');
   const [comparison, setComparison] = useState<Comparison>();
+  const [columnRenames, setColumnRenames] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [editingColumnPair, setEditingColumnPair] = useState('');
   const [foreignParentMappings, setForeignParentMappings] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [preview, setPreview] = useState<Preview>();
   const [triggerName, setTriggerName] = useState(''), [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
@@ -121,7 +125,12 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     (source.connectionId !== target.connectionId || source.table !== target.table));
   const report = available && comparison?.sourceVersion === sourceVersion && comparison.targetVersion === targetVersion ? comparison : undefined;
   const indexes = useMemo(() => report?.scope === 'indexes' ? compareSqliteIndexes(report.source, report.target) : [], [report]);
-  const columns = useMemo(() => report?.scope === 'columns' ? compareSqliteColumns(report.source, report.target) : [], [report]);
+  const rawColumns = useMemo(() => report?.scope === 'columns' ? compareSqliteColumns(report.source, report.target) : [], [report]);
+  const columns = useMemo(() => sqliteStructureColumnRenames(rawColumns, columnRenames), [rawColumns, columnRenames]);
+  const renameSources = useMemo(() => new Set(rawColumns.filter(item => item.target === undefined &&
+    sqliteTableCreateColumnSchema.shape.name.safeParse(item.name).success).map(item => item.name)), [rawColumns]);
+  const renameTargets = useMemo(() => rawColumns.filter(item => item.source === undefined).map(item => item.name), [rawColumns]);
+  const pairedTargets = new Set(columnRenames.values());
   const checks = useMemo(() => report?.scope === 'checks' ? compareSqliteChecks(report.source, report.target) : [], [report]);
   const uniques = useMemo(() => report?.scope === 'uniques' ? compareSqliteUniques(report.source, report.target) : [], [report]);
   const primary = useMemo(() => report?.scope === 'primary' ? compareSqlitePrimaryKey(report.source, report.target) : [], [report]);
@@ -149,12 +158,16 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const needsRebuild = !!columnOrder || chosenColumns.some(item => !item.action && (item.rebuild || item.addition)) || checkEdits.length > 0 || uniqueEdits.length > 0 || primaryKeyEdit !== undefined || foreignKeyEdits.length > 0;
   const dropColumns = columnActions.flatMap(action => action.kind === 'drop' ? [action.name] : []);
   const dropsColumns = dropColumns.length > 0;
+  const renamesColumns = columnActions.some(action => action.kind === 'rename');
+  const renameConflict = renamesColumns && (needsRebuild || dropsColumns);
   const hasActions = !!(columnOrder || indexActions.length || columnActions.length || rebuildChanges.length || additions.length || checkEdits.length || uniqueEdits.length || primaryKeyEdit || foreignKeyEdits.length || selectedTrigger?.action && validTriggerName);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
     name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition),
     summary: item.addition && 'generation' in item.addition ? text.addGenerated(item.addition.generation.storage) :
-      item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn : item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
+      item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn :
+        item.action?.kind === 'rename' ? text.renameColumn(item.action.name, item.action.newName) :
+          item.rebuild ? text.columnChange(item.rebuild) : text.unavailable,
   })) : scope === 'checks' ? checks.map(item => ({
     name: item.key, source: item.source, target: item.target, selectable: !!item.edit,
     summary: item.edit?.kind === 'add' ? text.create : item.edit?.kind === 'remove' ? text.dropCheck : item.edit ? text.replace : text.unavailable,
@@ -192,6 +205,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     owned.current = {};
     setComparison(undefined); setSelected(new Set()); setPreview(undefined); setConfirmation(''); setAcknowledgements([]); setTriggerName('');
     setForeignParentMappings(new Map());
+    setColumnRenames(new Map());
+    setEditingColumnPair('');
     setAlignColumns(false);
     if (previous.catalogue) void release(previous.catalogue);
     if (previous.plan) void release(previous.plan);
@@ -199,6 +214,22 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   function change(action: () => void) {
     if (running.current || unknown) return;
     clearReport(); setError(''); setReceipt(''); action();
+  }
+  function pairColumn(name: string, targetName: string) {
+    if (running.current || unknown || !renameSources.has(name) || report?.scope !== 'columns' || report.target.readOnly ||
+      targetName && (!renameTargets.includes(targetName) || pairedTargets.has(targetName) && columnRenames.get(name) !== targetName)) return;
+    clearPlan(); setReceipt(''); setError('');
+    const next = new Map(columnRenames);
+    if (targetName) next.set(name, targetName);
+    else next.delete(name);
+    setColumnRenames(next);
+    // 配对改变写入动作，清除相应新增及删除，再让用户勾选重命名。
+    setSelected(previous => {
+      const chosen = new Set(previous);
+      chosen.delete(name);
+      if (targetName) chosen.delete(targetName);
+      return chosen;
+    });
   }
   function committed(result: SqliteIndexesOutcome | SqliteColumnsOutcome | SqliteTableRebuildOutcome, version: number, writer: WriteScope) {
     setReceipt(result.message);
@@ -209,7 +240,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
 
   /** 预览由目标的原生目录令牌编译。逐个读取两端，切换范围后不交付迟到结果。 */
   async function run(kind: 'compare' | 'preview' | 'apply') {
-    if (running.current || !available || unknown || kind === 'preview' && (!report || !hasActions || targetProfile?.sqlite.readOnly) ||
+    if (running.current || !available || unknown || kind === 'preview' && (!report || !hasActions || renameConflict || targetProfile?.sqlite.readOnly) ||
       kind === 'apply' && (!plan || !acknowledged || plan.confirmation !== confirmation || plan.previewId !== owned.current.plan?.previewId)) return;
     const job: Operation = { taskId: uid(), cancelled: false };
     const current = () => live.current && !job.cancelled;
@@ -259,11 +290,12 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         let output: Exclude<Preview, { scope: 'objects' }>['data'];
         const writer: WriteScope = report.scope === 'columns' ? needsRebuild ? 'rebuild' : 'columns' : report.scope === 'checks' || report.scope === 'uniques' || report.scope === 'primary' || report.scope === 'foreign' ? 'rebuild' : 'indexes';
         const requiresRebuild = report.scope === 'checks' || report.scope === 'uniques' || report.scope === 'primary' || report.scope === 'foreign' || report.scope === 'columns' && (needsRebuild || dropsColumns);
-        if (requiresRebuild) {
+        if (requiresRebuild || report.scope === 'columns' && renamesColumns) {
           const fresh = await invoke('sqlite.columns.inspect', { ...report.source.target, taskId: job.taskId });
           await release({ scope: 'columns', catalogueId: fresh.catalogueId });
           if (!current()) return;
-          const latest = report.scope === 'checks' ? new Map<string, unknown>(compareSqliteChecks(fresh, report.target).map(item => [item.key, item] as [string, unknown])) : report.scope === 'uniques' ? new Map<string, unknown>(compareSqliteUniques(fresh, report.target).map(item => [item.key, item] as [string, unknown])) : report.scope === 'primary' ? new Map<string, unknown>(compareSqlitePrimaryKey(fresh, report.target).map(item => [item.key, item] as [string, unknown])) : report.scope === 'foreign' ? new Map<string, unknown>(compareSqliteForeignKeys(fresh, report.target).map(item => [item.key, item] as [string, unknown])) : new Map<string, unknown>(compareSqliteColumns(fresh, report.target).map(item => [item.name, item] as [string, unknown]));
+          const latest = report.scope === 'checks' ? new Map<string, unknown>(compareSqliteChecks(fresh, report.target).map(item => [item.key, item] as [string, unknown])) : report.scope === 'uniques' ? new Map<string, unknown>(compareSqliteUniques(fresh, report.target).map(item => [item.key, item] as [string, unknown])) : report.scope === 'primary' ? new Map<string, unknown>(compareSqlitePrimaryKey(fresh, report.target).map(item => [item.key, item] as [string, unknown])) : report.scope === 'foreign' ? new Map<string, unknown>(compareSqliteForeignKeys(fresh, report.target).map(item => [item.key, item] as [string, unknown])) :
+            new Map<string, unknown>(sqliteStructureColumnRenames(compareSqliteColumns(fresh, report.target), columnRenames).map(item => [item.name, item]));
           const changed = report.scope === 'checks'
             ? chosenChecks.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.key)))
             : report.scope === 'uniques'
@@ -298,7 +330,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         releaseAfter = undefined;
       } else if (reviewed && plan) {
         if (objectPlan) assertSqliteObjectsTargetAvailable(objectPlan.target, useWorkspace.getState());
-        if (dropPlan) assertSqliteColumnsTargetAvailable(dropPlan.target, useWorkspace.getState());
+        if (reviewed.scope === 'columns' && (dropPlan || renamesColumns)) assertSqliteColumnsTargetAvailable(reviewed.data.target, useWorkspace.getState());
         if (reviewed.scope === 'rebuild') assertSqliteTableRebuildTargetAvailable(reviewed.data.target, useWorkspace.getState());
         releaseAfter = owned.current.plan;
         delete owned.current.plan;
@@ -379,7 +411,21 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
             if (scope === 'triggers') { setSelected(new Set([item.name])); setTriggerName(item.name); return; }
             const next = new Set(selected); if (event.target.checked) next.add(item.name); else next.delete(item.name); setSelected(next);
           }}/>{item.name}</label><p>{item.summary}</p></th>
-          <td>{item.source ? <pre>{item.source}</pre> : '—'}</td><td>{item.target ? <pre>{item.target}</pre> : '—'}</td></tr>)}
+          <td>{item.source ? <pre>{item.source}</pre> : '—'}</td>
+          <td>{item.target ? <pre>{item.target}</pre> : '—'}
+            {report.scope === 'columns' && !report.target.readOnly && renameSources.has(item.name) && renameTargets.length > 0 && <div>
+              <button type="button" aria-label={text.openColumnPair(item.name)} aria-expanded={editingColumnPair === item.name}
+                disabled={locked} onClick={() => setEditingColumnPair(previous => previous === item.name ? '' : item.name)}>
+                {text.chooseColumnPair}
+              </button>
+              {editingColumnPair === item.name && <select aria-label={text.pairColumn(item.name)}
+                value={columnRenames.get(item.name) ?? ''} disabled={locked} onChange={event => pairColumn(item.name, event.target.value)}>
+                <option value="">{text.pairColumnNone}</option>
+                {renameTargets.map(name => <option key={name} value={name}
+                  disabled={pairedTargets.has(name) && columnRenames.get(item.name) !== name}>{name}</option>)}
+              </select>}
+            </div>}
+          </td></tr>)}
         {!rows.length && <tr><td colSpan={3}>{scope === 'triggers' ? text.triggersMatched : scope === 'columns' ? text.columnsSame : scope === 'checks' ? text.checksSame : scope === 'uniques' ? text.uniquesSame : scope === 'primary' ? text.primarySame : scope === 'foreign' ? text.foreignSame : text.indexesSame}</td></tr>}
       </tbody></table></div>}
       {proposedOrder && <fieldset disabled={locked || targetProfile?.sqlite.readOnly}>
@@ -400,7 +446,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         </select></Field>;
       })}
       {plan && <fieldset disabled={locked}>
-        <p>{objectPlan ? text.triggerSnapshot : reviewed?.scope === 'rebuild' ? text.rebuildSnapshot : scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
+        <p>{objectPlan ? text.triggerSnapshot : reviewed?.scope === 'rebuild' ? text.rebuildSnapshot :
+          reviewed?.scope === 'columns' && renamesColumns ? text.renameColumnSnapshot : scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
         {removedColumns !== undefined && <p>{text.dropColumnWarning(removedColumns)}</p>}
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
@@ -415,13 +462,14 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         <Field label={objectPlan ? sqliteObjectsZh.confirmation : text.confirmation}><input value={confirmation} placeholder={plan.confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {busy && <p role="status">{stopping ? text.stopping : text.pending}</p>}
+      {renameConflict && <p role="status">{text.renameColumnConflict}</p>}
       {receipt && <p role="status">{receipt}</p>}
       <ErrorBox message={unknown ? [text.unknown, error].filter(Boolean).join(' ') : error}/>
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{text.close}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
-      <button disabled={locked || !hasActions} onClick={() => void run('preview')}>{scope === 'triggers' ? text.previewTrigger : scope === 'columns' ? text.previewColumns : scope === 'checks' ? text.previewChecks : scope === 'uniques' ? text.previewUniques : scope === 'primary' ? text.previewPrimary : scope === 'foreign' ? text.previewForeign : text.preview}</button>
+      <button disabled={locked || !hasActions || renameConflict} onClick={() => void run('preview')}>{scope === 'triggers' ? text.previewTrigger : scope === 'columns' ? text.previewColumns : scope === 'checks' ? text.previewChecks : scope === 'uniques' ? text.previewUniques : scope === 'primary' ? text.previewPrimary : scope === 'foreign' ? text.previewForeign : text.preview}</button>
       <button className="primary" disabled={locked || !plan || !acknowledged || confirmation !== plan.confirmation}
         onClick={() => void run('apply')}>{scope === 'triggers' ? text.applyTrigger : scope === 'columns' ? text.applyColumns : scope === 'checks' ? text.applyChecks : scope === 'uniques' ? text.applyUniques : scope === 'primary' ? text.applyPrimary : scope === 'foreign' ? text.applyForeign : text.apply}</button>
     </footer>

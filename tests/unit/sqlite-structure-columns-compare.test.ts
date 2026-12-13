@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareSqliteColumns, sqliteStructureColumnOrder } from '../../src/renderer/sqliteStructureColumnsCompare';
+import { compareSqliteColumns, sqliteStructureColumnOrder, sqliteStructureColumnRenames } from '../../src/renderer/sqliteStructureColumnsCompare';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
 
 function catalogue(connectionId: string, table: string, generated: string, storage: 'VIRTUAL' | 'STORED' | 'ORDINARY'): SqliteColumnsInspectOutput {
@@ -77,5 +77,33 @@ describe('SQLite 普通列排序规则同步', () => {
     target.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER CONSTRAINT uq UNIQUE COLLATE "NOCASE")';
     expect(compareSqliteColumns(source, target)).toEqual([]);
     expect(compareSqliteColumns(source, { ...target, tableSql: target.tableSql.replace('uq UNIQUE', 'uq UNIQUE ON CONFLICT FAIL') })).toHaveLength(1);
+  });
+});
+
+describe('SQLite结构比较的手动异名字段配对', () => {
+  it('只合并显式对应的新增和删除差异，配对过的列只领取一次重命名', () => {
+    const inspected = [
+      { name: 'SKU', source: 'SKU TEXT UNIQUE' },
+      { name: 'caption', source: 'caption TEXT' },
+      { name: 'old_sku', target: 'old_sku TEXT UNIQUE' },
+      { name: 'retired', target: 'retired TEXT' },
+      { name: 'shared', source: 'shared INT', target: 'shared TEXT' },
+    ];
+    const pairs = new Map([['SKU', 'old_sku'], ['caption', 'old_sku'], ['shared', 'retired']]);
+    expect(sqliteStructureColumnRenames(inspected, pairs)).toEqual([
+      { name: 'SKU', source: 'SKU TEXT UNIQUE', target: 'old_sku TEXT UNIQUE',
+        action: { kind: 'rename', name: 'old_sku', newName: 'SKU' } },
+      inspected[1], inspected[3], inspected[4],
+    ]);
+    expect(sqliteStructureColumnRenames(inspected, new Map())).toBe(inspected);
+  });
+
+  it('原生重命名加上的字段名引号不产生额外结构差异', () => {
+    const source = catalogue('source', 'inventory', '', 'ORDINARY');
+    const target = catalogue('target', 'inventory', '', 'ORDINARY');
+    source.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER UNIQUE, computed INTEGER)';
+    target.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, "QTY" INTEGER UNIQUE, computed INTEGER)';
+    target.columns[1] = { ...target.columns[1], name: 'QTY' };
+    expect(compareSqliteColumns(source, target)).toEqual([]);
   });
 });
