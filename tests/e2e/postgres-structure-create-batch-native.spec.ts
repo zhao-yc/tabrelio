@@ -1028,6 +1028,8 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const qualified = (name: string) => `"public"."目录_${name}"`;
   const sameTable = qualified('相同表'), sameView = qualified('相同视图');
+  const longTable = qualified('多页表');
+  const moreColumns = Array.from({ length: 29 }, (_, index) => `field_${String(index).padStart(2, '0')} text`).join(', ');
   const preservedView = qualified('保留列视图');
   const newTable = qualified('待建表'), newView = qualified('待建视图');
   const occupied = qualified('序列占用'), reverseOccupied = qualified('来源占用');
@@ -1045,6 +1047,7 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
   try {
     await left.connect(); await right.connect();
     await left.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY, note text);
+      CREATE TABLE ${longTable}(id int PRIMARY KEY, ${moreColumns});
       CREATE VIEW ${sameView} AS SELECT id FROM ${sameTable} WHERE id > 0;
       CREATE VIEW ${preservedView} AS SELECT 1 AS id;
       CREATE TABLE ${newTable}(id int PRIMARY KEY); INSERT INTO ${newTable} VALUES (7);
@@ -1053,6 +1056,7 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
       CREATE SEQUENCE ${reverseOccupied};
       CREATE VIEW ${mismatched} AS SELECT 1 AS id`);
     await right.query(`CREATE TABLE ${sameTable}(id int PRIMARY KEY, kept text); INSERT INTO ${sameTable} VALUES (31,'原记录');
+      CREATE TABLE ${longTable}(id int PRIMARY KEY);
       CREATE VIEW ${sameView} AS SELECT id FROM ${sameTable} WHERE id < 0;
       CREATE VIEW ${preservedView} AS SELECT 1 AS id, '保留'::text AS kept;
       CREATE SEQUENCE ${occupied}; CREATE VIEW ${reverseOccupied} AS SELECT 2 AS id;
@@ -1086,12 +1090,12 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
     await objects.locator('fieldset').screenshot({ path: info.outputPath('对象目录名称占用.png') });
 
     await category.selectOption('matched');
-    await expect(objects.getByRole('checkbox')).toHaveCount(3);
+    await expect(objects.getByRole('checkbox')).toHaveCount(4);
     await selectPage.click();
     await category.selectOption('sourceOnly');
     await expect(objects.getByRole('checkbox')).toHaveCount(2);
     await selectPage.click();
-    await expect(objects.getByText(compare.selectedObjects(5), { exact: true })).toBeVisible();
+    await expect(objects.getByText(compare.selectedObjects(6), { exact: true })).toBeVisible();
 
     // 目录读取后出现占名时，原勾选保留，任何一项都不加入。
     await right.query(`CREATE SEQUENCE ${newTable}`);
@@ -1102,7 +1106,7 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
     await expect(batch.getByRole('table')).toHaveCount(0);
     await right.query(`DROP SEQUENCE ${newTable}`);
     await add.click();
-    await expect(batch.getByRole('status')).toContainText(compare.catalogueObjectsAdded(5));
+    await expect(batch.getByRole('status')).toContainText(compare.catalogueObjectsAdded(6));
     await expect(batch.getByRole('row').filter({ hasText: sameTable })).toBeVisible();
     await expect(queue).toContainText(newTable + ' → ' + newTable);
     await expect(pending.getByRole('listitem')).toHaveCount(3);
@@ -1119,18 +1123,61 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
     const prepare = () => queue.getByRole('button', { name: compare.batchPlan, exact: true }).click();
     await compareBatch();
     await expect(batch.getByRole('status')).toContainText(compare.finished);
+    const differenceSearch = differences.getByLabel(compare.differenceSearch, { exact: true });
+    const differenceCategory = differences.getByLabel(compare.differenceCategory, { exact: true });
+    const chooseDifferences = differences.getByRole('button', { name: compare.selectFilteredDifferences, exact: true });
+    const clearDifferences = differences.getByRole('button', { name: compare.clearFilteredDifferences, exact: true });
+    const includeTargetOnly = differences.getByRole('checkbox', { name: compare.includeTargetOnly, exact: true });
+    await differenceCategory.selectOption('column');
+    await chooseDifferences.click();
+    await expect(differences.getByText(compare.selectedFilteredDifferences(30), { exact: true })).toBeVisible();
+    await openDetails(longTable);
+    await detailsFor(longTable).getByRole('button', { name: compare.next, exact: true }).click();
+    await expect(detailsFor(longTable).getByRole('checkbox', { name: '字段定义 field_28', exact: true })).toBeChecked();
+    await differenceSearch.fill('目录_多页表');
+    await clearDifferences.click();
+    await expect(detailsFor(longTable).getByRole('checkbox', { name: '字段定义 field_28', exact: true })).not.toBeChecked();
+
+    await differenceSearch.fill('目录_相同表');
     await openDetails(sameTable);
+    await expect(noteChoice).toBeChecked();
+    await expect(keptChoice).not.toBeChecked();
+    await expect(differences.getByText(compare.selectedFilteredDifferences(1), { exact: true })).toBeVisible();
+    await includeTargetOnly.check();
+    await chooseDifferences.click();
+    await expect(keptChoice).toBeChecked();
+    await includeTargetOnly.uncheck();
+    await clearDifferences.click();
     await expect(noteChoice).not.toBeChecked();
     await expect(keptChoice).not.toBeChecked();
-    await noteChoice.check();
+    await chooseDifferences.click();
+
+    await differenceSearch.fill('目录_相同视图');
+    await differenceCategory.selectOption('view');
     await openDetails(sameView);
-    await definitionChoice.check();
+    await chooseDifferences.click();
+    await expect(definitionChoice).toBeChecked();
+    await expect(detailsFor(newView)).toHaveCount(0);
+    await differenceSearch.fill('');
     await openDetails(newView);
-    await createChoice.check();
+    await expect(createChoice).not.toBeChecked();
+    await chooseDifferences.click();
+    await expect(createChoice).toBeChecked();
     await openDetails(preservedView);
     await expect(detailsFor(preservedView).getByRole('checkbox', { name: viewText.actions.definition, exact: true })).toBeDisabled();
     await prepare();
     await expect(review.locator('pre')).toContainText('ADD COLUMN "note"');
+    await differenceSearch.fill('目录_相同表');
+    await differenceCategory.selectOption('column');
+    await clearDifferences.click();
+    await expect(review).toHaveCount(0);
+    await expect(queue).toContainText(sameView + ' → ' + sameView);
+    await expect(queue).toContainText(newView + ' → ' + newView);
+    await chooseDifferences.click();
+    await differenceSearch.fill('');
+    await prepare();
+    await expect(review.locator('pre')).toContainText('ADD COLUMN "note"');
+    if (!await detailsFor(newView).evaluate(node => (node as HTMLDetailsElement).open)) await openDetails(newView);
     await createChoice.uncheck();
     await expect(review).toHaveCount(0);
     await createChoice.check();

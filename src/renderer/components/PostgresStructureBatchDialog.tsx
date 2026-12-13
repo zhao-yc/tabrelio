@@ -22,6 +22,10 @@ type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
 type ComparedPair = { kind: 'table'; pair: ComparePair } | { kind: 'view'; pair: PostgresViewPair };
 type Result = { kind: 'table'; report: PostgresStructureComparison } | { kind: 'view'; report: PostgresViewComparison } | { error: string };
+type BulkCategory = 'all' | 'view' | keyof typeof postgresStructureCompareZh.categories;
+type BulkChoice<Key extends string> = { key: Key; targetOnly: boolean };
+type BulkObject = { kind: 'table'; plan: Staged; choices: BulkChoice<string>[] } |
+  { kind: 'view'; plan: PostgresViewStaged; choices: BulkChoice<PostgresViewSyncAction>[] };
 type Active = { stopped: boolean; taskIds: Set<string> };
 const compareConcurrency = 2;
 const emptyPair = { source: '', target: '' };
@@ -29,6 +33,11 @@ const scope = ({ connectionId, database }: Sides['source']) => ({ connectionId, 
 const profileScope = { family: 'postgresql', area: 'structure' } as const;
 const listProfiles = () => invoke('dataCompareProfiles.list', profileScope);
 const resultKey = (kind: ComparedPair['kind'], source: string) => `${kind}:${source}`;
+
+function updateChoices<Key extends string>(selected: Key[], choices: BulkChoice<Key>[], checked: boolean, includeTargetOnly: boolean) {
+  const keys = new Set(choices.filter(choice => !checked || includeTargetOnly || !choice.targetOnly).map(choice => choice.key));
+  return checked ? [...new Set([...selected, ...keys])] : selected.filter(key => !keys.has(key));
+}
 
 function comparisonSummary(result: Result | undefined) {
   if (!result) return text.pending;
@@ -85,7 +94,7 @@ function UnpairedTables({ names, label, create, createBatch, disabled }: {
   </details>;
 }
 
-/** 多表结果只保存统计。单表详情重新读取完整定义，并继续使用现有的逐表确认和写入流程。 */
+/** 多表比较结果可直接选入同步清单；单表详情使用独立预览和确认。 */
 export function PostgresStructureBatchDialog({ connections, initial, onClose, onSingle, onDirtyChange, onRefresh, renderPair }: {
   connections: readonly { id: string; name: string }[];
   initial: Sides;
@@ -105,6 +114,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const tablePairs = pairs.map(({ source, target }) => ({ source, target }));
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
+  const [differenceSearch, setDifferenceSearch] = useState('');
+  const [bulkCategory, setBulkCategory] = useState<BulkCategory>('all');
+  const [includeTargetOnly, setIncludeTargetOnly] = useState(false);
   const [results, setResults] = useState<ReadonlyMap<string, Result>>(() => new Map());
   const [review, setReview] = useState<Sides>();
   const [creation, setCreation] = useState<string>();
@@ -142,6 +154,35 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   const needle = filter.trim().toLowerCase();
   const matches = (name: string) => name.toLowerCase().includes(needle);
+  const differenceNeedle = differenceSearch.trim().toLowerCase();
+  const filteredCompared = comparedPairs.filter(({ pair }) =>
+    pair.source.toLowerCase().includes(differenceNeedle) || pair.target.toLowerCase().includes(differenceNeedle));
+  const bulkObjects = filteredCompared.flatMap((item): BulkObject[] => {
+    const result = results.get(resultKey(item.kind, item.pair.source));
+    if (!result || 'error' in result) return [];
+    if (item.kind === 'table' && result.kind === 'table') {
+      const { stamp, differences } = result.report;
+      const choices = differences.filter(row => !row.blocked && (bulkCategory === 'all' || row.category === bulkCategory))
+        .map(row => ({ key: row.id, targetOnly: row.source === undefined }));
+      const selected = staged.find(plan => plan.source === item.pair.source && plan.target === item.pair.target && plan.comparison === stamp)?.selected ?? [];
+      return choices.length ? [{ kind: 'table', plan: { source: item.pair.source, target: item.pair.target, comparison: stamp, selected }, choices }] : [];
+    }
+    if (item.kind !== 'view' || result.kind !== 'view' || bulkCategory !== 'all' && bulkCategory !== 'view') return [];
+    const { stamp, differences, source } = result.report;
+    const choices = differences.filter(row => !row.blocked)
+      .map(row => ({ key: row.action, targetOnly: row.action === 'comment' && source.comment === null }));
+    const selected = stagedViews.find(plan => plan.source === item.pair.source && plan.target === item.pair.target &&
+      plan.create === item.pair.create && plan.comparison === stamp)?.selected ?? [];
+    return choices.length ? [{ kind: 'view', plan: { ...item.pair, comparison: stamp, selected }, choices }] : [];
+  });
+  const bulkSelectedCount = bulkObjects.reduce((count, { plan, choices }) => {
+    const selected = new Set<string>(plan.selected);
+    return count + choices.filter(choice => selected.has(choice.key)).length;
+  }, 0);
+  const bulkCanSelect = bulkObjects.some(({ plan, choices }) => {
+    const selected = new Set<string>(plan.selected);
+    return choices.some(choice => !selected.has(choice.key) && (includeTargetOnly || !choice.targetOnly));
+  });
   const [left, right] = (catalogue ?? [[], []]).map(objects => objects.filter(item => item.kind === 'table').map(item => item.name));
   const directoryRows = useMemo(() => {
     if (!catalogue || sameScope) return undefined;
@@ -421,6 +462,40 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     clearPreview(); setError('');
   }
 
+  /** 筛选只决定批选范围。先验整批预算，超限时保留勾选和现有预览。 */
+  function chooseFilteredDifferences(checked: boolean) {
+    if (active.current || unknown) return;
+    const tables = new Map(staged.map(plan => [plan.source, plan]));
+    const views = new Map(stagedViews.map(plan => [plan.source, plan]));
+    let changed = false;
+    for (const item of bulkObjects) {
+      const { plan } = item;
+      if (item.kind === 'table') {
+        const selected = updateChoices(item.plan.selected, item.choices, checked, includeTargetOnly);
+        if (selected.length > postgresStructureSelectionLimit) {
+          setError(text.bulkSelectionLimit(plan.target, postgresStructureSelectionLimit));
+          return;
+        }
+        if (selected.length === plan.selected.length) continue;
+        if (selected.length) tables.set(plan.source, { ...item.plan, selected });
+        else tables.delete(plan.source);
+      } else {
+        const selected = updateChoices(item.plan.selected, item.choices, checked, includeTargetOnly);
+        if (selected.length === plan.selected.length) continue;
+        if (selected.length) views.set(plan.source, { ...item.plan, selected });
+        else views.delete(plan.source);
+      }
+      changed = true;
+    }
+    if (views.size > postgresViewBatchLimits.views || tables.size + views.size + createTables.length > batchPairLimit) {
+      setError(views.size > postgresViewBatchLimits.views ? text.viewLimit(postgresViewBatchLimits.views) : text.objectLimit(batchPairLimit));
+      return;
+    }
+    if (!changed) return;
+    clearPreview(); setNotice(''); setError('');
+    setStaged([...tables.values()]); setStagedViews([...views.values()]);
+  }
+
   function stop() {
     const work = active.current;
     if (!work?.taskIds.size || work.stopped) return;
@@ -532,7 +607,23 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       {!!results.size && <fieldset>
         <legend>{text.compareDetails}</legend>
         <p>{text.compareDetailsHint}</p>
-        {comparedPairs.map(item => {
+        <div className="inline-field">
+          <Field label={text.differenceSearch}><input aria-label={text.differenceSearch} value={differenceSearch} disabled={busy}
+            onChange={event => setDifferenceSearch(event.target.value)}/></Field>
+          <Field label={text.differenceCategory}><select aria-label={text.differenceCategory} value={bulkCategory} disabled={busy || unknown}
+            onChange={event => setBulkCategory(event.target.value as BulkCategory)}>
+            <option value="all">{text.allDifferences}</option>
+            {Object.entries(postgresStructureCompareZh.categories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            <option value="view">{text.viewDifferences}</option>
+          </select></Field>
+          <label><input type="checkbox" checked={includeTargetOnly} disabled={busy || unknown}
+            onChange={event => setIncludeTargetOnly(event.target.checked)}/>{text.includeTargetOnly}</label>
+          <button type="button" disabled={busy || unknown || !bulkCanSelect} onClick={() => chooseFilteredDifferences(true)}>{text.selectFilteredDifferences}</button>
+          <button type="button" disabled={busy || unknown || !bulkSelectedCount} onClick={() => chooseFilteredDifferences(false)}>{text.clearFilteredDifferences}</button>
+        </div>
+        <p>{text.selectedFilteredDifferences(bulkSelectedCount)}</p>
+        {!filteredCompared.length && <p>{text.noMatches}</p>}
+        {filteredCompared.map(item => {
           const { kind, pair } = item, key = resultKey(kind, pair.source);
           const result = results.get(key);
           const label = `${text.objectKind[kind]} · ${pair.source} → ${pair.target} · ${comparisonSummary(result)}`;

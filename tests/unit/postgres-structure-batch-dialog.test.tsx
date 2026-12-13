@@ -2,7 +2,7 @@ import { act } from 'react';
 import { afterAll, expect, it, vi } from 'vitest';
 import { PostgresStructureBatchDialog } from '../../src/renderer/components/PostgresStructureBatchDialog';
 import { postgresDirectoryDifferences } from '../../src/renderer/components/PostgresStructureCatalogueDifferences';
-import type { PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
+import { postgresStructureSelectionLimit, type PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
 import { postgresStructureBatchZh as text } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { memoryDocument, MemoryEvent } from '../fixtures/memory-dom';
@@ -97,6 +97,52 @@ it('目录按限定名和类型区分配对、缺失和占用，并保留手动�
     { name: '"public"."cross"', source: 'table', target: 'view' },
     { name: '"public"."blocked"', source: 'view', target: 'occupied' },
   ]);
+});
+
+it('批选中任一表超出差异数上限时整批保留清单', async () => {
+  const document = memoryDocument();
+  const { createRoot } = await import('react-dom/client');
+  const tables = ['"public"."a_small"', '"public"."b_large"'];
+  const connections = [{ id: 'source', name: '来源' }, { id: 'target', name: '目标' }];
+  const initial = {
+    source: { connectionId: 'source', database: 'source_db', table: tables[0] },
+    target: { connectionId: 'target', database: 'target_db', table: tables[0] },
+  };
+  invoke.mockImplementation(async (command: string, input: { database?: string; source?: { table: string } }) => {
+    if (command === 'dataCompareProfiles.list') return [];
+    if (command === 'postgres.compareData.catalogue') return input.database ? tables : ['source_db', 'target_db'];
+    if (command === 'postgres.structureCompare.catalogue') return tables.map(name => ({ name, kind: 'table' }));
+    if (command === 'postgres.structureCompare.read') {
+      const count = input.source?.table === tables[0] ? 1 : postgresStructureSelectionLimit + 1;
+      return { stamp: 'a'.repeat(64), differences: Array.from({ length: count }, (_, index) => {
+        const name = 'field_' + index;
+        return { id: JSON.stringify(['column', name]), category: 'column', name, source: 'text' };
+      }) };
+    }
+    throw Error('测试收到意外请求 ' + command);
+  });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  const click = async (label: string) => {
+    const button = host.querySelectorAll('button').find(item => item.textContent === label);
+    if (!button) throw Error('未找到按钮 ' + label);
+    await act(async () => button.dispatchEvent(new MemoryEvent('click')));
+  };
+  const ignore = () => undefined;
+  try {
+    await act(async () => root.render(<PostgresStructureBatchDialog connections={connections} initial={initial}
+      onClose={ignore} onSingle={ignore} onDirtyChange={ignore} onRefresh={ignore} renderPair={ignore}/>));
+    await click(text.load);
+    await click(text.pairSame);
+    await click(text.run);
+    await click(text.selectFilteredDifferences);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(text.bulkSelectionLimit(tables[1], postgresStructureSelectionLimit));
+    expect(host.textContent).toContain(text.selectedFilteredDifferences(0));
+    expect(host.querySelectorAll('button').some(item => item.textContent === text.batchPlan)).toBe(false);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
 it('名称占用查询只接受指定数据库中的普通 schema 限定名', () => {
