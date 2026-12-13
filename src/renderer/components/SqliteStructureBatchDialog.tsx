@@ -930,7 +930,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
-        {source !== target && !!directory?.sourceViews.length && <button disabled={locked || targetProfile?.sqlite.readOnly}
+        {source !== target && !!directory?.sourceViews.length && <button disabled={locked}
           onClick={() => { clearPlan(); onViews({ source, target, tablePairs: viewTablePairs }); }}>{text.syncPairedViews}</button>}
         {directory && <label className="inline-field"><input type="checkbox" checked={includeMissingTriggers}
           disabled={locked || !missing.length || targetProfile?.sqlite.readOnly} onChange={event => {

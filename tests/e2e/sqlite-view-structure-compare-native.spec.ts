@@ -7,6 +7,7 @@ import { saveSqliteStructureScript } from './structure-script-fixture';
 import { sqliteStructureBatchZh as tables, sqliteStructureCompareZh as text, sqliteViewBatchZh as batch,
   sqliteViewBatchProfilesZh as profiles } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
+import { sqliteObjectsMessages } from '../../src/shared/sqliteObjects';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_VIEW_SYNC_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 视图结构同步专项');
@@ -163,8 +164,7 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     await batchDialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('view-source');
     await batchDialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('view-target');
     await batchDialog.getByRole('button', { name: batch.read, exact: true }).click();
-    await expect(batchDialog.getByText(batch.swapReadOnly, { exact: true })).toBeVisible();
-    await expect(batchDialog.getByRole('button', { name: text.swap, exact: true })).toBeDisabled();
+    await expect(batchDialog.getByRole('button', { name: text.swap, exact: true })).toBeEnabled();
     const previewBatch = batchDialog.getByRole('button', { name: batch.preview, exact: true });
     const applyBatch = batchDialog.getByRole('button', { name: batch.apply, exact: true });
     const diskBeforeBatch = inspect();
@@ -491,6 +491,117 @@ test('SQLite 批量视图交换方向后反向绑定底表与视图，保留原�
     await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
     await expect(dialog.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('view-source');
     await expect(pair('left_detail')).toContainText('right_detail');
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 批量比较只提交视图差异，保留已匹配的依赖和只读比较入口', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '视图比较来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '视图比较目标.sqlite');
+  const execute = (path: string, sql: string) => {
+    const db = new DatabaseSync(path);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  const targetBase = 'CREATE VIEW right_base AS SELECT id,note FROM "right_items" AS "left_items"';
+  execute(sourcePath, `CREATE TABLE left_items(id INTEGER PRIMARY KEY,note TEXT);
+    INSERT INTO left_items VALUES(1,'source');
+    CREATE VIEW left_base AS SELECT id,note FROM left_items;
+    CREATE VIEW left_rollup AS SELECT upper(note) AS note FROM left_base;
+    CREATE VIEW new_detail AS SELECT note FROM left_base;`);
+  execute(targetPath, `CREATE TABLE right_items(id INTEGER PRIMARY KEY,note TEXT);
+    INSERT INTO right_items VALUES(2,'target');
+    ${targetBase};
+    CREATE VIEW right_rollup AS SELECT note FROM right_base;`);
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const parent = await openViewCompare(sourcePath, targetPath);
+    await parent.getByRole('button', { name: batch.open, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: batch.title, exact: true });
+    const endpoint = (label: string) => dialog.getByLabel(label + text.connection, { exact: true });
+    await endpoint(text.source).selectOption('view-source');
+    await endpoint(text.target).selectOption('view-target');
+    await dialog.getByRole('button', { name: batch.read, exact: true }).click();
+    await dialog.getByLabel(batch.sourceTable, { exact: true }).selectOption('left_items');
+    await dialog.getByLabel(batch.targetTable, { exact: true }).selectOption('right_items');
+    await dialog.getByRole('button', { name: batch.addTable, exact: true }).click();
+    const select = (name: string) => dialog.getByRole('checkbox', { name, exact: true });
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name, exact: true }) });
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    const preview = dialog.getByRole('button', { name: batch.preview, exact: true });
+    const apply = dialog.getByRole('button', { name: batch.apply, exact: true });
+    const sql = dialog.locator('.pg-create-sql');
+    for (const [left, right] of [['left_base', 'right_base'], ['left_rollup', 'right_rollup']]) {
+      await select(left).check();
+      await dialog.getByRole('button', { name: batch.pair(left), exact: true }).click();
+      await dialog.getByLabel(batch.targetChoice(left), { exact: true }).selectOption({ label: right });
+    }
+    await select('new_detail').check();
+    await compare.click();
+    await expect(row('left_base').getByText(text.viewSame, { exact: true })).toBeVisible();
+    await expect(row('left_rollup').getByText(text.viewDifferent, { exact: true })).toBeVisible();
+    await expect(row('new_detail').getByText(batch.actions.create, { exact: true })).toBeVisible();
+    await expect(sql).toHaveCount(0);
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await select('new_detail').uncheck();
+    await expect(row('left_base').getByText(text.viewSame, { exact: true })).toHaveCount(0);
+    await compare.click();
+    await row('left_rollup').getByText(text.viewDifferent, { exact: true }).click();
+    await expect(row('left_rollup').getByText(batch.plannedDefinition, { exact: true })).toBeVisible();
+    await expect(row('left_rollup').locator('pre').first()).toContainText('FROM "right_base" AS "left_base"');
+    await dialog.getByText(profiles.title, { exact: true }).click();
+    await dialog.getByLabel(profiles.name, { exact: true }).fill('视图差异对照');
+    await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
+    await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+
+    execute(targetPath, 'DROP VIEW right_base; CREATE VIEW right_base AS SELECT id,lower(note) AS note FROM right_items');
+    const changedBytes = readFileSync(targetPath);
+    await preview.click();
+    await expect(dialog.getByText(batch.comparisonChanged, { exact: true })).toBeVisible();
+    await expect(sql).toHaveCount(0);
+    expect(readFileSync(targetPath)).toEqual(changedBytes);
+    execute(targetPath, `DROP VIEW right_base; ${targetBase}`);
+
+    await compare.click();
+    await expect(row('left_base').getByText(text.viewSame, { exact: true })).toBeVisible();
+    await preview.click();
+    await expect(sql).toContainText('DROP VIEW main."right_rollup"');
+    await expect(sql).not.toContainText('DROP VIEW main."right_base"');
+    const confirmation = dialog.getByLabel(batch.confirmation, { exact: true });
+    await expect(confirmation).toHaveAttribute('placeholder', 'main.right_rollup');
+    await confirmation.fill('main.right_rollup');
+    await expect(dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels['attached-view-triggers'], exact: true })).toHaveCount(0);
+    for (const reason of ['definition-effects', 'native-validation', 'dependent-objects'] as const)
+      await dialog.getByRole('checkbox', { name: sqliteObjectsZh.acknowledgementLabels[reason], exact: true }).check();
+    await apply.click();
+    await expect(dialog.getByText(sqliteObjectsMessages.committed, { exact: true })).toBeVisible();
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(db.prepare('SELECT note FROM right_rollup').all()).toEqual([{ note: 'TARGET' }]);
+      expect(db.prepare("SELECT sql FROM sqlite_schema WHERE name='right_base'").get()?.sql).toBe(targetBase);
+    } finally { db.close(); }
+
+    await dialog.getByRole('button', { name: profiles.apply, exact: true }).click();
+    await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await compare.click();
+    await expect(dialog.getByText(batch.allSame, { exact: true })).toBeVisible();
+    await expect(preview).toBeDisabled();
+    await dialog.getByRole('button', { name: text.swap, exact: true }).click();
+    await expect(endpoint(text.target)).toHaveValue('view-source');
+    await expect(dialog.getByText(batch.readOnlyTarget, { exact: true })).toBeVisible();
+    await compare.click();
+    await expect(row('right_base').locator('summary')).toBeVisible();
+    await expect(preview).toBeDisabled();
+    await expect(apply).toBeDisabled();
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);

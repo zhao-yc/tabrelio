@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteTableCopyParentPair } from '../../shared/sqliteTableCreate';
-import { bindSqliteViewDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
+import { sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsInspectOutput, type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget } from '../../shared/sqliteObjects';
 import { sqliteStructureCompareZh as text, sqliteViewBatchZh } from '../locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { useWorkspace } from '../store';
-import { bindSqliteComparedView, readSqliteViewRelations, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
+import { bindSqliteComparedView, readSqliteViewRelations, sqliteViewDefinitionMatches, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { errorMessage, invoke, uid } from '../lib';
 import { SqliteStructureEndpoint, type SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { ErrorBox, Field, Modal } from './ui';
@@ -126,11 +126,7 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
         if (!active()) { await release({ catalogueId: right.catalogueId }); return; }
         owned.current.catalogueId = right.catalogueId;
         const sql = left ? bindSqliteComparedView(left, right, tablePairs) : undefined;
-        let equal = false;
-        if (left && right.sourceSql && right.viewColumns && JSON.stringify(left.viewColumns) === JSON.stringify(right.viewColumns)) {
-          try { equal = sql === bindSqliteViewDefinition(right.sourceSql, right.target.name, right.target.name); }
-          catch { /* 原目标定义无法规范化时仍可预览来源替换。 */ }
-        }
+        const equal = !!left && !!sql && sqliteViewDefinitionMatches(left, right, sql);
         setComparison({ source: left, target: right, sourceVersion, targetVersion, sql, equal });
       } else if (operation === 'preview' && report) {
         assertSqliteObjectsTargetAvailable(report.target.target, useWorkspace.getState());

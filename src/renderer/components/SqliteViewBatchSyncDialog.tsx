@@ -14,7 +14,7 @@ import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { sqliteStructureCompareZh as text, sqliteViewBatchZh as batch, sqliteViewBatchProfilesZh as profileText } from '../locales/sqliteStructureCompare.zh-CN';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { useWorkspace } from '../store';
-import { bindSqliteComparedView, readSqliteViewRelations, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
+import { bindSqliteComparedView, readSqliteViewRelations, sqliteViewDefinitionMatches, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { SqliteViewTablePairs } from './SqliteViewTablePairs';
 import { StructureScriptExport } from './StructureScriptExport';
@@ -25,6 +25,8 @@ type Candidate = TargetChoice & { name: string };
 type ViewPairs = SqliteViewBatchConfiguration['pairs'];
 type Directory = { key: string; sourceNames: string[]; targetViews: string[]; sourceTables: string[]; targetTables: string[];
   viewByName: Map<string, string>; occupied: Set<string> };
+type ViewComparison = { plannedSql: string; targetSql: string | null; sourceColumns: readonly string[];
+  targetColumns?: readonly string[]; equal: boolean };
 type Plan = { output: SqliteObjectsPreviewOutput; catalogues: string[] };
 type Operation = { taskId?: string; cancelled: boolean };
 const targetView = (connectionId: string, name: string): SqliteObjectsTarget => ({ connectionId, database: 'main', kind: 'view', name });
@@ -40,11 +42,11 @@ function mutateProfiles(input: NamedProfileChange<SqliteViewBatchConfiguration>)
   return invoke('dataCompareProfiles.mutate', { ...profileScope, ...change, profile: { name, configuration } });
 }
 
-function assertViewScope(source: string, target: string, expected: string) {
+function assertViewScope(source: string, target: string, expected: string, writable = false) {
   const state = useWorkspace.getState();
   if (scopeKey(source, target, state.connectionVersions) !== expected ||
     !state.connections.some(profile => profile.id === source && profile.dialect === 'sqlite') ||
-    !state.connections.some(profile => profile.id === target && profile.dialect === 'sqlite' && !profile.sqlite.readOnly))
+    !state.connections.some(profile => profile.id === target && profile.dialect === 'sqlite' && (!writable || !profile.sqlite.readOnly)))
     throw Error(text.changed);
 }
 
@@ -94,15 +96,18 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   const [selected, setSelected] = useState<string[]>([]);
   const [overrides, setOverrides] = useState(() => new Map<string, TargetChoice>());
   const [editing, setEditing] = useState('');
+  const [comparison, setComparison] = useState<Map<string, ViewComparison>>();
   const [preview, setPreview] = useState<Plan>();
   const [checks, setChecks] = useState<SqliteObjectsAcknowledgement[]>([]), [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [receipt, setReceipt] = useState(''), [error, setError] = useState('');
   const running = useRef<Operation | undefined>(undefined), owned = useRef<Plan | undefined>(undefined), live = useRef(true);
   const targetVersion = versions[target] ?? 0, key = scopeKey(source, target, versions);
-  const ready = source !== target && connections.some(profile => profile.id === source) &&
-    connections.some(profile => profile.id === target && !profile.sqlite.readOnly);
+  const targetConnection = connections.find(profile => profile.id === target);
+  const ready = source !== target && connections.some(profile => profile.id === source) && !!targetConnection;
+  const writable = !!targetConnection && !targetConnection.sqlite.readOnly;
   const current = ready && directory?.key === key ? directory : undefined;
+  const report = current ? comparison : undefined;
   const plan = current ? preview?.output : undefined;
   const locked = busy || unknown;
   const targetFor = (name: string) => overrides.get(name) ?? (current && automaticTarget(current, name));
@@ -115,12 +120,13 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   const names = candidates.map(item => fold(item.targetName));
   const pairError = !current ? '' : candidates.length !== selected.length ? batch.blocked :
     invalidPair ? batch.invalidTarget(invalidPair.name) : new Set(names).size !== names.length ? batch.duplicateTargets : '';
-  const previewReady = candidates.length >= 2 && !pairError;
-  const swapError = connections.find(connection => connection.id === source)?.sqlite.readOnly ? batch.swapReadOnly :
-    candidates.some(item => item.action === 'create') ? batch.swapPending : '';
+  const compareReady = candidates.length > 0 && !pairError;
+  const hasDifferences = report && [...report.values()].some(result => !result.equal);
+  const previewReady = writable && compareReady && (report ? hasDifferences : candidates.length >= 2);
+  const swapError = candidates.some(item => item.action === 'create') ? batch.swapPending : '';
   const swapReady = !!current && !pairError && !swapError;
-  const applyReady = plan && confirmation === plan.confirmation && plan.requiredAcknowledgements.every(item => checks.includes(item));
-  const profileOptions = current && previewReady && tablePairs.every(pair =>
+  const applyReady = writable && plan && confirmation === plan.confirmation && plan.requiredAcknowledgements.every(item => checks.includes(item));
+  const profileOptions = current && candidates.length >= 2 && !pairError && tablePairs.every(pair =>
     current.sourceTables.includes(pair.source) && current.targetTables.includes(pair.target))
     ? sqliteViewBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
       target: { connectionId: target, database: 'main' }, tablePairs,
@@ -151,11 +157,11 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   function reset(update: () => void) {
     if (running.current || unknown) return;
     void releasePlan(takePlan());
-    setReceipt(''); setError(''); update();
+    setComparison(undefined); setReceipt(''); setError(''); update();
   }
 
   function clearDirectory() {
-    setDirectory(undefined); setSelected([]); setOverrides(new Map()); setEditing('');
+    setDirectory(undefined); setSelected([]); setOverrides(new Map()); setEditing(''); setComparison(undefined);
   }
 
   function changeEndpoint(update: () => void) {
@@ -176,7 +182,7 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
     setSource(left); setTarget(right); setDirectory(result); setTablePairs(tables);
     setSelected(pairs.map(pair => pair.source));
     setOverrides(new Map(pairs.map(pair => [pair.source, { targetName: pair.target, action: pair.action }])));
-    setEditing(''); setError(''); setReceipt('');
+    setComparison(undefined); setEditing(''); setError(''); setReceipt('');
   }
 
   /** 在替换当前表单和预览前复核两端目录及方案修订，载入本身不生成写入计划。 */
@@ -207,13 +213,13 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   }
 
   /** 每次生成计划使用新的两端快照。全部目标目录和预览都归同一批次所有。 */
-  async function run(action: 'read' | 'swap' | 'preview' | 'apply') {
+  async function run(action: 'read' | 'swap' | 'compare' | 'preview' | 'apply') {
     if (!ready || unknown || running.current || action === 'swap' && !swapReady ||
-      action === 'preview' && !previewReady || action === 'apply' && !applyReady) return;
+      action === 'compare' && !compareReady || action === 'preview' && !previewReady || action === 'apply' && !applyReady) return;
     const job: Operation = { cancelled: false };
     running.current = job; setBusy(true); setError(''); if (action !== 'swap') setReceipt('');
     const active = () => live.current && !job.cancelled;
-    const checkScope = () => assertViewScope(source, target, key);
+    const checkScope = () => assertViewScope(source, target, key, action === 'preview' || action === 'apply');
     const catalogues: string[] = [];
     let newPreviewId: string | undefined, sending: Plan | undefined;
     try {
@@ -235,13 +241,19 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
         const tables = tablePairs.map(pair => ({ source: pair.target, target: pair.source }));
         assertBatchDirectory(result, reversed, tables, 'swap');
         replaceBatch(target, source, result, reversed, tables);
-      } else if (action === 'preview') {
-        assertSqliteObjectsTargetAvailable(targetView(target, candidates[0].targetName), useWorkspace.getState());
+      } else if (action === 'compare' || action === 'preview') {
+        if (action === 'compare') setComparison(undefined);
+        else assertSqliteObjectsTargetAvailable(targetView(target, candidates[0].targetName), useWorkspace.getState());
         await releasePlan(takePlan());
+        // 一致的视图仍作为其它视图的依赖配对，但不进入写入清单。
         const viewPairs = candidates.map(item => ({ source: item.name, target: item.targetName }));
+        const nextReport = new Map<string, ViewComparison>();
+        const needsComparison = action === 'compare' || !!report;
+        let sourceDirectory: string | undefined, targetDirectory: string | undefined;
         const selections: { catalogueId: string; sql: string }[] = [];
+        const changes: Candidate[] = [];
         for (const item of candidates) {
-          const { name, targetName, action } = item;
+          const { name, targetName } = item;
           if (!active()) return;
           checkScope();
           const left = await invoke('sqlite.objects.inspect', { ...targetView(source, name), action: 'replace', readViewColumns: 'required', taskId: job.taskId = uid() });
@@ -249,22 +261,42 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
           if (!active()) return;
           if (!left.sourceSql || !left.viewColumns?.length) throw Error(batch.unavailable(name));
           checkScope();
-          const right = await invoke('sqlite.objects.inspect', { ...targetView(target, targetName), action,
-            expectedViewColumns: left.viewColumns, taskId: job.taskId = uid() });
-          catalogues.push(right.catalogueId);
-          const sql = bindSqliteComparedView(left, right, tablePairs, viewPairs);
-          selections.push({ catalogueId: right.catalogueId, sql });
+          const right = await invoke('sqlite.objects.inspect', { ...targetView(target, targetName), action: item.action,
+            expectedViewColumns: left.viewColumns, taskId: job.taskId = uid(),
+            ...(needsComparison && item.action === 'replace' ? { readViewColumns: 'if-valid' as const } : {}) });
+          let retained = false;
+          try {
+            if (!active()) return;
+            const sql = bindSqliteComparedView(left, right, tablePairs, viewPairs);
+            if (needsComparison) {
+              // 比较期间其它会话可能修改依赖。整批必须来自一致目录，不能按过期结果排除某张视图。
+              const leftDirectory = JSON.stringify(left.relatedObjects), rightDirectory = JSON.stringify(right.relatedObjects);
+              sourceDirectory ??= leftDirectory;
+              targetDirectory ??= rightDirectory;
+              if (leftDirectory !== sourceDirectory || rightDirectory !== targetDirectory) throw Error(batch.comparisonChanged);
+              const result: ViewComparison = { plannedSql: sql, targetSql: right.sourceSql, sourceColumns: left.viewColumns,
+                targetColumns: right.viewColumns, equal: sqliteViewDefinitionMatches(left, right, sql) };
+              if (action === 'compare') { nextReport.set(name, result); continue; }
+              if (JSON.stringify(report?.get(name)) !== JSON.stringify(result)) throw Error(batch.comparisonChanged);
+              if (result.equal) continue;
+            }
+            catalogues.push(right.catalogueId); retained = true;
+            selections.push({ catalogueId: right.catalogueId, sql });
+            changes.push(item);
+          } finally { if (!retained) await release({ catalogueId: right.catalogueId }); }
         }
         if (!active()) return;
         checkScope();
+        if (action === 'compare') { setComparison(nextReport); return; }
         const [first, ...additional] = selections;
-        const output = await invoke('sqlite.objects.preview', { ...first, additional, taskId: job.taskId = uid() });
+        const output = await invoke('sqlite.objects.preview', { ...first, ...(additional.length ? { additional } : {}), taskId: job.taskId = uid() });
         newPreviewId = output.previewId;
         if (!active()) return;
         checkScope();
-        if (JSON.stringify(output.views) !== JSON.stringify(candidates.map(item => item.targetName)) ||
-          JSON.stringify(output.viewReplacements?.map(item => item.name) ?? []) !==
-          JSON.stringify(candidates.filter(item => item.action === 'replace').map(item => item.targetName))) throw Error(text.changed);
+        const targetNames = output.views ?? [output.target.name];
+        const replacements = output.viewReplacements?.map(item => item.name) ?? (output.action === 'replace' ? [output.target.name] : []);
+        if (JSON.stringify(targetNames) !== JSON.stringify(changes.map(item => item.targetName)) ||
+          JSON.stringify(replacements) !== JSON.stringify(changes.filter(item => item.action === 'replace').map(item => item.targetName))) throw Error(text.changed);
         const accepted = { output, catalogues: catalogues.splice(0) };
         owned.current = accepted; newPreviewId = undefined; setPreview(accepted);
       } else if (plan && plan.previewId === owned.current?.output.previewId) {
@@ -303,16 +335,14 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
   return <Modal title={batch.title} wide onClose={() => { if (!running.current) onClose(); }}>
     <div className="modal-content schema-compare-content">
       <div className="schema-compare-endpoints">
-        {[{ label: text.source, id: source, set: setSource, writable: false },
-          { label: text.target, id: target, set: setTarget, writable: true }].map(endpoint =>
+        {[{ label: text.source, id: source, set: setSource }, { label: text.target, id: target, set: setTarget }].map(endpoint =>
           <Field key={endpoint.label} label={endpoint.label + text.connection}>
             <select aria-label={endpoint.label + text.connection} value={endpoint.id} disabled={locked} onChange={event => {
               const value = event.target.value;
               if (value !== endpoint.id) changeEndpoint(() => endpoint.set(value));
             }}>
               <option value="">—</option>
-              {connections.map(connection => <option key={connection.id} value={connection.id}
-                disabled={endpoint.writable && connection.sqlite.readOnly}>{connection.name}</option>)}
+              {connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}
             </select>
           </Field>)}
       </div>
@@ -321,8 +351,11 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
       <div className="schema-compare-pair-actions">
         <button disabled={locked || !ready} onClick={() => void run('read')}>{batch.read}</button>
         <button disabled={locked || !swapReady} onClick={() => void run('swap')}>{text.swap}</button>
+        <button disabled={locked || !compareReady} onClick={() => void run('compare')}>{batch.compare}</button>
       </div>
+      {current && !writable && <p role="status">{batch.readOnlyTarget}</p>}
       {current && swapError && <p role="status">{swapError}</p>}
+      {report && !hasDifferences && <p role="status">{batch.allSame}</p>}
       {directory && !current && <p role="alert">{text.changed}</p>}
       {current && current.sourceNames.length > 0 && <SqliteViewTablePairs key={key} sourceTables={current.sourceTables}
         targetTables={current.targetTables} pairs={tablePairs} disabled={locked}
@@ -331,9 +364,11 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
         <legend>{batch.selection}</legend>
         <p>{batch.range(sqliteViewBatchLimit)}</p>
         <div className="schema-compare-results"><table><thead><tr><th scope="col">{text.source + text.view}</th>
-          <th scope="col">{text.target + text.view}</th></tr></thead><tbody>{current.sourceNames.map(name => {
+          <th scope="col">{text.target + text.view}</th>{report && <th scope="col">{batch.comparison}</th>}</tr></thead><tbody>{current.sourceNames.map(name => {
           const checked = selected.includes(name), choice = overrides.get(name), resolved = targetFor(name);
-          const label = resolved?.targetName ? `${resolved.targetName} · ${batch.actions[resolved.action]}` : batch.chooseTarget;
+          const compared = report?.get(name);
+          const label = !resolved?.targetName ? batch.chooseTarget : compared?.equal ? resolved.targetName :
+            `${resolved.targetName} · ${batch.actions[resolved.action]}`;
           return <tr key={name}><td><label className="inline-field">
             <input type="checkbox" aria-label={name} checked={checked} disabled={selected.length >= sqliteViewBatchLimit && !checked}
               onChange={event => {
@@ -363,7 +398,15 @@ export function SqliteViewBatchSyncDialog({ connections, versions, initial, back
                   maxLength={sqliteViewColumnNameLimit} value={choice.targetName}
                   onChange={event => chooseTarget(name, { action: 'create', targetName: event.target.value })}/></Field>}
               </div>}
-            </td></tr>;
+            </td>{report && <td>{compared && <details>
+              <summary>{compared.equal ? text.viewSame : compared.targetSql === null ? batch.actions.create : text.viewDifferent}</summary>
+              <p>{batch.plannedDefinition}</p><pre>{compared.plannedSql}</pre>
+              <p>{text.source + text.outputColumns} · {compared.sourceColumns.join('、')}</p>
+              {compared.targetSql !== null && <>
+                <p>{text.target + text.view}</p><pre>{compared.targetSql}</pre>
+                <p>{text.target + text.outputColumns} · {compared.targetColumns?.join('、') ?? text.viewUnavailable}</p>
+              </>}
+            </details>}</td>}</tr>;
         })}</tbody></table></div>
         {pairError && <ErrorBox message={pairError}/>}
       </fieldset>)}

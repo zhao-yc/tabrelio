@@ -22,6 +22,14 @@ export async function readSqliteViewRelations(connectionId: string) {
   };
 }
 
+/** 以实际目标名称对齐定义，只在 SQLite 回读的输出列也一致时判定相同。 */
+export function sqliteViewDefinitionMatches(left: SqliteObjectsInspectOutput, right: SqliteObjectsInspectOutput, sql: string) {
+  if (!left.viewColumns || !right.viewColumns || !right.sourceSql ||
+    JSON.stringify(left.viewColumns) !== JSON.stringify(right.viewColumns)) return false;
+  try { return sql === bindSqliteViewDefinition(right.sourceSql, right.target.name, right.target.name); }
+  catch { return false; }
+}
+
 /** 仅重绑实际引用的主库关系。来源和目标底表都从本次已核验的视图目录取证。 */
 export function bindSqliteComparedView(left: SqliteObjectsInspectOutput, right: SqliteObjectsInspectOutput,
   tables: readonly SqliteTableCopyParentPair[], views: readonly SqliteTableCopyParentPair[] = []) {
