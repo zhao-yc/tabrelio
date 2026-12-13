@@ -61,6 +61,8 @@ export const sqliteStructureBatchZh = {
   swapColumnPairChanged: (table: string, source: string, target: string) =>
     `交换后 ${table} 的字段配对 ${target} → ${source} 已失效。请重新比较两端字段。`,
   select: (name: string) => '选择来源表 ' + name, pair: (name: string) => '编辑目标配对 ' + name, targetChoice: '选择配对目标表',
+  searchTarget: '筛选配对目标表', selectPairedTables: '选中筛选结果中的已配对表', selectMissingTables: '选中筛选结果中的待补建表',
+  deselectFilteredTables: '取消筛选结果中的选表',
   unpaired: '未配对', missing: '目标缺表', different: '定义文本有差异', same: '定义文本相同',
   newTargetName: '新目标表名', useNewTarget: '使用新表名', resetTarget: '恢复默认配对',
   missingNamed: (name: string) => '目标缺表 · ' + name,
@@ -77,7 +79,8 @@ export const sqliteStructureBatchZh = {
   missingHint: '补建时同步表结构和显式索引。缺失的父表需一并选入，已有父表沿用目录配对。',
   includeMissingTriggers: '补建时同步触发器',
   missingViews: '待补建视图', searchViews: '筛选来源视图', noViews: '当前筛选没有来源视图。',
-  moreViews: (count: number) => `显示前 ${count} 个结果，可缩小筛选范围。`,
+  selectMissingViews: '选中筛选结果中的待补建视图', deselectFilteredViews: '取消筛选结果中的选中视图',
+  previousViews: '上一页视图', nextViews: '下一页视图',
   selectedViews: (count: number) => `已选择 ${count} 个视图`, selectView: (name: string) => '选择来源视图 ' + name,
   newViewName: (name: string) => '新目标视图名 ' + name, invalidViewTarget: '请输入有效的新目标视图名。',
   maximumObjects: (count: number) => `表和视图合计最多选择 ${count} 个。`, duplicateObjectTargets: '待补建的表和视图不能使用同一个目标名称。',

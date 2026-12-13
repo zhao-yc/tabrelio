@@ -1742,6 +1742,138 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
   }
 });
 
+test('SQLite 多表批量选择跨页生效，表和视图共享上限与补建目标名', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '批选结构来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '批选结构目标.sqlite');
+  const tables = (prefix: string, count: number) => Array.from({ length: count }, (_, index) =>
+    `CREATE TABLE ${prefix}_${String(index).padStart(2, '0')}(id INTEGER PRIMARY KEY);`).join('\n');
+  const views = Array.from({ length: 43 }, (_, index) =>
+    `CREATE VIEW aux_${String(index).padStart(2, '0')} AS SELECT id FROM a_00;`).join('\n');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`${tables('a', 45)} ${tables('over', 16)} ${views}
+      CREATE TABLE stock_existing(id INTEGER PRIMARY KEY, memo TEXT DEFAULT '保留');
+      CREATE TABLE stock_parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE stock_new(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES stock_parent(id), note TEXT);
+      CREATE TABLE stock_blocked(id INTEGER PRIMARY KEY);
+      CREATE VIEW conflict_report AS SELECT id FROM a_00;
+      CREATE VIEW keep_report AS SELECT id FROM a_00;
+      CREATE VIEW stock_report AS SELECT note FROM stock_new;`);
+    target.exec(`${tables('a', 1)}
+      CREATE TABLE stock_existing(id INTEGER PRIMARY KEY);
+      INSERT INTO stock_existing VALUES(9);
+      CREATE TABLE warehouse_parent(id INTEGER PRIMARY KEY);
+      INSERT INTO warehouse_parent VALUES(2);
+      CREATE VIEW stock_parent AS SELECT id FROM warehouse_parent;
+      CREATE VIEW stock_blocked AS SELECT id FROM warehouse_parent;`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const table = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
+    const view = (name: string) => dialog.getByRole('checkbox', { name: batch.selectView(name), exact: true });
+    const pair = (name: string) => dialog.getByRole('button', { name: batch.pair(name), exact: true });
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(name), exact: true }) });
+    const tableCount = (count: number) => dialog.getByText(batch.selected(count), { exact: true });
+    const sourceSearch = dialog.getByLabel(batch.search, { exact: true });
+    const viewSearch = dialog.getByLabel(batch.searchViews, { exact: true });
+    const choosePaired = dialog.getByRole('button', { name: batch.selectPairedTables, exact: true });
+    const chooseMissing = dialog.getByRole('button', { name: batch.selectMissingTables, exact: true });
+    const chooseViews = dialog.getByRole('button', { name: batch.selectMissingViews, exact: true });
+    const clearViews = dialog.getByRole('button', { name: batch.deselectFilteredViews, exact: true });
+    const sql = dialog.locator('.pg-create-sql');
+
+    await choosePaired.click();
+    await expect(table('a_00')).toBeChecked();
+    await expect(table('stock_existing')).toHaveCount(0);
+    await expect(tableCount(2)).toBeVisible();
+    await dialog.getByRole('button', { name: batch.next, exact: true }).click();
+    await expect(table('stock_existing')).toBeChecked();
+    await sourceSearch.fill('stock_existing');
+    await dialog.getByRole('button', { name: batch.deselectFilteredTables, exact: true }).click();
+    await expect(tableCount(1)).toBeVisible();
+
+    await dialog.getByText(batch.missingViews, { exact: true }).click();
+    await expect(view('keep_report')).toHaveCount(0);
+    await dialog.getByRole('button', { name: batch.nextViews, exact: true }).click();
+    await expect(view('keep_report')).toBeVisible();
+    await viewSearch.fill('KEEP_');
+    await chooseViews.click();
+    await expect(view('keep_report')).toBeChecked();
+    await dialog.getByRole('button', { name: batch.previewObjects, exact: true }).click();
+    await expect(sql).toContainText('CREATE VIEW main."keep_report"');
+
+    await sourceSearch.fill('OVER_');
+    await chooseMissing.click();
+    await expect(dialog.getByText(batch.maximumObjects(16), { exact: true })).toBeVisible();
+    await expect(table('over_00')).not.toBeChecked();
+    await expect(tableCount(1)).toBeVisible();
+    await expect(sql).toContainText('CREATE VIEW main."keep_report"');
+
+    await sourceSearch.fill('STOCK_');
+    await pair('stock_parent').click();
+    const targetSearch = dialog.getByLabel(batch.searchTarget, { exact: true });
+    const targetChoice = dialog.getByLabel(batch.targetChoice, { exact: true });
+    await targetSearch.fill('WAREHOUSE');
+    await expect(targetChoice.getByRole('option', { name: 'a_00', exact: true })).toHaveCount(0);
+    await targetChoice.selectOption('warehouse_parent');
+    await choosePaired.click();
+    await expect(table('stock_existing')).toBeChecked();
+    await expect(table('stock_parent')).toBeChecked();
+    await table('stock_parent').uncheck();
+    await expect(tableCount(2)).toBeVisible();
+
+    await viewSearch.fill('conflict_report');
+    await chooseViews.click();
+    await dialog.getByLabel(batch.newViewName('conflict_report'), { exact: true }).fill('STOCK_NEW');
+    await chooseMissing.click();
+    await expect(dialog.getByText(batch.duplicateObjectTargets, { exact: true })).toBeVisible();
+    await expect(table('stock_new')).not.toBeChecked();
+    await expect(view('conflict_report')).toBeChecked();
+    await clearViews.click();
+    await expect(view('conflict_report')).not.toBeChecked();
+    await chooseMissing.click();
+    await expect(table('stock_new')).toBeChecked();
+    await expect(table('stock_blocked')).not.toBeChecked();
+    await expect(tableCount(3)).toBeVisible();
+    await viewSearch.fill('STOCK_REPORT');
+    await chooseViews.click();
+    await expect(view('stock_report')).toBeChecked();
+
+    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+    await row('stock_existing').getByText(batch.columnChanges, { exact: true }).click();
+    await row('stock_existing').getByRole('checkbox', { name: batch.selectColumn('stock_existing', 'memo'), exact: true }).check();
+    await dialog.getByRole('button', { name: batch.previewMixedObjects, exact: true }).click();
+    await expect(sql).toContainText('ALTER TABLE main."stock_existing" ADD COLUMN "memo"');
+    await expect(sql).toContainText('CREATE TABLE main."stock_new"');
+    await expect(sql).toContainText('REFERENCES "warehouse_parent"');
+    await expect(sql).toContainText('CREATE VIEW main."stock_report"');
+    await expect(sql).toContainText('CREATE VIEW main."keep_report"');
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
+    await dialog.getByRole('button', { name: batch.applyMixedObjects, exact: true }).click();
+    await expect(dialog.getByRole('status').filter({ hasText: 'SQLite结构同步事务已确认提交。' })).toBeVisible();
+    const verify = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(verify.prepare('SELECT * FROM stock_existing').all()).toEqual([{ id: 9, memo: '保留' }]);
+      expect(verify.prepare("SELECT \"table\" FROM pragma_foreign_key_list('stock_new')").get()).toEqual({ table: 'warehouse_parent' });
+      expect(verify.prepare('SELECT * FROM stock_report').all()).toEqual([]);
+      expect(verify.prepare('SELECT * FROM keep_report').all()).toEqual([]);
+    } finally { verify.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 对照普通表，事务同步所选索引、字段和触发器', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
