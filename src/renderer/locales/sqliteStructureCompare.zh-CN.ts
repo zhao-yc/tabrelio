@@ -47,7 +47,7 @@ export const sqliteStructureCompareZh = {
 
 export const sqliteStructureBatchZh = {
   title: 'SQLite 多表结构比较与同步', open: '多表比较', detail: '查看单表详情', back: '返回多表比较',
-  read: '读取两端表目录', compare: '比较所选表', search: '筛选来源表',
+  read: '读取两端表目录', compare: '比较所选表', search: '筛选来源表', syncPairedViews: '沿用底表配对同步视图',
   select: (name: string) => '选择来源表 ' + name, pair: (name: string) => '编辑目标配对 ' + name, targetChoice: '选择配对目标表',
   unpaired: '未配对', missing: '目标缺表', different: '定义文本有差异', same: '定义文本相同',
   newTargetName: '新目标表名', useNewTarget: '使用新表名', resetTarget: '恢复默认配对',
@@ -128,6 +128,9 @@ export const sqliteViewBatchZh = {
   duplicateTargets: '所选视图不能使用相同的目标名称。',
   unsupportedSchema: (schema: string) => `配对视图的依赖须在 SQLite 主库内，无法使用「${schema}」。`,
   dependencyConflict: (view: string, relation: string) => `视图「${view}」的未选依赖「${relation}」与新配对的目标名称冲突。请调整目标名称或把该依赖加入同步。`,
+  tableBindings: '视图依赖的底表配对', sourceTable: '来源依赖表', targetTable: '目标依赖表',
+  readTables: '读取依赖表目录', addTable: '添加底表配对', remove: '移除', removeTable: (name: string) => `移除底表配对 ${name}`,
+  missingTable: (side: string, name: string) => `${side}底表「${name}」已不存在或已变更为其它对象，请重新核对配对。`,
   preview: '预览批量同步', apply: '确认批量同步', confirmation: '输入目标库名',
   guard: '在同一个目标事务中同步所选视图，保留目标原有附属触发器，然后核对依赖和输出列。校验失败会整批回滚。',
   exportHint: '另存的 SQL 可用于审阅。执行同步请在此窗口确认。',

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript } from './structure-script-fixture';
-import { sqliteStructureCompareZh as text, sqliteViewBatchZh as batch } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureBatchZh as tables, sqliteStructureCompareZh as text, sqliteViewBatchZh as batch } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
@@ -24,7 +24,13 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
       CREATE VIEW z_detail AS SELECT upper(note) AS note FROM items;
       CREATE VIEW Batch_Base AS SELECT id, '批次-' || note AS note FROM items;
       CREATE VIEW EXISTING(id,note) AS SELECT Batch_Base.id,Batch_Base.note FROM main.Batch_Base;
-      CREATE VIEW Archive_Source AS SELECT upper(note) AS note FROM items;`);
+      CREATE VIEW Archive_Source AS SELECT upper(note) AS note FROM items;
+      CREATE TABLE inventory_old(id INTEGER PRIMARY KEY, note TEXT);
+      CREATE TABLE inventory_live(id INTEGER PRIMARY KEY, note TEXT);
+      CREATE VIEW stock_single AS SELECT p.id, upper(p.note) AS note FROM main.inventory_old AS p;
+      CREATE VIEW stock_detail AS SELECT inventory_old.id, inventory_old.note FROM inventory_old;
+      CREATE VIEW stock_rollup AS SELECT stock_detail.note FROM stock_detail;
+      CREATE VIEW stock_conflict AS SELECT old.id FROM inventory_old old JOIN inventory_live live ON live.id=old.id;`);
   } finally { source.close(); }
   const target = new DatabaseSync(targetPath);
   try {
@@ -36,7 +42,13 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
       CREATE VIEW archived_report(id,note) AS SELECT id,'旧定义' FROM items;
       CREATE TRIGGER archive_insert INSTEAD OF INSERT ON archived_report BEGIN INSERT INTO audit VALUES('归档-' || NEW.note); END;
       CREATE TABLE Archive_Source(flag TEXT);
-      INSERT INTO Archive_Source VALUES('目标现有表');`);
+      INSERT INTO Archive_Source VALUES('目标现有表');
+      CREATE TABLE inventory_old(id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO inventory_old VALUES(90,'decoy');
+      CREATE TABLE inventory_live(id INTEGER PRIMARY KEY, note TEXT);
+      INSERT INTO inventory_live VALUES(19,'paired');
+      CREATE VIEW stock_report AS SELECT id,note FROM inventory_old;
+      CREATE TRIGGER stock_insert INSTEAD OF INSERT ON stock_report BEGIN INSERT INTO audit VALUES(NEW.note); END;`);
   } finally { target.close(); }
   const originalSource = readFileSync(sourcePath);
   function inspect() {
@@ -267,9 +279,73 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     const fact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.objects.apply')?.sqliteObjects);
     expect(fact).toMatchObject({ views: ['archive_history', 'archived_report', 'archive_extra'], commitAcknowledged: true });
+
+    await batchDialog.getByRole('button', { name: batch.back, exact: true }).click();
+    await action.selectOption('replace');
+    await sourceView.selectOption('stock_single');
+    await targetView.selectOption('stock_report');
+    await dialog.getByText(batch.tableBindings, { exact: true }).click();
+    await dialog.getByRole('button', { name: batch.readTables, exact: true }).click();
+    await dialog.getByLabel(batch.sourceTable, { exact: true }).selectOption('inventory_old');
+    await dialog.getByLabel(batch.targetTable, { exact: true }).selectOption('inventory_live');
+    await dialog.getByRole('button', { name: batch.addTable, exact: true }).click();
+    await submit('stock_report', 'FROM "inventory_live" AS p', 'replace');
+    await expect(dialog.getByText(committed, { exact: true })).toBeVisible();
+    await compare.click();
+    await expect(dialog.getByText(text.viewSame, { exact: true })).toBeVisible();
+    const singleDb = new DatabaseSync(targetPath, { readOnly: true });
+    try { expect(singleDb.prepare('SELECT * FROM stock_report').all()).toEqual([{ id: 19, note: 'PAIRED' }]); }
+    finally { singleDb.close(); }
+
+    await dialog.getByRole('button', { name: text.compareTables, exact: true }).click();
+    await dialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('view-source');
+    await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('view-target');
+    await dialog.getByLabel(text.source + text.table, { exact: true }).selectOption('inventory_old');
+    await dialog.getByLabel(text.target + text.table, { exact: true }).selectOption('inventory_live');
+    await dialog.getByRole('button', { name: tables.open, exact: true }).click();
+    const tableDialog = page.getByRole('dialog', { name: tables.title, exact: true });
+    await tableDialog.getByRole('button', { name: tables.read, exact: true }).click();
+    const openPairedViews = tableDialog.getByRole('button', { name: tables.syncPairedViews, exact: true });
+    await openPairedViews.click();
+    await expect(batchDialog.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('view-source');
+    await expect(batchDialog.getByLabel(text.target + text.connection, { exact: true })).toHaveValue('view-target');
+    await batchDialog.getByRole('button', { name: batch.read, exact: true }).click();
+    await expect(batchDialog.getByRole('button', { name: batch.removeTable('inventory_old'), exact: true })).toBeVisible();
+    await select('stock_conflict').check();
+    await select('stock_rollup').check();
+    await previewBatch.click();
+    await expect(batchDialog.getByText(batch.dependencyConflict('stock_conflict', 'inventory_live'), { exact: true })).toBeVisible();
+    await select('stock_conflict').uncheck();
+    await select('stock_detail').check();
+    await pair('stock_detail').click();
+    await choice('stock_detail').selectOption({ label: 'stock_report' });
+    const replaced = new DatabaseSync(targetPath);
+    try { replaced.exec('DROP TABLE inventory_live; CREATE VIEW inventory_live AS SELECT id,note FROM inventory_old'); }
+    finally { replaced.close(); }
+    await previewBatch.click();
+    await expect(batchDialog.getByText(batch.missingTable('右侧', 'inventory_live'), { exact: true })).toBeVisible();
+    await expect(applyBatch).toBeDisabled();
+    const restored = new DatabaseSync(targetPath);
+    try { restored.exec("DROP VIEW inventory_live; CREATE TABLE inventory_live(id INTEGER PRIMARY KEY,note TEXT); INSERT INTO inventory_live VALUES(19,'paired')"); }
+    finally { restored.close(); }
+    const beforeBindings = inspect();
+    await previewBatch.click();
+    await expect(statements).toContainText('FROM "inventory_live" AS "inventory_old"');
+    await expect(statements).toContainText('FROM "stock_report" AS "stock_detail"');
+    await submitBatch(beforeBindings, true);
+    await expect(batchDialog.getByText('已同步 2 个视图，并核对其依赖与输出列。', { exact: true })).toBeVisible();
+    const mappedDb = new DatabaseSync(targetPath);
+    try {
+      expect(mappedDb.prepare('SELECT * FROM stock_rollup').all()).toEqual([{ note: 'paired' }]);
+      expect(mappedDb.prepare('SELECT * FROM inventory_old').all()).toEqual([{ id: 90, note: 'decoy' }]);
+      mappedDb.exec("INSERT INTO stock_report(id,note) VALUES(20,'仍可触发')");
+    } finally { mappedDb.close(); }
+    expect(inspect().audit.at(-1)).toEqual({ message: '仍可触发' });
+    await batchDialog.getByRole('button', { name: tables.back, exact: true }).click();
+    await expect(tableDialog.getByRole('button', { name: tables.pair('inventory_old'), exact: true })).toHaveText('inventory_live');
     expect(readFileSync(sourcePath)).toEqual(originalSource);
     expect(pageErrors).toEqual([]);
-    await batchDialog.getByRole('button', { name: text.close, exact: true }).click();
+    await tableDialog.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

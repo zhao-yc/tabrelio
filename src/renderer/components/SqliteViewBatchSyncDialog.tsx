@@ -1,23 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import {
-  bindSqliteViewDefinition, sqliteObjectsTargetSchema, sqliteViewBatchLimit, sqliteViewColumnNameLimit,
+  sqliteObjectsTargetSchema, sqliteViewBatchLimit, sqliteViewColumnNameLimit,
   type SqliteObjectsAcknowledgement, type SqliteObjectsOutcome,
   type SqliteObjectsPreviewOutput, type SqliteObjectsTarget,
 } from '../../shared/sqliteObjects';
 import { foldSqliteCompletionName as fold } from '../../shared/sqliteCompletion';
-import { remapSqliteViewQuery } from '../../shared/viewReferences';
+import type { SqliteTableCopyParentPair } from '../../shared/sqliteTableCreate';
 import { errorMessage, invoke, uid } from '../lib';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { sqliteStructureCompareZh as text, sqliteViewBatchZh as batch } from '../locales/sqliteStructureCompare.zh-CN';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { useWorkspace } from '../store';
+import { bindSqliteComparedView, readSqliteViewRelations, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
+import { SqliteViewTablePairs } from './SqliteViewTablePairs';
 import { StructureScriptExport } from './StructureScriptExport';
 import { ErrorBox, Field, Modal } from './ui';
 
 type TargetChoice = { targetName: string; action: 'create' | 'replace' };
 type Candidate = TargetChoice & { name: string };
-type Directory = { key: string; sourceNames: string[]; targetViews: string[]; viewByName: Map<string, string>; occupied: Set<string> };
+type Directory = { key: string; sourceNames: string[]; targetViews: string[]; sourceTables: string[]; targetTables: string[];
+  viewByName: Map<string, string>; occupied: Set<string> };
 type Plan = { output: SqliteObjectsPreviewOutput; catalogues: string[] };
 type Operation = { taskId?: string; cancelled: boolean };
 const targetView = (connectionId: string, name: string): SqliteObjectsTarget => ({ connectionId, database: 'main', kind: 'view', name });
@@ -34,26 +37,15 @@ function automaticTarget(directory: Directory, sourceName: string): TargetChoice
   if (!directory.occupied.has(key)) return { targetName: sourceName, action: 'create' };
 }
 
-/** 只改写批内实际重配的引用，禁止新取的目标名称接管未选中的关系。 */
-function bindBatchViewSql(raw: string, item: Candidate, bindings: ReadonlyMap<string, string>, claimedNames: ReadonlySet<string>) {
-  const rewrite = claimedNames.size ? (query: string) => remapSqliteViewQuery(query, relation => {
-    const name = fold(relation.table);
-    if (fold(relation.database) !== 'main') throw Error(batch.unsupportedSchema(relation.database));
-    const binding = bindings.get(name);
-    if (binding !== undefined) return fold(binding) === name ? relation.table : binding;
-    if (claimedNames.has(name)) throw Error(batch.dependencyConflict(item.name, relation.table));
-    return relation.table;
-  }) : undefined;
-  return bindSqliteViewDefinition(raw, item.name, item.targetName, rewrite);
-}
-
-export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, onUncertain, onBack, onClose }: {
+export function SqliteViewBatchSyncDialog({ connections, versions, initial, backLabel = batch.back, onApplied, onUncertain, onBack, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>;
+  initial?: SqliteViewSyncScope; backLabel?: string;
   onApplied(result: SqliteObjectsOutcome, version: number): void;
   onUncertain(target: SqliteObjectsTarget, action: 'create' | 'replace', version: number, views?: readonly string[]): void;
   onBack(): void; onClose(): void;
 }) {
-  const [source, setSource] = useState(''), [target, setTarget] = useState('');
+  const [source, setSource] = useState(initial?.source ?? ''), [target, setTarget] = useState(initial?.target ?? '');
+  const [tablePairs, setTablePairs] = useState<SqliteTableCopyParentPair[]>(initial?.tablePairs ?? []);
   const [directory, setDirectory] = useState<Directory>();
   const [selected, setSelected] = useState<string[]>([]);
   const [overrides, setOverrides] = useState(() => new Map<string, TargetChoice>());
@@ -71,7 +63,7 @@ export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, on
   const plan = current ? preview?.output : undefined;
   const locked = busy || unknown;
   const targetFor = (name: string) => overrides.get(name) ?? (current && automaticTarget(current, name));
-  const candidates = current ? selected.flatMap(name => {
+  const candidates: Candidate[] = current ? selected.flatMap(name => {
     const choice = targetFor(name);
     return choice ? [{ name, ...choice }] : [];
   }) : [];
@@ -114,6 +106,10 @@ export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, on
     setDirectory(undefined); setSelected([]); setOverrides(new Map()); setEditing('');
   }
 
+  function changeEndpoint(update: () => void) {
+    reset(() => { clearDirectory(); setTablePairs([]); update(); });
+  }
+
   function chooseTarget(name: string, choice?: TargetChoice) {
     reset(() => setOverrides(previous => {
       const next = new Map(previous);
@@ -142,18 +138,16 @@ export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, on
       if (action === 'read') {
         await releasePlan(takePlan());
         clearDirectory();
-        const [left, right] = await Promise.all([source, target].map(connectionId => invoke('metadata.objects', { connectionId, database: 'main' })));
+        const [left, right] = await Promise.all([readSqliteViewRelations(source), readSqliteViewRelations(target)]);
         if (!active()) return;
         checkScope();
-        const targetViews = right.filter(item => item.kind === 'view').map(item => item.name);
-        const occupied = new Set(right.filter(item => item.kind === 'view' || item.kind === 'table').map(item => fold(item.name)));
-        const viewByName = new Map(targetViews.map(name => [fold(name), name]));
-        setDirectory({ key, sourceNames: left.filter(item => item.kind === 'view').map(item => item.name), targetViews, viewByName, occupied });
+        const viewByName = new Map(right.views.map(name => [fold(name), name]));
+        setDirectory({ key, sourceNames: left.views, targetViews: right.views, sourceTables: left.tables,
+          targetTables: right.tables, viewByName, occupied: right.occupied });
       } else if (action === 'preview') {
         assertSqliteObjectsTargetAvailable(targetView(target, candidates[0].targetName), useWorkspace.getState());
         await releasePlan(takePlan());
-        const bindings = new Map(candidates.map(item => [fold(item.name), item.targetName]));
-        const claimedNames = new Set(candidates.filter(item => fold(item.name) !== fold(item.targetName)).map(item => fold(item.targetName)));
+        const viewPairs = candidates.map(item => ({ source: item.name, target: item.targetName }));
         const selections: { catalogueId: string; sql: string }[] = [];
         for (const item of candidates) {
           const { name, targetName, action } = item;
@@ -164,10 +158,10 @@ export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, on
           if (!active()) return;
           if (!left.sourceSql || !left.viewColumns?.length) throw Error(batch.unavailable(name));
           checkScope();
-          const sql = bindBatchViewSql(left.sourceSql, item, bindings, claimedNames);
           const right = await invoke('sqlite.objects.inspect', { ...targetView(target, targetName), action,
             expectedViewColumns: left.viewColumns, taskId: job.taskId = uid() });
           catalogues.push(right.catalogueId);
+          const sql = bindSqliteComparedView(left, right, tablePairs, viewPairs);
           selections.push({ catalogueId: right.catalogueId, sql });
         }
         if (!active()) return;
@@ -221,8 +215,10 @@ export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, on
         {[{ label: text.source, id: source, set: setSource, writable: false },
           { label: text.target, id: target, set: setTarget, writable: true }].map(endpoint =>
           <Field key={endpoint.label} label={endpoint.label + text.connection}>
-            <select aria-label={endpoint.label + text.connection} value={endpoint.id} disabled={locked} onChange={event =>
-              reset(() => { endpoint.set(event.target.value); clearDirectory(); })}>
+            <select aria-label={endpoint.label + text.connection} value={endpoint.id} disabled={locked} onChange={event => {
+              const value = event.target.value;
+              if (value !== endpoint.id) changeEndpoint(() => endpoint.set(value));
+            }}>
               <option value="">—</option>
               {connections.map(connection => <option key={connection.id} value={connection.id}
                 disabled={endpoint.writable && connection.sqlite.readOnly}>{connection.name}</option>)}
@@ -233,6 +229,9 @@ export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, on
         <button disabled={locked || !ready} onClick={() => void run('read')}>{batch.read}</button>
       </div>
       {directory && !current && <p role="alert">{text.changed}</p>}
+      {current && current.sourceNames.length > 0 && <SqliteViewTablePairs key={key} sourceTables={current.sourceTables}
+        targetTables={current.targetTables} pairs={tablePairs} disabled={locked}
+        onChange={pairs => reset(() => setTablePairs(pairs))}/>}
       {current && (current.sourceNames.length === 0 ? <p>{batch.empty}</p> : <fieldset disabled={locked}>
         <legend>{batch.selection}</legend>
         <p>{batch.range(sqliteViewBatchLimit)}</p>
@@ -294,7 +293,7 @@ export function SqliteViewBatchSyncDialog({ connections, versions, onApplied, on
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={onClose}>{text.close}</button>
-      <button disabled={busy} onClick={onBack}>{batch.back}</button>
+      <button disabled={busy} onClick={onBack}>{backLabel}</button>
       {busy && <button disabled={stopping} onClick={stop}>{text.stop}</button>}
       <button disabled={locked || !previewReady} onClick={() => void run('preview')}>{batch.preview}</button>
       <button className="primary" disabled={locked || !applyReady} onClick={() => void run('apply')}>{batch.apply}</button>

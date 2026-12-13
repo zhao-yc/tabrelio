@@ -1,20 +1,24 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
+import type { SqliteTableCopyParentPair } from '../../shared/sqliteTableCreate';
 import { bindSqliteViewDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsInspectOutput, type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget } from '../../shared/sqliteObjects';
 import { sqliteStructureCompareZh as text, sqliteViewBatchZh } from '../locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { useWorkspace } from '../store';
+import { bindSqliteComparedView, readSqliteViewRelations, type SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { errorMessage, invoke, uid } from '../lib';
 import { SqliteStructureEndpoint, type SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteViewBatchSyncDialog } from './SqliteViewBatchSyncDialog';
+import { SqliteViewTablePairs } from './SqliteViewTablePairs';
 import { StructureScriptExport } from './StructureScriptExport';
 
 type Endpoint = SqliteStructureSelection;
 type Read = { source?: SqliteObjectsInspectOutput; target: SqliteObjectsInspectOutput; sourceVersion: number; targetVersion: number; sql?: string; equal: boolean };
 type Operation = { id: string; cancelled: boolean };
+type TableDirectory = { key: string; sourceTables: string[]; targetTables: string[] };
 const release = (input: { catalogueId?: string; previewId?: string }) => invoke('sqlite.objects.release', input).catch(() => {});
 const sqliteViewTarget = (connectionId: string, name: string): SqliteObjectsTarget => ({ connectionId, database: 'main', kind: 'view', name });
 
@@ -26,16 +30,20 @@ type Props = {
 };
 
 export function SqliteViewStructureCompareDialog(props: Props) {
-  const [batch, setBatch] = useState(false);
-  return batch ? <SqliteViewBatchSyncDialog {...props} onBack={() => setBatch(false)}/>
-    : <SqliteSingleViewStructureCompareDialog {...props} onBatch={() => setBatch(true)}/>;
+  const [batch, setBatch] = useState<false | { scope?: SqliteViewSyncScope }>(false);
+  return <>
+    <SqliteSingleViewStructureCompareDialog {...props} visible={!batch} onBatch={scope => setBatch({ scope })}/>
+    {batch && <SqliteViewBatchSyncDialog {...props} initial={batch.scope} onBack={() => setBatch(false)}/>}
+  </>;
 }
 
-function SqliteSingleViewStructureCompareDialog({ connections, versions, onApplied, onUncertain, onTables, onClose, onBatch }: Props & { onBatch(): void }) {
+function SqliteSingleViewStructureCompareDialog({ connections, versions, onApplied, onUncertain, onTables, onClose, onBatch, visible }:
+  Props & { visible: boolean; onBatch(scope?: SqliteViewSyncScope): void }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', table: '' };
   const [source, setSource] = useState<Endpoint>(initial), [target, setTarget] = useState<Endpoint>(initial);
   const [action, setAction] = useState<SqliteObjectsAction>('replace'), [newName, setNewName] = useState<string>();
   const [comparison, setComparison] = useState<Read>(), [preview, setPreview] = useState<SqliteObjectsPreviewOutput>();
+  const [tableDirectory, setTableDirectory] = useState<TableDirectory>(), [tablePairs, setTablePairs] = useState<SqliteTableCopyParentPair[]>([]);
   const [checks, setChecks] = useState<SqliteObjectsAcknowledgement[]>([]), [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
@@ -53,6 +61,9 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
   }, []);
 
   const sourceVersion = versions[source.connectionId] ?? 0, targetVersion = versions[target.connectionId] ?? 0;
+  const pairScope = JSON.stringify([source.connectionId, sourceVersion, target.connectionId, targetVersion]);
+  const tables = tableDirectory?.key === pairScope ? tableDirectory : undefined;
+  const tablesReady = connections.some(input => input.id === source.connectionId) && connections.some(input => input.id === target.connectionId);
   const targetView = sqliteViewTarget(target.connectionId, action === 'create' ? newName ?? source.table : target.table);
   const sourceReady = action === 'drop' || !!source.table && connections.some(input => input.id === source.connectionId);
   const ready = sourceReady && connections.some(input => input.id === target.connectionId) && sqliteObjectsTargetSchema.safeParse(targetView).success &&
@@ -79,9 +90,16 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
     clearComparison(); setReceipt(''); setError(''); update();
   }
 
+  function changeEndpoint(previous: Endpoint, next: Endpoint, apply: (endpoint: Endpoint) => void) {
+    change(() => {
+      if (previous.connectionId !== next.connectionId) { setTableDirectory(undefined); setTablePairs([]); }
+      apply(next);
+    });
+  }
+
   /** 两端只读对照。写入预览只消费已核准的目标目录，来源原生列作为提交后的准确预期。 */
-  async function run(operation: 'compare' | 'preview' | 'apply') {
-    if (running.current || unknown || !ready || operation === 'preview' && (!report || report.equal || report.target.readOnly) ||
+  async function run(operation: 'tables' | 'compare' | 'preview' | 'apply') {
+    if (running.current || unknown || (operation === 'tables' ? !tablesReady : !ready) || operation === 'preview' && (!report || report.equal || report.target.readOnly) ||
       operation === 'apply' && (!applyReady || plan.previewId !== owned.current.previewId)) return;
     const job = { id: uid(), cancelled: false };
     const active = () => live.current && !job.cancelled;
@@ -89,7 +107,11 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
     setBusy(true); setError(''); setReceipt('');
     let consumed: string | undefined;
     try {
-      if (operation === 'compare') {
+      if (operation === 'tables') {
+        const left = readSqliteViewRelations(source.connectionId);
+        const [a, b] = await Promise.all([left, source.connectionId === target.connectionId ? left : readSqliteViewRelations(target.connectionId)]);
+        if (active()) setTableDirectory({ key: pairScope, sourceTables: a.tables, targetTables: b.tables });
+      } else if (operation === 'compare') {
         clearComparison();
         let left: SqliteObjectsInspectOutput | undefined;
         if (action !== 'drop') {
@@ -99,11 +121,11 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
           if (!left.sourceSql || !left.viewColumns?.length) throw Error(text.viewUnavailable);
           job.id = uid();
         }
-        const sql = left?.sourceSql ? bindSqliteViewDefinition(left.sourceSql, left.target.name, targetView.name) : undefined;
         const right = await invoke('sqlite.objects.inspect', { ...targetView, action, taskId: job.id,
           ...(left?.viewColumns ? { expectedViewColumns: left.viewColumns } : {}), ...(action === 'replace' ? { readViewColumns: 'if-valid' as const } : {}) });
         if (!active()) { await release({ catalogueId: right.catalogueId }); return; }
         owned.current.catalogueId = right.catalogueId;
+        const sql = left ? bindSqliteComparedView(left, right, tablePairs) : undefined;
         let equal = false;
         if (left && right.sourceSql && right.viewColumns && JSON.stringify(left.viewColumns) === JSON.stringify(right.viewColumns)) {
           try { equal = sql === bindSqliteViewDefinition(right.sourceSql, right.target.name, right.target.name); }
@@ -128,6 +150,7 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
         }
       }
     } catch (reason) {
+      if (operation === 'compare') clearComparison();
       if (active() || live.current && consumed) setError(errorMessage(reason));
       if (live.current && consumed && plan) { clearComparison(); setUnknown(true); onUncertain(plan.target, plan.action, targetVersion); }
     } finally {
@@ -145,6 +168,7 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
   }
 
   const close = () => { if (!running.current) onClose(); };
+  if (!visible) return null;
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content schema-compare-content">
       <div className="schema-compare-pair-actions">
@@ -154,13 +178,22 @@ function SqliteSingleViewStructureCompareDialog({ connections, versions, onAppli
         }}><option value="replace">{text.viewReplace}</option><option value="create">{text.viewCreate}</option><option value="drop">{text.viewDrop}</option></select></Field>
         <button disabled={locked || !ready} onClick={() => void run('compare')}>{text.compare}</button>
         <button disabled={locked} onClick={onTables}>{text.compareTables}</button>
-        <button disabled={locked} onClick={onBatch}>{sqliteViewBatchZh.open}</button>
+        <button disabled={locked} onClick={() => {
+          clearComparison(); setError(''); setReceipt('');
+          onBatch(tablePairs.length ? { source: source.connectionId, target: target.connectionId, tablePairs } : undefined);
+        }}>{sqliteViewBatchZh.open}</button>
       </div>
       <div className="schema-compare-endpoints">
-        {action !== 'drop' && <SqliteStructureEndpoint label={text.source} selection={source} connections={connections} version={sourceVersion} kind="view" disabled={locked} change={value => change(() => setSource(value))}/>}
-        <SqliteStructureEndpoint label={text.target} selection={target} connections={connections} version={targetVersion} kind="view" disabled={locked} change={value => change(() => setTarget(value))}
+        {action !== 'drop' && <SqliteStructureEndpoint label={text.source} selection={source} connections={connections} version={sourceVersion} kind="view" disabled={locked} change={value => changeEndpoint(source, value, setSource)}/>}
+        <SqliteStructureEndpoint label={text.target} selection={target} connections={connections} version={targetVersion} kind="view" disabled={locked} change={value => changeEndpoint(target, value, setTarget)}
           nameInput={action === 'create' ? <Field label={text.targetViewName}><input aria-label={text.targetViewName} value={targetView.name} onChange={event => change(() => setNewName(event.target.value))}/></Field> : undefined}/>
       </div>
+      {action !== 'drop' && tablesReady && <details>
+        <summary>{sqliteViewBatchZh.tableBindings}</summary>
+        <button disabled={locked} onClick={() => void run('tables')}>{sqliteViewBatchZh.readTables}</button>
+        {tables && <SqliteViewTablePairs key={pairScope} sourceTables={tables.sourceTables} targetTables={tables.targetTables}
+          pairs={tablePairs} disabled={locked} onChange={pairs => change(() => setTablePairs(pairs))}/>}
+      </details>}
       {comparison && !report && <p role="alert">{text.changed}</p>}
       {report && <>
         {action === 'replace' && <p>{report.equal ? text.viewSame : text.viewDifferent}</p>}

@@ -23,7 +23,9 @@ import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import { SqliteStructureEndpoint as Endpoint, type SqliteStructureSelection as Selection } from './SqliteStructureEndpoint';
 import { SqliteViewStructureCompareDialog } from './SqliteViewStructureCompareDialog';
+import { SqliteViewBatchSyncDialog } from './SqliteViewBatchSyncDialog';
 import { SqliteStructureBatchDialog, type SqliteStructurePair } from './SqliteStructureBatchDialog';
+import type { SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { StructureScriptExport } from './StructureScriptExport';
 import '../schemaCompare.css';
 
@@ -59,11 +61,12 @@ interface Props {
 export function SqliteStructureCompareDialog(props: Props) {
   const [mode, setMode] = useState<'single' | 'batch' | 'views'>('single');
   const [initial, setInitial] = useState<SqliteStructurePair>(), [detail, setDetail] = useState<SqliteStructurePair>();
+  const [batchViews, setBatchViews] = useState<SqliteViewSyncScope>();
   const [revision, setRevision] = useState(0);
   const invalidateBatch = () => setRevision(value => value + 1);
   if (mode === 'batch') return <>
-    <SqliteStructureBatchDialog connections={props.connections} versions={props.versions} initial={initial} visible={!detail}
-      revision={revision} onDetail={setDetail} onCreated={props.onCreated}
+    <SqliteStructureBatchDialog connections={props.connections} versions={props.versions} initial={initial} visible={!detail && !batchViews}
+      revision={revision} onDetail={setDetail} onViews={setBatchViews} onCreated={props.onCreated}
       onStructureApplied={props.onApplied} onObjectApplied={props.onObjectApplied} onObjectUncertain={props.onObjectUncertain}
       onCombinedTriggersApplied={props.onCombinedTriggersApplied}
       onBack={() => setMode('single')} onClose={props.onClose}/>
@@ -71,6 +74,10 @@ export function SqliteStructureCompareDialog(props: Props) {
       onApplied={(...args) => { invalidateBatch(); props.onApplied(...args); }}
       onObjectApplied={(...args) => { invalidateBatch(); props.onObjectApplied(...args); }}
       onObjectUncertain={(...args) => { invalidateBatch(); props.onObjectUncertain(...args); }}/>}
+    {batchViews && <SqliteViewBatchSyncDialog connections={props.connections} versions={props.versions} initial={batchViews}
+      onApplied={(...args) => { invalidateBatch(); props.onObjectApplied(...args); }}
+      onUncertain={(...args) => { invalidateBatch(); props.onObjectUncertain(...args); }}
+      backLabel={batchText.back} onBack={() => setBatchViews(undefined)} onClose={props.onClose}/>}
   </>;
   if (mode === 'views') return <SqliteViewStructureCompareDialog connections={props.connections} versions={props.versions}
     onApplied={props.onObjectApplied} onUncertain={props.onObjectUncertain} onTables={() => setMode('single')} onClose={props.onClose}/>;

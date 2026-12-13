@@ -22,6 +22,7 @@ import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDi
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { useWorkspace } from '../store';
+import type { SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
@@ -280,9 +281,10 @@ async function previewSelectedTriggers(groups: { pair: SqliteStructurePair; chan
   } finally { if (!transferred) await Promise.all(catalogues.map(id => releaseCatalogue('triggers', id))); }
 }
 
-export function SqliteStructureBatchDialog({ connections, versions, initial, visible, revision, onDetail, onCreated, onStructureApplied, onObjectApplied, onObjectUncertain, onCombinedTriggersApplied, onBack, onClose }: {
+export function SqliteStructureBatchDialog({ connections, versions, initial, visible, revision, onDetail, onViews, onCreated, onStructureApplied, onObjectApplied, onObjectUncertain, onCombinedTriggersApplied, onBack, onClose }: {
   connections: readonly SqliteConnectionProfile[]; versions: Readonly<Record<string, number>>; initial?: SqliteStructurePair;
   visible: boolean; revision: number; onDetail(pair: SqliteStructurePair): void;
+  onViews(scope: SqliteViewSyncScope): void;
   onCreated(result: SqliteTableCreateOutcome, version: number): void;
   onStructureApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, writer: TableWriter): void;
   onObjectApplied(outcome: SqliteObjectsOutcome, version: number): void;
@@ -344,6 +346,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const visibleRows = matches.slice(activePage * pageSize, (activePage + 1) * pageSize);
   const chosen = rows.filter(row => selected.has(row.source));
   const comparable = chosen.filter(row => row.target), missing = chosen.filter(row => !row.target && row.missing);
+  const viewTablePairs = rows.flatMap(row => row.target && fold(row.source) !== fold(row.target) ? [{ source: row.source, target: row.target }] : []);
   const occupied = chosen.find(row => row.newTarget && !row.missing);
   const createError = occupied ? text.newTargetOccupied(occupied.createName) :
     new Set(missing.map(row => fold(row.createName))).size < missing.length ? text.duplicateNewTargets : '';
@@ -751,6 +754,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
+        {source !== target && !!directory?.sourceViews.length && <button disabled={locked || targetProfile?.sqlite.readOnly}
+          onClick={() => { clearPlan(); onViews({ source, target, tablePairs: viewTablePairs }); }}>{text.syncPairedViews}</button>}
         {directory && <label className="inline-field"><input type="checkbox" checked={includeMissingTriggers}
           disabled={locked || !missing.length || targetProfile?.sqlite.readOnly} onChange={event => {
             if (running.current || unknown) return;
