@@ -383,3 +383,48 @@ describe('SQLite 多表结构比较方案', () => {
     expect(readFileSync(file)).toEqual(before);
   });
 });
+
+describe('SQLite 批量视图同步方案', () => {
+  const scope = { ...sqlite, area: 'view-structure' } as const;
+  const configuration = { ...scope, source: { connectionId: 'left', database: 'main' }, target: { connectionId: 'right', database: 'main' },
+    pairs: [{ source: 'detail', target: 'report', action: 'replace' }, { source: 'rollup', target: 'archive', action: 'create' }],
+    tablePairs: [{ source: 'old_items', target: 'live_items' }] };
+  const request = { ...scope, kind: 'add', profile: { name: profile.name, configuration } };
+
+  it('重开后按保存顺序恢复补建、替换和底表配对，与同名多表结构方案隔离', async () => {
+    const structure = { ...sqlite, area: 'structure' } as const;
+    const [table] = store.mutateDataCompareProfiles({ ...request, ...structure, profile: { ...request.profile,
+      configuration: { ...structure, source: configuration.source, target: configuration.target,
+        pairs: [{ ...configuration.tablePairs[0], selected: true }] } } });
+    const [saved] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', request));
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.listDataCompareProfiles(structure)).toEqual([table]);
+    expect(store.listDataCompareProfiles(scope)).toEqual([saved]);
+    expect(store.readDataCompareProfile({ ...scope, selected: saved })).toEqual(configuration);
+    store.saveConnection({ ...fileConnection, sqlite: { ...fileConnection.sqlite, filePath: '/fixtures/new-source.sqlite' } });
+    expect(() => store.readDataCompareProfile({ ...scope, selected: saved })).toThrow('连接配置已变化');
+  });
+
+  it('拒绝跨入口保存、重复对象、越界批次、同连接和运行能力', () => {
+    const before = readFileSync(file);
+    const [first, second] = configuration.pairs;
+    for (const input of [
+      { ...request, area: 'structure' },
+      ...[
+        { ...configuration, target: configuration.source },
+        { ...configuration, pairs: [first] },
+        { ...configuration, pairs: Array.from({ length: 17 }, (_, index) => ({ ...first, source: `v${index}`, target: `t${index}` })) },
+        { ...configuration, pairs: [first, { ...second, target: 'REPORT' }] },
+        { ...configuration, tablePairs: [{ ...configuration.tablePairs[0], source: 'DETAIL' }] },
+        { ...configuration, tablePairs: [{ ...configuration.tablePairs[0], target: 'ARCHIVE' }] },
+        { ...configuration, pairs: [first, { ...second, action: 'drop' }] },
+        { ...configuration, pairs: [first, { ...second, previewId: '旧预览' }] },
+      ].map(configuration => ({ ...request, profile: { ...request.profile, configuration } })),
+    ]) {
+      expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
+      expect(() => store.mutateDataCompareProfiles(input)).toThrow();
+    }
+    expect(readFileSync(file)).toEqual(before);
+  });
+});

@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript } from './structure-script-fixture';
-import { sqliteStructureBatchZh as tables, sqliteStructureCompareZh as text, sqliteViewBatchZh as batch } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteStructureBatchZh as tables, sqliteStructureCompareZh as text, sqliteViewBatchZh as batch,
+  sqliteViewBatchProfilesZh as profiles } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
@@ -319,6 +320,9 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     await select('stock_detail').check();
     await pair('stock_detail').click();
     await choice('stock_detail').selectOption({ label: 'stock_report' });
+    await pair('stock_rollup').click();
+    await choice('stock_rollup').selectOption('new');
+    await newName('stock_rollup').fill('inventory_rollup_live');
     const replaced = new DatabaseSync(targetPath);
     try { replaced.exec('DROP TABLE inventory_live; CREATE VIEW inventory_live AS SELECT id,note FROM inventory_old'); }
     finally { replaced.close(); }
@@ -328,15 +332,43 @@ test('SQLite 比较视图时核对输出列、保留目标触发器并原子提�
     const restored = new DatabaseSync(targetPath);
     try { restored.exec("DROP VIEW inventory_live; CREATE TABLE inventory_live(id INTEGER PRIMARY KEY,note TEXT); INSERT INTO inventory_live VALUES(19,'paired')"); }
     finally { restored.close(); }
-    const beforeBindings = inspect();
+    await batchDialog.getByText(profiles.title, { exact: true }).click();
+    await batchDialog.getByLabel(profiles.name, { exact: true }).fill('库存视图配对');
+    await batchDialog.getByRole('button', { name: profiles.add, exact: true }).click();
+    await expect(batchDialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    await batchDialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('');
+    await batchDialog.getByLabel(text.source + text.connection, { exact: true }).selectOption('');
+    const load = batchDialog.getByRole('button', { name: profiles.apply, exact: true });
+    await load.click();
+    await expect(batchDialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await expect(batchDialog.getByLabel(text.source + text.connection, { exact: true })).toHaveValue('view-source');
+    await expect(batchDialog.getByLabel(text.target + text.connection, { exact: true })).toHaveValue('view-target');
+    await expect(batchDialog.getByRole('button', { name: batch.removeTable('inventory_old'), exact: true })).toBeVisible();
+    await expect(pair('stock_rollup')).toContainText('inventory_rollup_live');
+    await expect(pair('stock_detail')).toContainText('stock_report');
+    await expect(statements).toHaveCount(0);
     await previewBatch.click();
     await expect(statements).toContainText('FROM "inventory_live" AS "inventory_old"');
     await expect(statements).toContainText('FROM "stock_report" AS "stock_detail"');
+    const conflict = new DatabaseSync(targetPath);
+    try { conflict.exec('CREATE TABLE Inventory_Rollup_Live(id INTEGER)'); } finally { conflict.close(); }
+    const beforeConflictRead = inspect();
+    await load.click();
+    await expect(batchDialog.getByText(profiles.occupied('inventory_rollup_live'), { exact: true })).toBeVisible();
+    await expect(statements).toContainText('CREATE VIEW main."inventory_rollup_live"');
+    expect(inspect()).toEqual(beforeConflictRead);
+    const removeConflict = new DatabaseSync(targetPath);
+    try { removeConflict.exec('DROP TABLE Inventory_Rollup_Live'); } finally { removeConflict.close(); }
+    await load.click();
+    await expect(batchDialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await expect(statements).toHaveCount(0);
+    const beforeBindings = inspect();
+    await previewBatch.click();
     await submitBatch(beforeBindings, true);
     await expect(batchDialog.getByText('已同步 2 个视图，并核对其依赖与输出列。', { exact: true })).toBeVisible();
     const mappedDb = new DatabaseSync(targetPath);
     try {
-      expect(mappedDb.prepare('SELECT * FROM stock_rollup').all()).toEqual([{ note: 'paired' }]);
+      expect(mappedDb.prepare('SELECT * FROM inventory_rollup_live').all()).toEqual([{ note: 'paired' }]);
       expect(mappedDb.prepare('SELECT * FROM inventory_old').all()).toEqual([{ id: 90, note: 'decoy' }]);
       mappedDb.exec("INSERT INTO stock_report(id,note) VALUES(20,'仍可触发')");
     } finally { mappedDb.close(); }

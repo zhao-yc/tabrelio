@@ -12,10 +12,11 @@ import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
 import { sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
 import { sqliteColumnsLimits, sqliteColumnsTargetSchema } from './sqliteColumns';
+import { sqliteObjectsTargetSchema, sqliteViewBatchLimit } from './sqliteObjects';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
 const family = z.enum(['mysql', 'postgresql', 'sqlite']);
-export const dataCompareProfileScope = z.object({ family, area: z.enum(['batch', 'structure']).optional() }).strict();
+export const dataCompareProfileScope = z.object({ family, area: z.enum(['batch', 'structure', 'view-structure']).optional() }).strict();
 export type DataCompareProfileScope = z.infer<typeof dataCompareProfileScope>;
 export type DataCompareProfileFamily = z.infer<typeof family>;
 const network = tableDataCompareRequestSchema.omit({ taskId: true, summaryOnly: true });
@@ -102,8 +103,23 @@ export const sqliteStructureBatchConfigurationSchema = z.object({
     context.addIssue({ code: 'custom', path: ['includeMissingTriggers'], message: '请先选择需要补建的来源表' });
 });
 export type SqliteStructureBatchConfiguration = z.infer<typeof sqliteStructureBatchConfigurationSchema>;
+const sqliteViewRelationPair = z.object({ source: sqliteObjectsTargetSchema.shape.name, target: sqliteObjectsTargetSchema.shape.name }).strict();
+
+/** 固定目标名与补建或替换意图，避免载入时因当前目录不同而切换写入方式。 */
+export const sqliteViewBatchConfigurationSchema = z.object({
+  family: z.literal('sqlite'), area: z.literal('view-structure'), source: sqliteStructureScope, target: sqliteStructureScope,
+  pairs: z.array(sqliteViewRelationPair.extend({ action: z.enum(['create', 'replace']) })).min(2).max(sqliteViewBatchLimit),
+  tablePairs: z.array(sqliteViewRelationPair).max(sqliteTableCopyParentLimit),
+}).strict().refine(({ source, target, pairs, tablePairs }) => {
+  const allPairs = [...pairs, ...tablePairs];
+  return !sameCompareScope(source, target) && (['source', 'target'] as const).every(side =>
+    new Set(allPairs.map(pair => sqliteNameKey(pair[side]))).size === allPairs.length);
+}, 'SQLite 视图同步方案须配对两个不同连接，视图和底表名称不能重复');
+export type SqliteViewBatchConfiguration = z.infer<typeof sqliteViewBatchConfigurationSchema>;
+
 const profileConfiguration = z.union([dataCompareConfigurationSchema, dataCompareBatchConfigurationSchema,
-  schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema, sqliteStructureBatchConfigurationSchema]);
+  schemaCompareBatchConfigurationSchema, postgresStructureBatchConfigurationSchema, sqliteStructureBatchConfigurationSchema,
+  sqliteViewBatchConfigurationSchema]);
 export type DataCompareProfileConfiguration = z.infer<typeof profileConfiguration>;
 const profile = z.object({ name, configuration: profileConfiguration }).strict();
 

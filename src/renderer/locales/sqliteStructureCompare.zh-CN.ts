@@ -161,3 +161,13 @@ export const sqliteViewBatchZh = {
   unavailable: (name: string) => `无法读取来源视图「${name}」的定义及输出列。`,
   unknown: '批量同步结果待确认，请重新打开并核对目标视图目录。',
 };
+
+export const sqliteViewBatchProfilesZh = {
+  ...schemaCompareBatchProfilesZh,
+  title: '视图同步方案',
+  hint: '保存两端连接、视图补建和替换配对，以及依赖的底表配对。载入后请重新预览。',
+  applied: '已载入视图同步方案，请重新预览',
+  sourceMissing: (name: string) => `方案中的来源视图「${name}」已不存在。`,
+  targetMissing: (name: string) => `方案中要替换的目标视图「${name}」已不存在或类型已变化。`,
+  occupied: (name: string) => `方案中要补建的目标视图名「${name}」已被占用。`,
+};
