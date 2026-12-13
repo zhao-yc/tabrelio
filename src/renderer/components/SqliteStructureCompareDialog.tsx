@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsPreviewOutput } from '../../shared/sqliteColumns';
-import { sqliteTableCreateColumnSchema } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
@@ -9,7 +8,7 @@ import type { SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from 
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
-  sqliteStructureColumnRenames } from '../sqliteStructureColumnsCompare';
+  sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey } from '../sqliteStructurePrimaryKeyCompare';
@@ -29,6 +28,7 @@ import { SqliteViewBatchSyncDialog } from './SqliteViewBatchSyncDialog';
 import { SqliteStructureBatchDialog, type SqliteStructurePair } from './SqliteStructureBatchDialog';
 import type { SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { StructureScriptExport } from './StructureScriptExport';
+import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
 import '../schemaCompare.css';
 
 type Scope = 'indexes' | 'columns' | 'checks' | 'uniques' | 'primary' | 'foreign' | 'triggers';
@@ -52,7 +52,7 @@ function tableStructure(catalogue: SqliteIndexesInspectOutput | SqliteColumnsIns
 interface Props {
   connections: readonly SqliteConnectionProfile[];
   versions: Readonly<Record<string, number>>;
-  onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope): void;
+  onApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, scope: WriteScope, refreshDependencies?: boolean): void;
   onObjectApplied(result: SqliteObjectsOutcome, version: number): void;
   onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number, views?: readonly string[]): void;
   onCombinedTriggersApplied(target: SqliteIndexesTarget, changes: readonly SqliteTriggerBatchItem[], version: number, verified: boolean): void;
@@ -127,9 +127,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const indexes = useMemo(() => report?.scope === 'indexes' ? compareSqliteIndexes(report.source, report.target) : [], [report]);
   const rawColumns = useMemo(() => report?.scope === 'columns' ? compareSqliteColumns(report.source, report.target) : [], [report]);
   const columns = useMemo(() => sqliteStructureColumnRenames(rawColumns, columnRenames), [rawColumns, columnRenames]);
-  const renameSources = useMemo(() => new Set(rawColumns.filter(item => item.target === undefined &&
-    sqliteTableCreateColumnSchema.shape.name.safeParse(item.name).success).map(item => item.name)), [rawColumns]);
-  const renameTargets = useMemo(() => rawColumns.filter(item => item.source === undefined).map(item => item.name), [rawColumns]);
+  const { sources: renameSources, targets: renameTargets } = useMemo(() => sqliteStructureColumnRenameChoices(rawColumns), [rawColumns]);
   const pairedTargets = new Set(columnRenames.values());
   const checks = useMemo(() => report?.scope === 'checks' ? compareSqliteChecks(report.source, report.target) : [], [report]);
   const uniques = useMemo(() => report?.scope === 'uniques' ? compareSqliteUniques(report.source, report.target) : [], [report]);
@@ -235,7 +233,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     setReceipt(result.message);
     setUnknown(result.outcome === 'unknown');
     if (result.outcome === 'committed' || result.outcome === 'unknown')
-      onApplied(result.target, version, result.fact.commitAcknowledged && result.definitionVerified === true, writer);
+      onApplied(result.target, version, result.fact.commitAcknowledged && result.definitionVerified === true, writer,
+        writer === 'columns' && renamesColumns);
   }
 
   /** 预览由目标的原生目录令牌编译。逐个读取两端，切换范围后不交付迟到结果。 */
@@ -359,7 +358,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         clearReport();
         setUnknown(true);
         if (reviewed.scope === 'objects') onObjectUncertain(reviewed.data.target, reviewed.data.action, targetVersion);
-        else onApplied(reviewed.data.target, targetVersion, false, reviewed.scope);
+        else onApplied(reviewed.data.target, targetVersion, false, reviewed.scope, reviewed.scope === 'columns' && renamesColumns);
       }
     } finally {
       if (releaseAfter) await release(releaseAfter);
@@ -413,18 +412,11 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           }}/>{item.name}</label><p>{item.summary}</p></th>
           <td>{item.source ? <pre>{item.source}</pre> : '—'}</td>
           <td>{item.target ? <pre>{item.target}</pre> : '—'}
-            {report.scope === 'columns' && !report.target.readOnly && renameSources.has(item.name) && renameTargets.length > 0 && <div>
-              <button type="button" aria-label={text.openColumnPair(item.name)} aria-expanded={editingColumnPair === item.name}
-                disabled={locked} onClick={() => setEditingColumnPair(previous => previous === item.name ? '' : item.name)}>
-                {text.chooseColumnPair}
-              </button>
-              {editingColumnPair === item.name && <select aria-label={text.pairColumn(item.name)}
-                value={columnRenames.get(item.name) ?? ''} disabled={locked} onChange={event => pairColumn(item.name, event.target.value)}>
-                <option value="">{text.pairColumnNone}</option>
-                {renameTargets.map(name => <option key={name} value={name}
-                  disabled={pairedTargets.has(name) && columnRenames.get(item.name) !== name}>{name}</option>)}
-              </select>}
-            </div>}
+            {report.scope === 'columns' && !report.target.readOnly && renameSources.has(item.name) && renameTargets.length > 0 &&
+              <SqliteStructureColumnPair column={item.name} targets={renameTargets} pairs={columnRenames}
+                editing={editingColumnPair === item.name} disabled={locked}
+                onToggle={() => setEditingColumnPair(previous => previous === item.name ? '' : item.name)}
+                onChange={targetName => pairColumn(item.name, targetName)}/>}
           </td></tr>)}
         {!rows.length && <tr><td colSpan={3}>{scope === 'triggers' ? text.triggersMatched : scope === 'columns' ? text.columnsSame : scope === 'checks' ? text.checksSame : scope === 'uniques' ? text.uniquesSame : scope === 'primary' ? text.primarySame : scope === 'foreign' ? text.foreignSame : text.indexesSame}</td></tr>}
       </tbody></table></div>}

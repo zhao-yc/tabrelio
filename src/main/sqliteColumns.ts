@@ -104,10 +104,9 @@ export async function inspectSqliteColumns(driver: SqliteDriverSession, profile:
 function sameFacts(left: ColumnFacts, right: ColumnFacts): boolean {
   return left.schemaVersion === right.schemaVersion && equal(left.catalogue, right.catalogue) && equal(left.objects, right.objects) && equal(left.columns, right.columns) && left.strict === right.strict && left.withoutRowid === right.withoutRowid && equal(left.foreignKeys, right.foreignKeys);
 }
-/** 按动作顺序推导完整xinfo与全库FK改名，依赖能否DROP交原生执行，不靠正则修改定义。 */
-function expectedFacts(snapshot: SqliteColumnsSnapshot, actions: readonly SqliteColumnsAction[]): { columns: ColumnFact[]; foreignKeys: SqliteValue[][] } {
+/** 按动作顺序推导表的完整 xinfo，保留已有字段的其它属性。 */
+function expectedColumns(snapshot: SqliteColumnsSnapshot, actions: readonly SqliteColumnsAction[]): ColumnFact[] {
   let columns = structuredClone(snapshot.facts.columns);
-  const foreignKeys = actions.some(action => action.kind === 'rename') ? structuredClone(snapshot.facts.foreignKeys) : snapshot.facts.foreignKeys;
   for (const action of actions) {
     if (action.kind === 'add') {
       if (columns.some(column => fold(column.name) === fold(action.column.name))) throw Error('SQLite新增字段名称已被占用');
@@ -117,18 +116,32 @@ function expectedFacts(snapshot: SqliteColumnsSnapshot, actions: readonly Sqlite
       const column = columns.find(value => fold(value.name) === fold(action.name)); if (!column) throw Error('SQLite原字段不存在，请重新检查');
       if (action.kind === 'rename') {
         if (columns.some(value => value !== column && fold(value.name) === fold(action.newName))) throw Error('SQLite重命名目标字段已被占用');
-        for (const row of foreignKeys) { if (row[0] === snapshot.target.table && typeof row[4] === 'string' && fold(row[4]) === fold(column.name)) row[4] = action.newName; if (typeof row[3] === 'string' && fold(row[3]) === fold(snapshot.target.table) && typeof row[5] === 'string' && fold(row[5]) === fold(column.name)) row[5] = action.newName; }
         column.name = action.newName;
       } else if (action.kind === 'drop') columns = columns.filter(value => value !== column);
       else { if (!sqliteColumnsCapabilities(snapshot.version).alterNullability) throw Error('当前实际SQLite版本不支持原生ALTER COLUMN修改空值约束'); column.notNull = !action.nullable; }
     }
     if (!columns.length || columns.length > limits.columns) throw Error('SQLite修改后的字段目录为空或超过1024项预算'); columns.forEach((column, cid) => { column.cid = cid; });
   }
-  return { columns, foreignKeys };
+  return columns;
 }
 export interface SqliteColumnsCatalogue extends SqliteColumnsSnapshot { id: string; expires: number; bytes: number; }
 interface ColumnChanges { catalogue: SqliteColumnsCatalogue; actions: SqliteColumnsAction[]; indexActions?: SqliteIndexesAction[]; triggerActions?: SqliteTriggerSyncAction[]; }
 export interface SqliteColumnsClaim { id: string; catalogue: SqliteColumnsCatalogue; changes: ColumnChanges[]; compiled: Compiled; copy?: CopySnapshot; confirmDrop?: true; expires: number; bytes: number; confirmed: boolean; }
+
+/** 外键两端可能都在本批改名。按实际执行顺序，从写锁内的同一份全库基线推导。 */
+function expectedForeignKeys(before: SqliteValue[][], changes: readonly ColumnChanges[]): SqliteValue[][] {
+  const renames = changes.flatMap(({ catalogue, actions }) => actions.flatMap(action => action.kind === 'rename'
+    ? [{ table: fold(catalogue.target.table), from: fold(action.name), to: action.newName }]
+    : []));
+  if (!renames.length) return before;
+  const foreignKeys = structuredClone(before);
+  const matches = (value: SqliteValue, name: string) => typeof value === 'string' && fold(value) === name;
+  for (const { table, from, to } of renames) for (const row of foreignKeys) {
+    if (matches(row[0], table) && matches(row[4], from)) row[4] = to;
+    if (matches(row[3], table) && matches(row[5], from)) row[5] = to;
+  }
+  return foreignKeys;
+}
 
 /** 预览和执行共用同一份受限 DDL 计划，核对字段和触发器归属。 */
 function compile(changes: readonly ColumnChanges[], confirmDrop?: true, copy?: CopySnapshot): Compiled {
@@ -143,7 +156,7 @@ function compile(changes: readonly ColumnChanges[], confirmDrop?: true, copy?: C
         .filter(definition => definition.simple).map(definition => fold(definition.name)));
       if (drops.some(action => !plain.has(fold(action.name)))) throw Error('结构同步只能删除明确选中的普通字段，请先处理字段约束');
     }
-    expectedFacts(catalogue, actions);
+    expectedColumns(catalogue, actions);
   }
   return plan;
 }
@@ -155,7 +168,7 @@ function structureSql(compiled: Compiled, copy?: CopySnapshot) {
 }
 function verifyCombinedIndexes(driver: SqliteDriverSession, changes: readonly ColumnChanges[], control: SqliteTableBrowseControl) {
   return verifySqliteStructureIndexes(driver, changes.flatMap(({ catalogue, actions, indexActions }) => indexActions ? [{
-    target: catalogue.target, actions: indexActions, columns: expectedFacts(catalogue, actions).columns.map(column => column.name),
+    target: catalogue.target, actions: indexActions, columns: expectedColumns(catalogue, actions).map(column => column.name),
   }] : []), control);
 }
 
@@ -298,10 +311,12 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
       existingObjects = existingObjects.filter(object => object.type !== 'table' || object.name !== 'sqlite_sequence' ||
         object.table !== 'sqlite_sequence' || object.sql !== 'CREATE TABLE sqlite_sequence(name,seq)');
     const existingForeignKeys = copy ? after.foreignKeys.filter(row => !createdNames.has(String(row[0]))) : after.foreignKeys;
+    if (!equal(expectedForeignKeys(before.foreignKeys, claim.changes), existingForeignKeys))
+      throw new ColumnForeignKeyFailure('SQLite字段批次的外键定义与整批计划不一致');
     for (const { catalogue, actions } of claim.changes) {
-      const actual = await readFacts(driver, catalogue.target.table, control, after), expected = expectedFacts(catalogue, actions);
-      if (!equal(expected.columns, actual.columns) || !equal(expected.foreignKeys, existingForeignKeys) || catalogue.facts.strict !== actual.strict ||
-        catalogue.facts.withoutRowid !== actual.withoutRowid) throw Error('SQLite字段批次后验xinfo、外键定义或原表选项不一致');
+      const actual = await readFacts(driver, catalogue.target.table, control, after);
+      if (!equal(expectedColumns(catalogue, actions), actual.columns) || catalogue.facts.strict !== actual.strict ||
+        catalogue.facts.withoutRowid !== actual.withoutRowid) throw Error('SQLite字段批次后验xinfo或原表选项不一致');
     }
     const removedIndexes = new Set(claim.compiled.removedIndexes?.map(fold));
     const removedTriggers = new Set(triggers?.filter(trigger => trigger.action !== 'create').map(trigger => fold(trigger.name)));
@@ -317,8 +332,8 @@ export async function applySqliteColumns(driver: SqliteDriverSession, claim: Sql
     }
     const identities = (objects: FileFacts['objects']) => objects.map(({ type, name, table }) => JSON.stringify({ type, name, table })).sort();
     if (!equal(identities(expected), identities(existingObjects))) throw Error('SQLite结构修改后出现非计划目录对象增删或改名');
-    // 单表重命名允许 SQLite 重写依赖正文。批次只允许变更已确认目标表的定义。
-    if (!claim.changes.some(change => change.actions.some(action => action.kind === 'rename'))) {
+    // 改名由 SQLite 重写依赖正文，仍核对全库对象身份、外键和各目标表字段。
+    if (!claim.compiled.renamed) {
       const targets = new Set(tables ?? [snapshot.target.table]);
       const untouched = (objects: FileFacts['objects']) => objects.filter(object => object.type !== 'table' || !targets.has(object.name))
         .map(({ type, name, table, sql }) => JSON.stringify([type, name, table, sql])).sort();

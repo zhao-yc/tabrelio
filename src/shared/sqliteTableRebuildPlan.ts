@@ -259,10 +259,24 @@ export function inspectSqliteTableColumnDefinitions(input: ForeignKeyInput, sepa
     } : undefined;
     const parts = segments[index].parts;
     const collationIndex = column.collationName ? parts.findIndex(token => token.start === column.collationName!.start) : -1;
+    const referenceNames = new Set<number>();
+    for (const reference of column.references) {
+      const tokens = reference.parts;
+      let parent = 0;
+      while (word(tokens[parent], 'CONSTRAINT')) parent += 2;
+      parent++;
+      referenceNames.add(tokens[parent].start);
+      const opening = parent + 1;
+      if (symbol(tokens[opening], '(')) {
+        const end = groupEnd(tokens, opening) - 1;
+        for (let field = opening + 1; field < end; field += 2) referenceNames.add(tokens[field].start);
+      }
+    }
     // 字段名由目录配对核对，避免原生重命名加上引号后再次提示同一差异。
-    // COLLATE 由生效规则比较，其余 token 保留，用于核对未选约束。
+    // 引用父键名也可能由 SQLite 加上引号；其余 token 保留，用于核对未选约束。
     const otherDefinition = JSON.stringify(parts.filter((_, index) => index > 0 &&
-      (collationIndex < 0 || index !== collationIndex && index !== collationIndex - 1)).map(token => [token.kind, token.value]));
+      (collationIndex < 0 || index !== collationIndex && index !== collationIndex - 1))
+      .map(token => referenceNames.has(token.start) ? ['reference', fold(token.value)] : [token.kind, token.value]));
     return { name: column.name, sql: input.tableSql.slice(parts[0].start, parts.at(-1)!.end), otherDefinition,
       collation: (column.collation ?? 'BINARY').toUpperCase(), simple: simple && column.hidden === 0,
       ...(generation ? { generation } : {}), ...(separateConstraints ? { explicitNotNull: column.notNull, requiredConstraints: [...(required.get(fold(column.name)) ?? [])] } : {}) };

@@ -20,6 +20,15 @@ export interface SqliteColumnDifference {
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
+/** 配对候选来自完整字段差异；新名称沿用原生 ALTER 的字段名合同。 */
+export function sqliteStructureColumnRenameChoices(differences: readonly SqliteColumnDifference[]) {
+  return {
+    sources: new Set(differences.filter(item => item.target === undefined &&
+      sqliteTableCreateColumnSchema.shape.name.safeParse(item.name).success).map(item => item.name)),
+    targets: differences.filter(item => item.source === undefined).map(item => item.name),
+  };
+}
+
 /** 只按显式选中的来源独有字段和目标独有字段配对，已配对的目标不再显示删除操作。 */
 export function sqliteStructureColumnRenames(differences: readonly SqliteColumnDifference[],
   pairs: ReadonlyMap<string, string>): readonly SqliteColumnDifference[] {

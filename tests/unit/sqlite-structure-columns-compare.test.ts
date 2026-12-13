@@ -106,4 +106,14 @@ describe('SQLite结构比较的手动异名字段配对', () => {
     target.columns[1] = { ...target.columns[1], name: 'QTY' };
     expect(compareSqliteColumns(source, target)).toEqual([]);
   });
+
+  it('外键父字段改名后只忽略引用标识符的引号与 ASCII 大小写', () => {
+    const source = catalogue('source', 'inventory', '', 'ORDINARY');
+    const target = catalogue('target', 'inventory', '', 'ORDINARY');
+    source.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER REFERENCES parent(code), computed INTEGER)';
+    target.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, "qty" INTEGER REFERENCES "PARENT"("CODE"), computed INTEGER)';
+    expect(compareSqliteColumns(source, target)).toEqual([]);
+    target.tableSql = target.tableSql.replace('"CODE"', '"backup"');
+    expect(compareSqliteColumns(source, target)).toMatchObject([{ name: 'qty' }]);
+  });
 });

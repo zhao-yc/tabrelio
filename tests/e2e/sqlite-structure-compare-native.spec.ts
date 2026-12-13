@@ -415,6 +415,94 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
   }
 });
 
+test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时回滚', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '多表字段配对来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '多表字段配对目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE a_parent(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, memo TEXT DEFAULT '保留');
+      CREATE TABLE z_child(id INTEGER PRIMARY KEY, parent_sku TEXT REFERENCES a_parent(sku));`);
+    target.exec(`CREATE TABLE a_parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+      CREATE TABLE z_child(id INTEGER PRIMARY KEY, ref TEXT REFERENCES a_parent(code));
+      CREATE INDEX child_ref ON z_child(ref);
+      CREATE TABLE lookup(parent_sku TEXT); INSERT INTO lookup VALUES('用于联接');
+      CREATE VIEW child_lookup AS SELECT ref AS linked FROM z_child CROSS JOIN lookup;
+      INSERT INTO a_parent VALUES(9007199254740993,'精确值'); INSERT INTO z_child VALUES(1,'精确值');`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const selected = (name: string) => dialog.getByRole('checkbox', { name: batch.select(name), exact: true });
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(name), exact: true }) });
+    const field = (name: string, column: string) => row(name).getByRole('checkbox', { name: batch.selectColumn(name, column), exact: true });
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    const preview = dialog.getByRole('button', { name: batch.previewColumns, exact: true });
+    await selected('a_parent').check();
+    await selected('z_child').check();
+    await compare.click();
+    for (const [table, column, original] of [['a_parent', 'sku', 'code'], ['z_child', 'parent_sku', 'ref']]) {
+      await row(table).getByText(batch.columnChanges, { exact: true }).click();
+      await row(table).getByRole('button', { name: batch.openColumnPair(table, column), exact: true }).click();
+      await row(table).getByLabel(batch.pairColumn(table, column), { exact: true }).selectOption(original);
+      await expect(field(table, original)).toHaveCount(0);
+      await field(table, column).check();
+    }
+    await field('a_parent', 'memo').check();
+    const apply = async () => {
+      await preview.click();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText('ALTER TABLE main."a_parent" RENAME COLUMN "code" TO "sku"');
+      await expect(sql).toContainText('ALTER TABLE main."z_child" RENAME COLUMN "ref" TO "parent_sku"');
+      await expect(sql).toContainText('ADD COLUMN "memo"');
+      await expect(dialog.locator('ol > li')).toHaveText(['a_parent', 'z_child']);
+      const confirmation = dialog.getByLabel(batch.columnConfirmation, { exact: true });
+      await expect(confirmation).toHaveAttribute('placeholder', 'main');
+      await confirmation.fill('main');
+      await dialog.getByRole('button', { name: batch.applyColumns, exact: true }).click();
+    };
+    await apply();
+    await expect(dialog.getByText(columnMessages.rolledBack, { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.sqliteColumns?.phase === 'rolled-back')?.sqliteColumns)).toMatchObject({
+      tables: ['a_parent', 'z_child'], requestedStatements: 3, completedStatements: 2, rollbackAcknowledged: true,
+    });
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+
+    const repair = new DatabaseSync(targetPath);
+    try {
+      repair.exec('DROP VIEW child_lookup; CREATE VIEW child_lookup AS SELECT z_child.ref AS linked FROM z_child CROSS JOIN lookup;');
+    } finally { repair.close(); }
+    await apply();
+    await expect(dialog.getByText(columnMessages.committed, { exact: true })).toBeVisible();
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare('SELECT CAST(id AS TEXT) AS id,sku,memo FROM a_parent').get())
+        .toEqual({ id: '9007199254740993', sku: '精确值', memo: '保留' });
+      expect(db.prepare('SELECT parent_sku FROM z_child INDEXED BY child_ref').get()).toEqual({ parent_sku: '精确值' });
+      expect(db.prepare('SELECT linked FROM child_lookup').get()).toEqual({ linked: '精确值' });
+      expect(db.prepare('SELECT "from","to" FROM pragma_foreign_key_list(\'z_child\')').get())
+        .toEqual({ from: 'parent_sku', to: 'sku' });
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(() => db.exec("INSERT INTO z_child VALUES(2,'未知')")).toThrow(/FOREIGN KEY constraint failed/);
+    } finally { db.close(); }
+    await compare.click();
+    for (const table of ['a_parent', 'z_child']) {
+      await expect(row(table).getByText(batch.different, { exact: true })).toBeVisible();
+      await expect(row(table).getByText(batch.columnChanges, { exact: true })).toHaveCount(0);
+      await expect(row(table).getByText(batch.foreignChanges, { exact: true })).toHaveCount(0);
+    }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 多表同步 CHECK、UNIQUE、主外键及补建按最终外键整批提交', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

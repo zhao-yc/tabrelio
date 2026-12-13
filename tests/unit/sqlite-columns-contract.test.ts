@@ -61,7 +61,7 @@ describe('SQLite普通表原生字段管理合同', () => {
     expect(sqliteColumnsPreviewOutputSchema.parse(value)).toEqual(value); for (const patch of [{ added: 2 }, { confirmation: 'main.other' }, { requestedStatements: 5 }]) expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...value, ...patch }).success).toBe(false);
     expect(plan.sql.join('\n')).not.toMatch(/writable_schema|CREATE TABLE|DROP TABLE|PRAGMA|ATTACH|INSERT|REPLACE/i);
   });
-  it('多表计划保留执行顺序和全库确认，拒绝重复目录、跨连接和跨对象重命名', () => {
+  it('多表计划保留执行顺序和全库确认，支持多表改名并拒绝重复目录、跨连接及混合对象改名', () => {
     const first: { target: SqliteColumnsTarget; actions: SqliteColumnsAction[] } = { target, actions: [{ kind: 'add', column: column() }] };
     const second: typeof first = {
       target: { ...target, table: '已有表' }, actions: [{ kind: 'nullable', name: 'note', nullable: false }],
@@ -77,7 +77,16 @@ describe('SQLite普通表原生字段管理合同', () => {
     const input = { catalogueId: 'first', taskId: 'preview', actions: first.actions, additional: [{ catalogueId: 'second', actions: second.actions }] };
     expect(validateCommand('sqlite.columns.preview', input)).toEqual(input);
     expect(() => validateCommand('sqlite.columns.preview', { ...input, additional: [{ ...input.additional[0], catalogueId: 'first' }] })).toThrow();
-    expect(() => validateCommand('sqlite.columns.preview', { ...input, additional: [{ catalogueId: 'second', actions: [{ kind: 'rename', name: 'a', newName: 'b' }] }] })).toThrow();
+    const renames: SqliteColumnsAction[] = [{ kind: 'rename', name: 'a', newName: 'b' }];
+    const renamed = { ...input, additional: [{ catalogueId: 'second', actions: renames }] };
+    expect(validateCommand('sqlite.columns.preview', renamed)).toEqual(renamed);
+    const renamePlan = buildSqliteColumnsGroupPlan([first, { ...second, actions: renames }]);
+    expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...preview, ...renamePlan }).success).toBe(true);
+    expect(renamePlan.sql.at(-1)).toContain('RENAME COLUMN "a" TO "b"');
+    expect(() => validateCommand('sqlite.columns.preview', {
+      ...renamed, indexActions: [{ kind: 'drop', name: 'old_index' }],
+    })).toThrow();
+    expect(() => buildSqliteColumnsGroupPlan([first, { ...second, actions: renames, indexActions: [{ kind: 'drop', name: 'old_index' }] }])).toThrow();
     const drops = { ...input, additional: [{ catalogueId: 'second', actions: [{ kind: 'drop', name: 'extra' }] }] };
     expect(() => validateCommand('sqlite.columns.preview', drops)).toThrow();
     expect(validateCommand('sqlite.columns.preview', { ...drops, confirmDrop: true })).toEqual({ ...drops, confirmDrop: true });

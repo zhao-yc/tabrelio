@@ -1710,8 +1710,9 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     {sqliteDataCompare && <SqliteDataCompareDialog connections={connections.filter(profile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)} onClose={() => setSqliteDataCompare(false)}/>}
     {sqliteStructureCompare && <SqliteStructureCompareDialog
       connections={connections.filter((profile): profile is SqliteConnectionProfile => profile.dialect === 'sqlite' && !!profile.sqlite.filePath && !profile.pendingFiles?.length)}
-      versions={state.connectionVersions} onApplied={(target, version, confirmed, scope) =>
-        (scope === 'rebuild' ? refreshSqliteRebuildTarget : scope === 'columns' ? refreshSqliteColumnsTarget : refreshSqliteIndexesTarget)(target, version, confirmed)}
+      versions={state.connectionVersions} onApplied={(target, version, confirmed, scope, refreshDependencies) =>
+        (scope === 'rebuild' || refreshDependencies ? refreshSqliteRebuildTarget :
+          scope === 'columns' ? refreshSqliteColumnsTarget : refreshSqliteIndexesTarget)(target, version, confirmed)}
       onObjectApplied={finishSqliteObjects} onObjectUncertain={(target, action, version, views) => invalidateSqliteObjects(target, version, action, false, undefined, views)}
       onCombinedTriggersApplied={(target, changes, version, verified) => {
         const first = changes[0];

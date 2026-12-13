@@ -103,8 +103,8 @@ export const sqliteColumnsPreviewSchema = budget.pipe(columnSelection.extend({
     input.create && selections.length + sqliteStructureCopyNames(input.create).length > sqliteTableCopyBatchLimit ||
     selections.some(selection => !selection.actions.length && !selection.indexActions && !selection.triggerActions))
     context.addIssue({ code: 'custom', message: 'SQLite字段批次目录重复、缺少动作或超过128项操作' });
-  if (!validColumnGroup(actions, !!input.additional || !!input.create || indexes > 0 || triggers.length > 0, input.confirmDrop))
-    context.addIssue({ code: 'custom', message: 'SQLite字段批次仅支持新增、修改可空性及明确确认的删除，重命名使用单表管理' });
+  if (!validColumnGroup(actions, !!input.additional, !!input.create || indexes > 0 || triggers.length > 0, input.confirmDrop))
+    context.addIssue({ code: 'custom', message: columnGroupError });
 }));
 function triggerStatements(actions: readonly Pick<SqliteTriggerBatchItem, 'action'>[]): number {
   return actions.reduce((sum, value) => sum + (value.action === 'replace' ? 2 : 1), 0);
@@ -112,10 +112,12 @@ function triggerStatements(actions: readonly Pick<SqliteTriggerBatchItem, 'actio
 function hasStructureChanges(columns: number, indexes: number, triggers: number, mixed = false): boolean {
   return columns > 0 || (mixed ? indexes > 0 || triggers > 0 : indexes > 0 && triggers > 0);
 }
-function validColumnGroup(actions: readonly SqliteColumnsAction[], batch: boolean, confirmDrop?: true): boolean {
+const columnGroupError = 'SQLite联合字段计划须明确确认删除；重命名需与同步索引、触发器、补建和结构删除分开';
+function validColumnGroup(actions: readonly SqliteColumnsAction[], batch: boolean, withObjects: boolean, confirmDrop?: true): boolean {
   const drops = actions.some(action => action.kind === 'drop');
-  return (!confirmDrop || drops) && (!batch || !drops || confirmDrop === true) &&
-    (!(batch || confirmDrop) || actions.every(action => action.kind !== 'rename'));
+  const renames = actions.some(action => action.kind === 'rename');
+  return (!confirmDrop || drops) && (!(batch || withObjects) || !drops || confirmDrop === true) &&
+    (!renames || !(withObjects || confirmDrop));
 }
 const batchTables = z.array(name).min(2).max(sqliteTableCopyBatchLimit)
   .refine(tables => new Set(tables.map(fold)).size === tables.length).optional();
@@ -161,7 +163,8 @@ export const sqliteColumnsPreviewOutputSchema = budget.pipe(z.object({
     !triggerTablesMatch(value.target, value.tables, triggers) || JSON.stringify(required) !== JSON.stringify(value.requiredAcknowledgements) ||
     value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.confirmDrop, created) ||
     value.tables && value.tables[0] !== value.target.table || value.confirmDrop && (!value.removed || value.renamed) ||
-    (value.tables || created || indexes || triggers.length) && (value.renamed || value.removed && !value.confirmDrop))
+    (created || indexes || triggers.length) && value.renamed ||
+    (value.tables || created || indexes || triggers.length) && value.removed && !value.confirmDrop)
     context.addIssue({ code: 'custom', message: 'SQLite字段预览数量或准确确认目标矛盾' });
 }));
 export const sqliteColumnsApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024),
@@ -241,8 +244,8 @@ export function buildSqliteColumnsGroupPlan(selections: readonly { target: Sqlit
   const triggerPlan = buildSqliteStructureTriggerPlan(selections);
   if (!hasStructureChanges(actions.length, indexed.length, triggerPlan?.triggers.length ?? 0, !!createdTables) ||
     selections.some(entry => !entry.actions.length && !entry.indexActions?.length && !entry.triggerActions?.length) ||
-    !validColumnGroup(actions, selections.length > 1 || !!createdTables || indexed.length > 0 || !!triggerPlan, confirmDrop))
-    throw Error('SQLite字段批次仅支持新增、修改可空性及明确确认的删除，重命名使用单表管理');
+    !validColumnGroup(actions, selections.length > 1, !!createdTables || indexed.length > 0 || !!triggerPlan, confirmDrop))
+    throw Error(columnGroupError);
   const columns = selections.flatMap(selection => selection.actions.length ? buildSqliteColumnsPlan(selection.target, selection.actions).sql : []);
   const indexes = indexed.length ? buildSqliteIndexesGroupPlan(indexed) : undefined;
   const storedTriggers = triggerPlan?.stored ?? [];

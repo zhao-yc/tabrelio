@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsInspectOutput, SqliteColumnsPreviewOutput, SqliteColumnsSelection, SqliteStructureCopy } from '../../shared/sqliteColumns';
 import type { SqliteTableRebuildPreviewInput, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
@@ -12,7 +12,7 @@ import { errorMessage, invoke, uid } from '../lib';
 import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
 import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
-  type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
+  sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks, type SqliteCheckDifference } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques, type SqliteUniqueDifference } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey, type SqlitePrimaryKeyDifference } from '../sqliteStructurePrimaryKeyCompare';
@@ -27,6 +27,7 @@ import type { SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
+import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
 import { ErrorBox, Field, Modal } from './ui';
 
 export type SqliteStructurePair = { source: SqliteStructureSelection; target: SqliteStructureSelection };
@@ -34,7 +35,7 @@ type Directory = { scope: string; source: string[]; target: string[]; sourceView
 type TargetChoice = string | { newTarget: string };
 type Row = { source: string; target: string; createName: string; newTarget?: string; missing: boolean };
 type NewTablePair = { source: string; name: string };
-type Difference = { tableChanged: boolean; columns: SqliteColumnDifference[]; sourceOrder: string[]; targetOrder: string[];
+type Difference = { tableChanged: boolean; columns: readonly SqliteColumnDifference[]; sourceOrder: string[]; targetOrder: string[];
   checks: SqliteCheckDifference[]; uniques: SqliteUniqueDifference[]; primary: SqlitePrimaryKeyDifference[]; foreign: SqliteForeignKeyDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
 type TableWriter = 'indexes' | 'columns' | 'rebuild';
 type Writer = TableWriter | 'triggers';
@@ -186,7 +187,7 @@ async function previewCombinedStructure(groups: readonly TableChanges[], nextTas
 async function previewSelected<Catalogue extends { catalogueId: string }, Change extends { name: string }, Action, Output>(
   groups: { pair: SqliteStructurePair; changes: Change[] }[], writer: Writer, nextTask: () => string, services: {
     inspect(input: SqliteStructureSelection & { database: 'main'; taskId: string }): Promise<Catalogue>;
-    compare(source: Catalogue, target: Catalogue): Change[];
+    compare(source: Catalogue, target: Catalogue, chosen: readonly Change[]): readonly Change[];
     actions(change: Change): Action[];
     preview(input: Selection<Action> & { additional?: Selection<Action>[]; taskId: string }): Promise<Output>;
     changed: string;
@@ -200,7 +201,7 @@ async function previewSelected<Catalogue extends { catalogueId: string }, Change
       await releaseCatalogue(writer, left.catalogueId);
       const right = await services.inspect({ ...pair.target, database: 'main', taskId: nextTask() });
       catalogues.push(right.catalogueId);
-      if (!sameSelectedChanges(changes, services.compare(left, right))) throw Error(services.changed);
+      if (!sameSelectedChanges(changes, services.compare(left, right, changes))) throw Error(services.changed);
       selections.push({ catalogueId: right.catalogueId, actions: changes.flatMap(services.actions) });
     }
     const [first, ...additional] = selections;
@@ -299,7 +300,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   visible: boolean; revision: number; onDetail(pair: SqliteStructurePair): void;
   onViews(scope: SqliteViewSyncScope): void;
   onCreated(result: SqliteTableCreateOutcome, version: number): void;
-  onStructureApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, writer: TableWriter): void;
+  onStructureApplied(target: SqliteIndexesTarget, version: number, confirmed: boolean, writer: TableWriter, refreshDependencies?: boolean): void;
   onObjectApplied(outcome: SqliteObjectsOutcome, version: number): void;
   onObjectUncertain(target: SqliteObjectsTarget, action: SqliteObjectsAction, version: number): void;
   onCombinedTriggersApplied(target: SqliteIndexesTarget, changes: readonly SqliteTriggerBatchItem[], version: number, verified: boolean): void;
@@ -314,6 +315,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [draftNewTarget, setDraftNewTarget] = useState('');
   const [measured, setMeasured] = useState<{ revision: number; scope: string; counts: Map<string, Difference> }>();
   const [picked, setPicked] = useState<Partial<Record<SelectionWriter, Map<string, Set<string>>>>>({});
+  const [columnRenames, setColumnRenames] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map());
+  const [editingColumnPair, setEditingColumnPair] = useState<{ table: string; column: string }>();
   const [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
   const [preview, setPreview] = useState<Preview>(), [confirmation, setConfirmation] = useState('');
   const [selectedViews, setSelectedViews] = useState<Map<string, string>>(() => new Map());
@@ -371,7 +374,18 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     views.some(view => !sqliteTableCopyDraftSchema.shape.name.safeParse(view.name).success) ? text.invalidViewTarget :
       new Set(missingNames).size !== missingNames.length ? text.duplicateObjectTargets : '';
   const canCreate = !!directory && source !== target && (missing.length > 0 || views.length > 0) && !createError && !viewError && !targetProfile?.sqlite.readOnly;
-  const differences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
+  const rawDifferences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
+  const renameChoicesByTable = useMemo(() => new Map([...(rawDifferences ?? [])]
+    .map(([table, difference]) => [table, sqliteStructureColumnRenameChoices(difference.columns)] as const)), [rawDifferences]);
+  const differences = useMemo(() => {
+    if (!rawDifferences || !columnRenames.size) return rawDifferences;
+    const paired = new Map(rawDifferences);
+    for (const [table, mappings] of columnRenames) {
+      const entry = paired.get(table);
+      if (entry) paired.set(table, { ...entry, columns: sqliteStructureColumnRenames(entry.columns, mappings) });
+    }
+    return paired;
+  }, [rawDifferences, columnRenames]);
   const pairFor = (row: Row): SqliteStructurePair => ({ source: { connectionId: source, table: row.source }, target: { connectionId: target, table: row.target } });
   const parentTables = new Map(rows.filter(row => row.target).map(row => [fold(row.source), row.target]));
   const newParentTables = new Map(rows.filter(row => row.missing).map(row => [fold(row.source), { source: row.source, target: row.createName }]));
@@ -392,6 +406,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const columnGroups = selectedChanges.flatMap(({ pair, columns }) => columns.length ? [{ pair, changes: columns }] : []);
   const rebuildGroups = selectedChanges.filter(hasColumnSelection);
   const needsRebuild = rebuildGroups.some(group => group.columnOrder || group.checks.length > 0 || group.uniques.length > 0 || group.primary.length > 0 || group.foreign.length > 0 || group.columns.some(change => !change.action && (change.rebuild || change.addition)));
+  const renamesColumns = columnGroups.some(group => group.changes.some(change => change.action?.kind === 'rename'));
+  const renameConflict = renamesColumns && (needsRebuild || columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')));
   const requiredForeignParents = rebuildGroups.flatMap(group => group.foreign.flatMap(key => key.requiredParent ? [key.requiredParent] : []));
   const missingForeignParents = requiredForeignParents.some(parent => !missing.some(row => row.source === parent.source && row.createName === parent.target));
   const missingConstraintParts = rebuildGroups.some(({ columns, checks, uniques, primary, foreign }) => {
@@ -401,7 +417,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     return [...checks, ...uniques, ...primary, ...foreign].some(key => key.requiredColumns?.some(column => !additions.has(fold(column)))) ||
       columns.some(column => column.requiredConstraints?.some(key => !keys.has(key)));
   });
-  const canPreviewColumns = rebuildGroups.length > 0 && !missingConstraintParts && !requiredForeignParents.length && !targetProfile?.sqlite.readOnly;
+  const canPreviewColumns = rebuildGroups.length > 0 && !missingConstraintParts && !requiredForeignParents.length &&
+    !renameConflict && !targetProfile?.sqlite.readOnly;
   const indexesNeedColumns = indexGroups.some(group => group.changes.some(index => index.requiredColumns));
   const missingIndexColumns = selectedChanges.some(({ columns, indexes }) => {
     const added = new Set(columns.flatMap(column => column.action?.kind === 'add' ? [fold(column.action.column.name)] :
@@ -411,9 +428,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const triggerGroups = selectedChanges.flatMap(({ pair, triggers }) => triggers.length ? [{ pair, changes: triggers }] : []);
   const triggerCount = triggerGroups.reduce((count, group) => count + group.changes.length, 0);
   const kinds = [indexGroups.length, rebuildGroups.length, triggerCount].filter(count => count > 0).length;
-  const canPreviewCombined = kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns &&
+  const canPreviewCombined = !renamesColumns && kinds >= 2 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns &&
     !missingConstraintParts && !requiredForeignParents.length && !targetProfile?.sqlite.readOnly;
-  const canPreviewMixed = canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !missingConstraintParts && !missingForeignParents;
+  const canPreviewMixed = !renamesColumns && canCreate && kinds > 0 && triggerCount <= sqliteTriggerBatchLimit && !missingIndexColumns && !missingConstraintParts && !missingForeignParents;
   const canPreviewTriggers = triggerCount > 0 && triggerCount <= sqliteTriggerBatchLimit && !targetProfile?.sqlite.readOnly;
   const reviewed = directory ? preview : undefined, plan = reviewed?.data;
   const requiredAcknowledgements = reviewed?.kind === 'triggers' || reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild'
@@ -434,7 +451,33 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     if (previous) void releasePreview(previous);
   }
   function clearComparison() {
-    setMeasured(undefined); setPicked({});
+    setMeasured(undefined); setPicked({}); setColumnRenames(new Map()); setEditingColumnPair(undefined);
+  }
+  function pairColumn(table: string, column: string, targetColumn: string) {
+    const choices = renameChoicesByTable.get(table);
+    if (running.current || unknown || !choices || !selected.has(table) || targetProfile?.sqlite.readOnly) return;
+    const { sources, targets } = choices;
+    const current = columnRenames.get(table);
+    if (!sources.has(column) || targetColumn &&
+      (!targets.includes(targetColumn) || [...(current ?? [])].some(([name, target]) => name !== column && target === targetColumn))) return;
+    clearPlan(); setReceipt(''); setError('');
+    const mappings = new Map(current);
+    if (targetColumn) mappings.set(column, targetColumn);
+    else mappings.delete(column);
+    setColumnRenames(previous => {
+      const next = new Map(previous);
+      if (mappings.size) next.set(table, mappings);
+      else next.delete(table);
+      return next;
+    });
+    // 配对后的重命名需要重新勾选，原有新增或删除选择不沿用。
+    setPicked(previous => {
+      const tables = new Map(previous.columns), chosen = new Set(tables.get(table));
+      chosen.delete(column);
+      if (targetColumn) chosen.delete(targetColumn);
+      tables.set(table, chosen);
+      return { ...previous, columns: tables };
+    });
   }
   function toggleDifference(writer: SelectionWriter, table: string, name: string, checked: boolean) {
     clearPlan(); setReceipt(''); setError('');
@@ -618,7 +661,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       } else if (kind === 'preview-indexes') {
         clearPlan();
         const selected = await previewSelected(indexGroups, 'indexes', nextTask, {
-          inspect: input => invoke('sqlite.indexes.inspect', input), compare: compareSqliteIndexes,
+          inspect: input => invoke('sqlite.indexes.inspect', input), compare: (left, right) => compareSqliteIndexes(left, right),
           actions: change => change.actions, preview: input => invoke('sqlite.indexes.preview', input), changed: text.indexChanged,
         });
         await publish({ kind: 'indexes', ...selected });
@@ -630,7 +673,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           return;
         }
         const selected = await previewSelected(columnGroups, 'columns', nextTask, {
-          inspect: input => invoke('sqlite.columns.inspect', input), compare: compareSqliteColumns,
+          inspect: input => invoke('sqlite.columns.inspect', input),
+          compare: (left, right, changes) => sqliteStructureColumnRenames(compareSqliteColumns(left, right),
+            new Map(changes.flatMap(change => change.action?.kind === 'rename' ? [[change.name, change.action.name] as const] : []))),
           actions: change => change.action ? [change.action] : [], preview: input => invoke('sqlite.columns.preview', {
             ...input, ...(columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')) ? { confirmDrop: true as const } : {}),
           }), changed: text.columnChanged,
@@ -650,7 +695,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         if (reviewed.kind === 'triggers') assertSqliteObjectsTargetAvailable(reviewed.data.target, useWorkspace.getState());
         if ((reviewed.kind === 'columns' || reviewed.kind === 'rebuild') && reviewed.data.triggers)
           assertSqliteObjectsTargetAvailable({ connectionId: data.target.connectionId, database: 'main', kind: 'trigger', name: reviewed.data.triggers[0].name }, useWorkspace.getState());
-        if (reviewed.kind === 'columns' && (reviewed.data.confirmDrop || reviewed.data.indexes))
+        if (reviewed.kind === 'columns' && (reviewed.data.confirmDrop || reviewed.data.indexes || reviewed.data.renamed))
           for (const table of reviewed.data.tables ?? [reviewed.data.target.table])
             assertSqliteColumnsTargetAvailable({ ...reviewed.data.target, table }, useWorkspace.getState());
         if (reviewed.kind === 'rebuild') assertSqliteTableRebuildTargetAvailable(reviewed.data.target, useWorkspace.getState());
@@ -685,7 +730,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             return;
           }
           if (reviewed.kind !== 'create') {
-            if (reviewed.kind === 'columns' && (reviewed.data.triggers || reviewed.createdPairs)) sentCombined = reviewed.data;
+            if (reviewed.kind === 'columns' && (reviewed.data.triggers || reviewed.createdPairs || reviewed.data.renamed)) sentCombined = reviewed.data;
             const result = reviewed.kind === 'indexes' ? await invoke('sqlite.indexes.apply', input) :
               await invoke('sqlite.columns.apply', { ...input, ...(reviewed.data.requiredAcknowledgements ? { acknowledgements } : {}) });
             sentCombined = undefined;
@@ -696,7 +741,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               const verified = result.fact.commitAcknowledged && result.definitionVerified === true;
               if (reviewed.kind === 'columns' && reviewed.data.triggers)
                 onCombinedTriggersApplied(result.target, reviewed.data.triggers, targetVersion, verified);
-              for (const table of result.fact.tables ?? [result.target.table]) onStructureApplied({ ...result.target, table }, targetVersion,
+              if (reviewed.kind === 'columns' && reviewed.data.renamed) onStructureApplied(result.target, targetVersion, verified, 'columns', true);
+              else for (const table of result.fact.tables ?? [result.target.table]) onStructureApplied({ ...result.target, table }, targetVersion,
                 verified, reviewed.kind);
               if (verified && reviewed.kind === 'columns' && reviewed.createdPairs) await refreshCreated(reviewed.createdPairs, reviewed.data.createdViews);
             }
@@ -721,7 +767,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       if (live.current && sentCombined) {
         clearComparison(); setUnknown(true);
         if (sentCombined.triggers) onCombinedTriggersApplied(sentCombined.target, sentCombined.triggers, targetVersion, false);
-        for (const table of sentCombined.tables ?? [sentCombined.target.table])
+        if (sentCombined.renamed) onStructureApplied(sentCombined.target, targetVersion, false, 'columns', true);
+        else for (const table of sentCombined.tables ?? [sentCombined.target.table])
           onStructureApplied({ ...sentCombined.target, table }, targetVersion, false, 'columns');
       }
       if (live.current && sentRebuild) {
@@ -800,6 +847,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       {missingIndexColumns && <p role="status">{text.pickIndexColumns}</p>}
       {missingConstraintParts && <p role="status">{text.pickConstraintParts}</p>}
       {missingForeignParents && <p role="status">{text.pickForeignParents}</p>}
+      {renameConflict && <p role="status">{common.renameColumnConflict}</p>}
+      {renamesColumns && (kinds > 1 || canCreate) && <p role="status">{text.renameColumnObjects}</p>}
       {(createError || viewError) && <p role="alert">{createError || viewError}</p>}
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
       {loaded && !directory && <p role="alert">{text.changed}</p>}
@@ -807,6 +856,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         <div className="schema-compare-results"><table><thead><tr><th>{common.source + common.table}</th><th>{common.target + common.table}</th><th>{common.compare}</th></tr></thead><tbody>
           {visibleRows.map(row => {
             const difference = differences?.get(row.source);
+            const renameChoices = targetProfile?.sqlite.readOnly ? undefined : renameChoicesByTable.get(row.source);
             const selectedChange = selectedChanges.find(group => group.pair.source.table === row.source);
             const status = row.newTarget !== undefined
               ? row.missing ? text.missingNamed(row.newTarget) : text.newTargetOccupied(row.newTarget)
@@ -828,14 +878,24 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               </div>}
             </div>}</td>
             <td>{difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers.length, difference.checks.length, difference.uniques.length, difference.primary.length, difference.foreign.length)}</p>
-              {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <label key={column.name} className="inline-field">
-                <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
-                  disabled={locked || !selected.has(row.source) || !(column.action || column.rebuild || column.addition)} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
-                {column.name} · {column.addition && 'generation' in column.addition ? common.addGenerated(column.addition.generation.storage) :
-                  column.action?.kind === 'add' || column.addition ? common.create : column.action?.kind === 'drop' ? common.dropColumn :
-                  column.action?.kind === 'nullable' ? text.nullableColumn : column.rebuild ? common.columnChange(column.rebuild) : text.columnDetail}
-                {column.requiredConstraints && <span>{text.columnNeedsConstraints}</span>}
-              </label>)}</details>}
+              {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <div key={column.name}>
+                <label className="inline-field">
+                  <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
+                    disabled={locked || !selected.has(row.source) || !(column.action || column.rebuild || column.addition)} onChange={event => toggleDifference('columns', row.source, column.name, event.target.checked)}/>
+                  {column.name} · {column.addition && 'generation' in column.addition ? common.addGenerated(column.addition.generation.storage) :
+                    column.action?.kind === 'add' || column.addition ? common.create : column.action?.kind === 'drop' ? common.dropColumn :
+                    column.action?.kind === 'rename' ? common.renameColumn(column.action.name, column.action.newName) :
+                      column.action?.kind === 'nullable' ? text.nullableColumn : column.rebuild ? common.columnChange(column.rebuild) : text.columnDetail}
+                  {column.requiredConstraints && <span>{text.columnNeedsConstraints}</span>}
+                </label>
+                {renameChoices?.sources.has(column.name) && renameChoices.targets.length > 0 &&
+                  <SqliteStructureColumnPair table={row.source} column={column.name} targets={renameChoices.targets} pairs={columnRenames.get(row.source)}
+                    editing={editingColumnPair?.table === row.source && editingColumnPair.column === column.name}
+                    disabled={locked || !selected.has(row.source)}
+                    onToggle={() => setEditingColumnPair(previous => previous?.table === row.source && previous.column === column.name
+                      ? undefined : { table: row.source, column: column.name })}
+                    onChange={targetColumn => pairColumn(row.source, column.name, targetColumn)}/>}
+              </div>)}</details>}
               {selectedChange?.proposedOrder && <div>
                 <label className="inline-field"><input type="checkbox" checked={!!selectedChange.columnOrder} disabled={locked || targetProfile?.sqlite.readOnly}
                   onChange={event => toggleDifference('order', row.source, row.source, event.target.checked)}/>{text.alignColumnOrder(row.source)}</label>
@@ -911,6 +971,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         {combined && <p>{text.combinedCounts(combined.added, combined.removed)}</p>}
         {combinedTriggers && <ul>{combinedTriggers.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>)}</ul>}
         {removedColumns !== undefined && <p>{common.dropColumnWarning(removedColumns)}</p>}
+        {reviewed.kind === 'columns' && reviewed.data.renamed > 0 && <p>{common.renameColumnSnapshot}</p>}
         {reviewed.kind === 'triggers' ? <ol>{reviewed.data.triggers?.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>) ??
           <li>{reviewed.data.target.name} · {actionLabels[reviewed.data.action]}</li>}</ol> :
           <ol>{(reviewed.data.tables ?? (reviewed.kind === 'create' && createdViews ? [] : [reviewed.data.target.table])).map(name => <li key={name}>{name}</li>)}
