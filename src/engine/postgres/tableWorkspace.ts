@@ -23,7 +23,7 @@ import {
 } from '../../shared/postgresTable';
 import type { PostgresConnection } from './connection';
 import type { PostgresSyncEvidence, PostgresSyncRow } from './dataCompare';
-import { postgresDataCompareLimits } from '../../shared/postgresDataCompare';
+import { readPostgresCompareKeys } from './compareKeys';
 import { tableDataKey } from '../tableDataDifferences';
 import { readPostgresSqlExportSettings, type PostgresSqlExportSettings, type PostgresTableBackupSql } from './sqlExport';
 import { readPostgresTableBackup } from './tableBackup';
@@ -64,7 +64,7 @@ interface Original extends PostgresReferenceRowVersion { digest: string; key: st
 interface Write { kind: keyof Capabilities; sql: string; values: unknown[]; original?: Original; expected?: DataRow; }
 interface MappedSyncKeys {
   columns: Pick<PostgresTableColumn, 'name' | 'type'>[];
-  selected: Map<string, { before: boolean; after: boolean }>;
+  selected: Map<string, { values: CellValue[]; before: boolean; after: boolean }>;
 }
 interface WriteGroup { expected: Relation; table: string; writes: Write[]; mapped?: { columns: string[]; keys: MappedSyncKeys }; }
 export interface PostgresSyncGroup { evidence: PostgresSyncEvidence; table: string; rows: PostgresSyncRow[]; }
@@ -244,16 +244,15 @@ function columnIdentifier(relation: Relation, name: string): string {
 
 /** 自定义键可能没有唯一索引。在排除并发写入的表锁内，按比较的同一规则核对所选键的实际行数。 */
 async function verifyMappedSyncKeys(connection: PostgresConnection, relation: Relation, keys: MappedSyncKeys, phase: 'before' | 'after') {
-  const limits = postgresDataCompareLimits;
-  const projection = keys.columns.map(column => postgresIdentifier(column.name)).join(', ');
   const types = keys.columns.map(column => column.type);
-  const result = await connection.query('SELECT ' + projection + ' FROM ' + only(relation) + ' LIMIT $1',
-    [limits.rows + 1], { rows: limits.rows, bytes: limits.bytes });
-  if (result.truncated || result.rows.length > limits.rows) throw Error('PostgreSQL 映射键复核超过比较预算');
+  const scope = new Map([...keys.selected].map(([id, key]) => [id, key.values]));
+  const rows = await readPostgresCompareKeys(connection, { relation: only(relation), columns: keys.columns,
+    keys: keys.columns.map(column => column.name), scope });
+  if (!rows) throw Error('PostgreSQL 映射键复核超过比较预算');
   const counts = new Map<string, number>();
-  for (const row of result.rows) {
+  for (const row of rows) {
     const id = tableDataKey(keys.columns.map((_, index) => row['c' + index]), types);
-    if (keys.selected.has(id)) counts.set(id, (counts.get(id) ?? 0) + 1);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
   }
   for (const [key, expected] of keys.selected) {
     if ((counts.get(key) ?? 0) !== Number(expected[phase])) {
@@ -1184,13 +1183,14 @@ export class PostgresTableWorkspace {
     const keys = evidence.mappedKeys?.map(name => fields.find(column => column.name === name)!);
     const keyTypes = keys?.map(column => column.type) ?? [];
     const keyPositions = keys?.map(column => evidence.columns.indexOf(column.name)) ?? [];
-    const selected = new Map<string, { before: boolean; after: boolean }>();
+    const selected: MappedSyncKeys['selected'] = new Map();
     const writes: Write[] = rows.map(({ before, after, version }) => {
       if (before && !version) throw Error('PostgreSQL 同步缺少右侧原行版本');
       const original = before && version ? { ...version, digest: digest(project(before)), key: '' } : undefined;
       if (keys) {
         const row = before ?? after!;
-        selected.set(tableDataKey(keyPositions.map(index => row[index]), keyTypes), { before: !!before, after: !!after });
+        const values = keyPositions.map(index => row[index]);
+        selected.set(tableDataKey(values, keyTypes), { values, before: !!before, after: !!after });
       }
       if (!after) {
         if (!original) throw Error('PostgreSQL 同步缺少删除原行');

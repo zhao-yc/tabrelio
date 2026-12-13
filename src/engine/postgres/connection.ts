@@ -93,6 +93,7 @@ export class PostgresConnection {
   private stopped = false;
   version = '';
   database = '';
+  serverEncoding = '';
   backendStart = '';
   serverIdentity = '';
   standardStrings = true;
@@ -226,6 +227,8 @@ export class PostgresConnection {
       (message: { parameterName: string; parameterValue: string }) => {
         if (message.parameterName === 'standard_conforming_strings')
           this.standardStrings = message.parameterValue === 'on';
+        if (message.parameterName === 'server_encoding')
+          this.serverEncoding = message.parameterValue.toUpperCase();
         if (message.parameterName === 'client_encoding' && message.parameterValue.toUpperCase() !== 'UTF8')
           this.broken = true;
       },

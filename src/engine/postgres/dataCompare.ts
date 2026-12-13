@@ -1,12 +1,13 @@
 import { mappedColumns, mappedKeyNames, type CompareSide, type DataCompareMapping } from '../../shared/dataCompareMapping';
 import { compareFilterColumn } from '../../shared/dataComparePairFilter';
-import type { CellValue } from '../../shared/contracts';
+import type { CellValue, DataRow } from '../../shared/contracts';
 import { postgresDataCompareLimits as limits, type PostgresDataCompareEndpoint, type PostgresDataCompareInput, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import { postgresIdentifier } from '../../shared/postgresSql';
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import type { PostgresConnection } from './connection';
+import { readPostgresCompareKeys, type PostgresCompareKeyScope } from './compareKeys';
 import { readRelation } from './tableWorkspace';
-import { compareMappedTableData, compareTableData, matchedTablePositions, type TableDataRead, type TableDataSnapshot } from '../tableDataDifferences';
+import { compareMappedTableData, compareTableData, matchedTablePositions, tableDataKey, type TableDataRead, type TableDataSnapshot } from '../tableDataDifferences';
 
 export interface PostgresCompareVersion { tid: string; version: string; tableOid: string; }
 export interface PostgresSyncRow { before?: CellValue[]; after?: CellValue[]; version?: PostgresCompareVersion; }
@@ -19,6 +20,10 @@ export interface PostgresSyncEvidence {
 interface Snapshot extends TableDataSnapshot {
   sync?: { relation: PostgresSyncEvidence['relation']; versions: PostgresCompareVersion[] };
 }
+export interface PostgresCompareRead extends TableDataRead<Snapshot> {
+  readKeys(scope: PostgresCompareKeyScope, keys: readonly string[]): Promise<Snapshot | undefined>;
+}
+const rowVersionSql = 'pg_catalog.json_build_array(ctid::text, xmin::text, tableoid::oid::text)::text';
 
 /** 读、写及写后核对使用相同的无损输出设置，防止会话默认值制造冲突。 */
 export async function configurePostgresCompare(connection: PostgresConnection, check: () => void) {
@@ -46,9 +51,9 @@ export async function inPostgresCompareSnapshot<T>(connection: PostgresConnectio
   return result;
 }
 
-/** 列名和表名取自真实目录。同侧的筛选结果、完整行及行版本均来自同一个只读事务。 */
+/** 列名和表名取自真实目录。调用方保持原读事务，先读筛选结果，再按两侧命中键回读。 */
 export async function readPostgresCompareTable(connection: PostgresConnection, endpoint: PostgresDataCompareEndpoint, filter: PostgresDataCompareInput['filter'], check: () => void,
-  { capture, verifyFilterScope = capture, mapping, side }: { capture: boolean; verifyFilterScope?: boolean; mapping?: DataCompareMapping; side: CompareSide }): Promise<TableDataRead<Snapshot>> {
+  { capture, mapping, side }: { capture: boolean; mapping?: DataCompareMapping; side: CompareSide }): Promise<PostgresCompareRead> {
   check();
   const relation = await readRelation(connection, endpoint.table);
   check();
@@ -78,20 +83,11 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
       return column && relation.syncColumns.includes(target) && (!column.generated || (key && column.identityAlways));
     })
     : relation.syncCompatible);
-  const read = async (includeVersion: boolean, filtered = false): Promise<Snapshot | undefined> => {
-    const result = await connection.query(
-      'SELECT ' + columns.map(column => postgresIdentifier(column.name)).join(', ') +
-      (includeVersion ? ', pg_catalog.json_build_array(ctid::text, xmin::text, tableoid::oid::text)::text' : '') +
-      ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (filtered ? ' WHERE ' + condition : '') + ' LIMIT $1',
-      filtered ? args : [limits.rows + 1], { rows: limits.rows, bytes: limits.bytes });
-    check();
-    if (result.truncated || result.rows.length > limits.rows) return;
-    if (result.columns.length !== columns.length + Number(includeVersion) || result.columns.slice(0, columns.length).some((column, index) => column.name !== columns[index].name))
-      throw Error('PostgreSQL 比较读取的字段与目录不一致');
-    const values = result.columns.slice(0, columns.length);
-    const rows = result.rows.map(row => values.map(column => row[column.key]));
+  const table = (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql;
+  const snapshot = (raw: DataRow[], includeVersion: boolean): Snapshot => {
+    const rows = raw.map(row => columns.map((_, index) => row['c' + index]));
     if (!includeVersion) return { keys, columns, rows };
-    const versions = result.rows.map(row => {
+    const versions = raw.map(row => {
       const [tid, version, tableOid] = JSON.parse(String(row['c' + columns.length]));
       if (typeof tid !== 'string' || !/^\(\d+,\d+\)$/.test(tid) || typeof version !== 'string' || !/^\d+$/.test(version) || tableOid !== relation.oid)
         throw Error('PostgreSQL 比较无法确认右侧原行版本');
@@ -99,13 +95,35 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
     });
     return { keys, columns, rows, sync: { relation, versions } };
   };
-  let filtered = await read(!condition && withVersion, !!condition);
+  const read = async (includeVersion: boolean): Promise<Snapshot | undefined> => {
+    const result = await connection.query(
+      'SELECT ' + columns.map(column => postgresIdentifier(column.name)).join(', ') +
+      (includeVersion ? ', ' + rowVersionSql : '') + ' FROM ' + table + (condition ? ' WHERE ' + condition : '') + ' LIMIT $1',
+      args, { rows: limits.rows, bytes: limits.bytes });
+    check();
+    if (result.truncated || result.rows.length > limits.rows) return;
+    if (result.columns.length !== columns.length + Number(includeVersion) || columns.some((column, index) => result.columns[index].name !== column.name))
+      throw Error('PostgreSQL 比较读取的字段与目录不一致');
+    return snapshot(result.rows, includeVersion);
+  };
+  let filtered = await read(!condition && withVersion);
   // 行版本也占字节。普通比较的映射证据超过预算时仍可读取只读结果。
   if (!filtered && !condition && withVersion && mapping) filtered = await read(false);
   if (!filtered) throw Error('PostgreSQL 比较超过每侧 10,000 行或 8 MiB，请缩小筛选范围');
-  // 仅成功结束但超限的完整查询可降级。SQL 错误会使当前事务失效，须交给上层收尾。
-  const complete = condition && verifyFilterScope ? await read(withVersion) : undefined;
-  return { filtered, complete };
+  const original = filtered;
+  return { filtered, async readKeys(scope, lookupKeys) {
+    // 仅成功结束但超限的查询可降级。SQL 错误会使当前事务失效，交给上层收尾。
+    const raw = await readPostgresCompareKeys(connection, { relation: table, columns, keys: lookupKeys,
+      scope, rowVersionSql: withVersion ? rowVersionSql : undefined }, check);
+    if (!raw) return;
+    const complete = snapshot(raw, withVersion);
+    const indexes = lookupKeys.map(name => columns.findIndex(column => column.name === name));
+    const types = indexes.map(index => columns[index].type);
+    const identify = (row: CellValue[]) => tableDataKey(indexes.map(index => row[index]), types);
+    const found = new Set(complete.rows.map(identify));
+    if (original.rows.some(row => !found.has(identify(row)))) return;
+    return complete;
+  } };
 }
 
 export function comparePostgresSnapshots(source: TableDataRead<Snapshot>, target: TableDataRead<Snapshot>, sharedSnapshot: boolean,

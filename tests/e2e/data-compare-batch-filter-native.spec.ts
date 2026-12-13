@@ -25,6 +25,7 @@ type FixtureConnection = { exec(sql: string): Promise<void>; read(sql: string): 
 test('多表同步使用各表筛选，既核对同键行也拒绝不完整范围', async ({}, info) => {
   test.setTimeout(90000);
   const sqlite = dialect === 'sqlite', postgres = dialect === 'postgresql';
+  const keyedScope = sqlite || postgres;
   const targetDialect = process.env.DBARK_BATCH_FILTER_TARGET_DIALECT ?? dialect;
   const user = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -68,13 +69,13 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     right = await open(1);
     const ddl = (column: string) => '(id INTEGER PRIMARY KEY, ' + column + ' INTEGER NOT NULL, note VARCHAR(32))' +
       (sqlite || postgres ? '' : ' ENGINE=InnoDB');
-    for (const db of [left, right]) for (const table of sqlite ? ['alpha', 'beta', 'gamma', 'delta'] : ['alpha', 'beta', 'gamma'])
+    for (const db of [left, right]) for (const table of keyedScope ? ['alpha', 'beta', 'gamma', 'delta'] : ['alpha', 'beta', 'gamma'])
       await db.exec('CREATE TABLE ' + table + ddl(db === right && table === 'alpha' ? 'district' : 'region'));
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
     await left.exec("INSERT INTO beta VALUES(11,0,'左更新二'),(12,73,'左新增二'),(15,41,'另一个范围')");
     await right.exec("INSERT INTO beta VALUES(11,73,'右原值二'),(13,73,'右删除二'),(16,41,'另一范围保留')");
-    if (sqlite) {
+    if (keyedScope) {
       const series = (start: number, end: number) => `WITH RECURSIVE seq(id) AS (VALUES(${start}) UNION ALL SELECT id+1 FROM seq WHERE id<${end})`;
       for (const db of [left, right]) {
         await db.exec(series(1000, 11000) + " INSERT INTO alpha SELECT id,0,'批次外' FROM seq");
@@ -163,7 +164,7 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     const rows = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr');
     const pair = (name: string) => rows.filter({ has: page.getByRole('cell', { name: relation(name), exact: true }) });
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
-    const filterPairs = sqlite ? [['beta', '73'], ['gamma', '99'], ['delta', '99']] : [['beta', '73'], ['gamma', '99']];
+    const filterPairs = keyedScope ? [['beta', '73'], ['gamma', '99'], ['delta', '99']] : [['beta', '73'], ['gamma', '99']];
     for (const [table, value] of filterPairs) {
       await pair(table).getByRole('button', { name: batch.editFilter, exact: true }).click();
       const editor = overview.getByRole('region', { name: batch.filterEditor(relation(table), relation(table)), exact: true });
@@ -180,9 +181,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await expect(pair(table)).toContainText('仅左侧 1 · 仅右侧 1 · 字段值不同 1');
     }
     await expect(pair('gamma')).toContainText(text.independentScope);
-    await expect(pair('gamma')).toContainText(sqlite
+    await expect(pair('gamma')).toContainText(keyedScope
       ? '仅左侧 5000 · 仅右侧 5001 · 字段值不同 0' : '仅左侧 0 · 仅右侧 0 · 字段值不同 0');
-    if (sqlite) {
+    if (keyedScope) {
       await expect(pair('beta')).toContainText('相同 130');
       await expect(pair('delta')).toContainText(text.matchedScope);
       await expect(pair('delta')).toContainText('仅左侧 0 · 仅右侧 0 · 字段值不同 0');
@@ -231,9 +232,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       [{ id: 11, region: 0, note: '左更新二' }, { id: 12, region: 73, note: '左新增二' }, { id: 16, region: 41, note: '另一范围保留' }],
     ]);
     expect(await data(left)).toEqual(sourceSnapshot);
-    if (sqlite) {
-      expect(await right.read("SELECT count(*) AS total FROM alpha WHERE id>=1000 AND district=0 AND note='批次外'")).toEqual([{ total: 10001 }]);
-      expect(await right.read("SELECT count(*) AS total FROM beta WHERE id>=1000 AND region=73 AND note='相同'")).toEqual([{ total: 130 }]);
+    if (keyedScope) {
+      expect(await right.read("SELECT CAST(count(*) AS INTEGER) AS total FROM alpha WHERE id>=1000 AND district=0 AND note='批次外'")).toEqual([{ total: 10001 }]);
+      expect(await right.read("SELECT CAST(count(*) AS INTEGER) AS total FROM beta WHERE id>=1000 AND region=73 AND note='相同'")).toEqual([{ total: 130 }]);
     }
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);

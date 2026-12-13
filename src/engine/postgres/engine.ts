@@ -76,7 +76,8 @@ import { postgresRestoreDatabaseName, type PostgresSqlFileResult } from '../../s
 import { readPostgresRestoreTarget, type PostgresRestoreTargetFacts } from './restoreTarget';
 import type { PostgresCompletionInput, PostgresCompletionResult } from '../../shared/postgresCompletion';
 import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgresExplainSql } from '../../shared/postgresExplain';
-import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, readPostgresCompareTable, type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
+import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, readPostgresCompareTable, type PostgresCompareRead, type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
+import { postgresCompareKeyScope } from './compareKeys';
 import { applyPostgresTransfer, preparePostgresTransfer, preparePostgresTransferBatch, stagePostgresTransfer } from './tableTransfer';
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
   postgresTableTransferLimits, postgresTableTransferPreviewSchema, type PostgresTableTransferBatchPreview,
@@ -929,7 +930,7 @@ export class PostgresEngine {
 
   /** 原文档的一次比较任务共享超时预算。取消只作用于本轮独占连接。 */
   private async withCompareTask<T>(taskId: string, left: PostgresConnectionProfile, right: PostgresConnectionProfile,
-    run: (compare: (input: Pick<import('../../shared/postgresDataCompare').PostgresDataCompareInput, 'source' | 'target' | 'filter' | 'mapping' | 'summaryOnly'>,
+    run: (compare: (input: Pick<import('../../shared/postgresDataCompare').PostgresDataCompareInput, 'source' | 'target' | 'filter' | 'mapping'>,
       capture: boolean) => Promise<{ report: import('../../shared/postgresDataCompare').PostgresDataCompareOutput; evidence?: PostgresSyncEvidence }>) => Promise<T>): Promise<T> {
     if (this.stopping || this.closing.has(left.id) || this.closing.has(right.id) || this.ownsTask(taskId) || this.transfers.size >= 32)
       throw Error('PostgreSQL 比较任务已存在、连接关闭中或已达并发上限');
@@ -942,30 +943,51 @@ export class PostgresEngine {
       if (timedOut) throw Error(text.timeout);
       if (task.cancelled || this.stopping || this.closing.has(left.id) || this.closing.has(right.id)) throw Error(text.cancelled);
     };
-    const open = <T>(profile: PostgresConnectionProfile, database: string, read: (managed: PostgresConnection) => Promise<T>) => {
+    // 跨库筛选会同时保留两个快照，每次只向当前执行语句的准确后端发取消。
+    const onConnection = async <T>(managed: PostgresConnection, read: () => Promise<T>) => {
       check();
-      return this.use(profile, database, async managed => {
-        check();
-        task.connection = managed;
-        try { return await inPostgresCompareSnapshot(managed, () => read(managed), check); }
-        finally {
-          // 取消回包先收尾。即使查询先结束，原连接也不会用于第二侧或后续操作。
-          task.connection = undefined;
-          await task.cancelPending;
-        }
-      });
+      const previous = task.connection;
+      task.connection = managed;
+      try { return await read(); }
+      finally {
+        try { await task.cancelPending; }
+        finally { task.connection = previous; }
+      }
+    };
+    const open = async <T>(profile: PostgresConnectionProfile, database: string, read: (managed: PostgresConnection) => Promise<T>) => {
+      check();
+      const idle = task.connection;
+      task.connection = undefined;
+      try {
+        return await this.use(profile, database, managed => onConnection(managed,
+          () => inPostgresCompareSnapshot(managed, () => read(managed), check)));
+      } finally { task.connection = idle; }
     };
     this.transfers.set(taskId, task);
     const timer = setTimeout(() => { timedOut = true; this.cancelTransfer(task); }, postgresDataCompareLimits.timeoutMs);
     timer.unref();
-    const done = Promise.resolve().then(() => run(async ({ source, target, filter, mapping, summaryOnly }, capture) => {
+    const done = Promise.resolve().then(() => run(async ({ source, target, filter, mapping }, capture) => {
       const shared = left.id === right.id && source.database === target.database;
-      const verifyFilterScope = capture || summaryOnly === true;
-      const readSource = (managed: PostgresConnection) => readPostgresCompareTable(managed, source, filter, check, { capture, verifyFilterScope, mapping, side: 'source' });
-      const readTarget = (managed: PostgresConnection) => readPostgresCompareTable(managed, target, filter, check, { capture, verifyFilterScope, mapping, side: 'target' });
-      const [a, b] = shared
-        ? await open(left, source.database, async managed => [await readSource(managed), await readTarget(managed)] as const)
-        : [await open(left, source.database, readSource), await open(right, target.database, readTarget)];
+      const readSource = (managed: PostgresConnection) => readPostgresCompareTable(managed, source, filter, check, { capture, mapping, side: 'source' });
+      const readTarget = (managed: PostgresConnection) => readPostgresCompareTable(managed, target, filter, check, { capture, mapping, side: 'target' });
+      const readFilteredPair = async (sourceConnection: PostgresConnection, targetConnection: PostgresConnection, a: PostgresCompareRead) => {
+        const b = await readTarget(targetConnection);
+        const scope = postgresCompareKeyScope(a.filtered, b.filtered, !!mapping);
+        if (scope) {
+          a.complete = await onConnection(sourceConnection, () => a.readKeys(scope.values, a.filtered.keys));
+          if (a.complete) b.complete = await b.readKeys(scope.values, scope.rightKeys);
+        }
+        return [a, b] as const;
+      };
+      const [a, b] = filter?.text
+        ? await open(left, source.database, async sourceConnection => {
+          const a = await readSource(sourceConnection);
+          return shared ? readFilteredPair(sourceConnection, sourceConnection, a)
+            : open(right, target.database, targetConnection => readFilteredPair(sourceConnection, targetConnection, a));
+        })
+        : shared
+          ? await open(left, source.database, async managed => [await readSource(managed), await readTarget(managed)] as const)
+          : [await open(left, source.database, readSource), await open(right, target.database, readTarget)];
       check();
       let evidence: PostgresSyncEvidence | undefined;
       const report = comparePostgresSnapshots(a, b, shared, capture ? value => { evidence = value; } : undefined, mapping, !!filter?.text);
@@ -984,7 +1006,7 @@ export class PostgresEngine {
     }
   }
 
-  /** 同库共用一次只读事务。跨库逐侧读取并释放各自租约，取消只触及本轮独占连接。 */
+  /** 同库共用一次只读事务。跨库筛选保留两个原快照，核对命中键后释放各自的租约。 */
   private async compareData(raw: Input) {
     const { source, target, taskId, filter, summaryOnly, mapping } = postgresDataCompareSchema.parse({
       source: raw.source, target: raw.target, taskId: raw.taskId, filter: raw.filter, summaryOnly: raw.summaryOnly, mapping: raw.mapping,
@@ -994,7 +1016,7 @@ export class PostgresEngine {
       throw Error('比较需要两条准确的已保存 PostgreSQL 连接配置');
     const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !summaryOnly;
     return this.withCompareTask(taskId, left, right, async compare => {
-      const { report, evidence } = await compare({ source, target, filter, mapping, summaryOnly }, capture);
+      const { report, evidence } = await compare({ source, target, filter, mapping }, capture);
       // 批次只交付计数，不保留逐行值和同步能力。
       if (summaryOnly) return { ...report, differences: [] };
       if (!evidence) return report;

@@ -14,11 +14,13 @@ test.describe.configure({ timeout: 120000, retries: 0 });
 
 test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async ({}, info) => {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
+  const latinDatabase = process.env.DBARK_POSTGRES_COMPARE_LATIN1;
   const user = process.env.DBARK_POSTGRES_TEST_USER, password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
   const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
   if (!['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
       process.env.DBARK_INTEGRATION_ENABLED !== '1' || !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) ||
-      targetDatabase !== database + '_target' || user !== database || !/^[a-f0-9]{64}$/.test(password) ||
+      targetDatabase !== database + '_target' || (latinDatabase && latinDatabase !== database + '_latin') ||
+      user !== database || !/^[a-f0-9]{64}$/.test(password) ||
       !Number.isInteger(port) || port <= 1024 || port > 65535 ||
       ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]))
     throw Error('只允许隔离源码 Electron 和本轮 SSH 回环实库');
@@ -127,7 +129,10 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await page.screenshot({ path: info.outputPath('PostgreSQL多表字段映射.png') });
     await mappedOverview.getByRole('button', { name: batch.return, exact: true }).click();
     const mappedKey = '9223372036854775807';
-    const readMapped = async () => (await right.query(`SELECT identifier::text AS id, encode(payload,'hex') AS raw, local_note FROM "对照"."映射右"`)).rows;
+    await left.query(`INSERT INTO "对照"."映射左" SELECT i, decode('ab','hex'), '范围外', '范围外' FROM generate_series(1,10001) i`);
+    await right.query(`INSERT INTO "对照"."映射右" SELECT i, decode('cd','hex'), '范围外', '范围外' FROM generate_series(1,10001) i`);
+    const readMapped = async () => (await right.query(`SELECT identifier::text AS id, encode(payload,'hex') AS raw, local_note
+      FROM "对照"."映射右" WHERE identifier=9223372036854775807`)).rows;
     await modal.getByLabel(text.filterColumn, { exact: true }).fill('scope');
     await modal.getByLabel(text.filterValue, { exact: true }).fill('命中');
     const prepareMapped = async () => {
@@ -141,7 +146,7 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     };
     const mappedApply = modal.getByRole('button', { name: sync.apply, exact: true });
     await prepareMapped();
-    await right.query(`UPDATE "对照"."映射右" SET local_note='并发修改'`);
+    await right.query(`UPDATE "对照"."映射右" SET local_note='并发修改' WHERE identifier=9223372036854775807`);
     await mappedApply.click();
     await expect(modal.getByRole('alert')).toContainText('原记录已被修改');
     expect(await readMapped()).toEqual([{ id: mappedKey, raw: '00ff81', local_note: '并发修改' }]);
@@ -150,6 +155,8 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await mappedApply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
     expect(await readMapped()).toEqual([{ id: mappedKey, raw: '00ff80', local_note: '并发修改' }]);
+    expect((await right.query(`SELECT count(*)::integer AS total FROM "对照"."映射右"
+      WHERE local_note='范围外' AND payload=decode('cd','hex')`)).rows).toEqual([{ total: 10001 }]);
     await modal.getByLabel(text.filterValue, { exact: true }).clear();
     await choose(text.source, database, '明细');
     await choose(text.target, targetDatabase, '明细');
@@ -221,7 +228,32 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await choose(text.target, targetDatabase, '筛选右');
     await modal.getByLabel(text.filterColumn, { exact: true }).fill('note');
     await modal.getByLabel(text.filterValue, { exact: true }).fill('命中');
-    await run.click();
+    await left.query(`INSERT INTO "对照"."筛选左" SELECT i, '范围外' FROM generate_series(1000,11000) i`);
+    await right.query(`INSERT INTO "对照"."筛选右" SELECT i, '范围外' FROM generate_series(1000,11000) i`);
+    const snapshotSessions = async () => (await reader.query(
+      `SELECT datname,state,coalesce(wait_event_type,'') AS wait FROM pg_catalog.pg_stat_activity
+        WHERE application_name='tabrelio' AND ((datname=$1 AND query LIKE '%"筛选左"%') OR (datname=$2 AND query LIKE '%"筛选右"%'))`,
+      [database, targetDatabase],
+    )).rows;
+    const bothHeld = async () => {
+      const sessions = await snapshotSessions();
+      return sessions.some(row => row.datname === database && row.state === 'idle in transaction') &&
+        sessions.some(row => row.datname === targetDatabase && row.state === 'active' && row.wait === 'Lock');
+    };
+    for (const cancel of [true, false]) {
+      await right.query('BEGIN; LOCK TABLE "对照"."筛选右" IN ACCESS EXCLUSIVE MODE');
+      try {
+        await run.click();
+        await expect.poll(bothHeld).toBe(true);
+        if (cancel) {
+          await modal.getByRole('button', { name: text.cancel, exact: true }).click();
+          await expect(modal.getByRole('alert')).toContainText(text.cancelled);
+          await expect.poll(snapshotSessions).toEqual([]);
+        } else {
+          await left.query(`UPDATE "对照"."筛选左" SET note='原快照建立后修改' WHERE id=2`);
+        }
+      } finally { await right.query('ROLLBACK'); }
+    }
     await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
     await expect(summary).toContainText('左侧行数 3 · 右侧行数 3 · 相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 2');
     const scopedChoices = modal.getByRole('checkbox', { name: new RegExp('^' + sync.select) });
@@ -233,9 +265,11 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await modal.getByLabel(sync.confirm, { exact: true }).fill(targetDatabase + '."对照"."筛选右"');
     await mappedApply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
-    expect((await right.query('SELECT * FROM "对照"."筛选右" ORDER BY id')).rows).toEqual([
+    expect((await right.query('SELECT * FROM "对照"."筛选右" WHERE id<1000 ORDER BY id')).rows).toEqual([
       { id: 0, note: '外侧仅右' }, { id: 1, note: '命中左' }, { id: 2, note: '未中左' }, { id: 3, note: '命中仅左' }, { id: 5, note: '外侧右' },
     ]);
+    expect((await right.query(`SELECT count(*)::integer AS total FROM "对照"."筛选右"
+      WHERE id>=1000 AND note='范围外'`)).rows).toEqual([{ total: 10001 }]);
 
     await choose(text.source, database, '明细');
     await side(text.target, text.connection).selectOption({ label: profileName });
@@ -243,10 +277,11 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     await modal.getByLabel(text.filterColumn, { exact: true }).fill('id');
     await modal.getByLabel(text.filterValue, { exact: true }).fill('10001');
     await run.click();
-    await expect(modal.getByText(text.independentScope, { exact: true })).toBeVisible();
+    await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
     await expect(summary).toContainText('仅右侧 1');
-    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toHaveCount(0);
+    await expect(modal.getByRole('button', { name: sync.preview, exact: true })).toBeDisabled();
     await modal.getByLabel(text.filterValue, { exact: true }).clear();
+    await modal.getByLabel(text.filterColumn, { exact: true }).clear();
     await run.click();
     await expect(modal.getByRole('alert')).toContainText('比较超过每侧');
     await expect(summary).toHaveCount(0);
@@ -576,6 +611,33 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
     expect((await right.query(`SELECT id::text, note FROM "对照".batch_alpha WHERE id>=1000`)).rows)
       .toEqual([{ id: '1124', note: '分页候选' }]);
     await overview.getByRole('button', { name: batch.return, exact: true }).click();
+    if (latinDatabase) {
+      const latin = new Client({ ...config, database: latinDatabase, client_encoding: 'UTF8' });
+      try {
+        await latin.connect();
+        expect((await latin.query('SHOW server_encoding')).rows).toEqual([{ server_encoding: 'LATIN1' }]);
+        const table = '"public"."mixed_encoding"';
+        const create = 'CREATE TABLE ' + table + ' (id text PRIMARY KEY, note text); ' +
+          `INSERT INTO ${table} SELECT id::text,'outside' FROM generate_series(1,10001) id; `;
+        await left.query(create + `INSERT INTO ${table} VALUES ('café','match left'),('🙂','match left')`);
+        await latin.query(create + `INSERT INTO ${table} VALUES ('café','outside right'),('résumé','match right')`);
+        await modal.getByRole('button', { name: text.close, exact: true }).click();
+        const latinProfile = '对照 LATIN1 连接';
+        await saveConnection(latinProfile, latinDatabase);
+        await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true }, own)).click();
+        await side(text.source, text.connection).selectOption({ label: profileName });
+        await side(text.source, text.database).selectOption(database);
+        await side(text.source, text.table).selectOption(table);
+        await side(text.target, text.connection).selectOption({ label: latinProfile });
+        await side(text.target, text.database).selectOption(latinDatabase);
+        await side(text.target, text.table).selectOption(table);
+        await modal.getByLabel(text.filterColumn, { exact: true }).fill('note');
+        await modal.getByLabel(text.filterValue, { exact: true }).fill('match');
+        await run.click();
+        await expect(modal.getByText(text.matchedScope, { exact: true })).toBeVisible();
+        await expect(summary).toContainText('左侧行数 2 · 右侧行数 2 · 相同 0 · 仅左侧 1 · 仅右侧 1 · 字段值不同 1');
+      } finally { await latin.end(); }
+    }
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
