@@ -46,7 +46,7 @@ describe('SQLite结构比较的已有生成列', () => {
 describe('SQLite 字段顺序同步', () => {
   it('保持目标独有列的槽位及原大小写，按相对源顺序穿插已选新增列', () => {
     expect(sqliteStructureColumnOrder(['note', 'new_name', 'id', 'only_source', 'payload'], ['ID', 'local', 'payload', 'NOTE'], [
-      { name: 'new_name', declaredType: 'TEXT', nullable: true },
+      { name: 'new_name', declaredType: 'TEXT', nullable: true, default: { kind: 'none' } },
     ])).toEqual(['NOTE', 'local', 'new_name', 'ID', 'payload']);
   });
 
