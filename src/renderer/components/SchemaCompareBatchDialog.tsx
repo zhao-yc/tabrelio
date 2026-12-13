@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferPreviewSchema, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke } from '../lib';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
-import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, schemaComparePreviewInput, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
+import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, isSchemaCompareSelectable, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
@@ -95,6 +95,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [viewPairs, setViewPairs] = useState<ComparePair[]>([]);
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
+  const [reviewSearch, setReviewSearch] = useState('');
+  const [reviewCategory, setReviewCategory] = useState<SchemaCompareCategory | 'all'>('all');
+  const [includeTargetOnly, setIncludeTargetOnly] = useState(false);
   const [results, setResults] = useState(() => new Map<ComparePair, Result>());
   const resultsRef = useRef(results);
   const [running, setRunning] = useState(false);
@@ -124,6 +127,26 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const busy = loading || running || applying || planning || exporting;
   const selectedReviews = collectSelectedReviews(pairs, results, staged);
   const previewSize = staged.length + selectedReviews.length;
+  const lockedTargets = new Set(staged.map(item => item.target.table.toLowerCase()));
+  const reviewNeedle = reviewSearch.trim().toLowerCase();
+  const allReviews = pairs.flatMap(pair => {
+    const result = results.get(pair);
+    return result && 'counts' in result && result.review ? [{ pair, review: result.review, locked: lockedTargets.has(pair.target.toLowerCase()) }] : [];
+  });
+  const visibleReviews = allReviews.filter(({ pair }) =>
+    pair.source.toLowerCase().includes(reviewNeedle) || pair.target.toLowerCase().includes(reviewNeedle));
+  const reviewScopes = visibleReviews.flatMap(({ pair, review, locked }) => {
+    if (locked) return [];
+    const rows = review.report.rows.filter(row => isSchemaCompareSelectable(row) && (reviewCategory === 'all' || row.category === reviewCategory));
+    const selected = new Set(review.selection.ids);
+    return [{
+      pair, review,
+      toSelect: rows.filter(row => includeTargetOnly || row.status !== 'removed').map(schemaCompareResultsId).filter(id => !selected.has(id)),
+      toClear: rows.map(schemaCompareResultsId).filter(id => selected.has(id)),
+    }];
+  });
+  const reviewSelectedCount = reviewScopes.reduce((count, scope) => count + scope.toClear.length, 0);
+  const reviewCanSelect = reviewScopes.some(scope => scope.toSelect.length > 0);
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
     source: sourceScope.data, target: targetScope.data, pairs, ...(viewPairs.length ? { viewPairs } : {}) });
   const missingView = catalogue && viewPairs.length ? unavailableViewPair(viewPairs, catalogue) : undefined;
@@ -153,6 +176,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     // 载入另一份目录时清除目录面板的临时勾选与筛选，避免沿用旧对象。
     setCatalogueRevision(previous => previous + 1);
     setCatalogue(undefined); setPairs([]); setViewPairs([]); updateResults(() => new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
+    setReviewSearch(''); setReviewCategory('all'); setIncludeTargetOnly(false);
     setReceipt(undefined); discardStages();
   }
 
@@ -378,6 +402,40 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     invalidateBatchPreview(); setReceipt(undefined); setError('');
   }
 
+  /** 先核对每张表和整批快照预算。任一表超限时，原选择、替代排序规则及预览均保留。 */
+  function chooseFilteredReviews(checked: boolean) {
+    if (!alive.current || active.current || directoryOwner.current || writeOwner.current || !services.planBatch || !services.applyBatch) return;
+    const current = resultsRef.current;
+    const plans = stagedRef.current;
+    const next = new Map(current);
+    let changed = false;
+    for (const { pair, review, toSelect, toClear } of reviewScopes) {
+      const keys = checked ? toSelect : toClear;
+      if (!keys.length) continue;
+      const result = current.get(pair);
+      if (!result || !('counts' in result) || result.review !== review ||
+          plans.some(item => item.target.table.toLowerCase() === pair.target.toLowerCase())) return;
+      const { report, selection } = review;
+      if (checked && selection.ids.length + keys.length > schemaCompareLimits.selections) {
+        setError(text.reviewSelectionLimit(pair.target, schemaCompareLimits.selections));
+        return;
+      }
+      const ids = applySchemaCompareResultsSelection(report, selection.ids,
+        { snapshotId: report.snapshotId, kind: checked ? 'selectVisible' : 'clearVisible', ids: keys });
+      next.set(pair, { ...result, review: { report, selection: { ...selection, ids } } });
+      changed = true;
+    }
+    if (!changed) return;
+    if (checked) {
+      const targets = [...plans.map(plan => plan.target.table),
+        ...collectSelectedReviews(pairs, next, plans).map(item => item.pair.target)].map(name => name.toLowerCase());
+      if (targets.length > schemaCompareLimits.snapshots) { setError(text.batchLimit(schemaCompareLimits.snapshots)); return; }
+      if (new Set(targets).size !== targets.length) { setError(text.duplicateBatchTarget); return; }
+    }
+    updateResults(() => next);
+    invalidateBatchPreview(); setReceipt(undefined); setError('');
+  }
+
   function clearReviewSelections(targets: ReadonlySet<string>) {
     updateResults(previous => {
       const next = new Map(previous);
@@ -569,16 +627,27 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           </tr>)}</tbody>
         </table>
       </div>}
-      {pairs.some(pair => {
-        const result = results.get(pair);
-        return result && 'counts' in result && result.review;
-      }) && <section aria-label={text.reviewTitle}>
+      {allReviews.length > 0 && <section aria-label={text.reviewTitle}>
         <h3>{text.reviewTitle}</h3>
-        {pairs.map(pair => {
-          const result = results.get(pair);
-          const review = result && 'counts' in result ? result.review : undefined;
-          if (!review) return null;
-          const disabled = busy || !services.planBatch || !services.applyBatch || staged.some(item => item.target.table.toLowerCase() === pair.target.toLowerCase());
+        <div className="inline-field">
+          <Field label={text.reviewSearch}><input type="search" aria-label={text.reviewSearch} disabled={busy} value={reviewSearch}
+            onChange={event => setReviewSearch(event.target.value)}/></Field>
+          <Field label={text.reviewCategory}><select aria-label={text.reviewCategory} disabled={busy} value={reviewCategory}
+            onChange={event => setReviewCategory(event.target.value as SchemaCompareCategory | 'all')}>
+            <option value="all">{text.reviewAllCategories}</option>
+            {Object.entries(singleText.categories).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+          </select></Field>
+          <label><input type="checkbox" checked={includeTargetOnly} disabled={busy}
+            onChange={event => setIncludeTargetOnly(event.target.checked)}/>{text.reviewIncludeTargetOnly}</label>
+          <button type="button" disabled={busy || !services.planBatch || !services.applyBatch || !reviewCanSelect}
+            onClick={() => chooseFilteredReviews(true)}>{text.selectFilteredReviews}</button>
+          <button type="button" disabled={busy || !services.planBatch || !services.applyBatch || !reviewSelectedCount}
+            onClick={() => chooseFilteredReviews(false)}>{text.clearFilteredReviews}</button>
+        </div>
+        <p>{text.filteredReviewSelected(reviewSelectedCount)}</p>
+        {!visibleReviews.length && <p>{text.reviewNoMatches}</p>}
+        {visibleReviews.map(({ pair, review, locked }) => {
+          const disabled = busy || !services.planBatch || !services.applyBatch || locked;
           return <SchemaCompareBatchReview key={review.report.snapshotId} pair={pair} review={review} disabled={disabled}
             onSelect={event => changeReview(pair, review.report, selection => {
               const ids = applySchemaCompareResultsSelection(review.report, selection.ids, event);

@@ -2289,7 +2289,7 @@ MySQL 与 MariaDB 之间可新增、替换或移除命名的表级检查约束�
 
 勾选 `ROW_FORMAT` 可跨系列同步已有 InnoDB 表的实际行格式和压缩块大小。执行前会核对目标存储能力和最终索引长度，受影响的普通索引前缀可以同批调整。[同步 InnoDB 行格式](development/schema-compare-connected-preview.md#同步-innodb-行格式)
 
-同步多张 MySQL 或 MariaDB 已有表时，先在「多表比较」运行比较，再从「表差异明细」展开各表并勾选需要的差异。选择 2 至 8 张目标表后，点击「生成批量预览」，核对执行顺序和 SQL，再输入目标数据库名并确认。结构在预览前发生变化时，重新比较受影响的表对，再勾选该表的差异。[批量同步现有表](development/schema-compare-connected-preview.md#批量同步现有表)
+同步多张 MySQL 或 MariaDB 已有表时，先在「多表比较」运行比较。在「表差异明细」可筛选表名，再按类别批选差异，默认跳过目标独有的差异。选择 2 至 8 张目标表后，点击「生成批量预览」，核对执行顺序和 SQL，再输入目标数据库名并确认。结构在预览前发生变化时，重新比较受影响的表对，再勾选该表的差异。[批量同步现有表](development/schema-compare-connected-preview.md#批量同步现有表)
 
 如果子表外键需要指向异名的目标父表，把父表也加入配对清单。预览中的外键会引用实际目标库和表名。目标父表缺少支持索引时，可将父索引与子表外键一并勾选，应用会按依赖安排顺序。[配对已有外键父表](development/schema-compare-connected-preview.md#配对已有外键父表)
 

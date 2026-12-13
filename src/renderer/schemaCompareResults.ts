@@ -19,6 +19,8 @@ export function schemaCompareResultsId(row: Pick<SchemaCompareDifference, 'categ
   return JSON.stringify([row.category, row.name]);
 }
 
+export const isSchemaCompareSelectable = ({ status }: Pick<SchemaCompareDifference, 'status'>) => status !== 'same' && status !== 'unknown';
+
 export interface SchemaCompareSelection {
   ids: string[];
   targetDefaultCollation?: string;
@@ -93,13 +95,13 @@ export function applySchemaCompareResultsSelection(report: SchemaCompareResult, 
     return previous.filter(id => !cleared.has(id));
   }
   if (event.kind === 'selectVisible') {
-    const rows = new Set(report.rows.filter(row => row.status !== 'same' && row.status !== 'unknown').map(schemaCompareResultsId));
+    const rows = new Set(report.rows.filter(isSchemaCompareSelectable).map(schemaCompareResultsId));
     const ids = [...new Set(event.ids)].filter(id => rows.has(id));
     const next = [...new Set([...previous, ...ids])];
     return next.length <= schemaCompareLimits.selections ? next : previous;
   }
   const row = report.rows.find(item => schemaCompareResultsId(item) === event.id);
-  if (!row || row.status === 'same' || row.status === 'unknown') return previous;
+  if (!row || !isSchemaCompareSelectable(row)) return previous;
   if (event.checked) return previous.includes(event.id) || previous.length >= schemaCompareLimits.selections ? previous : [...previous, event.id];
   return previous.filter(id => id !== event.id);
 }
