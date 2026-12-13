@@ -19,6 +19,24 @@ export interface SqliteColumnDifference {
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
+export function sqliteStructureColumnAdditions(changes: readonly SqliteColumnDifference[]): SqliteTableRebuildAddition[] {
+  return changes.flatMap(change => change.action?.kind === 'add' ? [change.action.column] : change.addition ? [change.addition] : []);
+}
+
+/** 共用字段和已选新增字段按来源相对顺序排列。目标独有字段保留原槽位及准确名称。 */
+export function sqliteStructureColumnOrder(source: readonly string[], target: readonly string[], additions: readonly SqliteTableRebuildAddition[] = []) {
+  const current = [...target, ...additions.map(column => column.name)];
+  const byName = new Map(current.map(name => [fold(name), name]));
+  const ordered = source.flatMap(name => {
+    const match = byName.get(fold(name));
+    return match === undefined ? [] : [match];
+  });
+  const matched = new Set(ordered);
+  let index = 0;
+  const desired = current.map(name => matched.has(name) ? ordered[index++] : name);
+  return desired.some((name, index) => name !== current[index]) ? desired : undefined;
+}
+
 /** 从普通列目录切换到重建目录时复核同一表、字段和依赖。 */
 export function sqliteColumnStructureKey(value: Catalogue | SqliteTableRebuildInspectOutput): string {
   return JSON.stringify([value.target, value.columns, value.tableSql, value.relatedObjects, value.strict, value.withoutRowid, value.readOnly]);

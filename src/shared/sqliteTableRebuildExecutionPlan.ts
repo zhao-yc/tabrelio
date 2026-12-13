@@ -1,6 +1,6 @@
 import { compileSqliteTableRebuildCopyDefinition, compileSqliteTableRebuildCheckedCopyDefinition, compileSqliteTableRebuildDefinition, inspectSqliteTableColumnDefinitions, inspectSqliteTableRebuildKeyLayout, inspectSqliteTablePrimaryKey, inspectSqliteTableChecks } from './sqliteTableRebuildPlan';
 import { sqliteTableRebuildAdditionsSchema, sqliteTableRebuildChangesSchema, sqliteTableRebuildEditsSchema,
-  copySqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionHidden, sqliteTableRebuildDropColumnsSchema, sqliteTableRebuildInspectionSchema, sqliteTableRebuildLimits,
+  resolveSqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionHidden, sqliteTableRebuildDropColumnsSchema, sqliteTableRebuildInspectionSchema, sqliteTableRebuildLimits,
   type SqliteTableRebuildAddition, type SqliteTableRebuildChange, type SqliteTableRebuildEdits, type SqliteTableRebuildInspectOutput } from './sqliteTableRebuild';
 import { buildSqliteIndexesGroupPlan, sqliteIndexesActionsSchema } from './sqliteIndexes';
 import { assertSqliteStructureTriggerOwners, buildSqliteStructureTriggerPlan, parseSqliteObjectsCreateHeader } from './sqliteObjects';
@@ -66,9 +66,9 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const removedTriggers = new Set(triggerPlan?.triggers.filter(trigger => trigger.action !== 'create').map(trigger => fold(trigger.name)));
   const compile = ({ source, names, edits }: (typeof selections)[number]) => {
     const { changes, additions, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits } = edits;
-    const advanced = columnOrder || foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
+    const advanced = foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
     if (advanced && (tables || indexes || triggerPlan || createdObjects || removedColumns)) throw Error('SQLite字段重建联合批次包含其它表约束编辑');
-    if (!changes.length && !additions && !advanced && (edits.indexActions || edits.triggerActions || edits.dropColumns)) return undefined;
+    if (!changes.length && !additions && !columnOrder && !advanced && (edits.indexActions || edits.triggerActions || edits.dropColumns)) return undefined;
     const target = indexes || triggerPlan ? { ...source, relatedObjects: source.relatedObjects.filter(object =>
       !(object.type === 'index' && removed.has(fold(object.name)) || object.type === 'trigger' && removedTriggers.has(fold(object.name)))) } : source;
     return buildSqliteTableRebuildPlan(target, changes, names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions);
@@ -85,7 +85,8 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   if (sql.length > sqliteTableRebuildLimits.statements ||
     new TextEncoder().encode(JSON.stringify(sql)).length > sqliteTableRebuildLimits.ddlBytes)
     throw Error('SQLite完整重建批次超过SQL预算');
-  const { changedChecks, changedUniques, changedPrimaryKey, changedOrder, changedForeignKeys } = primary;
+  const { changedChecks, changedUniques, changedPrimaryKey, changedForeignKeys } = primary;
+  const changedOrder = plans.some(plan => plan.changedOrder);
   const changedNotNull = sum(plan => plan.changedNotNull ?? 0), changedGenerated = sum(plan => plan.changedGenerated ?? 0), addedColumns = sum(plan => plan.additions?.length ?? 0);
   const warnings = [...new Set(plans.flatMap(plan => plan.warnings))];
   const summary = { sql, ...(tables ? { tables } : {}),
@@ -156,7 +157,10 @@ export function buildSqliteTableRebuildPlan(source: SqliteTableRebuildPlanSource
   const uniqueEdits = rawUniqueEdits === undefined ? undefined : sqliteTableUniqueEditsSchema.parse(rawUniqueEdits);
   const checkEdits = rawCheckEdits === undefined ? undefined : sqliteTableCheckEditsSchema.parse(rawCheckEdits);
   const primaryKeyEdit = rawPrimaryKeyEdit === undefined ? undefined : sqliteTablePrimaryKeyEditSchema.parse(rawPrimaryKeyEdit);
-  const names = copySqliteTableRebuildNames(rawNames), columnOrder = rawColumnOrder === undefined ? undefined : copySqliteTableRebuildColumnOrder(rawColumnOrder, source.columns.map(column => column.name)), changes = (columnOrder || foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits || additions ? sqliteTableRebuildEditsSchema : sqliteTableRebuildChangesSchema).parse(rawChanges);
+  const names = copySqliteTableRebuildNames(rawNames);
+  const columnOrder = rawColumnOrder === undefined ? undefined : resolveSqliteTableRebuildColumnOrder(rawColumnOrder,
+    source.columns.map(column => column.name), additions?.map(column => column.name) ?? []);
+  const changes = (columnOrder || foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits || additions ? sqliteTableRebuildEditsSchema : sqliteTableRebuildChangesSchema).parse(rawChanges);
   // 复用公开目录校验，不允许拼凑一个不符合真实字段/行身份合同的计划来源。
   sqliteTableRebuildInspectionSchema.parse({ ...source, catalogueId: '计划来源', readOnly: false, expiresAt: new Date(0).toISOString() });
   for (const name of Object.values(names)) if (additions?.some(column => fold(column.name) === fold(name)) || source.relatedObjects.some(object => fold(object.name) === fold(name)) || source.columns.some(column => fold(column.name) === fold(name))) throw Error('SQLite重建私有名称已被原目录占用');

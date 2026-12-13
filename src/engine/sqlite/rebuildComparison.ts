@@ -86,7 +86,6 @@ export function copySqliteRebuildComparisonInput(raw: unknown): SqliteRebuildCom
   const losslessColumns = value.losslessColumns === undefined ? undefined : list(value.losslessColumns, true);
   if (losslessColumns?.some(column => !columns.includes(column))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
   const candidateOrder = value.candidateOrder === undefined ? undefined : list(value.candidateOrder);
-  if (candidateOrder && (candidateOrder.length !== columns.length || candidateOrder.some(column => !columns.includes(column)))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
   const candidateAddedColumns = value.candidateAddedColumns === undefined ? undefined : items<AddedColumn>(value.candidateAddedColumns, item => {
     if (typeof item === 'string') return name(item);
     const added = own(item, ['name', 'hidden']);
@@ -97,6 +96,11 @@ export function copySqliteRebuildComparisonInput(raw: unknown): SqliteRebuildCom
     const used = new Set([...columns, candidateOrdinal].map(fold));
     if (sourceOrdinal || columns.length + candidateAddedColumns.length > limits.columns ||
       candidateAddedColumns.some(column => used.has(fold(addedName(column))))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
+  }
+  if (candidateOrder) {
+    const allowed = candidateOrder.length === columns.length ? columns : [...columns, ...(candidateAddedColumns ?? []).map(addedName)];
+    if (candidateOrder.length !== allowed.length || candidateOrder.some(column => !allowed.includes(column)))
+      return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
   }
   const regeneratedColumns = value.regeneratedColumns === undefined ? undefined : list(value.regeneratedColumns, true);
   if (regeneratedColumns?.some(column => !columns.includes(column))) return fail('SQLITE_REBUILD_COMPARISON_INPUT_INVALID');
@@ -239,11 +243,13 @@ export async function compareSqliteRebuildTables(db: DatabaseSync, raw: SqliteRe
   const input = copySqliteRebuildComparisonInput(raw); control.check(); if (!db.isTransaction) return fail('SQLITE_REBUILD_COMPARISON_TRANSACTION_REQUIRED');
   const sourceWithout = withoutRowid(db, input.source, control), candidateWithout = withoutRowid(db, input.candidate, control), sourceColumns = columns(db, input.source, control), candidateColumns = columns(db, input.candidate, control);
   if (sourceWithout !== candidateWithout) return fail('SQLITE_REBUILD_COMPARISON_ROWID_INVALID');
-  const candidateOrder = [...(input.candidateOrder ?? input.columns), ...(input.candidateAddedColumns ?? []).map(addedName)];
+  const additions = new Map((input.candidateAddedColumns ?? []).map(column => [addedName(column), column]));
+  const candidateOrder = input.candidateOrder && input.candidateOrder.length > input.columns.length
+    ? input.candidateOrder : [...(input.candidateOrder ?? input.columns), ...additions.keys()];
   const candidateFields = candidateColumns.filter(column => column.name !== input.candidateOrdinal);
   if (sourceColumns.length !== input.columns.length + (input.sourceOrdinal ? 1 : 0) || sourceColumns.filter(column => column.name !== input.sourceOrdinal).some((column, index) => column.name !== input.columns[index]) ||
     candidateColumns.length !== candidateOrder.length + 1 || candidateFields.some((column, index) => {
-      const added = input.candidateAddedColumns?.[index - input.columns.length];
+      const added = additions.get(column.name);
       return column.name !== candidateOrder[index] || added !== undefined &&
         (column.hidden !== (typeof added === 'string' ? 0 : added.hidden) || column.pk !== 0);
     })) return fail('SQLITE_REBUILD_COMPARISON_COLUMNS_INVALID');

@@ -7,6 +7,7 @@ import { saveSqliteStructureScript, setStructureScriptPath } from './structure-s
 import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
+import { sqliteTableRebuildMessages as rebuild } from '../../src/shared/sqliteTableRebuild';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_STRUCTURE_COMPARE_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 结构比较专项');
@@ -40,6 +41,104 @@ async function openBatchFromFiles(sourcePath: string, targetPath: string) {
   await dialog.getByRole('button', { name: batch.read, exact: true }).click();
   return dialog;
 }
+
+test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回滚', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '字段顺序来源.sqlite'), targetPath = join(realpathSync(dataDir), '字段顺序目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE single(note TEXT, id INTEGER PRIMARY KEY, added TEXT NOT NULL DEFAULT '新增', payload BLOB, stamp INTEGER AS (length(note)) STORED);
+      CREATE TABLE alpha(note TEXT, computed INTEGER AS (length(note)) STORED, id INTEGER PRIMARY KEY);
+      CREATE TABLE beta(exact REAL, id INTEGER PRIMARY KEY, raw BLOB, FOREIGN KEY(id) REFERENCES alpha(id)) WITHOUT ROWID;`);
+    target.exec(`CREATE TABLE single(id INTEGER PRIMARY KEY AUTOINCREMENT, local TEXT, payload BLOB, note TEXT, stamp INTEGER AS (length(note)) STORED);
+      INSERT INTO single(id,local,payload,note) VALUES(9007199254740993,'保留',X'00FF80','原值');
+      UPDATE sqlite_sequence SET seq=9007199254741000 WHERE name='single';
+      CREATE INDEX single_note ON single(note);
+      CREATE VIEW single_view AS SELECT id,note FROM single;
+      CREATE TABLE alpha(id INTEGER PRIMARY KEY, local TEXT, note TEXT, unused TEXT);
+      INSERT INTO alpha VALUES(7,'本地','目标文本','选择删除');
+      CREATE INDEX alpha_note ON alpha(note);
+      CREATE TABLE beta(id INTEGER PRIMARY KEY, raw BLOB, exact INTEGER, FOREIGN KEY(id) REFERENCES alpha(id)) WITHOUT ROWID;
+      INSERT INTO beta VALUES(7,X'80FF00',9007199254740993);`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  const read = (plan: (db: DatabaseSync) => void) => {
+    const db = new DatabaseSync(targetPath, { readOnly: true });
+    try { plan(db); } finally { db.close(); }
+  };
+  const names = (db: DatabaseSync, table: string) => db.prepare('SELECT name FROM pragma_table_xinfo(?) ORDER BY cid').all(table).map(row => row.name);
+  try {
+    const overview = await openBatchFromFiles(sourcePath, targetPath);
+    const row = (table: string) => overview.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(table), exact: true }) });
+    await row('single').getByRole('button', { name: batch.detail, exact: true }).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
+    await single.getByRole('button', { name: text.compare, exact: true }).click();
+    await single.getByRole('checkbox', { name: text.selectColumn('added'), exact: true }).check();
+    await single.getByRole('checkbox', { name: text.alignColumnOrder, exact: true }).check();
+    await expect(single.getByLabel(text.plannedColumnOrder, { exact: true })).toHaveText('note → local → id → added → payload → stamp');
+    await single.getByRole('button', { name: text.previewColumns, exact: true }).click();
+    await expect(single.getByText(/实际列顺序改变会影响 SELECT \*/)).toBeVisible();
+    read(db => expect(names(db, 'single')).toEqual(['id', 'local', 'payload', 'note', 'stamp']));
+    await single.getByLabel(text.confirmation, { exact: true }).fill('main.single');
+    await single.getByRole('button', { name: text.applyColumns, exact: true }).click();
+    await expect(single.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    read(db => {
+      expect(names(db, 'single')).toEqual(['note', 'local', 'id', 'added', 'payload', 'stamp']);
+      expect(db.prepare('SELECT CAST(id AS TEXT) AS id,local,note,added,hex(payload) AS raw,stamp FROM single').get())
+        .toEqual({ id: '9007199254740993', local: '保留', note: '原值', added: '新增', raw: '00FF80', stamp: 2 });
+      expect(db.prepare("SELECT CAST(seq AS TEXT) AS seq FROM sqlite_sequence WHERE name='single'").get()).toEqual({ seq: '9007199254741000' });
+      expect(db.prepare('SELECT note FROM single_view').get()).toEqual({ note: '原值' });
+    });
+    await single.getByRole('button', { name: batch.back, exact: true }).click();
+    for (const table of ['alpha', 'beta']) await row(table).getByRole('checkbox', { name: batch.select(table), exact: true }).check();
+    await overview.getByRole('button', { name: batch.compare, exact: true }).click();
+    for (const table of ['alpha', 'beta']) {
+      await row(table).getByText(batch.columnChanges, { exact: true }).click();
+      await row(table).getByRole('checkbox', { name: batch.alignColumnOrder(table), exact: true }).check();
+    }
+    for (const field of ['computed', 'unused'])
+      await row('alpha').getByRole('checkbox', { name: batch.selectColumn('alpha', field), exact: true }).check();
+    const exact = row('beta').getByRole('checkbox', { name: batch.selectColumn('beta', 'exact'), exact: true });
+    await exact.check();
+    await expect(row('alpha').getByLabel(text.plannedColumnOrder)).toHaveText('note → local → computed → id');
+    await expect(row('beta').getByLabel(text.plannedColumnOrder)).toHaveText('exact → id → raw');
+    const confirm = async () => {
+      await overview.getByRole('button', { name: batch.previewColumns, exact: true }).click();
+      const field = overview.getByLabel(batch.columnConfirmation, { exact: true });
+      await expect(field).toBeVisible();
+      await field.fill('删除 main');
+      await overview.getByRole('button', { name: batch.applyColumns, exact: true }).click();
+    };
+    const before = readFileSync(targetPath);
+    await confirm();
+    await expect(overview.getByText(/已确认.*回滚/)).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(before);
+    const fact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.sqliteTableRebuild?.phase === 'rolled-back')?.sqliteTableRebuild);
+    expect(fact).toMatchObject({ tables: ['alpha', 'beta'], verifiedRows: '1', rollbackAcknowledged: true });
+
+    await exact.uncheck();
+    await confirm();
+    await expect(overview.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    read(db => {
+      expect(names(db, 'alpha')).toEqual(['note', 'local', 'computed', 'id']);
+      expect(names(db, 'beta')).toEqual(['exact', 'id', 'raw']);
+      expect(db.prepare('SELECT * FROM alpha').get()).toEqual({ id: 7, local: '本地', note: '目标文本', computed: 4 });
+      expect(db.prepare('SELECT CAST(exact AS TEXT) AS exact,hex(raw) AS raw FROM beta').get()).toEqual({ exact: '9007199254740993', raw: '80FF00' });
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(db.prepare("SELECT name FROM pragma_index_info('alpha_note')").get()).toEqual({ name: 'note' });
+    });
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await overview.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
 
 test('SQLite 多表核对支持字段、索引与触发器原子同步及批量补建', async ({}, info) => {
   test.setTimeout(60_000);

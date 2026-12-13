@@ -4,10 +4,10 @@ import type { SqliteColumnsInspectOutput, SqliteColumnsOutcome, SqliteColumnsPre
 import type { SqliteIndexesInspectOutput, SqliteIndexesOutcome, SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
-import type { SqliteTableRebuildAddition, SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
+import type { SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
-import { compareSqliteColumns, sqliteColumnStructureKey } from '../sqliteStructureColumnsCompare';
+import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey } from '../sqliteStructurePrimaryKeyCompare';
@@ -95,6 +95,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const [preview, setPreview] = useState<Preview>();
   const [triggerName, setTriggerName] = useState(''), [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
   const [selected, setSelected] = useState<Set<string>>(() => new Set()), [confirmation, setConfirmation] = useState('');
+  const [alignColumns, setAlignColumns] = useState(false);
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
   const owned = useRef<{ catalogue?: Capability; plan?: Capability }>({}), running = useRef<Operation | undefined>(undefined);
@@ -141,12 +142,14 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const primaryKeyEdit = chosenPrimary.flatMap(item => item.edit ? [item.edit] : [])[0];
   const chosenForeign = foreign.filter(item => selected.has(item.key));
   const foreignKeyEdits = chosenForeign.flatMap(item => item.edit ? [item.edit] : []);
-  const additions = chosenColumns.flatMap<SqliteTableRebuildAddition>(item =>
-    item.action?.kind === 'add' ? [item.action.column] : item.addition ? [item.addition] : []);
-  const needsRebuild = chosenColumns.some(item => !item.action && (item.rebuild || item.addition)) || checkEdits.length > 0 || uniqueEdits.length > 0 || primaryKeyEdit !== undefined || foreignKeyEdits.length > 0;
+  const additions = sqliteStructureColumnAdditions(chosenColumns);
+  const proposedOrder = report?.scope === 'columns' ? sqliteStructureColumnOrder(report.source.columns.map(column => column.name),
+    report.target.columns.map(column => column.name), additions) : undefined;
+  const columnOrder = alignColumns ? proposedOrder : undefined;
+  const needsRebuild = !!columnOrder || chosenColumns.some(item => !item.action && (item.rebuild || item.addition)) || checkEdits.length > 0 || uniqueEdits.length > 0 || primaryKeyEdit !== undefined || foreignKeyEdits.length > 0;
   const dropColumns = columnActions.flatMap(action => action.kind === 'drop' ? [action.name] : []);
   const dropsColumns = dropColumns.length > 0;
-  const hasActions = !!(indexActions.length || columnActions.length || rebuildChanges.length || additions.length || checkEdits.length || uniqueEdits.length || primaryKeyEdit || foreignKeyEdits.length || selectedTrigger?.action && validTriggerName);
+  const hasActions = !!(columnOrder || indexActions.length || columnActions.length || rebuildChanges.length || additions.length || checkEdits.length || uniqueEdits.length || primaryKeyEdit || foreignKeyEdits.length || selectedTrigger?.action && validTriggerName);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
     name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition),
@@ -189,6 +192,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     owned.current = {};
     setComparison(undefined); setSelected(new Set()); setPreview(undefined); setConfirmation(''); setAcknowledgements([]); setTriggerName('');
     setForeignParentMappings(new Map());
+    setAlignColumns(false);
     if (previous.catalogue) void release(previous.catalogue);
     if (previous.plan) void release(previous.plan);
   }
@@ -269,7 +273,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
                 : report.scope === 'foreign'
                   ? chosenForeign.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.key)))
                   : chosenColumns.some(item => JSON.stringify(item) !== JSON.stringify(latest.get(item.name)));
-          if (changed) throw Error(text.sourceChanged);
+          if (changed || columnOrder && JSON.stringify(columnOrder) !== JSON.stringify(sqliteStructureColumnOrder(
+            fresh.columns.map(column => column.name), report.target.columns.map(column => column.name), additions))) throw Error(text.sourceChanged);
           job.taskId = uid();
         }
         if (report.scope === 'checks' || report.scope === 'uniques' || report.scope === 'primary' || report.scope === 'foreign' || report.scope === 'columns' && needsRebuild) {
@@ -280,7 +285,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           if (sqliteColumnStructureKey(report.target) !== sqliteColumnStructureKey(fresh)) throw Error(text.targetChanged);
           job.taskId = uid();
           output = await invoke('sqlite.tableRebuild.preview', { catalogueId: fresh.catalogueId, changes: report.scope === 'checks' || report.scope === 'uniques' || report.scope === 'primary' || report.scope === 'foreign' ? [] : rebuildChanges,
-            ...(additions.length ? { additions } : {}), ...(dropsColumns ? { dropColumns } : {}), ...(checkEdits.length ? { checkEdits } : {}), ...(uniqueEdits.length ? { uniqueEdits } : {}), ...(primaryKeyEdit ? { primaryKeyEdit } : {}), ...(foreignKeyEdits.length ? { foreignKeyEdits } : {}), taskId: job.taskId });
+            ...(columnOrder ? { columnOrder } : {}), ...(additions.length ? { additions } : {}), ...(dropsColumns ? { dropColumns } : {}), ...(checkEdits.length ? { checkEdits } : {}), ...(uniqueEdits.length ? { uniqueEdits } : {}), ...(primaryKeyEdit ? { primaryKeyEdit } : {}), ...(foreignKeyEdits.length ? { foreignKeyEdits } : {}), taskId: job.taskId });
         } else {
           const input = { catalogueId: report.target.catalogueId, taskId: job.taskId };
           output = await (report.scope === 'columns' ? invoke('sqlite.columns.preview', { ...input, actions: columnActions, ...(dropsColumns ? { confirmDrop: true as const } : {}) }) :
@@ -377,6 +382,12 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           <td>{item.source ? <pre>{item.source}</pre> : '—'}</td><td>{item.target ? <pre>{item.target}</pre> : '—'}</td></tr>)}
         {!rows.length && <tr><td colSpan={3}>{scope === 'triggers' ? text.triggersMatched : scope === 'columns' ? text.columnsSame : scope === 'checks' ? text.checksSame : scope === 'uniques' ? text.uniquesSame : scope === 'primary' ? text.primarySame : scope === 'foreign' ? text.foreignSame : text.indexesSame}</td></tr>}
       </tbody></table></div>}
+      {proposedOrder && <fieldset disabled={locked || targetProfile?.sqlite.readOnly}>
+        <label className="inline-field"><input type="checkbox" checked={alignColumns} onChange={event => {
+          clearPlan(); setAlignColumns(event.target.checked);
+        }}/>{text.alignColumnOrder}</label>
+        {alignColumns && <p aria-label={text.plannedColumnOrder}>{proposedOrder.filter(name => !dropColumns.includes(name)).join(' → ')}</p>}
+      </fieldset>}
       {selectedTrigger?.action === 'create' && <Field label={text.triggerName}><input value={triggerName} disabled={locked}
         onChange={event => { clearPlan(); setTriggerName(event.target.value); }}/></Field>}
       {report?.scope === 'foreign' && foreign.map(item => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareSqliteColumns } from '../../src/renderer/sqliteStructureColumnsCompare';
+import { compareSqliteColumns, sqliteStructureColumnOrder } from '../../src/renderer/sqliteStructureColumnsCompare';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
 
 function catalogue(connectionId: string, table: string, generated: string, storage: 'VIRTUAL' | 'STORED' | 'ORDINARY'): SqliteColumnsInspectOutput {
@@ -40,5 +40,17 @@ describe('SQLite结构比较的已有生成列', () => {
     expect(differences.find(value => value.name === 'computed')?.rebuild).toEqual({ column: 'computed', ordinary: {
       declaredType: 'INTEGER', nullable: true, default: { kind: 'none' },
     } });
+  });
+});
+
+describe('SQLite 字段顺序同步', () => {
+  it('保持目标独有列的槽位及原大小写，按相对源顺序穿插已选新增列', () => {
+    expect(sqliteStructureColumnOrder(['note', 'new_name', 'id', 'only_source', 'payload'], ['ID', 'local', 'payload', 'NOTE'], [
+      { name: 'new_name', declaredType: 'TEXT', nullable: true },
+    ])).toEqual(['NOTE', 'local', 'new_name', 'ID', 'payload']);
+  });
+
+  it('源端独有字段未选新增时不产生同序的重排计划', () => {
+    expect(sqliteStructureColumnOrder(['id', 'only_source', 'note'], ['ID', 'local', 'NOTE'])).toBeUndefined();
   });
 });

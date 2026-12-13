@@ -1,4 +1,4 @@
-import { copySqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionHidden, sqliteTableRebuildAdditionsSchema, sqliteTableRebuildEditsSchema,
+import { copySqliteTableRebuildColumnOrder, resolveSqliteTableRebuildColumnOrder, sqliteTableRebuildAdditionHidden, sqliteTableRebuildAdditionsSchema, sqliteTableRebuildEditsSchema,
   type SqliteTableRebuildAddition, type SqliteTableRebuildGeneration, type SqliteTableRebuildOrdinary } from './sqliteTableRebuild';
 import { buildSqliteTableCreateColumn, buildSqliteTableCreateDefault, sqliteTableCreateColumnSchema,
   type SqliteTableCreateDefault } from './sqliteTableCreate';
@@ -758,7 +758,8 @@ function compileDefinition(input: SqliteTableRebuildDefinitionInput, ordinalColu
     const boundary = source.segments.filter(segment => segment.column !== undefined).at(-1)!.end;
     const tableSql = input.tableSql.slice(0, boundary) + ',\n' + additions.map(buildRebuildAddition).join(',\n') + '\n' + input.tableSql.slice(boundary);
     const columns = [...input.columns, ...additions.map(column => ({ name: column.name, hidden: sqliteTableRebuildAdditionHidden(column) }))];
-    const columnOrder = input.columnOrder && [...copySqliteTableRebuildColumnOrder(input.columnOrder, input.columns.map(column => column.name)), ...additions.map(column => column.name)];
+    const columnOrder = input.columnOrder && resolveSqliteTableRebuildColumnOrder(input.columnOrder,
+      input.columns.map(column => column.name), additions.map(column => column.name));
     return compileDefinition({ ...input, tableSql, columns, columnOrder, additions: undefined }, ordinalColumn, true);
   }
   if (parsedChanges.some(change => change.notNull !== undefined)) {
