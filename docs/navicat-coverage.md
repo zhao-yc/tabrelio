@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite 可同批同步多张表的 CHECK、UNIQUE、主键和外键，并与显式索引及补建对象一并预览。所有变化都就位后核对最终外键关系，失败时整批回滚。M02 继续为部分覆盖。[多表联合约束同步](development/sqlite-indexes-20261101.md#多表联合约束同步)
+
 MySQL 和 MariaDB 补建或同步视图时可沿用多表清单中的异名底表配对。预览列出实际绑定，写入前复核目标依赖的类型和列。M02 继续为部分覆盖。[沿用视图底表的配对](development/schema-compare-connected-preview.md#沿用视图底表的配对)
 
 MySQL 和 MariaDB 多表结构同步支持将外键绑定到清单中已配对的异名目标父表。在同批新增父索引时按依赖排序，执行前核对实际父表和索引，提交后回读引用。M02 继续为部分覆盖。[配对已有外键父表](development/schema-compare-connected-preview.md#配对已有外键父表)

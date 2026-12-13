@@ -100,6 +100,45 @@ it('多表字段重建同锁预检、整批回滚及单次提交，回执包含�
   noPrivateObjects(profile);
 });
 
+it('多表约束重建按定义追踪既有违规，拒绝原编号对应的新增违规', async () => {
+  const profile = fixture(`PRAGMA foreign_keys=OFF;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(1);
+    CREATE TABLE target(id INTEGER PRIMARY KEY); INSERT INTO target VALUES(8);
+    CREATE TABLE detail(id TEXT PRIMARY KEY, broken INTEGER, good INTEGER, spare INTEGER,
+      CONSTRAINT existing FOREIGN KEY(broken) REFERENCES parent(id), CONSTRAINT removable FOREIGN KEY(good) REFERENCES parent(id)) WITHOUT ROWID;
+    INSERT INTO detail VALUES('同一行',99,1,99);`);
+  const violations = () => disk(profile, db => db.prepare('PRAGMA foreign_key_check').all());
+  expect(violations()).toEqual([{ table: 'detail', rowid: null, parent: 'parent', fkid: 1 }]);
+  async function plan(replace: boolean) {
+    const store = new SqliteTableRebuild();
+    const target = store.publish(await inspect(profile)), detail = store.publish(await inspect(profile, 'detail'));
+    const [original, removable] = inspectSqliteTableForeignKeys({ table: 'detail', tableSql: detail.tableSql, columns: detail.columns });
+    const edit: SqliteTableForeignKeyEdit = replace ? {
+      kind: 'replace', ordinal: original.ordinal, expectedSql: original.sql,
+      definition: { name: 'existing', columns: ['spare'], referencedTable: 'parent', referencedColumns: ['id'], onDelete: 'NO ACTION', onUpdate: 'NO ACTION', deferral: 'not-deferrable' },
+    } : { kind: 'remove', ordinal: removable.ordinal, expectedSql: removable.sql };
+    const preview = store.previewGroup([{
+      catalogue: store.catalogue(target.catalogueId), names: names(), changes: [],
+      checkEdits: [{ kind: 'add', definition: { location: 'table', name: 'positive', expression: 'id > 0' } }],
+    }, {
+      catalogue: store.catalogue(detail.catalogueId), names: names(), changes: [], foreignKeyEdits: [edit],
+    }]);
+    expect(preview).toMatchObject({ tables: ['target', 'detail'], changedChecks: 1, changedForeignKeys: 1 });
+    return store.claim({ previewId: preview.previewId, confirmation: 'main', taskId: '联合约束提交' });
+  }
+  const before = schema(profile);
+  const failed = await apply(profile, await plan(true));
+  expect(failed.result).toMatchObject({ outcome: 'rolled-back', fact: { verifiedRows: '2', rollbackAcknowledged: true } });
+  expect(failed.result.message).toContain(sqliteTableRebuildMessages.foreignRows);
+  expect(schema(profile)).toEqual(before);
+
+  const committed = await apply(profile, await plan(false));
+  expect(committed.result).toMatchObject({ outcome: 'committed', fact: { verifiedRows: '2', commitAcknowledged: true } });
+  expect(violations()).toEqual([{ table: 'detail', rowid: null, parent: 'parent', fkid: 0 }]);
+  expect(typed(profile, 'SELECT * FROM detail')).toEqual([['同一行', 99n, 1n, 99n]]);
+  noPrivateObjects(profile);
+});
+
 it('同批重建与索引迁移最后核对索引及父键，末步失败撤销所有改动', async () => {
   const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT, amount TEXT);
     CREATE UNIQUE INDEX parent_key ON target(code);

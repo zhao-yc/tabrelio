@@ -4,10 +4,10 @@ import { sqliteTableRebuildAdditionsSchema, sqliteTableRebuildChangesSchema, sql
   type SqliteTableRebuildAddition, type SqliteTableRebuildChange, type SqliteTableRebuildEdits, type SqliteTableRebuildInspectOutput } from './sqliteTableRebuild';
 import { buildSqliteIndexesGroupPlan, sqliteIndexesActionsSchema } from './sqliteIndexes';
 import { assertSqliteStructureTriggerOwners, buildSqliteStructureTriggerPlan, parseSqliteObjectsCreateHeader } from './sqliteObjects';
-import { sqliteTableForeignKeyEditsSchema, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
+import { sqliteTableForeignKeyEditsSchema, sqliteTableForeignKeyLimits, type SqliteTableForeignKeyEdit } from './sqliteTableForeignKeys';
 import { sqliteTablePrimaryKeyEditSchema, type SqliteTablePrimaryKeyEdit } from './sqliteTablePrimaryKey';
-import { sqliteTableUniqueEditsSchema, type SqliteTableUniqueEdit } from './sqliteTableUnique';
-import { sqliteTableCheckEditsSchema, type SqliteTableCheckEdit } from './sqliteTableChecks';
+import { sqliteTableUniqueEditsSchema, sqliteTableUniqueLimits, type SqliteTableUniqueEdit } from './sqliteTableUnique';
+import { sqliteTableCheckEditsSchema, sqliteTableCheckLimits, type SqliteTableCheckEdit } from './sqliteTableChecks';
 import { buildSqliteColumnsPlan, sqliteColumnsConfirmation } from './sqliteColumns';
 import { sqliteTableCopyBatchLimit } from './sqliteTableCreate';
 
@@ -67,14 +67,13 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   const compile = ({ source, names, edits }: (typeof selections)[number]) => {
     const { changes, additions, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits } = edits;
     const advanced = foreignKeyEdits || primaryKeyEdit || uniqueEdits || checkEdits;
-    if (advanced && (tables || indexes || triggerPlan || createdObjects || removedColumns)) throw Error('SQLite字段重建联合批次包含其它表约束编辑');
     if (!changes.length && !additions && !columnOrder && !advanced && (edits.indexActions || edits.triggerActions || edits.dropColumns)) return undefined;
     const target = indexes || triggerPlan ? { ...source, relatedObjects: source.relatedObjects.filter(object =>
       !(object.type === 'index' && removed.has(fold(object.name)) || object.type === 'trigger' && removedTriggers.has(fold(object.name)))) } : source;
     return buildSqliteTableRebuildPlan(target, changes, names, columnOrder, foreignKeyEdits, primaryKeyEdit, uniqueEdits, checkEdits, additions);
   };
   const primary = compile(first);
-  if (!primary) throw Error('SQLite重建首个目标须包含字段变更');
+  if (!primary) throw Error('SQLite重建首个目标须包含字段或约束重建');
   type TablePlan = ReturnType<typeof buildSqliteTableRebuildPlan>;
   const compiled: [TablePlan, ...(TablePlan | undefined)[]] = [primary, ...rest.map(compile)];
   const plans = compiled.filter((plan): plan is TablePlan => plan !== undefined);
@@ -85,7 +84,10 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
   if (sql.length > sqliteTableRebuildLimits.statements ||
     new TextEncoder().encode(JSON.stringify(sql)).length > sqliteTableRebuildLimits.ddlBytes)
     throw Error('SQLite完整重建批次超过SQL预算');
-  const { changedChecks, changedUniques, changedPrimaryKey, changedForeignKeys } = primary;
+  const changedChecks = sum(plan => plan.changedChecks ?? 0), changedUniques = sum(plan => plan.changedUniques ?? 0);
+  const changedForeignKeys = sum(plan => plan.changedForeignKeys ?? 0), changedPrimaryKey = plans.some(plan => plan.changedPrimaryKey);
+  if (changedChecks > sqliteTableCheckLimits.edits || changedUniques > sqliteTableUniqueLimits.edits || changedForeignKeys > sqliteTableForeignKeyLimits.edits)
+    throw Error('SQLite重建批次约束数量超过预算');
   const changedOrder = plans.some(plan => plan.changedOrder);
   const changedNotNull = sum(plan => plan.changedNotNull ?? 0), changedGenerated = sum(plan => plan.changedGenerated ?? 0), addedColumns = sum(plan => plan.additions?.length ?? 0);
   const warnings = [...new Set(plans.flatMap(plan => plan.warnings))];
@@ -96,7 +98,7 @@ export function buildSqliteTableRebuildGroupPlan(selections: readonly {
     ...(addedColumns ? { addedColumns } : {}), ...(changedNotNull ? { changedNotNull } : {}),
     ...(removedColumns ? { removedColumns } : {}),
     ...(changedChecks ? { changedChecks } : {}), ...(changedUniques ? { changedUniques } : {}),
-    ...(changedPrimaryKey ? { changedPrimaryKey } : {}), ...(changedOrder ? { changedOrder: true as const } : {}),
+    ...(changedPrimaryKey ? { changedPrimaryKey: true as const } : {}), ...(changedOrder ? { changedOrder: true as const } : {}),
     ...(changedForeignKeys ? { changedForeignKeys } : {}),
     ...(indexes ? { indexes: { added: indexes.added, removed: indexes.removed } } : {}),
     ...(triggerPlan ? { triggers: triggerPlan.triggers, requiredAcknowledgements: triggerPlan.requiredAcknowledgements } : {}),

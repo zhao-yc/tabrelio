@@ -98,9 +98,14 @@ const rebuildFields = z.object({ catalogueId: id, changes: sqliteTableRebuildEdi
   additions: sqliteTableRebuildAdditionsSchema.optional(), dropColumns: sqliteTableRebuildDropColumnsSchema.optional(),
   columnOrder: sqliteTableRebuildColumnOrderSchema.optional(),
   indexActions: sqliteIndexesActionsSchema.optional(),
-  triggerActions: sqliteTriggerSyncActionsSchema.optional() }).strict();
-const additionalTables = z.array(rebuildFields.refine(value => value.changes.length > 0 || value.additions !== undefined ||
-  value.columnOrder !== undefined || value.dropColumns !== undefined || value.indexActions !== undefined || value.triggerActions !== undefined, 'SQLite重建必须选中结构差异'))
+  triggerActions: sqliteTriggerSyncActionsSchema.optional(),
+  foreignKeyEdits: sqliteTableForeignKeyEditsSchema.optional(), primaryKeyEdit: sqliteTablePrimaryKeyEditSchema.optional(),
+  uniqueEdits: sqliteTableUniqueEditsSchema.optional(), checkEdits: sqliteTableCheckEditsSchema.optional(),
+}).strict();
+const needsRebuild = (value: z.infer<typeof rebuildFields>) => Boolean(value.changes.length || value.additions || value.columnOrder ||
+  value.foreignKeyEdits || value.primaryKeyEdit || value.uniqueEdits || value.checkEdits);
+const additionalTables = z.array(rebuildFields.refine(value => needsRebuild(value) ||
+  value.dropColumns !== undefined || value.indexActions !== undefined || value.triggerActions !== undefined, 'SQLite重建必须选中结构差异'))
   .min(1).max(sqliteTableCopyBatchLimit - 1);
 const removedColumns = z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional();
 const rebuildTables = z.array(name).min(2).max(sqliteTableCopyBatchLimit)
@@ -132,20 +137,19 @@ export const sqliteTableRebuildInspectionSchema = budget.pipe(z.object({ catalog
   if (!value.tableSql.trim() || new Set(value.columns.map(column => fold(column.name))).size !== value.columns.length || new Set(value.columns.map(column => column.cid)).size !== value.columns.length || new Set(value.relatedObjects.map(object => object.type + ':' + fold(object.name))).size !== value.relatedObjects.length) context.addIssue({ code: 'custom', message: 'SQLite表重建目录名称、编号或定义重复/缺失' });
 }));
 export const sqliteTableRebuildPreviewSchema = budget.pipe(z.object({ ...rebuildFields.shape,
-  foreignKeyEdits: sqliteTableForeignKeyEditsSchema.optional(),
-  primaryKeyEdit: sqliteTablePrimaryKeyEditSchema.optional(), uniqueEdits: sqliteTableUniqueEditsSchema.optional(),
-  checkEdits: sqliteTableCheckEditsSchema.optional(), additional: additionalTables.optional(), create: sqliteStructureCopySchema.optional(), taskId: id,
+  additional: additionalTables.optional(), create: sqliteStructureCopySchema.optional(), taskId: id,
 }).strict().superRefine((value, context) => {
-  const otherEdits = value.foreignKeyEdits || value.primaryKeyEdit || value.uniqueEdits || value.checkEdits;
   const selections = [value, ...(value.additional ?? [])];
   const dropped = selections.reduce((total, table) => total + (table.dropColumns?.length ?? 0), 0);
   const count = selections.reduce((total, table) => total + table.changes.length + (table.additions?.length ?? 0), dropped);
   const indexCount = selections.reduce((total, table) => total + (table.indexActions?.length ?? 0), 0);
   const triggerCount = selections.reduce((total, table) => total + (table.triggerActions?.length ?? 0), 0);
-  const combined = value.additional || indexCount || triggerCount || value.create || dropped;
+  const checkCount = selections.reduce((total, table) => total + (table.checkEdits?.length ?? 0), 0);
+  const uniqueCount = selections.reduce((total, table) => total + (table.uniqueEdits?.length ?? 0), 0);
+  const foreignCount = selections.reduce((total, table) => total + (table.foreignKeyEdits?.length ?? 0), 0);
   if (count > sqliteTableRebuildLimits.changes || indexCount > sqliteIndexesLimits.statements || triggerCount > sqliteTriggerBatchLimit ||
-    !value.changes.length && !value.additions && !value.columnOrder && (!otherEdits || combined) ||
-    otherEdits && combined || value.create && selections.length + sqliteStructureCopyNames(value.create).length > sqliteTableCopyBatchLimit ||
+    checkCount > sqliteTableCheckLimits.edits || uniqueCount > sqliteTableUniqueLimits.edits || foreignCount > sqliteTableForeignKeyLimits.edits ||
+    !needsRebuild(value) || value.create && selections.length + sqliteStructureCopyNames(value.create).length > sqliteTableCopyBatchLimit ||
     new Set(selections.map(table => table.catalogueId)).size !== selections.length)
     context.addIssue({ code: 'custom', message: 'SQLite重建字段选择、目标目录或批次数量无效' });
 }));

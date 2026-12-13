@@ -140,6 +140,86 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
   }
 });
 
+test('SQLite 多表同步 CHECK、UNIQUE、主外键及补建按最终外键整批提交', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '联合约束来源.sqlite'), targetPath = join(realpathSync(dataDir), '联合约束目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE z_parent(id INTEGER PRIMARY KEY, code TEXT, CONSTRAINT parent_code UNIQUE(code));
+      CREATE TABLE a_child(id INTEGER PRIMARY KEY, ref TEXT, score INTEGER,
+        CONSTRAINT child_score CHECK(score >= 0), CONSTRAINT child_parent FOREIGN KEY(ref) REFERENCES z_parent(code) ON UPDATE CASCADE);
+      CREATE INDEX parent_lookup ON z_parent(code DESC);
+      CREATE TABLE new_link(ref TEXT REFERENCES z_parent(code));`);
+    target.exec(`CREATE TABLE z_parent(id INTEGER, code TEXT);
+      INSERT INTO z_parent VALUES(1,'保留');
+      CREATE TABLE a_child(id INTEGER PRIMARY KEY, ref TEXT, score INTEGER);
+      INSERT INTO a_child VALUES(11,'缺父键',3);
+      CREATE VIEW child_view AS SELECT id,ref FROM a_child;`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(name), exact: true }) });
+    for (const name of ['a_child', 'z_parent', 'new_link']) await row(name).getByRole('checkbox', { name: batch.select(name), exact: true }).check();
+    await dialog.getByRole('button', { name: batch.compare, exact: true }).click();
+    for (const [table, section, selection] of [
+      ['a_child', batch.checkChanges, batch.selectCheck('a_child', 'child_score')],
+      ['a_child', batch.foreignChanges, batch.selectForeign('a_child', 'child_parent')],
+      ['z_parent', batch.uniqueChanges, batch.selectUnique('z_parent', 'parent_code')],
+      ['z_parent', batch.primaryChanges, batch.selectPrimary('z_parent')],
+      ['z_parent', batch.indexChanges, batch.selectIndex('z_parent', 'parent_lookup')],
+    ]) {
+      await row(table).getByText(section, { exact: true }).click();
+      await row(table).getByRole('checkbox', { name: selection, exact: true }).check();
+    }
+    const apply = async () => {
+      await dialog.getByRole('button', { name: batch.previewMixed, exact: true }).click();
+      await expect(dialog.locator('ol > li')).toHaveText(['a_child', 'z_parent']);
+      await expect(dialog.getByText(batch.mixedCreateNames(['new_link']), { exact: true })).toBeVisible();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText('child_score');
+      await expect(sql).toContainText('child_parent');
+      await expect(sql).toContainText('parent_code');
+      await expect(sql).toContainText('CREATE INDEX main."parent_lookup"');
+      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
+      await dialog.getByRole('button', { name: batch.applyMixed, exact: true }).click();
+    };
+    const before = readFileSync(targetPath);
+    await apply();
+    await expect(dialog.getByText(rebuild.rolledBack + ' ' + rebuild.foreignUnavailable, { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(before);
+    const fact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.sqliteTableRebuild?.phase === 'rolled-back')?.sqliteTableRebuild);
+    expect(fact).toMatchObject({ tables: ['a_child', 'z_parent'], verifiedRows: '2', rollbackAcknowledged: true });
+
+    const repair = new DatabaseSync(targetPath);
+    try { repair.exec("UPDATE a_child SET ref='保留' WHERE id=11"); } finally { repair.close(); }
+    await apply();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(db.prepare('SELECT id,ref FROM child_view').all()).toEqual([{ id: 11, ref: '保留' }]);
+      expect(db.prepare('SELECT id,code FROM z_parent INDEXED BY parent_lookup').all()).toEqual([{ id: 1, code: '保留' }]);
+      expect(db.prepare('SELECT ref FROM new_link').all()).toEqual([]);
+      expect(() => db.exec("INSERT INTO z_parent VALUES(1,'另一个父键')")).toThrow(/UNIQUE constraint failed/);
+      expect(() => db.exec("INSERT INTO z_parent VALUES(2,'保留')")).toThrow(/UNIQUE constraint failed/);
+      expect(() => db.exec("INSERT INTO a_child VALUES(12,'保留',-1)")).toThrow(/CHECK constraint failed/);
+      expect(() => db.exec("INSERT INTO new_link VALUES('未知')")).toThrow(/FOREIGN KEY constraint failed/);
+      db.exec("UPDATE z_parent SET code='更新' WHERE id=1");
+      expect(db.prepare('SELECT ref,score FROM a_child').get()).toEqual({ ref: '更新', score: 3 });
+    } finally { db.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 多表核对支持字段、索引与触发器原子同步及批量补建', async ({}, info) => {
   test.setTimeout(60_000);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)

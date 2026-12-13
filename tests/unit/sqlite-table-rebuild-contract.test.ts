@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { sqliteTableRebuildChangesSchema, sqliteTableRebuildInspectSchema, sqliteTableRebuildInspectionSchema, sqliteTableRebuildPreviewSchema, sqliteTableRebuildPreviewOutputSchema, sqliteTableRebuildApplySchema, sqliteTableRebuildReleaseSchema, sqliteTableRebuildFactSchema, sqliteTableRebuildLimits, type SqliteTableRebuildInspectOutput } from '../../src/shared/sqliteTableRebuild';
 import { validateCommand } from '../../src/shared/validation';
 import { publicCommands } from '../../src/shared/commands';
+import { sqliteTableCheckLimits } from '../../src/shared/sqliteTableChecks';
 
 const target = { connectionId: 'owned-sqlite', database: 'main' as const, table: '原"表🚢' };
 /** 只构造跨进程契约；不是文件读取、native复制或提交证据。 */
@@ -23,6 +24,16 @@ describe('SQLite表重建严格合同', () => {
     expect(validateCommand('sqlite.tableRebuild.inspect', inspect)).toEqual(inspect); expect(validateCommand('sqlite.tableRebuild.preview', preview)).toEqual(preview); expect(validateCommand('sqlite.tableRebuild.apply', apply)).toEqual(apply); expect(validateCommand('sqlite.tableRebuild.release', { catalogueId: 'c' })).toEqual({ catalogueId: 'c' });
     for (const key of ['sql', 'filePath', 'profile', 'assertCurrent', 'operationId', 'recordRebuildFact', 'rebuildNames', 'acknowledgements']) { expect(sqliteTableRebuildInspectSchema.safeParse({ ...inspect, [key]: 'PRIVATE' }).success).toBe(false); expect(sqliteTableRebuildPreviewSchema.safeParse({ ...preview, [key]: 'PRIVATE' }).success).toBe(false); expect(sqliteTableRebuildApplySchema.safeParse({ ...apply, [key]: 'PRIVATE' }).success).toBe(false); }
     expect(sqliteTableRebuildInspectSchema.safeParse({ ...inspect, database: 'temp' }).success).toBe(false); expect(sqliteTableRebuildReleaseSchema.safeParse({}).success).toBe(false);
+  });
+  it('附表可独立同步约束并沿用严格字段与跨表预算', () => {
+    const checks = Array.from({ length: sqliteTableCheckLimits.edits }, (_, index) => ({
+      kind: 'add', definition: { location: 'table', name: 'check_' + index, expression: 'id >= 0' },
+    }));
+    const additional = { catalogueId: 'child', changes: [], checkEdits: checks.slice(1) };
+    const value = { catalogueId: 'parent', changes: [], checkEdits: checks.slice(0, 1), additional: [additional], taskId: 't' };
+    expect(validateCommand('sqlite.tableRebuild.preview', value)).toEqual(value);
+    expect(sqliteTableRebuildPreviewSchema.safeParse({ ...value, additional: [{ ...additional, checkEdits: checks }] }).success).toBe(false);
+    expect(sqliteTableRebuildPreviewSchema.safeParse({ ...value, additional: [{ ...additional, sql: 'SELECT 1' }] }).success).toBe(false);
   });
   it('空type明确移除声明，typed默认值含NUL保持原文，不允许表达式或缺失补丁', () => {
     expect(sqliteTableRebuildChangesSchema.parse([change])).toEqual([change]); expect(sqliteTableRebuildChangesSchema.parse([{ column: 'note', default: { kind: 'current-timestamp' } }])).toHaveLength(1);
