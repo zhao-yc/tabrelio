@@ -213,6 +213,90 @@ test('SQLite 异名表的 CHECK 按目标限定名同步并复比', async ({}, i
   }
 });
 
+test('SQLite 同步普通列排序规则，索引与存量唯一性按最终规则核对', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '字段排序规则来源.sqlite'), targetPath = join(realpathSync(dataDir), '字段排序规则目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  const indexes = 'CREATE INDEX by_code ON inventory((code)); CREATE INDEX by_binary ON inventory(code COLLATE BINARY);';
+  try {
+    source.exec('CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE CONSTRAINT uq UNIQUE, note TEXT NOT NULL COLLATE RTRIM);' + indexes);
+    target.exec('CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT CONSTRAINT uq UNIQUE, note TEXT);' + indexes);
+    target.exec("INSERT INTO inventory VALUES(1,'Alpha','文本 '),(2,'alpha','保留')");
+    source.exec("CREATE TABLE display_label(id INTEGER PRIMARY KEY, label TEXT DEFAULT 'x')");
+    target.exec("CREATE TABLE display_label(id INTEGER PRIMARY KEY, label TEXT COLLATE RTRIM DEFAULT 'x'); INSERT INTO display_label VALUES(1,'x ');");
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const selectName = batch.select('inventory');
+    const selection = dialog.getByRole('checkbox', { name: selectName, exact: true });
+    const row = dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: selectName, exact: true }) });
+    await selection.check();
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    await compare.click();
+    await row.getByText(batch.columnChanges, { exact: true }).click();
+    for (const field of ['code', 'note']) await row.getByRole('checkbox', {
+      name: batch.selectColumn('inventory', field), exact: true,
+    }).check();
+    const apply = async () => {
+      await dialog.getByRole('button', { name: batch.previewColumns, exact: true }).click();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText('COLLATE "NOCASE"');
+      await expect(sql).toContainText('COLLATE "RTRIM"');
+      await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main.inventory');
+      await dialog.getByRole('button', { name: batch.applyColumns, exact: true }).click();
+    };
+    await apply();
+    await expect(dialog.getByText(rebuild.rolledBack, { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    const repair = new DatabaseSync(targetPath);
+    try { repair.exec("UPDATE inventory SET code='Beta' WHERE id=2"); } finally { repair.close(); }
+    await apply();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare("SELECT id,code,note FROM inventory WHERE code='ALPHA' AND note='文本'").all())
+        .toEqual([{ id: 1, code: 'Alpha', note: '文本 ' }]);
+      const key = db.prepare('SELECT coll FROM pragma_index_xinfo(?) WHERE "key"=1');
+      expect(key.get('by_code')).toEqual({ coll: 'NOCASE' });
+      expect(key.get('by_binary')).toEqual({ coll: 'BINARY' });
+      expect(() => db.exec("INSERT INTO inventory VALUES(3,'aLpHa','新行')")).toThrow(/UNIQUE constraint failed/);
+      expect(() => db.exec("INSERT INTO inventory VALUES(3,'Gamma',NULL)")).toThrow(/NOT NULL constraint failed/);
+    } finally { db.close(); }
+    await selection.check();
+    await compare.click();
+    await expect(row.getByText(batch.different, { exact: true })).toBeVisible();
+    await expect(row.getByText(batch.columnChanges, { exact: true })).toHaveCount(0);
+    await expect(row.getByText(batch.indexChanges, { exact: true })).toHaveCount(0);
+    const displayRow = dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select('display_label'), exact: true }) });
+    await displayRow.getByRole('button', { name: batch.detail, exact: true }).click();
+    const single = page.getByRole('dialog', { name: text.title, exact: true });
+    await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
+    await single.getByRole('button', { name: text.compare, exact: true }).click();
+    await single.getByRole('checkbox', { name: text.selectColumn('label'), exact: true }).check();
+    await single.getByRole('button', { name: text.previewColumns, exact: true }).click();
+    await expect(single.locator('.pg-create-sql')).toContainText('COLLATE "BINARY"');
+    await single.getByLabel(text.confirmation, { exact: true }).fill('main.display_label');
+    await single.getByRole('button', { name: text.applyColumns, exact: true }).click();
+    await expect(single.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    const readback = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(readback.prepare("SELECT label, label='x' AS matches FROM display_label").get())
+        .toEqual({ label: 'x ', matches: 0 });
+    } finally { readback.close(); }
+    await single.getByRole('button', { name: text.compare, exact: true }).click();
+    await expect(single.getByText(text.columnsSame, { exact: true })).toBeVisible();
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await single.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 多表同步 CHECK、UNIQUE、主外键及补建按最终外键整批提交', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

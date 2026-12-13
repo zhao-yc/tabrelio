@@ -54,3 +54,28 @@ describe('SQLite 字段顺序同步', () => {
     expect(sqliteStructureColumnOrder(['id', 'only_source', 'note'], ['ID', 'local', 'NOTE'])).toBeUndefined();
   });
 });
+
+describe('SQLite 普通列排序规则同步', () => {
+  it('排序规则与可空性一起重建，不能误走仅改可空性的 ALTER', () => {
+    const source = catalogue('source', 'inventory', '', 'ORDINARY');
+    source.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER, computed TEXT NOT NULL COLLATE RTRIM)';
+    source.columns[2] = { ...source.columns[2], declaredType: 'TEXT', notNull: true };
+    const target = catalogue('target', 'inventory', '', 'ORDINARY');
+    target.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER, computed TEXT)';
+    target.columns[2] = { ...target.columns[2], declaredType: 'TEXT' };
+    const [change] = compareSqliteColumns(source, target);
+    expect(change.action).toBeUndefined();
+    expect(change.rebuild).toEqual({ column: 'computed', collation: 'RTRIM', notNull: true });
+  });
+
+  it('带 UNIQUE 的普通字段可同步有效规则，并忽略最终 COLLATE 的摆放位置', () => {
+    const source = catalogue('source', 'inventory', '', 'ORDINARY');
+    const target = catalogue('target', 'inventory', '', 'ORDINARY');
+    source.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER COLLATE NOCASE CONSTRAINT uq UNIQUE)';
+    target.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER CONSTRAINT uq UNIQUE)';
+    expect(compareSqliteColumns(source, target)[0].rebuild).toEqual({ column: 'computed', collation: 'NOCASE' });
+    target.tableSql = 'CREATE TABLE inventory(id INTEGER PRIMARY KEY, qty INTEGER, computed INTEGER CONSTRAINT uq UNIQUE COLLATE "NOCASE")';
+    expect(compareSqliteColumns(source, target)).toEqual([]);
+    expect(compareSqliteColumns(source, { ...target, tableSql: target.tableSql.replace('uq UNIQUE', 'uq UNIQUE ON CONFLICT FAIL') })).toHaveLength(1);
+  });
+});

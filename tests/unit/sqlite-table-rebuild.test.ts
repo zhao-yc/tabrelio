@@ -139,6 +139,40 @@ it('多表约束重建按定义追踪既有违规，拒绝原编号对应的新�
   noPrivateObjects(profile);
 });
 
+it('同步字段排序规则使空子表失去父键时回滚，可同批改为继承字段规则的唯一索引', async () => {
+  const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT);
+    CREATE UNIQUE INDEX parent_code ON target(code COLLATE BINARY);
+    INSERT INTO target VALUES(1,'Alpha');
+    CREATE TABLE child(code TEXT REFERENCES target(code));`);
+  const before = schema(profile), changes: SqliteTableRebuildChange[] = [{ column: 'code', collation: 'NOCASE' }];
+  const { plan, claim } = await prepare(profile, changes);
+  expect(plan.changedCollations).toBe(1);
+  const failed = await apply(profile, claim);
+  expect(failed.result).toMatchObject({ outcome: 'rolled-back', fact: { verifiedRows: '1', rollbackAcknowledged: true } });
+  expect(failed.result.message).toContain(sqliteTableRebuildMessages.foreignUnavailable);
+  expect(schema(profile)).toEqual(before);
+
+  const store = new SqliteTableRebuild();
+  const inspection = store.publish(await inspect(profile));
+  const preview = store.previewGroup([{
+    catalogue: store.catalogue(inspection.catalogueId), names: names(), changes,
+    indexActions: [{ kind: 'drop', name: 'parent_code' }, { kind: 'create', design: {
+      name: 'parent_code', unique: true, keys: [{ kind: 'column', name: 'code', order: 'asc' }],
+    } }],
+  }]);
+  expect(preview).toMatchObject({ changedCollations: 1, indexes: { removed: 1, added: 1 } });
+  const committed = await apply(profile, store.claim({
+    previewId: preview.previewId, confirmation: preview.confirmation, taskId: '字段排序规则与索引',
+  }));
+  expect(committed.result).toMatchObject({ outcome: 'committed', definitionVerified: true });
+  disk(profile, db => {
+    expect(db.prepare('SELECT * FROM target').get()).toEqual({ id: 1, code: 'Alpha' });
+    db.exec("INSERT INTO child VALUES('aLpHa')");
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  });
+  noPrivateObjects(profile);
+});
+
 it('WITHOUT ROWID 表同批新增复合主键字段，按真实新键核对列目录和原值', async () => {
   const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY,note TEXT) WITHOUT ROWID;
     INSERT INTO target VALUES(7,'保留'),(9007199254740993,'大整数');`);

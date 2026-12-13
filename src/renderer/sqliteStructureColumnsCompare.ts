@@ -107,8 +107,9 @@ function existingOrdinaryColumnChange(donor: Column, current: Column, donorColla
   if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
 }
 
-/** 只生成有意义的字段补丁，原目标约束、排序规则及数据由同一个重建事务保留。 */
-function existingColumnChange(donor: Column, current: Column, source: Catalogue, target: Catalogue): SqliteTableRebuildChange | undefined {
+/** 两端声明可分别核对。带约束字段只改准确的 COLLATE 名称，其它声明留给相应差异。 */
+function existingColumnChange(donor: Column, current: Column, source: Catalogue, target: Catalogue,
+  from: Declaration, to: Declaration): SqliteTableRebuildChange | undefined {
   if (donor.primaryKey !== 0 || current.primaryKey !== 0 || donor.hidden !== 0 || current.hidden !== 0 ||
     !compatibleType(donor.declaredType, source, target)) return;
   const intended = inspectSqliteColumnDefault(donor.defaultSql), present = inspectSqliteColumnDefault(current.defaultSql);
@@ -116,9 +117,16 @@ function existingColumnChange(donor: Column, current: Column, source: Catalogue,
   const fallback = defaultChanged ? sqliteTableCreateDefaultSchema.safeParse(intended) : undefined;
   if (fallback && !fallback.success) return;
   const change: SqliteTableRebuildChange = { column: current.name };
+  if (from.collation !== to.collation) {
+    const collation = sqliteTableCreateColumnSchema.shape.collation.safeParse(from.collation);
+    const original = sqliteTableCreateColumnSchema.shape.collation.safeParse(to.collation);
+    if (!collation.success || !original.success) return;
+    change.collation = collation.data;
+  }
   if (fold(donor.declaredType) !== fold(current.declaredType)) change.declaredType = donor.declaredType;
   if (fallback?.success) change.default = fallback.data;
   if (donor.notNull !== current.notNull) change.notNull = donor.notNull;
+  if ((!from.simple || !to.simple) && (change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined)) return;
   if (sqliteTableRebuildChangesSchema.safeParse([change]).success) return change;
 }
 
@@ -137,11 +145,12 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue, allow
       rebuild = existingGeneratedColumnChange(donor.column, current.column, donor.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', current.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', fromGeneration, toGeneration, source, target);
     } else if (donor && current && !fromGeneration && toGeneration && donor.declaration?.simple) {
       rebuild = existingOrdinaryColumnChange(donor.column, current.column, donor.declaration.collation as 'BINARY' | 'NOCASE' | 'RTRIM', source, target);
-    } else if (donor && current && donor.declaration?.simple && current.declaration?.simple && donor.declaration.collation === current.declaration.collation) {
-      rebuild = existingColumnChange(donor.column, current.column, source, target);
-      if (rebuild?.declaredType === undefined && rebuild?.default === undefined && rebuild?.notNull !== undefined && target.capabilities.alterNullability)
+    } else if (donor && current && donor.declaration && current.declaration) {
+      rebuild = existingColumnChange(donor.column, current.column, source, target, donor.declaration, current.declaration);
+      if (rebuild?.declaredType === undefined && rebuild?.default === undefined && rebuild?.collation === undefined && rebuild?.notNull !== undefined && target.capabilities.alterNullability)
         action = { kind: 'nullable', name: current.column.name, nullable: !rebuild.notNull };
-      if (!rebuild && fold(donor.column.declaredType) === fold(current.column.declaredType) && donor.column.notNull === current.column.notNull) {
+      if (!rebuild && donor.declaration.simple && current.declaration.simple && donor.declaration.collation === current.declaration.collation &&
+        fold(donor.column.declaredType) === fold(current.column.declaredType) && donor.column.notNull === current.column.notNull) {
         const leftDefault = inspectSqliteColumnDefault(donor.column.defaultSql), rightDefault = inspectSqliteColumnDefault(current.column.defaultSql);
         if (donor.column.defaultSql === current.column.defaultSql || leftDefault && rightDefault && JSON.stringify(leftDefault) === JSON.stringify(rightDefault)) continue;
       }
@@ -152,7 +161,9 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue, allow
       donor.declaration?.collation === current.declaration?.collation &&
       fold(donor.column.declaredType) === fold(current.column.declaredType) && donor.column.notNull === current.column.notNull &&
       compatibleType(donor.column.declaredType, source, target)) continue;
-    if (donor && current && donor.declaration?.sql === current.declaration?.sql && attributes(donor.column) === attributes(current.column)) continue;
+    if (donor && current && attributes(donor.column) === attributes(current.column) &&
+      donor.declaration?.otherDefinition === current.declaration?.otherDefinition &&
+      donor.declaration?.collation === current.declaration?.collation) continue;
     if (donor && !current) {
       const separatedDeclaration = separated?.get(name)?.declaration;
       requiredConstraints = separatedDeclaration?.requiredConstraints?.length ? separatedDeclaration.requiredConstraints : undefined;

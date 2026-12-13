@@ -62,17 +62,20 @@ export const sqliteTableRebuildOrdinarySchema = sqliteTableCreateColumnSchema.pi
   declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]),
 }).strict();
 export type SqliteTableRebuildOrdinary = z.infer<typeof sqliteTableRebuildOrdinarySchema>;
-/** 只接受类型、默认值、显式NOT NULL、完整生成列或生成列转普通列补丁；不能夹带任意SQL或约束忽略开关。 */
+/** 普通字段只接受受控声明补丁，生成列变更必须携带完整定义。 */
 const edit = z.object({
   column: name,
   declaredType: z.union([z.literal(''), sqliteTableCreateColumnSchema.shape.declaredType]).optional(),
   default: sqliteTableCreateDefaultSchema.optional(),
   notNull: z.boolean().optional(),
+  collation: sqliteTableCreateColumnSchema.shape.collation,
   generation: generatedChange.optional(),
   ordinary: sqliteTableRebuildOrdinarySchema.optional(),
-}).strict().refine(change => change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.generation !== undefined || change.ordinary !== undefined, 'SQLite重建补丁缺少类型、默认值、显式NOT NULL、生成列或普通列定义').superRefine((change, context) => {
-  if (change.generation && (change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.ordinary !== undefined)) context.addIssue({ code: 'custom', message: '生成列补丁必须完整描述生成列，不能混用普通字段补丁' });
-  if (change.ordinary && (change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.generation !== undefined)) context.addIssue({ code: 'custom', message: '普通列转换补丁必须完整描述普通列，不能混用其它字段补丁' });
+}).strict().superRefine((change, context) => {
+  const partial = change.declaredType !== undefined || change.default !== undefined || change.notNull !== undefined || change.collation !== undefined;
+  if (!partial && !change.generation && !change.ordinary) context.addIssue({ code: 'custom', message: 'SQLite重建补丁缺少字段变更' });
+  if ((change.generation || change.ordinary) && (partial || change.generation && change.ordinary))
+    context.addIssue({ code: 'custom', message: '字段转换补丁须独立提供完整定义' });
 });
 const edits = z.array(edit).max(sqliteTableRebuildLimits.changes).superRefine((changes, context) => {
   if (new Set(changes.map(change => fold(change.column))).size !== changes.length) context.addIssue({ code: 'custom', message: 'SQLite重建补丁字段不能重复' });
@@ -157,11 +160,12 @@ export const sqliteTableRebuildPreviewOutputSchema = budget.pipe(z.object({ prev
   removedColumns,
   ...sqliteStructureCreatedShape,
   triggers: sqliteSynchronizedTriggersSchema.optional(), requiredAcknowledgements: sqliteObjectsAcknowledgementsSchema.optional(),
+  changedCollations: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(),
   indexes: z.object({ added: z.number().int().min(0).max(sqliteIndexesLimits.statements), removed: z.number().int().min(0).max(sqliteIndexesLimits.statements) }).strict().optional(), sql: z.array(sqlText.min(1)).min(1).max(sqliteTableRebuildLimits.statements), confirmation: z.string().min(1).max(1024), changedTypes: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), changedDefaults: z.number().int().min(0).max(sqliteTableRebuildLimits.changes), changedGenerated: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), addedColumns: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedNotNull: z.number().int().min(1).max(sqliteTableRebuildLimits.changes).optional(), changedOrder: z.literal(true).optional(), changedPrimaryKey: z.literal(true).optional(), changedUniques: z.number().int().min(1).max(sqliteTableUniqueLimits.edits).optional(), changedChecks: z.number().int().min(1).max(sqliteTableCheckLimits.edits).optional(), changedForeignKeys: z.number().int().min(1).max(sqliteTableForeignKeyLimits.edits).optional(), warnings: z.array(z.string().min(1).max(4096).refine(unicode)).max(128), expiresAt: z.string().datetime() }).strict().superRefine((value, context) => {
   if (JSON.stringify(value.requiredAcknowledgements) !== JSON.stringify(value.triggers && sqliteTriggerBatchAcknowledgements(value.triggers)) ||
     value.triggers?.some(trigger => !(value.tables ?? [value.target.table]).includes(trigger.table)))
     context.addIssue({ code: 'custom', message: 'SQLite重建触发器所属表或风险确认与预览矛盾' });
-  if (!value.addedColumns && !value.changedTypes && !value.changedDefaults && !value.changedGenerated && !value.changedOrder && !value.changedForeignKeys && !value.changedPrimaryKey && !value.changedUniques && !value.changedChecks && !value.changedNotNull || value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.removedColumns ? true : undefined, value.createdTables ?? value.createdViews) ||
+  if (!value.addedColumns && !value.changedTypes && !value.changedDefaults && !value.changedGenerated && !value.changedOrder && !value.changedForeignKeys && !value.changedPrimaryKey && !value.changedUniques && !value.changedChecks && !value.changedNotNull && !value.changedCollations || value.confirmation !== sqliteColumnsConfirmation(value.target, value.tables, value.removedColumns ? true : undefined, value.createdTables ?? value.createdViews) ||
     !validSqliteStructureCreatedScope(value.target, value.tables, value.createdTables, value.createdStatements, value.createdViews) ||
     (value.createdStatements ?? 0) + (value.removedColumns ?? 0) >= value.sql.length || value.tables && value.tables[0] !== value.target.table) context.addIssue({ code: 'custom', message: 'SQLite重建预览数量或准确确认目标矛盾' }); }));
 export const sqliteTableRebuildApplySchema = budget.pipe(z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024),
