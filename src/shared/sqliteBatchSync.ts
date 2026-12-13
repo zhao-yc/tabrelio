@@ -8,7 +8,7 @@ const { connectionId } = sqliteDataCompareSchema.shape.source.shape;
 /** 一个事务只写入一个右侧文件。每张目标表只能出现一次，并沿用其显式字段映射。 */
 export const sqliteBatchSyncPreviewSchema = z.object({
   sourceConnectionId: connectionId, targetConnectionId: connectionId,
-  pairs: z.array(sqliteDataComparePairSchema).min(2).max(batchPairLimit),
+  pairs: z.array(sqliteDataComparePairSchema).min(1).max(batchPairLimit),
   actions: z.array(z.enum(batchSyncActions)).min(1).max(3),
   taskId: z.uuid(),
 }).strict().refine(({ pairs, actions, sourceConnectionId, targetConnectionId }) => {

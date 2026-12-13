@@ -1,5 +1,7 @@
 # 多表数据比较
 
+在「同步」列勾选本次要预览的表对，也可以一键选中或取消全部。未勾选的表对仍可比较、打开详情和随比较方案保存。一次可以同步一对或多对表，预览只重新读取已勾选的表对。
+
 从 SQLite、PostgreSQL 或 MySQL／MariaDB 表数据比较窗口进入多表比较，可以按表映射核对两个范围。该流程对应 Navicat 数据同步中的表映射和按表查看差异步骤。[Navicat 16 官方手册 Data Synchronization](https://www.navicat.com/manual/pdf_manual/en/navicat_16/win_manual/navicat_en.pdf#page=181)
 
 ## 操作

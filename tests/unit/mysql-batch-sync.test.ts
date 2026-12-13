@@ -18,6 +18,8 @@ describe('MySQL／MariaDB 多表同步合同', () => {
       { source: 'code', target: 'identifier', key: true }, { source: 'raw', target: 'payload', key: false },
     ] }, request.pairs[1]] };
     expect(validateCommand('mysql.compareData.batchPreview', mapped)).toEqual(mapped);
+    const single = { ...mapped, pairs: [mapped.pairs[0]] };
+    expect(validateCommand('mysql.compareData.batchPreview', single)).toEqual(single);
   });
 
   it('拒绝来源目标重叠、重复操作以及注入的同步范围', () => {
@@ -26,7 +28,7 @@ describe('MySQL／MariaDB 多表同步合同', () => {
       { ...request, pairs: [request.pairs[0], { source: 'b', target: 'x.y' }] },
       { ...request, target: request.source, pairs: [request.pairs[0], { source: 'b', target: 'a' }] },
       { ...request, pairs: [{ ...request.pairs[0], mapping: [] }, request.pairs[1]] },
-      { ...request, pairs: [request.pairs[0]] },
+      { ...request, pairs: [] },
       { ...request, actions: ['delete', 'delete'] },
       { ...request, owner: '伪造窗口' },
     ]) expect(() => validateCommand('mysql.compareData.batchPreview', input)).toThrow();

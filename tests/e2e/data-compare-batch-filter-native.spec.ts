@@ -165,6 +165,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await overview.getByRole('button', { name: batch.match, exact: true }).click();
     const rows = overview.getByRole('table', { name: batch.result, exact: true }).locator('tbody>tr');
     const pair = (name: string) => rows.filter({ has: page.getByRole('cell', { name: relation(name), exact: true }) });
+    const includePair = (name: string) => pair(name).getByRole('checkbox', { name: sync.includePair(relation(name), relation(name)), exact: true });
+    const includeAll = overview.getByRole('button', { name: sync.includeAllTables, exact: true });
+    const excludeAll = overview.getByRole('button', { name: sync.excludeAllTables, exact: true });
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('region', 'district'), exact: true })).toBeVisible();
     for (const [table, value] of [['beta', '73'], ['gamma', '99'], ['delta', '99']]) {
       await pair(table).getByRole('button', { name: batch.editFilter, exact: true }).click();
@@ -189,7 +192,13 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await prepare.click();
     await expect(overview.getByRole('alert')).toContainText('筛选范围无法完整核对，不能生成批量同步预览');
     expect(await data(right)).toEqual(targetSnapshot);
-    await pair('gamma').getByRole('button', { name: batch.remove, exact: true }).click();
+    await excludeAll.click();
+    await expect(prepare).toBeDisabled();
+    await expect(run).toBeEnabled();
+    await includeAll.click();
+    await includePair('gamma').uncheck();
+    await expect(overview.getByText(sync.tableSelectionCount(3, 4), { exact: true })).toBeVisible();
+    await expect(pair('gamma')).toContainText(text.independentScope);
 
     const profiles = overview.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
     await profiles.locator('summary').click();
@@ -210,6 +219,8 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     }
     await applyProfile.click();
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(includePair('gamma')).toBeChecked();
+    await includePair('gamma').uncheck();
     await pair('alpha').getByRole('button', { name: batch.review, exact: true }).click();
     await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveValue('region');
     await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('district');
@@ -253,6 +264,22 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     expect(await right.read(`SELECT CAST(count(*) AS ${integer}) AS total FROM alpha WHERE id>=1000 AND district=0 AND note='批次外'`)).toEqual([{ total: 10001 }]);
     expect(await right.read(`SELECT CAST(count(*) AS ${integer}) AS total FROM beta WHERE id>=1000 AND region=73 AND note='相同'`)).toEqual([{ total: 130 }]);
     if (mysqlFamily) expect(await right.read('SELECT local_only FROM alpha WHERE id=1')).toEqual([{ local_only: '并发原值' }]);
+
+    await left.exec("UPDATE alpha SET note='只同步此表' WHERE id=1");
+    await left.exec("UPDATE beta SET note='留给下一批' WHERE id=12");
+    await excludeAll.click();
+    await includePair('alpha').check();
+    await expect(overview.getByText(sync.tableSelectionCount(1, 4), { exact: true })).toBeVisible();
+    await prepare.click();
+    await expect(preview).toContainText('插入 0 · 更新 1 · 删除 0');
+    const confirmation = overview.getByLabel(sqliteDataSyncZh.confirm, { exact: true });
+    await confirmation.fill(first + ' 等 2 张表');
+    await expect(overview.getByRole('button', { name: sync.apply, exact: true })).toBeDisabled();
+    await confirmation.fill(first);
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(overview.getByRole('status')).toContainText(sync.confirmed);
+    expect(await right.read('SELECT note FROM alpha WHERE id=1')).toEqual([{ note: '只同步此表' }]);
+    expect(await right.read('SELECT note FROM beta WHERE id=12')).toEqual([{ note: '左新增二' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

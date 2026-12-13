@@ -9,7 +9,7 @@ const scope = endpoint.omit({ table: true });
 /** 表名使用 MySQL 目录原名，点号属于表名。同一库内的来源表和目标表不得重叠。 */
 export const mysqlBatchSyncPreviewSchema = z.object({
   source: scope, target: scope,
-  pairs: z.array(networkDataComparePairSchema).min(2).max(batchPairLimit),
+  pairs: z.array(networkDataComparePairSchema).min(1).max(batchPairLimit),
   actions: z.array(z.enum(batchSyncActions)).min(1).max(3),
   taskId: z.uuid(),
 }).strict().refine(({ source, target, pairs, actions }) => {

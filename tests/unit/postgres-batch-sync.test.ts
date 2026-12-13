@@ -15,13 +15,15 @@ describe('PostgreSQL 多表事务同步合同', () => {
       { source: 'left_code', target: 'right_code', key: true }, { source: 'raw', target: 'payload', key: false },
     ] }, base.pairs[1]] };
     expect(validateCommand('postgres.compareData.batchPreview', mapped)).toEqual(mapped);
+    const single = { ...mapped, pairs: [mapped.pairs[0]] };
+    expect(validateCommand('postgres.compareData.batchPreview', single)).toEqual(single);
     for (const request of [
       { ...base, target: { ...base.target, table: 'x' } },
       { ...base, pairs: [base.pairs[0], { source: 'b', target: '"public"."x"' }] },
       { ...base, target: base.source, pairs: [base.pairs[0], { source: 'b', target: '"public"."a"' }] },
       { ...base, pairs: [{ ...base.pairs[0], mapping: [] }, base.pairs[1]] },
       { ...base, actions: ['delete', 'delete'] },
-      { ...base, pairs: [base.pairs[0]] },
+      { ...base, pairs: [] },
       { ...base, owner: '伪造窗口', sourceProfile: {} },
     ]) expect(() => validateCommand('postgres.compareData.batchPreview', request)).toThrow();
     expect(() => validateCommand('postgres.compareData.batchApply', {

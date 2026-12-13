@@ -1,6 +1,11 @@
 export const sqliteBatchSyncZh = {
   title: 'SQLite 多表同步',
-  hint: '重新读取所列的表对，沿用各表的匹配键、字段映射和筛选。所选差异在同一个右侧文件内提交。',
+  hint: '重新读取勾选的表对，沿用各表的匹配键、字段映射和筛选。所选差异在同一个右侧文件内提交。',
+  includeTable: '同步',
+  includePair: (source: string, target: string) => `纳入同步 ${source} → ${target}`,
+  tableSelectionCount: (selected: number, total: number) => `纳入同步 ${selected} / ${total} 对表`,
+  includeAllTables: '同步全部表对',
+  excludeAllTables: '取消同步所有表对',
   preview: '预览多表同步',
   prepare: '正在重新读取两侧表并生成预览…',
   previewTitle: '多表同步预览',
@@ -47,7 +52,7 @@ export const sqliteBatchSyncZh = {
 export const postgresBatchSyncZh = {
   ...sqliteBatchSyncZh,
   title: 'PostgreSQL 多表同步',
-  hint: '重新读取所列的表对，沿用各表的匹配键、字段映射和筛选。所选差异在同一个右侧数据库内提交。',
+  hint: '重新读取勾选的表对，沿用各表的匹配键、字段映射和筛选。所选差异在同一个右侧数据库内提交。',
   working: '正在提交 PostgreSQL 多表同步事务…',
   confirmed: 'PostgreSQL 多表同步已确认提交',
 };
@@ -55,7 +60,7 @@ export const postgresBatchSyncZh = {
 export const mysqlBatchSyncZh = {
   ...sqliteBatchSyncZh,
   title: 'MySQL／MariaDB 多表同步',
-  hint: '重新读取所列的 InnoDB 表对，沿用各表的匹配键、字段映射和筛选。所选差异在同一个右侧数据库内提交。',
+  hint: '重新读取勾选的 InnoDB 表对，沿用各表的匹配键、字段映射和筛选。所选差异在同一个右侧数据库内提交。',
   working: '正在提交 MySQL／MariaDB 多表同步事务…',
   confirmed: 'MySQL／MariaDB 多表同步已确认提交',
 };

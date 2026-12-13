@@ -12,12 +12,14 @@ describe('SQLite 多表事务同步合同', () => {
       { source: 'code', target: 'identifier', key: true }, { source: 'raw', target: 'payload', key: false },
     ] }, base.pairs[1]] };
     expect(validateCommand('sqlite.compareSync.batchPreview', mapped)).toEqual(mapped);
+    const single = { ...mapped, pairs: [mapped.pairs[0]] };
+    expect(validateCommand('sqlite.compareSync.batchPreview', single)).toEqual(single);
     for (const input of [
       { ...base, pairs: [{ source: 'a', target: 'x' }, { source: 'b', target: 'x' }] },
       { ...base, pairs: [{ source: 'a', target: 'x' }, { source: 'a', target: 'y' }] },
       { ...base, pairs: [{ source: 'a', target: 'b' }, base.pairs[1]], targetConnectionId: 'left' },
       { ...base, pairs: [{ ...base.pairs[0], mapping: [] }, base.pairs[1]] },
-      { ...base, pairs: [base.pairs[0]] },
+      { ...base, pairs: [] },
       { ...base, actions: [] }, { ...base, actions: ['delete', 'delete'] }, { ...base, sql: 'DELETE' },
     ]) expect(() => validateCommand('sqlite.compareSync.batchPreview', input)).toThrow();
     expect(() => validateCommand('sqlite.compareSync.batchApply', {
