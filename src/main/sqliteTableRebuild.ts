@@ -11,7 +11,7 @@ import { assertSqliteCreateFile, assertSqliteCreateNamesAvailable } from './sqli
 import { prepareSqliteStructureCopy, recheckSqliteStructureCopy, sqliteStructureCopyFacts, sqliteStructureCopyGuard,
   SqliteStructureViewVerificationError, verifySqliteStructureCreatedObjects,
   type SqliteStructureCopyRequest, type SqliteStructureCopySnapshot } from './sqliteStructureCopy';
-import { verifySqliteCopyParents } from './sqliteTableCopyParents';
+import { readSqliteTransferParent, verifySqliteCopyParents } from './sqliteTableCopyParents';
 import { sqliteColumnsConfirmation, sqliteStructureCopyNames } from '../shared/sqliteColumns';
 import { sqliteTableHasAutoincrement } from './sqliteSchemaExport';
 import { buildSqliteTableCreateDefault } from '../shared/sqliteTableCreate';
@@ -455,6 +455,24 @@ async function verifyRebuildForeignKeys(driver: SqliteDriverSession, original: R
     new Map(plans.map(plan => [fold(plan.catalogue.target.table), plan.compiled?.losslessColumns ?? []])), control);
 }
 
+/** 即使子表为空或引用列全为 NULL，也要核对新增外键的实际父键。 */
+async function verifyRebuildForeignParents(driver: SqliteDriverSession, plans: readonly RebuildPlan[], control: SqliteTableBrowseControl) {
+  const verified = new Set<string>();
+  for (const plan of plans) for (const edit of plan.foreignKeyEdits ?? []) {
+    if (edit.kind === 'remove') continue;
+    const { referencedTable, referencedColumns, columns } = edit.definition;
+    const references = referencedColumns.length ? referencedColumns : columns.map(() => null);
+    const key = JSON.stringify([fold(referencedTable), references]);
+    if (verified.has(key)) continue;
+    try { await readSqliteTransferParent(driver, referencedTable, references, 'main', control); }
+    catch {
+      control.check();
+      throw new ForeignKeyVerificationError(text.foreignUnavailable);
+    }
+    verified.add(key);
+  }
+}
+
 /** 回读全库触发器归属和定义，再编译最终事件以检查跨表依赖。 */
 async function verifyRebuildTriggers(driver: SqliteDriverSession, triggerPlan: NonNullable<Group['triggerPlan']>,
   original: RebuildFacts, control: SqliteTableBrowseControl, createdTables?: readonly string[]) {
@@ -698,6 +716,7 @@ export async function applySqliteTableRebuild(driver: SqliteDriverSession, claim
       }
     }
     if (triggerPlan) await verifyRebuildTriggers(driver, triggerPlan, original, finalControl, scope.createdTables);
+    await verifyRebuildForeignParents(driver, plans, finalControl);
     if (deferForeignRows) await verifyRebuildForeignKeys(driver, original, plans, keyTables.size > 0, finalControl);
     verified = true; await assertFile(claim.catalogue, control); record('commit-pending'); check(); control.beginCommit(); sent = true; await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {

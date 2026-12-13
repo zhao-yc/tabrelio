@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
-import { compareSqliteForeignKeys } from '../../src/renderer/sqliteStructureForeignKeyCompare';
+import { compareSqliteForeignColumnAdditions, compareSqliteForeignKeys } from '../../src/renderer/sqliteStructureForeignKeyCompare';
+import { compareSqliteColumns } from '../../src/renderer/sqliteStructureColumnsCompare';
 
 function catalogue(connectionId: string, tableSql: string, readOnly = false): SqliteColumnsInspectOutput {
   return {
@@ -37,9 +38,26 @@ describe('SQLite结构比较的外键', () => {
     expect(compareSqliteForeignKeys(unsupported, target)[0].edit).toBeUndefined();
   });
 
-  it('按多表配对映射异名父表', () => {
+  it('按多表配对改绑同名原引用，并在复比中确认异名配对一致', () => {
     const source = { ...catalogue('source', 'CREATE TABLE child(parent_id INTEGER REFERENCES parent_old(id), note TEXT)'), relatedObjects: [{ type: 'table' as const, name: 'parent_old', table: 'parent_old', sql: 'CREATE TABLE parent_old(id INTEGER PRIMARY KEY)' }] };
-    const target = { ...catalogue('target', 'CREATE TABLE child(parent_id INTEGER REFERENCES parent_new(id), note TEXT)'), relatedObjects: [{ type: 'table' as const, name: 'parent_new', table: 'parent_new', sql: 'CREATE TABLE parent_new(id INTEGER PRIMARY KEY)' }] };
-    expect(compareSqliteForeignKeys(source, target, new Map([['parent_old', 'parent_new']]))[0].edit).toMatchObject({ kind: 'replace', definition: { referencedTable: 'parent_new' } });
+    const target = { ...catalogue('target', source.tableSql), relatedObjects: [...source.relatedObjects, { type: 'table' as const, name: 'parent_new', table: 'parent_new', sql: 'CREATE TABLE parent_new(id INTEGER PRIMARY KEY)' }] };
+    const pairs = new Map([['parent_old', 'parent_new']]);
+    expect(compareSqliteForeignKeys(source, target, pairs)[0].edit).toMatchObject({ kind: 'replace', definition: { referencedTable: 'parent_new' } });
+    expect(compareSqliteForeignKeys(source, { ...target, tableSql: 'CREATE TABLE child(parent_id INTEGER, note TEXT, FOREIGN KEY(parent_id) REFERENCES parent_new(id))' }, pairs)).toEqual([]);
+  });
+
+  it('保留缺列的外键依赖及待补建的异名父表，其他约束仍阻止拆分', () => {
+    const source = catalogue('source', 'CREATE TABLE child(parent_id INTEGER CONSTRAINT incoming REFERENCES parent, note TEXT)');
+    const target = { ...catalogue('target', 'CREATE TABLE child(note TEXT)'), columns: [source.columns[1]], relatedObjects: [] };
+    const compare = (left: SqliteColumnsInspectOutput) => compareSqliteForeignColumnAdditions(left, target, compareSqliteColumns(left, target));
+    expect(compare(source)[0]).toMatchObject({ name: 'parent_id', action: undefined,
+      addition: { name: 'parent_id', declaredType: 'INTEGER', default: { kind: 'none' } }, requiredForeignKeys: ['foreign:0'] });
+    const parents = new Map([['parent', { source: 'parent', target: 'new_parent' }]]);
+    expect(compareSqliteForeignKeys(source, target, undefined, { columns: ['parent_id'], parents })[0]).toMatchObject({
+      edit: { kind: 'add', definition: { name: 'incoming', columns: ['parent_id'], referencedTable: 'new_parent', referencedColumns: [] } },
+      requiredColumns: ['parent_id'], requiredParent: { source: 'parent', target: 'new_parent' },
+    });
+    expect(compareSqliteForeignKeys(source, target, undefined, { columns: [], parents })[0].edit).toBeUndefined();
+    expect(compare({ ...source, tableSql: 'CREATE TABLE child(parent_id INTEGER REFERENCES parent CHECK(parent_id > 0), note TEXT)' })[0].addition).toBeUndefined();
   });
 });

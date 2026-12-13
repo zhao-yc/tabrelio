@@ -15,6 +15,7 @@ export interface SqliteColumnDifference {
   action?: SqliteColumnsAction;
   rebuild?: SqliteTableRebuildChange;
   addition?: SqliteTableRebuildAddition;
+  requiredForeignKeys?: readonly string[];
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());

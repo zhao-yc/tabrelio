@@ -787,6 +787,16 @@ describe('SQLite已有外键经真实独立writer重建', () => {
     const profile = fixture('CREATE TABLE parent(id INTEGER PRIMARY KEY); INSERT INTO parent VALUES(1); CREATE TABLE target(id INTEGER PRIMARY KEY,pid INTEGER,note TEXT); INSERT INTO target VALUES(1,99,\'原\')'), before = schema(profile), rows = typed(profile, 'SELECT * FROM target');
     const { claim } = await prepare(profile, [], { foreignKeyEdits: [{ kind: 'add', definition: foreign() }] }); expect((await apply(profile, claim)).result).toMatchObject({ outcome: 'rolled-back', fact: { rollbackAcknowledged: true, commitAcknowledged: false } }); expect(schema(profile)).toEqual(before); expect(typed(profile, 'SELECT * FROM target')).toEqual(rows); noPrivateObjects(profile);
   });
+  it('子列全为NULL时仍核对真实父表，空外键检查结果不能放行悬空定义', async () => {
+    const profile = fixture('CREATE TABLE target(id INTEGER PRIMARY KEY,pid INTEGER,note TEXT); INSERT INTO target VALUES(1,NULL,\'保留\')');
+    const before = schema(profile);
+    const { claim } = await prepare(profile, [], { foreignKeyEdits: [{ kind: 'add', definition: foreign({ referencedTable: 'missing_parent' }) }] });
+    const { result } = await apply(profile, claim);
+    expect(result).toMatchObject({ outcome: 'rolled-back', fact: { verifiedRows: '1', rollbackAcknowledged: true } });
+    expect(result.message).toContain(sqliteTableRebuildMessages.foreignUnavailable);
+    expect(schema(profile)).toEqual(before);
+    noPrivateObjects(profile);
+  });
   it('新增self FK在候选改回原名后仍指向准确原表，重建不触发CASCADE而未来删除生效', async () => {
     const profile = fixture('CREATE TABLE target(id INTEGER PRIMARY KEY,pid INTEGER,note TEXT); INSERT INTO target VALUES(1,NULL,\'父\'),(2,1,\'子\')'), before = typed(profile, 'SELECT * FROM target ORDER BY id');
     const { claim } = await prepare(profile, [], { foreignKeyEdits: [{ kind: 'add', definition: foreign({ referencedTable: 'TARGET', onDelete: 'CASCADE' }) }] }); expect((await apply(profile, claim)).result.outcome).toBe('committed'); expect(typed(profile, 'SELECT * FROM target ORDER BY id')).toEqual(before);

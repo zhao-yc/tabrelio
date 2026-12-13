@@ -220,6 +220,99 @@ test('SQLite 多表同步 CHECK、UNIQUE、主外键及补建按最终外键整�
   }
 });
 
+test('SQLite 已有子表同批新增引用列并绑定补建的异名父表', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '补建父表来源.sqlite'), targetPath = join(realpathSync(dataDir), '补建父表目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE incoming_parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE child(id INTEGER PRIMARY KEY,
+        current_parent INTEGER CONSTRAINT current_link REFERENCES incoming_parent(id) ON UPDATE CASCADE,
+        payload BLOB, new_parent_id INTEGER CONSTRAINT new_link REFERENCES incoming_parent ON DELETE SET NULL);`);
+    target.exec(`CREATE TABLE incoming_parent(id INTEGER PRIMARY KEY); INSERT INTO incoming_parent VALUES(9);
+      CREATE TABLE child(id INTEGER PRIMARY KEY,
+        current_parent INTEGER CONSTRAINT current_link REFERENCES incoming_parent(id) ON UPDATE CASCADE, payload BLOB);
+      INSERT INTO child VALUES(7,9,X'00FF80');`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const row = (name: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(name), exact: true }) });
+    const select = (name: string) => row(name).getByRole('checkbox', { name: batch.select(name), exact: true });
+    const parentPair = row('incoming_parent').getByRole('button', { name: batch.pair('incoming_parent'), exact: true });
+    await parentPair.click();
+    await row('incoming_parent').getByLabel(batch.newTargetName, { exact: true }).fill('fresh_parent');
+    await row('incoming_parent').getByRole('button', { name: batch.useNewTarget, exact: true }).click();
+    await select('child').check();
+    const compare = dialog.getByRole('button', { name: batch.compare, exact: true });
+    await compare.click();
+    const child = row('child');
+    await child.getByText(batch.foreignChanges, { exact: true }).click();
+    await child.getByRole('checkbox', { name: batch.selectForeign('child', 'current_link'), exact: true }).check();
+    const newLink = child.getByRole('checkbox', { name: batch.selectForeign('child', 'new_link'), exact: true });
+    await newLink.check();
+    await expect(child.getByText(batch.foreignNeedsParent('fresh_parent'), { exact: true })).toHaveCount(2);
+    await expect(dialog.getByText(batch.pickForeignParents, { exact: true })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: batch.previewColumns, exact: true })).toBeDisabled();
+    await select('incoming_parent').check();
+    const preview = dialog.getByRole('button', { name: batch.previewMixed, exact: true });
+    await expect(preview).toBeDisabled();
+    await expect(dialog.getByText(batch.pickForeignParts, { exact: true })).toBeVisible();
+    await child.getByText(batch.columnChanges, { exact: true }).click();
+    await child.getByRole('checkbox', { name: batch.selectColumn('child', 'new_parent_id'), exact: true }).check();
+    await newLink.uncheck();
+    await expect(preview).toBeDisabled();
+    await newLink.check();
+    const apply = async () => {
+      await preview.click();
+      await expect(dialog.getByText(batch.mixedCreateNames(['fresh_parent']), { exact: true })).toBeVisible();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText('"new_parent_id" "INTEGER"');
+      await expect(sql).toContainText('REFERENCES "fresh_parent"');
+      await expect(sql).toContainText('CREATE TABLE main."fresh_parent"');
+      await dialog.getByLabel(batch.mixedConfirmation, { exact: true }).fill('main');
+      await dialog.getByRole('button', { name: batch.applyMixed, exact: true }).click();
+    };
+    const before = readFileSync(targetPath);
+    await apply();
+    await expect(dialog.getByText(rebuild.rolledBack + ' ' + rebuild.foreignRows, { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(before);
+    const repair = new DatabaseSync(targetPath);
+    try { repair.exec('UPDATE child SET current_parent=NULL WHERE id=7'); } finally { repair.close(); }
+
+    await apply();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    await expect(parentPair).toHaveText('fresh_parent');
+    const db = new DatabaseSync(targetPath);
+    try {
+      const references = db.prepare('SELECT "from" AS field, "table" AS parent, "to" AS parent_field FROM pragma_foreign_key_list(\'child\') ORDER BY "from"').all();
+      expect(references).toEqual([{ field: 'current_parent', parent: 'fresh_parent', parent_field: 'id' },
+        { field: 'new_parent_id', parent: 'fresh_parent', parent_field: null }]);
+      expect(db.prepare('SELECT id,current_parent,new_parent_id,hex(payload) AS raw FROM child').get())
+        .toEqual({ id: 7, current_parent: null, new_parent_id: null, raw: '00FF80' });
+      expect(db.prepare('SELECT * FROM incoming_parent').all()).toEqual([{ id: 9 }]);
+      expect(db.prepare('SELECT * FROM fresh_parent').all()).toEqual([]);
+      expect(() => db.exec('UPDATE child SET current_parent=9 WHERE id=7')).toThrow(/FOREIGN KEY constraint failed/);
+      db.exec(`INSERT INTO fresh_parent VALUES(42),(70); UPDATE child SET current_parent=42,new_parent_id=70 WHERE id=7;
+        UPDATE fresh_parent SET id=43 WHERE id=42; DELETE FROM fresh_parent WHERE id=70;`);
+      expect(db.prepare('SELECT current_parent,new_parent_id FROM child').get()).toEqual({ current_parent: 43, new_parent_id: null });
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally { db.close(); }
+    await select('child').check();
+    await compare.click();
+    await expect(child.getByText(batch.different, { exact: true })).toBeVisible();
+    await expect(child.getByText(batch.foreignChanges, { exact: true })).toHaveCount(0);
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 多表核对支持字段、索引与触发器原子同步及批量补建', async ({}, info) => {
   test.setTimeout(60_000);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
