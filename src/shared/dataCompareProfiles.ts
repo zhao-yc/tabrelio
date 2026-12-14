@@ -42,10 +42,12 @@ export const schemaCompareBatchConfigurationSchema = z.object({
   pairs: z.array(schemaCompareTablePairSchema).max(batchPairLimit),
   viewPairs: z.array(z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict()).min(1).max(mysqlDataTransferLimits.tables).optional(),
   creations: z.array(schemaCompareCreation).min(1).max(mysqlDataTransferLimits.tables).optional(),
-}).strict().refine(({ source, target, pairs, viewPairs = [], creations = [] }) => {
+  includeTriggers: z.literal(true).optional(),
+}).strict().refine(({ source, target, pairs, viewPairs = [], creations = [], includeTriggers }) => {
   const allPairs = [...pairs, ...viewPairs];
   const sameViewDatabase = source.connectionId === target.connectionId && source.database.toLowerCase() === target.database.toLowerCase();
-  return allPairs.length + creations.length > 0 && pairs.length + creations.filter(item => item.kind === 'table').length <= batchPairLimit &&
+  return (!includeTriggers || creations.length > 0) && allPairs.length + creations.length > 0 &&
+    pairs.length + creations.filter(item => item.kind === 'table').length <= batchPairLimit &&
     viewPairs.length + creations.filter(item => item.kind === 'view').length <= mysqlDataTransferLimits.tables &&
     (['source', 'target'] as const).every(side => {
       const occupied = new Set(allPairs.map(pair => pair[side].toLowerCase()));

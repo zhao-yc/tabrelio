@@ -11,7 +11,7 @@ import { navigationMenuItem } from './navigation-menu';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(!process.env.DBARK_TRANSFER_DIALECT, '需要两套独占回环数据库');
 
-test('结构比较递归补选缺表和视图，保留异名依赖并只复制符合条件的数据', async ({}, info) => {
+test('结构比较递归补选缺表、视图和触发器依赖，保留异名配对与数据筛选', async ({}, info) => {
   test.setTimeout(90000);
   const [sourcePort, targetPort] = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
@@ -32,6 +32,10 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     await source.query('CREATE TABLE orders_missing (id INT PRIMARY KEY, owner_id INT NOT NULL, payload VARBINARY(8), ' +
       'CONSTRAINT fk_orders_owner FOREIGN KEY (owner_id) REFERENCES owners_live(id)) ENGINE=InnoDB');
     await source.query("INSERT INTO orders_missing VALUES (1,7,X'00FF'),(2,99,X'20')");
+    await source.query('CREATE TABLE orders_audit (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await source.query('CREATE TABLE audit_totals (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await source.query('CREATE TRIGGER capture_order AFTER INSERT ON orders_missing FOR EACH ROW INSERT INTO orders_audit VALUES (NEW.id)');
+    await source.query('CREATE TRIGGER count_audit AFTER INSERT ON orders_audit FOR EACH ROW INSERT INTO audit_totals VALUES (NEW.id)');
     await source.query('CREATE VIEW orders_report AS SELECT id, owner_id FROM orders_missing');
     await source.query('CREATE VIEW owners_report AS SELECT id FROM owners_live');
     await source.query('CREATE VIEW orders_feed AS SELECT r.id, r.owner_id FROM orders_report r JOIN owners_report o ON o.id = r.owner_id');
@@ -41,6 +45,9 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     // 同名表故意保留不同的父键，误用同名表时会造成写入失败。
     await target.query('CREATE TABLE owners_live (id INT PRIMARY KEY) ENGINE=InnoDB');
     await target.query('INSERT INTO owners_live VALUES (99)');
+    await target.query('CREATE TABLE audit_totals_archive (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('CREATE TABLE audit_totals (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('INSERT INTO audit_totals VALUES (99)');
     await target.query('CREATE VIEW orders_missing AS SELECT 123 AS id');
 
     const profile = (port: number, database: string, dialect: 'mysql' | 'mariadb', name: string): NetworkConnectionProfile => ({
@@ -61,6 +68,9 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     await batch.getByLabel(batchText.sourceTable, { exact: true }).selectOption('owners_live');
     await batch.getByLabel(batchText.targetTable, { exact: true }).selectOption('owners_archive');
     await batch.getByRole('button', { name: batchText.add, exact: true }).click();
+    await batch.getByLabel(batchText.sourceTable, { exact: true }).selectOption('audit_totals');
+    await batch.getByLabel(batchText.targetTable, { exact: true }).selectOption('audit_totals_archive');
+    await batch.getByRole('button', { name: batchText.add, exact: true }).click();
     const catalogue = batch.locator('.schema-compare-catalogue-differences');
     await catalogue.locator('summary').click();
     await catalogue.getByLabel(batchText.catalogueCategory).selectOption('viewPairs');
@@ -69,14 +79,17 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     await catalogue.getByLabel(batchText.viewTarget('owners_report'), { exact: true }).selectOption('owners_report_archive');
     await catalogue.getByLabel(batchText.catalogueCategory).selectOption('sourceOnly');
     await catalogue.getByRole('checkbox', { name: 'orders_feed · 视图', exact: true }).check();
+    const includeTriggers = catalogue.getByRole('checkbox', { name: transfer.includeTriggers, exact: true });
+    await includeTriggers.check();
     await catalogue.getByRole('button', { name: batchText.includeDependencies, exact: true }).click();
-    await expect(batch.getByRole('status')).toContainText(batchText.dependenciesAdded(2));
+    await expect(batch.getByRole('status')).toContainText(batchText.dependenciesAdded(3));
     await expect(batch.getByRole('status')).toContainText(batchText.dependencyTargetsRequired(1));
     await expect(catalogue.getByLabel(batchText.creationTarget('owners_report'), { exact: true })).toHaveCount(0);
     await expect(catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true })).toHaveValue('');
     await expect(catalogue.getByRole('button', { name: batchText.createObjects, exact: true })).toBeDisabled();
     await catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true }).fill('orders_archive');
     await catalogue.getByLabel(batchText.creationTarget('orders_report'), { exact: true }).fill('orders_report_archive');
+    await catalogue.getByLabel(batchText.creationTarget('orders_audit'), { exact: true }).fill('orders_audit_archive');
 
     const profiles = batch.locator('details').filter({ has: page.locator('summary').filter({ hasText: profileText.title }) });
     await profiles.locator('summary').click();
@@ -96,6 +109,7 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     await catalogue.locator('summary').click();
     await catalogue.getByLabel(batchText.catalogueCategory).selectOption('sourceOnly');
     await expect(catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true })).toHaveValue('orders_archive');
+    await expect(includeTriggers).toBeChecked();
     await catalogue.getByRole('button', { name: batchText.createObjects, exact: true }).click();
 
     const dialog = page.getByRole('dialog', { name: batchText.createObjectsTitle, exact: true });
@@ -110,6 +124,9 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     const apply = dialog.getByRole('button', { name: transfer.apply, exact: true });
     await expect(dialog.getByRole('combobox')).toHaveCount(1);
     await expect(mode).toHaveValue('schema');
+    await expect(dialog.getByRole('checkbox', { name: transfer.includeTriggers, exact: true })).toBeChecked();
+    await expect(dialog.getByLabel(transfer.parentTargetLabel(transfer.triggerTargetTable, sourceDb + '.audit_totals'), { exact: true }))
+      .toHaveValue('audit_totals_archive');
     await dialog.getByRole('button', { name: transfer.loadParents, exact: true }).click();
     await expect(dialog.getByLabel(transfer.parentTargetLabel(transfer.targetParentTable, sourceDb + '.owners_live'), { exact: true }))
       .toHaveAttribute('placeholder', 'owners_archive');
@@ -117,7 +134,13 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     await expect(migrationSql.or(previewError).first()).toBeVisible();
     if (await previewError.count()) throw Error(await previewError.innerText());
     await migrationSql.click();
-    await expect(dialog.locator('pre')).toContainText(/REFERENCES .*`owners_archive`/);
+    await expect(dialog.locator('details').filter({ has: page.getByText(transfer.sql, { exact: true }) }).locator('pre'))
+      .toContainText(/REFERENCES .*`owners_archive`/);
+    const triggerSql = dialog.getByText(transfer.triggerSteps, { exact: true });
+    await triggerSql.click();
+    const triggerStatements = dialog.locator('details').filter({ has: page.getByText(transfer.triggerSteps, { exact: true }) }).locator('pre');
+    await expect(triggerStatements.filter({ hasText: 'count_audit' })).toContainText(/INSERT INTO .*`audit_totals_archive`/);
+    await expect(triggerStatements.filter({ hasText: 'capture_order' })).toContainText(/INSERT INTO .*`orders_audit_archive`/);
     await expect(dialog.getByRole('region', { name: transfer.pairedViewDependencies, exact: true }))
       .toContainText(transfer.tablePair('owners_report', 'owners_report_archive'));
     await confirm.fill(targetDb);
@@ -165,6 +188,12 @@ test('结构比较递归补选缺表和视图，保留异名依赖并只复制�
     expect((await target.query('SELECT id FROM owners_live'))[0]).toEqual([{ id: 99 }]);
     expect((await target.query('SELECT id FROM owners_archive'))[0]).toEqual([{ id: 7 }]);
     expect((await source.query('SELECT id FROM orders_missing ORDER BY id'))[0]).toEqual([{ id: 1 }, { id: 2 }]);
+    expect((await target.query('SELECT id FROM orders_audit_archive'))[0]).toEqual([]);
+    expect((await target.query('SELECT id FROM audit_totals_archive'))[0]).toEqual([]);
+    await target.query("INSERT INTO orders_archive VALUES (3,7,X'22')");
+    expect((await target.query('SELECT id FROM orders_audit_archive'))[0]).toEqual([{ id: 3 }]);
+    expect((await target.query('SELECT id FROM audit_totals_archive'))[0]).toEqual([{ id: 3 }]);
+    expect((await target.query('SELECT id FROM audit_totals'))[0]).toEqual([{ id: 99 }]);
     await dialog.getByRole('button', { name: batchText.back, exact: true }).click();
     await expect(batch.getByRole('status')).toHaveText(batchText.creationsPaired);
     await batch.getByRole('button', { name: batchText.load, exact: true }).click();

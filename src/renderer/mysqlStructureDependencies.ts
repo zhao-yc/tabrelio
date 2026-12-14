@@ -2,9 +2,10 @@ import { batchPairLimit, type ComparePair } from '../shared/dataCompareBatch';
 import type { SchemaCompareCreation } from '../shared/dataCompareProfiles';
 import { mysqlBackupTableName } from '../shared/mysqlDatabaseBackup';
 import { mysqlDataTransferLimits, mysqlDataTransferTableKey, type MysqlDataTransferDependencies,
-  type MysqlDataTransferDependencyObject } from '../shared/mysqlDataTransfer';
+  type MysqlDataTransferDependencyObject, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import type { SchemaCompareCatalogueObject } from '../shared/schemaCompare';
 import { schemaCompareBatchZh as text } from './locales/schemaCompareBatch.zh-CN';
+import { mysqlDataTransferZh as transferText } from './locales/mysqlDataTransfer.zh-CN';
 
 /** 只展开待补建的对象。配对和同名已有依赖均由预览复核，不加入补建清单。 */
 export async function collectMysqlStructureDependencies({ database, catalogue: [left, right], creations, pairs, viewPairs, read }: {
@@ -31,8 +32,8 @@ export async function collectMysqlStructureDependencies({ database, catalogue: [
   while (frontier.length) {
     const layer = await read(frontier);
     frontier = [];
-    for (const { kind: ownerKind, references } of layer) {
-      for (const reference of references) {
+    for (const { kind: ownerKind, references, triggerReferences } of layer) {
+      for (const reference of [...references, ...triggerReferences ?? []]) {
         const { database: namespace, table: name } = reference;
         if (namespace !== database) { external.add(mysqlDataTransferTableKey(reference)); continue; }
         const source = sources.get(name), foreignKey = ownerKind === 'table';
@@ -67,4 +68,29 @@ export async function collectMysqlStructureDependencies({ database, catalogue: [
     }
   }
   return { additions, external: external.size };
+}
+
+/** 优先沿用清单中的异名配对。仅为本批触发器实际引用的已有表填入映射。 */
+export function mysqlStructureTriggerBindings({ sourceDatabase, targetDatabase, dependencies, targetCatalogue, pairs }: {
+  sourceDatabase: string; targetDatabase: string; dependencies: MysqlDataTransferDependencies;
+  targetCatalogue: readonly SchemaCompareCatalogueObject[]; pairs: readonly ComparePair[];
+}) {
+  const selected = new Set(dependencies.map(object => object.table));
+  const references = new Map<string, MysqlDataTransferTableReference>();
+  for (const object of dependencies) for (const ref of object.triggerReferences ?? []) {
+    if (ref.database !== sourceDatabase || !selected.has(ref.table)) references.set(mysqlDataTransferTableKey(ref), ref);
+  }
+  if (references.size > mysqlDataTransferLimits.tables) throw Error(transferText.triggersOverLimit);
+  const targets = new Set(targetCatalogue.filter(object => object.innoDB).map(object => object.name));
+  const pairedSources = new Map(pairs.map(pair => [pair.source, pair.target]));
+  const pairedTargets = new Set(pairs.map(pair => pair.target.toLowerCase()));
+  const triggerReferences = [...references.values()];
+  const triggerMappings = triggerReferences.flatMap(source => {
+    if (source.database !== sourceDatabase) return [];
+    const paired = pairedSources.get(source.table);
+    if (paired && !targets.has(paired)) throw Error(text.dependencyPairUnavailable(source.table));
+    if (!paired && (!targets.has(source.table) || pairedTargets.has(source.table.toLowerCase()))) return [];
+    return [{ source, target: { database: targetDatabase, table: paired ?? source.table } }];
+  });
+  return { triggerReferences, triggerMappings };
 }

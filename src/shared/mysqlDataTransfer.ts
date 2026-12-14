@@ -185,7 +185,10 @@ export type MysqlDataTransferEndpoint = z.infer<typeof mysqlDataTransferEndpoint
 export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferConfigurationSchema>;
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
 export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views' | 'tableNames' |
-  'viewTablePairs' | 'viewDependencyPairs' | 'parentTablePairs'> & { synchronizeViews?: true };
+  'viewTablePairs' | 'viewDependencyPairs' | 'parentTablePairs' | 'includeTriggers' | 'triggerMappings'> & {
+  synchronizeViews?: true;
+  triggerReferences?: MysqlDataTransferTableReference[];
+};
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
 /** 未覆盖的表使用批次默认方式，按源表名关联以保留按外键重排后的设置。 */
 export function mysqlDataTransferTableContents(input: { content: z.infer<typeof transferContent>; tables: readonly string[];

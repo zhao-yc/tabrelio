@@ -54,7 +54,7 @@ export const schemaCompareBatchZh = {
   creationTargetUnavailable: (name: string) => `补建目标「${name}」已被占用，请改用空闲名称。`,
   creationNameInvalid: '请填写有效的补建目标名，目标名称不能重复。',
   creationLimit: '待补建对象与已有配对超过上限，请调整清单。',
-  includeDependencies: '补选依赖对象', checkingDependencies: '正在核对外键父表与视图依赖…',
+  includeDependencies: '补选依赖对象', checkingDependencies: '正在核对补建对象的依赖…',
   stopDependencies: '停止补选依赖', dependenciesStopped: '已停止补选，保留原选择。',
   dependenciesAdded: (count: number) => `已补选 ${count} 个依赖对象。`,
   dependenciesSatisfied: '没有需要补选的同库依赖对象。',

@@ -5,6 +5,7 @@ import type { SchemaCompareCreation } from '../../shared/dataCompareProfiles';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { mysqlDataTransferLimits } from '../../shared/mysqlDataTransfer';
 import type { SchemaCompareCatalogueObject } from '../../shared/schemaCompare';
+import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
 import { Field } from './ui';
 
@@ -39,7 +40,7 @@ export function mysqlStructureCreationIssue([left, right]: readonly [readonly Sc
 }
 
 export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs, creations, onCreationsChange, onViewPairsChange, disabled,
-  includeDependencies, create, compareViews }: {
+  includeDependencies, triggerOption, create, compareViews }: {
   catalogue: [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
   pairs: readonly ComparePair[];
   viewPairs: readonly ComparePair[];
@@ -48,6 +49,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
   onViewPairsChange(views: ComparePair[]): void;
   disabled: boolean;
   includeDependencies?(): void;
+  triggerOption?: { checked: boolean; onChange(checked: boolean): void };
   create(creations: readonly SchemaCompareCreation[]): void;
   compareViews(views: readonly ComparePair[]): void;
 }) {
@@ -136,6 +138,8 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
       </div>}
       {comparing && pairError && <p role="alert">{pairError}</p>}
       {!comparing && creations.length > 0 && <fieldset><legend>{text.creationQueue}</legend>
+        {triggerOption && <label><input type="checkbox" checked={triggerOption.checked}
+          onChange={event => triggerOption.onChange(event.target.checked)}/> {mysqlDataTransferZh.includeTriggers}</label>}
         {creations.map(item => <div className="inline-field" key={item.source}>
           <Field label={text.creationTarget(item.source)}><input aria-label={text.creationTarget(item.source)} value={item.target}
             onChange={event => onCreationsChange(creations.map(other => other === item ? { ...other, target: event.target.value } : other))}/></Field>

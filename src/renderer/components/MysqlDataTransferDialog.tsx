@@ -63,9 +63,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
   const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>(initialStructure ? 'schema' : 'all');
   const [tableContents, setTableContents] = useState<MysqlDataTransferTableContent[]>([]);
-  const [includeTriggers, setIncludeTriggers] = useState(false);
-  const [externalTriggers, setExternalTriggers] = useState<MysqlDataTransferTableReference[]>([]);
-  const [triggerMappings, setTriggerMappings] = useState<MysqlDataTransferTriggerMapping[]>([]);
+  const [includeTriggers, setIncludeTriggers] = useState(initialStructure?.includeTriggers === true);
+  const [externalTriggers, setExternalTriggers] = useState<MysqlDataTransferTableReference[]>(initialStructure?.triggerReferences ?? []);
+  const [triggerMappings, setTriggerMappings] = useState<MysqlDataTransferTriggerMapping[]>(initialStructure?.triggerMappings ?? []);
   const [externalViews, setExternalViews] = useState<MysqlDataTransferTableReference[]>([]);
   const [viewMappings, setViewMappings] = useState<MysqlDataTransferViewMapping[]>([]);
   const [sourceFilters, setSourceFilters] = useState<MysqlDataTransferRowFilter[]>([]);
