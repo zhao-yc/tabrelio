@@ -354,21 +354,24 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     return added || removed || changed || unknown ? <>{text.summaryCounts(added, removed, changed, unknown)}{result.limited && <> · {text.reviewLimit}</>}</> : text.same;
   }
 
-  /** 目录配对随候选对象一并交给引擎，预览时重新核对具体目标视图及其依赖。 */
+  /** 目录配对随候选对象一并交给引擎，预览时按实际引用核对已有父表及视图依赖。 */
   function openObjectTransfer(tables: string[], views: string[], viewPairs?: readonly ComparePair[]) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
     const tableNames = viewPairs?.filter(pair => pair.source !== pair.target);
     const selected = new Set([...tables, ...views]);
     const viewTablePairs = views.length ? parentPairs.filter(pair => !selected.has(pair.source)) : [];
+    const parentTablePairs = tables.length ? parentPairs.filter(pair => pair.source !== pair.target && !selected.has(pair.source)) : [];
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
       source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}),
       ...(viewTablePairs.length ? { viewTablePairs } : {}),
+      ...(parentTablePairs.length ? { parentTablePairs } : {}),
       ...(tableNames?.length ? { tableNames } : {}), content: viewPairs ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
     });
     if (!parsed.success) { setError(mysqlDataTransferZh.invalid); return; }
     setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views,
       ...(parsed.data.tableNames ? { tableNames: parsed.data.tableNames } : {}),
       ...(parsed.data.viewTablePairs ? { viewTablePairs: parsed.data.viewTablePairs } : {}),
+      ...(parsed.data.parentTablePairs ? { parentTablePairs: parsed.data.parentTablePairs } : {}),
       ...(viewPairs ? { synchronizeViews: true as const } : {}) });
   }
 

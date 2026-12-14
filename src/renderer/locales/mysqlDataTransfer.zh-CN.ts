@@ -142,6 +142,7 @@ export const mysqlDataTransferZh = {
   sourceParent: '源父表', targetParentDatabase: '目标父库', targetParentTable: '目标父表',
   parentTargetLabel: (label: string, name: string) => name + ' 的' + label,
   parentMappingHint: '跨库外键需指定目标实例已有的父库和父表。同库引用留空时沿用目标库中的同名父表。',
+  pairedParentMappingHint: '跨库外键需指定目标实例已有的父库和父表。同库引用留空时优先使用结构比较中的目标父表，其余按同名表匹配。',
   invalidParentMapping: '请填写准确且完整的目标父库和目标父表。',
   parentsOverLimit: '本批需要配对的父表超过 32 张，请缩小选择范围。',
   noExternalParents: '所选表没有批次外的父表。',

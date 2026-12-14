@@ -60,7 +60,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? blank), [target, setTarget] = useState<MysqlDataTransferEndpoint>(initialStructure?.target ?? blank);
   const [catalogue, setCatalogue] = useState<string[] | null>(null), [tables, setTables] = useState<string[]>(initialStructure?.tables ?? []), [tableSearch, setTableSearch] = useState('');
   const [viewCatalogue, setViewCatalogue] = useState<string[] | null>(null), [views, setViews] = useState<string[]>(initialStructure?.views ?? []);
-  const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>('all');
+  const [content, setContent] = useState<MysqlDataTransferConfiguration['content']>(initialStructure ? 'schema' : 'all');
   const [tableContents, setTableContents] = useState<MysqlDataTransferTableContent[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(false);
   const [externalTriggers, setExternalTriggers] = useState<MysqlDataTransferTableReference[]>([]);
@@ -72,7 +72,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [filterTables, setFilterTables] = useState({ source: '', target: '' });
   const [filterEditors, setFilterEditors] = useState<Partial<Record<FilterSide, { table: string; columns: string[] }>>>({});
   const synchronizeViews = initialStructure?.synchronizeViews === true;
-  const defaultMode = synchronizeViews ? 'syncViews' : initialStructure ? 'schema' : content;
+  const defaultMode = synchronizeViews ? 'syncViews' : content;
   const currentContents = initialStructure ? [] : tableContents.filter(item => tables.includes(item.table));
   const overrides = currentContents.length > 0;
   const contents = mysqlDataTransferTableContents({ tables, content: defaultMode, tableContents: currentContents });
@@ -88,7 +88,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const rangeReplace = rangeTables.length > 0 || !initialStructure && !overrides && content === 'replaceRange';
   const replace = existingTableMode && (overrides ? [...contents.values()].some(isMysqlDataTransferReplacement) : isMysqlDataTransferReplacement(content));
   const triggerOption = !synchronizeViews && creations.length > 0;
-  const filterOption = !initialStructure && dataTables.length > 0;
+  const filterOption = !synchronizeViews && dataTables.length > 0;
   const objects = [...tables, ...views];
   const [mappings, setMappings] = useState<MysqlDataTransferFieldMapping[]>([]);
   const [tableNames, setTableNames] = useState<MysqlDataTransferTableName[]>([]);
@@ -204,6 +204,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const isExternal = (parent: MysqlDataTransferTableReference) => parent.database !== source.database || !tables.includes(parent.table);
   const currentParentMappings = creations.length ? parentMappings.filter(item => isExternal(item.source)) : [];
   const parentDrafts = new Map(currentParentMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
+  const pairedParentNames = new Map(initialStructure?.parentTablePairs?.map(pair => [pair.source, pair.target]));
   const displayedParents = new Map([...(externalParents ?? []), ...currentParentMappings.map(item => item.source)]
     .filter(isExternal).map(parent => [mysqlDataTransferTableKey(parent), parent]));
   const currentTriggerMappings = triggerOption && includeTriggers ? triggerMappings.filter(item => isExternal(item.source)) : [];
@@ -356,11 +357,12 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     invalidate(); setMappings(items => [...items.filter(item => item.table !== fieldEditor.table), mapping.data]); setFieldEditor(null);
   }
   function review() {
-    // 从缺表清单进入时，来源和目标固定，预览始终申请仅结构模式。
-    const viewTablePairs = initialStructure?.viewTablePairs;
-    const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, ...(viewTablePairs?.length ? { viewTablePairs } : {}), taskId: uid() });
+    // 从比较进入时固定两端，已有表配对只参与解析所选对象的依赖。
+    const { viewTablePairs, parentTablePairs } = initialStructure ?? {};
+    const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, ...(viewTablePairs?.length ? { viewTablePairs } : {}),
+      ...(parentTablePairs?.length ? { parentTablePairs } : {}), taskId: uid() });
     if (!parsed.success) {
-      const nameIssue = parsed.error.issues.find(issue => ['tableNames', 'parentMappings', 'triggerMappings', 'viewMappings', 'viewTablePairs', 'collationMappings', 'sourceFilters', 'targetFilters'].includes(String(issue.path[0])) && issue.path.length === 1);
+      const nameIssue = parsed.error.issues.find(issue => ['tableNames', 'parentMappings', 'parentTablePairs', 'triggerMappings', 'viewMappings', 'viewTablePairs', 'collationMappings', 'sourceFilters', 'targetFilters'].includes(String(issue.path[0])) && issue.path.length === 1);
       setError(nameIssue?.message ?? (parsed.error.issues.some(issue => issue.path[0] === 'triggerMappings') ? text.invalidTriggerMapping :
         parsed.error.issues.some(issue => issue.path[0] === 'sourceFilters') ? text.invalidSourceFilter :
         parsed.error.issues.some(issue => issue.path[0] === 'targetFilters') ? text.invalidTargetFilter :
@@ -478,13 +480,21 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     <UsageHelp><p>{synchronizeViews ? text.viewSyncLimits : initialStructure ? text.structureLimits : mixedCreation ? text.mixedCreationLimits : overrides && existingTableMode ? text.mixedLimits : append ? text.appendLimits : primaryMode ? text.mergeLimits :
       rangeReplace ? text.replaceRangeLimits : replace ? text.replaceLimits : text.limits}</p>
       {existingTableMode && <p>{text.existingVersionLimits}</p>}
-      <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure ? text.structureConsequences : mixedCreation ? text.mixedCreationConsequences : overrides && existingTableMode ? text.mixedConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
+      <p>{synchronizeViews ? text.viewSyncConsequences : initialStructure && defaultMode === 'schema' ? text.structureConsequences : mixedCreation ? text.mixedCreationConsequences : overrides && existingTableMode ? text.mixedConsequences : append ? text.appendConsequences : primaryMode ? text[`${primaryMode}Consequences`] :
         rangeReplace ? text.replaceRangeConsequences : replace ? text.replaceConsequences : text.consequences}</p>
       {viewsWithWrites && <p>{text.viewWriteConsequences}</p>}</UsageHelp><ErrorBox message={error}/>
     {initialStructure ? <>
       <p>{endpointName(source)} → {endpointName(target)}</p>
+      {!synchronizeViews && tables.length > 0 && <Field label={text.mode}>
+        <select aria-label={text.mode} value={content} disabled={busy} onChange={event => {
+          invalidate(); setContent(event.target.value === 'all' ? 'all' : 'schema');
+        }}>
+          <option value="schema">{text.structure}</option><option value="all">{text.all}</option>
+        </select>
+      </Field>}
       <fieldset><legend>{synchronizeViews ? text.viewSelection : text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}
         {views.map(name => <li key={name}>{text.view} {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}</ul></fieldset>
+      {filterOption && rowFilterFields('source')}
     </> : <>
     <div className="schema-compare-endpoints">
       {endpoint(text.source, source, value => {
@@ -615,7 +625,7 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       <legend>{text.parentMapping}</legend>
       <button type="button" onClick={loadParentTables}>{text.loadParents}</button>
       {!!displayedParents.size && <>
-        <p>{text.parentMappingHint}</p>
+        <p>{pairedParentNames.size ? text.pairedParentMappingHint : text.parentMappingHint}</p>
         <table><thead><tr><th>{text.sourceParent}</th><th>{text.targetParentDatabase}</th><th>{text.targetParentTable}</th></tr></thead>
           <tbody>{[...displayedParents].map(([key, parent]) => {
             const draft = parentDrafts.get(key) ?? { database: '', table: '' };
@@ -625,7 +635,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
                 placeholder={local ? target.database : undefined} onChange={event => changeParentMapping(parent, { ...draft, database: event.target.value })}/>
             </td><td>
               <input aria-label={text.parentTargetLabel(text.targetParentTable, caption)} value={draft.table}
-                placeholder={local ? parent.table : undefined} onChange={event => changeParentMapping(parent, { ...draft, table: event.target.value })}/>
+                placeholder={local ? pairedParentNames.get(parent.table) ?? parent.table : undefined}
+                onChange={event => changeParentMapping(parent, { ...draft, table: event.target.value })}/>
             </td></tr>;
           })}</tbody></table>
       </>}

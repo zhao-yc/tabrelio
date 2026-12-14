@@ -307,7 +307,8 @@ test('跨实例传输多表并对另一个目标表应用选中结构差异', as
     const createButton = creation.getByRole('button', { name: transfer.apply, exact: true });
     const createPreview = async () => {
       await catalogue.getByRole('button', { name: batchText.create, exact: true }).click();
-      await expect(creation.getByRole('combobox')).toHaveCount(0);
+      await expect(creation.getByRole('combobox')).toHaveCount(1);
+      await expect(creation.getByRole('combobox', { name: transfer.mode, exact: true })).toHaveValue('schema');
       await creation.getByRole('button', { name: transfer.preview, exact: true }).click();
       await expect(creationConfirm).toBeVisible();
       await creation.getByRole('checkbox', { name: transfer.acknowledge, exact: true }).check();

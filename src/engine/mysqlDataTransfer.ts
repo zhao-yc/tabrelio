@@ -1,7 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
-  type MysqlDataTransferCollationMapping, type MysqlDataTransferConfiguration, type MysqlDataTransferEndpoint, type MysqlDataTransferRowFilter,
+  type MysqlDataTransferCollationMapping, type MysqlDataTransferPreviewInput, type MysqlDataTransferEndpoint, type MysqlDataTransferRowFilter,
   type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
@@ -289,12 +289,13 @@ function transferForeignKeyDefinitionKey(key: Pick<TransferForeignKey, 'parent' 
   return digest(tableDefinitionTokens(transferReference(key), context).map(token => [token.kind, token.value]));
 }
 
-/** 批内引用随表名映射迁移。跨源库的引用须明确指定已有的目标父表。 */
+/** 批内引用随新表迁移。同库已有父表可沿用比较配对，显式父表映射优先。 */
 export function relocateTransferTables(tables: readonly TransferTable[], names: ReadonlyMap<string, string>,
-  request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'parentMappings'>,
+  request: Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'parentMappings' | 'parentTablePairs'>,
   existingSources: ReadonlySet<string> = new Set()): TransferTable[] {
   const sourceDatabase = request.source.database, targetDatabase = request.target.database;
   const mappings = new Map(request.parentMappings?.map(item => [mysqlDataTransferTableKey(item.source), item]));
+  const pairedParents = new Map(request.parentTablePairs?.map(pair => [pair.source, pair.target]));
   const used = new Set<string>();
   const reserved = new Set([...names.values()].map(name => name.toLowerCase()));
   const result = tables.map(table => {
@@ -304,7 +305,7 @@ export function relocateTransferTables(tables: readonly TransferTable[], names: 
       const selected = local ? names.get(key.parent.table) : undefined;
       const mapping = mappings.get(original);
       if (selected !== undefined && mapping) throw Error('批内父表随表名映射迁移，请移除该父表的独立映射');
-      const parent = mapping?.target ?? (local ? { database: targetDatabase, table: selected ?? key.parent.table } : undefined);
+      const parent = mapping?.target ?? (local ? { database: targetDatabase, table: selected ?? pairedParents.get(key.parent.table) ?? key.parent.table } : undefined);
       if (!parent) throw Error(`请指定跨库外键「${key.name}」的目标父表，源父表为 ${key.parent.database}.${key.parent.table}`);
       if (selected === undefined && parent.database.toLowerCase() === targetDatabase.toLowerCase() && reserved.has(parent.table.toLowerCase()))
         throw Error(`目标表名「${parent.table}」与未选入批次的父表冲突，无法保留外键「${key.name}」的引用`);
