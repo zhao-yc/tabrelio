@@ -159,7 +159,8 @@ export async function preparePostgresPartitionAdditions(sourceConnection: Postgr
         const matches = creation
           ? !treeIssue(part) && part.localTriggerOnly === addedParts.get(key)?.localTriggerOnly && !!part.localRowSecurity === security.has(key) &&
             postgresPartitionSignature(part, tableName(part), names.get(parent)) === creation.expected
-          : right.has(key) && JSON.stringify(memberState(part)) === JSON.stringify(memberState(right.get(key)!.part));
+          // 已有节点的属性由调用方统一核对，包含同批独立选择的默认值和备注。
+          : right.get(key)?.part.oid === part.oid;
         if (!matches) throw Error('实际分区或本地定义与同步预览不同：' + tableName(part));
       }
       await triggers?.verify([...addedParts.keys()].map(key => members.get(key)!.part));
@@ -181,20 +182,36 @@ export function postgresPartitionDefaults(tree: readonly PostgresPartitionMember
   return defaults;
 }
 
+export interface PostgresPartitionAttributeEdits {
+  defaults: ReadonlyMap<string, string | null>;
+  columnComments: ReadonlyMap<string, string | null>;
+  comment?: string | null;
+}
+
 /** 父表默认值用 ONLY 修改。类型转换的默认值另按转换前后的实际值核对。 */
 export function postgresPartitionAttributeState(tree: readonly PostgresPartitionMember[],
-  rootDefaults: ReadonlyMap<string, string | null>, existing?: ReadonlySet<string>, converted: ReadonlySet<string> = new Set()) {
+  rootDefaults: ReadonlyMap<string, string | null>, existing?: ReadonlySet<string>, converted: ReadonlySet<string> = new Set(),
+  edits?: ReadonlyMap<string, PostgresPartitionAttributeEdits>) {
   const defaults = postgresPartitionDefaults(tree, rootDefaults);
   return JSON.stringify(tree.flatMap(part => {
     if (existing && !existing.has(part.oid)) return [];
     const state = { ...memberState(part), defaults: part.defaults.filter(([name]) => !rootDefaults.has(name) && !converted.has(name)) };
-    return [[state, part.parent === '0' ? [] : [...defaults.get(part.oid)!]]];
+    if (part.parent === '0') return [[state, []]];
+    const edit = edits?.get(part.oid);
+    const notes = new Map<string, string | null>(part.columns);
+    for (const [name, note] of edit?.columnComments ?? []) notes.set(name, note);
+    // 父级 DEFAULT ONLY 不会改写现有子分区。先还原旧绝对值，再只覆盖明确选择的关系。
+    const ownDefaults = [...defaults.get(part.oid)!].map(([name, value]) =>
+      [name, edit?.defaults.has(name) ? edit.defaults.get(name) : value]);
+    return [[{ ...state, comment: edit?.comment === undefined ? part.comment : edit.comment,
+      columns: [...notes].filter(([, note]) => note !== null).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0) }, ownDefaults]];
   }));
 }
 
 /** 递归改类型前解除旧默认值。重放时先恢复共享值，再按层恢复原本的覆盖与移除。 */
 export function preparePostgresPartitionDefaultConversion(tree: readonly PostgresPartitionMember[],
-  defaults: ReturnType<typeof postgresPartitionDefaults>, conversion: PostgresStructureConversionCheck, replaceRoot: boolean) {
+  defaults: ReturnType<typeof postgresPartitionDefaults>, conversion: PostgresStructureConversionCheck, replaceRoot: boolean,
+  localEdits?: ReadonlyMap<string, PostgresPartitionAttributeEdits>) {
   const [root, ...children] = tree;
   const { name, field, change } = conversion;
   const before = new Map(tree.map(part => [part.oid, defaults.get(part.oid)!.get(name) ?? null]));
@@ -224,6 +241,7 @@ export function preparePostgresPartitionDefaultConversion(tree: readonly Postgre
     async verify(connection: PostgresConnection, actual: ReturnType<typeof postgresPartitionDefaults>, check: () => void) {
       const verified = new Set<string>();
       for (const part of children) {
+        if (localEdits?.get(part.oid)?.defaults.has(name)) continue;
         const old = before.get(part.oid)!;
         const value = actual.get(part.oid)?.get(name);
         const key = JSON.stringify([old, value]);

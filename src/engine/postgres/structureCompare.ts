@@ -10,7 +10,7 @@ import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPartitionDifferences,
   preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion, readPostgresPairedPartitions,
-  type PostgresPartitionAdditionPlan } from './structurePartitions';
+  type PostgresPartitionAdditionPlan, type PostgresPartitionAttributeEdits } from './structurePartitions';
 import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
 import { readPostgresPartitionCheckIds, readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
 import { postgresPartitionTriggerBlocked, preparePostgresPartitionTrigger, readPostgresPartitionTriggers,
@@ -51,9 +51,11 @@ const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment', 'identity']);
 const isRowSecurity = (category: PostgresStructureDifferenceCategory) => category === 'policy' || category === 'row-security';
+const isLocalAttribute = (category: PostgresStructureDifferenceCategory) =>
+  category === 'default' || category === 'column-comment' || category === 'table-comment';
 const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
-  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
-  policy: 14, comment: 15, rowSecurity: 16, partition: 17, partitionFinalize: 18 };
+  dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, localDefault: 10, addConstraint: 11, addIndex: 12,
+  addForeignKey: 13, trigger: 14, policy: 15, comment: 16, rowSecurity: 17, partition: 18, partitionFinalize: 19 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 export const postgresStructurePartitionPhase = phase.partition;
 export const postgresStructurePartitionFinalizePhase = phase.partitionFinalize;
@@ -368,13 +370,21 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
       return '目标分区树含需单独处理的关系或本地定义';
     return postgresPartitionTriggerBlocked(target.triggerTree, target.partitionTriggers, name, targetTrigger, sourceTrigger, output.serverVersion ?? 0);
   }
-  if (target.facts.output.kind === 'p') {
-    const problem = partitionAttributeBlocked(entry, source, target);
-    if (problem) return problem;
-  } else if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
   const left = source.columns.get(name), right = target.columns.get(name);
   const leftEnum = source.enumColumns.get(name), rightEnum = target.enumColumns.get(name);
   const leftSerial = source.serials.get(name), rightSerial = target.serials.get(name);
+  if (target.facts.output.partitionBound && isLocalAttribute(category)) {
+    if (!target.facts.output.policyStamp) return '目标需要有修改子分区的权限';
+    if (target.facts.output.kind === 'p' && !target.triggerTree) return '目标子分区目录未能完整读取';
+    if (category !== 'table-comment' && (!left || !right)) return '本地属性同步需要两侧已有对应字段';
+    // 直接写入子分区使用自己的默认值。继承的标识、生成列和自增序列仍由父表结构管理。
+    if (category === 'default' && (left?.identity || right?.identity || left?.generation || right?.generation ||
+        leftSerial || rightSerial || left?.collation !== right?.collation))
+      return '本地默认值需要排序规则兼容的普通字段';
+  } else if (target.facts.output.kind === 'p') {
+    const problem = partitionAttributeBlocked(entry, source, target);
+    if (problem) return problem;
+  } else if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
   const serialBlocked = leftSerial?.persistence === 'u' && (target.facts.output.serverVersion ?? 0) < 150000
     ? '非日志序列需要目标 PostgreSQL 15 或更新版本' : undefined;
   if (category === 'identity') {
@@ -611,7 +621,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
   selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents, plannedPartitions?: PostgresPartitionAdditionPlan,
   inherited: { fields?: ReadonlySet<string>; triggers?: ReadonlySet<string>; coordinated?: ReadonlySet<string>;
-    cloneEdits?: ReadonlyMap<string, ReadonlyMap<string, PostgresPartitionTriggerOverride>> } = {}) {
+    cloneEdits?: ReadonlyMap<string, ReadonlyMap<string, PostgresPartitionTriggerOverride>>;
+    fieldTypes?: ReadonlyMap<string, string>; partitionAttributes?: ReadonlyMap<string, PostgresPartitionAttributeEdits> } = {}) {
   const { left, right, drops, report } = pair;
   const inheritedFields = inherited.fields ?? new Set<string>();
   const diffs = new Map(report.differences.map(item => [item.id, item]));
@@ -626,18 +637,26 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   const partitions = plannedPartitions ?? await preparePostgresStructurePartitionSync(sourceConnection, target, pair, selected, check);
   const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition' && !isRowSecurity(entry.category))
     ? right.partitions : undefined;
-  const existingPartitions = new Set(parentChanges?.map(part => part.oid));
+  const attached = !!right.facts.output.partitionBound;
+  const attributeTree = parentChanges ?? (partitions || attached && entries.some(entry => isLocalAttribute(entry.category))
+    ? right.triggerTree : undefined);
+  const existingPartitions = new Set(attributeTree?.map(part => part.oid));
   const changedFields = new Set(entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name));
   const convertedFields = parentChanges ? changedFields : new Set<string>();
+  const convertedAttributes = new Set([...convertedFields, ...(inherited.fieldTypes?.keys() ?? [])]);
   // 启用标识时原默认值须从整棵树解除，移除标识后所选新默认值也由整棵树继承。
   const identityTransitions = new Set(parentChanges ? entries.flatMap(({ category, name }) =>
     category === 'identity' && !!left.identities.get(name) !== !!right.identities.get(name) ? [name] : []) : []);
-  const defaultFields = entries.filter(entry => entry.category === 'default' && !convertedFields.has(entry.name) &&
-    !identityTransitions.has(entry.name)).map(entry => entry.name);
+  const defaultFields = new Set(entries.filter(entry => entry.category === 'default' && !convertedAttributes.has(entry.name) &&
+    !identityTransitions.has(entry.name)).map(entry => entry.name));
+  for (const part of attributeTree?.slice(1) ?? [])
+    for (const name of inherited.partitionAttributes?.get(part.oid)?.defaults.keys() ?? [])
+      if (!convertedAttributes.has(name)) defaultFields.add(name);
   const rootDefaults = (snapshot: Snapshot, names: Iterable<string>) =>
     new Map([...names].map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
   const directDefaults = (snapshot: Snapshot) => rootDefaults(snapshot, defaultFields);
-  const originalPartitionState = parentChanges && postgresPartitionAttributeState(parentChanges, directDefaults(right), undefined, convertedFields);
+  const expectedPartitionState = attributeTree && postgresPartitionAttributeState(attributeTree, directDefaults(right), undefined,
+    convertedAttributes, inherited.partitionAttributes);
   const originalTypeDefaults = parentChanges && convertedFields.size
     ? postgresPartitionDefaults(parentChanges, rootDefaults(right, convertedFields)) : undefined;
   const partitionDefaults: ReturnType<typeof preparePostgresPartitionDefaultConversion>[] = [];
@@ -768,7 +787,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         const defaultKey = id('default', name);
         if (parentChanges && originalTypeDefaults) {
           const replaceRoot = selectedIds.has(defaultKey);
-          const partition = preparePostgresPartitionDefaultConversion(parentChanges, originalTypeDefaults, conversion, replaceRoot);
+          const partition = preparePostgresPartitionDefaultConversion(parentChanges, originalTypeDefaults, conversion, replaceRoot,
+            inherited.partitionAttributes);
           if (partition.drop) add(phase.dropDependency, partition.drop);
           for (const sql of partition.restore) add(phase.columnAttribute, sql);
           partitionDefaults.push(partition);
@@ -792,7 +812,10 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
           (source.collation ? ' COLLATE ' + source.collation : '') + ` USING ${identifier}::${change.desired}`);
       }
     } else if (category === 'default' && source && destination) {
-      if (source.type !== destination.type && !selected.includes(id('column', name))) throw Error('同步默认值前请同步兼容的字段定义 ' + name);
+      const columnKey = id('column', name);
+      if (source.type !== destination.type && !selectedIds.has(columnKey) &&
+          inherited.fieldTypes?.get(name) !== left.entries.get(columnKey)!.signature)
+        throw Error('同步默认值前请同步兼容的字段定义 ' + name);
       if (destination.generation && !selected.includes(id('column', name))) throw Error('请一并选择转为普通字段的生成列 ' + name);
       if (destination.identity && !selectedIds.has(id('identity', name))) throw Error('请一并选择移除标识属性 ' + name);
       if (parentChanges && source.identity && !destination.identity && !identityTransitions.has(name))
@@ -822,7 +845,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       const sequence = sourceSerial ? await addSerial(name, destination, replacement) : undefined;
       const defaultExpression = sequence?.expression ?? source.defaultExpression;
       if (defaultExpression !== null || !droppedDefaults.has(name))
-        add(phase.columnAttribute, (identityTransitions.has(name) ? alter : alterOnly) + 'ALTER COLUMN ' + identifier +
+        add(attached ? phase.localDefault : phase.columnAttribute, (identityTransitions.has(name) ? alter : alterOnly) + 'ALTER COLUMN ' + identifier +
           (defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + defaultExpression + ')'));
       for (const sql of sequence?.after ?? []) add(phase.columnAttribute, sql);
     } else if (category === 'nullability' && source) {
@@ -1113,8 +1136,9 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     async verify() {
       const final = await readSnapshot(target, right.sql);
       await partitions?.verify(final.partitions);
-      if (parentChanges && (!final.partitions ||
-          postgresPartitionAttributeState(final.partitions, directDefaults(final), partitions ? existingPartitions : undefined, convertedFields) !== originalPartitionState))
+      if (attributeTree && (!final.triggerTree ||
+          postgresPartitionAttributeState(final.triggerTree, directDefaults(final), partitions ? existingPartitions : undefined,
+            convertedAttributes) !== expectedPartitionState))
         throw Error('目标分区树或子分区本地定义与预览不同，事务未提交');
       if (final.partitions && partitionDefaults.length) {
         const actual = postgresPartitionDefaults(final.partitions, rootDefaults(final, convertedFields));
@@ -1159,7 +1183,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       for (const serial of detachedSerials.values()) { await verifyPostgresDetachedSerial(target, serial); check(); }
       // 由同批父表计划核对递归字段；独立回读本分区的策略、引用字段与其它未选定义。
       const localEntry = (value: Entry) => value.category === 'trigger' ? !inherited.triggers?.has(value.name)
-        : !inheritedFields.has(value.name) || value.category !== 'column' && !columnCategories.has(value.category);
+        : !inheritedFields.has(value.name) || value.category !== 'column' && !columnCategories.has(value.category) ||
+          selectedIds.has(id(value.category, value.name));
       const localOrder = (names: readonly string[]) => JSON.stringify(names.filter(name => !inheritedFields.has(name)));
       const expectedLocal = [...expected].filter(([, value]) => localEntry(value));
       if (final.facts.oid !== right.facts.oid || localOrder(final.order) !== localOrder(order) ||

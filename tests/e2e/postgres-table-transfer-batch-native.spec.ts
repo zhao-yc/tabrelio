@@ -34,6 +34,124 @@ function transferFixture(info: TestInfo) {
   return { page, left, right, database, target, port, targetPort, user, password };
 }
 
+test('独立同步 PostgreSQL 子分区默认值和备注并协调父表字段变更', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const relation = (side: string, name: string) => '"public"."p_local_' + side + '_' + name + '"';
+  const from = (name: string) => relation('source', name), to = (name: string) => relation('target', name);
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    const create = (name: typeof from, amount: string, label: string) => `
+      CREATE TABLE ${name('root')} (bucket int, id int, tag text DEFAULT '${label}', amount ${amount} DEFAULT 10.0)
+        PARTITION BY RANGE(bucket);
+      CREATE TABLE ${name('mid')} PARTITION OF ${name('root')} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE ${name('leaf')} PARTITION OF ${name('mid')} FOR VALUES IN (1,2);
+      CREATE TABLE ${name('keep')} PARTITION OF ${name('mid')} DEFAULT;
+      CREATE TABLE ${name('outside')} PARTITION OF ${name('root')} DEFAULT;
+    `;
+    await left.query(`${create(from, 'numeric(10,1)', '父新')}
+      ALTER TABLE ONLY ${from('mid')} ALTER COLUMN tag SET DEFAULT '中间新', ALTER COLUMN amount SET DEFAULT 22.2;
+      ALTER TABLE ONLY ${from('leaf')} ALTER COLUMN tag DROP DEFAULT, ALTER COLUMN amount SET DEFAULT 33.3;
+      COMMENT ON TABLE ${from('root')} IS '父表新版';
+      COMMENT ON COLUMN ${from('mid')}.tag IS '中间分区标签';
+      COMMENT ON TABLE ${from('leaf')} IS '叶分区新版';
+    `);
+    await right.query(`${create(to, 'numeric(12,2)', '父旧')}
+      ALTER TABLE ONLY ${to('mid')} ALTER COLUMN tag SET DEFAULT '中间旧', ALTER COLUMN amount SET DEFAULT 20.00;
+      ALTER TABLE ONLY ${to('leaf')} ALTER COLUMN tag SET DEFAULT '叶旧', ALTER COLUMN amount SET DEFAULT 30.00;
+      ALTER TABLE ONLY ${to('keep')} ALTER COLUMN amount SET DEFAULT 44.00;
+      ALTER TABLE ONLY ${to('outside')} ALTER COLUMN tag SET DEFAULT '旁路', ALTER COLUMN amount SET DEFAULT 40.00;
+      COMMENT ON COLUMN ${to('leaf')}.tag IS '待移除的叶备注';
+      COMMENT ON COLUMN ${to('keep')}.tag IS '保留兄弟分区备注';
+      INSERT INTO ${to('root')}(bucket,id,amount) VALUES (1,1,73.10);
+    `);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const model of profiles) saved.push((await window.dbark.invoke('connections.save', model)).id);
+      return saved;
+    }, [profile('本地属性来源', database, port), profile('本地属性目标', target, targetPort)]);
+    const source = { connectionId: ids[0], database }, destination = { connectionId: ids[1], database: target };
+    const leaf = { source: { ...source, table: from('leaf') }, target: { ...destination, table: to('leaf') } };
+    const previewSingle = async (fields: string[]) => page.evaluate(async ({ leaf, fields }) => {
+      const report = await window.dbark.invoke('postgres.structureCompare.read', { ...leaf, taskId: crypto.randomUUID() });
+      const selected = report.differences.filter(diff => !diff.blocked && fields.includes(diff.id)).map(diff => diff.id);
+      if (selected.length !== fields.length) throw Error('缺少子分区本地属性差异');
+      const input = { ...leaf, comparison: report.stamp, selected, taskId: crypto.randomUUID() };
+      return { input, plan: await window.dbark.invoke('postgres.structureCompare.preview', input) };
+    }, { leaf, fields });
+    const key = (...items: string[]) => JSON.stringify(items);
+    await expect(previewSingle([key('default', 'amount')])).rejects.toThrow('同步默认值前请同步兼容的字段定义');
+    const single = await previewSingle([key('default', 'tag'), key('column-comment', 'tag')]);
+    expect(single.plan.statements).toEqual([
+      `ALTER TABLE ONLY ${to('leaf')} ALTER COLUMN "tag" DROP DEFAULT`,
+      `COMMENT ON COLUMN ${to('leaf')}."tag" IS NULL`,
+    ]);
+    const local = await page.evaluate(({ input, plan }) => window.dbark.invoke('postgres.structureCompare.apply', {
+      ...input, taskId: crypto.randomUUID(), token: plan.token, confirmation: plan.confirmation,
+    }), single);
+    expect(local, local.message).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect((await right.query(`INSERT INTO ${to('leaf')}(bucket,id) VALUES (1,2) RETURNING tag,amount::text`)).rows)
+      .toEqual([{ tag: null, amount: '30.00' }]);
+
+    const names = ['leaf', 'mid', 'root'];
+    const tablePairs = names.map(name => ({ source: from(name), target: to(name) }));
+    const choices = [
+      [key('default', 'amount'), key('table-comment', '')],
+      [key('default', 'tag'), key('default', 'amount'), key('column-comment', 'tag')],
+      [key('column', 'amount'), key('default', 'tag'), key('table-comment', '')],
+    ];
+    const preview = () => page.evaluate(async ({ source, destination, tablePairs, choices }) => {
+      const tables = [];
+      for (const [index, pair] of tablePairs.entries()) {
+        const result = await window.dbark.invoke('postgres.structureCompare.read', {
+          source: { ...source, table: pair.source }, target: { ...destination, table: pair.target }, tablePairs, taskId: crypto.randomUUID(),
+        });
+        const selected = result.differences.filter(diff => !diff.blocked && choices[index].includes(diff.id)).map(diff => diff.id);
+        if (selected.length !== choices[index].length) throw Error('批量属性差异未完整列出');
+        tables.push({ ...pair, comparison: result.stamp, selected });
+      }
+      const input = { source, target: destination, tablePairs, tables, taskId: crypto.randomUUID() };
+      return { input, plan: await window.dbark.invoke('postgres.structureCompare.batch.preview', input) };
+    }, { source, destination, tablePairs, choices });
+    const apply = (ready: Awaited<ReturnType<typeof preview>>) => page.evaluate(({ input, plan }) =>
+      window.dbark.invoke('postgres.structureCompare.batch.apply', { ...input, taskId: crypto.randomUUID(), token: plan.token,
+        confirmation: plan.confirmation }), ready);
+    const original = await preview();
+    const sql = original.plan.statements.map(({ sql }) => sql).join('\n');
+    expect(sql.indexOf(`ALTER TABLE ONLY ${to('mid')} ALTER COLUMN "amount" SET DEFAULT (22.2)`))
+      .toBeGreaterThan(sql.indexOf(`ALTER TABLE ${to('root')} ALTER COLUMN "amount" TYPE`));
+    await right.query(`COMMENT ON TABLE ${to('leaf')} IS '预览后更改'`);
+    expect(await apply(original)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    expect((await right.query(`SELECT tag,amount::text FROM ${to('root')} WHERE id=1`)).rows)
+      .toEqual([{ tag: '父旧', amount: '73.10' }]);
+
+    const committed = await apply(await preview());
+    expect(committed, committed.message).toMatchObject({ outcome: 'committed', affected: 8 });
+    const inserted = async (name: string, bucket: number, id: number) => (await right.query(
+      `INSERT INTO ${to(name)}(bucket,id) VALUES ($1,$2) RETURNING tag,amount::text`, [bucket, id])).rows;
+    expect(await inserted('root', 1, 1)).toEqual([{ tag: '父新', amount: '10.0' }]);
+    expect(await inserted('mid', 1, 4)).toEqual([{ tag: '中间新', amount: '22.2' }]);
+    expect(await inserted('leaf', 1, 2)).toEqual([{ tag: null, amount: '33.3' }]);
+    expect(await inserted('keep', 1, 5)).toEqual([{ tag: '父旧', amount: '44.0' }]);
+    expect(await inserted('outside', 20, 1)).toEqual([{ tag: '旁路', amount: '40.0' }]);
+    expect((await right.query(`SELECT tag,amount::text FROM ${to('root')} WHERE amount=73.1`)).rows)
+      .toEqual([{ tag: '父旧', amount: '73.1' }]);
+    expect((await right.query(`
+      SELECT obj_description($1::regclass,'pg_class') AS root, obj_description($2::regclass,'pg_class') AS leaf,
+        col_description($3::regclass,3) AS mid_tag, col_description($4::regclass,3) AS keep_tag`,
+    [to('root'), to('leaf'), to('mid'), to('keep')])).rows)
+      .toEqual([{ root: '父表新版', leaf: '叶分区新版', mid_tag: '中间分区标签', keep_tag: '保留兄弟分区备注' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('原位验证 PostgreSQL 普通表与分区表的 CHECK 和外键', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const names = (side: string) => ['flat', 'tree', 'lookup'].map(item => `"public"."verify_${side}_${item}"`);

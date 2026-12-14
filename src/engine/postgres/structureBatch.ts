@@ -17,7 +17,7 @@ import { preparePostgresPartitionRowCopies, preparePostgresStructureTransfer } f
 import { postgresTransferEnumSql } from './tableTransferEnums';
 import { readPostgresTransferOrder } from './tableTransferOrder';
 import { preparePostgresTransferPartitionBatch } from './tableTransferPartitions';
-import { readPostgresPairedPartitions, type PostgresPartitionAdditionPlan } from './structurePartitions';
+import { readPostgresPairedPartitions, type PostgresPartitionAdditionPlan, type PostgresPartitionAttributeEdits } from './structurePartitions';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;
 const small = { rows: 2, bytes: 8192 };
@@ -104,14 +104,34 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     return [snapshot.right.facts.oid, { snapshot, diffs }] as const;
   }));
   const inheritedFields = new Map<string, ReadonlySet<string>>();
+  const inheritedTypes = new Map<string, ReadonlyMap<string, string>>();
+  const partitionAttributes = new Map<string, PostgresPartitionAttributeEdits>();
   const inheritedTriggers = new Map<string, Set<string>>();
   const coordinated = new Map<string, Set<string>>();
   const cloneEdits = new Map<string, Map<string, Map<string, PostgresPartitionTriggerOverride>>>();
   for (const { snapshot: { left, right }, diffs } of selectedByOid.values()) {
+    if (right.facts.output.partitionBound) {
+      const defaults = new Map(diffs.flatMap(diff => diff.category === 'default' ?
+        [[diff.name, left.columns.get(diff.name)!.defaultExpression] as const] : []));
+      const columnComments = new Map(diffs.flatMap(diff => diff.category === 'column-comment' ?
+        [[diff.name, left.columns.get(diff.name)!.comment] as const] : []));
+      const comment = diffs.some(diff => diff.category === 'table-comment') ? left.facts.output.comment : undefined;
+      if (defaults.size || columnComments.size || comment !== undefined)
+        partitionAttributes.set(right.facts.oid, { defaults, columnComments, comment });
+    }
     const columns = new Set(diffs.flatMap(({ category, name }) =>
       category === 'column' || category === 'nullability' || category === 'identity' ? [name] : []));
-    if (columns.size) for (const part of right.partitions?.slice(1) ?? [])
-      if (selectedByOid.has(part.oid)) inheritedFields.set(part.oid, columns);
+    if (columns.size && right.partitions) {
+      const types = new Map(diffs.flatMap(diff => {
+        const source = diff.category === 'column' ? left.entries.get(diff.id) : undefined;
+        return source ? [[diff.name, source.signature] as const] : [];
+      }));
+      for (const part of right.partitions.slice(1)) {
+        if (!selectedByOid.has(part.oid)) continue;
+        inheritedFields.set(part.oid, columns);
+        inheritedTypes.set(part.oid, types);
+      }
+    }
     const propagated = diffs.flatMap(({ category, name }) => category === 'trigger' &&
       [left.triggers.get(name), right.triggers.get(name)].some(trigger => trigger && !trigger.native.inherited && (trigger.native.eventBits & 1))
       ? [name] : []);
@@ -228,7 +248,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   for (const [name, item] of snapshots) {
     const oid = item.snapshot.right.facts.oid;
     const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name),
-      { fields: inheritedFields.get(oid), triggers: inheritedTriggers.get(oid), coordinated: coordinated.get(oid), cloneEdits: cloneEdits.get(oid) });
+      { fields: inheritedFields.get(oid), fieldTypes: inheritedTypes.get(oid), partitionAttributes, triggers: inheritedTriggers.get(oid),
+        coordinated: coordinated.get(oid), cloneEdits: cloneEdits.get(oid) });
     for (const relation of plan.partitionRelations) {
       if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
       reservedNames.add(relation);
