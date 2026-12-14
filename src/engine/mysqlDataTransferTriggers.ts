@@ -24,7 +24,7 @@ export interface TransferTrigger { name: string; sourceTable: string; table: str
   sql: string; mode: string; collation: string; databaseCollation: string; event: string; timing: string; position: number;
   references: MysqlDataTransferTableReference[]; compilations?: TriggerBodyCompilation[];
   portable?: { body: string; databaseEncoding: TableEncodingPair; explicitCollations: TableEncodingPair[] }; }
-interface TriggerDependency extends TriggerReference { target?: MysqlDataTransferTableReference; signature?: string; portable?: PortableDmlProof; }
+export interface TriggerDependency extends TriggerReference { target?: MysqlDataTransferTableReference; signature?: string; portable?: PortableDmlProof; }
 export interface TransferTriggerSource { definitions: TransferTrigger[]; dependencies: TriggerDependency[]; encodings?: TableEncodingPair[]; }
 export class TriggerCompilationError extends Error {}
 
@@ -71,7 +71,7 @@ export async function readMysqlTriggerReferences(context: StructureTaskContext, 
   return tables;
 }
 
-async function readTriggerDependency(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
+export async function readTriggerDependency(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
   ref: MysqlDataTransferTableReference, portable = false) {
   const { rows } = await query<{ kind: string; engine: string; partition: string | null }>(context,
     'SELECT t.TABLE_TYPE AS kind, t.ENGINE AS engine, p.PARTITION_NAME AS `partition` FROM information_schema.TABLES t ' +
@@ -155,8 +155,9 @@ export async function readTransferTriggers(context: StructureTaskContext,
   return { definitions, dependencies, ...(encodings.size ? { encodings: [...encodings.values()] } : {}) };
 }
 
-function transferTriggerSql(database: string, name: string, table: string, timing: string, event: string, body: string): string {
-  return 'CREATE TRIGGER ' + qualified(database, name) + ' ' + timing + ' ' + event + ' ON ' + qualified(database, table) + ' FOR EACH ROW\n' + body;
+export function transferTriggerSql(database: string, name: string, table: string, timing: string, event: string, body: string, before?: string): string {
+  return 'CREATE TRIGGER ' + qualified(database, name) + ' ' + timing + ' ' + event + ' ON ' + qualified(database, table) +
+    ' FOR EACH ROW' + (before ? ' PRECEDES ' + identifier(before) : '') + '\n' + body;
 }
 
 /** NO_AUTO_CREATE_USER 只影响被正文语法排除的 GRANT。其余保存模式要求目标完整还原。 */
@@ -196,17 +197,14 @@ async function projectTrigger(context: StructureTaskContext, target: MysqlDataTr
     compilations: actual.compilations, sql: transferTriggerSql(target.database, trigger.name, trigger.table, trigger.timing, trigger.event, actual.body) };
 }
 
-/** 授权及全批占名核对在建表前完成。数据库默认排序规则影响新触发器的保存上下文。 */
-export async function preflightTransferTriggers(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
-  tables: readonly TransferTable[], source: TransferTriggerSource, mapped?: ReadonlyMap<string, string>, tablesReady = false) {
-  const { dependencies } = source;
-  const dialect = tables[0].dialect;
-  const { grants, mode } = await assertTriggerGrants(context, target, tables.map(table => table.name), dialect);
+/** 核对目标创建权限与触发器保存环境，同用于传输和已有表补建。 */
+export async function checkTransferTriggerSession(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
+  tables: readonly string[], dialect: TableDefinitionContext['dialect'], triggers: readonly TransferTrigger[], mapped?: ReadonlyMap<string, string>) {
+  const { grants, mode } = await assertTriggerGrants(context, target, tables, dialect);
   const { rows: session } = await structureTaskQuery<{ charset: string; account: string; binaryLog: string | number; trust: string | number }[]>(context,
     'SELECT @@SESSION.character_set_client AS charset,CURRENT_USER() AS account,@@GLOBAL.log_bin AS binaryLog,@@GLOBAL.log_bin_trust_function_creators AS trust');
   if (session.length !== 1 || session[0].charset !== 'utf8mb4' || !session[0].account) throw Error('无法确认目标触发器账号或连接编码');
-  const existing: { ref: MysqlDataTransferTableReference; id: string }[] = [];
-  if (!source.definitions.length) return { account: session[0].account, existing, definitions: [] as TransferTrigger[] };
+  if (!triggers.length) return { account: session[0].account, grants, mode };
   if (Number(session[0].binaryLog) === 1 && Number(session[0].trust) !== 1) {
     const globalGrant = grants.some(grant => {
       const tokens = tableDefinitionTokens(grant, mode), on = tokens.findIndex(token => enumWord(token) === 'ON');
@@ -220,28 +218,32 @@ export async function preflightTransferTriggers(context: StructureTaskContext, t
   const { rows: schemas } = await query<{ collation: string }>(context,
     'SELECT DEFAULT_COLLATION_NAME AS collation FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = BINARY ? LIMIT 2', [target.database]);
   if (schemas.length !== 1) throw Error('无法核对目标库的默认排序规则');
-  if (mapped && source.definitions.some(trigger => {
+  if (mapped && triggers.some(trigger => {
     const pair = trigger.portable?.databaseEncoding;
     return !pair || (mapped.get(transferEncodingKey(pair)) ?? pair.collation) !== schemas[0].collation;
   })) throw Error('触发器保存的库排序规则须映射到目标库默认值「' + schemas[0].collation + '」');
-  if (!mapped && source.definitions.some(trigger => trigger.databaseCollation !== schemas[0].collation))
+  if (!mapped && triggers.some(trigger => trigger.databaseCollation !== schemas[0].collation))
     throw Error('目标库默认排序规则与源触发器保存环境不同');
   if (!mapped) {
     const { rows: collations } = await structureTaskQuery<{ name: string }[]>(context,
       "SELECT COLLATION_NAME AS name FROM information_schema.COLLATIONS WHERE CHARACTER_SET_NAME = 'utf8mb4'");
-    if (source.definitions.some(trigger => !collations.some(item => item.name === trigger.collation))) throw Error('目标实例缺少源触发器所用排序规则');
+    if (triggers.some(trigger => !collations.some(item => item.name === trigger.collation))) throw Error('目标实例缺少源触发器所用排序规则');
   }
-  const targetModes = new Map<string, string>(), triggers: TransferTrigger[] = [];
-  const tablesByName = new Map(tables.map(table => [table.name, table]));
-  for (const trigger of source.definitions) {
-    const table = tablesByName.get(trigger.table);
-    if (!table) throw Error('无法核对触发器「' + trigger.name + '」附着的目标表');
-    triggers.push(mapped ? await projectTrigger(context, target, trigger, table, mapped, targetModes) : trigger);
-  }
+  return { account: session[0].account, grants, mode };
+}
+
+export async function assertNewTriggerNames(context: StructureTaskContext, target: MysqlDataTransferEndpoint, names: readonly string[]) {
+  if (!names.length) return;
   const { rows: occupied } = await query<{ name: string }>(context, 'SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS ' +
-    'WHERE BINARY TRIGGER_SCHEMA = BINARY ? AND LOWER(TRIGGER_NAME) IN (' + triggers.map(() => 'LOWER(?)').join(', ') + ') LIMIT 1',
-  [target.database, ...triggers.map(trigger => trigger.name)]);
+    'WHERE BINARY TRIGGER_SCHEMA = BINARY ? AND LOWER(TRIGGER_NAME) IN (' + names.map(() => 'LOWER(?)').join(', ') + ') LIMIT 1',
+  [target.database, ...names]);
   if (occupied.length) throw Error('目标库已有同名触发器：' + occupied[0].name);
+}
+
+/** 逐个核对目标依赖的权限、定义及表身份。跨系列顺序和编码按已确认的目标值比较。 */
+export async function checkTransferTriggerDependencies(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
+  dependencies: readonly TriggerDependency[], grants: readonly string[], mode: TableDefinitionContext, mapped?: ReadonlyMap<string, string>) {
+  const existing: { ref: MysqlDataTransferTableReference; id: string }[] = [];
   for (const dependency of dependencies) {
     const ref = dependency.target;
     if (!ref) throw Error('请先配对全部批次外触发器依赖');
@@ -264,13 +266,30 @@ export async function preflightTransferTriggers(context: StructureTaskContext, t
     if (id !== await readTransferTableId(context, endpoint, ref.table)) throw Error('读取期间目标触发器依赖表已重建');
     existing.push({ ref, id });
   }
+  return existing;
+}
+
+/** 授权及全批占名核对在建表前完成。数据库默认排序规则影响新触发器的保存上下文。 */
+export async function preflightTransferTriggers(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
+  tables: readonly TransferTable[], source: TransferTriggerSource, mapped?: ReadonlyMap<string, string>, tablesReady = false) {
+  const { account, grants, mode } = await checkTransferTriggerSession(context, target, tables.map(table => table.name), tables[0].dialect, source.definitions, mapped);
+  if (!source.definitions.length) return { account, existing: [], definitions: [] as TransferTrigger[] };
+  const targetModes = new Map<string, string>(), triggers: TransferTrigger[] = [];
+  const tablesByName = new Map(tables.map(table => [table.name, table]));
+  for (const trigger of source.definitions) {
+    const table = tablesByName.get(trigger.table);
+    if (!table) throw Error('无法核对触发器「' + trigger.name + '」附着的目标表');
+    triggers.push(mapped ? await projectTrigger(context, target, trigger, table, mapped, targetModes) : trigger);
+  }
+  await assertNewTriggerNames(context, target, triggers.map(trigger => trigger.name));
+  const existing = await checkTransferTriggerDependencies(context, target, source.dependencies, grants, mode, mapped);
   await assertTransferTriggerCompilations(context, target, tables, triggers, tablesReady);
-  return { account: session[0].account, existing, definitions: triggers };
+  return { account, existing, definitions: triggers };
 }
 
 /** 跨版本核对保存设置，并只 PREPARE 可独立解析的正文片段。批内写入表就绪前推迟对应检查。 */
 export async function assertTransferTriggerCompilations(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
-  tables: readonly TransferTable[], triggers: readonly TransferTrigger[], tablesReady: boolean): Promise<void> {
+  tables: readonly Pick<TransferTable, 'name'>[], triggers: readonly TransferTrigger[], tablesReady: boolean): Promise<void> {
   const planned = new Set(tables.map(item => mysqlDataTransferTableKey({ database: target.database, table: item.name })));
   for (const trigger of triggers) {
     const { compilations } = trigger;
@@ -319,7 +338,7 @@ async function withTriggerSession<T>(context: StructureTaskContext, trigger: Pic
 
 /** 目标在数据提交后按事件顺序装配。返回前逐个确认正文、会话参数、所属表和顺序。 */
 export async function writeTransferTrigger(context: StructureTaskContext, target: MysqlDataTransferEndpoint, trigger: TransferTrigger,
-  tables: readonly TransferTable[], definer: string, submitting: () => void, returned: () => void): Promise<void> {
+  tables: readonly Pick<TransferTable, 'dialect'>[], definer: string, submitting: () => void, returned: () => void): Promise<void> {
   await withTriggerSession(context, trigger, async () => {
     const { rows } = await structureTaskQuery<ResultSetHeader>(context, trigger.sql, submitting);
     returned();

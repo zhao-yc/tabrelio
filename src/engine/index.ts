@@ -306,6 +306,8 @@ export class Engine {
       read: (target, taskId, foreignKeyCandidates, encodingSource) => this.withIndependentTask(target.connectionId, taskId, (managed, control) =>
         readSchemaComparisonTarget({ managed, ...control }, target, { foreignKeyCandidates, generated: true, storage: true, triggers: true, encodingSource }), undefined, '只读结构比较', true, undefined, true),
       cancel: taskId => this.cancelTask(taskId),
+      readTriggers: (target, taskId, action) => this.withIndependentTask(target.connectionId, taskId,
+        (managed, control) => action({ managed, ...control }), undefined, '复核来源触发器', true, undefined, true),
       write: (target, taskId, action, submitted) => this.withIndependentTask(target.connectionId, taskId,
         (managed, control) => action({ managed, ...control }), undefined, '执行结构同步', 'no-default-database',
         () => ({}), false, undefined, { target, commitProtected: submitted }),

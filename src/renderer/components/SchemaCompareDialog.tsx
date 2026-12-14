@@ -199,6 +199,8 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     onClose();
   }
   const endpointsDisabled = busy || closing || previewBusy;
+  const triggerPreview = preview?.statements.some(item => item.category === 'triggers');
+  const syncRisk = triggerPreview ? text.triggerSyncRisk : text.syncRisk;
   const endpointName = (value: SchemaCompareTarget) => `${connections.find(connection => connection.id === value.connectionId)?.name ?? value.connectionId} · ${JSON.stringify(value.database)}.${JSON.stringify(value.table)}`;
   return <Modal title={text.title} wide onClose={() => void close()}><div className="modal-content schema-compare-content">
     <p>{text.direction}</p><UsageHelp><p>{services.apply ? text.syncScope : text.scope}</p><p>{text.exactNames}</p></UsageHelp>
@@ -212,12 +214,12 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     </div>}<ErrorBox message={error}/>
     <div role="status">{closing ? text.closing : busy ? text.reading : report ? <>{Object.entries(report.counts).map(([status, count]) => <span className="schema-compare-count" key={status}>{text.statuses[status as keyof typeof text.statuses]}：{count}</span>)}{report.counts.unknown > 0 ? text.unknown : report.counts.added + report.counts.removed + report.counts.changed === 0 ? text.allSame : ''}</> : syncMessage || text.empty}</div>
     {report && <><p className="schema-compare-direction">{endpointName(report.source)}（{text.version} {report.sourceVersion}） → {endpointName(report.target)}（{text.version} {report.targetVersion}）</p>
-      <SchemaCompareResults report={report} selectedIds={selected} disabled={busy || closing || previewBusy} onSelectionChange={event => {
+      <SchemaCompareResults report={report} selectedIds={selected} disabled={busy || closing || previewBusy} addTriggers={!!services.apply} onSelectionChange={event => {
         // 回调捕获原快照，接纳前活读父级归属和忙碌状态，旧报告不能借新报告改选择或撤销预览。
         if (!alive.current || event.snapshotId !== report.snapshotId || snapshot.current !== report.snapshotId || selectionBlocked.current || active.current || closeRequested.current) return;
         const current = acceptedSelection.current;
         if (!current || current.report !== report) return;
-        const next = applySchemaCompareResultsSelection(report, current.ids, event);
+        const next = applySchemaCompareResultsSelection(report, current.ids, event, !!services.apply);
         if (next.length === current.ids.length && next.every((id, index) => id === current.ids[index])) return;
         // 在同一个同步段先发布权威选择代次并撤销旧稿，再排队显示状态；预览不再读取旧闭包。
         acceptedSelection.current = { ...current, ids: next, revision: current.revision + 1 }; acceptedPreview.current = null;
@@ -231,14 +233,14 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         {preview.columnOrder && <details><summary>{text.columnOrder}</summary><p>{preview.columnOrder.map(name => JSON.stringify(name)).join(' → ')}</p></details>}
         {preview.blocked.length > 0 && <div><strong>{text.blocked}</strong><ul>{preview.blocked.map(item => <li key={JSON.stringify([item.category, item.name])}>{text.categories[item.category]} {JSON.stringify(item.name)}：{item.reasons.join('；')}</li>)}</ul></div>}{saved && <p role="status">{text.saved}</p>}</section>}
       {preview?.synchronization && services.apply && <fieldset disabled={closing || previewBusy} className="schema-compare-preview">
-        <legend>{text.sync}</legend><Field label={text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
-        {services.exportSql && <StructureScriptExport key={preview.synchronization.previewId} disabled={closing || previewBusy}
+        <legend>{text.sync}</legend><Field label={triggerPreview ? text.triggerSyncSql : text.syncSql}><textarea readOnly value={preview.synchronization.sql}/></Field>
+        {services.exportSql && !triggerPreview && <StructureScriptExport key={preview.synchronization.previewId} disabled={closing || previewBusy}
           save={() => savePreview('script')}/>}
         {synchronizationWarnings(preview.statements).map(warning => <p key={warning} className="warning-text">{warning}</p>)}
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>
-        <label><input type="checkbox" aria-label={text.syncRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.syncRisk}</label>
+        <label><input type="checkbox" aria-label={syncRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {syncRisk}</label>
         <button onClick={synchronize} disabled={!acknowledge || confirmation !== preview.target.database + '.' + preview.target.table}>{text.sync}</button>
-        {onStage && <button onClick={stage}>{batchText.stage}</button>}
+        {onStage && !triggerPreview && <button onClick={stage}>{batchText.stage}</button>}
       </fieldset>}
       <details className="schema-compare-limits"><summary>{text.limits}</summary><ul>{report.ignored.map(reason => <li key={reason}>{reason}</li>)}</ul><details><summary>{text.rawTail}</summary>{report.ignoredFragments.map(fragment => <div key={fragment.side}><strong>{fragment.side === 'source' ? text.source : text.target}</strong><pre>{fragment.rawSql}</pre></div>)}</details></details></>}
   </div><footer className="modal-footer"><button className="primary" disabled={busy || closing || previewBusy} onClick={compare}>{text.start}</button><button disabled={!busy || closing} onClick={() => void cancel().catch(reason => setError(reason instanceof Error ? reason.message : text.failed))}>{text.cancel}</button><button disabled={!report || !selected.length || selected.length > 100 || busy || closing || previewBusy} onClick={generatePreview}>{text.preview}</button><button disabled={!preview?.statements.length || busy || closing || previewBusy} onClick={() => void savePreview()}>{text.save}</button><span className="grow"/><button disabled={closing} onClick={() => void close()}>{closeLabel}</button></footer></Modal>;

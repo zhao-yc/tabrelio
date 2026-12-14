@@ -19,7 +19,8 @@ export function schemaCompareResultsId(row: Pick<SchemaCompareDifference, 'categ
   return JSON.stringify([row.category, row.name]);
 }
 
-export const isSchemaCompareSelectable = ({ status, category }: SchemaCompareDifference) => category !== 'triggers' && status !== 'same' && status !== 'unknown';
+export const isSchemaCompareSelectable = ({ status, category }: SchemaCompareDifference, addTriggers = false) =>
+  category === 'triggers' ? addTriggers && status === 'added' : status !== 'same' && status !== 'unknown';
 
 export interface SchemaCompareSelection {
   ids: string[];
@@ -49,7 +50,7 @@ export function changeSchemaCompareCollation(report: SchemaCompareResult, select
 /** 单表与批量只提交类别、名称和选中的替代规则，SQL 始终由引擎生成。 */
 export function schemaComparePreviewInput(report: SchemaCompareResult, selection: SchemaCompareSelection): SchemaComparePreviewInput {
   const ids = new Set(selection.ids);
-  const selections = report.rows.flatMap(row => row.category !== 'triggers' && ids.has(schemaCompareResultsId(row)) ? [{ category: row.category, name: row.name }] : []);
+  const selections = report.rows.flatMap(row => ids.has(schemaCompareResultsId(row)) ? [{ category: row.category, name: row.name }] : []);
   const targetColumnCollations = selections.flatMap(({ category, name }) => {
     const collation = category === 'columns' ? selection.targetColumnCollations?.get(name) : undefined;
     return collation ? [{ name, collation }] : [];
@@ -84,7 +85,7 @@ export function projectSchemaCompareResults(report: SchemaCompareResult, filter:
 }
 
 /** 父级核对当前快照后仍按原报告校验意图；迟到事件不能把旧选择集合覆盖回来。 */
-export function applySchemaCompareResultsSelection(report: SchemaCompareResult, previous: string[], event: SchemaCompareResultsSelection): string[] {
+export function applySchemaCompareResultsSelection(report: SchemaCompareResult, previous: string[], event: SchemaCompareResultsSelection, addTriggers = false): string[] {
   if (event.snapshotId !== report.snapshotId) return previous;
   if (event.kind === 'clearHidden') {
     const cleared = new Set(event.ids);
@@ -95,13 +96,13 @@ export function applySchemaCompareResultsSelection(report: SchemaCompareResult, 
     return previous.filter(id => !cleared.has(id));
   }
   if (event.kind === 'selectVisible') {
-    const rows = new Set(report.rows.filter(isSchemaCompareSelectable).map(schemaCompareResultsId));
+    const rows = new Set(report.rows.filter(row => isSchemaCompareSelectable(row, addTriggers)).map(schemaCompareResultsId));
     const ids = [...new Set(event.ids)].filter(id => rows.has(id));
     const next = [...new Set([...previous, ...ids])];
     return next.length <= schemaCompareLimits.selections ? next : previous;
   }
   const row = report.rows.find(item => schemaCompareResultsId(item) === event.id);
-  if (!row || !isSchemaCompareSelectable(row)) return previous;
+  if (!row || !isSchemaCompareSelectable(row, addTriggers)) return previous;
   if (event.checked) return previous.includes(event.id) || previous.length >= schemaCompareLimits.selections ? previous : [...previous, event.id];
   return previous.filter(id => id !== event.id);
 }

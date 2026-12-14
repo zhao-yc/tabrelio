@@ -15,17 +15,19 @@ import { schemaCompareExportSqlSchema, type SchemaCompareScript } from '../share
 import { mysqlStructureScript } from './schemaCompareScript';
 import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { isSchemaRowFormat } from './schemaCompareRowFormat';
+import { applySchemaTriggerAdditions, planSchemaTriggerAdditions, readSchemaTriggerSource, type SchemaTriggerPlan } from './schemaCompareTriggerSync';
 
 interface Host {
   read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[], encodingSource?: SchemaEncodingSource): Promise<SchemaComparisonSnapshot>;
   cancel(taskId: string): Promise<void>;
+  readTriggers?<T>(target: SchemaCompareTarget, taskId: string, action: (context: StructureTaskContext) => Promise<T>): Promise<T>;
   write?<T>(target: SchemaCompareTarget, taskId: string, action: (context: StructureTaskContext) => Promise<T>, submitted: () => boolean): Promise<T>;
   writeBatch?(targets: SchemaCompareTarget[], taskId: string, action: (context: StructureTaskContext) => Promise<void>, submitted: () => boolean): Promise<void>;
 }
 interface Work { input: SchemaCompareInput; childId?: string; cancelled: boolean; cancellation?: Promise<void>; done: Promise<void>; }
 interface Snapshot {
   source: SchemaComparisonSnapshot; target: SchemaComparisonSnapshot; report: SchemaCompareResult; revision: number; bytes: number;
-  owner?: string; plan?: { id: string; preview: SchemaComparePreview; sql: string };
+  owner?: string; plan?: { id: string; preview: SchemaComparePreview; sql: string; triggers?: SchemaTriggerPlan };
 }
 
 /** 批量重读沿用结构选项的签名规则，写入记录引起的自增计数变化不影响差异勾选。 */
@@ -96,6 +98,23 @@ export class SchemaCompareTasks {
     const snapshot = this.snapshots.get(input.snapshotId);
     if (!snapshot || snapshot.revision !== revision || snapshot.owner !== owner) throw new Error('比较快照已过期或连接配置已变化，请重新比较');
     snapshot.plan = undefined;
+    if (input.selections.some(item => item.category === 'triggers')) {
+      const preview: SchemaComparePreview = { direction: 'source-to-target', target: snapshot.target.target, expiresAt: snapshot.report.expiresAt,
+        sql: '', statements: [], blocked: [], warnings: [], executable: false };
+      try {
+        if (input.selections.some(item => item.category !== 'triggers')) throw Error('触发器补建需单独生成预览。');
+        const triggers = planSchemaTriggerAdditions(snapshot.source, snapshot.target, snapshot.report, input.selections.map(item => item.name));
+        preview.statements = triggers.definitions.map(item => ({ category: 'triggers', name: item.name, sql: item.sql, destructive: false }));
+        preview.sql = preview.statements.map(item => item.sql + ';').join('\n\n');
+        preview.warnings = ['新触发器由目标连接账号定义。安装后，后续写入将按预览中的顺序执行触发器。'];
+        if (!owner || !this.host.write || !this.host.readTriggers) return preview;
+        const id = randomUUID();
+        snapshot.plan = { id, preview, sql: preview.sql, triggers };
+        return { ...preview, synchronization: { previewId: id, sql: preview.sql } };
+      } catch (reason) {
+        return { ...preview, blocked: input.selections.map(item => ({ ...item, reasons: [reason instanceof Error ? reason.message : '无法核对触发器补建计划。'] })) };
+      }
+    }
     const preview = buildSchemaComparePreview(snapshot.source, snapshot.target, snapshot.report, input.selections,
       input.targetDefaultCollation, input.targetColumnCollations);
     const sql = owner && this.host.write ? schemaSynchronizationSql(snapshot.target, snapshot.report, preview) : undefined;
@@ -124,6 +143,17 @@ export class SchemaCompareTasks {
     this.snapshots.delete(checked.snapshotId);
     let submitted = false;
     try {
+      if (plan.triggers) {
+        const { triggers } = plan;
+        if (!this.host.readTriggers) throw Error('无法重新核对来源触发器。');
+        const crossFamily = snapshot.source.context.dialect !== snapshot.target.context.dialect;
+        const proofs = await this.host.readTriggers(snapshot.source.target, checked.taskId,
+          context => readSchemaTriggerSource(context, snapshot.source, triggers, crossFamily));
+        const check = () => { if (Date.parse(snapshot.report.expiresAt) <= this.now()) throw Error('触发器补建预览已过期。'); };
+        check();
+        return await this.host.write(target, checked.taskId, context => applySchemaTriggerAdditions(context, snapshot.target,
+          triggers, proofs, crossFamily, () => { submitted = true; }, check), () => submitted);
+      }
       return await this.host.write(target, checked.taskId, context => applySchemaSynchronization(context, snapshot.source,
         snapshot.target, plan.preview, plan.sql, () => { submitted = true; }, () => {
           if (Date.parse(snapshot.report.expiresAt) <= this.now()) throw Error('同步预览已过期，未发送 ALTER');
@@ -142,6 +172,7 @@ export class SchemaCompareTasks {
       if (!snapshot || !plan || plan.id !== item.previewId || snapshot.owner !== owner || snapshot.revision !== revision ||
           snapshot.target.target.connectionId !== checked.target.connectionId || snapshot.target.target.database !== checked.target.database)
         throw Error('有同步预览已失效或不属于确认的目标库，请重新比较');
+      if (plan.triggers) throw Error('触发器补建需在单表窗口确认执行。');
       return { snapshot, plan };
     });
     const targets = entries.map(({ snapshot }) => snapshot.target.target);
@@ -172,6 +203,7 @@ export class SchemaCompareTasks {
       if (batch.order.some((index, position) => index !== position)) throw Error('批量顺序与父键依赖不符，请重新生成批量预览');
       entries = batch.entries;
     } else entries = [this.resolvePreview(checked, revision, owner)];
+    if (entries.some(({ plan }) => plan.triggers)) throw Error('触发器补建预览仅供审阅，请在比较窗口确认执行。');
     return {
       sql: mysqlStructureScript(entries[0].snapshot.target, entries.map(({ plan }) => plan.sql),
         entries.some(({ snapshot, plan }) => usesPortableSchemaDefinitions(snapshot.source, snapshot.target) ||

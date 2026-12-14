@@ -12,9 +12,13 @@
 
 在单表报告或批量比较的逐表报告中筛选「触发器」，可查看两侧独有的触发器、同名定义差异和实际执行顺序。展开定义可查看保存的 SQL 模式、定义者及字符集和排序规则。可识别的库内表引用按实际库名与已配对表名对照。跨库正文的引用无法可靠对照时，该项显示为「不可可靠比较」。
 
-完整核对需要对正在比较的表拥有直接 `TRIGGER` 权限。读取时用 `SHOW CREATE TRIGGER` 复核目录，权限不足或读取期间观察到定义变化时，触发器差异标为不可可靠比较，字段等其它报告仍可审阅。触发器行仅供比较，补建缺表时可通过「一并迁移所选表的触发器」安装。
+完整核对需要对正在比较的表拥有直接 `TRIGGER` 权限。读取时用 `SHOW CREATE TRIGGER` 复核目录，权限不足或读取期间观察到定义变化时，触发器差异标为不可可靠比较，字段等其它报告仍可审阅。
 
-macOS Electron 已在 MySQL 8.4.11 与 MariaDB 11.4.13 之间双向验证新增和目标独有项、同名正文与顺序变化、异名依赖配对及只读账号权限不足。两种方向也复验了批量数据传输和结构补建中的触发器安装。见 `schema-compare-triggers-native.spec.ts`、`mysql-transfer-dependencies-native.spec.ts` 和 `schema-compare-create-with-data-native.spec.ts`。
+在单表比较中可以选择目标缺少的触发器并单独生成预览。来源字段须在目标中具备一致定义。可识别的同库依赖沿用表配对或同名目标表。已有触发器作为执行顺序的锚点，目标组内顺序无法与来源对齐时会停止预览。已存在的同名定义差异及目标独有触发器供审阅。
+
+确认后先复核来源定义，再锁定目标触发表和依赖表。服务器核对目标定义、权限、依赖及正文后，才会逐条安装并回读。安装使用目标连接账号作为定义者，新触发器会影响后续写入。安装中断时按回执核对已安装对象和最终顺序。[MySQL 隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) · [MariaDB 触发器定义和顺序](https://mariadb.com/docs/server/server-usage/triggers-events/triggers/create-trigger)
+
+macOS Electron 已在 MySQL 8.4.11 与 MariaDB 11.4.13 之间双向验证触发器比较和补建。用例核对了已有触发器前后插入、新写入的审计结果、来源或依赖定义变化时停止安装，以及普通写入推进自增计数后继续补建。独占实例还验证了安装后竞争会话仍受表锁限制。两种方向均复验批量数据传输与结构补建。见 `schema-compare-triggers-native.spec.ts`、`mysql-transfer-dependencies-native.spec.ts` 和 `schema-compare-create-with-data-native.spec.ts`。
 
 勾选差异后点击“生成 SQL 预览”，在窗口核对 SQL、阻止原因和风险说明。“保存 SQL 预览”通过原生保存对话框保存 UTF-8 `.sql` 文件，复用已有原子文件写入与路径令牌；不会执行 SQL。导出内容含明确双方身份、快照有效时间、方向和人工核验说明。
 

@@ -9,8 +9,8 @@ import { navigationMenuItem } from './navigation-menu';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_STRUCTURE_COMPARE_TRIGGERS !== '1', '需要隔离回环实例和单独的只读账号');
 
-test('已有表触发器比较区分增删、顺序、正文、配对引用和目录不可见', async ({}, info) => {
-  test.setTimeout(90000);
+test('比较已有触发器，锁内按顺序补建并拦截来源或依赖变更', async ({}, info) => {
+  test.setTimeout(120000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const dialect = process.env.DBARK_TRANSFER_DIALECT, password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
@@ -40,6 +40,13 @@ test('已有表触发器比较区分增删、顺序、正文、配对引用和�
     await target.query('CREATE TRIGGER target_rule BEFORE INSERT ON subject_copy FOR EACH ROW SET NEW.value = 9');
     for (const [connection, table] of [[source, 'subject'], [target, 'subject_copy']] as const) await connection.query(
       'CREATE TRIGGER opaque_read AFTER DELETE ON ?? FOR EACH ROW BEGIN DECLARE copied INT; SELECT OLD.id INTO copied; END', [table]);
+    for (const connection of [source, target]) {
+      await connection.query('CREATE TABLE sync_subject (id INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB');
+      await connection.query('CREATE TABLE sync_audit (id INT PRIMARY KEY) ENGINE=InnoDB');
+      await connection.query('CREATE TRIGGER sync_anchor AFTER INSERT ON sync_subject FOR EACH ROW INSERT INTO sync_audit VALUES (NEW.id + 1)');
+    }
+    await source.query('CREATE TRIGGER sync_first AFTER INSERT ON sync_subject FOR EACH ROW PRECEDES sync_anchor INSERT INTO sync_audit VALUES (NEW.id)');
+    await source.query('CREATE TRIGGER sync_last AFTER INSERT ON sync_subject FOR EACH ROW FOLLOWS sync_anchor INSERT INTO sync_audit VALUES (NEW.id + 2)');
 
     const profile = (index: number, limited = false): NetworkConnectionProfile => ({ id: '', dialect: dialects[index],
       name: limited ? '仅可读字段' : '触发器比较 ' + dialects[index], group: '', color: '#123456', host: '127.0.0.1', port: ports[index],
@@ -84,11 +91,50 @@ test('已有表触发器比较区分增删、顺序、正文、配对引用和�
     await comparison.getByLabel(results.category, { exact: true }).selectOption('triggers');
     const added = comparison.getByRole('row').filter({ hasText: 'source_rule' });
     await expect(added).toContainText(text.statuses.added);
-    await expect(added.getByRole('checkbox')).toBeDisabled();
+    await expect(added.getByRole('checkbox')).toBeEnabled();
+    await expect(comparison.getByRole('row').filter({ hasText: 'second_step' }).getByRole('checkbox')).toBeDisabled();
     await added.getByRole('button', { name: results.expand, exact: true }).click();
     await expect(added).toContainText('SET NEW.value = 7');
     await expect(added).toContainText('触发顺序 1');
     expect((await target.query('SELECT id FROM subject_copy'))[0]).toEqual([]);
+
+    for (const side of [text.source, text.target])
+      await comparison.getByLabel(side + ' ' + text.chooseTable, { exact: true }).selectOption('sync_subject');
+    const sync = comparison.getByRole('button', { name: text.sync, exact: true });
+    const preview = async () => {
+      await comparison.getByRole('button', { name: text.start, exact: true }).click();
+      for (const name of ['sync_first', 'sync_last']) await comparison.getByRole('checkbox', { name: '选择 触发器 ' + name, exact: true }).check();
+      await comparison.getByRole('button', { name: text.preview, exact: true }).click();
+      await expect(comparison.getByRole('textbox', { name: text.triggerSyncSql, exact: true })).toHaveValue(/PRECEDES `sync_anchor`/);
+      await comparison.getByLabel(text.syncTarget, { exact: true }).fill(targetDb + '.sync_subject');
+      await comparison.getByRole('checkbox', { name: text.triggerSyncRisk, exact: true }).check();
+    };
+    const triggerOrder = async () => (await target!.query('SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS ' +
+      "WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'sync_subject' ORDER BY ACTION_ORDER"))[0];
+    await preview();
+    await source.query('DROP TRIGGER sync_last');
+    await source.query('CREATE TRIGGER sync_last AFTER INSERT ON sync_subject FOR EACH ROW FOLLOWS sync_anchor INSERT INTO sync_audit VALUES (NEW.id + 3)');
+    await sync.click();
+    await expect(comparison.getByRole('alert')).toContainText('触发器目录已变化');
+    expect(await triggerOrder()).toEqual([{ name: 'sync_anchor' }]);
+
+    await preview();
+    await target.query('ALTER TABLE sync_audit ADD COLUMN changed INT');
+    await sync.click();
+    await expect(comparison.getByRole('alert')).toContainText('依赖表');
+    expect(await triggerOrder()).toEqual([{ name: 'sync_anchor' }]);
+
+    await target.query('ALTER TABLE sync_audit DROP COLUMN changed');
+    await preview();
+    // 两端普通写入推进自增计数时，触发器定义和预览的表结构仍一致。
+    await source.query('INSERT INTO sync_subject VALUES (50)');
+    await target.query('INSERT INTO sync_subject VALUES (50)');
+    await sync.click();
+    await expect.poll(async () => (await comparison.getByRole('alert').allTextContents()).join('') ||
+      (await comparison.getByRole('status').allTextContents()).join('')).toContain(text.syncSuccess(2));
+    expect(await triggerOrder()).toEqual([{ name: 'sync_first' }, { name: 'sync_anchor' }, { name: 'sync_last' }]);
+    await target.query('INSERT INTO sync_subject VALUES (100)');
+    expect((await target.query('SELECT id FROM sync_audit ORDER BY id'))[0]).toEqual([{ id: 51 }, { id: 100 }, { id: 101 }, { id: 103 }]);
     expect(pageErrors).toEqual([]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await target?.end(); await source.end(); }

@@ -28,6 +28,7 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
   const collationNames = new Set<string>();
   const fragments: { start: number; end: number; table?: MysqlDataTransferTableReference }[] = [];
   let cursor = 0;
+  let setsNew = false;
   const word = (expected: string) => keyword(tokens[cursor]) === expected;
   const punctuation = (expected: string) => symbol(tokens[cursor], expected);
   const expectWord = (expected: string) => { if (!word(expected)) throw invalid(); cursor++; };
@@ -108,7 +109,7 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
       if (word('ELSE')) { cursor++; statements(['END'], depth); }
       expectWord('END'); expectWord('IF');
     } else if (word('SET')) {
-      cursor++; assignments(true, []);
+      cursor++; assignments(true, []); setsNew = true;
     } else if (word('INSERT') || word('REPLACE')) {
       const replace = word('REPLACE');
       cursor++; expectWord('INTO'); const target = table(replace ? ['INSERT', 'DELETE'] : ['INSERT']);
@@ -177,5 +178,5 @@ export function relocateMysqlTriggerBody(body: string, context: TableDefinitionC
       compilations.push(table ? { sql, table } : { sql: 'SELECT ' + sql });
     }
   }
-  return { body: rewritten, references: [...references.values()], signature, compilations, collationNames: [...collationNames] };
+  return { body: rewritten, references: [...references.values()], signature, compilations, collationNames: [...collationNames], setsNew };
 }

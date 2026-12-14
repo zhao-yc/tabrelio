@@ -175,7 +175,9 @@ test('结构比较递归补选缺表、视图和触发器依赖，保留异名�
     await confirm.fill(targetDb);
     await acknowledge.check();
     await apply.click();
-    await expect(dialog.getByText(transfer.completed, { exact: true })).toBeVisible();
+    const completed = dialog.getByText(transfer.completed, { exact: true });
+    await expect.poll(async () => await completed.isVisible() ? transfer.completed : (await previewError.allTextContents()).join('；'),
+      { timeout: 15000 }).toBe(transfer.completed);
 
     expect((await target.query('SELECT id, owner_id AS owner, HEX(payload) AS payload FROM orders_archive'))[0])
       .toEqual([{ id: 1, owner: 7, payload: '00FF' }]);
