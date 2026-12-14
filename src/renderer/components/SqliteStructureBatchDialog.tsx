@@ -42,7 +42,7 @@ type Writer = TableWriter | 'triggers';
 type SelectionWriter = typeof differenceWriters[number];
 type DifferenceFilter = SelectionWriter | 'all';
 type DifferenceSelection = Partial<Record<SelectionWriter, Map<string, Set<string>>>>;
-type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[] } |
+type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[]; withData?: true } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
   { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
   { kind: 'rebuild'; data: SqliteTableRebuildPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
@@ -480,6 +480,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     views.some(view => !sqliteTableCopyDraftSchema.shape.name.safeParse(view.name).success) ? text.invalidViewTarget :
       new Set(missingNames).size !== missingNames.length ? text.duplicateObjectTargets : '';
   const canCreate = !!directory && source !== target && (missing.length > 0 || views.length > 0) && !createError && !viewError && !targetProfile?.sqlite.readOnly;
+  const canCopyMissingData = canCreate && missing.length > 0;
   const rawDifferences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
   const renameChoicesByTable = useMemo(() => new Map([...(rawDifferences ?? [])]
     .map(([table, difference]) => [table, sqliteStructureColumnRenameChoices(difference.columns)] as const)), [rawDifferences]);
@@ -805,11 +806,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
 
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
-  async function run(kind: 'directory' | 'swap' | 'compare' | 'preview' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
+  async function run(kind: 'directory' | 'swap' | 'compare' | 'preview' | 'preview-data' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
       kind === 'swap' && swapBlocked ||
       kind === 'compare' && !comparable.length || kind === 'preview' && !canCreate ||
-      kind === 'preview-mixed' && !canPreviewMixed ||
+      kind === 'preview-data' && !canCopyMissingData ||
       kind === 'preview-indexes' && (!indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-columns' && !canPreviewColumns ||
       kind === 'preview-combined' && !canPreviewCombined ||
@@ -874,7 +875,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           if (selection.removed) setReceipt(text.removedSelections(selection.removed));
           setMeasured({ revision, scope, counts });
         }
-      } else if (kind === 'preview' || kind === 'preview-mixed') {
+      } else if (kind === 'preview' || kind === 'preview-data' || kind === 'preview-mixed') {
         clearPlan();
         const tables = missing.map(row => ({ source: row.source, name: row.createName }));
         // 只提交本批实际依赖的已有表配对。执行器在独立快照中重新核对这些引用。
@@ -909,8 +910,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           if (needsRebuild) await publish({ createdPairs: tables, ...await previewSelectedRebuild(groups, nextTask, copy, parentTables) });
           else await publish({ kind: 'columns', createdPairs: tables, ...await previewCombinedStructure(groups, nextTask, copy, parentTables) });
         } else {
-          const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(), copy });
-          await publish({ kind: 'create', data: output, pairs: tables });
+          const withData = kind === 'preview-data';
+          const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(),
+            copy: withData ? { ...copy, mode: 'data' } : copy });
+          await publish({ kind: 'create', data: output, pairs: tables, ...(withData ? { withData: true } : {}) });
         }
       } else if (kind === 'preview-indexes') {
         clearPlan();
@@ -1050,13 +1053,15 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     reviewed?.kind === 'columns' && reviewed.data.confirmDrop ? reviewed.data.removed : undefined;
   const createdViews = reviewed?.kind === 'create' ? reviewed.data.views :
     reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.createdViews : undefined;
+  const copyingMissingData = reviewed?.kind === 'create' && reviewed.withData;
   const reviewText = (reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild') && reviewed.createdPairs
     ? { confirmation: text.mixedConfirmation, apply: createdViews ? text.applyMixedObjects : text.applyMixed,
       hint: createdViews ? text.mixedObjectsTarget : text.mixedTarget } :
     combinedTriggers ? { confirmation: text.structureConfirmation, apply: text.applyStructure, hint: text.structureTarget } :
     combined ? { confirmation: text.combinedConfirmation, apply: text.applyCombined, hint: text.combinedTarget } : {
-    create: createdViews ? { confirmation: text.objectConfirmation, apply: text.applyObjects, hint: text.objectHint } :
-      { confirmation: text.confirmation, apply: text.apply, hint: text.missingHint },
+    create: copyingMissingData ? { confirmation: text.copyConfirmation, apply: text.applyData, hint: text.copyMissingHint } :
+      createdViews ? { confirmation: text.objectConfirmation, apply: text.applyObjects, hint: text.objectHint } :
+        { confirmation: text.confirmation, apply: text.apply, hint: text.missingHint },
     indexes: { confirmation: text.indexConfirmation, apply: text.applyIndexes, hint: text.indexTarget },
     columns: { confirmation: text.columnConfirmation, apply: text.applyColumns, hint: text.columnTarget },
     rebuild: { confirmation: text.columnConfirmation, apply: text.applyColumns, hint: common.rebuildSnapshot },
@@ -1092,6 +1097,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             setError(''); setReceipt(''); setIncludeMissingTriggers(event.target.checked);
           }}/>{text.includeMissingTriggers}</label>}
         <button disabled={locked || !canCreate} onClick={() => void run('preview')}>{views.length ? text.previewObjects : text.preview}</button>
+        {missing.length > 0 && <button disabled={locked || !canCopyMissingData}
+          onClick={() => void run('preview-data')}>{text.previewData}</button>}
         {(missing.length > 0 || views.length > 0) && <button disabled={locked || !canPreviewMixed} onClick={() => void run('preview-mixed')}>
           {views.length ? text.previewMixedObjects : text.previewMixed}</button>}
         <button disabled={locked || !indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
@@ -1268,8 +1275,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         {reviewed.kind === 'rebuild' && <p>{common.rebuildExportHint}</p>}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
-        <StructureScriptExport key={plan.previewId} disabled={locked}
-          save={() => invoke('sqlite.structureCompare.exportSql', { previewId: plan.previewId })}/>
+        {!copyingMissingData && <StructureScriptExport key={plan.previewId} disabled={locked}
+          save={() => invoke('sqlite.structureCompare.exportSql', { previewId: plan.previewId })}/>}
         {requiredAcknowledgements?.map(item => <label className="inline-field" key={item}>
           <input type="checkbox" checked={acknowledgements.includes(item)} onChange={event => {
             const checked = event.target.checked;

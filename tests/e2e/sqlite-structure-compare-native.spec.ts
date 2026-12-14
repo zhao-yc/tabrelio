@@ -1640,6 +1640,95 @@ test('SQLite 多表结构比较同批补建表和依赖视图', async ({}, info)
   }
 });
 
+test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依赖', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '缺表数据来源.sqlite'), targetPath = join(realpathSync(dataDir), '缺表数据目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE categories(id INTEGER PRIMARY KEY, label TEXT);
+      INSERT INTO categories VALUES(7,'来源父表');
+      CREATE TABLE records(id INTEGER PRIMARY KEY, code_id INTEGER REFERENCES categories(id), payload BLOB);
+      INSERT INTO records VALUES(9223372036854775807,7,X'00FF');
+      CREATE TABLE tags(id INTEGER PRIMARY KEY, record_id INTEGER REFERENCES records(id));
+      INSERT INTO tags VALUES(4,9223372036854775807);
+      CREATE TRIGGER records_guard BEFORE INSERT ON records WHEN length(NEW.payload)>1
+        BEGIN SELECT RAISE(ABORT,'拒绝新增长数据'); END;
+      CREATE VIEW summary AS SELECT CAST(records.id AS TEXT) AS code, categories.label
+        FROM records JOIN categories ON categories.id=records.code_id;`);
+    target.exec(`CREATE TABLE categories_archive(id INTEGER PRIMARY KEY,label TEXT);
+      INSERT INTO categories_archive VALUES(8,'目标已有记录');`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath), initialTarget = readFileSync(targetPath);
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    const select = (table: string) => dialog.getByRole('checkbox', { name: batch.select(table), exact: true });
+    const rename = async (table: string, name: string) => {
+      await button(batch.pair(table)).click();
+      await dialog.getByLabel(batch.newTargetName, { exact: true }).fill(name);
+      await button(batch.useNewTarget).click();
+    };
+    await button(batch.pair('categories')).click();
+    await dialog.getByLabel(batch.targetChoice, { exact: true }).selectOption('categories_archive');
+    await rename('records', 'records_archive');
+    await rename('tags', 'tags_archive');
+    await select('records').check();
+    await dialog.getByRole('checkbox', { name: batch.includeMissingTriggers, exact: true }).check();
+    await button(batch.previewData).click();
+    const confirmation = dialog.getByLabel(batch.copyConfirmation, { exact: true });
+    const apply = button(batch.applyData);
+    await expect(confirmation).toHaveAttribute('placeholder', 'main.records_archive');
+    await expect(dialog.locator('pre')).toContainText('INSERT OR ABORT INTO main."records_archive"');
+    await expect(button(structureScriptExportZh.exportSql)).toHaveCount(0);
+    expect(readFileSync(targetPath)).toEqual(initialTarget);
+
+    await select('tags').check();
+    await dialog.getByText(batch.missingViews, { exact: true }).click();
+    await dialog.getByRole('checkbox', { name: batch.selectView('summary'), exact: true }).check();
+    await button(batch.previewObjects).click();
+    await expect(dialog.locator('pre')).toContainText('CREATE VIEW main."summary"');
+    await expect(dialog.locator('pre')).not.toContainText('INSERT OR ABORT');
+    await expect(button(structureScriptExportZh.exportSql)).toBeVisible();
+    await dialog.getByLabel(batch.objectConfirmation, { exact: true }).fill('main');
+    await button(batch.previewData).click();
+    await expect(dialog.locator('pre')).toContainText('REFERENCES "categories_archive"');
+    await expect(dialog.locator('pre')).toContainText('REFERENCES "records_archive"');
+    await expect(dialog.locator('pre')).toContainText('JOIN "categories_archive" AS "categories"');
+    await expect(confirmation).toHaveValue('');
+    await expect(apply).toBeDisabled();
+    await confirmation.fill('main');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '已确认回滚' })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(initialTarget);
+
+    const seed = new DatabaseSync(targetPath);
+    try { seed.exec("INSERT INTO categories_archive VALUES(7,'目标配对标签')"); } finally { seed.close(); }
+    await button(batch.previewData).click();
+    await confirmation.fill('main');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '已复制 2 行' })).toContainText('已确认创建 1 个 SQLite 视图');
+    await expect(button(batch.pair('records'))).toHaveText('records_archive');
+    await expect(button(batch.pair('tags'))).toHaveText('tags_archive');
+    const inspect = new DatabaseSync(targetPath);
+    try {
+      expect(inspect.prepare('SELECT code_id,hex(payload) AS payload FROM records_archive').all()).toEqual([{ code_id: 7, payload: '00FF' }]);
+      expect(inspect.prepare('SELECT id,CAST(record_id AS TEXT) AS record FROM tags_archive').all())
+        .toEqual([{ id: 4, record: '9223372036854775807' }]);
+      expect(inspect.prepare('SELECT * FROM summary').all()).toEqual([{ code: '9223372036854775807', label: '目标配对标签' }]);
+      expect(inspect.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(() => inspect.exec("INSERT INTO records_archive VALUES(10,7,X'AABB')")).toThrow('拒绝新增长数据');
+    } finally { inspect.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await button(text.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建均原子提交', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');

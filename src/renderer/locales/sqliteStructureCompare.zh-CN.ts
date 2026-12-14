@@ -94,6 +94,8 @@ export const sqliteStructureBatchZh = {
   mixedTarget: '在同一事务修改已有表、补建缺表并安装选中的触发器。请核对触发器正文在目标库的引用。',
   mixedCreateNames: (names: readonly string[]) => '补建表 ' + names.join('、'),
   preview: '预览补建缺表', apply: '确认补建缺表', confirmation: '输入补建目标名称',
+  previewData: '预览补建并复制表数据', applyData: '确认补建并复制表数据', copyConfirmation: '输入补建与复制的确认名称',
+  copyMissingHint: '在同一事务补建对象并复制所选缺表的全部记录。已有表沿用当前配对来解析依赖，提交前核对写入及外键。',
   indexChanges: '选择索引差异', selectIndex: (table: string, index: string) => `同步 ${table} 的索引 ${index}`,
   bulkDifferences: '筛选结果中的结构差异', differenceCategory: '差异类别', includeRemoval: '批选时包含删除项',
   differenceCategories: { all: '全部类别', columns: '字段', order: '字段顺序', indexes: '索引', triggers: '触发器',
