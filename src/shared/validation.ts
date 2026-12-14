@@ -1,5 +1,5 @@
 import { mysqlDataTransferApplySchema, mysqlDataTransferDependenciesSchema, mysqlDataTransferFieldsSchema, mysqlDataTransferPreviewSchema, mysqlDataTransferReleaseSchema } from './mysqlDataTransfer';
-import { postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema, postgresMysqlTransferReleaseSchema } from './postgresMysqlTransfer';
+import { crossEngineTransferApplySchema, crossEngineTransferPreviewSchema, postgresMysqlTransferReleaseSchema } from './postgresMysqlTransfer';
 import { mysqlStagedTableApplySchema, mysqlStagedTablePreviewSchema, mysqlStagedTableReleaseSchema } from './mysqlStagedTable';
 import { sidebarViewSchema } from './sidebarView';
 import { objectInformationWidthSchema } from './objectInformationLayout';
@@ -446,8 +446,8 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'mysql.dataTransfer.dependencies': mysqlDataTransferDependenciesSchema,
   'mysql.dataTransfer.apply': mysqlDataTransferApplySchema,
   'mysql.dataTransfer.release': mysqlDataTransferReleaseSchema,
-  'mysql.dataTransfer.crossPreview': postgresMysqlTransferPreviewSchema,
-  'mysql.dataTransfer.crossApply': postgresMysqlTransferApplySchema,
+  'mysql.dataTransfer.crossPreview': crossEngineTransferPreviewSchema,
+  'mysql.dataTransfer.crossApply': crossEngineTransferApplySchema,
   'mysql.dataTransfer.crossRelease': postgresMysqlTransferReleaseSchema,
   'mysql.stagedTable.preview': mysqlStagedTablePreviewSchema,
   'mysql.stagedTable.apply': mysqlStagedTableApplySchema,

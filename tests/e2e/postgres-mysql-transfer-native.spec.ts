@@ -2,7 +2,7 @@ import { Client } from 'pg';
 import mysql from 'mysql2/promise';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
 import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
@@ -54,7 +54,7 @@ test('跨引擎批量追加，核对筛选、分区、字段映射、快照变�
       return saved;
     }, profiles);
     await page.reload();
-    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferTitle, exact: true })).click();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferMenu, exact: true })).click();
     const dialog = page.getByRole('dialog', { name: postgresMysqlTransferTitle, exact: true });
     await dialog.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption(ids[0]);
     await dialog.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption(ids[1]);

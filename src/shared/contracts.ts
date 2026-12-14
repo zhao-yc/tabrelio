@@ -516,8 +516,8 @@ export interface CommandMap {
   'mysql.dataTransfer.dependencies': { input: import('./mysqlDataTransfer').MysqlDataTransferDependenciesInput; output: import('./mysqlDataTransfer').MysqlDataTransferDependencies };
   'mysql.dataTransfer.apply': { input: import('./mysqlDataTransfer').MysqlDataTransferApplyInput; output: import('./mysqlDataTransfer').MysqlDataTransferResult };
   'mysql.dataTransfer.release': { input: { previewId: string }; output: void };
-  'mysql.dataTransfer.crossPreview': { input: import('./postgresMysqlTransfer').PostgresMysqlTransferPreviewInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferPreview };
-  'mysql.dataTransfer.crossApply': { input: import('./postgresMysqlTransfer').PostgresMysqlTransferApplyInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferResult };
+  'mysql.dataTransfer.crossPreview': { input: import('./postgresMysqlTransfer').CrossEngineTransferPreviewInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferPreview };
+  'mysql.dataTransfer.crossApply': { input: import('./postgresMysqlTransfer').CrossEngineTransferApplyInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferResult };
   'mysql.dataTransfer.crossRelease': { input: { previewId: string }; output: void };
   'mysql.stagedTable.preview': { input: import('./mysqlStagedTable').MysqlStagedTableInput; output: import('./mysqlStagedTable').MysqlStagedTablePreview };
   'mysql.stagedTable.apply': { input: import('./mysqlStagedTable').MysqlStagedTableApply; output: import('./mysqlStagedTable').MysqlStagedTableResult };

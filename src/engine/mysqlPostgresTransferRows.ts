@@ -1,0 +1,131 @@
+import { Readable } from 'node:stream';
+import type { PostgresTableColumn } from '../shared/postgresTable';
+import { postgresIdentifier as quote } from '../shared/postgresSql';
+import type { TransferRowTable, TransferValues } from './mysqlDataTransfer';
+import type { PostgresConnection } from './postgres/connection';
+
+type MysqlColumn = TransferRowTable['columns'][number];
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const textTypes = new Set(['CHAR', 'VARCHAR', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT']);
+const integerTypes = new Set(['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'INTEGER', 'BIGINT', 'YEAR']);
+const postgresIntegers = new Map([['21', 'int2'], ['23', 'int4'], ['20', 'int8']]);
+const c = ' COLLATE pg_catalog."C"';
+const budget = () => ({ rows: 1, bytes: 4096 });
+const trimFraction = (value: string) => value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value;
+
+interface Field {
+  target: string; cast: string; actual: string; floating: boolean;
+  convert(raw: string): { input: string; proof?: string };
+}
+
+/** 转换读取到的原生值，同时构造与 PostgreSQL 实际存储值比较的标量表示。 */
+export function mysqlPostgresColumn(source: MysqlColumn, target: PostgresTableColumn, oid: string): Field {
+  const name = quote(target.name), kind = source.typeName;
+  const incompatible = () => Error('来源字段「' + source.name + '」的值无法完整写入目标字段「' + target.name + '」');
+  const field = (cast: string, convert: (value: string) => string, actual = name + '::pg_catalog.text'): Field => ({
+    target: target.name, cast: 'pg_catalog.' + cast, actual, floating: false,
+    convert: raw => ({ input: convert(utf8.decode(Buffer.from(raw, 'hex'))) }),
+  });
+  if (textTypes.has(kind) && ['25', '1043'].includes(oid)) return field('text', value => {
+    if (value.includes('\0')) throw incompatible();
+    return value;
+  });
+  if (source.binary && oid === '17') return {
+    ...field('bytea', value => value), convert: raw => ({ input: '\\x' + raw.toLowerCase() }),
+  };
+  const integer = postgresIntegers.get(oid);
+  if (integerTypes.has(kind) && integer) return field(integer, value => {
+    const normalized = BigInt(value);
+    const bits = integer === 'int2' ? 16n : integer === 'int4' ? 32n : 64n;
+    const upper = 1n << (bits - 1n);
+    if (normalized < -upper || normalized >= upper) throw incompatible();
+    return normalized.toString();
+  });
+  if ((integerTypes.has(kind) || kind === 'DECIMAL' || kind === 'NUMERIC') && oid === '1700') {
+    const representation = name + '::pg_catalog.text';
+    return field('numeric', value => trimFraction(value).replace(/^-0$/, '0').replace(/^0+(?=\d)/, ''),
+      `CASE WHEN pg_catalog.strpos(${representation}, '.') > 0 THEN pg_catalog.rtrim(pg_catalog.rtrim(${representation}, '0'), '.') ELSE ${representation} END`);
+  }
+  if (oid === '16' && (kind === 'TINYINT' || kind === 'BIT' && /^bit\s*\(1\)$/i.test(source.type)))
+    return field('bool', value => {
+      if (value === '1') return 'true';
+      if (value === '0') return 'false';
+      throw incompatible();
+    });
+  const temporal = kind === 'DATE' && oid === '1082' ? 'date' : kind === 'DATETIME' && oid === '1114' ? 'timestamp' :
+    kind === 'TIMESTAMP' && oid === '1184' ? 'timestamptz' : undefined;
+  if (temporal) return field(temporal, value => {
+    if (/^0000-|^\d{4}-00-|^\d{4}-\d{2}-00/.test(value)) throw incompatible();
+    return trimFraction(value) + (temporal === 'timestamptz' ? '+00' : '');
+  });
+  if (kind === 'FLOAT' && (oid === '700' || oid === '701') || kind === 'DOUBLE' && oid === '701') return {
+    ...field(oid === '700' ? 'float4' : 'float8', value => value,
+      'pg_catalog.encode(pg_catalog.float8send(' + name + '::pg_catalog.float8), \'hex\')'),
+    floating: true,
+    convert: raw => {
+      const bytes = Buffer.from(raw, 'hex');
+      if (bytes.length !== 8) throw incompatible();
+      const value = bytes.readDoubleBE();
+      if (!Number.isFinite(value)) throw incompatible();
+      return { input: Object.is(value, -0) ? '-0' : String(value), proof: raw.toLowerCase() };
+    },
+  };
+  throw Error('来源字段「' + source.name + '」与目标字段「' + target.name + '」的类型组合不支持无损追加');
+}
+
+const escapes: Record<string, string> = { '\\': '\\\\', '\t': '\\t', '\r': '\\r', '\n': '\\n' };
+function copyCell(value: string | null) { return value === null ? '\\N' : value.replace(/[\\\t\r\n]/g, character => escapes[character]); }
+
+/** 将加密暂存逐行转为 COPY 文本并单独携带浮点位证明；NULL、空串和反斜线保留区别。 */
+export function mysqlPostgresCopyLine(fields: readonly Field[], values: TransferValues): string {
+  const proof: (string | null)[] = [];
+  const inputs = fields.map((field, index) => {
+    const value = values[index];
+    const converted = value === null ? { input: null, proof: null } : field.convert(value);
+    if (field.floating) proof.push(converted.proof ?? null);
+    return converted.input;
+  });
+  return [...inputs, ...proof].map(copyCell).join('\t') + '\n';
+}
+
+/** 暂存列保持文本形态；真实 INSERT 的 RETURNING 与来源逐值比较，避免先转换后核对掩盖舍入。 */
+export async function stageMysqlPostgresRows(connection: PostgresConnection, slot: number, target: string, fields: readonly Field[],
+  batches: AsyncIterable<TransferValues[]>, expected: number, check: () => void) {
+  const name = quote('tabrelio_cross_transfer_' + slot), stage = 'pg_temp.' + name;
+  const inputs = fields.map((_, index) => 'v' + index);
+  const proofs = fields.filter(field => field.floating).map((_, index) => 'p' + index);
+  const columns = [...inputs, ...proofs];
+  await connection.query('CREATE TEMP TABLE ' + name + ' (' + columns.map(column => column + ' pg_catalog.text').join(', ') +
+    ') ON COMMIT DROP', undefined, budget());
+  const stream = Readable.from((async function* () {
+    for await (const batch of batches) for (const row of batch) {
+      check();
+      yield Buffer.from(mysqlPostgresCopyLine(fields, row), 'utf8');
+    }
+  })(), { objectMode: false });
+  try {
+    const copies = await connection.copyIn('COPY ' + stage + ' (' + columns.join(', ') + ") FROM STDIN WITH (FORMAT text, ENCODING 'UTF8')", stream);
+    if (copies !== expected) throw Error('目标暂存行数与来源快照不一致');
+  } finally { stream.destroy(); }
+  return async () => {
+    if (!expected) return;
+    check();
+    let proofIndex = 0;
+    const observed = fields.map((field, index) => field.actual + c + ' AS ' + inputs[index]).join(', ');
+    const wanted = fields.map((field, index) => (field.floating ? proofs[proofIndex++] : inputs[index]) + c).join(', ');
+    const actual = await connection.query(`
+      WITH written AS (
+        INSERT INTO ${target} (${fields.map(field => quote(field.target)).join(', ')}) OVERRIDING SYSTEM VALUE
+        SELECT ${fields.map((field, index) => inputs[index] + '::' + field.cast).join(', ')} FROM ${stage}
+        RETURNING ${observed}
+      )
+      SELECT (SELECT pg_catalog.count(*) FROM written), NOT EXISTS (
+        (TABLE written EXCEPT ALL SELECT ${wanted} FROM ${stage})
+        UNION ALL
+        (SELECT ${wanted} FROM ${stage} EXCEPT ALL TABLE written)
+      )`, undefined, budget());
+    if (actual.truncated || actual.rows[0]?.c0 !== String(expected) || actual.rows[0]?.c1 !== 't')
+      throw Error('目标实际写入的字段值或行数与来源不一致');
+    await connection.query('DROP TABLE ' + stage, undefined, budget());
+  };
+}

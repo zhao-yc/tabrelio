@@ -114,6 +114,8 @@ async function relation(connection: PostgresConnection, table: string, writes: T
   return { ...locked, partitions: undefined, rowSecurityActive: rowSecurity === 't', stamp: JSON.stringify([locked.fingerprint, guard.rows[0]]) };
 }
 
+export { start as beginPostgresTransferTransaction, relation as readPostgresTransferRelation };
+
 const exactText = (name: string) => name + '::pg_catalog.text COLLATE pg_catalog."C"';
 
 /** 各按键策略都使用目标的完整非空唯一键。更新保留原主键、序列字段和业务键。 */

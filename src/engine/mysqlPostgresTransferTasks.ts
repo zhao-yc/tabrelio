@@ -1,0 +1,222 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { PostgresConnectionProfile } from '../shared/contracts';
+import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
+import { mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
+  type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
+import { mysqlPostgresColumn, mysqlPostgresCopyLine, stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
+import { readTransferRows, readTransferTable, transferRowsWhere, type TransferContext, type TransferRows } from './mysqlDataTransfer';
+import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
+import type { PostgresConnection } from './postgres/connection';
+import { beginPostgresTransferTransaction, readPostgresTransferRelation } from './postgres/tableTransfer';
+import { readPostgresTransferOrder } from './postgres/tableTransferOrder';
+import { qualified } from './sql';
+import { structureTaskQuery } from './structureDefinition';
+
+interface Ports {
+  source<T>(endpoint: MysqlDataTransferEndpoint, taskId: string, run: (context: TransferContext) => Promise<T>, protectedFromCancel: () => boolean): Promise<T>;
+  target<T>(profile: PostgresConnectionProfile, database: string, signal: AbortSignal | undefined,
+    run: (connection: PostgresConnection) => Promise<T>): Promise<T>;
+}
+interface Evidence { source: string; target: string; rows: TransferRows; }
+interface Plan {
+  input: MysqlPostgresTransferPreviewInput; evidence: Evidence[]; order: number[];
+  key: Buffer; expires: number; revision: number; owner: string;
+}
+const sameEndpoint = (a: MysqlDataTransferEndpoint, b: MysqlDataTransferEndpoint) => a.connectionId === b.connectionId && a.database === b.database;
+const noRows = () => ({ rows: 0, bytes: 0 });
+
+async function beginMysqlSource(context: TransferContext) {
+  await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+  await structureTaskQuery(context, context.managed.status.dialect === 'mysql' ?
+    'SET SESSION max_execution_time = 120000' : 'SET SESSION max_statement_time = 120');
+  await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
+  await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+  await structureTaskQuery(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+}
+
+/** 核对 PostgreSQL 批次的持久表、分区树及外键状态，再把已选字段绑定到真实目录。 */
+async function prepareTargets(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, writing: boolean, check: () => void) {
+  if (!connection.serverIdentity || connection.database !== input.target.database) throw Error('无法核对实际 PostgreSQL 目标库');
+  await beginPostgresTransferTransaction(connection, writing ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', check);
+  const role = await connection.query('SHOW session_replication_role', undefined, { rows: 1, bytes: 256 });
+  if (role.rows[0]?.c0 !== 'origin') throw Error('目标 PostgreSQL 会话未启用正常的外键检查');
+  const targets = [];
+  for (const entry of input.tables) {
+    check();
+    const relation = await readPostgresTransferRelation(connection, entry.target, { insert: true, update: false, delete: false },
+      writing ? 'ROW EXCLUSIVE' : undefined);
+    const members = relation.partitions?.members ?? [relation.oid];
+    const state = await connection.query(`SELECT NOT EXISTS (
+      SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_constraint f ON f.oid=t.tgconstraint
+      WHERE t.tgrelid=ANY($1::oid[]) AND f.contype='f' AND t.tgenabled NOT IN ('O','A')
+    )`, [members], { rows: 1, bytes: 256 });
+    if (state.rows[0]?.c0 !== 't') throw Error('目标表「' + entry.target + '」存在未启用的外键检查');
+    if (relation.columns.length > limits.columns) throw Error('目标字段目录超过数据传输上限');
+    const available = new Map(relation.columns.map((column, i) => [column.name, { column, oid: relation.typeOids[i] }]));
+    const mapped = entry.fields.map(({ target }) => {
+      const field = available.get(target);
+      if (!field || field.column.generated && !field.column.identityAlways) throw Error('目标字段「' + target + '」不存在或由服务器生成');
+      available.delete(target);
+      return field;
+    });
+    const omitted = [...available.values()].map(({ column }) => column);
+    const required = omitted.find(column => !column.nullable && !column.defaultValue && !column.generated);
+    if (required) throw Error('目标字段「' + entry.target + '.' + required.name + '」没有默认值，必须映射');
+    targets.push({ sql: relation.sql, stamp: JSON.stringify([connection.serverIdentity, connection.version, relation.stamp]),
+      members, mapped, defaults: omitted.map(column => column.name) });
+  }
+  const { order } = await readPostgresTransferOrder(connection, targets.map(target => target.members), check);
+  return { targets, order };
+}
+
+/** 从同一个 MySQL／MariaDB 只读快照取全批，摘要使用服务器读取的原生值。 */
+async function readSource(context: TransferContext, input: MysqlPostgresTransferPreviewInput,
+  targets: Awaited<ReturnType<typeof prepareTargets>>['targets'], key: Buffer, plan?: Plan, staging?: MysqlDataTransferStaging) {
+  await beginMysqlSource(context);
+  const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
+  let encodedBytes = 0, definitionsBytes = 0;
+  const result = [];
+  for (const [index, entry] of input.tables.entries()) {
+    const tableSql = qualified(input.source.database, entry.source);
+    await structureTaskQuery(context, 'SELECT 1 FROM ' + tableSql + ' LIMIT 0');
+    const table = await readTransferTable(context, input.source, entry.source, { lockedForeignKeys: true });
+    if (!table.serverIdentity) throw Error('无法核对来源表「' + entry.source + '」所在的实例');
+    definitionsBytes += Buffer.byteLength(JSON.stringify([table.items, table.options]));
+    if (definitionsBytes > limits.definitionBytes) throw Error('来源表定义超过批量传输上限');
+    const columns = new Map(table.columns.map(column => [column.name, column]));
+    const selected = entry.fields.map(field => {
+      const column = columns.get(field.source);
+      if (!column) throw Error('来源字段「' + field.source + '」已不存在');
+      return column;
+    });
+    const stamp = JSON.stringify([table.serverIdentity, table.definitionKey, table.version, table.mode, table.foreignKeys, table.checks]);
+    const target = targets[index];
+    const previous = plan?.evidence[index];
+    if (previous && (previous.source !== stamp || previous.target !== target.stamp)) throw Error('来源表或目标表定义已变化，请重新预览');
+    const fields = selected.map((column, i) => mysqlPostgresColumn(column, target.mapped[i].column, target.mapped[i].oid));
+    const sourceTable = { name: table.name, dialect: table.dialect, columns: selected };
+    const where = entry.filter && transferRowsWhere(table, { table: entry.source, filterMode: entry.filter.mode, filters: entry.filter.rules });
+    const observe = (value: Parameters<typeof mysqlPostgresCopyLine>[1]) => {
+      const bytes = Buffer.byteLength(mysqlPostgresCopyLine(fields, value));
+      encodedBytes += bytes;
+      if (bytes > limits.rowBytes || encodedBytes > limits.bytes) throw Error('转换后的来源记录超过数据传输字节上限');
+    };
+    const rows = staging ? await staging.stage(context, input.source, sourceTable, budget, where, observe) :
+      await readTransferRows(context, input.source, sourceTable, budget, key, { where, accept: async row => { observe(row); } });
+    if (previous && JSON.stringify(previous.rows) !== JSON.stringify(rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
+    budget.rows -= rows.records;
+    budget.bytes -= rows.bytes;
+    result.push({ evidence: { source: stamp, target: target.stamp, rows }, fields, sourceTable });
+  }
+  await structureTaskQuery(context, 'ROLLBACK');
+  return result;
+}
+
+export class MysqlPostgresTransferTasks {
+  private readonly previews = new Map<string, Plan>();
+  private running = false;
+
+  constructor(private readonly ports: Ports, private readonly now = Date.now) {}
+
+  release(id: string, owner: string) {
+    const plan = this.previews.get(id);
+    if (plan?.owner !== owner) return;
+    this.previews.delete(id);
+    plan.key.fill(0);
+  }
+
+  async preview(raw: unknown, profile: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferPreview> {
+    const input = mysqlPostgresTransferPreviewSchema.parse(raw);
+    for (const [id, plan] of this.previews) if (plan.expires <= this.now()) this.release(id, plan.owner);
+    if (!owner || this.running || this.previews.size >= 8) throw Error('跨引擎数据传输正在运行或预览已达上限');
+    const key = randomBytes(32);
+    this.running = true;
+    try {
+      const { targets, order, observed } = await this.ports.source(input.source, input.taskId, context =>
+        this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
+          const { targets, order } = await prepareTargets(connection, input, false, context.checkCancelled);
+          const observed = await readSource(context, input, targets, key);
+          await connection.query('ROLLBACK', undefined, noRows());
+          return { targets, order, observed };
+        }), () => false);
+      const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
+      const evidence = observed.map(entry => entry.evidence);
+      const tables = order.map(index => ({ source: input.tables[index].source, target: input.tables[index].target,
+        records: evidence[index].rows.records, defaultFields: targets[index].defaults }));
+      this.previews.set(previewId, { input, evidence, order, key, expires, revision, owner });
+      return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((sum, table) => sum + table.records, 0) };
+    } catch (error) {
+      key.fill(0);
+      throw error;
+    } finally { this.running = false; }
+  }
+
+  async apply(raw: unknown, profile: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferResult> {
+    const input = mysqlPostgresTransferApplySchema.parse(raw);
+    const plan = this.previews.get(input.previewId);
+    if (this.running) throw Error('跨引擎数据传输正在运行');
+    if (!plan || plan.owner !== owner || plan.expires <= this.now() || plan.revision !== revision ||
+      !sameEndpoint(input.source, plan.input.source) || !sameEndpoint(input.target, plan.input.target)) throw Error('数据传输预览已失效，请重新预览');
+    this.previews.delete(input.previewId);
+    this.running = true;
+    const staging = new MysqlDataTransferStaging(plan.key);
+    plan.key.fill(0);
+    let commitSubmitted = false, writeStarted = false, disposed = false;
+    let receipt: PostgresMysqlTransferResult | undefined;
+    const finish = (result: PostgresMysqlTransferResult) => { receipt = result; return result; };
+    try {
+      return await this.ports.source(input.source, input.taskId, context =>
+        this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
+          let stage = '准备目标事务';
+          try {
+            const { targets, order } = await prepareTargets(connection, plan.input, true, context.checkCancelled);
+            if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
+            const observed = await readSource(context, plan.input, targets, staging.digestKey, plan, staging);
+            const commands = [];
+            for (const [index, entry] of observed.entries()) {
+              const rows = entry.evidence.rows;
+              const batches = staging.read(index, entry.sourceTable, rows, context.checkCancelled);
+              commands[index] = await stageMysqlPostgresRows(connection, index, targets[index].sql, entry.fields, batches, rows.records, context.checkCancelled);
+            }
+            await staging.dispose();
+            disposed = true;
+            // 跨表循环依赖沿用 PostgreSQL 可延迟约束；提交前强制立即核对。
+            await connection.query('SET CONSTRAINTS ALL DEFERRED', undefined, noRows());
+            for (const index of order) {
+              if (!observed[index].evidence.rows.records) continue;
+              stage = '写入及回读目标表「' + plan.input.tables[index].target + '」失败';
+              writeStarted = true;
+              await commands[index]();
+            }
+            stage = '核对目标约束失败';
+            await connection.query('SET CONSTRAINTS ALL IMMEDIATE', undefined, noRows());
+            context.checkCancelled();
+            commitSubmitted = true;
+            const reply = await connection.query('COMMIT', undefined, noRows());
+            const state = connection.state();
+            if (state.transactionKnown && !state.transactionOpen && reply.postgresCommand === 'COMMIT')
+              return finish({ status: 'committed', tables: order.map(index => ({ target: plan.input.tables[index].target, records: observed[index].evidence.rows.records })) });
+            if (state.transactionKnown && !state.transactionOpen && reply.postgresCommand === 'ROLLBACK')
+              return finish({ status: 'rolledBack', message: '目标事务已回滚' });
+            return finish({ status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' });
+          } catch (error) {
+            if (commitSubmitted) return finish({ status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' });
+            try {
+              const rolledBack = await connection.query('ROLLBACK', undefined, noRows());
+              if (rolledBack.postgresCommand !== 'ROLLBACK') throw Error('未确认回滚');
+            } catch { if (writeStarted) return finish({ status: 'unknown', message: '目标事务回滚未获确认，请核对目标记录后再操作' }); }
+            if (!writeStarted) throw error;
+            const sqlState = (error as { code?: string })?.code;
+            return finish({ status: 'rolledBack', message: stage + (sqlState && /^[A-Z0-9]{5}$/.test(sqlState) ? '（' + sqlState + '）' : '') + '，本批记录均已回滚' });
+          }
+        }), () => commitSubmitted);
+    } catch (error) {
+      if (receipt) return { ...receipt, message: (receipt.message ?? '目标服务器已确认提交') + '，任务连接关闭尚需核对' };
+      if (commitSubmitted) return { status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' };
+      throw error;
+    } finally {
+      try { if (!disposed) await staging.dispose(); }
+      finally { this.running = false; }
+    }
+  }
+}

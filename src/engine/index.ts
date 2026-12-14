@@ -49,6 +49,7 @@ import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { batchSyncApplySchema } from '../shared/dataCompareBatchSync';
 import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
+import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
 import { MysqlStagedTableTasks } from './mysqlStagedTable';
 import { readSchemaCompareCatalogue, readSchemaComparisonTarget } from './schemaCompare';
 import { open, rename, rm } from 'node:fs/promises';
@@ -258,6 +259,7 @@ export class Engine {
   private readonly tableCopySources = new TableCopySources();
   private readonly mysqlDataTransfers: MysqlDataTransferTasks;
   private readonly postgresMysqlTransfers: PostgresMysqlTransferTasks;
+  private readonly mysqlPostgresTransfers: MysqlPostgresTransferTasks;
   private readonly mysqlStagedTables: MysqlStagedTableTasks;
   /** 注入任务事件出口，使引擎既能在 utility process 中运行，也能独立测试。 */
   constructor(private readonly emit: (event: TaskEvent) => void = () => undefined,options?:{dataSearchAcknowledgementMs?:number}) {
@@ -306,6 +308,12 @@ export class Engine {
       target: transferTarget,
     });
     this.postgresMysqlTransfers = new PostgresMysqlTransferTasks({ target: transferTarget });
+    this.mysqlPostgresTransfers = new MysqlPostgresTransferTasks({
+      source: (endpoint, taskId, action, protectedFromCancel) => this.withIndependentTask(endpoint.connectionId, taskId,
+        (managed, control) => action({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, '跨引擎数据传输', null) }),
+        undefined, '跨引擎数据传输', 'no-default-database', undefined, false, undefined, undefined, undefined, protectedFromCancel),
+      target: (profile, database, signal, action) => this.postgres.useCrossTransferTarget(profile, database, signal, action),
+    });
     this.schemaComparisons = new SchemaCompareTasks({
       read: (target, taskId, foreignKeyCandidates, encodingSource) => this.withIndependentTask(target.connectionId, taskId, (managed, control) =>
         readSchemaComparisonTarget({ managed, ...control }, target, { foreignKeyCandidates, generated: true, storage: true, triggers: true, encodingSource }), undefined, '只读结构比较', true, undefined, true),
@@ -625,6 +633,16 @@ export class Engine {
       case 'mysql.dataTransfer.crossPreview':
       case 'mysql.dataTransfer.crossApply': {
         const { sourceProfile, targetProfile, connectionRevision, owner, ...request } = input;
+        if (request.direction === 'mysql-to-postgres') {
+          if ((sourceProfile?.dialect !== 'mysql' && sourceProfile?.dialect !== 'mariadb') || sourceProfile.id !== request.source.connectionId ||
+            targetProfile?.dialect !== 'postgresql' || targetProfile.id !== request.target.connectionId)
+            throw Error('缺少可信的 MySQL／MariaDB 来源或 PostgreSQL 目标连接');
+          this.copySourceProfile({ connectionId: request.source.connectionId, profile: sourceProfile });
+          return this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId,
+            async () => command === 'mysql.dataTransfer.crossPreview'
+              ? this.mysqlPostgresTransfers.preview(request, targetProfile, connectionRevision, owner)
+              : this.mysqlPostgresTransfers.apply(request, targetProfile, connectionRevision, owner)));
+        }
         if (sourceProfile?.dialect !== 'postgresql' || sourceProfile.id !== request.source.connectionId ||
           (targetProfile?.dialect !== 'mysql' && targetProfile?.dialect !== 'mariadb') || targetProfile.id !== request.target.connectionId)
           throw Error('缺少可信的 PostgreSQL 来源或 MySQL／MariaDB 目标连接');
@@ -634,7 +652,9 @@ export class Engine {
             ? this.postgresMysqlTransfers.preview(request, sourceProfile, connectionRevision, owner)
             : this.postgresMysqlTransfers.apply(request, sourceProfile, connectionRevision, owner)));
       }
-      case 'mysql.dataTransfer.crossRelease': return this.postgresMysqlTransfers.release(input.previewId, input.owner);
+      case 'mysql.dataTransfer.crossRelease':
+        this.postgresMysqlTransfers.release(input.previewId, input.owner);
+        return this.mysqlPostgresTransfers.release(input.previewId, input.owner);
       case 'mysql.stagedTable.preview':
       case 'mysql.stagedTable.apply': {
         const { connectionRevision, owner, profile, ...request } = input;

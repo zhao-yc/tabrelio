@@ -310,6 +310,20 @@ export class PostgresEngine {
       }
     }
   }
+
+  /** 跨引擎目标沿用 PostgreSQL 的物理连接账本，并响应主任务的取消信号。 */
+  async useCrossTransferTarget<T>(profile: PostgresConnectionProfile, database: string, signal: AbortSignal | undefined,
+    action: (connection: PostgresConnection) => Promise<T>): Promise<T> {
+    let current: PostgresConnection | undefined;
+    const abort = () => current?.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      return await this.use(profile, database, action, false, false, true, connection => {
+        current = connection;
+        if (signal?.aborted) abort();
+      });
+    } finally { signal?.removeEventListener('abort', abort); }
+  }
   private async session<T>(id: string, action: (session: Session) => Promise<T>, managesCompletion = false, claimAnalysis = false): Promise<T> {
     const session = this.sessions.get(id);
     if (!session || session.managed.broken) throw Error('PostgreSQL会话已失效，请核对写入结果后重新连接');

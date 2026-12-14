@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfer';
-import { postgresMysqlTransferPreviewSchema, postgresMysqlTransferTitle, type PostgresMysqlTransferPreview,
+import { mysqlPostgresTransferPreviewSchema, mysqlPostgresTransferTitle, postgresMysqlTransferPreviewSchema, postgresMysqlTransferTitle, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
-import { ErrorBox, Modal } from './ui';
+import { ErrorBox, Field, Modal } from './ui';
 import '../schemaCompare.css';
 
 const blank = { connectionId: '', database: '', table: '' };
@@ -22,6 +22,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   onClose(): void; onCommitted(id: string): void; onBusy(busy: boolean): void;
 }) {
   const [source, setSource] = useState<Endpoint>(blank), [target, setTarget] = useState<Endpoint>(blank);
+  const [reverse, setReverse] = useState(false);
   const [pairs, setPairs] = useState<Pair[]>([]);
   const [preview, setPreview] = useState<PostgresMysqlTransferPreview>();
   const [result, setResult] = useState<PostgresMysqlTransferResult>();
@@ -63,13 +64,19 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   function addPair() {
     const taskId = uid();
     void run(async () => {
-      const [fields, destination] = await Promise.all([
-        invoke('postgres.compareData.catalogue', source), invoke('mysql.dataTransfer.fields', { ...target, taskId }),
+      const network = reverse ? source : target, postgres = reverse ? target : source;
+      const [mysqlTable, postgresTable] = await Promise.all([
+        invoke('mysql.dataTransfer.fields', { ...network, taskId }),
+        reverse ? invoke('postgres.structure.read', postgres) : invoke('postgres.compareData.catalogue', postgres),
       ]);
       if (!alive.current) return;
-      if (destination.objectKind !== 'table' || destination.engine.toUpperCase() !== 'INNODB' || !fields.length ||
-          !destination.columns.length || destination.columns.length > limits.columns) throw Error(text.invalid);
-      const targets = destination.columns.flatMap(column => column.generated ? [] : [{ name: column.name, type: column.type }]);
+      if (mysqlTable.objectKind !== 'table' || mysqlTable.engine.toUpperCase() !== 'INNODB' || !mysqlTable.columns.length ||
+          !Array.isArray(postgresTable) && !['r', 'p'].includes(postgresTable.kind)) throw Error(text.invalid);
+      const fields = Array.isArray(postgresTable) ? postgresTable : mysqlTable.columns.map(column => column.name);
+      const catalogue = Array.isArray(postgresTable) ? mysqlTable.columns.filter(column => !column.generated) :
+        postgresTable.columns.filter(column => !column.generation);
+      if (!fields.length || !catalogue.length || catalogue.length > limits.columns) throw Error(text.invalid);
+      const targets = catalogue.map(({ name, type }) => ({ name, type }));
       const names = new Set(targets.map(column => column.name));
       invalidate();
       setPairs(current => [...current, { source: source.table, target: target.table, targets, mode: 'all', filters: [],
@@ -79,9 +86,11 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
 
   function review() {
     const taskId = uid();
-    const parsed = postgresMysqlTransferPreviewSchema.safeParse({ source: scope(source), target: scope(target), taskId,
+    const draft = { source: scope(source), target: scope(target), taskId,
       tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
-        ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })) });
+        ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })) };
+    const parsed = reverse ? mysqlPostgresTransferPreviewSchema.safeParse({ ...draft, direction: 'mysql-to-postgres' }) :
+      postgresMysqlTransferPreviewSchema.safeParse(draft);
     if (!parsed.success) { setError(parsed.error.issues[0]?.message || text.invalid); return; }
     invalidate();
     void run(async () => {
@@ -99,7 +108,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     void run(async () => {
       setPreview(undefined);
       try {
-        const outcome = await invoke('mysql.dataTransfer.crossApply', { source: scope(source), target: scope(target), taskId, previewId, confirmed: true });
+        const draft = { source: scope(source), target: scope(target), taskId, previewId, confirmed: true as const };
+        const outcome = await invoke('mysql.dataTransfer.crossApply', reverse ? { ...draft, direction: 'mysql-to-postgres' } : draft);
         if (alive.current) {
           setResult(outcome);
           if (outcome.status === 'committed') onCommitted(target.connectionId);
@@ -113,13 +123,16 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   }
   const close = () => { if (!active.current) onClose(); };
   const canAdd = !!source.table && !!target.table && pairs.length < limits.tables &&
-    !pairs.some(pair => pair.target.toLowerCase() === target.table.toLowerCase());
-  return <Modal title={postgresMysqlTransferTitle} wide onClose={close}><div className="modal-content schema-compare-content">
-    <p>{text.keepExisting}</p>
+    !pairs.some(pair => reverse ? pair.target === target.table : pair.target.toLowerCase() === target.table.toLowerCase());
+  return <Modal title={reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle} wide onClose={close}><div className="modal-content schema-compare-content">
+    <Field label={text.direction}><select aria-label={text.direction} value={reverse ? 'reverse' : 'forward'} disabled={busy} onChange={event => {
+      invalidate(); setPairs([]); setSource(blank); setTarget(blank); setReverse(event.target.value === 'reverse');
+    }}><option value="forward">{postgresMysqlTransferTitle}</option><option value="reverse">{mysqlPostgresTransferTitle}</option></select></Field>
+    <p>{reverse ? text.postgresExisting : text.keepExisting}</p>
     <div className="schema-compare-endpoints">
-      <CompareEndpoint label={text.source} dialect="postgres" connections={postgres} disabled={busy} value={source}
+      <CompareEndpoint label={reverse ? text.mysqlSource : text.source} dialect={reverse ? 'mysql' : 'postgres'} connections={reverse ? mysql : postgres} disabled={busy} value={source}
         change={next => changeEndpoint(source, next, setSource)}/>
-      <CompareEndpoint label={text.target} dialect="mysql" connections={mysql} disabled={busy} value={target}
+      <CompareEndpoint label={reverse ? text.postgresTarget : text.target} dialect={reverse ? 'postgres' : 'mysql'} connections={reverse ? postgres : mysql} disabled={busy} value={target}
         change={next => changeEndpoint(target, next, setTarget)}/>
     </div>
     <button type="button" disabled={busy || !canAdd} onClick={addPair}>{text.add}</button>
