@@ -43,18 +43,22 @@ export function buildSqliteSyncClaim(evidence: SqliteSyncEvidence, selected: rea
   const nonKey = evidence.columns.map((name, index) => ({ name, index })).filter(field => !evidence.keyColumns.includes(field.name));
   const statements = selectedRows.map(({ before, after }, row) => {
     const where = sqliteEditLocator(snapshot, row);
-    if (!before && after) {
-      counts.insert++;
-      return { kind: 'insert' as const, sql: `INSERT OR ABORT INTO ${table} (${evidence.columns.map(quote).join(', ')}) VALUES (${after.map(() => '?').join(', ')})`, parameters: after };
-    }
     if (!after) {
       counts.delete++;
       return { kind: 'delete' as const, row, sql: `DELETE FROM ${table} WHERE ${where.sql}`, parameters: where.parameters };
     }
-    if (!nonKey.length) throw Error('SQLite 同步没有可更新字段');
+    if (!before) {
+      counts.insert++;
+      return { kind: 'insert' as const, sql: `INSERT OR ABORT INTO ${table} (${evidence.columns.map(quote).join(', ')}) VALUES (${after.map(() => '?').join(', ')})`, parameters: after };
+    }
+    // 保留未改动的引用列。写事务据实际 SET 字段核对可能产生副作用的外键。
+    const changes = nonKey.filter(field => JSON.stringify(before[evidence.originalColumns.indexOf(field.name)]) !== JSON.stringify(after[field.index]));
+    if (!changes.length) throw Error('SQLite 同步没有可更新字段');
     counts.update++;
-    return { kind: 'update' as const, row, sql: `UPDATE OR ABORT ${table} SET ${nonKey.map(field => quote(field.name) + '=?').join(', ')} WHERE ${where.sql}`,
-      parameters: [...nonKey.map(field => after[field.index]), ...where.parameters] };
+    const updatedColumns = changes.map(field => field.name);
+    return { kind: 'update' as const, row, updatedColumns,
+      sql: `UPDATE OR ABORT ${table} SET ${updatedColumns.map(name => quote(name) + '=?').join(', ')} WHERE ${where.sql}`,
+      parameters: [...changes.map(field => after[field.index]), ...where.parameters] };
   });
   if (statements.some(statement => statement.parameters.length > 1024)) throw Error('SQLite 同步参数数目超过上限');
   return { snapshot, statements, counts, confirmation: 'main.' + evidence.target.table,

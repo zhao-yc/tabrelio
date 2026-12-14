@@ -13,6 +13,7 @@ import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/se
 import { quoteSqliteIdentifier as quote, readSqliteTableCatalogue, withSqliteReadSnapshot, verifySqliteTableScope, buildSqliteTableRelationWhere, type SqliteEditReadPlan, type SqliteTableBrowseControl, type SqliteTableCatalogue } from './sqliteTableBrowse';
 import { sqliteRelationshipName } from '../shared/sqliteRelationships';
 import { sqliteInsertLiteral } from '../shared/sqliteInsertLiteral';
+import { orderSqliteSyncWrites } from './sqliteSyncForeignKeys';
 
 
 /** 文件路径与dev／inode只在Main计算摘要，文档不携带可执行路径或连接配置。 */
@@ -34,7 +35,7 @@ interface Snapshot {
   catalogue: SqliteTableCatalogue; columns: SqliteTableDraftDocument['columns']; schemaVersion: string; locator?: SqliteTableLocator;
   rows: SqliteValue[][]; locators: SqliteValue[][]; expires: number; bytes: number; active: number; revoked: boolean;
 }
-interface Statement { sql: string; parameters: SqliteValue[]; row?: number; source?: number; kind: SqliteTableChange['kind']; }
+interface Statement { sql: string; parameters: SqliteValue[]; row?: number; source?: number; kind: SqliteTableChange['kind']; updatedColumns?: string[]; }
 export interface SqliteEditClaim { batch?: SqliteEditClaim[]; snapshot: Snapshot; sources?: Snapshot[]; statements: Statement[]; counts: SqliteTableEditCounts; confirmation: string; synchronization?: { columns: string[]; rows: (SqliteValue[] | undefined)[] }; }
 interface Preview extends SqliteEditClaim { id: string; expires: number; bytes: number; }
 export interface SqliteEditApplyRequest extends SqliteTableEditApplyInput {
@@ -394,15 +395,15 @@ export async function applySqliteTableEdit(driver: SqliteDriverSession, claim: S
       }
       if (group.synchronization) {
         const table = snapshot.target.table;
-        const effects = await read(driver, `SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE),
-          EXISTS(SELECT 1 FROM main.sqlite_schema m JOIN pragma_foreign_key_list(m.name,'main') f
-            WHERE m.type='table' AND f."table"=? COLLATE NOCASE)`, [table, table], control, 1);
-        if (effects.length !== 1 || effects[0].length !== 2 || effects[0].some(value => integer(value) !== '0'))
-          throw Error('右侧表有触发器或被外键引用，本次同步未写入');
+        const effects = await read(driver, "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE)", [table], control, 1);
+        if (effects.length !== 1 || integer(effects[0][0]) !== '0') throw Error('右侧表有触发器，本次同步未写入');
       }
     }
+    // 原生连接始终保持外键检查开启。可延迟的约束由 SQLite 在提交时检查。
+    currentTable = undefined;
+    const execution = claim.synchronization || claim.batch ? await orderSqliteSyncWrites(driver, groups, control) : groups;
     record('writing');
-    for (const group of groups) {
+    for (const group of execution) {
       const snapshot = group.snapshot;
       if (batchTables) currentTable = snapshot.target.table;
       for (const statement of group.statements) {

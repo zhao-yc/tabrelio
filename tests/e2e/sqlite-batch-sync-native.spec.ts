@@ -1,4 +1,5 @@
 import { mkdir } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
@@ -9,6 +10,7 @@ import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataComp
 import { sqliteBatchSyncZh as batchSync } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteDataCompareZh as text, sqliteDataSyncZh as sync } from '../../src/shared/sqliteDataCompare';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import type { SqliteBatchSyncPreviewInput } from '../../src/shared/sqliteBatchSync';
 
 test.skip(process.env.DBARK_SQLITE_BATCH_SYNC_NATIVE !== '1', '须显式启用 SQLite 多表同步专项');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -336,9 +338,32 @@ test('SQLite 同文件多表事务原子提交、冲突回滚与精确回执', a
     await expect(overview.getByRole('status')).toContainText(batchSync.confirmed);
     expect(values(right)[0].filter(row => Number(row.id) >= 1000)).toHaveLength(124);
     await expect(resume).toHaveCount(0);
-    expect(pageErrors).toEqual([]);
     await overview.getByRole('button', { name: batch.return, exact: true }).click();
     await modal.getByRole('button', { name: text.close, exact: true }).click();
+
+    // 通过渲染进程公开入口提交先选子表的计划，并从另一个 SQLite 连接核对最终父键。
+    const related = `CREATE TABLE fk_parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE fk_child(id INTEGER PRIMARY KEY, ref INTEGER REFERENCES fk_parent ON DELETE RESTRICT);`;
+    edit(left, related + 'INSERT INTO fk_parent VALUES(30); INSERT INTO fk_child VALUES(1,30),(2,30);');
+    edit(right, related + 'INSERT INTO fk_parent VALUES(10); INSERT INTO fk_child VALUES(1,10);');
+    const connections = await page.evaluate(() => window.dbark.invoke('connections.list', {}));
+    const source = connections.find(connection => connection.name === '批次来源')!;
+    const target = connections.find(connection => connection.name === '批次目标')!;
+    const request: SqliteBatchSyncPreviewInput = {
+      sourceConnectionId: source.id, targetConnectionId: target.id, taskId: randomUUID(),
+      pairs: ['fk_child', 'fk_parent'].map(table => ({ source: table, target: table })), actions: ['insert', 'update', 'delete'],
+    };
+    const batchPlan = await page.evaluate(input => window.dbark.invoke('sqlite.compareSync.batchPreview', input), request);
+    expect(batchPlan?.counts).toEqual({ insert: 2, update: 1, delete: 1 });
+    expect(await page.evaluate(input => window.dbark.invoke('sqlite.compareSync.batchApply', input),
+      { taskId: randomUUID(), previewId: batchPlan!.previewId, confirmation: batchPlan!.confirmation }))
+      .toMatchObject({ outcome: 'committed', fact: { appliedRows: 4 } });
+    const verify = new DatabaseSync(right, { readOnly: true });
+    try {
+      expect(verify.prepare('SELECT id FROM fk_parent').all()).toEqual([{ id: 30 }]);
+      expect(verify.prepare('SELECT id, ref FROM fk_child ORDER BY id').all()).toEqual([{ id: 1, ref: 30 }, { id: 2, ref: 30 }]);
+    } finally { verify.close(); }
+    expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {
     retainOwnedDesktopResources(info);

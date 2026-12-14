@@ -1,4 +1,4 @@
-import { buildSqliteSyncClaim, type SqliteSyncEvidence } from '../../src/main/sqliteDataSync';
+import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, type SqliteSyncEvidence } from '../../src/main/sqliteDataSync';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fork, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -14,6 +14,7 @@ import type { QueryOutcome, SqliteConnectionProfile, TaskEvent } from '../../src
 // 单测必须注入真实Node子进程；意外走默认Electron工厂立即失败，不能以mock成功代替数据库。
 vi.mock('electron', () => ({ utilityProcess: { fork: () => { throw Error('SQLite运行时测试必须使用真实隔离Node进程'); } } }));
 import { SqliteRuntime } from '../../src/main/sqliteRuntime';
+import { requireBatchSyncSelection } from '../../src/shared/dataCompareBatchSync';
 
 interface ProcessRecord { child: ChildProcess; kills: number; sent: SqliteWorkerRequest[]; exited: Promise<SqliteProcessExit>; }
 const directories: string[] = [], processes: ProcessRecord[] = [], runtimes = new Set<SqliteRuntime>();
@@ -353,6 +354,105 @@ describe('SQLite 差异同步事务', () => {
         assertCurrent() {}, recordWriteFact() {} }
     });
   }
+
+  async function batchClaim(app: SqliteRuntime, left: SqliteConnectionProfile, right: SqliteConnectionProfile,
+    names: string[], actions = ['insert', 'update', 'delete']) {
+    const prepared = await app.request('sqlite.compareSync.batchPreview', {
+      source: { sourceConnectionId: left.id, targetConnectionId: right.id, actions, taskId: randomUUID(),
+        pairs: names.map(target => ({ source: 'source_' + target, target })) },
+      signal: new AbortController().signal, assertOwner() {},
+    });
+    return selectSqliteBatchSyncClaim(prepared.groups, requireBatchSyncSelection(prepared.tables), right);
+  }
+
+  it('先插入新父记录并改绑子表，再删除旧父记录，未选外部引用会阻止提交', async () => {
+    const left = fixture('left'), right = fixture('right'), { runtime: app } = runtime([left, right]);
+    seed(left, `CREATE TABLE source_Parent(id INTEGER PRIMARY KEY, note TEXT);
+      CREATE TABLE source_child(id INTEGER PRIMARY KEY, parent INTEGER NOT NULL);
+      INSERT INTO source_Parent VALUES (3,'新父'),(4,'保留父');
+      INSERT INTO source_child VALUES (10,3),(30,3),(40,4);`);
+    seed(right, `CREATE TABLE Parent(id INTEGER PRIMARY KEY, note TEXT);
+      CREATE TABLE child(id INTEGER PRIMARY KEY, parent INTEGER NOT NULL REFERENCES PARENT ON DELETE RESTRICT);
+      CREATE TABLE outside(parent INTEGER REFERENCES Parent(id));
+      INSERT INTO Parent VALUES (1,'旧父'),(2,'待删父'),(4,'保留父');
+      INSERT INTO child VALUES (10,1),(20,2),(40,4);`);
+    const first = await batchClaim(app, left, right, ['child', 'Parent']);
+    expect(first.counts).toEqual({ insert: 2, update: 1, delete: 3 });
+    expect(await apply(app, first, 'sqlite-fk-sync'))
+      .toMatchObject({ outcome: 'committed', fact: { batchTables: ['child', 'Parent'], appliedRows: 6 } });
+    expect(diskValue(right, 'SELECT group_concat(id) FROM (SELECT id FROM Parent ORDER BY id)')).toBe('3,4');
+    expect(diskValue(right, 'SELECT group_concat(id||\':\'||parent) FROM (SELECT * FROM child ORDER BY id)')).toBe('10:3,30:3,40:4');
+
+    seed(right, 'INSERT INTO outside VALUES (3)');
+    seed(left, "DELETE FROM source_child WHERE parent=3; DELETE FROM source_Parent WHERE id=3; UPDATE source_Parent SET note='本批修改' WHERE id=4");
+    const second = await batchClaim(app, left, right, ['child', 'Parent']);
+    expect(await apply(app, second, 'sqlite-fk-unselected'))
+      .toMatchObject({ outcome: 'rolled-back', fact: { rollbackAcknowledged: true, appliedRows: 2 } });
+    expect(diskValue(right, 'SELECT count(*) FROM child')).toBe(3);
+    expect(diskValue(right, 'SELECT note FROM Parent WHERE id=4')).toBe('保留父');
+    expect(diskValue(right, 'SELECT parent FROM outside')).toBe(3);
+  });
+
+  it('允许更新被引用父表的普通列，拦截会触发级联更新或删除的选中操作', async () => {
+    const left = fixture('left'), right = fixture('right'), { runtime: app } = runtime([left, right]);
+    seed(left, "CREATE TABLE source_parent(id INTEGER PRIMARY KEY, code TEXT, note TEXT); INSERT INTO source_parent VALUES(1,'A','新备注')");
+    seed(right, `CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT);
+      CREATE TABLE outside(ref TEXT REFERENCES parent(code) ON UPDATE CASCADE ON DELETE SET NULL);
+      INSERT INTO parent VALUES(1,'A','旧备注'); INSERT INTO outside VALUES('A');`);
+    expect(await apply(app, await batchClaim(app, left, right, ['parent']), 'sqlite-fk-note'))
+      .toMatchObject({ outcome: 'committed', fact: { appliedRows: 1 } });
+    expect(diskValue(right, 'SELECT note FROM parent')).toBe('新备注');
+
+    seed(left, "UPDATE source_parent SET code='B'");
+    expect(await apply(app, await batchClaim(app, left, right, ['parent']), 'sqlite-fk-unsafe-update'))
+      .toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('可能通过外键改写未选记录'), fact: { appliedRows: 0 } });
+    seed(left, 'DELETE FROM source_parent');
+    expect(await apply(app, await batchClaim(app, left, right, ['parent']), 'sqlite-fk-unsafe-delete'))
+      .toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('可能通过外键改写未选记录'), fact: { appliedRows: 0 } });
+    expect(diskValue(right, 'SELECT code FROM parent')).toBe('A');
+    expect(diskValue(right, 'SELECT ref FROM outside')).toBe('A');
+  });
+
+  it('异名映射遗漏生成列时，仍拦截生成父键更新引起的级联写入', async () => {
+    const a = fixture(), { runtime: app } = runtime([a]);
+    seed(a, `CREATE TABLE source(row_key INTEGER PRIMARY KEY, raw TEXT);
+      CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT, derived TEXT AS(upper(code)) STORED UNIQUE);
+      CREATE TABLE outside(ref TEXT REFERENCES parent(derived) ON UPDATE CASCADE);
+      INSERT INTO source VALUES (1,'next'); INSERT INTO parent(id, code) VALUES(1,'original');
+      INSERT INTO outside VALUES('ORIGINAL');`);
+    const prepared = await app.request('sqlite.compareSync.batchPreview', {
+      source: { sourceConnectionId: a.id, targetConnectionId: a.id, actions: ['update'], taskId: randomUUID(),
+        pairs: [{ source: 'source', target: 'parent', mapping: [
+          { source: 'row_key', target: 'id', key: true }, { source: 'raw', target: 'code', key: false },
+        ] }] },
+      signal: new AbortController().signal, assertOwner() {},
+    });
+    const claim = selectSqliteBatchSyncClaim(prepared.groups, requireBatchSyncSelection(prepared.tables), a);
+    expect(await apply(app, claim, 'sqlite-fk-generated'))
+      .toMatchObject({ outcome: 'rolled-back', message: expect.stringContaining('可能通过外键改写未选记录'), fact: { appliedRows: 0 } });
+    expect(diskValue(a, 'SELECT derived FROM parent')).toBe('ORIGINAL');
+    expect(diskValue(a, 'SELECT ref FROM outside')).toBe('ORIGINAL');
+  });
+
+  it('按 SQLite 原声明同步延迟检查的引用环，提交失败后确认原事务回滚', async () => {
+    const a = fixture(), { runtime: app } = runtime([a]);
+    seed(a, `CREATE TABLE source_a(id INTEGER PRIMARY KEY, other INTEGER);
+      CREATE TABLE source_b(id INTEGER PRIMARY KEY, other INTEGER);
+      CREATE TABLE a(id INTEGER PRIMARY KEY, other INTEGER REFERENCES b DEFERRABLE INITIALLY DEFERRED);
+      CREATE TABLE b(id INTEGER PRIMARY KEY, other INTEGER REFERENCES a DEFERRABLE INITIALLY DEFERRED);
+      INSERT INTO source_a VALUES(1,2); INSERT INTO source_b VALUES(2,1);`);
+    expect(await apply(app, await batchClaim(app, a, a, ['b', 'a']), 'sqlite-fk-cycle'))
+      .toMatchObject({ outcome: 'committed', fact: { appliedRows: 2 } });
+    seed(a, 'INSERT INTO source_a VALUES(3,4); INSERT INTO source_b VALUES(4,99)');
+    expect(await apply(app, await batchClaim(app, a, a, ['a', 'b']), 'sqlite-fk-cycle-fails'))
+      .toMatchObject({ outcome: 'rolled-back', fact: { appliedRows: 2, rollbackAcknowledged: true } });
+    expect(diskValue(a, 'SELECT group_concat(id) FROM a')).toBe('1');
+    expect(diskValue(a, 'SELECT group_concat(id) FROM b')).toBe('2');
+    seed(a, 'DELETE FROM source_a; DELETE FROM source_b');
+    expect(await apply(app, await batchClaim(app, a, a, ['a', 'b']), 'sqlite-fk-cycle-delete'))
+      .toMatchObject({ outcome: 'committed', fact: { appliedRows: 2 } });
+    expect(diskValue(a, 'SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM b)')).toBe(0);
+  });
 
   it.each([true, false])('多表预览在下一表读取前遇到外部提交仍保留初始视图（同文件 %s）', async shared => {
     const left = fixture('left'), right = shared ? left : fixture('right');

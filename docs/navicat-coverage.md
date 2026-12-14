@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite 数据同步可在同一事务内按外键顺序写入父子表、改绑引用和删除旧记录。约束失败时整批回滚，可能改写未选记录的级联操作会在写入前拦截。[SQLite 多表事务同步](development/sqlite-multi-table-sync-20261108.md)
+
 SQLite、PostgreSQL、MySQL 和 MariaDB 的多表数据同步预览在每侧复用一个读取快照。同侧表对之间发生并发提交时，整批使用原读取视图。[多表数据比较与同步预览](development/data-compare-batch-20261108.md)
 
 PostgreSQL 多表数据同步可在同一事务内按外键顺序写入父子表、改绑引用和删除原记录。批内可延迟的外键在提交前统一核对，可能改写未选记录的级联操作会被拦截。[PostgreSQL 多表事务同步](development/postgres-multi-table-sync-20261108.md)
