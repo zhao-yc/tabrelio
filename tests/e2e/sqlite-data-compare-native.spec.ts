@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
+import { sqliteBatchSyncZh as batchSync } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { sqliteDataCompareZh as text, sqliteDataSyncZh as sync } from '../../src/shared/sqliteDataCompare';
 
@@ -179,7 +180,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await expect(pairRow('mirror')).toContainText('仅左侧 0 · 仅右侧 28');
     await overview.getByText(batchProfiles.title, { exact: true }).click();
     await profilePanel.getByLabel(batchProfiles.select, { exact: true }).selectOption('盘点');
-    await expect(mappedRow.getByRole('cell').nth(0)).toHaveText('mapped_target');
+    await expect(mappedRow.getByRole('checkbox', { name: batchSync.includePair('mapped_target', 'mapped_source'), exact: true })).toBeChecked();
     await expect(mappedRow).toContainText('字段值不同 1');
     seed(right, 'ALTER TABLE mapped_target RENAME COLUMN payload TO moved_payload');
     await applyBatch.click();
@@ -202,8 +203,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await expect(profilePanel.getByText(batchProfiles.applied, { exact: true })).toBeVisible();
     await expect(overview.getByText(batch.pending, { exact: true })).toHaveCount(4);
     await expect(mappedRow.getByRole('button', { name: batch.customFields(2), exact: true })).toBeVisible();
-    await expect(pairRow('mirror').getByRole('cell').nth(0)).toHaveText('mirror');
-    await expect(pairRow('mirror').getByRole('cell').nth(1)).toHaveText('renamed');
+    await expect(pairRow('mirror').getByRole('checkbox', { name: batchSync.includePair('mirror', 'renamed'), exact: true })).toBeChecked();
     await page.screenshot({ path: info.outputPath('SQLite多表方案.png') });
     await overview.getByRole('button', { name: batch.run, exact: true }).click();
     await expect(pairRow('mirror')).toContainText('仅左侧 28 · 仅右侧 0');
