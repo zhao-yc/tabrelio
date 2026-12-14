@@ -31,16 +31,22 @@ export const dataCompareBatchConfigurationSchema = z.discriminatedUnion('family'
   z.object({
     family: z.enum(['mysql', 'postgresql']), source: networkScope, target: networkScope,
     pairs: z.array(networkDataComparePairSchema).min(1).max(batchPairLimit),
+    excludedSyncSources: z.array(network.shape.table).max(batchPairLimit).optional(),
   }).strict(),
   z.object({
     family: z.literal('sqlite'), source: sqliteScope, target: sqliteScope,
     pairs: z.array(sqliteDataComparePairSchema).min(1).max(batchPairLimit),
+    excludedSyncSources: z.array(sqlite.shape.table).max(batchPairLimit).optional(),
   }).strict(),
 ]).refine(({ source, target, pairs }) =>
   new Set(pairs.map(pair => pair.source)).size === pairs.length &&
   new Set(pairs.map(pair => pair.target)).size === pairs.length &&
   (!sameCompareScope(source, target) || pairs.every(pair => pair.source !== pair.target)),
-'比较方案含重复映射或将表与自身比较');
+'比较方案含重复映射或将表与自身比较')
+  .refine(({ pairs, excludedSyncSources = [] }) =>
+    new Set(excludedSyncSources).size === excludedSyncSources.length &&
+    excludedSyncSources.every(name => pairs.some(pair => pair.source === name)),
+  { path: ['excludedSyncSources'], message: '同步范围含重复或未配对的来源表' });
 export type DataCompareBatchConfiguration = z.infer<typeof dataCompareBatchConfigurationSchema>;
 
 export function reverseComparePair(pair: ComparePair): ComparePair {

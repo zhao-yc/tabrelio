@@ -143,6 +143,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await mappedRow.getByRole('button', { name: batch.finishFields, exact: true }).click();
     const profilePanel = overview.locator('details').filter({ hasText: batchProfiles.title });
     const applyBatch = profilePanel.getByRole('button', { name: batchProfiles.apply, exact: true });
+    await mappedRow.getByRole('checkbox', { name: batchSync.includePair('mapped_source', 'mapped_target'), exact: true }).uncheck();
     await overview.getByText(batchProfiles.title, { exact: true }).click();
     await profilePanel.getByLabel(batchProfiles.name, { exact: true }).fill('盘点');
     await profilePanel.getByRole('button', { name: batchProfiles.add, exact: true }).click();
@@ -180,7 +181,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await expect(pairRow('mirror')).toContainText('仅左侧 0 · 仅右侧 28');
     await overview.getByText(batchProfiles.title, { exact: true }).click();
     await profilePanel.getByLabel(batchProfiles.select, { exact: true }).selectOption('盘点');
-    await expect(mappedRow.getByRole('checkbox', { name: batchSync.includePair('mapped_target', 'mapped_source'), exact: true })).toBeChecked();
+    await expect(mappedRow.getByRole('checkbox', { name: batchSync.includePair('mapped_target', 'mapped_source'), exact: true })).not.toBeChecked();
     await expect(mappedRow).toContainText('字段值不同 1');
     seed(right, 'ALTER TABLE mapped_target RENAME COLUMN payload TO moved_payload');
     await applyBatch.click();
@@ -203,6 +204,7 @@ test('在真实窗口比较同库及跨文件表，并按差异类型翻页、�
     await expect(profilePanel.getByText(batchProfiles.applied, { exact: true })).toBeVisible();
     await expect(overview.getByText(batch.pending, { exact: true })).toHaveCount(4);
     await expect(mappedRow.getByRole('button', { name: batch.customFields(2), exact: true })).toBeVisible();
+    await expect(mappedRow.getByRole('checkbox', { name: batchSync.includePair('mapped_source', 'mapped_target'), exact: true })).not.toBeChecked();
     await expect(pairRow('mirror').getByRole('checkbox', { name: batchSync.includePair('mirror', 'renamed'), exact: true })).toBeChecked();
     await page.screenshot({ path: info.outputPath('SQLite多表方案.png') });
     await overview.getByRole('button', { name: batch.run, exact: true }).click();

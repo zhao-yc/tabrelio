@@ -123,6 +123,21 @@ describe('多表比较方案', () => {
     expect(store.listDataCompareProfiles(sqlite)).toEqual([single]);
   });
 
+  it('重开后保留只比较的异名表对，并允许整份方案只用于比较', async () => {
+    const restricted = { ...configuration, excludedSyncSources: ['旧名'] };
+    const [selected] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', {
+      ...request, profile: { ...request.profile, configuration: restricted },
+    }));
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(restricted);
+    const compareOnly = { ...configuration, excludedSyncSources: ['ledger', '旧名'] };
+    const [updated] = store.mutateDataCompareProfiles(validateCommand('dataCompareProfiles.mutate', {
+      ...request, selected, kind: 'update', profile: { ...request.profile, configuration: compareOnly },
+    }));
+    expect(store.readDataCompareProfile({ ...scope, selected: updated })).toEqual(compareOnly);
+  });
+
   it('拒绝混用入口、重复目标、无映射、同范围自比较和运行状态', () => {
     const before = readFileSync(file);
     for (const input of [
@@ -136,6 +151,9 @@ describe('多表比较方案', () => {
         { ...configuration, target: configuration.source },
         { ...configuration, pairs: [{ source: 'a', target: 'x', mapping: [{ source: 'k', target: 'n', key: false }] }] },
         { ...configuration, pairs: [{ source: 'a', target: 'x', mapping: [{ source: 'k', target: 'n', key: true }], snapshotId: '旧快照' }] },
+        { ...configuration, excludedSyncSources: ['新名'] },
+        { ...configuration, excludedSyncSources: ['旧名', '旧名'] },
+        { ...configuration, excludedSyncSources: ['旧名'], confirmation: '旧预览' },
         { ...configuration, results: [] },
         { ...configuration, source: { ...configuration.source, password: '凭据' } },
       ].map(item => ({ ...request, profile: { ...request.profile, configuration: item } })),

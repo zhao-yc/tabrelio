@@ -164,7 +164,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     return () => { current = false; };
   }, [family, leftId, leftDb, rightId, rightDb, initialSource, initialTarget, initialMapping, initialFilter]);
 
-  const configuration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs });
+  const configuration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs,
+    ...(excludedSyncSources.size ? { excludedSyncSources: pairs.filter(pair => excludedSyncSources.has(pair.source)).map(pair => pair.source) } : {}) });
   const syncPairs = pairs.filter(pair => !excludedSyncSources.has(pair.source));
   const syncConfiguration = dataCompareBatchConfigurationSchema.safeParse({ family, source, target, pairs: syncPairs });
   const label = (scope: CompareScope) => {
@@ -172,10 +173,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     return family === 'sqlite' ? name : name + ' / ' + scope.database;
   };
 
-  function setBatch(scopes: Scopes, mappings: ComparePair[], names: Catalogue) {
+  function setBatch(scopes: Scopes, mappings: ComparePair[], names: Catalogue, excludedSources: readonly string[] = []) {
     generation.current++;
     setScopes(scopes); setPairs(mappings); setCatalogues(names);
-    setExcludedSyncSources(new Set()); setRemainingFilter(undefined);
+    setExcludedSyncSources(new Set(excludedSources)); setRemainingFilter(undefined);
     setResults(new Map()); setDraft({ source: '', target: '' }); setEditing(undefined);
     setCatalogueError(''); setError(''); setNotice(''); setActions(['insert', 'update']);
   }
@@ -210,15 +211,16 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           if (!columns[1].includes(targetColumn)) throw Error(text.filterColumnMissing('右侧', targetColumn));
         }
       }
-      setBatch({ source: next.source, target: next.target }, next.pairs, names);
+      setBatch({ source: next.source, target: next.target }, next.pairs, names, next.excludedSyncSources);
       return true;
     } finally { applying.current = false; setLoadingProfile(false); }
   }
 
   function swap() {
     if (!catalogues || active.current || applying.current || syncWork.current || syncPreview) return;
-    const reversed = pairs.map(reverseComparePair);
-    setBatch({ source: target, target: source }, reversed, [catalogues[1], catalogues[0]]);
+    // 同步范围跟随表对。换向后原右侧表名成为标记该表对的来源名。
+    const excluded = pairs.filter(pair => excludedSyncSources.has(pair.source)).map(pair => pair.target);
+    setBatch({ source: target, target: source }, pairs.map(reverseComparePair), [catalogues[1], catalogues[0]], excluded);
   }
 
   const used = (pair: ComparePair) => pairs.some(item => item.source === pair.source || item.target === pair.target);
@@ -279,7 +281,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     setPairs(pairs.map(item => item === pair ? next : item)); forget(pair); setRemainingFilter(undefined);
   }
 
-  /** 同步范围只约束本次预览，比较和方案仍使用完整的表对。 */
+  /** 只写入预览使用勾选范围，比较仍会读取全部表对。 */
   function setSyncIncluded(sources: readonly string[], included: boolean) {
     if (active.current || applying.current || syncWork.current || syncPreview) return;
     setExcludedSyncSources(previous => {

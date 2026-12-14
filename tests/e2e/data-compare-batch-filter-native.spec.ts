@@ -206,6 +206,8 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
     await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
     await overview.getByRole('button', { name: profileText.swap, exact: true }).click();
+    await expect(includePair('gamma')).not.toBeChecked();
+    await includePair('beta').uncheck();
     await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('district', 'region'), exact: true })).toBeVisible();
     await expect(pair('beta').getByRole('button', { name: batch.configuredFilter('region'), exact: true })).toBeVisible();
     await profiles.getByLabel(profileText.select, { exact: true }).selectOption('按表核对范围');
@@ -215,12 +217,14 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       await applyProfile.click();
       await expect(profiles.getByRole('alert')).toHaveText(batch.filterColumnMissing('右侧', 'region'));
       await expect(pair('alpha').getByRole('button', { name: batch.configuredFilter('district', 'region'), exact: true })).toBeVisible();
+      await expect(includePair('beta')).not.toBeChecked();
       await right.exec('ALTER TABLE delta RENAME COLUMN removed_filter TO region');
     }
     await applyProfile.click();
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
-    await expect(includePair('gamma')).toBeChecked();
-    await includePair('gamma').uncheck();
+    await expect(includePair('gamma')).not.toBeChecked();
+    await expect(includePair('beta')).toBeChecked();
+    await expect(overview.getByText(sync.tableSelectionCount(3, 4), { exact: true })).toBeVisible();
     await pair('alpha').getByRole('button', { name: batch.review, exact: true }).click();
     await expect(single.getByLabel(text.filterColumn, { exact: true })).toHaveValue('region');
     await expect(single.getByLabel(text.filterTargetColumn, { exact: true })).toHaveValue('district');

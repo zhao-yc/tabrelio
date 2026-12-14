@@ -11,6 +11,6 @@ export const dataCompareProfilesZh = {
 export const dataCompareBatchProfilesZh = {
   ...dataCompareProfilesZh,
   title: '多表比较方案',
-  hint: '在本机保存左右范围、表映射和已应用的筛选。载入后请手动开始比较。',
+  hint: '在本机保存左右范围、表映射、筛选和纳入同步的表对。载入后可开始比较或重新预览同步。',
   applied: '已载入多表方案，请重新比较',
 };
