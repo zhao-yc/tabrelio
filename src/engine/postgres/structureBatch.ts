@@ -190,7 +190,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   }
   const additions = new Map<string, PostgresPartitionAdditionPlan>();
   for (const [name, { snapshot, selected }] of snapshots) {
-    const plan = await preparePostgresStructurePartitionSync(source, target, snapshot, selected, check);
+    const plan = await preparePostgresStructurePartitionSync(source, target, snapshot, selected, check, partitionAttributes);
     if (plan) additions.set(name, plan);
     check();
   }
@@ -257,9 +257,11 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   for (const table of tables) {
     if (!table.copyPartitions?.length) continue;
     const selected = new Set(table.copyPartitions);
-    const leaves = additions.get(table.target)?.bindings.filter(part => part.leaf && selected.has(part.difference)) ?? [];
+    const addition = additions.get(table.target);
+    const leaves = addition?.bindings.filter(part => part.leaf && selected.has(part.difference)) ?? [];
     if (leaves.length !== selected.size) throw Error('只能复制本批待建的叶分区：' + table.target);
-    const copies = await preparePostgresPartitionRowCopies(source, target, table.target, leaves, postgresTableTransferLimits.rows - rows, check);
+    const copies = await preparePostgresPartitionRowCopies(source, target, table.target, leaves, postgresTableTransferLimits.rows - rows, check,
+      addition?.changesParentFields);
     rows += copies.reduce((count, copy) => count + copy.rows, 0);
     partitionGroups.push({ rootOid: snapshots.get(table.target)!.snapshot.right.facts.oid, copies });
   }

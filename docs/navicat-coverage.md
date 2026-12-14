@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构比较可在同一计划内同步所需的父表字段、补建缺失分区，并复制所选叶分区的历史记录。新分区按来源核对实际默认值，已有上级分区保留未选的本地设置。[补建缺失的子分区](development/postgres-structure-compare-20261202.md#补建缺失的子分区)
+
 PostgreSQL 结构比较可新增、替换或移除已有中间分区和叶分区的独立索引，也可同步备注。批量计划支持同批重建父表索引，并按实际挂接范围核对各级附属索引，保留定义相同的独立索引。[同步已有子分区的独立索引](development/postgres-structure-compare-20261202.md#同步已有子分区的独立索引)
 
 PostgreSQL 结构比较可同步已有中间分区和叶分区的独立 CHECK，支持新增、替换、移除、修改备注及原位验证。在同一批次选择父表和子分区时，逐级核对各约束的实际继承范围。[同步已有子分区的独立 CHECK](development/postgres-structure-compare-20261202.md#同步已有子分区的独立-check)

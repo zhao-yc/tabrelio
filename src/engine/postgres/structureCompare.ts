@@ -267,6 +267,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
+const rootDefaults = (snapshot: Snapshot, names: Iterable<string>) =>
+  new Map([...names].map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
 
 export function postgresStructureCheck(snapshot: Snapshot, name: string): PostgresPartitionMember['checks'][number] | null {
   const constraint = snapshot.facts.output.constraints.find(item => item.name === name && item.kind === 'c');
@@ -549,12 +551,19 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
     differences.push({ id: id('column-order', ''), category: 'column-order', name: '',
       source: source.order.join('、'), target: target.order.join('、'), blocked: '字段顺序需单独核对' });
   if (source.partitions && target.partitions) {
-    const sameColumns = source.order.length === target.order.length && source.order.every(name =>
-      (['column', 'default', 'nullability', 'identity'] as const).every(category =>
-        source.entries.get(id(category, name))?.signature === target.entries.get(id(category, name))?.signature));
-    const issue = !sameColumns ? '补建分区前需核对两侧父表字段和默认值'
-      : source.databaseCollation !== target.databaseCollation ? '两端数据库默认排序规则不同' : undefined;
-    differences.push(...postgresPartitionDifferences(source.partitions, target.partitions, issue));
+    const required = [...new Set([...source.order, ...target.order])].flatMap(name => {
+      const categories = source.columns.has(name) && target.columns.has(name) ? ['column', 'default', 'nullability', 'identity'] as const : ['column'] as const;
+      return categories.flatMap(category => {
+        const key = id(category, name);
+        return source.entries.get(key)?.signature === target.entries.get(key)?.signature ? [] : [{ id: key, category, name }];
+      });
+    });
+    const issue = source.databaseCollation !== target.databaseCollation ? '两端数据库默认排序规则不同' :
+      required.some(field => byId.get(field.id)?.blocked !== undefined || !byId.has(field.id)) ? '补建分区前需核对不可同步的父表字段差异' : undefined;
+    for (const partition of postgresPartitionDifferences(source.partitions, target.partitions, issue)) {
+      if (required.length && !partition.blocked) partition.partitionFields = required;
+      differences.push(partition);
+    }
   } else if (source.facts.output.kind === 'p' && !source.facts.output.partitionBound &&
       target.facts.output.kind === 'p' && !target.facts.output.partitionBound) {
     differences.push({ id: id('partition', ''), category: 'partition', name: '分区目录', blocked: '分区树目录不完整或超过同步预算' });
@@ -639,15 +648,32 @@ const matchesForeignFields = (key: string[], fields: string[]) => key.length ===
 
 /** 先预规划明确勾选的分区差异，供整批外键核对实际将建立的子分区。 */
 export function preparePostgresStructurePartitionSync(source: PostgresConnection, target: PostgresConnection,
-  pair: Awaited<ReturnType<typeof readPostgresStructurePair>>, selected: readonly string[], check: () => void) {
+  pair: Awaited<ReturnType<typeof readPostgresStructurePair>>, selected: readonly string[], check: () => void,
+  edits?: ReadonlyMap<string, PostgresPartitionAttributeEdits>) {
   const { left, right, report } = pair;
   const choices = new Set(selected);
-  if (left.partitions && right.partitions && report.differences.some(diff => diff.category === 'partition' && !diff.blocked && choices.has(diff.id))) {
+  const addition = report.differences.find(diff => diff.category === 'partition' && !diff.blocked && choices.has(diff.id));
+  if (left.partitions && right.partitions && addition) {
+    const required = addition.partitionFields ?? [];
+    const missing = required.filter(field => !choices.has(field.id));
+    if (missing.length) throw Error(postgresStructureCompareZh.partitionFields + '：' + missing.map(field =>
+      postgresStructureCompareZh.categories[field.category] + ' ' + field.name).join('、'));
+    const defaults = left.order.filter(name => {
+      const field = left.columns.get(name)!;
+      return !field.identity && !field.generation;
+    });
+    const inherited = new Set(defaults.filter(name => {
+      const before = right.columns.get(name);
+      return !before || !!before.identity;
+    }));
+    const converted = new Set(required.filter(field => field.category === 'column' && !inherited.has(field.name)).map(field => field.name));
     const rootTriggerEdits = new Map(report.differences.flatMap(diff =>
       diff.category === 'trigger' && !diff.blocked && choices.has(diff.id) ?
         [[diff.name, !!((left.triggers.get(diff.name)?.native.eventBits ?? 0) & 1)] as const] : []));
     return preparePostgresPartitionAdditions(source, target, right.sql, left.partitions, right.partitions, choices, check,
-      right.partitionTriggers, rootTriggerEdits);
+      right.partitionTriggers, rootTriggerEdits, { source: rootDefaults(left, defaults), target: rootDefaults(right, defaults),
+        inherited, converted, portable: new Set(defaults.filter(name => left.dependencies.has(id('column', name)))), edits,
+        changesParentFields: !!required.length });
   }
 }
 
@@ -670,7 +696,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     return diff;
   });
   if (!batch && entries.some(entry => entry.foreignBinding?.requiresPartition)) throw Error('请将此外键与缺失分区加入同一批次同步');
-  const partitions = plannedPartitions ?? await preparePostgresStructurePartitionSync(sourceConnection, target, pair, selected, check);
+  const partitions = plannedPartitions ?? await preparePostgresStructurePartitionSync(sourceConnection, target, pair, selected, check,
+    inherited.partitionAttributes);
   const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition' && !isRowSecurity(entry.category))
     ? right.partitions : undefined;
   const attached = !!right.facts.output.partitionBound;
@@ -690,8 +717,6 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   for (const part of attributeTree?.slice(1) ?? [])
     for (const name of inherited.partitionAttributes?.get(part.oid)?.defaults.keys() ?? [])
       if (!convertedAttributes.has(name)) defaultFields.add(name);
-  const rootDefaults = (snapshot: Snapshot, names: Iterable<string>) =>
-    new Map([...names].map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
   const directDefaults = (snapshot: Snapshot) => rootDefaults(snapshot, defaultFields);
   const expectedPartitionState = attributeTree && postgresPartitionAttributeState(attributeTree, directDefaults(right), undefined,
     convertedAttributes, inherited.partitionAttributes);
@@ -1183,7 +1208,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     },
     async verify() {
       const final = await readSnapshot(target, right.sql);
-      await partitions?.verify(final.partitions);
+      if (partitions) await partitions.verify(final.partitions, rootDefaults(final, partitions.defaultFields));
       if (attributeTree && (!final.triggerTree ||
           postgresPartitionAttributeState(final.triggerTree, directDefaults(final), existingPartitions,
             convertedAttributes) !== expectedPartitionState))

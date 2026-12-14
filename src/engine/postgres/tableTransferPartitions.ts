@@ -171,19 +171,20 @@ const storage = (part: PostgresPartitionMember) => part.heap ? ' USING heap' : '
 const comment = (kind: 'TABLE' | 'COLUMN' | 'CONSTRAINT' | 'INDEX', sql: string, value: string) =>
   'COMMENT ON ' + kind + ' ' + sql + ' IS ' + postgresDdlLiteral(value);
 
-export function postgresPartitionSignature(part: PostgresPartitionMember, table: string, parent: string | undefined) {
-  return JSON.stringify([table, parent ?? null, part.key, part.bound, part.heap, part.comment, part.columns, part.defaults, part.checks, part.indexes]);
+export function postgresPartitionSignature(part: PostgresPartitionMember, table: string, parent: string | undefined, relativeDefaults = true) {
+  return JSON.stringify([table, parent ?? null, part.key, part.bound, part.heap, part.comment, part.columns,
+    relativeDefaults ? part.defaults : [], part.checks, part.indexes]);
 }
 
 /** 默认值先于下一级分区设置，约束和索引在历史数据就绪后再建。 */
-export function postgresPartitionCreation(part: PostgresPartitionMember, to: string, parent: string) {
+export function postgresPartitionCreation(part: PostgresPartitionMember, to: string, parent: string, relativeDefaults = true) {
   const { schema, name } = postgresRelationName(to);
   const indexes = part.indexes.map(([original, ...shape]): PartitionIndex => [
     'tabrelio_part_idx_' + createHash('sha256').update(to + '\0' + qualified(part.schema, original)).digest('hex').slice(0, 24), ...shape,
   ]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   return {
     names: [name, ...indexes.map(([index]) => index)],
-    expected: postgresPartitionSignature({ ...part, indexes }, to, parent),
+    expected: postgresPartitionSignature({ ...part, indexes }, to, parent, relativeDefaults),
     beforeData: [
       `CREATE TABLE ${to} PARTITION OF ${parent} ${part.bound}` + (part.key ? ' PARTITION BY ' + part.key : '') + storage(part),
       ...part.defaults.map(([column, expression]) => 'ALTER TABLE ONLY ' + to + ' ALTER COLUMN ' + quote(column) +

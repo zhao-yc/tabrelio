@@ -34,6 +34,102 @@ function transferFixture(info: TestInfo) {
   return { page, left, right, database, target, port, targetPort, user, password };
 }
 
+test('同批同步 PostgreSQL 父表字段、补建分区及复制历史记录', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const from = (name: string) => `"public"."projected_part_src_${name}"`;
+  const to = (name: string) => `"public"."projected_part_tgt_${name}"`;
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    const tree = (name: typeof from, columns: string) => `
+      CREATE TABLE ${name('root')} (bucket int, id int, mark text, ${columns}) PARTITION BY RANGE(bucket);
+      CREATE TABLE ${name('mid')} PARTITION OF ${name('root')} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE ${name('keep')} PARTITION OF ${name('mid')} DEFAULT;
+    `;
+    await left.query(`${tree(from, `tag text DEFAULT '入口新', qty numeric(8,1) DEFAULT 4.4,
+      label text NOT NULL DEFAULT '新标签', double_qty numeric GENERATED ALWAYS AS (qty * 2) STORED`)}
+      ALTER TABLE ONLY ${from('mid')} ALTER COLUMN tag SET DEFAULT '来源分支', ALTER COLUMN qty SET DEFAULT 5.5;
+      CREATE TABLE ${from('leaf')} PARTITION OF ${from('mid')} FOR VALUES IN (3);
+      INSERT INTO ${from('leaf')}(bucket,id,tag,qty,label) VALUES (1,3,'历史',7.5,'迁移值');
+    `);
+    await right.query(`${tree(to, "tag text DEFAULT '入口旧', qty numeric(12,2) DEFAULT 1.00")}
+      ALTER TABLE ONLY ${to('mid')} ALTER COLUMN tag SET DEFAULT '目标分支', ALTER COLUMN qty SET DEFAULT 2.50,
+        ALTER COLUMN mark SET DEFAULT '目标标记';
+      INSERT INTO ${to('root')}(bucket,id,qty) VALUES (1,2,2.00),(1,3,3.00);
+    `);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const entry of profiles) saved.push((await window.dbark.invoke('connections.save', entry)).id);
+      return saved;
+    }, [profile('分区字段来源', database, port), profile('分区字段目标', target, targetPort)]);
+    const source = { connectionId: ids[0], database }, destination = { connectionId: ids[1], database: target };
+    const pair = { source: from('root'), target: to('root') };
+    const pairInput = { source: { ...source, table: pair.source }, target: { ...destination, table: pair.target } };
+    const compare = async () => {
+      const report = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input),
+        { ...pairInput, taskId: randomUUID() });
+      const addition = report.differences.find(diff => diff.name === from('leaf') && diff.copyPartition);
+      expect(addition).toBeDefined();
+      const fields = addition!.partitionFields!;
+      expect(fields.map(field => [field.category, field.name])).toEqual([
+        ['default', 'tag'], ['column', 'qty'], ['default', 'qty'], ['column', 'label'], ['column', 'double_qty'],
+      ]);
+      return { report, partition: addition!.id, selected: [addition!.id, ...fields.map(field => field.id)] };
+    };
+    const { report, partition, selected } = await compare();
+    const single = { ...pairInput, comparison: report.stamp, selected: [partition], taskId: randomUUID() };
+    await expect(page.evaluate(input => window.dbark.invoke('postgres.structureCompare.preview', input), single))
+      .rejects.toThrow('请一并选择父表字段差异');
+    const plan = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.preview', input),
+      { ...single, selected, taskId: randomUUID() });
+    const create = plan.statements.findIndex(sql => sql.includes(`PARTITION OF ${to('mid')}`));
+    const add = plan.statements.findIndex(sql => sql.includes('ADD COLUMN "label"'));
+    expect(add).toBeGreaterThanOrEqual(0);
+    expect(create).toBeGreaterThan(add);
+
+    const preview = async () => {
+      const { report, partition, selected } = await compare();
+      const input = { source, target: destination, taskId: randomUUID(), tables: [{ ...pair, comparison: report.stamp, selected,
+        copyPartitions: [partition] }] } satisfies PostgresStructureBatchPreviewInput;
+      const plan = await page.evaluate(value => window.dbark.invoke('postgres.structureCompare.batch.preview', value), input);
+      expect(plan.partitionCopies).toEqual([{ source: from('leaf'), target: expect.stringMatching(/^"public"\."tabrelio_part_/), rows: 1 }]);
+      return { input, plan };
+    };
+    const apply = ({ input, plan }: Awaited<ReturnType<typeof preview>>) => page.evaluate(value =>
+      window.dbark.invoke('postgres.structureCompare.batch.apply', value),
+      { ...input, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    const original = (await right.query(`SELECT tableoid::text AS leaf,id,tag,qty::text FROM ${to('root')} ORDER BY id`)).rows;
+    expect(await apply(await preview())).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('projected_part_tgt_keep') });
+    expect((await right.query(`SELECT tableoid::text AS leaf,id,tag,qty::text FROM ${to('root')} ORDER BY id`)).rows).toEqual(original);
+    await expect(right.query(`SELECT label FROM ${to('root')}`)).rejects.toMatchObject({ code: '42703' });
+    await right.query(`DELETE FROM ${to('keep')} WHERE id=3`);
+
+    const stale = await preview();
+    await left.query(`UPDATE ${from('leaf')} SET label='最终来源' WHERE id=3`);
+    expect(await apply(stale)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    const ready = await preview();
+    const committed = await apply(ready);
+    expect(committed, committed.message).toMatchObject({ outcome: 'committed', affected: 6, message: expect.stringContaining('已复制并核对 1 行') });
+    expect((await right.query(`SELECT id,tag,qty::text,label,double_qty::text FROM ${to('root')} ORDER BY id`)).rows).toEqual([
+      { id: 2, tag: '入口旧', qty: '2.0', label: '新标签', double_qty: '4.0' },
+      { id: 3, tag: '历史', qty: '7.5', label: '最终来源', double_qty: '15.0' },
+    ]);
+    const insert = async (name: string, id: number) => (await right.query(
+      `INSERT INTO ${name}(bucket,id) VALUES (1,$1) RETURNING tag,qty::text,label,double_qty::text,mark`, [id])).rows[0];
+    expect(await insert(to('root'), 3)).toEqual({ tag: '入口新', qty: '4.4', label: '新标签', double_qty: '8.8', mark: null });
+    expect(await insert(to('mid'), 2)).toEqual({ tag: '目标分支', qty: '2.5', label: '新标签', double_qty: '5.0', mark: '目标标记' });
+    expect(await insert(ready.plan.partitionCopies![0].target, 3)).toEqual({ tag: '来源分支', qty: '5.5', label: '新标签', double_qty: '11.0', mark: null });
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('独立同步 PostgreSQL 子分区默认值和备注并协调父表字段变更', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const relation = (side: string, name: string) => '"public"."p_local_' + side + '_' + name + '"';

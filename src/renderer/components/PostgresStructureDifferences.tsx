@@ -41,10 +41,14 @@ export function PostgresTableStructureDifferences({ differences, selected, disab
           <td>{category}</td><td>{row.name || '—'}</td>
           <td><details><summary>{row.blocked ?? (row.removal ? tableText.dropColumn :
             row.foreignBinding?.requiresPartition ? tableText.requiresPartition :
-            row.requiresTriggerParent ? tableText.requiresTriggerParent : tableText.review)}</summary>
+            row.requiresTriggerParent ? tableText.requiresTriggerParent :
+            row.partitionFields?.some(field => !selected.includes(field.id)) ? tableText.partitionFields : tableText.review)}</summary>
             <div className="form-grid"><div><strong>{tableText.source}</strong><pre className="pg-create-sql">{row.source ?? tableText.missing}</pre></div>
               <div><strong>{tableText.target}</strong><pre className="pg-create-sql">{row.target ?? tableText.missing}</pre></div></div>
             {row.removal && <ColumnDropEffects drop={row.removal}/>}
+            {row.partitionFields && <ul>{row.partitionFields.map(field => <li key={field.id}>
+              {tableText.categories[field.category]} · {field.name}
+            </li>)}</ul>}
             {row.foreignBinding && <p>{tableText.foreignBinding} · {row.foreignBinding.source} → {row.foreignBinding.target}</p>}
           </details>{row.copyPartition && partitionCopies && <label>
             <input type="checkbox" aria-label={tableText.copyPartitionFor(row.name)} disabled={disabled || !checked}

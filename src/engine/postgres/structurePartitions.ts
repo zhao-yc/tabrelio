@@ -3,7 +3,7 @@ import { postgresIdentifier as quote, postgresRelationName } from '../../shared/
 import { postgresStructureCompareZh, type PostgresStructureDifference, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './relationPreflight';
-import { postgresStructureTableName } from './structureDefinitions';
+import { containsPostgresSequenceCall, postgresStructureTableName } from './structureDefinitions';
 import { checkPostgresAttachedTriggerNames, preparePostgresPartitionTriggerCopy,
   type readPostgresPartitionTriggers } from './structurePartitionTriggers';
 import { preparePostgresPartitionPolicies } from './structurePolicies';
@@ -81,8 +81,7 @@ export function postgresPartitionDifferences(source: readonly PostgresPartitionM
     if (issue) return issue;
     if (destination) {
       if (!destination.part.owned) return '需要有修改目标父分区的权限';
-      if (origin.part.key !== destination.part.key || JSON.stringify(origin.part.defaults) !== JSON.stringify(destination.part.defaults))
-        return '对应父分区的分区键或本地默认值不同';
+      if (origin.part.key !== destination.part.key) return '对应父分区的分区键不同';
     }
     return key ? parentIssue(origin.parent) : undefined;
   };
@@ -104,11 +103,21 @@ export function postgresPartitionDifferences(source: readonly PostgresPartitionM
   return differences;
 }
 
+interface PartitionDefaultProjection {
+  source: ReadonlyMap<string, string | null>;
+  target: ReadonlyMap<string, string | null>;
+  inherited: ReadonlySet<string>;
+  converted: ReadonlySet<string>;
+  portable: ReadonlySet<string>;
+  edits?: ReadonlyMap<string, PostgresPartitionAttributeEdits>;
+  changesParentFields: boolean;
+}
+
 /** 在已有分区树中按层补建空分区。旧分区保持原身份，边界冲突由 PostgreSQL 在同一事务内拦截。 */
 export async function preparePostgresPartitionAdditions(sourceConnection: PostgresConnection, targetConnection: PostgresConnection,
   table: string, source: readonly PostgresPartitionMember[], target: readonly PostgresPartitionMember[],
   selected: ReadonlySet<string>, check: () => void, targetTriggers: Awaited<ReturnType<typeof readPostgresPartitionTriggers>>,
-  rootTriggerEdits: ReadonlyMap<string, boolean>) {
+  rootTriggerEdits: ReadonlyMap<string, boolean>, projection: PartitionDefaultProjection) {
   const { schema } = postgresRelationName(table);
   const left = byBound(source), right = byBound(target);
   const names = new Map([...right].map(([key, { part }]) => [key, tableName(part)]));
@@ -116,6 +125,8 @@ export async function preparePostgresPartitionAdditions(sourceConnection: Postgr
   const addedParts = new Map<string, PostgresPartitionMember>();
   const attachesTo = new Map([...right].map(([key, { part }]) => [key, part.oid]));
   const security = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionPolicies>>>();
+  const sourceDefaults = postgresPartitionDefaults(source, projection.source);
+  const targetDefaults = postgresPartitionDefaults(target, projection.target);
   const bindings: { sourceOid: string; source: string; target: string; difference: string; leaf: boolean; ancestorOid: string }[] = [];
   for (const [key, { part, parent }] of left) {
     if (!key || !selected.has(differenceId(key))) continue;
@@ -123,7 +134,24 @@ export async function preparePostgresPartitionAdditions(sourceConnection: Postgr
     if (!targetParent) throw Error('请一并选择待建的上级分区 ' + tableName(left.get(parent)!.part));
     const from = tableName(part);
     const to = addedPartitionName(table, from);
-    creations.set(key, postgresPartitionCreation(part, to, targetParent));
+    const desired = sourceDefaults.get(part.oid)!;
+    const existingParent = right.get(parent)?.part;
+    const oldParentDefaults = existingParent && targetDefaults.get(existingParent.oid);
+    const parentEdits = existingParent && projection.edits?.get(existingParent.oid)?.defaults;
+    const defaults: PostgresPartitionMember['defaults'] = [];
+    // ADD COLUMN 的默认值会传给既有子分区，父表的 DEFAULT ONLY 则只改变该入口。
+    for (const [name, value] of desired) {
+      const usesSourceDefault = !parent || projection.inherited.has(name);
+      const parentValue = !existingParent ? sourceDefaults.get(part.parent)!.get(name) : parentEdits?.has(name)
+        ? parentEdits.get(name) : usesSourceDefault ? projection.source.get(name) : oldParentDefaults?.get(name);
+      const converted = existingParent && projection.converted.has(name) && !parentEdits?.has(name) && oldParentDefaults?.get(name) != null;
+      if (value === parentValue && !converted) continue;
+      if (value !== null && (containsPostgresSequenceCall(value) ||
+          value === projection.source.get(name) && !projection.portable.has(name)))
+        throw Error('新分区需要单独核对依赖外部对象的默认值：' + from + ' · ' + name);
+      defaults.push([name, value]);
+    }
+    creations.set(key, postgresPartitionCreation({ ...part, defaults }, to, targetParent, false));
     addedParts.set(key, part);
     const ancestor = attachesTo.get(parent)!;
     attachesTo.set(key, ancestor);
@@ -145,20 +173,25 @@ export async function preparePostgresPartitionAdditions(sourceConnection: Postgr
   return {
     names: objects.map(name => quote(schema) + '.' + quote(name)),
     bindings,
+    defaultFields: [...projection.source.keys()],
+    changesParentFields: projection.changesParentFields,
     statements: ["SET LOCAL default_tablespace = ''", ...parts.flatMap(part => part.beforeData), ...parts.flatMap(part => part.afterData)],
     triggerSql: triggers?.statements ?? [],
     triggerStamp: triggers?.stamp,
     policySql: [...security.values()].flatMap(plan => plan.statements),
     policyStamp: [...security].map(([key, plan]) => [key, plan.stamp]),
-    async verify(actual: readonly PostgresPartitionMember[] | undefined) {
+    async verify(actual: readonly PostgresPartitionMember[] | undefined, rootDefaults: ReadonlyMap<string, string | null>) {
       if (!actual || actual.length !== target.length + creations.size || actual[0].oid !== root.oid)
         throw Error('目标分区树回读不一致，事务未提交');
       const members = byBound(actual);
+      const actualDefaults = postgresPartitionDefaults(actual, rootDefaults);
       for (const [key, { part, parent }] of members) {
         const creation = creations.get(key);
+        const desired = addedParts.get(key);
         const matches = creation
-          ? !treeIssue(part) && part.localTriggerOnly === addedParts.get(key)?.localTriggerOnly && !!part.localRowSecurity === security.has(key) &&
-            postgresPartitionSignature(part, tableName(part), names.get(parent)) === creation.expected
+          ? !treeIssue(part) && part.localTriggerOnly === desired?.localTriggerOnly && !!part.localRowSecurity === security.has(key) &&
+            postgresPartitionSignature(part, tableName(part), names.get(parent), false) === creation.expected &&
+            [...sourceDefaults.get(desired!.oid)!].every(([name, value]) => actualDefaults.get(part.oid)?.get(name) === value)
           // 已有节点的属性由调用方统一核对，包含同批独立选择的默认值和备注。
           : right.get(key)?.part.oid === part.oid;
         if (!matches) throw Error('实际分区或本地定义与同步预览不同：' + tableName(part));
@@ -175,9 +208,9 @@ export type PostgresPartitionAdditionPlan = Awaited<ReturnType<typeof preparePos
 export function postgresPartitionDefaults(tree: readonly PostgresPartitionMember[], rootDefaults: ReadonlyMap<string, string | null>) {
   const defaults = new Map<string, ReadonlyMap<string, string | null>>();
   for (const part of tree) {
-    const values = new Map(defaults.get(part.parent) ?? rootDefaults);
-    for (const [name, expression] of part.defaults) if (values.has(name)) values.set(name, expression);
-    defaults.set(part.oid, values);
+    const parent = defaults.get(part.parent) ?? rootDefaults;
+    const local = part.defaults.filter(([name, expression]) => parent.has(name) && parent.get(name) !== expression);
+    defaults.set(part.oid, local.length ? new Map([...parent, ...local]) : parent);
   }
   return defaults;
 }

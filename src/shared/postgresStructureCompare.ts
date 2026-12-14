@@ -103,6 +103,7 @@ export interface PostgresStructureDifference {
   removal?: PostgresStructureColumnDrop;
   foreignBinding?: { source: string; target: string; requiresPartition?: true };
   requiresTriggerParent?: true;
+  partitionFields?: { id: string; category: PostgresStructureDifferenceCategory; name: string }[];
   copyPartition?: true;
 }
 export interface PostgresStructureComparison {
@@ -150,6 +151,7 @@ export const postgresStructureCompareZh = {
   foreignBinding: '按表配对引用目标父表',
   requiresPartition: '请同批补建引用的子分区',
   requiresTriggerParent: '请同批同步所属父表触发器',
+  partitionFields: '请一并选择父表字段差异',
   copyPartition: '复制来源记录',
   copyPartitionFor: (name: string) => `复制子分区 ${name} 的来源记录`,
   select: '选择', category: '类别', name: '名称', operation: '同步范围', review: '查看定义', blocked: '仅供核对',

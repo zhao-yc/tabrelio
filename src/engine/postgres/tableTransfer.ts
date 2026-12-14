@@ -480,10 +480,11 @@ type PartitionRowCopy = { source: string; target: string; rows: number; stamp: s
 
 /** 只按已核对身份的物理叶分区取数。源行版本纳入预览，目标列与实际写入值在事务内核对。 */
 export async function preparePostgresPartitionRowCopies(source: PostgresConnection, target: PostgresConnection,
-  root: string, parts: readonly PostgresPartitionAdditionPlan['bindings'][number][], maxRows: number, check: () => void): Promise<PartitionRowCopy[]> {
+  root: string, parts: readonly PostgresPartitionAdditionPlan['bindings'][number][], maxRows: number, check: () => void,
+  changesParentFields = false): Promise<PartitionRowCopy[]> {
   const right = await readRelation(target, root, { partitionTransfer: true });
   if (await assertPartitionCopyTarget(target, root) !== right.oid) throw Error('目标分区父表身份已变化');
-  const rightEnums = await readPostgresTransferEnumColumns(target, right.oid);
+  const rightEnums = changesParentFields ? undefined : await readPostgresTransferEnumColumns(target, right.oid);
   check();
   const plans: PartitionRowCopy[] = [];
   let remaining = maxRows;
@@ -492,10 +493,12 @@ export async function preparePostgresPartitionRowCopies(source: PostgresConnecti
     const left = await readRelation(source, part.source);
     if (left.oid !== part.sourceOid || left.kind !== 'r' || !left.canReadSystemColumns)
       throw Error('来源子分区身份已变化或缺少读取权限：' + part.source);
-    if (left.columns.length !== right.columns.length) throw Error('来源子分区与目标父表的字段数量不同：' + part.source);
+    if (!changesParentFields && left.columns.length !== right.columns.length) throw Error('来源子分区与目标父表的字段数量不同：' + part.source);
     const leftEnums = await readPostgresTransferEnumColumns(source, left.oid);
     const mapping = left.columns.map(({ name }) => ({ source: name, target: name, key: false }));
-    const fields = transferColumns(left.columns, mappedColumns(right.columns, mapping, 'target'), left, right, leftEnums, rightEnums, true);
+    // 字段差异已由同步计划覆盖时，按来源字段预览。实际复制前仍逐列核对创建后的目标叶分区。
+    const fields = changesParentFields ? transferColumns(left.columns, left.columns, left, undefined, leftEnums, undefined, true)
+      : transferColumns(left.columns, mappedColumns(right.columns, mapping, 'target'), left, right, leftEnums, rightEnums, true);
     if (!fields.writable) throw Error('子分区没有可复制的基础字段：' + part.source);
     const sourceScope = 'FROM ONLY ' + left.sql;
     const version = await readTransferScopeVersion(source, sourceScope, '来源');
