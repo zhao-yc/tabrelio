@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { TaskEvent } from '../shared/contracts';
+import type { StructureSyncProgress } from '../shared/structureSyncReceipt';
 import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import type { SchemaComparisonSnapshot, SchemaEncodingSource } from './schemaCompare';
@@ -137,6 +138,36 @@ export class SchemaCompareTasks {
     return { snapshot, plan };
   }
 
+  /** 每张表的发送与回读事实立即交给 Main，后续表失败或连接收尾不能抹掉已取得的结果。 */
+  private synchronizationProgress(taskId: string, entries: readonly { snapshot: Snapshot; plan: NonNullable<Snapshot['plan']> }[]) {
+    const { connectionId, database } = entries[0].snapshot.target.target;
+    const tables: StructureSyncProgress['tables'] = entries.map(({ snapshot, plan }) => ({
+      source: { ...snapshot.source.target }, table: snapshot.target.target.table, selected: plan.preview.statements.length,
+      stage: 'not-sent', verified: 0, warnings: null,
+    }));
+    const notify = (finished = false) => {
+      try { this.emit({ taskId, status: 'running', progress: 0, message: '正在核对结构同步回执',
+        structureSyncProgress: { target: { connectionId, database }, tables: tables.map(table => ({ ...table })), finished },
+      }); } catch { /* 通知失败不改变实际 DDL 回包。 */ }
+    };
+    notify();
+    return {
+      submitted(index: number) {
+        if (tables[index].stage === 'submitted') return;
+        tables[index].stage = 'submitted'; notify();
+      },
+      record(index: number, result: SchemaCompareApplyResult) {
+        Object.assign(tables[index], { stage: result.status, verified: result.changed, warnings: result.warningCount });
+        notify();
+        return result;
+      },
+      finish() {
+        for (const table of tables) if (table.stage === 'submitted') table.stage = 'unverified';
+        notify(true);
+      },
+    };
+  }
+
   /** 消费一次性预览，SQL 与目标均来自引擎；从发送起保留真实回执，禁止重复执行。 */
   async apply(input: unknown, revision: number, owner: string) {
     const checked = schemaCompareApplySchema.parse(input);
@@ -148,6 +179,8 @@ export class SchemaCompareTasks {
       throw Error('确认的目标与同步预览不一致');
     this.snapshots.delete(checked.snapshotId);
     let submitted = false;
+    const progress = this.synchronizationProgress(checked.taskId, [{ snapshot, plan }]);
+    const sending = () => { submitted = true; progress.submitted(0); };
     try {
       if (plan.triggers) {
         const { triggers } = plan;
@@ -157,17 +190,17 @@ export class SchemaCompareTasks {
           context => readSchemaTriggerSource(context, snapshot.source, triggers, crossFamily));
         const check = () => { if (Date.parse(snapshot.report.expiresAt) <= this.now()) throw Error('触发器同步预览已过期。'); };
         check();
-        return await this.host.write(target, checked.taskId, context => applySchemaTriggerChanges(context, snapshot.target,
-          triggers, proofs, crossFamily, () => { submitted = true; }, check), () => submitted);
+        return await this.host.write(target, checked.taskId, async context => progress.record(0,
+          await applySchemaTriggerChanges(context, snapshot.target, triggers, proofs, crossFamily, sending, check)), () => submitted);
       }
-      return await this.host.write(target, checked.taskId, context => applySchemaSynchronization(context, snapshot.source,
-        snapshot.target, plan.preview, plan.sql, () => { submitted = true; }, () => {
+      return await this.host.write(target, checked.taskId, async context => progress.record(0, await applySchemaSynchronization(context, snapshot.source,
+        snapshot.target, plan.preview, plan.sql, sending, () => {
           if (Date.parse(snapshot.report.expiresAt) <= this.now()) throw Error('同步预览已过期，未发送 ALTER');
-        }), () => submitted);
+        })), () => submitted);
     } catch (error) {
       if (submitted) throw Error('已发送结构同步，执行或资源收尾未确认。请重新比较实际结构，避免重复执行。');
       throw error;
-    }
+    } finally { progress.finish(); }
   }
   /** 预览与执行共同核对同一组可信快照，并按相同规则计算父键依赖。 */
   private resolveBatch(checked: SchemaCompareBatchPlanInput, revision: number, owner: string) {
@@ -246,6 +279,8 @@ export class SchemaCompareTasks {
     // 消费后执行闭包仍持有原定义，继续计入结构比较的全局内存预算。
     this.batchBytes = entries.reduce((sum, { snapshot }) => sum + snapshot.bytes, 0);
     for (const item of checked.plans) this.snapshots.delete(item.snapshotId);
+    const progress = this.synchronizationProgress(checked.taskId, entries);
+    const sending = (index: number) => { submitted = true; progress.submitted(index); };
     try {
       this.emit({ taskId: checked.taskId, status: 'running', progress: 0, message: triggerEntries.length ? '复核来源触发器和目标表' : '复核全部目标表' });
       const guards: (typeof triggerEntries[number] & { crossFamily: boolean; proofs: Awaited<ReturnType<typeof readSchemaTriggerSource>> })[] = [];
@@ -263,6 +298,7 @@ export class SchemaCompareTasks {
       const record = (index: number, receipt: SchemaCompareApplyResult) => {
         result.tables[index] = receipt;
         submitted = false;
+        progress.record(index, receipt);
         if (receipt.status === 'verified') return true;
         result.message = receipt.status === 'rejected' ? '服务器已拒绝当前变更，已停止后续同步。' : '有表的执行结果需重新核对，已停止后续同步。';
         return false;
@@ -279,7 +315,7 @@ export class SchemaCompareTasks {
         for (const { index, change } of prepared) {
           current = index;
           check();
-          const receipt = await executeSchemaTriggerChanges(context, change, () => { submitted = true; }, check);
+          const receipt = await executeSchemaTriggerChanges(context, change, () => sending(index), check);
           if (!record(index, receipt)) return;
         }
         current = undefined;
@@ -302,7 +338,7 @@ export class SchemaCompareTasks {
           submitted = false;
           check();
           const target = { ...snapshot.target, originalMode: first.normalizedMode };
-          const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => { submitted = true; }, check);
+          const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => sending(index), check);
           if (!record(index, receipt)) return;
         }
         if (guards.length) await triggerPhase(context, true, true);
@@ -320,7 +356,7 @@ export class SchemaCompareTasks {
       } else {
         result.message = reason instanceof Error ? reason.message : String(reason);
       }
-    } finally { this.batchBytes = 0; }
+    } finally { this.batchBytes = 0; progress.finish(); }
     this.emit({ taskId: checked.taskId, status: result.status === 'verified' ? 'completed' : 'failed', progress: 100,
       message: result.status === 'verified' ? '批量结构同步已回读验证' : '批量结构同步未全部核验，请查看逐表回执' });
     return result;

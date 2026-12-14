@@ -1,8 +1,11 @@
 import mysql from 'mysql2/promise';
+import { randomUUID } from 'node:crypto';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
 import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { schemaCompareZh as single } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as text } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveStructureBatchReport } from './structure-report-fixture';
@@ -101,6 +104,11 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
     await expect(receipt).toContainText('依赖表');
     expect(await targetTriggers()).toEqual([]);
     expect(await targetComment()).toEqual([{ comment: '' }]);
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.structureSyncReceipt?.outcome === 'not-sent')).toMatchObject({ status: 'failed', structureSyncReceipt: {
+      mode: 'batch', target: { connection: '批量结构 ' + dialects[1], database: targetDb, dialect: dialects[1] },
+      tables: [{ stage: 'not-sent' }, { stage: 'not-sent' }, { stage: 'not-sent' }],
+    } });
 
     await target.query('ALTER TABLE batch_audit DROP COLUMN drift');
     await preview(true);
@@ -127,6 +135,53 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
     await expect(receipt).toContainText(text.batchDone);
     expect(await targetTriggers()).toEqual([]);
     expect((await target.query('SELECT id FROM batch_audit ORDER BY id'))[0]).toEqual([{ id: 50 }, { id: 61 }]);
+
+    // 目标存量数据违反第二张表的新约束。真实回执须保留前表已提交的注释，并停在第三张表之前。
+    await source.query("ALTER TABLE batch_first COMMENT='前表已经提交'");
+    await source.query("ALTER TABLE batch_second ADD CONSTRAINT ck_batch_high CHECK (id > 100)");
+    await source.query("ALTER TABLE batch_notes COMMENT='后表尚未执行'");
+    const taskId = randomUUID();
+    const previews = await page.evaluate(async ({ ids, databases, taskIds }) => {
+      const entries = [['batch_first', 'tableOptions', 'COMMENT'], ['batch_second', 'checks', 'ck_batch_high'],
+        ['batch_notes', 'tableOptions', 'COMMENT']] as const;
+      const plans = [];
+      for (const [index, [table, category, name]] of entries.entries()) {
+        const report = await window.dbark.invoke('schema.compare', {
+          taskId: taskIds[index], source: { connectionId: ids[0], database: databases[0], table },
+          target: { connectionId: ids[1], database: databases[1], table },
+        });
+        const preview = await window.dbark.invoke('schema.comparePreview', {
+          snapshotId: report.snapshotId, selections: [{ category, name }],
+        });
+        if (!preview.synchronization) throw Error('本例需要可执行的逐表预览');
+        plans.push({ snapshotId: report.snapshotId, previewId: preview.synchronization.previewId });
+      }
+      return plans;
+    }, { ids, databases, taskIds: Array.from({ length: 3 }, () => randomUUID()) });
+    const execution = await page.evaluate(async input => {
+      const ordered = await window.dbark.invoke('schema.compareBatchPlan', { target: input.target, plans: input.plans });
+      return window.dbark.invoke('schema.compareBatchApply', { ...input, plans: ordered.plans });
+    }, { taskId, target: { connectionId: ids[1], database: targetDb }, plans: previews, confirmation: targetDb, acknowledge: true as const });
+    expect(execution).toMatchObject({ status: 'incomplete', tables: [
+      { target: { table: 'batch_first' }, status: 'verified', changed: 1 },
+      { target: { table: 'batch_second' }, status: 'rejected', changed: 0 },
+      { target: { table: 'batch_notes' }, status: 'not-sent', changed: 0 },
+    ] });
+    expect((await target.query("SELECT TABLE_COMMENT AS comment FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='batch_first'"))[0])
+      .toEqual([{ comment: '前表已经提交' }]);
+    expect(await targetComment()).toEqual([{ comment: '该注释来自混合批次' }]);
+    await page.reload();
+    const saved = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task => task.id === taskId);
+    expect(saved).toMatchObject({ status: 'failed', structureSyncReceipt: { outcome: 'incomplete', tables: [
+      { table: 'batch_first', stage: 'verified', verified: 1, selected: 1, warnings: 0 },
+      { table: 'batch_second', stage: 'rejected', verified: 0, selected: 1, warnings: null },
+      { table: 'batch_notes', stage: 'not-sent', verified: 0, selected: 1, warnings: null },
+    ] } });
+    expect(JSON.stringify(saved)).not.toContain('前表已经提交');
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+    const entry = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true }).locator('article').filter({ hasText: receiptText.incomplete }).first();
+    await entry.getByText(receiptText.detail, { exact: true }).click();
+    await expect(entry.getByRole('row').filter({ hasText: 'batch_second' })).toContainText(receiptText.stages.rejected);
     expect(pageErrors).toEqual([]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await target?.end(); await source.end(); }

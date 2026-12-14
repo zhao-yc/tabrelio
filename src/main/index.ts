@@ -16,6 +16,8 @@ import { createBatchSyncReceipt, createDataSyncReceipt, dataSyncReceiptMessage, 
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
 import { dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
   type DataTransferReceipt } from '../shared/dataTransferReceipt';
+import { mergeStructureSyncProgress, settleStructureSyncReceipt, structureSyncProgressSchema, structureSyncReceiptSchema,
+  structureSyncReceiptZh, structureSyncTaskStatus, type StructureSyncReceipt } from '../shared/structureSyncReceipt';
 import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreview, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
@@ -639,10 +641,22 @@ function persistAuxiliary(action: () => void): void {
 
 /** utility事件在进入原记录器前核INSERT owner；原任务概要仍记终态，敏感样例不交给新文档。 */
 const tableWriteTraces = new Map<string, { operationId: string; trace?: import('../shared/tableWriteTrace').TableWriteTrace }>();
+const structureSyncTargets = new Map<string, string>();
 function engineTaskEvent(event:TaskEvent):void {
   if (event.tableWriteTrace) {
     const owner = tableWriteTraces.get(event.taskId);
     if (owner?.operationId === event.tableWriteTrace.operationId) owner.trace = event.tableWriteTrace.trace;
+    return;
+  }
+  if (event.structureSyncProgress) {
+    const progress = structureSyncProgressSchema.safeParse(event.structureSyncProgress), task = tasks.get(event.taskId);
+    const current = task?.structureSyncReceipt;
+    if (task && current?.outcome === 'pending' && progress.success &&
+        progress.data.target.connectionId === structureSyncTargets.get(event.taskId)) {
+      const names = new Map(store.connections().map(profile => [profile.id, profile.name]));
+      const receipt = mergeStructureSyncProgress(current, progress.data, id => names.get(id) ?? '来源连接');
+      if (receipt) updateStructureSyncTask(task, receipt);
+    }
     return;
   }
   if(event.queryInsert&&!queryInsertExports.has(event.taskId))return;
@@ -652,7 +666,8 @@ function engineTaskEvent(event:TaskEvent):void {
 /** 任务进度只保留概要；分批结果直接传输，不把整批数据写入配置库。 */
 function taskEvent(event: TaskEvent, deliverInsert=true): void {
   // 数据同步与传输回执只从 Main 原写入任务附加，普通进度事件不能声明提交或改写范围。
-  const { dataSyncReceipt: _untrustedSyncReceipt, dataTransferReceipt: _untrustedTransferReceipt, ...taskProgress } = event; event = taskProgress;
+  const { dataSyncReceipt: _untrustedSyncReceipt, dataTransferReceipt: _untrustedTransferReceipt,
+    structureSyncReceipt: _untrustedStructureSync, structureSyncProgress: _privateStructureSync, ...taskProgress } = event; event = taskProgress;
   if (event.tableFilteredDelete) {
     const next = mergeTableFilteredDeleteProgress(filteredDeleteProgress.get(event.taskId), event.tableFilteredDelete);
     filteredDeleteProgress.set(event.taskId, next); event = { ...event, tableFilteredDelete: next }; filteredDeletes.observe();
@@ -730,19 +745,40 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
     event = { ...event, dataTransferReceipt: transferReceipt, status, message: dataTransferReceiptZh[transferReceipt.outcome],
       progress: status === 'completed' ? 100 : status === 'running' ? Math.min(event.progress, 99) : 0 };
   }
+  const structureSyncReceipt = current?.structureSyncReceipt;
+  if (structureSyncReceipt) {
+    const status = structureSyncTaskStatus(structureSyncReceipt, current?.status === 'cancelled' ? 'cancelled' : event.status);
+    const verified = structureSyncReceipt.tables.filter(table => table.stage === 'verified').length;
+    event = { ...event, structureSyncReceipt, status, message: structureSyncReceiptZh[structureSyncReceipt.outcome],
+      progress: status === 'completed' ? 100 : Math.min(99, Math.round(100 * verified / structureSyncReceipt.planned)) };
+  }
   if (current?.kind === 'sqlite.tableEdit.apply') sqliteEdits.observe();
   if (current?.kind === 'table.exportFiltered' || current?.kind === 'sqlite.tableExport' || current?.kind === 'sqlite.queryExport' || current?.kind === 'sqlite.workbookExport' || current?.kind === 'postgres.workbookExport' || current?.kind === 'mysql.workbookExport') tableFilteredExports.observe(event.taskId);
   if (current) {
     // 服务器错误可能回显已绑定值；参数查询的失败细节仅送给当前界面，不写入磁盘任务记录。
-    const message = syncReceipt || transferReceipt ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
+    const message = syncReceipt || transferReceipt || structureSyncReceipt ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
     const record = { ...current, status: event.status, progress: event.progress, message,
-      finishedAt: event.status === 'running' ? undefined : (syncReceipt || transferReceipt ? current.finishedAt : undefined) ?? new Date().toISOString() };
+      finishedAt: event.status === 'running' ? undefined : (syncReceipt || transferReceipt || structureSyncReceipt ? current.finishedAt : undefined) ?? new Date().toISOString() };
     tasks.set(event.taskId, record);
     if (event.status !== 'running' || Date.now() - (lastPersist.get(event.taskId) ?? 0) > 1000) {
       persistAuxiliary(() => store.saveTask(record)); lastPersist.set(event.taskId, Date.now());
     }
   }
   if (deliverInsert && window && !window.isDestroyed()) window.webContents.send('dbark:task', event);
+}
+
+/** 每张表的原生状态变化都单独落盘，不等待普通任务进度的节流窗口。 */
+function updateStructureSyncTask(task: TaskRecord, receipt: StructureSyncReceipt, cancelled = false) {
+  tasks.set(task.id, { ...task, structureSyncReceipt: receipt });
+  lastPersist.delete(task.id);
+  try { taskEvent({ taskId: task.id, status: cancelled ? 'cancelled' : task.status, progress: 0, message: structureSyncReceiptZh[receipt.outcome] }); }
+  catch { /* 本地通知异常不改变引擎回包。 */ }
+}
+
+function finishStructureSyncTask(taskId: string, delivery: 'lost' | 'not-sent', cancelled = false) {
+  const task = tasks.get(taskId);
+  if (task?.structureSyncReceipt?.outcome === 'pending')
+    updateStructureSyncTask(task, settleStructureSyncReceipt(task.structureSyncReceipt, delivery), cancelled);
 }
 
 /** 只结算原发送任务。晚到的进度事件不能覆盖已经取得的提交事实。 */
@@ -2602,6 +2638,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const dataTransfer = command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
     command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply';
   const transferApply = command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';
+  const structureSyncApply = command === 'schema.compareApply' || command === 'schema.compareBatchApply';
   if (dataTransfer) {
     if (shuttingDown) throw Error('客户端正在退出，不能开始数据传输');
     connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId);
@@ -3742,7 +3779,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const taskId: string | undefined = command !== 'query.cancel' ? input.taskId : undefined;
   const startedAt = new Date().toISOString(); const start = Date.now();
   if (taskId) {
-    if (transferApply && store.tasks().some(task => task.id === taskId)) throw Error('传输任务编号已使用，请重新发起操作');
+    if ((transferApply || structureSyncApply) && store.tasks().some(task => task.id === taskId)) throw Error('任务编号已使用，请重新发起操作');
     if (tasks.has(taskId)||completionTasks.has(taskId)||savedQueryPages?.owns(taskId)||historyPages?.owns(taskId)||(typeof historyDelete!=='undefined'&&historyDelete?.owns(taskId))) throw new Error('任务编号已使用，请重新发起操作');
     const task: TaskRecord = { id: taskId, kind: command, status: 'running', progress: 0, message: tableValueOptionsRead ? '正在读取服务器不同值' : command === 'query.databaseSwitch' ? '正在切换默认数据库' : '正在执行', startedAt };
     tasks.set(taskId, task); store.saveTask(task);
@@ -3756,7 +3793,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const history: HistoryEntry | undefined = (command === 'query.execute' || command === 'query.executeParameterized' || command === 'query.exportStream' || command === 'query.analyze' || command === 'postgres.analyze') && session ? { id: randomUUID(), connectionId: session.connectionId, databaseContext:{state:'unknown'}, sql: currentStatement ? '' : input.sql, startedAt, elapsedMs: 0, success: false } : undefined;
   const pendingHistory = history ? { entry: history, currentStatement, executionSqlReceived: !currentStatement } : undefined;
   if(pendingHistory&&taskId)pendingQueryHistory.set(taskId,pendingHistory);
-  const preparing: { cancelled: boolean; failure?: string; connectionIds?: string[] } = { cancelled: false, connectionIds: command === 'schema.compare' || dataTransfer ? [input.source.connectionId, input.target.connectionId] : command === 'schema.compareApply' ? [input.target.connectionId] : requestConnectionId ? [requestConnectionId] : [] }; if (taskId) preparingTasks.set(taskId, preparing);
+  const preparing: { cancelled: boolean; failure?: string; connectionIds?: string[] } = { cancelled: false, connectionIds: command === 'schema.compare' || dataTransfer ? [input.source.connectionId, input.target.connectionId] : structureSyncApply ? [input.target.connectionId] : requestConnectionId ? [requestConnectionId] : [] }; if (taskId) preparingTasks.set(taskId, preparing);
   let releaseTarget: (() => void) | undefined;
   let filteredExportLease: TableFilteredExportMainLease | undefined;
   let sentToEngine = false;
@@ -3846,7 +3883,19 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       const exportState = mysqlStructureScriptExports.get(columns!.owner.document);
       if (exportState) exportState.invalidated = true;
       input = { ...input, connectionRevision: store.connectionRevision(), owner: networkCompareOwner(columns!) };
-      if (command === 'schema.compareApply') connectionConfig.assertAvailable(input.target.connectionId);
+      if (structureSyncApply && taskId) {
+        connectionConfig.assertAvailable(input.target.connectionId);
+        const target = store.connections().find(profile => profile.id === input.target.connectionId);
+        if (!target || target.dialect !== 'mysql' && target.dialect !== 'mariadb') throw Error('结构同步需要已保存的 MySQL 或 MariaDB 目标连接');
+        const batch = command === 'schema.compareBatchApply';
+        const receipt = structureSyncReceiptSchema.parse({
+          mode: batch ? 'batch' : 'single', planned: batch ? input.plans.length : 1, outcome: 'pending', tables: [],
+          target: { connection: target.name, dialect: target.dialect, database: input.target.database, ...(batch ? {} : { table: input.target.table }) },
+        });
+        const task = { ...tasks.get(taskId)!, structureSyncReceipt: receipt, message: structureSyncReceiptZh.pending };
+        store.saveTask(task); tasks.set(taskId, task);
+        structureSyncTargets.set(taskId, target.id);
+      }
       if (command === 'schema.compare') { connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId); }
     }
     if (taskId) preparingTasks.delete(taskId);
@@ -3859,6 +3908,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     if (command === 'sessions.close' && session?.postgres) session.postgres.closing = true;
     sentToEngine = true;
     let result = command==='search.savedQueries'?await savedQuerySearches.start(input):command==='search.savedQueriesContinue'?await savedQuerySearches.next(input):await broker.request(command, input);
+    if (structureSyncApply && taskId) finishStructureSyncTask(taskId, 'lost');
     if (command === 'mysql.dataTransfer.crossPreview') {
       try {
         columnsMain.assertCapturedOwner(columns);
@@ -4012,6 +4062,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       const receipt = tasks.get(taskId)?.dataTransferReceipt;
       if (receipt) publishDataTransferReceipt(taskId, { ...receipt, outcome: sentToEngine ? 'unknown' : 'not-sent' }, preparing.cancelled);
     }
+    if (structureSyncApply && taskId) finishStructureSyncTask(taskId, sentToEngine ? 'lost' : 'not-sent', preparing.cancelled);
     if (taskId && tasks.get(taskId)?.status === 'running') taskEvent({ taskId, status: preparing.cancelled || error instanceof SavedQuerySearchCancelled ? 'cancelled' : 'failed', progress: 0, message, ...(structureCommand ? { [structurePurpose === 'tableCreate' ? 'tableCreate' : structurePurpose === 'tableCopyData' ? 'tableCopyData' : structurePurpose === 'tableCopyStructure' ? 'tableCopyStructure' : structurePurpose === 'databaseDrop' ? 'databaseDrop' : structurePurpose === 'databaseDefaultEncoding' ? 'databaseDefaultEncoding' : structurePurpose === 'databaseCreate' ? 'databaseCreate' : structurePurpose === 'tableRename' ? 'tableRename' : structurePurpose === 'tableAutoIncrement' ? 'tableAutoIncrement' : structurePurpose === 'tableDefaultEncoding' ? 'tableDefaultEncoding' : structurePurpose === 'tableDrop' ? 'tableDrop' : structurePurpose === 'tableTruncate' ? 'tableTruncate' : structurePurpose === 'tableChecks' ? 'tableChecks' : structurePurpose === 'tableComment' ? 'tableComment' : structurePurpose === 'indexes' ? 'indexPatch' : structurePurpose === 'foreignKeys' ? 'foreignKeyPatch' : 'columnPatch']: { phase: 'connecting' as const, ddlSubmitted: sentToEngine && command === structurePrefix + 'apply', ddlCompleted: false, definitionVerified: false, outcome: sentToEngine && command === structurePrefix + 'apply' ? 'unknown' as const : 'not-sent' as const, ...structureProgress.get(taskId), ...(structurePurpose === 'tableChecks' ? tableChecksFailureProgress(sentToEngine && command === structurePrefix + 'apply', structureProgress.get(taskId)) : {}) } } : {}), ...(command === 'query.exportStream' ? { queryExport: { phase: 'preparing' as const, statementsCompleted: 0, rowsWritten: 0, bytesWritten: 0, fileCommitted: false, ...exportProgress.get(taskId), sqlMayHaveExecuted: sentToEngine, transactionKnown: false } } : {}) });
     if (history && pendingHistory?.executionSqlReceived) persistAuxiliary(() => store.addHistory({ ...history, elapsedMs: Date.now() - start, error: persistedQueryError(command, message) }));
     if (command === 'table.apply' && taskId && writeTraceOwner?.trace) {
@@ -4019,7 +4070,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       return { affectedRows: 0, applyError: message, writeTrace: writeTraceOwner.trace, writeOutcome: tableApplyReceipts.outcome(taskId) };
     }
     throw error;
-  } finally { if (taskId && writeTraceOwner && tableWriteTraces.get(taskId) === writeTraceOwner) tableWriteTraces.delete(taskId); if (sqliteEditLease) await sqliteEditLease.release(); if (sqliteClaim && !sentToEngine) await broker.request('sqlite.tableEdit.release', { previewId: input.previewId }).catch(() => {}); if (filteredExportLease) await filteredExportLease.release(); if (command === 'table.apply' && taskId) tableApplyReceipts.finish(taskId); if (command === structurePrefix + 'apply') structureTokens.delete(input.previewToken); if (taskId) { pendingQueryHistory.delete(taskId); preparingTasks.delete(taskId); exportProgress.delete(taskId); structureProgress.delete(taskId); if (command === 'postgres.table.import') postgresImportTaskOwners.delete(taskId); if ((command === 'postgres.sqlFile.execute' || command === 'postgres.backup.database' || command === 'mysql.sqlFile.execute' || command === 'mysql.backup.database') || command === 'postgres.table.export' && input.format === 'sql-backup-set') sqlFileTaskOwners.delete(taskId); } if(command==='query.exportStream'&&input.format==='sql')queryInsertExports.finish(input.taskId); if (sqliteDestinationRecovery) void sqliteDestinationRecovery.then(() => releaseTarget?.(), () => { /* 恢复失败不释放原路径占用，等待客户端退出后人工核对。 */ }); else releaseTarget?.(); }
+  } finally { if (taskId && structureSyncApply) structureSyncTargets.delete(taskId); if (taskId && writeTraceOwner && tableWriteTraces.get(taskId) === writeTraceOwner) tableWriteTraces.delete(taskId); if (sqliteEditLease) await sqliteEditLease.release(); if (sqliteClaim && !sentToEngine) await broker.request('sqlite.tableEdit.release', { previewId: input.previewId }).catch(() => {}); if (filteredExportLease) await filteredExportLease.release(); if (command === 'table.apply' && taskId) tableApplyReceipts.finish(taskId); if (command === structurePrefix + 'apply') structureTokens.delete(input.previewToken); if (taskId) { pendingQueryHistory.delete(taskId); preparingTasks.delete(taskId); exportProgress.delete(taskId); structureProgress.delete(taskId); if (command === 'postgres.table.import') postgresImportTaskOwners.delete(taskId); if ((command === 'postgres.sqlFile.execute' || command === 'postgres.backup.database' || command === 'mysql.sqlFile.execute' || command === 'mysql.backup.database') || command === 'postgres.table.export' && input.format === 'sql-backup-set') sqlFileTaskOwners.delete(taskId); } if(command==='query.exportStream'&&input.format==='sql')queryInsertExports.finish(input.taskId); if (sqliteDestinationRecovery) void sqliteDestinationRecovery.then(() => releaseTarget?.(), () => { /* 恢复失败不释放原路径占用，等待客户端退出后人工核对。 */ }); else releaseTarget?.(); }
 }
 
 /** 菜单模板只接纳固定命令，执行资格由当前文档的准确修订决定。 */

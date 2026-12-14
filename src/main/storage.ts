@@ -23,6 +23,7 @@ import { recoverSqliteImportTask } from '../shared/sqliteTableImportFact';
 import { recoverSqliteWriteTask } from '../shared/sqliteWriteFact';
 import { recoverDataSyncTask } from '../shared/dataSyncReceipt';
 import { isDataTransferApplyCommand, recoverDataTransferTask } from '../shared/dataTransferReceipt';
+import { recoverStructureSyncTask } from '../shared/structureSyncReceipt';
 import { recoverSqliteTableCreateTask } from '../shared/sqliteTableCreateFact';
 import { assertQueryTabPinWrite } from '../shared/queryTabPin';
 import { assertObjectBrowserTabs, readObjectBrowserTabs } from '../shared/objectBrowser';
@@ -273,6 +274,10 @@ export class LocalStore {
     }
     for (const task of storedTasks) if (task.dataTransferReceipt !== undefined && task.kind !== 'sqlite.tableCreate.apply' && isDataTransferApplyCommand(task.kind)) {
       const restored = recoverDataTransferTask(task);
+      if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
+    }
+    for (const task of storedTasks) if (task.structureSyncReceipt !== undefined && (task.kind === 'schema.compareApply' || task.kind === 'schema.compareBatchApply')) {
+      const restored = recoverStructureSyncTask(task);
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     // 索引DDL按独立语句事实恢复；只读目录与能力、表达式和SQL均不随任务恢复。

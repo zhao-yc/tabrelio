@@ -101,6 +101,11 @@ test('跨系列表级 CHECK 增删、替换和启用，失败时保留原表', a
     const syncBefore = await readCreate('check_sync');
     await apply.click();
     await expect(comparison.getByText(rejection, { exact: true })).toBeVisible();
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.structureSyncReceipt?.tables.some(table => table.table === 'check_sync' && table.stage === 'rejected')))
+      .toMatchObject({ kind: 'schema.compareApply', status: 'failed', structureSyncReceipt: {
+        mode: 'single', outcome: 'incomplete', tables: [{ table: 'check_sync', stage: 'rejected', verified: 0, selected: 6 }],
+      } });
     expect(await readCreate('check_sync')).toEqual(syncBefore);
     expect((await target.query('SELECT * FROM check_sync ORDER BY id'))[0]).toEqual([
       { id: 1, amount: '2.0000', code: retained }, { id: 2, amount: null, code: null },
@@ -110,6 +115,10 @@ test('跨系列表级 CHECK 增删、替换和启用，失败时保留原表', a
     await chooseSync();
     await apply.click();
     await expect(comparison.getByText(text.syncSuccess(6), { exact: true })).toBeVisible();
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.structureSyncReceipt?.outcome === 'verified')).toMatchObject({ status: 'completed', structureSyncReceipt: {
+      mode: 'single', target: { table: 'check_sync', database: dest }, tables: [{ stage: 'verified', verified: 6, selected: 6 }],
+    } });
     expect(await checkNames()).toEqual(['ck_amount', 'ck_code', 'ck_flag', 'ck_length'].map(name => ({ name })));
     expect((await target.query('SELECT * FROM check_sync ORDER BY id'))[0]).toEqual([
       { id: 1, amount: '5.0000', code: retained, stage_flag: 7 }, { id: 2, amount: null, code: null, stage_flag: 7 },
