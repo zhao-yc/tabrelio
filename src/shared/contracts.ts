@@ -591,9 +591,9 @@ export interface CommandMap {
   'postgres.structureCompare.catalogue': { input: import('./postgresStructureCompare').PostgresStructureCatalogueInput; output: import('./postgresStructureCompare').PostgresStructureCatalogueObject[] };
   'postgres.structureCompare.dependencies': { input: import('./postgresStructureCompare').PostgresStructureDependenciesInput; output: import('./postgresStructureCompare').PostgresStructureDependencies };
   'postgres.tableTransfer.preview': { input: import('./postgresTableTransfer').PostgresTableTransferInput; output: import('./postgresTableTransfer').PostgresTableTransferPreview };
-  'postgres.tableTransfer.apply': { input: import('./postgresTableTransfer').PostgresTableTransferApplyInput; output: import('./postgresTable').PostgresTableOutcome };
+  'postgres.tableTransfer.apply': { input: import('./postgresTableTransfer').PostgresTableTransferApplyInput; output: import('./postgresTableTransfer').PostgresTableTransferOutcome };
   'postgres.tableTransfer.batch.preview': { input: import('./postgresTableTransfer').PostgresTableTransferBatchInput; output: import('./postgresTableTransfer').PostgresTableTransferBatchPreview };
-  'postgres.tableTransfer.batch.apply': { input: import('./postgresTableTransfer').PostgresTableTransferBatchApplyInput; output: import('./postgresTable').PostgresTableOutcome };
+  'postgres.tableTransfer.batch.apply': { input: import('./postgresTableTransfer').PostgresTableTransferBatchApplyInput; output: import('./postgresTableTransfer').PostgresTableTransferOutcome };
   'postgres.tableTransfer.cancel': { input: { taskId: string }; output: void };
   'postgres.structureCompare.read': { input: import('./postgresStructureCompare').PostgresStructureCompareInput; output: import('./postgresStructureCompare').PostgresStructureComparison };
   'postgres.structureCompare.preview': { input: import('./postgresStructureCompare').PostgresStructureSyncPreviewInput; output: import('./postgresStructureCompare').PostgresStructureSyncPreview };

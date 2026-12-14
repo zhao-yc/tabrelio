@@ -2,11 +2,12 @@ import { PassThrough } from 'node:stream';
 import { postgresIdentifier as quote } from '../../shared/postgresSql';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresTableCondition } from '../../shared/postgresTableReadSql';
-import { isPostgresImportUpdateColumn, type PostgresTableOutcome } from '../../shared/postgresTable';
+import { isPostgresImportUpdateColumn } from '../../shared/postgresTable';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { postgresTableTransferBatchLimits, postgresTableTransferCreatesTable, postgresTableTransferLimits as limits,
   postgresTableTransferUsesKey, postgresTableTransferZh as text, type PostgresTableTransferBatchInput,
-  type PostgresTableReplacement, type PostgresTableTransferBatchPreview, type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
+  type PostgresTableReplacement, type PostgresTableTransferBatchPreview, type PostgresTableTransferInput, type PostgresTableTransferMode,
+  type PostgresTableTransferOutcome, type PostgresTransferObjectResult } from '../../shared/postgresTableTransfer';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mappedColumns, mappedKeyNames } from '../../shared/dataCompareMapping';
 import type { PostgresConnection } from './connection';
@@ -277,7 +278,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
     ...(creation?.policySql ?? [])]
     .filter(Boolean).join(';\n\n');
   const targetEnumStamp = JSON.stringify([...(rightEnums ?? [])]);
-  return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, targetOid: destination?.oid,
+  return { columns, rows, names, sourceNames, sourceScope, source: postgresStructureTableName(input.source.table), sourceOid: left.oid, targetOid: destination?.oid,
     targetMembers: destination ? destination.partitions?.members ?? [destination.oid] : [],
     target: targetSql, targetRange, confirmation: input.target.database + '.' + targetSql,
     stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp, [...leftEnums], targetEnumStamp]), sourceVersion: sourceVersion?.stamp,
@@ -511,8 +512,15 @@ export async function preparePostgresStructureTransfer(source: PostgresConnectio
   };
 }
 
+/** 从本事务已完成回读的目标动作取数，排除仅建结构及跳过的记录。 */
+function transferObjectResult(plan: TransferPlan, counts: FileImportConflictCounts | undefined): PostgresTransferObjectResult {
+  const records = counts ? counts.inserted + counts.matchedUpdates : plan.mode === 'create-structure' ? null : plan.rows;
+  return { source: plan.source, target: plan.target, records, ...(plan.creation && { created: true }),
+    ...(counts && { counts }), ...(plan.replacement && { deleted: plan.replacement.deleted }) };
+}
+
 export async function applyPostgresTransfer(source: PostgresConnection, target: PostgresConnection,
-  plan: TransferPlan, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
+  plan: TransferPlan, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableTransferOutcome> {
   if (plan.creation) {
     await target.query("SET LOCAL default_tablespace = ''", undefined, budget());
     await executeTransferDdl(target, plan.enumSql, check);
@@ -530,18 +538,18 @@ export async function applyPostgresTransfer(source: PostgresConnection, target: 
     await executeTransferDdl(target, plan.creation.policySql, check);
     await plan.creation.verifyPolicies();
   }
-  const success: PostgresTableOutcome = plan.creation ? { outcome: 'committed', affected: plan.rows,
+  const success: PostgresTableTransferOutcome = plan.creation ? { outcome: 'committed', affected: plan.rows,
     message: plan.mode === 'create-structure' ? '已确认新建目标空表' : '已确认新建目标表并核对 ' + plan.rows + ' 行' }
     : plan.replacement ? { outcome: 'committed', affected: plan.replacement.deleted + plan.rows,
       message: '已确认替换。' + text.replacementRows(plan.replacement.deleted, plan.rows) }
     : counts ? { outcome: 'committed', affected: counts.inserted + counts.matchedUpdates, conflictCounts: counts,
       message: (plan.mode === 'merge' ? '已确认合并。' : '已确认传输。') + text.counts(counts) }
     : { outcome: 'committed', affected: plan.rows, message: '已确认追加并核对 ' + plan.rows + ' 行' };
-  return commitTransfer(source, target, check, committing, success);
+  return commitTransfer(source, target, check, committing, { ...success, transferredObjects: [transferObjectResult(plan, counts)] });
 }
 
 async function commitTransfer(source: PostgresConnection, target: PostgresConnection, check: () => void, committing: () => void,
-  success: PostgresTableOutcome): Promise<PostgresTableOutcome> {
+  success: PostgresTableTransferOutcome): Promise<PostgresTableTransferOutcome> {
   // 延迟外键等约束在提交前主动核对，避免把已知校验失败留到提交回执阶段。
   await target.query('SET CONSTRAINTS ALL IMMEDIATE', undefined, budget());
   check();
@@ -562,7 +570,7 @@ async function commitTransfer(source: PostgresConnection, target: PostgresConnec
 
 type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'views' | 'sql' | 'deleteOrder' | 'cycles'> & {
   rows: number; stamp: string;
-  apply(committing: () => void, counts?: readonly (FileImportConflictCounts | undefined)[]): Promise<PostgresTableOutcome>;
+  apply(committing: () => void, counts?: readonly (FileImportConflictCounts | undefined)[]): Promise<PostgresTableTransferOutcome>;
 };
 
 /** 全批使用同一个来源快照和目标事务。新表的外键在同批数据写完后建立。 */
@@ -642,14 +650,19 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
       }
       for (const { replacement } of deletions) await deleteTransferRows(target, replacement, check);
       const bytes = { remaining: limits.bytes };
+      const transferredObjects: PostgresTransferObjectResult[] = [];
       let written = 0;
       for (const [index, { plan }] of ordered.entries()) {
-        if (!writesData(plan)) continue;
-        const counts = await stageExpectedTransfer(source, target, plan, expected?.[index], check, bytes);
-        await writeTransferRows(target, plan, counts, check);
-        await target.query(dropStageSql, undefined, budget());
-        check();
-        written += counts ? counts.inserted + counts.matchedUpdates : plan.rows;
+        let counts: FileImportConflictCounts | undefined;
+        if (writesData(plan)) {
+          counts = await stageExpectedTransfer(source, target, plan, expected?.[index], check, bytes);
+          await writeTransferRows(target, plan, counts, check);
+          await target.query(dropStageSql, undefined, budget());
+          check();
+        }
+        const object = transferObjectResult(plan, counts);
+        transferredObjects.push(object);
+        written += object.records ?? 0;
       }
       await executeTransferDdl(target, ddl('afterData'), check);
       await executeTransferDdl(target, ddl('foreignSql'), check);
@@ -662,9 +675,12 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
       await executeTransferDdl(target, ddl('policySql'), check);
       for (const { creation } of creations) await creation.verifyPolicies();
       for (const plan of plans) await plan.verifyExistingEnums();
-      for (const { plan } of views) await plan.apply();
+      for (const { view, plan } of views) {
+        await plan.apply();
+        transferredObjects.push({ source: view.source, target: view.target, created: true, view: true, records: null });
+      }
       const message = transferBatchReceipt(plans, creations, views.length, written, deleted);
-      return commitTransfer(source, target, check, committing, { outcome: 'committed', affected: written + deleted, message });
+      return commitTransfer(source, target, check, committing, { outcome: 'committed', affected: written + deleted, message, transferredObjects });
     },
   };
 }

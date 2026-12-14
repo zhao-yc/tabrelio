@@ -404,6 +404,7 @@ export interface PostgresTableOutcome {
   outcome: 'committed' | 'rolledBack' | 'notSent' | 'unknown';
   affected: number;
   message: string;
+  cancelled?: true;
   draftsRetained?: true;
   conflictCounts?: FileImportConflictCounts;
   writeTrace?: import('./tableWriteTrace').TableWriteTrace;

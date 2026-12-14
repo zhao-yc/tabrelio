@@ -189,12 +189,23 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     `, [qualified])).rows[0].count)).toBe(1);
     await modal.getByRole('button', { name: text.cancel, exact: true }).click();
     await expect(modal.getByRole('alert')).toContainText('已取消，目标事务未提交');
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.tableTransfer.apply')).toMatchObject({ status: 'cancelled', dataTransferReceipt: {
+      kind: 'postgresql-single', outcome: 'not-committed', tables: [],
+    } });
     await blocker.query('ROLLBACK');
     expect(await contents(right)).toEqual(originalTarget);
 
     await plan(2, qualified);
     await apply.click();
     await expect(modal.getByRole('status')).toContainText('已确认追加并核对 2 行');
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'completed')).toMatchObject({
+      kind: 'postgres.tableTransfer.apply', status: 'completed', progress: 100, dataTransferReceipt: {
+        source: { connection: '传输来源连接', database }, target: { connection: '传输目标连接', database: targetDatabase },
+        tables: [{ name: qualified, sourceName: qualified, structure: 'existing', rows: 2 }],
+      },
+    });
     const expected = [originalRows[0], originalTarget[0], originalRows[1]];
     expect(await contents(right)).toEqual(expected);
     expect(await contents(left)).toEqual(originalRows);
@@ -478,6 +489,9 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await applyReplace.click();
     await expect(replaced).toContainText(text.replacementRows(2, 0));
     expect(await readBatch(replaceTable)).toEqual([]);
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.tables.some(table => table.name === replaceTable && table.replacedRows === 2 && table.rows === 0)))
+      .toMatchObject({ status: 'completed', dataTransferReceipt: { outcome: 'completed' } });
 
     await choose(text.target, '传输目标连接', targetDatabase!, guardedTable);
     await replacementScope.selectOption('all');
@@ -518,6 +532,9 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await applyCreate.click();
     await expect(modal.getByRole('status')).toContainText('已确认新建目标空表');
     expect((await rightWriter.query(`SELECT count(*)::int AS n FROM ${emptyCopy}`)).rows[0].n).toBe(0);
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.tables.some(table => table.name === emptyCopy)))
+      .toMatchObject({ dataTransferReceipt: { outcome: 'completed', tables: [{ structure: 'created', rows: null }] } });
     const readTriggers = async (table: string) => (await right.query(`
       SELECT tgname AS name, tgenabled AS mode, obj_description(oid,'pg_trigger') AS comment,
         tgfoid=$2::regprocedure AS bound FROM pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal ORDER BY tgname`,

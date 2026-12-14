@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Locator, TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
+import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
 import type { PostgresStructureBatchPreviewInput, PostgresStructureComparison,
   PostgresStructureSyncPreview, PostgresStructureSyncPreviewInput } from '../../src/shared/postgresStructureCompare';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
@@ -2250,6 +2251,10 @@ test('同批新建并写入已有 PostgreSQL 表，保留异名依赖并在外�
     await plan(text.updateExisting);
     await button(text.applyMixed).click();
     await expect(alert).toContainText(/foreign key constraint/i);
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.tableTransfer.batch.apply')).toMatchObject({ status: 'failed', dataTransferReceipt: {
+      kind: 'postgresql-batch', outcome: 'not-committed', tables: [],
+    } });
     expect((await right.query(`SELECT * FROM ${targetParent}`)).rows).toEqual([{ id: 1, note: '旧父项' }]);
     expect((await right.query('SELECT to_regclass($1) AS child, to_regclass($2) AS view', [targetChild, targetView])).rows)
       .toEqual([{ child: null, view: null }]);
@@ -2265,6 +2270,23 @@ test('同批新建并写入已有 PostgreSQL 表，保留异名依赖并在外�
     expect((await right.query(`SELECT confrelid = $2::regclass AS paired FROM pg_constraint
       WHERE conrelid = $1::regclass AND contype = 'f'`, [targetChild, targetParent])).rows).toEqual([{ paired: true }]);
     expect((await right.query(`SELECT * FROM ${parent}`)).rows).toEqual([{ id: 2, note: '目标库中未配对的同名父项' }]);
+    await page.reload();
+    const completed = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'completed');
+    expect(completed).toMatchObject({ kind: 'postgres.tableTransfer.batch.apply', status: 'completed', progress: 100, dataTransferReceipt: {
+      source: { connection: '混合建表来源', database }, target: { connection: '混合建表目标', database: target },
+      tables: expect.arrayContaining([
+        { name: targetParent, sourceName: parent, structure: 'existing', rows: 2, matchedRows: 1, insertedRows: 1, skippedSourceRows: 0 },
+        { name: targetChild, sourceName: child, structure: 'created', rows: 1 },
+        { name: targetView, sourceName: view, kind: 'view', structure: 'created', rows: null },
+      ]),
+    } });
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+    const taskCenter = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
+    const completedTask = taskCenter.locator('article').filter({ hasText: receiptText.completed });
+    await completedTask.getByText(receiptText.detail, { exact: true }).click();
+    await expect(completedTask.getByRole('row').filter({ hasText: targetView })).toContainText(receiptText.structures.created);
+    await expect(completedTask.getByRole('row').filter({ hasText: targetParent })).toContainText('匹配写入 1');
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) {

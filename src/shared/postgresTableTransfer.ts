@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
+import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema, type PostgresTableOutcome } from './postgresTable';
 import { dataFieldMappingSchema } from './dataCompareMapping';
 import { postgresNewIdentifier } from './postgresCreateTable';
 import { parsePostgresCatalogName, postgresIdentifier } from './postgresSql';
@@ -79,6 +79,17 @@ export interface PostgresTableTransferPreview {
   merge?: { key: string; columns: string[]; counts: FileImportConflictCounts };
   replacement?: { deleted: number };
 }
+/** 目标提交已获确认后交付逐项结果，按实际写入模式提供计数。 */
+export interface PostgresTransferObjectResult {
+  source: string;
+  target: string;
+  records: number | null;
+  created?: true;
+  view?: true;
+  counts?: FileImportConflictCounts;
+  deleted?: number;
+}
+export type PostgresTableTransferOutcome = PostgresTableOutcome & { transferredObjects?: PostgresTransferObjectResult[] };
 export const postgresTableTransferLimits = { rows: 100_000, bytes: 256 * 1024 * 1024, lifetimeMs: 5 * 60_000, timeoutMs: 180_000 };
 export const postgresTableTransferBatchLimits = { tables: 16, sqlBytes: 2 * 1024 * 1024 };
 const batchEntry = z.object({ source: endpoint.shape.table, target: endpoint.shape.table, sourceFilter: activeFilter.optional(),

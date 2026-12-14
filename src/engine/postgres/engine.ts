@@ -724,7 +724,8 @@ export class PostgresEngine {
       if (result) return { ...result, message: result.message + '，连接收尾尚需核对' };
       if (writing && !task.publishing) return { outcome: 'notSent' as const, affected: 0, message: task.cancelled
         ? cancelMessage() + '，目标事务未提交'
-        : '目标事务未提交。' + (reason instanceof Error ? reason.message : String(reason)) };
+        : '目标事务未提交。' + (reason instanceof Error ? reason.message : String(reason)),
+      ...(task.cancelled && !timedOut && { cancelled: true as const }) };
       check();
       throw reason;
     } finally {
@@ -744,7 +745,7 @@ export class PostgresEngine {
   }
 
   /** 传输的预览只允许原文档凭一次性令牌提交到同一目标。 */
-  private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+  private async transferTable(raw: Input, writing: boolean): Promise<PostgresTableTransferPreview | import('../../shared/postgresTableTransfer').PostgresTableTransferOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, mapping: raw.mapping,
       sourceFilter: raw.sourceFilter, replacement: raw.replacement, tablePairs: raw.tablePairs, parentPairs: raw.parentPairs };
     const draft = writing ? postgresTableTransferApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
@@ -776,7 +777,7 @@ export class PostgresEngine {
     });
   }
 
-  private async transferTableBatch(raw: Input, writing: boolean): Promise<PostgresTableTransferBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
+  private async transferTableBatch(raw: Input, writing: boolean): Promise<PostgresTableTransferBatchPreview | import('../../shared/postgresTableTransfer').PostgresTableTransferOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, tables: raw.tables,
       tablePairs: raw.tablePairs, parentPairs: raw.parentPairs, views: raw.views, viewReferencePairs: raw.viewReferencePairs };
     const draft = writing ? postgresTableTransferBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })

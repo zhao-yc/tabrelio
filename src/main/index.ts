@@ -754,6 +754,16 @@ function publishDataTransferReceipt(taskId: string, receipt: DataTransferReceipt
   catch { /* 通知失败不改变原数据库回包。 */ }
 }
 
+/** 先落盘两端的显示名称，原文档或应用意外关闭后仍可定位待核对的目标。 */
+function registerDataTransferReceipt(task: TaskRecord, kind: DataTransferReceipt['kind'],
+  source: DataTransferReceipt['source'], target: DataTransferReceipt['target']): DataTransferReceipt {
+  const receipt = dataTransferReceiptSchema.parse({ kind, source, target, outcome: 'pending', tables: [] });
+  const record = { ...task, dataTransferReceipt: receipt, message: dataTransferReceiptZh.pending };
+  store.saveTask(record);
+  tasks.set(task.id, record);
+  return receipt;
+}
+
 /** 文件只能来自用户打开/保存对话框；数据库进程收到的是主进程解析后的实际路径。 */
 async function chooseFile(input: any): Promise<{ token: string; name: string } | null> {
   if (input.purpose === 'sqlite-database') throw Error('SQLite文件选择必须绑定准确原文档');
@@ -1142,6 +1152,11 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
   columnsMain.assertCapturedOwner(owner);
   if (shuttingDown || tasks.has(input.taskId) || postgresScopedTaskOwners.has(input.taskId) || postgresScopedTaskOwners.size >= 32)
     throw Error('PostgreSQL 双端任务繁忙或编号重复');
+  const transferKind = command === 'postgres.tableTransfer.apply' ? 'postgresql-single'
+    : command === 'postgres.tableTransfer.batch.apply' ? 'postgresql-batch' : undefined;
+  if (transferKind && (broker.isSqliteTask(input.taskId) || completionTasks.has(input.taskId) ||
+      savedQueryPages?.owns(input.taskId) || historyPages?.owns(input.taskId) || historyDelete?.owns(input.taskId) ||
+      store.tasks().some(task => task.id === input.taskId))) throw Error('传输任务编号已使用，请重新发起操作');
   const connectionRevision = store.connectionRevision();
   connectionConfig.assertAvailable(input.source.connectionId);
   connectionConfig.assertAvailable(input.target.connectionId);
@@ -1150,8 +1165,17 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
   const publish = command.startsWith('postgres.structureCompare.')
     ? postgresStructureScripts.begin(owner!.owner.document, connectionRevision, input.source.connectionId, input.target) : undefined;
   postgresScopedTaskOwners.set(input.taskId, owner!);
+  let receipt: DataTransferReceipt | undefined;
   try {
+    if (transferKind) receipt = registerDataTransferReceipt({
+      id: input.taskId, kind: command, status: 'running', progress: 0, startedAt: new Date().toISOString(), message: dataTransferReceiptZh.pending,
+    }, transferKind, { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
+    { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect });
     const result = await broker.request(command, { ...input, sourceProfile, targetProfile, connectionRevision, owner: networkCompareOwner(owner!) });
+    if (receipt) {
+      if ('outcome' in result) publishDataTransferReceipt(input.taskId, finishDataTransferReceipt(receipt, result), result.cancelled);
+      else publishDataTransferReceipt(input.taskId, { ...receipt, outcome: 'unknown' });
+    }
     // 提交回执在原文档撤销后仍交付。读取计划须绑定当前连接修订及文档。
     if (!command.endsWith('.apply')) {
       columnsMain.assertCapturedOwner(owner);
@@ -1166,6 +1190,9 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
         publish(result.token, result.statements.map((item: string | { sql: string }) => typeof item === 'string' ? item : item.sql));
     }
     return result;
+  } catch (error) {
+    if (receipt) publishDataTransferReceipt(input.taskId, { ...receipt, outcome: 'unknown' });
+    throw error;
   } finally { postgresScopedTaskOwners.delete(input.taskId); }
 }
 
@@ -3807,14 +3834,10 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         const sourceProfile = store.resolveConnection(input.source.connectionId), targetProfile = store.resolveConnection(input.target.connectionId);
         input = { ...input, sourceProfile, targetProfile };
         if (transferApply && taskId) {
-          const receipt = dataTransferReceiptSchema.parse({ kind: command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
-            source: { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
-            target: { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect },
-            outcome: 'pending', tables: [],
-          });
-          const record = { ...tasks.get(taskId)!, dataTransferReceipt: receipt, message: dataTransferReceiptZh.pending };
-          // 先落盘已登记端点，再投递写入。进程退出后保留核对目标所需的最小记录。
-          store.saveTask(record); tasks.set(taskId, record);
+          if (sourceProfile.dialect === 'sqlite' || targetProfile.dialect === 'sqlite') throw Error('双端数据传输需要 MySQL、MariaDB 或 PostgreSQL 连接');
+          registerDataTransferReceipt(tasks.get(taskId)!, command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
+            { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
+            { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect });
         }
       }
     }

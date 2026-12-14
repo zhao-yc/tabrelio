@@ -40,6 +40,24 @@ describe('任务中心数据传输回执', () => {
     }
   });
 
+  it('PostgreSQL 失败时只记录事务结算，成功时区分视图和实际写入行数', () => {
+    const postgres: DataTransferReceipt = { ...pending, kind: 'postgresql-batch',
+      source: { ...pending.source, dialect: 'postgresql' }, target: { ...pending.target, dialect: 'postgresql' },
+    };
+    const transferredObjects = [
+      { source: 'public.source', target: 'public.target', records: 0, deleted: 2 },
+      { source: 'public.report', target: 'public.report_copy', view: true, created: true, records: null } as const,
+    ];
+    const finish = (outcome: 'notSent' | 'committed' | 'unknown') =>
+      finishDataTransferReceipt(postgres, { outcome, affected: 2, message: '原始消息', transferredObjects });
+    expect(finish('notSent')).toEqual({ ...postgres, outcome: 'not-committed' });
+    expect(finish('unknown')).toEqual({ ...postgres, outcome: 'unknown' });
+    expect(finish('committed')).toMatchObject({ outcome: 'completed', tables: [
+      { name: 'public.target', sourceName: 'public.source', structure: 'existing', rows: 0, replacedRows: 2 },
+      { name: 'public.report_copy', sourceName: 'public.report', structure: 'created', kind: 'view', rows: null },
+    ] });
+  });
+
   it('恢复在途任务时显示待核对，排除原错误和无效对象事实', () => {
     const task: TaskRecord = {
       id: '在途任务', kind: 'mysql.dataTransfer.apply', startedAt: '2026-12-15T00:00:00Z',
@@ -70,11 +88,18 @@ describe('任务中心数据传输回执', () => {
     });
     const task: TaskRecord = { id: '在途任务', kind: 'mysql.dataTransfer.apply', status: 'running',
       startedAt: '2026-12-15T00:00:00Z', progress: 30, message: text.pending, dataTransferReceipt: pending };
+    const pgReceipt: DataTransferReceipt = { ...pending, kind: 'postgresql-single', outcome: 'completed',
+      source: { ...pending.source, dialect: 'postgresql' }, target: { ...pending.target, dialect: 'postgresql' },
+      tables: [{ name: 'public.target_table', structure: 'existing', rows: 2 }],
+    };
     try {
       const store = await open();
       try {
         store.saveTask(task);
         store.saveTask({ ...task, id: '已回滚的任务', status: 'failed', progress: 0, message: text.incomplete, dataTransferReceipt: rolledBack });
+        store.saveTask({ ...task, id: 'PostgreSQL 已提交', kind: 'postgres.tableTransfer.apply',
+          status: 'completed', progress: 100, message: text.completed, dataTransferReceipt: pgReceipt,
+        });
       } finally { store.close(); }
       const reopened = await open();
       try {
@@ -83,6 +108,7 @@ describe('任务中心数据传输回执', () => {
           dataTransferReceipt: { ...pending, outcome: 'unknown' },
         });
         expect(tasks.find(item => item.id === '已回滚的任务')?.dataTransferReceipt).toEqual(rolledBack);
+        expect(tasks.find(item => item.id === 'PostgreSQL 已提交')).toMatchObject({ status: 'completed', dataTransferReceipt: pgReceipt });
       } finally { reopened.close(); }
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
