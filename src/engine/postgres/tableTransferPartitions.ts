@@ -223,7 +223,8 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     return { part, from, to, ...postgresPartitionCreation(part, to, parent) };
   });
   const expected = parts.map(part => part.expected).sort();
-  const triggers = await preparePostgresPartitionTriggerCopy(source, target, [root, ...children], byOid, !copy || !!copy.includeTriggers, check);
+  const triggers = await preparePostgresPartitionTriggerCopy(source, target, [root, ...children], byOid, check,
+    { include: !copy || !!copy.includeTriggers });
   // 直读分区使用该分区的策略。连同停用的策略一起重放，避免日后启用时丢失原规则。
   const security = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionPolicies>>>();
   for (const { part, from, to } of parts) {

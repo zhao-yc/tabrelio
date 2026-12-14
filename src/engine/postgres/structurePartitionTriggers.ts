@@ -60,14 +60,31 @@ export async function readPostgresPartitionTriggers(connection: PostgresConnecti
   return catalogue;
 }
 
-/** 整棵树建成后再创建独立定义。由 PostgreSQL 生成克隆，再恢复各克隆的实际启停与备注。 */
+/** 补建只迁移从待建分区开始的触发链。跨入这组分区的克隆继续由目标的已有父表派生。 */
+function localTriggerFamilies(triggers: readonly Member[], parts: Tree) {
+  const byRelation = new Map<string, Member[]>();
+  for (const trigger of triggers) {
+    const group = byRelation.get(trigger.relation) ?? [];
+    group.push(trigger);
+    byRelation.set(trigger.relation, group);
+  }
+  const local = new Set<string>();
+  for (const part of parts)
+    for (const trigger of byRelation.get(part.oid) ?? [])
+      if (trigger.parent === '0' || local.has(trigger.parent)) local.add(trigger.oid);
+  return triggers.filter(trigger => local.has(trigger.oid));
+}
+
+/** 分区建成后再创建独立定义。由 PostgreSQL 生成克隆，再恢复各克隆的实际启停与备注。 */
 export async function preparePostgresPartitionTriggerCopy(source: PostgresConnection, target: PostgresConnection,
-  tree: Tree, names: ReadonlyMap<string, string>, include: boolean, check: () => void) {
+  tree: Tree, names: ReadonlyMap<string, string>, check: () => void,
+  { include = true, attach = false }: { include?: boolean; attach?: boolean } = {}) {
   const read = async (connection: PostgresConnection, parts: Tree) => {
     const catalogue = await readPostgresPartitionTriggers(connection, parts, true);
     if (!catalogue) throw Error(branchMessage);
     check();
-    return [...catalogue.values()].flat();
+    const triggers = [...catalogue.values()].flat();
+    return attach ? localTriggerFamilies(triggers, parts) : triggers;
   };
   const expected = include ? await read(source, tree) : [];
   const sourceByOid = new Map(expected.map(trigger => [trigger.oid, trigger]));
@@ -75,7 +92,7 @@ export async function preparePostgresPartitionTriggerCopy(source: PostgresConnec
   const partitioned = new Set(parentByOid.values());
   const byRelation = new Map<string, Member[]>();
   const restores: string[] = [];
-  if (expected.some(member => member.row && partitioned.has(member.relation))) {
+  if (attach || expected.some(member => member.row && partitioned.has(member.relation))) {
     for (const connection of [source, target]) {
       const result = await connection.query('SHOW server_version_num', undefined, { rows: 1, bytes: 4096 });
       const version = result.rows[0]?.c0;
@@ -118,7 +135,7 @@ export async function preparePostgresPartitionTriggerCopy(source: PostgresConnec
   }
   const statements = [...[...plans.values()].flatMap(plan => plan.statements), ...restores];
   const stamp = createHash('sha256').update(JSON.stringify([expected, [...plans].map(([oid, plan]) => [oid, plan.stamp])])).digest('hex');
-  return { statements, stamp,
+  return { statements, stamp, local: expected.filter(item => item.parent === '0').map(({ relation, name }) => ({ relation, name })),
     async verifySource() {
       if (include && JSON.stringify(await read(source, tree)) !== JSON.stringify(expected))
         throw Error('来源分区触发器在复制期间变化，未提交');
@@ -159,6 +176,20 @@ function triggerFamily(tree: Tree, named: readonly Member[]) {
   return family;
 }
 
+/** 预判目标已有父级会克隆的名称。只投影本批勾选的根表触发器变化。 */
+export function checkPostgresAttachedTriggerNames(tree: Tree, catalogue: Catalogue | undefined,
+  attached: readonly { parent: string; name: string }[], rootEdits: ReadonlyMap<string, boolean>) {
+  if (!attached.length) return;
+  if (!catalogue) throw Error(branchMessage);
+  for (const { parent, name } of attached) {
+    const named = catalogue.get(name) ?? [];
+    const inherited = named.find(member => member.relation === parent && member.row);
+    const edited = rootEdits.get(name);
+    if (edited === true || inherited && (edited !== false || triggerFamily(tree, named).get(parent)?.oid !== inherited.oid))
+      throw Error('待建分区的独立触发器与目标父分区的同名克隆冲突：' + name);
+  }
+}
+
 export function postgresPartitionTriggerBlocked(tree: Tree, catalogue: Catalogue | undefined, name: string,
   before: StructureTrigger | undefined, after: StructureTrigger | undefined, version: number) {
   if (!catalogue) return branchMessage;
@@ -197,7 +228,8 @@ END`);
 
 /** 同步父表定义，保留原有分区相对直属父级的模式覆盖和局部备注。 */
 export function preparePostgresPartitionTrigger(tree: Tree, catalogue: Catalogue, name: string,
-  before: StructureTrigger | undefined, after: StructureTrigger | undefined, definitionChanged: boolean) {
+  before: StructureTrigger | undefined, after: StructureTrigger | undefined, definitionChanged: boolean,
+  attached: readonly { target: string; ancestorOid: string }[] = []) {
   const oldNamed = catalogue.get(name) ?? [], old = triggerFamily(tree, oldNamed);
   const rebuild = !!(before && after) && rowLevel(before) !== rowLevel(after);
   const changes = definitionChanged || rebuild;
@@ -219,12 +251,15 @@ export function preparePostgresPartitionTrigger(tree: Tree, catalogue: Catalogue
     const expected = modes.get(part.oid), initial = changes ? 'O' : old.get(part.oid)?.mode;
     return expected && expected !== initial ? [postgresTriggerModeSql(partName(part), name, expected)] : [];
   });
+  // 批量复制时新分区先于父表触发器变更建立，须按直属分支的最终模式校正克隆。
+  const attachedModeStatements = rowLevel(after) ? attached.map(part =>
+    postgresTriggerModeSql(part.target, name, modes.get(part.ancestorOid)!)) : [];
   const guard = before && !rebuild && rowLevel(after) && (definitionChanged || modeStatements.length)
     ? preventTriggerTakeover(partName(tree[0]), name) : undefined;
   const existing = new Set(tree.map(part => part.oid));
   const unchanged = (named: readonly Member[], family: ReadonlyMap<string, Member>) =>
     named.filter(member => existing.has(member.relation) && family.get(member.relation)?.oid !== member.oid);
-  return { rebuild, guard, modeStatements, verify(current: Tree, catalogue: Catalogue) {
+  return { rebuild, guard, modeStatements, attachedModeStatements, verify(current: Tree, catalogue: Catalogue) {
     const named = catalogue.get(name) ?? [], actual = triggerFamily(current, named), root = actual.get(current[0].oid);
     const expectedModes = projectedModes(current);
     if (actual.size !== expectedModes.size ||

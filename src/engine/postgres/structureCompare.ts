@@ -51,10 +51,10 @@ const columnCategories = new Set(['default', 'nullability', 'column-comment', 'i
 const isRowSecurity = (category: PostgresStructureDifferenceCategory) => category === 'policy' || category === 'row-security';
 const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
-  policy: 14, comment: 15, rowSecurity: 16, partition: 17, partitionSecurity: 18 };
+  policy: 14, comment: 15, rowSecurity: 16, partition: 17, partitionFinalize: 18 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 export const postgresStructurePartitionPhase = phase.partition;
-export const postgresStructurePartitionSecurityPhase = phase.partitionSecurity;
+export const postgresStructurePartitionFinalizePhase = phase.partitionFinalize;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
 type Column = Facts['output']['columns'][number];
@@ -581,8 +581,13 @@ export function preparePostgresStructurePartitionSync(source: PostgresConnection
   pair: Awaited<ReturnType<typeof readPostgresStructurePair>>, selected: readonly string[], check: () => void) {
   const { left, right, report } = pair;
   const choices = new Set(selected);
-  if (left.partitions && right.partitions && report.differences.some(diff => diff.category === 'partition' && !diff.blocked && choices.has(diff.id)))
-    return preparePostgresPartitionAdditions(source, target, right.sql, left.partitions, right.partitions, choices, check);
+  if (left.partitions && right.partitions && report.differences.some(diff => diff.category === 'partition' && !diff.blocked && choices.has(diff.id))) {
+    const rootTriggerEdits = new Map(report.differences.flatMap(diff =>
+      diff.category === 'trigger' && !diff.blocked && choices.has(diff.id) ?
+        [[diff.name, !!((left.triggers.get(diff.name)?.native.eventBits ?? 0) & 1)] as const] : []));
+    return preparePostgresPartitionAdditions(source, target, right.sql, left.partitions, right.partitions, choices, check,
+      right.partitionTriggers, rootTriggerEdits);
+  }
 }
 
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
@@ -631,8 +636,9 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     else expected.delete(key);
   };
   for (const sql of partitions?.statements ?? []) add(phase.partition, sql);
-  // 同批复制叶分区记录时，要在写入和外键核对完成后才启用新分区的策略。
-  for (const sql of partitions?.policySql ?? []) add(phase.partitionSecurity, sql);
+  // 同批复制叶分区记录时，在写入和外键核对完成后才安装新分区的触发器与策略。
+  for (const sql of partitions?.triggerSql ?? []) add(phase.partitionFinalize, sql);
+  for (const sql of partitions?.policySql ?? []) add(phase.partitionFinalize, sql);
   const alterOnly = 'ALTER TABLE ONLY ' + right.sql + ' ';
   const alter = parentChanges ? 'ALTER TABLE ' + right.sql + ' ' : alterOnly;
   const newColumns = new Set(entries.filter(entry => entry.category === 'column' && !right.columns.has(entry.name)).map(entry => entry.name));
@@ -853,10 +859,11 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       const before = right.triggers.get(name), after = left.triggers.get(name);
       const definitionChanged = before?.definitionKey !== after?.definitionKey;
       const family = parentChanges && right.partitionTriggers
-        ? preparePostgresPartitionTrigger(parentChanges, right.partitionTriggers, name, before, after, definitionChanged) : undefined;
+        ? preparePostgresPartitionTrigger(parentChanges, right.partitionTriggers, name, before, after, definitionChanged, partitions?.bindings) : undefined;
       if (family) {
         partitionTriggerPlans.push(family);
         if (family.guard) add(phase.sequenceGuard, family.guard);
+        for (const sql of family.attachedModeStatements) add(phase.partitionFinalize, sql);
       }
       if (!after || family?.rebuild) add(phase.dropDependency, 'DROP TRIGGER ' + identifier + ' ON ' + right.sql + ' RESTRICT');
       if (!after) continue;
@@ -1044,7 +1051,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     partitionRelations: [...(partitions?.names ?? []), ...[...partitionIndexes.values()].flatMap(item => item.names)],
     stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans,
       [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp]),
-      [...constraintFamilies], [...validateChecks], partitions?.policyStamp]),
+      [...constraintFamilies], [...validateChecks], partitions?.policyStamp, partitions?.triggerStamp]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();

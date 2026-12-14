@@ -39,6 +39,10 @@ test('分别同步分区父表、中间分区和叶分区的行级策略，验�
       CREATE TABLE ${sourceLeft} PARTITION OF ${sourceMid} FOR VALUES IN ('a');
       CREATE TABLE policy_origin.right_src PARTITION OF ${source} FOR VALUES FROM (100) TO (200);
       CREATE TABLE policy_origin.protected_src PARTITION OF ${source} FOR VALUES FROM (200) TO (300);
+      CREATE FUNCTION public.note_on_attached_leaf() RETURNS trigger LANGUAGE plpgsql
+        AS $$BEGIN NEW.extra := NEW.extra || '-leaf'; RETURN NEW; END$$;
+      CREATE TRIGGER mark_attached_leaf BEFORE INSERT ON policy_origin.protected_src FOR EACH ROW
+        EXECUTE FUNCTION public.note_on_attached_leaf();
       CREATE POLICY protected_scope ON policy_origin.protected_src TO ${member} USING (tenant=8);
       ALTER TABLE ONLY policy_origin.protected_src ENABLE ROW LEVEL SECURITY;
       ALTER TABLE ONLY policy_origin.protected_src FORCE ROW LEVEL SECURITY;
@@ -119,7 +123,7 @@ test('分别同步分区父表、中间分区和叶分区的行级策略，验�
     await select('分区 "policy_origin"."protected_src"');
     await action(text.preview).click();
     await expect(modal.getByRole('group', { name: text.statements, exact: true }).locator('pre'))
-      .toContainText('CREATE POLICY "protected_scope"');
+      .toContainText(/CREATE TRIGGER "mark_attached_leaf"[\s\S]*CREATE POLICY "protected_scope"/);
     await confirmation.fill(database + '.' + target);
     await action(text.apply).click();
     await expect(modal.getByRole('status').filter({ hasText: '已同步并核对' })).toContainText('1 项');
@@ -131,7 +135,7 @@ test('分别同步分区父表、中间分区和叶分区的行级策略，验�
     await owner.query(`GRANT SELECT, INSERT ON ${added} TO ${member}`);
     await client.query(`INSERT INTO ${added}(id,lane,tenant) VALUES (201,'b',8)`);
     await expect(client.query(`INSERT INTO ${added}(id,lane,tenant) VALUES (202,'b',1)`)).rejects.toMatchObject({ code: '42501' });
-    expect(await visible(added)).toEqual([201]);
+    expect((await client.query(`SELECT id,extra FROM ${added} ORDER BY id`)).rows).toEqual([{ id: 201, extra: 'ok-leaf' }]);
     await owner.query(`ALTER TABLE ${source} ADD COLUMN batch_note text DEFAULT 'ok';
       ALTER POLICY middle_scope ON ${sourceMid} USING (tenant=3 AND batch_note='ok')`);
 

@@ -4,6 +4,8 @@ import { postgresStructureCompareZh, type PostgresStructureDifference, type Post
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './relationPreflight';
 import { postgresStructureTableName } from './structureDefinitions';
+import { checkPostgresAttachedTriggerNames, preparePostgresPartitionTriggerCopy,
+  type readPostgresPartitionTriggers } from './structurePartitionTriggers';
 import { preparePostgresPartitionPolicies } from './structurePolicies';
 import { postgresPartitionCreation, postgresPartitionSignature, readPostgresPartitionRoots, readPostgresPartitionTree,
   type PostgresPartitionMember } from './tableTransferPartitions';
@@ -15,6 +17,7 @@ const tableName = (part: PostgresPartitionMember) => quote(part.schema) + '.' + 
 const addedPartitionName = (root: string, source: string) => quote(postgresRelationName(root).schema) + '.' +
   quote('tabrelio_part_' + hash(root + '\0' + source).slice(0, 24));
 const differenceId = (key: string) => JSON.stringify(['partition', key]);
+const treeIssue = (part: PostgresPartitionMember) => part.localTriggerOnly ? undefined : part.issue;
 // 行级安全按关系回读，允许同批独立修改子分区策略而不改变父表的分区结构。
 const memberState = ({ localRowSecurity: _security, ...part }: PostgresPartitionMember) =>
   part.parent === '0' ? { ...part, comment: null, columns: [] } : part;
@@ -50,7 +53,8 @@ export async function readPostgresPairedPartitions(source: PostgresConnection, t
     const compatible = new Set<string>();
     for (const [key, { part, parent }] of left) {
       const corresponding = right.get(key)?.part;
-      if (part.issue || corresponding && (corresponding.issue || part.key !== corresponding.key) || key && !compatible.has(parent)) continue;
+      if (treeIssue(part) || corresponding && (treeIssue(corresponding) || part.key !== corresponding.key) ||
+          key && !compatible.has(parent)) continue;
       if (!key && !corresponding) continue;
       const from = tableName(part), to = corresponding ? tableName(corresponding) : addedPartitionName(targetRoot, from);
       const occupied = bindings.has(from) || reserved.has(to);
@@ -71,9 +75,9 @@ export function postgresPartitionDifferences(source: readonly PostgresPartitionM
   const parentIssue = (key: string): string | undefined => {
     const origin = left.get(key)!;
     const destination = right.get(key);
-    if (origin.part.issue) return origin.part.issue;
+    const issue = treeIssue(origin.part) ?? (destination && treeIssue(destination.part));
+    if (issue) return issue;
     if (destination) {
-      if (destination.part.issue) return destination.part.issue;
       if (!destination.part.owned) return '需要有修改目标父分区的权限';
       if (origin.part.key !== destination.part.key || JSON.stringify(origin.part.defaults) !== JSON.stringify(destination.part.defaults))
         return '对应父分区的分区键或本地默认值不同';
@@ -81,6 +85,7 @@ export function postgresPartitionDifferences(source: readonly PostgresPartitionM
     return key ? parentIssue(origin.parent) : undefined;
   };
   const describe = (part?: PostgresPartitionMember) => part && [tableName(part), part.bound, part.key && 'PARTITION BY ' + part.key,
+    part.localTriggerOnly && postgresStructureCompareZh.partitionLocalTriggers,
     part.localRowSecurity && postgresStructureCompareZh.partitionLocalSecurity]
     .filter(Boolean).join('\n');
   const differences: PostgresStructureDifference[] = [];
@@ -100,13 +105,16 @@ export function postgresPartitionDifferences(source: readonly PostgresPartitionM
 /** 在已有分区树中按层补建空分区。旧分区保持原身份，边界冲突由 PostgreSQL 在同一事务内拦截。 */
 export async function preparePostgresPartitionAdditions(sourceConnection: PostgresConnection, targetConnection: PostgresConnection,
   table: string, source: readonly PostgresPartitionMember[], target: readonly PostgresPartitionMember[],
-  selected: ReadonlySet<string>, check: () => void) {
+  selected: ReadonlySet<string>, check: () => void, targetTriggers: Awaited<ReturnType<typeof readPostgresPartitionTriggers>>,
+  rootTriggerEdits: ReadonlyMap<string, boolean>) {
   const { schema } = postgresRelationName(table);
   const left = byBound(source), right = byBound(target);
   const names = new Map([...right].map(([key, { part }]) => [key, tableName(part)]));
   const creations = new Map<string, ReturnType<typeof postgresPartitionCreation>>();
+  const addedParts = new Map<string, PostgresPartitionMember>();
+  const attachesTo = new Map([...right].map(([key, { part }]) => [key, part.oid]));
   const security = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionPolicies>>>();
-  const bindings: { sourceOid: string; source: string; target: string; difference: string; leaf: boolean }[] = [];
+  const bindings: { sourceOid: string; source: string; target: string; difference: string; leaf: boolean; ancestorOid: string }[] = [];
   for (const [key, { part, parent }] of left) {
     if (!key || !selected.has(differenceId(key))) continue;
     const targetParent = names.get(parent);
@@ -114,8 +122,11 @@ export async function preparePostgresPartitionAdditions(sourceConnection: Postgr
     const from = tableName(part);
     const to = addedPartitionName(table, from);
     creations.set(key, postgresPartitionCreation(part, to, targetParent));
+    addedParts.set(key, part);
+    const ancestor = attachesTo.get(parent)!;
+    attachesTo.set(key, ancestor);
     names.set(key, to);
-    bindings.push({ sourceOid: part.oid, source: from, target: to, difference: differenceId(key), leaf: !part.key });
+    bindings.push({ sourceOid: part.oid, source: from, target: to, difference: differenceId(key), leaf: !part.key, ancestorOid: ancestor });
     if (part.localRowSecurity)
       security.set(key, await preparePostgresPartitionPolicies(sourceConnection, targetConnection, part.oid, to, check));
   }
@@ -123,11 +134,18 @@ export async function preparePostgresPartitionAdditions(sourceConnection: Postgr
   const objects = parts.flatMap(part => part.names);
   if (objects.length === 0 || new Set(objects).size !== objects.length) throw Error('无法核对待建分区或索引名称');
   await preflightPostgresNewRelation(targetConnection, { database: targetConnection.database, schema }, objects[0], [], '分区', objects.slice(1));
+  const triggers = [...addedParts.values()].some(part => part.localTriggerOnly) ?
+    await preparePostgresPartitionTriggerCopy(sourceConnection, targetConnection, [...addedParts.values()],
+      new Map(bindings.map(part => [part.sourceOid, part.target])), check, { attach: true }) : undefined;
+  checkPostgresAttachedTriggerNames(target, targetTriggers, (triggers?.local ?? []).map(({ relation, name }) =>
+    ({ parent: bindings.find(part => part.sourceOid === relation)!.ancestorOid, name })), rootTriggerEdits);
   const root = target[0];
   return {
     names: objects.map(name => quote(schema) + '.' + quote(name)),
     bindings,
     statements: ["SET LOCAL default_tablespace = ''", ...parts.flatMap(part => part.beforeData), ...parts.flatMap(part => part.afterData)],
+    triggerSql: triggers?.statements ?? [],
+    triggerStamp: triggers?.stamp,
     policySql: [...security.values()].flatMap(plan => plan.statements),
     policyStamp: [...security].map(([key, plan]) => [key, plan.stamp]),
     async verify(actual: readonly PostgresPartitionMember[] | undefined) {
@@ -137,11 +155,12 @@ export async function preparePostgresPartitionAdditions(sourceConnection: Postgr
       for (const [key, { part, parent }] of members) {
         const creation = creations.get(key);
         const matches = creation
-          ? !part.issue && !!part.localRowSecurity === security.has(key) &&
+          ? !treeIssue(part) && part.localTriggerOnly === addedParts.get(key)?.localTriggerOnly && !!part.localRowSecurity === security.has(key) &&
             postgresPartitionSignature(part, tableName(part), names.get(parent)) === creation.expected
           : right.has(key) && JSON.stringify(memberState(part)) === JSON.stringify(memberState(right.get(key)!.part));
         if (!matches) throw Error('实际分区或本地定义与同步预览不同：' + tableName(part));
       }
+      await triggers?.verify([...addedParts.keys()].map(key => members.get(key)!.part));
       for (const [key, plan] of security) await plan.verify(members.get(key)!.part.oid);
     },
   };

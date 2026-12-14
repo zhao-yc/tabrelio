@@ -1042,14 +1042,26 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
   const alert = batch.getByRole('alert');
   const binding = `SELECT oid::text, confrelid::text AS parent, conindid::text AS key
     FROM pg_constraint WHERE conrelid=$1::regclass AND conname='leaf_fk' AND conparentid=0`;
+  const routine = `CREATE FUNCTION public.tabrelio_attach_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN NEW.payload := NEW.payload || decode(TG_ARGV[0],'hex'); RETURN NEW; END $$`;
   try {
     await left.connect(); await right.connect();
     await left.query(`CREATE SCHEMA ${postgresIdentifier(origin)};
+      ${routine};
       CREATE TABLE ${from('stock')} ${root};
       CREATE TABLE ${from('old')} PARTITION OF ${from('stock')} FOR VALUES FROM (0) TO (10);
       CREATE TABLE ${from('branch')} PARTITION OF ${from('stock')} FOR VALUES FROM (10) TO (20) PARTITION BY LIST(id);
       CREATE TABLE ${from('leaf')} PARTITION OF ${from('branch')} DEFAULT;
       INSERT INTO ${from('stock')}(bucket,id,payload) VALUES (15,7,decode('00ff','hex'));
+      CREATE TRIGGER root_mark BEFORE UPDATE OF payload ON ${from('stock')} FOR EACH ROW
+        EXECUTE FUNCTION public.tabrelio_attach_mark('');
+      ALTER TABLE ${from('stock')} ENABLE ALWAYS TRIGGER root_mark;
+      CREATE TRIGGER branch_mark BEFORE INSERT ON ${from('branch')} FOR EACH ROW
+        EXECUTE FUNCTION public.tabrelio_attach_mark('cd');
+      ALTER TABLE ${from('branch')} ENABLE ALWAYS TRIGGER branch_mark;
+      COMMENT ON TRIGGER branch_mark ON ${from('leaf')} IS '叶片克隆备注';
+      CREATE TRIGGER leaf_mark BEFORE INSERT ON ${from('leaf')} FOR EACH ROW
+        EXECUTE FUNCTION public.tabrelio_attach_mark('ef');
       CREATE POLICY branch_scope ON ${from('branch')} FOR SELECT TO PUBLIC USING (bucket=15);
       ALTER TABLE ONLY ${from('branch')} ENABLE ROW LEVEL SECURITY;
       ALTER TABLE ONLY ${from('branch')} FORCE ROW LEVEL SECURITY;
@@ -1059,10 +1071,18 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       CREATE TABLE ${from('new_events')} ${dependent}; INSERT INTO ${from('new_events')} VALUES (99,NULL,NULL);
       CREATE VIEW ${from('report')} AS SELECT e.event,e.bucket,e.id FROM ${from('leaf')} s JOIN ${from('live')} e USING(bucket,id);`);
     await right.query(`CREATE SCHEMA ${postgresIdentifier(origin)}; CREATE SCHEMA ${postgresIdentifier(target)};
+      ${routine};
       CREATE TABLE ${from('leaf')}(bucket int,id int,PRIMARY KEY(bucket,id)); INSERT INTO ${from('leaf')} VALUES (15,7);
       CREATE TABLE ${to('stock')} ${root};
       CREATE TABLE ${to('keep')} PARTITION OF ${to('stock')} FOR VALUES FROM (0) TO (10);
       INSERT INTO ${to('stock')}(bucket,id) VALUES (1,9);
+      CREATE TRIGGER root_mark BEFORE UPDATE OF payload ON ${to('stock')} FOR EACH ROW
+        EXECUTE FUNCTION public.tabrelio_attach_mark('');
+      ALTER TABLE ONLY ${to('keep')} DISABLE TRIGGER root_mark;
+      CREATE TRIGGER keep_mark BEFORE UPDATE OF payload ON ${to('keep')} FOR EACH ROW
+        EXECUTE FUNCTION public.tabrelio_attach_mark('');
+      CREATE TRIGGER leaf_mark BEFORE UPDATE OF payload ON ${to('stock')} FOR EACH ROW
+        EXECUTE FUNCTION public.tabrelio_attach_mark('');
       CREATE POLICY root_scope ON ${to('stock')} FOR SELECT TO PUBLIC USING (bucket<10);
       ALTER TABLE ONLY ${to('stock')} ENABLE ROW LEVEL SECURITY;
       ALTER TABLE ONLY ${to('stock')} FORCE ROW LEVEL SECURITY;
@@ -1077,6 +1097,13 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid
       JOIN pg_policy p ON p.polrelid=c.oid ORDER BY p.polname`, [to('stock')])).rows;
     const originalPolicies = await policies();
+    const triggers = async () => (await right.query(`
+      SELECT g.oid::text, g.tgname AS name, g.tgenabled AS mode, n.level,
+        g.tgrelid::text AS relation, g.tgparentid::text AS parent, n.parentrelid::oid::text AS parent_relation,
+        obj_description(g.oid,'pg_trigger') AS comment
+      FROM pg_partition_tree($1::regclass) n JOIN pg_trigger g ON g.tgrelid=n.relid
+      WHERE NOT g.tgisinternal ORDER BY name,n.level,g.oid`, [to('stock')])).rows;
+    const originalTriggers = await triggers();
     await page.evaluate(async profiles => {
       for (const item of profiles) await window.dbark.invoke('connections.save', item);
     }, [profile('已有分区来源', database, port), profile('已有分区目标', destination, targetPort)]);
@@ -1126,6 +1153,11 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
     await stock.getByRole('checkbox', { name: `${structure.categories.partition} ${from('branch')}`, exact: true }).check();
     await details('report').locator('summary').click();
     await details('report').getByRole('checkbox', { name: viewText.actions.create, exact: true }).check();
+    await preview.click();
+    await expect(alert).toContainText('待建分区的独立触发器与目标父分区的同名克隆冲突：leaf_mark');
+    expect(await triggers()).toEqual(originalTriggers);
+    await stock.getByRole('checkbox', { name: '触发器 leaf_mark', exact: true }).check();
+    await stock.getByRole('checkbox', { name: '触发器 root_mark', exact: true }).check();
     const plan = async (copyData = false) => {
       await preview.click();
       await expect(review.or(alert).first()).toBeVisible();
@@ -1138,6 +1170,8 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       expect(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`)).toBeLessThan(sql.indexOf(`REFERENCES ${references[0]}`));
       const rolePolicy = sql.indexOf('CREATE POLICY "leaf_scope"');
       expect(rolePolicy).toBeGreaterThan(sql.lastIndexOf(`REFERENCES ${references[0]}`));
+      const localTrigger = sql.indexOf('CREATE TRIGGER "leaf_mark"');
+      expect(localTrigger).toBeGreaterThan(sql.lastIndexOf(`REFERENCES ${references[0]}`));
       if (copyData) {
         const insert = sql.indexOf(`INSERT INTO ${references[0]}`);
         expect(insert).toBeGreaterThan(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`));
@@ -1158,6 +1192,7 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
         [leaf, to('new_events'), to('report')])).rows).toEqual([{ leaf: null, added: null, report: null }]);
       expect((await right.query('SELECT count(*)::int AS members FROM pg_partition_tree($1::regclass)', [to('stock')])).rows).toEqual([{ members: 2 }]);
       expect(await policies()).toEqual(originalPolicies);
+      expect(await triggers()).toEqual(originalTriggers);
     };
     await unchanged();
     await copy.check();
@@ -1202,6 +1237,18 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
     expect((await right.query(`SELECT bucket,id,encode(payload,'hex') AS payload,size FROM ${leaf}`)).rows)
       .toEqual([{ bucket: 15, id: 7, payload: '00ff', size: 2 }]);
     expect((await right.query(`SELECT * FROM ${to('report')}`)).rows).toEqual([{ event: 1, bucket: 15, id: 7 }]);
+    const afterTriggers = await triggers();
+    const rootFamily = afterTriggers.filter(trigger => trigger.name === 'root_mark');
+    expect(rootFamily.map(({ level, mode }) => [level, mode])).toEqual([[0, 'A'], [1, 'D'], [1, 'A'], [2, 'A']]);
+    expect(rootFamily.slice(0, 2).map(({ oid }) => oid)).toEqual(originalTriggers.filter(trigger => trigger.name === 'root_mark').map(({ oid }) => oid));
+    expect(afterTriggers.find(trigger => trigger.name === 'keep_mark')).toEqual(originalTriggers.find(trigger => trigger.name === 'keep_mark'));
+    const branch = afterTriggers.filter(trigger => trigger.name === 'branch_mark');
+    expect(branch).toMatchObject([{ level: 1, mode: 'A', parent: '0' },
+      { relation: targetLeaf.oid, level: 2, mode: 'A', parent: branch[0].oid, comment: '叶片克隆备注' }]);
+    expect(afterTriggers.filter(trigger => trigger.name === 'leaf_mark'))
+      .toMatchObject([{ relation: targetLeaf.oid, level: 2, mode: 'O', parent: '0' }]);
+    expect((await right.query(`INSERT INTO ${leaf}(bucket,id,payload) VALUES(15,8,decode('aa','hex'))
+      RETURNING encode(payload,'hex') AS payload`)).rows).toEqual([{ payload: 'aacdef' }]);
     expect((await right.query(`SELECT EXISTS (SELECT FROM pg_rewrite r JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
       WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass AND d.refobjid=$2::oid) AS bound`,
       [to('report'), targetLeaf.oid])).rows).toEqual([{ bound: true }]);
