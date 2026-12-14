@@ -7,6 +7,7 @@ export const excelTransferServices: ExcelTransferServices = {
   listSheets: (fileToken, taskId = crypto.randomUUID()) => invoke('excel.sheets', { fileToken, taskId }),
   preview: input => invoke('excel.preview', { ...input, taskId: input.taskId ?? crypto.randomUUID() }),
   targetColumns: async (target, taskId) => (await invoke('metadata.table', { ...target, taskId })).columns.filter(column => !column.generated),
+  importKeys: (target, taskId) => invoke('files.importKeys', { ...target, taskId }),
   exportTable: input => invoke('excel.export', input),
   importTable: input => invoke('excel.import', input),
   cancel: taskId => invoke('query.cancel', { taskId }),

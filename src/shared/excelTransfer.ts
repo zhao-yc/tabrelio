@@ -49,8 +49,8 @@ export interface ExcelFieldMapping { source: string; target: string; }
 export interface ExcelImportSelection extends ExcelImportOptions { fileToken: string; mapping: ExcelFieldMapping[]; fingerprint: string; }
 export interface ExcelTransferTarget { connectionId: string; database: string; table: string; }
 export interface ExcelExportRequest extends ExcelTransferTarget { fileToken: string; taskId: string; scope?: 'sample' | 'all'; }
-export interface ExcelImportRequest extends ExcelTransferTarget, ExcelImportSelection { taskId: string; }
-export interface ExcelImportResult { rows: number; errors: string[]; }
+export interface ExcelImportRequest extends ExcelTransferTarget, ExcelImportSelection { taskId: string; conflict?: import('./fileImportConflict').FileImportConflictSelection; }
+export interface ExcelImportResult { rows: number; errors: string[]; conflicts?: import('./fileImportConflict').FileImportConflictReport; }
 export interface ExcelTransferProgress { message: string; progress: number; }
 
 /** 界面只传文件令牌；实际路径由主进程私下注入引擎，不通过此接口泄漏。 */
@@ -59,6 +59,7 @@ export interface ExcelTransferServices {
   listSheets(fileToken: string, taskId?: string): Promise<ExcelSheet[]>;
   preview(input: ExcelImportOptions & { fileToken: string; taskId?: string }): Promise<ExcelSheetPreview>;
   targetColumns(target: ExcelTransferTarget, taskId: string): Promise<ExcelColumn[]>;
+  importKeys?(target: ExcelTransferTarget, taskId: string): Promise<import('./fileImportConflict').FileImportKeyCatalog>;
   exportTable(input: ExcelExportRequest): Promise<{ rows: number }>;
   importTable(input: ExcelImportRequest): Promise<ExcelImportResult>;
   cancel(taskId: string): Promise<void>;

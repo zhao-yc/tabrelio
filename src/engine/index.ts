@@ -151,7 +151,7 @@ import type { FileImportResult, SqlFileImportReceipt } from '../shared/sqlFileIm
 import { sqlFileImportMessage } from '../shared/sqlFileImport';
 import { SqlFileImportPositions } from './sqlFileImportPosition';
 import { createSqlFileImportEvidence, finishSqlFileImportEvidence, sqlFileImportTransaction, type SqlFileImportEvidence } from './sqlFileImportReceipt';
-import { fileImportConflict } from '../shared/fileImportConflict';
+import { excelImportConflict, fileImportConflict, type FileImportConflictSelection } from '../shared/fileImportConflict';
 import { readFileImportKeyCatalog } from './fileImportConflictCatalog';
 import { createFileImportConflictEvidence, finishFileImportConflictEvidence, importFileWithConflict, type FileImportConflictControl, type FileImportConflictEvidence } from './fileImportConflict';
 
@@ -1141,7 +1141,16 @@ export class Engine {
         if (this.taskIdInUse(input.taskId)) throw new Error('任务编号已在执行');
         return this.excelReads.run(command, input as any);
       }
-      case 'excel.import': fileImportConflict('xlsx', input); fileImportTransactionMode('xlsx', input); this.assertFile(input); return this.withFileTask(input, '导入 Excel', task => this.importExcel(task, input));
+      case 'excel.import': {
+        const conflict = excelImportConflict(input);
+        fileImportTransactionMode('xlsx', input);
+        this.assertFile(input);
+        if (!conflict) return this.withFileTask(input, '导入 Excel', task => this.importExcel(task, input));
+        if (!Array.isArray(input.mapping) || !input.mapping.length || !/^[a-f0-9]{64}$/.test(input.fingerprint))
+          throw Error('Excel 导入需要已预览的工作簿和字段映射');
+        const evidence = createFileImportConflictEvidence(input.taskId, conflict.mode);
+        return this.withConflictImport(input, evidence, task => this.importExcel(task, input, { selection: conflict, evidence }));
+      }
       case 'excel.export': this.assertFile(input); return this.withFileTask(input, '导出 Excel', task => this.exportExcel(task, input));
       case 'files.importKeys': return this.readImportKeys(input);
       case 'files.import': {
@@ -2926,16 +2935,30 @@ export class Engine {
     }
   }
 
-  /** Excel 在写入前重验完整工作表、指纹与目标映射，再复用文件导入的分批事务和参数绑定。 */
-  private async importExcel(task: RunningTask, input: Input): Promise<{ rows: number; errors: string[] }> {
+  /** Excel 在写入前重验完整工作表、指纹与目标映射。匹配键模式仅在一个目标事务内提交。 */
+  private async importExcel(task: RunningTask, input: Input,
+    conflict?: { selection: FileImportConflictSelection; evidence: FileImportConflictEvidence }): Promise<FileImportResult> {
     const options = { filePath: input.filePath, sheetId: input.sheetId, headerRow: input.headerRow, firstDataRow: input.firstDataRow, lastDataRow: input.lastDataRow, protocol: input.protocol, checkCancelled: () => this.checkCancelled(task) };
-    const sample = await previewExcelSheet(options);
-    if (sample.fingerprint !== input.fingerprint) throw new Error('工作簿自预览后已发生变化，请重新预览并确认字段映射');
-    const info = await metadata.tableInfo(task.managed, input.database, input.table);
-    validateExcelMapping(input.mapping, sample.columns, info.columns.filter(column => !column.generated).map(column => column.name));
-    // 与表格修改共用可靠键、InnoDB 和类型化参数策略；仅追加，不更新既有记录。
-    buildChanges(info, []);
-    return this.importFile(task, { ...input, format: 'xlsx', mapping: Object.fromEntries(input.mapping.map((item: { source: string; target: string }) => [item.source, item.target])) }, readExcelRows({ ...options, expectedFingerprint: input.fingerprint }));
+    let stage: 'read' | 'prepare-batch' = 'read';
+    let mapping: Record<string, string>;
+    try {
+      const sample = await previewExcelSheet(options);
+      if (sample.fingerprint !== input.fingerprint) throw Error('工作簿自预览后已发生变化，请重新预览并确认字段映射');
+      stage = 'prepare-batch';
+      const info = await metadata.tableInfo(task.managed, input.database, input.table);
+      validateExcelMapping(input.mapping, sample.columns, info.columns.filter(column => !column.generated).map(column => column.name));
+      if (!conflict) buildChanges(info, []);
+      mapping = Object.fromEntries(input.mapping.map((item: { source: string; target: string }) => [item.source, item.target]));
+    } catch (error) {
+      if (!conflict) throw error;
+      conflict.evidence.result.conflicts!.failure = { stage, message: stage === 'read'
+        ? '工作簿读取失败或自预览后已变化，请重新预览' : '目标表或字段映射无法通过核验，请重新读取目标并核对映射' };
+      return finishFileImportConflictEvidence(conflict.evidence, task.cancelled);
+    }
+    const records = readExcelRows({ ...options, expectedFingerprint: input.fingerprint });
+    if (conflict) return importFileWithConflict({ connectionId: input.connectionId, database: input.database, table: input.table },
+      'xlsx', mapping, conflict.selection, 'atomic', records, conflict.evidence, this.conflictImportControl(task));
+    return this.importFile(task, { ...input, format: 'xlsx', mapping }, records);
   }
 
   /** 独立连接以一致性快照流式读表；有限样本明确限制 1000 行，完整范围仍受 XLSX 产品预算约束。 */

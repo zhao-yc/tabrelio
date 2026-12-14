@@ -24,7 +24,7 @@ export function importConflictKeyReason(source: ImportConflictSource, key: FileI
 
 interface Services {
   current(source: ImportConflictSource): boolean;
-  open(source: ImportConflictSource): Promise<unknown>;
+  open?(source: ImportConflictSource): Promise<unknown>;
   read(source: ImportConflictSource, taskId: string): Promise<unknown>;
   cancel(taskId: string): Promise<unknown>;
   cancelFailure?(): void;
@@ -66,7 +66,7 @@ export class ImportConflictController {
     timer = setTimeout(() => { interrupt(text.timeout); this.cancelRead(pending); }, this.services.timeoutMs ?? 15000);
     try {
       const reading = (async () => {
-        await this.services.open(source); if (!active()) throw Error(text.stale);
+        await this.services.open?.(source); if (!active()) throw Error(text.stale);
         pending.readSent = true;
         const value = fileImportKeyCatalogSchema.parse(await this.services.read(source, pending.taskId));
         if (!active()) throw Error(text.stale);

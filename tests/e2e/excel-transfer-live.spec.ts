@@ -8,6 +8,8 @@ import { enabled, isolatedDatabase, type LiveContext } from './live-helpers';
 import { excelImportZh } from '../../src/shared/excelTransfer';
 import { importMappingZh } from '../../src/renderer/locales/importMapping.zh-CN';
 import { importPresetsZh } from '../../src/renderer/locales/importPresets.zh-CN';
+import { fileImportConflictZh as conflictText } from '../../src/renderer/locales/fileImportConflict.zh-CN';
+import { excelTransferZh as excelText } from '../../src/renderer/locales/excelTransfer.zh-CN';
 
 test.use({ trace: 'off' });
 
@@ -39,6 +41,108 @@ async function excelDialog(mode: 'import' | 'export', path: string, chooseImmedi
   if (chooseImmediately) await modal.locator('.file-picker').click();
   return modal;
 }
+
+test('Excel 按主键跳过和合并，工作簿变化或其他唯一键冲突时保留原记录', async ({}, info) => {
+  test.skip(!enabled || process.env.DBARK_XLSX_CONFLICT_NATIVE !== '1', '需要本轮隔离实例');
+  const dialect = process.env.DBARK_SEARCH_EDIT_DIALECT, port = Number(process.env.DBARK_TEST_PORT);
+  if (process.env.DBARK_TEST_HOST !== '127.0.0.1' || (dialect !== 'mysql' && dialect !== 'mariadb') ||
+      !Number.isInteger(port) || port <= 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(process.env.DBARK_TEST_PASSWORD ?? '') ||
+      !/^tabrelio-search-[a-f0-9]{12}$/.test(process.env.DBARK_MYSQL_SEARCH_CONTAINER ?? '')) throw Error('需要本轮回环隔离库');
+  test.setTimeout(90000);
+  await isolatedDatabase(async context => {
+    const { observer } = context;
+    const table = 'excel_conflicts', id = '18446744073709551615', amount = '123456789012345678.123456789012';
+    await observer.query('USE ??', [context.database]);
+    await observer.query(`CREATE TABLE ${table} (id BIGINT UNSIGNED PRIMARY KEY, sku VARCHAR(20) NOT NULL UNIQUE,
+      amount DECIMAL(30,12), note VARCHAR(40), payload VARBINARY(8)) ENGINE=InnoDB`);
+    await observer.query(`INSERT INTO ${table} VALUES (3,'reserved',3,'范围外',X'0300'),(?, 'existing',1,'原记录',X'01')`, [id]);
+    const path = join(dataDir, '合成 Excel 匹配.xlsx');
+    const makeWorkbook = async (sku: string) => {
+      const book = new ExcelJS.Workbook();
+      book.addWorksheet('数据').addRows([['id', 'sku', 'amount', 'note', 'payload'],
+        [id, 'existing', amount, '\\N', '\\B:AP8='], ['2', sku, '2.500000000000', '新增行', '\\B:EA==']]);
+      await book.xlsx.writeFile(path);
+    };
+    const read = async () => (await observer.query<RowDataPacket[]>(`SELECT CAST(id AS CHAR) AS id, sku,
+      CAST(amount AS CHAR) AS amount, note, HEX(payload) AS payload FROM ${table} ORDER BY ${table}.id`))[0];
+    const original = await read();
+    await openTable(context, table);
+    const prepare = async () => {
+      const modal = await excelDialog('import', path);
+      await modal.getByRole('combobox', { name: excelText.protocol, exact: true }).selectOption('dbark-v1');
+      await expect(modal.getByRole('combobox', { name: '字段“id”的目标列', exact: true })).toHaveValue('id');
+      return modal;
+    };
+    const strategy = (modal: Awaited<ReturnType<typeof prepare>>) => modal.getByLabel(conflictText.mode, { exact: true });
+    const apply = (modal: Awaited<ReturnType<typeof prepare>>) => modal.getByRole('button', { name: excelText.startImport, exact: true });
+    const selectKey = async (modal: Awaited<ReturnType<typeof prepare>>, mode: string) => {
+      await strategy(modal).selectOption(mode);
+      await expect(apply(modal)).toBeDisabled();
+      await modal.getByLabel(conflictText.key, { exact: true }).selectOption('PRIMARY');
+    };
+    const receipt = (modal: Awaited<ReturnType<typeof prepare>>) => modal.getByRole('status', { name: conflictText.report, exact: true });
+    const counts = async (modal: Awaited<ReturnType<typeof prepare>>, kind: string, values: string[]) => {
+      await expect(receipt(modal).getByRole('row').filter({ has: page.getByRole('rowheader', { name: kind, exact: true }) })
+        .getByRole('cell')).toHaveText(values);
+    };
+    const close = (modal: Awaited<ReturnType<typeof prepare>>) => modal.getByRole('button', { name: excelText.done, exact: true }).click();
+
+    await makeWorkbook('new-row');
+    const stale = await prepare();
+    await selectKey(stale, 'upsert');
+    await makeWorkbook('workbook-changed');
+    await apply(stale).click();
+    await expect(receipt(stale)).toContainText('自预览后已变化');
+    await counts(stale, conflictText.committed, ['0', '0', '0', '0']);
+    expect(await read()).toEqual(original);
+    await close(stale);
+
+    await makeWorkbook('reserved');
+    const blocked = await prepare();
+    await selectKey(blocked, 'upsert');
+    await apply(blocked).click();
+    await expect(receipt(blocked)).toContainText(conflictText.batches['rolled-back']);
+    await counts(blocked, conflictText.acknowledged, ['0', '1', '0', '0']);
+    await counts(blocked, conflictText.committed, ['0', '0', '0', '0']);
+    expect(await read()).toEqual(original);
+    await close(blocked);
+
+    await makeWorkbook('new-row');
+    const skipped = await prepare();
+    await selectKey(skipped, 'skip-existing');
+    await apply(skipped).click();
+    await expect(receipt(skipped)).toContainText(conflictText.completed);
+    await counts(skipped, conflictText.committed, ['1', '0', '1', '0']);
+    expect(await read()).toEqual([{ id: '2', sku: 'new-row', amount: '2.500000000000', note: '新增行', payload: '10' }, ...original]);
+    await close(skipped);
+
+    await observer.query(`DELETE FROM ${table} WHERE id=2`);
+    const updated = await prepare();
+    await selectKey(updated, 'update-existing');
+    await apply(updated).click();
+    await expect(receipt(updated)).toContainText(conflictText.completed);
+    await counts(updated, conflictText.committed, ['0', '1', '0', '1']);
+    expect(await read()).toEqual([original[0], { id, sku: 'existing', amount, note: null, payload: '00FF' }]);
+    await close(updated);
+    await observer.query(`UPDATE ${table} SET amount=1,note='原记录',payload=X'01' WHERE id=?`, [id]);
+
+    const merged = await prepare();
+    await selectKey(merged, 'upsert');
+    const mappedNote = merged.getByRole('combobox', { name: '字段“note”的目标列', exact: true });
+    await mappedNote.fill('');
+    await expect(strategy(merged)).toHaveValue('insert');
+    await mappedNote.fill('note');
+    await selectKey(merged, 'upsert');
+    await apply(merged).click();
+    await expect(receipt(merged)).toContainText(conflictText.completed);
+    await counts(merged, conflictText.committed, ['1', '1', '0', '0']);
+    expect(await read()).toEqual([
+      { id: '2', sku: 'new-row', amount: '2.500000000000', note: '新增行', payload: '10' }, original[0],
+      { id, sku: 'existing', amount, note: null, payload: '00FF' },
+    ]);
+    await close(merged);
+  }, info, { dialect, captureFailureScreenshot: false });
+});
 
 test('XLSX 无标题时按列位置映射，并仅提交首末行之间的数据', async ({}, info) => {
   test.skip(!enabled || process.env.DBARK_XLSX_ROW_RANGE_NATIVE !== '1', '需要本轮隔离实例');

@@ -14,7 +14,7 @@ export function ConnectedExcelTransferDialog(props: ExcelTransferTarget & { mode
     target={{ connectionId: props.connectionId, database: props.database, table: props.table }}
     options={{ format: 'xlsx', encoding: 'utf8' }} initialExcelSettings={batch} current={props.batchCurrent}
     onBack={() => setBatch(undefined)} onDone={props.onClose}/>;
-  return <ExcelTransferDialog {...props} onBatch={props.mode === 'import' && props.batchCurrent ? settings => {
+  return <ExcelTransferDialog {...props} sourceCurrent={props.batchCurrent} onBatch={props.mode === 'import' && props.batchCurrent ? settings => {
     if (props.batchCurrent?.()) setBatch(settings);
   } : undefined} services={excelTransferServices} onTaskStart={setTaskId} progress={task}/>;
 }

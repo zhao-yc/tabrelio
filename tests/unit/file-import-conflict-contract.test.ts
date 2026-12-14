@@ -44,6 +44,20 @@ describe('CSV/JSON显式冲突策略契约', () => {
     for (const value of [inherited, accessor, hidden, { ...input(), conflict: nested }, { ...input(), conflict: { ...selection(), key: { name: 'PRIMARY', columns: columnGetter } } }]) expect(() => validateCommand('files.import', value)).toThrow();
     expect(reads).toBe(0);
   });
+  it('工作簿只在带工作表指纹的 Excel 入口接受显式匹配键', () => {
+    const { format: _format, encoding: _encoding, mapping, ...target } = input();
+    const workbook = { ...target, sheetId: 'sheet', headerRow: 1, protocol: 'dbark-v1', fingerprint: hash,
+      mapping: Object.entries(mapping).map(([source, target]) => ({ source, target })) };
+    for (const mode of fileImportConflictModes)
+      expect(validateCommand('excel.import', { ...workbook, conflict: selection(mode) })).toMatchObject({ conflict: selection(mode) });
+    expect(() => validateCommand('excel.import', { ...workbook, fingerprint: '', conflict: selection() })).toThrow();
+    expect(() => validateCommand('excel.import', { ...workbook, transactionMode: 'batch', conflict: selection() })).toThrow();
+    expect(() => validateCommand('excel.import', { ...workbook, conflict: undefined })).toThrow();
+    let reads = 0;
+    expect(() => validateCommand('excel.import', { ...workbook, get conflict() { reads++; return selection(); } })).toThrow();
+    expect(reads).toBe(0);
+    expect(() => validateCommand('files.import', { ...input(), format: 'xlsx', excelOptions: { sheetId: 'sheet', headerRow: 1, protocol: 'dbark-v1' }, conflict: selection() })).toThrow();
+  });
   it('配置深复制，列顺序精确且不能稀疏、重复或借数组附加属性', () => {
     const source = selection(), parsed = fileImportConflict('json', { conflict: source })!;
     source.key.columns[0] = 'changed'; expect(parsed.key.columns).toEqual(['tenant', 'external_key']);

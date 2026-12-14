@@ -1,6 +1,12 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CellValue, FileChoice } from '../../shared/contracts';
-import { excelImportZh, excelRowRangeMessage, excelRowRangeSchema, validateExcelMapping, type ExcelColumn, type ExcelImportOptions, type ExcelFieldMapping, type ExcelRowRange, type ExcelSheet, type ExcelSheetPreview, type ExcelTextProtocol, type ExcelTransferProgress, type ExcelTransferServices, type ExcelTransferTarget } from '../../shared/excelTransfer';
+import { excelImportZh, excelRowRangeMessage, excelRowRangeSchema, validateExcelMapping, type ExcelColumn, type ExcelImportOptions, type ExcelImportResult, type ExcelFieldMapping, type ExcelRowRange, type ExcelSheet, type ExcelSheetPreview, type ExcelTextProtocol, type ExcelTransferProgress, type ExcelTransferServices, type ExcelTransferTarget } from '../../shared/excelTransfer';
+import { fileImportConflictReportSchema, type FileImportConflictReport, type FileImportConflictSelection } from '../../shared/fileImportConflict';
+import { ImportConflictController, initialImportConflictState, type ImportConflictMode, type ImportConflictSource } from '../importConflict';
+import { fileImportConflictZh as conflictText } from '../locales/fileImportConflict.zh-CN';
+import { ImportConflictFields } from './ImportConflictFields';
+import { ImportConflictReport } from './ImportConflictReport';
+import { useWorkspace } from '../store';
 import { excelTransferZh as text } from '../locales/excelTransfer.zh-CN';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
 import { ExcelRowRangeFields } from './ExcelImportFields';
@@ -16,6 +22,7 @@ import '../excelTransfer.css';
 
 interface Props extends ExcelTransferTarget {
   mode: 'import' | 'export'; services: ExcelTransferServices; onClose(): void; onBack?(): void;
+  sourceCurrent?(): boolean;
   onBatch?(settings: Omit<ExcelImportOptions, 'sheetId'>): void;
   progress?: ExcelTransferProgress; onTaskStart?(taskId: string): void;
 }
@@ -47,6 +54,8 @@ export function ExcelTransferDialog(props: Props) {
   const [rowRange, setRowRange] = useState<ExcelRowRange>({ headerRow: 1 }), [scope, setScope] = useState<'sample' | 'all'>('sample');
   const [loading, setLoading] = useState(false), [error, setError] = useState('');
   const [done, setDone] = useState<number>(), [failures, setFailures] = useState<string[]>([]);
+  const [conflictState, setConflictState] = useState(initialImportConflictState);
+  const [conflictResult, setConflictResult] = useState<FileImportConflictReport | null>();
   const [preset, setPreset] = useState<WorkbookPreset>(), [presetBusy, setPresetBusy] = useState(false);
   const [lifecycle] = useState(() => new ExcelTransferLifecycle());
   const [taskState, setTaskState] = useState<ExcelTaskSnapshot>(lifecycle.snapshot);
@@ -55,12 +64,30 @@ export function ExcelTransferDialog(props: Props) {
   const [mappingPage, setMappingPage] = useState(0); const targetListId = useId();
   const choosing = useRef(false), generation = useRef(0), fileGeneration = useRef(0), mounted = useRef(true);
   const presetOperation = useRef(false), closing = useRef(false);
+  const originalSource = useRef<ImportConflictSource | null>(null);
+  const sourceCurrent = useRef(props.sourceCurrent); sourceCurrent.current = props.sourceCurrent;
   const reads = useMemo(() => new ExcelPreviewTasks(id => services.cancel(id)), [services]);
+  const conflictController = useMemo(() => new ImportConflictController({
+    current: source => mounted.current && !closing.current && originalSource.current?.identity === source.identity &&
+      generation.current === source.revision && (useWorkspace.getState().connectionVersions[source.connectionId] ?? 0) === source.connectionVersion &&
+      (sourceCurrent.current?.() ?? true),
+    read: ({ connectionId, database, table }, taskId) => services.importKeys!({ connectionId, database, table }, taskId),
+    cancel: taskId => services.cancel(taskId), uid: () => crypto.randomUUID(),
+    cancelFailure: () => useWorkspace.getState().notify(conflictText.cancelUnconfirmed, true),
+  }, setConflictState), [services]);
   const { headerRow, firstDataRow, lastDataRow } = rowRange;
   const rangeValid = excelRowRangeSchema.safeParse(rowRange).success;
   const key = file && sheetId && rangeValid ? excelPreviewKey(props, file.token, sheetId, protocol, headerRow, firstDataRow, lastDataRow) : '';
   const current = ready?.key === key && ready.revision === generation.current ? ready : null;
   const locked = busy || presetBusy;
+  const complete = done !== undefined || conflictResult !== undefined;
+  const connectionVersion = useWorkspace(state => state.connectionVersions[connectionId] ?? 0);
+  const conflictSource = mode === 'import' && services.importKeys && current ? {
+    identity: JSON.stringify([key, current.revision, connectionVersion, current.mapping]),
+    connectionId, database, table, connectionVersion, revision: current.revision,
+    mapping: Object.fromEntries(current.mapping.map(({ source, target }) => [source, target])), rows: current.sample.rows,
+  } : null;
+  originalSource.current = conflictSource;
 
   /** 组件销毁或上下文改变后，所有旧文件与预览请求都失效。 */
   useLayoutEffect(() => { mounted.current = true; reads.activate(); return () => { mounted.current = false; generation.current++; fileGeneration.current++; void reads.dispose().catch(() => undefined); }; }, [reads]);
@@ -70,6 +97,10 @@ export function ExcelTransferDialog(props: Props) {
     setPreset(undefined);
     return () => { lifecycle.detach(); void reads.cancel().catch(() => undefined); };
   }, [lifecycle, contextKey, reservationKey, reads]);
+  useLayoutEffect(() => {
+    conflictController.reset(); setConflictResult(undefined);
+    return () => conflictController.dispose();
+  }, [conflictController, contextKey, connectionVersion]);
   useEffect(() => {
     const revision = ++generation.current; setReady(null); setDone(undefined); setError(''); setMappingPage(0);
     if (mode !== 'import' || !file || !sheetId) return;
@@ -112,6 +143,7 @@ export function ExcelTransferDialog(props: Props) {
     if (!isWorkbookPreset(value) || !presetCurrent() || presetOperation.current) return false;
     const { protocol: savedProtocol, ...range } = value.excelOptions;
     generation.current++; fileGeneration.current++;
+    conflictController.reset(); setConflictResult(undefined);
     setPreset(value); setRowRange(range); setProtocol(savedProtocol);
     setFile(null); setSheets([]); setSheetId(''); setReady(null); setDone(undefined); setFailures([]); setError('');
     return true;
@@ -121,6 +153,7 @@ export function ExcelTransferDialog(props: Props) {
   function changeReadOptions(change: () => void, keepPreset = false): void {
     if (lifecycle.busy || presetOperation.current || closing.current || choosing.current) return;
     generation.current++; setReady(null);
+    conflictController.reset(); setConflictResult(undefined);
     if (!keepPreset) setPreset(undefined);
     change();
   }
@@ -134,6 +167,7 @@ export function ExcelTransferDialog(props: Props) {
       const selected = await services.chooseFile(mode, `${table}.xlsx`);
       if (!selected || !mounted.current || revision !== fileGeneration.current) return;
       generation.current++; setReady(null); setError('');
+      conflictController.reset(); setConflictResult(undefined);
       let available: ExcelSheet[] = [];
       if (mode === 'import') {
         // 目录读完才发布新文件，防止旧预览 effect 的清理取消新文件的目录请求。
@@ -146,23 +180,43 @@ export function ExcelTransferDialog(props: Props) {
     finally { choosing.current = false; if (mounted.current && revision === fileGeneration.current) setLoading(false); }
   }
 
+  function changeConflictMode(mode: ImportConflictMode): void {
+    if (!conflictSource || complete || !presetCurrent() || presetOperation.current) return;
+    void conflictController.chooseMode(conflictSource, mode, conflictState);
+  }
+
   /** 同步锁覆盖双击；提交前重新检查就绪预览键、唯一映射以及当前目标列。 */
   async function execute() {
-    if (!file || lifecycle.busy || presetOperation.current || closing.current || choosing.current || done !== undefined) return;
+    if (!file || lifecycle.busy || presetOperation.current || closing.current || choosing.current || complete || sourceCurrent.current?.() === false) return;
     if (mode === 'import' && (!current || current.revision !== generation.current)) { setError(text.pendingPreview); return; }
     const mapping = current?.mapping.filter(item => item.target) ?? [];
-    try { if (current) validateExcelMapping(mapping, current.sample.columns, current.targets.map(column => column.name)); }
+    let conflict: FileImportConflictSelection | undefined;
+    try {
+      if (current) validateExcelMapping(mapping, current.sample.columns, current.targets.map(column => column.name));
+      if (mode === 'import' && services.importKeys) conflict = conflictController.selection(conflictSource, conflictState);
+    }
     catch (reason) { setError(reason instanceof Error ? reason.message : text.error); return; }
     setError(''); setFailures([]);
     const id = crypto.randomUUID(), target = { connectionId, database, table, fileToken: file.token, taskId: id };
     const submittedServices = services;
-    await lifecycle.run({ taskId: id, contextKey, prepare: () => props.onTaskStart?.(id),
+    await lifecycle.run<ExcelImportResult>({ taskId: id, contextKey, prepare: () => props.onTaskStart?.(id),
       cancel: task => submittedServices.cancel(task),
-      execute: () => mode === 'export'
-        ? submittedServices.exportTable({ ...target, scope }).then(result => ({ ...result, errors: [] }))
-        : submittedServices.importTable({ ...target, sheetId, ...rowRange, protocol, mapping, fingerprint: current!.sample.fingerprint }),
-      success: result => { setDone(result.rows); setFailures(result.errors); },
-      failure: reason => setError(reason instanceof Error ? reason.message : text.error),
+      execute: () => {
+        if (sourceCurrent.current?.() === false) throw Error(conflictText.stale);
+        return mode === 'export'
+          ? submittedServices.exportTable({ ...target, scope }).then(result => ({ ...result, errors: [] }))
+          : submittedServices.importTable({ ...target, sheetId, ...rowRange, protocol, mapping,
+            fingerprint: current!.sample.fingerprint, ...(conflict ? { conflict } : {}) });
+      },
+      success: result => {
+        if (!conflict) { setDone(result.rows); setFailures(result.errors); return; }
+        const parsed = fileImportConflictReportSchema.safeParse(result.conflicts);
+        setConflictResult(parsed.success && parsed.data.taskId === id && parsed.data.mode === conflict.mode ? parsed.data : null);
+      },
+      failure: reason => {
+        if (conflict) setConflictResult(null);
+        setError(reason instanceof Error ? reason.message : text.error);
+      },
     });
   }
 
@@ -171,6 +225,7 @@ export function ExcelTransferDialog(props: Props) {
     if (lifecycle.ownsActiveTask || presetOperation.current || closing.current) return;
     closing.current = true;
     setLoading(true); generation.current++; const revision = ++fileGeneration.current;
+    conflictController.dispose();
     try { await reads.cancel(); if (mounted.current && revision === fileGeneration.current) onClose(); }
     catch (reason) { if (mounted.current && revision === fileGeneration.current) setError(reason instanceof Error ? reason.message : text.error); }
     finally { closing.current = false; if (mounted.current && revision === fileGeneration.current) setLoading(false); }
@@ -181,7 +236,7 @@ export function ExcelTransferDialog(props: Props) {
   return <Modal title={`${mode === 'import' ? text.importTitle : text.exportTitle} · ${database}.${table}`} wide onClose={close}>
     <div className="modal-content excel-transfer">
       {mode === 'export' && <p className="info-strip">{text.exportScope}</p>}<UsageHelp><p>{mode === 'export' ? text.exportHelp : text.importLimits}</p>{mode === 'export' ? <p>{text.limits}</p> : <p>{protocol === 'plain' ? text.plainHelp : text.dbarkHelp}</p>}</UsageHelp>
-      {mode === 'import' && <p className="info-strip">{text.importPolicy}</p>}
+      {mode === 'import' && <p className="info-strip">{conflictState.mode === 'insert' ? text.importPolicy : text.importConflictPolicy}</p>}
       {props.onBack && <button disabled={locked || loading} onClick={() => { if (presetCurrent() && !presetOperation.current) props.onBack?.(); }}>{text.back}</button>}
       {mode === 'import' && props.onBatch && <button type="button" disabled={locked || loading}
         onClick={() => { if (presetCurrent() && !presetOperation.current) props.onBatch?.({ ...rowRange, protocol }); }}>{importBatchZh.open}</button>}
@@ -211,8 +266,9 @@ export function ExcelTransferDialog(props: Props) {
       {loading && <Spinner text={text.loading}/>}
       {loading && <button onClick={() => void reads.cancel().catch(reason => { if (mounted.current) setError(reason instanceof Error ? reason.message : text.error); })}>{text.cancel}</button>}
       {current && <><h3>{text.mapping}</h3>
-        <ImportMappingActions disabled={locked || done !== undefined} onAction={action => {
-          if (lifecycle.busy || presetOperation.current || current.revision !== generation.current || done !== undefined) return;
+        <ImportMappingActions disabled={locked || complete} onAction={action => {
+          if (lifecycle.busy || presetOperation.current || current.revision !== generation.current || complete) return;
+          conflictController.reset();
           const matches = matchImportColumns(action, current.sample.columns, current.targets);
           setReady(previous => previous?.key === key ? { ...previous, mapping: current.sample.columns.map((source, index) => ({
             source, target: matches[index]?.name ?? '',
@@ -220,8 +276,9 @@ export function ExcelTransferDialog(props: Props) {
           setMappingPage(0);
           setError('');
         }}/>
-        <datalist id={targetListId}>{current.targets.map(column => <option key={column.name} value={column.name}/>)}</datalist><div className="mapping-grid">{current.mapping.slice(mappingPage * 50, (mappingPage + 1) * 50).map((item, index) => <div className="mapping-row" key={item.source}><span className="truncate">{item.source}</span><span aria-hidden="true">→</span><input list={targetListId} placeholder={text.skip} aria-label={text.mappingLabel.replace('{name}', item.source)} value={item.target} disabled={locked} onChange={event => {
-        if (presetOperation.current || current.revision !== generation.current) return;
+        <datalist id={targetListId}>{current.targets.map(column => <option key={column.name} value={column.name}/>)}</datalist><div className="mapping-grid">{current.mapping.slice(mappingPage * 50, (mappingPage + 1) * 50).map((item, index) => <div className="mapping-row" key={item.source}><span className="truncate">{item.source}</span><span aria-hidden="true">→</span><input list={targetListId} placeholder={text.skip} aria-label={text.mappingLabel.replace('{name}', item.source)} value={item.target} disabled={locked || complete} onChange={event => {
+        if (lifecycle.busy || presetOperation.current || current.revision !== generation.current || complete) return;
+        conflictController.reset();
         const target = event.target.value;
         setReady(previous => previous?.key === key ? { ...previous, mapping: previous.mapping.map((mapping, position) => position === mappingPage * 50 + index ? { ...mapping, target } : mapping) } : previous);
       }}/></div>)}</div>
@@ -230,11 +287,18 @@ export function ExcelTransferDialog(props: Props) {
         {!current.sample.rows.length && <p className="muted">{text.noRows}</p>}
         {current.sample.warnings.map(warning => <p className="muted small" key={warning}>{warning}</p>)}
       </>}
+      {mode === 'import' && services.importKeys && <ImportConflictFields state={conflictState} source={conflictSource}
+        busy={locked || loading || complete} onMode={changeConflictMode} onRefresh={() => changeConflictMode(conflictState.mode)}
+        onKey={name => {
+          if (conflictSource && !complete && presetCurrent() && !presetOperation.current)
+            conflictController.chooseKey(conflictSource, name, conflictState);
+        }}/>}
+      {conflictResult !== undefined && <ImportConflictReport report={conflictResult}/>}
       {taskState.waitingForPrevious && <Spinner text={text.waitingForPrevious}/>}
       {busy && !taskState.waitingForPrevious && progress && <div className="transfer-progress"><span>{progress.message}</span><progress max="100" value={progress.progress}/></div>}
       {done !== undefined && <div className={failures.length ? 'error-box' : 'success-box'}>{text.completed.replace('{rows}', String(done))}</div>}
       <ErrorBox message={error || (mode === 'import' && !rangeValid ? excelRowRangeMessage : '') || (taskState.cancellationError ? text.cancelFailed + taskState.cancellationError : '')}/>{failures.length > 0 && <details className="error-box"><summary>{text.failureCount}</summary><pre>{failures.join('\n')}</pre></details>}
     </div>
-    <footer className="modal-footer"><button disabled={presetBusy || busy && lifecycle.ownsActiveTask} onClick={close}>{done === undefined ? text.close : text.done}</button><span className="grow"/>{busy ? <button disabled={!lifecycle.ownsActiveTask} onClick={() => void lifecycle.cancel()}>{text.cancel}</button> : <button className="primary" disabled={!file || loading || presetBusy || (mode === 'import' && !current?.mapping.some(item => item.target)) || done !== undefined} onClick={() => void execute()}>{mode === 'import' ? text.startImport : text.startExport}</button>}</footer>
+    <footer className="modal-footer"><button disabled={presetBusy || busy && lifecycle.ownsActiveTask} onClick={close}>{complete ? text.done : text.close}</button><span className="grow"/>{busy ? <button disabled={!lifecycle.ownsActiveTask} onClick={() => void lifecycle.cancel()}>{text.cancel}</button> : <button className="primary" disabled={!file || loading || presetBusy || complete || (mode === 'import' && (!current?.mapping.some(item => item.target) || !!services.importKeys && !conflictController.canExecute(conflictSource, conflictState)))} onClick={() => void execute()}>{mode === 'import' ? text.startImport : text.startExport}</button>}</footer>
   </Modal>;
 }

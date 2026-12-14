@@ -36,7 +36,7 @@ export const fileImportConflictReportSchema = z.object({
 });
 export type FileImportConflictReport = z.infer<typeof fileImportConflictReportSchema>;
 export const fileImportConflictText = {
-  invalid: '冲突处理仅适用于 CSV、JSON、XML 或 TXT，必须明确选择有效策略及完整匹配键',
+  invalid: '导入冲突处理须使用支持的文件入口，并明确选择有效策略及完整匹配键',
   stale: '目标结构或匹配键已变化，未继续当前批；此前提交保留，请重新核对',
   noKey: '未选择可确认的完整非空主键或唯一键',
   nullable: '匹配键列不能缺失或为NULL',
@@ -52,16 +52,24 @@ function ownRecord(value: unknown, keys: string[]): Record<string, unknown> {
   return output;
 }
 
-/** 省略保持原仅新增路径；SQL／Excel及显式undefined不能借可选字段绕过适用范围。 */
-export function fileImportConflict(format: string, input: object): FileImportConflictSelection | undefined {
+function readConflictSelection(input: object, supported: boolean): FileImportConflictSelection | undefined {
   const descriptor = Object.getOwnPropertyDescriptor(input, 'conflict');
   if (!descriptor) { if ('conflict' in input) throw Error(fileImportConflictText.invalid); return; }
-  if (format === 'xlsx' || !recordImportFormats.includes(format as RecordImportFormat) || !('value' in descriptor) || !descriptor.enumerable) throw Error(fileImportConflictText.invalid);
+  if (!supported || !('value' in descriptor) || !descriptor.enumerable) throw Error(fileImportConflictText.invalid);
   const value = ownRecord(descriptor.value, ['mode', 'schemaHash', 'key']);
   const key = ownRecord(value.key, ['name', 'columns']), raw = key.columns;
   if (!Array.isArray(raw) || Object.getPrototypeOf(raw) !== Array.prototype || raw.length < 1 || raw.length > 64 || Reflect.ownKeys(raw).length !== raw.length + 1) throw Error(fileImportConflictText.invalid);
   key.columns = Array.from({ length: raw.length }, (_, index) => { const item = Object.getOwnPropertyDescriptor(raw, String(index)); if (!item || !('value' in item) || !item.enumerable) throw Error(fileImportConflictText.invalid); return item.value; });
   value.key = key; return fileImportConflictSelectionSchema.parse(value);
+}
+
+/** 通用数据文件保留原适用范围，工作簿冲突策略只由核对工作表指纹的入口接收。 */
+export function fileImportConflict(format: string, input: object): FileImportConflictSelection | undefined {
+  return readConflictSelection(input, format !== 'xlsx' && recordImportFormats.includes(format as RecordImportFormat));
+}
+
+export function excelImportConflict(input: object): FileImportConflictSelection | undefined {
+  return readConflictSelection(input, true);
 }
 
 /** 错误同时限制UTF16、UTF8及JSON转义预算，不在回执中附整份源文件。 */

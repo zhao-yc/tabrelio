@@ -115,7 +115,7 @@ import { gridRangePngSchema } from './gridRangePng';
 import { tableFilteredUpdatePreviewInputSchema, tableFilteredUpdateApplyInputSchema, tableFilteredUpdateReleaseInputSchema } from './tableFilteredUpdate';
 import { fileImportTransactionMode, fileImportTransactionModeSchema } from './fileImportTransaction';
 import { importFileInspectInputSchema, importFileSourceSchema, importSourceColumn } from './importNewTable';
-import { fileImportConflict, fileImportConflictSelectionSchema } from './fileImportConflict';
+import { excelImportConflict, fileImportConflict, fileImportConflictSelectionSchema } from './fileImportConflict';
 import { importPresetListSchema, importPresetSaveSchema, importPresetDeleteSchema } from './importPresets';
 import { queryFileReloadSchemas } from './queryFileReload';
 import { resultInsertPreviewInputSchema, resultInsertApplyInputSchema, resultInsertReleaseInputSchema } from './resultInsert';
@@ -829,7 +829,10 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'files.path': z.object({ token: id }).strict(),
   'excel.sheets': z.object({ fileToken: id, taskId: id }).strict(),
   'excel.preview': z.object({ ...excelSheet, taskId: id }).strict().refine(validExcelRowRange, excelRowRangeMessage),
-  'excel.import': z.object({ ...target, ...excelSheet, taskId: id, fingerprint: z.string().regex(/^[a-f0-9]{64}$/), mapping: z.array(z.object({ source: z.string().min(1).max(32767), target: name }).strict()).min(1).max(16384) }).strict().refine(validExcelRowRange, excelRowRangeMessage).refine(value => new Set(value.mapping.map(item => item.source)).size === value.mapping.length && new Set(value.mapping.map(item => item.target)).size === value.mapping.length, '字段映射不能重复'),
+  'excel.import': z.object({ ...target, ...excelSheet, taskId: id, fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    mapping: z.array(z.object({ source: z.string().min(1).max(32767), target: name }).strict()).min(1).max(16384),
+    conflict: fileImportConflictSelectionSchema.optional(),
+  }).strict().refine(validExcelRowRange, excelRowRangeMessage).refine(value => new Set(value.mapping.map(item => item.source)).size === value.mapping.length && new Set(value.mapping.map(item => item.target)).size === value.mapping.length, '字段映射不能重复'),
   'excel.export': z.object({ ...target, fileToken: id, taskId: id, scope: z.enum(['sample','all']).optional() }).strict(),
   'files.readQuery': z.object({ fileToken: id, encoding: z.enum(['utf8','utf16le','gb18030']) }).strict(),
   'files.writeQuery': z.object({ fileToken: id, encoding: z.enum(['utf8','utf16le','gb18030']), sql: text }).strict(),
@@ -925,6 +928,10 @@ export function validateCommand(command: string, input: unknown): unknown {
   if (command === 'files.import' && input && typeof input === 'object') {
     try { const format = Object.getOwnPropertyDescriptor(input, 'format'); const value = format && 'value' in format && typeof format.value === 'string' ? format.value : ''; fileImportTransactionMode(value, input); fileImportConflict(value, input); }
     catch (error) { throw new Error(`参数无效：${error instanceof Error ? error.message : '提交方式无效'}`); }
+  }
+  if (command === 'excel.import' && input && typeof input === 'object') {
+    try { excelImportConflict(input); }
+    catch (error) { throw new Error(`参数无效：${error instanceof Error ? error.message : '冲突处理无效'}`); }
   }
   // 先检查原始自有字段，避免optional或对象解析把显式undefined/继承值变成缺项。
   if (command === 'settings.save' && input && typeof input === 'object') {
