@@ -1050,6 +1050,11 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       CREATE TABLE ${from('branch')} PARTITION OF ${from('stock')} FOR VALUES FROM (10) TO (20) PARTITION BY LIST(id);
       CREATE TABLE ${from('leaf')} PARTITION OF ${from('branch')} DEFAULT;
       INSERT INTO ${from('stock')}(bucket,id,payload) VALUES (15,7,decode('00ff','hex'));
+      CREATE POLICY branch_scope ON ${from('branch')} FOR SELECT TO PUBLIC USING (bucket=15);
+      ALTER TABLE ONLY ${from('branch')} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ONLY ${from('branch')} FORCE ROW LEVEL SECURITY;
+      CREATE POLICY leaf_scope ON ${from('leaf')} FOR ALL TO PUBLIC USING (bucket=15) WITH CHECK (id=7);
+      ALTER TABLE ONLY ${from('leaf')} ENABLE ROW LEVEL SECURITY;
       CREATE TABLE ${from('live')} ${dependent};
       CREATE TABLE ${from('new_events')} ${dependent}; INSERT INTO ${from('new_events')} VALUES (99,NULL,NULL);
       CREATE VIEW ${from('report')} AS SELECT e.event,e.bucket,e.id FROM ${from('leaf')} s JOIN ${from('live')} e USING(bucket,id);`);
@@ -1058,9 +1063,20 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       CREATE TABLE ${to('stock')} ${root};
       CREATE TABLE ${to('keep')} PARTITION OF ${to('stock')} FOR VALUES FROM (0) TO (10);
       INSERT INTO ${to('stock')}(bucket,id) VALUES (1,9);
+      CREATE POLICY root_scope ON ${to('stock')} FOR SELECT TO PUBLIC USING (bucket<10);
+      ALTER TABLE ONLY ${to('stock')} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ONLY ${to('stock')} FORCE ROW LEVEL SECURITY;
+      CREATE POLICY keep_scope ON ${to('keep')} FOR SELECT TO PUBLIC USING (id=9);
       CREATE TABLE ${to('live')} ${dependent}; INSERT INTO ${to('live')} VALUES(1,15,7);`);
     const original = (await right.query(binding, [to('live')])).rows;
     const originalPartition = (await right.query('SELECT to_regclass($1)::oid::text AS oid', [to('keep')])).rows;
+    const policies = async () => (await right.query(`
+      SELECT p.oid::text, p.polname AS name, c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced,
+        pg_get_expr(p.polqual,c.oid) AS condition, pg_get_expr(p.polwithcheck,c.oid) AS check,
+        obj_description(p.oid,'pg_policy') AS comment
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid
+      JOIN pg_policy p ON p.polrelid=c.oid ORDER BY p.polname`, [to('stock')])).rows;
+    const originalPolicies = await policies();
     await page.evaluate(async profiles => {
       for (const item of profiles) await window.dbark.invoke('connections.save', item);
     }, [profile('已有分区来源', database, port), profile('已有分区目标', destination, targetPort)]);
@@ -1120,6 +1136,8 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       expect(references[1]).toBe(references[0]);
       expect(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`)).toBeGreaterThanOrEqual(0);
       expect(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`)).toBeLessThan(sql.indexOf(`REFERENCES ${references[0]}`));
+      const rolePolicy = sql.indexOf('CREATE POLICY "leaf_scope"');
+      expect(rolePolicy).toBeGreaterThan(sql.lastIndexOf(`REFERENCES ${references[0]}`));
       if (copyData) {
         const insert = sql.indexOf(`INSERT INTO ${references[0]}`);
         expect(insert).toBeGreaterThan(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`));
@@ -1139,10 +1157,21 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       expect((await right.query('SELECT to_regclass($1) AS leaf,to_regclass($2) AS added,to_regclass($3) AS report',
         [leaf, to('new_events'), to('report')])).rows).toEqual([{ leaf: null, added: null, report: null }]);
       expect((await right.query('SELECT count(*)::int AS members FROM pg_partition_tree($1::regclass)', [to('stock')])).rows).toEqual([{ members: 2 }]);
+      expect(await policies()).toEqual(originalPolicies);
     };
     await unchanged();
     await copy.check();
     await expect(queue).toContainText(compare.plannedPartitionCopies(1));
+    await left.query(`ALTER TABLE ONLY ${from('leaf')} FORCE ROW LEVEL SECURITY`);
+    await preview.click();
+    await expect(alert).toContainText('row-level security policy');
+    await unchanged();
+    await left.query(`ALTER TABLE ONLY ${from('leaf')} NO FORCE ROW LEVEL SECURITY`);
+    expect(await plan(true)).toBe(leaf);
+    await left.query(`COMMENT ON POLICY leaf_scope ON ${from('leaf')} IS '预览后更新策略';`);
+    await apply();
+    await expect(alert).toContainText(structure.stale);
+    await unchanged();
     expect(await plan(true)).toBe(leaf);
     await left.query(`UPDATE ${from('leaf')} SET payload=decode('ffff','hex') WHERE bucket=15 AND id=7`);
     await apply();
@@ -1156,6 +1185,13 @@ test('已有分区树补建叶片可同批复制数据和安装外键，来源�
       [to('stock'), leaf])).rows[0];
     expect(targetLeaf).toMatchObject({ level: 2, isleaf: true });
     expect((await right.query('SELECT to_regclass($1)::oid::text AS oid', [to('keep')])).rows).toEqual(originalPartition);
+    const afterPolicies = await policies();
+    expect(afterPolicies.filter(({ name }) => name === 'keep_scope' || name === 'root_scope')).toEqual(originalPolicies);
+    expect(afterPolicies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'branch_scope', enabled: true, forced: true, condition: '(bucket = 15)' }),
+      expect.objectContaining({ name: 'leaf_scope', enabled: true, forced: false, check: '(id = 7)', comment: '预览后更新策略' }),
+    ]));
+    expect((await right.query(`SELECT id FROM ${to('stock')} ORDER BY id`)).rows).toEqual([{ id: 9 }]);
     for (const table of ['live', 'new_events']) {
       const actual = (await right.query(binding, [to(table)])).rows[0];
       expect(actual.parent).toBe(targetLeaf.oid);

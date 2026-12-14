@@ -40,7 +40,8 @@ test('分别同步分区父表、中间分区和叶分区的行级策略，验�
       CREATE TABLE policy_origin.right_src PARTITION OF ${source} FOR VALUES FROM (100) TO (200);
       CREATE TABLE policy_origin.protected_src PARTITION OF ${source} FOR VALUES FROM (200) TO (300);
       CREATE POLICY protected_scope ON policy_origin.protected_src TO ${member} USING (tenant=8);
-      ALTER TABLE policy_origin.protected_src ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ONLY policy_origin.protected_src ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ONLY policy_origin.protected_src FORCE ROW LEVEL SECURITY;
       CREATE POLICY parent_scope ON ${source} TO ${member} USING (tenant=1) WITH CHECK (tenant=1 AND extra='ok');
       ALTER TABLE ONLY ${source} ENABLE ROW LEVEL SECURITY;
       ALTER TABLE ONLY ${source} FORCE ROW LEVEL SECURITY;
@@ -115,7 +116,22 @@ test('分别同步分区父表、中间分区和叶分区的行级策略，验�
     expect(await policies(right)).toEqual(originalRight);
 
     await action(text.run).click();
-    await expect(modal.getByText('待补建的来源分区含独立行级安全设置', { exact: true })).toBeVisible();
+    await select('分区 "policy_origin"."protected_src"');
+    await action(text.preview).click();
+    await expect(modal.getByRole('group', { name: text.statements, exact: true }).locator('pre'))
+      .toContainText('CREATE POLICY "protected_scope"');
+    await confirmation.fill(database + '.' + target);
+    await action(text.apply).click();
+    await expect(modal.getByRole('status').filter({ hasText: '已同步并核对' })).toContainText('1 项');
+    const added = (await owner.query(`
+      SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) AS name
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid JOIN pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_policy p ON p.polrelid=c.oid WHERE p.polname='protected_scope'`, [target])).rows[0].name;
+    expect(await flags(added)).toEqual({ enabled: true, forced: true });
+    await owner.query(`GRANT SELECT, INSERT ON ${added} TO ${member}`);
+    await client.query(`INSERT INTO ${added}(id,lane,tenant) VALUES (201,'b',8)`);
+    await expect(client.query(`INSERT INTO ${added}(id,lane,tenant) VALUES (202,'b',1)`)).rejects.toMatchObject({ code: '42501' });
+    expect(await visible(added)).toEqual([201]);
     await owner.query(`ALTER TABLE ${source} ADD COLUMN batch_note text DEFAULT 'ok';
       ALTER POLICY middle_scope ON ${sourceMid} USING (tenant=3 AND batch_note='ok')`);
 
@@ -156,7 +172,7 @@ test('分别同步分区父表、中间分区和叶分区的行级策略，验�
     expect((await policies(target)).find(item => item.name === retained.name)).toEqual(retained);
     expect((await owner.query(`
       SELECT count(*)::int AS n FROM pg_partition_tree($1::regclass) p
-      JOIN pg_attribute a ON a.attrelid=p.relid AND a.attname='batch_note'`, [target])).rows).toEqual([{ n: 4 }]);
+      JOIN pg_attribute a ON a.attrelid=p.relid AND a.attname='batch_note'`, [target])).rows).toEqual([{ n: 5 }]);
     await client.query(`INSERT INTO ${left}(id,lane,tenant) VALUES (7,'a',2)`);
     await expect(client.query(`INSERT INTO ${left}(id,lane,tenant) VALUES (8,'a',9)`)).rejects.toMatchObject({ code: '42501' });
     expect(pageErrors).toEqual([]);

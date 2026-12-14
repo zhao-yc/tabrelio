@@ -458,10 +458,12 @@ async function copyRows(source: PostgresConnection, target: PostgresConnection, 
 
 /** 新叶分区可能继承现有触发器。只向本事务已建且属于计划父表的安全分区直接写入。 */
 async function assertPartitionCopyTarget(target: PostgresConnection, table: string, rootOid?: string) {
+  // 父表只用于验证路由和继承的触发器。实际写入走新叶分区，父表的行级策略保持独立。
   const result = await target.query(`
     SELECT c.oid::text FROM pg_catalog.pg_class c
     WHERE c.oid=pg_catalog.to_regclass($1) AND c.relpersistence='p' AND NOT c.relhasrules
-      AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND pg_catalog.has_table_privilege(c.oid,'INSERT')
+      AND ($2::oid IS NULL OR NOT c.relrowsecurity AND NOT c.relforcerowsecurity)
+      AND pg_catalog.has_table_privilege(c.oid,'INSERT')
       AND CASE WHEN $2::oid IS NULL THEN c.relkind='p' AND NOT c.relispartition
         ELSE c.relkind='r' AND c.relispartition AND pg_catalog.pg_partition_root(c.oid)::oid=$2::oid END
       AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal

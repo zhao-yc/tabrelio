@@ -51,9 +51,10 @@ const columnCategories = new Set(['default', 'nullability', 'column-comment', 'i
 const isRowSecurity = (category: PostgresStructureDifferenceCategory) => category === 'policy' || category === 'row-security';
 const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
-  policy: 14, comment: 15, rowSecurity: 16, partition: 17 };
+  policy: 14, comment: 15, rowSecurity: 16, partition: 17, partitionSecurity: 18 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
 export const postgresStructurePartitionPhase = phase.partition;
+export const postgresStructurePartitionSecurityPhase = phase.partitionSecurity;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
 type Column = Facts['output']['columns'][number];
@@ -576,12 +577,12 @@ export type PostgresStructureBatchParents = {
 const matchesForeignFields = (key: string[], fields: string[]) => key.length === fields.length && key.every(name => fields.includes(name));
 
 /** 先预规划明确勾选的分区差异，供整批外键核对实际将建立的子分区。 */
-export function preparePostgresStructurePartitionSync(target: PostgresConnection, pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
-  selected: readonly string[]) {
+export function preparePostgresStructurePartitionSync(source: PostgresConnection, target: PostgresConnection,
+  pair: Awaited<ReturnType<typeof readPostgresStructurePair>>, selected: readonly string[], check: () => void) {
   const { left, right, report } = pair;
   const choices = new Set(selected);
   if (left.partitions && right.partitions && report.differences.some(diff => diff.category === 'partition' && !diff.blocked && choices.has(diff.id)))
-    return preparePostgresPartitionAdditions(target, right.sql, left.partitions, right.partitions, choices);
+    return preparePostgresPartitionAdditions(source, target, right.sql, left.partitions, right.partitions, choices, check);
 }
 
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
@@ -597,7 +598,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     return diff;
   });
   if (!batch && entries.some(entry => entry.foreignBinding?.requiresPartition)) throw Error('请将此外键与缺失分区加入同一批次同步');
-  const partitions = plannedPartitions ?? await preparePostgresStructurePartitionSync(target, pair, selected);
+  const partitions = plannedPartitions ?? await preparePostgresStructurePartitionSync(sourceConnection, target, pair, selected, check);
   const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition' && !isRowSecurity(entry.category))
     ? right.partitions : undefined;
   const existingPartitions = new Set(parentChanges?.map(part => part.oid));
@@ -630,6 +631,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     else expected.delete(key);
   };
   for (const sql of partitions?.statements ?? []) add(phase.partition, sql);
+  // 同批复制叶分区记录时，要在写入和外键核对完成后才启用新分区的策略。
+  for (const sql of partitions?.policySql ?? []) add(phase.partitionSecurity, sql);
   const alterOnly = 'ALTER TABLE ONLY ' + right.sql + ' ';
   const alter = parentChanges ? 'ALTER TABLE ' + right.sql + ' ' : alterOnly;
   const newColumns = new Set(entries.filter(entry => entry.category === 'column' && !right.columns.has(entry.name)).map(entry => entry.name));
@@ -1041,7 +1044,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     partitionRelations: [...(partitions?.names ?? []), ...[...partitionIndexes.values()].flatMap(item => item.names)],
     stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans,
       [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp]),
-      [...constraintFamilies], [...validateChecks]]),
+      [...constraintFamilies], [...validateChecks], partitions?.policyStamp]),
     async execute(index: number) {
       const step = updates[index];
       if (index === firstDrop) await verifyDropDependencies();
@@ -1065,7 +1068,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     },
     async verify() {
       const final = await readSnapshot(target, right.sql);
-      partitions?.verify(final.partitions);
+      await partitions?.verify(final.partitions);
       if (parentChanges && (!final.partitions ||
           postgresPartitionAttributeState(final.partitions, directDefaults(final), partitions ? existingPartitions : undefined, convertedFields) !== originalPartitionState))
         throw Error('目标分区树或子分区本地定义与预览不同，事务未提交');

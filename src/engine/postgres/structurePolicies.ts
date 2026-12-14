@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { postgresPolicyDefinitionSchema, postgresPolicyRequiresReplacement, type PostgresPolicyCatalog,
   type PostgresPolicyDefinition } from '../../shared/postgresPolicy';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier } from '../../shared/postgresSql';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import type { PostgresConnection } from './connection';
+import { readPostgresRelationSecurity } from './relationStructure';
 import { bindPostgresPolicyRoles, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
 
 export interface StructurePolicy {
@@ -117,4 +119,27 @@ export async function preparePostgresCopiedPolicies(target: PostgresConnection, 
     }
     check?.();
   } };
+}
+
+/** 新分区无论随整棵树新建还是附加到已有树，都要按目标角色重放各自的完整策略。 */
+export async function preparePostgresPartitionPolicies(source: PostgresConnection, target: PostgresConnection,
+  sourceOid: string, table: string, check: () => void, sameDatabase = false) {
+  const readSource = async () => {
+    const state = await readPostgresRelationSecurity(source, sourceOid);
+    const policies = await readPostgresStructurePolicies(source, sourceOid, state.policies ?? [], sameDatabase);
+    const stamp = createHash('sha256').update(JSON.stringify([state, [...policies]])).digest('hex');
+    check();
+    return { state, policies, stamp };
+  };
+  const { state, policies, stamp } = await readSource();
+  const plan = await preparePostgresCopiedPolicies(target, table, state, policies, { check, sameDatabase });
+  return {
+    statements: plan.statements, stamp: [stamp, plan.stamp],
+    async verifySource() {
+      if ((await readSource()).stamp !== stamp) throw Error('来源分区策略在复制期间变化：' + table);
+    },
+    async verify(oid: string) {
+      await plan.verify(target, oid, await readPostgresRelationSecurity(target, oid));
+    },
+  };
 }

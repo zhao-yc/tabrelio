@@ -5,7 +5,8 @@ import { postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
-import { commitPostgresStructureSync, postgresStructureForeignPhase, postgresStructurePartitionPhase, preparePostgresStructurePartitionSync,
+import { commitPostgresStructureSync, postgresStructureForeignPhase, postgresStructurePartitionPhase,
+  postgresStructurePartitionSecurityPhase, preparePostgresStructurePartitionSync,
   preparePostgresStructureSync, readPostgresStructureSnapshots, startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
@@ -109,7 +110,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   }
   const additions = new Map<string, PostgresPartitionAdditionPlan>();
   for (const [name, { snapshot, selected }] of snapshots) {
-    const plan = await preparePostgresStructurePartitionSync(target, snapshot, selected);
+    const plan = await preparePostgresStructurePartitionSync(source, target, snapshot, selected, check);
     if (plan) additions.set(name, plan);
     check();
   }
@@ -228,8 +229,9 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     ...existingSteps.filter(step => step.phase === postgresStructurePartitionPhase),
     ...partitionCopies.filter(copy => copy.statements.length).map(copy =>
       ({ name: copy.target, sql: copy.statements.join(';\n\n'), execute: () => copy.copy(bytes) })),
-    ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase && step.phase !== postgresStructurePartitionPhase),
-    ...ddl('foreignSql'), ...ddl('triggerSql'), ...sequences, ...ddl('policySql')];
+    ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase && step.phase < postgresStructurePartitionPhase),
+    ...ddl('foreignSql'), ...ddl('triggerSql'), ...sequences, ...ddl('policySql'),
+    ...existingSteps.filter(step => step.phase === postgresStructurePartitionSecurityPhase)];
   // 显式重置建表所在表空间，并把这个会话设置纳入可单独执行的预览。
   const tablespaceSql = "SET LOCAL default_tablespace = ''";
   const tablespace = { name: input.target.database, sql: tablespaceSql, async execute() {

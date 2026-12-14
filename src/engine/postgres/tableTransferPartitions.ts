@@ -5,7 +5,7 @@ import type { PostgresStructureTablePair } from '../../shared/postgresStructureC
 import type { PostgresConnection } from './connection';
 import { readPostgresRelationSecurity } from './relationStructure';
 import { containsPostgresSequenceCall, postgresIndexDefinitionPrefix, postgresStructureTableName } from './structureDefinitions';
-import { preparePostgresCopiedPolicies, readPostgresStructurePolicies } from './structurePolicies';
+import { preparePostgresPartitionPolicies } from './structurePolicies';
 
 const limit = 1024;
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
@@ -222,13 +222,7 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
   });
   const expected = parts.map(part => part.expected).sort();
   // 直读分区使用该分区的策略。连同停用的策略一起重放，避免日后启用时丢失原规则。
-  const security = new Map<string, { sourceOid: string; stamp: string; plan: Awaited<ReturnType<typeof preparePostgresCopiedPolicies>> }>();
-  const readSecurity = async (oid: string) => {
-    const state = await readPostgresRelationSecurity(source, oid);
-    const policies = await readPostgresStructurePolicies(source, oid, state.policies ?? [], !!copy);
-    check();
-    return { state, policies, stamp: JSON.stringify([state, [...policies]]) };
-  };
+  const security = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionPolicies>>>();
   for (const { part, from, to } of parts) {
     if (!part.localRowSecurity) continue;
     if (copy && !copy.includePolicies) {
@@ -236,9 +230,7 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
       if (copy.withData && state.rowSecurity) throw Error('复制受行级安全保护的子分区及数据需要勾选复制行级安全策略：' + from);
       continue;
     }
-    const { state, policies, stamp } = await readSecurity(part.oid);
-    const plan = await preparePostgresCopiedPolicies(target, to, state, policies, { check, sameDatabase: !!copy });
-    security.set(to, { sourceOid: part.oid, stamp, plan });
+    security.set(to, await preparePostgresPartitionPolicies(source, target, part.oid, to, check, !!copy));
   }
   return {
     sourceOid,
@@ -248,13 +240,12 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     bindings: parts.map(({ part, from, to }) => ({ sourceOid: part.oid, source: from, target: to })),
     beforeData: parts.flatMap(part => part.beforeData),
     afterData: parts.flatMap(part => part.afterData),
-    policySql: [...security.values()].flatMap(({ plan }) => plan.statements),
-    stamp: JSON.stringify([root, children, expected, [...security].map(([name, { stamp, plan }]) => [name, stamp, plan.stamp])]),
+    policySql: [...security.values()].flatMap(plan => plan.statements),
+    stamp: JSON.stringify([root, children, expected, [...security].map(([name, plan]) => [name, plan.stamp])]),
     async verifySource() {
       if (JSON.stringify(await readTree(source, sourceOid)) !== JSON.stringify([root, ...children]))
         throw Error('来源分区树在复制期间变化，未提交');
-      for (const [name, item] of security)
-        if ((await readSecurity(item.sourceOid)).stamp !== item.stamp) throw Error('来源分区策略在复制期间变化：' + name);
+      for (const plan of security.values()) await plan.verifySource();
     },
     async verify(oid: string) {
       const [actualRoot, ...children] = await readTree(target, oid);
@@ -268,10 +259,10 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
       if (!security.size) return;
       const parts = await readTree(target, oid);
       const children = new Map(parts.slice(1).map(part => [qualified(part.schema, part.name), part]));
-      for (const [name, { plan }] of security) {
+      for (const [name, plan] of security) {
         const part = children.get(name);
         if (!part?.localRowSecurity) throw Error('目标分区行级安全设置缺失：' + name);
-        await plan.verify(target, part.oid, await readPostgresRelationSecurity(target, part.oid));
+        await plan.verify(part.oid);
       }
     },
   };
