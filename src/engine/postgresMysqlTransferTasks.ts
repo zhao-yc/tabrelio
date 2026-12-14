@@ -1,12 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
-import { orderTransferTables, readTransferRows, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
+import { orderTransferTables, readTransferRows, transferRowsWhere, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
 import { setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
+import { assertTransferReplacementActions, readReplacementTargetRows, transferDeleteSql } from './mysqlDataTransferReplace';
 import { assertTransferMergeBoundary, planTransferMergeTarget, transferMergeFacts, verifyTransferMergeTarget, writeTransferMergeRows,
   type MergeColumns } from './mysqlDataTransferMerge';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
@@ -20,11 +22,13 @@ interface Evidence { stamp: string; rows: TransferRows; }
 interface Plan {
   input: PostgresMysqlTransferPreviewInput; evidence: Evidence[]; targetStamps: string[];
   matches: (ReturnType<typeof transferMergeFacts> | undefined)[];
+  replacements: (TransferRows | undefined)[];
   key: Buffer; expires: number; revision: number; owner: string;
 }
 interface TargetEntry {
   table: TransferTable; write: TransferRowTable; stamp: string; defaults: string[];
   keyed?: { columns: MergeColumns; name: string; required?: string };
+  replacement?: { where?: string };
 }
 const sameEndpoint = (a: MysqlDataTransferEndpoint, b: MysqlDataTransferEndpoint) => a.connectionId === b.connectionId && a.database === b.database;
 const sameRows = (a: TransferRows, b: TransferRows) => a.records === b.records && a.bytes === b.bytes && a.digest === b.digest;
@@ -50,9 +54,9 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
   const grants = await readTransferTargetGrants(context, '传输');
   const output: TargetEntry[] = [];
   let definitionBytes = 0;
-  for (const { source, target, fields, mode, key } of input.tables) {
+  for (const { source, target, fields, mode, key, replacement } of input.tables) {
     const byKey = crossTransferUsesKey(mode);
-    const { id, table } = await readTransferWriteTarget(context, input.target, target, byKey ? '按键传输' : '追加', grants, true, true);
+    const { id, table } = await readTransferWriteTarget(context, input.target, target, byKey ? '按键传输' : replacement ? '替换' : '追加', grants, true, true);
     if (!table.safeDefaults || !table.serverIdentity) throw Error('无法核对目标表「' + target + '」的原生身份或默认值');
     definitionBytes += Buffer.byteLength(JSON.stringify([table.items, table.options]));
     if (definitionBytes > limits.definitionBytes) throw Error('本批目标表定义超过传输上限');
@@ -71,6 +75,12 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
       table.mode.split(',').filter(mode => mode !== 'NO_AUTO_VALUE_ON_ZERO'), table.checks, table.foreignKeys]);
     const write = { name: target, dialect: table.dialect, columns };
     const result: TargetEntry = { table, write, stamp, defaults: omitted.map(column => column.name) };
+    if (replacement) {
+      const where = replacement.scope === 'filtered' ? transferRowsWhere(table, {
+        table: target, filters: replacement.filter.rules, filterMode: replacement.filter.mode,
+      }) : undefined;
+      result.replacement = { where };
+    }
     if (byKey) {
       const columns = planTransferMergeTarget({ id, table, write, mapping: { table: source, fields, defaultFields: result.defaults } },
         mode === 'merge' ? 'merge' : mode === 'update-existing' ? 'updateExisting' : 'insertMissing', key);
@@ -94,7 +104,7 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
   const budget = remainingTargetBudget(evidence);
   const observed = [];
   const plans: MergeColumns[] = [], facts: ReturnType<typeof transferMergeFacts>[] = [];
-  for (const [index, { keyed, table, write }] of entries.entries()) {
+  for (const [index, { keyed, table, write, replacement }] of entries.entries()) {
     if (keyed) {
       const rows = evidence[index].rows;
       const matched = await readPostgresMysqlMatches(context, endpoint, keyed.columns,
@@ -110,7 +120,7 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
       continue;
     }
     let baseline: TransferRows | undefined;
-    if (expected) {
+    if (expected && !replacement) {
       // 字段子集可能走覆盖索引，再读全记录以锁住实际数据及插入范围。
       baseline = await readTransferRows(context, endpoint, write, budget, staging.digestKey, { lock: 'share' });
       const full = write.columns.length === table.columns.length ? baseline :
@@ -121,6 +131,23 @@ async function observeTargets(context: TransferContext, endpoint: MysqlDataTrans
     observed.push({ baseline, matched: undefined, facts: undefined, counts: undefined });
   }
   await assertTransferMergeBoundary(context, endpoint, plans, facts);
+  return observed;
+}
+
+/** 复核选中范围的完整目标记录，执行时持有范围锁直到提交或回滚。 */
+async function observeReplacements(context: TransferContext, endpoint: MysqlDataTransferEndpoint, entries: TargetEntry[],
+  key: Buffer, expected?: Plan['replacements']) {
+  const selected = entries.flatMap(({ table, replacement }, index) => replacement ? [{ table, ...replacement, index }] : []);
+  const observed: Plan['replacements'] = Array(entries.length).fill(undefined);
+  if (!selected.length) return observed;
+  await assertTransferReplacementActions(context, endpoint, selected.map(entry => entry.table));
+  const snapshots = await readReplacementTargetRows(context, endpoint, selected, key, expected ? 'update' : undefined);
+  for (const [slot, { table, index }] of selected.entries()) {
+    const previous = expected?.[index], snapshot = snapshots[slot];
+    if (expected && (!previous || !sameRows(previous, snapshot)))
+      throw Error('目标表「' + table.name + '」的待替换记录已变化，请重新预览');
+    observed[index] = snapshot;
+  }
   return observed;
 }
 
@@ -172,23 +199,26 @@ export class PostgresMysqlTransferTasks {
         const keyed = input.tables.some(entry => crossTransferUsesKey(entry.mode));
         await beginTarget(context, false, keyed);
         const targets = await readTargets(context, input);
+        const replacements = await observeReplacements(context, input.target, targets.entries, key);
         const staging = keyed ? new MysqlDataTransferStaging(key) : undefined;
         try {
           const evidence = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key, staging);
           const observed = staging ? await observeTargets(context, input.target, targets.entries, evidence, staging) : [];
           await structureTaskQuery(context, 'ROLLBACK');
-          return { targets, evidence, observed };
+          return { targets, evidence, observed, replacements };
         } finally { await staging?.dispose(); }
       });
       const tables = result.targets.order.map(index => {
-        const { keyed, defaults } = result.targets.entries[index], counts = result.observed[index]?.counts;
+        const { keyed, defaults } = result.targets.entries[index], counts = result.observed[index]?.counts, replacement = result.replacements[index];
         return { source: input.tables[index].source, target: input.tables[index].target, records: result.evidence[index].rows.records,
-          defaultFields: counts && !counts.inserted ? [] : defaults, ...(keyed && counts ? { matching: { key: keyed.name, counts } } : {}) };
+          defaultFields: counts && !counts.inserted ? [] : defaults, ...(keyed && counts ? { matching: { key: keyed.name, counts } } : {}),
+          ...(replacement ? { replacement: { deleted: replacement.records } } : {}) };
       });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       this.previews.set(previewId, { input, evidence: result.evidence, targetStamps: result.targets.entries.map(entry => entry.stamp),
-        matches: result.observed.map(entry => entry.facts), key, expires, revision, owner });
-      return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((count, table) => count + table.records, 0) };
+        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, key, expires, revision, owner });
+      return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((count, table) => count + table.records, 0),
+        ...(tables.some(table => table.replacement) ? { confirmation: input.target.database } : {}) };
     } catch (error) {
       key.fill(0);
       throw error;
@@ -202,6 +232,8 @@ export class PostgresMysqlTransferTasks {
     if (this.running) throw Error('跨引擎数据传输正在运行');
     if (!plan || plan.owner !== owner || plan.revision !== revision || plan.expires <= this.now() ||
       !sameEndpoint(input.source, plan.input.source) || !sameEndpoint(input.target, plan.input.target)) throw Error('数据传输预览已失效，请重新预览');
+    if (plan.replacements.some(Boolean) && input.confirmation !== plan.input.target.database)
+      throw Error('请准确输入预览中的目标数据库名称以确认替换');
     this.previews.delete(input.previewId);
     this.running = true;
     const staging = new MysqlDataTransferStaging(plan.key);
@@ -216,7 +248,17 @@ export class PostgresMysqlTransferTasks {
           const targets = await readTargets(context, plan.input);
           if (targets.entries.some((entry, index) => entry.stamp !== plan.targetStamps[index])) throw Error('目标表定义已变化，请重新预览');
           const current = await streamSource(context, plan.input, source, targets.entries.map(entry => entry.write), staging.digestKey, staging, plan.evidence);
+          const replacements = await observeReplacements(context, input.target, targets.entries, staging.digestKey, plan.replacements);
           const observed = await observeTargets(context, input.target, targets.entries, current, staging, plan.matches);
+          // 保持数据库约束启用。先按子表优先删除，随后按父表优先写入。
+          for (const index of [...targets.order].reverse()) {
+            const { table, replacement } = targets.entries[index], before = replacements[index];
+            if (!before?.records) continue;
+            stage = '删除目标表「' + table.name + '」的替换范围失败';
+            const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferDeleteSql(input.target, table, replacement?.where),
+              () => { writeStarted = true; });
+            if (rows.warningStatus !== 0 || rows.affectedRows !== before.records) throw Error('删除记录数与替换预览不一致');
+          }
           for (const index of targets.order) {
             const { write, keyed } = targets.entries[index], { matched } = observed[index];
             stage = '写入目标表「' + write.name + '」失败';
@@ -230,16 +272,20 @@ export class PostgresMysqlTransferTasks {
             }
           }
           const verifyBudget = { rows: limits.rows as number, bytes: limits.bytes as number };
-          for (const [index, { write, keyed }] of targets.entries.entries()) {
-            stage = '回读目标表「' + write.name + '」失败';
+          for (const [index, { write, keyed, replacement }] of targets.entries.entries()) {
+            stage = replacement?.where ? '核对目标表「' + write.name + '」写入记录的目标筛选条件失败' : '回读目标表「' + write.name + '」失败';
             const { matched, baseline } = observed[index];
             if (keyed && matched) await verifyTransferMergeTarget(context, input.target, keyed.columns, matched.state, verifyBudget, staging.digestKey);
             else {
-              const expected = appendTransferSummary(baseline!, current[index].rows);
+              const expected = baseline ? appendTransferSummary(baseline, current[index].rows) : current[index].rows;
               const actual = await readTransferRows(context, input.target, write,
-                { rows: expected.records, bytes: expected.bytes }, staging.digestKey, { lock: 'share' });
+                { rows: expected.records, bytes: expected.bytes }, staging.digestKey, { lock: 'share', where: replacement?.where });
               if (!sameRows(expected, actual)) throw Error('目标表「' + write.name + '」的回读记录与预览不一致');
             }
+          }
+          if (replacements.some(Boolean)) {
+            stage = '提交前核对替换目标的入向外键';
+            await assertTransferReplacementActions(context, input.target, targets.entries.filter(entry => entry.replacement).map(entry => entry.table));
           }
           // 在发送提交之前结束暂存资源；提交确认以前不能取消连接，也不重放未知提交。
           stage = '清理加密暂存失败';
@@ -247,9 +293,9 @@ export class PostgresMysqlTransferTasks {
           disposed = true;
           await structureTaskQuery(context, 'COMMIT', () => { commitSubmitted = true; });
           committed = { status: 'committed', tables: targets.order.map(index => {
-            const { counts } = observed[index];
+            const { counts } = observed[index], replacement = replacements[index];
             return { target: targets.entries[index].write.name, records: counts ? counts.inserted + counts.matchedUpdates : current[index].rows.records,
-              ...(counts ? { counts } : {}) };
+              ...(counts ? { counts } : {}), ...(replacement ? { deleted: replacement.records } : {}) };
           }) };
           return committed;
         } catch (reason) {

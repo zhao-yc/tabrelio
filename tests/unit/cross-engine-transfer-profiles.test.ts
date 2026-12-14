@@ -17,6 +17,8 @@ const forward: CrossEngineTransferConfiguration = {
     { source: '"public"."订单"', target: 'legacy_order', mode: 'merge', fields: [{ source: '单号', target: 'reference' }],
       key: { name: 'business_key', columns: ['reference'] }, filter: { mode: 'any', rules: [{ column: '地区', operator: '=', value: '北区' }] } },
     { source: '"public"."记录"', target: 'legacy_log', fields: [{ source: '编号', target: 'id' }] },
+    { source: '"public"."记录"', target: 'current_log', mode: 'replace', fields: [{ source: '编号', target: 'id' }],
+      replacement: { scope: 'filtered', filter: { mode: 'all', rules: [{ column: 'batch', operator: '=', value: 'current' }] } } },
   ],
 };
 const backward: CrossEngineTransferConfiguration = {
@@ -78,7 +80,11 @@ it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新�
     { ...forward, source: { ...forward.source, password: '无效资料' } },
     { ...forward, tables: [forward.tables[0], { ...forward.tables[1], mode: 'create-structure' }] },
     { ...forward, tables: [{ ...forward.tables[0], filter: { ...forward.tables[0].filter, group: { mode: 'any', children: [0] } } }] },
-    { ...forward, tables: [{ ...forward.tables[1], mode: 'replace', replacement: { scope: 'all' } }] },
+    { ...forward, tables: [{ ...forward.tables[2], replacement: undefined }] },
+    { ...forward, tables: [{ ...forward.tables[2], mode: 'append' }] },
+    { ...forward, tables: [{ ...forward.tables[2], replacement: { scope: 'filtered',
+      filter: { mode: 'all', rules, group: { mode: 'all', children: [0] } } } }] },
+    { ...forward, confirmation: forward.target.database },
     { ...backward, tables: [{ ...replacement, replacement: undefined }] },
     { ...backward, tables: [{ ...replacement, mode: 'append' }] },
     { ...backward, tables: [{ ...replacement, replacement: { scope: 'filtered', filter: { mode: 'all', rules: [] } } }] },

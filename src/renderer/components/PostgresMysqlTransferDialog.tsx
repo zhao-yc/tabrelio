@@ -67,7 +67,8 @@ async function readPairCatalogue(reverse: boolean, source: Endpoint, target: End
     postgresTable.columns.filter(column => !column.generation);
   if (!fields.length || !creating && (!catalogue.length || catalogue.length > limits.columns) || creating && fields.length > limits.columns) throw Error(text.invalid);
   const targets = catalogue.map(({ name, type }) => ({ name, type }));
-  const targetColumns = postgresTable && !Array.isArray(postgresTable) ? postgresTable.columns.map(column => column.name) : [];
+  const targetColumns = (reverse && postgresTable && !Array.isArray(postgresTable) ? postgresTable.columns : mysqlTable?.columns ?? [])
+    .map(column => column.name);
   const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : mysqlTable?.transferMatchKeys ?? [];
   return { fields, targets, keys, targetColumns };
 }
@@ -194,7 +195,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
           const targetNames = new Set(targets.map(column => column.name));
           for (const { target } of pair.fields)
             if (!creating && !targetNames.has(target)) throw Error(profileText.targetFieldMissing(pair.target, target));
-          const savedReplacement = 'replacement' in pair ? pair.replacement : undefined;
+          const savedReplacement = pair.replacement;
           const targetFilter = savedReplacement?.scope === 'filtered' ? savedReplacement.filter : undefined;
           for (const { column } of targetFilter?.rules ?? [])
             if (!targetColumns.includes(column)) throw Error(profileText.targetFilterFieldMissing(pair.target, column));
@@ -243,9 +244,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       setPreview(undefined);
       setConfirmation('');
       try {
-        const draft = { source: scope(source), target: scope(target), taskId, previewId, confirmed: true as const };
-        const outcome = await invoke('mysql.dataTransfer.crossApply', reverse ? { ...draft, direction: 'mysql-to-postgres',
-          ...(preview.confirmation ? { confirmation } : {}) } : draft);
+        const draft = { source: scope(source), target: scope(target), taskId, previewId, confirmed: true as const,
+          ...(preview.confirmation ? { confirmation } : {}) };
+        const outcome = await invoke('mysql.dataTransfer.crossApply', reverse ? { ...draft, direction: 'mysql-to-postgres' } : draft);
         if (alive.current) {
           setResult(outcome);
           if (outcome.status === 'committed' || outcome.status === 'publishedUnverified') onCommitted(target.connectionId);
@@ -280,7 +281,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     <Field label={text.targetMode}><select aria-label={text.targetMode} value={destination} disabled={busy} onChange={event => setDestination(event.target.value as MysqlPostgresTransferMode)}>
       <option value="append">{text.append}</option>
       {(['merge', 'update-existing', 'skip-existing'] as const).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
-      {reverse && <option value="replace">{text.replace}</option>}
+      <option value="replace">{text.replace}</option>
       <option value="create">{text.create}</option><option value="create-structure">{text.createStructure}</option>
     </select></Field>
     {incompatible && <p>{text.separateMysqlBatch}</p>}
@@ -305,7 +306,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
           <option value="">{text.primary}</option>{pair.keys.map(key => <option key={key.name} value={key.name}
             disabled={key.columns.some(name => !pair.fields.some(field => field.target === name))}>{key.name} ({key.columns.join('、')})</option>)}
         </select></Field>}
-        {pair.destination === 'replace' && <PostgresTransferReplacement endpoint={{ ...target, table: pair.target }}
+        {pair.destination === 'replace' && <PostgresTransferReplacement key={JSON.stringify(scope(target))}
+          endpoint={{ ...target, table: pair.target }} family={reverse ? 'postgresql' : 'mysql'}
           {...pair.replacement} disabled={busy}
           onScopeChange={scope => updatePair(pair.target, { replacement: { ...pair.replacement, scope } })}
           onFiltersChange={filters => updatePair(pair.target, { replacement: { ...pair.replacement, filters } })}
