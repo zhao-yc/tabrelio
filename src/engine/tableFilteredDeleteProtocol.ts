@@ -62,14 +62,18 @@ export function validateTableFilteredDeleteDependencies(value: unknown, target: 
     return { databaseName: row.databaseName, tableName: row.tableName, constraintName: row.constraintName, parentDatabase: row.parentDatabase, parentTable: row.parentTable, onDelete: row.onDelete };
   });
 }
+/** 反向外键可能来自其它库，沿用已有的全局目录可见性证明。 */
+export async function assertTableFilteredDeleteGlobalVisibility(context: StructureTaskContext, definition: TableDefinitionContext) {
+  const grants = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
+  if (!Array.isArray(grants) || grants.length > 256 || Buffer.byteLength(JSON.stringify(grants)) > 512 * 1024) throw Error(text.dependencies);
+  const grantTexts = grants.map(row => { const values = Object.values(row); if (values.length !== 1 || typeof values[0] !== 'string') throw Error(text.dependencies); return values[0]; });
+  if (!tableFilteredDeleteGlobalVisibility(grantTexts, definition)) throw Error(text.dependencies);
+}
 /** 原读取函数继续核完整DDL及触发器；本用途额外核跨库可见性和前后相同的反向外键目录。 */
 export async function readTableFilteredDeleteTarget(context: StructureTaskContext, target: TableFilteredDeleteTarget, verifiedBase?: Awaited<ReturnType<typeof readBaseTarget>>) {
   await assertTableFilteredDeleteForeignKeys(context);
   const base = verifiedBase ?? await readBaseTarget(context, target);
-  const grants = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
-  if (!Array.isArray(grants) || grants.length > 256 || Buffer.byteLength(JSON.stringify(grants)) > 512 * 1024) throw Error(text.dependencies);
-  const grantTexts = grants.map(row => { const values = Object.values(row); if (values.length !== 1 || typeof values[0] !== 'string') throw Error(text.dependencies); return values[0]; });
-  if (!tableFilteredDeleteGlobalVisibility(grantTexts, base.context)) throw Error(text.dependencies);
+  await assertTableFilteredDeleteGlobalVisibility(context, base.context);
   const dependencies = validateTableFilteredDeleteDependencies((await structureTaskQuery<unknown>(context, tableFilteredDeleteDependenciesSql(target))).rows, target);
   return { ...base, dependencies, definitionDigest: createHash('sha256').update(JSON.stringify([base.definitionDigest, dependencies])).digest('hex') };
 }

@@ -3,12 +3,13 @@ import type { PostgresDataCompareEndpoint as Target } from '../shared/postgresDa
 import type { PostgresTableOutcome } from '../shared/postgresTable';
 import { applyTableTransactionGroups, emptyTableApplyEvidence } from './tableApplyTransaction';
 import { command, header, readTarget } from './tableFilteredUpdateProtocol';
-import { configureTableFilteredDeleteForeignKeys, readTableFilteredDeleteTarget } from './tableFilteredDeleteProtocol';
+import { configureTableFilteredDeleteForeignKeys } from './tableFilteredDeleteProtocol';
 import { identifier, qualified, deserializeCell, typedCellPlaceholder } from './sql';
 import { validateLosslessImport } from './losslessImport';
 import { tableDataKey } from './tableDataDifferences';
 import { structureTaskQuery } from './structureDefinition';
 import { readMysqlCompareKeys, type MysqlCompareColumn, type MysqlCompareContext } from './mysqlCompareRows';
+import { orderMysqlSyncWrites } from './mysqlSyncForeignKeys';
 
 export type MysqlSyncTarget = Awaited<ReturnType<typeof readTarget>>;
 export interface MysqlSyncRow { before?: CellValue[]; after?: CellValue[]; }
@@ -100,17 +101,13 @@ function prepareGroup(context: MysqlCompareContext, { target, evidence, rows }: 
   };
 
   return {
-    info, changes,
+    info, changes, metadata: evidence.metadata,
     lockInfo: async () => {
       // 在独立事务内取得目标表元数据锁，再检查真实定义、授权、触发器及依赖。
       const end = context.commandStarted();
       try { await context.page('SELECT ' + projection + ' FROM ' + table + ' LIMIT 0 FOR UPDATE', []); }
       finally { end(); }
       const base = await readTarget(context, target);
-      if (selected.some(row => !!row.before)) {
-        const proof = await readTableFilteredDeleteTarget(context, target, base);
-        if (proof.dependencies.length) throw Error('右侧表被外键引用，整批未写入');
-      }
       if (base.definitionDigest !== evidence.metadata.definitionDigest || base.serverIdentity !== evidence.metadata.serverIdentity)
         throw Error('右侧表结构、权限或服务器已变化，请重新比较');
       if (mapped) await verifyMapped('before');
@@ -147,6 +144,7 @@ export async function applyMysqlDataSyncGroups(context: MysqlCompareContext, gro
     }
     await applyTableTransactionGroups(prepared, {
       evidence: facts, strictSync: true, checkCancelled: context.checkCancelled, broken: () => context.managed.broken,
+      orderWrites: steps => orderMysqlSyncWrites(context, prepared, steps),
       cancelled: () => !!context.managed.signal?.aborted, emit: () => {},
       send: (sql, params, ack) => command(context, sql, params.length ? params.map(deserializeCell) : undefined,
         sql === 'COMMIT' ? commitProtected : undefined, ack),

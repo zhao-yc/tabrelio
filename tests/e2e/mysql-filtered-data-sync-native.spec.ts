@@ -79,6 +79,85 @@ test('MySQL 和 MariaDB 多表预览跨库和跨实例复用读取快照', async
   finally { await Promise.allSettled([...clients, ...locks].map(connection => connection.end())); }
 });
 
+test('MySQL 和 MariaDB 多表同步按外键插入、改绑及删除，阻止表外引用副作用', async ({}, info) => {
+  const { ports, database, overflow, connect, profiles } = fixture(info);
+  const { page } = ownedDesktopResources(info);
+  const clients = await Promise.all(ports.map(connect));
+  try {
+    const ids = await page.evaluate(async profiles => {
+      const ids: string[] = [];
+      for (const profile of profiles) ids.push((await window.dbark.invoke('connections.save', profile)).id);
+      return ids;
+    }, profiles);
+    for (const [sourceIndex, targetIndex] of [[0, 1], [1, 0]]) {
+      const source = clients[sourceIndex], target = clients[targetIndex];
+      const pairs = [{ source: 'fk_source_child', target: 'a_sync_child' }, { source: 'fk_source_parent', target: 'z_sync_parent' }];
+      const fromChild = `${database}.${pairs[0].source}`, fromParent = `${database}.${pairs[1].source}`;
+      const toChild = `${database}.${pairs[0].target}`, toParent = `${database}.${pairs[1].target}`;
+      const parentFields = 'zone INT, id INT, code VARCHAR(32) NOT NULL UNIQUE, note VARCHAR(32), PRIMARY KEY(zone,id)';
+      const childFields = 'id INT PRIMARY KEY, zone INT NOT NULL, parent INT NOT NULL';
+      await source.query(`CREATE TABLE ${fromParent}(${parentFields}) ENGINE=InnoDB`);
+      await source.query(`CREATE TABLE ${fromChild}(${childFields}) ENGINE=InnoDB`);
+      await target.query(`CREATE TABLE ${toParent}(${parentFields}) ENGINE=InnoDB`);
+      await target.query(`CREATE TABLE ${toChild}(${childFields}, CONSTRAINT follows_parent
+        FOREIGN KEY (zone,parent) REFERENCES ${toParent}(zone,id) ON DELETE RESTRICT) ENGINE=InnoDB`);
+      await source.query(`INSERT INTO ${fromParent} VALUES (1,3,'new','new'),(1,4,'keep','keep')`);
+      await source.query(`INSERT INTO ${fromChild} VALUES (10,1,3),(30,1,3),(40,1,4)`);
+      await target.query(`INSERT INTO ${toParent} VALUES (1,1,'old','old'),(1,2,'remove','remove'),(1,4,'keep','keep')`);
+      await target.query(`INSERT INTO ${toChild} VALUES (10,1,1),(20,1,2),(40,1,4)`);
+
+      const preview = async (actions: MysqlBatchSyncPreviewInput['actions'], selected = pairs) => {
+        const plan = await page.evaluate(input => window.dbark.invoke('mysql.compareData.batchPreview', input), {
+          source: { connectionId: ids[sourceIndex], database }, target: { connectionId: ids[targetIndex], database },
+          actions, pairs: selected, taskId: randomUUID(),
+        });
+        if (!plan) throw Error('缺少外键同步预览');
+        return plan;
+      };
+      const apply = (plan: Awaited<ReturnType<typeof preview>>) =>
+        page.evaluate(input => window.dbark.invoke('mysql.compareData.batchApply', input),
+          { taskId: randomUUID(), previewId: plan.previewId, confirmation: plan.confirmation });
+      const snapshot = async () => [
+        (await target.query<RowDataPacket[]>(`SELECT id, code, note FROM ${toParent} ORDER BY id`))[0],
+        (await target.query<RowDataPacket[]>(`SELECT id, parent FROM ${toChild} ORDER BY id`))[0],
+      ];
+      const full = await preview(['insert', 'update', 'delete']);
+      expect(full.counts).toEqual({ insert: 2, update: 1, delete: 3 });
+      const receipt = await apply(full);
+      expect(receipt, receipt.message).toMatchObject({ outcome: 'committed', affected: 6 });
+      const committed = await snapshot();
+      expect(committed).toEqual([
+        [{ id: 3, code: 'new', note: 'new' }, { id: 4, code: 'keep', note: 'keep' }],
+        [{ id: 10, parent: 3 }, { id: 30, parent: 3 }, { id: 40, parent: 4 }],
+      ]);
+
+      const restrict = `${overflow}.outside_restrict`, cascade = `${overflow}.outside_cascade`;
+      await target.query(`CREATE TABLE ${restrict}(zone INT, parent INT, FOREIGN KEY(zone,parent) REFERENCES ${toParent}(zone,id)) ENGINE=InnoDB`);
+      await target.query(`INSERT INTO ${restrict} VALUES(1,3)`);
+      await source.query(`DELETE FROM ${fromChild} WHERE parent=3`);
+      await source.query(`DELETE FROM ${fromParent} WHERE id=3`);
+      expect(await apply(await preview(['delete'])))
+        .toMatchObject({ outcome: 'rolledBack', message: expect.stringContaining('目标外键约束冲突') });
+      expect(await snapshot()).toEqual(committed);
+
+      await target.query(`CREATE TABLE ${cascade}(code VARCHAR(32), FOREIGN KEY(code) REFERENCES ${toParent}(code)
+        ON UPDATE CASCADE ON DELETE SET NULL) ENGINE=InnoDB`);
+      await target.query(`INSERT INTO ${cascade} VALUES('keep')`);
+      await source.query(`UPDATE ${fromParent} SET note='note only' WHERE id=4`);
+      expect(await apply(await preview(['update'], [pairs[1]]))).toMatchObject({ outcome: 'committed', affected: 1 });
+      const prior = await snapshot();
+      await source.query(`UPDATE ${fromParent} SET code='changed' WHERE id=4`);
+      expect(await apply(await preview(['update'], [pairs[1]])))
+        .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('可能通过外键改写未选记录') });
+      expect(await snapshot()).toEqual(prior);
+      expect((await target.query<RowDataPacket[]>(`SELECT code FROM ${cascade}`))[0]).toEqual([{ code: 'keep' }]);
+    }
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await Promise.allSettled(clients.map(connection => connection.end())); }
+});
+
 test('按任一侧命中的键同步筛选差异，保留范围外行和未映射值', async ({}, info) => {
   const { ports, database, overflow, connect, profiles } = fixture(info);
   const left = await connect(ports[0]);

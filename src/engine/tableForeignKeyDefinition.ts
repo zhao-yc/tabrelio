@@ -145,3 +145,16 @@ export function readTableForeignKeyDefinition(document: TableColumnDefinitionDoc
   if (proof && proof.size !== names.length) result.complete = false;
   return result;
 }
+
+/** 补核一个目录已识别的外键。只使用此约束的原定义和实际动作，不推断其它约束的缺省行为。 */
+export function readProvenTableForeignKeyDefinition(document: TableColumnDefinitionDocument, database: string, name: string, proof: ForeignKeyActionProof) {
+  if (!database || document.database !== undefined && document.database !== database) throw Error('外键定义数据库与可信目标不一致');
+  const matches = document.items.flatMap(item => {
+    if (item.kind !== 'constraint') return [];
+    const tokens = tableDefinitionTokens(item.raw, document.context);
+    if (word(tokens[0]) !== 'CONSTRAINT' || !isName(tokens[1]) || tokens[1].value !== name) return [];
+    const parsed = parseForeignKey(document, item.range, tokens, database, '', new Map([[name, proof]]));
+    return parsed ? [parsed] : [];
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}

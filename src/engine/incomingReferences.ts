@@ -6,7 +6,8 @@ import { definitionOmittingSqlModes, type TableDefinitionContext } from '../shar
 import { tableInfo, type MetadataQuery } from './metadata';
 import { inlineParameters, qualified, serializeCell } from './sql';
 import { parseTableColumnDefinition, tableDefinitionTokens } from './tableColumnDefinition';
-import { readTableForeignKeyDefinition, type ParsedForeignKey } from './tableForeignKeyDefinition';
+import { readProvenTableForeignKeyDefinition, readTableForeignKeyDefinition, type ParsedForeignKey } from './tableForeignKeyDefinition';
+import type { ForeignKeyAction } from '../shared/tableForeignKeyPatches';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 
 type Tuple = { database: string; table: string; foreignKeyName: string };
@@ -17,6 +18,8 @@ const equal = (field: string, value: string) => `CAST(${field} AS BINARY)=CAST($
 const key = (value: Tuple) => JSON.stringify([value.database, value.table, value.foreignKeyName]);
 const validName = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 64 && !value.includes('\0') && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/u.test(value);
 const ruleFields = ['databaseName', 'tableName', 'foreignKeyName', 'parentDatabase', 'parentTable', 'uniqueName', 'matchOption', 'onUpdate', 'onDelete'] as const;
+const foreignKeyAction = (value: unknown): value is ForeignKeyAction =>
+  typeof value === 'string' && ['RESTRICT', 'CASCADE', 'SET NULL', 'NO ACTION'].includes(value);
 /** 目录名以实际UTF8二进制序比较，不使用本机语言排序或数组位置作为身份。 */
 export function compareIncomingReferenceTuple(a: Tuple, b: Tuple): number { for (const field of ['database', 'table', 'foreignKeyName'] as const) { const value = Buffer.compare(Buffer.from(a[field]), Buffer.from(b[field])); if (value) return value; } return 0; }
 function tuple(value: unknown): Tuple {
@@ -82,10 +85,12 @@ export async function readIncomingReferenceTable(context: StructureTaskContext, 
 }
 
 /** 首列目录按实际child三元组做二进制keyset，51st只作为续页标记，不截断整个可见目录。 */
-export function incomingReferenceCandidatesSql(parent: { database: string; table: string }, after?: Tuple): string {
+export function incomingReferenceCandidatesSql(parent: { database: string; table: string }, after?: Tuple, foldParent = false): string {
   const fields = ['k.TABLE_SCHEMA', 'k.TABLE_NAME', 'k.CONSTRAINT_NAME'], values = after && [after.database, after.table, after.foreignKeyName];
   const continuation = values ? ' AND (' + fields.map((field, index) => '(' + [...fields.slice(0, index).map((previous, earlier) => equal(previous, values[earlier])), `CAST(${field} AS BINARY)>CAST(${literal(values[index])} AS BINARY)`].join(' AND ') + ')').join(' OR ') + ')' : '';
-  return `SELECT k.TABLE_SCHEMA AS databaseName,k.TABLE_NAME AS tableName,k.CONSTRAINT_NAME AS foreignKeyName FROM information_schema.KEY_COLUMN_USAGE k WHERE k.ORDINAL_POSITION=1 AND ${equal('k.REFERENCED_TABLE_SCHEMA', parent.database)} AND ${equal('k.REFERENCED_TABLE_NAME', parent.table)}${continuation} ORDER BY BINARY k.TABLE_SCHEMA,BINARY k.TABLE_NAME,BINARY k.CONSTRAINT_NAME LIMIT 51`;
+  const parentEqual = (field: string, name: string) => foldParent
+    ? `CAST(LOWER(${field}) AS BINARY)=CAST(LOWER(${literal(name)}) AS BINARY)` : equal(field, name);
+  return `SELECT k.TABLE_SCHEMA AS databaseName,k.TABLE_NAME AS tableName,k.CONSTRAINT_NAME AS foreignKeyName FROM information_schema.KEY_COLUMN_USAGE k WHERE k.ORDINAL_POSITION=1 AND ${parentEqual('k.REFERENCED_TABLE_SCHEMA', parent.database)} AND ${parentEqual('k.REFERENCED_TABLE_NAME', parent.table)}${continuation} ORDER BY BINARY k.TABLE_SCHEMA,BINARY k.TABLE_NAME,BINARY k.CONSTRAINT_NAME LIMIT 51`;
 }
 const selectedWhere = (selected: Tuple[], prefix: string, schemaField: string) => selected.map(item => '(' + [equal(prefix + schemaField, item.database), equal(prefix + 'TABLE_NAME', item.table), equal(prefix + 'CONSTRAINT_NAME', item.foreignKeyName)].join(' AND ') + ')').join(' OR ');
 export function incomingReferencePartsSql(selected: Tuple[]): string {
@@ -109,16 +114,16 @@ export function assembleIncomingReferenceRelations(source: TableInfo, sourceDige
   return selected.map(item => {
     const values = grouped.get(key(item)), rule = ruleMap.get(key(item)), definition = definitions.get(key(item));
     if (!values?.length || values.length > limits.parts) throw Error(text.invalid);
-    const actions = ['RESTRICT', 'CASCADE', 'SET NULL', 'NO ACTION'];
-    if (rule ? rule.parentDatabase !== source.database || rule.parentTable !== source.name || !validName(rule.uniqueName) ||
-        !['NONE', 'SIMPLE'].includes(String(rule.matchOption)) :
-        !definition || definition.opaqueReasons.length || definition.name !== item.foreignKeyName ||
+    if (rule && (rule.parentDatabase !== source.database || (rule.parentTable !== null && rule.parentTable !== source.name) ||
+        !validName(rule.uniqueName) || !['NONE', 'SIMPLE'].includes(String(rule.matchOption)))) throw Error(text.invalid);
+    if ((!rule || rule.parentTable === null) && (!definition || definition.opaqueReasons.length || definition.name !== item.foreignKeyName ||
         definition.parentTarget?.database !== source.database || definition.parentTarget?.table !== source.name ||
         definition.childColumnNames.length !== values.length || definition.parentColumnNames.length !== values.length ||
-        values.some((row, index) => row.columnName !== definition.childColumnNames[index] || row.parentColumn !== definition.parentColumnNames[index]))
+        values.some((row, index) => row.columnName !== definition.childColumnNames[index] || row.parentColumn !== definition.parentColumnNames[index])))
       throw Error(text.invalid);
     const onUpdate = rule ? rule.onUpdate : definition?.onUpdate, onDelete = rule ? rule.onDelete : definition?.onDelete;
-    if (typeof onUpdate !== 'string' || !actions.includes(onUpdate) || typeof onDelete !== 'string' || !actions.includes(onDelete)) throw Error(text.invalid);
+    if (!foreignKeyAction(onUpdate) || !foreignKeyAction(onDelete)) throw Error(text.invalid);
+    if (rule?.parentTable === null && (definition?.onUpdate !== onUpdate || definition?.onDelete !== onDelete)) throw Error(text.invalid);
     const positions = new Set<number>(), childColumns = new Set<string>(), parentColumns = new Set<string>();
     for (const [index, row] of values.entries()) {
       if (row.constraintSchema !== item.database || row.parentDatabase !== source.database || row.parentTable !== source.name || !validName(row.columnName) || !validName(row.parentColumn) || !/^[1-9]\d*$/.test(String(row.ordinal)) || Number(row.ordinal) !== index + 1 || !/^[1-9]\d*$/.test(String(row.parentPosition)) || Number(row.parentPosition) > limits.parts || positions.has(Number(row.parentPosition)) || childColumns.has(row.columnName) || parentColumns.has(row.parentColumn) || !source.columns.some(column => column.name === row.parentColumn)) throw Error(text.invalid);
@@ -135,41 +140,71 @@ export async function readIncomingRelations(context: StructureTaskContext, sourc
   const rules = rows((await structureTaskQuery(context, incomingReferenceRulesSql(selected))).rows, ruleFields, limits.relations);
   active(context);
   const definitions = new Map<string, ParsedForeignKey>();
-  if (context.managed.status.dialect === 'mariadb' && rules.length < selected.length) {
-    // MariaDB 的 SELECT 账号可能能读键列与 SHOW CREATE，却看不到动作目录。只以已知子表的真实定义补动作，并与键列逐项核对。
-    const present = new Set(rules.map(rule => key(tuple({ database: rule.databaseName, table: rule.tableName, foreignKeyName: rule.foreignKeyName }))));
-    const tables = new Map<string, ParsedForeignKey[]>();
+  if (context.managed.status.dialect === 'mariadb' && (rules.length < selected.length || rules.some(rule => rule.parentTable === null))) {
+    // MariaDB 的 SELECT 账号可能看到不完整的动作目录。子表定义须与键列及目录已返回的规则一致。
+    const byKey = new Map(rules.map(rule => [key(tuple({ database: rule.databaseName, table: rule.tableName, foreignKeyName: rule.foreignKeyName })), rule]));
+    const tables = new Map<string, ReturnType<typeof parseTableColumnDefinition>>();
     let bytes = 0;
     for (const item of selected) {
-      if (present.has(key(item))) continue;
+      const rule = byKey.get(key(item));
+      if (rule && rule.parentTable !== null) continue;
       const name = qualified(item.database, item.table);
-      let candidates = tables.get(name);
-      if (!candidates) {
+      let document = tables.get(name);
+      if (!document) {
         const [row, extra] = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW CREATE TABLE ' + name)).rows;
         active(context);
         const ddl = row?.['Create Table'];
         if (extra || typeof ddl !== 'string') throw Error(text.invalid);
         bytes += Buffer.byteLength(ddl);
         if (bytes > limits.bytes) throw Error(text.budget);
-        const document = parseTableColumnDefinition(ddl, modeOf(context));
+        document = parseTableColumnDefinition(ddl, modeOf(context));
         if (document.table !== item.table) throw Error(text.invalid);
+        tables.set(name, document);
+      }
+      let definition: ParsedForeignKey | undefined;
+      if (rule) {
+        if (!foreignKeyAction(rule.onUpdate) || !foreignKeyAction(rule.onDelete)) throw Error(text.invalid);
+        definition = readProvenTableForeignKeyDefinition(document, item.database, item.foreignKeyName, {
+          parentTarget: { database: source.database, table: source.name }, onUpdate: rule.onUpdate, onDelete: rule.onDelete,
+        });
+      } else {
         const parsed = readTableForeignKeyDefinition(document, item.database, context.managed.status.version);
         if (!parsed.complete) throw Error(text.invalid);
-        candidates = parsed.foreignKeys;
-        tables.set(name, candidates);
+        definition = parsed.foreignKeys.find(candidate => candidate.name === item.foreignKeyName);
       }
-      const definition = candidates.find(candidate => candidate.name === item.foreignKeyName);
       if (definition) definitions.set(key(item), definition);
     }
   }
   return assembleIncomingReferenceRelations(source, sourceDigest, selected, parts, rules, definitions);
 }
+async function readIncomingReferenceCandidates(context: StructureTaskContext, parent: { database: string; table: string }, after?: Tuple, foldParent = false) {
+  const candidates = rows((await structureTaskQuery(context, incomingReferenceCandidatesSql(parent, after, foldParent))).rows, ['databaseName', 'tableName', 'foreignKeyName'], limits.relations + 1);
+  active(context); const selected = candidates.map(row => tuple({ database: row.databaseName, table: row.tableName, foreignKeyName: row.foreignKeyName }));
+  for (let index = 0; index < selected.length; index++) { const previous = index ? selected[index - 1] : after; if (previous && compareIncomingReferenceTuple(previous, selected[index]) >= 0) throw Error(text.invalid); }
+  return selected;
+}
+
+/** 调用方已锁定父表并保证目录全局可见。读到 EOF 才返回；宽松名称查询发现无法匹配的定义时拒绝写入。 */
+export async function readAllIncomingReferenceRelations(context: StructureTaskContext, source: TableInfo, sourceDigest: string, foldParent: boolean) {
+  const relations: IncomingReferenceRelation[] = [];
+  let after: Tuple | undefined, totalBytes = 0;
+  for (;;) {
+    const selected = await readIncomingReferenceCandidates(context, { database: source.database, table: source.name }, after, foldParent);
+    const page = selected.slice(0, limits.relations);
+    if (relations.length + page.length > limits.rows) throw Error(text.budget);
+    const result = await readIncomingRelations(context, source, sourceDigest, page);
+    totalBytes += Buffer.byteLength(JSON.stringify(result));
+    if (totalBytes > limits.bytes) throw Error(text.budget);
+    relations.push(...result);
+    if (selected.length === page.length) return relations;
+    after = page.at(-1);
+  }
+}
+
 /** 每页重核父结构并返回全部可见目录的续页游标；不把权限过滤结果声称为全局清单。 */
 export async function readIncomingReferences(context: StructureTaskContext, input: IncomingReferencesInput): Promise<IncomingReferencesOutput> {
   const source = await readIncomingReferenceTable(context, input), sourceDigest = incomingReferenceSourceDigest(source, modeOf(context)), after = decodeIncomingReferenceCursor(input.cursor, sourceDigest);
-  const candidates = rows((await structureTaskQuery(context, incomingReferenceCandidatesSql(input, after))).rows, ['databaseName', 'tableName', 'foreignKeyName'], limits.relations + 1);
-  active(context); const selected = candidates.map(row => tuple({ database: row.databaseName, table: row.tableName, foreignKeyName: row.foreignKeyName }));
-  for (let index = 0; index < selected.length; index++) { const previous = index ? selected[index - 1] : after; if (previous && compareIncomingReferenceTuple(previous, selected[index]) >= 0) throw Error(text.invalid); }
+  const selected = await readIncomingReferenceCandidates(context, input, after);
   const page = selected.slice(0, limits.relations), relations = await readIncomingRelations(context, source, sourceDigest, page);
   if (incomingReferenceSourceDigest(await readIncomingReferenceTable(context, input), modeOf(context)) !== sourceDigest) throw Error(text.stale);
   const output: IncomingReferencesOutput = { source, sourceDigest, relations, ...(selected.length > page.length ? { nextCursor: encodeIncomingReferenceCursor(sourceDigest, page.at(-1)!) } : {}), scope: 'visible-only' };

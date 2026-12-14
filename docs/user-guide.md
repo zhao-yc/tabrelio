@@ -34,7 +34,7 @@ PostgreSQL 多表比较窗口可在一个右侧数据库内同步多张普通表
 
 PostgreSQL 单表及多表同步也支持异名字段和联合业务键。目标表可以没有主键，提交前会在表锁内核对业务键和原行版本。[PostgreSQL 自定义键与字段映射同步](development/postgres-mapped-data-sync-20261108.md)
 
-MySQL 和 MariaDB 可将多对 InnoDB 表的差异同步到同一个右侧数据库，支持两种引擎互为来源和目标。预览按目标表列出所选操作及记录键，确认后整批提交。[MySQL／MariaDB 多表事务同步](development/mysql-multi-table-sync-20261108.md)
+MySQL 和 MariaDB 可将多对 InnoDB 表的差异同步到同一个右侧数据库，支持两种引擎互为来源和目标。预览按目标表列出操作及记录键。可同批勾选新父记录、需要改绑的子记录和待删除的旧父记录，确认后应用按外键顺序执行并整批提交。[MySQL／MariaDB 多表事务同步](development/mysql-multi-table-sync-20261108.md)
 
 MySQL 和 MariaDB 的单表和多表同步都支持异名字段与联合业务键，包括没有主键的 InnoDB 目标表。[MySQL／MariaDB 自定义键与字段映射同步](development/mysql-mapped-data-sync-20261108.md)
 

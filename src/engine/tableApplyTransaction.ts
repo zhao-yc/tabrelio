@@ -10,6 +10,7 @@ interface TableApplyGroup {
   afterWrite?(index: number): Promise<void>;
   verifyWrites?(): Promise<void>;
 }
+export type TableApplyStep = { group: number; statement: number };
 
 export interface TableApplyControl extends Pick<TableApplyGroup, 'lockInfo' | 'afterWrite'> {
   evidence: TableApplyEvidence; operationId?: string; expectedPlan?: SqlPreview['statements'];
@@ -17,6 +18,7 @@ export interface TableApplyControl extends Pick<TableApplyGroup, 'lockInfo' | 'a
   send(sql: string, params: CellValue[], acknowledged: (result: ResultSetHeader) => void): Promise<ResultSetHeader>;
   rollback(): Promise<ResultSetHeader>; emit(p: TableApplyProgress): void;
   strictSync?: true;
+  orderWrites?(steps: readonly TableApplyStep[]): Promise<readonly TableApplyStep[]>;
   allowUnkeyedInsert?: true;
   searchKey?: SqlSearchKey;
   searchKeys?: readonly SqlSearchKey[];
@@ -46,21 +48,29 @@ export async function applyTableTransactionGroups(groups: TableApplyGroup[], c: 
       const lockedPlan = buildChanges(await group.lockInfo(), group.changes, options);
       if (JSON.stringify(lockedPlan.statements) !== JSON.stringify(statements)) throw Error('目标结构在提交前已变化，请重新预览');
     }
+    // 保持锁定顺序。依赖计划必须恰好排列已验证的写入，再使用原位置回读。
+    const steps = plans.flatMap(({ statements }, group) => statements.map((_, statement) => ({ group, statement })));
+    const execution = c.orderWrites ? await c.orderWrites(steps) : steps;
+    if (execution !== steps) {
+      const remaining = new Set(steps);
+      if (execution.length !== steps.length || execution.some(step => !remaining.delete(step)))
+        throw Error('目标写入顺序与已核验的修改不一致');
+    }
     e.transactionProtected = true; reason = 'none'; emit();
-    for (const { group, statements } of plans) {
+    for (const { group: slot, statement: index } of execution) {
+      const { group, statements } = plans[slot];
       if (groups.length > 1) writeTable = qualified(group.info.database, group.info.name);
-      for (const [index, item] of statements.entries()) {
-        c.checkCancelled(); e.dmlMayHaveBeenSent = true; emit();
-        await c.send(item.sql, item.params, r => {
-          acknowledged(r);
-          if (!e.transactionKnown || !e.transactionOpen) { e.transactionProtected = false; reason = 'transaction-unconfirmed'; throw Error('无法确认目标写入仍在同一事务内'); }
-          if (!Number.isSafeInteger(r.affectedRows) || r.affectedRows < 0 || !Number.isSafeInteger(e.serverReportedRows + r.affectedRows)) throw Error('服务器返回的行数无效');
-          e.dmlAcknowledged++; e.serverReportedRows += r.affectedRows; emit();
-          if ((c.strictSync || c.searchKeys) && r.warningStatus !== 0) throw Error('服务器返回写入警告');
-          if (r.affectedRows !== 1) { reason = 'conflict'; throw Error('数据已被其他连接修改、删除或行定位不唯一'); }
-        });
-        if (group.afterWrite) await group.afterWrite(index);
-      }
+      const item = statements[index];
+      c.checkCancelled(); e.dmlMayHaveBeenSent = true; emit();
+      await c.send(item.sql, item.params, r => {
+        acknowledged(r);
+        if (!e.transactionKnown || !e.transactionOpen) { e.transactionProtected = false; reason = 'transaction-unconfirmed'; throw Error('无法确认目标写入仍在同一事务内'); }
+        if (!Number.isSafeInteger(r.affectedRows) || r.affectedRows < 0 || !Number.isSafeInteger(e.serverReportedRows + r.affectedRows)) throw Error('服务器返回的行数无效');
+        e.dmlAcknowledged++; e.serverReportedRows += r.affectedRows; emit();
+        if ((c.strictSync || c.searchKeys) && r.warningStatus !== 0) throw Error('服务器返回写入警告');
+        if (r.affectedRows !== 1) { reason = 'conflict'; throw Error('数据已被其他连接修改、删除或行定位不唯一'); }
+      });
+      if (group.afterWrite) await group.afterWrite(index);
     }
     for (const { group } of plans) if (group.verifyWrites) {
       if (groups.length > 1) writeTable = qualified(group.info.database, group.info.name);
@@ -85,7 +95,9 @@ export async function applyTableTransactionGroups(groups: TableApplyGroup[], c: 
     if (c.strictSync) {
       // 约束错误的驱动消息可能包含字段原值。只显示错误类别和已确认的事务状态。
       const code = (error as { code?: unknown } | null)?.code;
-      const message = code === 'ER_DUP_ENTRY' ? '目标唯一约束冲突' : typeof code === 'string' ? '数据库写入失败' :
+      const message = code === 'ER_DUP_ENTRY' ? '目标唯一约束冲突'
+        : typeof code === 'string' && /^ER_(?:NO_REFERENCED_ROW|ROW_IS_REFERENCED)(?:_2)?$/.test(code) ? '目标外键约束冲突'
+        : typeof code === 'string' ? '数据库写入失败' :
         error instanceof Error ? error.message : '写入校验失败';
       throw Error('整批已回滚：' + message + (writeTable ? '（' + writeTable + '）' : ''));
     }

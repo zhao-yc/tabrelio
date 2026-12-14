@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { ColumnInfo, ForeignKeyInfo, TableInfo } from '../../src/shared/contracts';
 import { assembleIncomingReferenceRelations, compareIncomingReferenceTuple, decodeIncomingReferenceCursor, encodeIncomingReferenceCursor, incomingReferenceCandidatesSql, incomingReferencePartsSql, incomingReferenceRulesSql, incomingReferenceSourceDigest } from '../../src/engine/incomingReferences';
 import { buildChildReferencePageSql, buildReferencePageSql, hasStableReferencePagination } from '../../src/engine/references';
+import { parseTableColumnDefinition } from '../../src/engine/tableColumnDefinition';
+import { readProvenTableForeignKeyDefinition } from '../../src/engine/tableForeignKeyDefinition';
 
 const context = { dialect: 'mysql' as const, mode: { noBackslashEscapes: false, ansiQuotes: false } };
 const column = (name: string, type = 'INT'): ColumnInfo => ({ name, type, nullable: false, defaultValue: null, extra: '', comment: '', generated: false });
@@ -20,6 +22,15 @@ function catalog() {
 }
 
 describe('入向目录二进制keyset及有界双目录', () => {
+  it('动作已有目录证据时，用指定约束的原定义补核父表，不猜测服务器缺省动作', () => {
+    const base = 'CREATE TABLE child (id int, ref int, FOREIGN KEY (id) REFERENCES other(id), CONSTRAINT wanted FOREIGN KEY (ref) REFERENCES parent(id)';
+    const proof = { parentTarget: { database: 'db', table: 'parent' }, onUpdate: 'RESTRICT' as const, onDelete: 'NO ACTION' as const };
+    const read = (tail: string) => readProvenTableForeignKeyDefinition(
+      parseTableColumnDefinition(base + tail + ') ENGINE=InnoDB', context), 'db', 'wanted', proof);
+    expect(read('')).toMatchObject({ parentTarget: proof.parentTarget, onUpdate: 'RESTRICT', onDelete: 'NO ACTION', opaqueReasons: [] });
+    expect(read(' ON UPDATE CASCADE')?.opaqueReasons).toHaveLength(1);
+  });
+
   it('准确Unicode/反引号目标用独立hex文字量，50页后仍可继续而不截前256', () => {
     const sql = incomingReferenceCandidatesSql({ database: '父`库', table: '父表' }, { database: '__proto__', table: 'a`b', foreignKeyName: '外键' });
     expect(sql).toContain('k.ORDINAL_POSITION=1'); expect(sql).toContain('CAST(k.REFERENCED_TABLE_SCHEMA AS BINARY)'); expect(sql).toContain('CAST(k.TABLE_SCHEMA AS BINARY)>');
@@ -43,6 +54,12 @@ describe('入向目录二进制keyset及有界双目录', () => {
     expect(assemble(definition)[0].foreignKey).toEqual(foreignKey);
     expect(() => assemble({ ...definition, childColumnNames: [...definition.childColumnNames].reverse() })).toThrow();
     expect(() => assemble({ ...definition, opaqueReasons: ['不明确'] })).toThrow();
+    const partial = catalog().rules.map(rule => ({ ...rule, parentTable: null }));
+    expect(() => assembleIncomingReferenceRelations(source, 'a'.repeat(64), selected, parts, partial)).toThrow();
+    expect(assembleIncomingReferenceRelations(source, 'a'.repeat(64), selected, parts, partial, new Map([[key, definition]]))[0].foreignKey)
+      .toEqual(foreignKey);
+    partial[0].onUpdate = 'RESTRICT';
+    expect(() => assembleIncomingReferenceRelations(source, 'a'.repeat(64), selected, parts, partial, new Map([[key, definition]]))).toThrow();
   });
   it.each(['columnName', 'ordinal', 'parentPosition', 'constraintSchema', 'parentDatabase', 'parentTable', 'parentColumn'] as const)('缺项/序位/父子映射%s不能被另一目录补成正确关系', field => {
     const { source } = tables(), { parts, rules } = catalog(); const row = parts[1] as Record<string, unknown>;
