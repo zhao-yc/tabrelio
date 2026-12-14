@@ -471,6 +471,129 @@ test('同步 PostgreSQL 分区表主键、唯一键与外键，核对按表配�
   } finally { await left.end(); await right.end(); }
 });
 
+test('同步 PostgreSQL 子分区独立索引并保留等价本地索引', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const from = (name: string) => `"public"."local_index_src_${name}"`;
+  const to = (name: string) => `"public"."local_index_tgt_${name}"`;
+  const indexKey = (name: string) => JSON.stringify(['index', name]);
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    const tree = (name: typeof from) => `
+      CREATE TABLE ${name('root')} (bucket int, id int, tag text, qty int) PARTITION BY RANGE(bucket);
+      CREATE TABLE ${name('mid')} PARTITION OF ${name('root')} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE ${name('leaf')} PARTITION OF ${name('mid')} FOR VALUES IN (1);
+      CREATE TABLE ${name('keep')} PARTITION OF ${name('mid')} DEFAULT;
+      CREATE TABLE ${name('outside')} PARTITION OF ${name('root')} DEFAULT;
+      CREATE INDEX leaf_note ON ${name('leaf')} (qty) INCLUDE (tag);
+    `;
+    await left.query(`${tree(from)}
+      CREATE TABLE ${from('new')} PARTITION OF ${from('mid')} FOR VALUES IN (3);
+      INSERT INTO ${from('root')} VALUES (1,3,'新分区',8);
+      CREATE INDEX root_lookup ON ${from('root')} (tag);
+      CREATE INDEX mid_qty ON ${from('mid')} (qty DESC) WHERE qty > 0;
+      CREATE UNIQUE INDEX leaf_code ON ${from('leaf')} (tag) WHERE tag IS NOT NULL;
+      COMMENT ON INDEX leaf_note IS '保留索引身份';
+      COMMENT ON INDEX mid_qty IS '中间分区索引';
+    `);
+    await right.query(`${tree(to)}
+      CREATE INDEX root_lookup ON ${to('root')} (id);
+      CREATE INDEX mid_qty ON ${to('mid')} (qty) WHERE qty > -5;
+      CREATE INDEX preserve_equivalent ON ${to('leaf')} (qty DESC) WHERE qty > 0;
+      CREATE INDEX leaf_old ON ${to('leaf')} (id) WHERE tag IS NOT NULL;
+      INSERT INTO ${to('root')} VALUES (1,1,'重号',1),(1,1,'重号',2),(1,2,'旁路',3),(11,1,'外部',4);
+    `);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const entry of profiles) saved.push((await window.dbark.invoke('connections.save', entry)).id);
+      return saved;
+    }, [profile('分区索引来源', database, port), profile('分区索引目标', target, targetPort)]);
+    const source = { connectionId: ids[0], database }, destination = { connectionId: ids[1], database: target };
+    const pairs = ['leaf', 'mid', 'root'].map(name => ({ source: from(name), target: to(name) }));
+    const pairInput = (index: number) => ({ source: { ...source, table: pairs[index].source },
+      target: { ...destination, table: pairs[index].target }, taskId: randomUUID() });
+    const snapshot = async () => (await right.query(`
+      SELECT i.oid::text, i.relname AS name, x.indrelid::regclass::text AS relation,
+        p.relname AS parent, pg_get_indexdef(i.oid) AS definition, obj_description(i.oid,'pg_class') AS note
+      FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid LEFT JOIN pg_inherits h ON h.inhrelid=i.oid
+      LEFT JOIN pg_class p ON p.oid=h.inhparent
+      WHERE x.indrelid IN (SELECT relid FROM pg_partition_tree($1::regclass)) ORDER BY relation,name`, [to('root')])).rows;
+    const baseline = await snapshot();
+    const leafReport = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), pairInput(0));
+    const attached = baseline.find(index => index.relation === 'local_index_tgt_leaf' && index.parent);
+    expect(leafReport.differences.find(diff => diff.id === indexKey(attached.name))?.blocked).toContain('父索引');
+    const single = { ...pairInput(0), comparison: leafReport.stamp, selected: [indexKey('leaf_note')] };
+    const notePlan = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.preview', input), single);
+    expect(notePlan.statements).toEqual([`COMMENT ON INDEX "public"."leaf_note" IS E'保留索引身份'`]);
+    const noteResult = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.apply', input),
+      { ...single, taskId: randomUUID(), token: notePlan.token, confirmation: notePlan.confirmation });
+    expect(noteResult, noteResult.message).toMatchObject({ outcome: 'committed', affected: 1 });
+    const original = await snapshot();
+    expect(original.find(index => index.name === 'leaf_note')).toEqual({ ...baseline.find(index => index.name === 'leaf_note'), note: '保留索引身份' });
+
+    const selected = [['leaf_code', 'leaf_old'], ['mid_qty'], ['root_lookup']];
+    const preview = async () => {
+      const tables: PostgresStructureBatchPreviewInput['tables'] = [];
+      for (const [index, pair] of pairs.entries()) {
+        const report = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input),
+          { ...pairInput(index), tablePairs: pairs });
+        const entries = selected[index].map(indexKey);
+        expect(report.differences.filter(diff => entries.includes(diff.id) && !diff.blocked)).toHaveLength(entries.length);
+        const addition = index === 2 && report.differences.find(diff => diff.name === from('new') && diff.copyPartition);
+        if (index === 2) expect(addition).toBeTruthy();
+        tables.push({ ...pair, comparison: report.stamp, selected: addition ? [...entries, addition.id] : entries,
+          ...(addition ? { copyPartitions: [addition.id] } : {}) });
+      }
+      const input = { source, target: destination, tables, tablePairs: pairs, taskId: randomUUID() };
+      return { input, plan: await page.evaluate(request => window.dbark.invoke('postgres.structureCompare.batch.preview', request), input) };
+    };
+    const apply = ({ input, plan }: Awaited<ReturnType<typeof preview>>) => page.evaluate(request =>
+      window.dbark.invoke('postgres.structureCompare.batch.apply', request),
+      { ...input, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    const rejected = await apply(await preview());
+    expect(rejected).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('leaf_code') });
+    expect(await snapshot()).toEqual(original);
+    await right.query(`UPDATE ${to('leaf')} SET tag='唯一' WHERE qty=2`);
+    const stale = await preview();
+    await right.query(`COMMENT ON INDEX preserve_equivalent IS '保持独立'`);
+    expect(await apply(stale)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    const ready = await preview();
+    const sql = ready.plan.statements.map(step => step.sql);
+    expect(sql).toContain(`CREATE INDEX "mid_qty" ON ONLY ${to('mid')} USING btree (qty DESC) WHERE (qty > 0)`);
+    expect(sql.filter(statement => statement.includes('ATTACH PARTITION'))).toHaveLength(6);
+    expect(ready.plan.partitionCopies).toEqual([{ source: from('new'), target: expect.stringMatching(/^"public"\."tabrelio_part_/), rows: 1 }]);
+    const applied = await apply(ready);
+    expect(applied, applied.message).toMatchObject({ outcome: 'committed', affected: 5, message: expect.stringContaining('已复制并核对 1 行') });
+
+    const actual = await snapshot();
+    const root = actual.find(index => index.name === 'root_lookup');
+    const mid = actual.find(index => index.name === 'mid_qty');
+    const rootMid = actual.find(index => index.parent === root.name && index.relation === 'local_index_tgt_mid');
+    expect(root.definition).toContain('USING btree (tag)');
+    expect(mid).toMatchObject({ parent: null, note: '中间分区索引' });
+    expect(rootMid).toBeDefined();
+    const [copied] = (await right.query(`SELECT tableoid::regclass::text AS relation FROM ${to('root')} WHERE qty=8`)).rows;
+    const descendants = ['local_index_tgt_keep', 'local_index_tgt_leaf', copied.relation];
+    expect(copied.relation).toMatch(/^tabrelio_part_/);
+    expect(actual.filter(index => index.parent === rootMid.name).map(index => index.relation)).toEqual(descendants);
+    expect(actual.filter(index => index.parent === mid.name).map(index => index.relation)).toEqual(descendants);
+    expect(actual.find(index => index.name === 'preserve_equivalent')).toEqual({ ...original.find(index => index.name === 'preserve_equivalent'), note: '保持独立' });
+    expect(actual.find(index => index.name === 'leaf_old')).toBeUndefined();
+    expect((await right.query(`SELECT tag,qty FROM ${to('root')} ORDER BY qty`)).rows)
+      .toEqual([{ tag: '重号', qty: 1 }, { tag: '唯一', qty: 2 }, { tag: '旁路', qty: 3 }, { tag: '外部', qty: 4 }, { tag: '新分区', qty: 8 }]);
+    await expect(right.query(`INSERT INTO ${to('root')} VALUES (1,1,'重号',5)`)).rejects.toMatchObject({ constraint: 'leaf_code' });
+    expect((await right.query(`INSERT INTO ${to('root')} VALUES (1,2,'重号',5)`)).rowCount).toBe(1);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('同步 PostgreSQL 分区父表索引，显式挂接并保留同定义的本地索引', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const origin = '"public"."分区索引源"', destination = '"public"."分区索引目标"';

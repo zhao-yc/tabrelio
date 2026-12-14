@@ -153,7 +153,8 @@ async function readDependencies(connection: PostgresConnection, oid: string, enu
       CASE WHEN o.kind='index' THEN (SELECT pg_catalog.jsonb_build_array(
         i.reltablespace=0 AND i.reloptions IS NULL AND x.indislive AND x.indimmediate AND NOT x.indisclustered AND NOT x.indisexclusion
           AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=i.oid AND d.deptype='e'),
-        x.indexprs IS NOT NULL OR x.indpred IS NOT NULL OR 'pg_catalog."default"'::regcollation::oid=ANY(x.indcollation)
+        x.indexprs IS NOT NULL OR x.indpred IS NOT NULL OR 'pg_catalog."default"'::regcollation::oid=ANY(x.indcollation),
+        EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid=i.oid)
       )::text FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class i ON i.oid=x.indexrelid
         WHERE x.indrelid=$1::oid AND i.relname=o.name) END
     FROM objects o GROUP BY o.kind,o.name
@@ -161,7 +162,7 @@ async function readDependencies(connection: PostgresConnection, oid: string, enu
   `, parameters, budget());
   if (result.truncated) throw Error('PostgreSQL 结构依赖目录超过预算');
   const allowed = new Set<string>(), enumReferences = new Map<string, string[]>(), references = new Map<string, string[]>();
-  const indexTraits = new Map<string, { portable: boolean; usesDatabaseCollation: boolean }>();
+  const indexTraits = new Map<string, { portable: boolean; usesDatabaseCollation: boolean; attached: boolean }>();
   for (const row of result.rows) {
     const key = JSON.stringify([row.c0, row.c1]);
     if (row.c2 === 't') allowed.add(key);
@@ -172,9 +173,9 @@ async function readDependencies(connection: PostgresConnection, oid: string, enu
     }
     if (typeof row.c1 === 'string' && typeof row.c5 === 'string') {
       const traits: unknown = JSON.parse(row.c5);
-      if (!Array.isArray(traits) || traits.length !== 2 || traits.some(value => typeof value !== 'boolean'))
+      if (!Array.isArray(traits) || traits.length !== 3 || traits.some(value => typeof value !== 'boolean'))
         throw Error('PostgreSQL 索引属性未完整返回');
-      indexTraits.set(row.c1, { portable: traits[0], usesDatabaseCollation: traits[1] });
+      indexTraits.set(row.c1, { portable: traits[0], usesDatabaseCollation: traits[1], attached: traits[2] });
     }
     if (!hasEnums) continue;
     const fields: unknown = JSON.parse(String(row.c3));
@@ -272,6 +273,14 @@ export function postgresStructureCheck(snapshot: Snapshot, name: string): Postgr
   return constraint?.check ? [name, constraint.definition, constraint.validated, constraint.check.comment ?? null] : null;
 }
 
+export function postgresStructureIndex(snapshot: Snapshot, name: string): PostgresPartitionMember['indexes'][number] | null {
+  const index = snapshot.indexes.get(name);
+  return index ? [name, index.unique, index.definition, index.comment, snapshot.indexTraits.get(name)!.usesDatabaseCollation] : null;
+}
+
+const partitionIndexScope = ({ facts, triggerTree }: Snapshot) => triggerTree ??
+  [{ oid: facts.oid, parent: '0', key: null, schema: facts.output.schema, name: facts.output.name }];
+
 /** 以来源外键的目录身份选择目标父表。只替换目录确认的引用位置，保留字段列表、动作和验证状态。 */
 function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string, string>, pending?: ReadonlyMap<string, string>) {
   const redirected = new Map<string, RedirectedParent>();
@@ -298,6 +307,16 @@ const dropDependencyLabel = ({ category, name }: PostgresColumnDropEffects['requ
   ({ column: '生成列', constraint: '约束', index: '索引' })[category] + ' ' + name;
 const isPartitionKeyConstraint = (kind: string | undefined): kind is PostgresPartitionConstraintKind =>
   kind === 'p' || kind === 'u' || kind === 'f';
+
+function partitionIndexBlocked(name: string, source: Snapshot, target: Snapshot) {
+  const before = target.indexTraits.get(name), after = source.indexTraits.get(name);
+  if (before?.attached || after?.attached) return '附属索引需从所属父索引同步';
+  if ((target.indexes.has(name) && !before?.portable) || (source.indexes.has(name) && !after?.portable))
+    return '分区索引包含扩展依赖或特殊存储设置';
+  const current = target.indexes.get(name), desired = source.indexes.get(name);
+  if (after?.usesDatabaseCollation && source.databaseCollation !== target.databaseCollation &&
+      (current?.definition !== desired?.definition || current?.unique !== desired?.unique)) return '两端数据库默认排序规则不同';
+}
 
 /** 对分区父表开放 PostgreSQL 能递归重建且能完整回读的变更。 */
 function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snapshot) {
@@ -342,15 +361,7 @@ function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snaps
       return '目标子分区已有同名的本地 CHECK';
     return;
   }
-  if (category === 'index') {
-    const before = target.indexTraits.get(name), after = source.indexTraits.get(name);
-    if ((target.indexes.has(name) && !before?.portable) || (source.indexes.has(name) && !after?.portable))
-      return '分区索引包含扩展依赖或特殊存储设置';
-    const current = target.indexes.get(name), desired = source.indexes.get(name);
-    if (after?.usesDatabaseCollation && source.databaseCollation !== target.databaseCollation &&
-        (current?.definition !== desired?.definition || current?.unique !== desired?.unique)) return '两端数据库默认排序规则不同';
-    return;
-  }
+  if (category === 'index') return partitionIndexBlocked(name, source, target);
   return browseOnly;
 }
 
@@ -390,6 +401,13 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
       return '目标子分区树含需单独处理的关系或本地定义';
     if (target.triggerTree?.some(part => part.checks.some(([constraint]) => constraint === name)))
       return '目标下级分区已有同名的本地 CHECK';
+  } else if (target.facts.output.partitionBound && category === 'index') {
+    if (!target.facts.output.policyStamp) return '目标需要有修改子分区的权限';
+    if (target.facts.output.kind === 'p' && (!target.triggerTree ||
+        target.triggerTree.some(part => !part.owned || part.issue && !part.localTriggerOnly)))
+      return '目标子分区树含需单独处理的关系或本地定义';
+    const problem = partitionIndexBlocked(name, source, target);
+    if (problem) return problem;
   } else if (target.facts.output.partitionBound && isLocalAttribute(category)) {
     if (!target.facts.output.policyStamp) return '目标需要有修改子分区的权限';
     if (target.facts.output.kind === 'p' && !target.triggerTree) return '目标子分区目录未能完整读取';
@@ -639,8 +657,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents, plannedPartitions?: PostgresPartitionAdditionPlan,
   inherited: { fields?: ReadonlySet<string>; triggers?: ReadonlySet<string>; coordinated?: ReadonlySet<string>;
     cloneEdits?: ReadonlyMap<string, ReadonlyMap<string, PostgresPartitionTriggerOverride>>;
-    fieldTypes?: ReadonlyMap<string, string>; checks?: ReadonlySet<string>;
-    partitionAttributes?: ReadonlyMap<string, PostgresPartitionAttributeEdits> } = {}) {
+    fieldTypes?: ReadonlyMap<string, string>; checks?: ReadonlySet<string>; attachedIndexes?: ReadonlySet<string>;
+    addsDescendants?: boolean; partitionAttributes?: ReadonlyMap<string, PostgresPartitionAttributeEdits> } = {}) {
   const { left, right, drops, report } = pair;
   const inheritedFields = inherited.fields ?? new Set<string>();
   const diffs = new Map(report.differences.map(item => [item.id, item]));
@@ -656,9 +674,11 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition' && !isRowSecurity(entry.category))
     ? right.partitions : undefined;
   const attached = !!right.facts.output.partitionBound;
-  const attributeTree = parentChanges ?? (partitions || attached && entries.some(entry => isLocalAttribute(entry.category) || entry.category === 'constraint')
+  const attributeTree = parentChanges ?? (partitions || attached && entries.some(entry => isLocalAttribute(entry.category) ||
+    entry.category === 'constraint' || entry.category === 'index')
     ? right.triggerTree : undefined);
-  const existingPartitions = new Set(attributeTree?.map(part => part.oid));
+  // 补建计划核对新增节点，中间分区计划仍需回读既有节点和最终的附属对象。
+  const existingPartitions = partitions || inherited.addsDescendants ? new Set(attributeTree?.map(part => part.oid)) : undefined;
   const changedFields = new Set(entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name));
   const convertedFields = parentChanges ? changedFields : new Set<string>();
   const convertedAttributes = new Set([...convertedFields, ...(inherited.fieldTypes?.keys() ?? [])]);
@@ -1076,13 +1096,13 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       const schemaIndex = qualified(right.facts.output.schema, name);
       const commentsOnly = !!before && !!after && before.unique === after.unique && before.definition === after.definition;
       let partitionIndex: Awaited<ReturnType<typeof preparePostgresPartitionIndex>> | undefined;
-      if (parentChanges) {
+      if (parentChanges || attached) {
         if (after && !commentsOnly && (left.references.get(key) ?? []).some(column =>
-          left.entries.get(id('column', column))?.signature !== expected.get(id('column', column))?.signature))
+          left.entries.get(id('column', column))?.signature !== (inherited.fieldTypes?.get(column) ?? expected.get(id('column', column))?.signature)))
           throw Error('请一并同步分区索引引用的兼容字段 ' + name);
         const beforeOid = right.facts.indexIds.get(name);
-        if (before && !beforeOid) throw Error('无法核对目标父索引身份 ' + name);
-        partitionIndex = await preparePostgresPartitionIndex(target, parentChanges, beforeOid, commentsOnly ? undefined : after, commentsOnly);
+        if (before && !beforeOid) throw Error('无法核对目标分区索引身份 ' + name);
+        partitionIndex = await preparePostgresPartitionIndex(target, partitionIndexScope(right), beforeOid, commentsOnly ? undefined : after, commentsOnly);
         partitionIndexes.set(name, partitionIndex);
         check();
       }
@@ -1136,6 +1156,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   return { statements, generationEdits, columnDrops, steps: updates, enumPlans, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
     serialRelations: [...newSerials.values()].map(plan => plan.name),
     partitionRelations: [...(partitions?.names ?? []), ...[...partitionIndexes.values()].flatMap(item => item.names)],
+    attachedIndexNames: [...partitionIndexes.values()].flatMap(plan => [...plan.attachedNames]),
     stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans,
       [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp]),
       [...constraintFamilies], [...validateChecks], partitions?.policyStamp, partitions?.triggerStamp]),
@@ -1164,15 +1185,16 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       const final = await readSnapshot(target, right.sql);
       await partitions?.verify(final.partitions);
       if (attributeTree && (!final.triggerTree ||
-          postgresPartitionAttributeState(final.triggerTree, directDefaults(final), partitions ? existingPartitions : undefined,
+          postgresPartitionAttributeState(final.triggerTree, directDefaults(final), existingPartitions,
             convertedAttributes) !== expectedPartitionState))
         throw Error('目标分区树或子分区本地定义与预览不同，事务未提交');
       if (final.partitions && partitionDefaults.length) {
         const actual = postgresPartitionDefaults(final.partitions, rootDefaults(final, convertedFields));
         for (const item of partitionDefaults) await item.verify(target, actual, check);
       }
-      if (final.partitions) for (const [name, plan] of partitionIndexes) {
-        await plan.verify(final.partitions, final.facts.indexIds.get(name), !!convertedFields.size);
+      for (const [name, plan] of partitionIndexes) {
+        if (right.triggerTree && !final.triggerTree) throw Error('目标分区索引目录未完整回读');
+        await plan.verify(partitionIndexScope(final), final.facts.indexIds.get(name), !!convertedAttributes.size);
         check();
       }
       for (const [name, { before, after, kind, commentsOnly, validateInPlace }] of constraintFamilies) {
@@ -1208,14 +1230,15 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       for (const [name, plan] of serialUpdates) { await plan.verify(final.serials.get(name)); check(); }
       for (const serial of detachedSerials.values()) { await verifyPostgresDetachedSerial(target, serial); check(); }
       // 由同批父表计划核对递归字段；独立回读本分区的策略、引用字段与其它未选定义。
-      const localEntry = (value: Entry) => value.category === 'trigger' ? !inherited.triggers?.has(value.name)
+      const localEntry = (value: Entry, snapshot: Snapshot) => value.category === 'trigger' ? !inherited.triggers?.has(value.name)
         : value.category === 'constraint' ? !inherited.checks?.has(value.name)
+        : value.category === 'index' && snapshot.indexTraits.get(value.name)?.attached ? !inherited.attachedIndexes?.has(value.name)
         : !inheritedFields.has(value.name) || value.category !== 'column' && !columnCategories.has(value.category) ||
           selectedIds.has(id(value.category, value.name));
       const localOrder = (names: readonly string[]) => JSON.stringify(names.filter(name => !inheritedFields.has(name)));
-      const expectedLocal = [...expected].filter(([, value]) => localEntry(value));
+      const expectedLocal = [...expected].filter(([, value]) => localEntry(value, right));
       if (final.facts.oid !== right.facts.oid || localOrder(final.order) !== localOrder(order) ||
-          [...final.entries.values()].filter(localEntry).length !== expectedLocal.length)
+          [...final.entries.values()].filter(value => localEntry(value, final)).length !== expectedLocal.length)
         throw Error('目标实际结构与所选变更不一致，事务未提交');
       for (const [key, value] of expectedLocal) {
         const actual = final.entries.get(key);

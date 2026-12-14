@@ -186,6 +186,7 @@ export interface PostgresPartitionAttributeEdits {
   defaults: ReadonlyMap<string, string | null>;
   columnComments: ReadonlyMap<string, string | null>;
   checks?: ReadonlyMap<string, PostgresPartitionMember['checks'][number] | null>;
+  indexes?: ReadonlyMap<string, PostgresPartitionMember['indexes'][number] | null>;
   comment?: string | null;
 }
 
@@ -206,12 +207,18 @@ export function postgresPartitionAttributeState(tree: readonly PostgresPartition
       if (rule) checks.set(name, rule);
       else checks.delete(name);
     }
+    const indexes = new Map(part.indexes.map(index => [index[0], index]));
+    for (const [name, index] of edit?.indexes ?? []) {
+      if (index) indexes.set(name, index);
+      else indexes.delete(name);
+    }
     // 父级 DEFAULT ONLY 不会改写现有子分区。先还原旧绝对值，再只覆盖明确选择的关系。
     const ownDefaults = [...defaults.get(part.oid)!].map(([name, value]) =>
       [name, edit?.defaults.has(name) ? edit.defaults.get(name) : value]);
     return [[{ ...state, comment: edit?.comment === undefined ? part.comment : edit.comment,
       columns: [...notes].filter(([, note]) => note !== null).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
-      checks: [...checks.values()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0) }, ownDefaults]];
+      checks: [...checks.values()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+      indexes: [...indexes.values()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0) }, ownDefaults]];
   }));
 }
 

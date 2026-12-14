@@ -38,6 +38,14 @@ macOS arm64 原生 Electron 与 PostgreSQL 18 实库通过 16 项用例。专项
 
 2026-12-09 macOS arm64 原生 Electron 与 PostgreSQL 18.6 最终通过 6 项实库用例。专项覆盖索引新增、替换、移除和备注，独立回读了每层索引的挂接关系、同定义本地索引的原 OID，以及同批补建分区的附属索引。子索引改名后旧预览被拦截。唯一索引创建失败后，原索引及数据保留。首轮测试对重复键回执的文字预期有误，已按 PostgreSQL 实际回执修正并保留原报告。普通表、枚举及分区迁移回归通过，72 项定向单测、类型检查和生产构建通过。独占实例、匿名卷和隧道均已回收，Windows 和安装包待验。
 
+## 同步已有子分区的独立索引
+
+已有中间分区和叶分区可单独新增、替换或移除独立索引，也可在原索引上同步备注。中间分区用显式挂接为下级建立附属索引，保留定义相同的已有独立索引。叶分区的独立索引只作用于自己。附属索引的定义从所属父索引同步。[PostgreSQL CREATE INDEX](https://www.postgresql.org/docs/18/sql-createindex.html) · [PostgreSQL ALTER INDEX](https://www.postgresql.org/docs/18/sql-alterindex.html)
+
+多表计划支持同批重建分区父表的索引和各层级的独立索引，也可同时补建下级分区并复制来源记录。提交前回读受影响的挂接关系、各级独立索引和未选择的结构。唯一索引与已有记录冲突时，整批回滚。
+
+macOS arm64 源码 Electron 与 PostgreSQL 18 实库通过 21 项用例。专项核对了附属索引的回读、等价独立索引的原 OID、挂接到新叶分区的两级索引、所复制的历史记录、唯一键冲突回滚和过期预览拦截。87 项定向单测、类型检查和生产构建通过，隔离实例均已回收。Windows 专项和安装包验收待完成。
+
 ## 同步分区父表的主键、唯一键和外键
 
 选择已有的声明式分区父表为目标，可按名称新增、替换或删除主键、唯一键和生效的外键。主键需要目标字段满足非空要求，可同时勾选所需的可空性变更。批量同步先建立主键、唯一键和索引，再建立引用它们的外键。自引用绑定目标父表，跨表外键按批量清单绑定配对表。目标库使用 PostgreSQL 18 或更新版本时，也可同步跳过历史数据校验的 `NOT VALID` 外键，新写入仍受约束。[PostgreSQL ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html) · [PostgreSQL 18 发行说明](https://www.postgresql.org/docs/18/release-18.html)
