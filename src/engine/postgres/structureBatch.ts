@@ -156,7 +156,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     ...plans.map(({ plan }) => ({ partitionBindings: plan.partitionBindings, referencedParents: new Set<string>() })),
   ], existingReferences);
   const enumSql = postgresTransferEnumSql(enumPlans, [...operations.map(item => item.target), ...partitionBindings.map(item => item.target), ...serialRelations]);
-  const viewPlans = await preparePostgresStructureViews(source, target, input, postgresStructurePairBindings([...allPairs, ...partitionBindings]), [
+  const viewBindings = postgresStructurePairBindings([...allPairs, ...partitionBindings, ...(input.viewPairs ?? [])]);
+  const viewPlans = await preparePostgresStructureViews(source, target, input, viewBindings, [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
     ...Array.from(sources, ([target, origin]) => ({ sourceOid: origin.oid, target })),
     ...partitionBindings,

@@ -30,12 +30,22 @@ const comparisonSchemaName = postgresNewIdentifier.refine(name => !name.startsWi
 export const postgresStructureSchemaPairSchema = z.object({ source: comparisonSchemaName, target: comparisonSchemaName }).strict();
 export type PostgresStructureSchemaPair = z.infer<typeof postgresStructureSchemaPairSchema>;
 export const postgresStructureCatalogueLimit = 20000;
-export const postgresStructureCatalogueSchema = postgresStructureScopeSchema.extend({ occupiedNames: z.array(endpoint.shape.table.refine(value => {
+const catalogueRelationName = endpoint.shape.table.refine(value => {
   const name = parsePostgresCatalogName(value);
   return !!name?.schema && !!name.name && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
-})).min(1).max(postgresStructureCatalogueLimit).optional() });
+});
+export const postgresStructureCatalogueSchema = postgresStructureScopeSchema.extend({
+  occupiedNames: z.array(catalogueRelationName).min(1).max(postgresStructureCatalogueLimit).optional(),
+});
 export interface PostgresStructureCatalogueObject { name: string; kind: 'table' | 'view' | 'occupied'; }
 export type PostgresStructureCatalogueInput = z.infer<typeof postgresStructureCatalogueSchema>;
+const dependencyObject = z.object({ name: catalogueRelationName, kind: z.enum(['table', 'view']) }).strict();
+export const postgresStructureDependenciesSchema = postgresStructureScopeSchema.extend({
+  objects: z.array(dependencyObject).min(1).max(batchPairLimit).refine(items => new Set(items.map(item => item.name)).size === items.length),
+});
+export type PostgresStructureDependenciesInput = z.infer<typeof postgresStructureDependenciesSchema>;
+export type PostgresStructureDependencyObject = z.infer<typeof dependencyObject>;
+export type PostgresStructureDependencies = { name: string; dependencies: PostgresStructureDependencyObject[] }[];
 export const postgresStructureBatchCreateLimit = 16;
 export const postgresStructureCreationPairSchema = tablePair.extend({ withData: z.literal(true).optional(),
   sourceFilter: postgresAdvancedTableFilterSchema.optional(),
@@ -50,11 +60,14 @@ export const postgresStructureBatchPreviewSchema = z.object({
   tables: z.array(tablePair.extend(selection)).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
   createTables: z.array(postgresStructureCreationPairSchema).min(1).max(postgresStructureBatchCreateLimit).optional(),
   views: z.array(postgresViewStagedSchema).min(1).max(postgresViewBatchLimits.views).optional(),
+  viewPairs: z.array(z.object({ source: catalogueRelationName, target: catalogueRelationName }).strict())
+    .min(1).max(postgresViewBatchLimits.views).optional(),
   tablePairs: postgresStructureTablePairsSchema.optional(),
 }).strict().refine(input => {
   const created = input.createTables ?? [], pairs = [...(input.tablePairs ?? input.tables), ...created];
-  const views = input.views ?? [], staged = [...input.tables, ...created, ...views];
-  return staged.length >= 2 && staged.length <= batchPairLimit && pairs.length <= batchPairLimit && distinctTables(staged) && distinctTables([...pairs, ...views]);
+  const views = input.views ?? [], viewPairs = input.viewPairs ?? [], staged = [...input.tables, ...created, ...views];
+  return staged.length >= 2 && staged.length <= batchPairLimit && pairs.length <= batchPairLimit &&
+    views.length + viewPairs.length <= postgresViewBatchLimits.views && distinctTables(staged) && distinctTables([...pairs, ...views, ...viewPairs]);
 }, '批量结构同步需要 2 至 32 个不同的表或视图，表配对不能超过 32 对');
 export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;

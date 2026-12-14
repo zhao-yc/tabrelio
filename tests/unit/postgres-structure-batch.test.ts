@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { validateCommand } from '../../src/shared/validation';
+import { collectPostgresDirectoryDependencies } from '../../src/renderer/postgresStructureDependencies';
+import type { PostgresDirectoryCandidate } from '../../src/renderer/components/PostgresStructureCatalogueDifferences';
 
 const request = () => ({
   taskId: randomUUID(), source: { connectionId: 'source', database: 'upstream' }, target: { connectionId: 'target', database: 'warehouse' },
@@ -56,4 +58,42 @@ it('视图差异与表共享批量请求，按目标方式校验动作并拒绝�
     { ...view, source: preview.tables[0].source }, { ...view, target: preview.tables[0].target }, { ...view, sql: 'SELECT 1' },
   ]) expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, views: [invalid] })).toThrow();
   expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, views: [view, view] })).toThrow();
+});
+
+it('依赖目录只接受限定关系名，批次引用视图与所选差异各自校验', () => {
+  const regular = request();
+  const source = { ...regular.source, objects: [{ name: '"public"."源表"', kind: 'table' }] };
+  expect(validateCommand('postgres.structureCompare.dependencies', source)).toEqual(source);
+  for (const objects of [[], [source.objects[0], source.objects[0]], [{ name: '"pg_catalog"."pg_class"', kind: 'table' }],
+    [{ name: '未限定名', kind: 'view' }], [{ ...source.objects[0], kind: 'sequence' }]]) {
+    expect(() => validateCommand('postgres.structureCompare.dependencies', { ...source, objects })).toThrow();
+  }
+  expect(() => validateCommand('postgres.structureCompare.dependencies', { ...source, sql: 'SELECT 1' })).toThrow();
+  const pair = { source: '"public"."左侧视图"', target: '"目标"."右侧视图"' };
+  const preview = { ...regular, viewPairs: [pair] };
+  expect(validateCommand('postgres.structureCompare.batch.preview', preview)).toEqual(preview);
+  expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, viewPairs: [{ ...pair, create: true }] })).toThrow();
+  expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, views: [{
+    ...pair, create: false, comparison: 'b'.repeat(64), selected: ['definition'],
+  }] })).toThrow();
+});
+
+it('按当前 schema 补选递归依赖，循环终止且占用时不回退原限定名', async () => {
+  const make = (name: string, kind: PostgresDirectoryCandidate['kind'], create: boolean): PostgresDirectoryCandidate =>
+    ({ source: `"来源"."${name}"`, target: `"目标"."${name}"`, kind, create });
+  const root = make('汇总', 'view', true), detail = make('明细', 'table', true), parent = make('父表', 'table', true);
+  const existing = make('已有视图', 'view', false), occupied = make('名称占用', 'table', true);
+  const options = [root, detail, parent, existing];
+  const edges = new Map([[root, [detail, existing]], [detail, [parent]], [parent, [detail, occupied]]]);
+  const rounds: string[][] = [];
+  const result = await collectPostgresDirectoryDependencies({ selected: [root], candidates: new Map(options.map(item => [item.source, item])),
+    paired: [], catalogue: [[], [{ name: occupied.source, kind: 'table' }, { name: occupied.target, kind: 'occupied' }]],
+    schemas: { source: '来源', target: '目标' }, read: async objects => {
+      rounds.push(objects.map(item => item.name));
+      return objects.map(({ name }) => ({ name, dependencies: (edges.get(options.find(item => item.source === name)!) ?? [])
+        .map(({ source: name, kind }) => ({ name, kind })) }));
+    },
+  });
+  expect(rounds).toEqual([[root.source], [detail.source], [parent.source]]);
+  expect(result).toEqual({ found: [detail, existing, parent], unresolved: [occupied.source] });
 });

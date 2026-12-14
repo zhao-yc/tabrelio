@@ -1439,3 +1439,126 @@ test('按异名 schema 配对目录，保留占用和方案并同步实际目标
     throw reason;
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
+
+test('从目录补选递归依赖并沿用异名现有视图，依赖漂移时整批停止', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const origin = '依赖.来源', target = '依赖.目标';
+  const object = (schema: string, name: string) => `${postgresIdentifier(schema)}.${postgresIdentifier(name)}`;
+  const [summary, list, label, orders, periods, accounts] = ['汇总', '订单视图', '标签', '订单', '账期', '账户'];
+  const namePair = (name: string) => `${object(origin, name)} → ${object(target, name)}`;
+  const main = page.getByRole('dialog', { name: structure.title, exact: true });
+  const batch = page.getByRole('dialog', { name: compare.title, exact: true });
+  const directory = batch.locator('.schema-compare-catalogue-differences');
+  const schemaForm = batch.locator('details').filter({ has: page.getByText(compare.schemaScope, { exact: true }) });
+  const category = directory.getByLabel(compare.catalogueCategory, { exact: true });
+  const queue = batch.getByRole('group', { name: compare.batchTitle, exact: true });
+  const review = batch.getByRole('group', { name: compare.batchSql, exact: true });
+  const differences = batch.getByRole('group', { name: compare.compareDetails, exact: true });
+  const alert = batch.getByRole('alert');
+  const include = directory.getByRole('button', { name: compare.includeDependencies, exact: true });
+  const applyScope = async () => {
+    const apply = schemaForm.getByRole('button', { name: compare.applySchemaScope, exact: true });
+    await apply.click();
+    await expect(apply).toBeEnabled();
+    await expect(batch.getByText(compare.currentSchemaScope(origin, target), { exact: true })).toBeVisible();
+    if (await directory.getAttribute('open') === null) await directory.locator('summary').click();
+    await category.selectOption('sourceOnly');
+    await directory.getByRole('checkbox', { name: `${namePair(summary)} · 视图`, exact: true }).check();
+  };
+  const expectMissing = async () => {
+    expect((await right.query('SELECT array_agg(to_regclass(name)::text) AS actual FROM unnest($1::text[]) items(name)',
+      [[orders, periods, list, summary].map(name => object(target, name))])).rows).toEqual([{ actual: [null, null, null, null] }]);
+  };
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE SCHEMA ${postgresIdentifier(origin)};
+      CREATE TABLE ${object(origin, accounts)}(id int PRIMARY KEY);
+      CREATE TABLE ${object(origin, periods)}(id int PRIMARY KEY);
+      CREATE TABLE ${object(origin, orders)}(id int PRIMARY KEY, period int REFERENCES ${object(origin, periods)}(id),
+        account int REFERENCES ${object(origin, accounts)}(id));
+      CREATE VIEW ${object(origin, list)} AS SELECT o.id FROM ${object(origin, orders)} o
+        JOIN ${object(origin, periods)} p ON p.id=o.period;
+      CREATE VIEW ${object(origin, label)} AS SELECT '源标签'::text AS tag;
+      CREATE VIEW ${object(origin, summary)} AS SELECT q.id, s.tag FROM ${object(origin, list)} q
+        CROSS JOIN ${object(origin, label)} s`);
+    const labelDdl = `CREATE VIEW ${object(target, label)} AS SELECT '保留目标标签'::text AS tag;
+      GRANT SELECT ON ${object(target, label)} TO PUBLIC`;
+    await right.query(`CREATE SCHEMA ${postgresIdentifier(target)}; CREATE SCHEMA ${postgresIdentifier(origin)};
+      CREATE TABLE ${object(target, accounts)}(id int PRIMARY KEY); INSERT INTO ${object(target, accounts)} VALUES(7);
+      CREATE VIEW ${object(origin, label)} AS SELECT '误用了原限定名'::text AS tag;
+      CREATE SEQUENCE ${object(target, periods)};
+      ${labelDdl}`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('依赖来源', database, port), profile('依赖目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true })).click();
+    await main.getByRole('button', { name: compare.open, exact: true }).click();
+    for (const [side, connection, db] of [[compare.source, '依赖来源', database], [compare.target, '依赖目标', destination]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await batch.getByRole('button', { name: compare.load, exact: true }).click();
+    await schemaForm.locator('summary').click();
+    await schemaForm.getByLabel(compare.sourceSchema, { exact: true }).selectOption(origin);
+    await schemaForm.getByLabel(compare.targetSchema, { exact: true }).fill(target);
+    await applyScope();
+    await include.click();
+    await expect(alert).toContainText(compare.unresolvedDependencies);
+    await expect(alert).toContainText(object(origin, periods));
+    await expect(directory.getByText(compare.selectedObjects(1), { exact: true })).toBeVisible();
+    await expect(queue).toHaveCount(0);
+    await right.query(`DROP SEQUENCE ${object(target, periods)}`);
+    await applyScope();
+    await include.click();
+    await expect(batch.getByRole('status')).toContainText(compare.dependenciesFound(5));
+    await expect(directory.getByText(compare.selectedObjects(6), { exact: true })).toBeVisible();
+    await category.selectOption('matched');
+    await expect(directory.getByRole('checkbox', { name: `${namePair(label)} · 视图`, exact: true })).toBeChecked();
+    await expect(directory.getByRole('checkbox', { name: `${namePair(accounts)} · 表`, exact: true })).toBeChecked();
+    await directory.getByRole('button', { name: compare.addCatalogueObjects, exact: true }).click();
+    await expect(queue).toContainText(namePair(orders));
+    await expect(queue).toContainText(namePair(periods));
+    await batch.getByRole('button', { name: compare.run, exact: true }).click();
+    await expect(batch.getByRole('status')).toContainText(compare.finished);
+    for (const name of [list, summary]) {
+      const section = differences.locator(':scope > details').filter({ hasText: namePair(name) });
+      await section.locator('summary').click();
+      await section.getByRole('checkbox', { name: viewText.actions.create, exact: true }).check();
+    }
+    const plan = async () => {
+      await queue.getByRole('button', { name: compare.batchPlan, exact: true }).click();
+      await expect(review.locator('pre')).toContainText(`REFERENCES ${object(target, accounts)}`);
+      await expect(review.locator('pre')).toContainText(`REFERENCES ${object(target, periods)}`);
+      await expect(review).toContainText(namePair(label));
+      await expect(review.locator('pre')).not.toContainText(`CREATE OR REPLACE VIEW ${object(target, label)}`);
+      await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
+    };
+    const apply = () => review.getByRole('button', { name: compare.batchApply, exact: true }).click();
+    await plan();
+    await expectMissing();
+    await right.query(`DROP VIEW ${object(target, label)}; ${labelDdl}`);
+    await apply();
+    await expect(alert).toContainText(structure.stale);
+    await expectMissing();
+    const labelState = "SELECT oid::text, relacl::text, pg_get_viewdef(oid) AS definition FROM pg_class WHERE oid=to_regclass($1)";
+    const before = (await right.query(labelState, [object(target, label)])).rows;
+    await plan();
+    await apply();
+    await expect(batch.getByRole('status')).toContainText('已同步并核对 4 项结构差异');
+    expect((await right.query(labelState, [object(target, label)])).rows).toEqual(before);
+    await right.query(`INSERT INTO ${object(target, periods)} VALUES(5); INSERT INTO ${object(target, orders)} VALUES(1,5,7)`);
+    expect((await right.query(`SELECT * FROM ${object(target, summary)}`)).rows).toEqual([{ id: 1, tag: '保留目标标签' }]);
+    expect((await right.query(`SELECT * FROM ${object(origin, label)}`)).rows).toEqual([{ tag: '误用了原限定名' }]);
+    expect(pageErrors).toEqual([]);
+    await batch.getByRole('button', { name: structure.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});

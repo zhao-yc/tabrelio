@@ -9,6 +9,7 @@ import { parsePostgresCatalogName } from '../../shared/postgresSql';
 import { postgresViewBatchLimits, type PostgresViewComparison, type PostgresViewPair, type PostgresViewStaged, type PostgresViewSyncAction } from '../../shared/postgresViewCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
+import { collectPostgresDirectoryDependencies } from '../postgresStructureDependencies';
 import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
@@ -149,7 +150,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [stagedViews, setStagedViews] = useState<PostgresViewStaged[]>([]);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [running, setRunning] = useState<'catalogue' | 'compare' | 'preview' | 'apply'>();
+  const [running, setRunning] = useState<'catalogue' | 'dependencies' | 'compare' | 'preview' | 'apply'>();
   const [stopping, setStopping] = useState(false);
   const [staged, setStaged] = useState<Staged[]>([]);
   const [createTables, setCreateTables] = useState<PostgresStructureCreationPair[]>([]);
@@ -378,6 +379,40 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     setCreation(undefined); setBatchCreation(undefined);
   }
 
+  /** 完整核对候选依赖与清单容量后才更新勾选，发现占用或目录变更时保留原选择。 */
+  async function includeDependencies(selected: PostgresDirectoryCandidate[], candidates: ReadonlyMap<string, PostgresDirectoryCandidate>) {
+    if (active.current || !catalogue || unknown || !selected.length) return;
+    const work: Active = { stopped: false, taskIds: new Set() };
+    active.current = work;
+    setRunning('dependencies'); setError(''); setNotice('');
+    try {
+      const paired: PostgresDirectoryCandidate[] = [
+        ...tablePairs.map(pair => ({ ...pair, kind: 'table' as const, create: false })),
+        ...createTables.map(({ source, target }) => ({ source, target, kind: 'table' as const, create: true })),
+        ...viewPairs.map(pair => ({ ...pair, kind: 'view' as const })),
+      ];
+      const { found, unresolved } = await collectPostgresDirectoryDependencies({ selected, candidates, paired, catalogue, schemas,
+        read: async objects => {
+          const result = await invoke('postgres.structureCompare.dependencies', { ...scope(source), objects });
+          if (work.stopped) return [];
+          return result;
+        },
+      });
+      if (work.stopped) return;
+      if (unresolved.length) {
+        const names = unresolved.slice(0, 8).join('、');
+        throw Error(`${text.unresolvedDependencies}。${names}${unresolved.length > 8 ? `等 ${unresolved.length} 项` : ''}`);
+      }
+      const proposed = [...selected, ...found];
+      const tables = proposed.filter(item => item.kind === 'table');
+      if (projectedPairs.length + tables.length > batchPairLimit || createTables.length + tables.filter(item => item.create).length > postgresStructureBatchCreateLimit ||
+          viewPairs.length + proposed.length - tables.length > postgresViewBatchLimits.views) throw Error(text.objectSelectionUnavailable);
+      setDirectorySelection(current => ({ ...current, choices: [...new Set([...current.choices, ...found.map(item => item.source)])] }));
+      setNotice(found.length ? text.dependenciesFound(found.length) : text.dependenciesSatisfied);
+    } catch (reason) { if (!work.stopped) setError(errorMessage(reason)); }
+    finally { active.current = undefined; setRunning(undefined); }
+  }
+
   /** 按实际限定名保留两侧配对，全部补建目标可用后再一并加入。 */
   async function addCatalogueObjects(items: PostgresDirectoryCandidate[]) {
     if (active.current || !catalogue || sameScope && !schemas || unknown || !items.length) return false;
@@ -571,9 +606,11 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   async function sync(write: boolean) {
     if (active.current || unknown || !batchReady || write && (!preview || confirmation !== preview.confirmation)) return;
     const taskId = uid(), work: Active = { taskIds: new Set([taskId]), stopped: false };
+    const stagedViewSources = new Set(stagedViews.map(view => view.source));
+    const referenceViews = viewPairs.filter(view => !view.create && !stagedViewSources.has(view.source)).map(({ source, target }) => ({ source, target }));
     const request = { taskId, source: scope(source), target: scope(target), tables: staged,
       tablePairs: tablePairs.length ? tablePairs : undefined, createTables: createTables.length ? createTables : undefined,
-      views: stagedViews.length ? stagedViews : undefined };
+      views: stagedViews.length ? stagedViews : undefined, viewPairs: referenceViews.length && stagedViews.length ? referenceViews : undefined };
     active.current = work;
     setRunning(write ? 'apply' : 'preview'); setNotice(''); setError(''); clearPreview();
     try {
@@ -660,7 +697,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         {directoryRows && <PostgresStructureCatalogueDifferences key={JSON.stringify([scope(source), scope(target), schemas])} rows={directoryRows}
           filter={needle} disabled={busy || unknown} capacity={{ tables: batchPairLimit - projectedPairs.length,
             creations: postgresStructureBatchCreateLimit - createTables.length, views: postgresViewBatchLimits.views - viewPairs.length }}
-          selection={directorySelection} changeSelection={setDirectorySelection} configure={tables => configureCreation(tables, true)} add={addCatalogueObjects}/>}
+          selection={directorySelection} changeSelection={setDirectorySelection} includeDependencies={(selected, candidates) => void includeDependencies(selected, candidates)}
+          configure={tables => configureCreation(tables, true)} add={addCatalogueObjects}/>}
         <UnpairedTables names={onlySource} label={text.sourceOnly(onlySource.length)} disabled={busy || unknown}
           createBatch={missingSource.size > 1 ? () => configureCreation([...missingSource].map(([source, target]) => ({ source, target })), false) : undefined}
           create={source => configureCreation([{ source, target: missingSource.get(source) }], false)}/>
@@ -780,13 +818,14 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <button className="primary" disabled={busy || unknown || confirmation !== preview.confirmation} onClick={() => void sync(true)}>{text.batchApply}</button>
       </fieldset>}
       <p role="status">{stopping ? text.stopping : running === 'compare' ? text.progress(results.size, comparedPairs.length)
-        : running === 'catalogue' ? text.loading : running === 'preview' ? text.planning : running === 'apply' ? text.batchLoading : notice}</p>
+        : running === 'catalogue' ? text.loading : running === 'dependencies' ? text.checkingDependencies
+          : running === 'preview' ? text.planning : running === 'apply' ? text.batchLoading : notice}</p>
       <ErrorBox message={error}/>
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{postgresStructureCompareZh.close}</button>
       <button disabled={busy} onClick={() => onSingle(sides)}>{text.single}</button>
-      {busy && running !== 'catalogue' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
+      {busy && running !== 'catalogue' && running !== 'dependencies' && <button disabled={stopping} onClick={stop}>{running === 'compare' ? text.stop : postgresStructureCompareZh.cancel}</button>}
       <button className="primary" disabled={busy || !canCompare} onClick={() => void compare()}>{text.run}</button>
     </footer>
   </Modal>;

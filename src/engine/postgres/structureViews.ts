@@ -5,13 +5,14 @@ import { orderPostgresViews } from './viewBatch';
 import type { TransferEnumPlan } from './tableTransferEnums';
 import { preparePostgresViewSync, readPostgresViewComparison, type PostgresViewDependency } from './viewCompare';
 import { postgresViewLockSql } from './viewDefinition';
+import { postgresStructureTableName } from './structureDefinitions';
 
 type Relation = { sourceOid: string; target: string; oid?: string };
 type ViewSelection = PostgresViewStaged | (Pick<PostgresViewStaged, 'source' | 'target'> & {
   create: true; selected: ['create']; comparison?: undefined;
 });
 type Scope = Omit<PostgresViewCompareInput['source'], 'table'>;
-type Batch = { source: Scope; target: Scope; views?: readonly ViewSelection[] };
+type Batch = { source: Scope; target: Scope; views?: readonly ViewSelection[]; viewPairs?: readonly { source: string; target: string }[] };
 type Snapshots = Awaited<ReturnType<typeof readPostgresViewComparison>>;
 const small = { rows: 2, bytes: 8192 };
 
@@ -47,6 +48,7 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
     paired.set(view.source, view.target);
   }
   const targetPairs = new Map([...paired].map(([sourceName, targetName]) => [targetName, sourceName]));
+  const referenceViews = new Set(input.viewPairs?.map(({ source }) => postgresStructureTableName(source)));
   const referenced = new Set(entries.flatMap(entry => entry.dependencies.flatMap(dep => dep.relation ?? [])));
   if (referenced.size > 8192) throw Error('批量结构同步的视图依赖超过目录预算');
   const names = new Map<string, string>();
@@ -71,6 +73,8 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
       if (!dep.relation) return;
       const name = names.get(dep.relation)!;
       const destination = paired.get(name), owner = targetPairs.get(name);
+      if (referenceViews.has(name) && !/^view(?: column)?$/.test(dep.address.kind))
+        throw Error('配对的来源依赖已不是普通视图：' + name);
       if (!destination && owner && owner !== name) throw Error('视图未配对的依赖名称已被其他目标占用：' + name);
       const planned = relations.get(dep.relation);
       if (!destination || destination === name) return planned && { source: name, target: planned.target, oid: planned.oid, pending: true };

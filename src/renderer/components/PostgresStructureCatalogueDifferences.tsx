@@ -59,13 +59,14 @@ function candidate({ name, targetName, source }: Row, create: boolean): Postgres
   return { ...pair, kind: source, create };
 }
 
-export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, disabled, selection, changeSelection, configure, add }: {
+export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, disabled, selection, changeSelection, includeDependencies, configure, add }: {
   rows: Record<Category, Row[]>;
   filter: string;
   capacity: PostgresDirectoryCapacity;
   disabled: boolean;
   selection: PostgresDirectorySelection;
   changeSelection: Dispatch<SetStateAction<PostgresDirectorySelection>>;
+  includeDependencies(selected: PostgresDirectoryCandidate[], candidates: ReadonlyMap<string, PostgresDirectoryCandidate>): void;
   configure(tables: PostgresStructureTablePair[]): void;
   add(items: PostgresDirectoryCandidate[]): Promise<boolean>;
 }) {
@@ -135,6 +136,7 @@ export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, 
       </div>}
       <div className="inline-field">
         <button type="button" disabled={!selected.length} onClick={async () => { if (await add(selected)) setChoices([]); }}>{text.addCatalogueObjects}</button>
+        <button type="button" disabled={!selected.length} onClick={() => includeDependencies(selected, actions)}>{text.includeDependencies}</button>
         {missingTables.length > 0 && <button type="button" onClick={() => configure(missingTables)}>{text.configureCreation(missingTables.length)}</button>}
         <span>{text.selectedObjects(selected.length)}</span>
       </div>

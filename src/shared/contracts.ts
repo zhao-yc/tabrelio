@@ -580,6 +580,7 @@ export interface CommandMap {
   'postgres.compareData': { input: import('./postgresDataCompare').PostgresDataCompareInput; output: import('./postgresDataCompare').PostgresDataCompareOutput };
   'postgres.compareData.catalogue': { input: import('./postgresDataCompare').PostgresDataCompareCatalogueInput; output: string[] };
   'postgres.structureCompare.catalogue': { input: import('./postgresStructureCompare').PostgresStructureCatalogueInput; output: import('./postgresStructureCompare').PostgresStructureCatalogueObject[] };
+  'postgres.structureCompare.dependencies': { input: import('./postgresStructureCompare').PostgresStructureDependenciesInput; output: import('./postgresStructureCompare').PostgresStructureDependencies };
   'postgres.tableTransfer.preview': { input: import('./postgresTableTransfer').PostgresTableTransferInput; output: import('./postgresTableTransfer').PostgresTableTransferPreview };
   'postgres.tableTransfer.apply': { input: import('./postgresTableTransfer').PostgresTableTransferApplyInput; output: import('./postgresTable').PostgresTableOutcome };
   'postgres.tableTransfer.batch.preview': { input: import('./postgresTableTransfer').PostgresTableTransferBatchInput; output: import('./postgresTableTransfer').PostgresTableTransferBatchPreview };

@@ -89,7 +89,7 @@ import { postgresViewBatchApplySchema, postgresViewBatchPreviewSchema, postgresV
   postgresViewSyncPreviewSchema, type PostgresViewBatchPreview, type PostgresViewComparison, type PostgresViewSyncPreview } from '../../shared/postgresViewCompare';
 import { preparePostgresStructureBatch } from './structureBatch';
 import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema, postgresStructureCompareSchema, postgresStructureSyncApplySchema,
-  postgresStructureSyncPreviewSchema, postgresStructureCompareZh, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
+  postgresStructureSyncPreviewSchema, postgresStructureCompareZh, postgresStructureDependenciesSchema, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput,
   type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
 import { postgresDataCompareLimits, postgresDataCompareSchema, postgresDataCompareZh,
   postgresDataSyncApplySchema, postgresDataSyncLimits, postgresDataSyncPreviewSchema, postgresDataSyncZh,
@@ -105,7 +105,7 @@ import { postgresMembershipApplySchema, postgresMembershipPreviewSchema, postgre
 import { readPostgresServerMonitor, signalPostgresMonitorTarget, type PostgresMonitorSignalTarget } from './serverMonitor';
 import { StructureSearches } from '../structureSearch';
 import { readPostgresStructureSearchPage } from './structureSearch';
-import { readPostgresStructureCatalogue, readPostgresStructureOccupants } from './structureCatalogue';
+import { readPostgresStructureCatalogue, readPostgresStructureDependencies, readPostgresStructureOccupants } from './structureCatalogue';
 import { preparePostgresSearchConnection, readPostgresDefinitionText, readPostgresQueryObjectDefinition } from './definitionSearch';
 import { postgresQueryObjectDefinitionSchema, type PostgresQueryObjectDefinition } from '../../shared/postgresStructure';
 import { postgresDefinitionReadSchema } from '../../shared/databaseSearch';
@@ -841,12 +841,12 @@ export class PostgresEngine {
 
   private async syncStructureBatch(raw: Input, writing: boolean): Promise<PostgresStructureBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, tables: raw.tables, tablePairs: raw.tablePairs,
-      createTables: raw.createTables, views: raw.views };
+      createTables: raw.createTables, views: raw.views, viewPairs: raw.viewPairs };
     const draft = writing ? postgresStructureBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresStructureBatchPreviewSchema.parse(request);
     const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 批量结构同步');
     const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);
-    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, draft.tables, draft.createTables, draft.views]);
+    const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, draft.tables, draft.createTables, draft.views, draft.viewPairs]);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision || previous.pair !== pair ||
         previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
       return { outcome: 'notSent', affected: 0, message: 'PostgreSQL 批量结构同步预览已失效，请重新预览' };
@@ -2095,6 +2095,13 @@ export class PostgresEngine {
         if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId) throw Error('缺少可信的 PostgreSQL 比较连接');
         return this.use(profile, input.database, connection => Array.isArray(input.occupiedNames)
           ? readPostgresStructureOccupants(connection, input.occupiedNames as string[]) : readPostgresStructureCatalogue(connection));
+      }
+      case 'postgres.structureCompare.dependencies': {
+        const { profile, ...request } = input;
+        const draft = postgresStructureDependenciesSchema.parse(request);
+        const connection = profile as PostgresConnectionProfile | undefined;
+        if (connection?.dialect !== 'postgresql' || connection.id !== draft.connectionId) throw Error('缺少可信的 PostgreSQL 依赖目录连接');
+        return this.use(connection, draft.database, managed => readPostgresStructureDependencies(managed, draft.objects));
       }
       case 'postgres.structureCompare.read': return this.compareStructure(input, 'read');
       case 'postgres.structureCompare.preview': return this.compareStructure(input, 'preview');

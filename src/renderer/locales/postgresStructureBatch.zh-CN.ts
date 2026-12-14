@@ -61,6 +61,11 @@ export const postgresStructureBatchZh = {
   objectTypes: (source?: keyof typeof objectKind, target?: keyof typeof objectKind) =>
     `来源 ${objectKind[source ?? 'occupied']} / 目标 ${objectKind[target ?? 'occupied']}`,
   selectObjectPage: '选择本页可加入项', clearObjects: '清空勾选', addCatalogueObjects: '加入清单',
+  includeDependencies: '补选依赖对象', checkingDependencies: '正在核对外键父表与视图依赖…',
+  dependenciesFound: (count: number) => `已补选 ${count} 个依赖对象，请核对后加入清单。`,
+  dependenciesSatisfied: '目录中没有需要补选的依赖对象。',
+  unresolvedDependencies: '以下依赖无法按当前目录自动配对，请核对占名、权限或手动配对',
+  dependencyLimit: (count: number) => `本次依赖核对最多展开 ${count} 个对象，请减少所选对象。`,
   selectedObjects: (count: number) => `已勾选 ${count} 个对象`,
   objectSelectionUnavailable: '所选对象与现有配对冲突或超出清单容量，请调整后重试。',
   catalogueObjectsAdded: (count: number) => `已加入 ${count} 个对象，请比较后生成同步预览。`,
