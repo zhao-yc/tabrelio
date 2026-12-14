@@ -6,6 +6,7 @@ import { mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, type MysqlData
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke } from '../lib';
+import { collectMysqlStructureDependencies } from '../mysqlStructureDependencies';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
 import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, isSchemaCompareSelectable, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
@@ -102,6 +103,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [results, setResults] = useState(() => new Map<ComparePair, Result>());
   const resultsRef = useRef(results);
   const [running, setRunning] = useState(false);
+  const [findingDependencies, setFindingDependencies] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [inspection, setInspection] = useState<ComparePair>();
   const [creation, setCreation] = useState<MysqlDataTransferStructureSelection>();
@@ -125,7 +127,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const sourceScope = schemaCompareScopeSchema.safeParse({ connectionId: source.connectionId, database: source.database });
   const targetScope = schemaCompareScopeSchema.safeParse({ connectionId: target.connectionId, database: target.database });
   const sameScope = sameCompareScope(source, target);
-  const busy = loading || running || applying || planning || exporting;
+  const busy = loading || running || findingDependencies || applying || planning || exporting;
   const selectedReviews = collectSelectedReviews(pairs, results, staged);
   const previewSize = staged.length + selectedReviews.length;
   const lockedTargets = new Set(staged.map(item => item.target.table.toLowerCase()));
@@ -362,16 +364,58 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     return added || removed || changed || unknown ? <>{text.summaryCounts(added, removed, changed, unknown)}{result.limited && <> · {text.reviewLimit}</>}</> : text.same;
   }
 
+  /** 同一目录任务持有两侧读取与递归查询，完成前不改已有清单，停止时只取消当前请求。 */
+  async function includeDependencies() {
+    const { objectCatalogue, dependencies } = services;
+    if (!objectCatalogue || !dependencies || !sourceScope.success || !targetScope.success || !creations.length ||
+        active.current || directoryOwner.current || writeOwner.current) return;
+    const work: Work = { stopped: false };
+    const from = sourceScope.data, to = targetScope.data;
+    active.current = work;
+    setFindingDependencies(true); setStopping(false); setNotice(''); setError('');
+    async function read<T>(operation: (taskId: string) => Promise<T>): Promise<T> {
+      if (work.stopped || !alive.current) throw Error(text.dependenciesStopped);
+      const taskId = crypto.randomUUID();
+      work.taskId = taskId;
+      try { return await operation(taskId); }
+      finally { work.taskId = undefined; }
+    }
+    try {
+      const left = await read(taskId => objectCatalogue({ ...from, taskId }));
+      const right = sameScope ? left : await read(taskId => objectCatalogue({ ...to, taskId }));
+      const { additions, external } = await collectMysqlStructureDependencies({ database: from.database, catalogue: [left, right],
+        creations, pairs, viewPairs, read: objects => read(taskId => dependencies({ ...from, objects, taskId })) });
+      if (!alive.current || work.stopped) return;
+      setCatalogue([left, right]);
+      setCreations([...creations, ...additions]);
+      const unnamed = additions.filter(item => !item.target).length;
+      setNotice([additions.length ? text.dependenciesAdded(additions.length) : text.dependenciesSatisfied,
+        unnamed && text.dependencyTargetsRequired(unnamed), external && text.dependenciesExternal(external)].filter(Boolean).join(' '));
+    } catch (reason) {
+      if (alive.current && !work.stopped) setError(errorMessage(reason));
+    } finally {
+      await work.cancellation;
+      active.current = null;
+      if (alive.current) {
+        if (work.cancelError) setError(work.cancelError);
+        else if (work.stopped) setNotice(text.dependenciesStopped);
+        setFindingDependencies(false); setStopping(false);
+      }
+    }
+  }
+
   /** 目录配对随候选对象一并交给引擎，预览时按实际引用核对已有父表及视图依赖。 */
   function openObjectTransfer(tables: string[], views: string[], names?: readonly ComparePair[], synchronizeViews = false) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
     const tableNames = names?.filter(pair => pair.source !== pair.target).map(({ source, target }) => ({ source, target }));
     const selected = new Set([...tables, ...views]);
     const viewTablePairs = views.length ? parentPairs.filter(pair => !selected.has(pair.source)) : [];
+    const viewDependencyPairs = views.length ? viewPairs.filter(pair => pair.target && !selected.has(pair.source)) : [];
     const parentTablePairs = tables.length ? parentPairs.filter(pair => pair.source !== pair.target && !selected.has(pair.source)) : [];
     const parsed = mysqlDataTransferPreviewSchema.safeParse({
       source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}),
       ...(viewTablePairs.length ? { viewTablePairs } : {}),
+      ...(viewDependencyPairs.length ? { viewDependencyPairs } : {}),
       ...(parentTablePairs.length ? { parentTablePairs } : {}),
       ...(tableNames?.length ? { tableNames } : {}), content: synchronizeViews ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
     });
@@ -379,6 +423,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views,
       ...(parsed.data.tableNames ? { tableNames: parsed.data.tableNames } : {}),
       ...(parsed.data.viewTablePairs ? { viewTablePairs: parsed.data.viewTablePairs } : {}),
+      ...(parsed.data.viewDependencyPairs ? { viewDependencyPairs: parsed.data.viewDependencyPairs } : {}),
       ...(parsed.data.parentTablePairs ? { parentTablePairs: parsed.data.parentTablePairs } : {}),
       ...(synchronizeViews ? { synchronizeViews: true as const } : {}) });
   }
@@ -624,6 +669,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         <p>{text.directories(sourceNames.length, targetNames.length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
         {services.objectCatalogue && <SchemaCompareCatalogueDifferences key={catalogueRevision} catalogue={catalogue} pairs={pairs} viewPairs={viewPairs}
           creations={creations} onCreationsChange={setCreations} onViewPairsChange={setViewPairs} disabled={busy}
+          includeDependencies={services.dependencies ? () => void includeDependencies() : undefined}
           create={items => {
             const issue = mysqlStructureCreationIssue(catalogue, items);
             if (issue) { setError(issue); return; }
@@ -642,7 +688,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           <button type="button" disabled={!canAdd} onClick={() => { if (canAdd) append([draft]); }}>{text.add}</button>
         </fieldset>
       </>}
-      <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : preparing ? text.preparing : running ? text.progress(results.size, pairs.length) : notice}</div>
+      <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : findingDependencies ? text.checkingDependencies :
+        preparing ? text.preparing : running ? text.progress(results.size, pairs.length) : notice}</div>
       {!!pairs.length && <div className="schema-compare-results">
         <table aria-label={text.title}>
           <thead><tr><th>{singleText.source}</th><th>{singleText.target}</th><th>{text.summary}</th><th></th></tr></thead>
@@ -715,7 +762,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     </div>
     <footer className="modal-footer">
       <button className="primary" disabled={busy || !catalogue || !pairs.length || staged.length >= schemaCompareLimits.snapshots} onClick={() => void run()}>{text.run}</button>
-      <button disabled={(!running && !preparing) || stopping} onClick={stop}>{preparing ? text.stopReview : text.stop}</button>
+      <button disabled={(!running && !preparing && !findingDependencies) || stopping} onClick={stop}>
+        {findingDependencies ? text.stopDependencies : preparing ? text.stopReview : text.stop}
+      </button>
       <span className="grow"/>
       <button disabled={busy} onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current) onSingle({ source, target }); }}>{text.single}</button>
       <button disabled={busy} onClick={close}>{singleText.close}</button>

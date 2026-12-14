@@ -38,7 +38,8 @@ export function mysqlStructureCreationIssue([left, right]: readonly [readonly Sc
   }
 }
 
-export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs, creations, onCreationsChange, onViewPairsChange, disabled, create, compareViews }: {
+export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs, creations, onCreationsChange, onViewPairsChange, disabled,
+  includeDependencies, create, compareViews }: {
   catalogue: [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
   pairs: readonly ComparePair[];
   viewPairs: readonly ComparePair[];
@@ -46,6 +47,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
   onCreationsChange(creations: SchemaCompareCreation[]): void;
   onViewPairsChange(views: ComparePair[]): void;
   disabled: boolean;
+  includeDependencies?(): void;
   create(creations: readonly SchemaCompareCreation[]): void;
   compareViews(views: readonly ComparePair[]): void;
 }) {
@@ -143,6 +145,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
         {creationError && <p role="alert">{creationError}</p>}
       </fieldset>}
       <div className="schema-compare-pair-actions">
+        {!comparing && includeDependencies && <button type="button" disabled={!creations.length} onClick={includeDependencies}>{text.includeDependencies}</button>}
         {comparing ? <button disabled={!viewPairs.length || !!pairError} onClick={() => compareViews(viewPairs)}>{text.compareViews}</button> :
           <button disabled={!creations.length || !!creationError} onClick={() => create(creations)}>{selectedViews ? text.createObjects : text.create}</button>}
         <span>{text.selectedForCreation(selected.length, limit)}</span>

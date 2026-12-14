@@ -281,6 +281,16 @@ it('视图结构预览可接收已有底表配对，拒绝抢用已选对象或�
   ]) expect(() => validateCommand('mysql.dataTransfer.preview', invalid)).toThrow();
 });
 
+it('父视图配对须绑定未选入本批的对象，且两侧不能与底表配对重复', () => {
+  const viewDependencyPairs = [{ source: 'parent_view', target: 'parent_archive' }];
+  const request = { ...configuration, content: 'schema', tables: [], views: ['orders_view'], viewDependencyPairs, taskId: 'test',
+    viewTablePairs: [{ source: 'orders', target: 'archived_orders' }] };
+  expect(validateCommand('mysql.dataTransfer.preview', request)).toMatchObject({ viewDependencyPairs });
+  for (const pair of [{ source: 'orders_view', target: 'other' }, { source: 'orders', target: 'other' },
+    { source: 'another_view', target: 'archived_orders' }])
+    expect(() => validateCommand('mysql.dataTransfer.preview', { ...request, viewDependencyPairs: [pair] })).toThrow();
+});
+
 it('在方案中保存源表筛选原值，拒绝全停用条件或仅结构模式的筛选', () => {
   const condition = { table: '历史入库', filterMode: 'any', filters: [
     { column: '金额', operator: '>=', value: '9007199254740993' }, { column: '备注', operator: 'IS NULL' },

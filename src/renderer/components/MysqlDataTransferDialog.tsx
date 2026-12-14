@@ -406,11 +406,13 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   }
   function review() {
     // 从比较进入时固定两端，已有表配对只参与解析所选对象的依赖。
-    const { viewTablePairs, parentTablePairs } = initialStructure ?? {};
+    const { viewTablePairs, viewDependencyPairs, parentTablePairs } = initialStructure ?? {};
     const parsed = mysqlDataTransferPreviewSchema.safeParse({ ...selectedConfiguration, ...(viewTablePairs?.length ? { viewTablePairs } : {}),
+      ...(viewDependencyPairs?.length ? { viewDependencyPairs } : {}),
       ...(parentTablePairs?.length ? { parentTablePairs } : {}), taskId: uid() });
     if (!parsed.success) {
-      const nameIssue = parsed.error.issues.find(issue => ['tableNames', 'parentMappings', 'parentTablePairs', 'triggerMappings', 'viewMappings', 'viewTablePairs', 'collationMappings', 'sourceFilters', 'targetFilters'].includes(String(issue.path[0])) && issue.path.length === 1);
+      const nameIssue = parsed.error.issues.find(issue => ['tableNames', 'parentMappings', 'parentTablePairs', 'triggerMappings', 'viewMappings',
+        'viewTablePairs', 'viewDependencyPairs', 'collationMappings', 'sourceFilters', 'targetFilters'].includes(String(issue.path[0])) && issue.path.length === 1);
       setError(nameIssue?.message ?? (parsed.error.issues.some(issue => issue.path[0] === 'triggerMappings') ? text.invalidTriggerMapping :
         parsed.error.issues.some(issue => issue.path[0] === 'sourceFilters') ? text.invalidSourceFilter :
         parsed.error.issues.some(issue => issue.path[0] === 'targetFilters') ? text.invalidTargetFilter :
@@ -799,6 +801,10 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       {!!preview.pairedViewTables?.length && <section aria-label={text.pairedViewTables}>
         <h4>{text.pairedViewTables}</h4>
         <ul>{preview.pairedViewTables.map(({ source, target }) => <li key={source}>{text.tablePair(source, target)}</li>)}</ul>
+      </section>}
+      {!!preview.pairedViewDependencies?.length && <section aria-label={text.pairedViewDependencies}>
+        <h4>{text.pairedViewDependencies}</h4>
+        <ul>{preview.pairedViewDependencies.map(({ source, target }) => <li key={source}>{text.tablePair(source, target)}</li>)}</ul>
       </section>}
       {!!preview.tables.length && <>
         <Field label={text.targetHint}><input value={confirm} placeholder={target.database} onChange={event => setConfirm(event.target.value)}/></Field>

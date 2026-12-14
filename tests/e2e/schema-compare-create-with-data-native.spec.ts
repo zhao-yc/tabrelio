@@ -11,7 +11,7 @@ import { navigationMenuItem } from './navigation-menu';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(!process.env.DBARK_TRANSFER_DIALECT, '需要两套独占回环数据库');
 
-test('从结构比较补建缺表时沿用异名父表配对并只复制符合条件的数据', async ({}, info) => {
+test('结构比较递归补选缺表和视图，保留异名依赖并只复制符合条件的数据', async ({}, info) => {
   test.setTimeout(90000);
   const [sourcePort, targetPort] = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
@@ -33,8 +33,11 @@ test('从结构比较补建缺表时沿用异名父表配对并只复制符合�
       'CONSTRAINT fk_orders_owner FOREIGN KEY (owner_id) REFERENCES owners_live(id)) ENGINE=InnoDB');
     await source.query("INSERT INTO orders_missing VALUES (1,7,X'00FF'),(2,99,X'20')");
     await source.query('CREATE VIEW orders_report AS SELECT id, owner_id FROM orders_missing');
+    await source.query('CREATE VIEW owners_report AS SELECT id FROM owners_live');
+    await source.query('CREATE VIEW orders_feed AS SELECT r.id, r.owner_id FROM orders_report r JOIN owners_report o ON o.id = r.owner_id');
     await target.query('CREATE TABLE owners_archive (id INT PRIMARY KEY) ENGINE=InnoDB');
     await target.query('INSERT INTO owners_archive VALUES (7)');
+    await target.query('CREATE VIEW owners_report_archive AS SELECT id FROM owners_archive');
     // 同名表故意保留不同的父键，误用同名表时会造成写入失败。
     await target.query('CREATE TABLE owners_live (id INT PRIMARY KEY) ENGINE=InnoDB');
     await target.query('INSERT INTO owners_live VALUES (99)');
@@ -60,12 +63,19 @@ test('从结构比较补建缺表时沿用异名父表配对并只复制符合�
     await batch.getByRole('button', { name: batchText.add, exact: true }).click();
     const catalogue = batch.locator('.schema-compare-catalogue-differences');
     await catalogue.locator('summary').click();
-    await catalogue.getByLabel(batchText.catalogueCategory).selectOption('conflicts');
-    await catalogue.getByRole('checkbox', { name: 'orders_missing', exact: true }).check();
-    await expect(catalogue.getByRole('button', { name: batchText.create, exact: true })).toBeDisabled();
-    await catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true }).fill('orders_archive');
+    await catalogue.getByLabel(batchText.catalogueCategory).selectOption('viewPairs');
+    await catalogue.getByRole('checkbox', { name: 'owners_report · 视图', exact: true }).check();
+    await catalogue.getByRole('button', { name: batchText.pairView('owners_report'), exact: true }).click();
+    await catalogue.getByLabel(batchText.viewTarget('owners_report'), { exact: true }).selectOption('owners_report_archive');
     await catalogue.getByLabel(batchText.catalogueCategory).selectOption('sourceOnly');
-    await catalogue.getByRole('checkbox', { name: 'orders_report · 视图', exact: true }).check();
+    await catalogue.getByRole('checkbox', { name: 'orders_feed · 视图', exact: true }).check();
+    await catalogue.getByRole('button', { name: batchText.includeDependencies, exact: true }).click();
+    await expect(batch.getByRole('status')).toContainText(batchText.dependenciesAdded(2));
+    await expect(batch.getByRole('status')).toContainText(batchText.dependencyTargetsRequired(1));
+    await expect(catalogue.getByLabel(batchText.creationTarget('owners_report'), { exact: true })).toHaveCount(0);
+    await expect(catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true })).toHaveValue('');
+    await expect(catalogue.getByRole('button', { name: batchText.createObjects, exact: true })).toBeDisabled();
+    await catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true }).fill('orders_archive');
     await catalogue.getByLabel(batchText.creationTarget('orders_report'), { exact: true }).fill('orders_report_archive');
 
     const profiles = batch.locator('details').filter({ has: page.locator('summary').filter({ hasText: profileText.title }) });
@@ -84,6 +94,7 @@ test('从结构比较补建缺表时沿用异名父表配对并只复制符合�
     await loadProfile.click();
     await expect(profiles).toContainText(profileText.applied);
     await catalogue.locator('summary').click();
+    await catalogue.getByLabel(batchText.catalogueCategory).selectOption('sourceOnly');
     await expect(catalogue.getByLabel(batchText.creationTarget('orders_missing'), { exact: true })).toHaveValue('orders_archive');
     await catalogue.getByRole('button', { name: batchText.createObjects, exact: true }).click();
 
@@ -107,6 +118,8 @@ test('从结构比较补建缺表时沿用异名父表配对并只复制符合�
     if (await previewError.count()) throw Error(await previewError.innerText());
     await migrationSql.click();
     await expect(dialog.locator('pre')).toContainText(/REFERENCES .*`owners_archive`/);
+    await expect(dialog.getByRole('region', { name: transfer.pairedViewDependencies, exact: true }))
+      .toContainText(transfer.tablePair('owners_report', 'owners_report_archive'));
     await confirm.fill(targetDb);
     await acknowledge.check();
     await expect(apply).toBeEnabled();
@@ -128,6 +141,16 @@ test('从结构比较补建缺表时沿用异名父表配对并只复制符合�
     expect((await target.query("SHOW TABLES LIKE 'orders_archive'"))[0]).toEqual([]);
     await confirm.fill(targetDb);
     await acknowledge.check();
+    await target.query('DROP VIEW owners_report_archive');
+    await target.query('CREATE TABLE owners_report_archive (id INT PRIMARY KEY) ENGINE=InnoDB');
+    await apply.click();
+    await expect(previewError).toContainText('目标视图依赖「owners_report_archive」的类型或字段与来源不一致');
+    expect((await target.query("SHOW TABLES LIKE 'orders_archive'"))[0]).toEqual([]);
+    await target.query('DROP TABLE owners_report_archive');
+    await target.query('CREATE VIEW owners_report_archive AS SELECT id FROM owners_archive');
+    await preview.click();
+    await confirm.fill(targetDb);
+    await acknowledge.check();
     await apply.click();
     await expect(dialog.getByText(transfer.completed, { exact: true })).toBeVisible();
 
@@ -137,6 +160,7 @@ test('从结构比较补建缺表时沿用异名父表配对并只复制符合�
       'FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND CONSTRAINT_NAME=?',
     [targetDb, 'orders_archive', 'fk_orders_owner']))[0]).toEqual([{ db: targetDb, parent: 'owners_archive' }]);
     expect((await target.query('SELECT * FROM orders_report_archive'))[0]).toEqual([{ id: 1, owner_id: 7 }]);
+    expect((await target.query('SELECT * FROM orders_feed'))[0]).toEqual([{ id: 1, owner_id: 7 }]);
     expect((await target.query('SELECT id FROM orders_missing'))[0]).toEqual([{ id: 123 }]);
     expect((await target.query('SELECT id FROM owners_live'))[0]).toEqual([{ id: 99 }]);
     expect((await target.query('SELECT id FROM owners_archive'))[0]).toEqual([{ id: 7 }]);

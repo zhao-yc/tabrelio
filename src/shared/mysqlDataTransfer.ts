@@ -153,13 +153,19 @@ export const mysqlDataTransferConfigurationSchema = z.object({
   });
 export const mysqlDataTransferPreviewSchema = mysqlDataTransferConfigurationSchema.safeExtend({ taskId: id,
   viewTablePairs: z.array(schemaCompareTablePairSchema).min(1).max(mysqlDataTransferLimits.tables).optional(),
+  viewDependencyPairs: z.array(schemaCompareTablePairSchema).min(1).max(mysqlDataTransferLimits.tables).optional(),
   parentTablePairs: z.array(schemaCompareTablePairSchema).min(1).max(mysqlDataTransferLimits.tables).optional(),
-}).superRefine(({ views, tables, content, viewTablePairs, parentTablePairs }, context) => {
+}).superRefine(({ views, tables, content, viewTablePairs, viewDependencyPairs, parentTablePairs }, context) => {
   const objects = new Set([...tables, ...views ?? []]);
   if (viewTablePairs && (!views?.length || viewTablePairs.some(item => objects.has(item.source)) ||
       new Set(viewTablePairs.map(item => item.source)).size !== viewTablePairs.length ||
       new Set(viewTablePairs.map(item => item.target)).size !== viewTablePairs.length))
     context.addIssue({ code: 'custom', path: ['viewTablePairs'], message: '视图底表配对只用于本批未选的已有表，两侧名称均不能重复。' });
+  const viewBindings = [...viewTablePairs ?? [], ...viewDependencyPairs ?? []];
+  if (viewDependencyPairs && (!views?.length || viewDependencyPairs.some(item => objects.has(item.source)) ||
+      new Set(viewBindings.map(item => item.source)).size !== viewBindings.length ||
+      new Set(viewBindings.map(item => item.target)).size !== viewBindings.length))
+    context.addIssue({ code: 'custom', path: ['viewDependencyPairs'], message: '父视图配对只用于本批未选的已有视图，且不能与底表配对重复。' });
   if (parentTablePairs && (!tables.length || !createsMysqlDataTransferTable(content) ||
       parentTablePairs.some(item => objects.has(item.source)) ||
       new Set(parentTablePairs.map(item => item.source)).size !== parentTablePairs.length ||
@@ -174,7 +180,8 @@ export const mysqlDataTransferReleaseSchema = z.object({ previewId: z.uuid() }).
 export type MysqlDataTransferEndpoint = z.infer<typeof mysqlDataTransferEndpointSchema>;
 export type MysqlDataTransferConfiguration = z.infer<typeof mysqlDataTransferConfigurationSchema>;
 export type MysqlDataTransferPreviewInput = z.infer<typeof mysqlDataTransferPreviewSchema>;
-export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views' | 'tableNames' | 'viewTablePairs' | 'parentTablePairs'> & { synchronizeViews?: true };
+export type MysqlDataTransferStructureSelection = Pick<MysqlDataTransferPreviewInput, 'source' | 'target' | 'tables' | 'views' | 'tableNames' |
+  'viewTablePairs' | 'viewDependencyPairs' | 'parentTablePairs'> & { synchronizeViews?: true };
 export type MysqlDataTransferApplyInput = z.infer<typeof mysqlDataTransferApplySchema>;
 /** 未覆盖的表使用批次默认方式，按源表名关联以保留按外键重排后的设置。 */
 export function mysqlDataTransferTableContents(input: { content: z.infer<typeof transferContent>; tables: readonly string[];
@@ -201,6 +208,7 @@ export interface MysqlDataTransferPreview {
   triggerDependencies?: { source: MysqlDataTransferTableReference; target?: MysqlDataTransferTableReference }[];
   viewDependencies?: { source: MysqlDataTransferTableReference; target?: MysqlDataTransferTableReference }[];
   pairedViewTables?: SchemaCompareTablePair[];
+  pairedViewDependencies?: SchemaCompareTablePair[];
   verifyForeignKeysBeforeCommit: boolean;
   comparedViews?: { name: string; sourceName?: string; currentSql: string; desiredSql: string; same: boolean; blocked?: string }[];
   mappings?: (MysqlDataTransferFieldMapping & { targetTable?: string; defaultFields: string[]; generatedFields?: string[] })[];

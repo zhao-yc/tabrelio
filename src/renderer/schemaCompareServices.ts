@@ -5,6 +5,7 @@ import { invoke } from './lib';
 export const schemaCompareServices: SchemaCompareServices = {
   catalogue: scope => invoke('mysql.compareData.catalogue', scope),
   objectCatalogue: scope => invoke('mysql.schemaCompare.catalogue', scope),
+  dependencies: input => invoke('mysql.dataTransfer.dependencies', input),
   compare: input => invoke('schema.compare', input),
   cancel: taskId => invoke('query.cancel', { taskId }),
   preview: input => invoke('schema.comparePreview', input),

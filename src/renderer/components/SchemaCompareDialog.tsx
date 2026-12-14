@@ -8,12 +8,14 @@ import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
 import type { SchemaCompareExportSqlInput } from '../../shared/schemaCompare';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
+import type { MysqlDataTransferDependencies, MysqlDataTransferDependenciesInput } from '../../shared/mysqlDataTransfer';
 import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, schemaComparePreviewInput, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareSelection } from '../schemaCompareResults';
 import '../schemaCompare.css';
 
 export interface SchemaCompareServices {
   catalogue?(scope: { connectionId: string; database?: string }): Promise<string[]>;
-  objectCatalogue?(scope: SchemaCompareScope): Promise<SchemaCompareCatalogueObject[]>;
+  objectCatalogue?(scope: SchemaCompareScope & { taskId?: string }): Promise<SchemaCompareCatalogueObject[]>;
+  dependencies?(input: MysqlDataTransferDependenciesInput): Promise<MysqlDataTransferDependencies>;
   compare(input: SchemaCompareInput): Promise<SchemaCompareResult>;
   cancel(taskId: string): Promise<unknown>;
   preview(input: SchemaComparePreviewInput): Promise<SchemaComparePreview>;

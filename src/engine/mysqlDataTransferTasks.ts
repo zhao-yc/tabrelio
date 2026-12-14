@@ -146,7 +146,7 @@ export class MysqlDataTransferTasks {
         if (prepared.pendingCollations) return { pendingCollations: prepared.pendingCollations, sourceVersion: source.definitions[0]?.version ?? source.viewSession!.version };
         const { destination, creations, deferred } = prepared;
         const { views, dependencies: viewDependencies } = await planTransferViews(target, request.source.database, request.target,
-          source.viewSource, names, viewSync, { mappings: request.viewMappings, tablePairs: request.viewTablePairs,
+          source.viewSource, names, viewSync, { mappings: request.viewMappings, tablePairs: request.viewTablePairs, viewPairs: request.viewDependencyPairs,
             targetCollations: destination.collationRules, existingTargets: existing });
         const destinations = destination.tables;
         const triggerBlocked = source.triggers.dependencies.some(item => !item.target);
@@ -212,8 +212,9 @@ export class MysqlDataTransferTasks {
       const { definitions, destinations, sourceVersion, views, viewSource, viewDependencies, triggers, triggerDestination, triggerBlocked, deferred, destination, checks,
         deferForeignKeyWrites, existing, sourceSnapshot, replacement, merged, mergeFacts } = result;
       const incompleteBindings = triggerBlocked || viewDependencies.some(dependency => !dependency.target);
-      const pairedViewTables = incompleteBindings ? [] : viewDependencies.flatMap(({ source, target, tablePair }) =>
-        target && tablePair ? [{ source: source.table, target: target.table }] : []);
+      const comparedBindings = (kind: 'table' | 'view') => incompleteBindings ? [] : viewDependencies.flatMap(({ source, target, comparisonPair }) =>
+        target && comparisonPair === kind ? [{ source: source.table, target: target.table }] : []);
+      const pairedViewTables = comparedBindings('table'), pairedViewDependencies = comparedBindings('view');
       const tables: MysqlDataTransferPreview['tables'] = incompleteBindings ? [] : destinations.map((table, i) => {
         const facts = mergeFacts.get(i);
         const target = existing[i];
@@ -256,6 +257,7 @@ export class MysqlDataTransferTasks {
         ...(request.collationMappings ? { collationMappings: request.collationMappings } : {}),
         ...(comparedViews ? { comparedViews } : {}),
         ...(pairedViewTables.length ? { pairedViewTables } : {}),
+        ...(pairedViewDependencies.length ? { pairedViewDependencies } : {}),
         ...(request.views ? { viewDependencies: viewDependencies.filter(({ source }) => source.database !== request.source.database)
           .map(({ source, target }) => ({ source, ...(target ? { target } : {}) })) } : {}),
         ...(request.includeTriggers && !incompleteBindings ? { triggerStatements } : {}),
@@ -436,6 +438,7 @@ export class MysqlDataTransferTasks {
           throw Error('目标排序规则映射或建表定义已变化，请重新预览');
         const { views, dependencies: viewDependencies } = await planTransferViews(context, request.source.database, target,
           source.viewSource, mysqlDataTransferTargetNames(request), viewSync, { mappings: request.viewMappings, tablePairs: request.viewTablePairs,
+            viewPairs: request.viewDependencyPairs,
             targetCollations: destination.collationRules, existingTargets: current });
         if (JSON.stringify([views, viewDependencies]) !== JSON.stringify([plan.views, plan.viewDependencies]))
           throw Error('目标视图计划已变化，请重新预览');
