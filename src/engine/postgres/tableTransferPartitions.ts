@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
+import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
-import { containsPostgresSequenceCall, postgresIndexDefinitionPrefix } from './structureDefinitions';
+import { containsPostgresSequenceCall, postgresIndexDefinitionPrefix, postgresStructureTableName } from './structureDefinitions';
 
 const limit = 1024;
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
@@ -211,6 +212,7 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
   });
   const expected = parts.map(part => part.expected).sort();
   return {
+    sourceOid,
     clause: ' PARTITION BY ' + root.key + storage(root),
     names: parts.flatMap(part => part.names),
     usesDatabaseCollation: children.some(part => part.indexes.some(index => index[4])),
@@ -230,4 +232,32 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
         throw Error('目标分区树回读与预览不同，整批未提交');
     },
   };
+}
+
+export type PostgresTransferPartitionPlan = Awaited<ReturnType<typeof preparePostgresTransferPartitions>>;
+
+/** 先冻结所有待建分区树的关系名，整批外键和视图才能引用同一个目标子分区。 */
+export async function preparePostgresTransferPartitionBatch(source: PostgresConnection, target: PostgresConnection,
+  creating: readonly PostgresStructureTablePair[], check: () => void) {
+  const plans = new Map<string, PostgresTransferPartitionPlan>();
+  if (!creating.length) return plans;
+  const rootNames = creating.map(pair => postgresStructureTableName(pair.source));
+  const result = await source.query(`
+    SELECT item.name, c.oid::text FROM pg_catalog.unnest($1::text[]) item(name)
+    JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(item.name)
+    WHERE c.relkind='p' AND NOT c.relispartition
+  `, [rootNames], { rows: creating.length, bytes: 64 * 1024 });
+  check();
+  if (result.truncated) throw Error('批量传输的分区父表目录超过读取预算');
+  const roots = new Map(result.rows.map(({ c0: name, c1: oid }) => {
+    if (typeof name !== 'string' || typeof oid !== 'string' || !/^\d+$/.test(oid)) throw Error('分区父表目录回包不完整');
+    return [name, oid];
+  }));
+  for (const pair of creating) {
+    const from = postgresStructureTableName(pair.source), oid = roots.get(from);
+    if (!oid) continue;
+    const to = postgresStructureTableName(pair.target);
+    plans.set(to, await preparePostgresTransferPartitions(source, target, oid, from, to, check));
+  }
+  return plans;
 }

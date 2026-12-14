@@ -40,7 +40,7 @@ export async function collectPostgresDirectoryDependencies({ selected, candidate
           bindings.set(name, pair); reserved.add(pair.target); found.push(pair);
         }
         if (pair.kind !== kind) { unresolved.add(name); continue; }
-        if (pair.create && !visited.has(name)) { visited.add(name); frontier.push(dependency); }
+        if (pair.create && !visited.has(name)) { visited.add(name); frontier.push({ name, kind }); }
       }
     }
   }

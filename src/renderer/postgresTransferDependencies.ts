@@ -48,26 +48,34 @@ export async function collectPostgresTransferDependencies({ sourceCatalogue, tar
   const reused = new Map<string, PostgresTransferViewReferencePair>();
   const foreign = new Set<string>();
   const added: (Selection & { shortName: string })[] = [];
+  const willCreate = new Set(selected.filter(item => item.mode).map(item => item.name));
   const edges = new Map<string, Set<string>>();
+  const partitionEdges: { child: string; root: string; outgoing: Set<string> }[] = [];
+  async function loadOccupants(names: Iterable<string>) {
+    const missing = [...new Set(names)].filter(name => !knownNames.has(name));
+    if (!missing.length) return;
+    for (const item of await readOccupied(missing)) targets.set(item.name, item.kind);
+    for (const name of missing) knownNames.add(name);
+  }
   let tableCount = selected.filter(item => item.kind === 'table').length, viewCount = selected.length - tableCount;
   let frontier = selected.filter(item => item.mode).map(({ name, kind }) => ({ name, kind }));
   while (frontier.length) {
     const layer = await read(frontier);
     frontier = [];
-    const unknown = new Set(layer.flatMap(item => item.dependencies.flatMap(({ name }) => {
-      if (included.has(name) || reused.has(name)) return [];
-      const target = explicit.get(name)?.target ?? destination(name).target;
-      return knownNames.has(target) ? [] : [target];
+    await loadOccupants(layer.flatMap(item => item.dependencies.flatMap(({ name, partitionRoot }) => {
+      if (included.has(name) || reused.has(name) || partitionRoot && willCreate.has(partitionRoot)) return [];
+      return [explicit.get(name)?.target ?? destination(name).target];
     })));
-    if (unknown.size) {
-      for (const item of await readOccupied([...unknown])) targets.set(item.name, item.kind);
-      for (const name of unknown) knownNames.add(name);
-    }
     for (const { name: owner, dependencies } of layer) {
       const foreignKey = included.get(owner)?.kind === 'table';
       const outgoing = new Set<string>();
       edges.set(owner, outgoing);
-      for (const { name, kind } of dependencies) {
+      for (const { name: dependency, kind, partitionRoot } of dependencies) {
+        if (partitionRoot) {
+          partitionEdges.push({ child: dependency, root: partitionRoot, outgoing });
+          if (willCreate.has(partitionRoot)) continue;
+        }
+        let name = dependency;
         const chosen = included.get(name);
         if (chosen) {
           if (chosen.kind !== kind) throw Error(text.dependencyUnavailable(name));
@@ -85,28 +93,43 @@ export async function collectPostgresTransferDependencies({ sourceCatalogue, tar
           if (foreignKey) foreign.add(name);
           continue;
         }
-        const next = destination(name), present = targets.get(next.target);
+        let next = destination(name);
+        const present = targets.get(next.target);
         if (present === kind && !reserved.has(next.target)) {
           reused.set(name, { source: name, target: next.target, kind }); reserved.set(next.target, name);
           if (foreignKey) foreign.add(name);
           continue;
         }
         const source = sources.get(name);
-        if (source?.kind !== kind) throw Error(text.dependencyUnavailable(name));
-        if (source.partition) throw Error(text.dependencyPartition(name));
+        if (source ? source.kind !== kind : !partitionRoot) throw Error(text.dependencyUnavailable(name));
+        if (source?.partition || partitionRoot) {
+          const root = partitionRoot && sources.get(partitionRoot);
+          if (!root || root.kind !== 'table' || root.partition || included.has(root.name)) throw Error(text.dependencyPartition(name));
+          // 子分区随整树生成，由引擎按实际分区名称重绑。占用的父表名称须由用户重填。
+          name = root.name;
+          next = destination(name);
+          await loadOccupants([next.target]);
+        }
         if (!schemas.includes(next.schema)) throw Error(text.dependencySchemaUnavailable(name, next.schema));
         if (kind === 'table') tableCount++; else viewCount++;
         if (tableCount > postgresTableTransferBatchLimits.tables || viewCount > postgresViewBatchLimits.views) throw Error(text.dependencyLimit);
-        const blocked = present || reserved.has(next.target) || !postgresNewIdentifier.safeParse(next.name).success;
+        const blocked = targets.has(next.target) || reserved.has(next.target) || !postgresNewIdentifier.safeParse(next.name).success;
         const entry = { name, kind, schema: next.schema, shortName: blocked ? '' : next.name, target: blocked ? '' : next.target };
-        included.set(name, entry); outgoing.add(name);
+        included.set(name, entry); willCreate.add(name); outgoing.add(name);
         if (entry.target) reserved.set(entry.target, name);
         added.push(entry); frontier.push({ name, kind });
       }
     }
   }
+  const addedNames = new Set(added.map(item => item.name));
+  // 某个依赖可能先遇到已有子分区，后续层才发现需要复制整树。生成对象优先于自动复用。
+  for (const { child, root, outgoing } of partitionEdges) {
+    if (!willCreate.has(root)) continue;
+    if (explicit.has(child) || included.has(child)) throw Error(text.dependencyPartitionConflict(child, root));
+    reused.delete(child); foreign.delete(child); outgoing.delete(child); outgoing.add(root);
+  }
   // 新表的复制范围沿新建对象传播，已有对象和手工选择的方式始终留在原配置中。
-  const addedNames = new Set(added.map(item => item.name)), data = new Set<string>();
+  const data = new Set<string>();
   const queue = selected.filter(item => item.mode === 'create-data').map(item => item.name);
   for (const owner of queue) {
     for (const name of edges.get(owner) ?? []) {

@@ -1,10 +1,10 @@
 import { expect, it, vi } from 'vitest';
-import type { PostgresStructureCatalogueObject, PostgresStructureDependencyObject } from '../../src/shared/postgresStructureCompare';
+import type { PostgresStructureCatalogueObject, PostgresStructureDependency, PostgresStructureDependencyObject } from '../../src/shared/postgresStructureCompare';
 import { collectPostgresTransferDependencies } from '../../src/renderer/postgresTransferDependencies';
 
 const object = (name: string, kind: PostgresStructureDependencyObject['kind'] = 'table') => ({ name, kind });
 const label = (name: string, schema = 'source') => `"${schema}"."${name}"`;
-const readGraph = (graph: Record<string, PostgresStructureDependencyObject[]>) => vi.fn(async (objects: PostgresStructureDependencyObject[]) =>
+const readGraph = (graph: Record<string, PostgresStructureDependency[]>) => vi.fn(async (objects: PostgresStructureDependencyObject[]) =>
   objects.map(({ name }) => ({ name, dependencies: graph[name] ?? [] })));
 
 it('按目标 schema 递归补选新对象并把已有父表和父视图交给各自配对', async () => {
@@ -41,6 +41,33 @@ it('缺失子分区须通过可迁移的分区父表处理', async () => {
     selected: [{ name: root, kind: 'table', schema: 'archive', target: label('root', 'archive'), mode: 'create-data' }],
     sourceCatalogue: [object(root), { ...object(leaf), partition: true }], targetCatalogue: [],
   })).rejects.toThrow('是子分区');
+});
+
+it('缺失子分区补选分区根表，同树已有子分区切换为生成目标', async () => {
+  const view = label('snapshot'), table = label('events'), root = label('root'), first = label('first'), second = label('second', 'leaves');
+  const read = readGraph({ [view]: [{ ...object(first), partitionRoot: root }, object(table)],
+    [table]: [{ ...object(second), partitionRoot: root }] });
+  const result = await collectPostgresTransferDependencies({ read, schemas: ['archive'], parentPairs: [], viewReferencePairs: [],
+    readOccupied: async names => names.includes(label('root', 'archive')) ? [{ name: label('root', 'archive'), kind: 'occupied' }] : [],
+    selected: [{ ...object(view, 'view'), schema: 'archive', target: label('snapshot', 'archive'), mode: 'create-data' }],
+    sourceCatalogue: [object(view, 'view'), object(table), object(root), { ...object(first), partition: true }],
+    targetCatalogue: [object(label('first', 'archive'))],
+  });
+  expect(result).toEqual({ addedTables: [
+    { source: table, schema: 'archive', name: 'events', mode: 'create-data' },
+    { source: root, schema: 'archive', name: '', mode: 'create-data' },
+  ], addedViews: [], parents: [], viewBindings: [] });
+  expect(read.mock.calls.map(([objects]) => objects)).toEqual([[object(view, 'view')], [object(table)], [object(root)]]);
+});
+
+it('子分区可显式指向已有目标，和待建分区树重叠时报告冲突', async () => {
+  const table = label('events'), root = label('root'), leaf = label('leaf'), dest = label('existing_leaf', 'archive');
+  const entry = (name: string) => ({ ...object(label(name)), target: label(name, 'archive'), schema: 'archive', mode: 'create-data' as const });
+  const request = { read: readGraph({ [table]: [{ ...object(leaf), partitionRoot: root }] }), readOccupied: async () => [],
+    schemas: ['archive'], parentPairs: [{ source: leaf, target: dest }], viewReferencePairs: [],
+    sourceCatalogue: [object(table), object(root), { ...object(leaf), partition: true as const }], targetCatalogue: [object(dest)] };
+  expect((await collectPostgresTransferDependencies({ ...request, selected: [entry('events')] })).parents).toEqual(request.parentPairs);
+  await expect(collectPostgresTransferDependencies({ ...request, selected: [entry('events'), entry('root')] })).rejects.toThrow('移除该子分区的单独配对');
 });
 
 it('已有父表只有 REFERENCES 权限时仍保留显式配对供预览核验', async () => {

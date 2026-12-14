@@ -1919,6 +1919,92 @@ test('PostgreSQL 批量递归补选依赖，按目标 schema 沿用已有表和�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('从视图补选分区树，异名迁移后视图和外键仍直接指向目标叶分区', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = (name: string) => '"分区 来源"."' + name + '"';
+  const dest = (name: string) => '"分区 目标"."' + name + '"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE SCHEMA "分区 来源";
+      CREATE TABLE ${origin('stock')}(bucket int, id int, PRIMARY KEY(bucket,id)) PARTITION BY RANGE (bucket);
+      CREATE TABLE ${origin('regional')} PARTITION OF ${origin('stock')} FOR VALUES FROM (0) TO (10) PARTITION BY LIST (bucket);
+      CREATE TABLE ${origin('local_stock')} PARTITION OF ${origin('regional')} FOR VALUES IN (1);
+      CREATE TABLE ${origin('remote_stock')} PARTITION OF ${origin('stock')} DEFAULT;
+      INSERT INTO ${origin('stock')} VALUES (1,7),(20,7);
+      CREATE TABLE ${origin('events')}(bucket int, id int,
+        CONSTRAINT leaf_fk FOREIGN KEY(bucket,id) REFERENCES ${origin('local_stock')}(bucket,id),
+        CONSTRAINT root_fk FOREIGN KEY(bucket,id) REFERENCES ${origin('stock')}(bucket,id));
+      INSERT INTO ${origin('events')} VALUES (1,7);
+      CREATE VIEW ${origin('report')} AS SELECT s.bucket,s.id FROM ${origin('local_stock')} s
+        JOIN ${origin('events')} e USING (bucket,id);`);
+    await right.query(`CREATE SCHEMA "分区 目标";
+      CREATE TABLE ${dest('anchor')}(id int);
+      CREATE INDEX stock ON ${dest('anchor')}(id);`);
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('子分区依赖来源', database, port), profile('子分区依赖目标', target, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('传输窗口归属已变化'); })).click();
+    await page.getByRole('dialog', { name: single.title, exact: true }).getByRole('button', { name: text.open, exact: true }).click();
+    const batch = page.getByRole('dialog', { name: text.title, exact: true });
+    const button = (name: string) => batch.getByRole('button', { name, exact: true });
+    const alert = batch.getByRole('alert');
+    for (const [side, connection, db] of [[text.source, '子分区依赖来源', database], [text.target, '子分区依赖目标', target]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await button(text.load).click();
+    await batch.getByText(text.views.title, { exact: true }).click();
+    await button(text.views.load).click();
+    await batch.getByLabel(text.views.available, { exact: true }).selectOption(origin('report'));
+    await button(text.views.add).click();
+    await batch.getByLabel(text.views.schemaFor(origin('report')), { exact: true }).selectOption('分区 目标');
+    await button(text.includeDependencies).click();
+    const scanned = batch.getByRole('status').filter({ hasText: text.dependenciesAdded(2, 0, 0) });
+    await expect.poll(async () => await scanned.isVisible() ? '已补选' : (await alert.allTextContents()).join('；')).toBe('已补选');
+    const rootName = batch.getByLabel(text.nameFor(origin('stock')), { exact: true });
+    await expect(rootName).toHaveValue('');
+    await expect(batch.getByLabel(text.nameFor(origin('events')), { exact: true })).toHaveValue('events');
+    await expect(batch.getByLabel(text.nameFor(origin('local_stock')), { exact: true })).toHaveCount(0);
+    await rootName.fill('stock_archive');
+    await button(text.preview).click();
+    const preview = batch.getByRole('group', { name: text.preview, exact: true });
+    await expect(preview.or(alert).first()).toBeVisible();
+    expect(await alert.allTextContents()).toEqual([]);
+    await expect(preview).toContainText(/REFERENCES "分区 目标"\."tabrelio_part_[a-f0-9]{24}"/);
+    await preview.getByLabel(text.confirm, { exact: true }).fill(target);
+    await button(text.apply).click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表和 1 个视图并核对 3 行' })).toBeVisible();
+    const leaf = (await right.query(`SELECT tableoid::regclass::text AS name FROM ${dest('stock_archive')} WHERE bucket=1`)).rows[0].name;
+    expect(leaf).toMatch(/^"分区 目标"\.tabrelio_part_[a-f0-9]{24}$/);
+    expect((await right.query(`SELECT relid=$2::regclass AS copied_leaf, level FROM pg_partition_tree($1::regclass) ORDER BY level, copied_leaf`,
+      [dest('stock_archive'), leaf])).rows).toEqual([
+      { copied_leaf: false, level: 0 }, { copied_leaf: false, level: 1 }, { copied_leaf: false, level: 1 }, { copied_leaf: true, level: 2 },
+    ]);
+    expect((await right.query(`SELECT conname, confrelid=$2::regclass AS leaf, confrelid=$3::regclass AS root
+      FROM pg_constraint WHERE conrelid=$1::regclass AND contype='f' AND conparentid=0 ORDER BY conname`,
+      [dest('events'), leaf, dest('stock_archive')])).rows).toEqual([
+      { conname: 'leaf_fk', leaf: true, root: false }, { conname: 'root_fk', leaf: false, root: true },
+    ]);
+    expect((await right.query(`SELECT EXISTS (SELECT FROM pg_rewrite r JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
+      WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass AND d.refobjid=$2::regclass) AS bound`,
+      [dest('report'), leaf])).rows).toEqual([{ bound: true }]);
+    expect((await right.query(`SELECT * FROM ${dest('report')}`)).rows).toEqual([{ bucket: 1, id: 7 }]);
+    expect((await right.query(`SELECT bucket, id FROM ${dest('stock_archive')} ORDER BY bucket`)).rows).toEqual([{ bucket: 1, id: 7 }, { bucket: 20, id: 7 }]);
+    expect(pageErrors).toEqual([]);
+    await button(text.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('同批迁移表数据与依赖视图，复核异名绑定并在视图失败后回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const sourceTable = '"混合 来源"."账目"', parent = '"混合 来源"."明细视图"', child = '"混合 来源"."汇总视图"';

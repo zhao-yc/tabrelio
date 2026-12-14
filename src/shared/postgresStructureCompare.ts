@@ -47,7 +47,8 @@ export const postgresStructureDependenciesSchema = postgresStructureScopeSchema.
 });
 export type PostgresStructureDependenciesInput = z.infer<typeof postgresStructureDependenciesSchema>;
 export type PostgresStructureDependencyObject = z.infer<typeof dependencyObject>;
-export type PostgresStructureDependencies = { name: string; dependencies: PostgresStructureDependencyObject[] }[];
+export type PostgresStructureDependency = PostgresStructureDependencyObject & { partitionRoot?: string };
+export type PostgresStructureDependencies = { name: string; dependencies: PostgresStructureDependency[] }[];
 export const postgresStructureBatchCreateLimit = 16;
 export const postgresStructureCreationPairSchema = tablePair.extend({ withData: z.literal(true).optional(),
   sourceFilter: postgresAdvancedTableFilterSchema.optional(),

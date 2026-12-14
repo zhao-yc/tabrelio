@@ -15,7 +15,7 @@ import type { PostgresStructureTablePair } from '../../shared/postgresStructureC
 import { readPostgresOwnedSequences } from './tableBackup';
 import { advancePostgresCopySequence } from './tableCopy';
 import { preparePostgresTransferEnums, readPostgresTransferEnumColumns, verifyPostgresCreatedEnums } from './tableTransferEnums';
-import { preparePostgresTransferPartitions } from './tableTransferPartitions';
+import { preparePostgresTransferPartitions, type PostgresTransferPartitionPlan } from './tableTransferPartitions';
 
 const budget = () => ({ rows: 2001, bytes: 2 * 1024 * 1024 });
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
@@ -63,9 +63,8 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     throw Error('新建传输需要普通堆表或声明式分区父表，且不含自定义存储、统计或复制标识设置');
   if (guard.rows[0]?.c1 !== 't') throw Error('来源定义依赖自定义类型、排序规则、函数或其他数据库对象');
   const { output: rawOutput, oid: relationOid } = await readPostgresStructureFacts(connection, table);
-  // 引用分区表的外键有服务器生成的分区子约束，根表只重建原逻辑外键。
-  const output = rawOutput.kind === 'p' ? { ...rawOutput,
-    constraints: rawOutput.constraints.filter(item => item.kind !== 'f' || !item.inherited) } : rawOutput;
+  // 普通表引用分区父表时也会产生派生外键。重建原外键后由 PostgreSQL 生成派生项。
+  const output = { ...rawOutput, constraints: rawOutput.constraints.filter(item => item.kind !== 'f' || !item.inherited) };
   if (oid !== relationOid ||
       output.indexes.some(index => !index.ready || !index.valid) ||
       output.constraints.some(item => item.inherited || (item.kind === 'n' && (!item.validated || item.definition.endsWith('NO INHERIT')))))
@@ -113,6 +112,7 @@ type ForeignReference = { schema: string; name: string };
 interface TransferCreateOptions {
   tablePairs?: readonly PostgresStructureTablePair[];
   batchTargets?: ReadonlySet<string>;
+  plannedPartitions?: PostgresTransferPartitionPlan;
   projectedParents?: PostgresStructureBatchParents;
   copy?: Pick<PostgresTableCopyInput, 'includeForeignKeys' | 'includeTriggers' | 'includePolicies'>;
 }
@@ -126,13 +126,15 @@ function boundForeignKey(parent: ForeignTarget | undefined, key: string, fields:
 /** 建表计划按目标限定名重放。新增数据后再安装原约束，保留未验证约束和自引用键的语义。 */
 export async function preparePostgresTransferCreate(source: PostgresConnection, target: PostgresConnection,
   sourceTable: string, sourceOid: string, targetTable: string, withData: boolean, check: () => void,
-  { tablePairs, batchTargets, projectedParents, copy }: TransferCreateOptions = {}) {
+  { tablePairs, batchTargets, plannedPartitions, projectedParents, copy }: TransferCreateOptions = {}) {
   const left = await readPortableStructure(source, sourceTable, sourceOid, !copy || !!copy.includeTriggers);
   check();
   const enumPlans = await preparePostgresTransferEnums(target, left.enumColumns);
   check();
+  if (plannedPartitions && (plannedPartitions.sourceOid !== sourceOid || left.output.kind !== 'p'))
+    throw Error('来源分区父表已变化，请重新预览');
   const partitionPlan = left.output.kind === 'p'
-    ? await preparePostgresTransferPartitions(source, target, sourceOid, sourceTable, targetTable, check) : undefined;
+    ? plannedPartitions ?? await preparePostgresTransferPartitions(source, target, sourceOid, sourceTable, targetTable, check) : undefined;
   const name = postgresRelationName(targetTable);
   const usesDatabaseCollation = partitionPlan?.usesDatabaseCollation || left.columns.some(column => column.collation === 'pg_catalog."default"');
   const sourceCollation = usesDatabaseCollation ? await readPostgresDatabaseCollation(source) : undefined;
@@ -147,13 +149,16 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   const constraintNames = new Map(left.indexes.flatMap(index => index.constraint ? [[index.constraint, indexNames.get(index.name)!] as const] : []));
   const indexes = left.indexes.map(index => ({ ...index, name: indexNames.get(index.name)!,
     constraint: index.constraint ? constraintNames.get(index.constraint)! : null }));
-  const bindings = tablePairs && postgresStructurePairBindings(tablePairs);
+  // 单表也能引用本树的子分区。批次中的生成配对已经由总计划统一提供。
+  const localPartitions = plannedPartitions ? [] : partitionPlan?.bindings ?? [];
+  const bindings = postgresStructurePairBindings([...(tablePairs ?? []), ...localPartitions]);
+  const pendingTargets = new Set([...(batchTargets ?? []), ...localPartitions.map(part => part.target)]);
   const foreignDefinitions = new Map(left.output.constraints.flatMap(item => item.foreign ? [[item.name, item.foreign] as const] : []));
   // 缺表补建沿用多表配对。自引用永远指向即将创建的表。
   const constraints = left.constraints.filter(item => item.kind !== 'f' || !copy || copy.includeForeignKeys).map(item => {
     const copied = { ...item, name: constraintNames.get(item.name) ?? item.name };
     const foreign = foreignDefinitions.get(item.name);
-    if (!foreign || item.self || !bindings) return copied;
+    if (!foreign || item.self) return copied;
     const original = qualified(foreign.schema, foreign.table), destination = bindings.get(original);
     if (!destination || destination === original) return copied;
     if (!item.reference) throw Error('无法核对外键父表在来源定义中的引用位置：' + item.name);
@@ -187,8 +192,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
       pendingParents.set(constraint.name, { reference, key, fields, oid: projected.oid });
       continue;
     }
-    if (batchTargets?.has(key)) {
-      if (bindings?.get(sourceParent) !== key)
+    if (pendingTargets.has(key)) {
+      if (bindings.get(sourceParent) !== key)
         throw Error('同批目标表占用了批次外外键父表的名称 ' + key);
       pendingParents.set(constraint.name, { reference, key, fields });
       continue;
@@ -198,8 +203,6 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     if (parent) parents.set(key, parent);
     check();
   }
-  if (partitionPlan?.bindings.some(part => referencedParents.has(part.source)))
-    throw Error('外键直接引用本次待建的子分区，请改为引用分区父表后再迁移');
   const beforeData: string[] = [];
   const afterData: string[] = [];
   const columnSql = left.columns.map(column => {
@@ -287,7 +290,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   } };
 }
 
-/** 视图会重绑物理子分区。外键计划的键和权限以显式的表配对核对，防止误绑到目标库的同名旧子分区。 */
+/** 结构差异同步从原有快照规划外键，尚未生成的子分区只可用于视图绑定。 */
 export function collectPostgresTransferPartitions(plans: readonly Pick<Awaited<ReturnType<typeof preparePostgresTransferCreate>>,
   'partitionBindings' | 'referencedParents'>[], otherReferences: readonly string[] = []) {
   const parts = plans.flatMap(plan => plan.partitionBindings);

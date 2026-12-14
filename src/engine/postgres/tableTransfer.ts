@@ -17,9 +17,10 @@ import { assertDistinctPostgresRelations } from './pairIdentity';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
 import type { PostgresStructureBatchParents } from './structureCompare';
-import { collectPostgresTransferPartitions, preparePostgresTransferCreate } from './tableTransferCreate';
+import { preparePostgresTransferCreate } from './tableTransferCreate';
 import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresTransferEnumColumns } from './tableTransferEnums';
 import { readPostgresTransferOrder } from './tableTransferOrder';
+import { preparePostgresTransferPartitionBatch, type PostgresTransferPartitionPlan } from './tableTransferPartitions';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
@@ -207,8 +208,9 @@ async function beginTransfer(source: PostgresConnection, target: PostgresConnect
 
 /** 检查两端声明后按映射顺序投影。目标可有额外字段，由目标默认规则和约束处理。 */
 async function planTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput,
-  check: () => void, writing: boolean, { batchTargets, lockSkipRange = false, projectedParents }: {
-    batchTargets?: ReadonlySet<string>; lockSkipRange?: boolean; projectedParents?: PostgresStructureBatchParents;
+  check: () => void, writing: boolean, { batchTargets, lockSkipRange = false, plannedPartitions, projectedParents }: {
+    batchTargets?: ReadonlySet<string>; lockSkipRange?: boolean; plannedPartitions?: PostgresTransferPartitionPlan;
+    projectedParents?: PostgresStructureBatchParents;
   } = {}) {
   const mode = input.mode ?? 'append', keyed = postgresTableTransferUsesKey(mode);
   const copiesData = mode !== 'create-structure';
@@ -221,7 +223,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   let destination: Awaited<ReturnType<typeof relation>> | undefined;
   const creation = creating
     ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check,
-      { tablePairs: input.tablePairs, batchTargets, projectedParents }) : undefined;
+      { tablePairs: input.tablePairs, batchTargets, plannedPartitions, projectedParents }) : undefined;
   if (!creation) {
     const right = await relation(target, input.target.table, writes);
     if (source.database === target.database && left.sql === right.sql) await assertDistinctPostgresRelations(source, target);
@@ -506,8 +508,12 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
   const entries = input.tables.map(entry => ({ ...entry, mode: entry.mode ?? input.mode }));
   const lockSkipRange = await beginTransfer(source, target, entries.map(({ target: table, mode }) => ({ table, mode })), check, writing);
   const tablePairs = entries.map(({ source, target }) => ({ source, target }));
-  const batchTargets = new Set(entries.filter(entry => postgresTableTransferCreatesTable(entry.mode)).map(entry => entry.target));
-  const foreignPairs = [...(input.tablePairs ?? []), ...(input.parentPairs ?? []), ...tablePairs];
+  const creating = entries.filter(entry => postgresTableTransferCreatesTable(entry.mode));
+  const partitionPlans = await preparePostgresTransferPartitionBatch(source, target, creating, check);
+  const partitionBindings = [...partitionPlans.values()].flatMap(plan => plan.bindings);
+  const batchTargets = new Set([...creating, ...partitionBindings].map(entry => postgresStructureTableName(entry.target)));
+  const foreignPairs = [...(input.tablePairs ?? []), ...(input.parentPairs ?? []), ...tablePairs, ...partitionBindings];
+  const bindings = postgresStructurePairBindings(foreignPairs);
   const occupied = new Set<string>(), plans: TransferPlan[] = [];
   let rows = 0, deleted = 0;
   // 按目标限定名加锁；取得全部目录和目标锁后再计算实际数据顺序。
@@ -517,7 +523,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
       source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target },
       sourceFilter: entry.sourceFilter, mapping: entry.mapping, replacement: entry.replacement,
       ...(creates ? { tablePairs: foreignPairs } : {}),
-    }, check, writing, { batchTargets, lockSkipRange });
+    }, check, writing, { batchTargets, lockSkipRange, plannedPartitions: partitionPlans.get(postgresStructureTableName(entry.target)) });
     for (const name of plan.creation?.relations ?? []) {
       if (occupied.has(name)) throw Error('批内目标表、索引或序列名称冲突 ' + name);
       occupied.add(name);
@@ -530,14 +536,13 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
   const creations = plans.flatMap(plan => plan.creation ? [{ ...plan, creation: plan.creation }] : []);
   validateTransferParents(input.parentPairs, creations.map(plan => plan.creation.referencedParents));
   const enumPlans = creations.flatMap(plan => plan.creation.enumPlans);
-  const partitionBindings = collectPostgresTransferPartitions(creations.map(plan => plan.creation));
   const enumSql = postgresTransferEnumSql(enumPlans, [...tablePairs, ...partitionBindings, ...(input.views ?? [])].map(pair => pair.target));
   // 已有依赖同时绑定实际目标表身份。视图在所有表及数据都核对后建立。
   const views = await preparePostgresStructureViews(source, target, {
     source: input.source, target: input.target,
     views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
     viewReferencePairs: input.viewReferencePairs,
-  }, postgresStructurePairBindings([...foreignPairs, ...partitionBindings]),
+  }, bindings,
   [...plans.map(({ sourceOid, target, targetOid }) => ({ sourceOid, target, oid: targetOid })), ...partitionBindings], occupied, writing, check, enumPlans);
   const { order, cycles } = await readPostgresTransferOrder(target, plans.map(plan => plan.targetMembers), check);
   const ordered = order.map(index => ({ plan: plans[index], entry: input.tables[index] }));

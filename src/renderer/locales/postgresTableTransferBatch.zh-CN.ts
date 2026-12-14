@@ -13,6 +13,7 @@ export const postgresTableTransferBatchZh = {
   dependencyAmbiguousSchema: (schema: string) => `来源 schema「${schema}」关联了不同目标，请先为依赖明确配对。`,
   dependencySchemaUnavailable: (name: string, schema: string) => `依赖「${name}」的目标 schema「${schema}」不可写，请为该对象选择目标位置。`,
   dependencyPartition: (name: string) => `依赖「${name}」是子分区，请核对目标分区或通过分区父表迁移。`,
+  dependencyPartitionConflict: (name: string, root: string) => `新增分区树「${root}」会生成子分区「${name}」。请移除该子分区的单独配对后重新补选。`,
   dependencyLimit: '补选后的表或视图超过批次上限，请缩小选择。',
   dependencyPairLimit: '已有依赖配对超过批次上限，请缩小选择。',
   reusedViewDependencies: '沿用已有视图依赖', removeViewBinding: (source: string) => `移除依赖配对 ${source}`,
