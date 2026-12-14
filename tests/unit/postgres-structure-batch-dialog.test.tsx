@@ -1,7 +1,7 @@
 import { act } from 'react';
 import { afterAll, expect, it, vi } from 'vitest';
 import { PostgresStructureBatchDialog } from '../../src/renderer/components/PostgresStructureBatchDialog';
-import { postgresDirectoryDifferences } from '../../src/renderer/components/PostgresStructureCatalogueDifferences';
+import { postgresDirectoryCounterparts, postgresDirectoryDifferences } from '../../src/renderer/components/PostgresStructureCatalogueDifferences';
 import { postgresStructureSelectionLimit, type PostgresStructureCatalogueObject } from '../../src/shared/postgresStructureCompare';
 import { validateCommand } from '../../src/shared/validation';
 import { postgresStructureBatchZh as text } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
@@ -97,6 +97,28 @@ it('目录按限定名和类型区分配对、缺失和占用，并保留手动�
     { name: '"public"."cross"', source: 'table', target: 'view' },
     { name: '"public"."blocked"', source: 'view', target: 'occupied' },
   ]);
+});
+
+it('指定异名 schema 后仅匹配范围内的短名，并按目标限定名识别占用和已有配对', () => {
+  const left: PostgresStructureCatalogueObject[] = [
+    { name: '"源.库"."订单"', kind: 'table' }, { name: '"源.库"."摘要"', kind: 'view' },
+    { name: '"源.库"."缺表"', kind: 'table' }, { name: '"源.库"."手动"', kind: 'table' },
+    { name: '"public"."旁系"', kind: 'table' },
+  ];
+  const right: PostgresStructureCatalogueObject[] = [
+    { name: '"目标""区"."订单"', kind: 'table' }, { name: '"目标""区"."摘要"', kind: 'occupied' },
+    { name: '"目标""区"."手动"', kind: 'table' }, { name: '"目标""区"."仅目标"', kind: 'view' },
+    { name: '"源.库"."缺表"', kind: 'table' },
+  ];
+  const schemas = { source: '源.库', target: '目标"区' };
+  expect(postgresDirectoryCounterparts(left, schemas.source, schemas.target)).toEqual([
+    '"目标""区"."订单"', '"目标""区"."摘要"', '"目标""区"."缺表"', '"目标""区"."手动"',
+  ]);
+  const rows = postgresDirectoryDifferences([left, right], new Set(), new Set(['"目标""区"."手动"']), schemas);
+  expect(rows.matched).toEqual([{ name: '"源.库"."订单"', targetName: '"目标""区"."订单"', source: 'table', target: 'table' }]);
+  expect(rows.sourceOnly.map(row => row.targetName)).toEqual(['"目标""区"."缺表"']);
+  expect(rows.targetOnly.map(row => row.targetName)).toEqual(['"目标""区"."仅目标"']);
+  expect(rows.conflicts.map(row => row.targetName)).toEqual(['"目标""区"."摘要"']);
 });
 
 it('批选中任一表超出差异数上限时整批保留清单', async () => {

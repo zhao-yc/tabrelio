@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, sameCompareScope } from './dataCompareBatch';
 import { tableDataCompareRequestSchema } from './postgresDataCompare';
-import { postgresStructureBatchCreateLimit, postgresStructureCreationPairSchema, postgresStructureScopeSchema,
+import { postgresStructureBatchCreateLimit, postgresStructureCreationPairSchema, postgresStructureSchemaPairSchema, postgresStructureScopeSchema,
   postgresStructureTablePairSchema } from './postgresStructureCompare';
 import { postgresViewBatchLimits, postgresViewPairSchema } from './postgresViewCompare';
 import { schemaCompareScopeSchema, schemaCompareTablePairSchema } from './schemaCompare';
@@ -63,11 +63,12 @@ export const postgresStructureBatchConfigurationSchema = z.object({
   pairs: z.array(postgresStructureTablePairSchema).max(batchPairLimit),
   createTables: z.array(postgresStructureCreationPairSchema).min(1).max(postgresStructureBatchCreateLimit).optional(),
   viewPairs: z.array(postgresViewPairSchema).min(1).max(postgresViewBatchLimits.views).optional(),
-}).strict().refine(({ source, target, pairs, createTables = [], viewPairs = [] }) => {
+  schemaPair: postgresStructureSchemaPairSchema.optional(),
+}).strict().refine(({ source, target, pairs, createTables = [], viewPairs = [], schemaPair }) => {
   const objects = [...pairs, ...createTables, ...viewPairs];
-  return objects.length > 0 && pairs.length + createTables.length <= batchPairLimit &&
+  return (objects.length > 0 || !!schemaPair) && pairs.length + createTables.length <= batchPairLimit &&
     new Set(objects.map(pair => pair.source)).size === objects.length && new Set(objects.map(pair => pair.target)).size === objects.length &&
-    (!sameCompareScope(source, target) || objects.every(pair => pair.source !== pair.target));
+    (!sameCompareScope(source, target) || objects.every(pair => pair.source !== pair.target) && (!schemaPair || schemaPair.source !== schemaPair.target));
 }, '结构比较方案须包含不同对象的有效配对，且名称不能重复');
 export type PostgresStructureBatchConfiguration = z.infer<typeof postgresStructureBatchConfigurationSchema>;
 const sqliteStructureScope = sqlite.source.omit({ table: true });

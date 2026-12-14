@@ -26,6 +26,9 @@ export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict(
 export const postgresStructureSyncApplySchema = pair.extend({ ...selection, token: z.uuid(), confirmation: z.string().min(1).max(1024) })
   .strict().refine(distinct, distinctMessage);
 export const postgresStructureScopeSchema = endpoint.omit({ table: true });
+const comparisonSchemaName = postgresNewIdentifier.refine(name => !name.startsWith('pg_') && name !== 'information_schema');
+export const postgresStructureSchemaPairSchema = z.object({ source: comparisonSchemaName, target: comparisonSchemaName }).strict();
+export type PostgresStructureSchemaPair = z.infer<typeof postgresStructureSchemaPairSchema>;
 export const postgresStructureCatalogueLimit = 20000;
 export const postgresStructureCatalogueSchema = postgresStructureScopeSchema.extend({ occupiedNames: z.array(endpoint.shape.table.refine(value => {
   const name = parsePostgresCatalogName(value);

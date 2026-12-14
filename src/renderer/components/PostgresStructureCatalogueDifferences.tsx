@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { postgresStructureCreationPairSchema, type PostgresStructureCatalogueObject } from '../../shared/postgresStructureCompare';
+import { parsePostgresCatalogName, postgresIdentifier } from '../../shared/postgresSql';
+import { postgresStructureCreationPairSchema, type PostgresStructureCatalogueObject, type PostgresStructureSchemaPair } from '../../shared/postgresStructureCompare';
 import { postgresViewPairSchema } from '../../shared/postgresViewCompare';
 import { postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
 import { Field } from './ui';
@@ -7,21 +8,39 @@ import { Field } from './ui';
 const categories = ['matched', 'sourceOnly', 'targetOnly', 'conflicts'] as const;
 type Category = typeof categories[number];
 type Kind = PostgresStructureCatalogueObject['kind'];
-type Row = { name: string; source?: Kind; target?: Kind };
-export type PostgresDirectoryCandidate = { name: string; kind: 'table' | 'view'; create: boolean };
+type Row = { name: string; targetName?: string; source?: Kind; target?: Kind };
+export type PostgresDirectoryCandidate = { source: string; target: string; kind: 'table' | 'view'; create: boolean };
 export type PostgresDirectoryCapacity = { tables: number; creations: number; views: number };
 export type PostgresStructureCatalogue = [PostgresStructureCatalogueObject[], PostgresStructureCatalogueObject[]];
 
-/** 仅按限定名匹配。已有手动配对占用的行保留其方向，单侧名称仍与另一侧的完整目录核对。 */
+const qualified = (schema: string, name: string) => postgresIdentifier(schema) + '.' + postgresIdentifier(name);
+
+function schemaObjects(objects: readonly PostgresStructureCatalogueObject[], schema?: string) {
+  return new Map(objects.flatMap(({ name, kind }) => {
+    if (schema === undefined) return [[name, kind] as const];
+    const parts = parsePostgresCatalogName(name);
+    return parts?.schema === schema ? [[parts.name, kind] as const] : [];
+  }));
+}
+
+/** 占用查询用对端 schema 的实际限定名，不能把来源 schema 原样送到目标去查。 */
+export function postgresDirectoryCounterparts(objects: PostgresStructureCatalogueObject[], ownSchema?: string, oppositeSchema?: string) {
+  return oppositeSchema === undefined ? objects.map(item => item.name)
+    : [...schemaObjects(objects, ownSchema).keys()].map(name => qualified(oppositeSchema, name));
+}
+
+/** 默认按限定名，指定 schema 后按短名。已有配对仍按各侧的实际限定名排除。 */
 export function postgresDirectoryDifferences([source, target]: PostgresStructureCatalogue,
-  usedSource: ReadonlySet<string>, usedTarget: ReadonlySet<string>): Record<Category, Row[]> {
-  const from = new Map(source.map(object => [object.name, object.kind]));
-  const to = new Map(target.map(object => [object.name, object.kind]));
+  usedSource: ReadonlySet<string>, usedTarget: ReadonlySet<string>, schemas?: PostgresStructureSchemaPair): Record<Category, Row[]> {
+  const from = schemaObjects(source, schemas?.source), to = schemaObjects(target, schemas?.target);
   const rows: Record<Category, Row[]> = { matched: [], sourceOnly: [], targetOnly: [], conflicts: [] };
-  for (const name of new Set([...from.keys(), ...to.keys()])) {
-    const left = from.get(name), right = to.get(name), row = { name, source: left, target: right };
+  for (const key of new Set([...from.keys(), ...to.keys()])) {
+    const name = schemas ? qualified(schemas.source, key) : key;
+    const destination = schemas ? qualified(schemas.target, key) : key;
+    const left = from.get(key), right = to.get(key);
+    const row = { name, ...(name === destination ? {} : { targetName: destination }), source: left, target: right };
     const availableLeft = left && left !== 'occupied' && !usedSource.has(name);
-    const availableRight = right && right !== 'occupied' && !usedTarget.has(name);
+    const availableRight = right && right !== 'occupied' && !usedTarget.has(destination);
     if (availableLeft && availableRight && left === right) rows.matched.push(row);
     else if (availableLeft && !right) rows.sourceOnly.push(row);
     else if (availableRight && !left) rows.targetOnly.push(row);
@@ -30,12 +49,12 @@ export function postgresDirectoryDifferences([source, target]: PostgresStructure
   return rows;
 }
 
-function candidate({ name, source }: Row, create: boolean): PostgresDirectoryCandidate | undefined {
+function candidate({ name, targetName, source }: Row, create: boolean): PostgresDirectoryCandidate | undefined {
   if (!source || source === 'occupied') return;
-  const pair = { source: name, target: name };
+  const pair = { source: name, target: targetName ?? name };
   if (create && !(source === 'table' ? postgresStructureCreationPairSchema.safeParse(pair).success :
     postgresViewPairSchema.safeParse({ ...pair, create }).success)) return;
-  return { name, kind: source, create };
+  return { ...pair, kind: source, create };
 }
 
 export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, disabled, add }: {
@@ -50,10 +69,10 @@ export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, 
   const [choices, setChoices] = useState<string[]>([]);
   const pageSize = 50;
   const actions = useMemo(() => new Map([...rows.matched.map(row => candidate(row, false)), ...rows.sourceOnly.map(row => candidate(row, true))]
-    .flatMap(item => item ? [[item.name, item] as const] : [])), [rows]);
+    .flatMap(item => item ? [[item.source, item] as const] : [])), [rows]);
   const selected = choices.flatMap(name => actions.get(name) ?? []);
-  const chosen = new Set(selected.map(item => item.name));
-  const visible = rows[category].filter(row => row.name.toLowerCase().includes(filter));
+  const chosen = new Set(selected.map(item => item.source));
+  const visible = rows[category].filter(row => row.name.toLowerCase().includes(filter) || row.targetName?.toLowerCase().includes(filter));
   const page = position?.filter === filter ? position.page : 0;
   const current = Math.min(page, Math.max(0, Math.ceil(visible.length / pageSize) - 1));
   const pageRows = visible.slice(current * pageSize, (current + 1) * pageSize);
@@ -67,7 +86,7 @@ export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, 
   function withCandidates(candidates: PostgresDirectoryCandidate[]) {
     const room = { ...remaining };
     const accepted: string[] = [];
-    for (const { name, kind, create } of candidates) {
+    for (const { source: name, kind, create } of candidates) {
       if (chosen.has(name)) continue;
       if (kind === 'view') {
         if (room.views > 0) { room.views--; accepted.push(name); }
@@ -93,7 +112,8 @@ export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, 
       </div>}
       {!pageRows.length ? <p>{text.noDifferences}</p> : <ul>{pageRows.map(row => {
         const option = actions.get(row.name);
-        const label = row.name + ' · ' + (category === 'conflicts' ? text.objectTypes(row.source, row.target) : text.objectKind[(row.source ?? row.target)!]);
+        const names = row.targetName ? category === 'targetOnly' ? row.targetName : `${row.name} → ${row.targetName}` : row.name;
+        const label = names + ' · ' + (category === 'conflicts' ? text.objectTypes(row.source, row.target) : text.objectKind[(row.source ?? row.target)!]);
         return <li key={row.name}>{shown && option ? <label><input type="checkbox" checked={chosen.has(row.name)}
           disabled={!chosen.has(row.name) && !withCandidates([option]).length} onChange={event => setChoices(event.target.checked
             ? [...chosen, row.name] : [...chosen].filter(name => name !== row.name))}/> {label}</label> : label}</li>;

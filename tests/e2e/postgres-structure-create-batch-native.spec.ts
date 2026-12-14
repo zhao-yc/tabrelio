@@ -5,6 +5,7 @@ import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresStructureCompareZh as structure } from '../../src/shared/postgresStructureCompare';
 import { postgresTableTransferZh as transfer } from '../../src/shared/postgresTableTransfer';
+import { postgresIdentifier } from '../../src/shared/postgresSql';
 import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as compare } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { postgresTableTransferBatchZh as create } from '../../src/renderer/locales/postgresTableTransferBatch.zh-CN';
 import { postgresViewCompareZh as viewText } from '../../src/renderer/locales/postgresViewCompare.zh-CN';
@@ -1250,6 +1251,142 @@ test('PostgreSQL 对象目录统一配对和补建表与视图，目标占用时
     expect((await right.query('SELECT relkind FROM pg_class WHERE oid=to_regclass($1)', [occupied])).rows).toEqual([{ relkind: 'S' }]);
     expect((await right.query(`SELECT * FROM ${targetOnly}`)).rows).toEqual([]);
     expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
+test('按异名 schema 配对目录，保留占用和方案并同步实际目标依赖', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const origin = '来源."蓝', target = '目标.绿', empty = '空白目标';
+  const object = (schema: string, name: string) => `${postgresIdentifier(schema)}.${postgresIdentifier(name)}`;
+  const [master, detail, report, occupied, reverse, extra] = ['主表', '明细', '汇总', '被占用', '反向占用', '目标独有'];
+  const namePair = (name: string) => `${object(origin, name)} → ${object(target, name)}`;
+  const main = page.getByRole('dialog', { name: structure.title, exact: true });
+  const batch = page.getByRole('dialog', { name: compare.title, exact: true });
+  const directory = batch.locator('.schema-compare-catalogue-differences');
+  const schemaForm = batch.locator('details').filter({ has: page.getByText(compare.schemaScope, { exact: true }) });
+  const category = directory.getByLabel(compare.catalogueCategory, { exact: true });
+  const queue = batch.getByRole('group', { name: compare.batchTitle, exact: true });
+  const review = batch.getByRole('group', { name: compare.batchSql, exact: true });
+  const differences = batch.getByRole('group', { name: compare.compareDetails, exact: true });
+  const alert = batch.getByRole('alert');
+  const openDirectory = async () => {
+    if (await directory.getAttribute('open') === null) await directory.locator('summary').click();
+  };
+  const setSchemaPair = async (schema: string) => {
+    await schemaForm.getByLabel(compare.sourceSchema, { exact: true }).selectOption(origin);
+    await schemaForm.getByLabel(compare.targetSchema, { exact: true }).fill(schema);
+    await schemaForm.getByRole('button', { name: compare.applySchemaScope, exact: true }).click();
+    await expect(batch.getByText(compare.currentSchemaScope(origin, schema), { exact: true })).toBeVisible();
+    await openDirectory();
+  };
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE SCHEMA ${postgresIdentifier(origin)};
+      CREATE TABLE ${object(origin, master)}(id int PRIMARY KEY, note text);
+      CREATE TABLE ${object(origin, detail)}(id int PRIMARY KEY, parent int REFERENCES ${object(origin, master)}(id));
+      CREATE VIEW ${object(origin, report)} AS SELECT child.id FROM ${object(origin, detail)} child
+        JOIN ${object(origin, master)} parent ON parent.id=child.parent;
+      CREATE TABLE ${object(origin, occupied)}(id int);
+      CREATE SEQUENCE ${object(origin, reverse)};
+      CREATE TABLE ${object('public', '范围外')}(id int)`);
+    await right.query(`CREATE SCHEMA ${postgresIdentifier(target)}; CREATE SCHEMA ${postgresIdentifier(empty)};
+      CREATE SCHEMA ${postgresIdentifier(origin)};
+      CREATE TABLE ${object(origin, master)}(id int PRIMARY KEY);
+      CREATE TABLE ${object(target, master)}(id int PRIMARY KEY, kept text);
+      INSERT INTO ${object(target, master)} VALUES(7,'保留');
+      CREATE SEQUENCE ${object(target, occupied)};
+      CREATE VIEW ${object(target, reverse)} AS SELECT 1 AS id;
+      CREATE VIEW ${object(target, extra)} AS SELECT 2 AS id`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#426381', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('schema 来源', database, port), profile('schema 目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true })).click();
+    await main.getByRole('button', { name: compare.open, exact: true }).click();
+    for (const [side, connection, db] of [[compare.source, 'schema 来源', database], [compare.target, 'schema 目标', destination]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await batch.getByRole('button', { name: compare.load, exact: true }).click();
+    await schemaForm.locator('summary').click();
+    await setSchemaPair(empty);
+    await category.selectOption('sourceOnly');
+    await expect(directory.getByRole('checkbox', { name: `${object(origin, master)} → ${object(empty, master)} · 表`, exact: true })).toBeVisible();
+
+    await setSchemaPair(target);
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await profiles.locator('summary').click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill('跨 schema 目录');
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await schemaForm.getByRole('button', { name: compare.resetSchemaScope, exact: true }).click();
+    await expect(batch.getByText(compare.currentSchemaScope(origin, target), { exact: true })).toHaveCount(0);
+    await profiles.getByLabel(profileText.select, { exact: true }).selectOption({ label: '跨 schema 目录' });
+    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
+    await expect(batch.getByText(compare.currentSchemaScope(origin, target), { exact: true })).toBeVisible();
+    await openDirectory();
+    await category.selectOption('conflicts');
+    await expect(directory.getByRole('listitem').filter({ hasText: namePair(occupied) })).toContainText(compare.objectTypes('table', 'occupied'));
+    await expect(directory.getByRole('listitem').filter({ hasText: namePair(reverse) })).toContainText(compare.objectTypes('occupied', 'view'));
+    await expect(directory.getByRole('checkbox')).toHaveCount(0);
+    await category.selectOption('targetOnly');
+    await expect(directory.getByRole('listitem')).toHaveText([`${object(target, extra)} · 视图`]);
+
+    await batch.getByLabel(compare.filter, { exact: true }).fill(target);
+    await category.selectOption('matched');
+    await directory.getByRole('checkbox', { name: `${namePair(master)} · 表`, exact: true }).check();
+    await category.selectOption('sourceOnly');
+    await directory.getByRole('checkbox', { name: `${namePair(detail)} · 表`, exact: true }).check();
+    await directory.getByRole('checkbox', { name: `${namePair(report)} · 视图`, exact: true }).check();
+    const add = directory.getByRole('button', { name: compare.addCatalogueObjects, exact: true });
+    await right.query(`CREATE SEQUENCE ${object(target, detail)}`);
+    await add.click();
+    await expect(alert).toContainText(compare.unavailableCreation(object(target, detail)));
+    await expect(directory.getByText(compare.selectedObjects(3), { exact: true })).toBeVisible();
+    await expect(queue).toHaveCount(0);
+    await right.query(`DROP SEQUENCE ${object(target, detail)}`);
+    await add.click();
+    await expect(queue).toContainText(namePair(detail));
+    await batch.getByRole('button', { name: compare.run, exact: true }).click();
+    await expect(batch.getByRole('status')).toContainText(compare.finished);
+    const selectDifference = async (name: string, choice: string) => {
+      const section = differences.locator(':scope > details').filter({ hasText: namePair(name) });
+      await section.locator('summary').click();
+      await section.getByRole('checkbox', { name: choice, exact: true }).check();
+    };
+    await selectDifference(master, '字段定义 note');
+    await selectDifference(report, viewText.actions.create);
+    await queue.getByRole('button', { name: compare.batchPlan, exact: true }).click();
+    await expect(review.locator('pre')).toContainText(`REFERENCES ${object(target, master)}`);
+    await expect(review.locator('pre')).toContainText(`CREATE VIEW ${object(target, report)}`);
+    await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
+    await review.getByRole('button', { name: compare.batchApply, exact: true }).click();
+    await expect(batch.getByRole('status')).toContainText('已同步并核对 3 项结构差异');
+    expect((await right.query(`SELECT * FROM ${object(target, master)}`)).rows).toEqual([{ id: 7, kept: '保留', note: null }]);
+    expect((await right.query(`SELECT * FROM ${object(origin, master)}`)).fields.map(item => item.name)).toEqual(['id']);
+    await right.query(`INSERT INTO ${object(target, detail)} VALUES (1,7)`);
+    expect((await right.query(`SELECT * FROM ${object(target, report)}`)).rows).toEqual([{ id: 1 }]);
+    expect((await right.query('SELECT confrelid=$2::regclass AS bound FROM pg_constraint WHERE conrelid=$1::regclass AND contype=\'f\'',
+      [object(target, detail), object(target, master)])).rows).toEqual([{ bound: true }]);
+    await batch.getByLabel(compare.target + endpoint.connection, { exact: true }).selectOption({ label: 'schema 来源' });
+    await batch.getByLabel(compare.target + endpoint.database, { exact: true }).selectOption(database);
+    await batch.getByRole('button', { name: compare.load, exact: true }).click();
+    await schemaForm.locator('summary').click();
+    await setSchemaPair('public');
+    await batch.getByLabel(compare.filter, { exact: true }).fill('');
+    await category.selectOption('sourceOnly');
+    await expect(directory.getByRole('checkbox', { name: `${object(origin, master)} → ${object('public', master)} · 表`, exact: true })).toBeVisible();
+    expect(pageErrors).toEqual([]);
+    await batch.getByRole('button', { name: structure.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

@@ -2237,6 +2237,8 @@ SQLite 结构同步预览可「另存同步 SQL」，将本次语句按顺序写
 
 比较多张 PostgreSQL 表时，打开「多表比较」读取两端目录，可按名称配对或手动指定，批量查看差异数。从配对行进入单表详情，重新比较后可预览和同步。[多表结构比较](development/postgres-structure-compare-20261202.md#多表结构比较)
 
+两边 schema 名不同时，可在「按 schema 匹配对象目录」指定两端 schema 后按短名批量配对表和视图。缺失对象会指向选定的目标 schema，已占用的名称会在目录中列出。可把匹配范围保存到结构比较方案。[对象目录差异](development/postgres-structure-compare-20261202.md#对象目录差异)
+
 经常比较同一组 PostgreSQL 对象时，可在「结构比较方案」保存表、视图及补建目标。载入后重新比较并勾选所需差异。点击「交换源库与目标库」可对调已有表和已有视图的配对。[结构比较方案和换向](development/postgres-structure-compare-20261202.md#结构比较方案和换向)
 
 跨库比较时，可从「对象目录差异」查看同名对象、单侧对象和名称占用。勾选同名待配对和仅来源可见的对象后，可一起加入清单。缺表加入待建空表，视图进入「待比较视图」。[对象目录差异](development/postgres-structure-compare-20261202.md#对象目录差异)

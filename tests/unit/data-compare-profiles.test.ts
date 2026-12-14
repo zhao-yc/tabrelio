@@ -306,6 +306,8 @@ describe('PostgreSQL 多表结构比较方案', () => {
       { ...configuration, createTables: [{ ...createTables[0], target: first.target }] },
       { ...configuration, createTables, viewPairs: [{ ...viewPairs[0], source: createTables[0].source }] },
       { ...configuration, viewPairs: [{ ...viewPairs[0], comparison: 'a'.repeat(64), selected: ['create'] }] },
+      { ...configuration, schemaPair: { source: 'public', target: 'pg_catalog' } },
+      { ...configuration, pairs: [], target: configuration.source, schemaPair: { source: 'public', target: 'public' } },
     ]) {
       const input = { ...request, profile: { ...request.profile, configuration: bad } };
       expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
@@ -316,7 +318,8 @@ describe('PostgreSQL 多表结构比较方案', () => {
 
   it('持久化补建表、来源筛选及有序视图配对，并允许只保存视图', async () => {
     store.saveConnection(connection);
-    const mixed = { ...configuration, createTables, viewPairs };
+    const schemaPair = { source: 'public', target: '对照 区' };
+    const mixed = { ...configuration, createTables, viewPairs, schemaPair };
     const viewsOnly = { ...configuration, pairs: [], viewPairs };
     const filtered = { ...configuration, createTables: [{ ...createTables[0], withData: true,
       sourceFilter: { mode: 'all', rules: [{ column: '版本', operator: '>=', value: '9' }] },
@@ -324,10 +327,12 @@ describe('PostgreSQL 多表结构比较方案', () => {
     store.mutateDataCompareProfiles({ ...request, profile: { name: '表和视图', configuration: mixed } });
     store.mutateDataCompareProfiles({ ...request, profile: { name: '仅视图', configuration: viewsOnly } });
     store.mutateDataCompareProfiles({ ...request, profile: { name: '补建及数据', configuration: filtered } });
+    const onlySchemas = { ...configuration, schemaPair, pairs: [] };
+    store.mutateDataCompareProfiles({ ...request, profile: { name: '仅目录匹配', configuration: onlySchemas } });
     store.close();
     store = await LocalStore.open(file, wasm, protector);
     const selections = store.listDataCompareProfiles(scope);
-    expect(selections.map(selected => store.readDataCompareProfile({ ...scope, selected }))).toEqual([mixed, viewsOnly, filtered]);
+    expect(selections.map(selected => store.readDataCompareProfile({ ...scope, selected }))).toEqual([mixed, viewsOnly, filtered, onlySchemas]);
   });
 
   it('补建目标查询只接受有数据库范围的限定关系名', () => {

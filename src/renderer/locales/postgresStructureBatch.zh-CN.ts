@@ -4,7 +4,7 @@ const objectKind = { table: '表', view: '视图', occupied: '已占用' };
 
 export const postgresStructureBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '在本机保存两侧数据库、表与视图配对及补建目标。载入后请重新比较。',
+  hint: '在本机保存两侧数据库、schema 匹配范围、表与视图配对及补建目标。载入后请重新比较。',
 };
 
 export const postgresStructureBatchZh = {
@@ -50,6 +50,11 @@ export const postgresStructureBatchZh = {
   pendingViews: '待比较视图',
   viewPairKept: '已保留视图配对',
   objectCatalogue: '对象目录差异',
+  schemaScope: '按 schema 匹配对象目录', sourceSchema: '来源 schema', targetSchema: '目标 schema',
+  applySchemaScope: '核对 schema 目录', resetSchemaScope: '恢复全库目录',
+  currentSchemaScope: (source: string, target: string) => `目录匹配范围 ${source} → ${target}`,
+  invalidSchemaScope: '请选择有效的来源和目标 schema。同库比较时须选择不同的 schema。',
+  unavailableSchema: (name: string) => `当前账号无法核对 schema「${name}」的对象目录，请检查名称及权限。`,
   objectCategories: { matched: '同名待配对', sourceOnly: '仅来源可见', targetOnly: '仅目标可见', conflicts: '同名占用' },
   objectKind,
   objectTypes: (source?: keyof typeof objectKind, target?: keyof typeof objectKind) =>
