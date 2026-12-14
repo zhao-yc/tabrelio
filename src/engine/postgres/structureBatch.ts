@@ -11,6 +11,7 @@ import { postgresStructurePairBindings, postgresStructureTableName } from './str
 import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './pairIdentity';
 import { collectPostgresTransferPartitions, preparePostgresTransferCreate } from './tableTransferCreate';
+import { preparePostgresStructureTransfer } from './tableTransfer';
 import { postgresTransferEnumSql } from './tableTransferEnums';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;
@@ -50,9 +51,15 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const bindings = postgresStructurePairBindings(allPairs);
   if (tables.some(table => bindings.get(table.source) !== table.target)) throw Error('所选表与多表清单配对不一致');
   await startPostgresStructureTransactions(source, target, writing);
+  const copiesData = createTables.some(table => table.withData);
   for (const connection of [source, target]) {
     // 批次的总时限仍由原双端任务管理，来源持锁时允许等待另一端完成目录核对和 DDL。
     await connection.query(`SET LOCAL idle_in_transaction_session_timeout = '${postgresTableTransferLimits.timeoutMs}ms'`, undefined, small);
+    if (copiesData) {
+      // COPY 两端使用相同的文本格式，继续沿用结构比较固定的日期、间隔和时区设置。
+      for (const setting of ["bytea_output = 'hex'", 'extra_float_digits = 3', "lc_monetary = 'C'", "statement_timeout = '120s'"])
+        await connection.query('SET LOCAL ' + setting, undefined, small);
+    }
   }
   if (writing) {
     for (const table of tableOperations.map(pair => pair.source).sort()) {
@@ -102,16 +109,26 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     if (origin && (origin.oid !== newSource.oid || origin.keys.length > 128)) throw Error('无法核对待建外键父表的唯一键');
     return { keys: (origin?.keys ?? []).map(key => key.columns.map(column => column.name)) };
   }
-  const newPlans: { name: string; sourceOid: string; plan: Awaited<ReturnType<typeof preparePostgresTransferCreate>> }[] = [];
+  type CopyPlan = Awaited<ReturnType<typeof preparePostgresStructureTransfer>>;
+  const newPlans: { name: string; source: string; sourceOid: string; plan: CopyPlan['creation']; copy?: CopyPlan }[] = [];
   const reservedNames = new Set<string>();
-  for (const [name, origin] of sources) {
-    const plan = await preparePostgresTransferCreate(source, target, origin.name, origin.oid, name, false, check,
+  let rows = 0;
+  for (const table of createTables) {
+    const name = table.target, origin = sources.get(name)!;
+    const copy = table.withData ? await preparePostgresStructureTransfer(source, target, {
+      taskId: input.taskId, source: { ...input.source, table: origin.name }, target: { ...input.target, table: name },
+      tablePairs: allPairs, sourceFilter: table.sourceFilter,
+    }, parents, check) : undefined;
+    if (copy && copy.sourceOid !== origin.oid) throw Error(postgresStructureCompareZh.stale);
+    rows += copy?.rows ?? 0;
+    if (rows > postgresTableTransferLimits.rows) throw Error('批量补建复制超过 100,000 行，请缩小来源范围');
+    const plan = copy?.creation ?? await preparePostgresTransferCreate(source, target, origin.name, origin.oid, name, false, check,
       { tablePairs: allPairs, projectedParents: parents });
     for (const relation of plan.relations) {
       if (reservedNames.has(relation)) throw Error('待建目标表、索引或序列名称冲突 ' + relation);
       reservedNames.add(relation);
     }
-    newPlans.push({ name, sourceOid: origin.oid, plan });
+    newPlans.push({ name, source: table.source, sourceOid: origin.oid, plan, copy });
     check();
   }
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
@@ -154,10 +171,15 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   } });
   const ddl = (stage: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') =>
     newPlans.flatMap(({ name, plan }) => plan[stage].map(sql => createStep(name, sql)));
-  // 已有表先解除旧外键并建立新键。两类表的结构和键就绪后再建立所有新外键。
+  // 已有表先建立新键，随后填充全部新表。双向外键、用户触发器和行级策略要等历史记录核对完再启用。
   const early = existingSteps.filter(step => step.phase < postgresStructureForeignPhase);
-  const remaining = [...ddl('beforeData'), ...ddl('afterData'),
-    ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql'), ...ddl('triggerSql'), ...ddl('policySql')];
+  const bytes = { remaining: postgresTableTransferLimits.bytes };
+  const copies = newPlans.flatMap(({ name, copy }) => copy?.statements.length
+    ? [{ name, sql: copy.statements.join(';\n\n'), execute: () => copy.copy(bytes) }] : []);
+  const sequences = newPlans.flatMap(({ name, copy }) => copy?.advanceSql.length
+    ? [{ name, sql: copy.advanceSql.join(';\n\n'), execute: copy.advance }] : []);
+  const remaining = [...ddl('beforeData'), ...copies, ...ddl('afterData'),
+    ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql'), ...ddl('triggerSql'), ...sequences, ...ddl('policySql')];
   // 显式重置建表所在表空间，并把这个会话设置纳入可单独执行的预览。
   const tablespaceSql = "SET LOCAL default_tablespace = ''";
   const tablespace = { name: input.target.database, sql: tablespaceSql, async execute() {
@@ -172,15 +194,19 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     generationEdits: plan.generationEdits, columnDrops: plan.columnDrops }));
   if (Buffer.byteLength(JSON.stringify([statements, effects])) > 4 * 1024 * 1024) throw Error('批量结构同步预览超过 4 MiB，请减少所选差异');
   const stamp = createHash('sha256').update(JSON.stringify([plans.map(({ name, plan }) => [name, plan.stamp]),
-    newPlans.map(({ name, sourceOid, plan }) => [name, sourceOid, plan.stamp]), viewPlans.map(({ view, plan }) => [view.target, plan.stamp])])).digest('hex');
-  return { stamp, statements, tables: effects, views: viewPlans.map(({ view: { source, target, create }, plan }) =>
+    newPlans.map(({ name, sourceOid, plan, copy }) => [name, sourceOid, plan.stamp, copy?.stamp, copy?.rows]),
+    viewPlans.map(({ view, plan }) => [view.target, plan.stamp])])).digest('hex');
+  return { stamp, statements, tables: effects, createTables: newPlans.map(({ name, source, copy }) =>
+    ({ target: name, source, ...(copy ? { rows: copy.rows } : {}) })), views: viewPlans.map(({ view: { source, target, create }, plan }) =>
     ({ source, target, create, mappedRelations: plan.mappedRelations })),
     async apply(committing: () => void) {
       for (const step of steps) await step.execute();
       for (const { plan } of plans) { await plan.verify(); check(); }
       for (const { plan } of newPlans) { await plan.verify(); await plan.verifyPolicies(); check(); }
       for (const { plan } of viewPlans) await plan.apply();
+      if (copiesData) await target.query('SET CONSTRAINTS ALL IMMEDIATE', undefined, small);
       const selected = [...tables, ...viewPlans.map(({ view }) => view)];
-      return commitPostgresStructureSync(source, target, selected.reduce((count, item) => count + item.selected.length, newPlans.length), check, committing);
+      const result = await commitPostgresStructureSync(source, target, selected.reduce((count, item) => count + item.selected.length, newPlans.length), check, committing);
+      return copiesData && result.outcome === 'committed' ? { ...result, message: `${result.message}，已复制并核对 ${rows} 行` } : result;
     } };
 }

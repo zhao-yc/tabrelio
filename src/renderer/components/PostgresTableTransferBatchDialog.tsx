@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompareMapping';
-import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+import type { PostgresStructureCreationPair, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import {
   postgresTableTransferBatchConfigurationSchema, postgresTableTransferBatchLimits, postgresTableTransferCreatesTable,
   postgresTableTransferModes, postgresTableTransferUsesKey,
@@ -28,7 +28,7 @@ type Entry = { table: string; schema: string; name: string; filters: FilterRule[
 type Catalogue = { tables: string[]; targets: string[]; schemas: string[] };
 type Mode = PostgresTableTransferBatchConfiguration['mode'];
 type ComparisonCreation = { candidates: readonly string[]; filter: string; tablePairs: readonly PostgresStructureTablePair[];
-  onUncertain(): void; onStage?(tables: PostgresStructureTablePair[]): string | undefined };
+  onUncertain(): void; onStage?(tables: PostgresStructureCreationPair[]): string | undefined };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 const qualifiedName = ({ schema, name }: Pick<Entry, 'schema' | 'name'>) =>
   schema && name && !name.includes('\0') ? postgresIdentifier(schema) + '.' + postgresIdentifier(name) : '';
@@ -312,11 +312,12 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
         const targetReady = !!directory?.targets.includes(destination.table);
         return <fieldset key={entry.table}>
           <legend>{entry.table}</legend>
-          {!fromComparison && <Field label={text.tableMode}><select aria-label={text.modeFor(entry.table)} value={entry.mode ?? ''} disabled={disabled}
+          <Field label={text.tableMode}><select aria-label={text.modeFor(entry.table)} value={entry.mode ?? ''} disabled={disabled}
             onChange={event => changeTableMode(entry.table, (event.target.value || undefined) as Entry['mode'])}>
             <option value="">{text.inheritMode(text.modes[mode])}</option>
-            {postgresTableTransferModes.map(value => <option key={value} value={value}>{text.modes[value]}</option>)}
-          </select></Field>}
+            {postgresTableTransferModes.filter(value => !fromComparison || postgresTableTransferCreatesTable(value))
+              .map(value => <option key={value} value={value}>{text.modes[value]}</option>)}
+          </select></Field>
           {creates ? <div className="form-grid">
             <Field label={text.createSchema}><select aria-label={text.schemaFor(entry.table)} value={entry.schema} disabled={disabled}
               onChange={event => update(entry.table, { schema: event.target.value })}>
@@ -390,8 +391,9 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{fromComparison ? text.backToComparison : text.close}</button>
-      {fromComparison?.onStage && mode === 'create-structure' && <button disabled={disabled || !ready} onClick={() => {
-        if (!active.current && configuration.success) setError(fromComparison.onStage?.(configuration.data.tables.map(({ source, target }) => ({ source, target }))) ?? '');
+      {fromComparison?.onStage && <button disabled={disabled || !ready} onClick={() => {
+        if (!active.current && configuration.success) setError(fromComparison.onStage?.(configuration.data.tables.map(({ source, target, sourceFilter, mode: tableMode }) =>
+          ({ source, target, ...((tableMode ?? mode) === 'create-data' ? { withData: true, sourceFilter } : {}) }))) ?? '');
       }}>{text.stageCreation}</button>}
       {onBack && <button disabled={busy} onClick={() => { if (!active.current) onBack(); }}>{text.back}</button>}
       {running === 'transfer' && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}

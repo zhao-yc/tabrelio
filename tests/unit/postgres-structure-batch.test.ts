@@ -31,9 +31,15 @@ it('已有表与待建表共享批量请求，拒绝名称冲突和额外的数�
   expect(validateCommand('postgres.structureCompare.batch.preview', preview)).toEqual(preview);
   const apply = { ...preview, token: randomUUID(), confirmation: 'warehouse' };
   expect(validateCommand('postgres.structureCompare.batch.apply', apply)).toEqual(apply);
+  const sourceFilter = { mode: 'all', rules: [{ column: 'id', operator: '>=', value: '2' }] };
+  const withData = { ...newTable, withData: true, sourceFilter };
+  const copyPreview = { ...preview, createTables: [withData] };
+  expect(validateCommand('postgres.structureCompare.batch.preview', copyPreview)).toEqual(copyPreview);
+  expect(validateCommand('postgres.structureCompare.batch.apply', { ...apply, createTables: [withData] })).toMatchObject(copyPreview);
   for (const change of [
     { createTables: [] }, { createTables: [{ ...newTable, source: existing.source }] },
-    { createTables: [{ ...newTable, target: existing.target }] }, { createTables: [{ ...newTable, withData: true }] },
+    { createTables: [{ ...newTable, target: existing.target }] }, { createTables: [{ ...newTable, sourceFilter }] },
+    { createTables: [{ ...withData, rows: 2 }] }, { tablePairs: [withData] },
     { createTables: [{ ...newTable, target: '"pg_temp"."系统表"' }] }, { tablePairs: [newTable] },
   ]) expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, ...change })).toThrow();
 });

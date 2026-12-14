@@ -5,7 +5,7 @@ import {
 } from '../../shared/postgresTableTransfer';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { DataCompareMapping as FieldMapping } from '../../shared/dataCompareMapping';
-import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+import type { PostgresStructureCreationPair, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import { errorMessage, invoke, uid } from '../lib';
@@ -43,7 +43,7 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   onCreated(connectionId: string, table: string): void;
   onClose(): void;
   fromComparison?: { source: PostgresTableTransferEndpoint; target: Omit<PostgresTableTransferEndpoint, 'table'>;
-    tablePairs: PostgresStructureTablePair[]; onStage?(pair: PostgresStructureTablePair): string | undefined };
+    tablePairs: PostgresStructureTablePair[]; onStage?(pair: PostgresStructureCreationPair): string | undefined };
   onUncertain?(): void;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
@@ -263,8 +263,10 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
     </div>
     <footer className="modal-footer">
       <button disabled={busy} onClick={close}>{fromComparison ? text.backToComparison : text.close}</button>
-      {fromComparison?.onStage && structureOnly && <button disabled={disabled || !targetReady || !configuration.success} onClick={() => {
-        if (!active.current && configuration.success) setError(fromComparison.onStage?.({ source: source.table, target: requestTarget.table }) ?? '');
+      {fromComparison?.onStage && <button disabled={disabled || !targetReady || !configuration.success} onClick={() => {
+        if (!active.current && configuration.success) setError(fromComparison.onStage?.({ source: source.table, target: requestTarget.table,
+          ...(mode === 'create-data' ? { withData: true, sourceFilter: configuration.data.sourceFilter } : {}),
+        }) ?? '');
       }}>{text.stageCreation}</button>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !source.table || !targetReady || (mode === 'replace' && !targetScope)} onClick={() => void run(false)}>{text.preview}</button>

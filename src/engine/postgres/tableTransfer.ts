@@ -16,6 +16,7 @@ import { indexPostgresImportStage, readPostgresImportKeys } from './importConfli
 import { assertDistinctPostgresRelations } from './pairIdentity';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
+import type { PostgresStructureBatchParents } from './structureCompare';
 import { collectPostgresTransferPartitions, preparePostgresTransferCreate } from './tableTransferCreate';
 import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresTransferEnumColumns } from './tableTransferEnums';
 import { readPostgresTransferOrder } from './tableTransferOrder';
@@ -206,7 +207,9 @@ async function beginTransfer(source: PostgresConnection, target: PostgresConnect
 
 /** 检查两端声明后按映射顺序投影。目标可有额外字段，由目标默认规则和约束处理。 */
 async function planTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput,
-  check: () => void, writing: boolean, batchTargets?: ReadonlySet<string>, lockSkipRange = false) {
+  check: () => void, writing: boolean, { batchTargets, lockSkipRange = false, projectedParents }: {
+    batchTargets?: ReadonlySet<string>; lockSkipRange?: boolean; projectedParents?: PostgresStructureBatchParents;
+  } = {}) {
   const mode = input.mode ?? 'append', keyed = postgresTableTransferUsesKey(mode);
   const copiesData = mode !== 'create-structure';
   const creating = postgresTableTransferCreatesTable(mode);
@@ -218,7 +221,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   let destination: Awaited<ReturnType<typeof relation>> | undefined;
   const creation = creating
     ? await preparePostgresTransferCreate(source, target, left.sql, left.oid, input.target.table, copiesData, check,
-      { tablePairs: input.tablePairs, batchTargets }) : undefined;
+      { tablePairs: input.tablePairs, batchTargets, projectedParents }) : undefined;
   if (!creation) {
     const right = await relation(target, input.target.table, writes);
     if (source.database === target.database && left.sql === right.sql) await assertDistinctPostgresRelations(source, target);
@@ -296,7 +299,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
 export async function preparePostgresTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput, check: () => void, writing: boolean) {
   const lockSkipRange = await beginTransfer(source, target, [{ table: input.target.table, mode: input.mode ?? 'append' }], check, writing);
   const plan = await planTransfer(source, target, input.parentPairs
-    ? { ...input, tablePairs: [...(input.tablePairs ?? []), ...input.parentPairs] } : input, check, writing, undefined, lockSkipRange);
+    ? { ...input, tablePairs: [...(input.tablePairs ?? []), ...input.parentPairs] } : input, check, writing, { lockSkipRange });
   if (plan.creation) validateTransferParents(input.parentPairs, [plan.creation.referencedParents]);
   return plan;
 }
@@ -425,6 +428,24 @@ async function writeTransferRows(target: PostgresConnection, plan: TransferPlan,
   check();
 }
 
+/** 结构批次负责事务及建表顺序，此处沿用传输的来源快照、COPY 预算、写入回读和独占序列校验。 */
+export async function preparePostgresStructureTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput,
+  projectedParents: PostgresStructureBatchParents, check: () => void) {
+  const plan = await planTransfer(source, target, { ...input, mode: 'create-data' }, check, false, { projectedParents });
+  if (!plan.creation) throw Error('结构同步未能生成待建表的传输计划');
+  return { creation: plan.creation, sourceOid: plan.sourceOid, rows: plan.rows, stamp: plan.stamp,
+    statements: plan.rows ? stagedTransferSql(plan) : [], advanceSql: plan.rows ? plan.creation.advance : [],
+    async copy(bytes: StreamBudget) {
+      if (!plan.rows) return;
+      await stageExpectedTransfer(source, target, plan, undefined, check, bytes);
+      await writeTransferRows(target, plan, undefined, check);
+      await target.query(dropStageSql, undefined, budget());
+      check();
+    },
+    advance: () => advanceTransferSequences(target, plan, check),
+  };
+}
+
 export async function applyPostgresTransfer(source: PostgresConnection, target: PostgresConnection,
   plan: TransferPlan, expected: FileImportConflictCounts | undefined, check: () => void, committing: () => void): Promise<PostgresTableOutcome> {
   if (plan.creation) {
@@ -496,7 +517,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
       source: { ...input.source, table: entry.source }, target: { ...input.target, table: entry.target },
       sourceFilter: entry.sourceFilter, mapping: entry.mapping, replacement: entry.replacement,
       ...(creates ? { tablePairs: foreignPairs } : {}),
-    }, check, writing, batchTargets, lockSkipRange);
+    }, check, writing, { batchTargets, lockSkipRange });
     for (const name of plan.creation?.relations ?? []) {
       if (occupied.has(name)) throw Error('批内目标表、索引或序列名称冲突 ' + name);
       occupied.add(name);

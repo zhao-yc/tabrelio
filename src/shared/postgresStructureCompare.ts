@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { structureScriptExportZh } from './structureScriptExport';
-import { postgresTableTargetSchema } from './postgresTable';
+import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
 import { batchPairLimit } from './dataCompareBatch';
 import { postgresNewIdentifier } from './postgresCreateTable';
 import { parsePostgresCatalogName } from './postgresSql';
@@ -34,7 +34,10 @@ export const postgresStructureCatalogueSchema = postgresStructureScopeSchema.ext
 export interface PostgresStructureCatalogueObject { name: string; kind: 'table' | 'view' | 'occupied'; }
 export type PostgresStructureCatalogueInput = z.infer<typeof postgresStructureCatalogueSchema>;
 export const postgresStructureBatchCreateLimit = 16;
-export const postgresStructureCreationPairSchema = tablePair.refine(({ source, target }) => {
+export const postgresStructureCreationPairSchema = tablePair.extend({ withData: z.literal(true).optional(),
+  sourceFilter: postgresAdvancedTableFilterSchema.optional(),
+}).refine(({ withData, sourceFilter }) => !sourceFilter || withData && sourceFilter.rules.some(rule => rule.enabled !== false),
+  '只有补建并复制数据时才能设置来源筛选，且至少启用一条条件').refine(({ source, target }) => {
   const name = parsePostgresCatalogName(target);
   return !!parsePostgresCatalogName(source) && !!name && postgresNewIdentifier.safeParse(name.schema).success &&
     postgresNewIdentifier.safeParse(name.name).success && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
@@ -57,6 +60,7 @@ export type PostgresStructureSyncApplyInput = z.infer<typeof postgresStructureSy
 export type PostgresStructureBatchPreviewInput = z.infer<typeof postgresStructureBatchPreviewSchema>;
 export type PostgresStructureBatchApplyInput = z.infer<typeof postgresStructureBatchApplySchema>;
 export type PostgresStructureTablePair = z.infer<typeof tablePair>;
+export type PostgresStructureCreationPair = z.infer<typeof postgresStructureCreationPairSchema>;
 export type PostgresStructureDifferenceCategory = 'column' | 'default' | 'nullability' | 'column-comment' | 'column-order' |
   'constraint' | 'index' | 'table-comment' | 'table-options' | 'trigger' | 'policy' | 'row-security' | 'identity' | 'partition';
 export interface PostgresStructureColumnDrop {
@@ -96,7 +100,7 @@ export interface PostgresStructureBatchPreview {
   confirmation: string;
   statements: PostgresStructureBatchSql[];
   tables: (Pick<PostgresStructureSyncPreview, 'checkedColumns' | 'generationEdits' | 'columnDrops'> & { target: string })[];
-  createTables?: PostgresStructureTablePair[];
+  createTables?: (PostgresStructureTablePair & { rows?: number })[];
   views?: { source: string; target: string; create: boolean; mappedRelations: PostgresStructureTablePair[] }[];
 }
 

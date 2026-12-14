@@ -314,16 +314,20 @@ describe('PostgreSQL 多表结构比较方案', () => {
     expect(readFileSync(file)).toEqual(before);
   });
 
-  it('持久化补建表和有序视图配对，并允许只保存视图', async () => {
+  it('持久化补建表、来源筛选及有序视图配对，并允许只保存视图', async () => {
     store.saveConnection(connection);
     const mixed = { ...configuration, createTables, viewPairs };
     const viewsOnly = { ...configuration, pairs: [], viewPairs };
+    const filtered = { ...configuration, createTables: [{ ...createTables[0], withData: true,
+      sourceFilter: { mode: 'all', rules: [{ column: '版本', operator: '>=', value: '9' }] },
+    }] };
     store.mutateDataCompareProfiles({ ...request, profile: { name: '表和视图', configuration: mixed } });
     store.mutateDataCompareProfiles({ ...request, profile: { name: '仅视图', configuration: viewsOnly } });
+    store.mutateDataCompareProfiles({ ...request, profile: { name: '补建及数据', configuration: filtered } });
     store.close();
     store = await LocalStore.open(file, wasm, protector);
     const selections = store.listDataCompareProfiles(scope);
-    expect(selections.map(selected => store.readDataCompareProfile({ ...scope, selected }))).toEqual([mixed, viewsOnly]);
+    expect(selections.map(selected => store.readDataCompareProfile({ ...scope, selected }))).toEqual([mixed, viewsOnly, filtered]);
   });
 
   it('补建目标查询只接受有数据库范围的限定关系名', () => {

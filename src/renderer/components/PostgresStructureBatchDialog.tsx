@@ -3,7 +3,7 @@ import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared
 import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type PostgresStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
 import { postgresStructureBatchCreateLimit, postgresStructureCompareZh, postgresStructureSelectionLimit, type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput, type PostgresStructureCatalogueObject,
-  type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+  type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureCreationPair, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { postgresViewBatchLimits, type PostgresViewComparison, type PostgresViewPair, type PostgresViewStaged, type PostgresViewSyncAction } from '../../shared/postgresViewCompare';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
@@ -129,7 +129,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [running, setRunning] = useState<'catalogue' | 'compare' | 'preview' | 'apply'>();
   const [stopping, setStopping] = useState(false);
   const [staged, setStaged] = useState<Staged[]>([]);
-  const [createTables, setCreateTables] = useState<PostgresStructureTablePair[]>([]);
+  const [createTables, setCreateTables] = useState<PostgresStructureCreationPair[]>([]);
   const [preview, setPreview] = useState<PostgresStructureBatchPreview>();
   const [confirmation, setConfirmation] = useState('');
   const [unknown, setUnknown] = useState(false);
@@ -137,7 +137,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const busy = !!running;
   const workCount = staged.length + createTables.length + stagedViews.length;
   const batchReady = workCount >= 2 && workCount <= batchPairLimit;
-  const projectedPairs = [...tablePairs, ...createTables];
+  const projectedPairs = [...tablePairs, ...createTables.map(({ source, target }) => ({ source, target }))];
   const comparedPairs: ComparedPair[] = [
     ...(catalogue ? pairs : []).map(pair => ({ kind: 'table' as const, pair })), ...viewPairs.map(pair => ({ kind: 'view' as const, pair })),
   ];
@@ -214,7 +214,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   }
 
   function replaceComparison(next: Sides, directories: PostgresStructureCatalogue, nextPairs: ComparePair[], nextViews: PostgresViewPair[],
-    nextCreations: PostgresStructureTablePair[], message = '') {
+    nextCreations: PostgresStructureCreationPair[], message = '') {
     setSides(next); setCatalogue(directories); setPairs(nextPairs);
     setDraft(emptyPair); setFilter(''); setError(''); setUnknown(false);
     invalidate(message);
@@ -291,7 +291,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   function rememberCreated(created: readonly PostgresStructureTablePair[], message?: string) {
     // 只将提交回读确认的表补入目录。自动配对用剩余额度，不替换已有配对。
-    const paired = created.filter(pair => !usedSource.has(pair.source) && !usedTarget.has(pair.target)).slice(0, batchPairLimit - pairs.length);
+    const paired = created.filter(pair => !usedSource.has(pair.source) && !usedTarget.has(pair.target)).slice(0, batchPairLimit - pairs.length)
+      .map(({ source, target }) => ({ source, target }));
     setCatalogue(previous => updateTargetCatalogue(previous, created.map(pair => ({ name: pair.target, kind: 'table' }))));
     if (paired.length) setPairs([...pairs, ...paired]);
     const name = created[0].target;
@@ -301,7 +302,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
 
   function creationUncertain() { invalidate(); setCatalogue(undefined); setUnknown(true); }
 
-  function stageCreations(additions: PostgresStructureTablePair[]) {
+  function stageCreations(additions: PostgresStructureCreationPair[]) {
     const next = [...createTables, ...additions];
     if (next.length > postgresStructureBatchCreateLimit) return text.creationLimit(postgresStructureBatchCreateLimit);
     if (pairs.length + next.length > batchPairLimit) return text.limit(batchPairLimit);
@@ -653,7 +654,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <legend>{text.batchTitle}</legend>
         <ul>{staged.map(table => <li key={table.source}>{table.target} · {text.stagedCount(table.selected.length)}{' '}
           <button disabled={busy} onClick={() => removeStage(table.source)}>{text.removePlan}</button></li>)}
-          {createTables.map(table => <li key={table.source}>{table.source} → {table.target} · {text.plannedCreation}{' '}
+          {createTables.map(table => <li key={table.source}>{table.source} → {table.target} · {table.withData
+            ? table.sourceFilter ? text.plannedFilteredData : text.plannedData : text.plannedCreation}{' '}
             <button disabled={busy} onClick={() => removeCreation(table.source)}>{text.removePlan}</button></li>)}
           {viewPairs.filter(pair => stagedViews.some(item => item.source === pair.source)).map(pair => <li key={pair.source}>
             {pair.source} → {pair.target} · {pair.create ? text.plannedView : text.alterView}{' '}
@@ -670,7 +672,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <legend>{text.batchSql}</legend>
         <p>{connections.find(item => item.id === target.connectionId)?.name ?? target.connectionId} / <strong>{preview.confirmation}</strong></p>
         <p>{text.batchRisk}</p>
-        {preview.createTables?.map(table => <p key={table.source}>{table.target} · {text.plannedCreation}</p>)}
+        {preview.createTables?.map(table => <p key={table.source}>{table.target} · {table.rows === undefined ? text.plannedCreation : text.copyRows(table.rows)}</p>)}
         {preview.views?.map(view => <div key={view.source}>
           <p>{view.target} · {view.create ? text.plannedView : text.alterView}</p>
           {view.mappedRelations.length > 0 && <ul aria-label={text.viewDependencies}>
@@ -684,8 +686,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             {drop.implicit.length ? ' · ' + drop.implicit.join('、') : ''}</p>)}
         </div>)}
         <pre className="pg-create-sql">{preview.statements.map(item => item.sql).join(';\n\n') + ';'}</pre>
-        <StructureScriptExport key={preview.token} disabled={busy || unknown}
-          save={() => invoke('postgres.structureCompare.exportSql', { token: preview.token })}/>
+        {preview.createTables?.some(table => table.rows !== undefined) ? <p>{text.dataPreviewScope}</p>
+          : <StructureScriptExport key={preview.token} disabled={busy || unknown}
+            save={() => invoke('postgres.structureCompare.exportSql', { token: preview.token })}/>}
         <Field label={text.batchConfirm}><input aria-label={text.batchConfirm} value={confirmation} disabled={busy}
           onChange={event => setConfirmation(event.target.value)}/></Field>
         <button className="primary" disabled={busy || unknown || confirmation !== preview.confirmation} onClick={() => void sync(true)}>{text.batchApply}</button>
