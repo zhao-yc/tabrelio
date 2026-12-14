@@ -1,0 +1,118 @@
+import { Client } from 'pg';
+import mysql from 'mysql2/promise';
+import type { ConnectionProfile } from '../../src/shared/contracts';
+import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
+import { postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
+import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { navigationMenuItem } from './navigation-menu';
+
+test.skip(process.env.DBARK_POSTGRES_MYSQL_TRANSFER !== '1', '需要 PostgreSQL 和 MySQL／MariaDB 隔离回环实例');
+test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
+
+test('正向混合追加及按键写入，核对目标排序规则、原值、失效预览和整批回滚', async ({}, info) => {
+  test.setTimeout(150000);
+  const name = process.env.DBARK_TRANSFER_DATABASE ?? '', targetName = name + '_target';
+  const password = process.env.DBARK_TRANSFER_PASSWORD ?? '', dialect = process.env.DBARK_TRANSFER_TARGET_DIALECT;
+  const sourcePort = Number(process.env.DBARK_TRANSFER_SOURCE_PORT), targetPort = Number(process.env.DBARK_TRANSFER_TARGET_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL || process.env.DBARK_USER_DATA ||
+    info.config.workers !== 1 || info.retry || !/^tabrelio_xfer_[a-f0-9]{12}$/.test(name) || !/^[a-f0-9]{64}$/.test(password) ||
+    (dialect !== 'mysql' && dialect !== 'mariadb') || sourcePort === targetPort ||
+    [sourcePort, targetPort].some(port => !Number.isInteger(port) || port < 1025 || port > 65535)) throw Error('需要本轮独占回环数据库');
+  const { page } = ownedDesktopResources(info);
+  const login = { host: '127.0.0.1', user: name, password };
+  const source = new Client({ ...login, database: name, port: sourcePort });
+  let target: Awaited<ReturnType<typeof mysql.createConnection>> | undefined;
+  try {
+    await source.connect();
+    target = await mysql.createConnection({ ...login, database: targetName, port: targetPort, charset: 'utf8mb4_bin' });
+    await source.query(`CREATE TABLE public.fm_merge_src (id int, area text, item double precision, amount numeric(24,6));
+      INSERT INTO public.fm_merge_src VALUES (11,'North',0.125,9007199254740993.012345),(12,'South',0.125,2.123456);
+      CREATE TABLE public.fm_update_src (id int, note text);
+      INSERT INTO public.fm_update_src VALUES (1,'新值'),(2,'未配对');
+      CREATE TABLE public.fm_skip_src (id int, note text);
+      INSERT INTO public.fm_skip_src VALUES (1,'新值'),(2,'新增');
+      CREATE TABLE public.fm_append_src (id int PRIMARY KEY);
+      INSERT INTO public.fm_append_src VALUES (3);`);
+    await target.query(`CREATE TABLE fm_merge_dst (id int AUTO_INCREMENT PRIMARY KEY, area varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci,
+      item double NOT NULL, amount decimal(24,6), UNIQUE KEY fm_business (area,item)) ENGINE=InnoDB`);
+    await target.query("INSERT INTO fm_merge_dst VALUES (99,NULL,0.125,8),(100,'NORTH',0.125,1)");
+    await target.query("CREATE TABLE fm_update_dst (id int PRIMARY KEY, note varchar(30) CHECK (note <> '拒绝'), local_note varchar(40) NOT NULL) ENGINE=InnoDB");
+    await target.query("INSERT INTO fm_update_dst VALUES (1,'原值','保留')");
+    await target.query('CREATE TABLE fm_skip_dst (id int PRIMARY KEY, note varchar(30)) ENGINE=InnoDB');
+    await target.query("INSERT INTO fm_skip_dst VALUES (1,'原值')");
+    await target.query('CREATE TABLE fm_append_dst (id int PRIMARY KEY) ENGINE=InnoDB');
+    await target.query('INSERT INTO fm_append_dst VALUES (30)');
+
+    const profiles: ConnectionProfile[] = [
+      { ...login, database: name, port: sourcePort, id: '', dialect: 'postgresql', name: '隔离 PostgreSQL', group: '', color: '#123456', rememberPassword: false },
+      { ...login, database: targetName, port: targetPort, id: '', dialect, name: '隔离 ' + dialect, group: '', color: '#123456', rememberPassword: false },
+    ];
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const profile of profiles) saved.push((await window.dbark.invoke('connections.save', profile)).id);
+      return saved;
+    }, profiles);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: postgresMysqlTransferMenu, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: postgresMysqlTransferTitle, exact: true });
+    await dialog.getByLabel(text.source + endpoint.connection, { exact: true }).selectOption(ids[0]);
+    await dialog.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption(ids[1]);
+    await dialog.getByLabel(text.source + endpoint.database, { exact: true }).selectOption(name);
+    await dialog.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(targetName);
+    for (const [table, mode] of [['merge', 'merge'], ['update', 'update-existing'], ['skip', 'skip-existing'], ['append', 'append']]) {
+      await dialog.getByLabel(text.targetMode, { exact: true }).selectOption(mode);
+      await dialog.getByLabel(text.source + endpoint.table, { exact: true }).selectOption(`"public"."fm_${table}_src"`);
+      await dialog.getByLabel(text.target + endpoint.table, { exact: true }).selectOption(`fm_${table}_dst`);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      await expect(dialog.getByRole('button', { name: `${text.remove} fm_${table}_dst`, exact: true })).toBeVisible();
+    }
+    await dialog.getByLabel('fm_merge_dst ' + text.key, { exact: true }).selectOption('fm_business');
+    const review = dialog.getByRole('button', { name: text.previewTransfer, exact: true });
+    const submit = dialog.getByRole('button', { name: text.applyTransfer, exact: true });
+    const outcome = dialog.getByRole('alert');
+    const preview = async () => {
+      await review.click();
+      await expect.poll(async () => await submit.isVisible() ? '已预览' : (await outcome.allTextContents()).join('；'), { timeout: 15000 }).toBe('已预览');
+      const plan = dialog.getByRole('region', { name: text.previewTransfer, exact: true });
+      await expect(plan.getByRole('row').filter({ hasText: 'fm_merge_src' })).toContainText('fm_business · 新增 1 · 更新 1');
+      await expect(plan.getByRole('row').filter({ hasText: 'fm_update_src' })).toContainText('更新 1 · 跳过已存在 0 · 跳过未匹配 1');
+      await expect(plan.getByRole('row').filter({ hasText: 'fm_skip_src' })).toContainText('新增 1 · 更新 0 · 跳过已存在 1');
+    };
+    const merged = async () => (await target!.query('SELECT id,area,CAST(amount AS CHAR) AS amount FROM fm_merge_dst ORDER BY id'))[0];
+    await preview();
+    await target.query('UPDATE fm_merge_dst SET amount=7 WHERE id=100');
+    await submit.click();
+    await expect(outcome).toContainText('匹配记录或目标原值已变化');
+    expect(await merged()).toEqual([{ id: 99, area: null, amount: '8.000000' }, { id: 100, area: 'NORTH', amount: '7.000000' }]);
+
+    await source.query("UPDATE fm_update_src SET note='拒绝' WHERE id=1");
+    await preview();
+    await submit.click();
+    await expect(outcome).toContainText('本批记录均已回滚');
+    expect(await merged()).toEqual([{ id: 99, area: null, amount: '8.000000' }, { id: 100, area: 'NORTH', amount: '7.000000' }]);
+    expect((await target.query('SELECT id,note FROM fm_skip_dst'))[0]).toEqual([{ id: 1, note: '原值' }]);
+    expect((await target.query('SELECT id FROM fm_append_dst'))[0]).toEqual([{ id: 30 }]);
+
+    await source.query("UPDATE fm_update_src SET note='更新' WHERE id=1");
+    await preview();
+    await submit.click();
+    await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(5));
+    expect(await merged()).toEqual([{ id: 12, area: 'South', amount: '2.123456' }, { id: 99, area: null, amount: '8.000000' },
+      { id: 100, area: 'NORTH', amount: '9007199254740993.012345' }]);
+    expect((await target.query('SELECT id,note,local_note FROM fm_update_dst'))[0]).toEqual([{ id: 1, note: '更新', local_note: '保留' }]);
+    expect((await target.query('SELECT id,note FROM fm_skip_dst ORDER BY id'))[0]).toEqual([{ id: 1, note: '原值' }, { id: 2, note: '新增' }]);
+    expect((await target.query('SELECT id FROM fm_append_dst ORDER BY id'))[0]).toEqual([{ id: 3 }, { id: 30 }]);
+
+    await source.query("INSERT INTO fm_merge_src VALUES (13,'north',0.125,3)");
+    await review.click();
+    await expect(outcome).toContainText('来源匹配键按目标规则存在重复值');
+    await source.query('UPDATE fm_merge_src SET area=NULL WHERE id=13');
+    await review.click();
+    await expect(outcome).toContainText('来源匹配键不能包含空值');
+    expect(await merged()).toHaveLength(3);
+    expect(pageErrors).toEqual([]);
+  } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+  finally { await target?.end(); await source.end(); }
+  await confirmOwnedDesktopExit(info);
+});

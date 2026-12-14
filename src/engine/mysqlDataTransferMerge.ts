@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint, type MysqlDataTransferFieldMapping,
-  type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
+  type MysqlDataTransferMatchKey, type MysqlDataTransferPrimaryMode } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
 import { readTransferRows, transferColumnExpression, transferParameter, transferValuePlaceholder, writeTransferRows,
   type TransferContext, type TransferRows, type TransferRowTable, type TransferTable, type TransferValues } from './mysqlDataTransfer';
@@ -10,7 +10,7 @@ import { identifier, qualified } from './sql';
 import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import type { StructureTaskContext } from './structureDefinition';
 
-interface MergeColumns {
+export interface MergeColumns {
   target: ExistingTransferTarget;
   mode: MysqlDataTransferPrimaryMode;
   keys: number[];
@@ -57,8 +57,8 @@ export function transferMergeSourceKey(table: TransferTable, selected: TransferR
   return positions;
 }
 
-export function transferMergeKey(key: Buffer, row: TransferValues, indexes: readonly number[]): string | undefined {
-  const values = extract(row, indexes);
+export function transferMergeKey(key: Buffer, row: TransferValues, indexes?: readonly number[]): string | undefined {
+  const values = indexes ? extract(row, indexes) : row;
   if (values.includes(null)) return undefined;
   if (values.some(value => typeof value !== 'string')) throw Error('记录的匹配键值无法完整核对');
   return hash(key, values);
@@ -84,10 +84,33 @@ export function planTransferMerge(source: TransferTable, target: ExistingTransfe
     if (targetKeys.length !== matched.length || matched.some(index => !targetKeys.includes(index)))
       throw Error('表「' + target.table.name + '」的主键须与源主键完整配对');
   }
-  // 业务键可配对主键不同的行。更新时保留目标物理主键，新增行仍按完整字段映射写入。
-  const nativePrimary = new Set(target.table.indexes.find(index => index.kind === 'primary')?.parts.map(part => part.columnName));
+  return mergeColumns(target, mode, keys, matched, projection);
+}
+
+/** 跨引擎来源可无主键；绑定的是已选目标索引及传输后的目标列序。 */
+export function planTransferMergeTarget(target: MergeColumns['target'], mode: MysqlDataTransferPrimaryMode,
+  selection?: MysqlDataTransferMatchKey): MergeColumns {
+  const index = target.table.indexes.find(item => item.method === 'BTREE' && (selection ? item.name === selection.name &&
+    (item.kind === 'primary' || item.kind === 'unique') : item.kind === 'primary'));
+  const names = index?.parts.map(part => part.columnName);
+  if (!names?.length || index?.parts.some(part => !part.columnName || part.prefixLength !== undefined) ||
+    selection && (selection.columns.length !== names.length || selection.columns.some((name, slot) => names[slot] !== name)))
+    throw Error('请选择目标表的完整主键或普通唯一索引');
+  const keys = names.map(name => target.write.columns.findIndex(column => name === column.name && !column.generated));
+  if (keys.includes(-1)) throw Error('目标匹配键的全部字段都须参与映射');
+  const projection = target.write.columns.map(column => target.table.columns.findIndex(actual => actual.name === column.name));
+  const plan = mergeColumns(target, mode, keys, keys.map(index => projection[index]), projection, true);
+  if (mode === 'updateExisting' && !plan.update.length) throw Error('仅更新需要至少一个可更新的已映射非键字段');
+  return plan;
+}
+
+/** 业务键可配对主键不同的行。更新时保留目标身份，新增仍用完整映射。 */
+function mergeColumns(target: MergeColumns['target'], mode: MysqlDataTransferPrimaryMode, keys: number[], matched: number[], projection: number[],
+  preserveAutoIncrement = false): MergeColumns {
+  const protectedNames = new Set(target.table.indexes.find(index => index.kind === 'primary')?.parts.map(part => part.columnName));
+  if (preserveAutoIncrement) for (const column of target.table.columns) if (column.autoIncrement) protectedNames.add(column.name);
   const matchedSource = target.write.columns.flatMap((column, index) =>
-    !nativePrimary.has(column.name) || keys.includes(index) ? [index] : []);
+    !protectedNames.has(column.name) || keys.includes(index) ? [index] : []);
   const matchedProjection = matchedSource.map(index => projection[index]);
   return { target, mode, keys, targetKeys: matched, projection, matchedSource, matchedProjection,
     update: mode === 'insertMissing' ? [] : matchedSource.filter(index => !target.write.columns[index].generated && !keys.includes(index)),
@@ -110,7 +133,7 @@ export async function assertTransferMergeBoundary(context: StructureTaskContext,
 
 /** 预览只保留摘要和行数。执行用当前读锁定全表，并按匹配键记录写入及保留字段的验证证据。 */
 export async function readTransferMergeTarget(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
-  incoming: ReadonlySet<string>, key: Buffer, budget: Budget, lock = false): Promise<MergeTargetState> {
+  incoming: ReadonlySet<string> | (() => Promise<ReadonlySet<string>>), key: Buffer, budget: Budget, lock = false): Promise<MergeTargetState> {
   const rows = new Map<string, MergeRow>();
   const nullKeyRows = new Map<string, number>();
   let matchingKeys = 0;
@@ -126,18 +149,27 @@ export async function readTransferMergeTarget(context: TransferContext, endpoint
         return;
       }
       if (rows.has(identity)) throw Error('合并目标含无法区分的匹配键值');
-      const hit = incoming.has(identity);
-      if (hit) matchingKeys++;
       // 仅新增时把所有原行作为整行保留证据，包括键已存在的来源行。
-      const updates = hit && plan.mode !== 'insertMissing';
-      rows.set(identity, !lock ? {} : updates ? { retained: hash(key, extract(row, plan.omitted)) } : { untouched: hash(key, row) });
+      const mayUpdate = plan.mode !== 'insertMissing' && (typeof incoming === 'function' || incoming.has(identity));
+      rows.set(identity, !lock ? {} : {
+        ...(typeof incoming === 'function' || !mayUpdate ? { untouched: hash(key, row) } : {}),
+        ...(mayUpdate ? { retained: hash(key, extract(row, plan.omitted)) } : {}),
+      });
     },
   });
+  // 跨引擎匹配在全表当前读完成后使用目标原生键规则；此时目标行及间隙仍受保护。
+  const keys = typeof incoming === 'function' ? await incoming() : incoming;
+  for (const identity of keys) {
+    const row = rows.get(identity);
+    if (!row) continue;
+    matchingKeys++;
+    if (plan.mode !== 'insertMissing') delete row.untouched;
+  }
   budget.rows -= before.records; budget.bytes -= before.bytes;
   const matchedRows = plan.mode === 'insertMissing' ? 0 : matchingKeys;
-  const insertedRows = plan.mode === 'updateExisting' ? 0 : incoming.size - matchingKeys;
+  const insertedRows = plan.mode === 'updateExisting' ? 0 : keys.size - matchingKeys;
   return { before, matchedRows, insertedRows, retainedRows: before.records - matchedRows, rows, nullKeyRows,
-    ...(plan.mode !== 'merge' ? { skippedSourceRows: incoming.size - matchedRows - insertedRows } : {}) };
+    ...(plan.mode !== 'merge' ? { skippedSourceRows: keys.size - matchedRows - insertedRows } : {}) };
 }
 
 export const transferMergeFacts = ({ rows: _rows, nullKeyRows: _nullKeyRows, ...facts }: MergeTargetState): MergeFacts => facts;

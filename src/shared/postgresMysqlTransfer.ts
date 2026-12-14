@@ -23,26 +23,32 @@ const modes = ['append', 'create', 'create-structure'] as const;
 const keyedModes = ['merge', 'update-existing', 'skip-existing'] as const;
 export type MysqlPostgresKeyMode = typeof keyedModes[number];
 export type MysqlPostgresTransferMode = typeof modes[number] | MysqlPostgresKeyMode;
-const mode = z.enum(modes).optional();
+const mode = z.enum([...modes, ...keyedModes]).optional();
+const matchKey = z.object({ name: column, columns: z.array(column).min(1).max(limits.columns) }).strict().optional();
+type CrossFields = z.infer<typeof fields>;
+function mappedMatchKey({ mode, key, fields }: { mode?: MysqlPostgresTransferMode; key?: z.infer<typeof matchKey>; fields: CrossFields }) {
+  return !key || crossTransferUsesKey(mode) && new Set(key.columns).size === key.columns.length &&
+    key.columns.every(name => fields.some(field => field.target === name));
+}
+const keyError = '仅按键传输可选择匹配键，且键的全部字段须参与映射';
 const table = z.object({
   source: postgresTable,
   target: mysqlBackupTableName,
   mode,
+  key: matchKey,
   fields: fields.refine(fields =>
     new Set(fields.map(field => field.source)).size === fields.length &&
     new Set(fields.map(field => field.target.toLowerCase())).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.optional(),
-}).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选');
+}).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选').refine(mappedMatchKey, keyError);
 const reverseTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
-  mode: z.enum([...modes, ...keyedModes]).optional(),
-  key: z.object({ name: column, columns: z.array(column).min(1).max(limits.columns) }).strict().optional(),
+  mode,
+  key: matchKey,
   fields: fields.refine(fields => new Set(fields.map(field => field.source.toLowerCase())).size === fields.length &&
     new Set(fields.map(field => field.target)).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.refine(value => !value.group, 'MySQL／MariaDB 来源使用平铺筛选条件').optional(),
 }).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选')
-  .refine(({ mode, key, fields }) => !key || crossTransferUsesKey(mode) &&
-    new Set(key.columns).size === key.columns.length && key.columns.every(name => fields.some(field => field.target === name)),
-  '仅按键传输可选择匹配键，且键的全部字段须参与映射');
+  .refine(mappedMatchKey, keyError);
 export function crossTransferCreatesTable(value: MysqlPostgresTransferMode | undefined) {
   return value === 'create' || value === 'create-structure';
 }

@@ -25,12 +25,15 @@ describe('跨引擎按键传输的 IPC 参数', () => {
     expect(parse([{ ...table, mode: 'append', key: { name: 'pk', columns: ['id'] } }])).toBe(false);
   });
 
-  it('正向 PostgreSQL 到 MySQL／MariaDB 仍只接受原有三种策略', () => {
+  it('正向匹配模式可混用已有表策略，新建表仍须独立成批', () => {
     const forward = { ...table, source: table.target, target: table.source };
     const parseForward = (entry: unknown) => postgresMysqlTransferPreviewSchema.safeParse({ taskId, source: postgres, target: mysql, tables: [entry] }).success;
-    expect(parseForward(forward)).toBe(false);
+    expect(parseForward(forward)).toBe(true);
     expect(parseForward({ ...forward, mode: 'append' })).toBe(true);
     expect(parseForward({ ...forward, mode: 'append', key: { name: 'pk', columns: ['id'] } })).toBe(false);
+    const base = { taskId, source: postgres, target: mysql };
+    expect(postgresMysqlTransferPreviewSchema.safeParse({ ...base, tables: [forward, { ...forward, target: 'other', mode: 'append' }] }).success).toBe(true);
+    expect(postgresMysqlTransferPreviewSchema.safeParse({ ...base, tables: [forward, { ...forward, target: 'other', mode: 'create' }] }).success).toBe(false);
   });
 });
 const pg: PostgresTableColumn = { name: '目标值', type: 'text', key: 'c0', nullable: true, defaultValue: false, generated: false, primary: false, binary: false };

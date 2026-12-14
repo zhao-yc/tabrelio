@@ -1,14 +1,17 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { crossTransferCreatesTable, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
+import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { orderTransferTables, readTransferRows, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
 import { setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
+import { assertTransferMergeBoundary, planTransferMergeTarget, transferMergeFacts, verifyTransferMergeTarget, writeTransferMergeRows,
+  type MergeColumns } from './mysqlDataTransferMerge';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import type { MysqlTransferTargetPort } from './mysqlDataTransferTasks';
+import { postgresMysqlMatchCounts, readPostgresMysqlMatches } from './postgresMysqlTransferKeyed';
 import { openPostgresMysqlRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { PostgresMysqlCreateTasks } from './postgresMysqlCreateTasks';
 import { structureTaskQuery } from './structureDefinition';
@@ -16,33 +19,40 @@ import { structureTaskQuery } from './structureDefinition';
 interface Evidence { stamp: string; rows: TransferRows; }
 interface Plan {
   input: PostgresMysqlTransferPreviewInput; evidence: Evidence[]; targetStamps: string[];
+  matches: (ReturnType<typeof transferMergeFacts> | undefined)[];
   key: Buffer; expires: number; revision: number; owner: string;
+}
+interface TargetEntry {
+  table: TransferTable; write: TransferRowTable; stamp: string; defaults: string[];
+  keyed?: { columns: MergeColumns; name: string; required?: string };
 }
 const sameEndpoint = (a: MysqlDataTransferEndpoint, b: MysqlDataTransferEndpoint) => a.connectionId === b.connectionId && a.database === b.database;
 const sameRows = (a: TransferRows, b: TransferRows) => a.records === b.records && a.bytes === b.bytes && a.digest === b.digest;
 
-async function beginTarget(context: TransferContext, writable: boolean) {
+async function beginTarget(context: TransferContext, writable: boolean, keyed: boolean) {
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   await structureTaskQuery(context, 'SET SESSION innodb_lock_wait_timeout = 10');
   await structureTaskQuery(context, "SET SESSION time_zone = '+00:00'");
   await structureTaskQuery(context, context.managed.status.dialect === 'mysql' ?
     'SET SESSION max_execution_time = 120000' : 'SET SESSION max_statement_time = 120');
-  if (writable) {
+  if (writable || keyed) {
     await setTransferForeignKeyChecks(context, true);
     await structureTaskQuery(context, 'SET SESSION unique_checks = 1');
     if (context.managed.status.dialect === 'mariadb') await structureTaskQuery(context, 'SET SESSION check_constraint_checks = 1');
     await structureTaskQuery(context, "SET SESSION sql_mode = IF(FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode), @@SESSION.sql_mode, CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO'))");
   }
   await structureTaskQuery(context, 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-  await structureTaskQuery(context, 'START TRANSACTION ' + (writable ? 'READ WRITE' : 'READ ONLY'));
+  // 按键预览只填充连接私有的临时键表，目标持久表仍不写入。
+  await structureTaskQuery(context, 'START TRANSACTION ' + (writable || keyed ? 'READ WRITE' : 'READ ONLY'));
 }
 
 async function readTargets(context: TransferContext, input: PostgresMysqlTransferPreviewInput) {
-  const grants = await readTransferTargetGrants(context, '追加');
-  const output: { table: TransferTable; write: TransferRowTable; stamp: string; defaults: string[] }[] = [];
+  const grants = await readTransferTargetGrants(context, '传输');
+  const output: TargetEntry[] = [];
   let definitionBytes = 0;
-  for (const { target, fields } of input.tables) {
-    const { id, table } = await readTransferWriteTarget(context, input.target, target, '追加', grants, true, true);
+  for (const { source, target, fields, mode, key } of input.tables) {
+    const byKey = crossTransferUsesKey(mode);
+    const { id, table } = await readTransferWriteTarget(context, input.target, target, byKey ? '按键传输' : '追加', grants, true, true);
     if (!table.safeDefaults || !table.serverIdentity) throw Error('无法核对目标表「' + target + '」的原生身份或默认值');
     definitionBytes += Buffer.byteLength(JSON.stringify([table.items, table.options]));
     if (definitionBytes > limits.definitionBytes) throw Error('本批目标表定义超过传输上限');
@@ -55,15 +65,63 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
     });
     const omitted = [...available.values()];
     const required = omitted.find(column => !column.allowsOmission);
-    if (required) throw Error('目标字段「' + target + '.' + required.name + '」没有默认值，必须映射');
+    if (required && !byKey) throw Error('目标字段「' + target + '.' + required.name + '」没有默认值，必须映射');
     // 自增计数可随着其他追加正常增长，结构、约束及物理表编号必须保持一致。
     const stamp = JSON.stringify([id, table.serverIdentity, table.definitionKey, table.dialect, table.version,
       table.mode.split(',').filter(mode => mode !== 'NO_AUTO_VALUE_ON_ZERO'), table.checks, table.foreignKeys]);
-    output.push({ table, write: { name: target, dialect: table.dialect, columns }, stamp, defaults: omitted.map(column => column.name) });
+    const write = { name: target, dialect: table.dialect, columns };
+    const result: TargetEntry = { table, write, stamp, defaults: omitted.map(column => column.name) };
+    if (byKey) {
+      const columns = planTransferMergeTarget({ id, table, write, mapping: { table: source, fields, defaultFields: result.defaults } },
+        mode === 'merge' ? 'merge' : mode === 'update-existing' ? 'updateExisting' : 'insertMissing', key);
+      result.keyed = { columns, name: key?.name ?? 'PRIMARY', required: required?.name };
+    }
+    output.push(result);
   }
   const ordered = orderTransferTables(output.map(entry => entry.table), input.target.database);
   if (ordered.deferred.size) throw Error('本批目标表之间有循环外键，无法按父表先写入');
   return { entries: output, order: ordered.definitions.map(table => input.tables.findIndex(entry => entry.target === table.name)) };
+}
+
+function remainingTargetBudget(evidence: readonly Evidence[]) {
+  return evidence.reduce((budget, { rows }) => ({ rows: budget.rows - rows.records, bytes: budget.bytes - rows.bytes }),
+    { rows: limits.rows as number, bytes: limits.bytes as number });
+}
+
+/** 预览和执行使用同一套目标键语义。执行先锁定所有目标并核对旧行，再开始任何写入。 */
+async function observeTargets(context: TransferContext, endpoint: MysqlDataTransferEndpoint, entries: TargetEntry[], evidence: Evidence[],
+  staging: MysqlDataTransferStaging, expected?: Plan['matches']) {
+  const budget = remainingTargetBudget(evidence);
+  const observed = [];
+  const plans: MergeColumns[] = [], facts: ReturnType<typeof transferMergeFacts>[] = [];
+  for (const [index, { keyed, table, write }] of entries.entries()) {
+    if (keyed) {
+      const rows = evidence[index].rows;
+      const matched = await readPostgresMysqlMatches(context, endpoint, keyed.columns,
+        staging.read(index, write, rows, context.checkCancelled), rows.records, staging.digestKey, budget, !!expected);
+      const match = transferMergeFacts(matched.state);
+      if (expected && JSON.stringify(match) !== JSON.stringify(expected[index]))
+        throw Error('目标表「' + table.name + '」的匹配记录或目标原值已变化，请重新预览');
+      if (match.insertedRows && keyed.required) throw Error('目标表「' + table.name + '」将新增记录，字段「' + keyed.required + '」没有默认值，必须映射');
+      if (match.before.records + match.insertedRows > limits.rows) throw Error('按键传输后的目标记录超过本批上限');
+      plans.push(keyed.columns);
+      facts.push(match);
+      observed.push({ baseline: undefined, matched, facts: match, counts: postgresMysqlMatchCounts(keyed.columns, matched.state) });
+      continue;
+    }
+    let baseline: TransferRows | undefined;
+    if (expected) {
+      // 字段子集可能走覆盖索引，再读全记录以锁住实际数据及插入范围。
+      baseline = await readTransferRows(context, endpoint, write, budget, staging.digestKey, { lock: 'share' });
+      const full = write.columns.length === table.columns.length ? baseline :
+        await readTransferRows(context, endpoint, table, budget, staging.digestKey, { lock: 'share' });
+      budget.rows -= full.records;
+      budget.bytes -= full.bytes;
+    }
+    observed.push({ baseline, matched: undefined, facts: undefined, counts: undefined });
+  }
+  await assertTransferMergeBoundary(context, endpoint, plans, facts);
+  return observed;
 }
 
 async function streamSource(context: TransferContext, input: PostgresMysqlTransferPreviewInput, profile: PostgresConnectionProfile,
@@ -111,16 +169,25 @@ export class PostgresMysqlTransferTasks {
     const key = randomBytes(32);
     try {
       const result = await this.ports.target(input.target, input.taskId, async context => {
-        await beginTarget(context, false);
+        const keyed = input.tables.some(entry => crossTransferUsesKey(entry.mode));
+        await beginTarget(context, false, keyed);
         const targets = await readTargets(context, input);
-        const evidence = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key);
-        await structureTaskQuery(context, 'ROLLBACK');
-        return { targets, evidence };
+        const staging = keyed ? new MysqlDataTransferStaging(key) : undefined;
+        try {
+          const evidence = await streamSource(context, input, source, targets.entries.map(entry => entry.write), key, staging);
+          const observed = staging ? await observeTargets(context, input.target, targets.entries, evidence, staging) : [];
+          await structureTaskQuery(context, 'ROLLBACK');
+          return { targets, evidence, observed };
+        } finally { await staging?.dispose(); }
       });
-      const tables = result.targets.order.map(index => ({ source: input.tables[index].source, target: input.tables[index].target,
-        records: result.evidence[index].rows.records, defaultFields: result.targets.entries[index].defaults }));
+      const tables = result.targets.order.map(index => {
+        const { keyed, defaults } = result.targets.entries[index], counts = result.observed[index]?.counts;
+        return { source: input.tables[index].source, target: input.tables[index].target, records: result.evidence[index].rows.records,
+          defaultFields: counts && !counts.inserted ? [] : defaults, ...(keyed && counts ? { matching: { key: keyed.name, counts } } : {}) };
+      });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
-      this.previews.set(previewId, { input, evidence: result.evidence, targetStamps: result.targets.entries.map(entry => entry.stamp), key, expires, revision, owner });
+      this.previews.set(previewId, { input, evidence: result.evidence, targetStamps: result.targets.entries.map(entry => entry.stamp),
+        matches: result.observed.map(entry => entry.facts), key, expires, revision, owner });
       return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((count, table) => count + table.records, 0) };
     } catch (error) {
       key.fill(0);
@@ -145,42 +212,45 @@ export class PostgresMysqlTransferTasks {
       return await this.ports.target(input.target, input.taskId, async context => {
         let stage = '准备目标事务';
         try {
-          await beginTarget(context, true);
+          await beginTarget(context, true, plan.input.tables.some(entry => crossTransferUsesKey(entry.mode)));
           const targets = await readTargets(context, plan.input);
           if (targets.entries.some((entry, index) => entry.stamp !== plan.targetStamps[index])) throw Error('目标表定义已变化，请重新预览');
           const current = await streamSource(context, plan.input, source, targets.entries.map(entry => entry.write), staging.digestKey, staging, plan.evidence);
-          const remaining = current.reduce((budget, entry) => ({ rows: budget.rows - entry.rows.records, bytes: budget.bytes - entry.rows.bytes }),
-            { rows: limits.rows as number, bytes: limits.bytes as number });
-          const baselines: TransferRows[] = [];
-          // 锁定全部目标表的旧行及插入范围。字段子集可能走覆盖索引，需再读全记录以锁住原行。
-          for (const [index, entry] of targets.entries.entries()) {
-            baselines[index] = await readTransferRows(context, input.target, entry.write, remaining, staging.digestKey, { lock: 'share' });
-            const full = entry.write.columns.length === entry.table.columns.length ? baselines[index] :
-              await readTransferRows(context, input.target, entry.table, remaining, staging.digestKey, { lock: 'share' });
-            remaining.rows -= full.records;
-            remaining.bytes -= full.bytes;
-          }
+          const observed = await observeTargets(context, input.target, targets.entries, current, staging, plan.matches);
           for (const index of targets.order) {
-            const { write } = targets.entries[index];
+            const { write, keyed } = targets.entries[index], { matched } = observed[index];
             stage = '写入目标表「' + write.name + '」失败';
             for await (const batch of staging.read(index, write, current[index].rows, context.checkCancelled)) {
-              writeStarted = true;
-              await writeTransferRows(context, input.target, write, batch);
+              if (keyed && matched) await writeTransferMergeRows(context, input.target, keyed.columns, matched.state,
+                batch.map(matched.normalize), staging.digestKey, () => { writeStarted = true; });
+              else {
+                writeStarted = true;
+                await writeTransferRows(context, input.target, write, batch);
+              }
             }
           }
-          for (const [index, { write }] of targets.entries.entries()) {
+          const verifyBudget = { rows: limits.rows as number, bytes: limits.bytes as number };
+          for (const [index, { write, keyed }] of targets.entries.entries()) {
             stage = '回读目标表「' + write.name + '」失败';
-            const expected = appendTransferSummary(baselines[index], current[index].rows);
-            const observed = await readTransferRows(context, input.target, write,
-              { rows: expected.records, bytes: expected.bytes }, staging.digestKey, { lock: 'share' });
-            if (!sameRows(expected, observed)) throw Error('目标表「' + write.name + '」的回读记录与预览不一致');
+            const { matched, baseline } = observed[index];
+            if (keyed && matched) await verifyTransferMergeTarget(context, input.target, keyed.columns, matched.state, verifyBudget, staging.digestKey);
+            else {
+              const expected = appendTransferSummary(baseline!, current[index].rows);
+              const actual = await readTransferRows(context, input.target, write,
+                { rows: expected.records, bytes: expected.bytes }, staging.digestKey, { lock: 'share' });
+              if (!sameRows(expected, actual)) throw Error('目标表「' + write.name + '」的回读记录与预览不一致');
+            }
           }
           // 在发送提交之前结束暂存资源；提交确认以前不能取消连接，也不重放未知提交。
           stage = '清理加密暂存失败';
           await staging.dispose();
           disposed = true;
           await structureTaskQuery(context, 'COMMIT', () => { commitSubmitted = true; });
-          committed = { status: 'committed', tables: targets.order.map(index => ({ target: targets.entries[index].write.name, records: current[index].rows.records })) };
+          committed = { status: 'committed', tables: targets.order.map(index => {
+            const { counts } = observed[index];
+            return { target: targets.entries[index].write.name, records: counts ? counts.inserted + counts.matchedUpdates : current[index].rows.records,
+              ...(counts ? { counts } : {}) };
+          }) };
           return committed;
         } catch (reason) {
           if (commitSubmitted) return { status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' };

@@ -43,7 +43,7 @@ interface TransferForeignKey {
 export interface TransferTable {
   name: string; items: string[]; options: string[]; autoIncrement?: string;
   columns: { name: string; type: string; typeName: string; binary: boolean; expression: string; typeSignature: string;
-    crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true }[];
+    crossFamilyType?: string; allowsOmission: boolean; generated?: true; onUpdate?: true; autoIncrement?: true }[];
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   requiredEncodings?: TableEncodingPair[];
@@ -232,6 +232,7 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
     return { name: column.name, type: column.type.raw, typeName, binary, typeSignature,
       crossFamilyType: portableTransferType(column.type.raw, typeName, tokens, encoding.charset), ...(computed ? { generated: true as const } : {}),
       ...(onUpdate ? { onUpdate: true as const } : {}),
+      ...(column.attributes.some(attribute => attribute.kind === 'auto-increment') ? { autoIncrement: true as const } : {}),
       allowsOmission: computed || column.nullable === true || column.default.kind !== 'none' ||
         column.attributes.some(attribute => attribute.kind === 'auto-increment'),
       expression: transferColumnExpression(field, typeName, binary) };

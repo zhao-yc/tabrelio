@@ -112,7 +112,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       const targets = catalogue.map(({ name, type }) => ({ name, type }));
       const names = new Set(targets.map(column => column.name));
       invalidate();
-      const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : [];
+      const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : mysqlTable?.transferMatchKeys ?? [];
       setPairs(current => [...current, { source: source.table, target: selectedTarget, targets, destination, mode: 'all', filters: [], keys,
         fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) }]);
     });
@@ -173,11 +173,12 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       invalidate(); setPairs([]); setSource(blank); setTarget(blank); setDestination('append'); setNewName(undefined); setReverse(event.target.value === 'reverse');
     }}><option value="forward">{postgresMysqlTransferTitle}</option><option value="reverse">{mysqlPostgresTransferTitle}</option></select></Field>
     <Field label={text.targetMode}><select aria-label={text.targetMode} value={destination} disabled={busy} onChange={event => setDestination(event.target.value as MysqlPostgresTransferMode)}>
-      {reverse && (['merge', 'update-existing', 'skip-existing'] as const).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
-      <option value="append">{text.append}</option><option value="create">{text.create}</option><option value="create-structure">{text.createStructure}</option>
+      <option value="append">{text.append}</option>
+      {(['merge', 'update-existing', 'skip-existing'] as const).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
+      <option value="create">{text.create}</option><option value="create-structure">{text.createStructure}</option>
     </select></Field>
     {incompatible && <p>{text.separateMysqlBatch}</p>}
-    {!creating && <p>{crossTransferUsesKey(destination) ? text.postgresKeyed : reverse ? text.postgresExisting : text.keepExisting}</p>}
+    {!creating && <p>{crossTransferUsesKey(destination) ? reverse ? text.postgresKeyed : text.mysqlKeyed : reverse ? text.postgresExisting : text.keepExisting}</p>}
     <div className="schema-compare-endpoints">
       <CompareEndpoint label={reverse ? text.mysqlSource : text.source} dialect={reverse ? 'mysql' : 'postgres'} connections={reverse ? mysql : postgres} disabled={busy} value={source}
         change={next => { changeEndpoint(source, next, setSource); setNewName(undefined); }}/>

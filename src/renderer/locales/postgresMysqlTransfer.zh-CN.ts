@@ -19,6 +19,7 @@ export const postgresMysqlTransferZh = {
   keepExisting: '记录将追加到现有 InnoDB 表。目标保留原有记录，任一表写入或回读失败时整批回滚。',
   postgresExisting: '记录将追加到现有 PostgreSQL 表。任一表写入、回读或约束校验失败时整批回滚。',
   postgresKeyed: '默认使用目标主键，也可选完整非空唯一键。更新保留目标主键、匹配键和序列字段。',
+  mysqlKeyed: '默认使用目标主键，也可选完整唯一索引。匹配按目标排序规则处理，更新保留目标主键、匹配键和自增字段。',
   invalid: '请选择有效的来源和目标，并为每张表映射至少一个字段。',
   needPreview: '预览已过期，请重新预览后确认。',
 } as const;
