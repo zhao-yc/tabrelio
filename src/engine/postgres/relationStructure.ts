@@ -113,7 +113,7 @@ SELECT pg_catalog.jsonb_build_object(
       'deferrable', c.condeferrable,
       'initiallyDeferred', c.condeferred,
       'validated', c.convalidated,
-      'inherited', c.conparentid <> 0 OR NOT c.conislocal,
+      'inherited', c.conparentid <> 0 OR NOT c.conislocal OR (c.contype = 'c' AND c.coninhcount <> 0),
       'keyColumns', CASE WHEN c.contype IN ('p', 'u') THEN (
         SELECT pg_catalog.jsonb_agg(a.attname ORDER BY k.pos)
         FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)

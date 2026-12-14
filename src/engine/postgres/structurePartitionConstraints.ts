@@ -53,21 +53,39 @@ export async function readPostgresPartitionConstraintFamily(connection: Postgres
 
 export type PostgresPartitionConstraintKind = Kind;
 
-/** CHECK 在各级分区按名称继承。验证时核对原对象身份和全树的验证状态。 */
-export async function readPostgresPartitionCheckIds(connection: PostgresConnection, name: string,
-  tree: readonly PostgresPartitionMember[], validated: boolean) {
+type Check = PostgresPartitionMember['checks'][number];
+type CheckTree = readonly Pick<PostgresPartitionMember, 'oid'>[];
+
+/** CHECK 按直属父表和名称继承。混合了本地和继承定义的同名约束不能作为独立修改。 */
+async function readCheckFamily(connection: PostgresConnection, name: string, tree: CheckTree, wanted: Check | null) {
   const result = await connection.query(`
-    SELECT conrelid::text, oid::text, convalidated
-    FROM pg_catalog.pg_constraint WHERE conrelid=ANY($1::oid[]) AND conname=$2 AND contype='c'
+    SELECT conrelid::text, oid::text, pg_catalog.pg_get_constraintdef(oid, false), convalidated,
+      pg_catalog.obj_description(oid,'pg_constraint'),
+      contype='c' AND conparentid=0 AND NOT connoinherit AND
+        COALESCE((pg_catalog.to_jsonb(c)->>'conenforced')::boolean, true) AND
+        (CASE WHEN conrelid=$3::oid THEN conislocal AND coninhcount=0 ELSE NOT conislocal AND coninhcount=1 END)
+    FROM pg_catalog.pg_constraint c WHERE conrelid=ANY($1::oid[]) AND conname=$2
     ORDER BY conrelid
-  `, [tree.map(part => part.oid), name], { rows: tree.length + 1, bytes: 128 * 1024 });
+  `, [tree.map(part => part.oid), name, tree[0].oid], { rows: tree.length + 1, bytes: 4 * 1024 * 1024 });
   const ids = new Map<string, string>();
-  for (const { c0, c1, c2 } of result.rows) {
-    if (typeof c0 !== 'string' || typeof c1 !== 'string' || c2 !== (validated ? 't' : 'f'))
-      throw Error('分区 CHECK 的验证状态不同：' + name);
+  for (const { c0, c1, c2, c3, c4, c5 } of result.rows) {
+    if (!wanted || typeof c0 !== 'string' || typeof c1 !== 'string' || c2 !== wanted[1] ||
+        c3 !== (wanted[2] ? 't' : 'f') || c4 !== (c0 === tree[0].oid ? wanted[3] : null) || c5 !== 't')
+      throw Error('分区 CHECK 的定义、状态或继承关系不同：' + name);
     ids.set(c0, c1);
   }
-  if (result.truncated || result.rows.length !== tree.length || ids.size !== tree.length)
+  if (result.truncated || result.rows.length !== (wanted ? tree.length : 0) || ids.size !== result.rows.length)
     throw Error('分区 CHECK 目录不完整：' + name);
   return ids;
+}
+
+/** 提交前逐级确认分支范围；验证和仅修改备注时保留原约束身份。 */
+export async function preparePostgresPartitionCheck(connection: PostgresConnection, name: string, tree: CheckTree,
+  before: Check | null, after: Check | null, preserveIdentity: boolean) {
+  const original = await readCheckFamily(connection, name, tree, before);
+  return async (actual: CheckTree) => {
+    const verified = await readCheckFamily(connection, name, actual, after);
+    if (preserveIdentity && [...original].some(([table, oid]) => verified.get(table) !== oid))
+      throw Error('分区 CHECK 身份发生变化：' + name);
+  };
 }

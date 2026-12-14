@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+PostgreSQL 结构比较可同步已有中间分区和叶分区的独立 CHECK，支持新增、替换、移除、修改备注及原位验证。在同一批次选择父表和子分区时，逐级核对各约束的实际继承范围。[同步已有子分区的独立 CHECK](development/postgres-structure-compare-20261202.md#同步已有子分区的独立-check)
+
 PostgreSQL 结构比较可分别同步已有中间分区和叶分区的字段默认值、表备注和字段备注。批量计划协调父表字段转换及各层级的本地设置，应用后逐级核对默认值和备注。[同步已有子分区的默认值和备注](development/postgres-structure-compare-20261202.md#同步已有子分区的默认值和备注)
 
 PostgreSQL 批量结构比较可同时同步同一触发链的父表定义，以及选定中间分区、叶分区的启停状态和备注。应用核对两端的克隆归属，按先父级后局部属性的顺序执行，并为同批补建的分区应用目标父级的最终模式。[同步普通触发器](development/postgres-structure-compare-20261202.md#同步普通触发器)

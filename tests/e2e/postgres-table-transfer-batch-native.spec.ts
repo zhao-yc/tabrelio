@@ -152,6 +152,127 @@ test('独立同步 PostgreSQL 子分区默认值和备注并协调父表字段�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('同步 PostgreSQL 子分区独立 CHECK 并核对继承范围', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const from = (name: string) => `"public"."local_check_src_${name}"`;
+  const to = (name: string) => `"public"."local_check_tgt_${name}"`;
+  const checkKey = (name: string) => JSON.stringify(['constraint', name]);
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    const tree = (name: typeof from) => `
+      CREATE TABLE ${name('root')} (bucket int, id int, qty int) PARTITION BY RANGE(bucket);
+      CREATE TABLE ${name('mid')} PARTITION OF ${name('root')} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE ${name('leaf')} PARTITION OF ${name('mid')} FOR VALUES IN (1);
+      CREATE TABLE ${name('keep')} PARTITION OF ${name('mid')} DEFAULT;
+      CREATE TABLE ${name('outside')} PARTITION OF ${name('root')} DEFAULT;
+    `;
+    await left.query(`${tree(from)}
+      ALTER TABLE ${from('root')} ADD CONSTRAINT root_qty CHECK (qty >= 0);
+      ALTER TABLE ${from('mid')} ADD CONSTRAINT mid_qty CHECK (qty > 0), ADD CONSTRAINT mid_extra CHECK (qty <> 17);
+      ALTER TABLE ${from('leaf')} ADD CONSTRAINT leaf_cap CHECK (qty < 50), ADD CONSTRAINT leaf_extra CHECK (qty <> 13);
+      COMMENT ON CONSTRAINT mid_qty ON ${from('mid')} IS '中间分区已验证';
+      COMMENT ON CONSTRAINT leaf_cap ON ${from('leaf')} IS '叶分区上限';
+    `);
+    await right.query(`${tree(to)}
+      INSERT INTO ${to('root')} VALUES (1,1,0), (1,2,2), (20,1,0);
+      ALTER TABLE ${to('root')} ADD CONSTRAINT root_qty CHECK (qty >= -10);
+      ALTER TABLE ${to('mid')} ADD CONSTRAINT mid_qty CHECK (qty > 0) NOT VALID;
+      ALTER TABLE ${to('leaf')} ADD CONSTRAINT leaf_cap CHECK (qty < 100), ADD CONSTRAINT leaf_legacy CHECK (id > 0);
+      ALTER TABLE ${to('keep')} ADD CONSTRAINT keep_qty CHECK (qty < 1000);
+    `);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const entry of profiles) saved.push((await window.dbark.invoke('connections.save', entry)).id);
+      return saved;
+    }, [profile('分区约束来源', database, port), profile('分区约束目标', target, targetPort)]);
+    const source = { connectionId: ids[0], database }, destination = { connectionId: ids[1], database: target };
+    const pairs = ['leaf', 'mid', 'root'].map(name => ({ source: from(name), target: to(name) }));
+    const pairInput = (index: number) => ({ source: { ...source, table: pairs[index].source },
+      target: { ...destination, table: pairs[index].target }, taskId: randomUUID() });
+    const read = (index: number) => page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), pairInput(index));
+    const snapshot = async (name: string) => (await right.query(`
+      SELECT conrelid::regclass::text AS relation, oid::text, convalidated AS validated, conislocal AS local,
+        coninhcount AS inherited, obj_description(oid,'pg_constraint') AS note
+      FROM pg_constraint WHERE conname=$1 AND contype='c' AND
+        conrelid IN (SELECT relid FROM pg_partition_tree($2::regclass)) ORDER BY relation`, [name, to('root')])).rows;
+    const midRun = async () => {
+      const { stamp, differences } = await read(1);
+      expect(differences.find(diff => diff.id === checkKey('mid_qty'))?.blocked).toBeUndefined();
+      const input = { ...pairInput(1), comparison: stamp, selected: [checkKey('mid_qty')] };
+      const plan = await page.evaluate(request => window.dbark.invoke('postgres.structureCompare.preview', request), input);
+      expect(plan.statements).toEqual([
+        `ALTER TABLE ${to('mid')} VALIDATE CONSTRAINT "mid_qty"`,
+        `COMMENT ON CONSTRAINT "mid_qty" ON ${to('mid')} IS E'中间分区已验证'`,
+      ]);
+      return page.evaluate(request => window.dbark.invoke('postgres.structureCompare.apply', request),
+        { ...input, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    };
+    const original = await snapshot('mid_qty');
+    expect(original).toHaveLength(3);
+    expect(await midRun()).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('mid_qty') });
+    expect(await snapshot('mid_qty')).toEqual(original);
+    await right.query(`UPDATE ${to('leaf')} SET qty=1 WHERE qty=0`);
+    const verified = await midRun();
+    expect(verified, verified.message).toMatchObject({ outcome: 'committed', affected: 1 });
+    expect(await snapshot('mid_qty')).toEqual(original.map(rule => ({ ...rule, validated: true, note: rule.local ? '中间分区已验证' : null })));
+    const sibling = await snapshot('keep_qty');
+
+    await right.query(`ALTER TABLE ${to('leaf')} ADD CONSTRAINT mid_extra CHECK (qty <> 17)`);
+    expect((await read(1)).differences.find(diff => diff.id === checkKey('mid_extra'))?.blocked).toContain('同名');
+    await right.query(`ALTER TABLE ${to('leaf')} DROP CONSTRAINT mid_extra`);
+    expect((await read(0)).differences.find(diff => diff.id === checkKey('root_qty'))?.blocked).toContain('继承');
+    const selected = [['leaf_cap', 'leaf_extra', 'leaf_legacy'], ['mid_extra'], ['root_qty']];
+    const preview = async () => {
+      const tables: PostgresStructureBatchPreviewInput['tables'] = [];
+      for (const [index, pair] of pairs.entries()) {
+        const report = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input),
+          { ...pairInput(index), tablePairs: pairs });
+        const entries = selected[index].map(checkKey);
+        expect(report.differences.filter(diff => entries.includes(diff.id) && !diff.blocked)).toHaveLength(entries.length);
+        tables.push({ ...pair, comparison: report.stamp, selected: entries });
+      }
+      const input = { source, target: destination, tables, tablePairs: pairs, taskId: randomUUID() };
+      return { input, plan: await page.evaluate(request => window.dbark.invoke('postgres.structureCompare.batch.preview', request), input) };
+    };
+    const apply = ({ input, plan }: Awaited<ReturnType<typeof preview>>) => page.evaluate(request =>
+      window.dbark.invoke('postgres.structureCompare.batch.apply', request),
+      { ...input, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    const originalRoot = await snapshot('root_qty'), originalLeaf = await snapshot('leaf_cap');
+    await right.query(`INSERT INTO ${to('leaf')} VALUES (1,1,75)`);
+    expect(await apply(await preview())).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('leaf_cap') });
+    expect(await snapshot('root_qty')).toEqual(originalRoot);
+    expect(await snapshot('leaf_cap')).toEqual(originalLeaf);
+    expect(await snapshot('mid_extra')).toEqual([]);
+    await right.query(`DELETE FROM ${to('leaf')} WHERE qty=75`);
+    const stale = await preview();
+    await right.query(`COMMENT ON CONSTRAINT leaf_cap ON ${to('leaf')} IS '预览后更新'`);
+    expect(await apply(stale)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    const applied = await apply(await preview());
+    expect(applied, applied.message).toMatchObject({ outcome: 'committed', affected: 5 });
+    expect(await snapshot('keep_qty')).toEqual(sibling);
+    expect(await snapshot('leaf_legacy')).toEqual([]);
+    expect(await snapshot('leaf_cap')).toEqual([expect.objectContaining({ relation: 'local_check_tgt_leaf', local: true, note: '叶分区上限' })]);
+    expect((await snapshot('mid_extra')).map(rule => [rule.relation, rule.local, rule.inherited])).toEqual([
+      ['local_check_tgt_keep', false, 1], ['local_check_tgt_leaf', false, 1], ['local_check_tgt_mid', true, 0],
+    ]);
+    expect((await right.query(`SELECT qty FROM ${to('root')} ORDER BY bucket,id`)).rows).toEqual([{ qty: 1 }, { qty: 2 }, { qty: 0 }]);
+    await expect(right.query(`INSERT INTO ${to('root')} VALUES (1,1,51)`)).rejects.toMatchObject({ constraint: 'leaf_cap' });
+    await expect(right.query(`INSERT INTO ${to('root')} VALUES (1,1,13)`)).rejects.toMatchObject({ constraint: 'leaf_extra' });
+    await expect(right.query(`INSERT INTO ${to('root')} VALUES (1,2,17)`)).rejects.toMatchObject({ constraint: 'mid_extra' });
+    await expect(right.query(`INSERT INTO ${to('root')} VALUES (20,2,-1)`)).rejects.toMatchObject({ constraint: 'root_qty' });
+    expect((await right.query(`INSERT INTO ${to('root')} VALUES (1,2,60), (20,2,17)`)).rowCount).toBe(2);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('原位验证 PostgreSQL 普通表与分区表的 CHECK 和外键', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const names = (side: string) => ['flat', 'tree', 'lookup'].map(item => `"public"."verify_${side}_${item}"`);

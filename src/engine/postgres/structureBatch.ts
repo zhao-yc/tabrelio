@@ -5,7 +5,7 @@ import { postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
-import { commitPostgresStructureSync, postgresStructureForeignPhase, postgresStructurePartitionPhase,
+import { commitPostgresStructureSync, postgresStructureCheck, postgresStructureForeignPhase, postgresStructurePartitionPhase,
   postgresStructurePartitionFinalizePhase, preparePostgresStructurePartitionSync,
   preparePostgresStructureSync, readPostgresStructureSnapshots, startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
@@ -106,6 +106,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const inheritedFields = new Map<string, ReadonlySet<string>>();
   const inheritedTypes = new Map<string, ReadonlyMap<string, string>>();
   const partitionAttributes = new Map<string, PostgresPartitionAttributeEdits>();
+  const inheritedChecks = new Map<string, Set<string>>();
   const inheritedTriggers = new Map<string, Set<string>>();
   const coordinated = new Map<string, Set<string>>();
   const cloneEdits = new Map<string, Map<string, Map<string, PostgresPartitionTriggerOverride>>>();
@@ -115,9 +116,11 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
         [[diff.name, left.columns.get(diff.name)!.defaultExpression] as const] : []));
       const columnComments = new Map(diffs.flatMap(diff => diff.category === 'column-comment' ?
         [[diff.name, left.columns.get(diff.name)!.comment] as const] : []));
+      const checks = new Map(diffs.flatMap(diff => diff.category === 'constraint' ?
+        [[diff.name, postgresStructureCheck(left, diff.name)] as const] : []));
       const comment = diffs.some(diff => diff.category === 'table-comment') ? left.facts.output.comment : undefined;
-      if (defaults.size || columnComments.size || comment !== undefined)
-        partitionAttributes.set(right.facts.oid, { defaults, columnComments, comment });
+      if (defaults.size || columnComments.size || checks.size || comment !== undefined)
+        partitionAttributes.set(right.facts.oid, { defaults, columnComments, checks, comment });
     }
     const columns = new Set(diffs.flatMap(({ category, name }) =>
       category === 'column' || category === 'nullability' || category === 'identity' ? [name] : []));
@@ -131,6 +134,22 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
         inheritedFields.set(part.oid, columns);
         inheritedTypes.set(part.oid, types);
       }
+    }
+    const checks = diffs.flatMap(({ category, name }) => {
+      if (category !== 'constraint') return [];
+      const kinds = [left.constraints.get(name)?.kind, right.constraints.get(name)?.kind].filter(Boolean);
+      return kinds.length && kinds.every(kind => kind === 'c') ? [name] : [];
+    });
+    // 父级计划逐级核对派生 CHECK。两级都选择同名约束会改变继承关系，预览须拦截。
+    if (checks.length) for (const part of right.triggerTree?.slice(1) ?? []) {
+      const child = selectedByOid.get(part.oid);
+      if (!child) continue;
+      const names = inheritedChecks.get(part.oid) ?? new Set<string>();
+      for (const name of checks) {
+        if (child.diffs.some(diff => diff.category === 'constraint' && diff.name === name)) throw Error('同批父表和子分区选择了同名 CHECK：' + name);
+        names.add(name);
+      }
+      inheritedChecks.set(part.oid, names);
     }
     const propagated = diffs.flatMap(({ category, name }) => category === 'trigger' &&
       [left.triggers.get(name), right.triggers.get(name)].some(trigger => trigger && !trigger.native.inherited && (trigger.native.eventBits & 1))
@@ -248,7 +267,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   for (const [name, item] of snapshots) {
     const oid = item.snapshot.right.facts.oid;
     const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name),
-      { fields: inheritedFields.get(oid), fieldTypes: inheritedTypes.get(oid), partitionAttributes, triggers: inheritedTriggers.get(oid),
+      { fields: inheritedFields.get(oid), fieldTypes: inheritedTypes.get(oid), checks: inheritedChecks.get(oid), partitionAttributes, triggers: inheritedTriggers.get(oid),
         coordinated: coordinated.get(oid), cloneEdits: cloneEdits.get(oid) });
     for (const relation of plan.partitionRelations) {
       if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
