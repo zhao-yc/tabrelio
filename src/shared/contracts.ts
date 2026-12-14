@@ -638,6 +638,7 @@ export interface CommandMap {
   'sqlite.columns.inspect': { input: import('./sqliteColumns').SqliteColumnsInspectInput; output: import('./sqliteColumns').SqliteColumnsInspectOutput };
   'sqlite.objects.preview': { input: import('./sqliteObjects').SqliteObjectsPreviewInput; output: import('./sqliteObjects').SqliteObjectsPreviewOutput };
   'sqlite.view.dependencies': { input: import('./viewDependencies').SqliteViewDependenciesInput; output: import('./viewDependencies').ViewDependencies };
+  'sqlite.tableTransfer.dependencies': { input: import('./sqliteTableCreate').SqliteTransferDependenciesInput; output: import('./sqliteTableCreate').SqliteTransferDependenciesOutput };
   'sqlite.view.inspectQuery': { input: import('./sqliteObjects').SqliteViewQueryInspectInput; output: QueryOutcome };
   'sqlite.queryBuilder.describe': { input: import('./sqliteQueryBuilder').SqliteQueryBuilderTarget; output: import('./sqliteQueryBuilder').SqliteQueryBuilderSource };
   'sqlite.queryBuilder.describeJoin': { input: import('./sqliteQueryBuilder').SqliteQueryBuilderDescribeJoinInput; output: import('./sqliteQueryBuilder').SqliteQueryBuilderSource[] };

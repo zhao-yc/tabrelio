@@ -154,6 +154,7 @@ export const publicCommands: Record<Command, true> = {
   'sqlite.queryBuilder.joinKeys': true,
   'sqlite.queryBuilder.inspect': true,
   'sqlite.view.dependencies': true,
+  'sqlite.tableTransfer.dependencies': true,
   'sqlite.tableMaintenance.preview': true,
   'sqlite.tableRename.preview': true,
   'sqlite.tableRebuild.preview': true,

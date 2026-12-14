@@ -1087,6 +1087,7 @@ const postgresImportTaskOwners = new Map<string, ColumnsInvocation>();
 const mysqlJoinPreviewOwners = new Map<string, ColumnsInvocation>();
 const sqlFileTaskOwners = new Map<string, ColumnsInvocation>();
 const postgresScopedTaskOwners = new Map<string, MainInvocation>();
+const sqliteTransferDependencyOwners = new Map<string, MainInvocation>();
 const mysqlStagedTaskOwners = new Map<string, MainInvocation>();
 const postgresStructureScripts = new PostgresStructureScripts();
 const sqliteStructureScripts = new SqliteStructureScripts();
@@ -2870,6 +2871,26 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       input = profile.dialect === 'sqlite' ? original : { ...original, profile };
       break;
     }
+    case 'sqlite.tableTransfer.dependencies': {
+      const { connectionId, taskId } = input, revision = store.connectionRevision();
+      const check = () => {
+        columnsMain.assertCapturedOwner(columns);
+        connectionConfig.assertAvailable(connectionId);
+        if (shuttingDown || revision !== store.connectionRevision()) throw Error('SQLite 传输依赖的窗口或连接已变化');
+      };
+      check();
+      if (store.resolveConnection(connectionId).dialect !== 'sqlite') throw Error('SQLite 传输依赖需要已保存的 SQLite 连接');
+      if (tasks.has(taskId) || completionTasks.has(taskId) || broker.isSqliteTask(taskId) || sqliteTransferDependencyOwners.has(taskId) ||
+          sqliteTransferDependencyOwners.size >= 8 || savedQueryPages?.owns(taskId) || historyPages?.owns(taskId) || historyDelete?.owns(taskId))
+        throw Error('SQLite 传输依赖任务编号已使用或读取繁忙');
+      columns!.sqliteReadPublication = check;
+      sqliteTransferDependencyOwners.set(taskId, columns!);
+      try {
+        const result = await broker.request(command, input);
+        check();
+        return result;
+      } finally { sqliteTransferDependencyOwners.delete(taskId); }
+    }
     case 'search.recordEditRead': {
       columnsMain.assertCapturedOwner(columns);
       if (shuttingDown || completionTasks.size >= 8 || tasks.has(input.taskId) || completionTasks.has(input.taskId) ||
@@ -2896,6 +2917,12 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     }
     case 'query.cancel': {
       if (postgresScopedTaskOwners.has(input.taskId)) return cancelPostgresScopedTask(input.taskId, columns);
+      const dependencyOwner = sqliteTransferDependencyOwners.get(input.taskId);
+      if (dependencyOwner) {
+        columnsMain.assertCapturedOwner(columns);
+        if (!columnsMain.sharesDocumentOwner(dependencyOwner, columns!)) throw Error('取消请求与原 SQLite 传输窗口不符');
+        return broker.request('query.cancel', { taskId: input.taskId });
+      }
       const stagedCreate = mysqlStagedTaskOwners.get(input.taskId);
       if (stagedCreate) {
         columnsMain.assertCapturedOwner(columns);
@@ -4208,8 +4235,9 @@ else {
         if (payload.command === 'mysql.view.inspectQuery' || payload.command === 'mysql.view.dependencies' || payload.command === 'mysql.view.renamePreview' || payload.command === 'mysql.view.renameApply' || payload.command.startsWith('postgres.compareData') || payload.command.startsWith('mysql.compareData') || payload.command.startsWith('backupArchive.') || payload.command.startsWith('postgres.archive.') || payload.command.startsWith('serverMonitor.') || payload.command === 'sqlite.compareData' || payload.command === 'sqlite.compareData.cancel' || payload.command.startsWith('sqlite.compareSync.')) columns = columnsMain.capture(event);
         if (payload.command === 'sqlite.databaseCopy' || payload.command === 'query.cancel' && tasks.get((input as { taskId: string }).taskId)?.kind.startsWith('sqlite.databaseCopy.')) columns = columnsMain.capture(event);
         if (payload.command === 'metadata.tableElements' || payload.command.startsWith('postgres.tableTransfer.') || payload.command.startsWith('postgres.structureCompare.') || payload.command === 'sqlite.structureCompare.exportSql' ||
+            payload.command === 'sqlite.tableTransfer.dependencies' ||
             payload.command === 'query.cancel' && (postgresScopedTaskOwners.has((input as { taskId: string }).taskId) ||
-              mysqlStagedTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);
+              sqliteTransferDependencyOwners.has((input as { taskId: string }).taskId) || mysqlStagedTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);
         if (payload.command === 'app.menuState' || payload.command.startsWith('postgres.backup.') || payload.command.startsWith('mysql.backup.') ||
             payload.command === 'query.cancel' && (postgresImportChecks.has((input as { taskId: string }).taskId) || ['postgres.table.import', 'postgres.compareData', 'mysql.compareData', 'postgres.compareData.batchPreview', 'mysql.compareData.batchPreview'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') ||
               ['postgres.table.export', 'postgres.sqlFile.execute', 'postgres.backup.database', 'mysql.sqlFile.execute', 'mysql.backup.database'].includes(tasks.get((input as { taskId: string }).taskId)?.kind ?? '') && sqlFileTaskOwners.has((input as { taskId: string }).taskId))) columns = columnsMain.capture(event);
@@ -4238,6 +4266,10 @@ else {
           if (payload.command === 'sqlite.relationships') { if (!columns?.sqliteRelationshipsPublication) throw Error('SQLite关系图缺少原窗口发布门'); columns.sqliteRelationshipsPublication(); }
           if (payload.command === 'sqlite.valueOptions') { if (!columns?.sqliteValueOptionsPublication) throw Error('SQLite不同值缺少原窗口发布门'); columns.sqliteValueOptionsPublication(); }
           if (sqliteQueryRead) { if (!columns?.sqliteReadPublication) throw Error('SQLite 查询原行缺少发布门'); columns.sqliteReadPublication(); }
+          if (payload.command === 'sqlite.tableTransfer.dependencies') {
+            if (!columns?.sqliteReadPublication) throw Error('SQLite 传输依赖缺少原窗口发布门');
+            columns.sqliteReadPublication();
+          }
           if (payload.command === 'sqlite.incomingPage'||payload.command === 'sqlite.referencePage' || payload.command === 'sqlite.calendar' || payload.command === 'sqlite.statistics' || payload.command === 'sqlite.countRows' || payload.command === 'sqlite.schemaScript' || payload.command === 'sqlite.view.inspectQuery' || payload.command === 'sqlite.view.dependencies' || payload.command.startsWith('sqlite.queryBuilder.')) { if (!columns?.sqliteReadPublication) throw Error('SQLite只读操作缺少原窗口发布门'); columns.sqliteReadPublication(); }
           if (payload.command === 'queries.readBatch' || payload.command === 'history.readBatch' || payload.command === 'queries.copySql' || payload.command === 'history.copySql') columnsMain.assertCapturedOwner(columns);
           if (payload.command === 'queries.readText') { columnsMain.assertCapturedOwner(columns); if (shuttingDown) throw Error('客户端正在退出，保存查询正文未发布'); }

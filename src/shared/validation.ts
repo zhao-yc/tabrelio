@@ -99,7 +99,7 @@ import { tableStatisticsSampleSchema } from './tableStatistics';
 import { tableHistogramSchema } from './tableHistogram';
 import { sqliteImportSourceInspectSchema, sqliteImportSourceReleaseSchema } from './sqliteImportSource';
 import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema } from './sqliteIndexes';
-import { sqliteTableCreatePreviewSchema, sqliteTableCreateApplySchema, sqliteTableCreateReleaseSchema } from './sqliteTableCreate';
+import { sqliteTableCreatePreviewSchema, sqliteTableCreateApplySchema, sqliteTableCreateReleaseSchema, sqliteTransferDependenciesSchema } from './sqliteTableCreate';
 import { sqliteTableImportInspectSchema, sqliteTableImportPreviewSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema } from './sqliteTableImport';
 import { sqlSyntaxCheckLimits } from './sqlSyntaxCheck';
 import { sqliteQueryExportSchema, sqliteQueryExportSourceSchema } from './sqliteQueryExport';
@@ -558,6 +558,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'sqlite.columns.inspect': sqliteColumnsInspectSchema,
   'sqlite.objects.preview': sqliteObjectsPreviewSchema,
   'sqlite.view.dependencies': sqliteViewDependenciesSchema,
+  'sqlite.tableTransfer.dependencies': sqliteTransferDependenciesSchema,
   'sqlite.view.inspectQuery': sqliteViewQueryInspectSchema,
   'sqlite.queryBuilder.describe': sqliteQueryBuilderTargetSchema,
   'sqlite.queryBuilder.describeJoin': sqliteQueryBuilderDescribeJoinSchema,

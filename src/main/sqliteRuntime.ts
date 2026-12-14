@@ -55,7 +55,9 @@ import { SqliteTableExportFile, prepareSqliteTableExport, type SqliteTableExport
 import type { AtomicFileIO } from '../engine/atomicFile';
 import { SqliteTableEdits, applySqliteTableEdit, sqliteEditNotSent, type SqliteEditApplyRequest, type SqliteEditClaim } from './sqliteTableEdit';
 import type { SqliteTableEditOutcome } from '../shared/sqliteTableEdit';
-import { sqliteTableCreatePreviewSchema, sqliteTableCreateApplySchema, sqliteTableCreateReleaseSchema, type SqliteTableCreatePreviewOutput, type SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
+import { sqliteTableCreatePreviewSchema, sqliteTableCreateApplySchema, sqliteTableCreateReleaseSchema, sqliteTransferDependenciesSchema,
+  type SqliteTableCreatePreviewOutput, type SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
+import { readSqliteTransferDependencies } from './sqliteTableTransferDependencies';
 import { SqliteTableCreates, prepareSqliteCreateSnapshot, applySqliteTableCreate, sqliteCreateNotSent, type SqliteTableCreatePreviewRequest, type SqliteTableCreateApplyRequest, type SqliteCreateClaim, type SqliteCreateSnapshot } from './sqliteTableCreate';
 import { sqliteTableImportInspectSchema, sqliteTableImportPreviewSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema, sqliteTableImportMessages as importText, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewOutput, type SqliteTableImportOutcome } from '../shared/sqliteTableImport';
 import { SqliteTableImports, assertSqliteImportSource, readSqliteImportTarget, verifySqliteImportTarget, inspectSqliteImportFile, previewSqliteImport, applySqliteImport, sqliteImportNotSent, type SqliteImportInspection, type SqliteTableImportInspectRequest, type SqliteTableImportPreviewRequest, type SqliteTableImportApplyRequest, type SqliteTableImportControl } from './sqliteTableImport';
@@ -1580,6 +1582,22 @@ export class SqliteRuntime {
       case 'sqlite.view.dependencies': {
         const source = sqliteViewDependenciesSchema.parse(input);
         return this.metadata(source, (driver, check) => readSqliteViewDependencies(driver, source, check));
+      }
+      case 'sqlite.tableTransfer.dependencies': {
+        const request = sqliteTransferDependenciesSchema.parse(input);
+        if (this.ownsTask(request.taskId) || this.completionReads.has(request.taskId) || this.definitionReads.size >= objectDefinitionLimits.active)
+          throw Error('SQLite 传输依赖读取繁忙或任务编号已使用');
+        const profile = this.profile(this.options.resolveProfile(request.connectionId), request.connectionId);
+        const connection = this.connection(profile.id);
+        this.assertTarget(connection, profile);
+        const task: CompletionTask = { kind: 'browse', connection, cancelled: false, boundaryCancelled: false, cleaning: false };
+        const check = () => {
+          this.browseCheck(task);
+          if (!sameTarget(profile, this.options.resolveProfile(profile.id))) throw Error('SQLite 传输依赖的连接已变化');
+        };
+        const control = { check, beginCleanup: () => { task.cleaning = true; }, cleanupFailed: (reason: unknown) => { task.cleanupFailure = reason; } };
+        return this.trackDefinitionRead(request.taskId, task, () => this.ownedDefinitionRead(task, profile, check,
+          driver => readSqliteTransferDependencies(driver, request, control)));
       }
       case 'sqlite.view.inspectQuery': {
         const source = sqliteViewQueryInspectSchema.parse(input);

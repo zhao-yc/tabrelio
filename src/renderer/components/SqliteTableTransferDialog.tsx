@@ -1,8 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SqliteConnectionProfile } from '../../shared/contracts';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
-import { sameSqliteTableTransferMatchKey, sqliteTableTransferModes, sqliteTableCopyBatchLimit, sqliteTableTransferConfigurationSchema, sqliteTableTransferUsesKey, writesExistingSqliteTables, type SqliteTableTransferMode, type SqliteTableTransferMatchKey, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput, type SqliteTableTransferConfiguration } from '../../shared/sqliteTableCreate';
+import { foldSqliteCompletionName as fold } from '../../shared/sqliteCompletion';
+import { sameSqliteTableTransferMatchKey, sqliteTableTransferModes, sqliteTableCopyBatchLimit, sqliteTableTransferConfigurationSchema,
+  sqliteTableTransferUsesKey, writesExistingSqliteTables, type SqliteTableTransferMode, type SqliteTableTransferMatchKey, type SqliteTableCreateOutcome,
+  type SqliteTableCreatePreviewOutput, type SqliteTableTransferConfiguration, type SqliteTableCopyParentPair } from '../../shared/sqliteTableCreate';
 import { errorMessage, invoke, uid } from '../lib';
+import { collectSqliteTransferDependencies } from '../sqliteTransferDependencies';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../locales/sqliteTableTransfer.zh-CN';
 import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { assertSqliteTableMaintenanceTargetAvailable } from '../sqliteTableMaintenanceAvailability';
@@ -59,6 +63,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const [loading, setLoading] = useState(false), [filter, setFilter] = useState(''), [selected, setSelected] = useState<string[]>([]);
   const [tables, setTables] = useState<Pair[]>([]), [mode, setMode] = useState<SqliteTableTransferMode>('data');
   const [views, setViews] = useState<ViewPair[]>([]), [selectedViews, setSelectedViews] = useState<string[]>([]);
+  const [parentTables, setParentTables] = useState<SqliteTableCopyParentPair[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(false);
   const modes = new Set(tables.length ? tables.map(pair => pair.mode ?? mode) : [mode]);
   const hasWrites = [...modes].some(writesExistingSqliteTables);
@@ -69,9 +74,11 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const [confirmation, setConfirmation] = useState('');
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
   const [loadingProfile, setLoadingProfile] = useState(false);
+  const [findingDependencies, setFindingDependencies] = useState(false), [dependencyNotice, setDependencyNotice] = useState('');
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
   const active = useRef<string | undefined>(undefined), ownedPreview = useRef<Preview | undefined>(undefined), alive = useRef(true);
   const readingProfile = useRef(false), currentVersions = useRef(versions);
+  const dependencyRead = useRef<{ cancelled: boolean } | undefined>(undefined);
   useLayoutEffect(() => { currentVersions.current = versions; }, [versions]);
 
   useEffect(() => {
@@ -96,13 +103,13 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
 
   useEffect(() => {
     const version = versions[target] ?? 0;
-    if (!hasWrites || !target) return;
+    if (!target || !hasWrites && !parentTables.length) return;
     let current = true;
     void readCatalogue(target, version).then(result => {
       if (current) setTargets(result);
     }).catch(reason => { if (current) setError(errorMessage(reason)); });
     return () => { current = false; };
-  }, [target, hasWrites, versions[target]]);
+  }, [target, hasWrites, parentTables.length > 0, versions[target]]);
 
   const validEndpoints = source && target && source !== target && connections.some(item => item.id === source) &&
     connections.some(item => item.id === target && !item.sqlite.readOnly);
@@ -117,7 +124,12 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   const objectCount = tables.length + views.length;
   const disabled = busy || unknown || loadingProfile;
   const targetNames = targets?.id === target && targets.version === (versions[target] ?? 0) ? targets.names : undefined;
-  const planReady = (views.length > 0 || tables.length >= (hasWrites ? 1 : 2)) &&
+  const canFindDependencies = views.length > 0 || tables.some(pair => !writesExistingSqliteTables(pair.mode ?? mode));
+  const pendingParents = useMemo(() => {
+    const selected = new Set([...tables, ...views].map(pair => fold(pair.source)));
+    return canFindDependencies ? parentTables.filter(pair => !selected.has(fold(pair.source))) : [];
+  }, [tables, views, parentTables, canFindDependencies]);
+  const planReady = (views.length > 0 || tables.length >= (hasWrites || pendingParents.length ? 1 : 2)) &&
     views.every(pair => viewNames.includes(pair.source)) && tables.every(pair => names.includes(pair.source) &&
     (!writesExistingSqliteTables(pair.mode ?? mode) ||
       targetNames?.includes(pair.name) && (pair.columns?.length !== 0 || !!pair.foreignKeyRemaps?.length)));
@@ -142,10 +154,11 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
         };
       });
       const parsed = sqliteTableTransferConfigurationSchema.safeParse({ targetConnectionId: target, copy: { sourceConnectionId: source, mode, tables: pairs,
-        ...(views.length ? { views } : {}), ...(tables.length && hasCopies && includeTriggers ? { includeTriggers: true } : {}) } });
+        ...(views.length ? { views } : {}), ...(pendingParents.length ? { parentTables: pendingParents } : {}),
+        ...(tables.length && hasCopies && includeTriggers ? { includeTriggers: true } : {}) } });
       return parsed.success ? { value: parsed.data } : { error: parsed.error.issues[0]?.message ?? text.hint };
     } catch (reason) { return { error: errorMessage(reason) }; }
-  }, [validEndpoints, planReady, targetFiltersReady, tables, views, mode, source, target, hasCopies, includeTriggers]);
+  }, [validEndpoints, planReady, targetFiltersReady, tables, views, pendingParents, mode, source, target, hasCopies, includeTriggers]);
 
   function clearPreview() {
     const previous = ownedPreview.current;
@@ -155,7 +168,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   }
   function edit(action: () => void) {
     if (active.current || readingProfile.current || unknown) return;
-    clearPreview(); setError(''); setReceipt(''); action();
+    clearPreview(); setError(''); setReceipt(''); setDependencyNotice(''); action();
   }
   function changeTargetName(table: string, name: string) {
     edit(() => setTables(previous => previous.map(pair => pair.source === table ? {
@@ -180,7 +193,12 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       ]);
       if (!alive.current) return false;
       const restoredViews = saved.copy.views ?? [];
+      const restoredParents = saved.copy.parentTables ?? [];
       for (const pair of restoredViews) if (!foundSource.views.includes(pair.source)) throw Error(profileText.viewMissing(pair.source));
+      for (const pair of restoredParents) {
+        if (!foundSource.names.includes(pair.source) || !foundTarget.names.includes(pair.target))
+          throw Error(text.dependencyParentUnavailable(pair.source, pair.target));
+      }
       const restored = saved.copy.tables.map((pair): Pair => {
         if (!foundSource.names.includes(pair.source)) throw Error(profileText.sourceMissing(pair.source));
         if (writesExistingSqliteTables(pair.mode ?? saved.copy.mode) && !foundTarget.names.includes(pair.name))
@@ -201,15 +219,70 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
       await invoke('sqliteDataTransferProfiles.read', request);
       if (!alive.current) return false;
       if (leftVersion !== version(left) || rightVersion !== version(right)) throw Error(text.changed);
-      clearPreview(); setError(''); setReceipt('');
+      clearPreview(); setError(''); setReceipt(''); setDependencyNotice('');
       setSource(left); setTarget(right); setMode(saved.copy.mode); setTables(restored);
       setViews(restoredViews); setSelectedViews([]);
+      setParentTables(restoredParents);
       setIncludeTriggers(saved.copy.includeTriggers === true);
       setObjects(foundSource); setTargets(foundTarget); setSelected([]); setFilter(''); setLoading(false);
       return true;
     } finally {
       readingProfile.current = false;
       if (alive.current) setLoadingProfile(false);
+    }
+  }
+
+  /** 只读两端目录和来源依赖。全部完成后再发布新选择，确认和写入仍走原传输预览。 */
+  async function includeDependencies() {
+    if (active.current || readingProfile.current || !validEndpoints || unknown || !canFindDependencies) return;
+    const work = { cancelled: false };
+    dependencyRead.current = work;
+    active.current = uid();
+    setBusy(true); setFindingDependencies(true); setError(''); setDependencyNotice('');
+    const fromVersion = versions[source] ?? 0, toVersion = versions[target] ?? 0;
+    function nextTask() {
+      if (work.cancelled || !alive.current) throw Error(text.dependenciesStopped);
+      const taskId = uid();
+      active.current = taskId;
+      return taskId;
+    }
+    try {
+      const from = await invoke('sqlite.tableTransfer.dependencies', { connectionId: source, taskId: active.current, purpose: 'catalogue' });
+      const to = await invoke('sqlite.tableTransfer.dependencies', { connectionId: target, taskId: nextTask(), purpose: 'catalogue' });
+      if (from.purpose !== 'catalogue' || to.purpose !== 'catalogue') throw Error(text.changed);
+      const chosen = [
+        ...tables.map(pair => {
+          const effective = pair.mode ?? mode;
+          return { name: pair.source, kind: 'table' as const, target: pair.name, ...(!writesExistingSqliteTables(effective) ? { mode: effective } : {}) };
+        }),
+        ...views.map(pair => ({ name: pair.source, kind: 'view' as const, target: pair.name, mode: mode === 'data' ? 'data' as const : 'structure' as const })),
+      ];
+      const additions = await collectSqliteTransferDependencies({ sourceCatalogue: from.entries, targetCatalogue: to.entries, selected: chosen,
+        parentTables: pendingParents, read: async objects => {
+          const result = await invoke('sqlite.tableTransfer.dependencies', { connectionId: source, taskId: nextTask(), purpose: 'references', objects });
+          if (result.purpose !== 'references') throw Error(text.changed);
+          return result.entries;
+        } });
+      if (!alive.current || work.cancelled) return;
+      if (fromVersion !== (currentVersions.current[source] ?? 0) || toVersion !== (currentVersions.current[target] ?? 0)) throw Error(text.changed);
+      const { addedTables, addedViews, parentTables: paired } = additions;
+      clearPreview(); setReceipt('');
+      setTables([...tables, ...addedTables.map(({ mode: inherited, ...pair }) => ({ ...pair, ...(inherited !== mode ? { mode: inherited } : {}) }))]);
+      setViews([...views, ...addedViews]); setParentTables(paired); setSelected([]); setSelectedViews([]);
+      setObjects({ id: source, version: fromVersion, names: from.entries.filter(item => item.kind === 'table').map(item => item.name),
+        views: from.entries.filter(item => item.kind === 'view').map(item => item.name) });
+      setTargets({ id: target, version: toVersion, names: to.entries.filter(item => item.kind === 'table').map(item => item.name),
+        views: to.entries.filter(item => item.kind === 'view').map(item => item.name) });
+      const unnamed = [...addedTables, ...addedViews].filter(item => !item.name).length;
+      setDependencyNotice([addedTables.length || addedViews.length ? text.dependenciesAdded(addedTables.length, addedViews.length) : text.dependenciesUnchanged,
+        unnamed && text.dependencyTargetsRequired(unnamed)].filter(Boolean).join(' '));
+    } catch (reason) { if (alive.current && !work.cancelled) setError(errorMessage(reason)); }
+    finally {
+      dependencyRead.current = undefined; active.current = undefined;
+      if (alive.current) {
+        if (work.cancelled) setDependencyNotice(text.dependenciesStopped);
+        setBusy(false); setFindingDependencies(false); setStopping(false);
+      }
     }
   }
 
@@ -226,6 +299,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
     const configured = configuration?.value;
     if (!apply && !configured) { setError(configuration?.error ?? text.hint); return; }
     active.current = taskId;
+    setDependencyNotice('');
     if (apply) { ownedPreview.current = undefined; setPreview(undefined); setConfirmation(''); }
     else clearPreview();
     setBusy(true); setError(''); setReceipt('');
@@ -262,6 +336,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
   function stop() {
     const taskId = active.current;
     if (!taskId || stopping) return;
+    if (dependencyRead.current) dependencyRead.current.cancelled = true;
     setStopping(true);
     void invoke('query.cancel', { taskId }).catch(reason => {
       if (alive.current && active.current === taskId) { setError(errorMessage(reason)); setStopping(false); }
@@ -282,6 +357,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
             const id = event.target.value;
             setSource(id); setObjects(undefined); setSelected([]); setTables([]); setFilter('');
             setViews([]); setSelectedViews([]);
+            setParentTables([]);
             if (target === id) setTarget('');
           })}><option value="">—</option>{connections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
           <Field label={text.target}><select aria-label={text.target} value={target} onChange={event => edit(() => {
@@ -381,6 +457,21 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
             }}/></Field>
           <button type="button" onClick={() => edit(() => setViews(previous => previous.filter(item => item !== pair)))}>{text.remove(pair.source)}</button>
         </div>)}
+        <button type="button" disabled={loading || !validEndpoints || !canFindDependencies} onClick={() => void includeDependencies()}>{text.includeDependencies}</button>
+        {!!pendingParents.length && <fieldset><legend>{text.dependencyParents}</legend>
+          {pendingParents.map(pair => <div className="inline-field" key={pair.source}>
+            <Field label={text.parentTarget(pair.source)}><select aria-label={text.parentTarget(pair.source)} value={pair.target}
+              onChange={event => {
+                const target = event.target.value;
+                edit(() => setParentTables(items => items.map(item => item === pair ? { ...item, target } : item)));
+              }}>
+              <option value="">—</option>
+              {!!pair.target && !targetNames?.includes(pair.target) && <option value={pair.target} disabled>{text.unavailableTarget(pair.target)}</option>}
+              {targetNames?.map(name => <option key={name} value={name}>{name}</option>)}
+            </select></Field>
+            <button type="button" onClick={() => edit(() => setParentTables(items => items.filter(item => item !== pair)))}>{text.remove(pair.source)}</button>
+          </div>)}
+        </fieldset>}
       </fieldset>
       {plan && <fieldset disabled={disabled}>
         <legend>{text.preview}</legend>
@@ -393,8 +484,9 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
       {preview && !currentPreview && <p role="alert">{text.changed}</p>}
-      {busy && <p role="status">{stopping ? text.stopping : text.busy}</p>}
+      {busy && <p role="status">{stopping ? text.stopping : findingDependencies ? text.checkingDependencies : text.busy}</p>}
       {loadingProfile && <p role="status">{profileText.checking}</p>}
+      {dependencyNotice && <p role="status">{dependencyNotice}</p>}
       {receipt && <p role="status">{receipt}</p>}
       <ErrorBox message={unknown ? text.unknown : error}/>
     </div>

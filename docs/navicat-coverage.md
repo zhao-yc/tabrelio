@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite 批量数据传输可为新建表和视图递归补选依赖，沿用目标文件已有父表，或给名称冲突的依赖指定新名称。已有父表配对可随方案复用。M01 继续为部分覆盖。[补选依赖对象](development/sqlite-cross-file-table-copy-20261106.md#补选依赖对象)
+
 MySQL 和 MariaDB 结构比较目录可为待补建对象递归补选外键父表、底表和视图依赖。已有异名视图配对与表配对一并带入补建预览，名称冲突的依赖可指定空闲目标名。M02 继续为部分覆盖。[递归补选依赖对象](development/schema-compare-connected-preview.md#递归补选依赖对象)
 
 MySQL 和 MariaDB 批量数据传输可递归补选新表和普通视图需要的同库依赖。目标库已有的依赖在预览中核对，库外引用可手动配对。M01 继续为部分覆盖。[补选依赖对象](development/mysql-data-transfer-catalogue-cancel-20261128.md#补选依赖对象)

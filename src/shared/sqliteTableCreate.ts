@@ -21,6 +21,18 @@ const identifier = z.string().min(1).max(510).refine(value => value.length <= 51
 const objectName = identifier.refine(value => !fold(value).startsWith('sqlite_'), 'SQLite表或索引名不能使用sqlite_保留前缀');
 const declaredType = z.string().min(1).max(256).refine(value => value.length <= 256 && unicode(value) && value.trim().length > 0 && [...value].length <= sqliteTableCreateLimits.typeCharacters && !/[\u0000-\u001f\u007f-\u009f]/u.test(value), 'SQLite声明类型须为1～128个有效字符，不能包含控制字符');
 const id = z.string().min(1).max(200).refine(value => unicode(value) && !value.includes('\0'), 'SQLite新建标识无效');
+const dependencyObject = z.object({ name: objectName, kind: z.enum(['table', 'view']) }).strict();
+const dependencyScope = { connectionId: id, taskId: z.uuid() };
+export const sqliteTransferDependenciesSchema = z.discriminatedUnion('purpose', [
+  z.object({ ...dependencyScope, purpose: z.literal('catalogue') }).strict(),
+  z.object({ ...dependencyScope, purpose: z.literal('references'), objects: z.array(dependencyObject).min(1).max(sqliteTableCopyBatchLimit)
+    .refine(items => new Set(items.map(item => fold(item.name))).size === items.length, 'SQLite 传输依赖对象名称不能重复') }).strict(),
+]);
+export type SqliteTransferDependenciesInput = z.infer<typeof sqliteTransferDependenciesSchema>;
+export type SqliteTransferDependencyObject = z.infer<typeof dependencyObject>;
+export type SqliteTransferCatalogueObject = { name: string; kind: SqliteTransferDependencyObject['kind'] | 'occupied' };
+export type SqliteTransferDependenciesOutput = { purpose: 'catalogue'; entries: SqliteTransferCatalogueObject[] } |
+  { purpose: 'references'; entries: (SqliteTransferDependencyObject & { references: string[] })[] };
 const integer = z.string().min(1).max(20).regex(/^[+-]?[0-9]{1,19}$/).refine(value => {
   if (value.length > 20) return false;
   try { const number = BigInt(value); return number >= -9223372036854775808n && number <= 9223372036854775807n; } catch { return false; }
@@ -238,7 +250,7 @@ const transferDraft = z.object({ sourceConnectionId: id, mode: transferMode,
   parentTables, includeTriggers: z.literal(true).optional(),
 }).strict().refine(value => value.tables.length + (value.views?.length ?? 0) <= sqliteTableCopyBatchLimit, '表和视图总数超过 SQLite 批量传输上限')
   .refine(value => !!value.views || value.tables.length >= 2 || value.tables.length === 1 &&
-    writesExistingSqliteTables(value.tables[0].mode ?? value.mode), '批量新建至少需要两张来源表或加入普通视图')
+    (!!value.parentTables || writesExistingSqliteTables(value.tables[0].mode ?? value.mode)), '批量新建至少需要两张来源表、普通视图或已有父表配对')
   .refine(value => !value.includeTriggers || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),
     '复制触发器仅用于新建表')
   .refine(value => !value.parentTables || !!value.views || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),
@@ -280,8 +292,7 @@ export interface SqliteTableTransferConfiguration {
 /** 方案只保存批量配置，不能带预览能力、确认文字或任务 ID。 */
 export const sqliteTableTransferConfigurationSchema: z.ZodType<SqliteTableTransferConfiguration> = budget.pipe(z.object({
   targetConnectionId: id, copy: transferDraft,
-}).strict().refine(value => value.copy.sourceConnectionId !== value.targetConnectionId, '同一连接请选择本文件复制')
-  .refine(value => !value.copy.parentTables, '多表比较的已有父表配对不属于数据传输方案'));
+}).strict().refine(value => value.copy.sourceConnectionId !== value.targetConnectionId, '同一连接请选择本文件复制'));
 export const sqliteTableCreatePreviewSchema = budget.pipe(z.union([
   z.object({ ...previewScope, design: sqliteTableCreateDesignSchema }).strict(),
   z.object({ ...previewScope, staged: stagedTable }).strict(),

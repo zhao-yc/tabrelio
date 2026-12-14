@@ -133,6 +133,84 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
   }
 });
 
+test('SQLite 递归补选依赖，绕开索引占名并沿用已有父表配对', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '依赖补选来源.sqlite');
+  const targetPath = join(realpathSync(dataDir), '依赖补选目标.sqlite');
+  const source = new DatabaseSync(sourcePath);
+  try {
+    source.exec(`CREATE TABLE owners(id INTEGER PRIMARY KEY);
+      INSERT INTO owners VALUES(7),(99);
+      CREATE TABLE orders(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES OWNERS(id));
+      INSERT INTO orders VALUES(42,7);
+      CREATE TABLE parts(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));
+      INSERT INTO parts VALUES(18,42);
+      CREATE VIEW report_detail AS SELECT id, order_id FROM parts;
+      CREATE VIEW report_top AS SELECT id, order_id FROM report_detail;`);
+  } finally { source.close(); }
+  const target = new DatabaseSync(targetPath);
+  try {
+    target.exec(`CREATE TABLE "Owners"(id INTEGER PRIMARY KEY);
+      INSERT INTO "Owners" VALUES(99);
+      CREATE TABLE owners_alias(id INTEGER PRIMARY KEY);
+      INSERT INTO owners_alias VALUES(7);
+      CREATE INDEX "ORDERS" ON owners_alias(id);`);
+  } finally { target.close(); }
+  const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
+  try {
+    await openTransferConnections(sourcePath, targetPath);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const dialog = page.getByRole('dialog', { name: text.title, exact: true });
+    await dialog.getByLabel(text.source, { exact: true }).selectOption('transfer-source');
+    await dialog.getByLabel(text.target, { exact: true }).selectOption('transfer-target');
+    await dialog.getByLabel(text.views, { exact: true }).selectOption('report_top');
+    await dialog.getByRole('button', { name: text.addViews, exact: true }).click();
+    await dialog.getByRole('button', { name: text.includeDependencies, exact: true }).click();
+    const scanned = dialog.getByText(text.dependenciesAdded(2, 1), { exact: false });
+    await expect.poll(async () => await scanned.isVisible() ? '已补选' : (await dialog.getByRole('alert').allTextContents()).join('；')).toBe('已补选');
+    await expect(dialog.getByLabel(text.name('orders'), { exact: true })).toHaveValue('');
+    await expect(dialog.getByLabel(text.name('parts'), { exact: true })).toHaveValue('parts');
+    await expect(dialog.getByLabel(text.viewName('report_detail'), { exact: true })).toHaveValue('report_detail');
+    await expect(dialog.getByLabel(text.name('owners'), { exact: true })).toHaveCount(0);
+    const parent = dialog.getByLabel(text.parentTarget('owners'), { exact: true });
+    await expect(parent).toHaveValue('Owners');
+    await parent.selectOption('owners_alias');
+    await dialog.getByLabel(text.name('orders'), { exact: true }).fill('orders_copy');
+    await dialog.getByLabel(text.viewName('report_top'), { exact: true }).fill('report_copy');
+    await dialog.getByText(profileText.title, { exact: true }).click();
+    await dialog.getByLabel(profileText.name, { exact: true }).fill('按依赖补选订单');
+    await dialog.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(dialog.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await parent.selectOption('Owners');
+    await dialog.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(parent).toHaveValue('owners_alias');
+
+    await dialog.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(dialog.locator('pre')).toContainText('REFERENCES "owners_alias"');
+    await expect(dialog.locator('pre')).toContainText('REFERENCES "orders_copy"');
+    expect(readFileSync(targetPath)).toEqual(targetBytes);
+    await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
+    await dialog.getByRole('button', { name: text.apply, exact: true }).click();
+    await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 2 个 SQLite 视图' })).toBeVisible();
+    const final = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(final.prepare('SELECT * FROM report_copy').all()).toEqual([{ id: 18, order_id: 42 }]);
+      expect(final.prepare('SELECT id FROM Owners').all()).toEqual([{ id: 99 }]);
+      expect(final.prepare('SELECT id FROM owners_alias').all()).toEqual([{ id: 7 }]);
+      expect(final.prepare("SELECT type FROM sqlite_schema WHERE name = 'ORDERS'").all()).toEqual([{ type: 'index' }]);
+      expect(final.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally { final.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
+    expect(pageErrors).toEqual([]);
+    await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
 test('从数据库工具跨文件批量复制、追加和按主键传输 SQLite 记录', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
