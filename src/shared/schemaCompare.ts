@@ -11,7 +11,7 @@ export const schemaCompareTargetSchema = z.object({ connectionId: z.string().min
 export const schemaCompareScopeSchema = schemaCompareTargetSchema.omit({ table: true });
 export type SchemaCompareScope = z.infer<typeof schemaCompareScopeSchema>;
 export const schemaCompareCatalogueSchema = schemaCompareScopeSchema.extend({ taskId: z.string().min(1).max(200).optional() });
-export interface SchemaCompareCatalogueObject { name: string; innoDB: boolean; view?: true; }
+export interface SchemaCompareCatalogueObject { name: string; innoDB: boolean; baseTable: boolean; view?: true; }
 export const schemaCompareTablePairSchema = z.object({ source: name, target: name }).strict();
 export type SchemaCompareTablePair = z.infer<typeof schemaCompareTablePairSchema>;
 export const schemaCompareInputSchema = z.object({ taskId: z.string().min(1).max(200), source: schemaCompareTargetSchema, target: schemaCompareTargetSchema,

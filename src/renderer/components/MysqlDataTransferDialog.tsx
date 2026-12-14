@@ -10,6 +10,7 @@ import { createsMysqlDataTransferTable, isMysqlDataTransferExistingTableMode, is
 import { mysqlDataTransferProfileLimits, type MysqlDataTransferProfileSummary } from '../../shared/mysqlDataTransferProfiles';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { errorMessage, invoke, uid } from '../lib';
+import { collectMysqlTransferDependencies } from '../mysqlDataTransferDependencies';
 import { mysqlDataTransferProfilesZh as profileText, mysqlDataTransferZh as text } from '../locales/mysqlDataTransfer.zh-CN';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { TableFilterPanel } from './TableFilterPanel';
@@ -108,13 +109,14 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
   const [preview, setPreview] = useState<MysqlDataTransferPreview | null>(null), [result, setResult] = useState<MysqlDataTransferResult | null>(null);
   const [confirm, setConfirm] = useState(''), [acknowledge, setAcknowledge] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [dependencyNotice, setDependencyNotice] = useState('');
   const active = useRef<{ taskId?: string; cancelled?: boolean } | null>(null), lease = useRef<string | null>(null), alive = useRef(true);
   function release() {
     const previewId = lease.current; lease.current = null;
     if (previewId) void invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
   }
   useEffect(() => { alive.current = true; return () => { alive.current = false; release(); }; }, []);
-  function invalidate() { release(); setPreview(null); setResult(null); setConfirm(''); setAcknowledge(false); setError(''); }
+  function invalidate() { release(); setPreview(null); setResult(null); setConfirm(''); setAcknowledge(false); setError(''); setDependencyNotice(''); }
   function clearCollationChoices() { setCollationMappings([]); setCollationChoices([]); }
   /** 同步占用窗口，确保重复点击或关闭不能发出第二个请求。 */
   async function run(operation: () => Promise<void | boolean>, taskId?: string): Promise<boolean> {
@@ -228,6 +230,52 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     ...(canMapCollations && collationMappings.length ? { collationMappings } : {}),
     ...(currentMappings.length ? { mappings: currentMappings } : {}), ...(currentTableNames.length ? { tableNames: currentTableNames } : {}),
     ...(currentParentMappings.length ? { parentMappings: currentParentMappings } : {}) };
+  /** 补选完成后一次性更新选择。库外依赖保留给显式配对，任何写入仍由原传输预览确认。 */
+  function selectDependencies() {
+    const from = mysqlDataTransferEndpointSchema.safeParse(source), to = mysqlDataTransferEndpointSchema.safeParse(target);
+    if (initialStructure || !from.success || !to.success || !creations.length && !views.length) { setError(text.invalid); return; }
+    const taskId = uid();
+    void run(async () => {
+      setDependencyNotice('');
+      function nextTask() {
+        if (!alive.current || active.current?.cancelled) throw Error(text.dependenciesCancelled);
+        const id = uid();
+        active.current!.taskId = id;
+        return id;
+      }
+      const sourceCatalogue = await invoke('mysql.schemaCompare.catalogue', { ...from.data, taskId });
+      const targetCatalogue = await invoke('mysql.schemaCompare.catalogue', { ...to.data, taskId: nextTask() });
+      const selected = [
+        ...tables.map(table => {
+          const mode = contents.get(table);
+          return { table, kind: 'table' as const, target: targetTableOf(table), ...(createsMysqlDataTransferTable(mode) ? { mode } : {}) };
+        }),
+        ...views.map(table => ({ table, kind: 'view' as const, target: targetTableOf(table), mode: content === 'all' ? 'all' as const : 'schema' as const })),
+      ];
+      const additions = await collectMysqlTransferDependencies({ sourceDatabase: from.data.database, targetDatabase: to.data.database,
+        sourceCatalogue, targetCatalogue, selected, parentMappings: currentParentMappings, viewMappings: currentViewMappings,
+        read: objects => invoke('mysql.dataTransfer.dependencies', { ...from.data, objects, taskId: nextTask() }) });
+      if (!alive.current || active.current?.cancelled) return false;
+      const { addedTables, addedViews, externalParents: parents, externalViews: viewRefs, missingMappings } = additions;
+      invalidate();
+      setExternalParents(parents); setExternalViews(viewRefs);
+      const parentKeys = new Set(parents.map(mysqlDataTransferTableKey)), viewKeys = new Set(viewRefs.map(mysqlDataTransferTableKey));
+      setParentMappings(items => items.filter(item => parentKeys.has(mysqlDataTransferTableKey(item.source))));
+      setViewMappings(items => items.filter(item => viewKeys.has(mysqlDataTransferTableKey(item.source))));
+      if (addedTables.length || addedViews.length) {
+        const available = sourceCatalogue.filter(object => mysqlBackupTableName.safeParse(object.name).success);
+        setCatalogue(available.filter(object => object.innoDB).map(object => object.name));
+        setViewCatalogue(available.filter(object => object.view).map(object => object.name));
+        setTables([...tables, ...addedTables.map(item => item.table)]);
+        setViews([...views, ...addedViews]);
+        setTableContents([...currentContents, ...addedTables.filter(item => item.content !== content)]);
+        if (addedTables.length) setTableSearch('');
+        setCollationChoices([]);
+      }
+      setDependencyNotice(text.dependenciesSelected(addedTables.length, addedViews.length) +
+        (missingMappings.length ? ' ' + text.dependenciesNeedMapping(missingMappings.length) : ''));
+    }, taskId);
+  }
   /** 目录读取可取消，已保存的父表映射按新的实际引用范围保留。 */
   function loadParentTables() {
     if (!mysqlDataTransferEndpointSchema.safeParse(source).success || !creations.length) { setError(text.invalid); return; }
@@ -519,6 +567,9 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     </div>
     <button onClick={load} disabled={busy || !source.connectionId || !source.database}>{text.load}</button>
     <button onClick={loadViews} disabled={busy || !source.connectionId || !source.database}>{text.loadViews}</button>
+    <button type="button" onClick={selectDependencies}
+      disabled={busy || !target.connectionId || !target.database || !creations.length && !views.length}>{text.selectDependencies}</button>
+    {dependencyNotice && <p role="status">{dependencyNotice}</p>}
     {catalogue?.length === 0 && <p role="status">{text.noTables}</p>}
     {!!catalogue?.length && <fieldset disabled={busy} className="schema-compare-results"><legend>{text.tables}（{tables.length} / {mysqlDataTransferLimits.tables}）</legend><div className="inline-field"><label>{text.tableSearch}<input type="search" aria-label={text.tableSearch} value={tableSearch} onChange={event => setTableSearch(event.target.value)} /></label><button type="button" onClick={selectAllTables} disabled={busy || !catalogue.some(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase()))}>{text.selectAll}</button><button type="button" onClick={clearTables} disabled={busy || !tables.length}>{text.clearSelection}</button>{catalogue.length > mysqlDataTransferLimits.tables && <span className="muted small">{text.tooManyTables(mysqlDataTransferLimits.tables)}</span>}</div>
       {!catalogue.some(name => name.toLocaleLowerCase().includes(tableSearch.trim().toLocaleLowerCase())) && <p role="status">{text.noMatchingTables}</p>}

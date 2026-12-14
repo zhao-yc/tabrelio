@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+MySQL 和 MariaDB 批量数据传输可递归补选新表和普通视图需要的同库依赖。目标库已有的依赖在预览中核对，库外引用可手动配对。M01 继续为部分覆盖。[补选依赖对象](development/mysql-data-transfer-catalogue-cancel-20261128.md#补选依赖对象)
+
 SQLite 可同批同步多张表的 CHECK、UNIQUE、主键和外键，包括各约束需要的新增字段。已有子表可引用同批新增的父键或待补建的异名父表。所有变化就位后核对最终外键关系，失败时整批回滚。M02 继续为部分覆盖。[同批新增字段和约束](development/sqlite-indexes-20261101.md#同批新增字段和约束)
 
 MySQL 和 MariaDB 补建或同步视图时可沿用多表清单中的异名底表配对。预览列出实际绑定，写入前复核目标依赖的类型和列。M02 继续为部分覆盖。[沿用视图底表的配对](development/schema-compare-connected-preview.md#沿用视图底表的配对)

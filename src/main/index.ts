@@ -3299,6 +3299,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgres.structureCompare.catalogue':
     case 'postgres.structureCompare.dependencies':
     case 'mysql.dataTransfer.fields':
+    case 'mysql.dataTransfer.dependencies':
     case 'mysql.backup.tables':
     case 'postgres.backup.catalogue':
     case 'postgres.backup.nativeCatalogue':
@@ -3308,14 +3309,14 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       const revision = store.connectionRevision(), profile = store.resolveConnection(input.connectionId);
       const accepts = command.startsWith('mysql.') ? profile.dialect === 'mysql' || profile.dialect === 'mariadb' : profile.dialect === 'postgresql';
       const backup = command === 'mysql.backup.tables' || command.startsWith('postgres.backup.');
-      const transferFields = command === 'mysql.dataTransfer.fields';
-      if (!accepts || shuttingDown) throw Error(backup ? '备份目录需要匹配的已保存连接' : transferFields ?
-        '传输字段需要已保存的 MySQL 或 MariaDB 连接' : '比较目录需要此工具支持的已保存连接');
+      const transferCatalog = command.startsWith('mysql.dataTransfer.');
+      if (!accepts || shuttingDown) throw Error(backup ? '备份目录需要匹配的已保存连接' : transferCatalog ?
+        '传输目录需要已保存的 MySQL 或 MariaDB 连接' : '比较目录需要此工具支持的已保存连接');
       // 传输窗口可直接选已保存连接。由主进程附上可信配置，沿用原独立只读元数据任务。
       const result = await broker.request(command, { ...input, profile });
       columnsMain.assertCapturedOwner(columns);
       if (shuttingDown || revision !== store.connectionRevision()) {
-        const subject = backup ? '备份目录' : transferFields ? '传输字段目录' : command.startsWith('postgres.structureCompare.') || command === 'mysql.schemaCompare.catalogue' ? '结构比较目录' : '表数据比较';
+        const subject = backup ? '备份目录' : transferCatalog ? '传输目录' : command.startsWith('postgres.structureCompare.') || command === 'mysql.schemaCompare.catalogue' ? '结构比较目录' : '表数据比较';
         throw Error(subject + '的连接已变化');
       }
       connectionConfig.assertAvailable(input.connectionId);

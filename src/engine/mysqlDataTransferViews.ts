@@ -86,6 +86,20 @@ async function readViewContext(context: StructureTaskContext): Promise<TableDefi
   return { dialect, mode: { ...mode, ansiQuotes: rows[0].sqlMode.split(',').includes('ANSI_QUOTES') } };
 }
 
+/** 只读取当前批次的直接引用，使用与传输预览相同的定义和解析规则。 */
+export async function readTransferViewReferences(context: StructureTaskContext, database: string, names: readonly string[]) {
+  const references = new Map<string, MysqlDataTransferTableReference[]>();
+  if (!names.length) return references;
+  const dialect = await readViewContext(context);
+  for (const name of names) {
+    const view = await readView(context, database, name, dialect);
+    const { references: related } = viewBody(view.body, database, dialect);
+    if (related.length > mysqlDataTransferLimits.viewDependencies) throw Error('视图「' + name + '」引用的对象超过 128 个');
+    references.set(name, related);
+  }
+  return references;
+}
+
 export async function readTransferViews(context: StructureTaskContext, database: string, views: readonly string[], tables: readonly string[],
   crossVersion = false, crossFamily = false): Promise<TransferViewSource> {
   const definitions: ViewDefinition[] = [], dependencies: ViewDependency[] = [];

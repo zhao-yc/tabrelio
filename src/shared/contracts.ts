@@ -513,6 +513,7 @@ export interface CommandMap {
   'mysql.backup.chooseTool': { input: Record<string, never>; output: FileChoice | null };
   'mysql.dataTransfer.preview': { input: import('./mysqlDataTransfer').MysqlDataTransferPreviewInput; output: import('./mysqlDataTransfer').MysqlDataTransferPreview };
   'mysql.dataTransfer.fields': { input: import('./mysqlDataTransfer').MysqlDataTransferEndpoint & { table: string; taskId: string }; output: TableInfo };
+  'mysql.dataTransfer.dependencies': { input: import('./mysqlDataTransfer').MysqlDataTransferDependenciesInput; output: import('./mysqlDataTransfer').MysqlDataTransferDependencies };
   'mysql.dataTransfer.apply': { input: import('./mysqlDataTransfer').MysqlDataTransferApplyInput; output: import('./mysqlDataTransfer').MysqlDataTransferResult };
   'mysql.dataTransfer.release': { input: { previewId: string }; output: void };
   'mysql.stagedTable.preview': { input: import('./mysqlStagedTable').MysqlStagedTableInput; output: import('./mysqlStagedTable').MysqlStagedTablePreview };

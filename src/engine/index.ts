@@ -3,6 +3,8 @@ import { tableReadStatements, withTableReadTrace } from '../shared/tableReadStat
 import { TableWriteTraceCapture } from '../shared/tableWriteTrace';
 import { previewMysqlJoin } from './mysqlJoinPreview';
 import { readMysqlViewDependencies } from './mysqlViewDependencies';
+import { readMysqlTransferDependencies } from './mysqlDataTransferDependencies';
+import { mysqlDataTransferDependenciesSchema } from '../shared/mysqlDataTransfer';
 import { mysqlViewDependenciesSchema } from '../shared/viewDependencies';
 import { mysqlViewRenamePreviewSchema } from '../shared/mysqlViewRename';
 import { applyMysqlViewRename, previewMysqlViewRename } from './mysqlViewRename';
@@ -497,6 +499,15 @@ export class Engine {
         const taskId = randomUUID();
         return this.withCopySourceTask(request.connectionId, taskId,
           context => inspectMysqlViewQuery(context, request, () => this.stopIndependentRead(taskId)), '检查视图定义', 'no-default-database');
+      }
+      case 'mysql.dataTransfer.dependencies': {
+        const { profile, ...request } = input;
+        if ((profile?.dialect !== 'mysql' && profile?.dialect !== 'mariadb') || profile.id !== request.connectionId)
+          throw Error('缺少可信的 MySQL／MariaDB 传输连接');
+        const parsed = mysqlDataTransferDependenciesSchema.parse(request);
+        this.copySourceProfile(input);
+        return this.withCopySourceTask(parsed.connectionId, parsed.taskId,
+          context => readMysqlTransferDependencies(context, parsed), '读取传输依赖', 'no-default-database');
       }
       case 'mysql.schemaCompare.catalogue':
       case 'mysql.compareData.catalogue': {

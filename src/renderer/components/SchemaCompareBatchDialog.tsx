@@ -155,7 +155,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const invalidCreation = catalogue && creations.length ? mysqlStructureCreationIssue(catalogue, creations) : undefined;
   const readNames = services.catalogue;
   const readCatalogue = services.objectCatalogue ?? (readNames && (async (scope: SchemaCompareScope) =>
-    [...new Set(await readNames(scope))].map(name => ({ name, innoDB: true }))));
+    [...new Set(await readNames(scope))].map(name => ({ name, baseTable: true, innoDB: true }))));
 
   useEffect(() => {
     alive.current = true;

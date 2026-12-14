@@ -52,6 +52,14 @@ export type MysqlDataTransferViewMapping = z.infer<typeof parentMapping>;
 export const mysqlDataTransferTableKey = ({ database, table }: MysqlDataTransferTableReference): string => JSON.stringify([database, table]);
 export const mysqlDataTransferEndpointSchema = z.object({ connectionId: id, database: mysqlBackupDatabase }).strict();
 export const mysqlDataTransferFieldsSchema = mysqlDataTransferEndpointSchema.extend({ table: mysqlBackupTableName, taskId: z.uuid() });
+const dependencyObject = z.object({ table: mysqlBackupTableName, kind: z.enum(['table', 'view']) }).strict();
+export const mysqlDataTransferDependenciesSchema = mysqlDataTransferEndpointSchema.extend({ taskId: z.uuid(),
+  objects: z.array(dependencyObject).min(1).max(mysqlDataTransferLimits.tables)
+    .refine(items => new Set(items.map(item => item.table.toLowerCase())).size === items.length, '传输依赖对象不能重名'),
+});
+export type MysqlDataTransferDependencyObject = z.infer<typeof dependencyObject>;
+export type MysqlDataTransferDependenciesInput = z.infer<typeof mysqlDataTransferDependenciesSchema>;
+export type MysqlDataTransferDependencies = (MysqlDataTransferDependencyObject & { references: MysqlDataTransferTableReference[] })[];
 export const mysqlDataTransferExistingModes = ['append', 'merge', 'updateExisting', 'insertMissing', 'replace', 'replaceRange'] as const;
 export const mysqlDataTransferTableModes = ['schema', 'all', ...mysqlDataTransferExistingModes] as const;
 const existingMode = z.enum(mysqlDataTransferExistingModes);
