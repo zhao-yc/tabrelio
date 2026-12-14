@@ -24,6 +24,7 @@ import {
 import type { PostgresConnection } from './connection';
 import type { PostgresSyncEvidence, PostgresSyncRow } from './dataCompare';
 import { readPostgresCompareKeys } from './compareKeys';
+import { readPostgresPartitionSyncScope, type PostgresPartitionSyncScope } from './partitionRows';
 import { tableDataKey } from '../tableDataDifferences';
 import { readPostgresSqlExportSettings, type PostgresSqlExportSettings, type PostgresTableBackupSql } from './sqlExport';
 import { readPostgresTableBackup } from './tableBackup';
@@ -50,6 +51,7 @@ interface Relation {
   oid: string;
   sql: string;
   kind: PostgresTablePage['relationKind'];
+  isPartition: boolean;
   columns: PostgresTableColumn[];
   typeOids: string[];
   keys: string[];
@@ -67,8 +69,18 @@ interface MappedSyncKeys {
   columns: Pick<PostgresTableColumn, 'name' | 'type'>[];
   selected: Map<string, { values: CellValue[]; before: boolean; after: boolean }>;
 }
-interface WriteGroup { expected: Relation; table: string; writes: Write[]; mapped?: { columns: string[]; keys: MappedSyncKeys }; }
+interface WriteGroup { expected: Relation; table: string; writes: Write[]; partition?: PostgresPartitionSyncScope;
+  mapped?: { columns: string[]; keys: MappedSyncKeys }; }
 export interface PostgresSyncGroup { evidence: PostgresSyncEvidence; table: string; rows: PostgresSyncRow[]; }
+
+/** 同批不能同时写入父表和覆盖范围内的子分区，也不能经异名引用重复写同一关系。 */
+export function requireDistinctPostgresSyncTargets(groups: readonly PostgresSyncGroup[]) {
+  const seen = new Set<string>();
+  for (const { table, evidence } of groups) for (const oid of evidence.partition?.members ?? [evidence.relation.oid]) {
+    if (seen.has(oid)) throw Error('右侧同步表或分区范围重叠：' + table);
+    seen.add(oid);
+  }
+}
 interface FilteredWriteMatch { sql: string; values: unknown[]; signature: string; count: number; }
 type FilteredWrite = { kind: 'update'; fields: PostgresTableField[] } | { kind: 'delete' };
 type ExportSource = { kind: 'copy'; write: (sink: (chunk: Buffer) => Promise<void>) => Promise<number> } |
@@ -119,7 +131,8 @@ const pageScope = ({ filter, sort }: Snapshot['options']) =>
 
 /** 每次从实际库读取关系、主键顺序、列权限与结构；标识符及类型显示均来自目录。 */
 export async function readRelation(connection: PostgresConnection, table: string,
-  { catalogueOnly = false, headerComments = false, referenceHints = false, enumHints = false, partitionTransfer = false } = {}): Promise<Relation> {
+  { catalogueOnly = false, headerComments = false, referenceHints = false, enumHints = false,
+    partitionTransfer = false, partitionSync = false } = {}): Promise<Relation> {
   const { schema, name } = postgresRelationName(table);
   const header = await connection.query(`
     SELECT c.oid, pg_catalog.pg_relation_filenode(c.oid), c.relkind, c.relispartition, c.relhasrules,
@@ -211,15 +224,18 @@ export async function readRelation(connection: PostgresConnection, table: string
     .filter(item => item.position > 0).sort((a, b) => a.position - b.position)
     .map(item => columns[item.index].name);
   const kind = info.c2 as Relation['kind'];
+  const isPartition = info.c3 === 't';
   const editable = kind === 'r' && info.c3 === 'f' && info.c4 === 'f';
-  // 分区传输会锁定并单独核对整棵树。常规网格写入与比较仍绑定原物理表。
-  const syncEligible = (editable || (partitionTransfer && kind === 'p' && info.c3 === 'f' && info.c4 === 'f')) &&
+  // 分区写入由传输或比较任务锁定并复核整棵树。普通网格仍只开放原物理表的编辑能力。
+  const treeEligible = info.c4 === 'f' && (partitionTransfer && kind === 'p' && info.c3 === 'f' ||
+    partitionSync && (kind === 'p' && (info.c3 === 'f' || isPartition) || kind === 'r' && isPartition));
+  const syncEligible = (editable || treeEligible) &&
     info.c12 === 't' && info.c10 === 'f';
   const syncColumns = columns.filter((_, index) => fields.rows[index].c6 === '114' ||
     valueOptionTypes.has(String(fields.rows[index].c6))).map(column => column.name);
   const { c13: _enumPrivilege, ...identity } = info;
   return {
-    oid: info.c0, sql: postgresIdentifier(schema) + '.' + postgresIdentifier(name), kind, columns, keys,
+    oid: info.c0, sql: postgresIdentifier(schema) + '.' + postgresIdentifier(name), kind, isPartition, columns, keys,
     typeOids: fields.rows.map(field => String(field.c6)),
     fingerprint: digest([identity, fields.rows.map(({ c12: _comment, c13: _reference, c14: _enumType, ...field }) => field)]),
     syncColumns,
@@ -297,10 +313,11 @@ function fieldExpression(field: PostgresTableField, relation: Relation, values: 
 }
 
 /** 一行只对应快照中的原物理版本，定位字段由引擎保管并通过协议绑定。 */
-function rowPredicate(values: unknown[], row: Pick<Original, 'tid' | 'version'>): string {
+function rowPredicate(values: unknown[], row: Pick<Original, 'tid' | 'version' | 'tableOid'>, partitioned = false): string {
   const pos = values.length + 1;
   values.push(row.tid, row.version);
-  return 'ctid = $' + pos + '::tid AND xmin = $' + (pos + 1) + '::xid';
+  return 'ctid = $' + pos + '::tid AND xmin = $' + (pos + 1) + '::xid' +
+    (partitioned ? ' AND tableoid = $' + values.push(row.tableOid) + '::oid' : '');
 }
 
 /** 关联读取和编辑共用原行核对。分区 OID、物理版本和完整值摘要都必须匹配。 */
@@ -1176,7 +1193,7 @@ export class PostgresTableWorkspace {
 
   /** 只使用可信原行版本和冻结的来源值编译绑定参数。 */
   private compileSyncGroup({ evidence, table, rows }: PostgresSyncGroup): WriteGroup {
-    const relation = evidence.relation;
+    const { relation, partition } = evidence;
     const fields = evidence.mappedKeys ? evidence.columns.map(name => relation.columns.find(column => column.name === name)!) : relation.columns;
     const positions = fields.map(column => evidence.columns.indexOf(column.name));
     const project = (row: CellValue[]) => Object.fromEntries(fields.map((_, index) => ['c' + index, row[positions[index]]]));
@@ -1188,6 +1205,7 @@ export class PostgresTableWorkspace {
     const selected: MappedSyncKeys['selected'] = new Map();
     const writes: Write[] = rows.map(({ before, after, version }) => {
       if (before && !version) throw Error('PostgreSQL 同步缺少右侧原行版本');
+      if (version && partition && !partition.leaves.has(version.tableOid)) throw Error('PostgreSQL 原行不属于所选目标分区');
       const original = before && version ? { ...version, digest: digest(project(before)), key: '' } : undefined;
       if (keys) {
         const row = before ?? after!;
@@ -1197,7 +1215,7 @@ export class PostgresTableWorkspace {
       if (!after) {
         if (!original) throw Error('PostgreSQL 同步缺少删除原行');
         const values: unknown[] = [];
-        return { kind: 'delete', original, values, sql: 'DELETE FROM ' + only(relation) + ' WHERE ' + rowPredicate(values, original) };
+        return { kind: 'delete', original, values, sql: 'DELETE FROM ' + only(relation) + ' WHERE ' + rowPredicate(values, original, !!partition) };
       }
       const expected = project(after);
       if (!original) {
@@ -1218,12 +1236,13 @@ export class PostgresTableWorkspace {
       const values: unknown[] = columns.map(({ key }) => bind(expected[key]));
       const assignments = columns.map(({ column }, index) => postgresIdentifier(column.name) + ' = $' + (index + 1));
       return { kind: 'update', original, values, expected, sql: 'UPDATE ' + only(relation) + ' SET ' + assignments.join(', ') +
-        ' WHERE ' + rowPredicate(values, original) + ' RETURNING ' + projection };
+        ' WHERE ' + rowPredicate(values, original, !!partition) + ' RETURNING ' + projection };
     });
     // 同批先删除已选的旧行，释放其唯一键后再更新和插入。全部仍在同一事务中。
     const order = { delete: 0, update: 1, insert: 2 };
     writes.sort((a, b) => order[a.kind] - order[b.kind]);
-    return { expected: relation, table, writes, ...(keys ? { mapped: { columns: evidence.columns, keys: { columns: keys, selected } } } : {}) };
+    return { expected: relation, table, writes, partition,
+      ...(keys ? { mapped: { columns: evidence.columns, keys: { columns: keys, selected } } } : {}) };
   }
 
   synchronize(evidence: PostgresSyncEvidence, table: string, rows: PostgresSyncRow[], connect: Connect,
@@ -1235,8 +1254,10 @@ export class PostgresTableWorkspace {
   async synchronizeBatch(groups: PostgresSyncGroup[], connect: Connect, configure: (connection: PostgresConnection) => Promise<void>): Promise<PostgresTableOutcome> {
     let receipt: PostgresTableOutcome | undefined;
     try {
+      requireDistinctPostgresSyncTargets(groups);
       const writes = groups.map(group => this.compileSyncGroup(group));
-      writes.sort((a, b) => a.expected.sql < b.expected.sql ? -1 : a.expected.sql > b.expected.sql ? 1 : 0);
+      const lockName = (group: WriteGroup) => group.partition?.lockTable ?? group.expected.sql;
+      writes.sort((a, b) => lockName(a) < lockName(b) ? -1 : lockName(a) > lockName(b) ? 1 : 0);
       await connect(async connection => {
         receipt = await this.applyTransactionGroups(connection, writes, undefined, undefined, configure);
       }, true);
@@ -1267,24 +1288,35 @@ export class PostgresTableWorkspace {
       if (synchronize) await synchronize(connection);
       if (checkSearchServer) await checkSearchServer(connection);
       // 首条 DML 前核对全部表的写权限、目录、侧效应与原行。
-      for (const { expected, table, writes, mapped } of groups) {
+      for (const { expected, table, writes, mapped, partition } of groups) {
         if (groups.length > 1) activeTable = expected.sql;
         const current = await readRelation(connection, table);
         if (current.fingerprint !== expected.fingerprint || current.sql !== expected.sql) throw Error('关系结构或权限已变化，请重新读取');
         // 筛选集合复核和写入期间阻止其他事务增删改，避免新匹配行在核对后进入原范围。
-        await connection.query('LOCK TABLE ' + only(current) + (filtered || synchronize ? ' IN SHARE ROW EXCLUSIVE MODE' : ' IN ROW EXCLUSIVE MODE'), undefined, small());
-        const locked = await readRelation(connection, table);
+        await connection.query('LOCK TABLE ' + (partition?.lockTable ?? only(current)) +
+          (filtered || synchronize ? ' IN SHARE ROW EXCLUSIVE MODE' : ' IN ROW EXCLUSIVE MODE'), undefined, small());
+        const locked = await readRelation(connection, table, { partitionSync: !!partition });
         const capabilities = synchronize ? locked.syncCapabilities : locked.capabilities;
         if (locked.fingerprint !== expected.fingerprint || writes.some(write => !capabilities[write.kind])) {
           throw Error('锁定后的关系结构或权限已变化，请重新读取');
         }
+        if (partition) {
+          const actual = await readPostgresPartitionSyncScope(connection, locked);
+          if (!actual || actual.lockTable !== partition.lockTable || actual.stamp !== partition.stamp)
+            throw Error('目标分区树已变化，整批未写入，请重新比较');
+        }
         if (synchronize) {
-          // 目标表锁保证检查后不能并发增删触发器或入向外键，防止对所选行以外的写入。
+          // 锁内核对所选分支上的触发器及引用分支或上级的外键，防止波及所选记录之外。
+          const members = partition?.members ?? [locked.oid];
           const effects = await connection.query(`SELECT
-            EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND NOT tgisinternal AND tgenabled <> 'D'),
-            EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = $1::oid)`,
-          [locked.oid], { rows: 1, bytes: 1024 });
+            EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=ANY($1::oid[]) AND NOT tgisinternal AND tgenabled<>'D'),
+            EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE contype='f' AND confrelid=ANY($2::oid[])),
+            pg_catalog.current_setting('session_replication_role')='origin' AND NOT EXISTS (
+              SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_constraint f ON f.oid=t.tgconstraint
+              WHERE t.tgrelid=ANY($1::oid[]) AND f.contype='f' AND t.tgenabled NOT IN ('O','A')
+            )`, [members, [...members, ...(partition?.ancestors ?? [])]], { rows: 1, bytes: 1024 });
           if (effects.rows[0]?.c0 !== 'f' || effects.rows[0]?.c1 !== 'f') throw Error('右侧表有启用的触发器或被外键引用，整批未写入');
+          if (partition && effects.rows[0]?.c2 !== 't') throw Error('目标分区的外键检查未正常启用，整批未写入');
         }
         if (mapped) await verifyMappedSyncKeys(connection, locked, mapped.keys, 'before');
         const projection = (mapped?.columns ?? locked.columns.map(column => column.name)).map(postgresIdentifier).join(', ');
@@ -1292,9 +1324,9 @@ export class PostgresTableWorkspace {
           const args: unknown[] = [];
           // 复制使用预览时冻结的值，原行只做写入前复核。仅有 DELETE 权限时由 DELETE
           // 自己加行锁，版本在预检后变化会使影响行数为零并回滚整批。
-          const rowLock = kind === 'insert' || kind === 'delete' && !locked.capabilities.update ? '' : ' FOR UPDATE';
+          const rowLock = kind === 'insert' || kind === 'delete' && !capabilities.update ? '' : ' FOR UPDATE';
           const row = await connection.query('SELECT ' + projection + ' FROM ' + only(locked) +
-            ' WHERE ' + rowPredicate(args, original) + rowLock, args, { rows: 2, bytes: 8 * 1024 * 1024 });
+            ' WHERE ' + rowPredicate(args, original, !!partition) + rowLock, args, { rows: 2, bytes: 8 * 1024 * 1024 });
           if (row.truncated || row.rows.length !== 1 || digest(row.rows[0]) !== original.digest) {
             throw Error('原记录已被修改、删除或替换，整批未写入，请刷新');
           }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { PostgresBatchSyncPreview, PostgresBatchSyncPreviewInput } from '../../shared/postgresBatchSync';
 import type { PostgresDataCompareInput, PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import type { PostgresSyncEvidence } from './dataCompare';
-import type { PostgresSyncGroup } from './tableWorkspace';
+import { requireDistinctPostgresSyncTargets, type PostgresSyncGroup } from './tableWorkspace';
 import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncFilterScope } from '../../shared/dataCompareBatchSync';
 
 type Compare = (input: Pick<PostgresDataCompareInput, 'source' | 'target' | 'mapping' | 'filter'>, capture: boolean) =>
@@ -43,6 +43,7 @@ export async function preparePostgresBatchSync(input: PostgresBatchSyncPreviewIn
       rows: details });
   }
   if (!groups.length) return null;
+  requireDistinctPostgresSyncTargets(groups);
   const confirmation = batchSyncConfirmation(tables.map(table => table.confirmation));
   const preview: PostgresBatchSyncPreview = { previewId: randomUUID(), confirmation, counts, tables };
   return { preview, groups };

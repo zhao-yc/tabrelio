@@ -1,4 +1,5 @@
 import { postgresBatchSyncZh as batchSync } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
+import { randomUUID } from 'node:crypto';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareBatchProfilesZh as batchProfiles, dataCompareProfilesZh as profiles } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
@@ -7,10 +8,139 @@ import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, ret
 import { navigationMenuItem } from './navigation-menu';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { postgresDataCompareZh as text, postgresDataSyncZh as sync } from '../../src/shared/postgresDataCompare';
+import type { PostgresConnectionProfile } from '../../src/shared/contracts';
+import type { PostgresBatchSyncPreviewInput } from '../../src/shared/postgresBatchSync';
 
 test.skip(process.env.DBARK_POSTGRES_DATA_COMPARE_NATIVE !== '1', '仅运行本轮隔离 PostgreSQL 数据比较');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
+
+test('PostgreSQL 分区表比较后按物理叶分区同步差异并验证整批回滚', async ({}, info) => {
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
+  const user = process.env.DBARK_POSTGRES_TEST_USER, password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
+  const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
+  if (!['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
+      process.env.DBARK_INTEGRATION_ENABLED !== '1' || !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) || targetDatabase !== database + '_target' ||
+      user !== database || !/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535 ||
+      ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]))
+    throw Error('只允许隔离源码 Electron 和本轮 SSH 回环实库');
+  const { page } = ownedDesktopResources(info);
+  const connection = { host: '127.0.0.1', port, user, password, connectionTimeoutMillis: 1500 };
+  const left = new Client({ ...connection, database }), right = new Client({ ...connection, database: targetDatabase });
+  const table = (name: string) => `"public"."sync_p_${name}"`;
+  const profile = (name: string, db: string): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port, user, password,
+    database: db, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`
+      CREATE TABLE ${table('src')} (zone int, id bigint, note text, PRIMARY KEY(zone,id));
+      CREATE TABLE ${table('src_leaf')} (LIKE ${table('src')} INCLUDING ALL);
+      INSERT INTO ${table('src')} VALUES (1,1,'选中更新'),(2,4,'选中新增'),(11,3,'保留');
+      INSERT INTO ${table('src_leaf')} VALUES (1,1,'仅叶分区');
+      CREATE TABLE ${table('src_move')} (code bigint, region int, content text);
+      INSERT INTO ${table('src_move')} VALUES (9007199254740993,52,'移动');
+      CREATE TABLE ${table('src_plain')} (id int PRIMARY KEY, note text);
+      INSERT INTO ${table('src_plain')} VALUES (1,'拒绝');
+    `);
+    await right.query(`
+      CREATE TABLE ${table('root')} (zone int, id bigint, note text, PRIMARY KEY(zone,id)) PARTITION BY RANGE(zone);
+      CREATE TABLE ${table('branch')} PARTITION OF ${table('root')} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+      CREATE TABLE ${table('first')} PARTITION OF ${table('branch')} FOR VALUES IN (1);
+      CREATE TABLE ${table('keep')} PARTITION OF ${table('branch')} DEFAULT;
+      CREATE TABLE ${table('outside')} PARTITION OF ${table('root')} DEFAULT;
+      INSERT INTO ${table('root')} VALUES (1,1,'旧'),(2,2,'选中删除'),(11,3,'保留');
+      CREATE TABLE ${table('move')} (id bigint, zone int, note text, untouched text) PARTITION BY RANGE(zone);
+      CREATE TABLE ${table('move_low')} PARTITION OF ${table('move')} FOR VALUES FROM (0) TO (40);
+      CREATE TABLE ${table('move_high')} PARTITION OF ${table('move')} FOR VALUES FROM (40) TO (60);
+      INSERT INTO ${table('move')} VALUES (9007199254740993,1,'旧值','保留原值');
+      CREATE TABLE ${table('plain')} (id int PRIMARY KEY, note text CONSTRAINT local_guard CHECK (note <> '拒绝'));
+      INSERT INTO ${table('plain')} VALUES (1,'原值');
+    `);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const input of profiles) saved.push((await window.dbark.invoke('connections.save', input)).id);
+      return saved;
+    }, [profile('分区比较来源', database), profile('分区比较目标', targetDatabase)]);
+    const source = { connectionId: ids[0], database }, target = { connectionId: ids[1], database: targetDatabase };
+    const read = async (from: string, into: string, filter?: { column: string; text: string }) => page.evaluate(input =>
+      window.dbark.invoke('postgres.compareData', input),
+      { source: { ...source, table: table(from) }, target: { ...target, table: table(into) }, ...(filter ? { filter } : {}), taskId: randomUUID() });
+    const compare = async (from = 'src', into = 'root', filter: { column: string; text: string } | undefined = { column: 'note', text: '选中' }) => {
+      const report = await read(from, into, filter);
+      expect(report.syncSnapshotId).toBeTruthy();
+      if (filter?.text) expect(report.filterScope).toBe('either-side');
+      const snapshotId = report.syncSnapshotId!;
+      const preview = await page.evaluate(input => window.dbark.invoke('postgres.compareData.syncPreview', input),
+        { snapshotId, selected: report.differences.map((_, i) => i) });
+      return { snapshotId, preview };
+    };
+    const apply = ({ snapshotId, preview }: Awaited<ReturnType<typeof compare>>) => page.evaluate(input =>
+      window.dbark.invoke('postgres.compareData.syncApply', input),
+      { snapshotId, previewId: preview.previewId, confirmation: preview.confirmation, taskId: randomUUID() });
+    const contents = async () => (await right.query(`SELECT id::text, note, tableoid::regclass::text AS leaf FROM ${table('root')} ORDER BY id`)).rows;
+    const physical = (await right.query(`SELECT ctid::text, xmin::text FROM ${table('root')} WHERE id IN (1,3)`)).rows;
+    expect(physical).toEqual([physical[0], physical[0]]);
+    const stale = await compare();
+    expect(stale.preview.counts).toEqual({ insert: 1, update: 1, delete: 1 });
+    await right.query(`UPDATE ${table('keep')} SET note='选中但已改' WHERE id=2`);
+    const changed = await contents();
+    expect(await apply(stale)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('原记录已被修改') });
+    expect(await contents()).toEqual(changed);
+    const oldTree = await compare();
+    await right.query(`CREATE TABLE ${table('extra')} PARTITION OF ${table('root')} FOR VALUES FROM (20) TO (30)`);
+    expect(await apply(oldTree)).toMatchObject({ outcome: 'notSent', message: expect.stringMatching(/分区树|结构或权限/) });
+    expect(await contents()).toEqual(changed);
+    const applied = await apply(await compare());
+    expect(applied, applied.message).toMatchObject({ outcome: 'committed', affected: 3 });
+    expect(await contents()).toEqual([
+      { id: '1', note: '选中更新', leaf: 'sync_p_first' }, { id: '3', note: '保留', leaf: 'sync_p_outside' },
+      { id: '4', note: '选中新增', leaf: 'sync_p_keep' },
+    ]);
+
+    const previewBatch = (pairs: PostgresBatchSyncPreviewInput['pairs'], actions: PostgresBatchSyncPreviewInput['actions']) =>
+      page.evaluate(input => window.dbark.invoke('postgres.compareData.batchPreview', input), { source, target, pairs, actions, taskId: randomUUID() });
+    await left.query(`UPDATE ${table('src')} SET note='需要再次同步' WHERE id=1`);
+    await expect(previewBatch([{ source: table('src'), target: table('branch') }, { source: table('src_leaf'), target: table('first') }], ['update']))
+      .rejects.toThrow('分区范围重叠');
+    const direct = await apply(await compare('src_leaf', 'first', { column: 'note', text: '' }));
+    expect(direct, direct.message).toMatchObject({ outcome: 'committed', affected: 1 });
+    await right.query(`CREATE FUNCTION ${table('noop')}() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+      CREATE TRIGGER reject_sync BEFORE UPDATE ON ${table('first')} FOR EACH ROW EXECUTE FUNCTION ${table('noop')}()`);
+    expect(await apply(await compare('src', 'branch', { column: 'note', text: '' })))
+      .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('启用的触发器') });
+    await right.query(`DROP TRIGGER reject_sync ON ${table('first')};
+      CREATE TABLE ${table('ref')} (zone int, id bigint, FOREIGN KEY(zone,id) REFERENCES ${table('root')}(zone,id) ON DELETE CASCADE);`);
+    await left.query(`UPDATE ${table('src_leaf')} SET note='有外键' WHERE id=1`);
+    expect(await apply(await compare('src_leaf', 'first', { column: 'note', text: '' })))
+      .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('被外键引用') });
+
+    const pairs = [{ source: table('src_move'), target: table('move'), mapping: [
+      { source: 'code', target: 'id', key: true }, { source: 'region', target: 'zone', key: false }, { source: 'content', target: 'note', key: false },
+    ] }, { source: table('src_plain'), target: table('plain') }];
+    const runBatch = async () => {
+      const preview = await previewBatch(pairs, ['update']);
+      expect(preview?.counts).toEqual({ insert: 0, update: 2, delete: 0 });
+      return page.evaluate(input => window.dbark.invoke('postgres.compareData.batchApply', input),
+        { previewId: preview!.previewId, confirmation: preview!.confirmation, taskId: randomUUID() });
+    };
+    const routed = async () => (await right.query(`SELECT zone,note,untouched,tableoid::regclass::text AS leaf FROM ${table('move')}`)).rows;
+    const beforeMove = await routed();
+    expect(await runBatch()).toMatchObject({ outcome: 'rolledBack', message: expect.stringContaining('local_guard') });
+    expect(await routed()).toEqual(beforeMove);
+    await left.query(`UPDATE ${table('src_plain')} SET note='通过' WHERE id=1`);
+    const moved = await runBatch();
+    expect(moved, moved.message).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect(await routed()).toEqual([{ zone: 52, note: '移动', untouched: '保留原值', leaf: 'sync_p_move_high' }]);
+    expect((await right.query(`SELECT note FROM ${table('plain')}`)).rows).toEqual([{ note: '通过' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
 
 test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async ({}, info) => {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';

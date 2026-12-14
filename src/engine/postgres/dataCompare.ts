@@ -7,18 +7,20 @@ import { postgresTableCondition } from '../../shared/postgresTableReadSql';
 import type { PostgresConnection } from './connection';
 import { readPostgresCompareKeys, type PostgresCompareKeyScope } from './compareKeys';
 import { readRelation } from './tableWorkspace';
+import { readPostgresPartitionSyncScope, type PostgresPartitionSyncScope } from './partitionRows';
 import { compareMappedTableData, compareTableData, matchedTablePositions, tableDataKey, type TableDataRead, type TableDataSnapshot } from '../tableDataDifferences';
 
 export interface PostgresCompareVersion { tid: string; version: string; tableOid: string; }
 export interface PostgresSyncRow { before?: CellValue[]; after?: CellValue[]; version?: PostgresCompareVersion; }
 export interface PostgresSyncEvidence {
   relation: Awaited<ReturnType<typeof readRelation>>;
+  partition?: PostgresPartitionSyncScope;
   columns: string[];
   mappedKeys?: string[];
   rows: PostgresSyncRow[];
 }
 interface Snapshot extends TableDataSnapshot {
-  sync?: { relation: PostgresSyncEvidence['relation']; versions: PostgresCompareVersion[] };
+  sync?: Pick<PostgresSyncEvidence, 'relation' | 'partition'> & { versions: PostgresCompareVersion[] };
 }
 export interface PostgresCompareRead extends TableDataRead<Snapshot> {
   readKeys(scope: PostgresCompareKeyScope, keys: readonly string[]): Promise<Snapshot | undefined>;
@@ -55,7 +57,8 @@ export async function inPostgresCompareSnapshot<T>(connection: PostgresConnectio
 export async function readPostgresCompareTable(connection: PostgresConnection, endpoint: PostgresDataCompareEndpoint, filter: PostgresDataCompareInput['filter'], check: () => void,
   { capture, mapping, side }: { capture: boolean; mapping?: DataCompareMapping; side: CompareSide }): Promise<PostgresCompareRead> {
   check();
-  const relation = await readRelation(connection, endpoint.table);
+  const target = capture && side === 'target';
+  const relation = await readRelation(connection, endpoint.table, { partitionSync: target });
   check();
   if (!['r', 'p'].includes(relation.kind) || (!mapping && !relation.keys.length)) throw Error('两侧须选择有主键的 PostgreSQL 普通表或分区表');
   if (relation.kind === 'p') {
@@ -77,23 +80,28 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
     if (!fullColumns.some(column => column.name === name)) throw Error((side === 'source' ? '左侧' : '右侧') + '表缺少筛选列「' + name + '」');
     return postgresIdentifier(name);
   }, value => '$' + args.push(value));
-  const withVersion = capture && side === 'target' && (mapping
+  const canCapture = target && (mapping
     ? Object.values(relation.syncCapabilities).some(Boolean) && mapping.every(({ target, key }) => {
       const column = relation.columns.find(column => column.name === target);
       return column && relation.syncColumns.includes(target) && (!column.generated || (key && column.identityAlways));
     })
     : relation.syncCompatible);
+  const partitioned = relation.kind === 'p' || relation.isPartition;
+  const partition = canCapture && partitioned ? await readPostgresPartitionSyncScope(connection, relation) : undefined;
+  const withVersion = canCapture && (!partitioned || !!partition);
+  check();
   const table = (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql;
   const snapshot = (raw: DataRow[], includeVersion: boolean): Snapshot => {
     const rows = raw.map(row => columns.map((_, index) => row['c' + index]));
     if (!includeVersion) return { keys, columns, rows };
     const versions = raw.map(row => {
       const [tid, version, tableOid] = JSON.parse(String(row['c' + columns.length]));
-      if (typeof tid !== 'string' || !/^\(\d+,\d+\)$/.test(tid) || typeof version !== 'string' || !/^\d+$/.test(version) || tableOid !== relation.oid)
+      if (typeof tid !== 'string' || !/^\(\d+,\d+\)$/.test(tid) || typeof version !== 'string' || !/^\d+$/.test(version) ||
+          typeof tableOid !== 'string' || (partition ? !partition.leaves.has(tableOid) : tableOid !== relation.oid))
         throw Error('PostgreSQL 比较无法确认右侧原行版本');
       return { tid, version, tableOid };
     });
-    return { keys, columns, rows, sync: { relation, versions } };
+    return { keys, columns, rows, sync: { relation, versions, partition } };
   };
   const read = async (includeVersion: boolean): Promise<Snapshot | undefined> => {
     const result = await connection.query(
@@ -107,8 +115,8 @@ export async function readPostgresCompareTable(connection: PostgresConnection, e
     return snapshot(result.rows, includeVersion);
   };
   let filtered = await read(!condition && withVersion);
-  // 行版本也占字节。普通比较的映射证据超过预算时仍可读取只读结果。
-  if (!filtered && !condition && withVersion && mapping) filtered = await read(false);
+  // 行版本也占字节。映射或分区比较的写入证据超过预算时仍可读取只读结果。
+  if (!filtered && !condition && withVersion && (mapping || partition)) filtered = await read(false);
   if (!filtered) throw Error('PostgreSQL 比较超过每侧 10,000 行或 8 MiB，请缩小筛选范围');
   const original = filtered;
   return { filtered, async readKeys(scope, lookupKeys) {
@@ -131,7 +139,7 @@ export function comparePostgresSnapshots(source: TableDataRead<Snapshot>, target
   const matched = filtered ? matchedTablePositions(source, target, !!mapping) : undefined;
   const narrow = ({ rows, sync, ...table }: Snapshot, positions: number[]): Snapshot => ({
     ...table, rows: positions.map(index => rows[index]),
-    ...(sync ? { sync: { relation: sync.relation, versions: positions.map(index => sync.versions[index]) } } : {}),
+    ...(sync ? { sync: { ...sync, versions: positions.map(index => sync.versions[index]) } } : {}),
   });
   const [left, right] = matched && source.complete && target.complete
     ? [narrow(source.complete, matched.source), narrow(target.complete, matched.target)]
@@ -143,7 +151,7 @@ export function comparePostgresSnapshots(source: TableDataRead<Snapshot>, target
   const result = mapping ? compareMappedTableData(left, right, sharedSnapshot, 'PostgreSQL', mapping, collect)
     : compareTableData(left, right, sharedSnapshot, 'PostgreSQL', collect);
   if (filtered) result.filterScope = matched ? 'either-side' : 'independent';
-  if (sync && rows.length) capture?.({ relation: sync.relation, columns: right.columns.map(column => column.name),
+  if (sync && rows.length) capture?.({ relation: sync.relation, partition: sync.partition, columns: right.columns.map(column => column.name),
     ...(mapping ? { mappedKeys: right.keys } : {}), rows });
   return result;
 }

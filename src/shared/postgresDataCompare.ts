@@ -77,7 +77,7 @@ export interface PostgresDataSyncPreview {
 }
 export const postgresDataSyncZh = {
   scope: '同步只修改所选右侧行，使用本次比较时的左侧原值。显式写入标识值时，关联序列保持当前值。',
-  unavailable: '同步需要完整比较和支持写入的右侧普通表。',
+  unavailable: '同步需要完整比较和支持写入的右侧表。',
   select: '选择同步差异', count: (value: number) => '已选 ' + value + ' 行',
   preview: '预览同步到右侧', apply: '确认同步到右侧', back: '返回差异列表',
   confirm: '输入准确的右侧目标', working: '正在同步到右侧',

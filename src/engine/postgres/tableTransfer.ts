@@ -22,11 +22,11 @@ import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresT
 import { readPostgresTransferOrder } from './tableTransferOrder';
 import { preparePostgresTransferPartitionBatch, type PostgresTransferPartitionPlan } from './tableTransferPartitions';
 import type { PostgresPartitionAdditionPlan } from './structurePartitions';
+import { readPostgresPartitionRows } from './partitionRows';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
 type TransferWrites = { insert: boolean; update: boolean; delete: boolean };
-const partitionLimit = 1024;
 const relationRange = (table: { kind: string; sql: string }) => (table.kind === 'p' ? '' : 'ONLY ') + table.sql;
 
 async function start(connection: PostgresConnection, sql: string, check: () => void) {
@@ -41,34 +41,10 @@ async function start(connection: PostgresConnection, sql: string, check: () => v
 
 /** 只接受本地持久分区树，同时为预览冻结边界、叶分区、约束和索引的目录版本。 */
 async function readTransferPartitions(connection: PostgresConnection, root: string, writing: boolean, allowRowSecurity: boolean) {
-  const result = await connection.query(`
-    WITH RECURSIVE tree(oid, parent, pending) AS (
-      SELECT $1::oid, 0::oid, false
-      UNION ALL
-      SELECT i.inhrelid, i.inhparent, COALESCE((pg_catalog.to_jsonb(i)->>'inhdetachpending')::boolean, false)
-      FROM pg_catalog.pg_inherits i JOIN tree p ON i.inhparent = p.oid
-    ), bounded AS MATERIALIZED (SELECT * FROM tree LIMIT ${partitionLimit + 1})
-    SELECT c.oid::text, c.relkind::text,
-      c.relpersistence='p' AND c.relkind IN ('r','p') AND NOT c.relhasrules AND (NOT c.relrowsecurity OR $3::boolean)
-        AND NOT p.pending AND c.relispartition=(p.parent<>0)
-        AND (NOT $2::boolean OR NOT EXISTS (
-          SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgenabled<>'D'
-        )),
-      pg_catalog.md5(pg_catalog.jsonb_build_array(p.parent, c.xmin::text, pg_catalog.pg_relation_filenode(c.oid),
-        pg_catalog.pg_get_expr(c.relpartbound,c.oid), pg_catalog.pg_get_partkeydef(c.oid),
-        ARRAY(SELECT pg_catalog.jsonb_build_array(k.oid, k.xmin::text) FROM pg_catalog.pg_constraint k
-          WHERE k.conrelid=c.oid ORDER BY k.oid),
-        ARRAY(SELECT pg_catalog.jsonb_build_array(i.indexrelid, i.xmin::text) FROM pg_catalog.pg_index i
-          WHERE i.indrelid=c.oid ORDER BY i.indexrelid))::text), pg_catalog.row_security_active(c.oid)
-    FROM bounded p LEFT JOIN pg_catalog.pg_class c ON c.oid=p.oid ORDER BY p.oid
-  `, [root, writing, allowRowSecurity], { rows: partitionLimit + 1, bytes: 128 * 1024 });
-  if (result.truncated || result.rows.length > partitionLimit) throw Error('分区树超过单表传输的目录预算');
-  const parent = result.rows.find(row => row.c0 === root && row.c1 === 'p');
-  const valid = (parent?.c4 === 't' || parent?.c4 === 'f') && result.rows.every(row =>
-    typeof row.c0 === 'string' && /^\d+$/.test(row.c0) && row.c2 === 't' && typeof row.c3 === 'string');
-  if (!valid) throw Error('传输需要完整的本地持久分区树；外部分区、待分离分区、规则、行级安全及有效目标触发器须先处理');
-  return { members: result.rows.map(row => String(row.c0)), leaves: result.rows.filter(row => row.c1 === 'r').map(row => String(row.c0)),
-    stamp: JSON.stringify(result.rows), rowSecurityActive: parent?.c4 === 't' };
+  const { tree, overflow } = await readPostgresPartitionRows(connection, root, writing, allowRowSecurity);
+  if (overflow) throw Error('分区树超过单表传输的目录预算');
+  if (!tree) throw Error('传输需要完整的本地持久分区树；外部分区、待分离分区、规则、行级安全及有效目标触发器须先处理');
+  return tree;
 }
 
 async function relation(connection: PostgresConnection, table: string, writes: TransferWrites | undefined,
