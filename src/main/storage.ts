@@ -22,6 +22,7 @@ import { assertSqlExpressionWidthWrite, readSqlExpressionWidth } from '../shared
 import { recoverSqliteImportTask } from '../shared/sqliteTableImportFact';
 import { recoverSqliteWriteTask } from '../shared/sqliteWriteFact';
 import { recoverDataSyncTask } from '../shared/dataSyncReceipt';
+import { recoverDataTransferTask } from '../shared/dataTransferReceipt';
 import { recoverSqliteTableCreateTask } from '../shared/sqliteTableCreateFact';
 import { assertQueryTabPinWrite } from '../shared/queryTabPin';
 import { assertObjectBrowserTabs, readObjectBrowserTabs } from '../shared/objectBrowser';
@@ -268,6 +269,11 @@ export class LocalStore {
     for (const task of storedTasks) if ((task.dataSyncReceipt !== undefined || task.batchSyncReceipt !== undefined) &&
       /^(postgres|mysql)\.compareData\.(batchApply|syncApply)$/.test(task.kind)) {
       const restored = recoverDataSyncTask(task);
+      if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
+    }
+    for (const task of storedTasks) if (task.dataTransferReceipt !== undefined &&
+      (task.kind === 'mysql.dataTransfer.apply' || task.kind === 'mysql.dataTransfer.crossApply')) {
+      const restored = recoverDataTransferTask(task);
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     // 索引DDL按独立语句事实恢复；只读目录与能力、表达式和SQL均不随任务恢复。

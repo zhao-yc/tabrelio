@@ -14,6 +14,8 @@ import type { MysqlBatchSyncPreviewInput } from '../shared/mysqlBatchSync';
 import { requireBatchSyncSelection, type BatchSyncApplyInput } from '../shared/dataCompareBatchSync';
 import { createBatchSyncReceipt, createDataSyncReceipt, dataSyncReceiptMessage, dataSyncReceiptStatus, syncReceiptCount,
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
+import { dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
+  type DataTransferReceipt } from '../shared/dataTransferReceipt';
 import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreview, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
@@ -649,8 +651,8 @@ function engineTaskEvent(event:TaskEvent):void {
 
 /** 任务进度只保留概要；分批结果直接传输，不把整批数据写入配置库。 */
 function taskEvent(event: TaskEvent, deliverInsert=true): void {
-  // 数据同步回执只从 Main 保存的原写入任务附加，普通进度事件不能声明提交或改写范围。
-  const { dataSyncReceipt: _untrustedSyncReceipt, ...taskProgress } = event; event = taskProgress;
+  // 数据同步与传输回执只从 Main 原写入任务附加，普通进度事件不能声明提交或改写范围。
+  const { dataSyncReceipt: _untrustedSyncReceipt, dataTransferReceipt: _untrustedTransferReceipt, ...taskProgress } = event; event = taskProgress;
   if (event.tableFilteredDelete) {
     const next = mergeTableFilteredDeleteProgress(filteredDeleteProgress.get(event.taskId), event.tableFilteredDelete);
     filteredDeleteProgress.set(event.taskId, next); event = { ...event, tableFilteredDelete: next }; filteredDeletes.observe();
@@ -722,19 +724,34 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
   const syncReceipt = current?.dataSyncReceipt;
   if (syncReceipt) event = { ...event, dataSyncReceipt: structuredClone(syncReceipt), status: dataSyncReceiptStatus(syncReceipt),
     progress: syncReceipt.outcome === 'committed' ? 100 : 0, message: dataSyncReceiptMessage(syncReceipt) };
+  const transferReceipt = current?.dataTransferReceipt;
+  if (transferReceipt) {
+    const status = dataTransferTaskStatus(transferReceipt, current?.status === 'cancelled' ? 'cancelled' : event.status);
+    event = { ...event, dataTransferReceipt: transferReceipt, status, message: dataTransferReceiptZh[transferReceipt.outcome],
+      progress: status === 'completed' ? 100 : status === 'running' ? Math.min(event.progress, 99) : 0 };
+  }
   if (current?.kind === 'sqlite.tableEdit.apply') sqliteEdits.observe();
   if (current?.kind === 'table.exportFiltered' || current?.kind === 'sqlite.tableExport' || current?.kind === 'sqlite.queryExport' || current?.kind === 'sqlite.workbookExport' || current?.kind === 'postgres.workbookExport' || current?.kind === 'mysql.workbookExport') tableFilteredExports.observe(event.taskId);
   if (current) {
     // 服务器错误可能回显已绑定值；参数查询的失败细节仅送给当前界面，不写入磁盘任务记录。
-    const message = syncReceipt ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
+    const message = syncReceipt || transferReceipt ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
     const record = { ...current, status: event.status, progress: event.progress, message,
-      finishedAt: event.status === 'running' ? undefined : (syncReceipt ? current.finishedAt : undefined) ?? new Date().toISOString() };
+      finishedAt: event.status === 'running' ? undefined : (syncReceipt || transferReceipt ? current.finishedAt : undefined) ?? new Date().toISOString() };
     tasks.set(event.taskId, record);
     if (event.status !== 'running' || Date.now() - (lastPersist.get(event.taskId) ?? 0) > 1000) {
       persistAuxiliary(() => store.saveTask(record)); lastPersist.set(event.taskId, Date.now());
     }
   }
   if (deliverInsert && window && !window.isDestroyed()) window.webContents.send('dbark:task', event);
+}
+
+/** 只结算原发送任务。晚到的进度事件不能覆盖已经取得的提交事实。 */
+function publishDataTransferReceipt(taskId: string, receipt: DataTransferReceipt, cancelled = false) {
+  const task = tasks.get(taskId);
+  if (task?.dataTransferReceipt?.outcome !== 'pending') return;
+  tasks.set(taskId, { ...task, dataTransferReceipt: receipt });
+  try { taskEvent({ taskId, status: dataTransferTaskStatus(receipt, cancelled ? 'cancelled' : task.status), progress: 0, message: dataTransferReceiptZh[receipt.outcome] }); }
+  catch { /* 通知失败不改变原数据库回包。 */ }
 }
 
 /** 文件只能来自用户打开/保存对话框；数据库进程收到的是主进程解析后的实际路径。 */
@@ -2557,6 +2574,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'schema.columns.release') return columnsMain.release(columnRequest!, input);
   const dataTransfer = command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
     command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply';
+  const transferApply = command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';
   if (dataTransfer) {
     if (shuttingDown) throw Error('客户端正在退出，不能开始数据传输');
     connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId);
@@ -3697,6 +3715,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   const taskId: string | undefined = command !== 'query.cancel' ? input.taskId : undefined;
   const startedAt = new Date().toISOString(); const start = Date.now();
   if (taskId) {
+    if (transferApply && store.tasks().some(task => task.id === taskId)) throw Error('传输任务编号已使用，请重新发起操作');
     if (tasks.has(taskId)||completionTasks.has(taskId)||savedQueryPages?.owns(taskId)||historyPages?.owns(taskId)||(typeof historyDelete!=='undefined'&&historyDelete?.owns(taskId))) throw new Error('任务编号已使用，请重新发起操作');
     const task: TaskRecord = { id: taskId, kind: command, status: 'running', progress: 0, message: tableValueOptionsRead ? '正在读取服务器不同值' : command === 'query.databaseSwitch' ? '正在切换默认数据库' : '正在执行', startedAt };
     tasks.set(taskId, task); store.saveTask(task);
@@ -3785,7 +3804,18 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       input = { ...input, owner: networkCompareOwner(columns!), connectionRevision: store.connectionRevision() };
       if (dataTransfer) {
         connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId);
-        input = { ...input, sourceProfile: store.resolveConnection(input.source.connectionId), targetProfile: store.resolveConnection(input.target.connectionId) };
+        const sourceProfile = store.resolveConnection(input.source.connectionId), targetProfile = store.resolveConnection(input.target.connectionId);
+        input = { ...input, sourceProfile, targetProfile };
+        if (transferApply && taskId) {
+          const receipt = dataTransferReceiptSchema.parse({ kind: command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
+            source: { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
+            target: { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect },
+            outcome: 'pending', tables: [],
+          });
+          const record = { ...tasks.get(taskId)!, dataTransferReceipt: receipt, message: dataTransferReceiptZh.pending };
+          // 先落盘已登记端点，再投递写入。进程退出后保留核对目标所需的最小记录。
+          store.saveTask(record); tasks.set(taskId, record);
+        }
       }
     }
     if (command.startsWith('schema.compare')) {
@@ -3815,8 +3845,10 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         throw reason;
       }
     }
-    if (command === 'mysql.dataTransfer.crossApply' && result.status !== 'committed' && taskId && tasks.get(taskId)?.status !== 'cancelled')
-      taskEvent({ taskId, status: 'failed', progress: 0, message: result.message });
+    if (transferApply && taskId) {
+      const receipt = tasks.get(taskId)?.dataTransferReceipt;
+      if (receipt) publishDataTransferReceipt(taskId, finishDataTransferReceipt(receipt, result));
+    }
     if (batchWorkbookSource) {
       columnsMain.assertCapturedOwner(columns);
       if (batchWorkbookSource.grant !== importBatchGrant || store.connectionRevision() !== batchWorkbookSource.grant.revision)
@@ -3953,6 +3985,10 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     const message = command === 'postgres.table.import' ? 'PostgreSQL 导入未确认提交，请在原窗口核对回执' :
       (command === 'postgres.query.export' || command === 'postgres.table.export') ? (preparing.cancelled ? 'PostgreSQL 导出已取消' : 'PostgreSQL 导出未正常完成，请核对所选文件') :
       error instanceof Error ? error.message : '操作失败';
+    if (transferApply && taskId) {
+      const receipt = tasks.get(taskId)?.dataTransferReceipt;
+      if (receipt) publishDataTransferReceipt(taskId, { ...receipt, outcome: sentToEngine ? 'unknown' : 'not-sent' }, preparing.cancelled);
+    }
     if (taskId && tasks.get(taskId)?.status === 'running') taskEvent({ taskId, status: preparing.cancelled || error instanceof SavedQuerySearchCancelled ? 'cancelled' : 'failed', progress: 0, message, ...(structureCommand ? { [structurePurpose === 'tableCreate' ? 'tableCreate' : structurePurpose === 'tableCopyData' ? 'tableCopyData' : structurePurpose === 'tableCopyStructure' ? 'tableCopyStructure' : structurePurpose === 'databaseDrop' ? 'databaseDrop' : structurePurpose === 'databaseDefaultEncoding' ? 'databaseDefaultEncoding' : structurePurpose === 'databaseCreate' ? 'databaseCreate' : structurePurpose === 'tableRename' ? 'tableRename' : structurePurpose === 'tableAutoIncrement' ? 'tableAutoIncrement' : structurePurpose === 'tableDefaultEncoding' ? 'tableDefaultEncoding' : structurePurpose === 'tableDrop' ? 'tableDrop' : structurePurpose === 'tableTruncate' ? 'tableTruncate' : structurePurpose === 'tableChecks' ? 'tableChecks' : structurePurpose === 'tableComment' ? 'tableComment' : structurePurpose === 'indexes' ? 'indexPatch' : structurePurpose === 'foreignKeys' ? 'foreignKeyPatch' : 'columnPatch']: { phase: 'connecting' as const, ddlSubmitted: sentToEngine && command === structurePrefix + 'apply', ddlCompleted: false, definitionVerified: false, outcome: sentToEngine && command === structurePrefix + 'apply' ? 'unknown' as const : 'not-sent' as const, ...structureProgress.get(taskId), ...(structurePurpose === 'tableChecks' ? tableChecksFailureProgress(sentToEngine && command === structurePrefix + 'apply', structureProgress.get(taskId)) : {}) } } : {}), ...(command === 'query.exportStream' ? { queryExport: { phase: 'preparing' as const, statementsCompleted: 0, rowsWritten: 0, bytesWritten: 0, fileCommitted: false, ...exportProgress.get(taskId), sqlMayHaveExecuted: sentToEngine, transactionKnown: false } } : {}) });
     if (history && pendingHistory?.executionSqlReceived) persistAuxiliary(() => store.addHistory({ ...history, elapsedMs: Date.now() - start, error: persistedQueryError(command, message) }));
     if (command === 'table.apply' && taskId && writeTraceOwner?.trace) {

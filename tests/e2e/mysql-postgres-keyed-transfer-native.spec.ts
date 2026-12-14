@@ -94,6 +94,9 @@ test('跨库按唯一键合并、按主键更新和补入，核对失效预览�
     await preview();
     await submit.click();
     await expect(outcome).toContainText('本批记录均已回滚');
+    expect(await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).toContainEqual(expect.objectContaining({
+      status: 'failed', dataTransferReceipt: expect.objectContaining({ kind: 'cross-engine', outcome: 'rolled-back', tables: [] }),
+    }));
     expect(await merged()).toEqual([{ id: 100, amount: '7.000000' }]);
     expect((await target.query('SELECT id,note FROM public.keyed_skip_dst')).rows).toEqual([{ id: 1, note: '原值' }]);
 
@@ -101,6 +104,16 @@ test('跨库按唯一键合并、按主键更新和补入，核对失效预览�
     await preview();
     await submit.click();
     await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.written(4));
+    const committed = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'completed');
+    expect(committed).toMatchObject({ status: 'completed', dataTransferReceipt: {
+      source: { dialect, database: mysqlDb, connection: '隔离 ' + dialect },
+      target: { dialect: 'postgresql', database: name, connection: '隔离 PostgreSQL' },
+      tables: expect.arrayContaining([
+        expect.objectContaining({ name: expect.stringContaining('keyed_merge_dst'), rows: 2, matchedRows: 1, insertedRows: 1, skippedSourceRows: 0 }),
+        expect.objectContaining({ name: expect.stringContaining('keyed_skip_dst'), rows: 1, matchedRows: 0, insertedRows: 1, skippedSourceRows: 1 }),
+      ]),
+    } });
     expect(await merged()).toEqual([{ id: 12, amount: '2.123456' }, { id: 100, amount: '9007199254740993.012345' }]);
     expect((await target.query('SELECT area FROM public.keyed_merge_dst WHERE id=100')).rows).toEqual([{ area: 'NORTH' }]);
     expect((await target.query('SELECT id,note,local_note FROM public.keyed_update_dst')).rows).toEqual([{ id: 1, note: '更新', local_note: '保留' }]);

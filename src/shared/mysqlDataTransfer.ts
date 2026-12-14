@@ -226,6 +226,7 @@ export interface MysqlDataTransferPreview {
 }
 export interface MysqlDataTransferResult {
   status: 'completed' | 'incomplete' | 'unknown';
+  dataOutcome?: import('./dataTransferReceipt').MysqlTransferDataOutcome;
   tables: (MysqlDataTransferTableLabel & { structure: 'pending' | 'submitted' | 'created' | 'existing' | 'updated'; rows: number | null; replacedRows?: number;
     matchedRows?: number; insertedRows?: number; skippedSourceRows?: number;
     foreignKeys?: 'pending' | 'submitted' | 'verified' })[];

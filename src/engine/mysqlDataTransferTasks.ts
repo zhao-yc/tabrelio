@@ -400,10 +400,12 @@ export class MysqlDataTransferTasks {
     const staging = [...contents.values()].some(mode => mode !== 'schema') ? new MysqlDataTransferStaging(sourceSnapshot?.key) : undefined;
     this.previews.delete(checked.previewId);
     this.running = true;
-    const result = status(plan);
+    const result: MysqlDataTransferResult = { ...status(plan), dataOutcome: staging ? 'not-sent' : 'not-requested' };
     const hasStructureProgress = () => result.tables.some(table => table.structure !== 'pending' && table.structure !== 'existing');
     let failure: unknown;
-    let committing = false, protectedCommand = false, dataRolledBack = false, existingWritesStarted = false, stage = '重新核对源和目标';
+    let committing = false, protectedCommand = false, existingWritesStarted = false, stage = '重新核对源和目标';
+    // 数据事实只随实际写入和事务回包推进，建表与触发器仍各自保留原确认状态。
+    const writeExisting = () => { existingWritesStarted = true; result.dataOutcome = 'unknown'; };
     try {
       return await this.ports.target(checked.target, checked.taskId, async context => {
         const request = plan.request, { target } = request;
@@ -613,8 +615,7 @@ export class MysqlDataTransferTasks {
             for (const { table, where, before } of [...replacement].reverse()) {
               if (!before.records) continue;
               stage = '删除目标原有记录 ' + table.name;
-              const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferDeleteSql(target, table, where),
-                () => { existingWritesStarted = true; });
+              const { rows } = await structureTaskQuery<ResultSetHeader>(context, transferDeleteSql(target, table, where), writeExisting);
               if (rows.warningStatus !== 0 || rows.affectedRows !== before.records)
                 throw Error('删除的记录数与替换预览不一致');
             }
@@ -628,15 +629,16 @@ export class MysqlDataTransferTasks {
             const matched = merging.get(index);
             for await (const batch of staging.read(stagedIndex++, table, summary, context.checkCancelled)) {
               try {
-                if (matched) await writeTransferMergeRows(context, target, matched.columns, matched.state, batch, staging.digestKey, () => { existingWritesStarted = true; });
+                if (matched) await writeTransferMergeRows(context, target, matched.columns, matched.state, batch, staging.digestKey, writeExisting);
                 else {
                   if (plan.existing[index]) existingWritesStarted = true;
+                  result.dataOutcome = 'unknown';
                   await writeTransferRows(context, target, table, batch);
                 }
               }
               catch (error) {
                 // 约束拒绝只终止当前 INSERT；先确认事务回滚，再报告之前的写入和删除均已撤销。
-                try { await structureTaskQuery(context, 'ROLLBACK'); dataRolledBack = true; }
+                try { await structureTaskQuery(context, 'ROLLBACK'); result.dataOutcome = 'rolled-back'; }
                 catch { /* 连接或取消阻断了回滚确认，沿用未确认提交的回执。 */ }
                 throw error;
               }
@@ -665,7 +667,7 @@ export class MysqlDataTransferTasks {
               if (actual.digest !== rows.digest || actual.records !== rows.records || actual.bytes !== rows.bytes)
                 throw Error('目标写入回读与来源快照不一致');
             } catch (error) {
-              try { await structureTaskQuery(context, 'ROLLBACK'); dataRolledBack = true; }
+              try { await structureTaskQuery(context, 'ROLLBACK'); result.dataOutcome = 'rolled-back'; }
               catch { /* 未收到回滚确认时保留未确认回执。 */ }
               throw error;
             }
@@ -679,7 +681,7 @@ export class MysqlDataTransferTasks {
             if (rows.length) {
               stage += ' 时发现缺少父记录';
               await structureTaskQuery(context, 'ROLLBACK');
-              dataRolledBack = true;
+              result.dataOutcome = 'rolled-back';
               throw Error('存在未满足的外键约束');
             }
           }
@@ -696,13 +698,14 @@ export class MysqlDataTransferTasks {
             stage = '提交前核对目标自增计数 ' + table.name;
             if (await readTransferAutoIncrement(context, target, table.name) !== table.autoIncrement) {
               await structureTaskQuery(context, 'ROLLBACK');
-              dataRolledBack = true;
+              result.dataOutcome = 'rolled-back';
               throw Error('写入后的目标自增计数与来源快照不一致');
             }
           }
           stage = '提交数据事务';
-          await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; });
+          await structureTaskQuery(context, 'COMMIT', () => { protectedCommand = true; committing = true; result.dataOutcome = 'unknown'; });
           committing = false; protectedCommand = false;
+          result.dataOutcome = 'committed';
           staged.forEach((rows, index) => {
             if (!rows) return;
             const matched = merge.get(index), replaced = replacementByIndex.get(index);
@@ -741,7 +744,7 @@ export class MysqlDataTransferTasks {
       }, { tables: [...plan.destinations.map(table => table.name), ...plan.views.map(view => view.name)], protected: () => protectedCommand });
     } catch (error) {
       failure = error;
-      if (!existingWritesStarted && !hasStructureProgress()) throw error;
+      if (!existingWritesStarted && !hasStructureProgress() && result.dataOutcome !== 'committed') throw error;
       const unconfirmed = committing || result.status === 'completed' || result.tables.some(table => table.structure === 'submitted' || table.foreignKeys === 'submitted') ||
         result.triggers?.some(trigger => trigger.status === 'submitted');
       result.status = unconfirmed ? 'unknown' : 'incomplete';
@@ -750,7 +753,7 @@ export class MysqlDataTransferTasks {
       const detail = error instanceof ViewProjectionError || error instanceof TriggerCompilationError ? error.message + '。' : '';
       const retainedViews = result.tables.some(table => table.kind === 'view' && table.structure === 'created') ? '已核对创建的视图保留。' : '';
       result.message = stage + serverCode + '。' + detail + (unconfirmed ? '部分操作或连接收尾尚未确认，请核对目标库及回执。' :
-        dataRolledBack ? onlyExisting ? '整批' + existingAction + '已回滚。' : '整批数据已回滚，已建表和外键保留。' :
+        result.dataOutcome === 'rolled-back' ? onlyExisting ? '整批' + existingAction + '已回滚。' : '整批数据已回滚，已建表和外键保留。' :
           result.triggers?.length && result.tables.some(table => table.rows !== null) ? '已验证提交的数据保留，请核对未装配的触发器。' :
           onlyExisting ? existingAction + '事务未确认提交。' : staging ? '已确认创建的表保留，数据事务未确认提交。' :
             viewSync ? '已核对的视图变更保留。' : !plan.destinations.length ? '' : '已确认建表及补齐的外键保留。') + retainedViews;
@@ -759,7 +762,7 @@ export class MysqlDataTransferTasks {
       try { await staging?.dispose(); }
       catch (error) {
         const message = '加密暂存文件清理未确认。';
-        if (!existingWritesStarted && !hasStructureProgress())
+        if (!existingWritesStarted && !hasStructureProgress() && result.dataOutcome !== 'committed')
           throw new AggregateError([failure, error], (failure instanceof Error ? failure.message + '。' : '') + message);
         result.message = (result.message ?? '') + message;
       } finally { sourceSnapshot?.key.fill(0); this.running = false; }

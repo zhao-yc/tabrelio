@@ -1,7 +1,9 @@
 import mysql from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
+import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { mysqlDataTransferProfilesZh as profiles, mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -104,6 +106,17 @@ test('写入已有 InnoDB 表时同批迁移依赖视图，并在记录冲突时
     await confirmPlan();
     const receipt = dialog.getByRole('status');
     await expect(receipt.filter({ hasText: transfer.incomplete })).toContainText('整批追加已回滚。已核对创建的视图保留。');
+    const rolledBack = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'incomplete');
+    expect(rolledBack).toMatchObject({ status: 'failed', dataTransferReceipt: {
+      kind: 'mysql-family', dataOutcome: 'rolled-back',
+      source: { database: sourceDb, dialect }, target: { database: targetDb, dialect: targetDialect },
+      tables: expect.arrayContaining([
+        { name: 'view_archive_rollup', sourceName: 'view_write_rollup', kind: 'view', structure: 'created', rows: null },
+        { name: 'view_archive_summary', sourceName: 'view_write_summary', kind: 'view', structure: 'created', rows: null },
+      ]),
+    } });
+    expect(rolledBack?.dataTransferReceipt?.tables.every(table => table.rows === null)).toBe(true);
     expect((await observer.query('SELECT * FROM view_write_archive ORDER BY id'))[0]).toEqual([{ id: 1, label: '原记录' }]);
     expect((await observer.query('SELECT * FROM view_archive_summary ORDER BY id'))[0]).toEqual([{ id: 1, label: '原记录', child: 9 }]);
 
@@ -113,11 +126,29 @@ test('写入已有 InnoDB 表时同批迁移依赖视图，并在记录冲突时
     await preview.click();
     await confirmPlan();
     await expect(receipt.filter({ hasText: transfer.completed })).toBeVisible();
+    const committed = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'completed');
+    expect(committed).toMatchObject({ status: 'completed', progress: 100, dataTransferReceipt: {
+      dataOutcome: 'committed', tables: expect.arrayContaining([
+        expect.objectContaining({ name: 'view_write_archive', structure: 'existing', rows: 1 }),
+        expect.objectContaining({ name: 'view_write_child_archive', structure: 'existing', rows: 1 }),
+      ]),
+    } });
     expect((await observer.query('SELECT * FROM view_complete_summary ORDER BY id'))[0])
       .toEqual([{ id: 1, label: '原记录', child: null }, { id: 7, label: '迁移记录', child: 9 }]);
     expect((await source.query('SELECT * FROM view_write_summary'))[0]).toEqual([{ id: 7, label: '迁移记录', child: 9 }]);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: transfer.close, exact: true }).click();
+    await page.reload();
+    const durable = await page.evaluate(() => window.dbark.invoke('tasks.list', {}));
+    for (const recorded of [rolledBack, committed])
+      expect(durable.find(task => task.id === recorded?.id)?.dataTransferReceipt).toEqual(recorded?.dataTransferReceipt);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+    const taskCenter = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
+    const failedTask = taskCenter.locator('article').filter({ hasText: receiptText.incomplete });
+    await failedTask.getByText(receiptText.detail, { exact: true }).click();
+    await expect(failedTask.getByText(receiptText.data['rolled-back'], { exact: true })).toBeVisible();
+    await expect(failedTask.getByRole('row').filter({ hasText: 'view_archive_summary' })).toContainText(receiptText.structures.created);
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);
