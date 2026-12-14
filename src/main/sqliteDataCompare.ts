@@ -85,16 +85,14 @@ async function data(driver: SqliteDriverSession, target: SqliteDataCompareEndpoi
   return indexed;
 }
 
-/** 左右目录先固定快照，再读取各自完整范围。收尾由原 SqliteRuntime 关闭准确驱动。 */
+/** 在调用者持有的只读快照中读取表对。筛选回查与候选差异使用同一份目录及数据。 */
 export async function compareSqliteTables(left: SqliteDriverSession, right: SqliteDriverSession, input: SqliteDataCompareInput, check: () => void, capture?: (evidence: SqliteSyncEvidence) => void): Promise<SqliteDataCompareOutput> {
   const control = { check, beginCleanup() {}, cleanupFailed() {} };
   const oneFile = left === right;
   if (oneFile && input.source.table === input.target.table) throw Error('请选择两张不同的表');
   check();
-  await left.execute('BEGIN'); check();
   const { mapping } = input;
   const source = await describe(left, input.source.table, control, !!mapping);
-  if (!oneFile) { await right.execute('BEGIN'); check(); }
   const target = await describe(right, input.target.table, control, !!mapping);
   const columns = (mapping ? mappedColumns(source.columns, mapping, 'source') : source.columns).map(column => column.name);
   const targetColumns = mapping ? mappedColumns(target.columns, mapping, 'target').map(column => column.name) : columns;

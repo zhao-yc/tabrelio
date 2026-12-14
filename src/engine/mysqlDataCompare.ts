@@ -20,6 +20,7 @@ interface QueryContext {
   commandStarted(): () => void;
 }
 type Context = MysqlCompareContext;
+type SnapshotRead = <T>(read: (context: Context) => Promise<T>) => Promise<T>;
 interface CompareSnapshot extends TableDataSnapshot {
   originals?: { columns: TableDataSnapshot['columns']; rows: TableDataSnapshot['rows'] };
 }
@@ -162,12 +163,10 @@ export class MysqlDataCompareTasks {
     } finally { clearTimeout(timer); this.active.delete(input.taskId); finish(); }
   }
 
-  /** 每张表对沿用原生只读快照。批次在一个可取消任务中依次读取，各表对分别建立快照。 */
-  private async readPair(input: Input, work: Work, check: () => void, capture: boolean) {
-    let metadata: MysqlSyncTarget | undefined;
-    const filtered = !!input.filter?.text, captureRight = capture && !input.summaryOnly;
-    const shared = input.source.connectionId === input.target.connectionId;
-    // 跨连接同时保留原快照。取消只投递给当前执行命令的独占子任务。
+  /** 两侧各使用一次 InnoDB 一致读。同一连接的两个库也可以共享原快照。 */
+  private withCompareSnapshots<T>(work: Work, check: () => void,
+    run: (compare: (input: Input, capture: boolean) => ReturnType<MysqlDataCompareTasks['readPair']>) => Promise<T>) {
+    const shared = work.input.source.connectionId === work.input.target.connectionId;
     const onChild = async <T>(childId: string, action: () => Promise<T>) => {
       check();
       const previous = work.childId;
@@ -175,20 +174,28 @@ export class MysqlDataCompareTasks {
       try { return await action(); }
       finally { work.childId = previous; }
     };
-    const open = <T>(endpoint: Endpoint, read: (context: Context, childId: string) => Promise<T>) => {
+    const open = <T>(endpoint: { connectionId: string }, read: (snapshot: SnapshotRead) => Promise<T>) => {
       const childId = randomUUID();
       return onChild(childId, () => this.host.run(endpoint.connectionId, childId, async context => {
         await query(context, "SET SESSION time_zone = '+00:00'");
         await query(context, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await query(context, 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
-        const result = await read(context, childId);
+        const result = await read(action => onChild(childId, () => action(context)));
         check();
         await query(context, 'COMMIT');
         return result;
       }));
     };
-    const readSource = (context: Context) => readTable(context, input.source, input.filter, input.mapping, 'source', false);
-    const readTarget = (context: Context) => readTable(context, input.target, input.filter, input.mapping, 'target', captureRight && !!input.mapping);
+    return open(work.input.source, source => {
+      const read = (target: SnapshotRead) => run((input, capture) => this.readPair(input, check, capture, source, target, shared));
+      return shared ? read(source) : open(work.input.target, read);
+    });
+  }
+
+  /** 读取和按命中键回查均使用调用者持有的原快照。 */
+  private async readPair(input: Input, check: () => void, capture: boolean, source: SnapshotRead, target: SnapshotRead, shared: boolean) {
+    let metadata: MysqlSyncTarget | undefined;
+    const filtered = !!input.filter?.text, captureRight = capture && !input.summaryOnly;
     const captureTarget = async (context: Context, snapshot: CompareSnapshot) => {
       if (!captureRight || input.mapping && !snapshot.originals) return;
       // 写权限或目标目录无法核验时仍保留只读比较。取消必须按原任务传播。
@@ -198,31 +205,19 @@ export class MysqlDataCompareTasks {
         if (input.mapping ? mysqlMappedSyncSupported(candidate.source, names) : mysqlSyncSupported(candidate.source, names, snapshot.keys)) metadata = candidate;
       } catch { context.checkCancelled(); check(); }
     };
-    const readUnfilteredTarget = async (context: Context) => {
-      const { filtered: target } = await readTarget(context);
-      await captureTarget(context, target);
-      return target;
-    };
+    const a = await source(context => readTable(context, input.source, input.filter, input.mapping, 'source', false));
+    const b = await target(context => readTable(context, input.target, input.filter, input.mapping, 'target', captureRight && !!input.mapping));
+    let left = a.filtered, right = b.filtered;
     let matched = false;
-    const [left, right] = filtered ? await open(input.source, async (sourceContext, sourceChild) => {
-      const a = await readSource(sourceContext);
-      const finishPair = async (targetContext: Context) => {
-        const b = await readTarget(targetContext);
-        const scope = tableCompareKeyScope(a.filtered, b.filtered, !!input.mapping, 'MySQL／MariaDB');
-        if (scope) {
-          const source = await onChild(sourceChild, () => a.readKeys(scope.values, a.filtered.keys));
-          const target = source && await b.readKeys(scope.values, scope.rightKeys);
-          if (source && target) {
-            matched = true;
-            await captureTarget(targetContext, target);
-            return [source, target] as const;
-          }
-        }
-        return [a.filtered, b.filtered] as const;
-      };
-      return shared ? finishPair(sourceContext) : open(input.target, finishPair);
-    }) : shared ? await open(input.source, async context => [(await readSource(context)).filtered, await readUnfilteredTarget(context)] as const)
-      : [(await open(input.source, readSource)).filtered, await open(input.target, readUnfilteredTarget)] as const;
+    const keys = filtered ? tableCompareKeyScope(left, right, !!input.mapping, 'MySQL／MariaDB') : undefined;
+    if (keys) {
+      const completeSource = await source(() => a.readKeys(keys.values, a.filtered.keys));
+      const completeTarget = completeSource && await target(() => b.readKeys(keys.values, keys.rightKeys));
+      if (completeSource && completeTarget) {
+        left = completeSource; right = completeTarget; matched = true;
+      }
+    }
+    if (!filtered || matched) await target(context => captureTarget(context, right));
     check();
     const rows: MysqlSyncRow[] = [];
     const collect: Parameters<typeof compareTableData>[4] = metadata ? (after, before, position) => {
@@ -238,29 +233,28 @@ export class MysqlDataCompareTasks {
 
   async compare(raw: Input, scope?: Scope) {
     const input = mysqlDataCompareSchema.parse(raw);
-    return this.withCompareTask(input, async (work, check) => {
-      const { result, evidence } = await this.readPair(input, work, check, !!scope);
-      if (input.summaryOnly) return { ...result, differences: [] };
-      if (!scope || !evidence) return result;
-      const id = randomUUID();
-      this.sync = { ...scope, id, expires: Date.now() + syncLimits.lifetimeMs, source: input.source, target: input.target, evidence };
-      setTimeout(() => { if (this.sync?.id === id) this.sync = undefined; }, syncLimits.lifetimeMs).unref();
-      return { ...result, syncSnapshotId: id };
-    });
+    const { result, evidence } = await this.withCompareTask(input, (work, check) =>
+      this.withCompareSnapshots(work, check, compare => compare(input, !!scope)));
+    if (input.summaryOnly) return { ...result, differences: [] };
+    if (!scope || !evidence) return result;
+    const id = randomUUID();
+    this.sync = { ...scope, id, expires: Date.now() + syncLimits.lifetimeMs, source: input.source, target: input.target, evidence };
+    setTimeout(() => { if (this.sync?.id === id) this.sync = undefined; }, syncLimits.lifetimeMs).unref();
+    return { ...result, syncSnapshotId: id };
   }
 
   async previewBatch(raw: unknown, scope: Scope): Promise<BatchSyncPreview<CellValue> | null> {
     const input = mysqlBatchSyncPreviewSchema.parse(raw);
-    return this.withCompareTask(input, async (work, check) => {
+    const prepared = await this.withCompareTask(input, (work, check) => this.withCompareSnapshots(work, check, async compare => {
       const groups: MysqlSyncGroup[] = [], tables: BatchSyncPreview<CellValue>['tables'] = [];
       const counts = { insert: 0, update: 0, delete: 0 };
       const actions = { 'source-only': 'insert', 'target-only': 'delete', different: 'update' } as const;
       const reserve = createBatchSyncPreviewBudget();
       for (const pair of input.pairs) {
         const target = { ...input.target, table: pair.target };
-        const { result, evidence } = await this.readPair({
+        const { result, evidence } = await compare({
           source: { ...input.source, table: pair.source }, target, taskId: input.taskId, mapping: pair.mapping, filter: pair.filter,
-        }, work, check, true);
+        }, true);
         const table = qualified(target.database, target.table);
         if (pair.filter) requireBatchSyncFilterScope(table, result.filterScope);
         const tableCounts = { insert: 0, update: 0, delete: 0 };
@@ -284,10 +278,13 @@ export class MysqlDataCompareTasks {
       if (!groups.length) return null;
       const confirmation = batchSyncConfirmation(tables.map(table => table.confirmation));
       const report = { previewId: randomUUID(), confirmation, counts, tables };
-      this.batch = { ...scope, expires: Date.now() + syncLimits.lifetimeMs, sourceId: input.source.connectionId, groups, report };
-      setTimeout(() => { if (this.batch?.report.previewId === report.previewId) this.batch = undefined; }, syncLimits.lifetimeMs).unref();
-      return report;
-    });
+      return { groups, report };
+    }));
+    if (!prepared) return null;
+    const { groups, report } = prepared;
+    this.batch = { ...scope, expires: Date.now() + syncLimits.lifetimeMs, sourceId: input.source.connectionId, groups, report };
+    setTimeout(() => { if (this.batch?.report.previewId === report.previewId) this.batch = undefined; }, syncLimits.lifetimeMs).unref();
+    return report;
   }
 
   private requireSync(scope: Scope, id: string) {

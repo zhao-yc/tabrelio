@@ -16,7 +16,7 @@ import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare'
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { buildSqliteBatchSync, buildSqliteSyncClaim, selectSqliteBatchSyncClaim, type SqliteSyncEvidence } from './sqliteDataSync';
+import { buildSqliteSyncClaim, selectSqliteBatchSyncClaim, type buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
 import type { SqliteEditClaim } from './sqliteTableEdit';
 import { sqliteDataCompareLimits, sqliteDataCompareZh, sqliteDataSyncLimits, sqliteDataSyncZh, type SqliteDataCompareInput, type SqliteDataSyncPreviewInput } from '../shared/sqliteDataCompare';
 import { sameConnectionFamily } from '../shared/connectionDialect';
@@ -1405,12 +1405,7 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
 
 async function previewSqliteBatchSync(input: SqliteBatchSyncPreviewInput, owner: MainInvocation | undefined): Promise<SqliteBatchSyncPreview | null> {
   return withSqliteComparison(input.taskId, input.sourceConnectionId, input.targetConnectionId, owner, async ({ signal, assertOwner, revision }) => {
-    const profile = store.resolveConnection(input.targetConnectionId);
-    if (profile.dialect !== 'sqlite') throw Error('多表同步需要 SQLite 右侧连接');
-    const prepared = await buildSqliteBatchSync(input, profile, async (source, capture) => {
-      assertOwner();
-      return broker.request('sqlite.compareData', { source, signal, assertOwner, capture });
-    });
+    const prepared: Awaited<ReturnType<typeof buildSqliteBatchSync>> = await broker.request('sqlite.compareSync.batchPreview', { source: input, signal, assertOwner });
     assertOwner();
     if (!prepared) return null;
     const { groups, ...preview } = prepared;

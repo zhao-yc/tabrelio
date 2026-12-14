@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite、PostgreSQL、MySQL 和 MariaDB 的多表数据同步预览在每侧复用一个读取快照。同侧表对之间发生并发提交时，整批使用原读取视图。[多表数据比较与同步预览](development/data-compare-batch-20261108.md)
+
 PostgreSQL 多表数据同步可在同一事务内按外键顺序写入父子表、改绑引用和删除原记录。批内可延迟的外键在提交前统一核对，可能改写未选记录的级联操作会被拦截。[PostgreSQL 多表事务同步](development/postgres-multi-table-sync-20261108.md)
 
 PostgreSQL 数据比较可将所选差异同步到本地声明式分区父表、中间分区或叶分区。单表和批量同步均核对真实叶分区及行版本，支持文本筛选和异名业务键映射。本地分区树或记录在预览后发生变化时，应用会拦截写入。[按所选差异同步](development/postgres-data-sync-20261107.md)

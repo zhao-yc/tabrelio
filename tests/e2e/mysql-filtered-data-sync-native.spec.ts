@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataCompareZh as text } from '../../src/shared/mysqlDataCompare';
@@ -5,12 +6,13 @@ import { postgresDataSyncZh as sync } from '../../src/shared/postgresDataCompare
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import type { MysqlBatchSyncPreviewInput } from '../../src/shared/mysqlBatchSync';
 
 test.skip(process.env.DBARK_MYSQL_DATA_SYNC_NATIVE !== '1', '仅运行隔离 MySQL／MariaDB 数据同步');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
-test('按任一侧命中的键同步筛选差异，保留范围外行和未映射值', async ({}, info) => {
+function fixture(info: Parameters<typeof ownedDesktopResources>[0]) {
   const owner = process.env.DBARK_COMPARE_USER ?? '', password = process.env.DBARK_COMPARE_PASSWORD ?? '';
   const ports = [process.env.DBARK_COMPARE_MYSQL_PORT, process.env.DBARK_COMPARE_MARIA_PORT].map(Number);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
@@ -19,6 +21,66 @@ test('按任一侧命中的键同步筛选差异，保留范围外行和未映�
       ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key])) throw Error('只允许隔离源码和双端回环实库');
   const database = owner + '_a', overflow = owner + '_b', user = owner + '_writer';
   const connect = (port: number) => mysql.createConnection({ host: '127.0.0.1', port, user, password, charset: 'utf8mb4_bin' });
+  const profiles: NetworkConnectionProfile[] = (['mysql', 'mariadb'] as const).map((dialect, index) => ({
+    id: '', dialect, name: dialect, group: '', color: '#123456', host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
+  }));
+  return { ports, database, overflow, connect, profiles };
+}
+
+test('MySQL 和 MariaDB 多表预览跨库和跨实例复用读取快照', async ({}, info) => {
+  const { ports, database, overflow, connect, profiles } = fixture(info);
+  const { page } = ownedDesktopResources(info);
+  const clients = await Promise.all(ports.map(connect));
+  const locks = await Promise.all(ports.map(connect));
+  try {
+    const ids = await page.evaluate(async profiles => {
+      const ids: string[] = [];
+      for (const profile of profiles) ids.push((await window.dbark.invoke('connections.save', profile)).id);
+      return ids;
+    }, profiles);
+    for (const [sourceIndex, targetIndex] of [[0, 0], [1, 1], [0, 1]]) {
+      const source = clients[sourceIndex], target = clients[targetIndex], locker = locks[sourceIndex];
+      const tag = `snapshot_${sourceIndex}_${targetIndex}`;
+      const names = ['a', 'b'].map(name => ({ source: `${tag}_src_${name}`, target: `${tag}_dst_${name}` }));
+      for (const pair of names) {
+        const from = `${database}.${pair.source}`, to = `${overflow}.${pair.target}`;
+        await source.query(`CREATE TABLE ${from} (id INT PRIMARY KEY, note VARCHAR(32)) ENGINE=InnoDB`);
+        await source.query(`INSERT INTO ${from} VALUES (1,'来源旧值')`);
+        await target.query(`CREATE TABLE ${to} (id INT PRIMARY KEY, note VARCHAR(32)) ENGINE=InnoDB`);
+        await target.query(`INSERT INTO ${to} VALUES (1,'目标旧值')`);
+      }
+      const fromB = `${database}.${names[1].source}`, toB = `${overflow}.${names[1].target}`;
+      const request: MysqlBatchSyncPreviewInput = {
+        source: { connectionId: ids[sourceIndex], database }, target: { connectionId: ids[targetIndex], database: overflow },
+        pairs: names, actions: ['update'], taskId: randomUUID(),
+      };
+      await locker.query(`LOCK TABLES ${fromB} WRITE`);
+      const pending = page.evaluate(input => window.dbark.invoke('mysql.compareData.batchPreview', input), request);
+      void pending.catch(() => undefined);
+      try {
+        await expect.poll(async () => (await source.query<RowDataPacket[]>('SHOW FULL PROCESSLIST'))[0]
+          .some(row => /lock/i.test(String(row.State)) && String(row.Info).includes(names[1].source))).toBe(true);
+        await locker.query(`UPDATE ${fromB} SET note='来源新值'`);
+        await target.query(`UPDATE ${toB} SET note='目标新值'`);
+      } finally { await locker.query('UNLOCK TABLES'); }
+      const plan = await pending;
+      expect(plan?.counts).toEqual({ insert: 0, update: 2, delete: 0 });
+      expect(plan?.tables[1].rows[0].cells).toEqual([
+        { sourceColumn: 'note', targetColumn: 'note', source: '来源旧值', target: '目标旧值' },
+      ]);
+      const latest = await page.evaluate(input => window.dbark.invoke('mysql.compareData.batchPreview', input), { ...request, taskId: randomUUID() });
+      expect(latest?.tables[1].rows[0].cells).toEqual([
+        { sourceColumn: 'note', targetColumn: 'note', source: '来源新值', target: '目标新值' },
+      ]);
+    }
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) { retainOwnedDesktopResources(info); throw error; }
+  finally { await Promise.allSettled([...clients, ...locks].map(connection => connection.end())); }
+});
+
+test('按任一侧命中的键同步筛选差异，保留范围外行和未映射值', async ({}, info) => {
+  const { ports, database, overflow, connect, profiles } = fixture(info);
   const left = await connect(ports[0]);
   const right = await connect(ports[1]);
   const locker = await connect(ports[1]);
@@ -49,9 +111,6 @@ test('按任一侧命中的键同步筛选差异，保留范围外行和未映�
     }
     await left.query(`INSERT INTO ${precision} VALUES (18446744073709551614,'🙂',1,0,'00:00:00','2026-09-01 01:00:00',X'01','match left')`);
     await right.query(`INSERT INTO ${precision} VALUES (18446744073709551614,'résumé',1,0,'00:00:00','2026-09-01 01:00:00',X'01','match right')`);
-    const profiles: NetworkConnectionProfile[] = (['mysql', 'mariadb'] as const).map((dialect, index) => ({
-      id: '', dialect, name: dialect, group: '', color: '#123456', host: '127.0.0.1', port: ports[index], database, user, password, rememberPassword: false,
-    }));
     await page.evaluate(async profiles => {
       for (const profile of profiles) await window.dbark.invoke('connections.save', profile);
     }, profiles);

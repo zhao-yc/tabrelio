@@ -76,7 +76,7 @@ import { postgresRestoreDatabaseName, type PostgresSqlFileResult } from '../../s
 import { readPostgresRestoreTarget, type PostgresRestoreTargetFacts } from './restoreTarget';
 import type { PostgresCompletionInput, PostgresCompletionResult } from '../../shared/postgresCompletion';
 import { parsePostgresAnalyze, parsePostgresExplain, postgresAnalyzeSql, postgresExplainSql } from '../../shared/postgresExplain';
-import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, readPostgresCompareTable, type PostgresCompareRead, type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
+import { comparePostgresSnapshots, configurePostgresCompare, inPostgresCompareSnapshot, readPostgresCompareTable, type PostgresSyncEvidence, type PostgresSyncRow } from './dataCompare';
 import { postgresCompareKeyScope } from './compareKeys';
 import { applyPostgresTransfer, preparePostgresTransfer, preparePostgresTransferBatch, stagePostgresTransfer } from './tableTransfer';
 import { postgresTableTransferApplySchema, postgresTableTransferBatchApplySchema, postgresTableTransferBatchPreviewSchema,
@@ -944,8 +944,9 @@ export class PostgresEngine {
     });
   }
 
-  /** 原文档的一次比较任务共享超时预算。取消只作用于本轮独占连接。 */
+  /** 同一任务的所有表对复用两侧快照，取消只投递到当前执行语句的独占连接。 */
   private async withCompareTask<T>(taskId: string, left: PostgresConnectionProfile, right: PostgresConnectionProfile,
+    scope: { source: { database: string }; target: { database: string } },
     run: (compare: (input: Pick<import('../../shared/postgresDataCompare').PostgresDataCompareInput, 'source' | 'target' | 'filter' | 'mapping'>,
       capture: boolean) => Promise<{ report: import('../../shared/postgresDataCompare').PostgresDataCompareOutput; evidence?: PostgresSyncEvidence }>) => Promise<T>): Promise<T> {
     if (this.stopping || this.closing.has(left.id) || this.closing.has(right.id) || this.ownsTask(taskId) || this.transfers.size >= 32)
@@ -982,33 +983,26 @@ export class PostgresEngine {
     this.transfers.set(taskId, task);
     const timer = setTimeout(() => { timedOut = true; this.cancelTransfer(task); }, postgresDataCompareLimits.timeoutMs);
     timer.unref();
-    const done = Promise.resolve().then(() => run(async ({ source, target, filter, mapping }, capture) => {
-      const shared = left.id === right.id && source.database === target.database;
-      const readSource = (managed: PostgresConnection) => readPostgresCompareTable(managed, source, filter, check, { capture, mapping, side: 'source' });
-      const readTarget = (managed: PostgresConnection) => readPostgresCompareTable(managed, target, filter, check, { capture, mapping, side: 'target' });
-      const readFilteredPair = async (sourceConnection: PostgresConnection, targetConnection: PostgresConnection, a: PostgresCompareRead) => {
-        const b = await readTarget(targetConnection);
-        const scope = postgresCompareKeyScope(a.filtered, b.filtered, !!mapping);
-        if (scope) {
-          a.complete = await onConnection(sourceConnection, () => a.readKeys(scope.values, a.filtered.keys));
-          if (a.complete) b.complete = await b.readKeys(scope.values, scope.rightKeys);
+    const shared = left.id === right.id && scope.source.database === scope.target.database;
+    const compareInSnapshots = (sourceConnection: PostgresConnection, targetConnection: PostgresConnection) =>
+      run(async ({ source, target, filter, mapping }, capture) => {
+        const a = await onConnection(sourceConnection, () =>
+          readPostgresCompareTable(sourceConnection, source, filter, check, { capture, mapping, side: 'source' }));
+        const b = await onConnection(targetConnection, () =>
+          readPostgresCompareTable(targetConnection, target, filter, check, { capture, mapping, side: 'target' }));
+        const keys = filter?.text ? postgresCompareKeyScope(a.filtered, b.filtered, !!mapping) : undefined;
+        if (keys) {
+          a.complete = await onConnection(sourceConnection, () => a.readKeys(keys.values, a.filtered.keys));
+          if (a.complete) b.complete = await onConnection(targetConnection, () => b.readKeys(keys.values, keys.rightKeys));
         }
-        return [a, b] as const;
-      };
-      const [a, b] = filter?.text
-        ? await open(left, source.database, async sourceConnection => {
-          const a = await readSource(sourceConnection);
-          return shared ? readFilteredPair(sourceConnection, sourceConnection, a)
-            : open(right, target.database, targetConnection => readFilteredPair(sourceConnection, targetConnection, a));
-        })
-        : shared
-          ? await open(left, source.database, async managed => [await readSource(managed), await readTarget(managed)] as const)
-          : [await open(left, source.database, readSource), await open(right, target.database, readTarget)];
-      check();
-      let evidence: PostgresSyncEvidence | undefined;
-      const report = comparePostgresSnapshots(a, b, shared, capture ? value => { evidence = value; } : undefined, mapping, !!filter?.text);
-      return { report, evidence };
-    }));
+        check();
+        let evidence: PostgresSyncEvidence | undefined;
+        const report = comparePostgresSnapshots(a, b, shared, capture ? value => { evidence = value; } : undefined, mapping, !!filter?.text);
+        return { report, evidence };
+      });
+    const done = Promise.resolve().then(() => open(left, scope.source.database, sourceConnection => shared
+      ? compareInSnapshots(sourceConnection, sourceConnection)
+      : open(right, scope.target.database, targetConnection => compareInSnapshots(sourceConnection, targetConnection))));
     task.done = done;
     try { return await done; }
     catch (reason) {
@@ -1031,16 +1025,15 @@ export class PostgresEngine {
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== source.connectionId || right.id !== target.connectionId)
       throw Error('比较需要两条准确的已保存 PostgreSQL 连接配置');
     const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !summaryOnly;
-    return this.withCompareTask(taskId, left, right, async compare => {
-      const { report, evidence } = await compare({ source, target, filter, mapping }, capture);
-      // 批次只交付计数，不保留逐行值和同步能力。
-      if (summaryOnly) return { ...report, differences: [] };
-      if (!evidence) return report;
-      const id = randomUUID(), expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
-      this.syncSnapshot = { id, owner: raw.owner, revision: raw.connectionRevision, source, target, evidence, expires };
-      setTimeout(() => { if (this.syncSnapshot?.id === id) this.syncSnapshot = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
-      return { ...report, syncSnapshotId: id };
-    });
+    const { report, evidence } = await this.withCompareTask(taskId, left, right, { source, target }, compare =>
+      compare({ source, target, filter, mapping }, capture));
+    // 两侧只读事务均已正常结束，才能发布同步证据。
+    if (summaryOnly) return { ...report, differences: [] };
+    if (!evidence) return report;
+    const id = randomUUID(), expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
+    this.syncSnapshot = { id, owner: raw.owner, revision: raw.connectionRevision, source, target, evidence, expires };
+    setTimeout(() => { if (this.syncSnapshot?.id === id) this.syncSnapshot = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
+    return { ...report, syncSnapshotId: id };
   }
 
   private async previewBatchSync(raw: Input) {
@@ -1050,15 +1043,13 @@ export class PostgresEngine {
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== input.source.connectionId ||
         right.id !== input.target.connectionId || typeof owner !== 'string' || !Number.isSafeInteger(connectionRevision))
       throw Error(postgresDataSyncZh.stale);
-    return this.withCompareTask(input.taskId, left, right, async compare => {
-      const prepared = await preparePostgresBatchSync(input, compare);
-      if (!prepared) return null;
-      const expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
-      const id = prepared.preview.previewId;
-      this.batchSync = { ...prepared, owner, revision: connectionRevision, expires, sourceId: left.id, target: input.target };
-      setTimeout(() => { if (this.batchSync?.preview.previewId === id) this.batchSync = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
-      return prepared.preview;
-    });
+    const prepared = await this.withCompareTask(input.taskId, left, right, input, compare => preparePostgresBatchSync(input, compare));
+    if (!prepared) return null;
+    const expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
+    const id = prepared.preview.previewId;
+    this.batchSync = { ...prepared, owner, revision: connectionRevision, expires, sourceId: left.id, target: input.target };
+    setTimeout(() => { if (this.batchSync?.preview.previewId === id) this.batchSync = undefined; }, postgresDataSyncLimits.lifetimeMs).unref();
+    return prepared.preview;
   }
 
   private async applyBatchSync(raw: Input) {

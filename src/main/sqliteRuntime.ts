@@ -2,9 +2,10 @@ import { readSqliteViewDependencies } from './sqliteViewDependencies';
 import { withTableReadTrace, type RecordTableRead } from '../shared/tableReadStatements';
 import { sqliteViewDependenciesSchema } from '../shared/viewDependencies';
 import { importBatchFormats, importBatchLimit } from '../shared/fileImportBatch';
-import type { SqliteSyncEvidence } from './sqliteDataSync';
+import { buildSqliteBatchSync, type SqliteSyncEvidence } from './sqliteDataSync';
 import { compareSqliteTables } from './sqliteDataCompare';
-import { sqliteDataCompareSchema, type SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
+import { sqliteDataCompareSchema, type SqliteDataCompareInput, type SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
+import { sqliteBatchSyncPreviewSchema } from '../shared/sqliteBatchSync';
 import { parseSqliteTableDraft, type SqliteTableDraftDocument, type SqliteDraftRestored } from '../shared/sqliteTableDraft';
 import { sqliteIncomingInputSchema, sqliteIncomingLimits, type SqliteIncomingInput, type SqliteIncomingOutput } from '../shared/sqliteIncoming';
 import { readSqliteIncoming } from './sqliteIncoming';
@@ -264,7 +265,7 @@ export class SqliteRuntime {
     if (database !== undefined && database !== null && database !== 'main') throw Error('SQLite原工作区目前只支持main数据库');
   }
   /** 每次元数据读取重新解析Main可信路径，禁止复用用户事务或渲染传入的profile。 */
-  private metadata(input: any, action: (driver: SqliteDriverSession, check: () => void) => Promise<unknown>): Promise<unknown> {
+  private metadata<T>(input: any, action: (driver: SqliteDriverSession, check: () => void) => Promise<T>): Promise<T> {
     this.database(input.database);
     const profile = this.profile(this.options.resolveProfile(input.connectionId), input.connectionId), connection = this.connection(profile.id);
     this.assertTarget(connection, profile);
@@ -274,26 +275,46 @@ export class SqliteRuntime {
     };
     return this.track(connection, () => this.short(connection, profile, driver => action(driver, check), true));
   }
-  /** 两端复用原连接生命周期和短读关闭。仅对本次独占驱动投递取消。 */
-  private compareData(raw: unknown, signal: AbortSignal, owner: () => void, capture?: (evidence: SqliteSyncEvidence) => void): Promise<SqliteDataCompareOutput> {
-    const input = sqliteDataCompareSchema.parse(raw);
+  /** 同一任务每侧只开启一次读事务，结束或取消时仍由原连接生命周期关闭驱动。 */
+  private withCompareSnapshots<T>(scope: { source: { connectionId: string; database: 'main' }; target: { connectionId: string; database: 'main' } },
+    signal: AbortSignal, owner: () => void, run: (compare: (input: SqliteDataCompareInput, capture?: (evidence: SqliteSyncEvidence) => void) =>
+      Promise<SqliteDataCompareOutput>) => Promise<T>): Promise<T> {
     const watch = async <T>(driver: SqliteDriverSession, action: () => Promise<T>) => {
       const cancel = () => { void driver.cancel().catch(() => {}); };
       signal.addEventListener('abort', cancel, { once: true });
       try { signal.throwIfAborted(); return await action(); }
       finally { signal.removeEventListener('abort', cancel); }
     };
-    return this.metadata(input.source, (left, checkLeft) => watch(left, async () => {
+    const compare = async (left: SqliteDriverSession, right: SqliteDriverSession, check: () => void) => {
+      check();
+      await left.execute('BEGIN'); check();
+      if (left !== right) { await right.execute('BEGIN'); check(); }
+      return run((input, capture) => compareSqliteTables(left, right, input, check, capture));
+    };
+    return this.metadata(scope.source, (left, checkLeft) => watch(left, async () => {
       const check = () => { signal.throwIfAborted(); owner(); checkLeft(); };
       check();
-      if (input.source.connectionId === input.target.connectionId) return compareSqliteTables(left, left, input, check, capture);
-      return this.metadata(input.target, (right, checkRight) => watch(right, () => {
+      if (scope.source.connectionId === scope.target.connectionId) return compare(left, left, check);
+      return this.metadata(scope.target, (right, checkRight) => watch(right, () => {
         const a = left.identity, b = right.identity;
         if (!a || !b) throw Error('无法确认 SQLite 两侧的文件身份');
         if (a.device === b.device && a.inode === b.inode) throw Error('两条连接指向同一个 SQLite 文件，请用同一条连接选择两张表');
-        return compareSqliteTables(left, right, input, () => { check(); checkRight(); }, capture);
+        return compare(left, right, () => { check(); checkRight(); });
       }));
-    })) as Promise<SqliteDataCompareOutput>;
+    }));
+  }
+
+  private compareData(raw: unknown, signal: AbortSignal, owner: () => void, capture?: (evidence: SqliteSyncEvidence) => void) {
+    const input = sqliteDataCompareSchema.parse(raw);
+    return this.withCompareSnapshots(input, signal, owner, compare => compare(input, capture));
+  }
+
+  private previewBatchSync(raw: unknown, signal: AbortSignal, owner: () => void) {
+    const input = sqliteBatchSyncPreviewSchema.parse(raw);
+    const target = this.profile(this.options.resolveProfile(input.targetConnectionId), input.targetConnectionId);
+    const scope = { source: { connectionId: input.sourceConnectionId, database: 'main' },
+      target: { connectionId: input.targetConnectionId, database: 'main' } } as const;
+    return this.withCompareSnapshots(scope, signal, owner, compare => buildSqliteBatchSync(input, target, compare));
   }
   /** 补全只保留有界活动请求；会话分支串行借用原driver，独立分支只读打开并确认原exit。 */
   private completion(source: unknown): Promise<SqliteCompletionOutput> {
@@ -1565,6 +1586,7 @@ export class SqliteRuntime {
         return;
       }
       case 'sqlite.compareData': return this.compareData(input.source, input.signal, input.assertOwner, input.capture);
+      case 'sqlite.compareSync.batchPreview': return this.previewBatchSync(input.source, input.signal, input.assertOwner);
       case 'sqlite.compareSync.apply':
         if (!input.claim?.synchronization && !input.claim?.batch) throw Error('SQLite 同步缺少准确的比较预览');
         return this.tableEditApply(input.request, input.claim);

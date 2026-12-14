@@ -1,6 +1,7 @@
 import { buildSqliteSyncClaim, type SqliteSyncEvidence } from '../../src/main/sqliteDataSync';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fork, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -352,6 +353,42 @@ describe('SQLite 差异同步事务', () => {
         assertCurrent() {}, recordWriteFact() {} }
     });
   }
+
+  it.each([true, false])('多表预览在下一表读取前遇到外部提交仍保留初始视图（同文件 %s）', async shared => {
+    const left = fixture('left'), right = shared ? left : fixture('right');
+    for (const name of ['a', 'b']) {
+      seed(left, `CREATE TABLE src_${name}(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO src_${name} VALUES (1,'来源旧值')`);
+      seed(right, `CREATE TABLE dst_${name}(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO dst_${name} VALUES (1,'目标旧值')`);
+    }
+    let committed = false;
+    const { runtime: app } = runtime(shared ? [left] : [left, right], { create: () => {
+      const child = transport();
+      return { ...child, send(message) {
+        // 在真实 worker 收到第二表的首条读命令前，由独立 WAL 写连接提交新值。
+        if (!committed && message.kind === 'execute' && message.sql.includes('pragma_table_list') && message.parameters?.[0] === 'src_b') {
+          seed(left, "UPDATE src_b SET note='来源新值'");
+          seed(right, "UPDATE dst_b SET note='目标新值'");
+          committed = true;
+        }
+        child.send(message);
+      } };
+    } });
+    const plan = await app.request('sqlite.compareSync.batchPreview', {
+      source: { sourceConnectionId: left.id, targetConnectionId: right.id, actions: ['update'], taskId: randomUUID(),
+        pairs: ['a', 'b'].map(name => ({ source: `src_${name}`, target: `dst_${name}` })) },
+      signal: new AbortController().signal, assertOwner() {},
+    });
+    expect(committed).toBe(true);
+    expect(plan?.counts).toEqual({ insert: 0, update: 2, delete: 0 });
+    expect(plan?.tables[1].rows[0].cells).toEqual([
+      { sourceColumn: 'note', targetColumn: 'note', source: '来源旧值', target: '目标旧值' },
+    ]);
+    expect(diskValue(right, 'SELECT note FROM dst_b')).toBe('目标新值');
+    expect(processes).toHaveLength(shared ? 1 : 2);
+    expect(await Promise.all(processes.map(process => process.exited))).toEqual(
+      Array.from({ length: shared ? 1 : 2 }, () => ({ code: 0, signal: null })),
+    );
+  });
 
   it('跨文件在同一事务中提交所选插入、更新、删除，保留未选行与左侧原值', async () => {
     const a = fixture('left'), b = fixture('right'), { runtime: app } = runtime([a, b]);

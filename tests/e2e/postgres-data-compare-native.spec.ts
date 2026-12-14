@@ -15,6 +15,87 @@ test.skip(process.env.DBARK_POSTGRES_DATA_COMPARE_NATIVE !== '1', '仅运行本�
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
+test('PostgreSQL 多表同步在同库及跨库复用快照并取消下一表等待', async ({}, info) => {
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
+  const user = process.env.DBARK_POSTGRES_TEST_USER, password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
+  const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
+  if (!['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
+      process.env.DBARK_INTEGRATION_ENABLED !== '1' || !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) || targetDatabase !== database + '_target' ||
+      user !== database || !/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535 ||
+      ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]))
+    throw Error('只允许隔离源码 Electron 和本轮 SSH 回环实库');
+  const { page } = ownedDesktopResources(info);
+  const connection = { host: '127.0.0.1', port, user, password, connectionTimeoutMillis: 1500 };
+  const left = new Client({ ...connection, database }), right = new Client({ ...connection, database: targetDatabase });
+  const profile = (name: string, db: string): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port, user, password,
+    database: db, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const input of profiles) saved.push((await window.dbark.invoke('connections.save', input)).id);
+      return saved;
+    }, [profile('批量快照来源', database), profile('批量快照目标', targetDatabase)]);
+    for (const shared of [true, false]) {
+      const prefix = 'snapshot_pg_' + (shared ? 'local' : 'remote');
+      const table = (side: string, name: string) => `"public"."${prefix}_${side}_${name}"`;
+      const targetClient = shared ? left : right;
+      for (const name of ['a', 'b']) {
+        await left.query(`CREATE TABLE ${table('source', name)}(id int PRIMARY KEY, note text);
+          INSERT INTO ${table('source', name)} VALUES (1,'来源旧值');`);
+        await targetClient.query(`CREATE TABLE ${table('target', name)}(id int PRIMARY KEY, note text);
+          INSERT INTO ${table('target', name)} VALUES (1,'目标旧值');`);
+      }
+      const input = { source: { connectionId: ids[0], database },
+        target: { connectionId: ids[shared ? 0 : 1], database: shared ? database : targetDatabase },
+        pairs: ['a', 'b'].map(name => ({ source: table('source', name), target: table('target', name) })),
+        actions: ['update'], taskId: randomUUID() } satisfies PostgresBatchSyncPreviewInput;
+      const preview = (taskId: string) => page.evaluate(value => window.dbark.invoke('postgres.compareData.batchPreview', value), { ...input, taskId });
+      const waitForLock = () => expect.poll(async () => (await right.query(`SELECT EXISTS (
+        SELECT FROM pg_stat_activity WHERE datname=$1 AND wait_event_type='Lock' AND query LIKE $2
+      ) AS waiting`, [database, '%' + table('source', 'b') + '%'])).rows[0].waiting).toBe(true);
+      const lock = () => left.query(`BEGIN; LOCK TABLE ${table('source', 'b')} IN ACCESS EXCLUSIVE MODE`);
+      await lock();
+      const pending = preview(input.taskId);
+      void pending.catch(() => undefined);
+      await waitForLock();
+      await left.query(`UPDATE ${table('source', 'b')} SET note='来源新值'`);
+      await targetClient.query(`UPDATE ${table('target', 'b')} SET note='目标新值'`);
+      await left.query('COMMIT');
+      const plan = await pending;
+      expect(plan?.counts).toEqual({ insert: 0, update: 2, delete: 0 });
+      expect(plan?.tables[1].rows[0].cells).toEqual([
+        { sourceColumn: 'note', targetColumn: 'note', source: '来源旧值', target: '目标旧值' },
+      ]);
+      expect(await page.evaluate(value => window.dbark.invoke('postgres.compareData.batchApply', value),
+        { taskId: randomUUID(), previewId: plan!.previewId, confirmation: plan!.confirmation }))
+        .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('原记录已被修改') });
+      expect((await targetClient.query(`SELECT note FROM ${table('target', 'a')}`)).rows).toEqual([{ note: '目标旧值' }]);
+
+      if (!shared) {
+        const taskId = randomUUID();
+        await lock();
+        const cancelled = preview(taskId).then(() => '', reason => String(reason));
+        await waitForLock();
+        await page.evaluate(value => window.dbark.invoke('query.cancel', { taskId: value }), taskId);
+        expect(await cancelled).toContain('已取消');
+        await left.query('ROLLBACK');
+        const latest = await preview(randomUUID());
+        expect(latest?.tables[1].rows[0].cells).toEqual([
+          { sourceColumn: 'note', targetColumn: 'note', source: '来源新值', target: '目标新值' },
+        ]);
+      }
+    }
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('PostgreSQL 多表差异同步按外键顺序处理父子记录及可延迟的引用环', async ({}, info) => {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
   const user = process.env.DBARK_POSTGRES_TEST_USER, password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
