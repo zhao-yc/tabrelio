@@ -134,7 +134,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
   if (plannedPartitions && (plannedPartitions.sourceOid !== sourceOid || left.output.kind !== 'p'))
     throw Error('来源分区父表已变化，请重新预览');
   const partitionPlan = left.output.kind === 'p'
-    ? plannedPartitions ?? await preparePostgresTransferPartitions(source, target, sourceOid, sourceTable, targetTable, check) : undefined;
+    ? plannedPartitions ?? await preparePostgresTransferPartitions(source, target, sourceOid, sourceTable, targetTable, check,
+      copy && { includePolicies: copy.includePolicies, withData }) : undefined;
   const name = postgresRelationName(targetTable);
   const usesDatabaseCollation = partitionPlan?.usesDatabaseCollation || left.columns.some(column => column.collation === 'pg_catalog."default"');
   const sourceCollation = usesDatabaseCollation ? await readPostgresDatabaseCollation(source) : undefined;
@@ -251,7 +252,8 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     sequences: typeof copySequences, constraints: typeof left.constraints, indexes: typeof left.indexes) =>
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
-  return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, policySql: policyPlan.statements, advance, referencedParents,
+  const policySql = [...policyPlan.statements, ...(partitionPlan?.policySql ?? [])];
+  return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, policySql, advance, referencedParents,
     schemaOid, columns: left.columns, enumPlans, enumColumns: left.enumColumns, partitionBindings: partitionPlan?.bindings ?? [],
     verifySourcePartitions: partitionPlan?.verifySource,
     relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
@@ -284,8 +286,9 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     if (!policyPlan.statements.length) await policyPlan.verify(target, oid, actual.output);
   },
   async verifyPolicies() {
-    if (!policyPlan.statements.length) return;
+    if (!policySql.length) return;
     const { oid, output } = await readPostgresStructureFacts(target, targetTable);
     await policyPlan.verify(target, oid, output);
+    await partitionPlan?.verifyPolicies(oid);
   } };
 }

@@ -185,7 +185,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const output = facts.output;
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
   const partitions = output.kind === 'p' && !output.partitionBound
-    ? await readPostgresPartitionTree(connection, facts.oid, { compareExisting: true }) : undefined;
+    ? await readPostgresPartitionTree(connection, facts.oid) : undefined;
   const partitionTriggers = partitions && await readPostgresPartitionTriggers(connection, partitions);
   // 普通表引用分区父表也会生成派生外键。根表按逻辑定义比较，派生项随其所属约束一同修改。
   const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p' || !output.partitionBound

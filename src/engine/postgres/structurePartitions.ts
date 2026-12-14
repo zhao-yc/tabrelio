@@ -43,8 +43,8 @@ export async function readPostgresPairedPartitions(source: PostgresConnection, t
     const targetRoot = bindings.get(name)!;
     const rightOid = rightRoots.get(targetRoot);
     if (!rightOid) continue;
-    const left = byBound(await readPostgresPartitionTree(source, leftOid, { compareExisting: true }));
-    const right = byBound(await readPostgresPartitionTree(target, rightOid, { compareExisting: true }));
+    const left = byBound(await readPostgresPartitionTree(source, leftOid));
+    const right = byBound(await readPostgresPartitionTree(target, rightOid));
     check();
     const compatible = new Set<string>();
     for (const [key, { part, parent }] of left) {

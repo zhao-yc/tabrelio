@@ -49,7 +49,7 @@ async function readTransferPartitions(connection: PostgresConnection, root: stri
       FROM pg_catalog.pg_inherits i JOIN tree p ON i.inhparent = p.oid
     ), bounded AS MATERIALIZED (SELECT * FROM tree LIMIT ${partitionLimit + 1})
     SELECT c.oid::text, c.relkind::text,
-      c.relpersistence='p' AND c.relkind IN ('r','p') AND NOT c.relhasrules AND (NOT c.relrowsecurity OR $3::boolean AND p.parent=0)
+      c.relpersistence='p' AND c.relkind IN ('r','p') AND NOT c.relhasrules AND (NOT c.relrowsecurity OR $3::boolean)
         AND NOT p.pending AND c.relispartition=(p.parent<>0)
         AND (NOT $2::boolean OR NOT EXISTS (
           SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgenabled<>'D'

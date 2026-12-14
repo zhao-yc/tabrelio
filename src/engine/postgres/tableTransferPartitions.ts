@@ -3,7 +3,9 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
+import { readPostgresRelationSecurity } from './relationStructure';
 import { containsPostgresSequenceCall, postgresIndexDefinitionPrefix, postgresStructureTableName } from './structureDefinitions';
+import { preparePostgresCopiedPolicies, readPostgresStructurePolicies } from './structurePolicies';
 
 const limit = 1024;
 const qualified = (schema: string, name: string) => quote(schema) + '.' + quote(name);
@@ -20,8 +22,7 @@ export interface PostgresPartitionMember {
 }
 
 /** 区分各级可重放的本地定义和附属对象。附属索引必须挂在直接父分区的索引下。 */
-export async function readPostgresPartitionTree(connection: PostgresConnection, oid: string,
-  { compareExisting = false }: { compareExisting?: boolean } = {}): Promise<PostgresPartitionMember[] | undefined> {
+export async function readPostgresPartitionTree(connection: PostgresConnection, oid: string): Promise<PostgresPartitionMember[] | undefined> {
   const result = await connection.query(`
     WITH RECURSIVE tree(oid, parent, depth, pending) AS (
       SELECT $1::oid, 0::oid, 0, false
@@ -124,7 +125,8 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
         )),
       t.depth>0 AND EXISTS (SELECT FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal
         AND COALESCE((pg_catalog.to_jsonb(g)->>'tgparentid')::oid,0)=0),
-      t.depth>0 AND (c.relrowsecurity OR c.relforcerowsecurity)
+      t.depth>0 AND (c.relrowsecurity OR c.relforcerowsecurity OR EXISTS (
+        SELECT FROM pg_catalog.pg_policy policy WHERE policy.polrelid=c.oid))
     FROM bounded t JOIN pg_catalog.pg_class c ON c.oid=t.oid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
     LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid=c.oid
     LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam LEFT JOIN shapes a ON a.oid=c.oid LEFT JOIN shapes parent ON parent.oid=t.parent
@@ -136,8 +138,7 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
     if (typeof row.c0 !== 'string') throw Error('无法读取分区目录');
     const part = JSON.parse(row.c0) as PostgresPartitionMember;
     if (row.c3 === 't') part.localRowSecurity = true;
-    // 现有分区可保留独立的 RLS 状态，新建传输仍须能重放各分区的完整定义。
-    if (row.c1 !== 't' || part.localRowSecurity && !compareExisting) part.issue = '分区包含不兼容的本地定义、外部关系或自定义依赖';
+    if (row.c1 !== 't') part.issue = '分区包含不兼容的本地定义、外部关系或自定义依赖';
     else if (part.defaults.some(([, expression]) => expression !== null && containsPostgresSequenceCall(expression)) ||
         part.checks.some(([, definition]) => containsPostgresSequenceCall(definition)) ||
         part.indexes.some(([, , definition]) => containsPostgresSequenceCall(definition)))
@@ -200,7 +201,8 @@ export function postgresPartitionCreation(part: PostgresPartitionMember, to: str
 
 /** 目标子分区跟随选定的 schema。异名根表使用稳定名称，避免同库占名和批内歧义。 */
 export async function preparePostgresTransferPartitions(source: PostgresConnection, target: PostgresConnection,
-  sourceOid: string, sourceTable: string, targetTable: string, check: () => void) {
+  sourceOid: string, sourceTable: string, targetTable: string, check: () => void,
+  copy?: { includePolicies?: boolean; withData: boolean }) {
   await source.query('LOCK TABLE ' + sourceTable + ' IN ACCESS SHARE MODE', undefined, { rows: 1, bytes: 4096 });
   check();
   const [root, ...children] = await readTree(source, sourceOid);
@@ -219,6 +221,25 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     return { part, from, to, ...postgresPartitionCreation(part, to, parent) };
   });
   const expected = parts.map(part => part.expected).sort();
+  // 直读分区使用该分区的策略。连同停用的策略一起重放，避免日后启用时丢失原规则。
+  const security = new Map<string, { sourceOid: string; stamp: string; plan: Awaited<ReturnType<typeof preparePostgresCopiedPolicies>> }>();
+  const readSecurity = async (oid: string) => {
+    const state = await readPostgresRelationSecurity(source, oid);
+    const policies = await readPostgresStructurePolicies(source, oid, state.policies ?? [], !!copy);
+    check();
+    return { state, policies, stamp: JSON.stringify([state, [...policies]]) };
+  };
+  for (const { part, from, to } of parts) {
+    if (!part.localRowSecurity) continue;
+    if (copy && !copy.includePolicies) {
+      const state = await readPostgresRelationSecurity(source, part.oid);
+      if (copy.withData && state.rowSecurity) throw Error('复制受行级安全保护的子分区及数据需要勾选复制行级安全策略：' + from);
+      continue;
+    }
+    const { state, policies, stamp } = await readSecurity(part.oid);
+    const plan = await preparePostgresCopiedPolicies(target, to, state, policies, { check, sameDatabase: !!copy });
+    security.set(to, { sourceOid: part.oid, stamp, plan });
+  }
   return {
     sourceOid,
     clause: ' PARTITION BY ' + root.key + storage(root),
@@ -227,17 +248,31 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     bindings: parts.map(({ part, from, to }) => ({ sourceOid: part.oid, source: from, target: to })),
     beforeData: parts.flatMap(part => part.beforeData),
     afterData: parts.flatMap(part => part.afterData),
-    stamp: JSON.stringify([root, children, expected]),
+    policySql: [...security.values()].flatMap(({ plan }) => plan.statements),
+    stamp: JSON.stringify([root, children, expected, [...security].map(([name, { stamp, plan }]) => [name, stamp, plan.stamp])]),
     async verifySource() {
       if (JSON.stringify(await readTree(source, sourceOid)) !== JSON.stringify([root, ...children]))
         throw Error('来源分区树在复制期间变化，未提交');
+      for (const [name, item] of security)
+        if ((await readSecurity(item.sourceOid)).stamp !== item.stamp) throw Error('来源分区策略在复制期间变化：' + name);
     },
     async verify(oid: string) {
       const [actualRoot, ...children] = await readTree(target, oid);
       const names = new Map([[actualRoot.oid, targetTable], ...children.map(part => [part.oid, qualified(part.schema, part.name)] as const)]);
       const verified = children.map(part => postgresPartitionSignature(part, names.get(part.oid)!, names.get(part.parent))).sort();
-      if (actualRoot.key !== root.key || actualRoot.heap !== root.heap || JSON.stringify(verified) !== JSON.stringify(expected))
+      if (actualRoot.key !== root.key || actualRoot.heap !== root.heap || JSON.stringify(verified) !== JSON.stringify(expected) ||
+          children.some(part => part.localRowSecurity && !security.has(names.get(part.oid)!)))
         throw Error('目标分区树回读与预览不同，整批未提交');
+    },
+    async verifyPolicies(oid: string) {
+      if (!security.size) return;
+      const parts = await readTree(target, oid);
+      const children = new Map(parts.slice(1).map(part => [qualified(part.schema, part.name), part]));
+      for (const [name, { plan }] of security) {
+        const part = children.get(name);
+        if (!part?.localRowSecurity) throw Error('目标分区行级安全设置缺失：' + name);
+        await plan.verify(target, part.oid, await readPostgresRelationSecurity(target, part.oid));
+      }
     },
   };
 }

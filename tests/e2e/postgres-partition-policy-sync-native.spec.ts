@@ -1,7 +1,8 @@
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { postgresStructureCompareZh as text } from '../../src/shared/postgresStructureCompare';
+import { postgresStructureCompareZh as text, type PostgresStructureBatchPreviewInput } from '../../src/shared/postgresStructureCompare';
+import type { PostgresTableTransferInput, PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -165,5 +166,124 @@ test('分别同步分区父表、中间分区和叶分区的行级策略，验�
     throw reason;
   } finally {
     await Promise.all([owner.end(), client.end()]);
+  }
+});
+
+test('跨实例迁移分区树，保留各访问层的策略和历史数据', async ({}, info) => {
+  test.setTimeout(120000);
+  const sourceDatabase = process.env.DBARK_PG_POLICY_SOURCE_DATABASE ?? '';
+  const targetDatabase = process.env.DBARK_PG_POLICY_TARGET_DATABASE ?? '';
+  const profiles = (['SOURCE', 'TARGET'] as const).map(side => {
+    const database = side === 'SOURCE' ? sourceDatabase : targetDatabase;
+    const port = Number(process.env[`DBARK_PG_POLICY_${side}_PORT`]);
+    const password = process.env[`DBARK_PG_POLICY_${side}_PASSWORD`] ?? '';
+    if (!Number.isInteger(port) || port <= 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(password))
+      throw Error('需要同一轮独占的两套 PostgreSQL 实例');
+    return { host: '127.0.0.1', database, user: database, password, port, connectionTimeoutMillis: 5000 };
+  });
+  const readerPassword = process.env.DBARK_PG_POLICY_READER_PASSWORD ?? '';
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin', 'win32'].includes(process.platform) ||
+      process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL || process.env.DBARK_USER_DATA ||
+      !/^tabrelio_pg_[a-f0-9]{12}$/.test(sourceDatabase) || targetDatabase !== sourceDatabase + '_target' ||
+      profiles[0].port === profiles[1].port || !/^[a-f0-9]{64}$/.test(readerPassword) || info.retry || info.config.workers !== 1)
+    throw Error('需要独占回环实例及目标读写角色');
+  const role = sourceDatabase + '_reader', local = sourceDatabase + '_local';
+  const [origin, destination] = profiles.map(profile => new Client(profile));
+  const member = new Client({ ...profiles[1], user: role, password: readerPassword });
+  const { page } = ownedDesktopResources(info);
+  const source = '"public"."scope_tree"', middle = '"public"."scope_middle"', leaf = '"public"."scope_leaf"';
+  const dormant = '"public"."scope_dormant"', auxiliary = '"public"."scope_auxiliary"';
+  const target = '"public"."scope_migrated"', structure = '"public"."scope_structure"', sibling = '"public"."scope_auxiliary_copy"';
+  try {
+    await origin.connect(); await destination.connect(); await member.connect();
+    expect((await member.query('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user')).rows)
+      .toEqual([{ rolsuper: false, rolbypassrls: false }]);
+    await origin.query(`
+      CREATE TABLE ${source} (id int, lane text, tenant int NOT NULL) PARTITION BY RANGE(id);
+      CREATE TABLE ${middle} PARTITION OF ${source} FOR VALUES FROM (0) TO (100) PARTITION BY LIST(lane);
+      CREATE TABLE ${leaf} PARTITION OF ${middle} FOR VALUES IN ('a');
+      CREATE TABLE ${dormant} PARTITION OF ${source} DEFAULT;
+      INSERT INTO ${source} VALUES (1,'a',1),(2,'a',2),(3,'a',3),(101,'b',1),(102,'b',2);
+      CREATE POLICY entry_root ON ${source} TO ${role} USING (tenant=1);
+      ALTER TABLE ONLY ${source} ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY entry_middle ON ${middle} TO ${role} USING (tenant=3);
+      ALTER TABLE ONLY ${middle} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ONLY ${middle} FORCE ROW LEVEL SECURITY;
+      CREATE POLICY entry_leaf ON ${leaf} TO ${local} USING (tenant=2) WITH CHECK (tenant=2);
+      ALTER TABLE ONLY ${leaf} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ONLY ${leaf} FORCE ROW LEVEL SECURITY;
+      CREATE POLICY future_entry ON ${dormant} FOR SELECT TO ${role} USING (tenant=1);
+      CREATE TABLE ${auxiliary} (id int);
+    `);
+    const [left, right] = await page.evaluate(async models => {
+      const ids = [];
+      for (const model of models) ids.push((await window.dbark.invoke('connections.save', model)).id);
+      return ids;
+    }, profiles.map((profile, index): PostgresConnectionProfile => ({
+      id: '', name: index === 0 ? '分区策略迁移来源' : '分区策略迁移目标', dialect: 'postgresql', group: '', color: '#123456',
+      host: profile.host, port: profile.port, database: profile.database, user: profile.user, password: profile.password, rememberPassword: false,
+    })));
+    const from = { connectionId: left, database: sourceDatabase }, to = { connectionId: right, database: targetDatabase };
+    const request = { source: { ...from, table: source }, target: { ...to, table: target }, mode: 'create-data' } as const;
+    const prepare = () => page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.preview', { ...input, taskId: crypto.randomUUID() }),
+      request satisfies Omit<PostgresTableTransferInput, 'taskId'>);
+    const apply = (preview: PostgresTableTransferPreview) => page.evaluate(({ input, token, confirmation }) =>
+      window.dbark.invoke('postgres.tableTransfer.apply', { ...input, taskId: crypto.randomUUID(), token, confirmation }),
+      { input: request, token: preview.token, confirmation: preview.confirmation });
+    const exists = async () => (await destination.query('SELECT to_regclass($1) IS NOT NULL AS present', [target])).rows[0].present;
+    await expect(prepare()).rejects.toThrow(/策略角色不存在/);
+    expect(await exists()).toBe(false);
+    await origin.query(`ALTER POLICY entry_leaf ON ${leaf} TO ${role}`);
+    const previous = await prepare();
+    expect(previous.rows).toBe(5);
+    expect(previous.sql.indexOf('CREATE POLICY "entry_leaf"')).toBeGreaterThan(previous.sql.indexOf('INSERT INTO ' + target));
+    await origin.query(`COMMENT ON POLICY entry_leaf ON ${leaf} IS '迁移后核对';`);
+    expect(await apply(previous)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    expect(await exists()).toBe(false);
+    const committed = await apply(await prepare());
+    expect(committed, committed.message).toMatchObject({ outcome: 'committed', affected: 5 });
+    const catalogue = async (table: string) => (await destination.query(`
+      SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) AS relation,
+        c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced, p.polname AS name,
+        p.polroles::text AS roles, pg_catalog.obj_description(p.oid,'pg_policy') AS comment
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON t.relid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_policy p ON p.polrelid=c.oid ORDER BY p.polname`, [table])).rows;
+    const roleOid = (await destination.query('SELECT oid::text FROM pg_roles WHERE rolname=$1', [role])).rows[0].oid;
+    expect((await origin.query('SELECT oid::text FROM pg_roles WHERE rolname=$1', [role])).rows[0].oid).not.toBe(roleOid);
+    const expected = [
+      { name: 'entry_leaf', roles: '{' + roleOid + '}', enabled: true, forced: true, comment: '迁移后核对' },
+      { name: 'entry_middle', roles: '{' + roleOid + '}', enabled: true, forced: true, comment: null },
+      { name: 'entry_root', roles: '{' + roleOid + '}', enabled: true, forced: false, comment: null },
+      { name: 'future_entry', roles: '{' + roleOid + '}', enabled: false, forced: false, comment: null },
+    ];
+    const copied = await catalogue(target);
+    expect(copied.map(({ relation: _relation, ...policy }) => policy)).toEqual(expected);
+    await destination.query(`GRANT SELECT, INSERT ON ${copied.map(({ relation }) => relation).join(', ')} TO ${role}`);
+    const visible = async (table: string) => (await member.query(`SELECT id FROM ${table} ORDER BY id`)).rows.map(row => row.id);
+    const [targetLeaf, targetMiddle, targetRoot, targetDormant] = copied.map(({ relation }) => relation);
+    expect(await visible(targetRoot)).toEqual([1, 101]);
+    expect(await visible(targetMiddle)).toEqual([3]);
+    expect(await visible(targetLeaf)).toEqual([2]);
+    expect(await visible(targetDormant)).toEqual([101, 102]);
+    await member.query(`INSERT INTO ${targetLeaf} VALUES (4,'a',2)`);
+    await expect(member.query(`INSERT INTO ${targetLeaf} VALUES (5,'a',1)`)).rejects.toMatchObject({ code: '42501' });
+
+    const batch: Omit<PostgresStructureBatchPreviewInput, 'taskId'> = {
+      source: from, target: to, tables: [], createTables: [{ source, target: structure }, { source: auxiliary, target: sibling }],
+    };
+    const preview = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.preview',
+      { ...input, taskId: crypto.randomUUID() }), batch);
+    const result = await page.evaluate(({ input, token, confirmation }) => window.dbark.invoke('postgres.structureCompare.batch.apply',
+      { ...input, taskId: crypto.randomUUID(), token, confirmation }), { input: batch, token: preview.token, confirmation: preview.confirmation });
+    expect(result, result.message).toMatchObject({ outcome: 'committed' });
+    expect((await catalogue(structure)).map(({ relation: _relation, ...policy }) => policy)).toEqual(expected);
+    expect((await destination.query(`SELECT * FROM ${structure}`)).rows).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally {
+    await Promise.all([origin.end(), destination.end(), member.end()]);
   }
 });

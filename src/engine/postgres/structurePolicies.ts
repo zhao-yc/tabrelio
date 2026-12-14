@@ -102,7 +102,8 @@ export async function preparePostgresCopiedPolicies(target: PostgresConnection, 
   statements.push(...postgresRowSecuritySql(table, { rowSecurity: false, forceRowSecurity: false },
     { enabled: state.rowSecurity, forced: state.forceRowSecurity }));
   const stamp = expected.map(({ policy, roles }) => [policy.native.oid, policy.native.roles, policy.columns, roles]);
-  return { statements, stamp, async verify(connection: PostgresConnection, oid: string, actual: PostgresStructureResult) {
+  return { statements, stamp, async verify(connection: PostgresConnection, oid: string,
+    actual: Pick<PostgresStructureResult, 'rowSecurity' | 'forceRowSecurity' | 'policies'>) {
     if (actual.rowSecurity !== state.rowSecurity || actual.forceRowSecurity !== state.forceRowSecurity ||
         (actual.policies?.length ?? 0) !== expected.length)
       throw Error('目标行级安全状态或策略数量与预览不同，整批未提交');

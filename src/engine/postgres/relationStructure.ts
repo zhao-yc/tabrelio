@@ -18,6 +18,37 @@ export const postgresReadableStructureSql = `n.nspname <> 'information_schema' A
   AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
   AND (${postgresStructureVisibleSql} OR ${postgresTableCanDropSql} OR ${postgresTableCanTruncateSql})`;
 
+const policyCatalogueSql = (relationOid: string) => `COALESCE((SELECT pg_catalog.jsonb_agg(entry.item ORDER BY entry.name, entry.oid) FROM (
+    SELECT p.polname AS name, p.oid, pg_catalog.jsonb_build_object(
+      'oid', p.oid::text, 'name', p.polname,
+      'command', CASE p.polcmd WHEN '*' THEN 'ALL' WHEN 'r' THEN 'SELECT'
+        WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' END,
+      'permissive', p.polpermissive,
+      'roles', (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
+        'oid', item.oid::text, 'name', CASE WHEN item.oid = 0 THEN 'PUBLIC' ELSE r.rolname::text END) ORDER BY item.pos)
+        FROM pg_catalog.unnest(p.polroles) WITH ORDINALITY AS item(oid, pos)
+        LEFT JOIN pg_catalog.pg_roles r ON r.oid = item.oid),
+      'using', pg_catalog.pg_get_expr(p.polqual, p.polrelid),
+      'check', pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid),
+      'comment', pg_catalog.obj_description(p.oid, 'pg_policy'),
+      'rebuildBlocked', EXISTS (SELECT FROM pg_catalog.pg_depend d
+        WHERE d.classid = 'pg_catalog.pg_policy'::regclass AND d.objid = p.oid AND d.deptype IN ('e', 'x'))
+        OR EXISTS (SELECT FROM pg_catalog.pg_seclabel sl WHERE sl.classoid = 'pg_catalog.pg_policy'::regclass AND sl.objoid = p.oid)
+    ) AS item FROM pg_catalog.pg_policy p WHERE p.polrelid = ${relationOid} ORDER BY p.polname, p.oid LIMIT 2001
+  ) entry), '[]'::jsonb)`;
+const rowSecuritySchema = postgresStructureResultSchema.pick({ rowSecurity: true, forceRowSecurity: true, policies: true });
+
+/** 分区迁移按已核对的 OID 读取策略目录，无需对子分区单独授予数据读取权限。 */
+export async function readPostgresRelationSecurity(connection: PostgresConnection, oid: string) {
+  const result = await connection.query(`
+    SELECT pg_catalog.jsonb_build_object('rowSecurity', c.relrowsecurity, 'forceRowSecurity', c.relforcerowsecurity,
+      'policies', ${policyCatalogueSql('c.oid')})::text
+    FROM pg_catalog.pg_class c WHERE c.oid=$1::oid AND c.relkind IN ('r','p')
+  `, [oid], { rows: 1, bytes: 4 * 1024 * 1024 });
+  if (result.truncated || typeof result.rows[0]?.c0 !== 'string') throw Error('分区行级安全目录未完整返回');
+  return rowSecuritySchema.parse(JSON.parse(result.rows[0].c0));
+}
+
 // 单条目录查询提供一致的关系、字段、约束和索引快照；绝不读取目标关系的数据行。
 const structureSql = (ownTemporary: boolean) => `
 WITH target AS MATERIALIZED (
@@ -152,24 +183,7 @@ SELECT pg_catalog.jsonb_build_object(
     JOIN pg_catalog.pg_namespace fn ON fn.oid = p.pronamespace
     WHERE g.tgrelid = t.oid ORDER BY g.tgname, g.oid LIMIT 2001
   ) entry), '[]'::jsonb),
-  'policies', COALESCE((SELECT pg_catalog.jsonb_agg(entry.item ORDER BY entry.name, entry.oid) FROM (
-    SELECT p.polname AS name, p.oid, pg_catalog.jsonb_build_object(
-      'oid', p.oid::text, 'name', p.polname,
-      'command', CASE p.polcmd WHEN '*' THEN 'ALL' WHEN 'r' THEN 'SELECT'
-        WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' END,
-      'permissive', p.polpermissive,
-      'roles', (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
-        'oid', item.oid::text, 'name', CASE WHEN item.oid = 0 THEN 'PUBLIC' ELSE r.rolname::text END) ORDER BY item.pos)
-        FROM pg_catalog.unnest(p.polroles) WITH ORDINALITY AS item(oid, pos)
-        LEFT JOIN pg_catalog.pg_roles r ON r.oid = item.oid),
-      'using', pg_catalog.pg_get_expr(p.polqual, p.polrelid),
-      'check', pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid),
-      'comment', pg_catalog.obj_description(p.oid, 'pg_policy'),
-      'rebuildBlocked', EXISTS (SELECT FROM pg_catalog.pg_depend d
-        WHERE d.classid = 'pg_catalog.pg_policy'::regclass AND d.objid = p.oid AND d.deptype IN ('e', 'x'))
-        OR EXISTS (SELECT FROM pg_catalog.pg_seclabel sl WHERE sl.classoid = 'pg_catalog.pg_policy'::regclass AND sl.objoid = p.oid)
-    ) AS item FROM pg_catalog.pg_policy p WHERE p.polrelid = t.oid ORDER BY p.polname, p.oid LIMIT 2001
-  ) entry), '[]'::jsonb)
+  'policies', ${policyCatalogueSql('t.oid')}
 ), t.oid::text, t.editable,
   pg_catalog.jsonb_build_object('indexes', COALESCE((SELECT pg_catalog.jsonb_object_agg(index_name, index_oid) FROM (
     SELECT i.relname::text AS index_name, i.oid::text AS index_oid

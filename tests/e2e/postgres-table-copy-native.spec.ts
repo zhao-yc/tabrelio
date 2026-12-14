@@ -66,7 +66,10 @@ test('在同库复制 PostgreSQL 分区父表，保留路由和选定的关联�
         AS $$BEGIN NEW.note := NEW.note || '·触发'; RETURN NEW; END$$;
       CREATE TRIGGER stamp_note BEFORE INSERT ON ${source} FOR EACH ROW EXECUTE FUNCTION "复制 源".stamp_note();
       CREATE POLICY "租户条件" ON ${source} USING (bucket > 0);
-      ALTER TABLE ${source} ENABLE ROW LEVEL SECURITY;`);
+      ALTER TABLE ${source} ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY "叶分区保留规则" ON "复制 源".copy_leaf USING (id >= 42);
+      ALTER TABLE ONLY "复制 源".copy_leaf ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ONLY "复制 源".copy_leaf FORCE ROW LEVEL SECURITY;`);
     const profile = { dialect: 'postgresql', id: '', name: '同库分区复制隔离库', host: '127.0.0.1', port, database, user, password,
       group: '', color: '#426381', rememberPassword: false } satisfies PostgresConnectionProfile;
     await page.evaluate(input => window.dbark.invoke('connections.save', input), profile);
@@ -109,6 +112,11 @@ test('在同库复制 PostgreSQL 分区父表，保留路由和选定的关联�
       EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid AND p.polname='租户条件') AS policy
       FROM pg_class c WHERE c.oid=$1::regclass`, [copy]);
     expect(flags.rows).toEqual([{ enabled: true, self: true, policy: true }]);
+    expect((await client.query(`SELECT c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced,
+      pg_get_expr(p.polqual,c.oid) AS condition
+      FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid
+      JOIN pg_policy p ON p.polrelid=c.oid WHERE t.level=2 AND p.polname='叶分区保留规则'`, [copy])).rows)
+      .toEqual([{ enabled: true, forced: true, condition: '(id >= 42)' }]);
     expect((await client.query(`INSERT INTO ${copy}(bucket,parent_id) VALUES (1,40) RETURNING id::text,note`)).rows)
       .toEqual([{ id: '46', note: '父默认·触发' }]);
     const hot = (await client.query(`SELECT format('%I.%I',n.nspname,c.relname) AS leaf
