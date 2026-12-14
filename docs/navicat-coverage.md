@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite、PostgreSQL、MySQL 和 MariaDB 的单表数据比较可组合按差异类型和完整记录键查找，选中本页或全部匹配项，并集中核对被筛选隐藏的已选记录。2026-12-15 在 macOS arm64 的四组 Electron 实库验收中，从 2,001 条差异中定位末段记录，核对并取消单条勾选后，独立查询确认仅写入保留勾选的 10 条。[使用说明](user-guide.md) · [实库用例](../tests/e2e/data-compare-batch-filter-native.spec.ts)
+
 SQLite、PostgreSQL、MySQL 和 MariaDB 的多表数据同步支持按段加载超过单份预览预算的候选差异，也可按目标表、操作和记录键在全部候选中查找。换段和查找均会重新核对两侧，只提交当前预览里明确选中的记录。[多表同步分段预览](development/data-compare-batch-large-preview-20261108.md) · [全范围查找](development/data-compare-batch-preview-filters-20261108.md)
 
 MySQL 和 MariaDB 多表数据同步可在同一个目标事务内按外键顺序新增父记录、改绑子记录及删除旧父记录。跨库入向外键参与检查，可能改写未选记录的级联操作会在写入前拦截。[MySQL／MariaDB 多表事务同步](development/mysql-multi-table-sync-20261108.md)

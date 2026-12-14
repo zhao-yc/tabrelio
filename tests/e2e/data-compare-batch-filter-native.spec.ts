@@ -5,10 +5,11 @@ import mysql, { type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
-import { postgresDataCompareZh } from '../../src/shared/postgresDataCompare';
+import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
 import { dataCompareBatchZh as batch } from '../../src/renderer/locales/dataCompareBatch.zh-CN';
 import { dataCompareMappingZh as mapping } from '../../src/renderer/locales/dataCompareMapping.zh-CN';
+import { dataCompareResultZh as resultText } from '../../src/renderer/locales/dataCompareResult.zh-CN';
 import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/locales/dataCompareProfiles.zh-CN';
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
@@ -374,6 +375,59 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
     await expect(preview.getByLabel(sync.filterKey, { exact: true })).toHaveValue('');
     await overview.getByRole('button', { name: sync.back, exact: true }).click();
+
+    // 单表中先试超额与本页勾选，再直接定位末页。返回筛选后同步预览仍须使用原结果序号。
+    await pair('beta').getByRole('button', { name: batch.review, exact: true }).click();
+    const singleSync = sqlite ? sqliteDataSyncZh : postgresDataSyncZh;
+    await single.getByRole('button', { name: text.run, exact: true }).click();
+    const keySearch = single.getByRole('searchbox', { name: resultText.key, exact: true });
+    await expect(keySearch).toBeVisible();
+    const selectMatches = single.getByRole('button', { name: resultText.selectMatches, exact: true });
+    const checked = single.getByRole('checkbox', { name: new RegExp('^' + singleSync.select), checked: true });
+    await expect(selectMatches).toBeDisabled();
+    await single.getByRole('button', { name: resultText.selectPage, exact: true }).click();
+    await expect(checked).toHaveCount(25);
+    await single.getByRole('button', { name: resultText.clearSelection, exact: true }).click();
+    await expect(checked).toHaveCount(0);
+
+    await keySearch.fill('23000');
+    await single.getByLabel(text.kind, { exact: true }).selectOption('different');
+    await expect(single.getByText(resultText.matches(0), { exact: true })).toBeVisible();
+    await single.getByLabel(text.kind, { exact: true }).selectOption('source-only');
+    await selectMatches.click();
+    const review = single.getByRole('button', { name: resultText.review, exact: true });
+    const backToMatches = single.getByRole('button', { name: resultText.returnToMatches, exact: true });
+    await review.click();
+    await expect(checked).toHaveCount(1);
+    // 取消后这行立即从核对列表移除，用列表状态验证点击结果。
+    await checked.click();
+    await expect(checked).toHaveCount(0);
+    await backToMatches.click();
+    await expect(keySearch).toHaveValue('23000');
+    await selectMatches.click();
+    await keySearch.fill('2199');
+    await expect(single.getByText(resultText.matches(10) + ' · ' + resultText.hidden(1), { exact: true })).toBeVisible();
+    await selectMatches.click();
+    await review.click();
+    await expect(checked).toHaveCount(11);
+    await single.getByRole('row').filter({ hasText: '23000' }).getByRole('checkbox').click();
+    await expect(checked).toHaveCount(10);
+    await backToMatches.click();
+    await expect(keySearch).toHaveValue('2199');
+    await keySearch.fill('23000');
+    await expect(single.getByText(resultText.matches(1) + ' · ' + resultText.hidden(10), { exact: true })).toBeVisible();
+    await expect(checked).toHaveCount(0);
+    await single.getByRole('button', { name: singleSync.preview, exact: true }).click();
+    const singlePreview = single.getByRole('group', { name: singleSync.preview, exact: true });
+    await expect(singlePreview.getByRole('listitem')).toHaveCount(10);
+    await expect(singlePreview.getByRole('listitem').filter({ hasText: '23000' })).toHaveCount(0);
+    await singlePreview.getByLabel(singleSync.confirm, { exact: true }).fill(betaTarget);
+    await single.getByRole('button', { name: singleSync.apply, exact: true }).click();
+    await expect(singlePreview).toBeHidden();
+    await expect(single.getByRole('alert')).toHaveCount(0);
+    expect(await right.read('SELECT id FROM beta WHERE id>=21990 ORDER BY id')).toEqual([
+      ...Array.from({ length: 10 }, (_, index) => ({ id: 21990 + index })), { id: 22000 }, { id: 23001 },
+    ]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

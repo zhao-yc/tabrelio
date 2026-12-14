@@ -3,8 +3,9 @@ import { displayServerCompareValue as display } from '../../shared/dataCompareVa
 import {
   postgresDataCompareLimits as limits, postgresDataCompareSchema, postgresDataCompareZh,
   postgresDataSyncLimits, postgresDataSyncZh as sync, type PostgresDataSyncPreview,
-  type PostgresDataCompareEndpoint as Endpoint, type PostgresDataCompareKind, type PostgresDataCompareOutput, type PostgresDataCompareRow,
+  type PostgresDataCompareEndpoint as Endpoint, type PostgresDataCompareOutput, type PostgresDataCompareRow,
 } from '../../shared/postgresDataCompare';
+import type { CellValue } from '../../shared/contracts';
 import { mysqlDataCompareSchema, mysqlDataCompareZh, mysqlDataSyncZh } from '../../shared/mysqlDataCompare';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
 import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
@@ -13,6 +14,7 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
+import { DataCompareResultControls, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
 import { networkCompareFilterSchema, reverseCompareFilter, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
@@ -23,7 +25,7 @@ import '../sqliteDataCompare.css';
 type Connection = { id: string; name: string };
 type Dialect = 'mysql' | 'postgres';
 const compareLabels = { mysql: mysqlDataCompareZh, postgres: postgresDataCompareZh } as const;
-const kinds = ['source-only', 'target-only', 'different'] as const;
+const keyDisplays = { mysql: (value: CellValue) => display(value, 'mysql'), postgres: (value: CellValue) => display(value, 'postgres') };
 const syncActions = { 'source-only': sync.insert, 'target-only': sync.delete, different: sync.update };
 
 export function CompareEndpoint({ label, connections, disabled, value, change, dialect, showTable = true, viewLabel, fixedScope }: {
@@ -91,9 +93,9 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'text' in initialPair.filter ? initialPair.filter : emptyNetworkCompareFilter);
   const [report, setReport] = useState<PostgresDataCompareOutput>(), [error, setError] = useState('');
-  const [kind, setKind] = useState<PostgresDataCompareKind | 'all'>('all'), [page, setPage] = useState(0);
-  const [selected, setSelected] = useState<PostgresDataCompareRow>(), [busy, setBusy] = useState(false);
-  const [marked, setMarked] = useState<Set<PostgresDataCompareRow>>(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const view = useDataCompareResultView(report?.differences, keyDisplays[dialect], limits.page, postgresDataSyncLimits.selected);
+  const { marked, page, pages, pageRows, detail: selected, setDetail: setSelected, goToPage } = view;
   const [preview, setPreview] = useState<PostgresDataSyncPreview>(), [confirmation, setConfirmation] = useState('');
   const [syncBusy, setSyncBusy] = useState(false), [syncStatus, setSyncStatus] = useState('');
   const syncing = useRef(false);
@@ -112,14 +114,13 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const version = configurationVersion.current;
   const clear = () => {
     configurationVersion.current++;
-    setReport(undefined); setError(''); setKind('all'); setPage(0); setSelected(undefined);
-    setMarked(new Set()); setPreview(undefined); setConfirmation(''); setSyncStatus('');
+    setReport(undefined); setError(''); view.reset();
+    setPreview(undefined); setConfirmation(''); setSyncStatus('');
   };
   const distinct = [source, target].every(side => side.table && connections.some(profile => profile.id === side.connectionId)) &&
     (source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table) &&
     (!(filter.text || filter.targetColumn) || !!filter.column);
   const ready = distinct && (!mapping.length || mapping.some(item => item.key));
-  const rows = report?.differences.filter(row => kind === 'all' || row.kind === kind) ?? [];
   const family = postgres ? 'postgresql' : 'mysql';
   const options = { source, target, ...((filter.text || filter.targetColumn) ? { filter } : {}), ...(mapping.length ? { mapping } : {}) };
   const configuration = dataCompareConfigurationSchema.safeParse({ family, ...options });
@@ -222,25 +223,21 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
           </div>
           <Field label={sync.confirm}><input aria-label={sync.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
-        <Field label={text.kind}><select aria-label={text.kind} disabled={locked} value={kind} onChange={event => { setKind(event.target.value as typeof kind); setPage(0); setSelected(undefined); }}>
-          <option value="all">{text.all}</option>{kinds.map(item => <option value={item} key={item}>{text[item]}</option>)}
-        </select></Field>
-        {rows.length ? <>
+        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!report.syncSnapshotId}/>
+        {pageRows.length ? <>
           <table><thead><tr>{report.syncSnapshotId && <th>{sync.select}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.details}</th></tr></thead>
-            <tbody>{rows.slice(page * limits.page, (page + 1) * limits.page).map((row, index) => <tr key={index}>
+            <tbody>{pageRows.map((row, index) => <tr key={index}>
               {report.syncSnapshotId && <td><input type="checkbox" aria-label={sync.select + ' ' + keyLabel(row, dialect)} checked={marked.has(row)}
-                disabled={locked || (!marked.has(row) && marked.size >= postgresDataSyncLimits.selected)} onChange={event => {
-                  const checked = event.target.checked;
-                  setMarked(previous => { const next = new Set(previous); if (checked) next.add(row); else next.delete(row); return next; });
-                }}/></td>}
+                disabled={locked || (!marked.has(row) && marked.size >= postgresDataSyncLimits.selected)}
+                onChange={event => view.mark([row], event.target.checked)}/></td>}
               <td>{text[row.kind]}</td><td className="sqlite-data-compare-key">{keyLabel(row, dialect)}</td>
               <td><button onClick={() => setSelected(row)}>{text.details}</button></td>
             </tr>)}</tbody>
           </table>
           <div className="sqlite-data-compare-pager">
-            <button disabled={locked || !page} onClick={() => { setPage(page - 1); setSelected(undefined); }}>{text.prev}</button>
-            <span>{page + 1} / {Math.ceil(rows.length / limits.page)}</span>
-            <button disabled={locked || (page + 1) * limits.page >= rows.length} onClick={() => { setPage(page + 1); setSelected(undefined); }}>{text.next}</button>
+            <button disabled={locked || !page} onClick={() => goToPage(page - 1)}>{text.prev}</button>
+            <span>{page + 1} / {pages}</span>
+            <button disabled={locked || page + 1 >= pages} onClick={() => goToPage(page + 1)}>{text.next}</button>
           </div>
           {selected && <div ref={detail} role="group" aria-label={text.details}>
             <h3>{text.details}</h3><pre>{selected.key.map(value => display(value, dialect)).join(' / ')}</pre>

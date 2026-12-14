@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../../shared/dataCompareValues';
-import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareKind, type SqliteDataCompareOutput, type SqliteDataCompareRow } from '../../shared/sqliteDataCompare';
+import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareOutput } from '../../shared/sqliteDataCompare';
 import { reverseCompareFilter, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
 import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
@@ -9,13 +9,13 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
+import { DataCompareResultControls, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
 import { errorMessage, invoke, uid } from '../lib';
 import { ErrorBox, Field, Modal } from './ui';
 import '../sqliteDataCompare.css';
 
-const kinds = ['source-only', 'target-only', 'different'] as const;
 const syncActions = { 'source-only': syncText.insert, 'target-only': syncText.delete, different: syncText.update };
 type Selection = { connectionId: string; table: string };
 type Connection = { id: string; name: string };
@@ -58,10 +58,10 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const [mapping, setMapping] = useState<Mapping>(initialPair?.mapping ?? []);
   const [filter, setFilter] = useState(initialPair?.filter && 'value' in initialPair.filter ? initialPair.filter : emptySqliteCompareFilter);
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
-  const [output, setOutput] = useState<SqliteDataCompareOutput>(), [kind, setKind] = useState<SqliteDataCompareKind | 'all'>('all');
-  const [page, setPage] = useState(0), [selected, setSelected] = useState<SqliteDataCompareRow>();
+  const [output, setOutput] = useState<SqliteDataCompareOutput>();
+  const view = useDataCompareResultView(output?.differences, display, limits.page, sqliteDataSyncLimits.selected);
+  const { marked, page, pages, pageRows, detail: selected, setDetail: setSelected, goToPage } = view;
   const running = useRef<string | undefined>(undefined);
-  const [marked, setMarked] = useState<Set<SqliteDataCompareRow>>(() => new Set());
   const [preview, setPreview] = useState<SqliteDataSyncPreview>(), [confirmation, setConfirmation] = useState('');
   const [syncBusy, setSyncBusy] = useState(false), [syncStatus, setSyncStatus] = useState('');
   const syncRunning = useRef(false);
@@ -77,8 +77,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const version = configurationVersion.current;
   const clear = () => {
     configurationVersion.current++;
-    setOutput(undefined); setError(''); setKind('all'); setPage(0); setSelected(undefined);
-    setMarked(new Set()); setPreview(undefined); setConfirmation(''); setSyncStatus('');
+    setOutput(undefined); setError(''); view.reset();
+    setPreview(undefined); setConfirmation(''); setSyncStatus('');
   };
   const available = (side: Selection) => !!side.table && connections.some(profile => profile.id === side.connectionId);
   const distinct = available(source) && available(target) && (source.connectionId !== target.connectionId || source.table !== target.table);
@@ -118,7 +118,6 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     catch (reason) { setError(errorMessage(reason)); }
     finally { running.current = undefined; setBusy(false); }
   }
-  const visible = output?.differences.filter(row => kind === 'all' || row.kind === kind) ?? [];
   const close = () => { if (!running.current && !syncRunning.current) onClose(); };
   async function previewSync() {
     if (!output?.syncSnapshotId || !marked.size || !canConfigure()) return;
@@ -175,22 +174,19 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
           </div>
           <Field label={syncText.confirm}><input aria-label={syncText.confirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
         </fieldset>}
-        <Field label={text.kind}><select aria-label={text.kind} disabled={locked} value={kind} onChange={event => { setKind(event.target.value as typeof kind); setPage(0); setSelected(undefined); }}>
-          <option value="all">{text.all}</option>{kinds.map(item => <option value={item} key={item}>{text[item]}</option>)}</select></Field>
-        {visible.length ? <>
+        <DataCompareResultControls view={view} labels={text} locked={locked} canSync={!!output.syncSnapshotId}/>
+        {pageRows.length ? <>
           <table><thead><tr>{output.syncSnapshotId && <th>{syncText.select}</th>}<th>{text.kind}</th><th>{keyTitle}</th><th>{text.detail}</th></tr></thead>
-            <tbody>{visible.slice(page * limits.page, (page + 1) * limits.page).map((row, index) => <tr key={index}>
+            <tbody>{pageRows.map((row, index) => <tr key={index}>
               {output.syncSnapshotId && <td><input type="checkbox" aria-label={syncText.select + ' ' + sqliteCompareKeyLabel(row.key)}
-                checked={marked.has(row)} disabled={locked || (!marked.has(row) && marked.size >= sqliteDataSyncLimits.selected)} onChange={event => {
-                  const checked = event.target.checked;
-                  setMarked(previous => { const next = new Set(previous); if (checked) next.add(row); else next.delete(row); return next; });
-                }}/></td>}
+                checked={marked.has(row)} disabled={locked || (!marked.has(row) && marked.size >= sqliteDataSyncLimits.selected)}
+                onChange={event => view.mark([row], event.target.checked)}/></td>}
               <td>{text[row.kind]}</td><td className="sqlite-data-compare-key">{sqliteCompareKeyLabel(row.key)}</td>
               <td><button onClick={() => setSelected(row)}>{text.detail}</button></td>
             </tr>)}</tbody></table>
-          <div className="sqlite-data-compare-pager"><button disabled={!page} onClick={() => { setPage(page - 1); setSelected(undefined); }}>{text.prev}</button>
-            <span>{page + 1} / {Math.ceil(visible.length / limits.page)}</span>
-            <button disabled={(page + 1) * limits.page >= visible.length} onClick={() => { setPage(page + 1); setSelected(undefined); }}>{text.next}</button></div>
+          <div className="sqlite-data-compare-pager"><button disabled={locked || !page} onClick={() => goToPage(page - 1)}>{text.prev}</button>
+            <span>{page + 1} / {pages}</span>
+            <button disabled={locked || page + 1 >= pages} onClick={() => goToPage(page + 1)}>{text.next}</button></div>
           {selected && <div ref={detail}><pre>{keyTitle}　{selected.key.map(display).join(' / ')}</pre><table aria-label={text.detail}><thead><tr><th>{text.field}</th><th>{text.source}</th><th>{text.target}</th></tr></thead>
             <tbody>{selected.cells.map(cell => <tr key={cell.column}><th>{output.columns[cell.column]}{mapping[cell.column] && ' → ' + mapping[cell.column].target}</th><td><pre>{display(cell.source)}</pre></td><td><pre>{display(cell.target)}</pre></td></tr>)}</tbody></table></div>}
         </> : <p>{text.noDiff}</p>}

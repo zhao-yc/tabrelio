@@ -1,26 +1,25 @@
 import { z } from 'zod';
 import type { DataCompareMapping } from './dataCompareMapping';
 import type { DataCompareFilterScope } from './dataCompareFilterScope';
+import { createDataCompareKeyMatcher, dataCompareKeySearchLimit } from './dataCompareValues';
 
 export const batchSyncActions = ['insert', 'update', 'delete'] as const;
 export type BatchSyncAction = typeof batchSyncActions[number];
 export type BatchSyncCounts = Record<BatchSyncAction, number>;
 export const batchSyncLimits = { candidates: 2000, previewBytes: 8 * 1024 * 1024, selected: 100, writeBytes: 1024 * 1024, page: 25 } as const;
 export const batchSyncWindowOffsetSchema = z.number().int().nonnegative().optional();
-export const batchPreviewKeySearchLimit = 4096;
 export const batchPreviewFilterSchema = z.object({
   table: z.string().max(1024).refine(value => !value.includes('\0')),
   action: z.enum(['', ...batchSyncActions]),
-  key: z.string().max(batchPreviewKeySearchLimit),
+  key: z.string().max(dataCompareKeySearchLimit),
 }).strict().refine(filter => !!(filter.table || filter.action || filter.key.trim()), '至少设置一个差异查找条件');
 export type BatchPreviewFilter = z.infer<typeof batchPreviewFilterSchema>;
 
 /** 两种查找沿用界面显示的精确键文本，保留大整数、复合键和二进制原值。 */
 export function createBatchPreviewMatcher<Value>(filter: BatchPreviewFilter | undefined, display: (value: Value) => string) {
-  const text = filter?.key.trim().toLowerCase();
+  const matchesKey = createDataCompareKeyMatcher(filter?.key ?? '', display);
   return (table: string, action: BatchSyncAction, key: readonly Value[]): boolean =>
-    (!filter?.table || table === filter.table) && (!filter?.action || action === filter.action) &&
-    (!text || key.map(display).join(' / ').toLowerCase().includes(text));
+    (!filter?.table || table === filter.table) && (!filter?.action || action === filter.action) && matchesKey(key);
 }
 
 /** 即使两侧独立筛选恰好显示零差异，也不能据此签发其它表的批量写入预览。 */

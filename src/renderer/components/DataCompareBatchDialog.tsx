@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { batchPreviewKeySearchLimit, batchSyncActions, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
+import { batchSyncActions, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
   type BatchPreviewFilter, type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
 import { compareFilterColumn, networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
-import { displayServerCompareValue, displaySqliteCompareValue } from '../../shared/dataCompareValues';
+import { dataCompareKeySearchLimit, displayServerCompareValue, displaySqliteCompareValue } from '../../shared/dataCompareValues';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
@@ -556,7 +556,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
               </select>
             </Field>
             <Field label={batchSyncText.filterKey}>
-              <input aria-label={batchSyncText.filterKey} maxLength={batchPreviewKeySearchLimit} value={previewFilter.key}
+              <input aria-label={batchSyncText.filterKey} maxLength={dataCompareKeySearchLimit} value={previewFilter.key}
                 onChange={event => changePreviewFilter({ ...previewFilter, key: event.target.value })}/>
             </Field>
           </div>
