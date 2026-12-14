@@ -9,7 +9,7 @@ export const schemaCompareBatchProfilesZh = {
 
 export const mysqlSchemaCompareBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '在本机保存两侧数据库、表配对和视图配对。载入后请重新比较。',
+  hint: '在本机保存两侧数据库、已有配对及待补建对象。载入后可重新比较或预览补建。',
 };
 
 export const schemaCompareBatchZh = {
@@ -29,6 +29,7 @@ export const schemaCompareBatchZh = {
   unavailableProfile: (source: string, target: string) => `方案中的表配对「${source} → ${target}」当前不可用。`,
   unavailableProfileView: (source: string, target: string) => `方案中的视图配对「${source} → ${target}」当前不可用。`,
   unpairedViewsSwap: '请先补全或取消选中无效的视图配对，再交换方向。',
+  creationsSwap: '请先移除待补建对象，再交换方向。',
   run: '比较已配对的表', stop: '停止批量比较', stopping: '正在等待当前比较结束…',
   progress: (completed: number, total: number) => `已完成 ${completed} / ${total} 对表的比较`,
   finished: '批量结构比较已结束。',
@@ -47,6 +48,13 @@ export const schemaCompareBatchZh = {
   viewTarget: (source: string) => `目标视图配对 ${source}`, automaticViewTarget: '自动同名配对',
   viewTargetRequired: '请为所选来源视图配对已有目标视图。', duplicateViewTarget: '所选视图不能使用相同的目标名称。',
   cannotCreateName: '名称不支持结构传输',
+  creationQueue: '待补建对象', creationTarget: (name: string) => `${name} 的补建目标名`,
+  removeCreation: (name: string) => `移除待补建对象 ${name}`,
+  creationSourceUnavailable: (name: string) => `来源对象「${name}」已不存在或类型已变化。`,
+  creationTargetUnavailable: (name: string) => `补建目标「${name}」已被占用，请改用空闲名称。`,
+  creationNameInvalid: '请填写有效的补建目标名，目标名称不能重复。',
+  creationLimit: '待补建对象与已有配对超过上限，请调整清单。',
+  creationsPaired: '已记录补建成功的配对，重新读取目录后可比较。',
   selectedForCreation: (count: number, max: number) => `已选 ${count} / ${max} 个对象`,
   page: (current: number, total: number) => `第 ${current} / ${total} 页`, previous: '上一页', next: '下一页',
   reloadAfterCreate: '请重新读取目录，确认补建后的表清单。',

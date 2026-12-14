@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
-import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration } from '../../shared/dataCompareProfiles';
+import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration, type SchemaCompareCreation } from '../../shared/dataCompareProfiles';
 import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
-import { mysqlDataTransferPreviewSchema, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
+import { mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke } from '../lib';
@@ -11,7 +11,7 @@ import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh 
 import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, isSchemaCompareSelectable, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
-import { SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
+import { mysqlStructureCreationIssue, SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
 import { SchemaCompareCollationFields, SchemaCompareResults } from './SchemaCompareResults';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
@@ -85,7 +85,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   onSingle(sides: SchemaCompareSides): void;
   onRefresh?(connectionId: string): void;
   renderPair(sides: SchemaCompareSides & { parentPairs: SchemaCompareTablePair[] }, back: () => void, invalidate: () => void, stage?: (plan: SchemaCompareStagedPlan) => boolean): ReactNode;
-  renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: () => void): ReactNode;
+  renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: (result?: MysqlDataTransferResult) => void): ReactNode;
 }) {
   const [{ source, target }, setSides] = useState(initial);
   const [catalogue, setCatalogue] = useState<Catalogue>();
@@ -93,6 +93,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [loading, setLoading] = useState(false);
   const [pairs, setPairs] = useState<ComparePair[]>([]);
   const [viewPairs, setViewPairs] = useState<ComparePair[]>([]);
+  const [creations, setCreations] = useState<SchemaCompareCreation[]>([]);
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
   const [reviewSearch, setReviewSearch] = useState('');
@@ -148,8 +149,10 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const reviewSelectedCount = reviewScopes.reduce((count, scope) => count + scope.toClear.length, 0);
   const reviewCanSelect = reviewScopes.some(scope => scope.toSelect.length > 0);
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
-    source: sourceScope.data, target: targetScope.data, pairs, ...(viewPairs.length ? { viewPairs } : {}) });
+    source: sourceScope.data, target: targetScope.data, pairs, ...(viewPairs.length ? { viewPairs } : {}),
+    ...(creations.length ? { creations } : {}) });
   const missingView = catalogue && viewPairs.length ? unavailableViewPair(viewPairs, catalogue) : undefined;
+  const invalidCreation = catalogue && creations.length ? mysqlStructureCreationIssue(catalogue, creations) : undefined;
   const readNames = services.catalogue;
   const readCatalogue = services.objectCatalogue ?? (readNames && (async (scope: SchemaCompareScope) =>
     [...new Set(await readNames(scope))].map(name => ({ name, innoDB: true }))));
@@ -175,7 +178,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   function resetCatalogue() {
     // 载入另一份目录时清除目录面板的临时勾选与筛选，避免沿用旧对象。
     setCatalogueRevision(previous => previous + 1);
-    setCatalogue(undefined); setPairs([]); setViewPairs([]); updateResults(() => new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
+    setCatalogue(undefined); setPairs([]); setViewPairs([]); setCreations([]); updateResults(() => new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
     setReviewSearch(''); setReviewCategory('all'); setIncludeTargetOnly(false);
     setReceipt(undefined); discardStages();
   }
@@ -229,12 +232,14 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       if (unavailable) throw Error(text.unavailableProfile(unavailable.source, unavailable.target));
       const missingView = next.viewPairs && unavailableViewPair(next.viewPairs, [left, right]);
       if (missingView) throw Error(text.unavailableProfileView(missingView.source, missingView.target));
+      const invalidCreation = next.creations && mysqlStructureCreationIssue([left, right], next.creations);
+      if (invalidCreation) throw Error(invalidCreation);
       // 目录读取期间方案或连接可能已被修改。替换当前清单前再次核对所选修订和连接绑定。
       await invoke('dataCompareProfiles.read', request);
       if (directoryOwner.current !== owner) return false;
       resetCatalogue();
       setSides({ source: { ...next.source, table: '' }, target: { ...next.target, table: '' } });
-      setCatalogue([left, right]); setPairs(next.pairs); setViewPairs(next.viewPairs ?? []);
+      setCatalogue([left, right]); setPairs(next.pairs); setViewPairs(next.viewPairs ?? []); setCreations(next.creations ?? []);
       return true;
     } finally {
       if (directoryOwner.current === owner) { directoryOwner.current = null; setLoading(false); }
@@ -244,6 +249,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   /** 换向保留配对顺序，旧方向的结果和写入预览全部失效。 */
   function swap() {
     if (!catalogue || active.current || directoryOwner.current || writeOwner.current) return;
+    if (creations.length) { setError(text.creationsSwap); return; }
     if (viewPairs.length && (!profileOptions.success || missingView)) {
       setError(text.unpairedViewsSwap); return;
     }
@@ -258,7 +264,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const query = filter.trim().toLocaleLowerCase();
   const sourceNames = catalogue ? innoDBNames(catalogue[0]) : [];
   const targetNames = catalogue ? innoDBNames(catalogue[1]) : [];
-  const usedSource = new Set(pairs.map(pair => pair.source));
+  const usedSource = new Set([...pairs, ...creations].map(pair => pair.source));
   const usedTarget = new Set(pairs.map(pair => pair.target));
   const sources = sourceNames.filter(name => !usedSource.has(name) && name.toLocaleLowerCase().includes(query));
   const targets = targetNames.filter(name => !usedTarget.has(name) && name.toLocaleLowerCase().includes(query));
@@ -276,7 +282,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   function append(additions: ComparePair[]) {
     if (active.current || directoryOwner.current || writeOwner.current) return;
     if (!additions.length) { setNotice(text.noMatches); return; }
-    if (pairs.length + additions.length > batchPairLimit) { setNotice(text.limit(batchPairLimit)); return; }
+    if (pairs.length + additions.length + creations.filter(item => item.kind === 'table').length > batchPairLimit) {
+      setNotice(creations.length ? text.creationLimit : text.limit(batchPairLimit)); return;
+    }
     resetPairResults(); setPairs([...pairs, ...additions]); setDraft(emptyPair);
   }
 
@@ -355,9 +363,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   /** 目录配对随候选对象一并交给引擎，预览时按实际引用核对已有父表及视图依赖。 */
-  function openObjectTransfer(tables: string[], views: string[], viewPairs?: readonly ComparePair[]) {
+  function openObjectTransfer(tables: string[], views: string[], names?: readonly ComparePair[], synchronizeViews = false) {
     if (active.current || directoryOwner.current || writeOwner.current || !catalogue || !sourceScope.success || !targetScope.success) return;
-    const tableNames = viewPairs?.filter(pair => pair.source !== pair.target);
+    const tableNames = names?.filter(pair => pair.source !== pair.target).map(({ source, target }) => ({ source, target }));
     const selected = new Set([...tables, ...views]);
     const viewTablePairs = views.length ? parentPairs.filter(pair => !selected.has(pair.source)) : [];
     const parentTablePairs = tables.length ? parentPairs.filter(pair => pair.source !== pair.target && !selected.has(pair.source)) : [];
@@ -365,14 +373,29 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       source: sourceScope.data, target: targetScope.data, tables, ...(views.length ? { views } : {}),
       ...(viewTablePairs.length ? { viewTablePairs } : {}),
       ...(parentTablePairs.length ? { parentTablePairs } : {}),
-      ...(tableNames?.length ? { tableNames } : {}), content: viewPairs ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
+      ...(tableNames?.length ? { tableNames } : {}), content: synchronizeViews ? 'syncViews' : 'schema', taskId: crypto.randomUUID(),
     });
     if (!parsed.success) { setError(mysqlDataTransferZh.invalid); return; }
     setCreation({ source: parsed.data.source, target: parsed.data.target, tables: parsed.data.tables, views: parsed.data.views,
       ...(parsed.data.tableNames ? { tableNames: parsed.data.tableNames } : {}),
       ...(parsed.data.viewTablePairs ? { viewTablePairs: parsed.data.viewTablePairs } : {}),
       ...(parsed.data.parentTablePairs ? { parentTablePairs: parsed.data.parentTablePairs } : {}),
-      ...(viewPairs ? { synchronizeViews: true as const } : {}) });
+      ...(synchronizeViews ? { synchronizeViews: true as const } : {}) });
+  }
+
+  /** 补建回执完整确认后才把原配对转为已有对象，目录刷新仍独立验证实际对象种类。 */
+  function invalidateAfterCreation(result?: MysqlDataTransferResult) {
+    if (!alive.current || !creation) return;
+    setCatalogue(undefined); updateResults(() => new Map()); setDraft(emptyPair);
+    discardStages(); setNotice(text.reloadAfterCreate);
+    if (creation.synchronizeViews || result?.status !== 'completed' || result.tables.length !== creations.length) return;
+    const verified = creations.every(item => result.tables.some(row => row.structure === 'created' &&
+      row.name === item.target && (row.sourceName ?? row.name) === item.source && (row.kind ?? 'table') === item.kind));
+    if (!verified || pairs.length + creations.filter(item => item.kind === 'table').length > batchPairLimit ||
+      viewPairs.length + creations.filter(item => item.kind === 'view').length > mysqlDataTransferLimits.tables) return;
+    setPairs([...pairs, ...creations.filter(item => item.kind === 'table').map(({ source, target }) => ({ source, target }))]);
+    setViewPairs([...viewPairs, ...creations.filter(item => item.kind === 'view').map(({ source, target }) => ({ source, target }))]);
+    setCreations([]); setNotice(text.creationsPaired);
   }
 
   function updateStages(items: SchemaCompareStagedPlan[]) {
@@ -578,10 +601,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     }
   }
 
-  if (creation) return renderCreate(creation, () => setCreation(undefined), () => {
-    setCatalogue(undefined); updateResults(() => new Map()); setDraft(emptyPair);
-    discardStages(); setNotice(text.reloadAfterCreate);
-  });
+  if (creation) return renderCreate(creation, () => setCreation(undefined), invalidateAfterCreation);
 
   if (inspection) return renderPair(endpoints(inspection), () => setInspection(undefined), () => {
     updateResults(previous => new Map(previous).set(inspection, { stale: true }));
@@ -597,13 +617,19 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </div>
       <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
       <button onClick={swap} disabled={busy || !catalogue}>{text.swap}</button>
-      <NamedProfiles options={catalogue && !missingView ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
+      <NamedProfiles options={catalogue && !missingView && !invalidCreation ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <ErrorBox message={error}/>
       {catalogue && <>
         <p>{text.directories(sourceNames.length, targetNames.length)} {text.pairCount(pairs.length, batchPairLimit)}</p>
-        {services.objectCatalogue && <SchemaCompareCatalogueDifferences key={catalogueRevision} catalogue={catalogue} pairs={pairs} viewPairs={viewPairs} onViewPairsChange={setViewPairs} disabled={busy}
-          create={openObjectTransfer} compareViews={pairs => openObjectTransfer([], pairs.map(pair => pair.source), pairs)}/>}
+        {services.objectCatalogue && <SchemaCompareCatalogueDifferences key={catalogueRevision} catalogue={catalogue} pairs={pairs} viewPairs={viewPairs}
+          creations={creations} onCreationsChange={setCreations} onViewPairsChange={setViewPairs} disabled={busy}
+          create={items => {
+            const issue = mysqlStructureCreationIssue(catalogue, items);
+            if (issue) { setError(issue); return; }
+            openObjectTransfer(items.filter(item => item.kind === 'table').map(item => item.source),
+              items.filter(item => item.kind === 'view').map(item => item.source), items);
+          }} compareViews={pairs => openObjectTransfer([], pairs.map(pair => pair.source), pairs, true)}/>}
         <fieldset className="schema-compare-pair-form" disabled={busy}>
           <Field label={text.filter}><input type="search" aria-label={text.filter} value={filter} onChange={event => { setFilter(event.target.value); setDraft(emptyPair); setNotice(''); }}/></Field>
           <button type="button" onClick={() => append(suggestComparePairs(sources, targets, false, sameScope))}>{text.pairSame}</button>

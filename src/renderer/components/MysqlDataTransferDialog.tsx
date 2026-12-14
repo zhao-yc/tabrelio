@@ -54,7 +54,7 @@ function DependencyMappingFields({ labels, references, drafts, targetDatabase, d
 /** 用当前窗口的一次性预览确认目标；切换来源或选择立即废弃旧预览。 */
 export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initialStructure, title = mysqlDataTransferTitle, closeLabel = text.close }: {
   connections: readonly { id: string; name: string; database?: string }[];
-  onClose(): void; onRefresh(connectionId: string): void;
+  onClose(): void; onRefresh(connectionId: string, result?: MysqlDataTransferResult): void;
   initialStructure?: MysqlDataTransferStructureSelection; title?: string; closeLabel?: string;
 }) {
   const [source, setSource] = useState<MysqlDataTransferEndpoint>(initialStructure?.source ?? blank), [target, setTarget] = useState<MysqlDataTransferEndpoint>(initialStructure?.target ?? blank);
@@ -394,11 +394,12 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
     const taskId = uid(), previewId = preview.previewId;
     void run(async () => {
       lease.current = null; setPreview(null);
+      let response: MysqlDataTransferResult | undefined;
       try {
-        const response = await invoke('mysql.dataTransfer.apply', { taskId, previewId, source, target, confirmation: confirm, acknowledge: true });
+        response = await invoke('mysql.dataTransfer.apply', { taskId, previewId, source, target, confirmation: confirm, acknowledge: true });
         if (alive.current) setResult(response);
       } finally {
-        onRefresh(target.connectionId);
+        onRefresh(target.connectionId, response);
         await invoke('mysql.dataTransfer.release', { previewId }).catch(() => undefined);
       }
     }, taskId);
@@ -492,7 +493,8 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
           <option value="schema">{text.structure}</option><option value="all">{text.all}</option>
         </select>
       </Field>}
-      <fieldset><legend>{synchronizeViews ? text.viewSelection : text.structure}</legend><ul>{tables.map(name => <li key={name}>{name}</li>)}
+      <fieldset><legend>{synchronizeViews ? text.viewSelection : text.structure}</legend><ul>{tables.map(name => <li key={name}>
+        {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}
         {views.map(name => <li key={name}>{text.view} {targetTableOf(name) === name ? name : text.tablePair(name, targetTableOf(name))}</li>)}</ul></fieldset>
       {filterOption && rowFilterFields('source')}
     </> : <>

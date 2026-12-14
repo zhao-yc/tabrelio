@@ -35,18 +35,27 @@ export const dataCompareConfigurationSchema = z.discriminatedUnion('family', [
 export type DataCompareConfiguration = z.infer<typeof dataCompareConfigurationSchema>;
 
 const name = z.string().trim().min(1).max(dataCompareProfileLimits.name).refine(value => !/\p{Cc}/u.test(value));
+const schemaCompareCreation = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName, kind: z.enum(['table', 'view']) }).strict();
+export type SchemaCompareCreation = z.infer<typeof schemaCompareCreation>;
 export const schemaCompareBatchConfigurationSchema = z.object({
   family: z.literal('mysql'), area: z.literal('structure'), source: schemaCompareScopeSchema, target: schemaCompareScopeSchema,
   pairs: z.array(schemaCompareTablePairSchema).max(batchPairLimit),
   viewPairs: z.array(z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict()).min(1).max(mysqlDataTransferLimits.tables).optional(),
-}).strict().refine(({ source, target, pairs, viewPairs = [] }) => {
+  creations: z.array(schemaCompareCreation).min(1).max(mysqlDataTransferLimits.tables).optional(),
+}).strict().refine(({ source, target, pairs, viewPairs = [], creations = [] }) => {
   const allPairs = [...pairs, ...viewPairs];
   const sameViewDatabase = source.connectionId === target.connectionId && source.database.toLowerCase() === target.database.toLowerCase();
-  return allPairs.length > 0 && (['source', 'target'] as const).every(side =>
-    new Set(allPairs.map(pair => pair[side])).size === allPairs.length &&
-    new Set(viewPairs.map(pair => pair[side].toLowerCase())).size === viewPairs.length) &&
+  return allPairs.length + creations.length > 0 && pairs.length + creations.filter(item => item.kind === 'table').length <= batchPairLimit &&
+    viewPairs.length + creations.filter(item => item.kind === 'view').length <= mysqlDataTransferLimits.tables &&
+    (['source', 'target'] as const).every(side => {
+      const occupied = new Set(allPairs.map(pair => pair[side].toLowerCase()));
+      const pending = creations.map(pair => pair[side].toLowerCase());
+      return new Set(allPairs.map(pair => pair[side])).size === allPairs.length &&
+        new Set(viewPairs.map(pair => pair[side].toLowerCase())).size === viewPairs.length &&
+        new Set(pending).size === pending.length && pending.every(value => !occupied.has(value));
+    }) &&
     (!sameCompareScope(source, target) || pairs.every(pair => pair.source !== pair.target)) &&
-    (!sameViewDatabase || viewPairs.every(pair => pair.source.toLowerCase() !== pair.target.toLowerCase()));
+    (!sameViewDatabase || [...viewPairs, ...creations].every(pair => pair.source.toLowerCase() !== pair.target.toLowerCase()));
 }, '结构比较方案须包含不同对象的有效配对，且名称不能重复');
 export type SchemaCompareBatchConfiguration = z.infer<typeof schemaCompareBatchConfigurationSchema>;
 export const postgresStructureBatchConfigurationSchema = z.object({

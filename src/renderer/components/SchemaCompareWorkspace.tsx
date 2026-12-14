@@ -12,7 +12,7 @@ export function SchemaCompareWorkspace(props: Pick<SchemaCompareDialogProps, 'co
     onSingle={sides => { setSingle(sides); setBatch(undefined); }}
     renderCreate={(selection, back, invalidate) => <MysqlDataTransferDialog connections={props.connections} initialStructure={selection}
       title={selection.synchronizeViews ? text.viewComparisonTitle : selection.views?.length ? text.createObjectsTitle : text.createTitle}
-      closeLabel={text.back} onClose={back} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}
+      closeLabel={text.back} onClose={back} onRefresh={(connectionId, result) => { invalidate(result); props.onRefresh?.(connectionId); }}/>}
     onRefresh={props.onRefresh}
     renderPair={({ source, target, parentPairs }, back, invalidate, stage) => <SchemaCompareDialog {...props} initialSource={source} initialTarget={target} parentPairs={parentPairs}
       fixedPair closeLabel={text.back} onClose={back} onStage={stage} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}/>;

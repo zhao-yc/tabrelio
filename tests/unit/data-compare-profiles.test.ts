@@ -219,6 +219,23 @@ describe('多表结构比较方案', () => {
     expect(selections.map(selected => store.readDataCompareProfile({ ...scope, selected }))).toEqual(saved.map(item => item.configuration));
   });
 
+  it('待补建表和视图的目标别名可独立保存，跨已有配对的重名会被拒绝', async () => {
+    store.saveConnection(network);
+    const creations = [
+      { source: '订单', target: '归档订单', kind: 'table' }, { source: '订单报表', target: '归档订单报表', kind: 'view' },
+    ];
+    const pending = { ...configuration, pairs: [], creations };
+    const [selected] = store.mutateDataCompareProfiles({ ...request, profile: { ...request.profile, configuration: pending } });
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(pending);
+    for (const invalid of [
+      { ...configuration, creations: [{ ...creations[0], target: configuration.pairs[0].target }] },
+      { ...pending, creations: [{ source: 'orders', target: 'Archive', kind: 'table' }, { source: 'report', target: 'archive', kind: 'view' }] },
+      { ...pending, creations: [{ ...creations[0], target: '库.表' }] },
+    ]) expect(() => validateCommand('dataCompareProfiles.mutate', { ...request, profile: { ...request.profile, configuration: invalid } })).toThrow();
+  });
+
   it('拒绝空方案、同侧名称冲突、无效视图名和视图自比较', () => {
     store.saveConnection(network);
     const before = readFileSync(file);

@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import type { ComparePair } from '../../shared/dataCompareBatch';
+import { batchPairLimit } from '../../shared/dataCompareBatch';
+import type { SchemaCompareCreation } from '../../shared/dataCompareProfiles';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { mysqlDataTransferLimits } from '../../shared/mysqlDataTransfer';
 import type { SchemaCompareCatalogueObject } from '../../shared/schemaCompare';
@@ -16,39 +18,57 @@ function differences(left: SchemaCompareCatalogueObject[], right: SchemaCompareC
   const names = new Set(right.map(object => object.name.toLowerCase()));
   const missing: string[] = [], conflicts: string[] = [];
   for (const { name, innoDB, view } of left) {
-    if (!innoDB && !view || innoDB && paired.has(name) || (view ? exact.get(name)?.view : exact.get(name)?.innoDB)) continue;
+    if (!innoDB && !view || paired.has(name) || (view ? exact.get(name)?.view : exact.get(name)?.innoDB)) continue;
     (names.has(name.toLowerCase()) ? conflicts : missing).push(name);
   }
   return { missing, conflicts };
 }
 
-export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs, onViewPairsChange, disabled, create, compareViews }: {
+/** 方案载入和执行入口都使用当前对象种类和名称，避免把补建自动改为覆盖。 */
+export function mysqlStructureCreationIssue([left, right]: readonly [readonly SchemaCompareCatalogueObject[], readonly SchemaCompareCatalogueObject[]],
+  creations: readonly SchemaCompareCreation[]): string | undefined {
+  const sources = new Map(left.map(object => [object.name, object]));
+  const occupied = new Set(right.map(object => object.name.toLowerCase()));
+  const malformed = creations.some(item => !mysqlBackupTableName.safeParse(item.target).success);
+  if (malformed || new Set(creations.map(item => item.target.toLowerCase())).size !== creations.length) return text.creationNameInvalid;
+  for (const { source, target, kind } of creations) {
+    const object = sources.get(source);
+    if (!(kind === 'view' ? object?.view : object?.innoDB)) return text.creationSourceUnavailable(source);
+    if (occupied.has(target.toLowerCase())) return text.creationTargetUnavailable(target);
+  }
+}
+
+export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs, creations, onCreationsChange, onViewPairsChange, disabled, create, compareViews }: {
   catalogue: [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
   pairs: readonly ComparePair[];
   viewPairs: readonly ComparePair[];
+  creations: readonly SchemaCompareCreation[];
+  onCreationsChange(creations: SchemaCompareCreation[]): void;
   onViewPairsChange(views: ComparePair[]): void;
   disabled: boolean;
-  create(tables: string[], views: string[]): void;
+  create(creations: readonly SchemaCompareCreation[]): void;
   compareViews(views: readonly ComparePair[]): void;
 }) {
   const [categoryChoice, setCategory] = useState<Category>();
   const category = categoryChoice ?? (viewPairs.length ? 'viewPairs' : 'sourceOnly');
   const [filter, setFilter] = useState('');
   const [page, setPage] = useState(0);
-  const [selection, setSelection] = useState<string[]>([]);
   const [uncheckedTargets, setUncheckedTargets] = useState(() => new Map<string, string>());
   const [editingView, setEditingView] = useState('');
   const [left, right] = catalogue;
   const views = new Set(left.filter(object => object.view).map(object => object.name));
   const targetViews = right.filter(object => object.view && mysqlBackupTableName.safeParse(object.name).success).map(object => object.name);
   const targets = new Set(targetViews);
-  const source = differences(left, right, new Set(pairs.map(pair => pair.source)));
-  const target = differences(right, left, new Set(pairs.map(pair => pair.target)));
+  const existing = [...pairs, ...viewPairs.filter(pair => targets.has(pair.target))];
+  const source = differences(left, right, new Set(existing.map(pair => pair.source)));
+  const target = differences(right, left, new Set(existing.map(pair => pair.target)));
   const names = { sourceOnly: source.missing, targetOnly: target.missing, conflicts: [...new Set([...source.conflicts, ...target.conflicts])], viewPairs: [...views] };
   const comparing = category === 'viewPairs';
-  const candidates = new Set(source.missing);
-  const selected = comparing ? viewPairs.map(pair => pair.source) : selection.filter(name => candidates.has(name));
-  const selectedViews = selected.filter(name => views.has(name));
+  const candidates = new Set([...source.missing, ...source.conflicts]);
+  const selected = comparing ? viewPairs.map(pair => pair.source) : creations.map(item => item.source);
+  const pending = new Set(creations.map(item => item.source.toLowerCase()));
+  const pairedViews = new Set(viewPairs.map(item => item.source.toLowerCase()));
+  const selectedViews = creations.filter(item => item.kind === 'view').length;
   const selectedNames = new Set(selected.map(name => name.toLowerCase()));
   const chosenTargets = new Map(viewPairs.map(pair => [pair.source, pair.target]));
   const pairError = viewPairs.some(pair => !views.has(pair.source) || !targets.has(pair.target)) ? text.viewTargetRequired :
@@ -57,6 +77,7 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
   const pageCount = Math.max(1, Math.ceil(matching.length / pageSize));
   const current = Math.min(page, pageCount - 1);
   const limit = mysqlDataTransferLimits.tables;
+  const creationError = mysqlStructureCreationIssue(catalogue, creations);
 
   return <details className="schema-compare-catalogue-differences">
     <summary>{text.catalogueDifferences} · {text.sourceOnly(source.missing.length)} · {text.targetOnly(target.missing.length)} · {text.conflicts(names.conflicts.length)}</summary>
@@ -74,8 +95,12 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
         const checked = selected.includes(name), supported = mysqlBackupTableName.safeParse(name).success;
         const targetView = comparing ? chosenTargets.get(name) ?? '' : '';
         const targetAvailable = targets.has(targetView);
-        return <li key={name}>{category === 'sourceOnly' || comparing ? <><label>
-          <input type="checkbox" checked={checked} disabled={!supported || !checked && (selected.length >= limit || selectedNames.has(name.toLowerCase()))}
+        const canCreate = candidates.has(name) && category !== 'targetOnly' && !comparing;
+        const kindFull = views.has(name) ? viewPairs.length + selectedViews >= limit : pairs.length + creations.length - selectedViews >= batchPairLimit;
+        const reserved = comparing ? pending.has(name.toLowerCase()) || viewPairs.length + selectedViews >= limit
+          : pairedViews.has(name.toLowerCase()) || kindFull;
+        return <li key={name}>{canCreate || comparing ? <><label>
+          <input type="checkbox" checked={checked} disabled={!supported || !checked && (selected.length >= limit || selectedNames.has(name.toLowerCase()) || reserved)}
             onChange={event => {
               const next = event.target.checked;
               if (comparing && next) {
@@ -84,7 +109,8 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
               } else if (comparing) {
                 setUncheckedTargets(previous => new Map(previous).set(name, targetView));
                 onViewPairsChange(viewPairs.filter(pair => pair.source !== name));
-              } else setSelection(next ? [...selected, name] : selected.filter(value => value !== name));
+              } else onCreationsChange(next ? [...creations, { source: name, target: name, kind: views.has(name) ? 'view' : 'table' }]
+                : creations.filter(item => item.source !== name));
               if (!next && editingView === name) setEditingView('');
             }}/>
           {' '}{name}{views.has(name) && ' · ' + text.view}{!supported && ' · ' + text.cannotCreateName}
@@ -107,9 +133,18 @@ export function SchemaCompareCatalogueDifferences({ catalogue, pairs, viewPairs,
         <button disabled={current === pageCount - 1} onClick={() => setPage(current + 1)}>{text.next}</button>
       </div>}
       {comparing && pairError && <p role="alert">{pairError}</p>}
+      {!comparing && creations.length > 0 && <fieldset><legend>{text.creationQueue}</legend>
+        {creations.map(item => <div className="inline-field" key={item.source}>
+          <Field label={text.creationTarget(item.source)}><input aria-label={text.creationTarget(item.source)} value={item.target}
+            onChange={event => onCreationsChange(creations.map(other => other === item ? { ...other, target: event.target.value } : other))}/></Field>
+          <button type="button" aria-label={text.removeCreation(item.source)}
+            onClick={() => onCreationsChange(creations.filter(other => other !== item))}>{text.remove}</button>
+        </div>)}
+        {creationError && <p role="alert">{creationError}</p>}
+      </fieldset>}
       <div className="schema-compare-pair-actions">
         {comparing ? <button disabled={!viewPairs.length || !!pairError} onClick={() => compareViews(viewPairs)}>{text.compareViews}</button> :
-          <button disabled={!selected.length} onClick={() => create(selected.filter(name => !views.has(name)), selectedViews)}>{selectedViews.length ? text.createObjects : text.create}</button>}
+          <button disabled={!creations.length || !!creationError} onClick={() => create(creations)}>{selectedViews ? text.createObjects : text.create}</button>}
         <span>{text.selectedForCreation(selected.length, limit)}</span>
       </div>
     </fieldset>
