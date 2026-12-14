@@ -12,7 +12,7 @@ import { buildSqliteWorker as build } from '../helpers/buildSqliteWorker';
 import type { SqliteConnectionProfile, TaskEvent } from '../../src/shared/contracts';
 import { txtImportDefaults } from '../../src/shared/txtImport';
 import type { SqliteProcessExit, SqliteProcessTransport, SqliteWorkerRequest, SqliteWorkerResponse } from '../../src/engine/sqlite/protocol';
-import { assertSqliteImportWriteFactTransition, sqliteImportWriteFactSchema, sqliteTableImportInspectionSchema, sqliteTableImportOutcomeSchema, sqliteTableImportPreviewOutputSchema, type SqliteImportWriteFact, type SqliteTableImportInspectOutput, type SqliteTableImportMapping, type SqliteTableImportOutcome, type SqliteTableImportPreviewOutput } from '../../src/shared/sqliteTableImport';
+import { assertSqliteImportWriteFactTransition, sqliteImportWriteFactSchema, sqliteTableImportInspectionSchema, sqliteTableImportOutcomeSchema, sqliteTableImportPreviewOutputSchema, type SqliteImportConflictSelection, type SqliteImportWriteFact, type SqliteTableImportInspectOutput, type SqliteTableImportMapping, type SqliteTableImportOutcome, type SqliteTableImportPreviewOutput } from '../../src/shared/sqliteTableImport';
 
 vi.mock('electron', () => ({ utilityProcess: { fork: () => { throw Error('SQLite导入测试只能使用本例准确Node子进程'); } } }));
 import { SqliteRuntime } from '../../src/main/sqliteRuntime';
@@ -41,11 +41,73 @@ function transport(observe?: (message: SqliteWorkerResponse, forward: () => void
 }
 function runtime(profile: SqliteConnectionProfile, createTransport: () => SqliteProcessTransport = transport) { const events: TaskEvent[] = [], app = new SqliteRuntime({ resolveProfile: id => id === profile.id ? profile : undefined, createTransport, emit: event => events.push(structuredClone(event)) }); applications.add(app); return { app, events }; }
 async function inspect(app: SqliteRuntime, profile: SqliteConnectionProfile, path: string, table = 'target', format: 'csv' | 'json' = 'json', assertCurrent = () => {}): Promise<SqliteTableImportInspectOutput> { return sqliteTableImportInspectionSchema.parse(await app.request('sqlite.tableImport.inspect', { connectionId: profile.id, database: 'main', table, fileToken: '本例文件令牌', filePath: path, format, encoding: 'utf8', ...(format === 'csv' ? { csvDelimiter: ',', csvHasHeader: true } : {}), taskId: '导入检查' + ++serial, assertCurrent })); }
-async function preview(app: SqliteRuntime, value: SqliteTableImportInspectOutput, mapping: SqliteTableImportMapping[] = [{ source: 'value', target: 'value', kind: 'text' }]): Promise<SqliteTableImportPreviewOutput> { return sqliteTableImportPreviewOutputSchema.parse(await app.request('sqlite.tableImport.preview', { inspectionId: value.inspectionId, mapping, taskId: '导入预检' + ++serial, assertCurrent: () => {} })); }
-async function plan(app: SqliteRuntime, value: SqliteTableImportInspectOutput, mapping?: SqliteTableImportMapping[]): Promise<Preview> { const checked = await preview(app, value, mapping); expect(checked.ok).toBe(true); if (!checked.ok) throw Error('真实预检未签发提交能力'); return checked; }
+async function preview(app: SqliteRuntime, value: SqliteTableImportInspectOutput, mapping: SqliteTableImportMapping[] = [{ source: 'value', target: 'value', kind: 'text' }], conflict?: SqliteImportConflictSelection): Promise<SqliteTableImportPreviewOutput> { return sqliteTableImportPreviewOutputSchema.parse(await app.request('sqlite.tableImport.preview', { inspectionId: value.inspectionId, mapping, ...(conflict ? { conflict } : {}), taskId: '导入预检' + ++serial, assertCurrent: () => {} })); }
+async function plan(app: SqliteRuntime, value: SqliteTableImportInspectOutput, mapping?: SqliteTableImportMapping[], conflict?: SqliteImportConflictSelection): Promise<Preview> { const checked = await preview(app, value, mapping, conflict); expect(checked.ok).toBe(true); if (!checked.ok) throw Error('真实预检未签发提交能力'); return checked; }
 function apply(app: SqliteRuntime, value: Preview, record?: (fact: SqliteImportWriteFact) => void) { const facts: SqliteImportWriteFact[] = [], input = { previewId: value.previewId, taskId: '导入提交' + ++serial, confirmation: value.confirmation, operationId: randomUUID(), assertCurrent: () => {}, recordWriteFact: (fact: SqliteImportWriteFact) => { sqliteImportWriteFactSchema.parse(fact); if (facts.length) assertSqliteImportWriteFactTransition(facts.at(-1)!, fact); record?.(fact); facts.push(structuredClone(fact)); } }; return { input, facts, result: (app.request('sqlite.tableImport.apply', input) as Promise<SqliteTableImportOutcome>).then(value => sqliteTableImportOutcomeSchema.parse(value)) }; }
 
 describe('SQLite现有表整文件导入真实磁盘与准确进程生命周期', () => {
+  it('按完整非空唯一键匹配，保留主键与键原值，并区分三种策略的已提交记录', async () => {
+    const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT NOT NULL, value TEXT, required TEXT NOT NULL, nullable TEXT UNIQUE) STRICT;
+      CREATE UNIQUE INDEX business_key ON target(code COLLATE NOCASE);
+      CREATE UNIQUE INDEX partial_key ON target(value) WHERE value IS NOT NULL;
+      CREATE UNIQUE INDEX expression_key ON target(lower(code));
+      INSERT INTO target VALUES(9223372036854775807,'Owner','原值','原必填',NULL);`);
+    const { app } = runtime(profile);
+    const mapping = [
+      { source: 'id', target: 'id', kind: 'integer' }, { source: 'code', target: 'code', kind: 'text' },
+      { source: 'value', target: 'value', kind: 'text' }, { source: 'required', target: 'required', kind: 'text' },
+    ] satisfies SqliteTableImportMapping[];
+    const inspectJson = (raw: string) => inspect(app, profile, file(profile, raw));
+    const readRows = () => disk(profile, db => db.prepare('SELECT CAST(id AS TEXT) AS id, code, value, required FROM target ORDER BY id').all());
+    const keyId = 'unique:business_key';
+    const update = await inspectJson('[{"id":9,"code":"owner","value":"仅更新"},{"id":2,"code":"Other","value":"跳过"}]');
+    expect(update.matchKeys).toEqual([
+      { id: 'primary', name: 'PRIMARY KEY', parts: [{ name: 'id', collation: 'BINARY' }] },
+      { id: keyId, name: 'business_key', parts: [{ name: 'code', collation: 'NOCASE' }] },
+    ]);
+    const checked = await plan(app, update, mapping.slice(0, 3), { mode: 'update-existing', keyId });
+    expect(checked.sql).toContain('"code" COLLATE "NOCASE" = ?');
+    expect(checked.sql).not.toContain('INSERT');
+    expect(await apply(app, checked).result).toMatchObject({ outcome: 'committed', counts: { update: 1, insert: 0 },
+      fact: { conflict: { mode: 'update-existing', counts: { matchedUpdates: 1, skippedMissing: 1 } } } });
+    expect(readRows()).toEqual([{ id: '9223372036854775807', code: 'Owner', value: '仅更新', required: '原必填' }]);
+
+    const additions = await inspect(app, profile, file(profile, 'id,code,value,required\n9,OWNER,追加值,新必填\n2,Other,新增,必填\n', 'csv'), 'target', 'csv');
+    expect(await apply(app, await plan(app, additions, mapping, { mode: 'skip-existing', keyId })).result)
+      .toMatchObject({ outcome: 'committed', counts: { insert: 1, update: 0 }, fact: { conflict: { counts: { inserted: 1, skippedExisting: 1 } } } });
+    expect(readRows()[1]).toMatchObject({ code: 'Owner', value: '仅更新', required: '原必填' });
+
+    const upsert = await inspectJson('[{"id":9223372036854775807,"code":"Owner","value":"按主键更新","required":"原必填"},{"id":3,"code":"created","value":"再次新增","required":"必填"}]');
+    expect(await apply(app, await plan(app, upsert, mapping, { mode: 'upsert', keyId: 'primary' })).result)
+      .toMatchObject({ outcome: 'committed', counts: { insert: 1, update: 1 }, fact: { conflict: { counts: { inserted: 1, matchedUpdates: 1 } } } });
+    expect(readRows()).toEqual([
+      { id: '2', code: 'Other', value: '新增', required: '必填' }, { id: '3', code: 'created', value: '再次新增', required: '必填' },
+      { id: '9223372036854775807', code: 'Owner', value: '按主键更新', required: '原必填' },
+    ]);
+  });
+
+  it('匹配更新后另一唯一键冲突会整批回滚，空匹配值及变化的键目录不能执行写入', async () => {
+    const profile = fixture(`CREATE TABLE target(id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, value TEXT UNIQUE ON CONFLICT IGNORE);
+      INSERT INTO target VALUES(1,'owner','保留'),(2,'other','占用');`);
+    const { app } = runtime(profile);
+    const mapping = [{ source: 'code', target: 'code', kind: 'text' }, { source: 'value', target: 'value', kind: 'text' }] satisfies SqliteTableImportMapping[];
+    const input = await inspect(app, profile, file(profile, '[{"code":"owner","value":"事务内修改"},{"code":"new","value":"占用"}]'));
+    const keyId = input.matchKeys!.find(key => key.parts[0].name === 'code')!.id;
+    const conflict = { mode: 'upsert', keyId } as const;
+    const baseline = rows(profile);
+    expect(await apply(app, await plan(app, input, mapping, conflict)).result).toMatchObject({
+      outcome: 'rolled-back', counts: { insert: 0, update: 0 }, failure: { record: 2, code: 'native-rejected' },
+      fact: { appliedRows: 1, rollbackAcknowledged: true, conflict: { counts: { inserted: 0, matchedUpdates: 1 } } },
+    });
+    expect(rows(profile)).toEqual(baseline);
+    const nullKey = await inspect(app, profile, file(profile, '[{"code":null,"value":"无键"}]'));
+    expect(await preview(app, nullKey, mapping, conflict)).toMatchObject({ ok: false, report: { issues: [{ record: 1, code: 'null-match-key', source: 'code', target: 'code' }] } });
+    const stale = await plan(app, input, mapping, conflict);
+    disk(profile, db => db.exec('CREATE UNIQUE INDEX changed_key ON target(code COLLATE NOCASE)'));
+    expect(await apply(app, stale).result).toMatchObject({ outcome: 'rolled-back', fact: { appliedRows: 0 }, failure: { code: 'schema-changed' } });
+    expect(rows(profile)).toEqual(baseline);
+  });
+
   it.each([
     { format: 'json', first: '[{"value":"第一份"}]', second: '[{"value":"第二份"}]', options: {} },
     { format: 'txt', first: 'value\n第一份\n', second: 'value\n第二份\n', options: { txtOptions: { ...txtImportDefaults, hasHeader: true } } },

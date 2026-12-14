@@ -7,7 +7,7 @@ import type { ExcelSheet } from '../shared/excelTransfer';
 import type { SelectedFile } from './fileTokens';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
 import type { SqliteEditTarget, SqliteTableEditOutcome, SqliteWriteFact } from '../shared/sqliteTableEdit';
-import { sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqliteTableImportPreviewSchema, sqliteTableImportPreviewOutputSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema, sqliteTableImportOutcomeSchema, sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition, buildSqliteTableImportInsert, sqliteTableImportLimits as limits, type SqliteTableImportInspectInput, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewInput, type SqliteTableImportPreviewOutput, type SqliteTableImportApplyInput, type SqliteTableImportReleaseInput } from '../shared/sqliteTableImport';
+import { sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqliteTableImportPreviewSchema, sqliteTableImportPreviewOutputSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema, sqliteTableImportOutcomeSchema, sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition, sqliteTableImportLimits as limits, type SqliteTableImportInspectInput, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewInput, type SqliteTableImportPreviewOutput, type SqliteTableImportApplyInput, type SqliteTableImportReleaseInput, buildSqliteImportStatements, sqliteImportConflictStart, sqliteImportOutcomeCounts, type SqliteImportMatchKey, type SqliteImportConflictSelection } from '../shared/sqliteTableImport';
 import { sqliteImportFactMessage, sqliteImportTaskMessage } from '../shared/sqliteTableImportFact';
 
 interface BatchGrant {
@@ -24,8 +24,8 @@ interface Ports {
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void; event(event: TaskEvent): void;
 }
 interface Source { sourceId?: string; owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteEditTarget; expires: number; revoked: boolean; fileToken: string; file: SelectedFile; batch?: BatchGrant; workbooks?: readonly SqliteImportWorkbook[]; fileKey: string; format: string; source?: { sha256: string; bytes: number }; records?: number; cancelled?(): boolean; }
-interface Inspection extends Source { id: string; }
-interface Preview extends Source { id: string; inspectionId: string; confirmation: string; records: number; }
+interface Inspection extends Source { id: string; matchKeys: SqliteImportMatchKey[]; primaryColumns: string[]; }
+interface Preview extends Source { id: string; inspectionId: string; confirmation: string; records: number; conflictMode?: SqliteImportConflictSelection['mode']; }
 interface Operation { owner: ColumnsInvocation; inspection?: Inspection; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** Main仅比较固定来源和摘要，不将样本、映射、SQL或字段值留在能力表。 */
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -183,7 +183,8 @@ export class SqliteTableImportMain {
           output.files.some((file, index) => file.name !== basename(source.batch!.paths[index]) || file.sheet !== source.workbooks?.[index].name) : output.files) throw Error(stale);
       if (!sameTarget(output.target, source.target) || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.inspections.has(output.inspectionId) || this.inspections.size >= limits.previews) throw Error(stale);
       lease?.accept(output); claiming = false;
-      accepted = { ...source, id: output.inspectionId, expires, records: output.records, source: output.source }; this.inspections.set(output.inspectionId, accepted);
+      accepted = { ...source, id: output.inspectionId, expires, records: output.records, source: output.source,
+        matchKeys: output.matchKeys ?? [], primaryColumns: output.columns.filter(column => column.primary).map(column => column.name) }; this.inspections.set(output.inspectionId, accepted);
       this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: 'completed', progress: 100, message: sqliteImportTaskMessage('sqlite.tableImport.inspect', 'completed') }); return output;
     } catch (reason) {
@@ -207,8 +208,14 @@ export class SqliteTableImportMain {
       if (output.inspectionId !== source.id || !sameTarget(output.target, source.target) || digest(output.source) !== digest(source.source) || output.records !== source.records) throw Error(stale);
       if (output.ok) {
         const expires = Date.parse(output.expiresAt);
-        if (output.sql !== buildSqliteTableImportInsert(source.target.table, input.mapping.map(item => item.target)) || output.inspectionId !== source.id || output.confirmation !== `main.${source.target.table}` || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(stale);
-        accepted = { ...source, id: output.previewId, inspectionId: source.id, expires, confirmation: output.confirmation, records: output.records, cancelled: () => operation.cancelled }; this.previews.set(output.previewId, accepted);
+        const key = input.conflict && !source.sourceId ? source.matchKeys.find(key => key.id === input.conflict!.keyId) : undefined;
+        if (input.conflict && !key) throw Error(stale);
+        const sql = buildSqliteImportStatements(source.target.table, input.mapping.map(item => item.target),
+          input.conflict && key ? { mode: input.conflict.mode, key, primaryColumns: source.primaryColumns } : undefined).sql;
+        if (output.sql !== sql || output.inspectionId !== source.id || output.confirmation !== `main.${source.target.table}` || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + limits.previewLifetimeMs + 5000 || this.previews.has(output.previewId) || this.previews.size >= limits.previews) throw Error(stale);
+        const { matchKeys: _keys, primaryColumns: _primary, ...binding } = source;
+        accepted = { ...binding, id: output.previewId, inspectionId: source.id, expires, confirmation: output.confirmation,
+          records: output.records, conflictMode: input.conflict?.mode, cancelled: () => operation.cancelled }; this.previews.set(output.previewId, accepted);
       }
       this.publications.set(output, { owner, check: operation.check });
       this.ports.event({ taskId: input.taskId, status: output.ok ? 'completed' : 'failed', progress: output.ok ? 100 : 0, message: sqliteImportTaskMessage('sqlite.tableImport.preview', output.ok ? 'completed' : 'failed') }); return output;
@@ -221,7 +228,7 @@ export class SqliteTableImportMain {
   /** 同步最小事实只接受准确原随机操作和数量；处理行数不代表已提交。 */
   private record(taskId: string, operationId: string, source: Preview, value: SqliteWriteFact): void {
     const fact = sqliteImportWriteFactSchema.parse(value), current = this.ports.task(taskId);
-    if (!current || current.kind !== 'sqlite.tableImport.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedRows !== source.records) throw Error('SQLite导入回执不属于原操作');
+    if (!current || current.kind !== 'sqlite.tableImport.apply' || fact.operationId !== operationId || !sameTarget(fact.target, source.target) || fact.requestedRows !== source.records || fact.conflict?.mode !== source.conflictMode) throw Error('SQLite导入回执不属于原操作');
     if (current.sqliteWrite) assertSqliteImportWriteFactTransition(current.sqliteWrite, fact);
     const next: TaskRecord = { ...current, sqliteWrite: fact, message: sqliteImportFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) }; this.ports.replace(next);
     if (current.sqliteWrite?.phase !== 'writing' || fact.phase !== 'writing') this.ports.save(next);
@@ -235,7 +242,9 @@ export class SqliteTableImportMain {
     let result: SqliteTableEditOutcome | undefined;
     try {
       this.start(input.taskId, 'sqlite.tableImport.apply');
-      this.record(input.taskId, operationId, source, { operationId, target: source.target, phase: 'not-sent', requestedRows: source.records, appliedRows: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
+      const fact = { operationId, target: source.target, phase: 'not-sent' as const, requestedRows: source.records, appliedRows: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false,
+        ...(source.conflictMode ? { conflict: sqliteImportConflictStart(source.conflictMode) } : {}) };
+      this.record(input.taskId, operationId, source, fact);
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error('SQLite连接为只读，导入尚未发送');
       if (input.confirmation !== source.confirmation) throw Error('准确库.表名确认不匹配；原预览已消费，导入尚未发送');
       operation.check(); operation.sent = true;
@@ -246,7 +255,7 @@ export class SqliteTableImportMain {
       let fact = this.ports.task(input.taskId)?.sqliteWrite;
       if (!fact) { this.ports.event({ taskId: input.taskId, status: 'failed', progress: 0, message: sqliteImportTaskMessage('sqlite.tableImport.apply', 'failed') }); throw reason; }
       if (operation.sent && !fact.commitAcknowledged && !fact.rollbackAcknowledged) { try { this.record(input.taskId, operationId, source, { ...fact, phase: 'unknown' }); } catch { /* 原内存事实保留，持久失败不自动重试。 */ } fact = this.ports.task(input.taskId)?.sqliteWrite ?? fact; }
-      result = { operationId, target: source.target, counts: { insert: source.records, update: 0, delete: 0 }, outcome: fact.commitAcknowledged ? 'committed' : fact.rollbackAcknowledged ? 'rolled-back' : operation.sent ? 'unknown' : 'not-sent', fact, message: !operation.sent && reason instanceof Error ? reason.message : sqliteImportFactMessage(fact), cleanupWarning: true };
+      result = { operationId, target: source.target, counts: sqliteImportOutcomeCounts(fact), outcome: fact.commitAcknowledged ? 'committed' : fact.rollbackAcknowledged ? 'rolled-back' : operation.sent ? 'unknown' : 'not-sent', fact, message: !operation.sent && reason instanceof Error ? reason.message : sqliteImportFactMessage(fact), cleanupWarning: true };
     } finally {
       await this.ports.request('sqlite.tableImport.release', { previewId: source.id }).catch(() => {});
       // runtime在已提交/未知后撤销整个原来源，Main必须同步撤旧检查及其它未领取子预览。

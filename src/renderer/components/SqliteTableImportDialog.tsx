@@ -11,9 +11,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FileChoice, TaskEvent } from '../../shared/contracts';
 import type { SqliteTablePage } from '../../shared/sqliteTableBrowse';
 import { sqliteTableCreateOutcomeSchema, type SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
-import { buildSqliteTableImportPlan, sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqliteTableImportMappingSchema, sqliteTableImportPreviewOutputSchema, sqliteTableImportOutcomeSchema, sqliteTableImportLimits, sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition, type SqliteImportWriteFact, type SqliteTableImportInspectInput, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewInput, type SqliteTableImportPreviewOutput, type SqliteTableImportApplyInput, type SqliteTableImportReleaseInput, type SqliteTableImportOutcome, type SqliteTableImportMapping } from '../../shared/sqliteTableImport';
+import { buildSqliteTableImportPlan, sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqliteTableImportMappingSchema, sqliteTableImportPreviewOutputSchema, sqliteTableImportOutcomeSchema, sqliteTableImportLimits, sqliteImportOutcomeCounts, type SqliteImportConflictSelection, sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition, type SqliteImportWriteFact, type SqliteTableImportInspectInput, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewInput, type SqliteTableImportPreviewOutput, type SqliteTableImportApplyInput, type SqliteTableImportReleaseInput, type SqliteTableImportOutcome, type SqliteTableImportMapping } from '../../shared/sqliteTableImport';
 import { errorMessage, invoke, uid } from '../lib';
-import { sqliteTableImportZh as text } from '../locales/sqliteTableImport.zh-CN';
+import { sqliteTableImportZh as text, sqliteImportCommittedMessage } from '../locales/sqliteTableImport.zh-CN';
+import { fileImportConflictZh as conflictText } from '../locales/fileImportConflict.zh-CN';
 import { sqliteImportFactMessage } from '../../shared/sqliteTableImportFact';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
 import '../sqliteTableImport.css';
@@ -80,7 +81,7 @@ export const sqliteTableImportServices: SqliteTableImportServices = {
 export interface SqliteTableImportInitialSource { file: FileChoice; sourceId: string; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; csvDelimiter?: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; csvHasHeader?: boolean; csvRowRange?: ImportRecordRange; xmlOptions?: SqliteXmlImportOptions; txtOptions?: TxtImportOptions; excelOptions?: ExcelImportOptions; }
 interface Props { source: SqliteTableImportSource; initialSource?: SqliteTableImportInitialSource; services?: SqliteTableImportServices; onActivity(delta: 1 | -1): void; onDirtyChange?(dirty: boolean): void; onClose(): void; onCommitted?(output: SqliteTableImportOutcome, sourceChanged: boolean): void; onCleanupError(message: string): void; }
 type Mapping = { id: string; source: string | null; target: string; kind: SqliteTableImportMapping['kind'] };
-type Draft = { preset?: SqliteImportPresetConfiguration; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; delimiter: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; header: boolean; csvRowRange?: ImportRecordRange; xmlOptions: SqliteXmlImportOptions; txtOptions: TxtImportOptions; excelOptions: ExcelImportOptions; workbooks?: ImportBatchChoice; sheetIds?: Record<string, string>; file?: FileChoice; inspection?: SqliteTableImportInspectOutput; mapping: Mapping[]; preview?: SqliteTableImportPreviewOutput; confirmation: string; outcome?: SqliteTableImportOutcome; locked: boolean; };
+type Draft = { preset?: SqliteImportPresetConfiguration; format: SqliteTableImportInspectInput['format']; encoding: SqliteTableImportInspectInput['encoding']; delimiter: NonNullable<SqliteTableImportInspectInput['csvDelimiter']>; header: boolean; csvRowRange?: ImportRecordRange; xmlOptions: SqliteXmlImportOptions; txtOptions: TxtImportOptions; excelOptions: ExcelImportOptions; workbooks?: ImportBatchChoice; sheetIds?: Record<string, string>; file?: FileChoice; inspection?: SqliteTableImportInspectOutput; mapping: Mapping[]; matchMode?: SqliteImportConflictSelection['mode']; matchKeyId?: string; preview?: SqliteTableImportPreviewOutput; confirmation: string; outcome?: SqliteTableImportOutcome; locked: boolean; };
 type Operation = { kind: 'choose' | 'inspect' | 'preview' | 'apply'; id?: string; draft: Draft; generation: number; readonly expectedRows?: number; cancelled: boolean; sent: boolean; resultReceived?: boolean; receivedOutcome?: SqliteTableImportOutcome; commitBoundary: boolean; fact?: SqliteImportWriteFact; cancel?: Promise<void>; promise?: Promise<void>; committed?: SqliteTableImportOutcome; committedNotified?: boolean; };
 
 /** 完整文件检查与显式映射分阶段进行；只有一次明确确认才能提交原表的独立事务。 */
@@ -104,11 +105,15 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
   function editable(): boolean { return localCurrent() && current() && !operation.current && !presetOperation.current && !closing && !draft.locked; }
   function report(reason: unknown): void { const value = errorMessage(reason); if (mounted.current && !closed.current) setError(value); else try { owner.callbacks.onCleanupError(value); } catch { /* 收尾反馈不能替代原事务事实。 */ } }
   /** dirty先同步登记到原表页，退出守卫不能错过尚未提交的映射或预检。 */
-  function replace(next: Draft): void {
+  function replace(next: Draft): Draft {
+    if (next.matchMode && (next.inspection !== live.current.inspection || next.mapping !== live.current.mapping))
+      next = { ...next, matchMode: undefined, matchKeyId: undefined };
     const previous = live.current.file?.token;
     if (previous && previous !== next.file?.token && batches.current.has(previous))
       void releaseOne('batch', previous).catch(report);
-    live.current = next; owner.callbacks.onDirtyChange?.(!next.outcome?.fact.commitAcknowledged && (!!next.file || !!next.inspection || next.mapping.some(row => !!row.target) || next.locked)); setDraft(next); }
+    live.current = next; owner.callbacks.onDirtyChange?.(!next.outcome?.fact.commitAcknowledged && (!!next.file || !!next.inspection || next.mapping.some(row => !!row.target) || next.locked)); setDraft(next);
+    return next;
+  }
   async function releaseOne(kind: 'inspectionId' | 'previewId' | 'batch', id: string): Promise<void> {
     const key = kind + ':' + id; let promise = releases.current.get(key);
     if (!promise) {
@@ -129,6 +134,12 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
     if (errors.length) throw Error(errors.join('\n'));
   }
   function revokePreview(): void { if (draft.preview?.ok) void releaseOne('previewId', draft.preview.previewId).catch(report); }
+  function changeMatching(matchMode?: Draft['matchMode'], matchKeyId?: string): void {
+    if (!editable() || owner.initialSource || !draft.inspection || Date.parse(draft.inspection.expiresAt) <= Date.now()) return;
+    revokePreview();
+    replace({ ...draft, matchMode, matchKeyId, preview: undefined, confirmation: '', outcome: undefined });
+    setError(''); setMessage('');
+  }
   /** 配置仓库的原调用结束前占住父表页，避免关闭或改映射后发布过期回执。 */
   function presetActivity(delta: 1 | -1): void {
     if (delta === 1) {
@@ -216,7 +227,7 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
   function begin(kind: Operation['kind'], pendingDraft = draft, expectedRows?: number): Operation | undefined {
     if (!editable()) return;
     const op: Operation = { kind, ...(kind === 'choose' ? {} : { id: uid() }), draft: pendingDraft, generation: generation.current, expectedRows, cancelled: false, sent: false, commitBoundary: false }; operation.current = op;
-    try { owner.callbacks.onActivity(1); if (!current()) throw Error(text.stale); if (pendingDraft !== draft) replace(pendingDraft); setBusy(true); setError(''); setMessage(''); setProgress(undefined); return op; }
+    try { owner.callbacks.onActivity(1); if (!current()) throw Error(text.stale); if (pendingDraft !== draft) op.draft = replace(pendingDraft); setBusy(true); setError(''); setMessage(''); setProgress(undefined); return op; }
     catch (reason) { operation.current = undefined; try { owner.callbacks.onActivity(-1); } catch {} report(reason); }
   }
   const accepts = (op: Operation) => operation.current === op && generation.current === op.generation && live.current === op.draft && current() && !op.cancelled;
@@ -291,11 +302,13 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
     if (!editable() || !draft.inspection) return;
     if (Date.parse(draft.inspection.expiresAt) <= Date.now()) { setError(text.expired); return; }
     const parsed = sqliteTableImportMappingSchema.safeParse(draft.mapping.flatMap(({ source, target, kind }) => source !== null && target ? [{ source, target, kind }] : [])); if (!parsed.success) { setError(text.noMapping); return; }
+    if (draft.matchMode && !matchSelection) return;
     const op = begin('preview', { ...draft, preview: undefined, confirmation: '', outcome: undefined }); if (!op) return;
     op.promise = (async () => {
       try {
         for (const id of [...previews.current]) await releaseOne('previewId', id); if (!accepts(op)) return; op.sent = true;
-        const raw = await owner.services.preview({ inspectionId: op.draft.inspection!.inspectionId, mapping: parsed.data, taskId: op.id! }); if (raw.ok && typeof raw.previewId === 'string') previews.current.add(raw.previewId); const value = sqliteTableImportPreviewOutputSchema.parse(raw);
+        const raw = await owner.services.preview({ inspectionId: op.draft.inspection!.inspectionId, mapping: parsed.data, taskId: op.id!,
+          ...(matchSelection ? { conflict: matchSelection } : {}) }); if (raw.ok && typeof raw.previewId === 'string') previews.current.add(raw.previewId); const value = sqliteTableImportPreviewOutputSchema.parse(raw);
         if (!accepts(op)) { if (value.ok) await releaseOne('previewId', value.previewId); return; }
         const original = op.draft.inspection!;
         if (!sameTarget(value.target) || value.inspectionId !== original.inspectionId || value.source.sha256 !== original.source.sha256 || value.source.bytes !== original.source.bytes || value.records !== original.records || value.ok && Date.parse(value.expiresAt) <= Date.now()) { if (value.ok) await releaseOne('previewId', value.previewId); throw Error(text.invalid); }
@@ -307,12 +320,12 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
   /** 只收束本操作已由Main事件核验的ACK；预览记录数在领取时固定，不能随显示草稿变化。 */
   function confirmedFailureOutcome(op: Operation): SqliteTableImportOutcome | undefined {
     const parsed = sqliteImportWriteFactSchema.safeParse(op.fact);
-    if (!op.sent || op.kind !== 'apply' || !parsed.success || !sameTarget(parsed.data.target) || parsed.data.requestedRows !== op.expectedRows || !parsed.data.commitAcknowledged && !parsed.data.rollbackAcknowledged) return;
+    if (!op.sent || op.kind !== 'apply' || !parsed.success || !sameTarget(parsed.data.target) || parsed.data.requestedRows !== op.expectedRows || parsed.data.conflict?.mode !== op.draft.matchMode || !parsed.data.commitAcknowledged && !parsed.data.rollbackAcknowledged) return;
     const fact = parsed.data;
     const received = op.receivedOutcome;
     // 已知终态不重建，保留原请求的失败行及清理告警；未知回执只能由同操作ACK收束。
     if (received && JSON.stringify(received.fact) === JSON.stringify(fact)) return received;
-    return sqliteTableImportOutcomeSchema.parse({ operationId: fact.operationId, target: fact.target, outcome: fact.commitAcknowledged ? 'committed' : 'rolled-back', counts: { insert: fact.requestedRows, update: 0, delete: 0 }, fact, message: sqliteImportFactMessage(fact), cleanupWarning: true, ...(!fact.commitAcknowledged && received?.operationId === fact.operationId && received.failure ? { failure: received.failure } : {}) });
+    return sqliteTableImportOutcomeSchema.parse({ operationId: fact.operationId, target: fact.target, outcome: fact.commitAcknowledged ? 'committed' : 'rolled-back', counts: sqliteImportOutcomeCounts(fact), fact, message: sqliteImportFactMessage(fact), cleanupWarning: true, ...(!fact.commitAcknowledged && received?.operationId === fact.operationId && received.failure ? { failure: received.failure } : {}) });
   }
   /** 事件只更新已settle请求的准确回执，提交通知仍由finish在所有原收尾完成后单次发送。 */
   function reconcileAcknowledged(op: Operation): SqliteTableImportOutcome | undefined {
@@ -321,7 +334,7 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
     if (value.fact.commitAcknowledged) op.committed = value;
     if (mounted.current && generation.current === op.generation) {
       replace({ ...op.draft, preview: undefined, confirmation: '', outcome: value, locked: value.fact.commitAcknowledged });
-      setMessage(value.fact.commitAcknowledged ? text.committed(value.fact.appliedRows) : sqliteImportFactMessage(value.fact));
+      setMessage(value.fact.commitAcknowledged ? sqliteImportCommittedMessage(value.fact) : sqliteImportFactMessage(value.fact));
     }
     return value;
   }
@@ -334,13 +347,13 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
     op.promise = (async () => {
       try {
         if (!accepts(op)) return; op.sent = true; const value = sqliteTableImportOutcomeSchema.parse(await owner.services.apply({ previewId: chosen.previewId, confirmation: chosen.confirmation, taskId: op.id! }));
-        if (!sameTarget(value.target) || value.fact.requestedRows !== op.expectedRows) throw Error(text.invalid);
+        if (!sameTarget(value.target) || value.fact.requestedRows !== op.expectedRows || value.fact.conflict?.mode !== op.draft.matchMode) throw Error(text.invalid);
         if (op.fact) assertSqliteImportWriteFactTransition(op.fact, value.fact);
         // 请求已取得可信终态；元数据释放仍在等待时，也不能再向已结束的任务发取消。
         op.fact = value.fact; op.receivedOutcome = value; op.resultReceived = true;
         if (value.fact.commitMayHaveBeenSent || value.fact.phase === 'unknown') op.commitBoundary = true;
         if (value.fact.commitAcknowledged) op.committed = value;
-        if (mounted.current && generation.current === op.generation) { replace({ ...op.draft, preview: undefined, confirmation: '', outcome: value, locked: value.fact.commitAcknowledged || value.outcome === 'unknown' }); setMessage(value.fact.commitAcknowledged ? text.committed(value.fact.appliedRows) : value.outcome === 'unknown' ? text.unknown : value.message); }
+        if (mounted.current && generation.current === op.generation) { replace({ ...op.draft, preview: undefined, confirmation: '', outcome: value, locked: value.fact.commitAcknowledged || value.outcome === 'unknown' }); setMessage(value.fact.commitAcknowledged ? sqliteImportCommittedMessage(value.fact) : value.outcome === 'unknown' ? text.unknown : value.message); }
       } catch (reason) {
         const confirmed = confirmedFailureOutcome(op);
         // transport已settle并不代表release已完成；保持原busy等待，同时禁止旧Stop再取消终结任务。
@@ -348,7 +361,7 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
         if (confirmed?.fact.commitAcknowledged) op.committed = confirmed;
         if (mounted.current && generation.current === op.generation) {
           replace({ ...op.draft, preview: undefined, confirmation: '', ...(confirmed ? { outcome: confirmed } : {}), locked: confirmed ? confirmed.fact.commitAcknowledged : op.sent });
-          setMessage(confirmed ? confirmed.fact.commitAcknowledged ? text.committed(confirmed.fact.appliedRows) : confirmed.message : op.sent ? text.unknown : ''); report(reason);
+          setMessage(confirmed ? confirmed.fact.commitAcknowledged ? sqliteImportCommittedMessage(confirmed.fact) : confirmed.message : op.sent ? text.unknown : ''); report(reason);
         }
       }
       finally { await releaseOne('previewId', chosen.previewId).catch(report); await finish(op); }
@@ -369,7 +382,7 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
       const op = operation.current; if (!op || event.taskId !== op.id) return;
       if (op.kind === 'apply' && event.sqliteWrite) {
         const parsed = sqliteImportWriteFactSchema.safeParse(event.sqliteWrite);
-        if (!parsed.success || !sameTarget(parsed.data.target) || parsed.data.requestedRows !== op.expectedRows) return;
+        if (!parsed.success || !sameTarget(parsed.data.target) || parsed.data.requestedRows !== op.expectedRows || parsed.data.conflict?.mode !== op.draft.matchMode) return;
         try { if (op.fact) assertSqliteImportWriteFactTransition(op.fact, parsed.data); } catch { return; }
         op.fact = parsed.data;
         if (parsed.data.commitMayHaveBeenSent || parsed.data.phase === 'commit-pending' || parsed.data.phase === 'unknown') op.commitBoundary = true;
@@ -379,7 +392,7 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
       if (!owner.source.current()) { invalid.current = true; if (mounted.current) setStale(true); stop(op); }
       if (mounted.current) {
         // 迟到进度不能把已确认COMMIT/ROLLBACK重新描述为等待提交；原事实始终优先。
-        if (op.fact?.commitAcknowledged) setMessage(text.committed(op.fact.appliedRows));
+        if (op.fact?.commitAcknowledged) setMessage(sqliteImportCommittedMessage(op.fact));
         else if (op.fact?.rollbackAcknowledged) setMessage(sqliteImportFactMessage(op.fact));
         else if (op.kind === 'apply' && op.resultReceived && (!op.receivedOutcome || op.receivedOutcome.outcome === 'unknown')) setMessage(text.unknown);
         else if (op.commitBoundary) setMessage(text.commitBoundary);
@@ -392,6 +405,17 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
   const valid = current(), disabled = busy || closing || presetBusy || !valid || draft.locked, inspection = draft.inspection, selected = draft.preview?.ok ? draft.preview : undefined;
   const configurationDisabled = disabled || !!owner.initialSource;
   const inspectionExpired = !!inspection && Date.parse(inspection.expiresAt) <= Date.now(), previewExpired = !!selected && Date.parse(selected.expiresAt) <= Date.now();
+  const matchingKeys = owner.initialSource ? [] : inspection?.matchKeys ?? [];
+  const mappedTargets = new Set(draft.mapping.filter(row => row.source !== null && row.target).map(row => row.target));
+  const writableTargets = inspection?.columns.filter(column => !column.primary && mappedTargets.has(column.name)) ?? [];
+  const keyOptions = matchingKeys.map(key => {
+    const names = new Set(key.parts.map(part => part.name));
+    const enabled = key.parts.every(part => mappedTargets.has(part.name)) &&
+      (draft.matchMode === 'skip-existing' || writableTargets.some(column => !names.has(column.name)));
+    return { key, enabled };
+  });
+  const matchSelection = draft.matchMode && draft.matchKeyId && keyOptions.some(option => option.enabled && option.key.id === draft.matchKeyId)
+    ? { mode: draft.matchMode, keyId: draft.matchKeyId } : undefined;
   const renderedOperation = operation.current;
   let canSavePreset = false;
   if (!owner.initialSource && inspection && !inspectionExpired && draft.mapping.length > 0) {
@@ -429,11 +453,30 @@ export function SqliteTableImportDialog({ source, initialSource, services = sqli
         {inspection.files.map((file, index) => <li key={index}>{file.name}{file.sheet ? ' · ' + file.sheet : ''} · {text.records(file.records)}</li>)}
       </ol></>}<details><summary>{text.targetColumns}</summary><ul>{inspection.columns.map(column => <li key={column.name}>{column.name} · {column.declaredType} · {text.affinity} {column.affinity} · {column.nullable ? text.nullable : text.notNull} · {column.hasDefault ? text.hasDefault : text.noDefault}{column.generated ? ' · ' + text.generated : ''}</li>)}</ul></details>
       <section aria-label={text.mapping}><h3>{text.mapping}</h3><ImportMappingActions disabled={disabled || inspectionExpired} onAction={remap}/><button type="button" disabled={disabled || inspectionExpired || draft.mapping.length >= sqliteTableImportLimits.mapping} onClick={addMapping}>{text.addMapping}</button>{draft.mapping.map((row, index) => <div className="sqlite-import-mapping" key={row.id}><select aria-label={text.sourceColumn(index + 1)} value={row.source === null ? '' : 's' + inspection.sourceColumns.indexOf(row.source)} disabled={disabled || inspectionExpired} onChange={event => sourceAt(row, event.target.value)}><option value="">{text.noSource}</option>{inspection.sourceColumns.map((name, at) => <option key={at} value={'s' + at}>{name || text.emptySource}</option>)}</select><select aria-label={text.target(row.source ?? text.noSource)} value={row.target} disabled={disabled || inspectionExpired || row.source === null} onChange={event => mappingAt(row, { target: event.target.value })}><option value="">{text.exclude}</option>{inspection.columns.map(column => <option key={column.name} value={column.name} disabled={column.generated}>{column.name}{column.generated ? ' · ' + text.generated : ''}</option>)}</select><select aria-label={text.kind(row.source ?? text.noSource)} value={row.kind} disabled={disabled || inspectionExpired || !row.target} onChange={event => mappingAt(row, { kind: event.target.value as Mapping['kind'] })}>{Object.entries(text.kinds).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}</select><button type="button" aria-label={text.removeMapping(index + 1)} disabled={disabled || inspectionExpired} onClick={() => removeMapping(row)}>×</button></div>)}</section>
+      {matchingKeys.length > 0 && <>
+        <div className="form-grid">
+          <Field label={conflictText.mode}><select aria-label={conflictText.mode} value={draft.matchMode ?? ''}
+            disabled={disabled || inspectionExpired} onChange={event => changeMatching((event.target.value || undefined) as Draft['matchMode'])}>
+            <option value="">{conflictText.insert}</option>
+            <option value="skip-existing">{conflictText.skipExisting}</option>
+            <option value="upsert">{conflictText.upsert}</option>
+            <option value="update-existing">{conflictText.updateExisting}</option>
+          </select></Field>
+          {draft.matchMode && <Field label={conflictText.key}><select aria-label={conflictText.key} value={draft.matchKeyId ?? ''}
+            disabled={disabled || inspectionExpired} onChange={event => changeMatching(draft.matchMode, event.target.value || undefined)}>
+            <option value="">{conflictText.chooseKey}</option>
+            {keyOptions.map(({ key, enabled }) => <option key={key.id} value={key.id} disabled={!enabled}>
+              {key.name} ({key.parts.map(part => part.name).join(', ')})
+            </option>)}
+          </select></Field>}
+        </div>
+        {draft.matchMode && <p className="muted small">{keyOptions.some(option => option.enabled) ? text.conflictHint : text.conflictMappingHint}</p>}
+      </>}
       <details><summary>{text.sample}</summary>{inspection.sampleOmitted && <p>{text.sampleLimit}</p>}<div className="sqlite-import-scroll"><table aria-label={text.sample}><thead><tr>{inspection.sourceColumns.map(name => <th key={name}>{name}</th>)}</tr></thead><tbody>{inspection.sample.map((row, index) => <tr key={index}>{inspection.sourceColumns.map(name => <td key={name}>{!Object.hasOwn(row, name) ? draft.format === 'xml' ? text.null : text.missing : row[name] === null ? text.null : row[name] === '' ? text.empty : typeof row[name] === 'object' ? JSON.stringify(row[name]) : String(row[name])}</td>)}</tr>)}</tbody></table></div></details>
     </>}
-    {draft.preview && <section aria-label={text.report}><h3>{text.report}</h3><p>{text.reportSummary(draft.preview.report.checkedRecords, draft.preview.records, draft.preview.report.invalidRecords, draft.preview.report.issueCount)}</p>{draft.preview.report.truncated && <p className="warning-text">{text.reportTruncated(draft.preview.report.issues.length, draft.preview.report.issueCount)}</p>}{!draft.preview.report.complete && <p className="warning-text">{text.reportPartial}</p>}<div className="sqlite-import-scroll"><table><thead><tr><th>{text.reportRow}</th><th>{text.reportColumn}</th><th>{text.reportReason}</th></tr></thead><tbody>{draft.preview.report.issues.map((issue, index) => <tr key={index}><td>{issue.record ?? ''}</td><td>{[issue.source, issue.target].filter(Boolean).join(' → ')}</td><td>{issue.code} · {issue.message}</td></tr>)}</tbody></table></div>{draft.preview.warnings.map((warning, index) => <p key={index} className="warning-text">{warning}</p>)}{selected && <><p>{text.previewHint}</p><pre aria-label={text.previewTitle}>{selected.sql}</pre><Field label={text.confirmationHint(selected.confirmation)}><input aria-label={text.confirmation} value={draft.confirmation} disabled={disabled || previewExpired} onChange={event => { if (editable() && draft.preview === selected) replace({ ...draft, confirmation: event.target.value }); }}/></Field></>}</section>}
+    {draft.preview && <section aria-label={text.report}><h3>{text.report}</h3><p>{text.reportSummary(draft.preview.report.checkedRecords, draft.preview.records, draft.preview.report.invalidRecords, draft.preview.report.issueCount)}</p>{draft.preview.report.truncated && <p className="warning-text">{text.reportTruncated(draft.preview.report.issues.length, draft.preview.report.issueCount)}</p>}{!draft.preview.report.complete && <p className="warning-text">{text.reportPartial}</p>}<div className="sqlite-import-scroll"><table><thead><tr><th>{text.reportRow}</th><th>{text.reportColumn}</th><th>{text.reportReason}</th></tr></thead><tbody>{draft.preview.report.issues.map((issue, index) => <tr key={index}><td>{issue.record ?? ''}</td><td>{[issue.source, issue.target].filter(Boolean).join(' → ')}</td><td>{issue.code} · {issue.message}</td></tr>)}</tbody></table></div>{draft.preview.warnings.map((warning, index) => <p key={index} className="warning-text">{warning}</p>)}{selected && <><p>{draft.matchMode ? text.conflictPreviewHint : text.previewHint}</p><pre aria-label={draft.matchMode ? text.conflictPreviewTitle : text.previewTitle}>{selected.sql}</pre><Field label={text.confirmationHint(selected.confirmation)}><input aria-label={text.confirmation} value={draft.confirmation} disabled={disabled || previewExpired} onChange={event => { if (editable() && draft.preview === selected) replace({ ...draft, confirmation: event.target.value }); }}/></Field></>}</section>}
     {draft.outcome && <details aria-label={text.factTitle}><summary>{text.phases[draft.outcome.fact.phase]}</summary><dl><dt>{text.factOperation}</dt><dd>{draft.outcome.operationId}</dd><dt>{text.factTarget}</dt><dd>{draft.outcome.target.connectionId} / {draft.outcome.target.database} / {draft.outcome.target.table}</dd><dt>{text.factRequested}</dt><dd>{draft.outcome.fact.requestedRows}</dd><dt>{text.factApplied}</dt><dd>{draft.outcome.fact.appliedRows}</dd></dl></details>}
     {draft.outcome?.failure && <table aria-label={text.failure}><thead><tr><th>{text.reportRow}</th><th>{text.reportColumn}</th><th>{text.reportReason}</th></tr></thead><tbody><tr><td>{draft.outcome.failure.record ?? ''}</td><td>{[draft.outcome.failure.source, draft.outcome.failure.target].filter(Boolean).join(' → ')}</td><td>{draft.outcome.failure.code} · {draft.outcome.failure.message}</td></tr></tbody></table>}
     {(previewExpired || !selected && inspectionExpired) && <ErrorBox message={text.expired}/>} {selected && !previewExpired && inspectionExpired && <p className="info-strip">{text.inspectionExpiredPreviewValid}</p>}<ErrorBox message={error}/>{message && <p role="status">{message}</p>}{progress && <p role="status">{progress.message}{progress.rows === undefined ? '' : ' · ' + progress.rows}<progress max={100} value={progress.progress}/></p>}{busy && <Spinner text={text.working}/>} {discard && <p className="warning-text">{text.discard}</p>}
-  </div><footer className="modal-footer">{discard ? <><button type="button" disabled={closing} onClick={() => { if (localCurrent()) setDiscard(false); }}>{text.keep}</button><button type="button" disabled={closing} onClick={() => close(true)}>{text.discardClose}</button></> : <><button type="button" disabled={closing || presetBusy} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && renderedOperation?.id && <button type="button" disabled={renderedOperation.commitBoundary || renderedOperation.resultReceived || renderedOperation.fact?.commitAcknowledged || renderedOperation.fact?.rollbackAcknowledged} title={renderedOperation.fact?.commitAcknowledged ? text.committed(renderedOperation.fact.appliedRows) : renderedOperation.fact?.rollbackAcknowledged ? sqliteImportFactMessage(renderedOperation.fact) : renderedOperation.commitBoundary ? text.commitBoundary : undefined} onClick={() => { if (localCurrent() && operation.current === renderedOperation) stop(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={disabled || !inspection || inspectionExpired} onClick={preview}>{text.preview}</button><button type="button" className="primary" disabled={disabled || !selected || previewExpired || owner.source.readOnly || inspection?.readOnly || draft.confirmation !== selected.confirmation || consumed.current.has(selected.previewId)} onClick={apply}>{text.apply}</button></>}</footer></Modal>;
+  </div><footer className="modal-footer">{discard ? <><button type="button" disabled={closing} onClick={() => { if (localCurrent()) setDiscard(false); }}>{text.keep}</button><button type="button" disabled={closing} onClick={() => close(true)}>{text.discardClose}</button></> : <><button type="button" disabled={closing || presetBusy} onClick={() => close()}>{text.close}</button><span className="grow"/>{busy && renderedOperation?.id && <button type="button" disabled={renderedOperation.commitBoundary || renderedOperation.resultReceived || renderedOperation.fact?.commitAcknowledged || renderedOperation.fact?.rollbackAcknowledged} title={renderedOperation.fact?.commitAcknowledged ? sqliteImportCommittedMessage(renderedOperation.fact) : renderedOperation.fact?.rollbackAcknowledged ? sqliteImportFactMessage(renderedOperation.fact) : renderedOperation.commitBoundary ? text.commitBoundary : undefined} onClick={() => { if (localCurrent() && operation.current === renderedOperation) stop(renderedOperation); }}>{text.stop}</button>}<button type="button" disabled={disabled || !inspection || inspectionExpired || (!!draft.matchMode && !matchSelection)} onClick={preview}>{text.preview}</button><button type="button" className="primary" disabled={disabled || !selected || previewExpired || owner.source.readOnly || inspection?.readOnly || draft.confirmation !== selected.confirmation || consumed.current.has(selected.previewId)} onClick={apply}>{text.apply}</button></>}</footer></Modal>;
 }

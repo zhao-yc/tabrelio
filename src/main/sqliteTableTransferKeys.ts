@@ -6,6 +6,9 @@ import type { SqliteTableBrowseControl } from './sqliteTableBrowse';
 interface KeyPart { column: string; collation: string; }
 interface TransferKey { key: SqliteTableTransferMatchKey; parts: KeyPart[]; }
 const partsLimit = 4096;
+export class SqliteTransferKeyLimitError extends Error {
+  constructor() { super('SQLite 传输唯一键目录超过读取预算'); }
+}
 
 /** 只读取完整的普通 UNIQUE 键，忽略辅助列。表达式、部分索引和不可写字段不属于匹配候选。 */
 export async function readSqliteTransferUniqueKeys(driver: SqliteDriverSession, table: string,
@@ -15,7 +18,7 @@ export async function readSqliteTransferUniqueKeys(driver: SqliteDriverSession, 
     WHERE i."unique"=1 AND i.origin IN ('c','u') AND i.partial=0 AND x."key"=1${index === undefined ? '' : ' AND i.name=? COLLATE BINARY'}
     ORDER BY i.name COLLATE BINARY, x.seqno LIMIT ${partsLimit + 1}`,
   index === undefined ? [table] : [table, index], partsLimit + 1, control);
-  if (rows.length > partsLimit) throw Error('SQLite 传输唯一键目录超过读取预算');
+  if (rows.length > partsLimit) throw new SqliteTransferKeyLimitError();
 
   const writable = new Set(columns.filter(column => !column.generated).map(column => column.name));
   const groups = new Map<string, typeof rows>();

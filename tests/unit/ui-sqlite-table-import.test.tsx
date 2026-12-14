@@ -5,6 +5,7 @@ import type { FileChoice, TaskEvent } from '../../src/shared/contracts';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import { buildSqliteTableImportInsert, sqliteTableImportIssue, type SqliteTableImportInspectOutput, type SqliteTableImportOutcome, type SqliteTableImportPreviewOutput } from '../../src/shared/sqliteTableImport';
 import { sqliteTableImportZh as text } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
+import { fileImportConflictZh as conflictText } from '../../src/renderer/locales/fileImportConflict.zh-CN';
 import type { SqliteTableImportServices } from '../../src/renderer/components/SqliteTableImportDialog';
 
 const { request, sequence } = vi.hoisted(() => ({ request: vi.fn(), sequence: { value: 0 } }));
@@ -42,6 +43,32 @@ async function input(label: string, value: string) { const node = control(label)
 async function ready() { await click(text.choose); await click(text.inspect); }
 async function mapping(source = 'id_src', target = 'id', kind = 'integer', index = 1) { await click(text.addMapping); const option = control(text.sourceColumn(index)).querySelectorAll('option').find(value => value.textContent === (source || text.emptySource)); expect(option).toBeDefined(); await input(text.sourceColumn(index), option!.value); await input(text.target(source), target); await input(text.kind(source), kind); }
 async function preflight() { await ready(); await mapping(); await click(text.preview); }
+
+it('匹配键必须完整映射，切换策略撤销已确认预览，重新检查后恢复默认追加', async () => {
+  const receipt = inspection();
+  receipt.columns[0].primary = true;
+  receipt.matchKeys = [{ id: 'primary', name: 'PRIMARY KEY', parts: [{ name: 'id', collation: 'BINARY' }] }];
+  const f = await mount({ inspect: async () => receipt });
+  await ready();
+  await mapping();
+  await input(conflictText.mode, 'upsert');
+  expect(control(conflictText.key).querySelectorAll('option').find(option => option.value === 'primary')!.disabled).toBe(true);
+  expect(button(text.preview).disabled).toBe(true);
+  await mapping('note_src', 'note', 'text', 2);
+  await input(conflictText.mode, 'upsert');
+  await input(conflictText.key, 'primary');
+  await click(text.preview);
+  expect(f.preview.mock.calls[0][0].conflict).toEqual({ mode: 'upsert', keyId: 'primary' });
+  await input(text.confirmation, 'main.subject');
+  await input(conflictText.mode, 'update-existing');
+  expect(f.release).toHaveBeenCalledWith({ previewId: 'preview-1' });
+  expect(button(text.apply).disabled).toBe(true);
+  expect(button(text.preview).disabled).toBe(true);
+  await click(text.inspect);
+  await click(text.preview);
+  expect(f.preview.mock.calls[1][0]).not.toHaveProperty('conflict');
+  expect(f.apply).not.toHaveBeenCalled();
+});
 
 it('挂载与配置不自动IPC，明确选择只用import token、全文件inspect，样本准确区分NULL/空串/missing', async () => { const f = await mount(); expect(f.choose).not.toHaveBeenCalled(); expect(f.inspect).not.toHaveBeenCalled(); await ready(); expect(f.choose).toHaveBeenCalledExactlyOnceWith({ purpose: 'import', format: 'csv' }); expect(f.inspect).toHaveBeenCalledWith({ ...target, fileToken: 'file-token', format: 'csv', encoding: 'utf8', csvDelimiter: ',', csvHasHeader: true, taskId: expect.any(String) }); expect(document.body.textContent).toContain(text.empty); expect(document.body.textContent).toContain(text.null); expect(document.body.textContent).toContain(text.missing); expect(document.body.textContent).toContain('9223372036854775807'); expect(f.preview).not.toHaveBeenCalled(); expect(f.apply).not.toHaveBeenCalled(); expect(f.onDirtyChange).toHaveBeenLastCalledWith(true); });
 it('JSON不夹带CSV选项，格式/编码变化撤旧文件与准确能力，不能借旧令牌执行', async () => { const f = await mount(); await ready(); await input(text.format, 'json'); expect(f.release).toHaveBeenCalledWith({ inspectionId: 'inspection' }); expect(button(text.inspect).disabled).toBe(true); await click(text.choose); await input(text.encoding, 'utf16le'); expect(button(text.inspect).disabled).toBe(true); await click(text.choose); await click(text.inspect); expect(f.inspect.mock.calls.at(-1)![0]).toEqual({ ...target, fileToken: 'file-token', format: 'json', encoding: 'utf16le', taskId: expect.any(String) }); });

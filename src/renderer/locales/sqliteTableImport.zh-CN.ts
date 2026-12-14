@@ -1,3 +1,5 @@
+import type { SqliteImportWriteFact } from '../../shared/sqliteTableImport';
+
 /** 现有SQLite表的完整文件检查、映射、预检与原子写入文案。 */
 export const sqliteTableImportZh = {
   entry: '导入 SQLite 表数据', title: '导入数据到 SQLite 表',
@@ -15,10 +17,14 @@ export const sqliteTableImportZh = {
   kinds: { text: '文本（保留原文）', integer: '有符号 64 位整数', real: '有限 REAL', 'blob-hex': 'BLOB（十六进制）', 'blob-base64': 'BLOB（Base64）', boolean: '布尔值（整数 0 / 1）' },
   mappingHint: '逐项明确选择目标字段和动态类型；未映射的目标字段使用 SQLite 默认值或 NULL，生成列禁止写入。文本不能静默进入数值亲和列；数值列请选择整数或 REAL，精确十进制文本应映射到 TEXT 列。',
   nullHint: 'CSV 空字段保留空字符串，不自动猜为 NULL；JSON 的 null 保留 NULL。已映射的源字段在任何一行缺失，整文件预检都会报错；只有完全未映射的目标字段才使用数据库默认值。JSON 数字与整数精度由全文件预检严格核对。',
-  triggerHint: '导入追加到整张原表，不受当前页筛选限制；执行原表的默认值、约束和触发器。任意一条失败会整批回滚，不提供遇错继续。',
+  triggerHint: '导入作用于整张原表，使用原表的默认值、约束和触发器。任意一条失败会整批回滚。',
+  conflictHint: '按目标键的亲和性和排序规则匹配。更新语句保留主键及匹配键，触发器仍可修改它们。实际匹配数在提交回执中显示，包含值未变化的更新。',
+  conflictMappingHint: '为完整匹配键的每一列配置源字段。使用更新方式时，还需映射至少一个主键和匹配键之外的字段。',
   targetColumns: '原 SQLite 目标字段', generated: '生成列（不可写）', nullable: '允许 NULL', notNull: '不允许 NULL', hasDefault: '有默认值', noDefault: '无默认值',
   strict: 'STRICT 表', affinity: '类型亲和性', readonly: '当前连接为只读：可以检查文件和预检映射，不能提交导入。',
   preview: '预检 SQLite 全部导入记录', previewTitle: 'SQLite 导入 INSERT 模板', previewHint: '全文件预检验证每条记录和类型；以下为参数化 INSERT 模板，不含参数值，不能编辑。只有明确确认后才原子写入原表。',
+  conflictPreviewTitle: 'SQLite 导入匹配与写入模板',
+  conflictPreviewHint: '以下是匹配和对应的写入语句模板。每条记录在目标事务内根据实际匹配结果执行。',
   report: 'SQLite 导入预检报告', reportRow: '源记录', reportColumn: '源字段', reportReason: '固定原因', invalidRows: '预检发现错误，不能提交；请修正源文件或映射后重新检查。',
   failure: 'SQLite 导入失败明细', sampleLimit: '样本已按展示预算省略部分内容；检查与预检仍覆盖完整文件。',
   reportSummary: (checked: number, records: number, invalid: number, issues: number) => `已检查 ${checked} / ${records} 条记录 · 错误记录 ${invalid} 条 · 问题 ${issues} 项`,
@@ -38,3 +44,9 @@ export const sqliteTableImportZh = {
   factTitle: 'SQLite 导入事务回执', factOperation: '操作编号', factTarget: '准确目标', factRequested: '请求导入行数', factApplied: '已处理行数（不等于提交确认）',
   phases: { 'not-sent': '尚未发送写入', writing: '事务内写入，尚未提交', 'commit-pending': 'COMMIT 已可能发送，等待确认', committed: 'COMMIT 已确认提交', 'rolled-back': 'ROLLBACK 已确认整批回滚', unknown: '结果未知，请核对原表；禁止重复提交' },
 } as const;
+
+export function sqliteImportCommittedMessage(fact: SqliteImportWriteFact): string {
+  if (!fact.conflict) return sqliteTableImportZh.committed(fact.appliedRows);
+  const { inserted, matchedUpdates, skippedExisting, skippedMissing } = fact.conflict.counts;
+  return `SQLite 已确认提交，新增 ${inserted} 行，匹配更新 ${matchedUpdates} 行，跳过已有 ${skippedExisting} 行，跳过未匹配 ${skippedMissing} 行。`;
+}

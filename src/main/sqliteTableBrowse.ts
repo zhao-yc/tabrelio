@@ -133,7 +133,7 @@ export async function readSqliteTableCatalogue(driver: SqliteDriverSession, tabl
 }
 
 /** 显式主键查询使用索引排序规则，字段声明的排序规则可能与主键索引不同。 */
-async function readSqliteBrowseKeys(driver: SqliteDriverSession, table: string, catalogue: SqliteTableCatalogue,
+export async function readSqliteBrowseKeys(driver: SqliteDriverSession, table: string, catalogue: SqliteTableCatalogue,
   control: SqliteTableBrowseControl): Promise<{ primaryKey?: SqliteTablePage['primaryKey']; rowidAlias?: string }> {
   const fields = catalogue.xinfo.flatMap(row => {
     const rank = row[5];

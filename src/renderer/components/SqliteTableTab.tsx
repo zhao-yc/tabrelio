@@ -134,8 +134,8 @@ import { sqliteTableFindZh as findText } from '../locales/sqliteTableFind.zh-CN'
 import { SqliteTableValueDialog, SqliteTablePreviewDialog } from './SqliteTableEditDialog';
 import { sqliteTableEditZh as editText } from '../locales/sqliteTableEdit.zh-CN';
 import { SqliteTableImportDialog, SqliteTableImportSource } from './SqliteTableImportDialog';
-import { sqliteTableImportZh as importText } from '../locales/sqliteTableImport.zh-CN';
-import type { SqliteTableEditOutcome } from '../../shared/sqliteTableEdit';
+import { sqliteTableImportZh as importText, sqliteImportCommittedMessage } from '../locales/sqliteTableImport.zh-CN';
+import type { SqliteTableImportOutcome } from '../../shared/sqliteTableImport';
 import { SqlitePasteInsertDialog } from './SqlitePasteInsertDialog';
 import { gridRecordActionsZh as gridRecordText } from '../locales/gridRecordActions.zh-CN';
 import { SqliteRecordTransferDialog } from './SqliteRecordTransferDialog';
@@ -930,9 +930,9 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     else { const lease = owner.lease; owner.lease = undefined; lease?.release(); }
   }
   /** 只按确认COMMIT刷新原表一次，刷新失败不改写导入成功事实。 */
-  function imported(owner: ImportOwner, output: SqliteTableEditOutcome, changed: boolean): void {
+  function imported(owner: ImportOwner, output: SqliteTableImportOutcome, changed: boolean): void {
     if (output.outcome !== 'committed' || !output.fact.commitAcknowledged) return;
-    const current = importRef.current === owner && !changed && owner.source.current(); useWorkspace.getState().notify(current ? importText.committed(output.fact.appliedRows) : importText.committedStale, !current);
+    const current = importRef.current === owner && !changed && owner.source.current(); useWorkspace.getState().notify(current ? sqliteImportCommittedMessage(output.fact) : importText.committedStale, !current);
     if (current && !owner.refreshed) { owner.refreshed = true; checkedExport.clear(); importDirty(owner, false); dropEditor(); void controller.load(applied.current, 0); }
   }
   function closeImport(owner: ImportOwner): void { owner.source.invalidate(); if (importRef.current !== owner) return; importDirty(owner, false); importRef.current = null; setTableImport(null); }
