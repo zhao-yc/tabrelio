@@ -1064,15 +1064,20 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     await expect(profiles.getByText(profileText.applied, { exact: true })).toBeVisible();
     await expect(batch.getByLabel(text.confirm, { exact: true })).toHaveCount(0);
 
-    // 原目标已占名，改用另一条保存连接后沿用两个映射和筛选，重新确认并实际写入。
+    // 换库后重新核对父表配对。即使存在同名父表，也不能替换缺失的显式配对。
     await left.query('CREATE SCHEMA "目的 区"');
     await batch.getByLabel(text.target + endpoint.connection, { exact: true }).selectOption({ label: '批传来源' });
     await batch.getByLabel(text.target + endpoint.database, { exact: true }).selectOption(database);
     await batch.getByRole('button', { name: text.load, exact: true }).click();
-    await expect(mappedParentSelect).toHaveCount(0);
+    await expect(mappedParentSelect).toHaveValue(mappedParent);
     await expect(batch.getByRole('button', { name: text.preview, exact: true })).toBeEnabled();
     await expect(batch.getByLabel(text.nameFor(parent), { exact: true })).toHaveValue('父副本');
     await expect(batch.getByLabel(text.schemaFor(parent), { exact: true })).toHaveValue('目的 区');
+    await batch.getByRole('button', { name: text.preview, exact: true }).click();
+    await expect(alert).toContainText('目标数据库缺少可引用的外键父表 ' + mappedParent);
+    await expect(apply).toHaveCount(0);
+    expect((await left.query('SELECT to_regclass($1) AS relation', [childCopy])).rows).toEqual([{ relation: null }]);
+    await left.query(`CREATE TABLE ${mappedParent}(id int PRIMARY KEY); INSERT INTO ${mappedParent} VALUES (9)`);
     await batch.getByRole('button', { name: text.preview, exact: true }).click();
     const retargeted = batch.getByRole('group', { name: text.preview, exact: true });
     await expect(retargeted.getByText(child + ' → ' + childCopy + ' · ' + text.rows(1), { exact: true })).toBeVisible();
@@ -1083,6 +1088,7 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表并核对 2 行' })).toBeVisible();
     expect((await left.query('SELECT id::text, parent_id::text FROM ' + childCopy)).rows).toEqual([{ id: '21', parent_id: '11' }]);
     expect((await left.query(foreignBinding, [childCopy, parentCopy, '组合父引用'])).rows).toEqual([{ bound: true }]);
+    expect((await left.query(foreignBinding, [childCopy, mappedParent, '批外引用'])).rows).toEqual([{ bound: true }]);
     expect((await right.query('SELECT count(*)::int AS rows FROM ' + parentCopy)).rows).toEqual([{ rows: 2 }]);
 
     await batch.getByRole('button', { name: text.back, exact: true }).click();
@@ -1097,6 +1103,89 @@ test('批量新建跨 schema 表并重绑循环外键，筛选失败时整批回
     expect((await right.query(foreignBinding, [emptyChild, emptyParent, '组合父引用'])).rows).toEqual([{ bound: true }]);
     expect(pageErrors).toEqual([]);
     await batch.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
+test('单表替换换库时保留字段映射和两侧筛选，核对新目标后再执行', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const sourceTable = '"public"."reuse_source"', targetTable = '"public"."reuse_destination"';
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${sourceTable}(id int PRIMARY KEY, source_value text);
+      INSERT INTO ${sourceTable} VALUES (1,'one'),(2,'two'),(3,'excluded');
+      CREATE TABLE ${targetTable}(item_id int PRIMARY KEY, old_label text);
+      INSERT INTO ${targetTable} VALUES (1,'second old'),(3,'second kept')`);
+    await right.query(`CREATE TABLE ${targetTable}(item_id int PRIMARY KEY, label text);
+      INSERT INTO ${targetTable} VALUES (1,'first old'),(3,'first kept')`);
+    const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+      id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+      database: db, user, password, rememberPassword: false,
+    });
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('换库来源及备用目标', database, port), profile('换库原目标', target, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true })).click();
+    const modal = page.getByRole('dialog', { name: single.title, exact: true });
+    const choose = async (side: string, connection: string, db: string, table: string) => {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(table);
+    };
+    await choose(single.source, '换库来源及备用目标', database, sourceTable);
+    await choose(single.target, '换库原目标', target, targetTable);
+    await modal.getByLabel(single.mode, { exact: true }).selectOption('replace');
+    await modal.getByText(single.mapping, { exact: true }).click();
+    for (const [source, destination] of [['id', 'item_id'], ['source_value', 'label']]) {
+      await modal.getByLabel(mappingText.source, { exact: true }).selectOption(source);
+      await modal.getByLabel(mappingText.target, { exact: true }).selectOption(destination);
+      await modal.getByRole('button', { name: mappingText.add, exact: true }).click();
+    }
+    await modal.getByLabel(single.targetScope, { exact: true }).selectOption('filtered');
+    for (const [filter, column] of [[single.sourceFilter, 'id'], [single.targetFilter, 'item_id']]) {
+      const section = modal.getByText(filter, { exact: true });
+      await section.click();
+      const form = section.locator('..').locator('form.filter-rule-form');
+      await form.getByLabel(zh.table.text009).selectOption(column);
+      await form.getByLabel(zh.table.filterOperatorLabel).selectOption('<');
+      await form.getByLabel(zh.table.text011).fill('3');
+      await form.locator('button[type="submit"]').click();
+    }
+    const preview = modal.getByRole('button', { name: single.preview, exact: true });
+    const apply = modal.getByRole('button', { name: single.applyReplace, exact: true });
+    const confirmation = modal.getByLabel(single.confirm, { exact: true });
+    const rows = modal.getByText(single.replacementRows(1, 2), { exact: false }).first();
+    await preview.click();
+    await expect(rows).toBeVisible();
+    await confirmation.fill(target + '.' + targetTable);
+    await expect(apply).toBeEnabled();
+
+    await choose(single.target, '换库来源及备用目标', database, targetTable);
+    await expect(confirmation).toHaveCount(0);
+    await expect(apply).toBeDisabled();
+    await expect(modal.getByLabel(single.targetScope, { exact: true })).toHaveValue('filtered');
+    await preview.click();
+    await expect(modal.getByRole('alert')).toContainText('label');
+    await expect(apply).toBeDisabled();
+    expect((await left.query(`SELECT * FROM ${targetTable} ORDER BY item_id`)).rows)
+      .toEqual([{ item_id: 1, old_label: 'second old' }, { item_id: 3, old_label: 'second kept' }]);
+    await left.query(`ALTER TABLE ${targetTable} RENAME COLUMN old_label TO label`);
+    await preview.click();
+    await expect(rows).toBeVisible();
+    await expect(confirmation).toHaveValue('');
+    await confirmation.fill(database + '.' + targetTable);
+    await apply.click();
+    await expect(modal.getByRole('status').filter({ hasText: '已确认替换' })).toContainText(single.replacementRows(1, 2));
+    expect((await left.query(`SELECT * FROM ${targetTable} ORDER BY item_id`)).rows)
+      .toEqual([{ item_id: 1, label: 'one' }, { item_id: 2, label: 'two' }, { item_id: 3, label: 'second kept' }]);
+    expect((await right.query(`SELECT * FROM ${targetTable} ORDER BY item_id`)).rows)
+      .toEqual([{ item_id: 1, label: 'first old' }, { item_id: 3, label: 'first kept' }]);
+    expect(pageErrors).toEqual([]);
+    await modal.getByRole('button', { name: single.close, exact: true }).click();
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

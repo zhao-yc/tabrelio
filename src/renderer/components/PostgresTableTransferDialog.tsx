@@ -196,9 +196,12 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
           })}/>
         <CompareEndpoint label={text.target} connections={connections} disabled={disabled} dialect="postgres" value={target} showTable={!creating}
           change={value => edit(() => {
-            setTarget(value); setMapping([]); setTargetScope(''); setTargetRules([]); setTargetFilterMode('all');
+            setTarget(value);
+            // 换库保留方案。重新选定目标表后，预览按新端点核对字段、筛选和外键。
             if (value.connectionId !== targetConnection || value.database !== targetDatabase) {
-              setSchemas(undefined); setSchema(''); setSchemaError(''); setParentPairs([]);
+              setSchemas(undefined); setSchemaError('');
+            } else if (target.table && target.table !== value.table) {
+              setMapping([]); setTargetScope(''); setTargetRules([]); setTargetFilterMode('all');
             }
           })}/>
       </div>}

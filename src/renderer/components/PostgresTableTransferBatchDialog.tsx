@@ -126,9 +126,9 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   function changeScope(side: keyof Sides, value: Endpoint) {
     edit(() => {
       setSides(previous => ({ ...previous, [side]: value }));
-      // 改目标只撤销目录与预览，逐表映射和来源筛选可直接用于新目标。
-      setDirectory(undefined); setSelection([]); setQuery(''); setParentPairs([]);
-      if (side === 'source') { setEntries([]); setViews([]); }
+      // 换目标后重读目录，保留逐表选项及批外父表配对供新目标核对。
+      setDirectory(undefined); setSelection([]);
+      if (side === 'source') { setEntries([]); setViews([]); setParentPairs([]); setQuery(''); }
     });
   }
 
