@@ -785,7 +785,8 @@ export class PostgresEngine {
       const confirmation = draft.target.database;
       const token = this.rememberTransferPreview(raw.owner, { ids: profiles.map(profile => profile.id), revision: raw.connectionRevision, pair,
         stamp: plan.stamp, rows: plan.rows, confirmation, batchCounts: plan.tables.map(table => table.merge?.counts) });
-      return { token, confirmation, tables: plan.tables, ...(plan.views ? { views: plan.views } : {}), sql: plan.sql };
+      return { token, confirmation, tables: plan.tables, ...(plan.views ? { views: plan.views } : {}),
+        ...(plan.deleteOrder ? { deleteOrder: plan.deleteOrder } : {}), ...(plan.cycles ? { cycles: plan.cycles } : {}), sql: plan.sql };
     });
   }
 

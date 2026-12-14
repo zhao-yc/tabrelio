@@ -362,12 +362,15 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
       {preview && <fieldset>
         <legend>{text.preview}</legend>
         <p>{connectionName(target.connectionId)} / <strong>{preview.confirmation}</strong></p>
-        <ul>{preview.tables.map(table => <li key={table.source}>{table.source} → {table.target} ·
+        <ol aria-label={text.plannedTables}>{preview.tables.map(table => <li key={table.source}>{table.source} → {table.target} ·
           {showPreviewModes && ' ' + text.modes[table.mode ?? mode] + ' ·'}
           {' ' + (table.replacement ? text.replacementRows(table.replacement.deleted, table.rows)
             : table.merge ? text.counts(table.merge.counts) : text.rows(table.rows))}
           {table.merge && <span> · {text.matchKey} {table.merge.key}（{table.merge.columns.join('，')}）</span>}
-        </li>)}</ul>
+        </li>)}</ol>
+        {!!preview.deleteOrder?.length && <><p>{text.plannedDeletes}</p>
+          <ol aria-label={text.plannedDeletes}>{preview.deleteOrder.map(table => <li key={table}>{table}</li>)}</ol></>}
+        {preview.cycles?.map(group => <p key={JSON.stringify(group)}>{text.foreignKeyCycle(group.join('、'))}</p>)}
         {preview.views?.map(view => <div key={view.source}>
           <p>{view.source} → {view.target} · {text.views.planned}</p>
           {view.mappedRelations.length > 0 && <ul aria-label={text.views.bindings}>

@@ -18,6 +18,7 @@ import { postgresStructurePairBindings, postgresStructureTableName } from './str
 import { preparePostgresStructureViews } from './structureViews';
 import { collectPostgresTransferPartitions, preparePostgresTransferCreate } from './tableTransferCreate';
 import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresTransferEnumColumns } from './tableTransferEnums';
+import { readPostgresTransferOrder } from './tableTransferOrder';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
@@ -282,6 +283,7 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
     .filter(Boolean).join(';\n\n');
   const targetEnumStamp = JSON.stringify([...(rightEnums ?? [])]);
   return { columns, rows, names, sourceNames, sourceScope, sourceOid: left.oid, targetOid: destination?.oid,
+    targetMembers: destination ? destination.partitions?.members ?? [destination.oid] : [],
     target: targetSql, targetRange, confirmation: input.target.database + '.' + targetSql,
     stamp: JSON.stringify([left.stamp, destination?.stamp, merge?.id, creation?.stamp, [...leftEnums], targetEnumStamp]), sourceVersion: sourceVersion?.stamp,
     sql, insert, incoming, merge, mode, replacement, creation, enumSql, async verifyExistingEnums() {
@@ -472,7 +474,7 @@ async function commitTransfer(source: PostgresConnection, target: PostgresConnec
   return { outcome: 'unknown', affected: 0, message: '未取得完整提交回执，请先核对目标数据' };
 }
 
-type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'views' | 'sql'> & {
+type BatchPlan = Pick<PostgresTableTransferBatchPreview, 'tables' | 'views' | 'sql' | 'deleteOrder' | 'cycles'> & {
   rows: number; stamp: string;
   apply(committing: () => void, counts?: readonly (FileImportConflictCounts | undefined)[]): Promise<PostgresTableOutcome>;
 };
@@ -487,7 +489,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
   const foreignPairs = [...(input.tablePairs ?? []), ...(input.parentPairs ?? []), ...tablePairs];
   const occupied = new Set<string>(), plans: TransferPlan[] = [];
   let rows = 0, deleted = 0;
-  // 按目标限定名加锁，计划及回执仍按用户清单顺序排列。
+  // 按目标限定名加锁；取得全部目录和目标锁后再计算实际数据顺序。
   for (const [index, entry] of [...entries.entries()].sort(([, a], [, b]) => a.target < b.target ? -1 : 1)) {
     const creates = postgresTableTransferCreatesTable(entry.mode);
     const plan = await planTransfer(source, target, { taskId: input.taskId, mode: entry.mode,
@@ -515,29 +517,32 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
     views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
   }, postgresStructurePairBindings([...foreignPairs, ...partitionBindings]),
   [...plans.map(({ sourceOid, target, targetOid }) => ({ sourceOid, target, oid: targetOid })), ...partitionBindings], occupied, writing, check, enumPlans);
-  const deletions = [...plans].reverse().flatMap(plan => plan.replacement ? [plan.replacement] : []);
+  const { order, cycles } = await readPostgresTransferOrder(target, plans.map(plan => plan.targetMembers), check);
+  const ordered = order.map(index => ({ plan: plans[index], entry: input.tables[index] }));
+  const deletions = [...ordered].reverse().flatMap(({ plan }) => plan.replacement ? [{ target: plan.target, replacement: plan.replacement }] : []);
   const ddl = (phase: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') => creations.flatMap(plan => plan.creation[phase]);
   const writesData = (plan: TransferPlan) => !plan.creation || plan.rows > 0;
-  const sql = [...enumSql, ...ddl('beforeData'), ...deletions.map(item => item.deleteSql),
-    ...plans.filter(writesData).flatMap(stagedTransferSql), ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'),
+  const sql = [...enumSql, ...ddl('beforeData'), ...deletions.map(item => item.replacement.deleteSql),
+    ...ordered.flatMap(({ plan }) => writesData(plan) ? stagedTransferSql(plan) : []), ...ddl('afterData'), ...ddl('foreignSql'), ...ddl('triggerSql'),
     ...creations.flatMap(plan => plan.rows ? plan.creation.advance : []), ...ddl('policySql'), ...views.flatMap(({ plan }) => plan.sql)].join(';\n\n');
   if (Buffer.byteLength(sql) > postgresTableTransferBatchLimits.sqlBytes) throw Error('批量传输预览超过 2 MiB，请缩小批次');
   const tables: BatchPlan['tables'] = [];
   const previewBytes = { remaining: limits.bytes };
-  for (const [index, plan] of plans.entries()) {
+  for (const { plan, entry } of ordered) {
     const counts = !writing && plan.merge ? await stagePostgresTransfer(source, target, plan, check, previewBytes) : undefined;
     if (counts) {
       await target.query(dropStageSql, undefined, budget());
       check();
     }
-    const entry = input.tables[index];
     tables.push({ source: entry.source, target: plan.target, rows: plan.rows, ...(entry.mode ? { mode: entry.mode } : {}),
       ...(plan.merge && counts ? { merge: { key: plan.merge.name, columns: plan.merge.keys, counts } } : {}),
       ...(plan.replacement ? { replacement: { deleted: plan.replacement.deleted } } : {}),
     });
   }
-  const stamp = JSON.stringify([plans.map(plan => [plan.mode, plan.stamp, plan.rows, plan.sourceVersion, plan.replacement?.stamp]), views.map(({ plan }) => plan.stamp)]);
+  const stamp = JSON.stringify([plans.map(plan => [plan.mode, plan.stamp, plan.rows, plan.sourceVersion, plan.replacement?.stamp]), views.map(({ plan }) => plan.stamp), order, cycles]);
   return { rows, stamp, sql, tables,
+    ...(deletions.length ? { deleteOrder: deletions.map(item => item.target) } : {}),
+    ...(cycles.length ? { cycles: cycles.map(group => group.map(index => plans[index].target)) } : {}),
     ...(views.length ? { views: views.map(({ view, plan }) => ({ source: view.source, target: view.target, mappedRelations: plan.mappedRelations })) } : {}),
     async apply(committing, expected) {
       if (creations.length) {
@@ -545,10 +550,10 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
         await executeTransferDdl(target, enumSql, check);
         await executeTransferDdl(target, ddl('beforeData'), check);
       }
-      for (const replacement of deletions) await deleteTransferRows(target, replacement, check);
+      for (const { replacement } of deletions) await deleteTransferRows(target, replacement, check);
       const bytes = { remaining: limits.bytes };
       let written = 0;
-      for (const [index, plan] of plans.entries()) {
+      for (const [index, { plan }] of ordered.entries()) {
         if (!writesData(plan)) continue;
         const counts = await stageExpectedTransfer(source, target, plan, expected?.[index], check, bytes);
         await writeTransferRows(target, plan, counts, check);

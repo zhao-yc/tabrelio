@@ -1497,7 +1497,7 @@ test('批量写入已有表，核对逐表映射、按键策略、替换顺序�
       }
       await batch.getByLabel(text.targetFor(parent), { exact: true }).selectOption(parentCopy);
       await batch.getByLabel(text.targetFor(child), { exact: true }).selectOption(childCopy);
-      await batch.getByRole('button', { name: text.moveUpFor(parent), exact: true }).click();
+      await expect(batch.getByRole('button', { name: text.moveUpFor(child), exact: true })).toBeDisabled();
       await parentEntry.getByText(single.mapping, { exact: true }).click();
       for (const pair of map) {
         await parentEntry.getByLabel(mappingText.source, { exact: true }).selectOption(pair.source);
@@ -1521,7 +1521,7 @@ test('批量写入已有表，核对逐表映射、按键策略、替换顺序�
     const base: PostgresTableTransferBatchConfiguration = {
       source: { connectionId: savedConnections.find(item => item.name === '批量写入来源')!.id, database },
       target: { connectionId: savedConnections.find(item => item.name === '批量写入目标')!.id, database: target },
-      mode: 'update-existing', tables: [{ source: parent, target: parentCopy, mapping: map }, { source: child, target: childCopy }],
+      mode: 'update-existing', tables: [{ source: child, target: childCopy }, { source: parent, target: parentCopy, mapping: map }],
     };
     const preview = (mode: PostgresTableTransferBatchConfiguration['mode']) => page.evaluate(input =>
       window.dbark.invoke('postgres.tableTransfer.batch.preview', input), { ...base, mode, taskId: randomUUID() });
@@ -1534,6 +1534,7 @@ test('批量写入已有表，核对逐表映射、按键策略、替换顺序�
     expect(await apply('update-existing', update.token)).toMatchObject({ outcome: 'committed', affected: 2 });
     expect(await readTarget()).toEqual({ parents: [[1, '范围外'], [2, '父-更新']], children: [[11, 1, '范围外'], [21, 2, '子-更新']] });
     const insert = await preview('skip-existing');
+    expect(insert.tables.map(table => table.target)).toEqual([parentCopy, childCopy]);
     expect(insert.tables.map(table => table.merge?.counts)).toEqual(Array(2).fill({ inserted: 1, matchedUpdates: 0, skippedExisting: 1, skippedMissing: 0 }));
     expect(await apply('skip-existing', insert.token)).toMatchObject({ outcome: 'committed', affected: 2 });
     expect(await readTarget()).toEqual({ parents: [[1, '范围外'], [2, '父-更新'], [3, '父-补入']],
@@ -1571,6 +1572,7 @@ test('批量写入已有表，核对逐表映射、按键策略、替换顺序�
     }
     await left.query('UPDATE ' + parent + " SET source_label='父-替换' WHERE id=2; UPDATE " + child + " SET body='子-替换' WHERE id=21");
     await plan();
+    await expect(review.getByRole('list', { name: text.plannedDeletes, exact: true }).getByRole('listitem')).toHaveText([childCopy, parentCopy]);
     await review.getByText(text.sql, { exact: true }).click();
     const sql = await review.locator('pre').innerText();
     expect(sql.indexOf('DELETE FROM ONLY ' + childCopy)).toBeGreaterThanOrEqual(0);

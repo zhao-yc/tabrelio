@@ -122,6 +122,8 @@ export interface PostgresTableTransferBatchPreview {
   confirmation: string;
   tables: { source: string; target: string; rows: number; mode?: PostgresTableTransferMode; merge?: PostgresTableTransferPreview['merge'];
     replacement?: PostgresTableTransferPreview['replacement'] }[];
+  deleteOrder?: string[];
+  cycles?: string[][];
   views?: { source: string; target: string; mappedRelations: PostgresStructureTablePair[] }[];
   sql: string;
 }
