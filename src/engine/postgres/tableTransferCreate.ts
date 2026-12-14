@@ -71,7 +71,7 @@ async function readPortableStructure(connection: PostgresConnection, table: stri
     throw Error('新建传输遇到未就绪索引或特殊非空约束');
 
   const { indexes, constraints } = await readPostgresStructureDefinitions(connection, oid, output);
-  const triggers = includeTriggers ? await readPostgresStructureTriggers(connection, oid, output, deparsedTable) : new Map();
+  const triggers = includeTriggers && output.kind !== 'p' ? await readPostgresStructureTriggers(connection, oid, output, deparsedTable) : new Map();
   const columns = output.columns.map(column => {
     const sequence = sequences.get(column.name);
     if (sequence && (sequence.identity ? !column.identity || sequence.type !== column.type : column.defaultExpression !== sequence.defaultExpression) ||
@@ -135,7 +135,7 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     throw Error('来源分区父表已变化，请重新预览');
   const partitionPlan = left.output.kind === 'p'
     ? plannedPartitions ?? await preparePostgresTransferPartitions(source, target, sourceOid, sourceTable, targetTable, check,
-      copy && { includePolicies: copy.includePolicies, withData }) : undefined;
+      copy && { includePolicies: copy.includePolicies, includeTriggers: copy.includeTriggers, withData }) : undefined;
   const name = postgresRelationName(targetTable);
   const usesDatabaseCollation = partitionPlan?.usesDatabaseCollation || left.columns.some(column => column.collation === 'pg_catalog."default"');
   const sourceCollation = usesDatabaseCollation ? await readPostgresDatabaseCollation(source) : undefined;
@@ -252,15 +252,16 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     sequences: typeof copySequences, constraints: typeof left.constraints, indexes: typeof left.indexes) =>
     JSON.stringify([facts.comment, columns, sequenceSignature(sequences), constraintsSignature(constraints), [...indexes].sort(byName)]);
   const expected = fingerprint(left.output, left.columns, copySequences, constraints, indexes);
+  const triggerSql = partitionPlan?.triggerSql ?? triggerPlan.statements;
   const policySql = [...policyPlan.statements, ...(partitionPlan?.policySql ?? [])];
-  return { beforeData, afterData, foreignSql, triggerSql: triggerPlan.statements, policySql, advance, referencedParents,
+  return { beforeData, afterData, foreignSql, triggerSql, policySql, advance, referencedParents,
     schemaOid, columns: left.columns, enumPlans, enumColumns: left.enumColumns, partitionBindings: partitionPlan?.bindings ?? [],
     verifySourcePartitions: partitionPlan?.verifySource,
     relations: [targetTable, ...children.map(child => qualified(name.schema, child))],
     stamp: createHash('sha256').update(JSON.stringify([schemaOid, sourceCollation,
     [...left.sequences.values()].map(sequence => sequence.oid), [...parents.values()].map(parent => parent.stamp),
     [...pendingParents].map(([name, parent]) => [name, parent.key, parent.oid, [...parent.fields]]),
-    enumPlans, beforeData, afterData, foreignSql, triggerPlan.statements, triggerPlan.stamp, policyPlan.statements, policyPlan.stamp,
+    enumPlans, beforeData, afterData, foreignSql, triggerSql, triggerPlan.stamp, policyPlan.statements, policyPlan.stamp,
     partitionPlan?.stamp, expected])).digest('hex'),
   async verify() {
     const { oid, foreignIds } = await readPostgresStructureFacts(target, targetTable);

@@ -1,15 +1,17 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, scanPostgresEditorTokens } from '../../shared/postgresSql';
 import { postgresTriggerModeSchema, type PostgresTriggerMode } from '../../shared/postgresTrigger';
 import type { PostgresConnection } from './connection';
-import type { StructureTrigger } from './structureTriggers';
+import { readPostgresStructureFacts } from './relationStructure';
+import { preparePostgresCopiedTriggers, readPostgresStructureTriggers, type StructureTrigger } from './structureTriggers';
 import type { PostgresPartitionMember } from './tableTransferPartitions';
 import { postgresTriggerModeSql } from './tableTriggers';
 
 const oid = z.string().regex(/^\d+$/);
 const entry = z.object({ oid, relation: oid, parent: oid, name: z.string(), table: z.string(), definition: z.string(),
-  mode: postgresTriggerModeSchema, functionOid: oid, comment: z.string().nullable(), protected: z.boolean() });
+  mode: postgresTriggerModeSchema, functionOid: oid, comment: z.string().nullable(), protected: z.boolean(), row: z.boolean() });
 type Member = z.infer<typeof entry> & { shape: string };
 type Catalogue = Map<string, Member[]>;
 type Tree = readonly PostgresPartitionMember[];
@@ -20,17 +22,18 @@ const conflictMessage = '目标子分区已有同名独立触发器';
 const partName = (part: PostgresPartitionMember) => postgresIdentifier(part.schema) + '.' + postgresIdentifier(part.name);
 
 /** 目录涵盖分区上的实际绑定。只去掉 ON 后的关系名，保留条件和参数。 */
-export async function readPostgresPartitionTriggers(connection: PostgresConnection, tree: Tree): Promise<Catalogue | undefined> {
+export async function readPostgresPartitionTriggers(connection: PostgresConnection, tree: Tree,
+  userOnly = false): Promise<Catalogue | undefined> {
   const result = await connection.query(`
     WITH selected AS MATERIALIZED (
-      SELECT t.* FROM pg_catalog.pg_trigger t WHERE t.tgrelid=ANY($1::oid[])
+      SELECT t.* FROM pg_catalog.pg_trigger t WHERE t.tgrelid=ANY($1::oid[]) AND (NOT $2::boolean OR NOT t.tgisinternal)
       ORDER BY t.oid LIMIT ${limit + 1}
     )
     SELECT pg_catalog.jsonb_build_object(
-      'oid', t.oid::text, 'relation', t.tgrelid::text, 'parent', t.tgparentid::text, 'name', t.tgname,
+      'oid', t.oid::text, 'relation', t.tgrelid::text, 'parent', COALESCE(pg_catalog.to_jsonb(t)->>'tgparentid','0'), 'name', t.tgname,
       'table', pg_catalog.format('%I.%I', n.nspname, c.relname),
       'definition', pg_catalog.pg_get_triggerdef(t.oid), 'mode', t.tgenabled, 'functionOid', t.tgfoid::text,
-      'comment', pg_catalog.obj_description(t.oid, 'pg_trigger'),
+      'comment', pg_catalog.obj_description(t.oid, 'pg_trigger'), 'row', (t.tgtype::int & 1)<>0,
       'protected', t.tgisinternal OR t.tgconstraint<>0 OR EXISTS (
         SELECT FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_trigger'::regclass AND d.objid=t.oid AND d.deptype IN ('e','x')
       ) OR EXISTS (
@@ -38,7 +41,7 @@ export async function readPostgresPartitionTriggers(connection: PostgresConnecti
       ))::text
     FROM selected t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace ORDER BY t.oid
-  `, [tree.map(part => part.oid)], { rows: limit + 1, bytes: 4 * 1024 * 1024 });
+  `, [tree.map(part => part.oid), userOnly], { rows: limit + 1, bytes: 4 * 1024 * 1024 });
   if (result.truncated || result.rows.length > limit) return;
   const catalogue: Catalogue = new Map();
   for (const { c0 } of result.rows) {
@@ -55,6 +58,94 @@ export async function readPostgresPartitionTriggers(connection: PostgresConnecti
     else catalogue.set(item.name, [member]);
   }
   return catalogue;
+}
+
+/** 整棵树建成后再创建独立定义。由 PostgreSQL 生成克隆，再恢复各克隆的实际启停与备注。 */
+export async function preparePostgresPartitionTriggerCopy(source: PostgresConnection, target: PostgresConnection,
+  tree: Tree, names: ReadonlyMap<string, string>, include: boolean, check: () => void) {
+  const read = async (connection: PostgresConnection, parts: Tree) => {
+    const catalogue = await readPostgresPartitionTriggers(connection, parts, true);
+    if (!catalogue) throw Error(branchMessage);
+    check();
+    return [...catalogue.values()].flat();
+  };
+  const expected = include ? await read(source, tree) : [];
+  const sourceByOid = new Map(expected.map(trigger => [trigger.oid, trigger]));
+  const parentByOid = new Map(tree.map(part => [part.oid, part.parent]));
+  const partitioned = new Set(parentByOid.values());
+  const byRelation = new Map<string, Member[]>();
+  const restores: string[] = [];
+  if (expected.some(member => member.row && partitioned.has(member.relation))) {
+    for (const connection of [source, target]) {
+      const result = await connection.query('SHOW server_version_num', undefined, { rows: 1, bytes: 4096 });
+      const version = result.rows[0]?.c0;
+      if (result.truncated || typeof version !== 'string' || !/^\d+$/.test(version) || Number(version) < 130000)
+        throw Error('迁移跨分区的行级触发器需要两端 PostgreSQL 13 或更新版本');
+      check();
+    }
+  }
+  for (const trigger of expected) {
+    const parent = sourceByOid.get(trigger.parent);
+    if (trigger.protected || trigger.parent !== '0' && (!parent?.row || parent.relation !== parentByOid.get(trigger.relation) ||
+        parent.shape !== trigger.shape || parent.name !== trigger.name || parent.functionOid !== trigger.functionOid))
+      throw Error('无法随分区树迁移受保护或派生目录不一致的触发器：' + trigger.name);
+    if (parent) {
+      const table = names.get(trigger.relation)!;
+      if (trigger.mode !== 'O') restores.push(postgresTriggerModeSql(table, trigger.name, trigger.mode));
+      if (trigger.comment !== null) restores.push('COMMENT ON TRIGGER ' + postgresIdentifier(trigger.name) + ' ON ' + table +
+        ' IS ' + postgresDdlLiteral(trigger.comment));
+    } else {
+      const local = byRelation.get(trigger.relation) ?? [];
+      local.push(trigger);
+      byRelation.set(trigger.relation, local);
+    }
+  }
+  const locals = async (connection: PostgresConnection, name: string, expectedOid: string, deparsed: string) => {
+    const { oid, output } = await readPostgresStructureFacts(connection, name);
+    if (oid !== expectedOid) throw Error('分区触发器所属关系已变化：' + name);
+    // 目录中的克隆由树级核对统一验证，这里只编译独立触发器的函数和字段绑定。
+    const triggers = output.triggers?.filter(trigger => !trigger.inherited);
+    return readPostgresStructureTriggers(connection, oid, { ...output, triggers }, deparsed);
+  };
+  const plans = new Map<string, Awaited<ReturnType<typeof preparePostgresCopiedTriggers>>>();
+  for (const part of tree) {
+    const members = byRelation.get(part.oid);
+    if (!members) continue;
+    const local = await locals(source, partName(part), part.oid, members[0].table);
+    if (local.size !== members.length || members.some(member => member.oid !== local.get(member.name)?.native.oid))
+      throw Error(branchMessage);
+    plans.set(part.oid, await preparePostgresCopiedTriggers(target, names.get(part.oid)!, local, check));
+  }
+  const statements = [...[...plans.values()].flatMap(plan => plan.statements), ...restores];
+  const stamp = createHash('sha256').update(JSON.stringify([expected, [...plans].map(([oid, plan]) => [oid, plan.stamp])])).digest('hex');
+  return { statements, stamp,
+    async verifySource() {
+      if (include && JSON.stringify(await read(source, tree)) !== JSON.stringify(expected))
+        throw Error('来源分区触发器在复制期间变化，未提交');
+    },
+    async verify(current: Tree) {
+      const actual = await read(target, current);
+      if (actual.length !== expected.length) throw Error('目标分区触发器数量与预览不同，整批未提交');
+      const tables = new Map(current.map(part => [partName(part), part.oid]));
+      const key = (relation: string, name: string) => relation + '\0' + name;
+      const actualByKey = new Map(actual.map(trigger => [key(trigger.relation, trigger.name), trigger]));
+      const byTarget = (source: Member) => actualByKey.get(key(tables.get(names.get(source.relation)!) ?? '', source.name));
+      for (const trigger of expected) {
+        const found = byTarget(trigger);
+        const sourceParent = sourceByOid.get(trigger.parent);
+        const parent = sourceParent && byTarget(sourceParent);
+        if (!found || found.protected || found.mode !== trigger.mode || found.comment !== trigger.comment ||
+            (sourceParent ? !parent || found.parent !== parent.oid || found.shape !== parent.shape || found.functionOid !== parent.functionOid
+              : found.parent !== '0'))
+          throw Error('目标分区触发器的定义、克隆关系或状态与预览不同：' + trigger.name);
+      }
+      for (const [oid, plan] of plans) {
+        const relation = names.get(oid)!;
+        const member = byTarget(byRelation.get(oid)![0])!;
+        plan.verify(await locals(target, relation, member.relation, member.table));
+      }
+    },
+  };
 }
 
 /** 克隆必须挂在直属父分区的同一触发链。名字相同的独立定义不属于该链。 */

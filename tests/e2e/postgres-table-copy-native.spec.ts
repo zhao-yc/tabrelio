@@ -65,6 +65,9 @@ test('在同库复制 PostgreSQL 分区父表，保留路由和选定的关联�
       CREATE FUNCTION "复制 源".stamp_note() RETURNS trigger LANGUAGE plpgsql
         AS $$BEGIN NEW.note := NEW.note || '·触发'; RETURN NEW; END$$;
       CREATE TRIGGER stamp_note BEFORE INSERT ON ${source} FOR EACH ROW EXECUTE FUNCTION "复制 源".stamp_note();
+      CREATE FUNCTION "复制 源".stamp_leaf() RETURNS trigger LANGUAGE plpgsql
+        AS $$BEGIN NEW.note := NEW.note || '·叶'; RETURN NEW; END$$;
+      CREATE TRIGGER local_stamp BEFORE INSERT ON "复制 源".copy_leaf FOR EACH ROW EXECUTE FUNCTION "复制 源".stamp_leaf();
       CREATE POLICY "租户条件" ON ${source} USING (bucket > 0);
       ALTER TABLE ${source} ENABLE ROW LEVEL SECURITY;
       CREATE POLICY "叶分区保留规则" ON "复制 源".copy_leaf USING (id >= 42);
@@ -86,6 +89,8 @@ test('在同库复制 PostgreSQL 分区父表，保留路由和选定的关联�
     await expect(dialog).toBeHidden();
     expect((await client.query(`SELECT count(*)::int AS rows FROM ${shape}`)).rows).toEqual([{ rows: 0 }]);
     expect((await client.query('SELECT count(*)::int AS nodes FROM pg_partition_tree($1::regclass)', [shape])).rows).toEqual([{ nodes: 4 }]);
+    expect((await client.query(`SELECT t.tgname FROM pg_partition_tree($1::regclass) p
+      JOIN pg_trigger t ON t.tgrelid=p.relid WHERE NOT t.tgisinternal`, [shape])).rows).toEqual([]);
 
     await open('数据 副本', 'data');
     await action(text.preview).click();
@@ -94,6 +99,7 @@ test('在同库复制 PostgreSQL 分区父表，保留路由和选定的关联�
     const sql = await preview();
     expect(sql).toContain('OVERRIDING SYSTEM VALUE');
     expect(sql).toContain('REFERENCES ' + copy);
+    expect(sql).toContain('CREATE TRIGGER "local_stamp"');
     expect(sql.indexOf('CREATE TRIGGER')).toBeGreaterThan(sql.indexOf('INSERT INTO'));
     await client.query(`ALTER TABLE ONLY "复制 源".copy_hot ALTER COLUMN note SET DEFAULT '新热默认'`);
     await apply();
@@ -118,7 +124,7 @@ test('在同库复制 PostgreSQL 分区父表，保留路由和选定的关联�
       JOIN pg_policy p ON p.polrelid=c.oid WHERE t.level=2 AND p.polname='叶分区保留规则'`, [copy])).rows)
       .toEqual([{ enabled: true, forced: true, condition: '(id >= 42)' }]);
     expect((await client.query(`INSERT INTO ${copy}(bucket,parent_id) VALUES (1,40) RETURNING id::text,note`)).rows)
-      .toEqual([{ id: '46', note: '父默认·触发' }]);
+      .toEqual([{ id: '46', note: '父默认·叶·触发' }]);
     const hot = (await client.query(`SELECT format('%I.%I',n.nspname,c.relname) AS leaf
       FROM pg_partition_tree($1::regclass) t JOIN pg_class c ON c.oid=t.relid JOIN pg_namespace n ON n.oid=c.relnamespace
       WHERE t.level=1 AND pg_get_expr(c.relpartbound,c.oid)='DEFAULT'`, [copy])).rows[0].leaf;

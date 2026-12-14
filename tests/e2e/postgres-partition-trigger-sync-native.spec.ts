@@ -2,6 +2,7 @@ import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresStructureCompareZh as text } from '../../src/shared/postgresStructureCompare';
+import type { PostgresTableTransferPreview } from '../../src/shared/postgresTableTransfer';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -150,4 +151,102 @@ test('同步分区父表触发器并保留子分区的模式覆盖和独立定�
     retainOwnedDesktopResources(info);
     throw reason;
   } finally { await reader.end(); }
+});
+
+test('跨实例迁移分区树的独立触发器及克隆状态，完整复制历史行', async ({}, info) => {
+  test.skip(process.env.DBARK_PG_PARTITION_TRIGGER_TRANSFER_NATIVE !== '1', '需要同轮隔离的 PostgreSQL 来源与目标实例');
+  test.setTimeout(120000);
+  const configs = (['SOURCE', 'TARGET'] as const).map(side => {
+    const prefix = 'DBARK_PG_POLICY_' + side;
+    const database = process.env[prefix + '_DATABASE'] ?? '', password = process.env[prefix + '_PASSWORD'] ?? '';
+    const port = Number(process.env[prefix + '_PORT']);
+    if (!/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535)
+      throw Error('需要独占的 PostgreSQL 回环连接');
+    return { host: '127.0.0.1', port, database, user: database, password, connectionTimeoutMillis: 5000 };
+  });
+  const [left, right] = configs;
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin', 'win32'].includes(process.platform) ||
+      process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL || process.env.DBARK_USER_DATA ||
+      !/^tabrelio_pg_[a-f0-9]{12}$/.test(left.database) || right.database !== left.database + '_target' ||
+      left.port === right.port || left.password === right.password || info.retry || info.config.workers !== 1)
+    throw Error('需要两套同批隔离的 PostgreSQL 实例');
+  const { page } = ownedDesktopResources(info);
+  const origin = new Client(left), destination = new Client(right);
+  const source = '"public"."trigger_tree"', target = '"public"."trigger_copy"';
+  const routine = `CREATE OR REPLACE FUNCTION public.transfer_trigger_note() RETURNS trigger LANGUAGE plpgsql
+    AS $$ BEGIN NEW.note := NEW.note || TG_ARGV[0]; RETURN NEW; END $$`;
+  try {
+    await origin.connect(); await destination.connect();
+    await origin.query(`${routine};
+      CREATE TABLE ${source} (id int, lane text, note text) PARTITION BY RANGE(id);
+      CREATE TABLE public.trigger_middle PARTITION OF ${source} FOR VALUES FROM (0) TO (10) PARTITION BY LIST(lane);
+      CREATE TABLE public.trigger_leaf PARTITION OF public.trigger_middle DEFAULT;
+      CREATE TABLE public.trigger_hot PARTITION OF ${source} DEFAULT;
+      INSERT INTO ${source} VALUES (1,'a','冷区历史'),(11,'b','热区历史');
+      CREATE TRIGGER root_note BEFORE INSERT ON ${source} FOR EACH ROW EXECUTE FUNCTION public.transfer_trigger_note('R');
+      CREATE TRIGGER middle_note BEFORE INSERT ON public.trigger_middle FOR EACH ROW EXECUTE FUNCTION public.transfer_trigger_note('M');
+      CREATE TRIGGER leaf_note BEFORE INSERT ON public.trigger_leaf FOR EACH ROW
+        WHEN (NEW.note IS NOT NULL) EXECUTE FUNCTION public.transfer_trigger_note('L');
+      ALTER TABLE ONLY ${source} ENABLE ALWAYS TRIGGER root_note;
+      ALTER TABLE ONLY public.trigger_middle ENABLE REPLICA TRIGGER root_note;
+      ALTER TABLE ONLY public.trigger_leaf DISABLE TRIGGER root_note;
+      COMMENT ON TRIGGER root_note ON public.trigger_leaf IS '叶分区根触发器备注';
+      COMMENT ON TRIGGER middle_note ON public.trigger_middle IS '中间分区独立规则';`);
+    const profiles = configs.map(({ database, host, port, user, password }, index): PostgresConnectionProfile => ({
+      id: '', name: index ? '分区触发器迁移目标' : '分区触发器迁移来源', dialect: 'postgresql', group: '', color: '#123456',
+      database, host, port, user, password, rememberPassword: false,
+    }));
+    const [sourceId, targetId] = await page.evaluate(async inputs => {
+      const ids = [];
+      for (const model of inputs) ids.push((await window.dbark.invoke('connections.save', model)).id);
+      return ids;
+    }, profiles);
+    const input = { source: { connectionId: sourceId, database: left.database, table: source },
+      target: { connectionId: targetId, database: right.database, table: target }, mode: 'create-data' as const };
+    const preview = () => page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.preview', { ...input, taskId: crypto.randomUUID() }), input);
+    const apply = (plan: PostgresTableTransferPreview) => page.evaluate(({ input, token, confirmation }) =>
+      window.dbark.invoke('postgres.tableTransfer.apply', { ...input, taskId: crypto.randomUUID(), token, confirmation }),
+      { input, token: plan.token, confirmation: plan.confirmation });
+    const exists = async () => (await destination.query('SELECT to_regclass($1) IS NOT NULL AS present', [target])).rows[0].present;
+    await expect(preview()).rejects.toThrow('未找到可执行的零声明参数函数');
+    expect(await exists()).toBe(false);
+    await destination.query(routine);
+    const before = await preview();
+    expect(before.rows).toBe(2);
+    expect(before.sql.match(/CREATE TRIGGER /g)).toHaveLength(3);
+    expect(before.sql.indexOf('CREATE TRIGGER')).toBeGreaterThan(before.sql.indexOf('INSERT INTO ' + target));
+    await origin.query(`COMMENT ON TRIGGER root_note ON public.trigger_leaf IS '预览后更新备注'`);
+    expect(await apply(before)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
+    expect(await exists()).toBe(false);
+    const result = await apply(await preview());
+    expect(result, result.message).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect((await destination.query(`SELECT id,note FROM ${target} ORDER BY id`)).rows)
+      .toEqual([{ id: 1, note: '冷区历史' }, { id: 11, note: '热区历史' }]);
+    const actual = (await destination.query(`
+      SELECT t.tgname AS name, t.tgparentid<>0 AS clone, t.tgenabled AS mode, p.level,
+        t.tgfoid='public.transfer_trigger_note()'::regprocedure AS bound,
+        obj_description(t.oid,'pg_trigger') AS comment,
+        (t.tgparentid=0 OR ancestor.tgrelid=p.parentrelid) AS direct_parent
+      FROM pg_partition_tree($1::regclass) p JOIN pg_trigger t ON t.tgrelid=p.relid
+      LEFT JOIN pg_trigger ancestor ON ancestor.oid=t.tgparentid
+      WHERE NOT t.tgisinternal ORDER BY name,p.level,mode`, [target])).rows;
+    expect(actual).toEqual([
+      { name: 'leaf_note', clone: false, mode: 'O', level: 2, bound: true, comment: null, direct_parent: true },
+      { name: 'middle_note', clone: false, mode: 'O', level: 1, bound: true, comment: '中间分区独立规则', direct_parent: true },
+      { name: 'middle_note', clone: true, mode: 'O', level: 2, bound: true, comment: null, direct_parent: true },
+      { name: 'root_note', clone: false, mode: 'A', level: 0, bound: true, comment: null, direct_parent: true },
+      { name: 'root_note', clone: true, mode: 'O', level: 1, bound: true, comment: null, direct_parent: true },
+      { name: 'root_note', clone: true, mode: 'R', level: 1, bound: true, comment: null, direct_parent: true },
+      { name: 'root_note', clone: true, mode: 'D', level: 2, bound: true, comment: '预览后更新备注', direct_parent: true },
+    ]);
+    expect((await destination.query(`INSERT INTO ${target} VALUES (2,'a','新'),(12,'b','新') RETURNING id,note`)).rows)
+      .toEqual([{ id: 2, note: '新LM' }, { id: 12, note: '新R' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally {
+    await Promise.all([origin.end(), destination.end()]);
+  }
 });

@@ -5,6 +5,7 @@ import type { PostgresStructureTablePair } from '../../shared/postgresStructureC
 import type { PostgresConnection } from './connection';
 import { readPostgresRelationSecurity } from './relationStructure';
 import { containsPostgresSequenceCall, postgresIndexDefinitionPrefix, postgresStructureTableName } from './structureDefinitions';
+import { preparePostgresPartitionTriggerCopy } from './structurePartitionTriggers';
 import { preparePostgresPartitionPolicies } from './structurePolicies';
 
 const limit = 1024;
@@ -157,7 +158,8 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
 async function readTree(connection: PostgresConnection, oid: string) {
   const parts = await readPostgresPartitionTree(connection, oid);
   if (!parts) throw Error('分区树目录不完整或超过新建传输预算');
-  for (const part of parts) if (part.issue) throw Error(part.issue + '：' + qualified(part.schema, part.name));
+  for (const part of parts)
+    if (part.issue && !part.localTriggerOnly) throw Error(part.issue + '：' + qualified(part.schema, part.name));
   return parts;
 }
 
@@ -202,7 +204,7 @@ export function postgresPartitionCreation(part: PostgresPartitionMember, to: str
 /** 目标子分区跟随选定的 schema。异名根表使用稳定名称，避免同库占名和批内歧义。 */
 export async function preparePostgresTransferPartitions(source: PostgresConnection, target: PostgresConnection,
   sourceOid: string, sourceTable: string, targetTable: string, check: () => void,
-  copy?: { includePolicies?: boolean; withData: boolean }) {
+  copy?: { includePolicies?: boolean; includeTriggers?: boolean; withData: boolean }) {
   await source.query('LOCK TABLE ' + sourceTable + ' IN ACCESS SHARE MODE', undefined, { rows: 1, bytes: 4096 });
   check();
   const [root, ...children] = await readTree(source, sourceOid);
@@ -221,6 +223,7 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     return { part, from, to, ...postgresPartitionCreation(part, to, parent) };
   });
   const expected = parts.map(part => part.expected).sort();
+  const triggers = await preparePostgresPartitionTriggerCopy(source, target, [root, ...children], byOid, !copy || !!copy.includeTriggers, check);
   // 直读分区使用该分区的策略。连同停用的策略一起重放，避免日后启用时丢失原规则。
   const security = new Map<string, Awaited<ReturnType<typeof preparePostgresPartitionPolicies>>>();
   for (const { part, from, to } of parts) {
@@ -240,11 +243,13 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
     bindings: parts.map(({ part, from, to }) => ({ sourceOid: part.oid, source: from, target: to })),
     beforeData: parts.flatMap(part => part.beforeData),
     afterData: parts.flatMap(part => part.afterData),
+    triggerSql: triggers.statements,
     policySql: [...security.values()].flatMap(plan => plan.statements),
-    stamp: JSON.stringify([root, children, expected, [...security].map(([name, plan]) => [name, plan.stamp])]),
+    stamp: JSON.stringify([root, children, expected, triggers.stamp, [...security].map(([name, plan]) => [name, plan.stamp])]),
     async verifySource() {
       if (JSON.stringify(await readTree(source, sourceOid)) !== JSON.stringify([root, ...children]))
         throw Error('来源分区树在复制期间变化，未提交');
+      await triggers.verifySource();
       for (const plan of security.values()) await plan.verifySource();
     },
     async verify(oid: string) {
@@ -254,6 +259,7 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
       if (actualRoot.key !== root.key || actualRoot.heap !== root.heap || JSON.stringify(verified) !== JSON.stringify(expected) ||
           children.some(part => part.localRowSecurity && !security.has(names.get(part.oid)!)))
         throw Error('目标分区树回读与预览不同，整批未提交');
+      await triggers.verify([actualRoot, ...children]);
     },
     async verifyPolicies(oid: string) {
       if (!security.size) return;
