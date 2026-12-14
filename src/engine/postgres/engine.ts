@@ -809,7 +809,7 @@ export class PostgresEngine {
     const writing = operation === 'apply';
     const sync = writing ? postgresStructureSyncApplySchema.parse({ ...selected, token: raw.token, confirmation: raw.confirmation })
       : operation === 'preview' ? postgresStructureSyncPreviewSchema.parse(selected) : undefined;
-    const draft = sync ?? postgresStructureCompareSchema.parse(request);
+    const draft = sync ?? postgresStructureCompareSchema.parse({ ...request, createTablePairs: raw.createTablePairs });
     const profiles = this.postgresPairProfiles(raw, draft, 'PostgreSQL 结构同步');
     const pair = JSON.stringify([draft.source, draft.target, draft.tablePairs, sync?.comparison, sync?.selected]);
     const owner = raw.owner as string, previous = this.structureSyncPreviews.get(owner);

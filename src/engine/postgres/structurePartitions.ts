@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
-import type { PostgresStructureDifference } from '../../shared/postgresStructureCompare';
+import type { PostgresStructureDifference, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 import { preflightPostgresNewRelation } from './relationPreflight';
-import { postgresPartitionCreation, postgresPartitionSignature, readPostgresPartitionTree, type PostgresPartitionMember } from './tableTransferPartitions';
+import { postgresStructureTableName } from './structureDefinitions';
+import { postgresPartitionCreation, postgresPartitionSignature, readPostgresPartitionRoots, readPostgresPartitionTree,
+  type PostgresPartitionMember } from './tableTransferPartitions';
 import { isPostgresStructureConstant, verifyPostgresStructureConvertedDefault,
   type PostgresStructureConversionCheck, type PostgresStructureDefaultConversion } from './structureTypeChange';
 
@@ -25,6 +27,33 @@ function byBound(tree: readonly PostgresPartitionMember[] | undefined) {
     members.set(key, { part, parent });
   }
   return members;
+}
+
+/** 从已配对的两棵树核对边界路径，复比时继续引用实际子分区，即使补建后的名称不同。 */
+export async function readPostgresPairedPartitions(source: PostgresConnection, target: PostgresConnection,
+  bindings: ReadonlyMap<string, string>, creating: readonly PostgresStructureTablePair[], check: () => void, references?: readonly string[]) {
+  const pending = new Set(creating.map(pair => postgresStructureTableName(pair.source)));
+  const leftRoots = await readPostgresPartitionRoots(source, [...bindings.keys()].filter(name => !pending.has(name)), check, references);
+  const rightRoots = await readPostgresPartitionRoots(target, [...leftRoots.keys()].map(name => bindings.get(name)!), check);
+  const reserved = new Set(bindings.values()), inferred = new Map<string, string>();
+  for (const [name, leftOid] of leftRoots) {
+    const rightOid = rightRoots.get(bindings.get(name)!);
+    if (!rightOid) continue;
+    const left = byBound(await readPostgresPartitionTree(source, leftOid));
+    const right = byBound(await readPostgresPartitionTree(target, rightOid));
+    check();
+    const compatible = new Set<string>();
+    for (const [key, { part, parent }] of left) {
+      const corresponding = right.get(key)?.part;
+      if (!corresponding || part.issue || corresponding.issue || part.key !== corresponding.key || key && !compatible.has(parent)) continue;
+      compatible.add(key);
+      if (!key) continue;
+      const from = tableName(part), to = tableName(corresponding);
+      if (bindings.has(from) || reserved.has(to)) continue;
+      inferred.set(from, to); reserved.add(to);
+    }
+  }
+  return inferred;
 }
 
 export function postgresPartitionDifferences(source: readonly PostgresPartitionMember[] | undefined,

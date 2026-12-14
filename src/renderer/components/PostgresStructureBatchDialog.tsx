@@ -122,7 +122,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   onSingle(sides: Sides): void;
   onDirtyChange(value: boolean): void;
   onRefresh(id: string): void;
-  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[] }, back: () => void, invalidate: () => void, stage: (comparison: string, selected: string[]) => void,
+  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[] }, back: () => void, invalidate: () => void, stage: (comparison: string, selected: string[]) => void,
     staged?: Staged): ReactNode;
 }) {
   const [sides, setSides] = useState(initial);
@@ -161,7 +161,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const busy = !!running;
   const workCount = staged.length + createTables.length + stagedViews.length;
   const batchReady = workCount >= 2 && workCount <= batchPairLimit;
-  const projectedPairs = [...tablePairs, ...createTables.map(({ source, target }) => ({ source, target }))];
+  const createTablePairs = createTables.length ? createTables.map(({ source, target }) => ({ source, target })) : undefined;
+  const projectedPairs = [...tablePairs, ...(createTablePairs ?? [])];
   const comparedPairs: ComparedPair[] = [
     ...(catalogue ? pairs : []).map(pair => ({ kind: 'table' as const, pair })), ...viewPairs.map(pair => ({ kind: 'view' as const, pair })),
   ];
@@ -219,9 +220,10 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     right.filter(name => !usedTarget.has(name) && !createTables.some(pair => pair.target === name))];
   const sources = availableSource.filter(matches), targets = availableTarget.filter(matches);
   const rightNames = new Set(right), leftNames = new Set(left);
-  const missingSource = new Map<string, string | undefined>(schemas && directoryRows ? directoryRows.sourceOnly.filter(row => row.source === 'table')
+  const sourcePartitions = new Set(catalogue?.[0].filter(item => item.partition).map(item => item.name));
+  const missingSource = new Map<string, string | undefined>(schemas && directoryRows ? directoryRows.sourceOnly.filter(row => row.source === 'table' && !row.sourcePartition)
     .map(row => [row.name, row.targetName ?? row.name] as const)
-    : availableSource.filter(name => !rightNames.has(name)).map(name => [name, undefined] as const));
+    : availableSource.filter(name => !rightNames.has(name) && !sourcePartitions.has(name)).map(name => [name, undefined] as const));
   const onlySource = [...missingSource].filter(([source, target]) => matches(source) || target && matches(target)).map(([name]) => name);
   const onlyTarget = schemas && directoryRows ? directoryRows.targetOnly.filter(row => row.target === 'table')
     .map(row => row.targetName ?? row.name).filter(matches) : targets.filter(name => !leftNames.has(name));
@@ -511,7 +513,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       try {
         const scope = endpoints(item.pair);
         result = item.kind === 'table'
-          ? { kind: 'table', report: await invoke('postgres.structureCompare.read', { ...scope, tablePairs: projectedPairs, taskId }) }
+          ? { kind: 'table', report: await invoke('postgres.structureCompare.read', { ...scope, tablePairs: projectedPairs, taskId,
+            ...(createTablePairs ? { createTablePairs } : {}) }) }
           : { kind: 'view', report: await invoke('postgres.structureCompare.view.read', { ...scope, create: item.pair.create, taskId }) };
       } catch (reason) {
         result = { error: errorMessage(reason) };
@@ -649,7 +652,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     initialPair={viewEditor.pair} staged={viewEditor.staged} onRemember={keepViewPair}
     onStage={view => keepViewPair({ source: view.source, target: view.target, create: view.create }, view)}
     onBack={() => setViewEditor(undefined)} onClose={() => setViewEditor(undefined)}/>;
-  if (review) return renderPair({ ...review, tablePairs: projectedPairs }, () => setReview(undefined), invalidate, (comparison, selected) => {
+  if (review) return renderPair({ ...review, tablePairs: projectedPairs, ...(createTablePairs ? { createTablePairs } : {}) }, () => setReview(undefined), invalidate, (comparison, selected) => {
     const value = { source: review.source.table, target: review.target.table, comparison, selected };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
     forgetResult('table', value.source, comparison);

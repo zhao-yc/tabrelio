@@ -3,16 +3,16 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableOutcome } from '../../shared/postgresTable';
 import type { PostgresStructureCompareInput, PostgresStructureComparison, PostgresStructureDifference,
-  PostgresStructureDifferenceCategory } from '../../shared/postgresStructureCompare';
+  PostgresStructureDifferenceCategory, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPartitionDifferences,
-  preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion } from './structurePartitions';
+  preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion, readPostgresPairedPartitions } from './structurePartitions';
 import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
 import { readPostgresPartitionCheckIds, readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
-import { readPostgresPartitionTree } from './tableTransferPartitions';
+import { preparePostgresTransferPartitionBatch, readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
   readPostgresStructureDefinitions } from './structureDefinitions';
@@ -489,7 +489,8 @@ export async function readPostgresStructurePair(source: PostgresConnection, targ
     await target.query('LOCK TABLE ' + tableName(input.target.table) + ' IN ACCESS EXCLUSIVE MODE', undefined, small());
     await target.query("SET LOCAL statement_timeout = '120s'", undefined, small());
   }
-  return readPostgresStructureSnapshots(source, target, input.source.table, input.target.table, check, bindings);
+  return readPostgresStructureSnapshots(source, target, input.source.table, input.target.table, check, bindings,
+    bindings && { creating: input.createTablePairs ?? [] });
 }
 
 export async function startPostgresStructureTransactions(source: PostgresConnection, target: PostgresConnection, writing: boolean) {
@@ -506,13 +507,28 @@ export async function startPostgresStructureTransactions(source: PostgresConnect
 }
 
 export async function readPostgresStructureSnapshots(source: PostgresConnection, target: PostgresConnection,
-  leftTable: string, rightTable: string, check: () => void, bindings?: ReadonlyMap<string, string>) {
+  leftTable: string, rightTable: string, check: () => void, bindings?: ReadonlyMap<string, string>,
+  partitionContext?: { creating: readonly PostgresStructureTablePair[] }) {
   // 两端连接独立。等目录读取都结束后再处理错误，避免回滚与另一端正在读取的查询交错。
   const [origin, destination] = await Promise.allSettled([readSnapshot(source, leftTable), readSnapshot(target, rightTable)]);
   if (origin.status === 'rejected') throw origin.reason;
   if (destination.status === 'rejected') throw destination.reason;
   check();
-  const { snapshot: left, redirected } = projectForeignTargets(origin.value, bindings);
+  let projected = bindings;
+  if (bindings && partitionContext) {
+    // 单表比较仅解析涉及的分区树；已有分区树按实际边界核对，待建树沿用批次的目标命名规则。
+    const references = origin.value.facts.output.constraints.flatMap(({ foreign, inherited }) => foreign && !inherited
+      ? [qualified(foreign.schema, foreign.table)] : []);
+    const { creating } = partitionContext;
+    const partitions = await preparePostgresTransferPartitionBatch(source, target, creating, check, references);
+    const pendingParts = [...partitions.values()].flatMap(plan => plan.bindings);
+    const explicit = pendingParts.length ? postgresStructurePairBindings([
+      ...[...bindings].map(([source, target]) => ({ source, target })), ...pendingParts,
+    ]) : bindings;
+    const existingParts = await readPostgresPairedPartitions(source, target, explicit, creating, check, references);
+    projected = new Map([...explicit, ...existingParts]);
+  }
+  const { snapshot: left, redirected } = projectForeignTargets(origin.value, projected);
   const right = destination.value;
   const drops = await readPostgresColumnDropEffects(target, right.facts.oid,
     right.facts.output.editStamp ? right.order.filter(name => !left.columns.has(name)) : []);

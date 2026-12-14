@@ -432,8 +432,8 @@ async function writeTransferRows(target: PostgresConnection, plan: TransferPlan,
 
 /** 结构批次负责事务及建表顺序，此处沿用传输的来源快照、COPY 预算、写入回读和独占序列校验。 */
 export async function preparePostgresStructureTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput,
-  projectedParents: PostgresStructureBatchParents, check: () => void) {
-  const plan = await planTransfer(source, target, { ...input, mode: 'create-data' }, check, false, { projectedParents });
+  projectedParents: PostgresStructureBatchParents, check: () => void, plannedPartitions?: PostgresTransferPartitionPlan) {
+  const plan = await planTransfer(source, target, { ...input, mode: 'create-data' }, check, false, { projectedParents, plannedPartitions });
   if (!plan.creation) throw Error('结构同步未能生成待建表的传输计划');
   return { creation: plan.creation, sourceOid: plan.sourceOid, rows: plan.rows, stamp: plan.stamp,
     statements: plan.rows ? stagedTransferSql(plan) : [], advanceSql: plan.rows ? plan.creation.advance : [],

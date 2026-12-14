@@ -58,6 +58,8 @@ export const postgresStructureBatchZh = {
   unavailableSchema: (name: string) => `当前账号无法核对 schema「${name}」的对象目录，请检查名称及权限。`,
   objectCategories: { matched: '同名待配对', sourceOnly: '仅来源可见', targetOnly: '仅目标可见', conflicts: '同名占用' },
   objectKind,
+  partitionRequiresRoot: '子分区随分区父表补建',
+  partitionPairConflict: (child: string, root: string) => `补建分区树「${root}」时会生成「${child}」。请移除该子分区的单独配对后重新补选。`,
   objectTypes: (source?: keyof typeof objectKind, target?: keyof typeof objectKind) =>
     `来源 ${objectKind[source ?? 'occupied']} / 目标 ${objectKind[target ?? 'occupied']}`,
   selectObjectPage: '选择本页可加入项', clearObjects: '清空勾选', addCatalogueObjects: '加入清单',

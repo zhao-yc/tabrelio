@@ -236,23 +236,35 @@ export async function preparePostgresTransferPartitions(source: PostgresConnecti
 
 export type PostgresTransferPartitionPlan = Awaited<ReturnType<typeof preparePostgresTransferPartitions>>;
 
-/** 先冻结所有待建分区树的关系名，整批外键和视图才能引用同一个目标子分区。 */
-export async function preparePostgresTransferPartitionBatch(source: PostgresConnection, target: PostgresConnection,
-  creating: readonly PostgresStructureTablePair[], check: () => void) {
-  const plans = new Map<string, PostgresTransferPartitionPlan>();
-  if (!creating.length) return plans;
-  const rootNames = creating.map(pair => postgresStructureTableName(pair.source));
-  const result = await source.query(`
+/** 比较单表时可限定为实际引用的子分区所属根表，批量执行时则核对整个清单。 */
+export async function readPostgresPartitionRoots(connection: PostgresConnection, names: readonly string[], check: () => void,
+  references?: readonly string[]) {
+  if (!names.length || references?.length === 0) return new Map<string, string>();
+  const result = await connection.query(`
+    WITH referenced_roots AS MATERIALIZED (
+      SELECT DISTINCT pg_catalog.pg_partition_root(c.oid)::oid AS oid
+      FROM pg_catalog.unnest($2::text[]) ref(name)
+      JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(ref.name)
+      WHERE c.relispartition
+    )
     SELECT item.name, c.oid::text FROM pg_catalog.unnest($1::text[]) item(name)
     JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(item.name)
     WHERE c.relkind='p' AND NOT c.relispartition
-  `, [rootNames], { rows: creating.length, bytes: 64 * 1024 });
+      AND ($2::text[] IS NULL OR c.oid IN (SELECT oid FROM referenced_roots))
+  `, [names, references ?? null], { rows: names.length, bytes: 64 * 1024 });
   check();
   if (result.truncated) throw Error('批量传输的分区父表目录超过读取预算');
-  const roots = new Map(result.rows.map(({ c0: name, c1: oid }) => {
+  return new Map(result.rows.map(({ c0: name, c1: oid }) => {
     if (typeof name !== 'string' || typeof oid !== 'string' || !/^\d+$/.test(oid)) throw Error('分区父表目录回包不完整');
     return [name, oid];
   }));
+}
+
+/** 先冻结所有待建分区树的关系名，整批外键和视图才能引用同一个目标子分区。 */
+export async function preparePostgresTransferPartitionBatch(source: PostgresConnection, target: PostgresConnection,
+  creating: readonly PostgresStructureTablePair[], check: () => void, references?: readonly string[]) {
+  const plans = new Map<string, PostgresTransferPartitionPlan>();
+  const roots = await readPostgresPartitionRoots(source, creating.map(pair => postgresStructureTableName(pair.source)), check, references);
   for (const pair of creating) {
     const from = postgresStructureTableName(pair.source), oid = roots.get(from);
     if (!oid) continue;

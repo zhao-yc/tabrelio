@@ -19,6 +19,7 @@ export async function collectPostgresDirectoryDependencies({ selected, candidate
   const targets = new Map(catalogue[1].map(item => [item.name, item.kind]));
   const found: PostgresDirectoryCandidate[] = [];
   const unresolved = new Set<string>();
+  const partitionRoots = new Map<string, string>();
   const visited = new Set(selected.map(item => item.source));
   let frontier = selected.map(({ source: name, kind }) => ({ name, kind }));
   while (frontier.length) {
@@ -26,23 +27,37 @@ export async function collectPostgresDirectoryDependencies({ selected, candidate
     const reply = await read(frontier);
     frontier = [];
     for (const { dependencies } of reply) {
-      for (const dependency of dependencies) {
-        const { name, kind } = dependency;
+      for (const { name: dependency, kind, partitionRoot } of dependencies) {
+        if (partitionRoot) partitionRoots.set(dependency, partitionRoot);
+        let name = partitionRoot && bindings.get(partitionRoot)?.create ? partitionRoot : dependency;
         let pair = bindings.get(name);
         if (!pair) {
-          const candidate = candidates.get(name);
+          let candidate = candidates.get(name);
           const mapped = schemas && parsePostgresCatalogName(name)?.schema === schemas.source;
           // 当前 schema 的占名不能回退为原限定名，否则新对象可能引用意义不同的旧表或旧视图。
           if (!mapped && targets.get(name) === kind && !reserved.has(name)) continue;
-          if (!candidate || candidate.kind !== kind || reserved.has(candidate.target)) { unresolved.add(name); continue; }
+          if (partitionRoot && (!candidate || candidate.create || candidate.kind !== kind || reserved.has(candidate.target))) {
+            name = partitionRoot;
+            candidate = candidates.get(name);
+            if (!candidate?.create || bindings.has(name)) { unresolved.add(dependency); continue; }
+          }
+          if (!candidate || candidate.kind !== kind || reserved.has(candidate.target)) { unresolved.add(dependency); continue; }
           pair = candidate;
           if (!pair.create && pair.target === name) continue;
           bindings.set(name, pair); reserved.add(pair.target); found.push(pair);
         }
-        if (pair.kind !== kind) { unresolved.add(name); continue; }
+        if (pair.kind !== kind) { unresolved.add(dependency); continue; }
         if (pair.create && !visited.has(name)) { visited.add(name); frontier.push({ name, kind }); }
       }
     }
   }
-  return { found, unresolved: [...unresolved] };
+  const implicitChildren = new Set<string>();
+  for (const [child, root] of partitionRoots) {
+    if (!bindings.get(root)?.create) continue;
+    // 整棵树补建后，引用应改用将生成的子分区。已有的手动配对必须先由用户处理。
+    if (prior.some(pair => pair.source === child)) throw Error(text.partitionPairConflict(child, root));
+    implicitChildren.add(child);
+    unresolved.delete(child);
+  }
+  return { found: found.filter(pair => !implicitChildren.has(pair.source)), unresolved: [...unresolved] };
 }

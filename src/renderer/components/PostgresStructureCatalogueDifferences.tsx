@@ -9,7 +9,7 @@ import { Field } from './ui';
 const categories = ['matched', 'sourceOnly', 'targetOnly', 'conflicts'] as const;
 type Category = typeof categories[number];
 type Kind = PostgresStructureCatalogueObject['kind'];
-type Row = { name: string; targetName?: string; source?: Kind; target?: Kind };
+type Row = { name: string; targetName?: string; source?: Kind; target?: Kind; sourcePartition?: true };
 export type PostgresDirectoryCandidate = { source: string; target: string; kind: 'table' | 'view'; create: boolean };
 export type PostgresDirectoryCapacity = { tables: number; creations: number; views: number };
 export type PostgresDirectorySelection = { category: Category; choices: string[]; open: boolean };
@@ -35,12 +35,14 @@ export function postgresDirectoryCounterparts(objects: PostgresStructureCatalogu
 export function postgresDirectoryDifferences([source, target]: PostgresStructureCatalogue,
   usedSource: ReadonlySet<string>, usedTarget: ReadonlySet<string>, schemas?: PostgresStructureSchemaPair): Record<Category, Row[]> {
   const from = schemaObjects(source, schemas?.source), to = schemaObjects(target, schemas?.target);
+  const partitions = new Set(source.filter(item => item.partition).map(item => item.name));
   const rows: Record<Category, Row[]> = { matched: [], sourceOnly: [], targetOnly: [], conflicts: [] };
   for (const key of new Set([...from.keys(), ...to.keys()])) {
     const name = schemas ? qualified(schemas.source, key) : key;
     const destination = schemas ? qualified(schemas.target, key) : key;
     const left = from.get(key), right = to.get(key);
-    const row = { name, ...(name === destination ? {} : { targetName: destination }), source: left, target: right };
+    const row: Row = { name, ...(name === destination ? {} : { targetName: destination }), source: left, target: right,
+      ...(partitions.has(name) ? { sourcePartition: true } : {}) };
     const availableLeft = left && left !== 'occupied' && !usedSource.has(name);
     const availableRight = right && right !== 'occupied' && !usedTarget.has(destination);
     if (availableLeft && availableRight && left === right) rows.matched.push(row);
@@ -51,8 +53,8 @@ export function postgresDirectoryDifferences([source, target]: PostgresStructure
   return rows;
 }
 
-function candidate({ name, targetName, source }: Row, create: boolean): PostgresDirectoryCandidate | undefined {
-  if (!source || source === 'occupied') return;
+function candidate({ name, targetName, source, sourcePartition }: Row, create: boolean): PostgresDirectoryCandidate | undefined {
+  if (!source || source === 'occupied' || create && sourcePartition) return;
   const pair = { source: name, target: targetName ?? name };
   if (create && !(source === 'table' ? postgresStructureCreationPairSchema.safeParse(pair).success :
     postgresViewPairSchema.safeParse({ ...pair, create }).success)) return;
@@ -124,7 +126,8 @@ export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, 
       {!pageRows.length ? <p>{text.noDifferences}</p> : <ul>{pageRows.map(row => {
         const option = actions.get(row.name);
         const names = row.targetName ? category === 'targetOnly' ? row.targetName : `${row.name} → ${row.targetName}` : row.name;
-        const label = names + ' · ' + (category === 'conflicts' ? text.objectTypes(row.source, row.target) : text.objectKind[(row.source ?? row.target)!]);
+        const label = names + ' · ' + (category === 'conflicts' ? text.objectTypes(row.source, row.target)
+          : category === 'sourceOnly' && row.sourcePartition ? text.partitionRequiresRoot : text.objectKind[(row.source ?? row.target)!]);
         return <li key={row.name}>{shown && option ? <label><input type="checkbox" checked={chosen.has(row.name)}
           disabled={!chosen.has(row.name) && !withCandidates([option]).length} onChange={event => setChoices(event.target.checked
             ? [...chosen, row.name] : [...chosen].filter(name => name !== row.name))}/> {label}</label> : label}</li>;

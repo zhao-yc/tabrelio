@@ -289,13 +289,3 @@ export async function preparePostgresTransferCreate(source: PostgresConnection, 
     await policyPlan.verify(target, oid, output);
   } };
 }
-
-/** 结构差异同步从原有快照规划外键，尚未生成的子分区只可用于视图绑定。 */
-export function collectPostgresTransferPartitions(plans: readonly Pick<Awaited<ReturnType<typeof preparePostgresTransferCreate>>,
-  'partitionBindings' | 'referencedParents'>[], otherReferences: readonly string[] = []) {
-  const parts = plans.flatMap(plan => plan.partitionBindings);
-  const references = new Set([...plans.flatMap(plan => [...plan.referencedParents]), ...otherReferences]);
-  if (parts.some(part => references.has(part.source)))
-    throw Error('外键直接引用同批待建的子分区，请改为引用分区父表后再迁移');
-  return parts;
-}

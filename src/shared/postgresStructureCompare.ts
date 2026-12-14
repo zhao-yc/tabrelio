@@ -12,6 +12,12 @@ const tablePair = postgresStructureTablePairSchema;
 const distinctTables = (tables: readonly z.infer<typeof tablePair>[]) =>
   new Set(tables.map(table => table.source)).size === tables.length && new Set(tables.map(table => table.target)).size === tables.length;
 export const postgresStructureTablePairsSchema = z.array(tablePair).min(1).max(batchPairLimit).refine(distinctTables, '结构同步含重复表配对');
+export const postgresStructureBatchCreateLimit = 16;
+const validCreationPair = ({ source, target }: z.infer<typeof tablePair>) => {
+  const name = parsePostgresCatalogName(target);
+  return !!parsePostgresCatalogName(source) && !!name && postgresNewIdentifier.safeParse(name.schema).success &&
+    postgresNewIdentifier.safeParse(name.name).success && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
+};
 const pair = z.object({ source: endpoint, target: endpoint, taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional() });
 const distinct = ({ source, target }: z.infer<typeof pair>) => source.connectionId !== target.connectionId ||
   source.database !== target.database || source.table !== target.table;
@@ -21,7 +27,10 @@ const selection = {
   comparison: z.string().regex(/^[a-f0-9]{64}$/),
   selected: z.array(z.string().min(1).max(1200)).min(1).max(postgresStructureSelectionLimit).refine(items => new Set(items).size === items.length),
 };
-export const postgresStructureCompareSchema = pair.strict().refine(distinct, distinctMessage);
+export const postgresStructureCompareSchema = pair.extend({
+  createTablePairs: z.array(tablePair.refine(validCreationPair)).min(1).max(postgresStructureBatchCreateLimit).refine(distinctTables).optional(),
+}).strict().refine(distinct, distinctMessage).refine(input => (input.createTablePairs ?? []).every(({ source, target }) =>
+  input.tablePairs?.some(pair => pair.source === source && pair.target === target)), '待建表必须沿用批次中的表配对');
 export const postgresStructureSyncPreviewSchema = pair.extend(selection).strict().refine(distinct, distinctMessage);
 export const postgresStructureSyncApplySchema = pair.extend({ ...selection, token: z.uuid(), confirmation: z.string().min(1).max(1024) })
   .strict().refine(distinct, distinctMessage);
@@ -49,15 +58,10 @@ export type PostgresStructureDependenciesInput = z.infer<typeof postgresStructur
 export type PostgresStructureDependencyObject = z.infer<typeof dependencyObject>;
 export type PostgresStructureDependency = PostgresStructureDependencyObject & { partitionRoot?: string };
 export type PostgresStructureDependencies = { name: string; dependencies: PostgresStructureDependency[] }[];
-export const postgresStructureBatchCreateLimit = 16;
 export const postgresStructureCreationPairSchema = tablePair.extend({ withData: z.literal(true).optional(),
   sourceFilter: postgresAdvancedTableFilterSchema.optional(),
 }).refine(({ withData, sourceFilter }) => !sourceFilter || withData && sourceFilter.rules.some(rule => rule.enabled !== false),
-  '只有补建并复制数据时才能设置来源筛选，且至少启用一条条件').refine(({ source, target }) => {
-  const name = parsePostgresCatalogName(target);
-  return !!parsePostgresCatalogName(source) && !!name && postgresNewIdentifier.safeParse(name.schema).success &&
-    postgresNewIdentifier.safeParse(name.name).success && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
-}, '待建表需要有效的来源限定名和目标 schema、表名');
+  '只有补建并复制数据时才能设置来源筛选，且至少启用一条条件').refine(validCreationPair, '待建表需要有效的来源限定名和目标 schema、表名');
 export const postgresStructureBatchPreviewSchema = z.object({
   taskId: z.uuid(), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
   tables: z.array(tablePair.extend(selection)).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),

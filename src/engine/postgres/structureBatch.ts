@@ -10,9 +10,11 @@ import { commitPostgresStructureSync, postgresStructureForeignPhase, preparePost
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './pairIdentity';
-import { collectPostgresTransferPartitions, preparePostgresTransferCreate } from './tableTransferCreate';
+import { preparePostgresTransferCreate } from './tableTransferCreate';
 import { preparePostgresStructureTransfer } from './tableTransfer';
 import { postgresTransferEnumSql } from './tableTransferEnums';
+import { preparePostgresTransferPartitionBatch } from './tableTransferPartitions';
+import { readPostgresPairedPartitions } from './structurePartitions';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;
 const small = { rows: 2, bytes: 8192 };
@@ -47,9 +49,6 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const tableOperations = [...tables, ...createTables], operations = [...tableOperations, ...(input.views ?? [])];
   const leftNames = new Set(operations.map(table => table.source)), rightNames = new Set(operations.map(table => table.target));
   if (leftNames.size !== operations.length || rightNames.size !== operations.length) throw Error('批量结构同步含重复表配对');
-  const allPairs = [...(input.tablePairs ?? tables), ...createTables];
-  const bindings = postgresStructurePairBindings(allPairs);
-  if (tables.some(table => bindings.get(table.source) !== table.target)) throw Error('所选表与多表清单配对不一致');
   await startPostgresStructureTransactions(source, target, writing);
   const copiesData = createTables.some(table => table.withData);
   for (const connection of [source, target]) {
@@ -78,13 +77,21 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     await target.query("SET LOCAL statement_timeout = '120s'", undefined, small);
   }
 
+  const partitionPlans = await preparePostgresTransferPartitionBatch(source, target, createTables, check);
+  const createdPartitions = [...partitionPlans.values()].flatMap(plan => plan.bindings);
+  const explicitPairs = [...(input.tablePairs ?? tables), ...createTables, ...createdPartitions];
+  const explicitBindings = postgresStructurePairBindings(explicitPairs);
+  const pairedPartitions = await readPostgresPairedPartitions(source, target, explicitBindings, createTables, check);
+  const allPairs = [...explicitPairs, ...Array.from(pairedPartitions, ([source, target]) => ({ source, target }))];
+  const bindings = new Map([...explicitBindings, ...pairedPartitions]);
+  if (tables.some(table => bindings.get(table.source) !== table.target)) throw Error('所选表与多表清单配对不一致');
   const snapshots = new Map<string, { snapshot: Snapshots; selected: string[] }>();
   for (const table of tables) {
     const snapshot = await readPostgresStructureSnapshots(source, target, table.source, table.target, check, bindings);
     if (snapshot.report.stamp !== table.comparison) throw Error(postgresStructureCompareZh.stale + '：' + table.target);
     snapshots.set(table.target, { snapshot, selected: table.selected });
   }
-  const sources = new Map<string, { name: string; oid: string }>();
+  const sources = new Map(createdPartitions.map(part => [part.target, { name: part.source, oid: part.sourceOid }]));
   for (const table of createTables) {
     const facts = await readPostgresStructureFacts(source, table.source);
     sources.set(table.target, { name: table.source, oid: facts.oid });
@@ -114,16 +121,16 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const reservedNames = new Set<string>();
   let rows = 0;
   for (const table of createTables) {
-    const name = table.target, origin = sources.get(name)!;
+    const name = table.target, origin = sources.get(name)!, plannedPartitions = partitionPlans.get(name);
     const copy = table.withData ? await preparePostgresStructureTransfer(source, target, {
       taskId: input.taskId, source: { ...input.source, table: origin.name }, target: { ...input.target, table: name },
       tablePairs: allPairs, sourceFilter: table.sourceFilter,
-    }, parents, check) : undefined;
+    }, parents, check, plannedPartitions) : undefined;
     if (copy && copy.sourceOid !== origin.oid) throw Error(postgresStructureCompareZh.stale);
     rows += copy?.rows ?? 0;
     if (rows > postgresTableTransferLimits.rows) throw Error('批量补建复制超过 100,000 行，请缩小来源范围');
     const plan = copy?.creation ?? await preparePostgresTransferCreate(source, target, origin.name, origin.oid, name, false, check,
-      { tablePairs: allPairs, projectedParents: parents });
+      { tablePairs: allPairs, projectedParents: parents, plannedPartitions });
     for (const relation of plan.relations) {
       if (reservedNames.has(relation)) throw Error('待建目标表、索引或序列名称冲突 ' + relation);
       reservedNames.add(relation);
@@ -151,16 +158,18 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const existingReferences = [...snapshots.values()].flatMap(({ snapshot, selected }) =>
     snapshot.left.facts.output.constraints.flatMap(({ name, foreign }) => foreign && selected.includes(JSON.stringify(['constraint', name]))
       ? [postgresIdentifier(foreign.schema) + '.' + postgresIdentifier(foreign.table)] : []));
-  const partitionBindings = collectPostgresTransferPartitions([
-    ...newPlans.map(({ plan }) => plan),
-    ...plans.map(({ plan }) => ({ partitionBindings: plan.partitionBindings, referencedParents: new Set<string>() })),
-  ], existingReferences);
+  const attachedPartitions = plans.flatMap(({ plan }) => plan.partitionBindings);
+  // 已有分区树的补建在最后一个结构阶段执行，其子分区只可用于随后的视图重绑。
+  const references = new Set([...existingReferences, ...newPlans.flatMap(({ plan }) => [...plan.referencedParents])]);
+  if (attachedPartitions.some(part => references.has(part.source)))
+    throw Error('外键直接引用已有分区树中本批待补建的子分区，请先完成分区补建');
+  const partitionBindings = [...createdPartitions, ...attachedPartitions];
   const enumSql = postgresTransferEnumSql(enumPlans, [...operations.map(item => item.target), ...partitionBindings.map(item => item.target), ...serialRelations]);
-  const viewBindings = postgresStructurePairBindings([...allPairs, ...partitionBindings, ...(input.viewPairs ?? [])]);
+  const viewBindings = postgresStructurePairBindings([...allPairs, ...attachedPartitions, ...(input.viewPairs ?? [])]);
   const viewPlans = await preparePostgresStructureViews(source, target, input, viewBindings, [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
     ...Array.from(sources, ([target, origin]) => ({ sourceOid: origin.oid, target })),
-    ...partitionBindings,
+    ...attachedPartitions,
   ], reservedNames, writing, check, enumPlans);
   const existingSteps = plans.flatMap(({ name, plan }) => plan.steps.map(({ sql, phase }, index) => ({ name, sql, phase, execute: () => plan.execute(index) })))
     .sort((a, b) => a.phase - b.phase);

@@ -46,6 +46,17 @@ it('已有表与待建表共享批量请求，拒绝名称冲突和额外的数�
   ]) expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, ...change })).toThrow();
 });
 
+it('比较已暂存的待建表时只接收批次中已有的建表配对', () => {
+  const batch = request(), [existing, creation] = batch.tables;
+  const pairs = batch.tables.map(({ source, target }) => ({ source, target }));
+  const read = { source: { ...batch.source, table: existing.source }, target: { ...batch.target, table: existing.target },
+    taskId: batch.taskId, tablePairs: pairs, createTablePairs: [pairs[1]] };
+  expect(validateCommand('postgres.structureCompare.read', read)).toEqual(read);
+  expect(() => validateCommand('postgres.structureCompare.read', { ...read, createTablePairs: [{ source: creation.source, target: existing.target }] })).toThrow();
+  expect(() => validateCommand('postgres.structureCompare.read', { ...read, createTablePairs: [{ ...pairs[1], withData: true }] })).toThrow();
+  expect(() => validateCommand('postgres.structureCompare.preview', { ...read, comparison: existing.comparison, selected: existing.selected })).toThrow();
+});
+
 it('视图差异与表共享批量请求，按目标方式校验动作并拒绝跨类别占名', () => {
   const regular = request();
   const view = { source: '"public"."源视图"', target: '"public"."目标视图"', create: false, comparison: 'b'.repeat(64), selected: ['definition'] };
@@ -96,4 +107,20 @@ it('按当前 schema 补选递归依赖，循环终止且占用时不回退原�
   });
   expect(rounds).toEqual([[root.source], [detail.source], [parent.source]]);
   expect(result).toEqual({ found: [detail, existing, parent], unresolved: [occupied.source] });
+});
+
+it('目录补选整棵分区树，并避免把随树生成的叶分区加入表配对', async () => {
+  const candidate = (name: string, kind: PostgresDirectoryCandidate['kind'], create = true): PostgresDirectoryCandidate =>
+    ({ source: `"来源"."${name}"`, target: `"目标"."${name}"`, kind, create });
+  const view = candidate('视图', 'view'), table = candidate('表', 'table', false), root = candidate('父表', 'table');
+  const leaf = candidate('叶片', 'table', false), other = candidate('另一叶片', 'table');
+  const request: Parameters<typeof collectPostgresDirectoryDependencies>[0] = {
+    selected: [view, table], paired: [], candidates: new Map([view, table, root, leaf].map(item => [item.source, item])),
+    catalogue: [[], [{ name: leaf.target, kind: 'table' }]], schemas: { source: '来源', target: '目标' },
+    read: async objects => objects.map(({ name }) => ({ name, dependencies: name === view.source
+      ? [{ name: leaf.source, kind: 'table', partitionRoot: root.source }] : name === table.source
+        ? [{ name: other.source, kind: 'table', partitionRoot: root.source }] : [] })),
+  };
+  expect(await collectPostgresDirectoryDependencies(request)).toEqual({ found: [root], unresolved: [] });
+  await expect(collectPostgresDirectoryDependencies({ ...request, paired: [leaf] })).rejects.toThrow('移除该子分区的单独配对');
 });

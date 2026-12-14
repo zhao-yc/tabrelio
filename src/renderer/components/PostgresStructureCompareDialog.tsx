@@ -12,7 +12,7 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 
 type Endpoint = PostgresStructureCompareInput['source'];
-type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs'>;
+type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs' | 'createTablePairs'>;
 type Props = {
   connections: readonly { id: string; name: string }[];
   onClose(): void;
@@ -79,7 +79,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     try {
       if (operation === 'read') {
         setReport(undefined); setSelected([]);
-        const result = await invoke('postgres.structureCompare.read', pair);
+        const result = await invoke('postgres.structureCompare.read', { ...pair, ...(sides?.createTablePairs ? { createTablePairs: sides.createTablePairs } : {}) });
         setReport(result);
         if (staged?.comparison === result.stamp) setSelected(staged.selected);
       } else if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.preview', input));
