@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.48 — PostgreSQL 与 MySQL／MariaDB 双向数据传输
+
+PostgreSQL 与 MySQL／MariaDB 可双向批量追加数据、新建目标表并复制数据，或仅新建表结构。结构同步新增 PostgreSQL 分区树和叶分区复制，以及 MySQL／MariaDB 已有表触发器的比较与批量同步。见[版本说明](docs/releases/v0.29.48.md)。
+
 ## 0.29.47 — 批量补选依赖与 PostgreSQL 跨 schema 结构同步
 
 PostgreSQL、MySQL、MariaDB 和 SQLite 可在批量数据传输和结构比较中递归补选缺失的依赖对象。PostgreSQL 可按异名 schema 配对对象，并在同步已有表结构的同一批次中补建缺表、按需复制数据。见[版本说明](docs/releases/v0.29.47.md)。

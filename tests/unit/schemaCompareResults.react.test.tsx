@@ -62,7 +62,12 @@ afterEach(async () => { if (root) { await act(async () => root!.unmount()); root
 afterAll(() => { for (const [name, descriptor] of globals) if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); });
 
 /** 定位及事件交给真实 ReactDOM；不读取 React 私有实例或复制组件状态机。 */
-function byLabel(label: string): MemoryNode { const node = document.body.querySelectorAll('[aria-label]').find(item => item.getAttribute('aria-label') === label); if (!node) throw Error(`未找到标签：${label}`); return node; }
+function byLabel(label: string): MemoryNode {
+  const node = document.body.querySelectorAll('[aria-label]').find(item => item.getAttribute('aria-label') === label)
+    ?? document.body.querySelectorAll('label').find(item => item.textContent.trim() === label)?.querySelectorAll('input')[0];
+  if (!node) throw Error(`未找到标签：${label}`);
+  return node;
+}
 function button(label: string): MemoryNode { const node = document.body.querySelectorAll('button').find(item => item.textContent === label); if (!node) throw Error(`未找到按钮：${label}`); return node; }
 async function click(node: MemoryNode) { await act(async () => { node.dispatchEvent(new MemoryEvent('click')); }); }
 async function check(label: string, checked: boolean) { await act(async () => { const node = byLabel(label); node.checked = checked; node.dispatchEvent(new MemoryEvent('click')); }); }

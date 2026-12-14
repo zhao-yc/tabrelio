@@ -33,6 +33,9 @@ function managed(profile: ConnectionProfile, signal?: AbortSignal): ManagedConne
       else if (sql.includes('AS quoteShowCreate')) rows = [{ sqlMode: mode, quoteShowCreate: quoted, charset, collation }];
       else if (sql.includes('@@server_uuid')) rows = [{ uuid: profile.host }];
       else if (sql.includes(' AS visible')) rows = [{ visible: 1 }];
+      else if (sql === 'SHOW GRANTS') rows = [{ Grants: 'GRANT TRIGGER ON `db`.`t` TO `test`@`host`' }];
+      else if (sql === 'SELECT @@SESSION.sql_mode AS mode') rows = [{ mode }];
+      else if (sql.includes('FROM information_schema.TRIGGERS')) rows = [];
       else if (sql.startsWith('SHOW CREATE')) rows = [{ 'Create Table': definition }];
       else if (sql.includes('FROM information_schema.TABLES')) rows = [{ charset: 'utf8mb4', collation: 'utf8mb4_bin' }];
       else if (sql.includes('FROM information_schema.COLUMNS')) rows = parseTableColumnDefinition(definition, { dialect: 'mysql', mode: { ansiQuotes: false, noBackslashEscapes: false } }).columns.map(column => ({ name: column.name, nullable: 'YES', extra: '', charset: null, collation: null }));
@@ -64,6 +67,7 @@ describe('结构比较正式引擎路由', () => {
     expect(sent.filter(sql => sql.startsWith('SHOW CREATE'))).toHaveLength(4);
     expect(events.map(event => event.status)).toEqual(['running', 'running', 'completed']); expect(events.every(event => event.taskId === 'compare')).toBe(true);
     const preview = await engine.handle('schema.comparePreview', { snapshotId: result.snapshotId, selections: [{ category: 'columns', name: 'extra' }], connectionRevision: 7 });
+    expect(preview.blocked).toEqual([]);
     expect(preview.sql).toContain('ADD COLUMN `extra` int'); expect(sent.every(sql => !/^(ALTER|DROP|CREATE|INSERT)/.test(sql))).toBe(true);
     await engine.handle('schema.compareRelease', { snapshotId: result.snapshotId });
     await expect(engine.handle('schema.comparePreview', { snapshotId: result.snapshotId, selections: [{ category: 'columns', name: 'extra' }], connectionRevision: 7 })).rejects.toThrow('过期');
