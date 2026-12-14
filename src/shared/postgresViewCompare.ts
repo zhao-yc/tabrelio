@@ -35,7 +35,7 @@ export type PostgresViewSyncAction = z.infer<typeof action>;
 export type PostgresViewPair = z.infer<typeof postgresViewPairSchema>;
 export type PostgresViewStaged = z.infer<typeof postgresViewStagedSchema>;
 export type PostgresViewCompareDetail = {
-  definition: string; columns: { name: string; type: string }[]; options: string[]; comment: string | null;
+  definition: string; columns: { name: string; type: string; collation?: string | null }[]; options: string[]; comment: string | null;
 };
 export type PostgresViewComparison = {
   stamp: string; source: PostgresViewCompareDetail; target?: PostgresViewCompareDetail;

@@ -17,6 +17,8 @@ import { SchemaCompareCollationFields, SchemaCompareResults } from './SchemaComp
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
+import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { captureMysqlStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 
 type Catalogue = [SchemaCompareCatalogueObject[], SchemaCompareCatalogueObject[]];
@@ -720,6 +722,15 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       </>}
       <div role="status">{applying ? text.batchLoading : stopping ? text.stopping : findingDependencies ? text.checkingDependencies :
         preparing ? text.preparing : running ? text.progress(results.size, pairs.length) : notice}</div>
+      {!busy && !!results.size && <StructureCompareReportExport batch disabled={!catalogue} capture={() => captureStructureCompareBatch('mysql-family', pairs, pair => {
+        const result = results.get(pair), sides = endpoints(pair);
+        const identity = { object: 'table' as const, source: structureReportEndpoint(sides.source, connections), target: structureReportEndpoint(sides.target, connections) };
+        if (!result) return { ...identity, status: 'not-compared' };
+        if ('stale' in result) return { ...identity, status: 'stale' };
+        if ('error' in result) return { ...identity, status: 'failed' };
+        return result.review ? { status: 'compared', report: captureMysqlStructureReport(result.review.report, connections) }
+          : { ...identity, status: 'summary', reason: result.limited ? 'detail-budget' : 'same', counts: result.counts };
+      })}/>}
       {!!pairs.length && <div className="schema-compare-results">
         <table aria-label={text.title}>
           <thead><tr><th>{singleText.source}</th><th>{singleText.target}</th><th>{text.summary}</th><th></th></tr></thead>

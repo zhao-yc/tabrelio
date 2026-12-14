@@ -11,8 +11,7 @@ import { CompareEndpoint } from './ServerDataCompareDialog';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
-import { structureCompareReportFormat } from '../../shared/structureCompareReport';
-import { postgresStructureReportRows, structureReportEndpoint } from '../structureCompareReport';
+import { capturePostgresStructureReport } from '../structureCompareReport';
 
 type Endpoint = PostgresStructureCompareInput['source'];
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs' | 'createTablePairs'>;
@@ -136,11 +135,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
         <CompareEndpoint label={text.target} connections={connections} disabled={disabled} dialect="postgres" value={target}
           change={value => changeEndpoint(setTarget, value)}/>
       </div>}
-      {report && <StructureCompareReportExport key={report.stamp} disabled={disabled} capture={() => ({
-        format: structureCompareReportFormat, version: 1, engine: 'postgresql', scope: 'table',
-        source: structureReportEndpoint(source, connections), target: structureReportEndpoint(target, connections),
-        differences: postgresStructureReportRows(report), partitionPolicyScope: report.partitionPolicyScope,
-      })}/>}
+      {report && <StructureCompareReportExport key={report.stamp} disabled={disabled} capture={() => capturePostgresStructureReport(source, target, connections, report)}/>}
       {report && <PostgresTableStructureDifferences key={'differences-' + report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}
         partitionPolicyScope={report.partitionPolicyScope}
         partitionCopies={onStage && { selected: copyPartitions, pick: pickPartitionCopy }}/>}

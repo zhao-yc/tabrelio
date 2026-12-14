@@ -29,6 +29,9 @@ import { collectSqliteTransferDependencies } from '../sqliteTransferDependencies
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
+import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { structureCompareReportFormat } from '../../shared/structureCompareReport';
+import { captureStructureCompareBatch, sqliteStructureReportRow, structureReportEndpoint } from '../structureCompareReport';
 import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
 import { ErrorBox, Field, Modal } from './ui';
 
@@ -1138,6 +1141,22 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           setSearch(event.target.value); setPage(0); setEditingPair('');
         }}/></Field>
         <button disabled={locked || !comparable.length} onClick={() => void run('compare')}>{text.compare}</button>
+        {!busy && comparable.some(row => rawDifferences?.has(row.source)) && <StructureCompareReportExport batch disabled={locked}
+          capture={() => captureStructureCompareBatch('sqlite', comparable, row => {
+            const pair = pairFor(row), diff = rawDifferences?.get(row.source);
+            const identity = { source: structureReportEndpoint({ ...pair.source, database: 'main' }, connections),
+              target: structureReportEndpoint({ ...pair.target, database: 'main' }, connections) };
+            if (!diff) return { ...identity, status: 'not-compared', object: 'table' };
+            const definitions = (category: string, changes: readonly { name: string; source?: { sql: string | null }; target?: { sql: string | null } }[]) =>
+              changes.map(({ name, source, target }) => sqliteStructureReportRow(category, { name, source: source?.sql, target: target?.sql }));
+            return { status: 'compared', report: { ...identity, format: structureCompareReportFormat, version: 1, engine: 'sqlite', scope: 'table',
+              tableDefinitionTextDiffers: diff.tableChanged, columnOrder: { source: diff.sourceOrder, target: diff.targetOrder },
+              differences: [...diff.columns.map(item => sqliteStructureReportRow('columns', item)),
+                ...diff.checks.map(item => sqliteStructureReportRow('checks', item)), ...diff.uniques.map(item => sqliteStructureReportRow('uniques', item)),
+                ...definitions('primary', diff.primary), ...definitions('foreign', diff.foreign),
+                ...definitions('indexes', diff.indexes), ...definitions('triggers', diff.triggers)],
+            } };
+          })}/>}
         {source !== target && !!directory?.sourceViews.length && <button disabled={locked}
           onClick={() => { clearPlan(); onViews({ source, target, tablePairs: viewTablePairs }); }}>{text.syncPairedViews}</button>}
         {directory && <label className="inline-field"><input type="checkbox" checked={includeMissingTriggers}

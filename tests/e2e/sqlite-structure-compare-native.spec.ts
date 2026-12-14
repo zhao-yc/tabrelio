@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript, setStructureScriptPath } from './structure-script-fixture';
-import { saveStructureReport } from './structure-report-fixture';
+import { saveStructureBatchReport, saveStructureReport } from './structure-report-fixture';
 import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
@@ -111,6 +111,15 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
       await row(table).getByText(batch.columnChanges, { exact: true }).click();
       await row(table).getByRole('checkbox', { name: batch.alignColumnOrder(table), exact: true }).check();
     }
+    const batchTargetBytes = readFileSync(targetPath);
+    const batchReport = await saveStructureBatchReport(overview, info);
+    expect(batchReport.comparisons).toMatchObject([
+      { status: 'compared', report: { source: { table: 'alpha' }, target: { table: 'alpha' },
+        columnOrder: { source: ['note', 'computed', 'id'], target: ['id', 'local', 'note', 'unused'] }, tableDefinitionTextDiffers: true } },
+      { status: 'compared', report: { source: { table: 'beta' },
+        differences: expect.arrayContaining([expect.objectContaining({ category: 'columns', name: 'exact', status: 'changed' })]) } },
+    ]);
+    expect(readFileSync(targetPath)).toEqual(batchTargetBytes);
     for (const field of ['computed', 'unused'])
       await row('alpha').getByRole('checkbox', { name: batch.selectColumn('alpha', field), exact: true }).check();
     const exact = row('beta').getByRole('checkbox', { name: batch.selectColumn('beta', 'exact'), exact: true });

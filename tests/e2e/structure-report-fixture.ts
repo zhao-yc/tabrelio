@@ -1,11 +1,11 @@
 import { access, mkdir, readFile } from 'node:fs/promises';
 import type { Locator, TestInfo } from '@playwright/test';
-import { structureCompareReportSchema, structureCompareReportZh as text } from '../../src/shared/structureCompareReport';
+import { structureCompareBatchReportSchema, structureCompareReportSchema, structureCompareReportZh as text } from '../../src/shared/structureCompareReport';
 import { expect, ownedDesktopResources } from './desktop-fixture';
 
 /** 取消和保存均操作原生文件授权入口，只将系统对话框定位到本例目录。 */
-export async function saveStructureReport(review: Locator, info: TestInfo, cancelFirst = false) {
-  const filePath = info.outputPath('结构差异.json');
+async function saveReport(review: Locator, info: TestInfo, title: string, defaultName: string, status: RegExp, cancelFirst: boolean): Promise<unknown> {
+  const filePath = info.outputPath(defaultName);
   await mkdir(info.outputDir, { recursive: true });
   await ownedDesktopResources(info).application.evaluate(({ dialog, BrowserWindow }, input) => {
     const original = dialog.showSaveDialog;
@@ -18,14 +18,22 @@ export async function saveStructureReport(review: Locator, info: TestInfo, cance
       dialog.showSaveDialog = original;
       return { canceled: false, filePath: input.filePath };
     }) as typeof original;
-  }, { filePath, cancelFirst, title: text.save, defaultName: text.defaultName });
-  const exportButton = review.getByRole('button', { name: text.save, exact: true });
+  }, { filePath, cancelFirst, title, defaultName });
+  const exportButton = review.getByRole('button', { name: title, exact: true });
   if (cancelFirst) {
     await exportButton.click();
     await expect(exportButton).toBeEnabled();
     await expect(access(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
   }
   await exportButton.click();
-  await expect(review.getByText(/^已保存结构差异报告，包含 \d+ 项差异$/)).toBeVisible();
-  return structureCompareReportSchema.parse(JSON.parse(await readFile(filePath, 'utf8')));
+  await expect(review.getByText(status)).toBeVisible();
+  return JSON.parse(await readFile(filePath, 'utf8'));
+}
+
+export async function saveStructureReport(review: Locator, info: TestInfo, cancelFirst = false) {
+  return structureCompareReportSchema.parse(await saveReport(review, info, text.save, text.defaultName, /^已保存结构差异报告，包含 \d+ 项差异$/, cancelFirst));
+}
+
+export async function saveStructureBatchReport(review: Locator, info: TestInfo, cancelFirst = false) {
+  return structureCompareBatchReportSchema.parse(await saveReport(review, info, text.batchSave, text.batchName, /^已保存多对象结构差异报告，包含 \d+ 对对象$/, cancelFirst));
 }

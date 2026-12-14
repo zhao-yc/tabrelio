@@ -52,7 +52,7 @@ import type { TableFilteredDeletePreviewInput, TableFilteredDeleteApplyInput, Ta
 import { readBinaryCellFile, writeBinaryCellFile, writeOwnedLocalFile, writeTextCellFile } from './binaryCellFiles';
 import { privateAtomicFileIO } from '../engine/atomicFile';
 import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport } from '../shared/dataCompareReport';
-import { structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
+import { structureCompareBatchReportFormat, structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
 import { TableFilteredUpdateOwners } from './tableFilteredUpdateOwners';
 import { mergeTableFilteredUpdateProgress } from './tableFilteredUpdateProgress';
 import type { TableFilteredUpdatePreviewInput, TableFilteredUpdateApplyInput, TableFilteredUpdateProgress } from '../shared/tableFilteredUpdate';
@@ -2166,10 +2166,11 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         const structureReport = command === 'structureCompare.report.save';
         const report = structureReport ? JSON.stringify(input.report) + '\n' : command === 'dataCompare.report.save' ? encodeDataCompareReport(input.report) : undefined;
         const batchReport = command === 'dataCompare.report.save' && input.report.format === dataCompareBatchReportFormat;
+        const structureBatchReport = structureReport && input.report.format === structureCompareBatchReportFormat;
         const reportText = structureReport ? structureCompareReportZh : dataCompareReportZh;
         const reportBytes = structureReport ? structureCompareReportBytes : dataCompareReportBytes;
         if (report && Buffer.byteLength(report, 'utf8') > reportBytes)
-          throw Error(batchReport ? dataCompareReportZh.batchBudget : reportText.budget);
+          throw Error(structureBatchReport ? structureCompareReportZh.batchBudget : batchReport ? dataCompareReportZh.batchBudget : reportText.budget);
         const filters = [{ name: binaryCellFileText.allFiles, extensions: ['*'] }];
         if (command === 'binaryCellFiles.open') {
           const chosen = await dialog.showOpenDialog(window!, { title: binaryCellFileText.openTitle, properties: ['openFile'], filters });
@@ -2191,7 +2192,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
             choosingGridPng || command === 'gridRange.savePng' ? gridRangePngText : undefined;
           const chosen = await dialog.showSaveDialog(window!, png ?
             { title: png.title, defaultPath: png.name, filters: [{ name: png.filter, extensions: ['png'] }] } :
-            report ? { title: reportText.save, defaultPath: batchReport ? dataCompareReportZh.batchName : reportText.defaultName,
+            report ? { title: structureBatchReport ? structureCompareReportZh.batchSave : reportText.save,
+              defaultPath: structureBatchReport ? structureCompareReportZh.batchName : batchReport ? dataCompareReportZh.batchName : reportText.defaultName,
               filters: [{ name: reportText.fileType, extensions: ['json'] }] } :
             command === 'cellFiles.saveText' ?
             { title: textCellFileTitle, defaultPath: 'cell.txt', filters: [{ name: 'UTF-8 文本', extensions: ['txt'] }, ...filters] } :

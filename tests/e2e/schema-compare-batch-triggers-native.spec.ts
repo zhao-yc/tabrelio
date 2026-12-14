@@ -5,6 +5,7 @@ import { schemaCompareZh as single } from '../../src/renderer/locales/schemaComp
 import { schemaCompareBatchZh as text } from '../../src/renderer/locales/schemaCompareBatch.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveStructureBatchReport } from './structure-report-fixture';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_STRUCTURE_COMPARE_TRIGGERS !== '1', '需要隔离的 MySQL 和 MariaDB 回环实例');
@@ -47,7 +48,7 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
     await batch.getByLabel(text.source + ' ' + single.connection, { exact: true }).selectOption(ids[0]);
     await batch.getByLabel(text.target + ' ' + single.connection, { exact: true }).selectOption(ids[1]);
     await batch.getByRole('button', { name: text.load, exact: true }).click();
-    for (const name of ['batch_first', 'batch_second', 'batch_notes']) {
+    for (const name of ['batch_first', 'batch_second', 'batch_notes', 'batch_audit']) {
       await batch.getByLabel(text.sourceTable, { exact: true }).selectOption(name);
       await batch.getByLabel(text.targetTable, { exact: true }).selectOption(name);
       await batch.getByRole('button', { name: text.add, exact: true }).click();
@@ -79,6 +80,20 @@ test('批量预检共享依赖，依次同步表结构和触发器，并回读�
     const targetComment = async () => (await target!.query("SELECT TABLE_COMMENT AS comment FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'batch_notes'"))[0];
     const targetTriggers = async () => (await target!.query('SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS ' +
       "WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ('batch_first','batch_second') ORDER BY TRIGGER_NAME"))[0];
+
+    await run.click();
+    await expect(batch.getByText(text.finished, { exact: true })).toBeVisible();
+    const report = await saveStructureBatchReport(batch, info);
+    expect(report.comparisons).toMatchObject([
+      { status: 'compared', report: { source: { table: 'batch_first' }, differences: expect.arrayContaining([
+        expect.objectContaining({ category: 'triggers', name: 'batch_stamp_a', status: 'added' }),
+      ]) } },
+      { status: 'compared', report: { source: { table: 'batch_second' } } },
+      { status: 'compared', report: { source: { table: 'batch_notes' } } },
+      { status: 'summary', reason: 'same', source: { table: 'batch_audit' }, counts: { added: 0, removed: 0, changed: 0, unknown: 0 } },
+    ]);
+    expect(await targetTriggers()).toEqual([]);
+    expect(await targetComment()).toEqual([{ comment: '' }]);
 
     await preview(true);
     await target.query('ALTER TABLE batch_audit ADD COLUMN drift INT');

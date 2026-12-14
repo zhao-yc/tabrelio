@@ -14,6 +14,7 @@ import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveStructureScript, selectScriptPath } from './structure-script-fixture';
+import { saveStructureBatchReport } from './structure-report-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行隔离 PostgreSQL 缺表批量补建');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -756,6 +757,22 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     };
     await stageView(child, true);
     await stageView(parent, false);
+
+    await comparison.getByRole('button', { name: compare.run, exact: true }).click();
+    await expect(comparison.getByRole('status')).toHaveText(compare.finished);
+    const report = await saveStructureBatchReport(comparison, info);
+    expect(report.comparisons).toMatchObject([
+      { status: 'compared', report: { scope: 'table', source: { table: base } } },
+      { status: 'compared', report: { scope: 'table', source: { table: lookup }, target: { table: lookupTarget } } },
+      { status: 'compared', report: { scope: 'view', source: { table: child }, viewDefinitions: { source: {
+        definition: expect.stringContaining('original_literal'), columns: expect.arrayContaining([
+          expect.objectContaining({ name: 'original_literal', collation: expect.any(String) }),
+        ]),
+      } } } },
+      { status: 'compared', report: { scope: 'view', source: { table: parent }, target: { table: parentTarget },
+        viewDefinitions: { source: { comment: '同步备注' }, target: { columns: [{ name: 'id', type: 'integer', collation: null }] } } } },
+    ]);
+    await unchanged();
 
     const stageMissing = async (name: string) => {
       await comparison.getByLabel(compare.filter, { exact: true }).fill('联动缺表');

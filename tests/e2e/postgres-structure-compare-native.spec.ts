@@ -8,7 +8,7 @@ import { schemaCompareBatchProfilesZh as profileText } from '../../src/renderer/
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
-import { saveStructureReport } from './structure-report-fixture';
+import { saveStructureBatchReport, saveStructureReport } from './structure-report-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行本轮隔离 PostgreSQL 结构同步');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -503,6 +503,15 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await expect(batchRow(manualSource)).toContainText(batchText.failed);
     await expect(batchRow(batchMain)).toContainText(batchText.counts(1, 1));
     await expect(batchRow(crossSource)).toContainText(batchText.counts(1, 1));
+    const batchReport = await saveStructureBatchReport(batch, info, true);
+    expect(batchReport.comparisons).toHaveLength(3);
+    expect(batchReport.comparisons[0]).toMatchObject({ status: 'failed', source: { table: manualSource }, target: { table: manualTarget } });
+    expect(batchReport.comparisons).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'compared', report: expect.objectContaining({ source: { connection: '比较来源', database, table: crossSource },
+        target: { connection: '同步目标', database: targetDatabase, table: crossTarget } }) }),
+      expect.objectContaining({ status: 'compared', report: expect.objectContaining({ source: { connection: '比较来源', database, table: batchMain },
+        differences: [expect.objectContaining({ category: 'column', name: 'marker', status: 'added' })] }) }),
+    ]));
     await expect(right.query(`SELECT marker FROM ${batchMain}`)).rejects.toThrow(/does not exist/i);
 
     await batchRow(batchMain).getByRole('button', { name: batchText.inspect, exact: true }).click();

@@ -21,6 +21,8 @@ import { postgresDirectoryCounterparts, postgresDirectoryDifferences, PostgresSt
   type PostgresDirectoryCandidate, type PostgresDirectorySelection, type PostgresStructureCatalogue } from './PostgresStructureCatalogueDifferences';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
+import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { capturePostgresStructureReport, captureStructureCompareBatch, structureReportEndpoint } from '../structureCompareReport';
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
@@ -752,6 +754,12 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
+      {!busy && !!results.size && <StructureCompareReportExport batch disabled={!canCompare} capture={() => captureStructureCompareBatch('postgresql', comparedPairs, ({ kind, pair }) => {
+        const result = results.get(resultKey(kind, pair.source)), sides = endpoints(pair);
+        if (result && 'report' in result) return { status: 'compared', report: capturePostgresStructureReport(sides.source, sides.target, connections, result.report) };
+        return { status: result ? 'failed' : 'not-compared', object: kind,
+          source: structureReportEndpoint(sides.source, connections), target: structureReportEndpoint(sides.target, connections) };
+      })}/>}
       {!!results.size && <fieldset>
         <legend>{text.compareDetails}</legend>
         <p>{text.compareDetailsHint}</p>

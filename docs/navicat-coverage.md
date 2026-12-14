@@ -1,5 +1,7 @@
 # Navicat 全功能覆盖目标
 
+SQLite、PostgreSQL、MySQL 和 MariaDB 的多表结构比较可按当前配对顺序统一导出 JSON。报告保留可审阅差异、失败与未比较状态。PostgreSQL 可随表对导出已比较的视图。[多对象结构差异报告](development/schema-compare-connected-preview.md#导出多对象结构差异报告)
+
 SQLite、PostgreSQL、MySQL 和 MariaDB 的单表结构比较可在生成同步计划前保存 UTF-8 JSON 报告，记录两侧对象、差异定义及无法核对的项目。[结构差异报告](development/schema-compare-connected-preview.md#导出单表结构差异报告)
 
 SQLite、PostgreSQL、MySQL 和 MariaDB 的单表与多表数据同步均可在任务中心查看目标连接、逐表增删改数及事务结果。回执随近期任务存放在本机。[同步回执](development/data-compare-batch-20261108.md#核对同步回执)

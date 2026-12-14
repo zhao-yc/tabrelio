@@ -1,9 +1,9 @@
 import { useRef, useState } from 'react';
-import { structureCompareReportZh as text, type StructureCompareReport } from '../../shared/structureCompareReport';
+import { structureCompareBatchReportFormat, structureCompareReportZh as text, type StructureCompareReportDocument } from '../../shared/structureCompareReport';
 import { errorMessage, invoke } from '../lib';
 import { ErrorBox } from './ui';
 
-export function StructureCompareReportExport({ capture, disabled }: { capture(): StructureCompareReport; disabled: boolean }) {
+export function StructureCompareReportExport({ capture, disabled, batch = false }: { capture(): StructureCompareReportDocument; disabled: boolean; batch?: boolean }) {
   const active = useRef(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState('');
@@ -16,13 +16,13 @@ export function StructureCompareReportExport({ capture, disabled }: { capture():
     try {
       const report = capture();
       const file = await invoke('structureCompare.report.save', { report });
-      if (file) setStatus(text.saved(report.differences.length));
+      if (file) setStatus(report.format === structureCompareBatchReportFormat ? text.batchSaved(report.comparisons.length) : text.saved(report.differences.length));
     } catch (reason) { setError(errorMessage(reason)); }
     finally { active.current = false; setSaving(false); }
   }
 
   return <>
-    <button type="button" disabled={disabled || saving} onClick={() => void save()}>{saving ? text.saving : text.save}</button>
+    <button type="button" disabled={disabled || saving} onClick={() => void save()}>{saving ? text.saving : batch ? text.batchSave : text.save}</button>
     {status && <p role="status">{status}</p>}
     <ErrorBox message={error}/>
   </>;
