@@ -40,7 +40,8 @@ export function PostgresTableStructureDifferences({ differences, selected, disab
             onChange={event => pick(row.id, event.target.checked)}/>}</td>
           <td>{category}</td><td>{row.name || '—'}</td>
           <td><details><summary>{row.blocked ?? (row.removal ? tableText.dropColumn :
-            row.foreignBinding?.requiresPartition ? tableText.requiresPartition : tableText.review)}</summary>
+            row.foreignBinding?.requiresPartition ? tableText.requiresPartition :
+            row.requiresTriggerParent ? tableText.requiresTriggerParent : tableText.review)}</summary>
             <div className="form-grid"><div><strong>{tableText.source}</strong><pre className="pg-create-sql">{row.source ?? tableText.missing}</pre></div>
               <div><strong>{tableText.target}</strong><pre className="pg-create-sql">{row.target ?? tableText.missing}</pre></div></div>
             {row.removal && <ColumnDropEffects drop={row.removal}/>}

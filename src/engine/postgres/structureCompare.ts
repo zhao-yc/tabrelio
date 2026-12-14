@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableOutcome } from '../../shared/postgresTable';
-import type { PostgresStructureCompareInput, PostgresStructureComparison, PostgresStructureDifference,
-  PostgresStructureDifferenceCategory, PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
+import { postgresStructureCompareZh, type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureDifference,
+  type PostgresStructureDifferenceCategory, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
 import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
@@ -13,7 +13,8 @@ import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPar
   type PostgresPartitionAdditionPlan } from './structurePartitions';
 import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
 import { readPostgresPartitionCheckIds, readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
-import { postgresPartitionTriggerBlocked, preparePostgresPartitionTrigger, readPostgresPartitionTriggers } from './structurePartitionTriggers';
+import { postgresPartitionTriggerBlocked, preparePostgresPartitionTrigger, readPostgresPartitionTriggers,
+  type PostgresPartitionTriggerOverride } from './structurePartitionTriggers';
 import { preparePostgresTransferPartitionBatch, readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
@@ -27,7 +28,8 @@ import { isPostgresStructureConstant, postgresStructureTypeChange, validatePostg
 import { postgresGenerationFormula, postgresStructureGenerationChange, readPostgresGenerationInputs,
   verifyPostgresGenerationValues } from './structureGeneration';
 import type { PostgresStructureGenerationEdit } from '../../shared/postgresStructureCompare';
-import { bindPostgresStructureTrigger, postgresStructureTriggerBlocked, readPostgresStructureTriggers } from './structureTriggers';
+import { bindPostgresStructureTrigger, postgresStructureTriggerBlocked, postgresTriggerCloneDefinitionMatches,
+  readPostgresStructureTriggers } from './structureTriggers';
 import { postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTriggers';
 import { postgresPolicyRequiresReplacement } from '../../shared/postgresPolicy';
 import { postgresStructurePolicyBlocked, readPostgresStructurePolicies } from './structurePolicies';
@@ -344,7 +346,7 @@ function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snaps
   return browseOnly;
 }
 
-function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: PostgresColumnDropEffects) {
+function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: PostgresColumnDropEffects, withTriggerParent = false) {
   const { category, name } = entry;
   // PostgreSQL 以访问入口决定策略。父表、中间分区和叶分区都可独立同步自己的目录。
   if (isRowSecurity(category)) {
@@ -360,7 +362,7 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
       return '子分区触发器同步需要 PostgreSQL 13 或更新版本的派生关系目录';
     if (output.triggers?.some(trigger => trigger.name === name && trigger.internal)) return '目标已有同名内部触发器';
     const sourceTrigger = source.triggers.get(name), targetTrigger = target.triggers.get(name);
-    const problem = postgresStructureTriggerBlocked(sourceTrigger, targetTrigger, output.serverVersion ?? 0);
+    const problem = postgresStructureTriggerBlocked(sourceTrigger, targetTrigger, output.serverVersion ?? 0, withTriggerParent);
     if (problem || targetTrigger?.native.inherited || output.kind !== 'p') return problem;
     if (!target.triggerTree?.length || target.triggerTree.some(part => !part.owned || part.issue && !part.localTriggerOnly))
       return '目标分区树含需单独处理的关系或本地定义';
@@ -463,7 +465,7 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
 }
 
 function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<string, PostgresColumnDropEffects>,
-  redirected: ReadonlyMap<string, RedirectedParent>): PostgresStructureComparison {
+  redirected: ReadonlyMap<string, RedirectedParent>, withTriggerParent: boolean): PostgresStructureComparison {
   const differences: PostgresStructureDifference[] = [];
   for (const key of new Set([...source.entries.keys(), ...target.entries.keys()])) {
     const left = source.entries.get(key), right = target.entries.get(key), entry = (left ?? right)!;
@@ -471,6 +473,10 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
     if (left?.signature === right?.signature && !reference?.blocked && !reference?.requiresPartition) continue;
     if (columnCategories.has(entry.category) && (!source.columns.has(entry.name) || !target.columns.has(entry.name))) continue;
     const drop = entry.category === 'column' && !left ? drops.get(entry.name) : undefined;
+    const problem = reference?.blocked ?? blocked(entry, source, target, drop, withTriggerParent);
+    const from = source.triggers.get(entry.name), to = target.triggers.get(entry.name);
+    const requiresTriggerParent = !problem && entry.category === 'trigger' && from?.native.inherited && to?.native.inherited &&
+      !postgresTriggerCloneDefinitionMatches(from, to);
     const detail = (side: Snapshot, item?: Entry) => item && entry.category === 'column' && (!left || !right)
       ? [item.value, ...[...columnCategories].flatMap(category => {
         const property = side.entries.get(JSON.stringify([category, entry.name]));
@@ -479,7 +485,8 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
     differences.push({ id: key, category: entry.category, name: entry.name, source: reference?.original ?? detail(source, left), target: detail(target, right),
       foreignBinding: reference && { source: reference.source, target: reference.target,
         ...(reference.requiresPartition ? { requiresPartition: true } : {}) },
-      blocked: reference?.blocked ?? blocked(entry, source, target, drop), removal: drop && {
+      ...(requiresTriggerParent ? { requiresTriggerParent: true as const } : {}),
+      blocked: problem, removal: drop && {
         name: entry.name, required: drop.required.map(dropDependencyLabel), implicit: drop.implicit,
       } });
   }
@@ -574,7 +581,7 @@ export async function readPostgresStructureSnapshots(source: PostgresConnection,
   const drops = await readPostgresColumnDropEffects(target, right.facts.oid,
     right.facts.output.editStamp ? right.order.filter(name => !left.columns.has(name)) : []);
   check();
-  return { left, right, drops, report: comparison(left, right, drops, redirected) };
+  return { left, right, drops, report: comparison(left, right, drops, redirected, (bindings?.size ?? 0) > 1) };
 }
 
 const comment = (object: string, value: string | null) => 'COMMENT ON ' + object + ' IS ' + (value === null ? 'NULL' : postgresDdlLiteral(value));
@@ -603,13 +610,16 @@ export function preparePostgresStructurePartitionSync(source: PostgresConnection
 export async function preparePostgresStructureSync(sourceConnection: PostgresConnection, target: PostgresConnection,
   pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
   selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents, plannedPartitions?: PostgresPartitionAdditionPlan,
-  inherited: { fields?: ReadonlySet<string>; triggers?: ReadonlySet<string> } = {}) {
+  inherited: { fields?: ReadonlySet<string>; triggers?: ReadonlySet<string>; coordinated?: ReadonlySet<string>;
+    cloneEdits?: ReadonlyMap<string, ReadonlyMap<string, PostgresPartitionTriggerOverride>> } = {}) {
   const { left, right, drops, report } = pair;
   const inheritedFields = inherited.fields ?? new Set<string>();
   const diffs = new Map(report.differences.map(item => [item.id, item]));
   const entries = selected.map(key => {
     const diff = diffs.get(key);
     if (!diff || diff.blocked) throw Error('所选差异不可同步 ' + (diff?.name ?? ''));
+    if (diff.requiresTriggerParent && !inherited.coordinated?.has(diff.name))
+      throw Error(postgresStructureCompareZh.requiresTriggerParent + '：' + diff.name);
     return diff;
   });
   if (!batch && entries.some(entry => entry.foreignBinding?.requiresPartition)) throw Error('请将此外键与缺失分区加入同一批次同步');
@@ -868,6 +878,12 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     } else if (category === 'trigger') {
       const before = right.triggers.get(name), after = left.triggers.get(name);
       if (before?.native.inherited) {
+        if (inherited.coordinated?.has(name)) {
+          // 父级已核对新定义和克隆身份。局部属性在父级变更后写入。
+          add(phase.partitionFinalize, postgresTriggerModeSql(right.sql, name, after!.native.mode));
+          add(phase.partitionFinalize, comment('TRIGGER ' + identifier + ' ON ' + right.sql, after!.native.comment));
+          continue;
+        }
         // 克隆只更新本分区的属性。使用原目录签名核对父触发器、定义和函数绑定。
         const { native, meta } = before;
         triggerBindings.set(name, { oid: native.oid, functionOid: native.functionOid, argsHex: native.argsHex,
@@ -879,7 +895,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       }
       const definitionChanged = before?.definitionKey !== after?.definitionKey;
       const family = right.triggerTree && right.partitionTriggers
-        ? preparePostgresPartitionTrigger(right.triggerTree, right.partitionTriggers, name, before, after, definitionChanged, partitions?.bindings) : undefined;
+        ? preparePostgresPartitionTrigger(right.triggerTree, right.partitionTriggers, name, before, after, definitionChanged,
+          partitions?.bindings, inherited.cloneEdits?.get(name)) : undefined;
       if (family) {
         partitionTriggerPlans.push(family);
         if (family.guard) add(phase.sequenceGuard, family.guard);

@@ -9,6 +9,7 @@ import { commitPostgresStructureSync, postgresStructureForeignPhase, postgresStr
   postgresStructurePartitionFinalizePhase, preparePostgresStructurePartitionSync,
   preparePostgresStructureSync, readPostgresStructureSnapshots, startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
+import { postgresPartitionTriggerOwnsClone, type PostgresPartitionTriggerOverride } from './structurePartitionTriggers';
 import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './pairIdentity';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
@@ -100,12 +101,13 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const selectedByOid = new Map(Array.from(snapshots.values(), ({ snapshot, selected }) => {
     const choices = new Set(selected);
     const diffs = snapshot.report.differences.filter(diff => !diff.blocked && choices.has(diff.id));
-    return [snapshot.right.facts.oid, diffs] as const;
+    return [snapshot.right.facts.oid, { snapshot, diffs }] as const;
   }));
   const inheritedFields = new Map<string, ReadonlySet<string>>();
   const inheritedTriggers = new Map<string, Set<string>>();
-  for (const { snapshot: { left, right } } of snapshots.values()) {
-    const diffs = selectedByOid.get(right.facts.oid)!;
+  const coordinated = new Map<string, Set<string>>();
+  const cloneEdits = new Map<string, Map<string, Map<string, PostgresPartitionTriggerOverride>>>();
+  for (const { snapshot: { left, right }, diffs } of selectedByOid.values()) {
     const columns = new Set(diffs.flatMap(({ category, name }) =>
       category === 'column' || category === 'nullability' || category === 'identity' ? [name] : []));
     if (columns.size) for (const part of right.partitions?.slice(1) ?? [])
@@ -117,10 +119,31 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     for (const part of right.triggerTree?.slice(1) ?? []) {
       const selected = selectedByOid.get(part.oid);
       if (!selected) continue;
-      const conflict = selected.find(diff => diff.category === 'trigger' && propagated.includes(diff.name));
-      if (conflict) throw Error('父子分区的同名行级触发器请分批同步：' + conflict.name);
       const names = inheritedTriggers.get(part.oid) ?? new Set<string>();
-      for (const name of propagated) names.add(name);
+      for (const name of propagated) {
+        if (!selected.diffs.some(diff => diff.category === 'trigger' && diff.name === name)) {
+          names.add(name);
+          continue;
+        }
+        // 只有两端同属配对父表的既有克隆才能合并设置。独立同名定义或将被删除的克隆仍会阻断预览。
+        const before = selected.snapshot.right.triggers.get(name)?.native;
+        const after = selected.snapshot.left.triggers.get(name)?.native;
+        const parentBefore = right.triggers.get(name), parentAfter = left.triggers.get(name);
+        if (!before?.inherited || !after?.inherited ||
+            !postgresPartitionTriggerOwnsClone(right.triggerTree, right.partitionTriggers, name, part.oid, before.oid) ||
+            !postgresPartitionTriggerOwnsClone(left.triggerTree, left.partitionTriggers, name, selected.snapshot.left.facts.oid, after.oid))
+          throw Error('无法将子分区属性与同批父表触发器配对：' + name);
+        if (parentBefore?.definitionKey === parentAfter?.definitionKey && parentBefore?.meta?.fingerprint !== parentAfter?.meta?.fingerprint)
+          throw Error('目标父表触发器函数定义与来源不同：' + name);
+        const familyEdits = cloneEdits.get(right.facts.oid) ?? new Map<string, Map<string, PostgresPartitionTriggerOverride>>();
+        const edits = familyEdits.get(name) ?? new Map<string, PostgresPartitionTriggerOverride>();
+        edits.set(part.oid, { mode: after.mode, comment: after.comment });
+        familyEdits.set(name, edits);
+        cloneEdits.set(right.facts.oid, familyEdits);
+        const child = coordinated.get(part.oid) ?? new Set<string>();
+        child.add(name);
+        coordinated.set(part.oid, child);
+      }
       inheritedTriggers.set(part.oid, names);
     }
   }
@@ -205,7 +228,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   for (const [name, item] of snapshots) {
     const oid = item.snapshot.right.facts.oid;
     const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name),
-      { fields: inheritedFields.get(oid), triggers: inheritedTriggers.get(oid) });
+      { fields: inheritedFields.get(oid), triggers: inheritedTriggers.get(oid), coordinated: coordinated.get(oid), cloneEdits: cloneEdits.get(oid) });
     for (const relation of plan.partitionRelations) {
       if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
       reservedNames.add(relation);

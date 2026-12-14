@@ -68,20 +68,6 @@ test('同步已有中间分区和叶分区触发器，按层处理独立定义�
       rememberPassword: false } satisfies PostgresConnectionProfile;
     const connectionId = await page.evaluate(async input => (await window.dbark.invoke('connections.save', input)).id, profile);
     const scope = { connectionId, database };
-    const overlapping = ['root', 'leaf'].map(name => ({ source: from(name), target: into(name) }));
-    await expect(page.evaluate(async ({ scope, tablePairs }) => {
-      const tables = [];
-      for (const pair of tablePairs) {
-        const report = await window.dbark.invoke('postgres.structureCompare.read', {
-          source: { ...scope, table: pair.source }, target: { ...scope, table: pair.target }, tablePairs, taskId: crypto.randomUUID(),
-        });
-        const selected = report.differences.filter(diff => diff.category === 'trigger' && diff.name === 'inherited_rule').map(diff => diff.id);
-        tables.push({ ...pair, comparison: report.stamp, selected });
-      }
-      return window.dbark.invoke('postgres.structureCompare.batch.preview', {
-        source: scope, target: scope, tablePairs, tables, taskId: crypto.randomUUID(),
-      });
-    }, { scope, tablePairs: overlapping })).rejects.toThrow('父子分区的同名行级触发器请分批同步：inherited_rule');
     await page.reload();
     await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
     const modal = page.getByRole('dialog', { name: text.title, exact: true });
@@ -144,6 +130,116 @@ test('同步已有中间分区和叶分区触发器，按层处理独立定义�
     expect(after.find(trigger => trigger.name === 'leaf_rule')?.oid).toBe(original.find(trigger => trigger.name === 'leaf_rule')?.oid);
     expect((await client.query(`INSERT INTO ${into('root')} VALUES (1,'a','新'),(101,'b','新') RETURNING id,note`)).rows)
       .toEqual([{ id: 1, note: '新ELR' }, { id: 101, note: '新IKR' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally {
+    await client.end();
+  }
+});
+
+test('同批同步父表触发器定义、所选克隆属性及待建分区', async ({}, info) => {
+  test.setTimeout(120000);
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
+  const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin', 'win32'].includes(process.platform) ||
+      process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL || process.env.DBARK_USER_DATA ||
+      !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) ||
+      !Number.isInteger(port) || port <= 1024 || port > 65535 || info.retry || info.config.workers !== 1)
+    throw Error('需要本轮独占回环 PostgreSQL 实例');
+  const { page } = ownedDesktopResources(info);
+  const config = { database, user: database, password, host: '127.0.0.1', port };
+  const client = new Client({ ...config, connectionTimeoutMillis: 5000 });
+  const from = (name: string) => '"trigger_chain_src"."' + name + '"';
+  const into = (name: string) => '"trigger_chain_dst"."' + name + '"';
+  try {
+    await client.connect();
+    await client.query(`CREATE FUNCTION public.partition_chain_stamp() RETURNS trigger LANGUAGE plpgsql
+      AS $$BEGIN NEW.note := NEW.note || TG_ARGV[0]; RETURN NEW; END$$;`);
+    for (const [schema, name, suffix] of [['trigger_chain_src', from, '新'], ['trigger_chain_dst', into, '旧']] as const) {
+      await client.query(`CREATE SCHEMA ${schema};
+        CREATE TABLE ${name('root')} (id int, lane text, note text) PARTITION BY RANGE(id);
+        CREATE TABLE ${name('mid')} PARTITION OF ${name('root')} FOR VALUES FROM (0) TO (100) PARTITION BY LIST(lane);
+        CREATE TABLE ${name('leaf')} PARTITION OF ${name('mid')} FOR VALUES IN ('a');
+        CREATE TABLE ${name('neighbor')} PARTITION OF ${name('mid')} FOR VALUES IN ('b');
+        CREATE TABLE ${name('far')} PARTITION OF ${name('root')} DEFAULT;
+        CREATE TRIGGER stamp_chain BEFORE INSERT ON ${name('root')} FOR EACH ROW
+          EXECUTE FUNCTION public.partition_chain_stamp('${suffix}');
+      `);
+    }
+    await client.query(`
+      CREATE TABLE ${from('missing')} PARTITION OF ${from('mid')} FOR VALUES IN ('c');
+      ALTER TABLE ONLY ${from('root')} ENABLE ALWAYS TRIGGER stamp_chain;
+      ALTER TABLE ONLY ${from('mid')} ENABLE REPLICA TRIGGER stamp_chain;
+      ALTER TABLE ONLY ${from('leaf')} DISABLE TRIGGER stamp_chain;
+      COMMENT ON TRIGGER stamp_chain ON ${from('mid')} IS '分支规则';
+      COMMENT ON TABLE ${from('root')} IS '批次独立差异';
+      COMMENT ON TRIGGER stamp_chain ON ${into('leaf')} IS '旧叶备注';
+      ALTER TABLE ONLY ${into('far')} DISABLE TRIGGER stamp_chain;
+      COMMENT ON TRIGGER stamp_chain ON ${into('far')} IS '保留未选分区';
+      INSERT INTO ${into('root')} VALUES (1,'a','历史');
+    `);
+    const catalogue = async () => (await client.query(`
+      SELECT c.relname AS name, c.relpartbound IS NOT NULL AS child, t.oid::text, t.tgparentid::text AS parent,
+        t.tgenabled AS mode, obj_description(t.oid,'pg_trigger') AS comment, pg_get_expr(c.relpartbound,c.oid) AS bound,
+        pg_get_triggerdef(t.oid) AS definition
+      FROM pg_partition_tree($1::regclass) p JOIN pg_class c ON p.relid=c.oid JOIN pg_trigger t ON t.tgrelid=c.oid
+      WHERE t.tgname='stamp_chain' ORDER BY p.level,c.relname`, [into('root')])).rows;
+    const original = await catalogue();
+    const profile = { ...config, id: '', name: '触发链批次隔离库', dialect: 'postgresql', group: '', color: '#123456',
+      rememberPassword: false } satisfies PostgresConnectionProfile;
+    const connectionId = await page.evaluate(async input => (await window.dbark.invoke('connections.save', input)).id, profile);
+    const scope = { connectionId, database };
+    const tablePairs = ['root', 'mid', 'leaf'].map(name => ({ source: from(name), target: into(name) }));
+    const preview = (includeParent: boolean) => page.evaluate(async ({ scope, tablePairs, includeParent }) => {
+      const tables = [];
+      for (const [index, pair] of tablePairs.entries()) {
+        const report = await window.dbark.invoke('postgres.structureCompare.read', {
+          source: { ...scope, table: pair.source }, target: { ...scope, table: pair.target }, tablePairs, taskId: crypto.randomUUID(),
+        });
+        const trigger = report.differences.find(diff => diff.category === 'trigger' && diff.name === 'stamp_chain');
+        if (!trigger || trigger.blocked || (index > 0 && !trigger.requiresTriggerParent)) throw Error('触发链差异未向批次提供');
+        const selected = index > 0 ? [trigger.id] : report.differences.filter(diff =>
+          includeParent ? diff.id === trigger.id || diff.category === 'partition' && !diff.blocked : diff.category === 'table-comment')
+          .map(diff => diff.id);
+        tables.push({ ...pair, comparison: report.stamp, selected });
+      }
+      const input = { source: scope, target: scope, tablePairs, tables, taskId: crypto.randomUUID() };
+      return { input, plan: await window.dbark.invoke('postgres.structureCompare.batch.preview', input) };
+    }, { scope, tablePairs, includeParent });
+    const apply = (ready: Awaited<ReturnType<typeof preview>>) => page.evaluate(({ input, plan }) =>
+      window.dbark.invoke('postgres.structureCompare.batch.apply', { ...input, taskId: crypto.randomUUID(),
+        token: plan.token, confirmation: plan.confirmation }), ready);
+    await expect(preview(false)).rejects.toThrow(text.requiresTriggerParent);
+    expect(await catalogue()).toEqual(original);
+    const old = await preview(true);
+    const sql = old.plan.statements.map(item => item.sql).join('\n');
+    const parent = sql.indexOf('CREATE OR REPLACE TRIGGER "stamp_chain"');
+    expect(parent).toBeGreaterThanOrEqual(0);
+    expect(sql.indexOf(`ALTER TABLE ONLY ${into('mid')} ENABLE REPLICA TRIGGER "stamp_chain"`)).toBeGreaterThan(parent);
+    expect(sql.indexOf(`COMMENT ON TRIGGER "stamp_chain" ON ${into('leaf')} IS NULL`)).toBeGreaterThan(parent);
+    await client.query(`COMMENT ON TRIGGER stamp_chain ON ${into('leaf')} IS '预览后改动'`);
+    expect(await apply(old)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining(text.stale) });
+    expect((await catalogue()).filter(({ name }) => name !== 'leaf')).toEqual(original.filter(({ name }) => name !== 'leaf'));
+    const committed = await apply(await preview(true));
+    expect(committed, committed.message).toMatchObject({ outcome: 'committed', affected: 4 });
+    const after = await catalogue();
+    expect(after.map(({ mode, comment }) => [mode, comment])).toEqual([
+      ['A', null], ['D', '保留未选分区'], ['R', '分支规则'], ['D', null], ['A', null], ['R', null],
+    ]);
+    for (const before of original) {
+      expect(after.find(({ name }) => name === before.name)).toMatchObject({ oid: before.oid, parent: before.parent });
+    }
+    expect(after.find(({ name }) => name.startsWith('tabrelio_part_'))).toMatchObject({
+      mode: 'R', parent: after.find(({ name }) => name === 'mid')!.oid, bound: "FOR VALUES IN ('c')",
+    });
+    expect(after.every(({ definition }) => definition.includes("partition_chain_stamp('新')"))).toBe(true);
+    expect((await client.query(`SELECT note FROM ${into('root')} WHERE id=1`)).rows).toEqual([{ note: '历史旧' }]);
+    expect((await client.query(`
+      INSERT INTO ${into('root')} VALUES (2,'a','叶'),(3,'b','邻'),(4,'c','补'),(101,'z','旁') RETURNING note`)).rows)
+      .toEqual([{ note: '叶' }, { note: '邻新' }, { note: '补' }, { note: '旁' }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (reason) {

@@ -176,6 +176,13 @@ function triggerFamily(tree: Tree, named: readonly Member[]) {
   return family;
 }
 
+export function postgresPartitionTriggerOwnsClone(tree: Tree | undefined, catalogue: Catalogue | undefined,
+  name: string, relation: string, triggerOid: string) {
+  return !!tree?.length && triggerFamily(tree, catalogue?.get(name) ?? []).get(relation)?.oid === triggerOid;
+}
+
+export type PostgresPartitionTriggerOverride = { mode: PostgresTriggerMode; comment: string | null };
+
 /** 预判目标已有父级会克隆的名称。只投影本批勾选的根表触发器变化。 */
 export function checkPostgresAttachedTriggerNames(tree: Tree, catalogue: Catalogue | undefined,
   attached: readonly { parent: string; name: string }[], rootEdits: ReadonlyMap<string, boolean>) {
@@ -229,7 +236,8 @@ END`);
 /** 同步父表定义，保留原有分区相对直属父级的模式覆盖和局部备注。 */
 export function preparePostgresPartitionTrigger(tree: Tree, catalogue: Catalogue, name: string,
   before: StructureTrigger | undefined, after: StructureTrigger | undefined, definitionChanged: boolean,
-  attached: readonly { target: string; ancestorOid: string }[] = []) {
+  attached: readonly { target: string; ancestorOid: string }[] = [],
+  cloneEdits: ReadonlyMap<string, PostgresPartitionTriggerOverride> = new Map()) {
   const oldNamed = catalogue.get(name) ?? [], old = triggerFamily(tree, oldNamed);
   const rebuild = !!(before && after) && rowLevel(before) !== rowLevel(after);
   const changes = definitionChanged || rebuild;
@@ -238,11 +246,15 @@ export function preparePostgresPartitionTrigger(tree: Tree, catalogue: Catalogue
     const member = old.get(part.oid), parent = old.get(part.parent);
     if (member && parent && member.mode !== parent.mode) overrides.set(part.oid, member.mode);
   }
+  const existing = new Set(tree.map(part => part.oid));
   const projectedModes = (current: Tree) => {
     const modes = new Map<string, PostgresTriggerMode>();
     if (after) for (const part of current) {
-      if (part.parent === '0' || rowLevel(after))
-        modes.set(part.oid, overrides.get(part.oid) ?? modes.get(part.parent) ?? after.native.mode);
+      if (part.parent === '0' || rowLevel(after)) {
+        // 本批明确更改的克隆只覆盖该分区。后来补建的克隆沿用父级的最终模式。
+        const parentOverride = !existing.has(part.oid) ? cloneEdits.get(part.parent)?.mode : undefined;
+        modes.set(part.oid, overrides.get(part.oid) ?? parentOverride ?? modes.get(part.parent) ?? after.native.mode);
+      }
     }
     return modes;
   };
@@ -253,10 +265,9 @@ export function preparePostgresPartitionTrigger(tree: Tree, catalogue: Catalogue
   });
   // 批量复制时新分区先于父表触发器变更建立，须按直属分支的最终模式校正克隆。
   const attachedModeStatements = rowLevel(after) ? attached.map(part =>
-    postgresTriggerModeSql(part.target, name, modes.get(part.ancestorOid)!)) : [];
+    postgresTriggerModeSql(part.target, name, cloneEdits.get(part.ancestorOid)?.mode ?? modes.get(part.ancestorOid)!)) : [];
   const guard = before && !rebuild && rowLevel(after) && (definitionChanged || modeStatements.length)
     ? preventTriggerTakeover(partName(tree[0]), name) : undefined;
-  const existing = new Set(tree.map(part => part.oid));
   const unchanged = (named: readonly Member[], family: ReadonlyMap<string, Member>) =>
     named.filter(member => existing.has(member.relation) && family.get(member.relation)?.oid !== member.oid);
   return { rebuild, guard, modeStatements, attachedModeStatements, verify(current: Tree, catalogue: Catalogue) {
@@ -267,8 +278,11 @@ export function preparePostgresPartitionTrigger(tree: Tree, catalogue: Catalogue
       throw Error('目标派生触发器或未选的本地触发器与预览不同：' + name);
     for (const [relation, mode] of expectedModes) {
       const member = actual.get(relation), previous = old.get(relation);
-      if (!member || member.protected || member.mode !== mode || member.shape !== root?.shape || member.functionOid !== root?.functionOid ||
-        !rebuild && previous && (member.oid !== previous.oid || relation !== current[0].oid && member.comment !== previous.comment))
+      const edit = cloneEdits.get(relation);
+      if (!member || member.protected || member.mode !== (edit?.mode ?? mode) ||
+          member.shape !== root?.shape || member.functionOid !== root?.functionOid ||
+          !rebuild && previous && (member.oid !== previous.oid ||
+            relation !== current[0].oid && member.comment !== (edit ? edit.comment : previous.comment)))
         throw Error('目标分区触发器的定义、绑定或启停状态与预览不同：' + name);
     }
   } };
