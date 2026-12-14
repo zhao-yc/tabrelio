@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import { parsePostgresCatalogName, postgresIdentifier } from '../../shared/postgresSql';
-import { postgresStructureCreationPairSchema, type PostgresStructureCatalogueObject, type PostgresStructureSchemaPair } from '../../shared/postgresStructureCompare';
+import { postgresStructureCreationPairSchema, type PostgresStructureCatalogueObject, type PostgresStructureSchemaPair,
+  type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { postgresViewPairSchema } from '../../shared/postgresViewCompare';
 import { postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
 import { Field } from './ui';
@@ -11,6 +12,7 @@ type Kind = PostgresStructureCatalogueObject['kind'];
 type Row = { name: string; targetName?: string; source?: Kind; target?: Kind };
 export type PostgresDirectoryCandidate = { source: string; target: string; kind: 'table' | 'view'; create: boolean };
 export type PostgresDirectoryCapacity = { tables: number; creations: number; views: number };
+export type PostgresDirectorySelection = { category: Category; choices: string[]; open: boolean };
 export type PostgresStructureCatalogue = [PostgresStructureCatalogueObject[], PostgresStructureCatalogueObject[]];
 
 const qualified = (schema: string, name: string) => postgresIdentifier(schema) + '.' + postgresIdentifier(name);
@@ -57,20 +59,24 @@ function candidate({ name, targetName, source }: Row, create: boolean): Postgres
   return { ...pair, kind: source, create };
 }
 
-export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, disabled, add }: {
+export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, disabled, selection, changeSelection, configure, add }: {
   rows: Record<Category, Row[]>;
   filter: string;
   capacity: PostgresDirectoryCapacity;
   disabled: boolean;
+  selection: PostgresDirectorySelection;
+  changeSelection: Dispatch<SetStateAction<PostgresDirectorySelection>>;
+  configure(tables: PostgresStructureTablePair[]): void;
   add(items: PostgresDirectoryCandidate[]): Promise<boolean>;
 }) {
-  const [category, setCategory] = useState<Category>('matched');
+  const { category, choices } = selection;
   const [position, setPosition] = useState<{ filter: string; page: number }>();
-  const [choices, setChoices] = useState<string[]>([]);
+  const setChoices = (choices: string[]) => changeSelection(current => ({ ...current, choices }));
   const pageSize = 50;
   const actions = useMemo(() => new Map([...rows.matched.map(row => candidate(row, false)), ...rows.sourceOnly.map(row => candidate(row, true))]
     .flatMap(item => item ? [[item.source, item] as const] : [])), [rows]);
   const selected = choices.flatMap(name => actions.get(name) ?? []);
+  const missingTables = selected.filter(item => item.kind === 'table' && item.create).map(({ source, target }) => ({ source, target }));
   const chosen = new Set(selected.map(item => item.source));
   const visible = rows[category].filter(row => row.name.toLowerCase().includes(filter) || row.targetName?.toLowerCase().includes(filter));
   const page = position?.filter === filter ? position.page : 0;
@@ -100,11 +106,15 @@ export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, 
   }
 
   const pageChoices = withCandidates(pageRows.flatMap(row => actions.get(row.name) ?? []));
-  return <details className="schema-compare-catalogue-differences">
+  return <details className="schema-compare-catalogue-differences" open={selection.open} onToggle={event => {
+    const open = event.currentTarget.open;
+    changeSelection(current => open === current.open ? current : { ...current, open });
+  }}>
     <summary>{text.objectCatalogue} · {text.objectCategories.matched} {rows.matched.length} · {text.objectCategories.sourceOnly} {rows.sourceOnly.length} · {text.objectCategories.conflicts} {rows.conflicts.length}</summary>
     <fieldset className="schema-compare-catalogue-fields" disabled={disabled}>
       <Field label={text.catalogueCategory}><select aria-label={text.catalogueCategory} value={category} onChange={event => {
-        setCategory(event.target.value as Category); setPosition(undefined);
+        const category = event.target.value as Category;
+        changeSelection(current => ({ ...current, category })); setPosition(undefined);
       }}>{categories.map(value => <option key={value} value={value}>{text.objectCategories[value]}（{rows[value].length}）</option>)}</select></Field>
       {shown && <div className="inline-field">
         <button type="button" disabled={!pageChoices.length} onClick={() => setChoices([...chosen, ...pageChoices])}>{text.selectObjectPage}</button>
@@ -125,6 +135,7 @@ export function PostgresStructureCatalogueDifferences({ rows, filter, capacity, 
       </div>}
       <div className="inline-field">
         <button type="button" disabled={!selected.length} onClick={async () => { if (await add(selected)) setChoices([]); }}>{text.addCatalogueObjects}</button>
+        {missingTables.length > 0 && <button type="button" onClick={() => configure(missingTables)}>{text.configureCreation(missingTables.length)}</button>}
         <span>{text.selectedObjects(selected.length)}</span>
       </div>
     </fieldset>

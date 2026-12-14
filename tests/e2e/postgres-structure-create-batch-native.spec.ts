@@ -1262,7 +1262,7 @@ test('按异名 schema 配对目录，保留占用和方案并同步实际目标
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const origin = '来源."蓝', target = '目标.绿', empty = '空白目标';
   const object = (schema: string, name: string) => `${postgresIdentifier(schema)}.${postgresIdentifier(name)}`;
-  const [master, detail, report, occupied, reverse, extra] = ['主表', '明细', '汇总', '被占用', '反向占用', '目标独有'];
+  const [master, detail, report, occupied, reverse, extra, audit] = ['主表', '明细', '汇总', '被占用', '反向占用', '目标独有', '记录'];
   const namePair = (name: string) => `${object(origin, name)} → ${object(target, name)}`;
   const main = page.getByRole('dialog', { name: structure.title, exact: true });
   const batch = page.getByRole('dialog', { name: compare.title, exact: true });
@@ -1288,6 +1288,10 @@ test('按异名 schema 配对目录，保留占用和方案并同步实际目标
     await left.query(`CREATE SCHEMA ${postgresIdentifier(origin)};
       CREATE TABLE ${object(origin, master)}(id int PRIMARY KEY, note text);
       CREATE TABLE ${object(origin, detail)}(id int PRIMARY KEY, parent int REFERENCES ${object(origin, master)}(id));
+      CREATE TABLE ${object(origin, audit)}(id int PRIMARY KEY, detail int REFERENCES ${object(origin, detail)}(id));
+      INSERT INTO ${object(origin, master)} VALUES (7, '要复制的父键'), (9, '目标缺少的父键');
+      INSERT INTO ${object(origin, detail)} VALUES (1, 7), (2, 9);
+      INSERT INTO ${object(origin, audit)} VALUES (3, 1);
       CREATE VIEW ${object(origin, report)} AS SELECT child.id FROM ${object(origin, detail)} child
         JOIN ${object(origin, master)} parent ON parent.id=child.parent;
       CREATE TABLE ${object(origin, occupied)}(id int);
@@ -1296,6 +1300,7 @@ test('按异名 schema 配对目录，保留占用和方案并同步实际目标
     await right.query(`CREATE SCHEMA ${postgresIdentifier(target)}; CREATE SCHEMA ${postgresIdentifier(empty)};
       CREATE SCHEMA ${postgresIdentifier(origin)};
       CREATE TABLE ${object(origin, master)}(id int PRIMARY KEY);
+      CREATE TABLE ${object(origin, detail)}(id int PRIMARY KEY); INSERT INTO ${object(origin, detail)} VALUES (99);
       CREATE TABLE ${object(target, master)}(id int PRIMARY KEY, kept text);
       INSERT INTO ${object(target, master)} VALUES(7,'保留');
       CREATE SEQUENCE ${object(target, occupied)};
@@ -1354,6 +1359,44 @@ test('按异名 schema 配对目录，保留占用和方案并同步实际目标
     await expect(directory.getByText(compare.selectedObjects(3), { exact: true })).toBeVisible();
     await expect(queue).toHaveCount(0);
     await right.query(`DROP SEQUENCE ${object(target, detail)}`);
+
+    await directory.getByRole('button', { name: compare.configureCreation(1), exact: true }).click();
+    const single = page.getByRole('dialog', { name: transfer.createFromComparison, exact: true });
+    await expect(single.getByLabel(transfer.createSchema, { exact: true })).toHaveValue(target);
+    await expect(single.getByLabel(transfer.createName, { exact: true })).toHaveValue(detail);
+    await single.getByRole('button', { name: transfer.backToComparison, exact: true }).click();
+    await expect(directory.getByText(compare.selectedObjects(3), { exact: true })).toBeVisible();
+    await expect(category).toHaveValue('sourceOnly');
+
+    await directory.getByRole('checkbox', { name: `${namePair(audit)} · 表`, exact: true }).check();
+    await right.query(`REVOKE CREATE ON SCHEMA ${postgresIdentifier(target)} FROM ${postgresIdentifier(user)}`);
+    await directory.getByRole('button', { name: compare.configureCreation(2), exact: true }).click();
+    const creation = page.getByRole('dialog', { name: create.createFromComparison, exact: true });
+    const loadCreation = creation.getByRole('button', { name: create.load, exact: true });
+    const stageCreation = creation.getByRole('button', { name: transfer.stageCreation, exact: true });
+    const detailMode = creation.getByLabel(create.modeFor(object(origin, detail)), { exact: true });
+    const detailSchema = creation.getByLabel(create.schemaFor(object(origin, detail)), { exact: true });
+    const auditSchema = creation.getByLabel(create.schemaFor(object(origin, audit)), { exact: true });
+    await expect(creation.getByRole('group', { name: object(origin, detail), exact: true })).toBeVisible();
+    await expect(loadCreation).toBeEnabled();
+    await detailMode.selectOption('create-data');
+    await expect(detailSchema).toHaveValue(target);
+    await expect(auditSchema).toHaveValue(target);
+    await expect(stageCreation).toBeDisabled();
+    await right.query(`GRANT CREATE ON SCHEMA ${postgresIdentifier(target)} TO ${postgresIdentifier(user)}`);
+    await loadCreation.click();
+    await expect(stageCreation).toBeEnabled();
+    const entry = creation.getByRole('group', { name: object(origin, detail), exact: true });
+    await entry.getByText(create.sourceFilter, { exact: true }).click();
+    const form = entry.locator('form.filter-rule-form');
+    await form.getByLabel(zh.table.text009).selectOption('id');
+    await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await form.getByLabel(zh.table.text011).fill('1');
+    await form.locator('button[type="submit"]').click();
+    await stageCreation.click();
+    await expect(queue).toContainText(`${namePair(detail)} · ${compare.plannedFilteredData}`);
+    await expect(queue).toContainText(`${namePair(audit)} · ${compare.plannedCreation}`);
+    await expect(directory.getByText(compare.selectedObjects(2), { exact: true })).toBeVisible();
     await add.click();
     await expect(queue).toContainText(namePair(detail));
     await batch.getByRole('button', { name: compare.run, exact: true }).click();
@@ -1368,12 +1411,15 @@ test('按异名 schema 配对目录，保留占用和方案并同步实际目标
     await queue.getByRole('button', { name: compare.batchPlan, exact: true }).click();
     await expect(review.locator('pre')).toContainText(`REFERENCES ${object(target, master)}`);
     await expect(review.locator('pre')).toContainText(`CREATE VIEW ${object(target, report)}`);
+    await expect(review).toContainText(compare.copyRows(1));
     await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
     await review.getByRole('button', { name: compare.batchApply, exact: true }).click();
-    await expect(batch.getByRole('status')).toContainText('已同步并核对 3 项结构差异');
+    await expect(batch.getByRole('status')).toContainText('已同步并核对 4 项结构差异，已复制并核对 1 行');
     expect((await right.query(`SELECT * FROM ${object(target, master)}`)).rows).toEqual([{ id: 7, kept: '保留', note: null }]);
     expect((await right.query(`SELECT * FROM ${object(origin, master)}`)).fields.map(item => item.name)).toEqual(['id']);
-    await right.query(`INSERT INTO ${object(target, detail)} VALUES (1,7)`);
+    expect((await right.query(`SELECT * FROM ${object(origin, detail)}`)).rows).toEqual([{ id: 99 }]);
+    expect((await right.query(`SELECT * FROM ${object(target, detail)}`)).rows).toEqual([{ id: 1, parent: 7 }]);
+    expect((await right.query(`SELECT * FROM ${object(target, audit)}`)).rows).toEqual([]);
     expect((await right.query(`SELECT * FROM ${object(target, report)}`)).rows).toEqual([{ id: 1 }]);
     expect((await right.query('SELECT confrelid=$2::regclass AS bound FROM pg_constraint WHERE conrelid=$1::regclass AND contype=\'f\'',
       [object(target, detail), object(target, master)])).rows).toEqual([{ bound: true }]);

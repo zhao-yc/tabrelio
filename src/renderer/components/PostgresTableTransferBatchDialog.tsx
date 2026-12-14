@@ -27,7 +27,8 @@ type Entry = { table: string; schema: string; name: string; filters: FilterRule[
   targetScope: PostgresReplacementScope; targetFilters: FilterRule[]; targetFilterMode: FilterMode };
 type Catalogue = { tables: string[]; targets: string[]; schemas: string[] };
 type Mode = PostgresTableTransferBatchConfiguration['mode'];
-type ComparisonCreation = { candidates: readonly string[]; filter: string; tablePairs: readonly PostgresStructureTablePair[];
+export type PostgresCreationCandidate = { source: string; target?: string };
+type ComparisonCreation = { candidates: readonly PostgresCreationCandidate[]; preselect?: boolean; filter: string; tablePairs: readonly PostgresStructureTablePair[];
   onUncertain(): void; onStage?(tables: PostgresStructureCreationPair[]): string | undefined };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 const qualifiedName = ({ schema, name }: Pick<Entry, 'schema' | 'name'>) =>
@@ -36,6 +37,12 @@ const activeFilter = (rules: FilterRule[], mode: FilterMode) => rules.some(rule 
 const emptyTarget: Pick<Entry, 'mapping' | 'targetScope' | 'targetFilters' | 'targetFilterMode'> = {
   mapping: [], targetScope: '', targetFilters: [], targetFilterMode: 'all',
 };
+
+function creationEntry(table: string, target: string, schemas?: readonly string[]): Entry {
+  const relation = postgresRelationName(target);
+  const schema = schemas && !schemas.includes(relation.schema) ? schemas[0] ?? '' : relation.schema;
+  return { ...emptyTarget, table, name: relation.name, schema, filters: [], filterMode: 'all' };
+}
 /** 写入方式切换后要求重新确认替换范围，保留仍适用的字段配对。 */
 function resetWriteOptions(entry: Entry, mode: Mode): Pick<Entry, 'mapping' | 'targetScope'> {
   return { targetScope: '', mapping: postgresTableTransferUsesKey(mode) ? entry.mapping : entry.mapping.map(pair => ({ ...pair, key: false })) };
@@ -71,7 +78,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
 }) {
   const [{ source, target }, setSides] = useState(initial);
   const [directory, setDirectory] = useState<Catalogue>();
-  const [entries, setEntries] = useState<Entry[]>([]);
+  const [entries, setEntries] = useState<Entry[]>(() => fromComparison?.preselect
+    ? fromComparison.candidates.map(({ source, target }) => creationEntry(source, target ?? source)) : []);
   const [parentPairs, setParentPairs] = useState<PostgresStructureTablePair[]>([]);
   const [views, setViews] = useState<TransferView[]>([]);
   const [query, setQuery] = useState(fromComparison?.filter ?? '');
@@ -88,10 +96,15 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   const busy = !!running, disabled = busy || unknown || !!message;
   useEffect(() => { onDirtyChange(busy); return () => onDirtyChange(false); }, [busy, onDirtyChange]);
   useEffect(() => () => { active.current = undefined; }, []);
+  // 目录选中的批次固定两端连接，打开时复核权限和来源；失败后仍可用原读取入口重试。
+  const preselect = !!fromComparison?.preselect;
+  useEffect(() => { if (preselect) void load(); }, [preselect]);
 
+  const candidates = new Map(fromComparison?.candidates.map(({ source, target }) => [source, target]));
   const names = new Set(entries.map(entry => entry.table));
   const search = query.trim().toLowerCase();
-  const available = directory?.tables.filter(name => !names.has(name) && name.toLowerCase().includes(search)) ?? [];
+  const available = directory?.tables.filter(name => !names.has(name) &&
+    (name.toLowerCase().includes(search) || candidates.get(name)?.toLowerCase().includes(search))) ?? [];
   const hasScopes = !!(source.connectionId && source.database && target.connectionId && target.database);
   const creating = postgresTableTransferCreatesTable(mode);
   const newEntries = entries.filter(entry => postgresTableTransferCreatesTable(entry.mode ?? mode));
@@ -143,13 +156,15 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     if (active.current || disabled || !hasScopes) return;
     const taskId = uid();
     active.current = taskId; setRunning('catalogue'); clearPreview();
+    if (preselect) setDirectory(undefined);
     try {
       const next = await readCatalogue(scope(source), scope(target), !fromComparison);
       if (active.current !== taskId) return;
       if (fromComparison) {
-        const candidates = new Set(fromComparison.candidates);
         next.tables = next.tables.filter(name => candidates.has(name));
       }
+      const missing = preselect && entries.find(entry => !next.tables.includes(entry.table));
+      if (missing) throw Error(profileText.sourceMissing + ' ' + missing.table);
       setDirectory(next);
       setEntries(previous => previous.filter(entry => next.tables.includes(entry.table)));
       setSelection([]);
@@ -200,9 +215,8 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
     if (!directory || !selected.length || entries.length + selected.length > limit) return;
     edit(() => {
       const additions = selected.filter(name => available.includes(name)).map(table => {
-        const relation = postgresRelationName(table);
-        const schema = creating && !directory.schemas.includes(relation.schema) ? directory.schemas[0] ?? '' : relation.schema;
-        return { ...emptyTarget, table, name: relation.name, schema, filters: [], filterMode: 'all' as const };
+        const preferred = candidates.get(table);
+        return creationEntry(table, preferred ?? table, !preferred && creating ? directory.schemas : undefined);
       });
       setEntries([...entries, ...additions]); setSelection([]);
     });
@@ -213,7 +227,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
   }
 
   function writeModeOptions(entry: Entry, next: Mode) {
-    const schema = directory && postgresTableTransferCreatesTable(next) && !directory.schemas.includes(entry.schema)
+    const schema = directory && !candidates.get(entry.table) && postgresTableTransferCreatesTable(next) && !directory.schemas.includes(entry.schema)
       ? directory.schemas[0] ?? '' : entry.schema;
     return { ...resetWriteOptions(entry, next), schema };
   }
@@ -326,6 +340,7 @@ export function PostgresTableTransferBatchDialog({ connections, initial, onDirty
             </select></Field>
             <Field label={text.createName}><input aria-label={text.nameFor(entry.table)} value={entry.name} disabled={disabled}
               maxLength={63} onChange={event => update(entry.table, { name: event.target.value })}/></Field>
+            {directory && entry.schema && !directory.schemas.includes(entry.schema) && <p>{profileText.schemaMissing} {entry.schema}</p>}
           </div> :
             <Field label={text.targetTable}><select aria-label={text.targetFor(entry.table)} value={destination.table} disabled={disabled || !directory}
               onChange={event => update(entry.table, { ...emptyTarget,

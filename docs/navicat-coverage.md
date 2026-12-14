@@ -12,7 +12,7 @@ PostgreSQL 可以一轮比较已配对的表和普通视图，直接从同一结
 
 PostgreSQL 多表结构比较提供表和普通视图的统一目录差异。可跨类别勾选同名对象和源侧独有对象并加入清单，按准确限定名区分类型冲突与序列等名称占用。M02 继续为部分覆盖。[对象目录差异](development/postgres-structure-compare-20261202.md#对象目录差异)
 
-PostgreSQL 结构比较可在指定的两侧 schema 中按短名批量配对表和普通视图，按实际限定名标记占用，并把缺失对象指向选定的目标 schema。结构比较方案可复用 schema 匹配范围、表和视图配对及补建目标。载入前重新核对目录，视图恢复后重新比较再暂存。M02 继续为部分覆盖。[对象目录差异](development/postgres-structure-compare-20261202.md#对象目录差异)
+PostgreSQL 结构比较可在指定的两侧 schema 中按短名批量配对表和普通视图，按实际限定名标记占用，并把缺失对象指向选定的目标 schema。可从选中的缺表打开补建配置，带入其目标位置、逐表选择复制方式及筛选，再加入原同步清单。结构比较方案可复用 schema 匹配范围、表和视图配对及补建目标。载入前重新核对目录，视图恢复后重新比较再暂存。M01、M02 继续为部分覆盖。[对象目录差异](development/postgres-structure-compare-20261202.md#对象目录差异)
 
 MySQL 和 MariaDB 的结构比较方案可保存纯视图或表与视图的组合配对。载入时核对对象类型和连接绑定，换向时一并交换表与视图。M02 继续为部分覆盖。[保存和载入结构比较方案](development/schema-compare-connected-preview.md#保存和载入结构比较方案)
 

@@ -34,6 +34,7 @@ export const postgresStructureBatchZh = {
   batchLoading: '正在锁定、核对并同步所选目标表…', planning: '正在核对所选差异与外键依赖…',
   stagedCount: (count: number) => `已选择 ${count} 项差异`,
   createMissing: '补建目标表',
+  configureCreation: (count: number) => `配置所选 ${count} 张缺表`,
   createMissingBatch: '批量补建目标表',
   createMissingFor: (name: string) => `补建目标表 ${name}`,
   created: (name: string) => `已补建 ${name}，可手动配对`,

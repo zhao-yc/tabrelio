@@ -43,11 +43,11 @@ export function PostgresTableTransferDialog({ connections, onDirtyChange, onCrea
   onCreated(connectionId: string, table: string): void;
   onClose(): void;
   fromComparison?: { source: PostgresTableTransferEndpoint; target: Omit<PostgresTableTransferEndpoint, 'table'>;
-    tablePairs: PostgresStructureTablePair[]; onStage?(pair: PostgresStructureCreationPair): string | undefined };
+    targetTable?: string; tablePairs: PostgresStructureTablePair[]; onStage?(pair: PostgresStructureCreationPair): string | undefined };
   onUncertain?(): void;
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
-  const initialRelation = fromComparison && postgresRelationName(fromComparison.source.table);
+  const initialRelation = fromComparison && postgresRelationName(fromComparison.targetTable ?? fromComparison.source.table);
   const [source, setSource] = useState<PostgresTableTransferEndpoint>(fromComparison?.source ?? initial);
   const [target, setTarget] = useState<PostgresTableTransferEndpoint>(fromComparison ? { ...fromComparison.target, table: '' } : initial);
   const [mode, setMode] = useState<PostgresTableTransferMode>(fromComparison ? 'create-structure' : 'append');
