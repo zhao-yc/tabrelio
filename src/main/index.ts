@@ -803,7 +803,7 @@ async function chooseImportBatch(target: ImportBatchChoose, owner?: MainInvocati
 /** 预检凭证绑定原字节、文件解释和映射。任务编号和 UI 状态都不能替代它。 */
 function batchPreflightKey(input: FileImportPreflightInput): string {
   return JSON.stringify([input.format, input.encoding, input.csvDelimiter, input.csvHasHeader, input.csvRowRange, input.xmlOptions, input.txtOptions, input.excelOptions,
-    input.expectedSource?.sha256, input.expectedSource?.bytes, Object.entries(input.mapping).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)]);
+    input.expectedSource?.sha256, input.expectedSource?.bytes, input.conflict, Object.entries(input.mapping).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)]);
 }
 
 function batchImportPath(command: Command, input: FileImportPreflightInput & { batch?: ImportBatch }, owner?: MainInvocation) {
@@ -3580,7 +3580,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
           batchWorkbookSource = { grant, ...workbook.source };
         }
         const { batchToken, ...request } = input;
-        input = { ...request, ...batch };
+        input = { ...request, ...(command === 'files.preflight' ? { batchToken } : {}), ...batch };
       } else input = { ...input, filePath: resolveFileToken(files, input.fileToken, expected, checkFormat ? input.format : undefined) };
       break;
     }

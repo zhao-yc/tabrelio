@@ -41,7 +41,7 @@ export function validImportBatch(input: { batch?: ImportBatch; fileToken: string
     (input.format === 'xlsx'
       ? !!input.excelOptions && input.batch.sources[0].sheetId === input.excelOptions.sheetId && input.batch.sources.every(source => !!source.sheetId)
       : input.batch.sources.every(source => !Object.hasOwn(source, 'sheetId'))) &&
-    !Object.hasOwn(input, 'expectedSource') && !Object.hasOwn(input, 'conflict');
+    !Object.hasOwn(input, 'expectedSource');
 }
 
-export const importBatchInvalid = '批量导入须使用同一组已选择的数据文件及整批新增事务';
+export const importBatchInvalid = '批量导入须使用同一组已选择的数据文件及整批事务';

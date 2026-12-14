@@ -152,8 +152,8 @@ import { sqlFileImportMessage } from '../shared/sqlFileImport';
 import { SqlFileImportPositions } from './sqlFileImportPosition';
 import { createSqlFileImportEvidence, finishSqlFileImportEvidence, sqlFileImportTransaction, type SqlFileImportEvidence } from './sqlFileImportReceipt';
 import { excelImportConflict, fileImportConflict, type FileImportConflictSelection } from '../shared/fileImportConflict';
-import { readFileImportKeyCatalog } from './fileImportConflictCatalog';
-import { createFileImportConflictEvidence, finishFileImportConflictEvidence, importFileWithConflict, type FileImportConflictControl, type FileImportConflictEvidence } from './fileImportConflict';
+import { readFileImportKeySnapshot } from './fileImportConflictCatalog';
+import { ImportBatchSourceError, createFileImportConflictEvidence, finishFileImportConflictEvidence, importFileWithConflict, type FileImportConflictControl, type FileImportConflictEvidence } from './fileImportConflict';
 
 interface Session { id: string; connectionId: string; managed: ManagedConnection; busy: boolean; }
 interface MysqlQueryEditSnapshot {
@@ -1175,7 +1175,7 @@ export class Engine {
         if (!validXmlImport({ ...input, format: input.format, encoding: input.encoding })) throw Error(xmlImportZh.invalid);
         if (!validTxtImport({ ...input, format: input.format })) throw Error(txtImportZh.invalid);
         if (!validExcelImport({ ...input, format: input.format, encoding: input.encoding })) throw Error(excelImportZh.missing);
-        const conflict = fileImportConflict(input.format, input);
+        const conflict = fileImportConflict(input.format, input, !!batchFiles);
         // 指纹绑定必须在建连前拒绝批提交、冲突模式及其它格式，内部调用不能绕过IPC。
         this.assertExpectedImportSource(input, mode);
         if (conflict) {
@@ -1183,8 +1183,8 @@ export class Engine {
           const evidence = createFileImportConflictEvidence(input.taskId, conflict.mode);
           return this.withConflictImport(input, evidence, task => {
             const xml = input.format === 'xml' ? { xmlOptions: input.xmlOptions, requiredColumns: Object.keys(input.mapping), signal: task.managed.signal } : undefined;
-            const records = readRecords(input.filePath, input.format, input.encoding, input.csvDelimiter, input.csvHasHeader, { ...xml, ...csvRangeOption(input.csvRowRange), ...(input.txtOptions ? { txtOptions: input.txtOptions } : {}), ...(input.excelOptions ? { excelOptions: input.excelOptions } : {}), signal: task.managed.signal });
-            return importFileWithConflict({ connectionId: input.connectionId, database: input.database, table: input.table }, input.format, input.mapping, conflict, mode, records, evidence, this.conflictImportControl(task), xml?.xmlOptions.binaryBase64);
+            const records = batchFiles ? this.readImportBatch(task, input, batchFiles) : readRecords(input.filePath, input.format, input.encoding, input.csvDelimiter, input.csvHasHeader, { ...xml, ...csvRangeOption(input.csvRowRange), ...(input.txtOptions ? { txtOptions: input.txtOptions } : {}), ...(input.excelOptions ? { excelOptions: input.excelOptions } : {}), signal: task.managed.signal });
+            return importFileWithConflict({ connectionId: input.connectionId, database: input.database, table: input.table }, input.format, input.mapping, conflict, mode, records, evidence, this.conflictImportControl(task), xml?.xmlOptions.binaryBase64, input.batch?.schemaFingerprint);
           });
         }
         if (input.format === 'sql') {
@@ -1880,32 +1880,9 @@ export class Engine {
   private async readImportKeys(input: Input) {
     let expired = false, settled = false, cancelling: Promise<void> | undefined;
     const pending = this.withIndependentTask(input.connectionId, input.taskId, async (managed, control) => {
-      const context: StructureTaskContext = { managed, ...control };
-      const query = async <T>(sql: string, values: (string | number | boolean | null | Buffer)[] = []): Promise<T> => {
-        const actual = values.length ? inlineParameters(sql, values.map(value => Buffer.isBuffer(value) ? { type: 'binary' as const, base64: value.toString('base64') } : value)) : sql;
-        managed.serverStatus = undefined; managed.transactionStateKnown = false;
-        let warningKnown = false, warningBad = false;
-        const onPacket = (packet: { sql?: string; warningStatus?: number }) => { if (packet.sql === actual) { warningKnown = true; if (packet.warningStatus !== 0) warningBad = true; } };
-        managed.connection.on('dbark:session-state', onPacket);
-        try {
-          const rows = (await structureTaskQuery<T>(context, actual)).rows;
-          if (Array.isArray(rows)) { if (!warningKnown || warningBad) throw Error('匹配键目录读取警告未知或非零'); }
-          else {
-            const header = rows as ResultSetHeader;
-            if (!header || header.affectedRows !== 0 || header.warningStatus !== 0 || !Number.isInteger(header.serverStatus) || header.serverStatus < 0 || header.serverStatus > 65535) throw Error('匹配键目录事务未收到完整无警告ACK');
-            managed.serverStatus = header.serverStatus; managed.transactionStateKnown = true;
-            if (Boolean(header.serverStatus & 1) !== (sql === 'START TRANSACTION')) throw Error('匹配键目录事务状态与命令不一致');
-          }
-          return rows;
-        } finally { managed.connection.removeListener('dbark:session-state', onPacket); }
-      };
-      await query('SET SESSION lock_wait_timeout = 5');
-      await query('SET SESSION innodb_lock_wait_timeout = 5');
-      await query('START TRANSACTION');
-      // 错误/取消由独立任务严格关闭原物理连接，不在原命令未终态时抢发清理SQL。
-      await query(`SELECT 1 FROM ${qualified(input.database, input.table)} LIMIT 0`);
-      const result = await readFileImportKeyCatalog(managed, { connectionId: input.connectionId, database: input.database, table: input.table }, query);
-      await query('ROLLBACK'); control.checkCancelled(); return result.catalog;
+      const result = await readFileImportKeySnapshot({ managed, ...control },
+        { connectionId: input.connectionId, database: input.database, table: input.table });
+      return result.catalog;
     }, undefined, '读取导入匹配键', true);
     const timer = setTimeout(() => { if (settled) return; expired = true; cancelling = this.cancelTask(input.taskId); void cancelling.catch(() => undefined); }, 15000);
     timer.unref();
@@ -3017,7 +2994,7 @@ export class Engine {
         if (records !== file.records) throw Error('批次文件记录数变化');
       } catch {
         check();
-        throw Error(`第 ${index + 1} 个文件的内容、格式或记录数与扫描结果不符，请重新选择并预检`);
+        throw new ImportBatchSourceError(index);
       }
     }
   }

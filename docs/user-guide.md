@@ -1975,7 +1975,7 @@ CSV 导入的“CSV 分隔符”可选择逗号（默认）、分号或制表符
 
 需要跳过报表说明、注释或汇总时，可指定字段名记录号和首末数据记录号。引号内的换行按同一条记录处理。MySQL、MariaDB、PostgreSQL 和 SQLite 的现有表导入及新表向导均可使用，PostgreSQL 原生 COPY 保留选中记录的原字节语义。[CSV 按记录范围导入](development/csv-import-row-range-20261107.md)
 
-MySQL 和 MariaDB 的现有 InnoDB 基本表支持「多文件导入」。一次选择 2 至 16 个同结构的 CSV、TXT、JSON 或 XML 文件，共用字段映射并逐份预检，确认后在同一个事务中新增。选择「Excel（XLSX）」后也可点击「多文件导入」，逐本选表，共用行范围、文本协议及映射，再扫描和预检。[多文件导入](development/multi-file-import-20261107.md)
+MySQL 和 MariaDB 的现有 InnoDB 基本表支持「多文件导入」。一次选择 2 至 16 个同结构的 CSV、TXT、JSON 或 XML 文件，共用映射及冲突策略，逐份预检后在同一个事务中执行。默认只新增，也可选择主键或可靠唯一键来跳过已有记录或更新。选择「Excel（XLSX）」后也可点击「多文件导入」，逐本选表，共用行范围、文本协议及映射，再扫描和预检。[多文件导入](development/multi-file-import-20261107.md)
 
 PostgreSQL 单文件原生 CSV 在选定文件后可点击「检查整个 CSV 文件」。检查通过会显示所选数据记录数，并保留已配置的列映射。正式写入仍需点击确认导入。[原生 CSV 整文件检查](development/postgres-copy-csv-preflight-20261108.md)
 

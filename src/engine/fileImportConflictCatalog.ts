@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
+import type { ResultSetHeader } from 'mysql2';
+import { inlineParameters, qualified } from './sql';
+import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import type { TableInfo } from '../shared/contracts';
-import type { FileImportKeyCatalog } from '../shared/fileImportConflict';
+import { fileImportConflictText, type FileImportConflictSelection, type FileImportKeyCatalog } from '../shared/fileImportConflict';
 import { definitionOmittingSqlModes } from '../shared/tableColumnPatches';
 import type { ManagedConnection } from './connection';
 import * as metadata from './metadata';
@@ -10,6 +13,13 @@ import { crossCheckIndexStatistics, deriveStatisticsCapabilities } from './table
 
 export interface FileImportTarget { connectionId: string; database: string; table: string; }
 export type FileImportCatalogQuery = <T>(sql: string, params?: (string | number | boolean | null | Buffer)[]) => Promise<T>;
+
+/** 匹配客户端选择与本次读取的完整索引目录，原键变更后需重新选择。 */
+export function assertFileImportMatchKey(catalog: FileImportKeyCatalog, selection: FileImportConflictSelection): void {
+  if (catalog.schemaHash !== selection.schemaHash) throw Error(fileImportConflictText.stale);
+  const key = catalog.keys.find(item => item.name === selection.key.name);
+  if (!key?.reliable || JSON.stringify(key.columns) !== JSON.stringify(selection.key.columns)) throw Error(fileImportConflictText.noKey);
+}
 export interface FileImportCatalogRead { catalog: FileImportKeyCatalog; info: TableInfo; }
 
 /** 结构摘要不含自增下一个值；仅在表尾选项层删除AUTO_INCREMENT，列属性及字符串原样参与摘要。 */
@@ -79,4 +89,34 @@ export async function readFileImportKeyCatalog(managed: ManagedConnection, targe
   const structural = { dialect: managed.status.dialect, version: managed.status.version, database: target.database, table: target.table, engine: info.engine, charset: info.charset, collation: info.collation, columns: info.columns, items: document.items.map(item => item.raw), tail: structuralTail(document.tail.raw, context), statistics: rows.map(row => selected.map(name => row[name])) };
   const schemaHash = createHash('sha256').update(JSON.stringify(structural)).digest('hex');
   return { info, catalog: { ...target, schemaHash, keys } };
+}
+
+/** 获取持有目标元数据锁的短只读快照，扫描文件之前先收尾该事务。 */
+export async function readFileImportKeySnapshot(context: StructureTaskContext, target: FileImportTarget): Promise<FileImportCatalogRead> {
+  const { managed } = context;
+  const query = async <T>(sql: string, values: (string | number | boolean | null | Buffer)[] = []): Promise<T> => {
+    const actual = values.length ? inlineParameters(sql, values.map(value => Buffer.isBuffer(value) ? { type: 'binary' as const, base64: value.toString('base64') } : value)) : sql;
+    managed.serverStatus = undefined; managed.transactionStateKnown = false;
+    let warningKnown = false, warningBad = false;
+    const onPacket = (packet: { sql?: string; warningStatus?: number }) => { if (packet.sql === actual) { warningKnown = true; if (packet.warningStatus !== 0) warningBad = true; } };
+    managed.connection.on('dbark:session-state', onPacket);
+    try {
+      const rows = (await structureTaskQuery<T>(context, actual)).rows;
+      if (Array.isArray(rows)) { if (!warningKnown || warningBad) throw Error('匹配键目录读取警告未知或非零'); }
+      else {
+        const header = rows as ResultSetHeader;
+        if (!header || header.affectedRows !== 0 || header.warningStatus !== 0 || !Number.isInteger(header.serverStatus) || header.serverStatus < 0 || header.serverStatus > 65535) throw Error('匹配键目录事务未收到完整无警告ACK');
+        managed.serverStatus = header.serverStatus; managed.transactionStateKnown = true;
+        if (Boolean(header.serverStatus & 1) !== (sql === 'START TRANSACTION')) throw Error('匹配键目录事务状态与命令不一致');
+      }
+      return rows;
+    } finally { managed.connection.removeListener('dbark:session-state', onPacket); }
+  };
+  await query('SET SESSION lock_wait_timeout = 5');
+  await query('SET SESSION innodb_lock_wait_timeout = 5');
+  await query('START TRANSACTION');
+  // 错误/取消由独立任务严格关闭原物理连接，不在原命令未终态时抢发清理SQL。
+  await query(`SELECT 1 FROM ${qualified(target.database, target.table)} LIMIT 0`);
+  const result = await readFileImportKeyCatalog(managed, target, query);
+  await query('ROLLBACK'); context.checkCancelled(); return result;
 }

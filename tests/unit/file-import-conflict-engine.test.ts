@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ vi.mock('../../src/engine/connection', () => ({ connect: io.connect, execute: io
 vi.mock('../../src/engine/metadata', () => ({ tableInfo: io.metadata }));
 import { Engine } from '../../src/engine';
 import { ConnectionResourceOwner } from '../../src/engine/connectionResourceState';
+import { fileImportSchemaFingerprint } from '../../src/engine/fileImportPreflight';
 
 const profile: ConnectionProfile = { id: 'conflict-offline', name: '离线', dialect: 'mysql', host: 'never.invalid', port: 1, user: 'none', group: '', color: '#123456' };
 const target = { connectionId: profile.id, database: 'isolated', table: 'target' };
@@ -73,6 +75,38 @@ describe('CSV/JSON显式冲突策略正式入口旧缺项', () => {
 });
 
 describe('匹配键写入、事务与回执边界', () => {
+  it('以同一事务处理所有文件，第二份原字节变化时撤销第一份的匹配更新', async () => {
+    const catalog = await engine.handle('files.importKeys', { ...target, taskId: 'keys-batch' });
+    const records = ['id,value\nabc,new\n', 'id,value\nxyz,second\n'];
+    const batchFiles = await Promise.all(records.map(async (text, index) => {
+      const filePath = join(folder, `part-${index}.csv`);
+      await writeFile(filePath, text);
+      return { filePath, records: 1, expectedSource: { bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') } };
+    }));
+    const batch = { token: 'batch', schemaFingerprint: fileImportSchemaFingerprint(info),
+      sources: batchFiles.map(({ filePath: _filePath, ...proof }, index) => ({ ...proof, fileToken: `file-${index}` })) };
+    const request = { ...target, fileToken: 'file-0', filePath: batchFiles[0].filePath, batchFiles, batch,
+      format: 'csv', encoding: 'utf8', transactionMode: 'atomic', mapping: { id: 'id', value: 'value' },
+      conflict: { mode: 'upsert', schemaHash: catalog.schemaHash, key: { name: 'PRIMARY', columns: ['id'] } } };
+    step = (_managed, sql, values) => /FOR UPDATE$/.test(sql) ? { rows: values[0] === 'abc' ? [{ present: 1 }] : [], fields: [] } : undefined;
+    for (const [index, file] of batchFiles.entries()) {
+      const report = await engine.handle('files.preflight', { ...target, ...file, fileToken: `file-${index}`, taskId: `preflight-${index}`,
+        format: 'csv', encoding: 'utf8', mapping: request.mapping, batchToken: batch.token, conflict: request.conflict });
+      expect(report).toMatchObject({ complete: true, validRecords: 1, schemaFingerprint: batch.schemaFingerprint });
+    }
+    io.execute.mockClear();
+    const done = await engine.handle('files.import', { ...request, taskId: 'batch-success' });
+    expect(fileImportConflictReportSchema.parse(done.conflicts)).toMatchObject({ termination: 'completed', readRecords: 2, committed: { matchedUpdates: 1, inserted: 1 } });
+    expect(io.execute.mock.calls.map(([, sql]) => sql).filter(sql => sql === 'START TRANSACTION' || sql === 'COMMIT')).toEqual(['START TRANSACTION', 'COMMIT']);
+
+    io.execute.mockClear();
+    await writeFile(batchFiles[1].filePath, records[1].replace('second', 'edited'));
+    const failed = await engine.handle('files.import', { ...request, taskId: 'batch-changed' });
+    expect(fileImportConflictReportSchema.parse(failed.conflicts)).toMatchObject({ termination: 'failed', currentBatch: 'rolled-back',
+      acknowledged: { matchedUpdates: 1 }, committed: { matchedUpdates: 0, inserted: 0 }, failure: { stage: 'read', message: expect.stringContaining('第 2 个文件') } });
+    expect(io.execute.mock.calls.map(([, sql]) => sql).filter(sql => sql === 'START TRANSACTION' || sql === 'COMMIT' || sql === 'ROLLBACK')).toEqual(['START TRANSACTION', 'ROLLBACK']);
+  });
+
   it.each(['[{"id":"abc","value":true}]', '[{"id":"abc"}]'])('跳过已有不读取不会写入的坏值或缺失payload：%s', async source => {
     const result = await run('skip-existing', { format: 'json' }, source);
     expect(result.conflicts).toMatchObject({ termination: 'completed', readRecords: 1, committed: { skippedExisting: 1 } });

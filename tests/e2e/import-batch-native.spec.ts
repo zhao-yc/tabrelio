@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { importBatchZh as text } from '../../src/renderer/components/ImportBatchDialog';
 import { zh } from '../../src/renderer/locales/zh-CN';
+import { fileImportConflictZh } from '../../src/renderer/locales/fileImportConflict.zh-CN';
 import { txtImportZh } from '../../src/shared/txtImport';
 import { excelImportZh } from '../../src/shared/excelTransfer';
 import { excelTransferZh } from '../../src/renderer/locales/excelTransfer.zh-CN';
@@ -30,6 +31,8 @@ for (const format of ['csv', 'txt', 'json', 'xml', 'xlsx'] as const) test('多�
   await isolatedDatabase(async ({ observer, database, connectionId }) => {
     await observer.query('USE ??', [database]);
     await observer.query('CREATE TABLE batch_target (id INT PRIMARY KEY, note TEXT, exact_value BIGINT, raw_value BLOB) ENGINE=InnoDB');
+    const keyed = format === 'xlsx';
+    if (keyed) await observer.query("INSERT INTO batch_target (id,note) VALUES (1,'已有原值')");
     const first = join(dataDir, '第一份.' + format), second = join(dataDir, '第二份.' + format);
     const [initial, original] = format === 'xlsx' ? ['', ''] : sources[format];
     const secondWorkbook = (note: string) => writeXlsxImportFixture(second, ['payload', 'raw_value', 'exact_value', 'id'],
@@ -65,6 +68,14 @@ for (const format of ['csv', 'txt', 'json', 'xml', 'xlsx'] as const) test('多�
     const modal = page.getByRole('dialog', { name: text.title, exact: true });
     const records = async () => (await observer.query<RowDataPacket[]>('SELECT id, note' +
       (format === 'xlsx' ? ', CAST(exact_value AS CHAR) AS exact_text, HEX(raw_value) AS raw_hex' : '') + ' FROM batch_target ORDER BY id'))[0];
+    const baseline = await records();
+    const chooseConflict = async () => {
+      if (!keyed) return;
+      await modal.getByLabel(fileImportConflictZh.mode, { exact: true }).selectOption('upsert');
+      const key = modal.getByLabel(fileImportConflictZh.key, { exact: true });
+      await expect(key.locator('option[value="PRIMARY"]')).toBeAttached();
+      await key.selectOption('PRIMARY');
+    };
     const confirm = modal.getByRole('button', { name: text.commit, exact: true });
     const preflight = modal.getByRole('button', { name: text.preflight, exact: true });
     const selectWorkbookSheets = async () => {
@@ -99,7 +110,7 @@ for (const format of ['csv', 'txt', 'json', 'xml', 'xlsx'] as const) test('多�
           await scan.click();
           await expect(modal).toContainText('第 2 个文件未通过扫描。工作簿在读取目录后已变化');
           await expect(confirm).toBeDisabled();
-          expect(await records()).toEqual([]);
+          expect(await records()).toEqual(baseline);
           await secondWorkbook('第二份🚢');
           scan = await selectWorkbookSheets();
         }
@@ -113,15 +124,17 @@ for (const format of ['csv', 'txt', 'json', 'xml', 'xlsx'] as const) test('多�
       await expect(confirm).toBeDisabled();
       const payload = modal.getByLabel(text.mapping('payload'), { exact: true });
       await payload.selectOption('note');
+      await chooseConflict();
       await preflight.click();
       await expect(modal.getByText(text.checked(2), { exact: true })).toBeVisible();
       await expect(confirm).toBeEnabled();
       await payload.selectOption('');
       await expect(confirm).toBeDisabled();
       await payload.selectOption('note');
+      await chooseConflict();
       await preflight.click();
       await expect(modal.getByText(text.checked(2), { exact: true })).toBeVisible();
-      expect(await records()).toEqual([]);
+      expect(await records()).toEqual(baseline);
       if (changed) {
         if (format === 'xlsx') await secondWorkbook('预检完成后变化');
         else await writeFile(second, original.replace('汇总', '改动'));
@@ -129,13 +142,13 @@ for (const format of ['csv', 'txt', 'json', 'xml', 'xlsx'] as const) test('多�
       else if (format === 'csv') await modal.screenshot({ path: info.outputPath('CSV 多文件预检确认.png') });
       await confirm.click();
       if (changed) {
-        await expect(modal).toContainText('整文件目标表事务已确认回滚');
+        await expect(modal).toContainText(keyed ? fileImportConflictZh.batches['rolled-back'] : '整文件目标表事务已确认回滚');
         await expect(modal).toContainText('第 2 个文件');
-        expect(await records()).toEqual([]);
+        expect(await records()).toEqual(baseline);
         if (format === 'xlsx') await secondWorkbook('第二份🚢');
         else await writeFile(second, original);
       } else {
-        await expect(modal.getByText(text.committed(2, 2), { exact: true })).toBeVisible();
+        await expect(modal.getByText(keyed ? fileImportConflictZh.completed : text.committed(2, 2), { exact: true })).toBeVisible();
         expect(await records()).toEqual(format === 'xlsx' ? [
           { id: 1, note: null, exact_text: '9223372036854775807', raw_hex: '00FF' },
           { id: 2, note: '第二份🚢', exact_text: '-9223372036854775808', raw_hex: '' },
@@ -154,5 +167,5 @@ for (const format of ['csv', 'txt', 'json', 'xml', 'xlsx'] as const) test('多�
       await writeFile(info.outputPath('第一份合成样例.csv'), initial);
       await writeFile(info.outputPath('第二份合成样例.csv'), original);
     }
-  }, info, { captureFailureScreenshot: false });
+  }, info, { captureFailureScreenshot: false, ...(process.env.DBARK_IMPORT_BATCH_DIALECT === 'mariadb' ? { dialect: 'mariadb' } : {}) });
 });

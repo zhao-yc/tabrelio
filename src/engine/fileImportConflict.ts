@@ -7,7 +7,8 @@ import type { FileImportTransactionMode } from '../shared/fileImportTransaction'
 import type { ManagedConnection } from './connection';
 import { deserializeCell, identifier, qualified, typedCellPlaceholder } from './sql';
 import { mappedImportValue, validateLosslessImport } from './losslessImport';
-import { readFileImportKeyCatalog, type FileImportCatalogQuery, type FileImportTarget } from './fileImportConflictCatalog';
+import { assertFileImportMatchKey, readFileImportKeyCatalog, type FileImportCatalogQuery, type FileImportTarget } from './fileImportConflictCatalog';
+import { fileImportSchemaFingerprint } from './fileImportPreflight';
 
 type DriverValue = string | number | boolean | null | Buffer;
 interface QueryHooks<T> { submitted?(): void; acknowledged?(rows: T): void; }
@@ -20,6 +21,9 @@ export interface FileImportConflictControl {
   progress(records: number): void;
 }
 export interface FileImportConflictEvidence { result: FileImportResult; finalCommitAcknowledged: boolean; committing: boolean; finalCommit: boolean; }
+export class ImportBatchSourceError extends Error {
+  constructor(index: number) { super(`第 ${index + 1} 个文件的内容、格式或记录数与扫描结果不符，请重新选择并预检`); }
+}
 const emptyCounts = (): FileImportConflictCounts => ({ inserted: 0, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 });
 
 /** 不把策略或请求字段带入回执；固定任务身份与零计数，准备失败同样有结构化事实。 */
@@ -70,7 +74,7 @@ function mappingOf(input: object, info: Awaited<ReturnType<typeof readFileImport
 }
 
 /** 非默认导入独占原连接；每500条已处理源记录提交，跳过也计批边界，所有错误均停止而不重放。 */
-export async function importFileWithConflict(target: FileImportTarget, format: RecordImportFormat, mapping: object, selection: FileImportConflictSelection, mode: FileImportTransactionMode, records: AsyncIterable<DataRow>, evidence: FileImportConflictEvidence, control: FileImportConflictControl, xmlBase64 = false): Promise<FileImportResult> {
+export async function importFileWithConflict(target: FileImportTarget, format: RecordImportFormat, mapping: object, selection: FileImportConflictSelection, mode: FileImportTransactionMode, records: AsyncIterable<DataRow>, evidence: FileImportConflictEvidence, control: FileImportConflictControl, xmlBase64 = false, batchSchema?: string): Promise<FileImportResult> {
   const report = evidence.result.conflicts!;
   let stage: NonNullable<FileImportConflictReport['failure']>['stage'] = 'prepare-batch', currentRecord: number | undefined;
   let started = false, committing = false, prepared: Awaited<ReturnType<typeof readFileImportKeyCatalog>> | undefined, mapped: [string, string][] | undefined, processed = 0;
@@ -83,9 +87,8 @@ export async function importFileWithConflict(target: FileImportTarget, format: R
     await control.query<ResultSetHeader>('START TRANSACTION', [], { submitted: () => { started = true; report.currentBatch = 'pending'; }, acknowledged: rows => header(rows, control, true, 0) });
     await catalogQuery<unknown[]>(`SELECT 1 FROM ${qualified(target.database, target.table)} LIMIT 0`);
     prepared = await readFileImportKeyCatalog(control.managed, target, catalogQuery);
-    if (prepared.catalog.schemaHash !== selection.schemaHash) throw Error(text.stale);
-    const key = prepared.catalog.keys.find(key => key.name === selection.key.name);
-    if (!key?.reliable || JSON.stringify(key.columns) !== JSON.stringify(selection.key.columns)) throw Error(text.noKey);
+    assertFileImportMatchKey(prepared.catalog, selection);
+    if (batchSchema && fileImportSchemaFingerprint(prepared.info) !== batchSchema) throw Error(text.stale);
     mapped = mappingOf(mapping, prepared.info, selection); processed = 0;
   };
   /** COMMIT发送与完整ACK分别入账；结果未知时不补发ROLLBACK冒充撤销。 */
@@ -144,7 +147,8 @@ export async function importFileWithConflict(target: FileImportTarget, format: R
   } catch (error) {
     if (!evidence.finalCommitAcknowledged) {
       report.termination = control.cancelled() ? 'cancelled' : 'failed';
-      report.failure = { stage: readStage(), message: fileImportConflictMessage(stage === 'read' ? '读取源文件失败；请核对文件内容、编码及读取权限' : error instanceof Error ? error.message : '导入处理失败'), ...(currentRecord ? { record: currentRecord } : {}) };
+      const message = stage === 'read' && !(error instanceof ImportBatchSourceError) ? '读取源文件失败；请核对文件内容、编码及读取权限' : error instanceof Error ? error.message : '导入处理失败';
+      report.failure = { stage: readStage(), message: fileImportConflictMessage(message), ...(currentRecord ? { record: currentRecord } : {}) };
       if (!committing && started) {
         report.currentBatch = 'rollback-unconfirmed';
         try { const rows = await control.rollback(); header(rows, control, false, 0); report.currentBatch = 'rolled-back'; }

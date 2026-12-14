@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { importBatchLimit, type ImportBatchChoice, type ImportBatchChoose } from '../../shared/fileImportBatch';
 import { excelImportDefaults, excelImportSettingsSchema, excelImportZh, type ExcelImportOptions } from '../../shared/excelTransfer';
 import { ExcelBatchSheetFields, ExcelImportSettingsFields } from './ExcelImportFields';
 import type { ImportFileInspectOutput, ImportFileReadOptions } from '../../shared/importNewTable';
 import type { FileImportResult } from '../../shared/sqlFileImport';
+import { fileImportConflictReportSchema, type FileImportConflictReport } from '../../shared/fileImportConflict';
 import { cellPreview, errorMessage, invoke, uid } from '../lib';
+import { ImportConflictController, initialImportConflictState, type ImportConflictMode, type ImportConflictSource, type ImportConflictState } from '../importConflict';
 import { matchImportColumns, type ImportMappingAction } from '../importMapping';
+import { ImportConflictFields } from './ImportConflictFields';
+import { ImportConflictReport } from './ImportConflictReport';
 import { ImportMappingActions } from './ImportMappingActions';
 import { ErrorBox, Modal } from './ui';
 
@@ -51,17 +55,30 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
   const [progress, setProgress] = useState('');
   const [error, setError] = useState('');
   const [result, setResult] = useState<FileImportResult>();
+  const [conflictReport, setConflictReport] = useState<FileImportConflictReport | null>();
+  const [conflictState, setConflictState] = useState(initialImportConflictState);
   const [submitted, setSubmitted] = useState(false);
   const selection = useRef<ImportBatchChoice | undefined>(undefined);
   const operation = useRef<Operation | undefined>(undefined);
   const mounted = useRef(false);
   const submittedRef = useRef(false);
-  const confirmation = useRef<{ scan: Scan; schema: string } | undefined>(undefined);
+  const confirmation = useRef<{ scan: Scan; schema: string; conflict: ImportConflictState } | undefined>(undefined);
   const original = useRef({ target, current });
   const stillCurrent = () => original.current.current() && current() &&
     original.current.target.connectionId === target.connectionId && original.current.target.database === target.database &&
     original.current.target.table === target.table;
   const valid = stillCurrent();
+  const currentRef = useRef(stillCurrent); currentRef.current = stillCurrent;
+  const conflictSource = useMemo<ImportConflictSource | null>(() => scan ? {
+    ...target, identity: uid(), connectionVersion: 0, revision: 0, mapping,
+    rows: scan.files.flatMap(file => file.rows),
+  } : null, [scan, mapping, target.connectionId, target.database, target.table]);
+  const conflictSourceRef = useRef(conflictSource); conflictSourceRef.current = conflictSource;
+  const [conflictController] = useState(() => new ImportConflictController({
+    current: source => mounted.current && !submittedRef.current && currentRef.current() && conflictSourceRef.current === source,
+    read: (source, taskId) => invoke('files.importKeys', { connectionId: source.connectionId, database: source.database, table: source.table, taskId }),
+    cancel: taskId => invoke('query.cancel', { taskId }), uid,
+  }, setConflictState));
   const release = (choice?: ImportBatchChoice) => {
     if (choice) void invoke('files.releaseImportBatch', { token: choice.token }).catch(() => undefined);
   };
@@ -70,11 +87,12 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
     mounted.current = true;
     return () => {
       mounted.current = false;
+      conflictController.dispose();
       const active = operation.current;
       if (active?.taskId && !active.cancelling) void invoke('query.cancel', { taskId: active.taskId }).catch(() => undefined);
       release(selection.current);
     };
-  }, []);
+  }, [conflictController]);
 
   function begin(): Operation | undefined {
     if (!mounted.current || !stillCurrent() || operation.current || submittedRef.current) return;
@@ -103,11 +121,23 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
     if (active.taskId) active.cancelling = invoke('query.cancel', { taskId: active.taskId }).catch(reason => fail(active, reason));
   }
   function invalidatePreview() { confirmation.current = undefined; setVerified(false); }
+  /** 文件、映射或策略任一变化都使整批预检凭证失效。 */
+  function resetConflict() { invalidatePreview(); conflictController.reset(); }
+  function changeConflictMode(mode: ImportConflictMode) {
+    if (operation.current || !conflictSource || !conflictController.current(conflictSource, conflictState)) return;
+    invalidatePreview();
+    void conflictController.chooseMode(conflictSource, mode, conflictState);
+  }
+  function changeConflictKey(key: string) {
+    if (operation.current || !conflictSource || !conflictController.current(conflictSource, conflictState)) return;
+    invalidatePreview();
+    conflictController.chooseKey(conflictSource, key, conflictState);
+  }
 
   const selectedSheets = choiceList.length >= 2 && choiceList.every(file => file.sheets?.some(sheet => sheet.id === sheetIds[file.token]));
   const canScanWorkbooks = selectedSheets && excelImportSettingsSchema.safeParse(excelSettings).success;
   const optionsFor = (sheetId?: string): Options => sheetId ? { ...options, excelOptions: { ...excelSettings, sheetId } } : options;
-  function clearScan() { invalidatePreview(); setScan(undefined); setMapping({}); }
+  function clearScan() { resetConflict(); setScan(undefined); setMapping({}); }
   function editWorkbookOptions(change: () => void) {
     if (operation.current || submittedRef.current || !stillCurrent()) return;
     change(); clearScan(); setError('');
@@ -160,18 +190,20 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
 
   function map(action: ImportMappingAction) {
     if (!scan || operation.current || submittedRef.current || !stillCurrent()) return;
-    invalidatePreview();
+    resetConflict();
     const selected = matchImportColumns(action, scan.columns, scan.targets.map(name => ({ name })));
     setMapping(Object.fromEntries(scan.columns.map((name, index) => [name, selected[index]?.name ?? ''])));
   }
   const selectedMapping = Object.fromEntries(Object.entries(mapping).filter(([, value]) => value));
   const mapped = Object.values(selectedMapping);
   const mappingReady = mapped.length > 0 && new Set(mapped).size === mapped.length;
+  const conflictReady = conflictController.canExecute(conflictSource, conflictState);
   const total = scan?.files.reduce((sum, file) => sum + file.records, 0) ?? 0;
 
   async function preflight() {
     const choice = selection.current;
-    if (!scan || !mappingReady || !choice) return;
+    if (!scan || !mappingReady || !choice || !conflictReady) return;
+    const conflict = conflictController.selection(conflictSource, conflictState);
     const active = begin();
     if (!active) return;
     invalidatePreview();
@@ -183,6 +215,7 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
         const taskId = uid(); active.taskId = taskId;
         const report = await invoke('files.preflight', {
           ...target, ...optionsFor(file.sheetId), taskId, fileToken: file.token, expectedSource: file.source, batchToken: choice.token, mapping: selectedMapping,
+          ...(conflict ? { conflict } : {}),
         });
         active.taskId = undefined;
         assertCurrent(active);
@@ -195,7 +228,7 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
         schema = report.schemaFingerprint;
       }
       if (!schema) throw Error('未取得目标表结构指纹。');
-      confirmation.current = { scan, schema }; setVerified(true);
+      confirmation.current = { scan, schema, conflict: conflictState }; setVerified(true);
     } catch (reason) { fail(active, reason); }
     finally { await finish(active); }
   }
@@ -203,7 +236,8 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
   async function commit() {
     const choice = selection.current;
     const checked = confirmation.current;
-    if (!scan || !choice || checked?.scan !== scan || !mappingReady) return;
+    if (!scan || !choice || checked?.scan !== scan || checked.conflict !== conflictState || !mappingReady || !conflictReady) return;
+    const conflict = conflictController.selection(conflictSource, conflictState);
     const active = begin();
     if (!active) return;
     invalidatePreview(); submittedRef.current = true; setSubmitted(true);
@@ -213,12 +247,22 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
       const receipt = await invoke('files.import', {
         ...target, ...optionsFor(scan.files[0].sheetId), taskId, fileToken: scan.files[0].token,
         mapping: selectedMapping, transactionMode: 'atomic',
+        ...(conflict ? { conflict } : {}),
         batch: { token: choice.token, schemaFingerprint: checked.schema, sources: scan.files.map(file => ({
           fileToken: file.token, expectedSource: file.source, records: file.records, ...(file.sheetId ? { sheetId: file.sheetId } : {}),
         })) },
       });
-      if (mounted.current) setResult(receipt);
-    } catch (reason) { fail(active, Error(importBatchZh.failed + ' ' + errorMessage(reason))); }
+      if (mounted.current && conflict) {
+        const parsed = fileImportConflictReportSchema.safeParse(receipt.conflicts);
+        // 单事务回执必须覆盖本批预检总数，失败时也不能宣称部分提交。
+        setConflictReport(parsed.success && parsed.data.taskId === taskId && parsed.data.mode === conflict.mode &&
+          (parsed.data.termination === 'completed' ? parsed.data.readRecords === total : Object.values(parsed.data.committed).every(count => count === 0))
+          ? parsed.data : null);
+      } else if (mounted.current) setResult(receipt);
+    } catch (reason) {
+      if (mounted.current && conflict) setConflictReport(null);
+      fail(active, Error(importBatchZh.failed + ' ' + errorMessage(reason)));
+    }
     finally { await finish(active); }
   }
 
@@ -229,7 +273,7 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
   return <Modal title={importBatchZh.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
       <p>{target.database}.{target.table} · {options.format.toUpperCase()} · {options.encoding.toUpperCase()}</p>
-      <p className="muted">一次选择 2 至 {importBatchLimit} 个文件，{workbook ? '逐本选择工作表，共用行范围、文本协议和字段映射。' : '共用前一步的编码、格式选项和本页字段映射。'}全部文件使用一次事务新增。</p>
+      <p className="muted">一次选择 2 至 {importBatchLimit} 个文件，{workbook ? '逐本选择工作表，共用行范围、文本协议和字段映射。' : '共用前一步的编码、格式选项和本页字段映射。'}全部文件使用同一个事务。</p>
       {!submitted && <button type="button" disabled={!valid || busy} onClick={() => void chooseAndScan(true)}>{workbook ? importBatchZh.chooseWorkbooks : importBatchZh.choose}</button>}
       {workbook && selection.current && <><div className="form-grid">
         <ExcelBatchSheetFields batch={selection.current} selected={sheetIds} disabled={!valid || busy || submitted}
@@ -255,14 +299,17 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
           <span className="truncate">{name || '空字段名'}</span>
           <select aria-label={importBatchZh.mapping(name)} value={mapping[name] ?? ''} disabled={!valid || busy || submitted}
             onChange={event => { if (!operation.current && !submittedRef.current && stillCurrent()) {
-              invalidatePreview(); setMapping({ ...mapping, [name]: event.target.value });
+              resetConflict(); setMapping({ ...mapping, [name]: event.target.value });
             } }}>
             <option value="">{importBatchZh.select}</option>
             {scan.targets.map(value => <option value={value} key={value} disabled={value !== mapping[name] && mapped.includes(value)}>{value}</option>)}
           </select>
         </label>)}</div>
-        {!submitted && <button type="button" disabled={!valid || busy || !mappingReady} onClick={() => void preflight()}>{importBatchZh.preflight}</button>}
+        <ImportConflictFields state={conflictState} source={conflictSource} busy={!valid || busy || submitted}
+          onMode={changeConflictMode} onKey={changeConflictKey} onRefresh={() => changeConflictMode(conflictState.mode)}/>
+        {!submitted && <button type="button" disabled={!valid || busy || !mappingReady || !conflictReady} onClick={() => void preflight()}>{importBatchZh.preflight}</button>}
         {verified && <p role="status">{importBatchZh.checked(scan.files.length)}</p>}
+        {conflictReport !== undefined && <ImportConflictReport report={conflictReport}/>}
         {result && (result.rows === total ? <p className="success-box" role="status">{importBatchZh.committed(scan.files.length, total)}</p>
           : <p className="error-box">{importBatchZh.failed}</p>)}
       </>}
@@ -274,7 +321,7 @@ export function ImportBatchDialog({ target, options, initialExcelSettings, curre
       <button type="button" disabled={busy} onClick={close}>{submitted ? importBatchZh.close : importBatchZh.back}</button>
       <span className="grow"/>
       {busy && <button type="button" disabled={operation.current?.cancelled} onClick={cancel}>{importBatchZh.cancel}</button>}
-      {!submitted && <button type="button" className="primary" disabled={!valid || busy || !verified} onClick={() => void commit()}>{importBatchZh.commit}</button>}
+      {!submitted && <button type="button" className="primary" disabled={!valid || busy || !verified || !conflictReady} onClick={() => void commit()}>{importBatchZh.commit}</button>}
     </footer>
   </Modal>;
 }

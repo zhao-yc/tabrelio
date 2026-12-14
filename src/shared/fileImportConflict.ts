@@ -63,9 +63,9 @@ function readConflictSelection(input: object, supported: boolean): FileImportCon
   value.key = key; return fileImportConflictSelectionSchema.parse(value);
 }
 
-/** 通用数据文件保留原适用范围，工作簿冲突策略只由核对工作表指纹的入口接收。 */
-export function fileImportConflict(format: string, input: object): FileImportConflictSelection | undefined {
-  return readConflictSelection(input, format !== 'xlsx' && recordImportFormats.includes(format as RecordImportFormat));
+/** 通用工作簿入口只在逐本绑定预检指纹的批次内接受冲突策略。 */
+export function fileImportConflict(format: string, input: object, workbookBatch = false): FileImportConflictSelection | undefined {
+  return readConflictSelection(input, (format !== 'xlsx' || workbookBatch) && recordImportFormats.includes(format as RecordImportFormat));
 }
 
 export function excelImportConflict(input: object): FileImportConflictSelection | undefined {

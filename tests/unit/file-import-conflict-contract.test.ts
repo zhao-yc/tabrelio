@@ -44,7 +44,7 @@ describe('CSV/JSON显式冲突策略契约', () => {
     for (const value of [inherited, accessor, hidden, { ...input(), conflict: nested }, { ...input(), conflict: { ...selection(), key: { name: 'PRIMARY', columns: columnGetter } } }]) expect(() => validateCommand('files.import', value)).toThrow();
     expect(reads).toBe(0);
   });
-  it('工作簿只在带工作表指纹的 Excel 入口接受显式匹配键', () => {
+  it('工作簿须绑定单表预览指纹或整批逐本预检的工作表指纹', () => {
     const { format: _format, encoding: _encoding, mapping, ...target } = input();
     const workbook = { ...target, sheetId: 'sheet', headerRow: 1, protocol: 'dbark-v1', fingerprint: hash,
       mapping: Object.entries(mapping).map(([source, target]) => ({ source, target })) };
@@ -57,6 +57,18 @@ describe('CSV/JSON显式冲突策略契约', () => {
     expect(() => validateCommand('excel.import', { ...workbook, get conflict() { reads++; return selection(); } })).toThrow();
     expect(reads).toBe(0);
     expect(() => validateCommand('files.import', { ...input(), format: 'xlsx', excelOptions: { sheetId: 'sheet', headerRow: 1, protocol: 'dbark-v1' }, conflict: selection() })).toThrow();
+    const expectedSource = { sha256: hash, bytes: 100 };
+    const excelOptions = { sheetId: 'sheet', headerRow: 1, protocol: 'dbark-v1' };
+    const batch = { token: 'batch', schemaFingerprint: hash, sources: [
+      { fileToken: 'file', sheetId: 'sheet', records: 1, expectedSource },
+      { fileToken: 'other', sheetId: 'second', records: 2, expectedSource },
+    ] };
+    const request = { ...input(), format: 'xlsx', excelOptions, conflict: selection(), transactionMode: 'atomic', batch };
+    expect(validateCommand('files.import', request)).toEqual(request);
+    expect(() => validateCommand('files.import', { ...request, transactionMode: 'batch' })).toThrow();
+    const preflight = { ...input(), format: 'xlsx', excelOptions, expectedSource, conflict: selection(), batchToken: 'batch' };
+    expect(validateCommand('files.preflight', preflight)).toEqual(preflight);
+    expect(() => validateCommand('files.preflight', { ...preflight, batchToken: undefined })).toThrow();
   });
   it('配置深复制，列顺序精确且不能稀疏、重复或借数组附加属性', () => {
     const source = selection(), parsed = fileImportConflict('json', { conflict: source })!;
