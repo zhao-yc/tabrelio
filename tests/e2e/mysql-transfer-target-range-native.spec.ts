@@ -208,12 +208,14 @@ test('逐表混合写入并复核保留子行的外键', async ({}, info) => {
 });
 
 test('按目标范围替换数据，保留未命中记录并校验其外键', async ({}, info) => {
-  test.setTimeout(115000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
+  const reuseDb = process.env.DBARK_TRANSFER_REUSE_TARGET_DATABASE;
+  test.setTimeout(reuseDb ? 145000 : 115000);
   const password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
   const ports = [process.env.DBARK_TRANSFER_SOURCE_PORT, process.env.DBARK_TRANSFER_TARGET_PORT].map(Number);
   if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL ||
       dialect !== 'mysql' && dialect !== 'mariadb' || !/^tabrelio_js_[a-f0-9]{12}$/.test(sourceDb) || targetDb !== sourceDb + '_copy' ||
+      (reuseDb && reuseDb !== sourceDb + '_next') ||
       !/^[a-f0-9]{64}$/.test(password) || ports[0] === ports[1] || ports.some(port => !Number.isInteger(port) || port <= 1024 || port > 65535))
     throw Error('本例只允许两套独占回环数据库');
   const connect = (port: number, database: string) => mysql.createConnection({ host: '127.0.0.1', port, user: sourceDb, database, password,
@@ -295,6 +297,49 @@ test('按目标范围替换数据，保留未命中记录并校验其外键', as
     ]);
     expect((await target.query('SELECT id,tenant,SHA2(payload,256) AS content FROM live_orders WHERE id IN (20,30) ORDER BY id'))[0])
       .toEqual((baseline[0] as { id: number }[]).filter(row => row.id === 20 || row.id === 30));
+
+    if (reuseDb) {
+      const next = await connect(ports[1], reuseDb);
+      try {
+        // 同名来源表用来核对换目标后没有回落到默认表名。异名表先缺少已映射列。
+        await next.query('CREATE TABLE incoming_orders (id INT PRIMARY KEY, site INT, payload LONGBLOB) ENGINE=InnoDB');
+        await next.query("INSERT INTO incoming_orders VALUES(99,1,X'99')");
+        await next.query('CREATE TABLE live_orders (id INT PRIMARY KEY, old_tenant INT, payload LONGBLOB) ENGINE=InnoDB');
+        await next.query("INSERT INTO live_orders VALUES(70,1,X'70'),(79,2,X'79')");
+        const previous = (await target.query('SELECT id,tenant,SHA2(payload,256) AS content FROM live_orders ORDER BY id'))[0];
+        await review.click();
+        await expect(dialog.getByText(transfer.replaceRangeCount(caption, 1, 1), { exact: false })).toBeVisible();
+        await dialog.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+        await dialog.getByRole('checkbox', { name: transfer.replaceRangeAcknowledge, exact: true }).check();
+        await expect(apply).toBeEnabled();
+        await dialog.getByLabel('目标端 数据库', { exact: true }).fill(reuseDb);
+        await expect(dialog.getByLabel(transfer.targetTable, { exact: true })).toHaveValue('live_orders');
+        await expect(dialog.getByText(transfer.mappingSaved, { exact: true })).toBeVisible();
+        await expect(dialog.getByLabel(transfer.targetHint, { exact: true })).toHaveCount(0);
+        await expect(apply).toBeDisabled();
+        await review.click();
+        await expect(dialog.getByRole('alert')).toContainText('找不到字段「site」对应的目标字段');
+        expect((await next.query('SELECT id,old_tenant FROM live_orders ORDER BY id'))[0]).toEqual([
+          { id: 70, old_tenant: 1 }, { id: 79, old_tenant: 2 },
+        ]);
+        await next.query('ALTER TABLE live_orders ADD COLUMN tenant INT');
+        await next.query('UPDATE live_orders SET tenant=old_tenant');
+        await review.click();
+        await expect(dialog.getByText(transfer.replaceRangeCount(caption, 1, 1), { exact: false })).toBeVisible();
+        await expect(dialog.getByLabel(transfer.targetHint, { exact: true })).toHaveValue('');
+        await dialog.getByLabel(transfer.targetHint, { exact: true }).fill(targetDb);
+        await dialog.getByRole('checkbox', { name: transfer.replaceRangeAcknowledge, exact: true }).check();
+        await expect(apply).toBeDisabled();
+        await dialog.getByLabel(transfer.targetHint, { exact: true }).fill(reuseDb);
+        await apply.click();
+        await expect(dialog.getByRole('status').filter({ hasText: transfer.completed })).toContainText(transfer.replacedRows(1));
+        expect((await next.query('SELECT id,tenant,HEX(payload) AS payload FROM live_orders ORDER BY id'))[0]).toEqual([
+          { id: 1, tenant: 1, payload: '1001' }, { id: 79, tenant: 2, payload: '79' },
+        ]);
+        expect((await next.query('SELECT id FROM incoming_orders'))[0]).toEqual([{ id: 99 }]);
+        expect((await target.query('SELECT id,tenant,SHA2(payload,256) AS content FROM live_orders ORDER BY id'))[0]).toEqual(previous);
+      } finally { await next.end(); }
+    }
     await dialog.getByRole('button', { name: transfer.close, exact: true }).click();
 
     // 范围外子记录仍引用目标父表。禁止级联改变其值，并在提交前发现被筛选结果漏掉的父键。

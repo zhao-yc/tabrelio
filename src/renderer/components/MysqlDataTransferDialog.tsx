@@ -498,10 +498,11 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
         setFieldEditor(null); setExternalParents(null); setParentMappings([]);
       })}
       {endpoint(text.target, target, value => {
-        invalidate(); setTarget(value); setMappings([]); setTableNames([]); setTargetCatalogue([]); setFieldEditor(null); setParentMappings([]);
+        // 保留显式表名、列映射和筛选，由预览按新目录核对。缓存及跨库依赖仍绑定原目标。
+        invalidate(); setTarget(value); setTargetCatalogue([]); setFieldEditor(null); setParentMappings([]);
         clearCollationChoices();
         setTriggerMappings([]); setViewMappings([]);
-        setTargetFilters([]); setFilterEditors(items => ({ ...items, target: undefined }));
+        setFilterEditors(items => ({ ...items, target: undefined }));
       })}
     </div>
     <button onClick={load} disabled={busy || !source.connectionId || !source.database}>{text.load}</button>
