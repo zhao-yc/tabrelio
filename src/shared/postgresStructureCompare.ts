@@ -35,12 +35,14 @@ const catalogueRelationName = endpoint.shape.table.refine(value => {
   return !!name?.schema && !!name.name && !name.schema.startsWith('pg_') && name.schema !== 'information_schema';
 });
 export const postgresStructureCatalogueSchema = postgresStructureScopeSchema.extend({
+  taskId: z.uuid().optional(),
   occupiedNames: z.array(catalogueRelationName).min(1).max(postgresStructureCatalogueLimit).optional(),
 });
-export interface PostgresStructureCatalogueObject { name: string; kind: 'table' | 'view' | 'occupied'; }
+export interface PostgresStructureCatalogueObject { name: string; kind: 'table' | 'view' | 'occupied'; partition?: true; }
 export type PostgresStructureCatalogueInput = z.infer<typeof postgresStructureCatalogueSchema>;
 const dependencyObject = z.object({ name: catalogueRelationName, kind: z.enum(['table', 'view']) }).strict();
 export const postgresStructureDependenciesSchema = postgresStructureScopeSchema.extend({
+  taskId: z.uuid().optional(),
   objects: z.array(dependencyObject).min(1).max(batchPairLimit).refine(items => new Set(items.map(item => item.name)).size === items.length),
 });
 export type PostgresStructureDependenciesInput = z.infer<typeof postgresStructureDependenciesSchema>;

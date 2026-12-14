@@ -3340,7 +3340,13 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       if (!accepts || shuttingDown) throw Error(backup ? '备份目录需要匹配的已保存连接' : transferCatalog ?
         '传输目录需要已保存的 MySQL 或 MariaDB 连接' : '比较目录需要此工具支持的已保存连接');
       // 传输窗口可直接选已保存连接。由主进程附上可信配置，沿用原独立只读元数据任务。
-      const result = await broker.request(command, { ...input, profile });
+      const scoped = (command === 'postgres.structureCompare.catalogue' || command === 'postgres.structureCompare.dependencies') && input.taskId;
+      if (scoped) {
+        if (tasks.has(scoped) || broker.isSqliteTask(scoped) || postgresScopedTaskOwners.has(scoped) || postgresScopedTaskOwners.size >= 32)
+          throw Error('PostgreSQL 目录任务繁忙或编号重复');
+        postgresScopedTaskOwners.set(scoped, columns!);
+      }
+      const result = await broker.request(command, { ...input, profile }).finally(() => { if (scoped) postgresScopedTaskOwners.delete(scoped); });
       columnsMain.assertCapturedOwner(columns);
       if (shuttingDown || revision !== store.connectionRevision()) {
         const subject = backup ? '备份目录' : transferCatalog ? '传输目录' : command.startsWith('postgres.structureCompare.') || command === 'mysql.schemaCompare.catalogue' ? '结构比较目录' : '表数据比较';

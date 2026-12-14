@@ -764,11 +764,11 @@ export class PostgresEngine {
 
   private async transferTableBatch(raw: Input, writing: boolean): Promise<PostgresTableTransferBatchPreview | import('../../shared/postgresTable').PostgresTableOutcome> {
     const request = { source: raw.source, target: raw.target, taskId: raw.taskId, mode: raw.mode, tables: raw.tables,
-      tablePairs: raw.tablePairs, parentPairs: raw.parentPairs, views: raw.views };
+      tablePairs: raw.tablePairs, parentPairs: raw.parentPairs, views: raw.views, viewReferencePairs: raw.viewReferencePairs };
     const draft = writing ? postgresTableTransferBatchApplySchema.parse({ ...request, token: raw.token, confirmation: raw.confirmation })
       : postgresTableTransferBatchPreviewSchema.parse(request);
     const label = 'PostgreSQL 批量数据传输', profiles = this.postgresPairProfiles(raw, draft, label);
-    const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables, draft.tablePairs, draft.parentPairs, draft.views]);
+    const pair = JSON.stringify([label, draft.source, draft.target, draft.mode, draft.tables, draft.tablePairs, draft.parentPairs, draft.views, draft.viewReferencePairs]);
     const previous = this.tableTransferPreviews.get(raw.owner);
     if (writing && (!previous || previous.token !== raw.token || previous.revision !== raw.connectionRevision ||
         previous.pair !== pair || previous.confirmation !== raw.confirmation || previous.expires <= Date.now()))
@@ -2093,15 +2093,17 @@ export class PostgresEngine {
       case 'postgres.structureCompare.catalogue': {
         const profile = input.profile as PostgresConnectionProfile;
         if (profile?.dialect !== 'postgresql' || profile.id !== input.connectionId) throw Error('缺少可信的 PostgreSQL 比较连接');
-        return this.use(profile, input.database, connection => Array.isArray(input.occupiedNames)
-          ? readPostgresStructureOccupants(connection, input.occupiedNames as string[]) : readPostgresStructureCatalogue(connection));
+        const load = (connection: PostgresConnection) => Array.isArray(input.occupiedNames)
+          ? readPostgresStructureOccupants(connection, input.occupiedNames as string[]) : readPostgresStructureCatalogue(connection);
+        return input.taskId ? this.trackedRead(input.taskId, profile, '结构目录', read => read(input.database, load)) : this.use(profile, input.database, load);
       }
       case 'postgres.structureCompare.dependencies': {
         const { profile, ...request } = input;
         const draft = postgresStructureDependenciesSchema.parse(request);
         const connection = profile as PostgresConnectionProfile | undefined;
         if (connection?.dialect !== 'postgresql' || connection.id !== draft.connectionId) throw Error('缺少可信的 PostgreSQL 依赖目录连接');
-        return this.use(connection, draft.database, managed => readPostgresStructureDependencies(managed, draft.objects));
+        const load = (managed: PostgresConnection) => readPostgresStructureDependencies(managed, draft.objects);
+        return draft.taskId ? this.trackedRead(draft.taskId, connection, '结构依赖', read => read(draft.database, load)) : this.use(connection, draft.database, load);
       }
       case 'postgres.structureCompare.read': return this.compareStructure(input, 'read');
       case 'postgres.structureCompare.preview': return this.compareStructure(input, 'preview');

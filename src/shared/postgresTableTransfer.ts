@@ -3,7 +3,7 @@ import { postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './
 import { dataFieldMappingSchema } from './dataCompareMapping';
 import { postgresNewIdentifier } from './postgresCreateTable';
 import { parsePostgresCatalogName, postgresIdentifier } from './postgresSql';
-import { postgresStructureScopeSchema, postgresStructureTablePairsSchema, type PostgresStructureTablePair } from './postgresStructureCompare';
+import { postgresStructureScopeSchema, postgresStructureTablePairSchema, postgresStructureTablePairsSchema, type PostgresStructureTablePair } from './postgresStructureCompare';
 import { postgresViewBatchLimits, postgresViewCreationPairSchema } from './postgresViewCompare';
 import type { FileImportConflictCounts } from './fileImportConflict';
 
@@ -85,11 +85,16 @@ const batchEntry = z.object({ source: endpoint.shape.table, target: endpoint.sha
 }).strict();
 const batchCreatesTable = (input: { mode: PostgresTableTransferMode; tables: readonly { mode?: PostgresTableTransferMode }[] }) =>
   input.tables.some(table => postgresTableTransferCreatesTable(table.mode ?? input.mode));
+const viewReferencePair = postgresStructureTablePairSchema.extend({ kind: z.enum(['table', 'view']) });
+export type PostgresTransferViewReferencePair = z.infer<typeof viewReferencePair>;
+const batchCreatesViews = (input: { mode: PostgresTableTransferMode; tables: readonly { mode?: PostgresTableTransferMode }[] }) =>
+  batchCreatesTable(input) || !input.tables.length && postgresTableTransferCreatesTable(input.mode);
 export const postgresTableTransferBatchConfigurationSchema = z.object({
   source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
-  mode, tables: z.array(batchEntry).min(1).max(postgresTableTransferBatchLimits.tables),
+  mode, tables: z.array(batchEntry).max(postgresTableTransferBatchLimits.tables),
   parentPairs: postgresStructureTablePairsSchema.optional(),
   views: z.array(postgresViewCreationPairSchema).min(1).max(postgresViewBatchLimits.views).optional(),
+  viewReferencePairs: z.array(viewReferencePair).min(1).max(postgresViewBatchLimits.views).optional(),
 }).strict().refine(input => new Set(input.tables.map(table => table.source)).size === input.tables.length &&
   new Set(input.tables.map(table => table.target)).size === input.tables.length, '批量传输含重复来源或目标表')
   .refine(input => input.tables.every(({ source, target, mode: tableMode, ...options }) =>
@@ -97,10 +102,13 @@ export const postgresTableTransferBatchConfigurationSchema = z.object({
       ...options, source: { ...input.source, table: source }, target: { ...input.target, table: target }, mode: tableMode ?? input.mode,
     }).success), '请为每组选择不同的有效来源和目标表，并检查字段映射、筛选及替换范围')
   .refine(input => validCreationPairs(batchCreatesTable(input), input.tables, input.parentPairs), invalidParents)
-  .refine(input => input.tables.length + (input.views?.length ?? 0) >= 2, '至少选择两个来源对象，其中须有一张表')
-  .refine(input => validCreationPairs(batchCreatesTable(input), [...input.tables, ...(input.parentPairs ?? [])], input.views) &&
+  .refine(input => !!input.views || input.tables.length >= 2 || input.tables.length === 1 && !!input.parentPairs,
+    '请选择要新建的视图、至少两张来源表，或一张带已有父表配对的表')
+  .refine(input => validCreationPairs(batchCreatesViews(input), [...input.tables, ...(input.parentPairs ?? [])], input.views) &&
     (!input.views || input.source.connectionId !== input.target.connectionId || input.source.database !== input.target.database ||
-      input.views.every(view => view.source !== view.target)), '视图仅可随新建表传输，两侧名称不得与其他配对冲突');
+      input.views.every(view => view.source !== view.target)), '请选择新建视图或随新建表传输视图，两侧名称不得与其他配对冲突')
+  .refine(input => validCreationPairs(!!input.views, [...input.tables, ...(input.parentPairs ?? []), ...(input.views ?? [])], input.viewReferencePairs),
+    '视图依赖配对只用于本批未选的已有表或视图，两侧名称不得重复');
 export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatchConfigurationSchema.safeExtend({
   taskId: z.uuid(), tablePairs: postgresStructureTablePairsSchema.optional(),
 }).refine(input => {
@@ -110,7 +118,8 @@ export const postgresTableTransferBatchPreviewSchema = postgresTableTransferBatc
     !!parsePostgresCatalogName(pair.source) && !!parsePostgresCatalogName(pair.target) && !sources.has(pair.source) && !targets.has(pair.target));
 }, '已有父表配对只用于批量新建，且不得与待建表配对重叠')
   .refine(input => validCreationPairs(batchCreatesTable(input), input.tablePairs ?? [], input.parentPairs), invalidParents)
-  .refine(input => validCreationPairs(batchCreatesTable(input), input.tablePairs ?? [], input.views), '待建视图不得与已有父表配对重叠');
+  .refine(input => validCreationPairs(batchCreatesViews(input), input.tablePairs ?? [], input.views), '待建视图不得与已有父表配对重叠')
+  .refine(input => validCreationPairs(!!input.views, input.tablePairs ?? [], input.viewReferencePairs), '视图依赖不得与已有父表配对重叠');
 export const postgresTableTransferBatchApplySchema = postgresTableTransferBatchPreviewSchema.safeExtend({
   token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database,
 });

@@ -1815,6 +1815,110 @@ test('同批新建并写入已有 PostgreSQL 表，保留异名依赖并在外�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('PostgreSQL 批量递归补选依赖，按目标 schema 沿用已有表和视图', async ({}, info) => {
+  const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
+  const origin = (name: string) => '"依赖 来源"."' + name + '"';
+  const dest = (name: string) => '"依赖 目标"."' + name + '"';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port: dbPort,
+    database: db, user, password, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE SCHEMA "依赖 来源";
+      CREATE TABLE ${origin('tenants')}(id integer PRIMARY KEY);
+      INSERT INTO ${origin('tenants')} VALUES(7);
+      CREATE TABLE ${origin('orders')}(id integer PRIMARY KEY, tenant integer REFERENCES ${origin('tenants')}(id));
+      INSERT INTO ${origin('orders')} VALUES(42,7);
+      CREATE TABLE ${origin('lines')}(id integer PRIMARY KEY, order_id integer REFERENCES ${origin('orders')}(id));
+      INSERT INTO ${origin('lines')} VALUES(18,42);
+      CREATE VIEW ${origin('marker')} AS SELECT 23 AS token;
+      CREATE VIEW ${origin('detail')} AS SELECT id, order_id FROM ${origin('lines')};
+      CREATE VIEW ${origin('summary')} AS SELECT d.id, d.order_id, m.token FROM ${origin('detail')} d CROSS JOIN ${origin('marker')} m;
+      CREATE VIEW ${origin('tenants_view')} AS SELECT id FROM ${origin('tenants')};`);
+    await right.query(`CREATE SCHEMA "依赖 目标";
+      CREATE TABLE ${dest('tenants')}(id integer PRIMARY KEY);
+      INSERT INTO ${dest('tenants')} VALUES (7),(99);
+      CREATE INDEX orders ON ${dest('tenants')}(id);
+      CREATE VIEW ${dest('marker')} AS SELECT 99 AS token;`);
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('补选依赖来源', database, port), profile('补选依赖目标', target, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: single.title, exact: true },
+      () => { if (ownedDesktopResources(info).page !== page) throw Error('传输窗口归属已变化'); })).click();
+    const start = page.getByRole('dialog', { name: single.title, exact: true }).getByRole('button', { name: text.open, exact: true });
+    const batch = page.getByRole('dialog', { name: text.title, exact: true });
+    const button = (name: string) => batch.getByRole('button', { name, exact: true });
+    const alert = batch.getByRole('alert');
+    const preview = batch.getByRole('group', { name: text.preview, exact: true });
+    const viewName = (name: string) => batch.getByLabel(text.views.nameFor(origin(name)), { exact: true });
+    async function startWithView(name: string) {
+      await start.click();
+      for (const [side, connection, db] of [[text.source, '补选依赖来源', database], [text.target, '补选依赖目标', target]]) {
+        await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+        await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+      }
+      await button(text.load).click();
+      await batch.getByText(text.views.title, { exact: true }).click();
+      await button(text.views.load).click();
+      await batch.getByLabel(text.views.available, { exact: true }).selectOption(origin(name));
+      await button(text.views.add).click();
+      await batch.getByLabel(text.views.schemaFor(origin(name)), { exact: true }).selectOption('依赖 目标');
+    }
+    async function review() {
+      await button(text.preview).click();
+      await expect(preview.or(alert).first()).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await preview.getByLabel(text.confirm, { exact: true }).fill(target);
+    }
+    await startWithView('summary');
+    await button(text.includeDependencies).click();
+    const scanned = batch.getByRole('status').filter({ hasText: text.dependenciesAdded(2, 1, 2) });
+    await expect.poll(async () => await scanned.isVisible() ? '已补选' : (await alert.allTextContents()).join('；')).toBe('已补选');
+    await expect(scanned).toContainText(text.dependencyTargetsRequired(1));
+    const orderName = batch.getByLabel(text.nameFor(origin('orders')), { exact: true });
+    await expect(orderName).toHaveValue('');
+    await expect(viewName('detail')).toHaveValue('detail');
+    await expect(batch.getByLabel(text.nameFor(origin('tenants')), { exact: true })).toHaveCount(0);
+    const bindings = batch.getByRole('group', { name: text.reusedViewDependencies, exact: true });
+    await expect(bindings).toContainText(origin('marker') + ' → ' + dest('marker'));
+    await orderName.fill('orders_copy');
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await profiles.getByText(profileText.title, { exact: true }).click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill('依赖 schema 配对');
+    await profiles.getByRole('button', { name: profileText.add, exact: true }).click();
+    await expect(profiles.getByText(profileText.saved, { exact: true })).toBeVisible();
+    await bindings.getByRole('button', { name: text.removeViewBinding(origin('marker')), exact: true }).click();
+    await profiles.getByRole('button', { name: profileText.apply, exact: true }).click();
+    await expect(bindings).toContainText(origin('marker') + ' → ' + dest('marker'));
+    await review();
+    await expect(preview.getByText(origin('marker') + ' → ' + dest('marker'), { exact: true })).toBeVisible();
+    await button(text.apply).click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认新建 2 张目标表和 2 个视图并核对 2 行' })).toBeVisible();
+    expect((await right.query(`SELECT * FROM ${dest('summary')}`)).rows).toEqual([{ id: 18, order_id: 42, token: 99 }]);
+    expect((await right.query(`SELECT id FROM ${dest('tenants')} ORDER BY id`)).rows).toEqual([{ id: 7 }, { id: 99 }]);
+    expect((await right.query("SELECT relkind FROM pg_class WHERE oid = $1::regclass", [dest('orders')])).rows).toEqual([{ relkind: 'i' }]);
+    expect((await right.query("SELECT confrelid=$2::regclass AS bound FROM pg_constraint WHERE contype='f' AND conrelid=$1::regclass",
+      [dest('orders_copy'), dest('tenants')])).rows).toEqual([{ bound: true }]);
+
+    await button(text.back).click();
+    await startWithView('tenants_view');
+    await button(text.includeDependencies).click();
+    await expect(batch.getByRole('status').filter({ hasText: text.dependenciesAdded(0, 0, 1) })).toBeVisible();
+    await review();
+    await button(text.applyViews).click();
+    await expect(batch.getByRole('status').filter({ hasText: '已确认新建 1 个视图' })).toBeVisible();
+    expect((await right.query(`SELECT id FROM ${dest('tenants_view')} ORDER BY id`)).rows).toEqual([{ id: 7 }, { id: 99 }]);
+    expect(pageErrors).toEqual([]);
+    await button(text.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('同批迁移表数据与依赖视图，复核异名绑定并在视图失败后回滚', async ({}, info) => {
   const { page, left, right, database, target, port, targetPort, user, password } = transferFixture(info);
   const sourceTable = '"混合 来源"."账目"', parent = '"混合 来源"."明细视图"', child = '"混合 来源"."汇总视图"';

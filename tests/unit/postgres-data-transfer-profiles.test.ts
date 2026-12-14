@@ -267,11 +267,16 @@ it('一张表和普通视图可随批量新建方案保存，拒绝写入已有�
   expect(validateCommand('postgres.tableTransfer.batch.preview', request)).toEqual(request);
   const structure = { ...request, mode: 'create-structure', tables: [{ source: table.source, target: table.target }] };
   expect(validateCommand('postgres.tableTransfer.batch.preview', structure)).toEqual(structure);
+  const viewOnly = { ...request, mode: 'create-structure', tables: [], viewReferencePairs: [
+    { source: '"public"."明细视图"', target: '"归档 区"."已有明细"', kind: 'view' },
+  ] };
+  expect(validateCommand('postgres.tableTransfer.batch.preview', viewOnly)).toEqual(viewOnly);
   for (const change of [
-    { mode: 'append' }, { tables: [] }, { views: [view, view] },
+    { mode: 'append' }, { tables: [], views: undefined }, { views: [view, view] },
     { views: [{ ...view, source: table.source }] }, { views: [{ ...view, target: table.target }] },
     { parentPairs: [{ source: '"public"."父表"', target: view.target }] },
     { tablePairs: [{ source: '"public"."父表"', target: view.target }] },
+    { viewReferencePairs: [{ ...view, kind: 'view' }] },
   ]) expect(() => validateCommand('postgres.tableTransfer.batch.preview', { ...request, ...change })).toThrow();
 });
 

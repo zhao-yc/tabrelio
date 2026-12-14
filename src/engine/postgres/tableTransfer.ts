@@ -536,6 +536,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
   const views = await preparePostgresStructureViews(source, target, {
     source: input.source, target: input.target,
     views: input.views?.map(view => ({ ...view, create: true, selected: ['create'] })),
+    viewReferencePairs: input.viewReferencePairs,
   }, postgresStructurePairBindings([...foreignPairs, ...partitionBindings]),
   [...plans.map(({ sourceOid, target, targetOid }) => ({ sourceOid, target, oid: targetOid })), ...partitionBindings], occupied, writing, check, enumPlans);
   const { order, cycles } = await readPostgresTransferOrder(target, plans.map(plan => plan.targetMembers), check);
@@ -601,6 +602,7 @@ export async function preparePostgresTransferBatch(source: PostgresConnection, t
 }
 
 function transferBatchReceipt(plans: readonly TransferPlan[], creations: readonly TransferPlan[], views: number, written: number, deleted: number) {
+  if (!plans.length) return `已确认新建 ${views} 个视图`;
   const writes = `写入 ${written} 行` + (deleted ? `，删除 ${deleted} 行` : '');
   if (!creations.length) return `已确认传输 ${plans.length} 张目标表，${writes}`;
   const empty = creations.every(plan => plan.mode === 'create-structure');

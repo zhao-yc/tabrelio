@@ -1,5 +1,6 @@
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresViewCompareInput, PostgresViewStaged } from '../../shared/postgresViewCompare';
+import type { PostgresTransferViewReferencePair } from '../../shared/postgresTableTransfer';
 import type { PostgresConnection } from './connection';
 import { orderPostgresViews } from './viewBatch';
 import type { TransferEnumPlan } from './tableTransferEnums';
@@ -12,7 +13,8 @@ type ViewSelection = PostgresViewStaged | (Pick<PostgresViewStaged, 'source' | '
   create: true; selected: ['create']; comparison?: undefined;
 });
 type Scope = Omit<PostgresViewCompareInput['source'], 'table'>;
-type Batch = { source: Scope; target: Scope; views?: readonly ViewSelection[]; viewPairs?: readonly { source: string; target: string }[] };
+type Batch = { source: Scope; target: Scope; views?: readonly ViewSelection[]; viewPairs?: readonly { source: string; target: string }[];
+  viewReferencePairs?: readonly PostgresTransferViewReferencePair[] };
 type Snapshots = Awaited<ReturnType<typeof readPostgresViewComparison>>;
 const small = { rows: 2, bytes: 8192 };
 
@@ -41,6 +43,8 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
   const relations = new Map(tables.map(table => [table.sourceOid, table]));
   const sourcesByOid = new Map<string, string>();
   const paired = new Map(bindings);
+  const expectedRelations = new Map(input.viewReferencePairs?.map(pair => [postgresStructureTableName(pair.source), pair.kind]));
+  for (const pair of input.viewReferencePairs ?? []) paired.set(postgresStructureTableName(pair.source), postgresStructureTableName(pair.target));
   for (const { view, snapshot } of entries) {
     const sourceOid = snapshot.left.facts.oid;
     relations.set(sourceOid, { sourceOid, target: view.target, oid: snapshot.right?.facts.oid });
@@ -68,11 +72,18 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
   })));
   const pendingTypes = new Set(enumPlans.flatMap(({ source, existing }) => existing ? [] : [source.oid, source.arrayOid]));
   const plans: { view: typeof views[number]; plan: Awaited<ReturnType<typeof preparePostgresViewSync>> }[] = [];
+  const used = new Set<string>();
   for (const { view, snapshot } of ordered) {
     const plan = await preparePostgresViewSync(target, view.target, snapshot, view.selected, check, dep => {
       if (!dep.relation) return;
       const name = names.get(dep.relation)!;
       const destination = paired.get(name), owner = targetPairs.get(name);
+      const expected = expectedRelations.get(name);
+      if (expected) {
+        if (dep.address.kind !== expected && dep.address.kind !== expected + ' column')
+          throw Error('配对的来源视图依赖类型已变化：' + name);
+        used.add(name);
+      }
       if (referenceViews.has(name) && !/^view(?: column)?$/.test(dep.address.kind))
         throw Error('配对的来源依赖已不是普通视图：' + name);
       if (!destination && owner && owner !== name) throw Error('视图未配对的依赖名称已被其他目标占用：' + name);
@@ -87,5 +98,6 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
     }, dep => dep.address.kind === 'type' && pendingTypes.has(dep.binding[1]));
     plans.push({ view, plan });
   }
+  for (const name of expectedRelations.keys()) if (!used.has(name)) throw Error('所选视图不再引用配对对象：' + name);
   return plans;
 }

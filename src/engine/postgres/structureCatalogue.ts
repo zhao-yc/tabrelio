@@ -25,7 +25,7 @@ export async function readPostgresStructureOccupants(connection: PostgresConnect
 /** 准确限定名沿用现有可比较对象的权限口径。 */
 export async function readPostgresStructureCatalogue(connection: PostgresConnection): Promise<PostgresStructureCatalogueObject[]> {
   const result = await connection.query(`
-    SELECT n.nspname, c.relname, CASE WHEN c.relkind = 'v' THEN 'view' ELSE 'table' END
+    SELECT n.nspname, c.relname, CASE WHEN c.relkind = 'v' THEN 'view' ELSE 'table' END, c.relispartition
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
       AND CASE WHEN c.relkind IN ('r','p') THEN pg_catalog.has_table_privilege(c.oid,'SELECT')
@@ -35,10 +35,10 @@ export async function readPostgresStructureCatalogue(connection: PostgresConnect
     ORDER BY n.nspname, c.relname LIMIT ${objectLimit + 1}
   `, undefined, { rows: objectLimit, bytes: 8 * 1024 * 1024 });
   if (result.truncated || result.rows.length > objectLimit) throw Error('PostgreSQL 结构比较目录超过读取预算');
-  return result.rows.map(({ c0: schema, c1: relation, c2: kind }) => {
+  return result.rows.map(({ c0: schema, c1: relation, c2: kind, c3: partition }) => {
     if (typeof schema !== 'string' || typeof relation !== 'string' || kind !== 'table' && kind !== 'view')
       throw Error('PostgreSQL 结构比较目录回包不完整');
-    return { name: postgresIdentifier(schema) + '.' + postgresIdentifier(relation), kind };
+    return { name: postgresIdentifier(schema) + '.' + postgresIdentifier(relation), kind, ...(partition === 't' ? { partition: true as const } : {}) };
   });
 }
 
