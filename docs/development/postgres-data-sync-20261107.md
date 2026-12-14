@@ -4,9 +4,9 @@
 
 同步使用比较时冻结的左侧值。写入事务先锁定右侧目标，复核权限、表结构和所有选中旧行的物理版本及原值，再执行整批写入。插入和更新通过 `RETURNING` 核对实际值，删除核对服务器确认的影响行数。约束失败、并发改写或原值复核失败会拦截提交。连接中断时以事务回执为准，终态未知时重新比较核对。每批最多 100 行、1 MiB，快照有效期最多 5 分钟。[PostgreSQL 表锁](https://www.postgresql.org/docs/18/sql-lock.html) · [PostgreSQL 系统列](https://www.postgresql.org/docs/18/ddl-system-columns.html)
 
-同步支持可写普通表和本地声明式分区表的常用内置类型和 JSON。生成列由数据库计算，回读时仍逐列核对。标识列和序列默认列可保留左侧标识值，显式写入不会推进关联序列。右侧启用自定义触发器或被外键引用时会在写入前拦截。
+同步支持可写普通表和本地声明式分区表的常用内置类型和 JSON。生成列由数据库计算，回读时仍逐列核对。标识列和序列默认列可保留左侧标识值，显式写入不会推进关联序列。右侧自定义触发器、失效的外键检查或可能通过级联、置空、重设默认值改写未选记录的操作会在写入前拦截。普通引用完整性仍由 PostgreSQL 检查。[PostgreSQL 外键](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK)
 
-可将分区父表、中间分区或叶分区作为右侧目标。程序锁定整棵分区树，最多核对 1,024 个分区节点，并用叶分区 OID、物理位置和行版本共同定位原记录。插入和涉及分区键的更新由 PostgreSQL 在所选范围内路由。确认时分区树发生变化、目标没有可接收的分区，或目标分支受不支持的规则、行级策略及外键约束影响时，差异不会部分提交。[PostgreSQL 系统列](https://www.postgresql.org/docs/18/ddl-system-columns.html) · [PostgreSQL UPDATE](https://www.postgresql.org/docs/18/sql-update.html)
+可将分区父表、中间分区或叶分区作为右侧目标。程序锁定整棵分区树，最多核对 1,024 个分区节点，并用叶分区 OID、物理位置和行版本共同定位原记录。插入和涉及分区键的更新由 PostgreSQL 在所选范围内路由。确认时分区树发生变化、目标没有可接收的分区，或写入受到规则、行级策略或外键约束拦截时，差异不会部分提交。[PostgreSQL 系统列](https://www.postgresql.org/docs/18/ddl-system-columns.html) · [PostgreSQL UPDATE](https://www.postgresql.org/docs/18/sql-update.html)
 
 文本筛选可缩小同步范围。应用在两侧原快照中对任一侧命中的键分批回读，只有确实缺少对应记录时才列为单侧独有。目标行版本也来自这次只读事务。原表超过 10,000 行时，仍可同步已完整核对的筛选差异。按字段映射同步时，写入前后会在目标表锁内按选中的键核对行数。无法在每侧 10,000 行和 8 MiB 内核对筛选范围时，保留两侧各自的筛选结果供查看。
 

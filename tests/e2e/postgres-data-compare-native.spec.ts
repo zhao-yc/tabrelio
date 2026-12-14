@@ -15,6 +15,113 @@ test.skip(process.env.DBARK_POSTGRES_DATA_COMPARE_NATIVE !== '1', '仅运行本�
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
 test.describe.configure({ timeout: 120000, retries: 0 });
 
+test('PostgreSQL 多表差异同步按外键顺序处理父子记录及可延迟的引用环', async ({}, info) => {
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
+  const user = process.env.DBARK_POSTGRES_TEST_USER, password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
+  const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
+  if (!['darwin', 'win32'].includes(process.platform) || info.config.workers !== 1 || info.retry ||
+      process.env.DBARK_INTEGRATION_ENABLED !== '1' || !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) || targetDatabase !== database + '_target' ||
+      user !== database || !/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535 ||
+      ['DBARK_EXECUTABLE_PATH', 'DBARK_DEV_URL', 'DBARK_USER_DATA'].some(key => process.env[key]))
+    throw Error('只允许隔离源码 Electron 和本轮 SSH 回环实库');
+  const { page } = ownedDesktopResources(info);
+  const connection = { host: '127.0.0.1', port, user, password, connectionTimeoutMillis: 1500 };
+  const left = new Client({ ...connection, database }), right = new Client({ ...connection, database: targetDatabase });
+  const table = (name: string) => `"public"."sync_fk_${name}"`;
+  const profile = (name: string, db: string): PostgresConnectionProfile => ({
+    id: '', dialect: 'postgresql', name, group: '', color: '#123456', host: '127.0.0.1', port, user, password,
+    database: db, rememberPassword: false,
+  });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`
+      CREATE TABLE ${table('src_parent')}(zone int, id int, note text, PRIMARY KEY(zone,id));
+      CREATE TABLE ${table('src_child')}(id int PRIMARY KEY, zone int, parent_id int, note text);
+      INSERT INTO ${table('src_parent')} VALUES (1,3,'新增父记录'),(1,9,'更新父记录');
+      INSERT INTO ${table('src_child')} VALUES (100,1,3,'重绑'),(300,1,3,'新增'),(999,1,9,'保留');
+      CREATE TABLE ${table('src_cycle_a')}(id int PRIMARY KEY, peer int);
+      CREATE TABLE ${table('src_cycle_b')}(id int PRIMARY KEY, peer int);
+      INSERT INTO ${table('src_cycle_a')} VALUES (1,1);
+      INSERT INTO ${table('src_cycle_b')} VALUES (1,2);
+      CREATE TABLE ${table('src_key')}(id int PRIMARY KEY, code text UNIQUE);
+      INSERT INTO ${table('src_key')} VALUES (20,'固定业务键');
+    `);
+    await right.query(`
+      CREATE TABLE ${table('parent')}(zone int, id int, note text, PRIMARY KEY(zone,id)) PARTITION BY RANGE(zone);
+      CREATE TABLE ${table('z_parent_leaf')} PARTITION OF ${table('parent')} FOR VALUES FROM (0) TO (10);
+      CREATE TABLE ${table('a_child')}(id int PRIMARY KEY, zone int, parent_id int, note text,
+        CONSTRAINT child_parent FOREIGN KEY(zone,parent_id) REFERENCES ${table('parent')}(zone,id) ON DELETE RESTRICT);
+      CREATE TABLE ${table('external')}(zone int, parent_id int,
+        CONSTRAINT outside_parent FOREIGN KEY(zone,parent_id) REFERENCES ${table('parent')}(zone,id));
+      INSERT INTO ${table('parent')} VALUES (1,1,'旧父记录'),(1,2,'依赖未选'),(1,9,'父记录');
+      INSERT INTO ${table('a_child')} VALUES (100,1,1,'待重绑'),(200,1,2,'待删除'),(999,1,9,'保留');
+      INSERT INTO ${table('external')} VALUES (1,2);
+      CREATE TABLE ${table('cycle_a')}(id int PRIMARY KEY, peer int);
+      CREATE TABLE ${table('cycle_b')}(id int PRIMARY KEY, peer int);
+      ALTER TABLE ${table('cycle_a')} ADD CONSTRAINT a_depends FOREIGN KEY(peer) REFERENCES ${table('cycle_b')}(id) DEFERRABLE;
+      ALTER TABLE ${table('cycle_b')} ADD CONSTRAINT b_depends FOREIGN KEY(peer) REFERENCES ${table('cycle_a')}(id) DEFERRABLE;
+      CREATE TABLE ${table('key_parent')}(id int PRIMARY KEY, code text UNIQUE);
+      CREATE TABLE ${table('key_child')}(parent_id int CONSTRAINT cascade_key REFERENCES ${table('key_parent')}(id) ON UPDATE CASCADE);
+      INSERT INTO ${table('key_parent')} VALUES (10,'固定业务键');
+      INSERT INTO ${table('key_child')} VALUES (10);
+    `);
+    const ids = await page.evaluate(async profiles => {
+      const saved: string[] = [];
+      for (const input of profiles) saved.push((await window.dbark.invoke('connections.save', input)).id);
+      return saved;
+    }, [profile('外键同步来源', database), profile('外键同步目标', targetDatabase)]);
+    const source = { connectionId: ids[0], database }, target = { connectionId: ids[1], database: targetDatabase };
+    const run = async (pairs: PostgresBatchSyncPreviewInput['pairs'], actions: PostgresBatchSyncPreviewInput['actions'],
+      counts: { insert: number; update: number; delete: number }) => {
+      const plan = await page.evaluate(input => window.dbark.invoke('postgres.compareData.batchPreview', input),
+        { source, target, pairs, actions, taskId: randomUUID() });
+      expect(plan?.counts).toEqual(counts);
+      return page.evaluate(input => window.dbark.invoke('postgres.compareData.batchApply', input),
+        { previewId: plan!.previewId, confirmation: plan!.confirmation, taskId: randomUUID() });
+    };
+    const selected = [{ source: table('src_child'), target: table('a_child') }, { source: table('src_parent'), target: table('z_parent_leaf') }];
+    const contents = async () => [
+      (await right.query(`SELECT id,note FROM ${table('parent')} ORDER BY id`)).rows,
+      (await right.query(`SELECT id,parent_id,note FROM ${table('a_child')} ORDER BY id`)).rows,
+    ];
+    const original = await contents();
+    const syncBoth = () => run(selected, ['insert', 'update', 'delete'], { insert: 2, update: 2, delete: 3 });
+    expect(await syncBoth()).toMatchObject({ outcome: 'rolledBack', message: expect.stringContaining('outside_parent') });
+    expect(await contents()).toEqual(original);
+    expect((await right.query(`SELECT parent_id FROM ${table('external')}`)).rows).toEqual([{ parent_id: 2 }]);
+    await right.query(`DELETE FROM ${table('external')} WHERE parent_id=2`);
+    const applied = await syncBoth();
+    expect(applied, applied.message).toMatchObject({ outcome: 'committed', affected: 7 });
+    expect(await contents()).toEqual([
+      [{ id: 3, note: '新增父记录' }, { id: 9, note: '更新父记录' }],
+      [{ id: 100, parent_id: 3, note: '重绑' }, { id: 300, parent_id: 3, note: '新增' }, { id: 999, parent_id: 9, note: '保留' }],
+    ]);
+
+    const cycle = ['a', 'b'].map(name => ({ source: table('src_cycle_' + name), target: table('cycle_' + name) }));
+    const add = () => run(cycle, ['insert'], { insert: 2, update: 0, delete: 0 });
+    expect(await add()).toMatchObject({ outcome: 'rolledBack', message: expect.stringContaining('b_depends') });
+    const cycleRows = async () => (await right.query(`SELECT * FROM ${table('cycle_a')} UNION ALL SELECT * FROM ${table('cycle_b')}`)).rows;
+    expect(await cycleRows()).toEqual([]);
+    await left.query(`UPDATE ${table('src_cycle_b')} SET peer=1`);
+    const added = await add();
+    expect(added, added.message).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect(await cycleRows()).toEqual([{ id: 1, peer: 1 }, { id: 1, peer: 1 }]);
+    await left.query(`DELETE FROM ${table('src_cycle_a')}; DELETE FROM ${table('src_cycle_b')}`);
+    expect(await run(cycle, ['delete'], { insert: 0, update: 0, delete: 2 })).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect(await cycleRows()).toEqual([]);
+
+    expect(await run([{ source: table('src_key'), target: table('key_parent'), mapping: [
+      { source: 'code', target: 'code', key: true }, { source: 'id', target: 'id', key: false },
+    ] }], ['update'], { insert: 0, update: 1, delete: 0 })).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('cascade_key') });
+    expect((await right.query(`SELECT parent_id FROM ${table('key_child')}`)).rows).toEqual([{ parent_id: 10 }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (error) {
+    retainOwnedDesktopResources(info);
+    throw error;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 test('PostgreSQL 分区表比较后按物理叶分区同步差异并验证整批回滚', async ({}, info) => {
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', targetDatabase = process.env.DBARK_POSTGRES_COMPARE_TARGET ?? '';
   const user = process.env.DBARK_POSTGRES_TEST_USER, password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
@@ -111,10 +218,15 @@ test('PostgreSQL 分区表比较后按物理叶分区同步差异并验证整批
     expect(await apply(await compare('src', 'branch', { column: 'note', text: '' })))
       .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('启用的触发器') });
     await right.query(`DROP TRIGGER reject_sync ON ${table('first')};
-      CREATE TABLE ${table('ref')} (zone int, id bigint, FOREIGN KEY(zone,id) REFERENCES ${table('root')}(zone,id) ON DELETE CASCADE);`);
-    await left.query(`UPDATE ${table('src_leaf')} SET note='有外键' WHERE id=1`);
+      CREATE TABLE ${table('ref')} (zone int, id bigint, FOREIGN KEY(zone,id) REFERENCES ${table('root')}(zone,id) ON DELETE CASCADE);
+      INSERT INTO ${table('ref')} VALUES (1,1);`);
+    await left.query(`UPDATE ${table('src_leaf')} SET note='非引用列更新' WHERE id=1`);
+    const safeUpdate = await apply(await compare('src_leaf', 'first', { column: 'note', text: '' }));
+    expect(safeUpdate, safeUpdate.message).toMatchObject({ outcome: 'committed', affected: 1 });
+    await left.query(`DELETE FROM ${table('src_leaf')} WHERE id=1`);
     expect(await apply(await compare('src_leaf', 'first', { column: 'note', text: '' })))
-      .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('被外键引用') });
+      .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('通过外键改写未选记录') });
+    expect((await right.query(`SELECT id::text FROM ${table('ref')}`)).rows).toEqual([{ id: '1' }]);
 
     const pairs = [{ source: table('src_move'), target: table('move'), mapping: [
       { source: 'code', target: 'id', key: true }, { source: 'region', target: 'zone', key: false }, { source: 'content', target: 'note', key: false },
@@ -527,14 +639,17 @@ test('PostgreSQL 同库与跨库比较、原值分页、预算及取消', async 
       $$BEGIN RAISE EXCEPTION '意外触发'; END;$$;
       CREATE TRIGGER sync_trigger BEFORE UPDATE ON "对照"."明细" FOR EACH ROW EXECUTE FUNCTION "对照".sync_trigger()`);
     await apply.click();
-    await expect(modal.getByRole('alert')).toContainText('启用的触发器或被外键引用');
+    await expect(modal.getByRole('alert')).toContainText('启用的触发器');
     expect(await current()).toEqual(committedRows);
-    await right.query('DROP TRIGGER sync_trigger ON "对照"."明细"; CREATE TABLE "对照"."引用" (id bigint REFERENCES "对照"."明细"(id) ON DELETE CASCADE)');
+    await right.query(`DROP TRIGGER sync_trigger ON "对照"."明细";
+      CREATE TABLE "对照"."引用" (id bigint REFERENCES "对照"."明细"(id) ON DELETE CASCADE);
+      INSERT INTO "对照"."引用" VALUES (1);`);
     await run.click();
     await markFirstChanged();
     await apply.click();
-    await expect(modal.getByRole('alert')).toContainText('启用的触发器或被外键引用');
-    expect(await current()).toEqual(committedRows);
+    await expect(modal.getByRole('status').filter({ hasText: '已确认整批提交' })).toBeVisible();
+    expect(await current()).toEqual(committedRows.map(row => row.id === '1' ? { ...row, note: '左' } : row));
+    expect((await right.query('SELECT id::text FROM "对照"."引用"')).rows).toEqual([{ id: '1' }]);
 
     // 显式保留 identity 值，计算列在回读时一起核对，序列保持原位置。
     const identitySql = `CREATE TABLE "对照"."标识" (

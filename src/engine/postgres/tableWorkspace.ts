@@ -25,6 +25,7 @@ import type { PostgresConnection } from './connection';
 import type { PostgresSyncEvidence, PostgresSyncRow } from './dataCompare';
 import { readPostgresCompareKeys } from './compareKeys';
 import { readPostgresPartitionSyncScope, type PostgresPartitionSyncScope } from './partitionRows';
+import { planPostgresSyncForeignKeys } from './syncForeignKeys';
 import { tableDataKey } from '../tableDataDifferences';
 import { readPostgresSqlExportSettings, type PostgresSqlExportSettings, type PostgresTableBackupSql } from './sqlExport';
 import { readPostgresTableBackup } from './tableBackup';
@@ -64,7 +65,7 @@ interface Relation {
   syncColumns: string[];
 }
 interface Original extends PostgresReferenceRowVersion { digest: string; key: string; }
-interface Write { kind: keyof Capabilities; sql: string; values: unknown[]; original?: Original; expected?: DataRow; }
+interface Write { kind: keyof Capabilities; sql: string; values: unknown[]; original?: Original; expected?: DataRow; updated?: string[]; }
 interface MappedSyncKeys {
   columns: Pick<PostgresTableColumn, 'name' | 'type'>[];
   selected: Map<string, { values: CellValue[]; before: boolean; after: boolean }>;
@@ -1235,8 +1236,9 @@ export class PostgresTableWorkspace {
       if (!columns.length) throw Error(keys ? 'PostgreSQL 所选映射差异没有可更新的非键字段' : 'PostgreSQL 所选差异仅涉及数据库生成的值');
       const values: unknown[] = columns.map(({ key }) => bind(expected[key]));
       const assignments = columns.map(({ column }, index) => postgresIdentifier(column.name) + ' = $' + (index + 1));
-      return { kind: 'update', original, values, expected, sql: 'UPDATE ' + only(relation) + ' SET ' + assignments.join(', ') +
-        ' WHERE ' + rowPredicate(values, original, !!partition) + ' RETURNING ' + projection };
+      return { kind: 'update', original, values, expected, updated: columns.map(({ column }) => column.name),
+        sql: 'UPDATE ' + only(relation) + ' SET ' + assignments.join(', ') +
+          ' WHERE ' + rowPredicate(values, original, !!partition) + ' RETURNING ' + projection };
     });
     // 同批先删除已选的旧行，释放其唯一键后再更新和插入。全部仍在同一事务中。
     const order = { delete: 0, update: 1, insert: 2 };
@@ -1306,17 +1308,16 @@ export class PostgresTableWorkspace {
             throw Error('目标分区树已变化，整批未写入，请重新比较');
         }
         if (synchronize) {
-          // 锁内核对所选分支上的触发器及引用分支或上级的外键，防止波及所选记录之外。
+          // 自定义触发器可能写入其它记录，且本事务必须使用正常的系统外键检查。
           const members = partition?.members ?? [locked.oid];
           const effects = await connection.query(`SELECT
             EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=ANY($1::oid[]) AND NOT tgisinternal AND tgenabled<>'D'),
-            EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE contype='f' AND confrelid=ANY($2::oid[])),
             pg_catalog.current_setting('session_replication_role')='origin' AND NOT EXISTS (
               SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_constraint f ON f.oid=t.tgconstraint
-              WHERE t.tgrelid=ANY($1::oid[]) AND f.contype='f' AND t.tgenabled NOT IN ('O','A')
+              WHERE t.tgrelid=ANY($2::oid[]) AND f.contype='f' AND t.tgenabled NOT IN ('O','A')
             )`, [members, [...members, ...(partition?.ancestors ?? [])]], { rows: 1, bytes: 1024 });
-          if (effects.rows[0]?.c0 !== 'f' || effects.rows[0]?.c1 !== 'f') throw Error('右侧表有启用的触发器或被外键引用，整批未写入');
-          if (partition && effects.rows[0]?.c2 !== 't') throw Error('目标分区的外键检查未正常启用，整批未写入');
+          if (effects.rows[0]?.c0 !== 'f') throw Error('右侧表有启用的触发器，整批未写入');
+          if (effects.rows[0]?.c1 !== 't') throw Error('目标外键检查未正常启用，整批未写入');
         }
         if (mapped) await verifyMappedSyncKeys(connection, locked, mapped.keys, 'before');
         const projection = (mapped?.columns ?? locked.columns.map(column => column.name)).map(postgresIdentifier).join(', ');
@@ -1337,7 +1338,24 @@ export class PostgresTableWorkspace {
         const match = await filteredWriteVersions(connection, filtered.sql, filtered.values);
         if (match.signature !== filtered.signature) throw Error('筛选匹配集合或原行版本已变化，整批未写入，请重新预览');
       }
-      for (const { expected, writes } of groups) {
+      let ordered = groups;
+      if (synchronize) {
+        activeTable = undefined;
+        const plan = await planPostgresSyncForeignKeys(connection, groups.map(({ expected, partition, writes }) => ({
+          members: partition?.members ?? [expected.oid], ancestors: partition?.ancestors ?? [], partitioned: !!partition,
+          deleted: writes.some(write => write.kind === 'delete'), updated: new Set(writes.flatMap(write => write.updated ?? [])),
+        })));
+        if (plan.defer) await connection.query('SET CONSTRAINTS ALL DEFERRED', undefined, small());
+        const childFirst = [...plan.order].reverse();
+        const onlyWrites = (slots: number[], deleting: boolean) => slots.map(slot => ({ ...groups[slot],
+          writes: groups[slot].writes.filter(write => (write.kind === 'delete') === deleting) }));
+        ordered = [
+          ...onlyWrites(childFirst.filter(slot => !plan.lateDeletes.has(slot)), true),
+          ...onlyWrites(plan.order, false),
+          ...onlyWrites(childFirst.filter(slot => plan.lateDeletes.has(slot)), true),
+        ];
+      }
+      for (const { expected, writes } of ordered) {
         if (groups.length > 1) activeTable = expected.sql;
         for (const write of writes) {
           sent = true;
@@ -1348,6 +1366,10 @@ export class PostgresTableWorkspace {
           if (result.postgresCommand !== write.kind.toUpperCase() || result.affectedRows !== (filtered?.count ?? 1))
             throw Error(filtered ? '数据库确认的影响行数与筛选预览不一致' : '数据库未确认该语句恰好影响一行');
         }
+      }
+      if (synchronize) {
+        activeTable = undefined;
+        await connection.query('SET CONSTRAINTS ALL IMMEDIATE', undefined, small());
       }
       for (const { expected, mapped } of groups) if (mapped) {
         if (groups.length > 1) activeTable = expected.sql;
