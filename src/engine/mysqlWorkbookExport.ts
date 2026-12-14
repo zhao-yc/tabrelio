@@ -3,11 +3,12 @@ import type { ResultSetHeader } from 'mysql2';
 import { EXCEL_LIMITS, excelWorksheetNames } from '../shared/excelTransfer';
 import { mysqlWorkbookExportSchema, type MysqlWorkbookExportInput } from '../shared/mysqlWorkbookExport';
 import { selectTableFilteredExportColumns } from '../shared/tableFilteredExport';
+import { queryStreamExportLimits } from '../shared/queryStreamExport';
 import { buildTableReadOrder } from '../shared/tableReadSql';
 import { AtomicFile, nativeAtomicFileIO } from './atomicFile';
 import { exportExcelWorkbook, type ExcelExportSheet } from './excelFiles';
 import { readIncomingReferenceTable } from './incomingReferences';
-import { identifier, qualified } from './sql';
+import { buildTableFilterSql, identifier, inlineParameters, qualified } from './sql';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { streamTableExportRows, type PreparedTableFilteredExport, type TableFilteredExportControl } from './tableFilteredExport';
 
@@ -35,10 +36,12 @@ export async function prepareMysqlWorkbookExport(context: StructureTaskContext, 
       if (source.objectKind !== object.kind) throw Error('导出对象类型已变化，请刷新对象列表');
       if (source.objectKind === 'table' && source.engine.toUpperCase() !== 'INNODB')
         throw Error('工作簿导出只支持 InnoDB 基本表和可读取的视图');
-      const columns = selectTableFilteredExportColumns(source, { format: 'xlsx' });
+      const columns = selectTableFilteredExportColumns(source, { format: 'xlsx', columns: object.columns });
       const order = buildTableReadOrder(source, []);
-      const sql = 'SELECT ' + columns.map(column => identifier(column.name)).join(', ') +
-        ' FROM ' + qualified(database, object.name) + (order ? ' ORDER BY ' + order : '');
+      const { where, params } = buildTableFilterSql(source, object.filter?.rules ?? [], object.filter?.mode);
+      const sql = inlineParameters('SELECT ' + columns.map(column => identifier(column.name)).join(', ') +
+        ' FROM ' + qualified(database, object.name) + (where ? ' WHERE ' + where : '') + (order ? ' ORDER BY ' + order : ''), params);
+      if (Buffer.byteLength(sql) > queryStreamExportLimits.sqlBytes) throw Error('工作表读取语句超过大小限制');
       yield {
         name: sheetNames[index], columns: columns.map(({ name, type }) => ({ name, type })),
         async writeRows(write) {

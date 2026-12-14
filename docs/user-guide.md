@@ -1949,7 +1949,7 @@ SQLite 的普通表也可在「导入 SQLite 表数据」选择 UTF-8 XML，指�
 
 MySQL、MariaDB、PostgreSQL 和 SQLite 可向现有表导入 `.txt`，也可用「从文件导入新表」按文件结构建表。选择「TXT 文本」及文件编码。分隔文本可设置字段分隔符、引号和记录换行。固定宽度文本按顺序填写每列的字符数，例如 `8,12,20`。两种布局均可指定字段名记录和首末数据记录，跳过报表说明和汇总。核对字段映射后确认写入。[TXT 导入说明](development/txt-import-20261107.md)
 
-SQLite 的表或视图列表可点击「导出多个对象到 Excel」，按勾选顺序将 2 至 64 个对象写到同一本工作簿，每个对象一张工作表。所有对象从同一只读快照完整导出，空表保留标题。[SQLite 多表 Excel 导出](development/sqlite-workbook-export-20261108.md)
+SQLite 的表或视图列表可点击「导出多个对象到 Excel」，按勾选顺序将 2 至 64 个对象写到同一本工作簿，每个对象一张工作表。SQLite、PostgreSQL、MySQL 和 MariaDB 都可在「配置工作表」中单独指定字段和筛选条件。筛选可使用未输出的字段，没有命中行的工作表仍保留标题。 [SQLite 多表 Excel 导出](development/sqlite-workbook-export-20261108.md)
 
 PostgreSQL 的表或视图列表也提供「导出多个对象到 Excel」。同一数据库内可跨 schema 勾选，窗口会显示完整限定名和最终页签，导出时共用一个可重复读只读快照。[PostgreSQL 多表 Excel 导出](development/postgres-workbook-export-20261108.md)
 

@@ -1,6 +1,7 @@
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { sqliteTableExportSchema, sqliteWorkbookExportSchema, type SqliteTableExportInput, type SqliteWorkbookExportInput } from '../shared/sqliteTableExport';
 import type { SqliteTableColumn } from '../shared/sqliteTableBrowse';
+import { selectWorkbookExportColumns } from '../shared/workbookExport';
 import { sqliteExportTextFunction } from '../engine/sqlite/protocol';
 import type { SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteInsertLiteral } from '../shared/sqliteInsertLiteral';
@@ -155,9 +156,9 @@ async function writeSqliteWorkbook(driver: SqliteDriverSession, input: SqliteWor
       control.check();
       const source = await readSqliteTableCatalogue(driver, object.name, control);
       if (source.kind !== object.kind || /^sqlite_/i.test(object.name)) throw Error('SQLite 导出对象类型已变化或不是用户对象');
-      const names = source.columns.map(column => column.name);
+      const names = selectWorkbookExportColumns(source.columns, object.columns).map(column => column.name);
       const plan = buildSqliteTableSelect({ connectionId: input.connectionId, database: 'main', table: object.name,
-        taskId: input.taskId, mode: 'and', filters: [], sort: [], limit: 1, offset: 0 }, source.columns, names, true, sqliteExportProjection);
+        taskId: input.taskId, mode: 'and', filters: [], sort: [], limit: 1, offset: 0, ...object.filter }, source.columns, names, true, sqliteExportProjection);
       yield {
         name: sheetNames[index], columns: names.map(name => ({ name, type: 'SQLITE' })),
         async writeRows(write) {

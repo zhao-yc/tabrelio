@@ -2,6 +2,7 @@ import { isAbsolute } from 'node:path';
 import { EXCEL_LIMITS, excelWorksheetNames } from '../../shared/excelTransfer';
 import { postgresRelationName } from '../../shared/postgresSql';
 import { postgresWorkbookExportSchema, type PostgresWorkbookExportInput } from '../../shared/postgresWorkbookExport';
+import { selectWorkbookExportColumns } from '../../shared/workbookExport';
 import type { PostgresTableExportOutput } from '../../shared/postgresTable';
 import { AtomicFile, nativeAtomicFileIO } from '../atomicFile';
 import { exportExcelWorkbook, type ExcelExportSheet } from '../excelFiles';
@@ -35,16 +36,17 @@ export async function exportPostgresWorkbook(input: PostgresWorkbookExportReques
           const relation = await readRelation(connection, object.name, { catalogueOnly: true });
           const isView = relation.kind === 'v' || relation.kind === 'm';
           if (isView !== (object.kind === 'view') || relation.kind === 'f') throw Error('PostgreSQL 导出对象类型已变化或为外部表');
-          const { sql, args } = readPostgresTableSelect(relation, {});
+          const columns = selectWorkbookExportColumns(relation.columns, object.columns);
+          const { sql, args } = readPostgresTableSelect(relation, { filter: object.filter }, undefined, columns);
           const declared = await connection.query('DECLARE dbark_table_export NO SCROLL CURSOR FOR ' + sql, args, controlResult(), undefined, 'extended');
           if (declared.postgresCommand !== 'DECLARE') throw Error('PostgreSQL 未确认工作表游标');
           // 游标已持有关系锁。复核名称解析到的实际 OID，避免同名替换继承原目录。
           const bound = await connection.query('SELECT pg_catalog.to_regclass($1)::oid', [relation.sql], controlResult());
           if (bound.truncated || bound.rows.length !== 1 || bound.rows[0].c0 !== relation.oid) throw Error('PostgreSQL 导出关系已变化，请刷新对象列表');
           yield {
-            name: names[index], columns: relation.columns.map(({ name, type }) => ({ name, type })),
+            name: names[index], columns: columns.map(({ name, type }) => ({ name, type })),
             async writeRows(write) {
-              for await (const row of readExportCursor(connection, relation.columns, check)) {
+              for await (const row of readExportCursor(connection, columns, check)) {
                 validatePostgresExportRow(row);
                 await write(row);
               }

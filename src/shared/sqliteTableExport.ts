@@ -4,6 +4,7 @@ import { sqliteTablePageSchema, sqliteTableBrowseLimits } from './sqliteTableBro
 import { EXCEL_LIMITS } from './excelTransfer';
 import { csvExportDelimiters } from './csvExport';
 import { dataFileFormats, dataMarkupText } from './dataMarkupExport';
+import { workbookExportColumnsSchema } from './workbookExport';
 
 /** 完整导出沿原已应用的typed筛选和排序；路径、任意SQL及凭据均不进入公共合同。 */
 export const sqliteTableExportSchema = z.object({
@@ -30,9 +31,18 @@ export const sqliteTableExportSchema = z.object({
 export const sqliteWorkbookExportSchema = z.object({
   connectionId: sqliteTablePageSchema.shape.connectionId, database: z.literal('main'), taskId: sqliteTablePageSchema.shape.taskId,
   fileToken: z.string().min(1).max(200), format: z.literal('xlsx'), encoding: z.literal('utf8'),
-  objects: z.array(z.object({ name: sqliteTablePageSchema.shape.table, kind: z.enum(['table', 'view']) }).strict())
+  objects: z.array(z.object({ name: sqliteTablePageSchema.shape.table, kind: z.enum(['table', 'view']), columns: workbookExportColumnsSchema.optional(),
+    filter: z.object({ mode: sqliteTablePageSchema.shape.mode, filters: sqliteTablePageSchema.shape.filters }).strict().optional() }).strict())
     .min(2).max(EXCEL_LIMITS.maxSheets).refine(objects => new Set(objects.map(object => object.name)).size === objects.length, 'SQLite 工作簿导出对象不能重复'),
-}).strict();
+}).strict().superRefine((input, context) => {
+  for (const [index, object] of input.objects.entries()) {
+    if (!object.filter) continue;
+    const parsed = sqliteTablePageSchema.safeParse({ connectionId: input.connectionId, database: input.database,
+      table: object.name, taskId: input.taskId, offset: 0, limit: 1, sort: [], ...object.filter });
+    if (!parsed.success) for (const issue of parsed.error.issues)
+      context.addIssue({ code: 'custom', path: ['objects', index, 'filter', ...issue.path], message: issue.message });
+  }
+});
 export type SqliteWorkbookExportInput = z.infer<typeof sqliteWorkbookExportSchema>;
 export type SqliteTableExportInput = z.infer<typeof sqliteTableExportSchema>;
 /** 仅真实文件原子提交完成可返回true；取消或失败不能伪造成功。 */

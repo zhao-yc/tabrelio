@@ -1,5 +1,6 @@
 import { test as baseTest, expect } from '@playwright/test';
 import { sqliteWorkbookExportZh as text } from '../../src/renderer/locales/workbookExport.zh-CN';
+import { sqliteTableBrowseZh as browse } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 
 const active = process.env.DBARK_SQLITE_WORKBOOK_EXPORT_NATIVE_TEST === '1' &&
   !process.argv.some(argument => argument === '--list' || argument.startsWith('--list='));
@@ -70,21 +71,30 @@ test('SQLite 对象列表按勾选顺序将表、视图和空表写入同一本 
     await expect(modal.getByRole('list', { name: text.order }).getByRole('listitem')).toHaveText([
       '销售:甲 → 销售_甲', '销售/甲 → 销售_甲 (2)', '空表 → 空表',
     ]);
+    const configure = modal.getByLabel(text.configure, { exact: true });
+    await configure.selectOption('销售/甲');
+    await modal.getByRole('group', { name: text.fields, exact: true }).getByRole('checkbox', { name: 'id', exact: true }).uncheck();
+    const filter = modal.getByRole('group', { name: text.filter, exact: true });
+    await filter.getByRole('button', { name: browse.addFilter, exact: true }).click();
+    await filter.getByLabel(browse.filterColumn(1)).selectOption('id');
+    await filter.getByLabel(browse.filterKind(1)).selectOption('integer');
+    await filter.getByLabel(browse.filterValue(1)).fill('9223372036854775807');
+    await configure.selectOption('');
     await choose.click();
     await expect(modal.getByRole('button', { name: basename(output), exact: true })).toBeVisible();
     await modal.getByRole('button', { name: text.export, exact: true }).click();
-    await expect(modal.getByRole('status')).toContainText(text.complete(3, 3));
+    await expect(modal.getByRole('status')).toContainText(text.complete(3, 2));
     await expect(modal.getByRole('button', { name: basename(output), exact: true })).toBeDisabled();
 
     const book = new ExcelJS.Workbook();
     await book.xlsx.readFile(output);
-    expect(book.worksheets.map(sheet => [sheet.name, sheet.rowCount])).toEqual([['销售_甲', 2], ['销售_甲 (2)', 3], ['空表', 1]]);
+    expect(book.worksheets.map(sheet => [sheet.name, sheet.rowCount])).toEqual([['销售_甲', 2], ['销售_甲 (2)', 2], ['空表', 1]]);
     expect(book.worksheets[0].getCell('A1').text).toBe('note');
     expect(book.worksheets[0].getCell('B2').text).toBe('2');
     const data = book.worksheets[1];
-    expect(data.getColumn(1).values).toHaveLength(4);
-    const rows = [2, 3].map(index => ['A', 'B', 'C'].map(column => data.getCell(column + index).text));
-    expect(rows.sort()).toEqual([['2', '', '\\B:'], ['9223372036854775807', '\\N', '\\B:AP8=']].sort());
+    expect(data.columnCount).toBe(2);
+    const rows = [1, 2].map(index => ['A', 'B'].map(column => data.getCell(column + index).text));
+    expect(rows).toEqual([['note', 'payload'], ['\\N', '\\B:AP8=']]);
     expect(book.worksheets[2].getCell('A1').text).toBe('label');
     expect(await readFile(database)).toEqual(before);
     expect((await readdir(runtime.dataDir)).filter(name => name.endsWith('.partial'))).toEqual([]);

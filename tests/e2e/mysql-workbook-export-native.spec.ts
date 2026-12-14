@@ -4,6 +4,7 @@ import type { RowDataPacket } from 'mysql2/promise';
 import { basename } from 'node:path';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { mysqlWorkbookExportZh } from '../../src/renderer/locales/workbookExport.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
 import { test, expect, desktop, page } from './desktop-fixture';
 import { isolatedDatabase } from './live-helpers';
 
@@ -72,20 +73,30 @@ test('对象列表多工作表 Excel 导出沿原快照，取消和后续工作�
     await expect(modal.getByRole('list', { name: text.order }).getByRole('listitem')).toHaveText([
       viewName + ' → ' + stem, tableName + ' → ' + duplicate, 'History → History (2)',
     ]);
+    const configure = modal.getByLabel(text.configure, { exact: true });
+    await configure.selectOption(tableName);
+    await modal.getByRole('group', { name: text.fields, exact: true }).getByRole('checkbox', { name: 'id', exact: true }).uncheck();
+    const form = modal.getByRole('group', { name: text.filter, exact: true }).locator('form.filter-rule-form');
+    await form.getByLabel(zh.table.text009).selectOption('id');
+    await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+    await form.getByLabel(zh.table.text011).fill('9223372036854775807');
+    await form.locator('button[type="submit"]').click();
+    await configure.selectOption('');
     await choose();
     await observer.query('SELECT GET_LOCK(?, 0)', [lock]);
     try {
       await start(); await waitForView();
       await observer.query('UPDATE ?? SET note=? WHERE id=9223372036854775807', [tableName, '并发连接已提交']);
     } finally { await observer.query('SELECT RELEASE_LOCK(?)', [lock]); }
-    await expect(modal.getByRole('status')).toContainText(text.complete(3, 3));
+    await expect(modal.getByRole('status')).toContainText(text.complete(3, 2));
     expect((await observer.query<RowDataPacket[]>('SELECT note FROM ?? WHERE id=9223372036854775807', [tableName]))[0][0].note).toBe('并发连接已提交');
     const book = new ExcelJS.Workbook();
     await book.xlsx.readFile(output);
-    expect(book.worksheets.map(sheet => [sheet.name, sheet.rowCount])).toEqual([[stem, 2], [duplicate, 3], ['History (2)', 1]]);
+    expect(book.worksheets.map(sheet => [sheet.name, sheet.rowCount])).toEqual([[stem, 2], [duplicate, 2], ['History (2)', 1]]);
     expect(book.worksheets[0].getCell('A2').text).toBe('真实视图');
-    expect([2, 3].map(row => ['A', 'B', 'C'].map(col => book.worksheets[1].getCell(col + row).text))).toEqual([
-      ['2', '\\N', '\\B:'], ['9223372036854775807', '原快照', '\\B:AP8='],
+    expect(book.worksheets[1].columnCount).toBe(2);
+    expect([1, 2].map(row => ['A', 'B'].map(col => book.worksheets[1].getCell(col + row).text))).toEqual([
+      ['note', 'payload'], ['原快照', '\\B:AP8='],
     ]);
     expect(book.worksheets[2].getCell('A1').text).toBe('header');
     await modal.screenshot({ path: info.outputPath('多表工作簿导出.png') });
@@ -108,5 +119,5 @@ test('对象列表多工作表 Excel 导出沿原快照，取消和后续工作�
     expect(await readFile(output)).toEqual(original);
     expect((await readdir(info.outputDir)).filter(name => name.endsWith('.partial'))).toEqual([]);
     expect(await desktop.evaluate(() => (globalThis as typeof globalThis & { restoreMysqlWorkbookChooser(): number }).restoreMysqlWorkbookChooser())).toBe(3);
-  }, info, { captureFailureScreenshot: false });
+  }, info, { captureFailureScreenshot: false, dialect });
 });

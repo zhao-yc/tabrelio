@@ -3,6 +3,7 @@ import ExcelJS from 'exceljs';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { postgresWorkbookExportZh as text } from '../../src/renderer/locales/workbookExport.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
 import { test, expect, desktop, page } from './desktop-fixture';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' });
@@ -63,6 +64,15 @@ test('PostgreSQL 对象列表跨 schema 导出同名关系，所有工作表沿�
     await expect(modal.getByRole('list', { name: text.order }).getByRole('listitem')).toHaveText([
       '"workbook_reports"."明细/表" → 明细_表', '"public"."明细/表" → 明细_表 (2)', '"workbook_reports"."空表" → 空表',
     ]);
+    const configure = modal.getByLabel(text.configure, { exact: true });
+    await configure.selectOption('"public"."明细/表"');
+    await modal.getByRole('group', { name: text.fields, exact: true }).getByRole('checkbox', { name: 'id', exact: true }).uncheck();
+    const form = modal.getByRole('group', { name: text.filter, exact: true }).locator('form.filter-rule-form');
+    await form.getByLabel(zh.table.text009).selectOption('id');
+    await form.getByLabel(zh.table.filterOperatorLabel).selectOption('>');
+    await form.getByLabel(zh.table.text011).fill('2');
+    await form.locator('button[type="submit"]').click();
+    await configure.selectOption('');
     await choose();
     await observer.query('SELECT pg_advisory_lock(62308914)');
     try {
@@ -71,14 +81,15 @@ test('PostgreSQL 对象列表跨 schema 导出同名关系，所有工作表沿�
       await waitForCursor();
       await observer.query(`UPDATE public."明细/表" SET note='并发连接已提交' WHERE id=9223372036854775807`);
     } finally { await observer.query('SELECT pg_advisory_unlock(62308914)'); }
-    await expect(modal.getByRole('status')).toContainText(text.complete(3, 3));
+    await expect(modal.getByRole('status')).toContainText(text.complete(3, 2));
     expect((await observer.query(`SELECT note FROM public."明细/表" WHERE id=9223372036854775807`)).rows[0].note).toBe('并发连接已提交');
     const book = new ExcelJS.Workbook();
     await book.xlsx.readFile(output);
-    expect(book.worksheets.map(sheet => [sheet.name, sheet.rowCount])).toEqual([['明细_表', 2], ['明细_表 (2)', 3], ['空表', 1]]);
+    expect(book.worksheets.map(sheet => [sheet.name, sheet.rowCount])).toEqual([['明细_表', 2], ['明细_表 (2)', 2], ['空表', 1]]);
     expect(book.worksheets[0].getCell('A2').text).toBe('跨 schema 视图');
-    const tableRows = [2, 3].map(row => ['A', 'B', 'C'].map(col => book.worksheets[1].getCell(col + row).text));
-    expect(tableRows).toEqual([['2', '\\N', '\\B:'], ['9223372036854775807', '原快照', '\\B:AP8=']]);
+    expect(book.worksheets[1].columnCount).toBe(2);
+    const tableRows = [1, 2].map(row => ['A', 'B'].map(col => book.worksheets[1].getCell(col + row).text));
+    expect(tableRows).toEqual([['note', 'payload'], ['原快照', '\\B:AP8=']]);
     expect(book.worksheets[2].getCell('A1').text).toBe('header');
     await modal.screenshot({ path: info.outputPath('PostgreSQL 多表工作簿导出.png') });
 

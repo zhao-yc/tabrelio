@@ -124,6 +124,8 @@ describe('SQLite完整导出真实只读流、原子文件与精度回放', () =
     const { filePath: _path, assertCurrent: _owner, validateDestination: _destination, retainDestinationUntil: _retain, ...publicInput } = input;
     expect(validateCommand('sqlite.workbookExport', publicInput)).toMatchObject(publicInput);
     expect(() => validateCommand('sqlite.workbookExport', { ...publicInput, objects: [objects[0], objects[0]] })).toThrow();
+    expect(() => validateCommand('sqlite.workbookExport', { ...publicInput, objects: [objects[0], { ...objects[1], columns: [] }] })).toThrow();
+    expect(() => validateCommand('sqlite.workbookExport', { ...publicInput, objects: [objects[0], { ...objects[1], columns: ['note', 'note'] }] })).toThrow();
     expect(() => validateCommand('sqlite.workbookExport', { ...publicInput, filePath })).toThrow();
     expect(await app.request('sqlite.workbookExport', input)).toEqual({ rows: 2, fileCommitted: true });
     expect(intervened).toBe(true);
@@ -146,6 +148,9 @@ describe('SQLite完整导出真实只读流、原子文件与精度回放', () =
     await expect(app.request('sqlite.workbookExport', {
       ...input, taskId: '后续对象失败', objects: [objects[0], { name: '已删除的表', kind: 'table' }],
     })).rejects.toThrow('已不存在');
+    await expect(app.request('sqlite.workbookExport', {
+      ...input, taskId: '后续字段失败', objects: [objects[0], { ...objects[1], columns: ['已删除的字段'] }],
+    })).rejects.toThrow('工作表导出字段已不存在');
     expect(await hash(filePath)).toBe(previous);
     expect(readdirSync(dirname(filePath)).filter(name => name.endsWith('.partial'))).toEqual([]);
   });
