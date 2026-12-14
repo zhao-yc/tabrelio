@@ -9,6 +9,151 @@ import { navigationMenuItem } from './navigation-menu';
 test.skip(process.env.DBARK_PG_PARTITION_TRIGGER_SYNC_NATIVE !== '1', '需要本轮独占 PostgreSQL 分区触发器同步实例');
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 
+test('同步已有中间分区和叶分区触发器，按层处理独立定义和克隆属性', async ({}, info) => {
+  test.setTimeout(120000);
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
+  const port = Number(process.env.DBARK_POSTGRES_TEST_PORT);
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !['darwin', 'win32'].includes(process.platform) ||
+      process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL || process.env.DBARK_USER_DATA ||
+      !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) || !/^[a-f0-9]{64}$/.test(password) ||
+      !Number.isInteger(port) || port <= 1024 || port > 65535 || info.retry || info.config.workers !== 1)
+    throw Error('需要本轮独占回环 PostgreSQL 实例');
+  const { page } = ownedDesktopResources(info);
+  const config = { database, user: database, password, host: '127.0.0.1', port };
+  const client = new Client({ ...config, connectionTimeoutMillis: 5000 });
+  const from = (name: string) => '"trigger_local_src"."' + name + '"';
+  const into = (name: string) => '"trigger_local_dst"."' + name + '"';
+  const insertTrigger = (name: string, table: string, note: string) =>
+    `CREATE TRIGGER ${name} BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION public.local_stamp('${note}');`;
+  try {
+    await client.connect();
+    await client.query(`CREATE FUNCTION public.local_stamp() RETURNS trigger LANGUAGE plpgsql
+      AS $$BEGIN NEW.note := NEW.note || TG_ARGV[0]; RETURN NEW; END$$;`);
+    for (const [label, name] of [['trigger_local_src', from], ['trigger_local_dst', into]] as const) {
+      await client.query(`
+        CREATE SCHEMA ${label};
+        CREATE TABLE ${name('root')} (id int, lane text, note text) PARTITION BY RANGE(id);
+        CREATE TABLE ${name('mid')} PARTITION OF ${name('root')} FOR VALUES FROM (0) TO (100) PARTITION BY LIST(lane);
+        CREATE TABLE ${name('leaf')} PARTITION OF ${name('mid')} FOR VALUES IN ('a');
+        CREATE TABLE ${name('other')} PARTITION OF ${name('root')} DEFAULT;
+        ${insertTrigger('inherited_rule', name('root'), 'I')}
+        CREATE TRIGGER diverging_rule BEFORE UPDATE OF note ON ${name('root')} FOR EACH ROW
+          EXECUTE FUNCTION public.local_stamp('${label}');
+      `);
+    }
+    await client.query(`
+      ALTER TABLE ONLY ${from('root')} ENABLE ALWAYS TRIGGER inherited_rule;
+      ALTER TABLE ONLY ${from('leaf')} DISABLE TRIGGER inherited_rule;
+      COMMENT ON TRIGGER inherited_rule ON ${from('leaf')} IS '仅此叶分区停用';
+      ${insertTrigger('root_batch', from('root'), 'R')}
+      ALTER TABLE ${from('root')} ENABLE ALWAYS TRIGGER root_batch;
+      ${insertTrigger('chain_rule', from('mid'), 'M')}
+      COMMENT ON TRIGGER chain_rule ON ${from('mid')} IS '中间分区触发器';
+      ${insertTrigger('chain_rule', into('mid'), '旧')}
+      ALTER TABLE ONLY ${into('leaf')} ENABLE REPLICA TRIGGER chain_rule;
+      COMMENT ON TRIGGER chain_rule ON ${into('leaf')} IS '保持叶分区备注';
+      ${insertTrigger('leaf_rule', from('leaf'), 'L')}
+      ${insertTrigger('leaf_rule', into('leaf'), '旧')}
+      ${insertTrigger('leaf_extra', from('leaf'), 'E')}
+      ${insertTrigger('local_unused', into('leaf'), '删')}
+      ${insertTrigger('keep_rule', into('other'), 'K')}
+    `);
+    const catalogue = async () => (await client.query(`
+      SELECT g.oid::text, c.relname AS relation, g.tgname AS name, g.tgparentid::text AS parent,
+        g.tgenabled AS mode, obj_description(g.oid,'pg_trigger') AS note, pg_get_triggerdef(g.oid) AS definition
+      FROM pg_partition_tree($1::regclass) p JOIN pg_class c ON c.oid=p.relid JOIN pg_trigger g ON g.tgrelid=c.oid
+      WHERE NOT g.tgisinternal ORDER BY c.relname,g.tgname`, [into('root')])).rows;
+    const original = await catalogue();
+    const profile = { ...config, id: '', name: '现有分区触发器隔离库', dialect: 'postgresql', group: '', color: '#123456',
+      rememberPassword: false } satisfies PostgresConnectionProfile;
+    const connectionId = await page.evaluate(async input => (await window.dbark.invoke('connections.save', input)).id, profile);
+    const scope = { connectionId, database };
+    const overlapping = ['root', 'leaf'].map(name => ({ source: from(name), target: into(name) }));
+    await expect(page.evaluate(async ({ scope, tablePairs }) => {
+      const tables = [];
+      for (const pair of tablePairs) {
+        const report = await window.dbark.invoke('postgres.structureCompare.read', {
+          source: { ...scope, table: pair.source }, target: { ...scope, table: pair.target }, tablePairs, taskId: crypto.randomUUID(),
+        });
+        const selected = report.differences.filter(diff => diff.category === 'trigger' && diff.name === 'inherited_rule').map(diff => diff.id);
+        tables.push({ ...pair, comparison: report.stamp, selected });
+      }
+      return window.dbark.invoke('postgres.structureCompare.batch.preview', {
+        source: scope, target: scope, tablePairs, tables, taskId: crypto.randomUUID(),
+      });
+    }, { scope, tablePairs: overlapping })).rejects.toThrow('父子分区的同名行级触发器请分批同步：inherited_rule');
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: text.title, exact: true })).click();
+    const modal = page.getByRole('dialog', { name: text.title, exact: true });
+    for (const [side, table] of [[text.source, from('leaf')], [text.target, into('leaf')]]) {
+      await modal.getByLabel(side + endpoint.connection, { exact: true }).selectOption(connectionId);
+      await modal.getByLabel(side + endpoint.database, { exact: true }).selectOption(database);
+      await modal.getByLabel(side + endpoint.table, { exact: true }).selectOption(table);
+    }
+    const button = (name: string) => modal.getByRole('button', { name, exact: true });
+    const preview = async () => {
+      await button(text.run).click();
+      await expect(modal.getByText('派生触发器的定义或函数差异需到父分区同步', { exact: true }).first()).toBeVisible();
+      await modal.getByRole('checkbox', { name: '触发器 inherited_rule', exact: true }).check();
+      await button(text.preview).click();
+      const sql = modal.getByRole('group', { name: text.statements, exact: true }).locator('pre');
+      await expect(sql).toContainText(`ALTER TABLE ONLY ${into('leaf')} DISABLE TRIGGER "inherited_rule"`);
+      await expect(sql).toContainText('COMMENT ON TRIGGER "inherited_rule"');
+      await modal.getByLabel(text.confirmation, { exact: true }).fill(database + '.' + into('leaf'));
+    };
+    await preview();
+    await client.query(`ALTER TABLE ONLY ${into('leaf')} ENABLE REPLICA TRIGGER inherited_rule`);
+    await button(text.apply).click();
+    await expect(modal.getByRole('alert')).toContainText(text.stale);
+    await preview();
+    await button(text.apply).click();
+    await expect(modal.getByRole('status').filter({ hasText: '已同步并核对' })).toContainText('1 项');
+    const local = (await catalogue()).find(trigger => trigger.name === 'inherited_rule' && trigger.relation === 'leaf');
+    expect(local).toEqual({ ...original.find(trigger => trigger.name === 'inherited_rule' && trigger.relation === 'leaf'),
+      mode: 'D', note: '仅此叶分区停用' });
+
+    const tablePairs = ['root', 'mid', 'leaf'].map(name => ({ source: from(name), target: into(name) }));
+    const batch = await page.evaluate(async ({ scope, tablePairs }) => {
+      const names = [['root_batch'], ['chain_rule'], ['leaf_rule', 'leaf_extra', 'local_unused']];
+      const tables = [];
+      for (const [index, pair] of tablePairs.entries()) {
+        const result = await window.dbark.invoke('postgres.structureCompare.read', {
+          source: { ...scope, table: pair.source }, target: { ...scope, table: pair.target }, tablePairs, taskId: crypto.randomUUID(),
+        });
+        const selected = result.differences.filter(diff => diff.category === 'trigger' && names[index].includes(diff.name)).map(diff => diff.id);
+        if (selected.length !== names[index].length) throw Error('待同步触发器差异不齐全');
+        tables.push({ ...pair, comparison: result.stamp, selected });
+      }
+      const input = { source: scope, target: scope, tables, tablePairs, taskId: crypto.randomUUID() };
+      const plan = await window.dbark.invoke('postgres.structureCompare.batch.preview', input);
+      return window.dbark.invoke('postgres.structureCompare.batch.apply', { ...input, token: plan.token,
+        confirmation: plan.confirmation, taskId: crypto.randomUUID() });
+    }, { scope, tablePairs });
+    expect(batch, batch.message).toMatchObject({ outcome: 'committed', affected: 5 });
+    const after = await catalogue();
+    expect(after.filter(trigger => trigger.name === 'inherited_rule' && trigger.relation !== 'leaf'))
+      .toEqual(original.filter(trigger => trigger.name === 'inherited_rule' && trigger.relation !== 'leaf'));
+    expect(after.find(trigger => trigger.name === 'inherited_rule' && trigger.relation === 'leaf')).toEqual(local);
+    expect(after.find(trigger => trigger.name === 'keep_rule')).toEqual(original.find(trigger => trigger.name === 'keep_rule'));
+    const chain = (rows: typeof after) => rows.filter(trigger => trigger.name === 'chain_rule');
+    expect(chain(after).map(({ oid, parent }) => [oid, parent])).toEqual(chain(original).map(({ oid, parent }) => [oid, parent]));
+    expect(chain(after)).toMatchObject([
+      { relation: 'leaf', mode: 'R', note: '保持叶分区备注' }, { relation: 'mid', mode: 'O', note: '中间分区触发器' },
+    ]);
+    expect(after.some(trigger => trigger.name === 'local_unused')).toBe(false);
+    expect(after.find(trigger => trigger.name === 'leaf_rule')?.oid).toBe(original.find(trigger => trigger.name === 'leaf_rule')?.oid);
+    expect((await client.query(`INSERT INTO ${into('root')} VALUES (1,'a','新'),(101,'b','新') RETURNING id,note`)).rows)
+      .toEqual([{ id: 1, note: '新ELR' }, { id: 101, note: '新IKR' }]);
+    expect(pageErrors).toEqual([]);
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally {
+    await client.end();
+  }
+});
+
 test('同步分区父表触发器并保留子分区的模式覆盖和独立定义', async ({}, info) => {
   test.setTimeout(120000);
   const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';

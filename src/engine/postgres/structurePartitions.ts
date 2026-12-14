@@ -18,9 +18,11 @@ const addedPartitionName = (root: string, source: string) => quote(postgresRelat
   quote('tabrelio_part_' + hash(root + '\0' + source).slice(0, 24));
 const differenceId = (key: string) => JSON.stringify(['partition', key]);
 const treeIssue = (part: PostgresPartitionMember) => part.localTriggerOnly ? undefined : part.issue;
-// 行级安全按关系回读，允许同批独立修改子分区策略而不改变父表的分区结构。
-const memberState = ({ localRowSecurity: _security, ...part }: PostgresPartitionMember) =>
-  part.parent === '0' ? { ...part, comment: null, columns: [] } : part;
+// 行级安全和本地触发器按关系单独核对。同批修改它们时，分区结构投影应保持稳定。
+const memberState = ({ localRowSecurity: _security, localTriggerOnly, issue, ...part }: PostgresPartitionMember) => ({
+  ...part, ...(part.parent === '0' ? { comment: null, columns: [] } : {}),
+  issue: localTriggerOnly ? undefined : issue,
+});
 
 /** 按上一级路径和 PostgreSQL 的边界定义配对，分区短名可以不同。 */
 function byBound(tree: readonly PostgresPartitionMember[] | undefined) {

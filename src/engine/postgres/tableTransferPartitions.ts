@@ -23,10 +23,14 @@ export interface PostgresPartitionMember {
 }
 
 /** 区分各级可重放的本地定义和附属对象。附属索引必须挂在直接父分区的索引下。 */
-export async function readPostgresPartitionTree(connection: PostgresConnection, oid: string): Promise<PostgresPartitionMember[] | undefined> {
+export async function readPostgresPartitionTree(connection: PostgresConnection, oid: string,
+  subtree = false): Promise<PostgresPartitionMember[] | undefined> {
   const result = await connection.query(`
     WITH RECURSIVE tree(oid, parent, depth, pending) AS (
-      SELECT $1::oid, 0::oid, 0, false
+      SELECT $1::oid, 0::oid, 0, $2::boolean AND EXISTS (
+        SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid=$1::oid
+          AND COALESCE((pg_catalog.to_jsonb(h)->>'inhdetachpending')::boolean, false)
+      )
       UNION ALL
       SELECT h.inhrelid, h.inhparent, t.depth + 1, COALESCE((pg_catalog.to_jsonb(h)->>'inhdetachpending')::boolean, false)
       FROM pg_catalog.pg_inherits h JOIN tree t ON t.oid=h.inhparent
@@ -109,7 +113,7 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
       'comment', pg_catalog.obj_description(c.oid, 'pg_class'), 'columns', COALESCE(a.notes, '[]'::jsonb),
       'defaults', COALESCE(df.definitions, '[]'::jsonb), 'checks', COALESCE(ck.definitions, '[]'::jsonb),
       'indexes', COALESCE(ix.definitions, '[]'::jsonb))::text,
-      c.relpersistence='p' AND NOT t.pending AND NOT c.relhasrules AND c.relispartition=(t.depth>0)
+      c.relpersistence='p' AND NOT t.pending AND NOT c.relhasrules AND c.relispartition=(t.depth>0 OR $2::boolean)
         AND c.reloptions IS NULL AND c.reltablespace=0 AND c.relreplident='d'
         AND (c.relkind='p' AND (c.relam=0 OR am.amname='heap') OR t.depth>0 AND c.relkind='r' AND am.amname='heap')
         AND NOT EXISTS (SELECT FROM pg_catalog.pg_statistic_ext s WHERE s.stxrelid=c.oid)
@@ -133,7 +137,7 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
     LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam LEFT JOIN shapes a ON a.oid=c.oid LEFT JOIN shapes parent ON parent.oid=t.parent
     LEFT JOIN defaults df ON df.oid=c.oid LEFT JOIN checks ck ON ck.conrelid=c.oid LEFT JOIN indexes ix ON ix.oid=c.oid
     ORDER BY t.depth, pg_catalog.pg_get_expr(c.relpartbound,c.oid)='DEFAULT', n.nspname COLLATE pg_catalog."C", c.relname COLLATE pg_catalog."C"
-  `, [oid], { rows: limit + 1, bytes: 2 * 1024 * 1024 });
+  `, [oid, subtree], { rows: limit + 1, bytes: 2 * 1024 * 1024 });
   if (result.truncated || !result.rows.length || result.rows.length > limit) return;
   return result.rows.map(row => {
     if (typeof row.c0 !== 'string') throw Error('无法读取分区目录');
@@ -144,8 +148,8 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
         part.checks.some(([, definition]) => containsPostgresSequenceCall(definition)) ||
         part.indexes.some(([, , definition]) => containsPostgresSequenceCall(definition)))
       part.issue = '子分区定义依赖无法重建的序列';
-    else if (part.parent === '0' && (!part.key || part.bound) ||
-        part.parent !== '0' && (!part.bound || !/^(?:DEFAULT$|FOR VALUES )/.test(part.bound)) ||
+    else if (part.parent === '0' && (!part.key || !subtree && !!part.bound) ||
+        (subtree || part.parent !== '0') && (!part.bound || !/^(?:DEFAULT$|FOR VALUES )/.test(part.bound)) ||
         part.key && !/^(?:RANGE|LIST|HASH) \(/.test(part.key)) part.issue = '无法核对分区策略或边界';
     else if (row.c2 === 't') {
       part.issue = '子分区包含独立定义的触发器';

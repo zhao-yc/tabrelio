@@ -96,17 +96,33 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     if (snapshot.report.stamp !== table.comparison) throw Error(postgresStructureCompareZh.stale + '：' + table.target);
     snapshots.set(table.target, { snapshot, selected: table.selected });
   }
-  // 父表递归修改字段时，同批选中的子分区在策略执行阶段看到新字段。按目标 OID 限定这组预期变化。
-  const stagedOids = new Set(Array.from(snapshots.values(), ({ snapshot }) => snapshot.right.facts.oid));
-  const inheritedFields = new Map<string, ReadonlySet<string>>();
-  for (const { snapshot, selected } of snapshots.values()) {
-    if (!snapshot.right.partitions) continue;
+  // 按目标 OID 追踪父表变更。各派生字段和触发器由所属父级计划负责回读。
+  const selectedByOid = new Map(Array.from(snapshots.values(), ({ snapshot, selected }) => {
     const choices = new Set(selected);
-    const columns = new Set(snapshot.report.differences.flatMap(({ category, id, name, blocked }) =>
-      !blocked && choices.has(id) && (category === 'column' || category === 'nullability' || category === 'identity') ? [name] : []));
-    if (!columns.size) continue;
-    for (const part of snapshot.right.partitions.slice(1))
-      if (stagedOids.has(part.oid)) inheritedFields.set(part.oid, columns);
+    const diffs = snapshot.report.differences.filter(diff => !diff.blocked && choices.has(diff.id));
+    return [snapshot.right.facts.oid, diffs] as const;
+  }));
+  const inheritedFields = new Map<string, ReadonlySet<string>>();
+  const inheritedTriggers = new Map<string, Set<string>>();
+  for (const { snapshot: { left, right } } of snapshots.values()) {
+    const diffs = selectedByOid.get(right.facts.oid)!;
+    const columns = new Set(diffs.flatMap(({ category, name }) =>
+      category === 'column' || category === 'nullability' || category === 'identity' ? [name] : []));
+    if (columns.size) for (const part of right.partitions?.slice(1) ?? [])
+      if (selectedByOid.has(part.oid)) inheritedFields.set(part.oid, columns);
+    const propagated = diffs.flatMap(({ category, name }) => category === 'trigger' &&
+      [left.triggers.get(name), right.triggers.get(name)].some(trigger => trigger && !trigger.native.inherited && (trigger.native.eventBits & 1))
+      ? [name] : []);
+    if (!propagated.length) continue;
+    for (const part of right.triggerTree?.slice(1) ?? []) {
+      const selected = selectedByOid.get(part.oid);
+      if (!selected) continue;
+      const conflict = selected.find(diff => diff.category === 'trigger' && propagated.includes(diff.name));
+      if (conflict) throw Error('父子分区的同名行级触发器请分批同步：' + conflict.name);
+      const names = inheritedTriggers.get(part.oid) ?? new Set<string>();
+      for (const name of propagated) names.add(name);
+      inheritedTriggers.set(part.oid, names);
+    }
   }
   const additions = new Map<string, PostgresPartitionAdditionPlan>();
   for (const [name, { snapshot, selected }] of snapshots) {
@@ -187,8 +203,9 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
   const serialRelations = new Set<string>();
   for (const [name, item] of snapshots) {
+    const oid = item.snapshot.right.facts.oid;
     const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name),
-      inheritedFields.get(item.snapshot.right.facts.oid));
+      { fields: inheritedFields.get(oid), triggers: inheritedTriggers.get(oid) });
     for (const relation of plan.partitionRelations) {
       if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
       reservedNames.add(relation);

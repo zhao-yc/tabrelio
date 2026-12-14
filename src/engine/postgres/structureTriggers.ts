@@ -11,7 +11,7 @@ const fingerprintSql = `pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_t
 const hash = /^[a-f0-9]{64}$/;
 const modeText = { O: '普通会话', D: '停用', R: '仅复制会话', A: '始终启用' } as const;
 const ordinary = (trigger: PostgresStructureTrigger) =>
-  !trigger.internal && !trigger.inherited && !trigger.constraint && !trigger.extensionBound;
+  !trigger.internal && !trigger.constraint && !trigger.extensionBound;
 
 type TriggerMeta = { fingerprint: string; customDependency: boolean; columns: string[]; labeled: boolean };
 export interface StructureTrigger {
@@ -70,7 +70,13 @@ export async function readPostgresStructureTriggers(connection: PostgresConnecti
 export function postgresStructureTriggerBlocked(source: StructureTrigger | undefined, target?: StructureTrigger,
   version = 0): string | undefined {
   if ([source, target].some(item => item && (!ordinary(item.native) || !item.meta || item.meta.labeled)))
-    return '约束、继承、扩展绑定或带安全标签的触发器仅供比较';
+    return '约束、扩展绑定或带安全标签的触发器仅供比较';
+  // 派生定义属于父表。定义和函数相符时，只允许更新当前分区的启停状态、备注。
+  if (source?.native.inherited || target?.native.inherited) {
+    if (source?.native.inherited && target?.native.inherited && source.definitionKey === target.definitionKey &&
+        source.meta?.fingerprint === target.meta?.fingerprint) return;
+    return '派生触发器的定义或函数差异需到父分区同步';
+  }
   if (!source || source.definitionKey === target?.definitionKey) return undefined;
   if (!source.draft || source.meta!.customDependency) return '触发器定义含未能核对的字段条件或自定义依赖';
   if (target && version < postgresTriggerReplaceMinimum) return '替换触发器需要目标 PostgreSQL 14 或更新版本';

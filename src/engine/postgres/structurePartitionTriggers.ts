@@ -263,7 +263,7 @@ export function preparePostgresPartitionTrigger(tree: Tree, catalogue: Catalogue
     const named = catalogue.get(name) ?? [], actual = triggerFamily(current, named), root = actual.get(current[0].oid);
     const expectedModes = projectedModes(current);
     if (actual.size !== expectedModes.size ||
-        JSON.stringify(unchanged(oldNamed, old)) !== JSON.stringify(unchanged(named, actual)))
+        (rowLevel(before) || rowLevel(after)) && JSON.stringify(unchanged(oldNamed, old)) !== JSON.stringify(unchanged(named, actual)))
       throw Error('目标派生触发器或未选的本地触发器与预览不同：' + name);
     for (const [relation, mode] of expectedModes) {
       const member = actual.get(relation), previous = old.get(relation);
