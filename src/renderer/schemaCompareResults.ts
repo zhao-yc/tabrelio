@@ -19,7 +19,7 @@ export function schemaCompareResultsId(row: Pick<SchemaCompareDifference, 'categ
   return JSON.stringify([row.category, row.name]);
 }
 
-export const isSchemaCompareSelectable = ({ status }: Pick<SchemaCompareDifference, 'status'>) => status !== 'same' && status !== 'unknown';
+export const isSchemaCompareSelectable = ({ status, category }: SchemaCompareDifference) => category !== 'triggers' && status !== 'same' && status !== 'unknown';
 
 export interface SchemaCompareSelection {
   ids: string[];
@@ -49,7 +49,7 @@ export function changeSchemaCompareCollation(report: SchemaCompareResult, select
 /** 单表与批量只提交类别、名称和选中的替代规则，SQL 始终由引擎生成。 */
 export function schemaComparePreviewInput(report: SchemaCompareResult, selection: SchemaCompareSelection): SchemaComparePreviewInput {
   const ids = new Set(selection.ids);
-  const selections = report.rows.filter(row => ids.has(schemaCompareResultsId(row))).map(({ category, name }) => ({ category, name }));
+  const selections = report.rows.flatMap(row => row.category !== 'triggers' && ids.has(schemaCompareResultsId(row)) ? [{ category: row.category, name: row.name }] : []);
   const targetColumnCollations = selections.flatMap(({ category, name }) => {
     const collation = category === 'columns' ? selection.targetColumnCollations?.get(name) : undefined;
     return collation ? [{ name, collation }] : [];

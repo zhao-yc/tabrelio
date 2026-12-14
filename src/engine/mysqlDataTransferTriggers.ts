@@ -6,7 +6,8 @@ import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tab
 import { completionQuery } from './completionQuery';
 import type { TransferTable } from './mysqlDataTransfer';
 import { relocateMysqlTriggerBody, type TriggerBodyCompilation, type TriggerReference } from './mysqlTransferTriggerBody';
-import { hasDirectMysqlTablePrivilege, resultInsertTriggerVisibility } from './resultInsert';
+import { hasDirectMysqlTablePrivilege } from './resultInsert';
+import { assertTriggerGrants, definitionMode, mysqlTriggerSqlMode as sqlMode, readTriggerShowDefinition, triggerRows } from './mysqlTriggerCatalogue';
 import { readTransferTableId } from './mysqlDataTransferParents';
 import { readSchemaComparisonTarget } from './schemaCompare';
 import { schemaCompareDmlSignature, schemaComparePortableDmlProof, type PortableDmlProof } from './schemaCompareProjection';
@@ -16,13 +17,9 @@ import { tableDefinitionTokens, type TableDefinitionToken as Token } from './tab
 import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
 import { transferEncodingKey } from './mysqlDataTransferCollations';
 
-const limit = 128;
 const enumWord = (token: Token | undefined) => token?.kind === 'word' ? token.value.toUpperCase() : '';
-const sqlMode = /^[A-Z0-9_,]{0,1024}$/;
 const collation = /^utf8mb4_[A-Za-z0-9_]{1,240}$/;
 const query = <T>(context: StructureTaskContext, sql: string, values: string[]) => completionQuery<T[]>(context.managed, context, sql, values);
-interface TriggerRow { name: string; tableName: string; event: string; timing: string; position: number | string; body: string; sqlMode: string;
-  definer: string; charset: string; collation: string; databaseCollation: string; }
 export interface TransferTrigger { name: string; sourceTable: string; table: string; signature: string; sourceDefiner: string;
   sql: string; mode: string; collation: string; databaseCollation: string; event: string; timing: string; position: number;
   references: MysqlDataTransferTableReference[]; compilations?: TriggerBodyCompilation[];
@@ -30,77 +27,6 @@ export interface TransferTrigger { name: string; sourceTable: string; table: str
 interface TriggerDependency extends TriggerReference { target?: MysqlDataTransferTableReference; signature?: string; portable?: PortableDmlProof; }
 export interface TransferTriggerSource { definitions: TransferTrigger[]; dependencies: TriggerDependency[]; encodings?: TableEncodingPair[]; }
 export class TriggerCompilationError extends Error {}
-
-async function triggerRows(context: StructureTaskContext, database: string, tables: readonly string[]) {
-  if (!tables.length) return [];
-  const { rows } = await query<TriggerRow>(context, 'SELECT TRIGGER_NAME AS name, EVENT_OBJECT_TABLE AS tableName, EVENT_MANIPULATION AS event, ' +
-    'ACTION_TIMING AS timing, ACTION_ORDER AS position, CASE WHEN OCTET_LENGTH(ACTION_STATEMENT) <= 65536 THEN ACTION_STATEMENT END AS body, ' +
-    'SQL_MODE AS sqlMode, DEFINER AS definer, CHARACTER_SET_CLIENT AS charset, COLLATION_CONNECTION AS collation, DATABASE_COLLATION AS databaseCollation ' +
-    'FROM information_schema.TRIGGERS WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE IN (' +
-    tables.map(() => 'BINARY ?').join(', ') + ') ORDER BY BINARY EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORDER LIMIT ' + (limit + 1),
-  [database, ...tables]);
-  if (rows.length > limit || new Set(rows.map(row => row.name.toLowerCase())).size !== rows.length) throw Error('触发器目录超过 128 项或名称冲突');
-  return rows;
-}
-
-async function assertTriggerGrants(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, tables: readonly string[], dialect: TableDefinitionContext['dialect']) {
-  const { rows: raw } = await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS');
-  const { rows: modes } = await structureTaskQuery<{ mode: string }[]>(context, 'SELECT @@SESSION.sql_mode AS mode');
-  if (raw.length > 256 || Buffer.byteLength(JSON.stringify(raw)) > 512 * 1024 || modes.length !== 1 || !sqlMode.test(modes[0].mode))
-    throw Error('无法核对触发器目录权限');
-  const mode = definitionMode(dialect, modes[0].mode);
-  const grants = raw.map(row => {
-    const values = Object.values(row);
-    if (values.length !== 1 || typeof values[0] !== 'string') throw Error('无法核对触发器目录权限');
-    return values[0];
-  });
-  const missing = tables.find(table => !resultInsertTriggerVisibility(grants, { ...endpoint, table }, mode));
-  if (missing) throw Error('无法完整读取表「' + missing + '」的触发器目录，需要直接 TRIGGER 权限');
-  return { grants, mode };
-}
-
-function definitionMode(dialect: TableDefinitionContext['dialect'], mode: string): TableDefinitionContext {
-  const modes = mode.split(',');
-  return { dialect, mode: { ansiQuotes: modes.includes('ANSI_QUOTES'), noBackslashEscapes: modes.includes('NO_BACKSLASH_ESCAPES') } };
-}
-
-/** 目录与 SHOW 必须独立给出同一触发器、附着表、定义者及正文。原顺序取目录 ACTION_ORDER。 */
-async function triggerBodyFromShow(context: StructureTaskContext, database: string, row: TriggerRow, definition: TableDefinitionContext): Promise<string> {
-  const { rows } = await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW CREATE TRIGGER ' + qualified(database, row.name));
-  const shown = rows[0], raw = shown?.['SQL Original Statement'];
-  if (rows.length !== 1 || shown.Trigger !== row.name || typeof raw !== 'string' || Buffer.byteLength(raw) > 73728 ||
-      shown.sql_mode !== row.sqlMode || shown.character_set_client !== row.charset || shown.collation_connection !== row.collation || shown['Database Collation'] !== row.databaseCollation)
-    throw Error('无法核对触发器「' + row.name + '」的 SHOW 定义与目录');
-  const tokens = tableDefinitionTokens(raw, definition);
-  if (tokens.some(token => token.kind === 'executable')) throw Error('触发器定义含可执行注释');
-  let at = 0;
-  const expect = (value: string) => { if (enumWord(tokens[at++]) !== value) throw Error('无法核对触发器定义边界'); };
-  const symbol = (value: string) => tokens[at]?.kind === 'symbol' && tokens[at].value === value;
-  const name = () => {
-    const token = tokens[at++];
-    if (!token || !['word', 'identifier', 'string'].includes(token.kind)) throw Error('无法核对触发器身份');
-    return token.value;
-  };
-  const object = (expected: string) => {
-    let value = name();
-    if (symbol('.')) {
-      if (value !== database) throw Error('触发器定义指向其它数据库');
-      at++; value = name();
-    }
-    if (value !== expected) throw Error('触发器的 SHOW 名称与目录不一致');
-  };
-  expect('CREATE'); expect('DEFINER');
-  if (!symbol('=')) throw Error('无法核对触发器定义者');
-  at++; const user = name();
-  if (!symbol('@')) throw Error('无法核对触发器定义者');
-  at++; const host = name();
-  if (user + '@' + host !== row.definer) throw Error('触发器定义者与目录不一致');
-  expect('TRIGGER'); object(row.name); expect(row.timing); expect(row.event); expect('ON'); object(row.tableName);
-  expect('FOR'); expect('EACH'); expect('ROW');
-  if (['PRECEDES', 'FOLLOWS'].includes(enumWord(tokens[at]))) { at++; name(); }
-  if (!tokens[at]) throw Error('触发器定义缺少执行正文');
-  return raw.slice(tokens[at].start).trim();
-}
 
 /** 补选和预览采用同一份已核对的原始正文，防止目录变化或不支持的语句漏报依赖。 */
 async function* verifiedTriggerBodies(context: StructureTaskContext, source: MysqlDataTransferEndpoint,
@@ -116,11 +42,11 @@ async function* verifiedTriggerBodies(context: StructureTaskContext, source: Mys
       throw Error('触发器「' + row.name + '」的编码、事件、执行顺序或定义无法核对');
     ordering.set(scope, position);
     const definition = definitionMode(dialect, row.sqlMode);
-    const shownBody = await triggerBodyFromShow(context, source.database, row, definition);
+    const { body: shownBody } = await readTriggerShowDefinition(context, source.database, row, definition);
     const original = relocateMysqlTriggerBody(row.body, definition, source.database);
     if (relocateMysqlTriggerBody(shownBody, definition, source.database).signature !== original.signature)
       throw Error('触发器「' + row.name + '」的 SHOW 正文与目录不一致');
-    yield { row, position, definition, original };
+    yield { row, body: row.body, position, definition, original };
   }
   if (JSON.stringify(rows) !== JSON.stringify(await triggerRows(context, source.database, tableNames)))
     throw Error('读取期间源触发器目录已变化，请重新预览');
@@ -177,7 +103,7 @@ export async function readTransferTriggers(context: StructureTaskContext,
   const noteEncoding = (pair: TableEncodingPair) => encodings.set(transferEncodingKey(pair), pair);
   const definitions: TransferTrigger[] = [];
   let bytes = 0;
-  for await (const { row, position, definition, original } of verifiedTriggerBodies(context, source, tableNames, dialect)) {
+  for await (const { row, body: sourceBody, position, definition, original } of verifiedTriggerBodies(context, source, tableNames, dialect)) {
     for (const reference of original.references) {
       if (selected(reference.source)) continue;
       const key = mysqlDataTransferTableKey(reference.source), before = depends.get(key), mapped = targetOf(reference.source);
@@ -188,7 +114,7 @@ export async function readTransferTriggers(context: StructureTaskContext,
     }
     if (depends.size > mysqlDataTransferLimits.tables) throw Error('批次外触发器依赖超过 32 张表，请缩小选择范围');
     // 未配对时只保留发现结果。引擎不会授权预览中的任何 DDL。
-    const actual = relocateMysqlTriggerBody(row.body, definition, source.database, ref => targetOf(ref) ?? ref, crossVersion);
+    const actual = relocateMysqlTriggerBody(sourceBody, definition, source.database, ref => targetOf(ref) ?? ref, crossVersion);
     const table = renames.get(row.tableName)!;
     const body = actual.body.trim().replace(/;\s*$/, '');
     const sql = transferTriggerSql(target.database, row.name, table, row.timing, row.event, body);
@@ -403,7 +329,7 @@ export async function writeTransferTrigger(context: StructureTaskContext, target
         read.collation !== trigger.collation || read.tableName !== trigger.table || read.event !== trigger.event || read.timing !== trigger.timing ||
         Number(read.position) !== trigger.position || typeof read.body !== 'string') throw Error('目标触发器目录与预览不一致');
     const definition = definitionMode(tables[0].dialect, trigger.mode);
-    const shown = await triggerBodyFromShow(context, target.database, read, definition);
+    const { body: shown } = await readTriggerShowDefinition(context, target.database, read, definition);
     const allowed = new Set(trigger.references.map(mysqlDataTransferTableKey));
     if ([read.body, shown].some(body => {
       const parsed = relocateMysqlTriggerBody(body, definition, target.database);

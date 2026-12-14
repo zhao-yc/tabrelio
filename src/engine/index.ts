@@ -304,7 +304,7 @@ export class Engine {
     });
     this.schemaComparisons = new SchemaCompareTasks({
       read: (target, taskId, foreignKeyCandidates, encodingSource) => this.withIndependentTask(target.connectionId, taskId, (managed, control) =>
-        readSchemaComparisonTarget({ managed, ...control }, target, { foreignKeyCandidates, generated: true, storage: true, encodingSource }), undefined, '只读结构比较', true, undefined, true),
+        readSchemaComparisonTarget({ managed, ...control }, target, { foreignKeyCandidates, generated: true, storage: true, triggers: true, encodingSource }), undefined, '只读结构比较', true, undefined, true),
       cancel: taskId => this.cancelTask(taskId),
       write: (target, taskId, action, submitted) => this.withIndependentTask(target.connectionId, taskId,
         (managed, control) => action({ managed, ...control }), undefined, '执行结构同步', 'no-default-database',

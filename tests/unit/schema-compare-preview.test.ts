@@ -15,10 +15,15 @@ import { schemaColumnCollationChoices } from '../../src/engine/schemaCompareColu
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
   const report = { ...compareSchemaSnapshots(source, target), snapshotId: 'snapshot', expiresAt: new Date(Date.now() + 120000).toISOString() };
-  const selections = report.rows.filter(row => names ? names.includes(row.name) : !['same', 'unknown'].includes(row.status)).map(({ category, name }) => ({ category, name }));
+  const selections = report.rows.flatMap(row => row.category !== 'triggers' && (names ? names.includes(row.name) : !['same', 'unknown'].includes(row.status))
+    ? [{ category: row.category, name: row.name }] : []);
   return buildSchemaComparePreview(source, target, report, selections);
 }
 describe('结构比较的保守 SQL 审查稿', () => {
+  it('触发器定义行只读，预览契约拒绝把触发器差异作为 ALTER 选择', () => {
+    expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', selections: [{ category: 'triggers', name: 'audit' }] }).success)
+      .toBe(false);
+  });
   it('跨系列转码可与目标新索引前缀同批计划，未核对编码会撤回整批', () => {
     const source = snapshot('`code` varchar(240) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, KEY `ix` (`code`(96))', 'source');
     const target = snapshot('`code` varchar(240) CHARACTER SET latin1 COLLATE latin1_bin, KEY `ix` (`code`)', 'target');

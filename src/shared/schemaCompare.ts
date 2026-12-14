@@ -104,9 +104,12 @@ export const isSchemaPrimaryKeyChange = (statement: SchemaComparePreview['statem
   statement.category === 'indexes' && statement.name === 'PRIMARY' && statement.indexChange !== undefined;
 export const needsSchemaCapacityValueCheck = (statement: SchemaComparePreview['statements'][number]): boolean =>
   !!(statement.reducesCapacity || statement.numericConversion || statement.columnMembers);
-export type SchemaCompareCategory = z.infer<typeof schemaCompareSelectionSchema>['category'];
+export type SchemaCompareCategory = z.infer<typeof schemaCompareSelectionSchema>['category'] | 'triggers';
 export type SchemaCompareStatus = 'added' | 'removed' | 'changed' | 'same' | 'unknown';
-export interface SchemaCompareFragment { rawSql: string; ordinal?: number; }
+export interface SchemaCompareTriggerContext {
+  event: string; timing: string; order: number; definer: string; sqlMode: string; charset: string; collation: string; databaseCollation: string;
+}
+export interface SchemaCompareFragment { rawSql: string; ordinal?: number; triggerContext?: SchemaCompareTriggerContext; }
 export interface SchemaCompareDifference {
   category: SchemaCompareCategory; name: string; status: SchemaCompareStatus;
   source?: SchemaCompareFragment; target?: SchemaCompareFragment;

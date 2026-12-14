@@ -15,7 +15,43 @@ function snapshot(body: string, options: { table?: string; database?: string; di
 }
 const row = (report: ReturnType<typeof compareSchemaSnapshots>, category: string, name: string) => report.rows.find(value => value.category === category && value.name === name)!;
 
+function trigger(name: string, body: string, order = 1) {
+  return { name, body, bodyKey: body, sql: `CREATE TRIGGER ${name} AFTER INSERT ON subject FOR EACH ROW ${body}`,
+    order, event: 'INSERT', timing: 'AFTER', definer: 'owner@%', sqlMode: 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION',
+    charset: 'utf8mb4', collation: 'utf8mb4_bin', databaseCollation: 'utf8mb4_bin' };
+}
+
 describe('只读源到目标原定义比较', () => {
+  it('触发器按实际配对核对正文、顺序及两侧独有项，保留原定义', () => {
+    const a = snapshot('`id` int,`amount` int', { database: 'billing', table: 'subject' });
+    const b = snapshot('`id` int', { database: 'archive', table: 'subject_copy' });
+    a.parentPairs = [{ source: 'subject', target: 'subject_copy' }, { source: 'audit', target: 'audit_copy' }];
+    a.triggers = { definitions: [trigger('audit', 'INSERT INTO billing.audit VALUES (NEW.id)'),
+      trigger('format', 'INSERT INTO billing.audit VALUES (NEW.id + 1)', 2), trigger('source_only', 'SET NEW.id = 1', 3)] };
+    b.triggers = { definitions: [trigger('audit', 'INSERT INTO audit_copy VALUES (NEW.id)'),
+      trigger('format', 'INSERT INTO audit_copy VALUES (NEW.id + 2)', 3), trigger('target_only', 'SET NEW.id = 2', 2)] };
+    const report = compareSchemaSnapshots(a, b);
+    expect(row(report, 'triggers', 'audit')).toMatchObject({ status: 'same', source: { rawSql: expect.stringContaining('billing.audit') } });
+    expect(row(report, 'triggers', 'format')).toMatchObject({ status: 'changed', changedProperties: ['trigger.order', 'trigger.body'],
+      source: { ordinal: 2 }, target: { ordinal: 3 } });
+    expect(row(report, 'triggers', 'source_only').status).toBe('added');
+    expect(row(report, 'triggers', 'target_only').status).toBe('removed');
+    expect(row(report, 'columns', 'amount').status).toBe('added');
+  });
+
+  it('无权限和无法定位正文引用时报告未知，不掩盖可确认的字段差异', () => {
+    const a = snapshot('`id` int,`amount` int', { database: 'billing' });
+    const b = snapshot('`id` int', { database: 'archive' });
+    a.triggers = { definitions: [trigger('audit', 'CALL record_audit(NEW.id)')] };
+    b.triggers = { definitions: [], unavailable: '需要直接 TRIGGER 权限' };
+    const unavailable = compareSchemaSnapshots(a, b);
+    expect(row(unavailable, 'triggers', 'audit')).toMatchObject({ status: 'unknown', reasons: ['目标端：需要直接 TRIGGER 权限'] });
+    expect(row(unavailable, 'columns', 'amount').status).toBe('added');
+    b.triggers = { definitions: [trigger('audit', 'CALL record_audit(NEW.id)')] };
+    expect(row(compareSchemaSnapshots(a, b), 'triggers', 'audit')).toMatchObject({ status: 'unknown',
+      reasons: ['正文含无法按当前库表配对核对的引用或表达式。'] });
+  });
+
   it('明确方向、精确名称配对、同名变化与各侧缺失，不猜改名', () => {
     const result = compareSchemaSnapshots(snapshot('`id` int NOT NULL,`old_name` int,KEY `idx` (`id`)'), snapshot('`id` bigint NOT NULL,`new_name` int'));
     expect(row(result, 'columns', 'old_name').status).toBe('added');

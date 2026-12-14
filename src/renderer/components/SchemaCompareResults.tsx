@@ -44,8 +44,12 @@ function Definitions({ row }: { row: SchemaCompareDifference }) {
   const [expanded, setExpanded] = useState(false), id = useId();
   return <><button type="button" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(value => !value)}>{expanded ? text.collapse : text.expand}</button>
     {expanded && <div id={id} className="schema-compare-result-definitions" role="group" aria-label={`${text.definitions} ${row.name}`}>
-      <section><strong>{labels.sourceDefinition}</strong><pre>{row.source?.rawSql ?? labels.absent}</pre></section>
-      <section><strong>{labels.targetDefinition}</strong><pre>{row.target?.rawSql ?? labels.absent}</pre></section>
+      {([[labels.sourceDefinition, row.source], [labels.targetDefinition, row.target]] as const).map(([title, definition]) => <section key={title}>
+        <strong>{title}</strong>
+        {definition?.triggerContext && <ul>{Object.entries(definition.triggerContext).map(([key, value]) =>
+          <li key={key}>{labels.propertiesMap['trigger.' + key]} {value || '—'}</li>)}</ul>}
+        <pre>{definition?.triggerContext && !definition.rawSql ? labels.unknown : definition?.rawSql ?? labels.absent}</pre>
+      </section>)}
     </div>}</>;
 }
 

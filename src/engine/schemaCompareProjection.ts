@@ -17,9 +17,10 @@ import { portableSchemaColumn, isPortableSchemaIndex, usesPortableSchemaDefiniti
 import { portableForeignKeyAction, portableForeignKeyParentKey, schemaForeignKeyParentForTarget } from './schemaCompareForeignKeys';
 import { portableSchemaCheckExpression } from './schemaCompareChecks';
 import { portableSchemaGeneratedColumn } from './schemaCompareGenerated';
+import { compareSchemaTriggers } from './schemaCompareTriggers';
 
 interface Item { name: string; rawSql: string; ordinal?: number; properties: Record<string, unknown>; reasons: string[]; checkPortability?: string; }
-interface Projection { items: Record<SchemaCompareCategory, Item[]>; unknownConstraints: boolean;
+interface Projection { items: Record<Exclude<SchemaCompareCategory, 'triggers'>, Item[]>; unknownConstraints: boolean;
   tail: string; comment: ReturnType<typeof readTableCommentTail>; }
 
 /** 仅忽略布局和普通注释。文字量、标识符、数值精度与可执行注释都逐字保留，不猜表达式等价。 */
@@ -207,11 +208,14 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
       rows.push({ category, name, status, source: old ? { rawSql: old.rawSql, ordinal: old.ordinal } : undefined, target: next ? { rawSql: next.rawSql, ordinal: next.ordinal } : undefined, reasons: [...new Set(reasons)], changedProperties });
     }
   }
+  rows.push(...compareSchemaTriggers(source, target));
   const counts = { added: 0, removed: 0, changed: 0, same: 0, unknown: 0 };
   for (const row of rows) counts[row.status]++;
   return { source: { ...source.target }, target: { ...target.target }, direction: 'source-to-target', mode: 'read-only-definition', rows, counts, comparable: counts.unknown === 0,
     sourceVersion: source.serverVersion, targetVersion: target.serverVersion,
-    ignored: ['比较两张明确配对表的字段、主键/索引、出向外键、表级 CHECK、普通表注释、表默认编码及已核对的 InnoDB 行格式；不代表完整 M02 已完成', '未涵盖的表选项、分区、列内检查、触发器、入向外键及其它对象保留在范围说明中', portableDefinitions ? '跨版本或跨系列按已选库配对外键的库内同名父表，并将自引用指向已选目标表。' : '名称精确且区分大小写配对；不推断重命名，不自动映射父库/父表', '默认值与表达式保守按精确定义比较；不证明跨版本语义等价', '两个独立读取时点不构成跨服务器事务快照；只拒绝读取期间已观察到的变化', '比较阶段不执行 DDL；SQL 审查稿的支持范围另行列出'],
+    ignored: ['比较两张明确配对表的字段、主键/索引、出向外键、表级 CHECK、普通表注释、表默认编码及已核对的 InnoDB 行格式；不代表完整 M02 已完成',
+      ...(source.triggers && target.triggers ? ['触发器差异供定义审阅。需要直接 TRIGGER 权限才可确认目录和顺序。'] : []),
+      '未涵盖的表选项、分区、列内检查、入向外键及其它对象保留在范围说明中', portableDefinitions ? '跨版本或跨系列按已选库配对外键的库内同名父表，并将自引用指向已选目标表。' : '名称精确且区分大小写配对；不推断重命名，不自动映射父库/父表', '默认值与表达式保守按精确定义比较；不证明跨版本语义等价', '两个独立读取时点不构成跨服务器事务快照；只拒绝读取期间已观察到的变化', '比较阶段不执行 DDL；SQL 审查稿的支持范围另行列出'],
     ignoredFragments: [{ side: 'source', category: 'tableOptions', rawSql: sourceTail },
       { side: 'target', category: 'tableOptions', rawSql: targetTail }] };
 }

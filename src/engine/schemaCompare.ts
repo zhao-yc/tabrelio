@@ -10,6 +10,7 @@ import { isMysql0900Collation, schemaCollationsForCharset, schemaNativeCollation
 import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { sameTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
 import { readTableDefaultEncodingCatalog } from './tableDefaultEncodingCatalog';
+import { readSchemaCompareTriggers, type SchemaCompareTriggerCatalogue } from './schemaCompareTriggers';
 
 export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   target: SchemaCompareTarget;
@@ -24,6 +25,7 @@ export interface SchemaComparisonSnapshot extends StructureDefinitionRead {
   /** 只缓存本次结构比较所需源字符集的目标排序规则。 */
   defaultCollations?: string[];
   columnCollations?: TableEncodingPair[];
+  triggers?: SchemaCompareTriggerCatalogue;
 }
 export type SchemaEncodingSource = Pick<SchemaComparisonSnapshot, 'context' | 'serverVersion' | 'tableEncoding' | 'encodings'>;
 
@@ -59,8 +61,8 @@ export async function readSchemaForeignKeyAvailability(context: StructureTaskCon
 
 /** 调用方必须提供私有结构短会话；所有 SET 仅规范该短会话，不能借用查询标签会话。 */
 export async function readSchemaComparisonTarget(context: StructureTaskContext, input: SchemaCompareTarget,
-  { foreignKeyCandidates = [], generated = false, storage = false, encodingSource }:
-    { foreignKeyCandidates?: readonly string[]; generated?: boolean; storage?: boolean; encodingSource?: SchemaEncodingSource } = {}): Promise<SchemaComparisonSnapshot> {
+  { foreignKeyCandidates = [], generated = false, storage = false, triggers = false, encodingSource }:
+    { foreignKeyCandidates?: readonly string[]; generated?: boolean; storage?: boolean; triggers?: boolean; encodingSource?: SchemaEncodingSource } = {}): Promise<SchemaComparisonSnapshot> {
   const target = schemaCompareTargetSchema.parse(input);
   context.checkCancelled();
   if (!['mysql', 'mariadb'].includes(context.managed.status.dialect)) throw new Error('首阶段结构比较仅支持 MySQL 和 MariaDB');
@@ -113,6 +115,7 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
       }
     }
   }
+  const triggerCatalogue = triggers ? await readSchemaCompareTriggers(context, target, read.context.dialect) : undefined;
   context.checkCancelled();
   // SHOW CREATE 与目录不是原子快照；读取结束再核对，拒绝观察到的并发结构变化。
   const recheck = await readStructureDefinition(context, target, false);
@@ -136,5 +139,5 @@ export async function readSchemaComparisonTarget(context: StructureTaskContext, 
   context.checkCancelled();
   return { ...read, target: { ...target }, namespace: { serverIdentity, identifierCase: identifierCase as 0 | 1 | 2 }, foreignKeyAvailability, generatedColumns,
     ...(rowStorage ? { rowStorage } : {}), ...(defaultCollations ? { defaultCollations } : {}),
-    ...(columnCollations ? { columnCollations } : {}) };
+    ...(columnCollations ? { columnCollations } : {}), ...(triggerCatalogue ? { triggers: triggerCatalogue } : {}) };
 }
