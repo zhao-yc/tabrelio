@@ -1,0 +1,136 @@
+import { postgresDdlLiteral } from '../shared/postgresCreateTable';
+import { postgresIdentifier as quote, postgresRelationName } from '../shared/postgresSql';
+import { postgresTableCondition } from '../shared/postgresTableReadSql';
+import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
+import type { PostgresMysqlTransferTable } from '../shared/postgresMysqlTransfer';
+import { addTransferRowDigest, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
+import type { PostgresConnection } from './postgres/connection';
+import { readRelation } from './postgres/tableWorkspace';
+
+type Column = TransferRowTable['columns'][number];
+const integers = new Map([['TINYINT', 8], ['SMALLINT', 16], ['MEDIUMINT', 24], ['INT', 32], ['INTEGER', 32], ['BIGINT', 64]]);
+const textTypes = new Set(['VARCHAR', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT']);
+const binaryTypes = new Set(['VARBINARY', 'TINYBLOB', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB']);
+const textOids = new Set(['25', '1043', '2950']); // text、varchar、uuid
+const integerOids = new Set(['20', '21', '23']);
+const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex').toUpperCase();
+const noRows = () => ({ rows: 0, bytes: 0 });
+
+/** 只把精确可表示的值转换为目标原生读出的形态。范围溢出、舍入及特殊值在写入前拦截。 */
+export function postgresMysqlColumn(oid: string, name: string, target: Column): { sql: string; convert(raw: string): string } {
+  const field = quote(name), kind = target.typeName, unsigned = /\bunsigned\b/i.test(target.type);
+  const asText = 'pg_catalog.convert_to(' + field + '::pg_catalog.text, \'UTF8\')';
+  const output = (expression: string, convert: (raw: string) => string) => ({
+    sql: 'pg_catalog.encode(' + expression + ', \'hex\')', convert,
+  });
+  const exact = (raw: string) => raw.toUpperCase();
+  const incompatible = () => Error('来源字段「' + name + '」的值无法完整写入目标字段「' + target.name + '」');
+  const text = (convert: (value: string) => string) => output(asText, raw => hex(convert(Buffer.from(raw, 'hex').toString('utf8'))));
+  if (textOids.has(oid) && textTypes.has(kind) || oid === '17' && binaryTypes.has(kind))
+    return output(oid === '17' ? field : asText, exact);
+  const bits = integers.get(kind);
+  if (oid === '16' && bits) return text(value => {
+    if (value !== 'true' && value !== 'false') throw incompatible();
+    return value === 'true' ? '1' : '0';
+  });
+  if (integerOids.has(oid) && bits) {
+    const upper = 1n << BigInt(unsigned ? bits : bits - 1), lower = unsigned ? 0n : -upper;
+    return text(value => {
+      const numeric = BigInt(value);
+      if (numeric < lower || numeric >= upper) throw incompatible();
+      return value;
+    });
+  }
+  if (integerOids.has(oid) || oid === '1700') {
+    const decimal = /^(?:decimal|numeric)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)/i.exec(target.type);
+    if (decimal) return text(value => {
+      const scale = Number(decimal[2] ?? 0);
+      const pieces = /^(-?)(\d+)(?:\.(\d+))?$/.exec(value);
+      if (!pieces) throw incompatible();
+      const [, sign, whole, fraction = ''] = pieces;
+      if (sign && unsigned || whole !== '0' && whole.length > Number(decimal[1]) - scale || /[1-9]/.test(fraction.slice(scale)))
+        throw incompatible();
+      return sign + whole + (scale ? '.' + fraction.slice(0, scale).padEnd(scale, '0') : '');
+    });
+  }
+  if (oid === '1082' && kind === 'DATE' || oid === '1114' && kind === 'DATETIME') {
+    const scale = Number(/\(\s*(\d+)\s*\)/.exec(target.type)?.[1] ?? 0);
+    return text(value => {
+      const pieces = /^([1-9]\d{3}-\d{2}-\d{2})( \d{2}:\d{2}:\d{2})?(?:\.(\d{1,6}))?$/.exec(value);
+      if (!pieces || (kind === 'DATETIME') !== !!pieces[2] || /[1-9]/.test(pieces[3]?.slice(scale) ?? '')) throw incompatible();
+      return pieces[1] + (pieces[2] ?? '') + (scale ? '.' + (pieces[3] ?? '').slice(0, scale).padEnd(scale, '0') : '');
+    });
+  }
+  if ((oid === '700' || oid === '701') && (kind === 'DOUBLE' || oid === '700' && kind === 'FLOAT')) {
+    return output('pg_catalog.float8send(' + field + '::pg_catalog.float8)', raw => {
+      if (raw.length !== 16 || !Number.isFinite(Buffer.from(raw, 'hex').readDoubleBE())) throw incompatible();
+      return exact(raw);
+    });
+  }
+  throw Error('来源字段「' + name + '」与目标字段「' + target.name + '」的类型组合不支持无损追加');
+}
+
+/** PostgreSQL 只发送由目录列计算的十六进制和独立 NULL 标记，不需要缓冲原始记录或解释转义。 */
+export async function openPostgresMysqlRows(connection: PostgresConnection, entry: PostgresMysqlTransferTable,
+  target: TransferRowTable, check: () => void) {
+  const { schema, name } = postgresRelationName(entry.source);
+  await connection.query('LOCK TABLE ' + quote(schema) + '.' + quote(name) + ' IN ACCESS SHARE MODE', undefined, noRows());
+  const relation = await readRelation(connection, entry.source);
+  if (!['r', 'p'].includes(relation.kind)) throw Error('来源必须是 PostgreSQL 本地表');
+  if (relation.kind === 'p') {
+    const partitions = await connection.query(`SELECT c.oid, c.relkind, p.parentrelid FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) p
+      JOIN pg_catalog.pg_class c ON c.oid = p.relid ORDER BY c.oid`, [relation.oid], { rows: 1024, bytes: 128 * 1024 });
+    if (partitions.truncated || !partitions.rows.length || partitions.rows.some(row => row.c1 !== 'r' && row.c1 !== 'p'))
+      throw Error('分区来源含外部表或超过分区目录上限');
+    // 在复用行摘要前也核对分区树身份，防止同名对象重建后沿用旧预览。
+    relation.fingerprint += JSON.stringify(partitions.rows);
+  }
+  const columnIndexes = new Map(relation.columns.map((column, index) => [column.name, index]));
+  const fields = entry.fields.map(({ source }, index) => {
+    const position = columnIndexes.get(source);
+    if (position === undefined) throw Error('来源字段「' + source + '」已不存在');
+    return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index]);
+  });
+  const where = postgresTableCondition(entry.filter, name => {
+    if (!columnIndexes.has(name)) throw Error('来源筛选字段「' + name + '」已不存在');
+    return quote(name);
+  }, postgresDdlLiteral);
+  const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
+  const stamp = JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint]);
+  return { stamp, async read(budget: { rows: number; bytes: number }, key: Buffer,
+    accept?: (row: TransferValues, bytes: number) => Promise<void>): Promise<TransferRows> {
+    const width = fields.map(field => 'COALESCE(pg_catalog.octet_length(' + field.sql + '), 0)::bigint + 8').join(' + ');
+    const { rows } = await connection.query('SELECT count(*), COALESCE(sum(width), 0), COALESCE(max(width), 0) FROM (SELECT ' +
+      width + ' AS width' + from + ' LIMIT ' + (budget.rows + 1) + ') input', undefined, { rows: 1, bytes: 1024 });
+    const expected = Number(rows[0]?.c0), rawBytes = Number(rows[0]?.c1), largest = Number(rows[0]?.c2);
+    if (![expected, rawBytes, largest].every(size => Number.isSafeInteger(size) && size >= 0) || expected > budget.rows ||
+        rawBytes > budget.bytes || largest > limits.rowBytes) throw Error('来源记录超过本批的行数或字节上限');
+    let records = 0, bytes = 0, sum = 0n, pending = '';
+    const select = 'SELECT ' + fields.map(field => field.sql).join(', ') + from;
+    const copied = await connection.copyOut('COPY (' + select + ") TO STDOUT WITH (FORMAT text, ENCODING 'UTF8', NULL '-')", async chunk => {
+      check();
+      const data = pending + chunk.toString('latin1');
+      let position = 0;
+      for (let end = data.indexOf('\n'); end !== -1; end = data.indexOf('\n', position)) {
+        if (end - position > limits.rowBytes || ++records > expected) throw Error('来源 COPY 超过已核对的记录范围');
+        const raw = data.slice(position, end).split('\t');
+        position = end + 1;
+        if (raw.length !== fields.length) throw Error('来源 COPY 字段数与映射不一致');
+        const values = raw.map((value, index) => {
+          if (value === '-') return null;
+          if (value.length % 2 || !/^[0-9a-f]*$/.test(value)) throw Error('来源 COPY 返回未经核对的字段编码');
+          return fields[index].convert(value);
+        });
+        const size = values.reduce((length, value) => length + (value?.length ?? 0) + 8, 0);
+        bytes += size;
+        if (size > limits.rowBytes || bytes > budget.bytes) throw Error('转换后的记录超过本批字节上限');
+        sum = addTransferRowDigest(sum, key, values);
+        if (accept) await accept(values, size);
+      }
+      pending = data.slice(position);
+      if (pending.length > limits.rowBytes) throw Error('来源 COPY 单行超过字节上限');
+    });
+    if (pending || copied !== expected || records !== expected) throw Error('来源 COPY 未确认全部预期记录');
+    return { records, bytes, digest: sum.toString(16) };
+  } };
+}

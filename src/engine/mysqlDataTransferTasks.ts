@@ -38,10 +38,12 @@ interface Plan {
   deferForeignKeyWrites: boolean;
   expires: number; revision: number; owner: string;
 }
-interface Ports {
-  source<T>(endpoint: MysqlDataTransferEndpoint, signal: AbortSignal | undefined, action: (context: TransferContext) => Promise<T>): Promise<T>;
+export interface MysqlTransferTargetPort {
   target<T>(endpoint: MysqlDataTransferEndpoint, taskId: string, action: (context: TransferContext) => Promise<T>,
     write?: { tables: string[]; protected(): boolean }): Promise<T>;
+}
+interface Ports extends MysqlTransferTargetPort {
+  source<T>(endpoint: MysqlDataTransferEndpoint, signal: AbortSignal | undefined, action: (context: TransferContext) => Promise<T>): Promise<T>;
 }
 const endpointMatches = (left: MysqlDataTransferEndpoint, right: MysqlDataTransferEndpoint) =>
   left.connectionId === right.connectionId && left.database === right.database;

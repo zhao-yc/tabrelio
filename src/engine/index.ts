@@ -47,7 +47,8 @@ import { auditDatabaseBackupTarget } from './databaseBackupTargetAudit';
 import { mysqlDataCompareSchema } from '../shared/mysqlDataCompare';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { batchSyncApplySchema } from '../shared/dataCompareBatchSync';
-import { MysqlDataTransferTasks } from './mysqlDataTransferTasks';
+import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDataTransferTasks';
+import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
 import { MysqlStagedTableTasks } from './mysqlStagedTable';
 import { readSchemaCompareCatalogue, readSchemaComparisonTarget } from './schemaCompare';
 import { open, rename, rm } from 'node:fs/promises';
@@ -256,6 +257,7 @@ export class Engine {
   private readonly dataSearchRecords=new DataSearchRecords();
   private readonly tableCopySources = new TableCopySources();
   private readonly mysqlDataTransfers: MysqlDataTransferTasks;
+  private readonly postgresMysqlTransfers: PostgresMysqlTransferTasks;
   private readonly mysqlStagedTables: MysqlStagedTableTasks;
   /** 注入任务事件出口，使引擎既能在 utility process 中运行，也能独立测试。 */
   constructor(private readonly emit: (event: TaskEvent) => void = () => undefined,options?:{dataSearchAcknowledgementMs?:number}) {
@@ -281,6 +283,10 @@ export class Engine {
         (managed, control) => action({ managed, ...control }), undefined, protect ? '暂存记录新建表' : '预览暂存记录新表',
         'no-default-database', () => ({}), false, undefined, protect ? { target, commitProtected: protect } : undefined),
     });
+    const transferTarget: MysqlTransferTargetPort['target'] = (endpoint, taskId, action, write) => this.withIndependentTask(endpoint.connectionId, taskId,
+      (managed, control) => action({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, '数据传输', null) }),
+      undefined, write ? '执行数据传输' : '预览数据传输', 'no-default-database',
+      () => ({}), false, undefined, write ? { targets: write.tables.map(table => ({ database: endpoint.database, table })), commitProtected: write.protected } : undefined);
     this.mysqlDataTransfers = new MysqlDataTransferTasks({
       source: async (endpoint, signal, action) => {
         if (signal?.aborted) throw Error('数据传输已取消');
@@ -297,11 +303,9 @@ export class Engine {
         try { return await pending; }
         finally { signal?.removeEventListener('abort', cancel); await cancellation; }
       },
-      target: (endpoint, taskId, action, write) => this.withIndependentTask(endpoint.connectionId, taskId,
-        (managed, control) => action({ managed, ...control, stopRead: () => this.stopIndependentRead(taskId, '数据传输', null) }),
-        undefined, write ? '执行数据传输' : '预览数据传输', 'no-default-database',
-        () => ({}), false, undefined, write ? { targets: write.tables.map(table => ({ database: endpoint.database, table })), commitProtected: write.protected } : undefined),
+      target: transferTarget,
     });
+    this.postgresMysqlTransfers = new PostgresMysqlTransferTasks({ target: transferTarget });
     this.schemaComparisons = new SchemaCompareTasks({
       read: (target, taskId, foreignKeyCandidates, encodingSource) => this.withIndependentTask(target.connectionId, taskId, (managed, control) =>
         readSchemaComparisonTarget({ managed, ...control }, target, { foreignKeyCandidates, generated: true, storage: true, triggers: true, encodingSource }), undefined, '只读结构比较', true, undefined, true),
@@ -346,8 +350,9 @@ export class Engine {
       return this.dataSearches.release(input);
     }
     const postgresSessionSetting = command.startsWith('postgres.transactionSettings.') || command.startsWith('postgres.searchPath.') || command.startsWith('postgres.queryTimeouts.');
+    const crossTransfer = command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply';
     if (command === '__connections.prepareSave') this.postgres.prepareSave(input);
-    else if (postgresSessionSetting || command.startsWith('postgres.roles.') || command === 'postgres.workbookExport' || command.startsWith('postgres.compareData') || command.startsWith('postgres.tableTransfer.') || command.startsWith('postgres.structureCompare.') || command === 'postgres.explain' || command.startsWith('postgres.analyze') || command === 'postgres.completion' || command === 'postgres.resultOrigins' || command === 'postgres.queryRecordPage' || command.startsWith('postgres.routine.') || command.startsWith('postgres.structure.') || command.startsWith('postgres.queryBuilder.') || command.startsWith('postgres.sequence.') || command.startsWith('postgres.createTable.') || command.startsWith('postgres.createView.') || command.startsWith('postgres.editView.') || command.startsWith('postgres.viewManage.') || command.startsWith('postgres.materializedRefresh.') || command.startsWith('postgres.columnEdit.') || command.startsWith('postgres.indexEdit.') || command.startsWith('postgres.keyEdit.') || command.startsWith('postgres.foreignEdit.') || command.startsWith('postgres.checkEdit.') || command.startsWith('postgres.table.') || this.postgres.accepts(input)) {
+    else if (postgresSessionSetting || command.startsWith('postgres.roles.') || command === 'postgres.workbookExport' || command.startsWith('postgres.compareData') || command.startsWith('postgres.tableTransfer.') || command.startsWith('postgres.structureCompare.') || command === 'postgres.explain' || command.startsWith('postgres.analyze') || command === 'postgres.completion' || command === 'postgres.resultOrigins' || command === 'postgres.queryRecordPage' || command.startsWith('postgres.routine.') || command.startsWith('postgres.structure.') || command.startsWith('postgres.queryBuilder.') || command.startsWith('postgres.sequence.') || command.startsWith('postgres.createTable.') || command.startsWith('postgres.createView.') || command.startsWith('postgres.editView.') || command.startsWith('postgres.viewManage.') || command.startsWith('postgres.materializedRefresh.') || command.startsWith('postgres.columnEdit.') || command.startsWith('postgres.indexEdit.') || command.startsWith('postgres.keyEdit.') || command.startsWith('postgres.foreignEdit.') || command.startsWith('postgres.checkEdit.') || command.startsWith('postgres.table.') || !crossTransfer && this.postgres.accepts(input)) {
       if (this.closing && !['connections.close', 'sessions.close', 'query.cancel', 'query.sessionState', 'postgres.table.release'].includes(command)) {
         throw Error('数据库引擎正在关闭，不能开始新操作');
       }
@@ -617,6 +622,19 @@ export class Engine {
             : this.mysqlDataTransfers.apply(request, connectionRevision, owner)));
       }
       case 'mysql.dataTransfer.release': return this.mysqlDataTransfers.release(input.previewId, input.owner);
+      case 'mysql.dataTransfer.crossPreview':
+      case 'mysql.dataTransfer.crossApply': {
+        const { sourceProfile, targetProfile, connectionRevision, owner, ...request } = input;
+        if (sourceProfile?.dialect !== 'postgresql' || sourceProfile.id !== request.source.connectionId ||
+          (targetProfile?.dialect !== 'mysql' && targetProfile?.dialect !== 'mariadb') || targetProfile.id !== request.target.connectionId)
+          throw Error('缺少可信的 PostgreSQL 来源或 MySQL／MariaDB 目标连接');
+        this.copySourceProfile({ connectionId: request.target.connectionId, profile: targetProfile });
+        return this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId,
+          async () => command === 'mysql.dataTransfer.crossPreview'
+            ? this.postgresMysqlTransfers.preview(request, sourceProfile, connectionRevision, owner)
+            : this.postgresMysqlTransfers.apply(request, sourceProfile, connectionRevision, owner)));
+      }
+      case 'mysql.dataTransfer.crossRelease': return this.postgresMysqlTransfers.release(input.previewId, input.owner);
       case 'mysql.stagedTable.preview':
       case 'mysql.stagedTable.apply': {
         const { connectionRevision, owner, profile, ...request } = input;

@@ -21,7 +21,13 @@ export class MysqlDataTransferStaging {
 
   async stage(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable, budget: { rows: number; bytes: number },
     sourceWhere?: string, observe?: (row: TransferValues) => void): Promise<TransferRows> {
-    const check = context.checkCancelled;
+    return this.stageRows(context.checkCancelled, accept => readTransferRows(context, endpoint, table, budget, this.digestKey, {
+      where: sourceWhere, accept: async (row, bytes) => { observe?.(row); await accept(row, bytes); },
+    }));
+  }
+
+  /** 各数据库源端共用已认证的暂存格式和文件预算，回读时不依赖源连接。 */
+  async stageRows(check: () => void, read: (accept: (row: TransferValues, bytes: number) => Promise<void>) => Promise<TransferRows>): Promise<TransferRows> {
     const file = await TableFilteredUpdateSpool.create(check), tableIndex = this.files.length;
     this.files.push(file);
     let batch: TransferValues[] = [], batchBytes = 0, sequence = 0;
@@ -38,11 +44,10 @@ export class MysqlDataTransferStaging {
       });
       batch = []; batchBytes = 0;
     };
-    const summary = await readTransferRows(context, endpoint, table, budget, this.digestKey, { where: sourceWhere, async accept(row, bytes) {
-      observe?.(row);
+    const summary = await read(async (row, bytes) => {
       if (batch.length >= chunkRows || batchBytes + bytes > chunkBytes) await flush();
       batch.push(row); batchBytes += bytes;
-    } });
+    });
     await flush();
     await file.seal(check);
     return summary;

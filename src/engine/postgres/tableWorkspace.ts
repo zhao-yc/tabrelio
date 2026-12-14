@@ -51,6 +51,7 @@ interface Relation {
   sql: string;
   kind: PostgresTablePage['relationKind'];
   columns: PostgresTableColumn[];
+  typeOids: string[];
   keys: string[];
   fingerprint: string;
   capabilities: Capabilities;
@@ -219,6 +220,7 @@ export async function readRelation(connection: PostgresConnection, table: string
   const { c13: _enumPrivilege, ...identity } = info;
   return {
     oid: info.c0, sql: postgresIdentifier(schema) + '.' + postgresIdentifier(name), kind, columns, keys,
+    typeOids: fields.rows.map(field => String(field.c6)),
     fingerprint: digest([identity, fields.rows.map(({ c12: _comment, c13: _reference, c14: _enumType, ...field }) => field)]),
     syncColumns,
     syncCompatible: syncEligible &&

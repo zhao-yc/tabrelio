@@ -13,6 +13,9 @@ export interface ParsedForeignKey {
 export interface TableForeignKeyDefinitionRead {
   foreignKeys: ParsedForeignKey[]; complete: boolean; unclassifiedConstraintRanges: DefinitionRange[];
 }
+export interface ForeignKeyActionProof {
+  parentTarget: { database: string; table: string }; onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction;
+}
 
 /** 仅认可可解释的完整 BTREE 父键，严格模式要求完整唯一键。 */
 export function supportsForeignKeyParentIndex(index: ParsedIndex, columns: readonly string[], strict: boolean): boolean {
@@ -55,7 +58,8 @@ function action(tokens: TableDefinitionToken[], start: number): { value: Foreign
 }
 
 /** SHOW CREATE 原范围与有序语义并存，不能把解析后的 SQL 当作可无损重建原定义。 */
-function parseForeignKey(document: TableColumnDefinitionDocument, range: DefinitionRange, tokens: TableDefinitionToken[], database: string, serverVersion: string): ParsedForeignKey | undefined {
+function parseForeignKey(document: TableColumnDefinitionDocument, range: DefinitionRange, tokens: TableDefinitionToken[], database: string,
+  serverVersion: string, proof?: ReadonlyMap<string, ForeignKeyActionProof>): ParsedForeignKey | undefined {
   let cursor = 0, name: string | undefined;
   if (word(tokens[cursor]) === 'CONSTRAINT') {
     cursor++;
@@ -97,7 +101,14 @@ function parseForeignKey(document: TableColumnDefinitionDocument, range: Definit
     if (operation === 'UPDATE') result.onUpdate = read.value; else result.onDelete = read.value;
     cursor = read.end;
   }
-  if (!result.onUpdate || !result.onDelete) {
+  if (proof) {
+    const actual = name ? proof.get(name) : undefined;
+    if (!actual || actual.parentTarget.database !== parentDatabase || actual.parentTarget.table !== parentTable ||
+      result.onUpdate && result.onUpdate !== actual.onUpdate || result.onDelete && result.onDelete !== actual.onDelete)
+      return fail('外键原定义与服务器动作目录不一致');
+    result.onUpdate = actual.onUpdate;
+    result.onDelete = actual.onDelete;
+  } else if (!result.onUpdate || !result.onDelete) {
     try {
       const fallback = defaultForeignKeyAction({ dialect: document.context.dialect, serverVersion });
       result.onUpdate ??= fallback; result.onDelete ??= fallback;
@@ -108,7 +119,7 @@ function parseForeignKey(document: TableColumnDefinitionDocument, range: Definit
 
 /** 完整性覆盖所有原片段；无法识别的可执行内容不能被当作“没有出向外键”。 */
 export function readTableForeignKeyDefinition(document: TableColumnDefinitionDocument, database: string, serverVersion: string,
-  verifiedChecks: readonly DefinitionRange[] = []): TableForeignKeyDefinitionRead {
+  verifiedChecks: readonly DefinitionRange[] = [], proof?: ReadonlyMap<string, ForeignKeyActionProof>): TableForeignKeyDefinitionRead {
   if (!database || document.database !== undefined && document.database !== database) throw new Error('外键定义数据库与可信目标不一致');
   const result: TableForeignKeyDefinitionRead = { foreignKeys: [], complete: true, unclassifiedConstraintRanges: [] };
   for (const item of document.items) {
@@ -120,7 +131,7 @@ export function readTableForeignKeyDefinition(document: TableColumnDefinitionDoc
       if (tokens.some(token => token.kind === 'executable' || ['REFERENCES', 'FOREIGN', 'CONSTRAINT'].includes(word(token)))) { result.complete = false; result.unclassifiedConstraintRanges.push(item.range); }
       continue;
     }
-    const parsed = parseForeignKey(document, item.range, tokens, database, serverVersion);
+    const parsed = parseForeignKey(document, item.range, tokens, database, serverVersion, proof);
     if (parsed) {
       if (result.foreignKeys.length >= 256) throw new Error('外键原定义数量超过 256 项预算');
       result.foreignKeys.push(parsed);
@@ -131,5 +142,6 @@ export function readTableForeignKeyDefinition(document: TableColumnDefinitionDoc
   }
   const names = result.foreignKeys.map(key => key.name).filter((name): name is string => name !== undefined);
   if (new Set(names).size !== names.length) { result.complete = false; for (const key of result.foreignKeys) if (names.filter(name => name === key.name).length > 1) key.opaqueReasons.push('外键约束名称重复'); }
+  if (proof && proof.size !== names.length) result.complete = false;
   return result;
 }

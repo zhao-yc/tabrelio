@@ -136,6 +136,7 @@ import { TableCopyStructureDialog } from './components/TableCopyStructureDialog'
 import { tableCopyStructureServices, assertTableCopyStructureTargetAvailable } from './tableCopyStructureServices';
 import { tableCopyStructureZh } from './locales/tableCopyStructure.zh-CN';
 import { MysqlDataTransferDialog } from './components/MysqlDataTransferDialog';
+import { PostgresMysqlTransferDialog } from './components/PostgresMysqlTransferDialog';
 import { SchemaCompareWorkspace } from './components/SchemaCompareWorkspace';
 import { schemaCompareServices } from './schemaCompareServices';
 import { PostgresRolesDialog } from './components/PostgresRolesDialog';
@@ -316,6 +317,8 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
   const [postgresStructureCompare, setPostgresStructureCompare] = useState(false);
   const [postgresStructureCompareBusy, setPostgresStructureCompareBusy] = useState(false);
   const [mysqlDataTransfer, setMysqlDataTransfer] = useState(false);
+  const [postgresMysqlTransfer, setPostgresMysqlTransfer] = useState(false);
+  const [postgresMysqlTransferBusy, setPostgresMysqlTransferBusy] = useState(false);
   const stagedNetworkRef = useRef<StagedNetworkTransfer | undefined>(undefined);
   const [stagedNetwork, setStagedNetwork] = useState<StagedNetworkTransfer>();
   const [stagedNetworkBusy, setStagedNetworkBusy] = useState(false);
@@ -425,7 +428,7 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     return () => { unsubscribeTasks?.(); unsubscribeMenu?.(); };
   }, []);
   useEffect(() => { document.documentElement.dataset.theme = settings.theme; }, [settings.theme]);
-  const hasDirty = stagedNetworkBusy || postgresTableTransferBusy || postgresStructureCompareBusy || dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
+  const hasDirty = stagedNetworkBusy || postgresMysqlTransferBusy || postgresTableTransferBusy || postgresStructureCompareBusy || dataSearchEditDirty || !!importNewTable || importNewTableEdits || databaseDropEdits || copyDataEdits || tableCreateEdits || copyStructureEdits || databaseCreateEdits || dropEdits || truncateEdits || counterEdits || renameEdits || encodingEdits || databaseEncodingEdits || checksEdits || commentEdits || columnEdits || indexEdits || sqliteObjectsEdits || sqliteMaintenanceEdits || sqliteRenameEdits || sqliteRebuildEdits || sqliteColumnEdits || sqliteIndexEdits || foreignKeyEdits || Object.values(state.dirtyTabs).some(Boolean) || settings.tabs.some(tab => !!tab.fileSourceBinding && state.queryFileDirty[tab.id] !== false);
   useEffect(() => { if (ready) void invoke('app.setDirty', { dirty: hasDirty }).catch(reason => useWorkspace.getState().notify(errorMessage(reason), true)); }, [hasDirty, ready]);
   useEffect(() => {
     if (!notice || notice.error) return;
@@ -1432,6 +1435,10 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
     'favorites-manage': handler(openWorkbenchManager), 'object-link': handler(openObjectLink),
     // 全库搜索仍提供离线保存查询入口；数据库搜索由弹窗内的真实连接能力限制。
     'mysql-data-transfer': handler(() => setMysqlDataTransfer(true), networkConnections.some(profile => !profile.pendingFiles?.length)),
+    'postgres-mysql-transfer': handler(() => {
+      if (!document.querySelector(appModalSelector)) setPostgresMysqlTransfer(true);
+    }, connections.some(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length) &&
+      networkConnections.some(profile => !profile.pendingFiles?.length)),
     'staged-draft-transfer': handler(() => {
       if (incomingQuery === readIncomingQuery() && !document.querySelector(appModalSelector)) setStagedDraftChoice(incomingQuery);
     }, stagedDraftProfiles(connections, incomingQuery).length > 0),
@@ -1726,6 +1733,9 @@ function WorkspaceApp({ historyInsertionRegistry }: { historyInsertionRegistry: 
       versions={state.connectionVersions} onCommitted={finishSqliteImportNewTableCreate} onClose={() => setSqliteTableTransfer(false)}/>}
     {mysqlDataTransfer && <MysqlDataTransferDialog connections={networkConnections.filter(profile => !profile.pendingFiles?.length)}
       onRefresh={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))} onClose={() => setMysqlDataTransfer(false)}/>}
+    {postgresMysqlTransfer && <PostgresMysqlTransferDialog postgres={connections.filter(profile => profile.dialect === 'postgresql' && !profile.pendingFiles?.length)}
+      mysql={networkConnections.filter(profile => !profile.pendingFiles?.length)} onClose={() => setPostgresMysqlTransfer(false)}
+      onBusy={setPostgresMysqlTransferBusy} onCommitted={id => setConnectionRefreshVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }))}/>}
     {stagedNetwork && <ResultInsertDialog fixed={stagedNetwork.fixed} intent={stagedNetwork.intent}
       onActivity={delta => setStagedNetworkBusy(delta === 1)}
       onCommitted={result => { stagedNetwork.committed = result.target; }}

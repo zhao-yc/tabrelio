@@ -1,0 +1,33 @@
+import { describe, expect, it } from 'vitest';
+import { postgresMysqlColumn } from '../../src/engine/postgresMysqlTransferRows';
+import type { TransferRowTable } from '../../src/engine/mysqlDataTransfer';
+
+const column = (typeName: string, type = typeName): TransferRowTable['columns'][number] => ({
+  name: '目标值', typeName, type, binary: false, expression: '', typeSignature: '', allowsOmission: true,
+});
+const encoded = (value: string) => Buffer.from(value).toString('hex');
+const decoded = (value: string) => Buffer.from(value, 'hex').toString();
+
+describe('PostgreSQL 到 MySQL／MariaDB 的精确字段转换', () => {
+  it('保留大整数及定点数，拦截越界值和舍入', () => {
+    const integer = postgresMysqlColumn('20', '来源', column('BIGINT')).convert;
+    expect(decoded(integer(encoded('9223372036854775807')))).toBe('9223372036854775807');
+    expect(() => postgresMysqlColumn('20', '来源', column('INT', 'INT UNSIGNED')).convert(encoded('-1'))).toThrow('无法完整写入');
+    const decimal = postgresMysqlColumn('1700', '来源', column('DECIMAL', 'decimal(30,8)')).convert;
+    expect(decoded(decimal(encoded('9007199254740993.01234')))).toBe('9007199254740993.01234000');
+    expect(decoded(decimal(encoded('0.1200000000')))).toBe('0.12000000');
+    expect(() => decimal(encoded('0.000000001'))).toThrow('无法完整写入');
+    expect(() => decimal(encoded('NaN'))).toThrow('无法完整写入');
+  });
+
+  it('保留小数秒、负零位和二进制，拦截时间精度损失及非有限浮点值', () => {
+    const datetime = postgresMysqlColumn('1114', '来源', column('DATETIME', 'datetime(3)')).convert;
+    expect(decoded(datetime(encoded('2026-12-14 04:05:06.12')))).toBe('2026-12-14 04:05:06.120');
+    expect(() => datetime(encoded('2026-12-14 04:05:06.123456'))).toThrow('无法完整写入');
+    const double = postgresMysqlColumn('701', '来源', column('DOUBLE')).convert;
+    expect(double('8000000000000000')).toBe('8000000000000000');
+    expect(() => double('7ff0000000000000')).toThrow('无法完整写入');
+    expect(postgresMysqlColumn('17', '来源', column('VARBINARY')).convert('00ff80')).toBe('00FF80');
+    expect(() => postgresMysqlColumn('1184', '来源', column('DATETIME'))).toThrow('不支持无损追加');
+  });
+});

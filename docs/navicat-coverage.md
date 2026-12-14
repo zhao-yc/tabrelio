@@ -74,6 +74,8 @@ PostgreSQL 已有表传输支持本地声明式分区父表，可跨分区追加
 
 MySQL 和 MariaDB 可在统一入口从暂存记录新建 InnoDB 表。独占临时表先核对字段和记录，确认后发布正式名称。同名冲突保留原表和暂存。M01 继续为部分覆盖。[从暂存记录新建 MySQL 或 MariaDB 表](development/query-network-record-transfer-20261106.md#从暂存记录新建-mysql-或-mariadb-表)
 
+PostgreSQL 普通表和本地分区表可直接按表批量追加到 MySQL 或 MariaDB 已有 InnoDB 表。支持字段映射、来源筛选、来源快照复核、按外键先写父表以及同一事务回读与回滚。M01 继续为部分覆盖。[跨引擎批量传输](user-guide.md)
+
 「数据库工具 → 传输暂存记录」统一选择 PostgreSQL、SQLite、MySQL 和 MariaDB 目标。MySQL 和 MariaDB 选择已有 InnoDB 表后进入锁定目标的字段映射流程。M04 继续为部分覆盖。[跨库记录传输](development/query-network-record-transfer-20261106.md)
 
 跨引擎暂存记录可新建 PostgreSQL 表。确认后在同一事务创建、写入并核对，支持精确数字、二进制及 SQLite 混合存储类型。M01 继续为部分覆盖。[从暂存记录新建 PostgreSQL 表](development/postgres-record-transfer-20261106.md#从暂存记录新建-postgresql-表)

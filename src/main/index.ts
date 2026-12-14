@@ -2487,7 +2487,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'schema.tableChecks.release') return tableChecksMain.release(checkRequest!, input);
   // 纯能力释放先同步撤销父及关联预览，退出/保存锁不得阻止精确回收。
   if (command === 'schema.columns.release') return columnsMain.release(columnRequest!, input);
-  const dataTransfer = command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply';
+  const dataTransfer = command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
+    command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply';
   if (dataTransfer) {
     if (shuttingDown) throw Error('客户端正在退出，不能开始数据传输');
     connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId);
@@ -3734,6 +3735,17 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     if (command === 'sessions.close' && session?.postgres) session.postgres.closing = true;
     sentToEngine = true;
     let result = command==='search.savedQueries'?await savedQuerySearches.start(input):command==='search.savedQueriesContinue'?await savedQuerySearches.next(input):await broker.request(command, input);
+    if (command === 'mysql.dataTransfer.crossPreview') {
+      try {
+        columnsMain.assertCapturedOwner(columns);
+        if (shuttingDown || store.connectionRevision() !== input.connectionRevision) throw Error('传输连接已变化，请重新预览');
+      } catch (reason) {
+        await broker.request('mysql.dataTransfer.crossRelease', { previewId: result.previewId, owner: input.owner }).catch(() => undefined);
+        throw reason;
+      }
+    }
+    if (command === 'mysql.dataTransfer.crossApply' && result.status !== 'committed' && taskId && tasks.get(taskId)?.status !== 'cancelled')
+      taskEvent({ taskId, status: 'failed', progress: 0, message: result.message });
     if (batchWorkbookSource) {
       columnsMain.assertCapturedOwner(columns);
       if (batchWorkbookSource.grant !== importBatchGrant || store.connectionRevision() !== batchWorkbookSource.grant.revision)

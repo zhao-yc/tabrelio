@@ -1,6 +1,6 @@
 import { isMysqlDataTransferExistingTableMode, isMysqlDataTransferPrimaryMode, mysqlDataTransferLimits as limits,
   mysqlDataTransferTableContents, type MysqlDataTransferConfiguration, type MysqlDataTransferExistingMode, type MysqlDataTransferFieldMapping,
-  type MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
+  type MysqlDataTransferEndpoint, type MysqlDataTransferPreview } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
 import { compatibleMysqlTransferModes, readTransferTable, transferCreateSql, type TransferRows, type TransferRowTable, type TransferTable } from './mysqlDataTransfer';
 import { readTransferTableId } from './mysqlDataTransferParents';
@@ -64,23 +64,51 @@ function mapExistingTransferTable(source: TransferTable, target: TransferTable, 
   };
 }
 
-/** 复用已有表前按目录、触发器可见性、完整定义和原生表编号绑定目标。执行路径先取得事务内 MDL。 */
+export async function readTransferTargetGrants(context: StructureTaskContext, operation: string): Promise<string[]> {
+  const raw = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
+  if (raw.length > 256) throw Error('无法核对' + operation + '目标的触发器权限');
+  let bytes = 0;
+  return raw.map(row => {
+    const values = Object.values(row);
+    if (values.length !== 1 || typeof values[0] !== 'string') throw Error('无法核对' + operation + '目标的触发器权限');
+    bytes += Buffer.byteLength(values[0]);
+    if (bytes > 512 * 1024) throw Error(operation + '目标的权限目录超过核验上限');
+    return values[0];
+  });
+}
+
+/** 在目标事务内先取得 MDL，再绑定 InnoDB 表编号、结构及可见的空触发器目录。 */
+export async function readTransferWriteTarget(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
+  name: string, operation: string, grants: string[], lock: boolean, lockedForeignKeys = false): Promise<{ table: TransferTable; id: string }> {
+  const parameters = [target.database, name];
+  const assertInnoDb = async () => {
+    const { rows } = await completionQuery<{ kind: string; engine: string }[]>(context.managed, context,
+      'SELECT TABLE_TYPE AS kind, ENGINE AS engine FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? LIMIT 2', parameters);
+    if (rows.length !== 1 || rows[0].kind !== 'BASE TABLE' || rows[0].engine !== 'InnoDB')
+      throw Error(operation + '目标必须是已存在的 InnoDB 表 ' + name);
+  };
+  await assertInnoDb();
+  if (lock) {
+    await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(target.database, name) + ' LIMIT 0');
+    await assertInnoDb();
+  }
+  const table = await readTransferTable(context, target, name, { lockedForeignKeys: lock && lockedForeignKeys });
+  if (!resultInsertTriggerVisibility(grants, { ...target, table: name }, table.context))
+    throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + name);
+  const triggers = (await completionQuery<unknown[]>(context.managed, context,
+    'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? LIMIT 1', parameters)).rows;
+  if (triggers.length) throw Error(operation + '目标表含触发器 ' + name);
+  return { table, id: await readTransferTableId(context, target, name) };
+}
+
+/** 复用已有表前核对两侧的物理身份、SQL 模式和字段投影。 */
 export async function readExistingTransferTargets(context: StructureTaskContext,
   request: Pick<MysqlDataTransferConfiguration, 'source' | 'target' | 'mappings' | 'content' | 'tables' | 'tableContents'>,
   definitions: readonly TransferTable[], names: ReadonlyMap<string, string>, lock: boolean): Promise<ExistingTransferTarget[]> {
   const { source, target, mappings } = request;
   const modes = mysqlDataTransferTableContents(request);
   const batchAction = isMysqlDataTransferExistingTableMode(request.content) ? transferWriteOperation[request.content] : '写入';
-  const raw = (await structureTaskQuery<Record<string, unknown>[]>(context, 'SHOW GRANTS')).rows;
-  if (raw.length > 256) throw Error('无法核对' + batchAction + '目标的触发器权限');
-  let bytes = 0;
-  const grants = raw.map(row => {
-    const values = Object.values(row);
-    if (values.length !== 1 || typeof values[0] !== 'string') throw Error('无法核对' + batchAction + '目标的触发器权限');
-    bytes += Buffer.byteLength(values[0]);
-    if (bytes > 512 * 1024) throw Error(batchAction + '目标的权限目录超过核验上限');
-    return values[0];
-  });
+  const grants = await readTransferTargetGrants(context, batchAction);
   const output: ExistingTransferTarget[] = [];
   const index = new Map(mappings?.map(mapping => [mapping.table, mapping]));
   let definitionBytes = 0;
@@ -89,13 +117,7 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
     if (!mode || !isMysqlDataTransferExistingTableMode(mode)) throw Error('缺少目标表的写入方式');
     const operation = transferWriteOperation[mode];
     const targetName = names.get(table.name)!;
-    const parameters = [target.database, targetName];
-    const { rows } = await completionQuery<{ kind: string; engine: string }[]>(context.managed, context,
-      'SELECT TABLE_TYPE AS kind, ENGINE AS engine FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? LIMIT 2', parameters);
-    if (rows.length !== 1 || rows[0].kind !== 'BASE TABLE' || rows[0].engine !== 'InnoDB')
-      throw Error(operation + '目标必须是已存在的 InnoDB 表 ' + targetName);
-    if (lock) await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(target.database, targetName) + ' LIMIT 0');
-    const actual = await readTransferTable(context, target, targetName);
+    const { table: actual, id } = await readTransferWriteTarget(context, target, targetName, operation, grants, lock);
     if (!table.serverIdentity || !actual.serverIdentity || table.serverIdentity === actual.serverIdentity &&
         source.database.toLowerCase() === target.database.toLowerCase() && table.name.toLowerCase() === actual.name.toLowerCase())
       throw Error('无法区分源表与目标表，未' + operation + '数据');
@@ -104,12 +126,7 @@ export async function readExistingTransferTargets(context: StructureTaskContext,
     definitionBytes += Buffer.byteLength(transferCreateSql(target, actual));
     if (definitionBytes > limits.definitionBytes) throw Error('所选目标表定义超过传输上限');
     const projected = mapExistingTransferTable(table, actual, operation, index.get(table.name), isMysqlDataTransferPrimaryMode(mode));
-    const visible = resultInsertTriggerVisibility(grants, { ...target, table: targetName }, actual.context);
-    if (!visible) throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + targetName);
-    const triggers = (await completionQuery<unknown[]>(context.managed, context,
-      'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE BINARY EVENT_OBJECT_SCHEMA = BINARY ? AND BINARY EVENT_OBJECT_TABLE = BINARY ? LIMIT 1', parameters)).rows;
-    if (triggers.length) throw Error(operation + '目标表含触发器 ' + targetName);
-    output.push({ id: await readTransferTableId(context, target, targetName), table: actual, ...projected });
+    output.push({ id, table: actual, ...projected });
   }
   return output;
 }

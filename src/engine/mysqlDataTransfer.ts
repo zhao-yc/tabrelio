@@ -19,7 +19,7 @@ import { structureDocumentOf, structureTaskQuery, type StructureColumnEncoding, 
 import { readTableAutoIncrementNativeCounter } from './tableAutoIncrementCapabilities';
 import { tableCheckVersionCapabilities } from './tableCheckDefinition';
 import { editableColumnType, tableDefinitionTokens } from './tableColumnDefinition';
-import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
+import { readTableForeignKeyDefinition, supportsForeignKeyParentIndex, type ForeignKeyActionProof } from './tableForeignKeyDefinition';
 import { consumeQueryFrames } from './queryStreamProtocol';
 import { readSchemaCompareIndexes } from './schemaCompareIndexes';
 import { schemaColumnWithExplicitEncoding, schemaTableDefaultEncoding } from './schemaCompareTableOptions';
@@ -56,6 +56,11 @@ export interface TransferTable {
 export type TransferRowTable = Pick<TransferTable, 'name' | 'columns' | 'dialect'>;
 export type TransferValues = (string | null)[];
 export interface TransferRows { records: number; digest: string; bytes: number; }
+/** 同一写入投影的源端和目标端使用相同摘要；模加保留相同记录的出现次数。 */
+export function addTransferRowDigest(sum: bigint, key: Buffer, values: TransferValues): bigint {
+  const fingerprint = createHmac('sha256', key).update(JSON.stringify(values)).digest('hex');
+  return BigInt.asUintN(256, sum + BigInt('0x' + fingerprint));
+}
 export interface TransferContext extends StructureTaskContext { stopRead(): Promise<void>; }
 type Row = Record<string, unknown>;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -87,6 +92,24 @@ export function transferColumnExpression(field: string, typeName: string, binary
 const query = <T>(context: StructureTaskContext, sql: string, values: (string | number | Buffer | null)[] = []) =>
   completionQuery<T>(context.managed, context, sql, values);
 
+/** 已有目标表处于元数据锁下时，原生目录可补齐 SHOW CREATE 省略的外键动作。 */
+async function readTransferForeignKeyActions(context: StructureTaskContext, database: string, table: string) {
+  const { rows } = await query<{ name: string; parentDatabase: string; parentTable: string; matchOption: string;
+    onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction }[]>(context,
+    'SELECT CONSTRAINT_NAME AS name, UNIQUE_CONSTRAINT_SCHEMA AS parentDatabase, REFERENCED_TABLE_NAME AS parentTable, ' +
+    'MATCH_OPTION AS matchOption, UPDATE_RULE AS onUpdate, DELETE_RULE AS onDelete FROM information_schema.REFERENTIAL_CONSTRAINTS ' +
+    'WHERE BINARY CONSTRAINT_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ? LIMIT 257', [database, table]);
+  const actions = new Set(['RESTRICT', 'NO ACTION', 'CASCADE', 'SET NULL']);
+  const result = new Map<string, ForeignKeyActionProof>();
+  if (rows.length > 256) throw Error('目标表外键动作目录超过传输上限');
+  for (const row of rows) {
+    if (!row.name || result.has(row.name) || !row.parentDatabase || !row.parentTable || row.matchOption !== 'NONE' ||
+      !actions.has(row.onUpdate) || !actions.has(row.onDelete)) throw Error('无法确认目标表「' + table + '」的原生外键动作');
+    result.set(row.name, { parentTarget: { database: row.parentDatabase, table: row.parentTable }, onUpdate: row.onUpdate, onDelete: row.onDelete });
+  }
+  return result;
+}
+
 /** 精确读取表级观测计数。MySQL 的目录必须禁用统计缓存；MariaDB 使用同名 InnoDB 原生状态。 */
 export async function readTransferAutoIncrement(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string): Promise<string> {
   if (context.managed.status.dialect === 'mariadb')
@@ -102,15 +125,16 @@ export async function readTransferAutoIncrement(context: StructureTaskContext, e
 
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
 export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string,
-  { preserveTableOptions = false, explicitEncoding = false, portableSql = false }: {
-    preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean;
+  { preserveTableOptions = false, explicitEncoding = false, portableSql = false, lockedForeignKeys = false }: {
+    preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean; lockedForeignKeys?: boolean;
   } = {}): Promise<TransferTable> {
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }, { storage: preserveTableOptions }), doc = structureDocumentOf(read);
   const indexes = readSchemaCompareIndexes(doc);
   const verified = await readTransferChecks(context, { ...endpoint, table: name }, doc, read.serverVersion);
   const checkRanges = verified.map(({ parsed }) => parsed.range);
   const tableChecks = new Set(verified.filter(({ parsed }) => parsed.location === 'table').map(({ parsed }) => parsed.range.start));
-  const foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion, checkRanges);
+  const proof = lockedForeignKeys ? await readTransferForeignKeyActions(context, endpoint.database, name) : undefined;
+  const foreign = readTableForeignKeyDefinition(doc, endpoint.database, read.serverVersion, checkRanges, proof);
   const classified = new Set([...tableChecks, ...indexes.indexes.map(item => item.range.start),
     ...foreign.foreignKeys.map(item => item.range.start)]);
   const encodings = new Map(read.encodings.map(encoding => [encoding.name, encoding]));
@@ -633,9 +657,7 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
         const rowBytes = values.reduce((total, value) => total + (value?.length ?? 0) + 8, 0);
         actualBytes += rowBytes;
         if (++count > records || actualBytes > bytes || rowBytes > limits.rowBytes) throw Error('实际数据超过所核对的行数或字节上限');
-        // 使用本次执行的密钥逐行计算再模加；不像异或，偶数次重复不会被抵消。
-        const fingerprint = createHmac('sha256', digestKey).update(JSON.stringify(values)).digest('hex');
-        sum = BigInt.asUintN(256, sum + BigInt('0x' + fingerprint));
+        sum = addTransferRowDigest(sum, digestKey, values);
         if (options.accept) await options.accept(values, rowBytes);
       } else if (frame.kind === 'rows-end' && started) {
         if (frame.warningCount !== 0) throw Error('数据读取返回警告或未确认终包');
