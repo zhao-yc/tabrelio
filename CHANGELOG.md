@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.47 — 批量补选依赖与 PostgreSQL 跨 schema 结构同步
+
+PostgreSQL、MySQL、MariaDB 和 SQLite 可在批量数据传输和结构比较中递归补选缺失的依赖对象。PostgreSQL 可按异名 schema 配对对象，并在同步已有表结构的同一批次中补建缺表、按需复制数据。见[版本说明](docs/releases/v0.29.47.md)。
+
 ## 0.29.46 — 按外键传输与从结构比较补建数据
 
 PostgreSQL 批量传输按目标外键安排写入和替换顺序。SQLite、MySQL 和 MariaDB 可从结构比较补建缺表并复制来源数据，MySQL 和 MariaDB 的比较方案可保存待补建表和视图的目标名。见[版本说明](docs/releases/v0.29.46.md)。
