@@ -1,23 +1,26 @@
 import { postgresDdlLiteral } from '../shared/postgresCreateTable';
 import { postgresIdentifier as quote, postgresRelationName } from '../shared/postgresSql';
 import { postgresTableCondition } from '../shared/postgresTableReadSql';
+import type { PostgresConnectionProfile } from '../shared/contracts';
+import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { PostgresMysqlTransferTable } from '../shared/postgresMysqlTransfer';
-import { addTransferRowDigest, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
-import type { PostgresConnection } from './postgres/connection';
+import { addTransferRowDigest, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
+import { PostgresConnection } from './postgres/connection';
+import { inPostgresCompareSnapshot } from './postgres/dataCompare';
 import { readRelation } from './postgres/tableWorkspace';
 
 type Column = TransferRowTable['columns'][number];
 const integers = new Map([['TINYINT', 8], ['SMALLINT', 16], ['MEDIUMINT', 24], ['INT', 32], ['INTEGER', 32], ['BIGINT', 64]]);
 const textTypes = new Set(['VARCHAR', 'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT']);
 const binaryTypes = new Set(['VARBINARY', 'TINYBLOB', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB']);
-const textOids = new Set(['25', '1043', '2950']); // text、varchar、uuid
+const textOids = new Set(['25', '1042', '1043', '2950', '114', '3802']);
 const integerOids = new Set(['20', '21', '23']);
 const hex = (value: string) => Buffer.from(value, 'utf8').toString('hex').toUpperCase();
 const noRows = () => ({ rows: 0, bytes: 0 });
 
 /** 只把精确可表示的值转换为目标原生读出的形态。范围溢出、舍入及特殊值在写入前拦截。 */
-export function postgresMysqlColumn(oid: string, name: string, target: Column): { sql: string; convert(raw: string): string } {
+export function postgresMysqlColumn(oid: string, name: string, target: Column, creating = false): { sql: string; convert(raw: string): string } {
   const field = quote(name), kind = target.typeName, unsigned = /\bunsigned\b/i.test(target.type);
   const asText = 'pg_catalog.convert_to(' + field + '::pg_catalog.text, \'UTF8\')';
   const output = (expression: string, convert: (raw: string) => string) => ({
@@ -26,7 +29,7 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column): 
   const exact = (raw: string) => raw.toUpperCase();
   const incompatible = () => Error('来源字段「' + name + '」的值无法完整写入目标字段「' + target.name + '」');
   const text = (convert: (value: string) => string) => output(asText, raw => hex(convert(Buffer.from(raw, 'hex').toString('utf8'))));
-  if (textOids.has(oid) && textTypes.has(kind) || oid === '17' && binaryTypes.has(kind))
+  if (textOids.has(oid) && textTypes.has(kind) || oid === '17' && binaryTypes.has(kind) || creating && oid === '1700' && kind === 'LONGTEXT')
     return output(oid === '17' ? field : asText, exact);
   const bits = integers.get(kind);
   if (oid === '16' && bits) return text(value => {
@@ -53,14 +56,16 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column): 
       return sign + whole + (scale ? '.' + fraction.slice(0, scale).padEnd(scale, '0') : '');
     });
   }
-  if (oid === '1082' && kind === 'DATE' || oid === '1114' && kind === 'DATETIME') {
+  if (oid === '1082' && kind === 'DATE' || (oid === '1114' || creating && oid === '1184') && kind === 'DATETIME') {
     const scale = Number(/\(\s*(\d+)\s*\)/.exec(target.type)?.[1] ?? 0);
     return text(value => {
-      const pieces = /^([1-9]\d{3}-\d{2}-\d{2})( \d{2}:\d{2}:\d{2})?(?:\.(\d{1,6}))?$/.exec(value);
+      const original = oid === '1184' ? value.replace(/\+00$/, '') : value;
+      const pieces = /^([1-9]\d{3}-\d{2}-\d{2})( \d{2}:\d{2}:\d{2})?(?:\.(\d{1,6}))?$/.exec(original);
       if (!pieces || (kind === 'DATETIME') !== !!pieces[2] || /[1-9]/.test(pieces[3]?.slice(scale) ?? '')) throw incompatible();
       return pieces[1] + (pieces[2] ?? '') + (scale ? '.' + (pieces[3] ?? '').slice(0, scale).padEnd(scale, '0') : '');
     });
   }
+  if (oid === '1560' && kind === 'BIT') return text(value => BigInt('0b' + value).toString());
   if ((oid === '700' || oid === '701') && (kind === 'DOUBLE' || oid === '700' && kind === 'FLOAT')) {
     return output('pg_catalog.float8send(' + field + '::pg_catalog.float8)', raw => {
       if (raw.length !== 16 || !Number.isFinite(Buffer.from(raw, 'hex').readDoubleBE())) throw incompatible();
@@ -70,9 +75,29 @@ export function postgresMysqlColumn(oid: string, name: string, target: Column): 
   throw Error('来源字段「' + name + '」与目标字段「' + target.name + '」的类型组合不支持无损追加');
 }
 
+/** PostgreSQL 目录和数据共用短连接的同一只读快照；取消跟随 MySQL 目标任务。 */
+export async function withPostgresMysqlSource<T>(context: TransferContext, source: MysqlDataTransferEndpoint, profile: PostgresConnectionProfile,
+  action: (connection: PostgresConnection) => Promise<T>): Promise<T> {
+  context.checkCancelled();
+  const connection = new PostgresConnection(profile, source.database);
+  const signal = context.managed.signal, abort = () => connection.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    await connection.open();
+    if (!connection.serverIdentity || connection.database !== source.database) throw Error('无法核对实际 PostgreSQL 来源库');
+    return await inPostgresCompareSnapshot(connection, async () => {
+      await connection.query("SET LOCAL lock_timeout = '5s'", undefined, noRows());
+      return action(connection);
+    }, context.checkCancelled);
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    await connection.close();
+  }
+}
+
 /** PostgreSQL 只发送由目录列计算的十六进制和独立 NULL 标记，不需要缓冲原始记录或解释转义。 */
 export async function openPostgresMysqlRows(connection: PostgresConnection, entry: PostgresMysqlTransferTable,
-  target: TransferRowTable, check: () => void) {
+  target: TransferRowTable, check: () => void, creating = false) {
   const { schema, name } = postgresRelationName(entry.source);
   await connection.query('LOCK TABLE ' + quote(schema) + '.' + quote(name) + ' IN ACCESS SHARE MODE', undefined, noRows());
   const relation = await readRelation(connection, entry.source);
@@ -89,7 +114,7 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
   const fields = entry.fields.map(({ source }, index) => {
     const position = columnIndexes.get(source);
     if (position === undefined) throw Error('来源字段「' + source + '」已不存在');
-    return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index]);
+    return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index], creating);
   });
   const where = postgresTableCondition(entry.filter, name => {
     if (!columnIndexes.has(name)) throw Error('来源筛选字段「' + name + '」已不存在');

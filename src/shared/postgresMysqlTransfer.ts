@@ -18,29 +18,32 @@ const postgresTable = postgresTableTargetSchema.shape.table.refine(value => {
 }, '请选择 PostgreSQL 普通表或分区表');
 const fields = z.array(z.object({ source: column, target: column }).strict()).min(1).max(limits.columns);
 const filter = postgresAdvancedTableFilterSchema.refine(isPostgresTableFiltered, '至少启用一条来源筛选条件');
+const mode = z.enum(['append', 'create', 'create-structure']).optional();
 const table = z.object({
   source: postgresTable,
   target: mysqlBackupTableName,
+  mode,
   fields: fields.refine(fields =>
     new Set(fields.map(field => field.source)).size === fields.length &&
     new Set(fields.map(field => field.target.toLowerCase())).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.optional(),
-}).strict();
+}).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选');
 const reverseTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
-  mode: z.enum(['append', 'create', 'create-structure']).optional(),
+  mode,
   fields: fields.refine(fields => new Set(fields.map(field => field.source.toLowerCase())).size === fields.length &&
     new Set(fields.map(field => field.target)).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.refine(value => !value.group, 'MySQL／MariaDB 来源使用平铺筛选条件').optional(),
 }).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选');
-export function mysqlPostgresCreatesTable(mode: z.infer<typeof reverseTable>['mode']) {
-  return mode === 'create' || mode === 'create-structure';
+export function crossTransferCreatesTable(value: z.infer<typeof mode>) {
+  return value === 'create' || value === 'create-structure';
 }
 const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter> }[] }) =>
   new TextEncoder().encode(JSON.stringify(input.tables.map(table => table.filter))).length <= limits.filterBytes;
 export const postgresMysqlTransferPreviewSchema = endpoints.extend({
   tables: z.array(table).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => item.target.toLowerCase())).size === tables.length, '本批目标表不能重复'),
-}).refine(filtersInBudget, '来源筛选超过字节上限');
+}).refine(({ tables }) => tables.every(entry => crossTransferCreatesTable(entry.mode) === crossTransferCreatesTable(tables[0].mode)),
+  '向 MySQL／MariaDB 新建表与追加到已有表须分别提交').refine(filtersInBudget, '来源筛选超过字节上限');
 export const mysqlPostgresTransferPreviewSchema = reverseEndpoints.extend({
   tables: z.array(reverseTable).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => item.target)).size === tables.length, '本批目标表不能重复'),
@@ -65,4 +68,4 @@ export interface PostgresMysqlTransferPreview {
   records: number;
 }
 export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true }[]; message?: string } |
-  { status: 'rolledBack' | 'unknown'; message: string };
+  { status: 'rolledBack' | 'notPublished' | 'publishedUnverified' | 'unknown'; message: string };

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
+import { crossTransferCreatesTable, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { orderTransferTables, readTransferRows, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
@@ -9,9 +9,8 @@ import { appendTransferSummary, readTransferTargetGrants, readTransferWriteTarge
 import { setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import type { MysqlTransferTargetPort } from './mysqlDataTransferTasks';
-import { PostgresConnection } from './postgres/connection';
-import { inPostgresCompareSnapshot } from './postgres/dataCompare';
-import { openPostgresMysqlRows } from './postgresMysqlTransferRows';
+import { openPostgresMysqlRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
+import { PostgresMysqlCreateTasks } from './postgresMysqlCreateTasks';
 import { structureTaskQuery } from './structureDefinition';
 
 interface Evidence { stamp: string; rows: TransferRows; }
@@ -69,42 +68,34 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
 
 async function streamSource(context: TransferContext, input: PostgresMysqlTransferPreviewInput, profile: PostgresConnectionProfile,
   tables: TransferRowTable[], key: Buffer, staging?: MysqlDataTransferStaging, expected?: Evidence[]): Promise<Evidence[]> {
-  context.checkCancelled();
-  const connection = new PostgresConnection(profile, input.source.database);
-  const signal = context.managed.signal, abort = () => connection.abort();
-  signal?.addEventListener('abort', abort, { once: true });
-  try {
-    await connection.open();
-    if (!connection.serverIdentity || connection.database !== input.source.database) throw Error('无法核对实际 PostgreSQL 来源库');
-    return await inPostgresCompareSnapshot(connection, async () => {
-      await connection.query("SET LOCAL lock_timeout = '5s'", undefined, { rows: 0, bytes: 0 });
-      const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
-      const evidence: Evidence[] = [];
-      for (const [index, entry] of input.tables.entries()) {
-        const source = await openPostgresMysqlRows(connection, entry, tables[index], context.checkCancelled);
-        if (expected && source.stamp !== expected[index].stamp) throw Error('来源表「' + entry.source + '」已变化，请重新预览');
-        const rows = staging ? await staging.stageRows(context.checkCancelled, accept => source.read(budget, key, accept)) : await source.read(budget, key);
-        if (expected && !sameRows(rows, expected[index].rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
-        budget.rows -= rows.records;
-        budget.bytes -= rows.bytes;
-        evidence.push({ stamp: source.stamp, rows });
-      }
-      return evidence;
-    }, context.checkCancelled);
-  } finally {
-    signal?.removeEventListener('abort', abort);
-    await connection.close();
-  }
+  return withPostgresMysqlSource(context, input.source, profile, async connection => {
+    const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
+    const evidence: Evidence[] = [];
+    for (const [index, entry] of input.tables.entries()) {
+      const source = await openPostgresMysqlRows(connection, entry, tables[index], context.checkCancelled);
+      if (expected && source.stamp !== expected[index].stamp) throw Error('来源表「' + entry.source + '」已变化，请重新预览');
+      const rows = staging ? await staging.stageRows(context.checkCancelled, accept => source.read(budget, key, accept)) : await source.read(budget, key);
+      if (expected && !sameRows(rows, expected[index].rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
+      budget.rows -= rows.records;
+      budget.bytes -= rows.bytes;
+      evidence.push({ stamp: source.stamp, rows });
+    }
+    return evidence;
+  });
 }
 
 /** 预览只保留计数和有密钥的摘要。应用时先复核整批来源，再在单个目标事务中写入和回读。 */
 export class PostgresMysqlTransferTasks {
   private readonly previews = new Map<string, Plan>();
+  private readonly creations: PostgresMysqlCreateTasks;
   private running = false;
 
-  constructor(private readonly ports: MysqlTransferTargetPort, private readonly now = Date.now) {}
+  constructor(private readonly ports: MysqlTransferTargetPort, private readonly now = Date.now) {
+    this.creations = new PostgresMysqlCreateTasks(ports, now);
+  }
 
   release(id: string, owner: string) {
+    this.creations.release(id, owner);
     const plan = this.previews.get(id);
     if (plan?.owner !== owner) return;
     this.previews.delete(id);
@@ -113,6 +104,7 @@ export class PostgresMysqlTransferTasks {
 
   async preview(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferPreview> {
     const input = postgresMysqlTransferPreviewSchema.parse(value);
+    if (crossTransferCreatesTable(input.tables[0].mode)) return this.creations.preview(input, source, revision, owner);
     for (const [id, plan] of this.previews) if (plan.expires <= this.now()) this.release(id, plan.owner);
     if (!owner || this.running || this.previews.size >= 8) throw Error('跨引擎数据传输正在运行或预览已达上限');
     this.running = true;
@@ -138,6 +130,7 @@ export class PostgresMysqlTransferTasks {
 
   async apply(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferResult> {
     const input = postgresMysqlTransferApplySchema.parse(value);
+    if (this.creations.has(input.previewId)) return this.creations.apply(input, source, revision, owner);
     const plan = this.previews.get(input.previewId);
     if (this.running) throw Error('跨引擎数据传输正在运行');
     if (!plan || plan.owner !== owner || plan.revision !== revision || plan.expires <= this.now() ||

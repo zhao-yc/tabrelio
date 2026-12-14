@@ -92,7 +92,8 @@ export async function readTransferWriteTarget(context: StructureTaskContext, tar
     await structureTaskQuery(context, 'SELECT 1 FROM ' + qualified(target.database, name) + ' LIMIT 0');
     await assertInnoDb();
   }
-  const table = await readTransferTable(context, target, name, { lockedForeignKeys: lock && lockedForeignKeys });
+  // 调用方也可预先持有排他的 LOCK TABLES，此时同样允许原生外键目录复核。
+  const table = await readTransferTable(context, target, name, { lockedForeignKeys });
   if (!resultInsertTriggerVisibility(grants, { ...target, table: name }, table.context))
     throw Error('无法完整读取' + operation + '目标表的触发器目录 ' + name);
   const triggers = (await completionQuery<unknown[]>(context.managed, context,

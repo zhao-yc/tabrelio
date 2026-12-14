@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { mysqlPostgresCreatesTable, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
+import { crossTransferCreatesTable, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
 import { assertTransferJsonVersion, readTransferRows, readTransferTable, transferRowsWhere, type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
@@ -52,7 +52,7 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
   let ddlBytes = 0;
   for (const [index, entry] of input.tables.entries()) {
     check();
-    if (mysqlPostgresCreatesTable(entry.mode)) {
+    if (crossTransferCreatesTable(entry.mode)) {
       const creation = await prepareMysqlPostgresCreate(connection, input, entry, source[index]);
       ddlBytes += Buffer.byteLength(JSON.stringify([creation.statements, creation.foreign, creation.notes]));
       if (ddlBytes > limits.definitionBytes) throw Error('目标建表计划超过数据传输上限');
@@ -103,7 +103,7 @@ async function readDefinitions(context: TransferContext, input: MysqlPostgresTra
     const tableSql = qualified(input.source.database, entry.source);
     await structureTaskQuery(context, 'SELECT 1 FROM ' + tableSql + ' LIMIT 0');
     const table = await readTransferTable(context, input.source, entry.source,
-      { lockedForeignKeys: true, creationSource: mysqlPostgresCreatesTable(entry.mode) });
+      { lockedForeignKeys: true, creationSource: crossTransferCreatesTable(entry.mode) });
     if (!table.serverIdentity) throw Error('无法核对来源表「' + entry.source + '」所在的实例');
     definitionsBytes += Buffer.byteLength(JSON.stringify([table.items, table.options]));
     if (definitionsBytes > limits.definitionBytes) throw Error('来源表定义超过批量传输上限');

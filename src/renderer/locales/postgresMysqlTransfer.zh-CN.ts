@@ -3,6 +3,7 @@ export const postgresMysqlTransferZh = {
   mysqlSource: 'MySQL／MariaDB 来源', postgresTarget: 'PostgreSQL 目标', direction: '传输方向',
   targetMode: '目标写入方式', append: '追加到已有表', create: '新建表并复制数据', createStructure: '仅新建表结构',
   targetSchema: '目标 schema', targetTableName: '新表名称', previewTransfer: '预览传输', applyTransfer: '确认传输',
+  separateMysqlBatch: 'MySQL／MariaDB 的新建表和已有表追加分别提交。',
   table: '表配对', sourceField: '来源字段', targetField: '目标字段', skip: '跳过', remove: '移除',
   filter: '筛选来源记录', preview: '预览追加', apply: '确认追加',
   working: '正在处理', cancel: '取消任务', close: '关闭', rows: '追加行数', defaults: '由目标填充的字段',
