@@ -95,6 +95,18 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     if (snapshot.report.stamp !== table.comparison) throw Error(postgresStructureCompareZh.stale + '：' + table.target);
     snapshots.set(table.target, { snapshot, selected: table.selected });
   }
+  // 父表递归修改字段时，同批选中的子分区在策略执行阶段看到新字段。按目标 OID 限定这组预期变化。
+  const stagedOids = new Set(Array.from(snapshots.values(), ({ snapshot }) => snapshot.right.facts.oid));
+  const inheritedFields = new Map<string, ReadonlySet<string>>();
+  for (const { snapshot, selected } of snapshots.values()) {
+    if (!snapshot.right.partitions) continue;
+    const choices = new Set(selected);
+    const columns = new Set(snapshot.report.differences.flatMap(({ category, id, name, blocked }) =>
+      !blocked && choices.has(id) && (category === 'column' || category === 'nullability' || category === 'identity') ? [name] : []));
+    if (!columns.size) continue;
+    for (const part of snapshot.right.partitions.slice(1))
+      if (stagedOids.has(part.oid)) inheritedFields.set(part.oid, columns);
+  }
   const additions = new Map<string, PostgresPartitionAdditionPlan>();
   for (const [name, { snapshot, selected }] of snapshots) {
     const plan = await preparePostgresStructurePartitionSync(target, snapshot, selected);
@@ -174,7 +186,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
   const serialRelations = new Set<string>();
   for (const [name, item] of snapshots) {
-    const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name));
+    const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name),
+      inheritedFields.get(item.snapshot.right.facts.oid));
     for (const relation of plan.partitionRelations) {
       if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
       reservedNames.add(relation);

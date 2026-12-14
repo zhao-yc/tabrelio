@@ -134,6 +134,7 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
           change={value => changeEndpoint(setTarget, value)}/>
       </div>}
       {report && <PostgresTableStructureDifferences key={report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}
+        partitionPolicyScope={report.partitionPolicyScope}
         partitionCopies={onStage && { selected: copyPartitions, pick: pickPartitionCopy }}/>}
       {preview && <fieldset>
         <legend>{text.statements}</legend>

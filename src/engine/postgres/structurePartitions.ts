@@ -14,8 +14,9 @@ const tableName = (part: PostgresPartitionMember) => quote(part.schema) + '.' + 
 const addedPartitionName = (root: string, source: string) => quote(postgresRelationName(root).schema) + '.' +
   quote('tabrelio_part_' + hash(root + '\0' + source).slice(0, 24));
 const differenceId = (key: string) => JSON.stringify(['partition', key]);
-// 父表注释由通用结构回读核对。分区投影独立核对实际树及子分区定义。
-const memberState = (part: PostgresPartitionMember) => part.parent === '0' ? { ...part, comment: null, columns: [] } : part;
+// 行级安全按关系回读，允许同批独立修改子分区策略而不改变父表的分区结构。
+const memberState = ({ localRowSecurity: _security, ...part }: PostgresPartitionMember) =>
+  part.parent === '0' ? { ...part, comment: null, columns: [] } : part;
 
 /** 按上一级路径和 PostgreSQL 的边界定义配对，分区短名可以不同。 */
 function byBound(tree: readonly PostgresPartitionMember[] | undefined) {
@@ -42,13 +43,14 @@ export async function readPostgresPairedPartitions(source: PostgresConnection, t
     const targetRoot = bindings.get(name)!;
     const rightOid = rightRoots.get(targetRoot);
     if (!rightOid) continue;
-    const left = byBound(await readPostgresPartitionTree(source, leftOid));
-    const right = byBound(await readPostgresPartitionTree(target, rightOid));
+    const left = byBound(await readPostgresPartitionTree(source, leftOid, { compareExisting: true }));
+    const right = byBound(await readPostgresPartitionTree(target, rightOid, { compareExisting: true }));
     check();
     const compatible = new Set<string>();
     for (const [key, { part, parent }] of left) {
       const corresponding = right.get(key)?.part;
-      if (part.issue || corresponding && (corresponding.issue || part.key !== corresponding.key) || key && !compatible.has(parent)) continue;
+      if (part.issue || !corresponding && part.localRowSecurity ||
+          corresponding && (corresponding.issue || part.key !== corresponding.key) || key && !compatible.has(parent)) continue;
       if (!key && !corresponding) continue;
       const from = tableName(part), to = corresponding ? tableName(corresponding) : addedPartitionName(targetRoot, from);
       const occupied = bindings.has(from) || reserved.has(to);
@@ -70,6 +72,7 @@ export function postgresPartitionDifferences(source: readonly PostgresPartitionM
     const origin = left.get(key)!;
     const destination = right.get(key);
     if (origin.part.issue) return origin.part.issue;
+    if (!destination && origin.part.localRowSecurity) return '待补建的来源分区含独立行级安全设置';
     if (destination) {
       if (destination.part.issue) return destination.part.issue;
       if (!destination.part.owned) return '需要有修改目标父分区的权限';
@@ -128,7 +131,7 @@ export async function preparePostgresPartitionAdditions(connection: PostgresConn
       for (const [key, { part, parent }] of members) {
         const creation = creations.get(key);
         const matches = creation
-          ? !part.issue && postgresPartitionSignature(part, tableName(part), names.get(parent)) === creation.expected
+          ? !part.issue && !part.localRowSecurity && postgresPartitionSignature(part, tableName(part), names.get(parent)) === creation.expected
           : right.has(key) && JSON.stringify(memberState(part)) === JSON.stringify(memberState(right.get(key)!.part));
         if (!matches) throw Error('实际分区或本地定义与同步预览不同：' + tableName(part));
       }

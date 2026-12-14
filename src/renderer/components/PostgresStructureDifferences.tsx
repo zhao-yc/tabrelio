@@ -15,18 +15,20 @@ export function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop 
   </>;
 }
 
-export function PostgresTableStructureDifferences({ differences, selected, disabled, pick, partitionCopies }: {
+export function PostgresTableStructureDifferences({ differences, selected, disabled, pick, partitionCopies, partitionPolicyScope }: {
   differences: readonly PostgresStructureDifference[];
   selected: readonly string[];
   disabled: boolean;
   pick(id: string, checked: boolean): void;
   partitionCopies?: { selected: readonly string[]; pick(id: string, checked: boolean): void };
+  partitionPolicyScope?: true;
 }) {
   const [page, setPage] = useState(0);
   const pages = Math.ceil(differences.length / pageSize);
   const current = Math.min(page, Math.max(0, pages - 1));
   if (!differences.length) return <p>{tableText.noDiff}</p>;
   return <>
+    {partitionPolicyScope && <p>{tableText.partitionPolicyScope}</p>}
     <p>{tableText.selected(selected.length)} · {differences.length} 项差异</p>
     <table className="pg-structure-table">
       <thead><tr><th>{tableText.select}</th><th>{tableText.category}</th><th>{tableText.name}</th><th>{tableText.operation}</th></tr></thead>

@@ -16,11 +16,12 @@ export interface PostgresPartitionMember {
   keyFields: string[];
   heap: boolean; comment: string | null; columns: Comments;
   defaults: DefaultChange[]; checks: PartitionCheck[]; indexes: PartitionIndex[];
-  owned: boolean; issue?: string; localTriggerOnly?: true;
+  owned: boolean; issue?: string; localTriggerOnly?: true; localRowSecurity?: true;
 }
 
 /** 区分各级可重放的本地定义和附属对象。附属索引必须挂在直接父分区的索引下。 */
-export async function readPostgresPartitionTree(connection: PostgresConnection, oid: string): Promise<PostgresPartitionMember[] | undefined> {
+export async function readPostgresPartitionTree(connection: PostgresConnection, oid: string,
+  { compareExisting = false }: { compareExisting?: boolean } = {}): Promise<PostgresPartitionMember[] | undefined> {
   const result = await connection.query(`
     WITH RECURSIVE tree(oid, parent, depth, pending) AS (
       SELECT $1::oid, 0::oid, 0, false
@@ -111,7 +112,7 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
         AND (c.relkind='p' AND (c.relam=0 OR am.amname='heap') OR t.depth>0 AND c.relkind='r' AND am.amname='heap')
         AND NOT EXISTS (SELECT FROM pg_catalog.pg_statistic_ext s WHERE s.stxrelid=c.oid)
         AND (t.depth=0 OR (
-          NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND a.shape IS NOT DISTINCT FROM parent.shape
+          a.shape IS NOT DISTINCT FROM parent.shape
           AND COALESCE(df.portable,true) AND COALESCE(ck.portable,true) AND COALESCE(ix.portable,true)
           AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype<>'c'
             AND (k.conislocal OR k.coninhcount=0 OR pg_catalog.obj_description(k.oid,'pg_constraint') IS NOT NULL))
@@ -122,7 +123,8 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
               AND NOT (d.refclassid='pg_catalog.pg_namespace'::regclass AND d.refobjid=n.oid))
         )),
       t.depth>0 AND EXISTS (SELECT FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal
-        AND COALESCE((pg_catalog.to_jsonb(g)->>'tgparentid')::oid,0)=0)
+        AND COALESCE((pg_catalog.to_jsonb(g)->>'tgparentid')::oid,0)=0),
+      t.depth>0 AND (c.relrowsecurity OR c.relforcerowsecurity)
     FROM bounded t JOIN pg_catalog.pg_class c ON c.oid=t.oid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
     LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid=c.oid
     LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam LEFT JOIN shapes a ON a.oid=c.oid LEFT JOIN shapes parent ON parent.oid=t.parent
@@ -133,7 +135,9 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
   return result.rows.map(row => {
     if (typeof row.c0 !== 'string') throw Error('无法读取分区目录');
     const part = JSON.parse(row.c0) as PostgresPartitionMember;
-    if (row.c1 !== 't') part.issue = '分区包含不兼容的本地定义、外部关系或自定义依赖';
+    if (row.c3 === 't') part.localRowSecurity = true;
+    // 现有分区可保留独立的 RLS 状态，新建传输仍须能重放各分区的完整定义。
+    if (row.c1 !== 't' || part.localRowSecurity && !compareExisting) part.issue = '分区包含不兼容的本地定义、外部关系或自定义依赖';
     else if (part.defaults.some(([, expression]) => expression !== null && containsPostgresSequenceCall(expression)) ||
         part.checks.some(([, definition]) => containsPostgresSequenceCall(definition)) ||
         part.indexes.some(([, , definition]) => containsPostgresSequenceCall(definition)))

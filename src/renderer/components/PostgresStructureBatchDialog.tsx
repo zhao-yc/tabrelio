@@ -781,6 +781,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             const selected = staged.find(plan => plan.source === pair.source && plan.comparison === result.report.stamp);
             return <ComparedObjectDetails key={key} label={label}>
               <PostgresTableStructureDifferences key={result.report.stamp} differences={result.report.differences} selected={selected?.selected ?? []}
+                partitionPolicyScope={result.report.partitionPolicyScope}
                 disabled={disabled || !selected && workCount >= batchPairLimit} pick={(id, checked) => pickTableDifference(pair, result.report, id, checked)}
                 partitionCopies={{ selected: selected?.copyPartitions ?? [], pick: (id, checked) => pickPartitionCopy(pair.source, result.report, id, checked) }}/>
             </ComparedObjectDetails>;

@@ -107,6 +107,7 @@ export interface PostgresStructureDifference {
 export interface PostgresStructureComparison {
   stamp: string;
   differences: PostgresStructureDifference[];
+  partitionPolicyScope?: true;
 }
 export interface PostgresStructureGenerationEdit {
   name: string;
@@ -134,6 +135,7 @@ export interface PostgresStructureBatchPreview {
 export const postgresStructureCompareZh = {
   title: 'PostgreSQL 结构比较与同步', source: '来源', target: '目标',
   direction: '同步方向为来源到目标。比较字段、约束、索引、触发器、策略和分区。',
+  partitionPolicyScope: '行级策略按访问时指定的表生效。直接读写子分区时，使用该分区自己的行级安全设置。',
   run: '比较结构', preview: '预览所选同步', apply: '确认同步结构', cancel: '取消', close: '关闭',
   comparing: '正在核对 PostgreSQL 结构', applying: '正在同步 PostgreSQL 结构',
   confirmation: '输入准确的目标名', statements: '同步 SQL',

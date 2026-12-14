@@ -48,6 +48,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const browseOnly = '此差异可查看定义';
 const dependencyError = '来源定义依赖目标库尚未核对的自定义对象';
 const columnCategories = new Set(['default', 'nullability', 'column-comment', 'identity']);
+const isRowSecurity = (category: PostgresStructureDifferenceCategory) => category === 'policy' || category === 'row-security';
 const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependency: 1, prepareGeneration: 2, baseColumn: 3, addColumn: 4, generation: 5,
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
   policy: 14, comment: 15, rowSecurity: 16, partition: 17 };
@@ -183,7 +184,8 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const facts = await readPostgresStructureFacts(connection, table);
   const output = facts.output;
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
-  const partitions = output.kind === 'p' && !output.partitionBound ? await readPostgresPartitionTree(connection, facts.oid) : undefined;
+  const partitions = output.kind === 'p' && !output.partitionBound
+    ? await readPostgresPartitionTree(connection, facts.oid, { compareExisting: true }) : undefined;
   const partitionTriggers = partitions && await readPostgresPartitionTriggers(connection, partitions);
   // 普通表引用分区父表也会生成派生外键。根表按逻辑定义比较，派生项随其所属约束一同修改。
   const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p' || !output.partitionBound
@@ -343,6 +345,11 @@ function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snaps
 
 function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: PostgresColumnDropEffects) {
   const { category, name } = entry;
+  // PostgreSQL 以访问入口决定策略。父表、中间分区和叶分区都可独立同步自己的目录。
+  if (isRowSecurity(category)) {
+    if (!target.facts.output.policyStamp) return '目标需要有管理行级安全权限的表';
+    return category === 'policy' ? postgresStructurePolicyBlocked(source.policies.get(name), target.policies.get(name)) : undefined;
+  }
   if (target.facts.output.kind === 'p') {
     const problem = partitionAttributeBlocked(entry, source, target);
     if (problem) return problem;
@@ -352,10 +359,6 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
     if (target.facts.output.triggers?.some(trigger => trigger.name === name && trigger.internal))
       return '目标已有同名内部触发器';
     return postgresStructureTriggerBlocked(source.triggers.get(name), target.triggers.get(name), target.facts.output.serverVersion ?? 0);
-  }
-  if (category === 'policy' || category === 'row-security') {
-    if (!target.facts.output.policyStamp) return '目标需要有管理行级安全权限的表';
-    return category === 'policy' ? postgresStructurePolicyBlocked(source.policies.get(name), target.policies.get(name)) : undefined;
   }
   const left = source.columns.get(name), right = target.columns.get(name);
   const leftEnum = source.enumColumns.get(name), rightEnum = target.enumColumns.get(name);
@@ -494,7 +497,10 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
       target.facts.output.kind === 'p' && !target.facts.output.partitionBound) {
     differences.push({ id: id('partition', ''), category: 'partition', name: '分区目录', blocked: '分区树目录不完整或超过同步预算' });
   }
-  return { stamp: digest([source.stamp, target.stamp, [...drops]]), differences };
+  const partitionPolicyScope = (target.facts.output.kind === 'p' || !!target.facts.output.partitionBound) &&
+    differences.some(item => isRowSecurity(item.category));
+  return { stamp: digest([source.stamp, target.stamp, [...drops]]), differences,
+    ...(partitionPolicyScope ? { partitionPolicyScope: true as const } : {}) };
 }
 
 /** 同步执行在目标锁内重读目录。来源保持独立读快照，两个连接别名不能同步同一物理表。 */
@@ -581,7 +587,8 @@ export function preparePostgresStructurePartitionSync(target: PostgresConnection
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
 export async function preparePostgresStructureSync(sourceConnection: PostgresConnection, target: PostgresConnection,
   pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
-  selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents, plannedPartitions?: PostgresPartitionAdditionPlan) {
+  selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents, plannedPartitions?: PostgresPartitionAdditionPlan,
+  inheritedFields: ReadonlySet<string> = new Set()) {
   const { left, right, drops, report } = pair;
   const diffs = new Map(report.differences.map(item => [item.id, item]));
   const entries = selected.map(key => {
@@ -591,7 +598,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   });
   if (!batch && entries.some(entry => entry.foreignBinding?.requiresPartition)) throw Error('请将此外键与缺失分区加入同一批次同步');
   const partitions = plannedPartitions ?? await preparePostgresStructurePartitionSync(target, pair, selected);
-  const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition') ? right.partitions : undefined;
+  const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition' && !isRowSecurity(entry.category))
+    ? right.partitions : undefined;
   const existingPartitions = new Set(parentChanges?.map(part => part.oid));
   const changedFields = new Set(entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name));
   const convertedFields = parentChanges ? changedFields : new Set<string>();
@@ -1009,7 +1017,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     for (const field of fields) {
       const key = id('column', field);
       const source = left.entries.get(key);
-      if (!source || source.signature !== expected.get(key)?.signature ||
+      if (!source || !inheritedFields.has(field) && source.signature !== expected.get(key)?.signature ||
           (left.columns.get(field)?.collation === 'pg_catalog."default"' && left.databaseCollation !== right.databaseCollation))
         throw Error('请一并同步' + kind + '引用字段 ' + field + '（' + name + '）');
     }
@@ -1102,10 +1110,15 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       for (const [name, plan] of newSerials) { await plan.verify(final.serials.get(name)); check(); }
       for (const [name, plan] of serialUpdates) { await plan.verify(final.serials.get(name)); check(); }
       for (const serial of detachedSerials.values()) { await verifyPostgresDetachedSerial(target, serial); check(); }
-      if (final.facts.oid !== right.facts.oid || JSON.stringify(final.order) !== JSON.stringify(order) ||
-          final.entries.size !== expected.size)
+      // 由同批父表计划核对递归字段；独立回读本分区的策略、引用字段与其它未选定义。
+      const localEntry = (value: Entry) => !inheritedFields.has(value.name) ||
+        value.category !== 'column' && !columnCategories.has(value.category);
+      const localOrder = (names: readonly string[]) => JSON.stringify(names.filter(name => !inheritedFields.has(name)));
+      const expectedLocal = [...expected].filter(([, value]) => localEntry(value));
+      if (final.facts.oid !== right.facts.oid || localOrder(final.order) !== localOrder(order) ||
+          [...final.entries.values()].filter(localEntry).length !== expectedLocal.length)
         throw Error('目标实际结构与所选变更不一致，事务未提交');
-      for (const [key, value] of expected) {
+      for (const [key, value] of expectedLocal) {
         const actual = final.entries.get(key);
         const conversion = retainedDefaults.get(key);
         const matches = conversion && actual
@@ -1113,6 +1126,13 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
           : !conversion && actual?.signature === value.signature;
         if (!matches) throw Error('目标实际结构与所选变更不一致，事务未提交：' + value.name);
         if (conversion) check();
+      }
+      for (const { kind, name, fields } of expressionFields) {
+        for (const field of fields) {
+          const key = id('column', field);
+          if (inheritedFields.has(field) && final.entries.get(key)?.signature !== left.entries.get(key)?.signature)
+            throw Error('父表修改后的分区字段与' + kind + '引用不一致：' + field + '（' + name + '）');
+        }
       }
       for (const [name, parent] of foreignParents) {
         const actual = final.facts.foreignIds.get(name);
