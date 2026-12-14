@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
-import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
+import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
@@ -132,15 +132,16 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
 
     await (await command(text.title)).click();
     const single = page.getByRole('dialog', { name: text.title, exact: true });
-    async function chooseReportFile(filePath?: string) {
-      await application.evaluate(({ dialog }, { filePath, title }) => {
+    async function chooseReportFile(filePath?: string, defaultPath: string = reportText.defaultName) {
+      await application.evaluate(({ dialog }, { filePath, title, defaultPath }) => {
         const original = dialog.showSaveDialog;
         dialog.showSaveDialog = (async (...args: unknown[]) => {
           dialog.showSaveDialog = original;
-          if ((args.at(-1) as Electron.SaveDialogOptions).title !== title) throw Error('非本例差异报告文件选择');
+          const options = args.at(-1) as Electron.SaveDialogOptions;
+          if (options.title !== title || options.defaultPath !== defaultPath) throw Error('非本例差异报告文件选择');
           return filePath ? { canceled: false, filePath } : { canceled: true, filePath: '' };
         }) as typeof original;
-      }, { filePath, title: reportText.save });
+      }, { filePath, title: reportText.save, defaultPath });
     }
     async function exportReport(label: string, fileName: string, count: number) {
       const filePath = info.outputPath(fileName);
@@ -229,6 +230,66 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await includePair('gamma').uncheck();
     await expect(overview.getByText(sync.tableSelectionCount(3, 4), { exact: true })).toBeVisible();
     await expect(pair('gamma')).toContainText(text.independentScope);
+
+    // 批次报告包含未勾选同步的表对和独立筛选原值。失败的表对仍保留在原位置。
+    const batchPath = info.outputPath('all-table-pairs.json');
+    await right.exec('ALTER TABLE delta RENAME COLUMN region TO removed_filter');
+    try {
+      await chooseReportFile(batchPath, reportText.batchName);
+      await overview.getByRole('button', { name: batch.runAndExport, exact: true }).click();
+      await expect(overview.getByText(reportText.batchSaved(4, 1), { exact: true })).toBeVisible();
+      const exported = dataCompareBatchReportSchema.parse(JSON.parse(await readFile(batchPath, 'utf8')));
+      const tableNames = await rows.locator('td:nth-child(2)').allTextContents();
+      expect(exported.comparisons.map(entry => entry.status === 'compared' ? entry.report.source.table : entry.source.table)).toEqual(tableNames);
+      const compared = exported.comparisons.flatMap(entry => entry.status === 'compared' ? [entry.report] : []);
+      const alpha = compared.find(report => report.source.table === relation('alpha'));
+      expect(alpha?.differences).toEqual(mappedReport.differences);
+      expect(compared.find(report => report.source.table === relation('beta'))?.differences).toHaveLength(3);
+      const gamma = compared.find(report => report.source.table === relation('gamma'));
+      expect(gamma?.filterScope).toBe('independent');
+      expect(gamma?.differences).toHaveLength(10_001);
+      expect(exported.comparisons.find(entry => entry.status === 'failed')).toMatchObject({ source: { table: relation('delta') }, comparisonFilter: { column: 'region' } });
+      await expect(pair('delta')).toContainText(batch.failed);
+    } finally {
+      await right.exec('ALTER TABLE delta RENAME COLUMN removed_filter TO region');
+    }
+    expect(await data(right)).toEqual(targetSnapshot);
+    expect(await data(left)).toEqual(sourceSnapshot);
+
+    const detailed = await page.evaluate(async ({ names, databases, sqlite, postgres, table }) => {
+      const profiles = await window.dbark.invoke('connections.list', {});
+      const [source, target] = names.map((name, index) => ({ connectionId: profiles.find(profile => profile.name === name)!.id,
+        database: databases[index], table }));
+      const input = { source, target, taskId: crypto.randomUUID(), readOnly: true as const };
+      return sqlite ? window.dbark.invoke('sqlite.compareData', {
+        ...input, source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, mode: 'and', filters: [],
+      }) :
+        window.dbark.invoke(postgres ? 'postgres.compareData' : 'mysql.compareData', input);
+    }, { names, databases, sqlite, postgres, table: relation('beta') });
+    expect(detailed.differences.length).toBeGreaterThan(0);
+    expect(detailed.syncSnapshotId).toBeUndefined();
+
+    if (postgres) {
+      const stoppedPath = info.outputPath('stopped-batch.json');
+      await left.exec('BEGIN; LOCK TABLE alpha IN ACCESS EXCLUSIVE MODE');
+      try {
+        await chooseReportFile(stoppedPath, reportText.batchName);
+        await overview.getByRole('button', { name: batch.runAndExport, exact: true }).click();
+        await expect(overview.getByText(batch.progress(0, 4), { exact: true })).toBeVisible();
+        const waiters = async () => {
+          await left.exec('SELECT pg_stat_clear_snapshot()');
+          return (await left.read(`SELECT count(*)::integer AS total FROM pg_stat_activity
+            WHERE datname = current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'`) as { total: number }[])[0].total;
+        };
+        await expect.poll(waiters).toBe(1);
+        await overview.getByRole('button', { name: batch.cancel, exact: true }).click();
+        await expect(overview.getByText(batch.cancelled, { exact: true })).toBeVisible();
+        await expect.poll(waiters).toBe(0);
+        await expect(readFile(stoppedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        await left.exec('ROLLBACK');
+      }
+    }
 
     const profiles = overview.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
     await profiles.locator('summary').click();

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { captureDataCompareReport } from '../../src/renderer/dataCompareReport';
+import { captureDataCompareReport, collectDataCompareBatchReport } from '../../src/renderer/dataCompareReport';
 import type { DataCompareMapping } from '../../src/shared/dataCompareMapping';
-import { dataCompareReportSchema, encodeDataCompareReport } from '../../src/shared/dataCompareReport';
+import { dataCompareBatchReportFormat, dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh, encodeDataCompareReport,
+  type DataCompareBatchReport } from '../../src/shared/dataCompareReport';
 import type { SqliteDataCompareOutput } from '../../src/shared/sqliteDataCompare';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -50,5 +51,21 @@ describe('表数据比较报告', () => {
     expect(() => validateCommand('dataCompare.report.save', { report: { ...report, source: { ...report.source, password: 'example' } } })).toThrow();
     const invalid = { ...output.differences[0], cells: [{ column: 3, source: null }] };
     expect(() => validateCommand('dataCompare.report.save', { report: { ...report, differences: [invalid] } })).toThrow();
+  });
+
+  it('多表报告逐对计量并保留失败范围，超额时不截断数据或加入不完整的表对', () => {
+    const report = captureDataCompareReport(output, mapping, output.differences, { ...context, scope: { mode: 'filtered', key: '', kind: 'all' } });
+    const compared = { status: 'compared' as const, report };
+    const failed = { status: 'failed' as const, source: { ...report.source, table: '第三张表' }, target: { ...report.target, table: '第四张表' } };
+    const document: DataCompareBatchReport = { format: dataCompareBatchReportFormat, version: 1, comparisons: [compared, failed] };
+    const size = new TextEncoder().encode(encodeDataCompareReport(document)).byteLength;
+    const collected = collectDataCompareBatchReport(size);
+    collected.append(compared);
+    collected.append(failed);
+    expect(validateCommand('dataCompare.report.save', { report: collected.document })).toEqual({ report: document });
+    expect(() => collected.append(failed)).toThrow(dataCompareReportZh.batchBudget);
+    expect(collected.document).toEqual(document);
+    const partial = { ...compared, report: { ...report, differences: [report.differences[0]] } };
+    expect(dataCompareBatchReportSchema.safeParse({ ...document, comparisons: [partial] }).success).toBe(false);
   });
 });

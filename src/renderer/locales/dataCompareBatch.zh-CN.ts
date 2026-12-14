@@ -22,6 +22,7 @@ export const dataCompareBatchZh = {
   invalidFields: (source: string, target: string, reason: string) => `字段映射已失效（${source} → ${target}）。${reason}`,
   return: '返回单表比较',
   run: '比较所选表对',
+  runAndExport: '比较并导出报告',
   cancel: '停止批次',
   loading: '正在读取两侧表目录…',
   chooseScope: '可直接载入多表方案。新建映射时，请先返回单表比较选择两侧范围。',

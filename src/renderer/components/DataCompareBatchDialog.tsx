@@ -5,6 +5,7 @@ import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
 import { compareFilterColumn, networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareKeySearchLimit, displayServerCompareValue, displaySqliteCompareValue } from '../../shared/dataCompareValues';
+import { dataCompareReportZh as reportText } from '../../shared/dataCompareReport';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
@@ -12,6 +13,7 @@ import { mysqlDataCompareZh } from '../../shared/mysqlDataCompare';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, reverseComparePair, sameCompareScope, type ComparePair, type ComparePairEndpoints, type CompareScope,
   type DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
 import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../dataCompareBatch';
+import { captureDataCompareReport, collectDataCompareBatchReport, useDataCompareReportSave } from '../dataCompareReport';
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
@@ -48,14 +50,15 @@ function endpoints(scopes: Scopes, pair: ComparePair): ComparePairEndpoints {
     ...(pair.mapping ? { mapping: pair.mapping } : {}), ...(pair.filter ? { filter: pair.filter } : {}) };
 }
 
-function compare(family: DataCompareProfileFamily, { source, target, mapping, filter }: ComparePairEndpoints, taskId: string) {
+function compare(family: DataCompareProfileFamily, { source, target, mapping, filter }: ComparePairEndpoints, taskId: string, details: boolean) {
+  const mode = details ? { readOnly: true as const } : { summaryOnly: true as const };
   if (family === 'sqlite') {
     return invoke('sqlite.compareData', {
       source: { ...source, database: 'main' }, target: { ...target, database: 'main' }, taskId,
-      summaryOnly: true, ...sqliteCompareCondition(filter && 'value' in filter ? filter : undefined), mapping,
+      ...mode, ...sqliteCompareCondition(filter && 'value' in filter ? filter : undefined), mapping,
     });
   }
-  return invoke(family === 'postgresql' ? 'postgres.compareData' : 'mysql.compareData', { source, target, taskId, summaryOnly: true, mapping,
+  return invoke(family === 'postgresql' ? 'postgres.compareData' : 'mysql.compareData', { source, target, taskId, ...mode, mapping,
     ...(filter && 'text' in filter ? { filter } : {}) });
 }
 
@@ -139,7 +142,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const mounted = useRef(false);
   const generation = useRef(0);
   const version = generation.current;
-  const busy = running || loadingProfile || !!syncPhase;
+  const reportSave = useDataCompareReportSave();
+  const hasOperation = () => active.current || applying.current || syncWork.current || reportSave.active.current;
+  const busy = running || loadingProfile || !!syncPhase || reportSave.pending;
   const locked = busy || !!syncPreview;
   useEffect(() => { if (syncPreview) reviewSync.current?.scrollIntoView({ block: 'center' }); }, [syncPreview]);
   useEffect(() => { if (inspected !== undefined) reviewDetail.current?.scrollIntoView({ block: 'nearest' }); }, [inspected]);
@@ -178,6 +183,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
 
   function setBatch(scopes: Scopes, mappings: ComparePair[], names: Catalogue, excludedSources: readonly string[] = []) {
     generation.current++;
+    reportSave.clear();
     setScopes(scopes); setPairs(mappings); setCatalogues(names);
     setExcludedSyncSources(new Set(excludedSources)); setRemainingPreview(undefined);
     setResults(new Map()); setDraft({ source: '', target: '' }); setEditing(undefined);
@@ -186,7 +192,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
 
   /** 先核对两侧表目录，任何失效映射都保留原工作区和已有结果。 */
   async function applyProfile(next: DataCompareBatchConfiguration) {
-    if (!mounted.current || generation.current !== version || active.current || applying.current || syncWork.current || syncPreview || next.family !== family) return false;
+    if (!mounted.current || generation.current !== version || hasOperation() || syncPreview || next.family !== family) return false;
     applying.current = true; setLoadingProfile(true);
     try {
       const names = await readCatalogues(family, next.source, next.target);
@@ -220,7 +226,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   function swap() {
-    if (!catalogues || active.current || applying.current || syncWork.current || syncPreview) return;
+    if (!catalogues || hasOperation() || syncPreview) return;
     // 同步范围跟随表对。换向后原右侧表名成为标记该表对的来源名。
     const excluded = pairs.filter(pair => excludedSyncSources.has(pair.source)).map(pair => pair.target);
     setBatch({ source: target, target: source }, pairs.map(reverseComparePair), [catalogues[1], catalogues[0]], excluded);
@@ -232,33 +238,52 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (!next.length) { setNotice(text.noMatches); return; }
     if (next.length + pairs.length > batchPairLimit) { setNotice(text.limit); return; }
     generation.current++;
+    reportSave.clear();
     setPairs([...pairs, ...next]); setNotice(''); setRemainingPreview(undefined);
   };
-  const close = () => { if (!active.current && !applying.current && !syncWork.current) onClose(); };
+  const close = () => { if (!hasOperation()) onClose(); };
 
   /** 每对复用既有只读任务。单对失败保留错误并继续，停止只取消当前任务并阻止后续派发。 */
-  async function run() {
-    if (active.current || applying.current || syncWork.current || syncPreview || !configuration.success) return;
+  async function run(exportDetails = false) {
+    if (hasOperation() || syncPreview || !configuration.success) return;
     generation.current++;
     const work: Active = { stopped: false };
+    const report = exportDetails ? collectDataCompareBatchReport() : undefined;
     active.current = work;
-    setRunning(true); setNotice(''); setError(''); setResults(new Map());
+    setRunning(true); setNotice(''); setError(''); setResults(new Map()); reportSave.clear();
     try {
       for (const pair of pairs) {
         if (work.stopped) break;
         work.taskId = uid();
-        let result: Result;
-        try {
-          const { counts, equal, filterScope } = await compare(family, endpoints({ source, target }, pair), work.taskId);
-          result = { counts, equal, filterScope };
-        } catch (reason) { result = { error: errorMessage(reason) }; }
-        if (!work.stopped) setResults(previous => new Map(previous).set(pair, result));
+        const targets = endpoints({ source, target }, pair);
+        const compared = await compare(family, targets, work.taskId, exportDetails)
+          .then(output => ({ output }), reason => ({ error: errorMessage(reason) }));
+        if (work.stopped || !mounted.current) break;
+        const result: Result = 'error' in compared ? compared : {
+          counts: compared.output.counts, equal: compared.output.equal, filterScope: compared.output.filterScope,
+        };
+        setResults(previous => new Map(previous).set(pair, result));
+        if (!report) continue;
+        const describe = (endpoint: ComparePairEndpoints['source']) => ({
+          connection: connections.find(item => item.id === endpoint.connectionId)?.name ?? '', database: endpoint.database, table: endpoint.table,
+        });
+        const scope = { source: describe(targets.source), target: describe(targets.target), ...(pair.filter ? { comparisonFilter: pair.filter } : {}) };
+        // 驱动错误只留在当前窗口，报告记录失败的表对与原比较范围。
+        report.append('error' in compared ? { status: 'failed', ...scope } : {
+          status: 'compared', report: captureDataCompareReport(compared.output, pair.mapping ?? [], compared.output.differences, {
+            ...scope, engine: family === 'mysql' ? 'mysql-family' : family, scope: { mode: 'filtered', kind: 'all', key: '' },
+          }),
+        });
       }
+    } catch (reason) {
+      if (mounted.current) setError(errorMessage(reason));
+      return;
     } finally {
       if (work.stopped) setNotice(text.cancelled);
       active.current = undefined;
       setRunning(false);
     }
+    if (report && !work.stopped && mounted.current) await reportSave.save(report.document);
   }
 
   function stop() {
@@ -270,6 +295,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   function forget(pair: ComparePair) {
+    reportSave.clear();
     setResults(previous => {
       const next = new Map(previous);
       next.delete(pair);
@@ -279,14 +305,14 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
 
   /** 替换单对配置时保留其它表的结果，并废弃此表对使用旧字段或筛选计算的结果。 */
   function updatePair(pair: ComparePair, next: ComparePair) {
-    if (!mounted.current || generation.current !== version || active.current || applying.current || syncWork.current || syncPreview) return;
+    if (!mounted.current || generation.current !== version || hasOperation() || syncPreview) return;
     generation.current++;
     setPairs(pairs.map(item => item === pair ? next : item)); forget(pair); setRemainingPreview(undefined);
   }
 
   /** 只写入预览使用勾选范围，比较仍会读取全部表对。 */
   function setSyncIncluded(sources: readonly string[], included: boolean) {
-    if (active.current || applying.current || syncWork.current || syncPreview) return;
+    if (hasOperation() || syncPreview) return;
     setExcludedSyncSources(previous => {
       const next = new Set(previous);
       for (const name of sources) {
@@ -352,12 +378,12 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   }
 
   async function prepareSync(resume?: PreviewFilters, navigation?: CandidateNavigation) {
-    if (!actions.length || !syncConfiguration.success || active.current || applying.current || syncWork.current || (syncPreview && !navigation)) return;
+    if (!actions.length || !syncConfiguration.success || hasOperation() || (syncPreview && !navigation)) return;
     const taskId = uid();
     generation.current++;
     syncWork.current = { taskId, phase: 'preview' }; setSyncPhase('preview');
     // 新读取会撤销原预览，失败或取消时也不能继续提交旧序号。
-    setSyncPreview(undefined); setError(''); setNotice(''); setConfirmation('');
+    setSyncPreview(undefined); setError(''); setNotice(''); setConfirmation(''); reportSave.clear();
     try {
       const selected = syncConfiguration.data;
       const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}),
@@ -626,10 +652,15 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       {catalogues && !pairs.length && <p>{text.noPairs}</p>}
       {running && <p role="status">{text.progress(results.size, pairs.length)}</p>}
       {notice && <p role="status">{notice}</p>}
+      {reportSave.status && <p role="status">{reportSave.status}</p>}
       <ErrorBox message={catalogueError || error}/>
+      <ErrorBox message={reportSave.error}/>
     </div>
-    <footer className="modal-footer">
+    <footer className="modal-footer sqlite-data-sync-preview-choice">
       <button className="primary" disabled={locked || !configuration.success} onClick={() => void run()}>{text.run}</button>
+      {!syncPreview && <button disabled={locked || !configuration.success} onClick={() => void run(true)}>
+        {reportSave.pending ? reportText.saving : text.runAndExport}
+      </button>}
       {running && <button onClick={stop}>{text.cancel}</button>}
       {syncPhase === 'preview' && <button onClick={stopSyncPreview}>{text.cancel}</button>}
       {syncPreview ? <>

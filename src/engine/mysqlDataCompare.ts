@@ -235,7 +235,7 @@ export class MysqlDataCompareTasks {
   async compare(raw: Input, scope?: Scope) {
     const input = mysqlDataCompareSchema.parse(raw);
     const { result, evidence } = await this.withCompareTask(input, (work, check) =>
-      this.withCompareSnapshots(work, check, compare => compare(input, !!scope)));
+      this.withCompareSnapshots(work, check, compare => compare(input, !!scope && !input.readOnly)));
     if (input.summaryOnly) return { ...result, differences: [] };
     if (!scope || !evidence) return result;
     const id = randomUUID();

@@ -49,7 +49,7 @@ import { mergeTableFilteredDeleteProgress } from './tableFilteredDeleteProgress'
 import type { TableFilteredDeletePreviewInput, TableFilteredDeleteApplyInput, TableFilteredDeleteProgress } from '../shared/tableFilteredDelete';
 import { readBinaryCellFile, writeBinaryCellFile, writeOwnedLocalFile, writeTextCellFile } from './binaryCellFiles';
 import { privateAtomicFileIO } from '../engine/atomicFile';
-import { dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport } from '../shared/dataCompareReport';
+import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport } from '../shared/dataCompareReport';
 import { TableFilteredUpdateOwners } from './tableFilteredUpdateOwners';
 import { mergeTableFilteredUpdateProgress } from './tableFilteredUpdateProgress';
 import type { TableFilteredUpdatePreviewInput, TableFilteredUpdateApplyInput, TableFilteredUpdateProgress } from '../shared/tableFilteredUpdate';
@@ -1393,7 +1393,8 @@ async function compareSqliteData(input: SqliteDataCompareInput, owner: MainInvoc
   return withSqliteComparison(input.taskId, input.source.connectionId, input.target.connectionId, owner, async ({ signal, assertOwner, revision }) => {
     const profile = store.connections().find(value => value.id === input.target.connectionId);
     let evidence: SqliteSyncEvidence | undefined;
-    const capture = !input.summaryOnly && profile?.dialect === 'sqlite' && !profile.sqlite.readOnly ? (value: SqliteSyncEvidence) => { evidence = value; } : undefined;
+    const capture = !input.summaryOnly && !input.readOnly && profile?.dialect === 'sqlite' && !profile.sqlite.readOnly
+      ? (value: SqliteSyncEvidence) => { evidence = value; } : undefined;
     const output = await broker.request('sqlite.compareData', { source: input, signal, assertOwner, capture });
     assertOwner();
     if (!evidence) return output;
@@ -2112,7 +2113,9 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         assertCurrent();
         // 先冻结已校验的本地报告，文件授权不包含连接、快照或同步能力。
         const report = command === 'dataCompare.report.save' ? encodeDataCompareReport(input.report) : undefined;
-        if (report && Buffer.byteLength(report, 'utf8') > dataCompareReportBytes) throw Error(dataCompareReportZh.budget);
+        const batchReport = !!report && input.report.format === dataCompareBatchReportFormat;
+        if (report && Buffer.byteLength(report, 'utf8') > dataCompareReportBytes)
+          throw Error(batchReport ? dataCompareReportZh.batchBudget : dataCompareReportZh.budget);
         const filters = [{ name: binaryCellFileText.allFiles, extensions: ['*'] }];
         if (command === 'binaryCellFiles.open') {
           const chosen = await dialog.showOpenDialog(window!, { title: binaryCellFileText.openTitle, properties: ['openFile'], filters });
@@ -2134,7 +2137,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
             choosingGridPng || command === 'gridRange.savePng' ? gridRangePngText : undefined;
           const chosen = await dialog.showSaveDialog(window!, png ?
             { title: png.title, defaultPath: png.name, filters: [{ name: png.filter, extensions: ['png'] }] } :
-            report ? { title: dataCompareReportZh.save, defaultPath: dataCompareReportZh.defaultName,
+            report ? { title: dataCompareReportZh.save, defaultPath: batchReport ? dataCompareReportZh.batchName : dataCompareReportZh.defaultName,
               filters: [{ name: dataCompareReportZh.fileType, extensions: ['json'] }] } :
             command === 'cellFiles.saveText' ?
             { title: textCellFileTitle, defaultPath: 'cell.txt', filters: [{ name: 'UTF-8 文本', extensions: ['txt'] }, ...filters] } :

@@ -1018,13 +1018,13 @@ export class PostgresEngine {
 
   /** 同库共用一次只读事务。跨库筛选保留两个原快照，核对命中键后释放各自的租约。 */
   private async compareData(raw: Input) {
-    const { source, target, taskId, filter, summaryOnly, mapping } = postgresDataCompareSchema.parse({
-      source: raw.source, target: raw.target, taskId: raw.taskId, filter: raw.filter, summaryOnly: raw.summaryOnly, mapping: raw.mapping,
+    const { source, target, taskId, filter, summaryOnly, readOnly, mapping } = postgresDataCompareSchema.parse({
+      source: raw.source, target: raw.target, taskId: raw.taskId, filter: raw.filter, summaryOnly: raw.summaryOnly, readOnly: raw.readOnly, mapping: raw.mapping,
     });
     const left = raw.sourceProfile as PostgresConnectionProfile, right = raw.targetProfile as PostgresConnectionProfile;
     if (left?.dialect !== 'postgresql' || right?.dialect !== 'postgresql' || left.id !== source.connectionId || right.id !== target.connectionId)
       throw Error('比较需要两条准确的已保存 PostgreSQL 连接配置');
-    const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !summaryOnly;
+    const capture = typeof raw.owner === 'string' && Number.isSafeInteger(raw.connectionRevision) && !summaryOnly && !readOnly;
     const { report, evidence } = await this.withCompareTask(taskId, left, right, { source, target }, compare =>
       compare({ source, target, filter, mapping }, capture));
     // 两侧只读事务均已正常结束，才能发布同步证据。

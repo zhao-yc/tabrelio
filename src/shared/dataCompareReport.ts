@@ -1,19 +1,25 @@
 import { z } from 'zod';
+import { batchPairLimit } from './dataCompareBatch';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
 import { dataCompareKeySearchLimit } from './dataCompareValues';
 
 export const dataCompareReportFormat = 'tabrelio.data-comparison';
+export const dataCompareBatchReportFormat = 'tabrelio.data-comparison-batch';
 export const dataCompareReportBytes = 20 * 1024 * 1024;
 export const dataCompareReportZh = {
   save: '导出差异报告', saveSelected: '导出已选差异报告', saving: '正在保存差异报告…',
   defaultName: '表数据差异.json', fileType: 'JSON 差异报告', extension: '请选择 .json 格式的目标文件',
+  batchName: '多表数据差异.json',
   budget: '差异报告超过 20 MiB，请缩小筛选范围后再导出', failed: '保存差异报告失败',
+  batchBudget: '多表差异报告超过 20 MiB，请缩小各表的比较范围或分批导出',
   saved: (rows: number) => `已保存差异报告，包含 ${rows} 条差异`,
+  batchSaved: (pairs: number, failed: number) => `已保存 ${pairs} 对表的差异报告${failed ? `，其中 ${failed} 对比较失败` : ''}`,
 } as const;
 
 const text = z.string().max(1024);
 const name = text.min(1);
 const endpoint = z.object({ connection: text, database: name, table: name }).strict();
+const comparisonFilter = z.union([networkCompareFilterSchema, sqliteCompareFilterSchema]).optional();
 const kind = z.enum(['source-only', 'target-only', 'different']);
 const count = z.number().int().nonnegative().max(20_000);
 const value = z.union([
@@ -28,7 +34,7 @@ export const dataCompareReportSchema = z.object({
   format: z.literal(dataCompareReportFormat), version: z.literal(1),
   engine: z.enum(['sqlite', 'postgresql', 'mysql-family']), source: endpoint, target: endpoint,
   snapshot: z.enum(['shared', 'separate']),
-  comparisonFilter: z.union([networkCompareFilterSchema, sqliteCompareFilterSchema]).optional(),
+  comparisonFilter,
   filterScope: z.enum(['either-side', 'independent']).optional(),
   scope: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('selected') }).strict(),
@@ -45,7 +51,25 @@ export const dataCompareReportSchema = z.object({
 
 export type DataCompareReport = z.infer<typeof dataCompareReportSchema>;
 
+const batchComparison = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('compared'), report: dataCompareReportSchema.refine(report =>
+    report.scope.mode === 'filtered' && report.scope.kind === 'all' && !report.scope.key &&
+    report.differences.length === Object.values(report.totals.differences).reduce((total, count) => total + count, 0),
+  '多表差异报告须包含该表对的全部比较结果') }).strict(),
+  z.object({ status: z.literal('failed'), source: endpoint, target: endpoint, comparisonFilter }).strict(),
+]);
+
+/** 批次保持界面表对顺序，每份子报告单独声明读取快照和筛选范围。 */
+export const dataCompareBatchReportSchema = z.object({
+  format: z.literal(dataCompareBatchReportFormat), version: z.literal(1),
+  comparisons: z.array(batchComparison).min(1).max(batchPairLimit),
+}).strict();
+export const dataCompareReportDocumentSchema = z.union([dataCompareReportSchema, dataCompareBatchReportSchema]);
+
+export type DataCompareBatchReport = z.infer<typeof dataCompareBatchReportSchema>;
+export type DataCompareReportDocument = z.infer<typeof dataCompareReportDocumentSchema>;
+
 /** JSON.stringify 会把数字负零变成零。报告用带类型的原文保留符号。 */
-export function encodeDataCompareReport(report: DataCompareReport): string {
+export function encodeDataCompareReport(report: DataCompareReportDocument | DataCompareBatchReport['comparisons'][number]): string {
   return JSON.stringify(report, (_key, value: unknown) => Object.is(value, -0) ? { type: 'real', value: '-0' } : value) + '\n';
 }

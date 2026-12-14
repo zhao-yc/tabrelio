@@ -9,7 +9,8 @@ const fields = sqliteTablePageSchema.shape;
 const endpoint = z.object({ connectionId: fields.connectionId, database: fields.database, table: fields.table }).strict();
 export const sqliteDataCompareSchema = z.object({
   source: endpoint, target: endpoint,
-  taskId: fields.taskId, summaryOnly: z.literal(true).optional(), mapping: dataCompareMappingSchema.optional(), filters: fields.filters, mode: fields.mode,
+  taskId: fields.taskId, summaryOnly: z.literal(true).optional(), readOnly: z.literal(true).optional(),
+  mapping: dataCompareMappingSchema.optional(), filters: fields.filters, mode: fields.mode,
   targetFilterColumns: z.array(sqliteTableFilterSchema.shape.column).min(1).max(sqliteTableBrowseLimits.filters).optional(),
 }).strict().superRefine((input, context) => {
   if (!sqliteTablePageSchema.safeParse({ ...input.source, taskId: input.taskId, filters: input.filters, mode: input.mode, sort: [], limit: 1, offset: 0 }).success)

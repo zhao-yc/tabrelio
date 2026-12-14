@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { mappedKeyNames, type DataCompareMapping } from '../shared/dataCompareMapping';
-import { dataCompareReportFormat, dataCompareReportZh as text, type DataCompareReport } from '../shared/dataCompareReport';
+import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportFormat, dataCompareReportZh as text, encodeDataCompareReport,
+  type DataCompareBatchReport, type DataCompareReport, type DataCompareReportDocument } from '../shared/dataCompareReport';
 import type { PostgresDataCompareOutput } from '../shared/postgresDataCompare';
 import type { SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { errorMessage, invoke } from './lib';
@@ -26,6 +27,21 @@ export function captureDataCompareReport(output: CompareOutput, mapping: DataCom
   };
 }
 
+/** 逐对计量 UTF-8，只保留能进入报告的内容。超额时由调用者结束批次，避免保存不完整的文件。 */
+export function collectDataCompareBatchReport(maxBytes = dataCompareReportBytes) {
+  const document: DataCompareBatchReport = { format: dataCompareBatchReportFormat, version: 1, comparisons: [] };
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(encodeDataCompareReport(document)).byteLength;
+  function append(entry: DataCompareBatchReport['comparisons'][number]) {
+    // 子项末尾换行的一个字节等于数组分隔符。首项没有分隔符。
+    const next = bytes + encoder.encode(encodeDataCompareReport(entry)).byteLength - (document.comparisons.length ? 0 : 1);
+    if (next > maxBytes) throw Error(text.batchBudget);
+    document.comparisons.push(entry);
+    bytes = next;
+  }
+  return { document, append };
+}
+
 export function useDataCompareReportSave() {
   const active = useRef(false);
   const mounted = useRef(false);
@@ -38,12 +54,14 @@ export function useDataCompareReportSave() {
   }, []);
   function clear() { setStatus(''); setError(''); }
 
-  async function save(report: DataCompareReport) {
+  async function save(report: DataCompareReportDocument) {
     if (active.current || !mounted.current) return;
     active.current = true; setPending(true); clear();
     try {
       const saved = await invoke('dataCompare.report.save', { report });
-      if (saved && mounted.current) setStatus(text.saved(report.differences.length));
+      if (saved && mounted.current) setStatus(report.format === dataCompareBatchReportFormat
+        ? text.batchSaved(report.comparisons.length, report.comparisons.filter(pair => pair.status === 'failed').length)
+        : text.saved(report.differences.length));
     } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }
     finally { active.current = false; if (mounted.current) setPending(false); }
   }
