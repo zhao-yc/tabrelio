@@ -102,6 +102,49 @@ async function triggerBodyFromShow(context: StructureTaskContext, database: stri
   return raw.slice(tokens[at].start).trim();
 }
 
+/** 补选和预览采用同一份已核对的原始正文，防止目录变化或不支持的语句漏报依赖。 */
+async function* verifiedTriggerBodies(context: StructureTaskContext, source: MysqlDataTransferEndpoint,
+  tableNames: readonly string[], dialect: TableDefinitionContext['dialect']) {
+  await assertTriggerGrants(context, source, tableNames, dialect);
+  const rows = await triggerRows(context, source.database, tableNames);
+  const ordering = new Map<string, number>();
+  for (const row of rows) {
+    const scope = JSON.stringify([row.tableName, row.timing, row.event]), position = Number(row.position);
+    if (!['INSERT', 'UPDATE', 'DELETE'].includes(row.event) || !['BEFORE', 'AFTER'].includes(row.timing) || row.charset !== 'utf8mb4' ||
+        !tableNames.includes(row.tableName) || typeof row.body !== 'string' || !row.body || !sqlMode.test(row.sqlMode) ||
+        !collation.test(row.collation) || !/^[a-zA-Z0-9_]{1,255}$/.test(row.databaseCollation) || position !== (ordering.get(scope) ?? 0) + 1)
+      throw Error('触发器「' + row.name + '」的编码、事件、执行顺序或定义无法核对');
+    ordering.set(scope, position);
+    const definition = definitionMode(dialect, row.sqlMode);
+    const shownBody = await triggerBodyFromShow(context, source.database, row, definition);
+    const original = relocateMysqlTriggerBody(row.body, definition, source.database);
+    if (relocateMysqlTriggerBody(shownBody, definition, source.database).signature !== original.signature)
+      throw Error('触发器「' + row.name + '」的 SHOW 正文与目录不一致');
+    yield { row, position, definition, original };
+  }
+  if (JSON.stringify(rows) !== JSON.stringify(await triggerRows(context, source.database, tableNames)))
+    throw Error('读取期间源触发器目录已变化，请重新预览');
+}
+
+/** 目录任务只返回依赖库表名。目标表的定义、权限及正文编译由传输预览核对。 */
+export async function readMysqlTriggerReferences(context: StructureTaskContext, source: MysqlDataTransferEndpoint, tableNames: readonly string[]) {
+  const tables = new Map<string, Map<string, MysqlDataTransferTableReference>>();
+  if (!tableNames.length) return tables;
+  const dialect = context.managed.status.dialect;
+  if (dialect !== 'mysql' && dialect !== 'mariadb') throw Error('触发器传输需要 MySQL 或 MariaDB');
+  const keys = new Set<string>();
+  for await (const { row, original } of verifiedTriggerBodies(context, source, tableNames, dialect)) {
+    const references = tables.get(row.tableName) ?? new Map<string, MysqlDataTransferTableReference>();
+    for (const { source: ref } of original.references) {
+      const key = mysqlDataTransferTableKey(ref);
+      references.set(key, ref); keys.add(key);
+    }
+    if (keys.size > mysqlDataTransferLimits.viewDependencies) throw Error('所选触发器直接引用的表超过 128 张');
+    tables.set(row.tableName, references);
+  }
+  return tables;
+}
+
 async function readTriggerDependency(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
   ref: MysqlDataTransferTableReference, portable = false) {
   const { rows } = await query<{ kind: string; engine: string; partition: string | null }>(context,
@@ -129,26 +172,12 @@ export async function readTransferTriggers(context: StructureTaskContext,
   const selectedExisting = (ref: MysqlDataTransferTableReference) => ref.database === source.database && existingSources.has(ref.table);
   const targetOf = (ref: MysqlDataTransferTableReference) => selected(ref) || selectedExisting(ref) ? { database: target.database, table: names.get(ref.table)! } :
     explicit.get(mysqlDataTransferTableKey(ref));
-  await assertTriggerGrants(context, source, tableNames, dialect);
-  const rows = await triggerRows(context, source.database, tableNames);
-  const catalog = crossFamily && rows.length ? new Map((await readTableDefaultEncodingCatalog(context)).candidates.map(pair => [pair.collation, pair])) : undefined;
+  let catalog: Map<string, TableEncodingPair> | undefined;
   const encodings = new Map<string, TableEncodingPair>();
   const noteEncoding = (pair: TableEncodingPair) => encodings.set(transferEncodingKey(pair), pair);
-  const ordering = new Map<string, number>();
   const definitions: TransferTrigger[] = [];
   let bytes = 0;
-  for (const row of rows) {
-    const scope = JSON.stringify([row.tableName, row.timing, row.event]), position = Number(row.position);
-    if (!['INSERT', 'UPDATE', 'DELETE'].includes(row.event) || !['BEFORE', 'AFTER'].includes(row.timing) || row.charset !== 'utf8mb4' ||
-        !renames.has(row.tableName) || typeof row.body !== 'string' || !row.body || !sqlMode.test(row.sqlMode) ||
-        !collation.test(row.collation) || !/^[a-zA-Z0-9_]{1,255}$/.test(row.databaseCollation) || position !== (ordering.get(scope) ?? 0) + 1)
-      throw Error('触发器「' + row.name + '」的编码、事件、执行顺序或定义无法核对');
-    ordering.set(scope, position);
-    const definition = definitionMode(dialect, row.sqlMode);
-    const shownBody = await triggerBodyFromShow(context, source.database, row, definition);
-    const original = relocateMysqlTriggerBody(row.body, definition, source.database);
-    if (relocateMysqlTriggerBody(shownBody, definition, source.database).signature !== original.signature)
-      throw Error('触发器「' + row.name + '」的 SHOW 正文与目录不一致');
+  for await (const { row, position, definition, original } of verifiedTriggerBodies(context, source, tableNames, dialect)) {
     for (const reference of original.references) {
       if (selected(reference.source)) continue;
       const key = mysqlDataTransferTableKey(reference.source), before = depends.get(key), mapped = targetOf(reference.source);
@@ -164,9 +193,10 @@ export async function readTransferTriggers(context: StructureTaskContext,
     const body = actual.body.trim().replace(/;\s*$/, '');
     const sql = transferTriggerSql(target.database, row.name, table, row.timing, row.event, body);
     let portable: TransferTrigger['portable'];
-    if (catalog) {
+    if (crossFamily) {
+      const encodingsByName = catalog ??= new Map((await readTableDefaultEncodingCatalog(context)).candidates.map(pair => [pair.collation, pair]));
       const pair = (name: string) => {
-        const found = catalog.get(name);
+        const found = encodingsByName.get(name);
         if (!found) throw Error('无法核对触发器「' + row.name + '」的来源排序规则「' + name + '」');
         return found;
       };
@@ -183,7 +213,6 @@ export async function readTransferTriggers(context: StructureTaskContext,
       ...(portable ? { portable } : {}),
       ...(crossVersion ? { compilations: actual.compilations } : {}) });
   }
-  if (JSON.stringify(rows) !== JSON.stringify(await triggerRows(context, source.database, tableNames))) throw Error('读取期间源触发器目录已变化，请重新预览');
   const dependencies = [...depends.values()];
   if (dependencies.some(item => !item.target)) return { definitions: [], dependencies,
     ...(encodings.size ? { encodings: [...encodings.values()] } : {}) };

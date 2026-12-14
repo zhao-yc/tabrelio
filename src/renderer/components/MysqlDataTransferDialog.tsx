@@ -254,11 +254,17 @@ export function MysqlDataTransferDialog({ connections, onClose, onRefresh, initi
       ];
       const additions = await collectMysqlTransferDependencies({ sourceDatabase: from.data.database, targetDatabase: to.data.database,
         sourceCatalogue, targetCatalogue, selected, parentMappings: currentParentMappings, viewMappings: currentViewMappings,
-        read: objects => invoke('mysql.dataTransfer.dependencies', { ...from.data, objects, taskId: nextTask() }) });
+        triggerMappings: currentTriggerMappings,
+        read: objects => invoke('mysql.dataTransfer.dependencies', { ...from.data, objects,
+          ...(triggerOption && includeTriggers ? { includeTriggers: true } : {}), taskId: nextTask() }) });
       if (!alive.current || active.current?.cancelled) return false;
       const { addedTables, addedViews, externalParents: parents, externalViews: viewRefs, missingMappings } = additions;
       invalidate();
       setExternalParents(parents); setExternalViews(viewRefs);
+      if (triggerOption && includeTriggers) {
+        setExternalTriggers(additions.externalTriggers);
+        setTriggerMappings(additions.triggerMappings);
+      }
       const parentKeys = new Set(parents.map(mysqlDataTransferTableKey)), viewKeys = new Set(viewRefs.map(mysqlDataTransferTableKey));
       setParentMappings(items => items.filter(item => parentKeys.has(mysqlDataTransferTableKey(item.source))));
       setViewMappings(items => items.filter(item => viewKeys.has(mysqlDataTransferTableKey(item.source))));

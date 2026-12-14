@@ -57,6 +57,7 @@ export const mysqlDataTransferZh = {
   triggerReceipt: { pending: '待安装', submitted: '已发送安装，待核对', verified: '已安装并回读' },
   triggerMappings: '触发器依赖表映射', triggerSourceTable: '源依赖表', triggerTargetDatabase: '依赖目标数据库', triggerTargetTable: '依赖目标表',
   triggerMappingHint: '将批次外引用映射到目标实例已有的表。安装触发器时会使用这里确认的库名和表名。',
+  triggersOverLimit: '批次外触发器依赖超过 32 张表，请缩小选择范围。',
   triggerMappingMissing: '请为批次外触发器依赖选择已有目标表，或将同库依赖加入传输批次。',
   invalidTriggerMapping: '请填写完整的触发器依赖目标数据库和表名。',
   preview: '预览传输', apply: '确认传输', stop: '停止任务', close: '关闭',

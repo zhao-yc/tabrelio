@@ -6,13 +6,15 @@ import { mysqlDataTransferZh as text } from './locales/mysqlDataTransfer.zh-CN';
 
 type Mode = 'schema' | 'all';
 type Selection = MysqlDataTransferDependencyObject & { target: string; mode?: Mode };
+type DependencyKind = 'parent' | 'view' | 'trigger';
 
 /** 从已选的新建对象展开。目标可沿用的对象是边界，只有缺失对象才加入本批。 */
 export async function collectMysqlTransferDependencies({ sourceDatabase, targetDatabase, selected, sourceCatalogue, targetCatalogue,
-  parentMappings, viewMappings, read }: {
+  parentMappings, viewMappings, triggerMappings = [], read }: {
   sourceDatabase: string; targetDatabase: string; selected: Selection[];
   sourceCatalogue: readonly SchemaCompareCatalogueObject[]; targetCatalogue: readonly SchemaCompareCatalogueObject[];
   parentMappings: readonly MysqlDataTransferParentMapping[]; viewMappings: readonly MysqlDataTransferParentMapping[];
+  triggerMappings?: readonly MysqlDataTransferParentMapping[];
   read(objects: MysqlDataTransferDependencyObject[]): Promise<MysqlDataTransferDependencies>;
 }) {
   const sources = new Map(sourceCatalogue.map(object => [object.name, object]));
@@ -22,10 +24,10 @@ export async function collectMysqlTransferDependencies({ sourceDatabase, targetD
   const sourceNames = new Set(selected.map(object => object.table.toLowerCase()));
   const reserved = new Set(selected.map(object => object.target.toLowerCase()));
   if (sourceNames.size !== selected.length || reserved.size !== selected.length) throw Error(text.invalid);
-  const parents = new Map(parentMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
-  const views = new Map(viewMappings.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
-  const externalParents = new Map<string, MysqlDataTransferTableReference>();
-  const externalViews = new Map<string, MysqlDataTransferTableReference>();
+  const byReference = (items: readonly MysqlDataTransferParentMapping[]) => new Map(items.map(item => [mysqlDataTransferTableKey(item.source), item.target]));
+  const bindings = { parent: byReference(parentMappings), view: byReference(viewMappings), trigger: byReference(triggerMappings) };
+  const external = { parent: new Map<string, MysqlDataTransferTableReference>(), view: new Map<string, MysqlDataTransferTableReference>(),
+    trigger: new Map<string, MysqlDataTransferTableReference>() };
   const mapped = new Set<MysqlDataTransferTableReference>();
   const missingMappings = new Set<string>();
   const added: MysqlDataTransferDependencyObject[] = [];
@@ -35,40 +37,48 @@ export async function collectMysqlTransferDependencies({ sourceDatabase, targetD
     const layer = await read(frontier);
     frontier = [];
     for (const object of layer) {
-      const foreignKey = object.kind === 'table';
       const outgoing = new Set<string>();
       edges.set(object.table, outgoing);
-      for (const ref of object.references) {
+      const primaryKind = object.kind === 'table' ? 'parent' : 'view';
+      const references: { ref: MysqlDataTransferTableReference; kind: DependencyKind }[] = [
+        ...object.references.map(ref => ({ ref, kind: primaryKind } as const)),
+        ...(object.triggerReferences ?? []).map(ref => ({ ref, kind: 'trigger' as const })),
+      ];
+      for (const { ref, kind } of references) {
+        const tableOnly = kind !== 'view';
         const key = mysqlDataTransferTableKey(ref), local = ref.database === sourceDatabase;
         const caption = ref.database + '.' + ref.table;
-        const binding = (foreignKey ? parents : views).get(key);
+        const binding = bindings[kind].get(key);
         const paired = local ? chosen.get(ref.table) : undefined;
         if (paired) {
-          if (binding || foreignKey && paired.kind !== 'table') throw Error(text.dependencyConflict(caption));
-          outgoing.add(ref.table);
+          if (binding || tableOnly && paired.kind !== 'table') throw Error(text.dependencyConflict(caption));
+          if (kind !== 'trigger') outgoing.add(ref.table);
           continue;
         }
         if (binding || !local) {
-          (foreignKey ? externalParents : externalViews).set(key, ref);
+          external[kind].set(key, ref);
           if (binding?.database && binding.table) mapped.add(binding);
           else missingMappings.add(caption);
           continue;
         }
         const source = sources.get(ref.table), target = targets.get(ref.table), folded = ref.table.toLowerCase();
-        if (!source || foreignKey && !source.innoDB) throw Error(text.dependencyUnavailable(caption));
+        if (!source || tableOnly && !source.innoDB) throw Error(text.dependencyUnavailable(caption));
         if (reserved.has(folded)) throw Error(text.dependencyConflict(caption));
         if (target) {
-          const matches = foreignKey ? target.innoDB : source.view ? target.view : source.baseTable && target.baseTable;
+          const matches = tableOnly ? target.innoDB : source.view ? target.view : source.baseTable && target.baseTable;
           if (!matches) throw Error(text.dependencyConflict(caption));
-          if (foreignKey) externalParents.set(key, ref);
+          if (tableOnly) external[kind].set(key, ref);
+          if (kind === 'trigger') bindings.trigger.set(key, { database: targetDatabase, table: target.name });
           continue;
         }
-        if (targetNames.has(folded) || sourceNames.has(folded) || parents.has(key)) throw Error(text.dependencyConflict(caption));
+        if (targetNames.has(folded) || sourceNames.has(folded) || bindings.parent.has(key) || bindings.trigger.has(key))
+          throw Error(text.dependencyConflict(caption));
         if (!mysqlBackupTableName.safeParse(ref.table).success || !source.innoDB && !source.view) throw Error(text.dependencyUnavailable(caption));
         if (chosen.size >= mysqlDataTransferLimits.tables) throw Error(text.dependencyLimit(mysqlDataTransferLimits.tables));
         const next = { table: ref.table, kind: source.view ? 'view' as const : 'table' as const };
         chosen.set(next.table, { ...next, target: next.table });
-        sourceNames.add(folded); reserved.add(folded); outgoing.add(next.table);
+        sourceNames.add(folded); reserved.add(folded);
+        if (kind !== 'trigger') outgoing.add(next.table);
         added.push(next); frontier.push(next);
       }
     }
@@ -77,10 +87,11 @@ export async function collectMysqlTransferDependencies({ sourceDatabase, targetD
     if (binding.database.toLowerCase() === targetDatabase.toLowerCase() && reserved.has(binding.table.toLowerCase()))
       throw Error(text.dependencyConflict(binding.database + '.' + binding.table));
   }
-  if (externalParents.size > mysqlDataTransferLimits.tables) throw Error(text.parentsOverLimit);
-  if (externalViews.size > mysqlDataTransferLimits.viewDependencies) throw Error(text.dependencyLimit(mysqlDataTransferLimits.viewDependencies));
+  if (external.parent.size > mysqlDataTransferLimits.tables) throw Error(text.parentsOverLimit);
+  if (external.view.size > mysqlDataTransferLimits.viewDependencies) throw Error(text.dependencyLimit(mysqlDataTransferLimits.viewDependencies));
+  if (external.trigger.size > mysqlDataTransferLimits.tables) throw Error(text.triggersOverLimit);
 
-  // 只让依赖的数据选项继承可达的「结构和数据」，保留已选对象的显式设置。
+  // 导入历史数据时尚未安装触发器，仅外键和视图依赖继承「结构和数据」。
   const addedNames = new Set(added.map(object => object.table));
   const withData = new Set<string>();
   const queue = selected.filter(object => object.mode === 'all').map(object => object.table);
@@ -94,6 +105,11 @@ export async function collectMysqlTransferDependencies({ sourceDatabase, targetD
     addedTables: added.filter(item => item.kind === 'table').map(({ table }): { table: string; content: Mode } =>
       ({ table, content: withData.has(table) ? 'all' : 'schema' })),
     addedViews: added.filter(item => item.kind === 'view').map(item => item.table),
-    externalParents: [...externalParents.values()], externalViews: [...externalViews.values()], missingMappings: [...missingMappings],
+    externalParents: [...external.parent.values()], externalViews: [...external.view.values()], externalTriggers: [...external.trigger.values()],
+    triggerMappings: [...external.trigger].flatMap(([key, source]) => {
+      const target = bindings.trigger.get(key);
+      return target ? [{ source, target }] : [];
+    }),
+    missingMappings: [...missingMappings],
   };
 }

@@ -1,6 +1,7 @@
 import { mysqlDataTransferLimits, mysqlDataTransferTableKey, type MysqlDataTransferDependencies,
   type MysqlDataTransferDependenciesInput, type MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import { completionQuery } from './completionQuery';
+import { readMysqlTriggerReferences } from './mysqlDataTransferTriggers';
 import { readTransferViewReferences } from './mysqlDataTransferViews';
 import type { StructureTaskContext } from './structureDefinition';
 
@@ -20,16 +21,19 @@ async function readParents(context: StructureTaskContext, database: string, tabl
 }
 
 /** 同一次可取消目录任务读取一层依赖，最多返回传输预览支持的对象范围。 */
-export async function readMysqlTransferDependencies(context: StructureTaskContext,
-  { database, objects }: MysqlDataTransferDependenciesInput): Promise<MysqlDataTransferDependencies> {
+export async function readMysqlTransferDependencies(context: StructureTaskContext, input: MysqlDataTransferDependenciesInput): Promise<MysqlDataTransferDependencies> {
+  const { database, objects, includeTriggers } = input;
   const views = await readTransferViewReferences(context, database, objects.filter(object => object.kind === 'view').map(object => object.table));
+  const triggers = includeTriggers ? await readMysqlTriggerReferences(context, input, objects.filter(object => object.kind === 'table').map(object => object.table)) : undefined;
   const result: MysqlDataTransferDependencies = [];
   const references = new Set<string>();
   for (const object of objects) {
     const related = object.kind === 'view' ? views.get(object.table)! : await readParents(context, database, object.table);
+    const triggerReferences = [...triggers?.get(object.table)?.values() ?? []];
     for (const ref of related) references.add(mysqlDataTransferTableKey(ref));
+    for (const ref of triggerReferences) references.add(mysqlDataTransferTableKey(ref));
     if (references.size > mysqlDataTransferLimits.viewDependencies) throw Error('所选对象直接引用的对象超过 128 个');
-    result.push({ ...object, references: related });
+    result.push({ ...object, references: related, ...(triggerReferences.length ? { triggerReferences } : {}) });
   }
   return result;
 }

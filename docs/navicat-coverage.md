@@ -10,7 +10,7 @@ SQLite 批量数据传输可为新建表和视图递归补选依赖，沿用目�
 
 MySQL 和 MariaDB 结构比较目录可为待补建对象递归补选外键父表、底表和视图依赖。已有异名视图配对与表配对一并带入补建预览，名称冲突的依赖可指定空闲目标名。M02 继续为部分覆盖。[递归补选依赖对象](development/schema-compare-connected-preview.md#递归补选依赖对象)
 
-MySQL 和 MariaDB 批量数据传输可递归补选新表和普通视图需要的同库依赖。目标库已有的依赖在预览中核对，库外引用可手动配对。M01 继续为部分覆盖。[补选依赖对象](development/mysql-data-transfer-catalogue-cancel-20261128.md#补选依赖对象)
+MySQL 和 MariaDB 批量数据传输可递归补选新表、普通视图及随新表迁移的触发器所需的同库依赖。仅由触发器引用补入的表默认迁移结构，已有同名依赖表会填入触发器配对供预览核对，库外引用可手动配对。M01 继续为部分覆盖。[补选依赖对象](development/mysql-data-transfer-catalogue-cancel-20261128.md#补选依赖对象)
 
 SQLite 可同批同步多张表的 CHECK、UNIQUE、主键和外键，包括各约束需要的新增字段。已有子表可引用同批新增的父键或待补建的异名父表。所有变化就位后核对最终外键关系，失败时整批回滚。M02 继续为部分覆盖。[同批新增字段和约束](development/sqlite-indexes-20261101.md#同批新增字段和约束)
 
