@@ -46,6 +46,7 @@ export const sqliteTableTransferZh = {
   skipColumn: '跳过此目标字段', resetMapping: '恢复同名映射',
   hint: `新建表至少选择两张来源表，也可将表和普通视图一同传输。每批最多 ${sqliteTableCopyBatchLimit} 个对象。`,
   catalogue: '正在读取来源表', noTables: '没有匹配的来源表', busy: '正在处理 SQLite 传输',
+  unavailableTarget: (name: string) => `当前文件缺少表 ${name}`,
   preview: '预览 SQLite 传输', confirm: '输入目标数据库名', confirmTable: '输入目标库和表名', confirmView: '输入目标库和视图名', apply: '确认 SQLite 传输',
   confirmReplace: '输入替换确认文字', applyReplace: '确认替换目标表数据',
   applyMixedReplace: '确认整批传输（含替换）',

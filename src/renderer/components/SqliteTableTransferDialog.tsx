@@ -285,8 +285,8 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
             if (target === id) setTarget('');
           })}><option value="">—</option>{connections.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
           <Field label={text.target}><select aria-label={text.target} value={target} onChange={event => edit(() => {
-            setTarget(event.target.value); setTargets(undefined); setTables(previous => previous.map(({ source, name, mode, filter, targetFilter }) =>
-              ({ source, name, mode, filter, targetFilter: targetFilter && emptyFilter() })));
+            // 保留显式配对和条件。编辑会释放旧预览，新预览按新文件核对字段、键和外键。
+            setTarget(event.target.value); setTargets(undefined);
           })}>
             <option value="">—</option>{connections.filter(item => item.id !== source && !item.sqlite.readOnly)
               .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -313,6 +313,7 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
           const tableMode = pair.mode ?? mode;
           const writesExisting = writesExistingSqliteTables(tableMode);
           const keyed = sqliteTableTransferUsesKey(tableMode);
+          const missingTarget = !!targetNames && !!pair.name && !targetNames.includes(pair.name);
           return <div key={pair.source}>
             <div className="inline-field">
               <Field label={text.tableMode(pair.source)}><select aria-label={text.tableMode(pair.source)}
@@ -324,9 +325,11 @@ export function SqliteTableTransferDialog({ connections, versions, onCommitted, 
                 {sqliteTableTransferModes.map(value => <option key={value} value={value}>{transferModeLabels[value]}</option>)}
               </select></Field>
             <Field label={text.name(pair.source)}>{writesExisting ? <select aria-label={text.name(pair.source)}
-                value={targetNames?.includes(pair.name) ? pair.name : ''} disabled={!targetNames?.length}
+                value={targetNames ? pair.name : ''} disabled={!targetNames?.length}
                 onChange={event => changeTargetName(pair.source, event.target.value)}>
-              <option value="">—</option>{targetNames?.map(name => <option key={name} value={name}>{name}</option>)}
+              <option value="">—</option>
+              {missingTarget && <option value={pair.name} disabled>{text.unavailableTarget(pair.name)}</option>}
+              {targetNames?.map(name => <option key={name} value={name}>{name}</option>)}
             </select> : <input aria-label={text.name(pair.source)} value={pair.name} maxLength={510}
                 onChange={event => changeTargetName(pair.source, event.target.value)}/>}</Field>
             <button type="button" onClick={() => edit(() => setTables(tables.filter(item => item !== pair)))}>{text.remove(pair.source)}</button>
