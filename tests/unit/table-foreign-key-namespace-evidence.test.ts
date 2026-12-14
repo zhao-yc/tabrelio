@@ -44,6 +44,22 @@ describe('全局外键命名空间可信目录闭合', () => {
     expect(result.kind).toBe('complete');
     if (result.kind === 'complete') expect(result.entries[0]).toMatchObject({ id: 'db/fk_parent', childColumns: ['ca', 'cb'], parentColumns: ['pa', 'pb'], type: facts.dialect === 'mysql' && !facts.serverVersion.startsWith('5.7.') ? 48 : 0 });
   });
+  it.each(versions.filter(facts => facts.dialect === 'mariadb'))('按 $serverVersion 实测的规则目录 NULL 值核对跨库父表', facts => {
+    const value = fixture(facts);
+    value.rc[0].REFERENCED_TABLE_NAME = null;
+    expect(build(value)).toMatchObject({ kind: 'complete', entries: [{ parent: { database: 'other', table: 'parent' }, parentColumns: ['pa', 'pb'] }] });
+    value.kcu[1].REFERENCED_TABLE_NAME = 'wrong_parent';
+    expect(build(value)).toMatchObject({ kind: 'partial', reason: 'inconsistent' });
+    value.kcu[1].REFERENCED_TABLE_NAME = 'parent';
+    value.headers[0].REF_NAME = 'another/parent';
+    expect(build(value)).toMatchObject({ kind: 'partial', reason: 'inconsistent' });
+  });
+  it('MySQL 的 NULL 和 MariaDB 缺失的规则目录列仍拒绝', () => {
+    const value = fixture(); value.rc[0].REFERENCED_TABLE_NAME = null;
+    expect(build(value)).toMatchObject({ kind: 'partial', reason: 'inconsistent' });
+    const maria = fixture(versions[3]); delete maria.rc[0].REFERENCED_TABLE_NAME;
+    expect(build(maria)).toMatchObject({ kind: 'partial', reason: 'inconsistent' });
+  });
   it.each([{ ...mysql, serverVersion: '8.4.12' }, { ...mysql, compileOs: 'fake-Linux' }, { ...mysql, compileOs: 'debian-linux-gnu' }, { ...mysql, lowerCaseTableNames: 1 }])('未证明构建和大小写规则只返回 partial', facts => {
     expect(build(empty(facts))).toMatchObject({ kind: 'partial', reason: 'capability' });
   });

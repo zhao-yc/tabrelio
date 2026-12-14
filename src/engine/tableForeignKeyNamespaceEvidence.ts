@@ -112,7 +112,6 @@ export function buildForeignKeyNamespaceEvidence(input: ForeignKeyNamespaceInput
     for (const row of input.rc) {
       const schema = name(row, 'CONSTRAINT_SCHEMA'), constraint = name(row, 'CONSTRAINT_NAME'), table = name(row, 'TABLE_NAME');
       const key = JSON.stringify([schema, table, constraint]); if (rules.has(key)) throw new EvidenceError('inconsistent', '逻辑规则目录身份重复'); rules.set(key, row);
-      name(row, 'UNIQUE_CONSTRAINT_SCHEMA'); name(row, 'REFERENCED_TABLE_NAME');
       if (Object.hasOwn(row, 'UNIQUE_CONSTRAINT_NAME') && own(row, 'UNIQUE_CONSTRAINT_NAME') !== null) name(row, 'UNIQUE_CONSTRAINT_NAME');
       if (scalarText(row, 'MATCH_OPTION') !== 'NONE') throw new EvidenceError('inconsistent', '未证明 MATCH 属性不能纳入完整命名空间');
       action(row, 'UPDATE_RULE'); action(row, 'DELETE_RULE');
@@ -125,12 +124,18 @@ export function buildForeignKeyNamespaceEvidence(input: ForeignKeyNamespaceInput
     }
     const used = new Set<string>(), entries: CanonicalNamespaceForeignKey[] = [];
     for (const [key, rule] of rules) {
-      const child = { database: name(rule, 'CONSTRAINT_SCHEMA'), table: name(rule, 'TABLE_NAME') }, parent = { database: name(rule, 'UNIQUE_CONSTRAINT_SCHEMA'), table: name(rule, 'REFERENCED_TABLE_NAME') }, constraint = name(rule, 'CONSTRAINT_NAME');
+      const child = { database: name(rule, 'CONSTRAINT_SCHEMA'), table: name(rule, 'TABLE_NAME') }, constraint = name(rule, 'CONSTRAINT_NAME');
       // 从逻辑 ASCII 身份构造预期值，再精确查 Map；绝不 split/substring opaque ID 或解码文件名。
       const id = child.database + '/' + constraint, header = headers.get(id), parts = native.get(id), mapped = logical.get(key);
-      if (!header || !parts || !mapped || used.has(id) || scalarText(header, 'FOR_NAME') !== child.database + '/' + child.table || scalarText(header, 'REF_NAME') !== parent.database + '/' + parent.table) throw new EvidenceError('inconsistent', '原生与逻辑外键对象身份未形成唯一对应');
+      if (!header || !parts || !mapped || used.has(id) || scalarText(header, 'FOR_NAME') !== child.database + '/' + child.table) throw new EvidenceError('inconsistent', '原生与逻辑外键对象身份未形成唯一对应');
       const count = ordinal(own(header, 'N_COLS'), 1, 32);
       if (parts.length !== count || mapped.length !== count) throw new EvidenceError('inconsistent', '原生与逻辑字段数不一致或遗漏');
+      // 已验证的 MariaDB 规则目录可以显式返回 NULL。父表名须由 KCU 全部列与 InnoDB 原生头共同证明。
+      const parent = { database: name(rule, 'UNIQUE_CONSTRAINT_SCHEMA'),
+        table: input.facts.dialect === 'mariadb' && own(rule, 'REFERENCED_TABLE_NAME') === null
+          ? name(mapped[0], 'REFERENCED_TABLE_NAME') : name(rule, 'REFERENCED_TABLE_NAME') };
+      if (scalarText(header, 'REF_NAME') !== parent.database + '/' + parent.table)
+        throw new EvidenceError('inconsistent', '原生与逻辑外键父表身份不一致');
       const zero = kind === 'mysql8' ? 1 : 0;
       const ordered = [...parts].sort((a, b) => ordinal(own(a, 'POS'), zero, 32) - ordinal(own(b, 'POS'), zero, 32));
       const mappedOrdered = [...mapped].sort((a, b) => ordinal(own(a, 'ORDINAL_POSITION'), 1, 32) - ordinal(own(b, 'ORDINAL_POSITION'), 1, 32));
