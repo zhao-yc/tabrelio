@@ -48,7 +48,7 @@ export function useDataCompareResultView<Value, Row extends Difference & { key: 
   function reset() { setMarked(new Set()); setReview(false); changeFilter(emptyFilter); }
 
   return {
-    filter, filterActive, review, marked, matches, hidden, page, pages, pageRows, unmarked, pageUnmarked,
+    filter, filterActive, review, marked, matches, hidden, page, pages, visible, pageRows, unmarked, pageUnmarked,
     detail, setDetail, goToPage, changeFilter, changeReview, mark, clearSelection, reset, selectionLimit,
   };
 }

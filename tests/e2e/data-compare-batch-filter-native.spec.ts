@@ -1,9 +1,10 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
+import { dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
 import { sqliteDataCompareZh, sqliteDataSyncZh } from '../../src/shared/sqliteDataCompare';
@@ -131,6 +132,23 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
 
     await (await command(text.title)).click();
     const single = page.getByRole('dialog', { name: text.title, exact: true });
+    async function chooseReportFile(filePath?: string) {
+      await application.evaluate(({ dialog }, { filePath, title }) => {
+        const original = dialog.showSaveDialog;
+        dialog.showSaveDialog = (async (...args: unknown[]) => {
+          dialog.showSaveDialog = original;
+          if ((args.at(-1) as Electron.SaveDialogOptions).title !== title) throw Error('非本例差异报告文件选择');
+          return filePath ? { canceled: false, filePath } : { canceled: true, filePath: '' };
+        }) as typeof original;
+      }, { filePath, title: reportText.save });
+    }
+    async function exportReport(label: string, fileName: string, count: number) {
+      const filePath = info.outputPath(fileName);
+      await chooseReportFile(filePath);
+      await single.getByRole('button', { name: label, exact: true }).click();
+      await expect(single.getByText(reportText.saved(count), { exact: true })).toBeVisible();
+      return dataCompareReportSchema.parse(JSON.parse(await readFile(filePath, 'utf8')));
+    }
     const relation = (name: string) => postgres ? '"public"."' + name + '"' : name;
     for (const [index, side] of [text.source, text.target].entries()) {
       await single.getByLabel(side + text.connection, { exact: true }).selectOption({ label: names[index] });
@@ -161,6 +179,17 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await singleSwap.click();
     await single.getByRole('button', { name: text.run, exact: true }).click();
     await expect(single.getByText(text.matchedScope, { exact: true })).toBeVisible();
+    const mappedReport = await exportReport(reportText.save, 'mapped.json', 3);
+    expect(mappedReport.source).toEqual({ connection: names[0], database: sqlite ? 'main' : user, table: relation('alpha') });
+    expect(mappedReport.columns[1]).toMatchObject({ source: 'region', target: 'district' });
+    expect(mappedReport.comparisonFilter).toMatchObject({ column: 'region', targetColumn: 'district' });
+    expect(mappedReport.filterScope).toBe('either-side');
+    expect(mappedReport.differences.find(row => row.kind === 'different')?.cells).toContainEqual({ column: 2, source: '左更新', target: '右原值' });
+    expect(mappedReport.differences.find(row => row.kind === 'source-only')?.cells[2]).toEqual({ column: 2, source: '左新增' });
+    await chooseReportFile();
+    await single.getByRole('button', { name: reportText.save, exact: true }).click();
+    await expect(single.getByRole('button', { name: reportText.save, exact: true })).toBeEnabled();
+    await expect(single.getByText(reportText.saved(3), { exact: true })).toHaveCount(0);
     await openBatch.click();
     const overview = page.getByRole('dialog', { name: batch.title, exact: true });
     await overview.getByRole('button', { name: batch.match, exact: true }).click();
@@ -382,6 +411,17 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await single.getByRole('button', { name: text.run, exact: true }).click();
     const keySearch = single.getByRole('searchbox', { name: resultText.key, exact: true });
     await expect(keySearch).toBeVisible();
+    const reportedIds = (report: NonNullable<Awaited<ReturnType<typeof exportReport>>>) => report.differences.map(row => {
+      const key = row.key[0];
+      return Number(key && typeof key === 'object' && 'value' in key ? key.value : key);
+    }).sort((a, b) => a - b);
+    await keySearch.fill('200');
+    const matches = Array.from({ length: 2000 }, (_, index) => 20000 + index).filter(id => String(id).includes('200'));
+    await expect(single.getByText(resultText.matches(matches.length), { exact: true })).toBeVisible();
+    const filteredReport = await exportReport(reportText.save, 'filtered.json', matches.length);
+    expect(filteredReport.scope).toEqual({ mode: 'filtered', kind: 'all', key: '200' });
+    expect(reportedIds(filteredReport)).toEqual(matches);
+    await keySearch.fill('');
     const selectMatches = single.getByRole('button', { name: resultText.selectMatches, exact: true });
     const checked = single.getByRole('checkbox', { name: new RegExp('^' + singleSync.select), checked: true });
     await expect(selectMatches).toBeDisabled();
@@ -410,6 +450,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await selectMatches.click();
     await review.click();
     await expect(checked).toHaveCount(11);
+    const selectedReport = await exportReport(reportText.saveSelected, 'selected.json', 11);
+    expect(selectedReport.scope).toEqual({ mode: 'selected' });
+    expect(reportedIds(selectedReport)).toEqual([...Array.from({ length: 10 }, (_, index) => 21990 + index), 23000]);
     await single.getByRole('row').filter({ hasText: '23000' }).getByRole('checkbox').click();
     await expect(checked).toHaveCount(10);
     await backToMatches.click();

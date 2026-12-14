@@ -9,6 +9,8 @@ import type { CellValue } from '../../shared/contracts';
 import { mysqlDataCompareSchema, mysqlDataCompareZh, mysqlDataSyncZh } from '../../shared/mysqlDataCompare';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
 import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
+import { dataCompareReportZh as reportText } from '../../shared/dataCompareReport';
+import { captureDataCompareReport, useDataCompareReportSave } from '../dataCompareReport';
 import { DataCompareProfiles } from './DataCompareProfiles';
 import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
@@ -95,6 +97,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const [report, setReport] = useState<PostgresDataCompareOutput>(), [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const view = useDataCompareResultView(report?.differences, keyDisplays[dialect], limits.page, postgresDataSyncLimits.selected);
+  const reportSave = useDataCompareReportSave();
   const { marked, page, pages, pageRows, detail: selected, setDetail: setSelected, goToPage } = view;
   const [preview, setPreview] = useState<PostgresDataSyncPreview>(), [confirmation, setConfirmation] = useState('');
   const [syncBusy, setSyncBusy] = useState(false), [syncStatus, setSyncStatus] = useState('');
@@ -114,7 +117,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const version = configurationVersion.current;
   const clear = () => {
     configurationVersion.current++;
-    setReport(undefined); setError(''); view.reset();
+    setReport(undefined); setError(''); view.reset(); reportSave.clear();
     setPreview(undefined); setConfirmation(''); setSyncStatus('');
   };
   const distinct = [source, target].every(side => side.table && connections.some(profile => profile.id === side.connectionId)) &&
@@ -124,7 +127,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const family = postgres ? 'postgresql' : 'mysql';
   const options = { source, target, ...((filter.text || filter.targetColumn) ? { filter } : {}), ...(mapping.length ? { mapping } : {}) };
   const configuration = dataCompareConfigurationSchema.safeParse({ family, ...options });
-  const canConfigure = () => !task.current && !syncing.current && !preview && version === configurationVersion.current;
+  const canConfigure = () => !task.current && !syncing.current && !reportSave.active.current && !preview && version === configurationVersion.current;
 
   /** 载入期间若用户已更改比较范围或开始同步预览，保留新的现场。 */
   function applyConfiguration(next: DataCompareConfiguration) {
@@ -164,6 +167,16 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       if (task.current === active) { active.cancelled = false; setError(errorMessage(reason)); }
     });
   }
+  function saveReport() {
+    if (!report || !canConfigure()) return;
+    const describe = (side: Endpoint) => ({ connection: connections.find(item => item.id === side.connectionId)?.name ?? '', database: side.database, table: side.table });
+    return reportSave.save(captureDataCompareReport(report, mapping, view.visible, {
+      engine: postgres ? 'postgresql' : 'mysql-family', source: describe(source), target: describe(target),
+      ...(report.filterScope ? { comparisonFilter: filter } : {}),
+      scope: view.review ? { mode: 'selected' } : { mode: 'filtered', ...view.filter },
+    }));
+  }
+
   async function previewSync() {
     if (!report?.syncSnapshotId || !marked.size || !canConfigure()) return;
     configurationVersion.current++;
@@ -185,9 +198,9 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
     } catch (reason) { clear(); setError(errorMessage(reason)); }
     finally { syncing.current = false; setSyncBusy(false); }
   }
-  const locked = busy || syncBusy || !!preview;
+  const locked = busy || syncBusy || !!preview || reportSave.pending;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.key;
-  const close = () => { if (!task.current && !syncing.current) onClose(); };
+  const close = () => { if (!task.current && !syncing.current && !reportSave.active.current) onClose(); };
   if (batch) return <DataCompareBatchDialog family={family} initial={{ source, target, ...(mapping.length ? { mapping } : {}),
     filter: networkCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
     renderPair={(pair, back) => <ServerDataCompareDialog dialect={dialect} connections={connections} onClose={back} initialPair={pair}/>}/>;
@@ -204,6 +217,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>
       <ErrorBox message={error}/>
+      <ErrorBox message={reportSave.error}/>
+      {reportSave.status && <p role="status">{reportSave.status}</p>}
       {busy && <p role="status">{text.running}</p>}
       {syncBusy && <p role="status">{sync.working}</p>}
       {syncStatus && <p role="status">{syncStatus}</p>}
@@ -257,6 +272,9 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{sync.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{sync.apply}</button>
       </> : report?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{sync.preview}</button>}
+      {report && !preview && <button disabled={locked} onClick={() => void saveReport()}>
+        {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
+      </button>}
       <span className="grow"/>
       {!initialPair && <button disabled={locked} onClick={() => {
         if (!canConfigure()) return;
@@ -265,7 +283,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
         }
         clear(); setBatch(true);
       }}>{batchText.open}</button>}
-      <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button><button disabled={busy || syncBusy} onClick={close}>{text.close}</button>
+      <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button><button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{text.close}</button>
     </footer>
   </Modal>;
 }

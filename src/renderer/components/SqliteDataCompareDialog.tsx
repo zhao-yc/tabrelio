@@ -4,6 +4,8 @@ import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteD
 import { reverseCompareFilter, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';
 import { dataCompareProfilesZh as profileText } from '../locales/dataCompareProfiles.zh-CN';
+import { dataCompareReportZh as reportText } from '../../shared/dataCompareReport';
+import { captureDataCompareReport, useDataCompareReportSave } from '../dataCompareReport';
 import { DataCompareProfiles } from './DataCompareProfiles';
 import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
@@ -60,6 +62,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [output, setOutput] = useState<SqliteDataCompareOutput>();
   const view = useDataCompareResultView(output?.differences, display, limits.page, sqliteDataSyncLimits.selected);
+  const reportSave = useDataCompareReportSave();
   const { marked, page, pages, pageRows, detail: selected, setDetail: setSelected, goToPage } = view;
   const running = useRef<string | undefined>(undefined);
   const [preview, setPreview] = useState<SqliteDataSyncPreview>(), [confirmation, setConfirmation] = useState('');
@@ -77,7 +80,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const version = configurationVersion.current;
   const clear = () => {
     configurationVersion.current++;
-    setOutput(undefined); setError(''); view.reset();
+    setOutput(undefined); setError(''); view.reset(); reportSave.clear();
     setPreview(undefined); setConfirmation(''); setSyncStatus('');
   };
   const available = (side: Selection) => !!side.table && connections.some(profile => profile.id === side.connectionId);
@@ -90,7 +93,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     ...(mapping.length ? { mapping } : {}),
     ...(hasFilter ? { filter } : {}),
   });
-  const canConfigure = () => !running.current && !syncRunning.current && !preview && version === configurationVersion.current;
+  const canConfigure = () => !running.current && !syncRunning.current && !reportSave.active.current && !preview && version === configurationVersion.current;
 
   /** 载入期间若用户已更改比较范围或开始同步预览，保留新的现场。 */
   function applyConfiguration(next: DataCompareConfiguration) {
@@ -118,7 +121,17 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     catch (reason) { setError(errorMessage(reason)); }
     finally { running.current = undefined; setBusy(false); }
   }
-  const close = () => { if (!running.current && !syncRunning.current) onClose(); };
+  const close = () => { if (!running.current && !syncRunning.current && !reportSave.active.current) onClose(); };
+
+  function saveReport() {
+    if (!output || !canConfigure()) return;
+    const describe = (side: Selection) => ({ connection: connections.find(item => item.id === side.connectionId)?.name ?? '', database: 'main', table: side.table });
+    return reportSave.save(captureDataCompareReport(output, mapping, view.visible, {
+      engine: 'sqlite', source: describe(source), target: describe(target),
+      ...(output.filterScope ? { comparisonFilter: filter } : {}),
+      scope: view.review ? { mode: 'selected' } : { mode: 'filtered', ...view.filter },
+    }));
+  }
   async function previewSync() {
     if (!output?.syncSnapshotId || !marked.size || !canConfigure()) return;
     configurationVersion.current++;
@@ -138,7 +151,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
     } catch (reason) { clear(); setError(errorMessage(reason)); }
     finally { syncRunning.current = false; setSyncBusy(false); }
   }
-  const locked = busy || syncBusy || !!preview;
+  const locked = busy || syncBusy || !!preview || reportSave.pending;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
   if (batch) return <DataCompareBatchDialog family={family} initial={{ source: { ...source, database: 'main' }, target: { ...target, database: 'main' },
     ...(mapping.length ? { mapping } : {}), filter: sqliteCompareFilterSchema.safeParse(filter).success ? filter : undefined }} connections={connections} onClose={() => setBatch(false)}
@@ -156,6 +169,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
       <DataCompareProfiles family={family} options={ready && configuration.success ? configuration.data : undefined}
         disabled={locked} onApply={applyConfiguration}/>
       <ErrorBox message={error}/>
+      <ErrorBox message={reportSave.error}/>
+      {reportSave.status && <p role="status">{reportSave.status}</p>}
       {busy && <p role="status">{text.running}</p>}
       {syncBusy && <p role="status">{syncText.working}</p>}
       {syncStatus && <p role="status">{syncStatus}</p>}
@@ -199,6 +214,9 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
         <button disabled={syncBusy} onClick={() => { setPreview(undefined); setConfirmation(''); }}>{syncText.back}</button>
         <button className="danger" disabled={syncBusy || confirmation !== preview.confirmation} onClick={() => void applySync()}>{syncText.apply}</button>
       </> : output?.syncSnapshotId && <button disabled={locked || !marked.size} onClick={() => void previewSync()}>{syncText.preview}</button>}
+      {output && !preview && <button disabled={locked} onClick={() => void saveReport()}>
+        {reportSave.pending ? reportText.saving : view.review ? reportText.saveSelected : reportText.save}
+      </button>}
       <span className="grow"/>
       {!initialPair && <button disabled={locked} onClick={() => {
         if (!canConfigure()) return;
@@ -207,6 +225,6 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
         }
         clear(); setBatch(true);
       }}>{batchText.open}</button>}
-      <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button><button disabled={busy || syncBusy} onClick={close}>{text.close}</button></footer>
+      <button disabled={!ready || locked} onClick={swap}>{profileText.swap}</button><button disabled={busy || syncBusy || reportSave.pending} onClick={close}>{text.close}</button></footer>
   </Modal>;
 }

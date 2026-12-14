@@ -112,6 +112,7 @@ import { assertQueryTabPinWrite } from './queryTabPin';
 import { uiMenuStateSchema, objectCategories, assertObjectBrowserTabs } from './uiCommands';
 import { tableFilteredDeletePreviewInputSchema, tableFilteredDeleteApplyInputSchema, tableFilteredDeleteReleaseInputSchema } from './tableFilteredDelete';
 import { binaryCellFileOpenSchema, binaryCellFileSaveSchema, textCellFileSaveSchema } from './binaryCellFiles';
+import { dataCompareReportSchema } from './dataCompareReport';
 import { relationshipDiagramPngSchema } from './relationshipDiagramPng';
 import { gridRangePngSchema } from './gridRangePng';
 import { tableFilteredUpdatePreviewInputSchema, tableFilteredUpdateApplyInputSchema, tableFilteredUpdateReleaseInputSchema } from './tableFilteredUpdate';
@@ -909,6 +910,7 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'gridRange.savePng': gridRangePngSchema,
   'gridRange.choosePng': empty,
   'cellFiles.saveText': textCellFileSaveSchema,
+  'dataCompare.report.save': z.object({ report: dataCompareReportSchema }).strict(),
   'schema.databaseDrop.get': z.object({ connectionId: id, database: databaseDropName, taskId: id }).strict(),
   'schema.databaseDrop.preview': z.object({ snapshotId: id, taskId: id }).strict(),
   'schema.databaseDrop.apply': z.object({ previewToken: id, confirmation: databaseDropName, acknowledgements: z.array(z.enum(databaseDropAcknowledgements)).length(databaseDropAcknowledgements.length).refine(values => new Set(values).size === values.length), taskId: id }).strict(),

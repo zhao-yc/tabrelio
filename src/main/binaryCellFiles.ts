@@ -88,8 +88,15 @@ export async function writeTextCellFile(path: string, raw: TextCellFileSaveInput
 
 /** 文本和二进制共用目标身份、写盘和失败清理，写入字节由各自合同提前核验。 */
 async function writeCellFile(path: string, bytes: Buffer, guard: () => void, io: AtomicFileIO, writeFailed: string = text.writeFailed): Promise<NonNullable<BinaryCellFileSaveOutput>> {
+  binaryCellFileSaveOutputSchema.parse({ bytes: bytes.length, name: basename(path) });
+  return writeOwnedLocalFile(path, bytes, guard, limits.saveBytes, writeFailed, io);
+}
+
+/** 各调用方在弹框前核验正文，本方法统一保护用户选择的目标和原临时文件。 */
+export async function writeOwnedLocalFile(path: string, bytes: Buffer, guard: () => void, maxBytes: number,
+  writeFailed: string, io: AtomicFileIO): Promise<{ bytes: number; name: string }> {
   const result = { bytes: bytes.length, name: basename(path) };
-  binaryCellFileSaveOutputSchema.parse(result); guard();
+  guard();
   let writer: AtomicFile | undefined, committed = false, failure: unknown;
   try {
     guard(); const parent = await realpath(dirname(resolve(path))); guard();
@@ -119,7 +126,7 @@ async function writeCellFile(path: string, bytes: Buffer, guard: () => void, io:
         guard(); await io.rename(source, destination);
       },
     };
-    guard(); writer = await AtomicFile.create(target, 'utf8', guard, guard, checkedIO, limits.saveBytes, undefined, true); guard();
+    guard(); writer = await AtomicFile.create(target, 'utf8', guard, guard, checkedIO, maxBytes, undefined, true); guard();
     guard(); await writer.writeBytes(bytes); guard();
     guard(); await writer.prepare(true); guard();
     guard(); const finalParent = await realpath(dirname(resolve(path))); guard();

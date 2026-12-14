@@ -1,0 +1,51 @@
+import { useEffect, useRef, useState } from 'react';
+import { mappedKeyNames, type DataCompareMapping } from '../shared/dataCompareMapping';
+import { dataCompareReportFormat, dataCompareReportZh as text, type DataCompareReport } from '../shared/dataCompareReport';
+import type { PostgresDataCompareOutput } from '../shared/postgresDataCompare';
+import type { SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
+import { errorMessage, invoke } from './lib';
+
+type CompareOutput = SqliteDataCompareOutput | PostgresDataCompareOutput;
+type ReportContext = Pick<DataCompareReport, 'engine' | 'source' | 'target' | 'comparisonFilter' | 'scope'>;
+
+/** 原差异使用列序号。报告固化两侧列名和联合键顺序，保留比较返回的原值。 */
+export function captureDataCompareReport(output: CompareOutput, mapping: DataCompareMapping,
+  differences: readonly DataCompareReport['differences'][number][], context: ReportContext): DataCompareReport {
+  const shared = 'snapshot' in output ? output.snapshot === 'one-file' : output.sharedSnapshot;
+  const targetKeys = mapping.length ? mappedKeyNames(mapping, 'target') : output.keyColumns;
+  return {
+    format: dataCompareReportFormat, version: 1, ...context, snapshot: shared ? 'shared' : 'separate',
+    ...(output.filterScope ? { filterScope: output.filterScope } : {}),
+    columns: output.columns.map((column, index) => {
+      const name = typeof column === 'string' ? column : column.name;
+      return { source: name, target: mapping[index]?.target ?? name, ...(typeof column === 'string' ? {} : { type: column.type }) };
+    }),
+    keyColumns: output.keyColumns.map((source, index) => ({ source, target: targetKeys[index] })),
+    totals: { sourceRows: output.sourceRows, targetRows: output.targetRows, equal: output.equal, differences: output.counts },
+    differences: [...differences],
+  };
+}
+
+export function useDataCompareReportSave() {
+  const active = useRef(false);
+  const mounted = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [status, setStatus] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  function clear() { setStatus(''); setError(''); }
+
+  async function save(report: DataCompareReport) {
+    if (active.current || !mounted.current) return;
+    active.current = true; setPending(true); clear();
+    try {
+      const saved = await invoke('dataCompare.report.save', { report });
+      if (saved && mounted.current) setStatus(text.saved(report.differences.length));
+    } catch (reason) { if (mounted.current) setError(errorMessage(reason)); }
+    finally { active.current = false; if (mounted.current) setPending(false); }
+  }
+  return { active, pending, status, error, clear, save };
+}
