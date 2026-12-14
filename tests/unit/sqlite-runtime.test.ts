@@ -496,9 +496,9 @@ describe('SQLite 差异同步事务', () => {
       WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<48)
       INSERT INTO a SELECT i,'new-'||hex(zeroblob(25000)) FROM n;
       INSERT INTO b SELECT id,'old-'||hex(zeroblob(25000)) FROM a;`);
-    const preview = (windowOffset?: number) => app.request('sqlite.compareSync.batchPreview', {
+    const preview = (windowOffset?: number, key?: string) => app.request('sqlite.compareSync.batchPreview', {
       source: { sourceConnectionId: a.id, targetConnectionId: a.id, actions: ['update'], taskId: randomUUID(),
-        pairs: [{ source: 'a', target: 'b' }], windowOffset },
+        pairs: [{ source: 'a', target: 'b' }], windowOffset, ...(key ? { candidateFilter: { table: 'b', action: 'update', key } } : {}) },
       signal: new AbortController().signal, assertOwner() {},
     });
     const first = await preview();
@@ -510,8 +510,12 @@ describe('SQLite 差异同步事务', () => {
     expect(next.window).toEqual({ total: 48, start: loaded, end: 48, oversized: 0 });
     const row = next.tables[0].rows.at(-1);
     expect(next.counts.update).toBe(48 - loaded);
-    const selection = requireBatchSyncSelection(next.tables, [next.counts.update - 1]);
-    expect(await apply(app, selectSqliteBatchSyncClaim(next.groups, selection, a), 'sqlite-sync-window-bytes'))
+    const found = await preview(undefined, 'INTEGER ' + row.key[0].value);
+    expect(found.window).toBeUndefined();
+    expect(found.counts.update).toBe(1);
+    expect(found.tables[0].rows[0].key).toEqual(row.key);
+    const selection = requireBatchSyncSelection(found.tables, [0]);
+    expect(await apply(app, selectSqliteBatchSyncClaim(found.groups, selection, a), 'sqlite-sync-window-bytes'))
       .toMatchObject({ outcome: 'committed', fact: { appliedRows: 1 } });
     expect(diskValue(a, "SELECT group_concat(id) FROM b WHERE substr(note,1,4)='new-'")).toBe(row.key[0].value);
   });

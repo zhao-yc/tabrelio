@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { displayServerCompareValue as display } from '../serverDataCompareValues';
+import { displayServerCompareValue as display } from '../../shared/dataCompareValues';
 import {
   postgresDataCompareLimits as limits, postgresDataCompareSchema, postgresDataCompareZh,
   postgresDataSyncLimits, postgresDataSyncZh as sync, type PostgresDataSyncPreview,

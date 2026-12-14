@@ -1,18 +1,17 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { batchSyncActions, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
-  type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
+import { batchPreviewKeySearchLimit, batchSyncActions, batchSyncLimits, batchSyncSelectionIssue, resolveBatchSyncSelection,
+  type BatchPreviewFilter, type BatchSyncAction, type BatchSyncPreview } from '../../shared/dataCompareBatchSync';
 import { sqliteDataSyncZh as syncText } from '../../shared/sqliteDataCompare';
 import { dataCompareFilterScopeZh, type DataCompareFilterScope } from '../../shared/dataCompareFilterScope';
 import { compareFilterColumn, networkCompareFilterSchema, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
-import { displaySqliteCompareValue } from '../sqliteDataCompareValues';
+import { displayServerCompareValue, displaySqliteCompareValue } from '../../shared/dataCompareValues';
 import { sqliteBatchSyncZh, postgresBatchSyncZh, mysqlBatchSyncZh } from '../locales/sqliteBatchSync.zh-CN';
-import { displayServerCompareValue } from '../serverDataCompareValues';
 import type { DataCompareProfileFamily } from '../../shared/dataCompareProfiles';
 import { postgresDataCompareZh, type PostgresDataCompareOutput } from '../../shared/postgresDataCompare';
 import { mysqlDataCompareZh } from '../../shared/mysqlDataCompare';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, reverseComparePair, sameCompareScope, type ComparePair, type ComparePairEndpoints, type CompareScope,
   type DataCompareBatchConfiguration } from '../../shared/dataCompareBatch';
-import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs, type BatchPreviewFilter } from '../dataCompareBatch';
+import { fillBatchPreviewBudget, filterBatchPreview, indexBatchPreview, suggestComparePairs } from '../dataCompareBatch';
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
@@ -29,6 +28,7 @@ type Result = { counts: PostgresDataCompareOutput['counts']; equal: number; filt
 type Active = { stopped: boolean; taskId?: string };
 type PairEditor = { table: string; kind: 'mapping' | 'filter' };
 type CandidateNavigation = { offset: number; previous: number[] };
+type PreviewFilters = { filter: BatchPreviewFilter; search?: BatchPreviewFilter };
 const emptyPreviewFilter: BatchPreviewFilter = { table: '', action: '', key: '' };
 
 async function catalogue(family: DataCompareProfileFamily, scope: CompareScope) {
@@ -122,7 +122,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [omitted, setOmitted] = useState<ReadonlySet<number>>(new Set());
   const [previewPage, setPreviewPage] = useState(0);
   const [previewFilter, setPreviewFilter] = useState(emptyPreviewFilter);
-  const [remainingFilter, setRemainingFilter] = useState<BatchPreviewFilter>();
+  const [candidateFilter, setCandidateFilter] = useState<BatchPreviewFilter>();
+  const [remainingPreview, setRemainingPreview] = useState<PreviewFilters>();
   const [previousOffsets, setPreviousOffsets] = useState<number[]>([]);
   const [reviewSelection, setReviewSelection] = useState(false);
   const [inspected, setInspected] = useState<number>();
@@ -158,7 +159,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       if (result[0].includes(initialSource) && result[1].includes(initialTarget) &&
         (!sameCompareScope(leftScope, rightScope) || initialSource !== initialTarget)) {
         setExcludedSyncSources(new Set());
-        setRemainingFilter(undefined);
+        setRemainingPreview(undefined);
         setPairs([{ source: initialSource, target: initialTarget, ...(initialMapping ? { mapping: initialMapping } : {}),
           ...(initialFilter ? { filter: initialFilter } : {}) }]);
       }
@@ -178,7 +179,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   function setBatch(scopes: Scopes, mappings: ComparePair[], names: Catalogue, excludedSources: readonly string[] = []) {
     generation.current++;
     setScopes(scopes); setPairs(mappings); setCatalogues(names);
-    setExcludedSyncSources(new Set(excludedSources)); setRemainingFilter(undefined);
+    setExcludedSyncSources(new Set(excludedSources)); setRemainingPreview(undefined);
     setResults(new Map()); setDraft({ source: '', target: '' }); setEditing(undefined);
     setCatalogueError(''); setError(''); setNotice(''); setActions(['insert', 'update']);
   }
@@ -231,7 +232,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     if (!next.length) { setNotice(text.noMatches); return; }
     if (next.length + pairs.length > batchPairLimit) { setNotice(text.limit); return; }
     generation.current++;
-    setPairs([...pairs, ...next]); setNotice(''); setRemainingFilter(undefined);
+    setPairs([...pairs, ...next]); setNotice(''); setRemainingPreview(undefined);
   };
   const close = () => { if (!active.current && !applying.current && !syncWork.current) onClose(); };
 
@@ -280,7 +281,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   function updatePair(pair: ComparePair, next: ComparePair) {
     if (!mounted.current || generation.current !== version || active.current || applying.current || syncWork.current || syncPreview) return;
     generation.current++;
-    setPairs(pairs.map(item => item === pair ? next : item)); forget(pair); setRemainingFilter(undefined);
+    setPairs(pairs.map(item => item === pair ? next : item)); forget(pair); setRemainingPreview(undefined);
   }
 
   /** 只写入预览使用勾选范围，比较仍会读取全部表对。 */
@@ -294,7 +295,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       }
       return next;
     });
-    setError(''); setNotice(''); setRemainingFilter(undefined);
+    setError(''); setNotice(''); setRemainingPreview(undefined);
   }
 
   const networkDialect = family === 'postgresql' ? 'postgres' : 'mysql';
@@ -328,6 +329,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const pageOrdinals = matching.slice(pageStart, pageStart + batchSyncLimits.page);
   const pageSet = new Set(pageOrdinals);
   const tableLabel = (table: string) => family === 'sqlite' ? 'main.' + table : table;
+  const candidateTables = syncPreview?.candidateTables ?? syncTables.map(item => item.table);
 
   function changePreviewPage(page: number) {
     setPreviewPage(page);
@@ -349,7 +351,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     setConfirmation('');
   }
 
-  async function prepareSync(resumeFilter?: BatchPreviewFilter, navigation?: CandidateNavigation) {
+  async function prepareSync(resume?: PreviewFilters, navigation?: CandidateNavigation) {
     if (!actions.length || !syncConfiguration.success || active.current || applying.current || syncWork.current || (syncPreview && !navigation)) return;
     const taskId = uid();
     generation.current++;
@@ -358,24 +360,26 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
     setSyncPreview(undefined); setError(''); setNotice(''); setConfirmation('');
     try {
       const selected = syncConfiguration.data;
-      const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}) };
+      const request = { taskId, actions, ...(navigation ? { windowOffset: navigation.offset } : {}),
+        ...(resume?.search ? { candidateFilter: resume.search } : {}) };
       const preview = selected.family === 'sqlite'
         ? displayBatchValues(await invoke('sqlite.compareSync.batchPreview', { ...request, pairs: selected.pairs,
           sourceConnectionId: source.connectionId, targetConnectionId: target.connectionId }), displaySqliteCompareValue)
         : displayBatchValues(await invoke(`${networkDialect}.compareData.batchPreview`, { ...request, pairs: selected.pairs, source, target }),
           key => displayServerCompareValue(key, networkDialect));
-      if (!resumeFilter || !preview) setRemainingFilter(undefined);
+      if (!resume || !preview) setRemainingPreview(undefined);
       if (preview) {
         const scope = resolveBatchSyncSelection(preview.tables);
-        // 续批只沿用筛选。新预览从空选择开始，旧序号和确认文字不能跨批沿用。
-        setOmitted(new Set(resumeFilter || preview.window || batchSyncSelectionIssue(scope) ? Array.from({ length: scope.rowCount }, (_, index) => index) : []));
+        // 换段、扩大查找或续批只沿用筛选，旧勾选和确认文字属于原预览。
+        setOmitted(new Set(resume || preview.window || batchSyncSelectionIssue(scope) ? Array.from({ length: scope.rowCount }, (_, index) => index) : []));
         setPreviousOffsets(navigation?.previous ?? []);
-        changePreviewFilter(resumeFilter ?? emptyPreviewFilter);
+        setCandidateFilter(resume?.search);
+        changePreviewFilter(resume?.filter ?? emptyPreviewFilter);
         setReviewSelection(false);
         setSyncPreview(preview);
       } else setNotice(batchSyncText.noChanges);
     } catch (reason) {
-      if (navigation) setRemainingFilter(resumeFilter);
+      if (navigation) setRemainingPreview(resume);
       setError(errorMessage(reason));
     }
     finally { syncWork.current = undefined; setSyncPhase(undefined); }
@@ -390,9 +394,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       const result = await invoke(family === 'sqlite' ? 'sqlite.compareSync.batchApply' : `${networkDialect}.compareData.batchApply`, request);
       if (result.outcome === 'committed') {
         setNotice(batchSyncText.confirmed + ' · ' + result.message);
-        setRemainingFilter(omitted.size || (window && window.total > selected.length) ? previewFilter : undefined);
-      } else { setRemainingFilter(undefined); setError(result.message); }
-    } catch (reason) { setRemainingFilter(undefined); setError(errorMessage(reason)); }
+        setRemainingPreview(omitted.size || (window && window.total > selected.length) ? { filter: previewFilter, search: candidateFilter } : undefined);
+      } else { setRemainingPreview(undefined); setError(result.message); }
+    } catch (reason) { setRemainingPreview(undefined); setError(errorMessage(reason)); }
     finally {
       syncWork.current = undefined; setSyncPhase(undefined); setSyncPreview(undefined); setConfirmation(''); setResults(new Map());
     }
@@ -453,7 +457,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
                   generation.current++; setEditing(editor === 'filter' ? undefined : { table: pair.source, kind: 'filter' });
                 }}>{pair.filter ? text.configuredFilter(pair.filter.column, pair.filter.targetColumn) : text.editFilter}</button>
                 <button disabled={locked} onClick={() => {
-                  generation.current++; setPairs(pairs.filter(item => item !== pair)); forget(pair); setRemainingFilter(undefined);
+                  generation.current++; setPairs(pairs.filter(item => item !== pair)); forget(pair); setRemainingPreview(undefined);
                   setSyncIncluded([pair.source], true);
                   if (editor) setEditing(undefined);
                 }}>{text.remove}</button>
@@ -491,7 +495,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           {batchSyncActions.map(action => <label key={action} className="check">
             <input type="checkbox" disabled={!syncPairs.length} checked={actions.includes(action)} onChange={event => {
               setActions(event.target.checked ? [...actions, action] : actions.filter(value => value !== action));
-              setRemainingFilter(undefined);
+              setRemainingPreview(undefined);
             }}/>{syncText[action]}
           </label>)}
         </div>
@@ -518,15 +522,18 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             })}</tbody>
           </table>
         </> : <>
+          {candidateFilter && <p>{batchSyncText.candidateSearchMatches(window?.total ?? all?.rowCount ?? 0, [
+            candidateFilter.table && tableLabel(candidateFilter.table), candidateFilter.action && syncText[candidateFilter.action], candidateFilter.key.trim(),
+          ].filter(Boolean).join(' · '))}</p>}
           {window && <>
             <p role="status">{window.start < window.end
               ? batchSyncText.candidateRange(window.start + 1, window.end, window.total)
               : batchSyncText.emptyCandidateRange(window.total)}</p>
             {window.oversized > 0 && <p>{batchSyncText.oversizedCandidates(window.oversized)}</p>}
             {(window.nextOffset !== undefined || previousOffsets.length > 0) && <div className="inline-field">
-              {previousOffsets.length > 0 && <button type="button" onClick={() => void prepareSync(previewFilter,
+              {previousOffsets.length > 0 && <button type="button" onClick={() => void prepareSync({ filter: previewFilter, search: candidateFilter },
                 { offset: previousOffsets.at(-1)!, previous: previousOffsets.slice(0, -1) })}>{batchSyncText.previousCandidates}</button>}
-              {window.nextOffset !== undefined && <button type="button" onClick={() => void prepareSync(previewFilter,
+              {window.nextOffset !== undefined && <button type="button" onClick={() => void prepareSync({ filter: previewFilter, search: candidateFilter },
                 { offset: window.nextOffset!, previous: [...previousOffsets, window.start] })}>{batchSyncText.nextCandidates}</button>}
               <span>{batchSyncText.reloadCandidates}</span>
             </div>}
@@ -536,9 +543,9 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
               <select aria-label={batchSyncText.filterTable} value={previewFilter.table}
                 onChange={event => changePreviewFilter({ ...previewFilter, table: event.target.value })}>
                 <option value="">{batchSyncText.allTables}</option>
-                {previewFilter.table && !syncTables.some(item => item.table === previewFilter.table) &&
+                {previewFilter.table && !candidateTables.includes(previewFilter.table) &&
                   <option value={previewFilter.table}>{tableLabel(previewFilter.table)}</option>}
-                {syncTables.map(item => <option key={item.table} value={item.table}>{tableLabel(item.table)}</option>)}
+                {candidateTables.map(table => <option key={table} value={table}>{tableLabel(table)}</option>)}
               </select>
             </Field>
             <Field label={batchSyncText.filterAction}>
@@ -549,7 +556,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
               </select>
             </Field>
             <Field label={batchSyncText.filterKey}>
-              <input aria-label={batchSyncText.filterKey} value={previewFilter.key}
+              <input aria-label={batchSyncText.filterKey} maxLength={batchPreviewKeySearchLimit} value={previewFilter.key}
                 onChange={event => changePreviewFilter({ ...previewFilter, key: event.target.value })}/>
             </Field>
           </div>
@@ -564,6 +571,10 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
             {pages > 1 && <button type="button" disabled={pageOrdinals.every(ordinal => !omitted.has(ordinal))}
               onClick={() => markPreviewRows(pageOrdinals, true)}>{batchSyncText.selectPage}</button>}
             {filterActive && <button type="button" onClick={() => changePreviewFilter(emptyPreviewFilter)}>{batchSyncText.clearFilter}</button>}
+            {(window || candidateFilter) && <button type="button" disabled={!filterActive}
+              onClick={() => void prepareSync({ filter: previewFilter, search: previewFilter }, { offset: 0, previous: [] })}>{batchSyncText.searchAllCandidates}</button>}
+            {candidateFilter && <button type="button" onClick={() => void prepareSync({ filter: emptyPreviewFilter },
+              { offset: 0, previous: [] })}>{batchSyncText.resetCandidateSearch}</button>}
           </div>
         </>}
         <div className="sqlite-data-sync-preview-rows" ref={reviewRows}>
@@ -627,8 +638,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
           onClick={() => void applySync()}>{batchSyncText.apply}</button>
       </> : pairs.length > 0 && <>
         <button disabled={locked || !actions.length || !syncConfiguration.success} onClick={() => void prepareSync()}>{batchSyncText.preview}</button>
-        {remainingFilter && <button disabled={locked || !actions.length || !syncConfiguration.success}
-          onClick={() => void prepareSync(remainingFilter)}>{batchSyncText.previewRemaining}</button>}
+        {remainingPreview && <button disabled={locked || !actions.length || !syncConfiguration.success}
+          onClick={() => void prepareSync(remainingPreview)}>{batchSyncText.previewRemaining}</button>}
       </>}
       <span className="grow"/>
       <button disabled={locked || !catalogues} onClick={swap}>{profileText.swap}</button>

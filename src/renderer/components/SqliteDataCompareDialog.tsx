@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../sqliteDataCompareValues';
+import { displaySqliteCompareValue as display, sqliteCompareKeyLabel } from '../../shared/dataCompareValues';
 import { sqliteDataCompareLimits as limits, sqliteDataCompareZh as text, sqliteDataSyncLimits, sqliteDataSyncZh as syncText, type SqliteDataSyncPreview, type SqliteDataCompareKind, type SqliteDataCompareOutput, type SqliteDataCompareRow } from '../../shared/sqliteDataCompare';
 import { reverseCompareFilter, sqliteCompareCondition, sqliteCompareFilterSchema, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { dataCompareConfigurationSchema, type DataCompareConfiguration } from '../../shared/dataCompareProfiles';

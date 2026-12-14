@@ -1,5 +1,5 @@
 import type { ComparePair } from '../shared/dataCompareBatch';
-import { batchSyncLimits, type BatchSyncAction, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncLimits, createBatchPreviewMatcher, type BatchPreviewFilter, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
 import { postgresRelationName } from '../shared/postgresSql';
 
 /** 先匹配准确全名。PostgreSQL 两端仅在同一个短名各自唯一时才跨 Schema 建议映射。 */
@@ -24,8 +24,6 @@ export function suggestComparePairs(left: string[], right: string[], postgres: b
   return exact;
 }
 
-export interface BatchPreviewFilter { table: string; action: BatchSyncAction | ''; key: string; }
-
 /** 序号在原预览中生成。筛选、分页和批量勾选只引用该序号。 */
 export function indexBatchPreview(tables: BatchSyncPreview<string>['tables']) {
   let ordinal = 0;
@@ -34,11 +32,9 @@ export function indexBatchPreview(tables: BatchSyncPreview<string>['tables']) {
 
 /** 在界面已显示的精确键文本上匹配，避免把大整数或二进制键转成数值。 */
 export function filterBatchPreview(tables: ReturnType<typeof indexBatchPreview>, filter: BatchPreviewFilter) {
-  const key = filter.key.trim().toLowerCase();
+  const matches = createBatchPreviewMatcher(filter, (value: string) => value);
   return tables.flatMap(table => {
-    if (filter.table && table.table !== filter.table) return [];
-    const rows = table.rows.filter(row => (!filter.action || row.action === filter.action) &&
-      (!key || row.key.join(' / ').toLowerCase().includes(key)));
+    const rows = table.rows.filter(row => matches(table.table, row.action, row.key));
     return rows.length ? [{ ...table, rows }] : [];
   });
 }

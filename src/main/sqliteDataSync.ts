@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
+import { batchSyncConfirmation, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
+import { displaySqliteCompareValue } from '../shared/dataCompareValues';
 import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
 import type { SqliteDataCompareEndpoint, SqliteDataCompareInput, SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteDataSyncLimits as limits } from '../shared/sqliteDataCompare';
@@ -74,6 +75,8 @@ export async function buildSqliteBatchSync(
   const groups: SqliteSyncEvidence[] = [], tables: SqliteBatchSyncPreview['tables'] = [];
   const counts = { insert: 0, update: 0, delete: 0 };
   const candidates = createBatchSyncPreviewWindow(input.windowOffset);
+  const matches = createBatchPreviewMatcher(input.candidateFilter, displaySqliteCompareValue);
+  const candidateTables: string[] = [];
   const byDifference = { insert: 'source-only', update: 'different', delete: 'target-only' } as const;
   let initialTarget: Pick<SqliteSyncEvidence, 'identity' | 'schemaVersion'> | undefined;
   for (const pair of input.pairs) {
@@ -87,6 +90,7 @@ export async function buildSqliteBatchSync(
     const requested = input.actions.reduce((count, action) => count + output.counts[byDifference[action]], 0);
     if (!requested) continue;
     if (!evidence) throw Error('右侧表不能生成完整同步证据：' + pair.target);
+    candidateTables.push(pair.target);
     const { identity, schemaVersion } = evidence;
     if (initialTarget && (JSON.stringify(initialTarget.identity) !== JSON.stringify(identity) || initialTarget.schemaVersion !== schemaVersion))
       throw Error('预览期间右侧文件身份或表结构已变化，请重新比较');
@@ -101,6 +105,7 @@ export async function buildSqliteBatchSync(
       found++;
       const difference = output.differences[index];
       if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');
+      if (!matches(pair.target, action, difference.key)) continue;
       const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping));
       if (!detail) continue;
       selected.push(row); rows.push(detail);
@@ -112,8 +117,9 @@ export async function buildSqliteBatchSync(
     tables.push({ table: pair.target, confirmation: 'main.' + pair.target, counts: tableCounts, rows });
   }
   const window = candidates.range();
-  if (!groups.length && !window) return;
-  return { groups, counts, confirmation: batchSyncConfirmation(tables.map(table => table.confirmation)), tables, ...(window ? { window } : {}) };
+  if (!groups.length && !window && !input.candidateFilter) return;
+  return { groups, counts, confirmation: batchSyncConfirmation(tables.map(table => table.confirmation)), tables, ...(window ? { window } : {}),
+    ...(window || input.candidateFilter ? { candidateTables } : {}) };
 }
 
 function combineSqliteSyncClaims(groups: SqliteEditClaim[], counts: SqliteEditClaim['counts'], confirmation: string): SqliteEditClaim {

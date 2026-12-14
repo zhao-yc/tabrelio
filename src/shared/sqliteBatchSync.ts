@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { SqliteValue } from '../engine/sqlite/protocol';
 import { batchPairLimit, sqliteDataComparePairSchema } from './dataCompareBatch';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
-import { batchSyncActions, batchSyncWindowOffsetSchema, type BatchSyncPreview } from './dataCompareBatchSync';
+import { batchPreviewFilterSchema, batchSyncActions, batchSyncWindowOffsetSchema, type BatchSyncPreview } from './dataCompareBatchSync';
 
 const { connectionId } = sqliteDataCompareSchema.shape.source.shape;
 /** 一个事务只写入一个右侧文件。每张目标表只能出现一次，并沿用其显式字段映射。 */
@@ -11,6 +11,7 @@ export const sqliteBatchSyncPreviewSchema = z.object({
   pairs: z.array(sqliteDataComparePairSchema).min(1).max(batchPairLimit),
   actions: z.array(z.enum(batchSyncActions)).min(1).max(3),
   windowOffset: batchSyncWindowOffsetSchema,
+  candidateFilter: batchPreviewFilterSchema.optional(),
   taskId: z.uuid(),
 }).strict().refine(({ pairs, actions, sourceConnectionId, targetConnectionId }) => {
   const sources = new Set(pairs.map(pair => pair.source)), targets = new Set(pairs.map(pair => pair.target));

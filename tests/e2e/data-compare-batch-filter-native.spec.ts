@@ -341,6 +341,39 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(preview.getByLabel(sync.filterKey, { exact: true })).toHaveValue('22000');
     await expect(preview).toContainText(sync.noMatches);
     await overview.getByRole('button', { name: sync.back, exact: true }).click();
+
+    // 已载入的第一段里没有这两个键。全范围查找仍须按表和操作收窄并签发新的选择。
+    await left.exec("INSERT INTO beta VALUES(23000,73,'全批查找零'),(23001,73,'全批查找一')");
+    await prepare.click();
+    await expect(preview).toContainText(sync.candidateRange(1, 2000, 2002));
+    await preview.getByRole('checkbox').first().check();
+    await confirmation.fill(betaTarget);
+    await preview.getByLabel(sync.filterTable, { exact: true }).selectOption({ label: sqlite ? betaTarget : postgres ? relation('beta') : betaTarget });
+    await preview.getByLabel(sync.filterKey, { exact: true }).fill('2300');
+    await preview.getByLabel(sync.filterAction, { exact: true }).selectOption('update');
+    await expect(preview).toContainText(sync.noMatches);
+    await preview.getByRole('button', { name: sync.searchAllCandidates, exact: true }).click();
+    await expect(preview).toContainText('全部候选匹配 0 条');
+    await expect(confirmation).toHaveValue('');
+    await expect(overview.getByRole('button', { name: sync.apply, exact: true })).toBeDisabled();
+    await preview.getByLabel(sync.filterAction, { exact: true }).selectOption('insert');
+    await preview.getByRole('button', { name: sync.searchAllCandidates, exact: true }).click();
+    await expect(preview).toContainText('全部候选匹配 2 条');
+    await expect(preview).toContainText(sync.selectionCount(0, 2));
+
+    await preview.getByRole('listitem').filter({ hasText: '23001' }).getByRole('checkbox').check();
+    await confirmation.fill(betaTarget);
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(overview.getByRole('status').filter({ hasText: sync.confirmed })).toBeVisible();
+    expect(await right.read('SELECT id,note FROM beta WHERE id>=23000')).toEqual([{ id: 23001, note: '全批查找一' }]);
+    await overview.getByRole('button', { name: sync.previewRemaining, exact: true }).click();
+    await expect(preview).toContainText('全部候选匹配 1 条');
+    await expect(preview).toContainText(sync.selectionCount(0, 1));
+    await expect(preview.getByRole('listitem')).toContainText('23000');
+    await preview.getByRole('button', { name: sync.resetCandidateSearch, exact: true }).click();
+    await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
+    await expect(preview.getByLabel(sync.filterKey, { exact: true })).toHaveValue('');
+    await overview.getByRole('button', { name: sync.back, exact: true }).click();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { batchSyncLimits, batchSyncPreviewRow, createBatchSyncPreviewWindow, requireBatchSyncSelection, resolveBatchSyncSelection,
+import { batchSyncLimits, batchSyncPreviewRow, createBatchPreviewMatcher, createBatchSyncPreviewWindow, requireBatchSyncSelection, resolveBatchSyncSelection,
   type BatchSyncPreview } from '../../src/shared/dataCompareBatchSync';
+import { displayServerCompareValue, displaySqliteCompareValue } from '../../src/shared/dataCompareValues';
+import type { CellValue } from '../../src/shared/contracts';
 import { validateCommand } from '../../src/shared/validation';
 
 const tables: BatchSyncPreview<string>['tables'] = [
@@ -44,11 +46,31 @@ describe('多表预览的差异选择', () => {
       ['postgres.compareData.batchPreview', network],
       ['mysql.compareData.batchPreview', network],
     ] as const) {
-      expect(validateCommand(command, { ...input, windowOffset: 2000 })).toEqual({ ...input, windowOffset: 2000 });
+      const candidateFilter = { table: 'main.b', action: 'insert', key: '22000' };
+      expect(validateCommand(command, { ...input, windowOffset: 2000, candidateFilter }))
+        .toEqual({ ...input, windowOffset: 2000, candidateFilter });
       for (const windowOffset of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2000'])
         expect(() => validateCommand(command, { ...input, windowOffset })).toThrow();
+      expect(() => validateCommand(command, { ...input, candidateFilter: { ...candidateFilter, sql: 'SELECT 1' } })).toThrow();
+      expect(() => validateCommand(command, { ...input, candidateFilter: { table: '', action: '', key: '  ' } })).toThrow();
     }
     expect(() => validateCommand('sqlite.compareSync.batchApply', { previewId: taskId, taskId, confirmation: 'main.b', windowOffset: 1 })).toThrow();
+  });
+
+  it('全范围查找用准确表名和操作，联合键按显示的数值、文本及字节匹配', () => {
+    const sqlite = createBatchPreviewMatcher({ table: 'B', action: 'insert', key: '  9223372036854775807 / text "miXeD"  ' },
+      displaySqliteCompareValue);
+    const key = [{ type: 'integer' as const, value: '9223372036854775807' }, 'Mixed'];
+    expect(sqlite('B', 'insert', key)).toBe(true);
+    expect(sqlite('b', 'insert', key)).toBe(false);
+    expect(sqlite('B', 'update', key)).toBe(false);
+    expect(sqlite('B', 'insert', [{ type: 'integer', value: '9223372036854775806' }, 'Mixed'])).toBe(false);
+    for (const dialect of ['postgres', 'mysql'] as const) {
+      const matches = createBatchPreviewMatcher<CellValue>({ table: '', action: '', key: '"mixed" / ' +
+        (dialect === 'postgres' ? 'bytea' : '字节') + ' base64 ap8=' }, value => displayServerCompareValue(value, dialect));
+      expect(matches('table', 'delete', ['Mixed', { type: 'binary', base64: 'AP8=' }])).toBe(true);
+      expect(matches('table', 'delete', ['Mixed', { type: 'binary', base64: 'AAg=' }])).toBe(false);
+    }
   });
 
   it('字段详情保留两侧的异名字段、空值与缺行', () => {
