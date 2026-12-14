@@ -7,9 +7,10 @@ type CopyMode = 'structure' | 'data';
 type Selection = SqliteTransferDependencyObject & { target: string; mode?: CopyMode };
 
 /** 只展开将新建的关系。目标已有父表产生只读配对，缺失依赖成为可编辑的待建对象。 */
-export async function collectSqliteTransferDependencies({ sourceCatalogue, targetCatalogue, selected, parentTables, read }: {
+export async function collectSqliteTransferDependencies({ sourceCatalogue, targetCatalogue, selected, parentTables, proposedTargets, read }: {
   sourceCatalogue: readonly SqliteTransferCatalogueObject[]; targetCatalogue: readonly SqliteTransferCatalogueObject[];
   selected: readonly Selection[]; parentTables: readonly SqliteTableCopyParentPair[];
+  proposedTargets?: ReadonlyMap<string, string>;
   read(objects: SqliteTransferDependencyObject[]): Promise<Extract<SqliteTransferDependenciesOutput, { purpose: 'references' }>['entries']>;
 }) {
   const sources = new Map(sourceCatalogue.map(item => [fold(item.name), item]));
@@ -49,13 +50,14 @@ export async function collectSqliteTransferDependencies({ sourceCatalogue, targe
           paired.set(key, existingPair);
           continue;
         }
-        const target = targets.get(key);
-        if (target?.kind === source.kind && !reserved.has(key)) {
+        const proposed = proposedTargets?.get(key), target = targets.get(key);
+        if (proposed === undefined && target?.kind === source.kind && !reserved.has(key)) {
           if (kind === 'table') { paired.set(key, { source: source.name, target: target.name }); reserved.set(key, key); }
           continue;
         }
         if (included.size >= sqliteTableCopyBatchLimit) throw Error(text.dependencyLimit);
-        const targetName = target || reserved.has(key) ? '' : source.name;
+        const candidate = proposed ?? source.name, destination = fold(candidate);
+        const targetName = targets.has(destination) || reserved.has(destination) ? '' : candidate;
         const object = { name: source.name, kind: source.kind, target: targetName };
         included.set(key, object); outgoing.add(key);
         if (targetName) reserved.set(fold(targetName), key);

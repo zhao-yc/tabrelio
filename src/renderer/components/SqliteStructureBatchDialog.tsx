@@ -4,7 +4,8 @@ import type { SqliteColumnsInspectOutput, SqliteColumnsPreviewOutput, SqliteColu
 import type { SqliteTableRebuildPreviewInput, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput } from '../../shared/sqliteTableCreate';
+import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair,
+  type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput, type SqliteTransferCatalogueObject, type SqliteTransferDependencyObject } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteTriggerBatchLimit, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
@@ -24,6 +25,7 @@ import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
 import { useWorkspace } from '../store';
 import type { SqliteViewSyncScope } from '../sqliteViewStructureBindings';
+import { collectSqliteTransferDependencies } from '../sqliteTransferDependencies';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import type { SqliteStructureSelection } from './SqliteStructureEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
@@ -88,6 +90,18 @@ async function readDirectory(source: string, target: string, scope: string): Pro
   const left = readObjects(source);
   const [sourceObjects, targetObjects] = await Promise.all([left, source === target ? left : readObjects(target)]);
   return { scope, source: sourceObjects.ordinary, target: targetObjects.ordinary, sourceViews: sourceObjects.views, occupied: targetObjects.occupied };
+}
+
+async function readTransferCatalogue(connectionId: string, taskId: string): Promise<SqliteTransferCatalogueObject[]> {
+  const result = await invoke('sqlite.tableTransfer.dependencies', { connectionId, taskId, purpose: 'catalogue' });
+  if (result.purpose !== 'catalogue') throw Error(text.changed);
+  return result.entries;
+}
+
+async function readDependencies(connectionId: string, taskId: string, objects: SqliteTransferDependencyObject[]) {
+  const result = await invoke('sqlite.tableTransfer.dependencies', { connectionId, taskId, purpose: 'references', objects });
+  if (result.purpose !== 'references') throw Error(text.changed);
+  return result.entries;
 }
 
 async function readColumns(endpoint: SqliteStructureSelection, nextTask: () => string, keep?: (catalogue: SqliteColumnsInspectOutput) => void) {
@@ -415,6 +429,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [selectedViews, setSelectedViews] = useState<Map<string, string>>(() => new Map());
   const [viewSearch, setViewSearch] = useState(''), [viewPage, setViewPage] = useState(0);
   const [busy, setBusy] = useState(false), [stopping, setStopping] = useState(false), [unknown, setUnknown] = useState(false);
+  const [findingDependencies, setFindingDependencies] = useState(false);
   const [error, setError] = useState(''), [receipt, setReceipt] = useState('');
   const running = useRef<Job | undefined>(undefined), live = useRef(true);
   const ownedPreview = useRef<Preview | undefined>(undefined);
@@ -463,8 +478,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const chosen = rows.filter(row => selected.has(row.source));
   const comparable = chosen.filter(row => row.target), missing = chosen.filter(row => !row.target && row.missing);
   const viewTablePairs = rows.flatMap(row => row.target && fold(row.source) !== fold(row.target) ? [{ source: row.source, target: row.target }] : []);
-  const occupied = chosen.find(row => row.newTarget && !row.missing);
-  const createError = occupied ? text.newTargetOccupied(occupied.createName) :
+  const occupied = chosen.find(row => row.newTarget !== undefined && !row.missing);
+  const createError = occupied ? occupied.createName ? text.newTargetOccupied(occupied.createName) : text.invalidNewTarget :
     new Set(missing.map(row => fold(row.createName))).size < missing.length ? text.duplicateNewTargets : '';
   const views = [...selectedViews].map(([source, name]) => ({ source, name }));
   const viewQuery = fold(viewSearch.trim());
@@ -481,6 +496,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       new Set(missingNames).size !== missingNames.length ? text.duplicateObjectTargets : '';
   const canCreate = !!directory && source !== target && (missing.length > 0 || views.length > 0) && !createError && !viewError && !targetProfile?.sqlite.readOnly;
   const canCopyMissingData = canCreate && missing.length > 0;
+  const canFindDependencies = !!directory && source !== target && !targetProfile?.sqlite.readOnly &&
+    (chosen.some(row => !row.target) || views.length > 0);
   const rawDifferences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
   const renameChoicesByTable = useMemo(() => new Map([...(rawDifferences ?? [])]
     .map(([table, difference]) => [table, sqliteStructureColumnRenameChoices(difference.columns)] as const)), [rawDifferences]);
@@ -548,12 +565,12 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const acknowledged = requiredAcknowledgements?.every(item => acknowledgements.includes(item)) ?? true;
   const locked = busy || unknown;
   const swapBlocked = chosen.length !== selected.size || chosen.some(row => !row.target) ||
-    selectedViews.size > 0 || rows.some(row => row.newTarget !== undefined);
+    selectedViews.size > 0 || rows.some(row => !!row.newTarget);
   const profileOptions = directory && chosen.length === selected.size && chosen.every(row => row.target || row.missing)
     ? sqliteStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
       target: { connectionId: target, database: 'main' }, ...(missing.length && includeMissingTriggers ? { includeMissingTriggers: true } : {}),
       ...(views.length ? { views } : {}),
-      pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source) || columnRenames.has(row.source))
+      pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source) && row.newTarget !== '' || columnRenames.has(row.source))
         .map(row => {
           const mappings = row.target ? columnRenames.get(row.source) : undefined;
           return { source: row.source, target: row.target || null, selected: selected.has(row.source),
@@ -806,10 +823,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
 
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
-  async function run(kind: 'directory' | 'swap' | 'compare' | 'preview' | 'preview-data' | 'preview-indexes' | 'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
+  async function run(kind: 'directory' | 'swap' | 'compare' | 'dependencies' | 'preview' | 'preview-data' | 'preview-indexes' |
+    'preview-columns' | 'preview-combined' | 'preview-mixed' | 'preview-triggers' | 'apply') {
     if (running.current || unknown || !valid || kind !== 'directory' && !directory ||
       kind === 'swap' && swapBlocked ||
-      kind === 'compare' && !comparable.length || kind === 'preview' && !canCreate ||
+      kind === 'compare' && !comparable.length || kind === 'dependencies' && !canFindDependencies || kind === 'preview' && !canCreate ||
       kind === 'preview-data' && !canCopyMissingData ||
       kind === 'preview-indexes' && (!indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly) ||
       kind === 'preview-columns' && !canPreviewColumns ||
@@ -818,7 +836,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       kind === 'preview-triggers' && !canPreviewTriggers ||
       kind === 'apply' && (!reviewed || reviewed !== ownedPreview.current || !acknowledged || confirmation !== reviewed.data.confirmation)) return;
     const job: Job = { scope, cancelled: false };
-    running.current = job; setBusy(true); setError(''); if (kind !== 'swap') setReceipt('');
+    running.current = job; setBusy(true); setFindingDependencies(kind === 'dependencies'); setError(''); if (kind !== 'swap') setReceipt('');
     const current = () => live.current && !job.cancelled && currentState.current.scope === job.scope;
     const nextTask = () => { if (!current()) throw Error(text.changed); return job.taskId = uid(); };
     const publish = async (candidate: Preview) => {
@@ -846,6 +864,38 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         if (current()) setDirectory(result);
       } else if (kind === 'swap') {
         await swapDirection(current, nextTask);
+      } else if (kind === 'dependencies') {
+        const sourceCatalogue = await readTransferCatalogue(source, nextTask());
+        const targetCatalogue = await readTransferCatalogue(target, nextTask());
+        const pending = chosen.filter(row => !row.target);
+        const selected = [
+          ...chosen.map(row => ({ name: row.source, kind: 'table' as const, target: row.target || row.createName,
+            ...(!row.target ? { mode: 'structure' as const } : {}) })),
+          ...views.map(view => ({ name: view.source, kind: 'view' as const, target: view.name, mode: 'structure' as const })),
+        ];
+        const proposedTargets = new Map(rows.flatMap(row => row.newTarget !== undefined || overrides.get(row.source) === ''
+          ? [[fold(row.source), row.newTarget || row.source] as const] : []));
+        const existing = rows.flatMap(row => row.target ? [{ source: row.source, target: row.target }] : []);
+        const { addedTables, addedViews } = await collectSqliteTransferDependencies({ sourceCatalogue,
+          targetCatalogue, selected, parentTables: existing, proposedTargets,
+          read: objects => readDependencies(source, nextTask(), objects) });
+        if (!current()) return;
+        if (revision !== currentState.current.revision) throw Error(text.changed);
+        const refreshed = { scope, source: sourceCatalogue.filter(item => item.kind === 'table').map(item => item.name),
+          target: targetCatalogue.filter(item => item.kind === 'table').map(item => item.name),
+          sourceViews: sourceCatalogue.filter(item => item.kind === 'view').map(item => item.name),
+          occupied: new Set(targetCatalogue.map(item => fold(item.name))) };
+        clearPlan();
+        if (JSON.stringify([directory?.source, directory?.target]) !== JSON.stringify([refreshed.source, refreshed.target])) clearComparison(true);
+        const nextTables = new Map(overrides);
+        for (const row of pending) nextTables.set(row.source, { newTarget: row.createName });
+        for (const item of addedTables) nextTables.set(item.source, { newTarget: item.name });
+        setDirectory(refreshed); setOverrides(nextTables);
+        setSelected(previous => new Set([...previous, ...addedTables.map(item => item.source)]));
+        setSelectedViews(previous => new Map([...previous, ...addedViews.map(({ source, name }) => [source, name] as const)]));
+        const unnamed = [...addedTables, ...addedViews].filter(item => !item.name).length;
+        setReceipt([addedTables.length || addedViews.length ? text.dependenciesAdded(addedTables.length, addedViews.length) : text.dependenciesSatisfied,
+          unnamed && text.dependencyTargetsRequired(unnamed)].filter(Boolean).join(' '));
       } else if (kind === 'compare') {
         clearPlan(); clearComparison(true);
         const counts = new Map<string, Difference>();
@@ -881,21 +931,16 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         // 只提交本批实际依赖的已有表配对。执行器在独立快照中重新核对这些引用。
         const pairs = new Map(rows.filter(row => row.target).map(row => [fold(row.source), { source: row.source, target: row.target }]));
         const parents = new Map<string, SqliteTableCopyParentPair>();
-        for (const table of pairs.size ? tables : []) {
-          if (!current()) return;
-          const metadata = await invoke('metadata.tableElements', { connectionId: source, database: 'main', table: table.source });
-          for (const key of metadata.foreignKeys) {
-            if (!key.reference) continue;
-            const name = fold(key.reference.table), pair = pairs.get(name);
-            if (pair) parents.set(name, pair);
-          }
-        }
         const renamed = new Map([...pairs].filter(([name, pair]) => name !== fold(pair.target)));
-        for (const view of renamed.size ? views : []) {
-          if (!current()) return;
-          const dependency = await invoke('sqlite.view.dependencies', { connectionId: source, database: 'main', name: view.source });
-          for (const relation of dependency.referenced) {
-            const name = fold(relation.name), pair = renamed.get(name);
+        const related = [
+          ...(pairs.size ? tables.map(({ source: name }) => ({ name, kind: 'table' as const })) : []),
+          ...(renamed.size ? views.map(({ source: name }) => ({ name, kind: 'view' as const })) : []),
+        ];
+        const entries = related.length ? await readDependencies(source, nextTask(), related) : [];
+        for (const entry of entries) {
+          const candidates = entry.kind === 'table' ? pairs : renamed;
+          for (const reference of entry.references) {
+            const name = fold(reference), pair = candidates.get(name);
             if (pair) parents.set(name, pair);
           }
         }
@@ -1034,7 +1079,13 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         onStructureApplied(sentRebuild.target, targetVersion, false, 'rebuild');
       }
     }
-    finally { running.current = undefined; if (live.current) { setBusy(false); setStopping(false); } }
+    finally {
+      running.current = undefined;
+      if (live.current) {
+        if (kind === 'dependencies' && job.cancelled) setReceipt(text.dependenciesStopped);
+        setBusy(false); setStopping(false); setFindingDependencies(false);
+      }
+    }
   }
 
   function stop() {
@@ -1096,6 +1147,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             if (current?.kind === 'create' || (current?.kind === 'columns' || current?.kind === 'rebuild') && current.createdPairs) clearPlan();
             setError(''); setReceipt(''); setIncludeMissingTriggers(event.target.checked);
           }}/>{text.includeMissingTriggers}</label>}
+        <button type="button" disabled={locked || !canFindDependencies} onClick={() => void run('dependencies')}>{text.includeDependencies}</button>
         <button disabled={locked || !canCreate} onClick={() => void run('preview')}>{views.length ? text.previewObjects : text.preview}</button>
         {missing.length > 0 && <button disabled={locked || !canCopyMissingData}
           onClick={() => void run('preview-data')}>{text.previewData}</button>}
@@ -1143,7 +1195,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             const renameChoices = targetProfile?.sqlite.readOnly ? undefined : renameChoicesByTable.get(row.source);
             const selectedChange = selectedChanges.find(group => group.pair.source.table === row.source);
             const status = row.newTarget !== undefined
-              ? row.missing ? text.missingNamed(row.newTarget) : text.newTargetOccupied(row.newTarget)
+              ? row.missing ? text.missingNamed(row.newTarget) : row.newTarget ? text.newTargetOccupied(row.newTarget) : text.dependencyTargetRequired
               : row.missing ? text.missing : text.unpaired;
             return <tr key={row.source}><td><label><input type="checkbox" aria-label={text.select(row.source)} checked={selected.has(row.source)} disabled={locked}
               onChange={event => { const next = new Set(selected); if (event.target.checked) next.add(row.source); else next.delete(row.source); choose(next); }}/>{row.source}</label></td>
@@ -1287,7 +1339,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           aria-label={reviewText.confirmation}
           onChange={event => setConfirmation(event.target.value)}/></Field>
       </fieldset>}
-      {busy && <p role="status">{stopping ? common.stopping : common.pending}</p>}
+      {busy && <p role="status">{stopping ? common.stopping : findingDependencies ? text.checkingDependencies : common.pending}</p>}
       {receipt && <p role="status">{receipt}</p>}
       <ErrorBox message={unknown ? common.unknown : error}/>
     </div>

@@ -29,6 +29,17 @@ it('已有异名父表配对优先于同名对象，原配对失效时停止补�
     .rejects.toThrow('父表配对「parents → renamed」不可用');
 });
 
+it('结构目录中尚未选中的新表名称随补选保留，已占用名称须重新填写', async () => {
+  const request = { read: graph({ report: ['orders'] }), parentTables: [], proposedTargets: new Map([['orders', 'orders_archive']]),
+    selected: [{ name: 'report', kind: 'view' as const, target: 'report_copy', mode: 'structure' as const }],
+    sourceCatalogue: [object('report', 'view'), object('orders')], targetCatalogue: [object('orders')],
+  };
+  expect((await collectSqliteTransferDependencies(request)).addedTables).toEqual([{ source: 'orders', name: 'orders_archive', mode: 'structure' }]);
+  const targetCatalogue = [...request.targetCatalogue, object('orders_archive', 'occupied')];
+  expect((await collectSqliteTransferDependencies({ ...request, targetCatalogue })).addedTables)
+    .toEqual([{ source: 'orders', name: '', mode: 'structure' }]);
+});
+
 it('读取依赖只接收限定的对象和任务编号，拒绝重复关系及文件路径', () => {
   const request = { connectionId: 'sqlite', taskId: '8972ffd0-e6b7-4162-b1b2-288ba3368e21', purpose: 'references', objects: [{ name: 'orders', kind: 'table' }] };
   expect(validateCommand('sqlite.tableTransfer.dependencies', request)).toEqual(request);

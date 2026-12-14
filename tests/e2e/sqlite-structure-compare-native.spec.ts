@@ -1542,7 +1542,7 @@ test('SQLite 多表核对支持字段、索引与触发器原子同步及批量�
   }
 });
 
-test('SQLite 多表结构比较同批补建表和依赖视图', async ({}, info) => {
+test('SQLite 多表结构比较递归补选并同批补建表和视图', async ({}, info) => {
   if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
     throw Error('只允许离线 SQLite 源码验收');
   const sourcePath = join(realpathSync(dataDir), '表和视图来源.sqlite'), targetPath = join(realpathSync(dataDir), '表和视图目标.sqlite');
@@ -1553,12 +1553,15 @@ test('SQLite 多表结构比较同批补建表和依赖视图', async ({}, info)
       CREATE TABLE codes(id INTEGER PRIMARY KEY,label TEXT);
       INSERT INTO codes VALUES(7,'来源标签');
       CREATE TABLE shared(value TEXT);
-      CREATE VIEW detail("条目", "备注") AS SELECT r.id,codes.label FROM records r JOIN codes ON r.code_id=codes.id;
+      CREATE TABLE markers(id INTEGER PRIMARY KEY);
+      CREATE VIEW detail("条目", "备注") AS SELECT r.id,codes.label FROM records r JOIN codes ON r.code_id=codes.id LEFT JOIN markers m ON m.id=r.id;
       CREATE VIEW overview AS SELECT "条目", "备注" FROM detail;
       CREATE VIEW wrong_shape AS SELECT * FROM shared;`);
     target.exec(`CREATE TABLE codes_archive(id INTEGER PRIMARY KEY,label TEXT);
       INSERT INTO codes_archive VALUES(7,'目标标签');
       CREATE TABLE shared(value TEXT,extra TEXT);
+      CREATE INDEX detail ON codes_archive(label);
+      CREATE INDEX markers ON codes_archive(id);
       CREATE VIEW overview AS SELECT 0 AS unrelated;`);
   } finally { source.close(); target.close(); }
   const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
@@ -1570,12 +1573,25 @@ test('SQLite 多表结构比较同批补建表和依赖视图', async ({}, info)
     await pair('records').click();
     await dialog.getByLabel(batch.newTargetName, { exact: true }).fill('records_archive');
     await dialog.getByRole('button', { name: batch.useNewTarget, exact: true }).click();
-    await dialog.getByRole('checkbox', { name: batch.select('records'), exact: true }).check();
+    const selectRecords = dialog.getByRole('checkbox', { name: batch.select('records'), exact: true });
+    await expect(selectRecords).not.toBeChecked();
     await dialog.getByText(batch.missingViews, { exact: true }).click();
     const view = (name: string) => dialog.getByRole('checkbox', { name: batch.selectView(name), exact: true });
-    for (const name of ['overview', 'detail', 'wrong_shape']) await view(name).check();
+    for (const name of ['overview', 'wrong_shape']) await view(name).check();
     const newView = (name: string) => dialog.getByLabel(batch.newViewName(name), { exact: true });
     await newView('overview').fill('overview_archive');
+    await dialog.getByRole('button', { name: batch.includeDependencies, exact: true }).click();
+    const added = dialog.getByRole('status').filter({ hasText: batch.dependenciesAdded(2, 1) });
+    await expect.poll(async () => await added.isVisible() ? '已补选' : (await dialog.getByRole('alert').allTextContents()).join('；')).toBe('已补选');
+    await expect(added).toContainText(batch.dependencyTargetsRequired(2));
+    await expect(selectRecords).toBeChecked();
+    await expect(pair('records')).toContainText('records_archive');
+    await expect(view('detail')).toBeChecked();
+    await expect(newView('detail')).toHaveValue('');
+    await expect(pair('markers')).toHaveText(batch.dependencyTargetRequired);
+    await pair('markers').click();
+    await dialog.getByLabel(batch.newTargetName, { exact: true }).fill('markers_archive');
+    await dialog.getByRole('button', { name: batch.useNewTarget, exact: true }).click();
     await newView('detail').fill('records_archive');
     const preview = dialog.getByRole('button', { name: batch.previewObjects, exact: true });
     await expect(preview).toBeDisabled();
@@ -1615,9 +1631,11 @@ test('SQLite 多表结构比较同批补建表和依赖视图', async ({}, info)
     const check = new DatabaseSync(targetPath);
     try {
       expect(check.prepare('SELECT * FROM records_archive').all()).toEqual([]);
+      expect(check.prepare('SELECT * FROM markers_archive').all()).toEqual([]);
       check.exec('INSERT INTO records_archive VALUES(18,7)');
       expect(check.prepare('SELECT * FROM overview_archive').all()).toEqual([{ 条目: 18, 备注: '目标标签' }]);
       expect(check.prepare('SELECT * FROM overview').all()).toEqual([{ unrelated: 0 }]);
+      expect(check.prepare("SELECT type FROM sqlite_schema WHERE name='detail'").all()).toEqual([{ type: 'index' }]);
     } finally { check.close(); }
 
     await dialog.getByText(batch.missingViews, { exact: true }).click();
@@ -1805,11 +1823,14 @@ test('SQLite 同批修改已有表并补建依赖视图，原生 ALTER 和重建
     expect(columnFact).toMatchObject({ createdViews: ['order_summary'], createdStatements: 1, completedStatements: 2, commitAcknowledged: true });
 
     await table('totals').check();
-    await table('labels').check();
     await chooseColumn('totals', 'amount');
     await dialog.getByText(batch.missingViews, { exact: true }).click();
     await view('total_summary').check();
     await view('wrong_shape').check();
+    await dialog.getByRole('button', { name: batch.includeDependencies, exact: true }).click();
+    await expect(status.filter({ hasText: batch.dependenciesAdded(1, 0) })).toBeVisible();
+    await expect(table('labels')).toBeChecked();
+    await expect(dialog.getByRole('checkbox', { name: batch.selectColumn('totals', 'amount'), exact: true })).toBeChecked();
     const beforeRebuild = inspect();
     await preview.click();
     await expect(sql).toContainText('CREATE TABLE main."labels"');
