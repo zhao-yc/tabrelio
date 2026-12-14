@@ -50,7 +50,7 @@ function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollatio
       {text.reviewLabel(pair.source, pair.target)} · {text.reviewSelected(review.selection.ids.length)}
     </button>
     {expanded && <>
-      <SchemaCompareResults report={review.report} selectedIds={review.selection.ids} disabled={disabled} onSelectionChange={onSelect}/>
+      <SchemaCompareResults report={review.report} selectedIds={review.selection.ids} disabled={disabled} syncTriggers onSelectionChange={onSelect}/>
       <SchemaCompareCollationFields report={review.report} selection={review.selection} disabled={disabled} onChange={onCollation}/>
     </>}
   </section>;
@@ -142,7 +142,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     pair.source.toLowerCase().includes(reviewNeedle) || pair.target.toLowerCase().includes(reviewNeedle));
   const reviewScopes = visibleReviews.flatMap(({ pair, review, locked }) => {
     if (locked) return [];
-    const rows = review.report.rows.filter(row => isSchemaCompareSelectable(row) && (reviewCategory === 'all' || row.category === reviewCategory));
+    const rows = review.report.rows.filter(row => isSchemaCompareSelectable(row, true) && (reviewCategory === 'all' || row.category === reviewCategory));
     const selected = new Set(review.selection.ids);
     return [{
       pair, review,
@@ -519,7 +519,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         return;
       }
       const ids = applySchemaCompareResultsSelection(report, selection.ids,
-        { snapshotId: report.snapshotId, kind: checked ? 'selectVisible' : 'clearVisible', ids: keys });
+        { snapshotId: report.snapshotId, kind: checked ? 'selectVisible' : 'clearVisible', ids: keys }, true);
       next.set(pair, { ...result, review: { report, selection: { ...selection, ids } } });
       changed = true;
     }
@@ -601,7 +601,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         if (actual.connectionId !== expected.connectionId || actual.database !== expected.database || actual.table !== expected.table)
           throw Error(text.batchOrderMismatch);
         entries.push({ snapshotId: fresh.snapshotId, previewId: preview.synchronization.previewId, target: actual,
-          expiresAt: preview.expiresAt, sql: preview.synchronization.sql, warnings: synchronizationWarnings(preview.statements) });
+          expiresAt: preview.expiresAt, sql: preview.synchronization.sql,
+          warnings: [...new Set([...preview.warnings, ...synchronizationWarnings(preview.statements)])],
+          ...(preview.statements.some(item => item.category === 'triggers') ? { triggers: true } : {}) });
       }
       const response = await plan({ target: targetScope.data, plans: entries.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
       if (work.stopped || !alive.current || stagedRef.current !== staged) return;
@@ -754,7 +756,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           const disabled = busy || !services.planBatch || !services.applyBatch || locked;
           return <SchemaCompareBatchReview key={review.report.snapshotId} pair={pair} review={review} disabled={disabled}
             onSelect={event => changeReview(pair, review.report, selection => {
-              const ids = applySchemaCompareResultsSelection(review.report, selection.ids, event);
+              const ids = applySchemaCompareResultsSelection(review.report, selection.ids, event, true);
               if (ids.length === selection.ids.length && ids.every((id, index) => id === selection.ids[index])) return selection;
               return { ...selection, ids };
             })}
@@ -774,18 +776,20 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         </li>)}</ol>}
         <button disabled={previewSize < 2 || previewSize > schemaCompareLimits.snapshots || busy} onClick={() => void previewBatch()}>{planning ? text.planning : text.batchPlan}</button>
         {batchPreview && <>
-          {services.exportSql && targetScope.success && <StructureScriptExport
+          {services.exportSql && targetScope.success && !batchPreview.ordered.some(item => item.triggers) && <StructureScriptExport
             key={batchPreview.ordered.map(item => item.previewId).join(':')} disabled={busy}
             save={exportBatchScript}/>}
           <Field label={text.batchConfirm}><input type="text" aria-label={text.batchConfirm} value={confirmation} onChange={event => setConfirmation(event.target.value)}/></Field>
-          <label><input type="checkbox" aria-label={text.batchRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {text.batchRisk}</label>
+          <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/>
+            {batchPreview.ordered.some(item => item.triggers) ? text.batchTriggerRisk : text.batchRisk}</label>
           <button className="primary" disabled={!acknowledge || confirmation !== target.database} onClick={() => void synchronizeBatch()}>{text.batchApply}</button>
         </>}
       </fieldset>}
       {receipt && <section aria-label={text.batchReceipt} role="region">
         <p>{receipt.status === 'verified' ? text.batchDone : text.batchIncomplete}</p>
         {receipt.message && <p>{receipt.message}</p>}
-        <ul>{receipt.tables.map(item => <li key={item.target.table}>{item.target.database}.{item.target.table} · {text[item.status]}{item.message && ' · ' + item.message}</li>)}</ul>
+        <ul>{receipt.tables.map(item => <li key={item.target.table}>{item.target.database}.{item.target.table} · {text[item.status]}
+          {item.changed > 0 && ' · ' + text.batchChanged(item.changed)}{item.message && ' · ' + item.message}</li>)}</ul>
       </section>}
     </div>
     <footer className="modal-footer">

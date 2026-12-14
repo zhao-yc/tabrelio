@@ -11,11 +11,12 @@ import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
 import { addsSchemaForeignKey, schemaForeignKeyRelationKey, schemaForeignKeyTableNameKey } from './schemaCompareForeignKeys';
 import { schemaCollationChoices, schemaTableOptionsSignature } from './schemaCompareTableOptions';
 import { schemaColumnCollationChoices } from './schemaCompareColumnCollation';
-import { schemaCompareExportSqlSchema, type SchemaCompareScript } from '../shared/schemaCompare';
+import { schemaCompareExportSqlSchema, type SchemaCompareApplyResult, type SchemaCompareScript } from '../shared/schemaCompare';
 import { mysqlStructureScript } from './schemaCompareScript';
 import { usesPortableSchemaDefinitions } from './schemaComparePortable';
 import { isSchemaRowFormat } from './schemaCompareRowFormat';
-import { applySchemaTriggerChanges, planSchemaTriggerChanges, readSchemaTriggerSource, type SchemaTriggerPlan } from './schemaCompareTriggerSync';
+import { applySchemaTriggerChanges, executeSchemaTriggerChanges, planSchemaTriggerChanges, prepareSchemaTriggerChanges, readSchemaTriggerSource,
+  schemaTriggerLockTargets, withSchemaTriggerLocks, type SchemaTriggerPlan } from './schemaCompareTriggerSync';
 
 interface Host {
   read(target: SchemaCompareTarget, taskId: string, foreignKeyCandidates?: readonly string[], encodingSource?: SchemaEncodingSource): Promise<SchemaComparisonSnapshot>;
@@ -177,7 +178,6 @@ export class SchemaCompareTasks {
       if (!snapshot || !plan || plan.id !== item.previewId || snapshot.owner !== owner || snapshot.revision !== revision ||
           snapshot.target.target.connectionId !== checked.target.connectionId || snapshot.target.target.database !== checked.target.database)
         throw Error('有同步预览已失效或不属于确认的目标库，请重新比较');
-      if (plan.triggers) throw Error('触发器同步需在单表窗口确认执行。');
       return { snapshot, plan };
     });
     const targets = entries.map(({ snapshot }) => snapshot.target.target);
@@ -188,9 +188,20 @@ export class SchemaCompareTasks {
     const newKeys = entries.flatMap(({ plan }) => plan.preview.statements.filter(addsSchemaForeignKey)
       .flatMap(item => [item.name.toLowerCase(), ...(item.foreignKeyReplacement ? [item.foreignKeyReplacement.temporaryName.toLowerCase()] : [])]));
     if (new Set(newKeys).size !== newKeys.length) throw Error('批量预览中的新增外键名称冲突，请调整后重试');
+    const triggerEntries = entries.flatMap(({ snapshot, plan }, index) => plan.triggers ? [{ snapshot, triggers: plan.triggers, index }] : []);
+    const triggerNames = triggerEntries.flatMap(({ triggers }) => triggers.steps.map(step => step.name.toLowerCase()));
+    if (new Set(triggerNames).size !== triggerNames.length) throw Error('批量预览中的触发器名称冲突，请拆开同步后重新比较。');
+    if (triggerEntries.length && !this.host.readTriggers) throw Error('无法重新核对批次的来源触发器。');
+    const triggerLocks = new Map(triggerEntries.flatMap(({ snapshot, triggers }) => schemaTriggerLockTargets(snapshot.target.target, triggers))
+      .map(target => [schemaForeignKeyRelationKey(first, target), target]));
+    for (const { snapshot, plan } of entries) {
+      if (!plan.triggers && triggerLocks.has(schemaForeignKeyRelationKey(first, snapshot.target.target)) &&
+          plan.preview.statements.some(statement => !isSchemaRowFormat(statement) && (statement.category !== 'tableOptions' || statement.name !== 'COMMENT')))
+        throw Error(`触发器依赖的目标表 ${JSON.stringify(snapshot.target.target.table)} 同批还有影响定义的变更，请先同步该表结构，再重新比较触发器。`);
+    }
     const { order, dependencies } = orderSchemaCompareBatch(entries.map(({ snapshot, plan }) =>
       ({ source: snapshot.source, target: snapshot.target, preview: plan.preview })));
-    return { entries, targets, first, order, dependencies };
+    return { entries, targets, first, order, dependencies, triggerEntries, triggerLocks };
   }
 
   planBatch(input: unknown, revision: number, owner: string): SchemaCompareBatchPlan {
@@ -224,41 +235,77 @@ export class SchemaCompareTasks {
     const write = this.host.writeBatch;
     if (!write) throw Error('批量结构同步不可用');
     if (this.batchBytes) throw Error('已有批量结构同步正在执行');
-    const { entries, targets, first, order } = this.resolveBatch(checked, revision, owner);
+    const { entries, targets, first, order, triggerEntries, triggerLocks } = this.resolveBatch(checked, revision, owner);
     if (order.some((index, position) => index !== position)) throw Error('批量执行顺序与父键依赖不符，请先重新生成批量预览并核对顺序');
     const result: SchemaCompareBatchApplyResult = { status: 'incomplete',
       tables: targets.map(target => ({ target, status: 'not-sent', changed: 0, warningCount: null })) };
     const expires = Math.min(...entries.map(({ snapshot }) => Date.parse(snapshot.report.expiresAt)));
     const plannedTables = new Set(targets.map(target => schemaForeignKeyRelationKey(first, target)));
-    const check = () => { if (expires <= this.now()) throw Error('批量预览已过期，已停止后续 ALTER'); };
+    const check = () => { if (expires <= this.now()) throw Error('批量预览已过期，已停止后续同步。'); };
     let current: number | undefined, submitted = false;
     // 消费后执行闭包仍持有原定义，继续计入结构比较的全局内存预算。
     this.batchBytes = entries.reduce((sum, { snapshot }) => sum + snapshot.bytes, 0);
     for (const item of checked.plans) this.snapshots.delete(item.snapshotId);
     try {
-      this.emit({ taskId: checked.taskId, status: 'running', progress: 0, message: '复核全部目标表' });
-      await write(targets, checked.taskId, async context => {
+      this.emit({ taskId: checked.taskId, status: 'running', progress: 0, message: triggerEntries.length ? '复核来源触发器和目标表' : '复核全部目标表' });
+      const guards: (typeof triggerEntries[number] & { crossFamily: boolean; proofs: Awaited<ReturnType<typeof readSchemaTriggerSource>> })[] = [];
+      for (const { snapshot, triggers, index } of triggerEntries) {
+        current = index;
+        check();
+        const crossFamily = snapshot.source.context.dialect !== snapshot.target.context.dialect;
+        const proofs = await this.host.readTriggers!(snapshot.source.target, checked.taskId,
+          context => readSchemaTriggerSource(context, snapshot.source, triggers, crossFamily));
+        guards.push({ index, snapshot, triggers, crossFamily, proofs });
+      }
+      const locks = [...triggerLocks.values()];
+      const executionTargets = [...new Map([...targets, ...locks].map(target => [schemaForeignKeyRelationKey(first, target), target])).values()];
+      const structuralEntries = entries.length - guards.length;
+      const record = (index: number, receipt: SchemaCompareApplyResult) => {
+        result.tables[index] = receipt;
+        submitted = false;
+        if (receipt.status === 'verified') return true;
+        result.message = receipt.status === 'rejected' ? '服务器已拒绝当前变更，已停止后续同步。' : '有表的执行结果需重新核对，已停止后续同步。';
+        return false;
+      };
+      const triggerPhase = (context: StructureTaskContext, execute: boolean, normalized: boolean) => withSchemaTriggerLocks(context, locks, async () => {
+        const prepared: { index: number; change: Awaited<ReturnType<typeof prepareSchemaTriggerChanges>> }[] = [];
+        for (const { index, snapshot, triggers, crossFamily, proofs } of guards) {
+          current = index;
+          check();
+          const target: SchemaComparisonSnapshot = normalized || prepared.length ? { ...snapshot.target, originalMode: first.normalizedMode } : snapshot.target;
+          prepared.push({ index, change: await prepareSchemaTriggerChanges(context, target, triggers, proofs, crossFamily) });
+        }
+        if (!execute) return;
+        for (const { index, change } of prepared) {
+          current = index;
+          check();
+          const receipt = await executeSchemaTriggerChanges(context, change, () => { submitted = true; }, check);
+          if (!record(index, receipt)) return;
+        }
+        current = undefined;
+      });
+      await write(executionTargets, checked.taskId, async context => {
         await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
-        for (const [index, { snapshot, plan }] of entries.entries()) {
+        if (!structuralEntries) { await triggerPhase(context, true, false); return; }
+        const structural = entries.slice(0, structuralEntries);
+        for (const [index, { snapshot, plan }] of structural.entries()) {
           current = index;
           check();
           // 首次读取会规范执行连接的 SQL 模式，后续比较应核对这个已确认的模式。
           const target = index ? { ...snapshot.target, originalMode: first.normalizedMode } : snapshot.target;
           await checkSchemaSynchronizationTarget(context, snapshot.source, target, plan.preview, plannedTables);
         }
-        for (const [index, { snapshot, plan }] of entries.entries()) {
+        // ALTER 可能改变表锁，混合批次先预检触发器，表结构完成后重新加锁并复核再安装。
+        if (guards.length) await triggerPhase(context, false, true);
+        for (const [index, { snapshot, plan }] of structural.entries()) {
           current = index;
           submitted = false;
           check();
           const target = { ...snapshot.target, originalMode: first.normalizedMode };
           const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => { submitted = true; }, check);
-          result.tables[index] = receipt;
-          submitted = false;
-          if (receipt.status !== 'verified') {
-            result.message = receipt.status === 'rejected' ? '服务器已拒绝当前 ALTER，已停止后续操作。' : '有表的执行结果需重新核对，已停止后续 ALTER。';
-            return;
-          }
+          if (!record(index, receipt)) return;
         }
+        if (guards.length) await triggerPhase(context, true, true);
         current = undefined;
       }, () => submitted);
       if (result.tables.every(table => table.status === 'verified')) result.status = 'verified';
@@ -266,10 +313,10 @@ export class SchemaCompareTasks {
       const table = current === undefined ? undefined : result.tables[current];
       if (submitted && table) {
         table.status = 'unverified';
-        result.message = '有 ALTER 已发送但结果未确认。请重新比较，避免重复执行。';
+        result.message = '有 DDL 已发送但结果未确认。请重新比较，避免重复执行。';
       } else if (table?.status === 'not-sent') {
         table.message = reason instanceof Error ? reason.message : String(reason);
-        result.message = '已停止后续 ALTER，请查看表级回执。';
+        result.message = '已停止后续同步，请查看表级回执。';
       } else {
         result.message = reason instanceof Error ? reason.message : String(reason);
       }

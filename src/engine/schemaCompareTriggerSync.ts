@@ -1,6 +1,6 @@
 import { mysqlDataTransferLimits, mysqlDataTransferTableKey } from '../shared/mysqlDataTransfer';
 import type { ResultSetHeader } from 'mysql2';
-import { schemaCompareTriggerChange, type SchemaCompareApplyResult, type SchemaCompareResult } from '../shared/schemaCompare';
+import { schemaCompareTriggerChange, type SchemaCompareApplyResult, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import type { MysqlDataTransferTableReference } from '../shared/mysqlDataTransfer';
 import { assertNewTriggerNames, assertTransferTriggerCompilations, assertTransferTriggerWritten, checkTransferTriggerDependencies, checkTransferTriggerSession,
   readTriggerDependency, transferTriggerSql, writeTransferTrigger, type TransferTrigger, type TriggerDependency } from './mysqlDataTransferTriggers';
@@ -182,63 +182,89 @@ async function verifyOrRestoreTrigger(context: StructureTaskContext, snapshot: S
   } catch { return undefined; }
 }
 
-/** 持有触发表和依赖表的锁核对后逐项执行。回执只统计读回确认的变更。 */
-export async function applySchemaTriggerChanges(context: StructureTaskContext, snapshot: SchemaComparisonSnapshot,
-  plan: SchemaTriggerPlan, proofs: TriggerDependency[], crossFamily: boolean, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
-  const target = snapshot.target, { database, table } = target, { dialect } = snapshot.context;
-  const refs = new Set([qualified(database, table), ...[...proofs, ...plan.recoveryDependencies]
-    .map(({ target }) => qualified(target!.database, target!.table))]);
-  const result: SchemaCompareApplyResult = { target, status: 'unverified', changed: 0, warningCount: 0 };
-  const installs = plan.steps.flatMap(step => step.action === 'drop' ? [] : [step.install]);
-  const recoveries = plan.steps.flatMap(step => step.action === 'replace' ? [step.restore] : []);
+/** 全部需要保护的表均来自可信计划，批量调用方合并后一次获取显式锁。 */
+export function schemaTriggerLockTargets(target: SchemaCompareTarget, plan: SchemaTriggerPlan): SchemaCompareTarget[] {
+  return [target, ...[...plan.dependencies, ...plan.recoveryDependencies].map(({ target: ref }) => ({ ...target, ...ref! }))];
+}
+
+export async function withSchemaTriggerLocks<T>(context: StructureTaskContext, targets: readonly SchemaCompareTarget[], action: () => Promise<T>): Promise<T> {
+  const refs = new Set(targets.map(({ database, table }) => qualified(database, table)));
   await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
   await structureTaskQuery(context, 'LOCK TABLES ' + [...refs].sort().map(ref => ref + ' WRITE').join(', '));
-  try {
-    await verifyTriggerSnapshot(context, snapshot);
-    const { account, grants, mode } = await checkTransferTriggerSession(context, target, [table], dialect, [...installs, ...recoveries]);
-    if (recoveries.some(trigger => trigger.sourceDefiner !== account)) throw Error('同名替换要求旧触发器的定义者与目标连接账号一致。');
-    if (installs.length && (!hasDirectMysqlTablePrivilege(grants, target, mode, 'SELECT') ||
-        plan.setsNew && !hasDirectMysqlTablePrivilege(grants, target, mode, 'UPDATE')))
-      throw Error('目标触发器定义者缺少触发表所需的直接读取或更新权限。');
-    for (const { target: ref, privileges } of plan.recoveryDependencies) {
-      if (!ref || [...privileges, 'SELECT' as const].some(privilege => !hasDirectMysqlTablePrivilege(grants, { ...target, ...ref }, mode, privilege)))
-        throw Error('目标连接缺少恢复旧触发器所需的依赖表权限。');
-    }
-    await assertNewTriggerNames(context, target, plan.steps.filter(step => step.action === 'add').map(step => step.name));
-    await checkTransferTriggerDependencies(context, target, proofs, grants, mode, crossFamily ? new Map() : undefined);
-    await assertTransferTriggerCompilations(context, target, [{ name: table }], [...installs, ...recoveries], true);
-    for (const step of plan.steps) {
-      let sent = false;
-      const sending = () => { sent = true; submitting(); };
-      try {
-        check();
-        if (step.action !== 'add' && step.dropSql) {
-          const { rows } = await structureTaskQuery<ResultSetHeader>(context, step.dropSql, sending);
-          if (rows.warningStatus !== 0 || (await triggerRows(context, database, [table])).some(row => row.name === step.name))
-            throw Error('旧触发器移除未获确认。');
-        }
-        if (step.action !== 'drop') await writeTransferTrigger(context, target, step.install, [{ dialect }], account, sending, () => {});
-        result.changed++;
-      } catch (reason) {
-        if (!sent && !result.changed) throw reason;
-        const recovery = sent && step.action === 'replace' ? await verifyOrRestoreTrigger(context, snapshot, step.restore, account, submitting) : undefined;
-        result.warningCount = null;
-        result.message = '已回读 ' + result.changed + ' 项变更。「' + step.name + '」的变更未确认，后续操作已停止。' +
-          (recovery ?? '请重新比较实际定义。');
-        return result;
+  try { return await action(); }
+  finally { await structureTaskQuery(context, 'UNLOCK TABLES'); }
+}
+
+interface PreparedSchemaTriggerChanges {
+  snapshot: SchemaComparisonSnapshot; plan: SchemaTriggerPlan; account: string; installs: number;
+}
+
+/** 已持锁时核对整张表的触发器变更，预检阶段没有 DDL。 */
+export async function prepareSchemaTriggerChanges(context: StructureTaskContext, snapshot: SchemaComparisonSnapshot,
+  plan: SchemaTriggerPlan, proofs: TriggerDependency[], crossFamily: boolean): Promise<PreparedSchemaTriggerChanges> {
+  const target = snapshot.target, { table } = target, { dialect } = snapshot.context;
+  const installs = plan.steps.flatMap(step => step.action === 'drop' ? [] : [step.install]);
+  const recoveries = plan.steps.flatMap(step => step.action === 'replace' ? [step.restore] : []);
+  await verifyTriggerSnapshot(context, snapshot);
+  const { account, grants, mode } = await checkTransferTriggerSession(context, target, [table], dialect, [...installs, ...recoveries]);
+  if (recoveries.some(trigger => trigger.sourceDefiner !== account)) throw Error('同名替换要求旧触发器的定义者与目标连接账号一致。');
+  if (installs.length && (!hasDirectMysqlTablePrivilege(grants, target, mode, 'SELECT') ||
+      plan.setsNew && !hasDirectMysqlTablePrivilege(grants, target, mode, 'UPDATE')))
+    throw Error('目标触发器定义者缺少触发表所需的直接读取或更新权限。');
+  for (const { target: ref, privileges } of plan.recoveryDependencies) {
+    if (!ref || [...privileges, 'SELECT' as const].some(privilege => !hasDirectMysqlTablePrivilege(grants, { ...target, ...ref }, mode, privilege)))
+      throw Error('目标连接缺少恢复旧触发器所需的依赖表权限。');
+  }
+  await assertNewTriggerNames(context, target, plan.steps.filter(step => step.action === 'add').map(step => step.name));
+  await checkTransferTriggerDependencies(context, target, proofs, grants, mode, crossFamily ? new Map() : undefined);
+  await assertTransferTriggerCompilations(context, target, [{ name: table }], [...installs, ...recoveries], true);
+  return { snapshot, plan, account, installs: installs.length };
+}
+
+/** 持有原预检锁时逐项执行，回执只统计读回确认的 DDL。 */
+export async function executeSchemaTriggerChanges(context: StructureTaskContext, prepared: PreparedSchemaTriggerChanges,
+  submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
+  const { snapshot, plan, account, installs } = prepared;
+  const target = snapshot.target, { database, table } = target, { dialect } = snapshot.context;
+  const result: SchemaCompareApplyResult = { target, status: 'unverified', changed: 0, warningCount: 0 };
+  for (const step of plan.steps) {
+    let sent = false;
+    const sending = () => { sent = true; submitting(); };
+    try {
+      check();
+      if (step.action !== 'add' && step.dropSql) {
+        const { rows } = await structureTaskQuery<ResultSetHeader>(context, step.dropSql, sending);
+        if (rows.warningStatus !== 0 || (await triggerRows(context, database, [table])).some(row => row.name === step.name))
+          throw Error('旧触发器移除未获确认。');
       }
-    }
-    const after = await readSchemaCompareTriggers(context, target, dialect);
-    const modified = new Set(plan.steps.map(step => step.name));
-    const retained = new Map(snapshot.triggers!.definitions.filter(entry => !modified.has(entry.name))
-      .map(({ order: _order, ...entry }) => [entry.name, JSON.stringify(entry)]));
-    const preserved = after.definitions.every(({ order: _order, ...entry }) =>
-      retained.has(entry.name) ? retained.get(entry.name) === JSON.stringify(entry) : !entry.reason);
-    if (after.unavailable || !preserved || after.definitions.length !== retained.size + installs.length ||
-        [...plan.finalOrder].some(([key, names]) => names.join('\0') !== after.definitions.filter(entry => group(entry) === key).map(entry => entry.name).join('\0'))) {
-      result.message = '触发器变更已回读，最终目录或执行顺序尚未确认，请重新比较。';
+      if (step.action !== 'drop') await writeTransferTrigger(context, target, step.install, [{ dialect }], account, sending, () => {});
+      result.changed++;
+    } catch (reason) {
+      if (!sent && !result.changed) throw reason;
+      const recovery = sent && step.action === 'replace' ? await verifyOrRestoreTrigger(context, snapshot, step.restore, account, submitting) : undefined;
+      result.warningCount = null;
+      result.message = '已回读 ' + result.changed + ' 项变更。「' + step.name + '」的变更未确认，后续操作已停止。' +
+        (recovery ?? '请重新比较实际定义。');
       return result;
     }
-    return { ...result, status: 'verified' };
-  } finally { await structureTaskQuery(context, 'UNLOCK TABLES'); }
+  }
+  const after = await readSchemaCompareTriggers(context, target, dialect);
+  const modified = new Set(plan.steps.map(step => step.name));
+  const retained = new Map(snapshot.triggers!.definitions.filter(entry => !modified.has(entry.name))
+    .map(({ order: _order, ...entry }) => [entry.name, JSON.stringify(entry)]));
+  const preserved = after.definitions.every(({ order: _order, ...entry }) =>
+    retained.has(entry.name) ? retained.get(entry.name) === JSON.stringify(entry) : !entry.reason);
+  if (after.unavailable || !preserved || after.definitions.length !== retained.size + installs ||
+      [...plan.finalOrder].some(([key, names]) => names.join('\0') !== after.definitions.filter(entry => group(entry) === key).map(entry => entry.name).join('\0'))) {
+    result.message = '触发器变更已回读，最终目录或执行顺序尚未确认，请重新比较。';
+    return result;
+  }
+  return { ...result, status: 'verified' };
+}
+
+/** 单表入口复用批量执行的预检和回执，预检与执行之间持续持锁。 */
+export async function applySchemaTriggerChanges(context: StructureTaskContext, snapshot: SchemaComparisonSnapshot,
+  plan: SchemaTriggerPlan, proofs: TriggerDependency[], crossFamily: boolean, submitting: () => void, check: () => void): Promise<SchemaCompareApplyResult> {
+  return withSchemaTriggerLocks(context, schemaTriggerLockTargets(snapshot.target, plan), async () =>
+    executeSchemaTriggerChanges(context, await prepareSchemaTriggerChanges(context, snapshot, plan, proofs, crossFamily), submitting, check));
 }

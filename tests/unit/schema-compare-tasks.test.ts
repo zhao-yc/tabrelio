@@ -82,3 +82,46 @@ describe('跨连接比较任务与快照生命周期', () => {
     gates.splice(0).forEach(resolve => resolve()); await vi.waitFor(() => expect(gates).toHaveLength(2)); gates.splice(0).forEach(resolve => resolve()); await Promise.all([first, second]);
   });
 });
+
+describe('批量触发器计划的作用域检查', () => {
+  const owner = 'batch-owner';
+  const scope = { connectionId: 'destination', database: 'target' };
+
+  function table(name: string, side: 'source' | 'target', trigger?: string, addedColumn = false) {
+    const result = snapshot(addedColumn ? '`id` int, `extra` int' : '`id` int', name, side);
+    result.target.connectionId = side === 'target' ? scope.connectionId : 'origin';
+    result.namespace = { serverIdentity: side, identifierCase: 0 };
+    result.originalMode = result.normalizedMode = 'STRICT_TRANS_TABLES';
+    result.triggers = { definitions: trigger ? [{ name: trigger, order: 1, body: 'INSERT INTO parent VALUES (NEW.id)',
+      event: 'INSERT', timing: 'AFTER', definer: 'owner@%', sqlMode: 'STRICT_TRANS_TABLES', charset: 'utf8mb4',
+      collation: 'utf8mb4_bin', databaseCollation: 'utf8mb4_bin' }] : [] };
+    return result;
+  }
+
+  function fixture(sources: ReturnType<typeof table>[], targets: ReturnType<typeof table>[]) {
+    const read = vi.fn(async ({ table, database }: typeof source.target) =>
+      (database === 'source' ? sources : targets).find(snapshot => snapshot.target.table === table)!);
+    const unused = async (): Promise<never> => { throw Error('预览阶段不应执行数据库写入'); };
+    const tasks = new SchemaCompareTasks({ read, cancel: async () => {}, write: unused, writeBatch: unused, readTriggers: unused }, () => {});
+    async function preview(index: number, category: 'columns' | 'triggers', name: string) {
+      const report = await tasks.compare({ source: sources[index].target, target: targets[index].target, taskId: 'preview' + index }, 1, owner);
+      const preview = tasks.preview({ snapshotId: report.snapshotId, selections: [{ category, name }] }, 1, owner);
+      expect(preview.synchronization).toBeDefined();
+      return { snapshotId: report.snapshotId, previewId: preview.synchronization!.previewId };
+    }
+    return { tasks, preview };
+  }
+
+  it('拒绝同一数据库下的跨表触发器重名', async () => {
+    const { tasks, preview } = fixture([table('a', 'source', 'audit'), table('b', 'source', 'audit')], [table('a', 'target'), table('b', 'target')]);
+    const plans = [await preview(0, 'triggers', 'audit'), await preview(1, 'triggers', 'audit')];
+    expect(() => tasks.planBatch({ target: scope, plans }, 1, owner)).toThrow('触发器名称冲突');
+  });
+
+  it('触发器依赖表同批修改字段时，预览拒绝使用旧结构证明授权安装', async () => {
+    const { tasks, preview } = fixture([table('a', 'source', 'audit'), table('parent', 'source', undefined, true)],
+      [table('a', 'target'), table('parent', 'target')]);
+    const plans = [await preview(0, 'triggers', 'audit'), await preview(1, 'columns', 'extra')];
+    expect(() => tasks.planBatch({ target: scope, plans }, 1, owner)).toThrow('触发器依赖的目标表 "parent" 同批还有影响定义的变更');
+  });
+});

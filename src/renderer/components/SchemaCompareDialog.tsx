@@ -36,6 +36,7 @@ export interface SchemaCompareDialogProps {
 export interface SchemaCompareSides { source: SchemaCompareTarget; target: SchemaCompareTarget; }
 export interface SchemaCompareStagedPlan {
   snapshotId: string; previewId: string; target: SchemaCompareTarget; sql: string; expiresAt: string; warnings: string[];
+  triggers?: true;
 }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
 interface AcceptedSelection extends SchemaCompareSelection {
@@ -191,8 +192,10 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     if (!onStage || !draft || !plan || !report || draft.selection !== acceptedSelection.current ||
         draft.selection.report !== report || snapshot.current !== report.snapshotId || selectionBlocked.current ||
         !alive.current || currentEpoch.current !== epoch || closeRequested.current) return;
+    const triggers = draft.value.statements.some(item => item.category === 'triggers');
     if (!onStage({ snapshotId: report.snapshotId, previewId: plan.previewId, target: draft.value.target, sql: plan.sql,
-        expiresAt: draft.value.expiresAt, warnings: synchronizationWarnings(draft.value.statements) })) return;
+        expiresAt: draft.value.expiresAt, warnings: [...new Set([...draft.value.warnings, ...synchronizationWarnings(draft.value.statements)])],
+        ...(triggers ? { triggers: true } : {}) })) return;
     snapshot.current = null;
     acceptedSelection.current = null; acceptedPreview.current = null;
     closeRequested.current = true;
@@ -240,7 +243,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         <Field label={text.syncTarget}><input type="text" aria-label={text.syncTarget} value={confirmation} onChange={event => setConfirmation(event.target.value)} placeholder={preview.target.database + '.' + preview.target.table}/></Field>
         <label><input type="checkbox" aria-label={syncRisk} checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)}/> {syncRisk}</label>
         <button onClick={synchronize} disabled={!acknowledge || confirmation !== preview.target.database + '.' + preview.target.table}>{text.sync}</button>
-        {onStage && !triggerPreview && <button onClick={stage}>{batchText.stage}</button>}
+        {onStage && <button onClick={stage}>{batchText.stage}</button>}
       </fieldset>}
       <details className="schema-compare-limits"><summary>{text.limits}</summary><ul>{report.ignored.map(reason => <li key={reason}>{reason}</li>)}</ul><details><summary>{text.rawTail}</summary>{report.ignoredFragments.map(fragment => <div key={fragment.side}><strong>{fragment.side === 'source' ? text.source : text.target}</strong><pre>{fragment.rawSql}</pre></div>)}</details></details></>}
   </div><footer className="modal-footer"><button className="primary" disabled={busy || closing || previewBusy} onClick={compare}>{text.start}</button><button disabled={!busy || closing} onClick={() => void cancel().catch(reason => setError(reason instanceof Error ? reason.message : text.failed))}>{text.cancel}</button><button disabled={!report || !selected.length || selected.length > 100 || busy || closing || previewBusy} onClick={generatePreview}>{text.preview}</button><button disabled={!preview?.statements.length || busy || closing || previewBusy} onClick={() => void savePreview()}>{text.save}</button><span className="grow"/><button disabled={closing} onClick={() => void close()}>{closeLabel}</button></footer></Modal>;

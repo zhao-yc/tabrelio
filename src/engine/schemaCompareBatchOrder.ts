@@ -12,7 +12,7 @@ interface Entry {
   preview: SchemaComparePreview;
 }
 
-/** 只排列已选 ALTER。父键已经存在时不虚构依赖，也不拆分或补加未获确认的语句。 */
+/** 先完成表结构，再锁定触发器及依赖表，避免后续 ALTER 释放触发器阶段的持锁范围。 */
 export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: number[]; dependencies: SchemaCompareBatchPlan['dependencies'] } {
   const first = entries[0].target;
   if (!first.namespace) throw Error('批量结构同步无法确认目标命名空间');
@@ -22,6 +22,7 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
   const targetIndexes = entries.map(({ target }) => readSchemaCompareIndexes(structureDocumentOf(target)).indexes);
   const finalIndexes = entries.map(({ source, preview }, i) => schemaCompareFinalIndexes(targetIndexes[i],
     readSchemaCompareIndexes(structureDocumentOf(source)).indexes, preview.statements));
+  const triggerPlans = entries.map(({ preview }) => preview.statements.some(statement => statement.category === 'triggers'));
 
   for (const [index, { source, target, preview }] of entries.entries()) {
     const additions = preview.statements.filter(addsSchemaForeignKey);
@@ -49,7 +50,7 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
   // 批次最多八张表，每轮先取原顺序中已就绪的表，保持无依赖项的既有相对顺序。
   const pending = entries.map((_, i) => i), order: number[] = [];
   while (pending.length) {
-    const ready = pending.findIndex(index => required[index].size === 0);
+    const ready = pending.findIndex(index => required[index].size === 0 && (!triggerPlans[index] || pending.every(item => triggerPlans[item])));
     if (ready < 0) throw Error('批量预览存在循环外键依赖，请先同步父键，再预览外键');
     const [next] = pending.splice(ready, 1);
     order.push(next);

@@ -18,6 +18,16 @@ function entry(table: string, sourceExtra: string[], targetExtra: string[], sele
 }
 
 describe('批量结构同步外键依赖', () => {
+  it('混合批次先执行已排序的表结构，再保留触发器计划的相对顺序', () => {
+    const triggerA = entry('a', [], [], [['triggers', 'audit_a']]);
+    const triggerB = entry('b', [], [], [['triggers', 'audit_b']]);
+    const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
+    const parent = entry('parent', [unique], [], [['indexes', 'uq']]);
+    expect(orderSchemaCompareBatch([triggerA, child, triggerB, parent])).toEqual({
+      order: [3, 1, 0, 2], dependencies: [{ table: 'child', parentTable: 'parent', foreignKey: 'fk_child' }],
+    });
+    expect(orderSchemaCompareBatch([triggerB, triggerA]).order).toEqual([0, 1]);
+  });
   it('按已选择的新增父键将父表移到子表之前，无依赖表按就绪顺序保留', () => {
     const child = entry('child', [childIndex, foreign('fk_child', 'parent')], [childIndex], [['foreignKeys', 'fk_child']]);
     const parent = entry('parent', [unique], [], [['indexes', 'uq']]);
