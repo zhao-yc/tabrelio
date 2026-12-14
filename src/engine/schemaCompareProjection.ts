@@ -214,7 +214,7 @@ export function compareSchemaSnapshots(source: SchemaComparisonSnapshot, target:
   return { source: { ...source.target }, target: { ...target.target }, direction: 'source-to-target', mode: 'read-only-definition', rows, counts, comparable: counts.unknown === 0,
     sourceVersion: source.serverVersion, targetVersion: target.serverVersion,
     ignored: ['比较两张明确配对表的字段、主键/索引、出向外键、表级 CHECK、普通表注释、表默认编码及已核对的 InnoDB 行格式；不代表完整 M02 已完成',
-      ...(source.triggers && target.triggers ? ['触发器比较需要直接 TRIGGER 权限。单表窗口可单独预览并补建目标缺少的触发器。'] : []),
+      ...(source.triggers && target.triggers ? ['触发器比较需要直接 TRIGGER 权限。单表窗口可单独预览触发器的新增、替换或移除。'] : []),
       '未涵盖的表选项、分区、列内检查、入向外键及其它对象保留在范围说明中', portableDefinitions ? '跨版本或跨系列按已选库配对外键的库内同名父表，并将自引用指向已选目标表。' : '名称精确且区分大小写配对；不推断重命名，不自动映射父库/父表', '默认值与表达式保守按精确定义比较；不证明跨版本语义等价', '两个独立读取时点不构成跨服务器事务快照；只拒绝读取期间已观察到的变化', '比较阶段不执行 DDL；SQL 审查稿的支持范围另行列出'],
     ignoredFragments: [{ side: 'source', category: 'tableOptions', rawSql: sourceTail },
       { side: 'target', category: 'tableOptions', rawSql: targetTail }] };

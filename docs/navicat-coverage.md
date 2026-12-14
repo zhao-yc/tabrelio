@@ -10,7 +10,7 @@ SQLite 批量数据传输可为新建表和视图递归补选依赖，沿用目�
 
 MySQL 和 MariaDB 结构比较目录可为待补建对象递归补选外键父表、底表、视图及触发器引用的同库依赖。已有异名表及视图配对可带入补建预览，名称冲突的依赖可指定空闲目标名。M02 继续为部分覆盖。[递归补选依赖对象](development/schema-compare-connected-preview.md#递归补选依赖对象)
 
-MySQL 与 MariaDB 可在单表及批量结构比较中对照已有表的触发器定义、顺序和保存设置。单表可补建目标缺少的触发器，沿用同库表配对和对应执行顺序，并在目标锁内核对后安装。目录权限不足时报告不可可靠比较。M02 继续为部分覆盖。[比较已有表的触发器](development/schema-compare-connected-preview.md#比较已有表的触发器)
+MySQL 与 MariaDB 可在单表及批量结构比较中对照已有表的触发器定义、顺序和保存设置。单表可新增、替换同名及移除目标独有的触发器。同步沿用同库表配对，在目标锁内核对定义并回读最终执行顺序。M02 继续为部分覆盖。[比较已有表的触发器](development/schema-compare-connected-preview.md#比较已有表的触发器)
 
 MySQL 和 MariaDB 批量数据传输可递归补选新表、普通视图及随新表迁移的触发器所需的同库依赖。仅由触发器引用补入的表默认迁移结构，已有同名依赖表会填入触发器配对供预览核对，库外引用可手动配对。M01 继续为部分覆盖。[补选依赖对象](development/mysql-data-transfer-catalogue-cancel-20261128.md#补选依赖对象)
 

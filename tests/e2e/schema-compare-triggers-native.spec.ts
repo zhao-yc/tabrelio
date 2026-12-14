@@ -9,7 +9,7 @@ import { navigationMenuItem } from './navigation-menu';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_STRUCTURE_COMPARE_TRIGGERS !== '1', '需要隔离回环实例和单独的只读账号');
 
-test('比较已有触发器，锁内按顺序补建并拦截来源或依赖变更', async ({}, info) => {
+test('比较并同步已有表触发器，核对锁内增删替换和失效预览', async ({}, info) => {
   test.setTimeout(120000);
   const sourceDb = process.env.DBARK_TRANSFER_DATABASE ?? '', targetDb = process.env.DBARK_TRANSFER_FK_TARGET_DATABASE ?? '';
   const dialect = process.env.DBARK_TRANSFER_DIALECT, password = process.env.DBARK_TRANSFER_PASSWORD ?? '';
@@ -92,7 +92,7 @@ test('比较已有触发器，锁内按顺序补建并拦截来源或依赖变�
     const added = comparison.getByRole('row').filter({ hasText: 'source_rule' });
     await expect(added).toContainText(text.statuses.added);
     await expect(added.getByRole('checkbox')).toBeEnabled();
-    await expect(comparison.getByRole('row').filter({ hasText: 'second_step' }).getByRole('checkbox')).toBeDisabled();
+    await expect(comparison.getByRole('row').filter({ hasText: 'second_step' }).getByRole('checkbox')).toBeEnabled();
     await added.getByRole('button', { name: results.expand, exact: true }).click();
     await expect(added).toContainText('SET NEW.value = 7');
     await expect(added).toContainText('触发顺序 1');
@@ -135,6 +135,26 @@ test('比较已有触发器，锁内按顺序补建并拦截来源或依赖变�
     expect(await triggerOrder()).toEqual([{ name: 'sync_first' }, { name: 'sync_anchor' }, { name: 'sync_last' }]);
     await target.query('INSERT INTO sync_subject VALUES (100)');
     expect((await target.query('SELECT id FROM sync_audit ORDER BY id'))[0]).toEqual([{ id: 51 }, { id: 100 }, { id: 101 }, { id: 103 }]);
+
+    await source.query('DROP TRIGGER sync_last');
+    await source.query('DROP TRIGGER sync_anchor');
+    await source.query('CREATE TRIGGER sync_anchor AFTER INSERT ON sync_subject FOR EACH ROW PRECEDES sync_first INSERT INTO sync_audit VALUES (NEW.id + 8)');
+    await source.query('CREATE TRIGGER sync_extra AFTER INSERT ON sync_subject FOR EACH ROW FOLLOWS sync_first INSERT INTO sync_audit VALUES (NEW.id + 5)');
+    await comparison.getByRole('button', { name: text.start, exact: true }).click();
+    for (const name of ['sync_anchor', 'sync_last', 'sync_extra']) await comparison.getByRole('checkbox', { name: '选择 触发器 ' + name, exact: true }).check();
+    await comparison.getByRole('button', { name: text.preview, exact: true }).click();
+    const sql = comparison.getByRole('textbox', { name: text.triggerSyncSql, exact: true });
+    await expect(sql).toHaveValue(/DROP TRIGGER[^\n]+`sync_last`/);
+    await expect(sql).toHaveValue(dialects[1] === 'mariadb' ? /CREATE OR REPLACE TRIGGER[^\n]+`sync_anchor`/ : /DROP TRIGGER[^\n]+`sync_anchor`/);
+    await expect(sql).toHaveValue(/PRECEDES `sync_first`/);
+    await comparison.getByLabel(text.syncTarget, { exact: true }).fill(targetDb + '.sync_subject');
+    await comparison.getByRole('checkbox', { name: text.triggerChangeRisk, exact: true }).check();
+    await sync.click();
+    await expect.poll(async () => (await comparison.getByRole('alert').allTextContents()).join('') ||
+      (await comparison.getByRole('status').allTextContents()).join('')).toContain(text.syncSuccess(3));
+    expect(await triggerOrder()).toEqual([{ name: 'sync_anchor' }, { name: 'sync_first' }, { name: 'sync_extra' }]);
+    await target.query('INSERT INTO sync_subject VALUES (200)');
+    expect((await target.query('SELECT id FROM sync_audit WHERE id >= 200 ORDER BY id'))[0]).toEqual([{ id: 200 }, { id: 205 }, { id: 208 }]);
     expect(pageErrors).toEqual([]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await target?.end(); await source.end(); }

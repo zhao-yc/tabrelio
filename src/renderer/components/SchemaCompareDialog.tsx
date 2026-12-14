@@ -200,7 +200,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
   }
   const endpointsDisabled = busy || closing || previewBusy;
   const triggerPreview = preview?.statements.some(item => item.category === 'triggers');
-  const syncRisk = triggerPreview ? text.triggerSyncRisk : text.syncRisk;
+  const syncRisk = triggerPreview ? preview!.statements.some(item => item.destructive) ? text.triggerChangeRisk : text.triggerSyncRisk : text.syncRisk;
   const endpointName = (value: SchemaCompareTarget) => `${connections.find(connection => connection.id === value.connectionId)?.name ?? value.connectionId} · ${JSON.stringify(value.database)}.${JSON.stringify(value.table)}`;
   return <Modal title={text.title} wide onClose={() => void close()}><div className="modal-content schema-compare-content">
     <p>{text.direction}</p><UsageHelp><p>{services.apply ? text.syncScope : text.scope}</p><p>{text.exactNames}</p></UsageHelp>
@@ -214,7 +214,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     </div>}<ErrorBox message={error}/>
     <div role="status">{closing ? text.closing : busy ? text.reading : report ? <>{Object.entries(report.counts).map(([status, count]) => <span className="schema-compare-count" key={status}>{text.statuses[status as keyof typeof text.statuses]}：{count}</span>)}{report.counts.unknown > 0 ? text.unknown : report.counts.added + report.counts.removed + report.counts.changed === 0 ? text.allSame : ''}</> : syncMessage || text.empty}</div>
     {report && <><p className="schema-compare-direction">{endpointName(report.source)}（{text.version} {report.sourceVersion}） → {endpointName(report.target)}（{text.version} {report.targetVersion}）</p>
-      <SchemaCompareResults report={report} selectedIds={selected} disabled={busy || closing || previewBusy} addTriggers={!!services.apply} onSelectionChange={event => {
+      <SchemaCompareResults report={report} selectedIds={selected} disabled={busy || closing || previewBusy} syncTriggers={!!services.apply} onSelectionChange={event => {
         // 回调捕获原快照，接纳前活读父级归属和忙碌状态，旧报告不能借新报告改选择或撤销预览。
         if (!alive.current || event.snapshotId !== report.snapshotId || snapshot.current !== report.snapshotId || selectionBlocked.current || active.current || closeRequested.current) return;
         const current = acceptedSelection.current;

@@ -7,10 +7,10 @@ import type { SchemaComparisonSnapshot } from './schemaCompare';
 import type { StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 
-interface TriggerDefinition extends SchemaCompareTriggerContext {
+export interface SchemaTriggerDefinition extends SchemaCompareTriggerContext {
   name: string; body?: string; bodyKey?: string; sql?: string; reason?: string;
 }
-export interface SchemaCompareTriggerCatalogue { definitions: TriggerDefinition[]; unavailable?: string; }
+export interface SchemaCompareTriggerCatalogue { definitions: SchemaTriggerDefinition[]; unavailable?: string; }
 
 function bodyKey(body: string, definition: TableDefinitionContext): string {
   const tokens = tableDefinitionTokens(body, definition);
@@ -33,7 +33,7 @@ export async function readSchemaCompareTriggers(context: StructureTaskContext, t
     checkConnection();
     return { definitions: [], unavailable: '无法证明触发器目录完整，需要该表的直接 TRIGGER 权限。' };
   }
-  const definitions: TriggerDefinition[] = [];
+  const definitions: SchemaTriggerDefinition[] = [];
   try {
     const rows = await triggerRows(context, database, [table]);
     const ordering = new Map<string, number>();
@@ -43,7 +43,7 @@ export async function readSchemaCompareTriggers(context: StructureTaskContext, t
       if (row.tableName !== table || !['BEFORE', 'AFTER'].includes(row.timing) || !['INSERT', 'UPDATE', 'DELETE'].includes(row.event) ||
           order !== (ordering.get(scope) ?? 0) + 1) throw Error('无法核对触发器归属或执行顺序');
       ordering.set(scope, order);
-      const entry: TriggerDefinition = { name: row.name, event: row.event, timing: row.timing, order, definer: row.definer,
+      const entry: SchemaTriggerDefinition = { name: row.name, event: row.event, timing: row.timing, order, definer: row.definer,
         sqlMode: row.sqlMode, charset: row.charset, collation: row.collation, databaseCollation: row.databaseCollation };
       try {
         if (!row.body || !mysqlTriggerSqlMode.test(row.sqlMode)) throw Error('触发器定义超出读取范围');
@@ -74,7 +74,7 @@ export async function readSchemaCompareTriggers(context: StructureTaskContext, t
 
 const properties = ['event', 'timing', 'order', 'definer', 'sqlMode', 'charset', 'collation', 'databaseCollation'] as const;
 
-function triggerFragment(entry: TriggerDefinition | undefined): SchemaCompareFragment | undefined {
+function triggerFragment(entry: SchemaTriggerDefinition | undefined): SchemaCompareFragment | undefined {
   if (!entry) return undefined;
   const { event, timing, order, definer, sqlMode, charset, collation, databaseCollation } = entry;
   return { rawSql: entry.sql ?? '', ordinal: order, triggerContext: { event, timing, order, definer, sqlMode, charset, collation, databaseCollation } };

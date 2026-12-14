@@ -93,7 +93,7 @@ export interface SchemaComparePreview {
     movesColumn?: true; indexChange?: 'add' | 'replace' | 'drop';
     generatedColumn?: 'add' | 'modify'; columnCollation?: true; columnCharset?: true; targetColumnCollation?: string;
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
-    checkChange?: 'add' | 'replace' | 'drop' | 'enforcement' }[];
+    checkChange?: 'add' | 'replace' | 'drop' | 'enforcement'; triggerChange?: SchemaCompareTriggerChange }[];
   columnOrder?: string[];
   tableDefaultEncoding?: TableEncodingPair;
   blocked: { category: SchemaCompareCategory; name: string; reasons: string[] }[];
@@ -115,6 +115,13 @@ export interface SchemaCompareDifference {
   source?: SchemaCompareFragment; target?: SchemaCompareFragment;
   /** 逐项差异包含不可证明原因，避免未知内容被误报为相同。 */
   reasons: string[]; changedProperties: string[];
+}
+export type SchemaCompareTriggerChange = 'add' | 'replace' | 'drop';
+export function schemaCompareTriggerChange(row: SchemaCompareDifference): SchemaCompareTriggerChange | undefined {
+  if (row.category !== 'triggers') return;
+  if (row.status === 'added') return 'add';
+  if (row.status === 'removed') return 'drop';
+  if (row.status === 'changed' && row.changedProperties.some(property => property !== 'trigger.definer')) return 'replace';
 }
 export interface SchemaCompareIgnoredFragment { side: 'source' | 'target'; category: 'tableOptions'; rawSql: string; }
 export interface SchemaCompareReport {

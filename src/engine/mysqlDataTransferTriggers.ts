@@ -155,9 +155,10 @@ export async function readTransferTriggers(context: StructureTaskContext,
   return { definitions, dependencies, ...(encodings.size ? { encodings: [...encodings.values()] } : {}) };
 }
 
-export function transferTriggerSql(database: string, name: string, table: string, timing: string, event: string, body: string, before?: string): string {
-  return 'CREATE TRIGGER ' + qualified(database, name) + ' ' + timing + ' ' + event + ' ON ' + qualified(database, table) +
-    ' FOR EACH ROW' + (before ? ' PRECEDES ' + identifier(before) : '') + '\n' + body;
+export function transferTriggerSql(database: string, name: string, table: string, timing: string, event: string, body: string,
+  options: { before?: string; replace?: true } = {}): string {
+  return 'CREATE ' + (options.replace ? 'OR REPLACE ' : '') + 'TRIGGER ' + qualified(database, name) + ' ' + timing + ' ' + event + ' ON ' + qualified(database, table) +
+    ' FOR EACH ROW' + (options.before ? ' PRECEDES ' + identifier(options.before) : '') + '\n' + body;
 }
 
 /** NO_AUTO_CREATE_USER 只影响被正文语法排除的 GRANT。其余保存模式要求目标完整还原。 */
@@ -343,17 +344,23 @@ export async function writeTransferTrigger(context: StructureTaskContext, target
     const { rows } = await structureTaskQuery<ResultSetHeader>(context, trigger.sql, submitting);
     returned();
     if (rows.warningStatus !== 0) throw Error('创建触发器返回警告');
-    const read = (await triggerRows(context, target.database, [trigger.table])).find(row => row.name === trigger.name);
-    if (!read || read.definer !== definer || read.sqlMode !== trigger.mode || read.charset !== 'utf8mb4' || read.databaseCollation !== trigger.databaseCollation ||
-        read.collation !== trigger.collation || read.tableName !== trigger.table || read.event !== trigger.event || read.timing !== trigger.timing ||
-        Number(read.position) !== trigger.position || typeof read.body !== 'string') throw Error('目标触发器目录与预览不一致');
-    const definition = definitionMode(tables[0].dialect, trigger.mode);
-    const { body: shown } = await readTriggerShowDefinition(context, target.database, read, definition);
-    const allowed = new Set(trigger.references.map(mysqlDataTransferTableKey));
-    if ([read.body, shown].some(body => {
-      const parsed = relocateMysqlTriggerBody(body, definition, target.database);
-      return parsed.signature !== trigger.signature || parsed.references.some(ref => !allowed.has(mysqlDataTransferTableKey(ref.source)));
-    }))
-      throw Error('目标触发器正文与预览不一致');
+    await assertTransferTriggerWritten(context, target, trigger, tables[0].dialect, definer);
   });
+}
+
+/** 回读定义者、设置、顺序和规范正文，恢复时也使用同一核验。 */
+export async function assertTransferTriggerWritten(context: StructureTaskContext, target: MysqlDataTransferEndpoint,
+  trigger: TransferTrigger, dialect: TableDefinitionContext['dialect'], definer: string): Promise<void> {
+  const read = (await triggerRows(context, target.database, [trigger.table])).find(row => row.name === trigger.name);
+  if (!read || read.definer !== definer || read.sqlMode !== trigger.mode || read.charset !== 'utf8mb4' || read.databaseCollation !== trigger.databaseCollation ||
+      read.collation !== trigger.collation || read.tableName !== trigger.table || read.event !== trigger.event || read.timing !== trigger.timing ||
+      Number(read.position) !== trigger.position || typeof read.body !== 'string') throw Error('目标触发器目录与预览不一致');
+  const definition = definitionMode(dialect, trigger.mode);
+  const { body: shown } = await readTriggerShowDefinition(context, target.database, read, definition);
+  const allowed = new Set(trigger.references.map(mysqlDataTransferTableKey));
+  if ([read.body, shown].some(body => {
+    const parsed = relocateMysqlTriggerBody(body, definition, target.database);
+    return parsed.signature !== trigger.signature || parsed.references.some(ref => !allowed.has(mysqlDataTransferTableKey(ref.source)));
+  }))
+    throw Error('目标触发器正文与预览不一致');
 }
