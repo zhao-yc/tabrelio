@@ -16,6 +16,8 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
+import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
+import { useWorkspace } from '../store';
 import { DataCompareResultControls, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
 import { networkCompareFilterSchema, reverseCompareFilter, type DataComparePairFilter } from '../../shared/dataComparePairFilter';
 import { emptyNetworkCompareFilter, NetworkCompareFilterFields } from './DataCompareFilterFields';
@@ -98,6 +100,8 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const [busy, setBusy] = useState(false);
   const view = useDataCompareResultView(report?.differences, keyDisplays[dialect], limits.page, postgresDataSyncLimits.selected);
   const reportSave = useDataCompareReportSave();
+  const [receiptTaskId, setReceiptTaskId] = useState<string>();
+  const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.dataSyncReceipt);
   const { marked, page, pages, pageRows, detail: selected, setDetail: setSelected, goToPage } = view;
   const [preview, setPreview] = useState<PostgresDataSyncPreview>(), [confirmation, setConfirmation] = useState('');
   const [syncBusy, setSyncBusy] = useState(false), [syncStatus, setSyncStatus] = useState('');
@@ -118,7 +122,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   const clear = () => {
     configurationVersion.current++;
     setReport(undefined); setError(''); view.reset(); reportSave.clear();
-    setPreview(undefined); setConfirmation(''); setSyncStatus('');
+    setPreview(undefined); setConfirmation(''); setSyncStatus(''); setReceiptTaskId(undefined);
   };
   const distinct = [source, target].every(side => side.table && connections.some(profile => profile.id === side.connectionId)) &&
     (source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table) &&
@@ -188,15 +192,16 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
   }
   async function applySync() {
     if (!report?.syncSnapshotId || !preview || confirmation !== preview.confirmation || syncing.current) return;
+    const taskId = uid();
     syncing.current = true; setSyncBusy(true);
     try {
       const result = await invoke(postgres ? 'postgres.compareData.syncApply' : 'mysql.compareData.syncApply', {
-        snapshotId: report.syncSnapshotId, previewId: preview.previewId, taskId: uid(), confirmation,
+        snapshotId: report.syncSnapshotId, previewId: preview.previewId, taskId, confirmation,
       });
       clear();
       if (result.outcome === 'committed') setSyncStatus(result.message); else setError(result.message);
     } catch (reason) { clear(); setError(errorMessage(reason)); }
-    finally { syncing.current = false; setSyncBusy(false); }
+    finally { setReceiptTaskId(taskId); syncing.current = false; setSyncBusy(false); }
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.key;
@@ -222,6 +227,7 @@ export function ServerDataCompareDialog({ connections, onClose, initialPair, dia
       {busy && <p role="status">{text.running}</p>}
       {syncBusy && <p role="status">{sync.working}</p>}
       {syncStatus && <p role="status">{syncStatus}</p>}
+      <DataSyncReceiptSummary receipt={receipt}/>
       {report && <>
         <p>{report.sharedSnapshot ? text.shared : text.split}</p>
         {report.filterScope && <p>{report.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}

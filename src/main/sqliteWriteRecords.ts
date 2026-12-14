@@ -3,7 +3,7 @@ import type { TaskRecord } from '../shared/contracts';
 import type { SqliteEditTarget, SqliteTableEditOutcome, SqliteWriteFact } from '../shared/sqliteTableEdit';
 import { sqliteTableEditMessages as text } from '../shared/sqliteTableEdit';
 import { sqliteWriteFactMessage, sqliteWriteFactSchema } from '../shared/sqliteWriteFact';
-import { sqliteBatchSyncReceiptOutcome } from '../shared/batchSyncReceipt';
+import { sqliteDataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
 
 interface Ports { task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void; notify?(task: TaskRecord): void; }
 /** Main在COMMIT发送前同步持久最小事实；内存中的真实ACK不能因后续磁盘失败被抹去。 */
@@ -16,10 +16,10 @@ export class SqliteWriteRecords {
       if (!task || task.kind !== 'sqlite.tableEdit.apply' || fact.operationId !== operationId || fact.target.connectionId !== target.connectionId || fact.target.database !== target.database || fact.target.table !== target.table || fact.requestedRows !== requestedRows || JSON.stringify(fact.batchTables) !== JSON.stringify(batchTables)) throw Error('SQLite提交回执不属于原操作');
       const previous = task.sqliteWrite;
       if (previous && (previous.operationId !== operationId || previous.commitAcknowledged && !fact.commitAcknowledged || previous.rollbackAcknowledged && fact.phase !== 'rolled-back' || previous.commitMayHaveBeenSent && !fact.commitMayHaveBeenSent && !fact.rollbackAcknowledged)) throw Error('SQLite提交事实不能倒退或换绑');
-      const receipt = task.batchSyncReceipt;
-      const outcome = receipt?.outcome === 'pending' ? sqliteBatchSyncReceiptOutcome(receipt, fact) : undefined;
+      const receipt = task.dataSyncReceipt;
+      const outcome = receipt?.outcome === 'pending' ? sqliteDataSyncReceiptOutcome(receipt, fact) : undefined;
       const next: TaskRecord = { ...task, sqliteWrite: structuredClone(fact), message: sqliteWriteFactMessage(fact),
-        ...(receipt && outcome ? { batchSyncReceipt: { ...receipt, outcome } } : {}),
+        ...(receipt && outcome ? { dataSyncReceipt: { ...receipt, outcome } } : {}),
         ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
       this.ports.replace(next);
       // 每行进度只更新内存；阶段变化及所有提交/回滚边界必须同步落盘，避免整库配置每行重复fsync。

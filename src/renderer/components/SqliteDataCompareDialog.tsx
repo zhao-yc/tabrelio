@@ -11,6 +11,8 @@ import { DataCompareMapping } from './DataCompareMapping';
 import { reverseDataCompareMapping, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { dataCompareMappingZh as mappingText } from '../locales/dataCompareMapping.zh-CN';
 import { DataCompareBatchDialog } from './DataCompareBatchDialog';
+import { DataSyncReceiptSummary } from './DataSyncReceiptSummary';
+import { useWorkspace } from '../store';
 import { DataCompareResultControls, dataCompareDifferenceKinds as kinds, useDataCompareResultView } from './DataCompareResultControls';
 import { emptySqliteCompareFilter, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { dataCompareBatchZh as batchText } from '../locales/dataCompareBatch.zh-CN';
@@ -63,6 +65,8 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const [output, setOutput] = useState<SqliteDataCompareOutput>();
   const view = useDataCompareResultView(output?.differences, display, limits.page, sqliteDataSyncLimits.selected);
   const reportSave = useDataCompareReportSave();
+  const [receiptTaskId, setReceiptTaskId] = useState<string>();
+  const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.dataSyncReceipt);
   const { marked, page, pages, pageRows, detail: selected, setDetail: setSelected, goToPage } = view;
   const running = useRef<string | undefined>(undefined);
   const [preview, setPreview] = useState<SqliteDataSyncPreview>(), [confirmation, setConfirmation] = useState('');
@@ -81,7 +85,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   const clear = () => {
     configurationVersion.current++;
     setOutput(undefined); setError(''); view.reset(); reportSave.clear();
-    setPreview(undefined); setConfirmation(''); setSyncStatus('');
+    setPreview(undefined); setConfirmation(''); setSyncStatus(''); setReceiptTaskId(undefined);
   };
   const available = (side: Selection) => !!side.table && connections.some(profile => profile.id === side.connectionId);
   const distinct = available(source) && available(target) && (source.connectionId !== target.connectionId || source.table !== target.table);
@@ -143,13 +147,14 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
   }
   async function applySync() {
     if (!preview || confirmation !== preview.confirmation || syncRunning.current) return;
+    const taskId = uid();
     syncRunning.current = true; setSyncBusy(true);
     try {
-      const result = await invoke('sqlite.compareSync.apply', { previewId: preview.previewId, confirmation, taskId: uid() });
+      const result = await invoke('sqlite.compareSync.apply', { previewId: preview.previewId, confirmation, taskId });
       clear();
       if (result.outcome === 'committed') setSyncStatus(result.message); else setError(result.message);
     } catch (reason) { clear(); setError(errorMessage(reason)); }
-    finally { syncRunning.current = false; setSyncBusy(false); }
+    finally { setReceiptTaskId(taskId); syncRunning.current = false; setSyncBusy(false); }
   }
   const locked = busy || syncBusy || !!preview || reportSave.pending;
   const keyTitle = mapping.length ? mappingText.keyLabel : text.keys;
@@ -174,6 +179,7 @@ export function SqliteDataCompareDialog({ connections, onClose, initialPair }: {
       {busy && <p role="status">{text.running}</p>}
       {syncBusy && <p role="status">{syncText.working}</p>}
       {syncStatus && <p role="status">{syncStatus}</p>}
+      <DataSyncReceiptSummary receipt={receipt}/>
       {output && <>
         <p>{output.snapshot === 'one-file' ? text.singleSnapshot : text.splitSnapshot}</p>
         {output.filterScope && <p>{output.filterScope === 'either-side' ? text.matchedScope : text.independentScope}</p>}

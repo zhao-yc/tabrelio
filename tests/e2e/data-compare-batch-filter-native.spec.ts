@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
-import { batchSyncReceiptZh as receiptText } from '../../src/shared/batchSyncReceipt';
+import { dataSyncReceiptZh as receiptText } from '../../src/shared/dataSyncReceipt';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
@@ -353,9 +353,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await apply();
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
     const submitted = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
-      task.batchSyncReceipt?.outcome === 'committed' && task.batchSyncReceipt.tables.length === 2);
-    expect(submitted?.batchSyncReceipt?.target).toEqual({ connection: names[1], database: sqlite ? 'main' : targetDb });
-    expect(submitted?.batchSyncReceipt?.tables.map(item => item.counts)).toEqual(Array.from({ length: 2 }, () => ({ insert: 1, update: 1, delete: 1 })));
+      task.dataSyncReceipt?.mode === 'batch' && task.dataSyncReceipt.outcome === 'committed' && task.dataSyncReceipt.tables.length === 2);
+    expect(submitted?.dataSyncReceipt?.target).toEqual({ connection: names[1], database: sqlite ? 'main' : targetDb });
+    expect(submitted?.dataSyncReceipt?.tables.map(item => item.counts)).toEqual(Array.from({ length: 2 }, () => ({ insert: 1, update: 1, delete: 1 })));
     await overview.getByText(receiptText.detail, { exact: true }).click();
     await expect(overview.getByRole('table', { name: receiptText.committedScope })).toContainText('alpha');
     expect(await data(right)).toEqual([
@@ -540,6 +540,12 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     expect(await right.read('SELECT id FROM beta WHERE id>=21990 ORDER BY id')).toEqual([
       ...Array.from({ length: 10 }, (_, index) => ({ id: 21990 + index })), { id: 22000 }, { id: 23001 },
     ]);
+    const singleCommitted = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataSyncReceipt?.mode === 'single' && task.dataSyncReceipt.outcome === 'committed');
+    expect(singleCommitted?.dataSyncReceipt).toMatchObject({ target: { connection: names[1], database: sqlite ? 'main' : targetDb },
+      tables: [{ table: relation('beta'), counts: { insert: 10, update: 0, delete: 0 } }] });
+    await single.getByText(receiptText.singleDetail, { exact: true }).click();
+    await expect(single.getByRole('table', { name: receiptText.committedScope })).toContainText('beta');
     await single.getByRole('button', { name: text.close, exact: true }).click();
     if (mysqlFamily) {
       // 网络同步已支持对外键表写入，使用缺失父键触发第二条写入失败。
@@ -561,10 +567,29 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(preview).toBeHidden();
     expect(await right.read('SELECT id FROM beta WHERE id>=24000')).toEqual([]);
     const rolledBack = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
-      task.batchSyncReceipt?.outcome === 'rolled-back' && task.batchSyncReceipt.tables.length === 1 && task.batchSyncReceipt.tables[0].counts.insert === 2);
-    expect(rolledBack?.batchSyncReceipt?.tables).toHaveLength(1);
-    expect(rolledBack?.batchSyncReceipt?.tables[0].counts).toEqual({ insert: 2, update: 0, delete: 0 });
+      task.dataSyncReceipt?.mode === 'batch' && task.dataSyncReceipt.outcome === 'rolled-back' && task.dataSyncReceipt.tables[0].counts.insert === 2);
+    expect(rolledBack?.dataSyncReceipt?.tables).toHaveLength(1);
+    expect(rolledBack?.dataSyncReceipt?.tables[0].counts).toEqual({ insert: 2, update: 0, delete: 0 });
     expect(JSON.stringify(rolledBack)).not.toContain('回滚验证值');
+
+    await pair('beta').getByRole('button', { name: batch.review, exact: true }).click();
+    await single.getByRole('button', { name: text.run, exact: true }).click();
+    await keySearch.fill('2400');
+    await expect(single.getByText(resultText.matches(2), { exact: true })).toBeVisible();
+    await selectMatches.click();
+    await single.getByRole('button', { name: singleSync.preview, exact: true }).click();
+    await expect(singlePreview.getByRole('listitem')).toHaveCount(2);
+    await singlePreview.getByLabel(singleSync.confirm, { exact: true }).fill(betaTarget);
+    await single.getByRole('button', { name: singleSync.apply, exact: true }).click();
+    await expect(singlePreview).toBeHidden();
+    expect(await right.read('SELECT id FROM beta WHERE id>=24000')).toEqual([]);
+    const singleRolledBack = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataSyncReceipt?.mode === 'single' && task.dataSyncReceipt.outcome === 'rolled-back');
+    expect(singleRolledBack?.dataSyncReceipt?.tables).toEqual([{ table: relation('beta'), counts: { insert: 2, update: 0, delete: 0 } }]);
+    expect(JSON.stringify(singleRolledBack)).not.toContain('回滚验证值');
+    await single.getByText(receiptText.singleDetail, { exact: true }).click();
+    await expect(single.getByRole('table', { name: receiptText.selectedScope })).toContainText('beta');
+    await single.getByRole('button', { name: text.close, exact: true }).click();
 
     await overview.getByRole('button', { name: batch.return, exact: true }).click();
     await single.getByRole('button', { name: text.close, exact: true }).click();
@@ -574,14 +599,17 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
       taskPage = (await restartOwnedDesktop(info)).page;
     } else await taskPage.reload();
     const durable = await taskPage.evaluate(() => window.dbark.invoke('tasks.list', {}));
-    expect(durable.find(task => task.id === submitted?.id)?.batchSyncReceipt).toEqual(submitted?.batchSyncReceipt);
-    expect(durable.find(task => task.id === rolledBack?.id)?.batchSyncReceipt).toEqual(rolledBack?.batchSyncReceipt);
+    for (const recorded of [submitted, rolledBack, singleCommitted, singleRolledBack])
+      expect(durable.find(task => task.id === recorded?.id)?.dataSyncReceipt).toEqual(recorded?.dataSyncReceipt);
     await (await navigationMenuItem(taskPage.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
     const taskCenter = taskPage.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
     const failedTask = taskCenter.locator('article').filter({ hasText: receiptText['rolled-back'] });
     await failedTask.getByText(receiptText.detail, { exact: true }).click();
     await expect(failedTask.getByRole('table', { name: receiptText.selectedScope })).toContainText('beta');
     await expect(failedTask.getByText(receiptText.total(2, receiptText.selectedScope), { exact: false })).toBeVisible();
+    const singleTask = taskCenter.locator('article').filter({ hasText: '单表同步事务已确认回滚' });
+    await singleTask.getByText(receiptText.singleDetail, { exact: true }).click();
+    await expect(singleTask.getByRole('table', { name: receiptText.selectedScope })).toContainText('beta');
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

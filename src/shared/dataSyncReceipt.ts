@@ -12,20 +12,23 @@ export const syncReceiptCount = (receipt: { tables: readonly { counts: BatchSync
   receipt.tables.reduce((total, item) => total + syncReceiptRows(item.counts), 0);
 
 /** 持久回执来自 Main 认领的表对及事务终态，仅包含显示名称和操作计数。 */
-export const batchSyncReceiptSchema = z.object({
+export const dataSyncReceiptSchema = z.object({
+  mode: z.enum(['single', 'batch']).default('batch'),
   engine: z.enum(['sqlite', 'postgresql', 'mysql', 'mariadb']),
   target: z.object({ connection: label, database: label }).strict(),
   tables: z.array(z.object({ table: label, counts }).strict()).min(1).max(32),
   outcome,
-}).strict().refine(receipt => new Set(receipt.tables.map(item => item.table)).size === receipt.tables.length &&
+}).strict().refine(receipt => (receipt.mode === 'batch' || receipt.tables.length === 1) &&
+  new Set(receipt.tables.map(item => item.table)).size === receipt.tables.length &&
   receipt.tables.every(item => syncReceiptRows(item.counts) > 0) && syncReceiptCount(receipt) <= batchSyncLimits.selected,
 '数据同步回执的表范围或计数无效');
 
-export type BatchSyncReceipt = z.infer<typeof batchSyncReceiptSchema>;
-export type BatchSyncReceiptOutcome = BatchSyncReceipt['outcome'];
+export type DataSyncReceipt = z.infer<typeof dataSyncReceiptSchema>;
+export type DataSyncReceiptOutcome = DataSyncReceipt['outcome'];
 
-export const batchSyncReceiptZh = {
+export const dataSyncReceiptZh = {
   title: '多表数据同步', detail: '查看逐表回执',
+  singleTitle: '单表数据同步', singleDetail: '查看同步回执',
   table: '右侧表', insert: '插入', update: '更新', delete: '删除',
   committedScope: '已提交差异', selectedScope: '本次所选差异',
   total: (count: number, scope: string) => `${scope} ${count} 条`,
@@ -33,22 +36,36 @@ export const batchSyncReceiptZh = {
   'not-sent': '多表同步写入尚未发送', unknown: '多表同步终态待核对，请先核对右侧数据',
 } as const;
 
-export function createBatchSyncReceipt(engine: BatchSyncReceipt['engine'], target: BatchSyncReceipt['target'],
-  tables: readonly { table: string }[], selection: ReturnType<typeof requireBatchSyncSelection>): BatchSyncReceipt {
-  return batchSyncReceiptSchema.parse({ engine, target, outcome: 'pending',
-    tables: selection.groups.map(({ tableIndex, counts }) => ({ table: tables[tableIndex].table, counts })) });
+const singleMessages: Record<DataSyncReceiptOutcome, string> = {
+  pending: '正在提交单表同步', committed: '单表同步已确认提交', 'rolled-back': '单表同步事务已确认回滚',
+  'not-sent': '单表同步写入尚未发送', unknown: '单表同步终态待核对，请先核对右侧数据',
+};
+
+export function dataSyncReceiptMessage(receipt: DataSyncReceipt): string {
+  return receipt.mode === 'single' ? singleMessages[receipt.outcome] : dataSyncReceiptZh[receipt.outcome];
 }
 
-export function batchSyncReceiptStatus(receipt: BatchSyncReceipt): TaskRecord['status'] {
+export function createDataSyncReceipt(engine: DataSyncReceipt['engine'], target: DataSyncReceipt['target'],
+  mode: DataSyncReceipt['mode'], tables: DataSyncReceipt['tables']): DataSyncReceipt {
+  return dataSyncReceiptSchema.parse({ engine, target, mode, tables, outcome: 'pending' });
+}
+
+export function createBatchSyncReceipt(engine: DataSyncReceipt['engine'], target: DataSyncReceipt['target'],
+  tables: readonly { table: string }[], selection: ReturnType<typeof requireBatchSyncSelection>): DataSyncReceipt {
+  return createDataSyncReceipt(engine, target, 'batch', selection.groups.map(({ tableIndex, counts }) => ({ table: tables[tableIndex].table, counts })));
+}
+
+export function dataSyncReceiptStatus(receipt: DataSyncReceipt): TaskRecord['status'] {
   return receipt.outcome === 'pending' ? 'running' : receipt.outcome === 'committed' ? 'completed' : 'failed';
 }
 
-export function batchSyncReceiptTaskKind(engine: BatchSyncReceipt['engine']) {
-  return engine === 'sqlite' ? 'sqlite.tableEdit.apply' : engine === 'postgresql' ? 'postgres.compareData.batchApply' : 'mysql.compareData.batchApply';
+export function dataSyncReceiptTaskKind(receipt: DataSyncReceipt) {
+  if (receipt.engine === 'sqlite') return 'sqlite.tableEdit.apply';
+  return `${receipt.engine === 'postgresql' ? 'postgres' : 'mysql'}.compareData.${receipt.mode === 'single' ? 'syncApply' : 'batchApply'}` as const;
 }
 
 /** SQLite在原写入记录中确认ACK。只有表范围及行数准确对应时才可恢复逐表提交事实。 */
-export function sqliteBatchSyncReceiptOutcome(receipt: BatchSyncReceipt, fact: SqliteWriteFact | undefined): BatchSyncReceiptOutcome | undefined {
+export function sqliteDataSyncReceiptOutcome(receipt: DataSyncReceipt, fact: SqliteWriteFact | undefined): DataSyncReceiptOutcome | undefined {
   if (receipt.engine !== 'sqlite' || !fact || fact.target.database !== receipt.target.database ||
     syncReceiptCount(receipt) !== fact.requestedRows ||
     JSON.stringify(receipt.tables.map(item => item.table)) !== JSON.stringify(fact.batchTables ?? [fact.target.table])) return;
@@ -58,14 +75,14 @@ export function sqliteBatchSyncReceiptOutcome(receipt: BatchSyncReceipt, fact: S
 }
 
 /** 重启只恢复已记录的事务事实。上次运行中的网络任务保持待核对。 */
-export function recoverBatchSyncTask(task: TaskRecord): TaskRecord {
-  const { batchSyncReceipt: input, errors: _errors, ...safe } = task;
-  const parsed = batchSyncReceiptSchema.safeParse(input);
+export function recoverDataSyncTask(task: TaskRecord & { batchSyncReceipt?: unknown }): TaskRecord {
+  const { dataSyncReceipt: input, batchSyncReceipt: legacy, errors: _errors, ...safe } = task;
+  const parsed = dataSyncReceiptSchema.safeParse(input ?? legacy);
   const receipt = parsed.success ? parsed.data : undefined;
-  if (!receipt || task.kind !== batchSyncReceiptTaskKind(receipt.engine)) return safe;
-  const outcome = receipt.engine === 'sqlite' ? sqliteBatchSyncReceiptOutcome(receipt, task.sqliteWrite) ??
+  if (!receipt || task.kind !== dataSyncReceiptTaskKind(receipt)) return safe;
+  const outcome = receipt.engine === 'sqlite' ? sqliteDataSyncReceiptOutcome(receipt, task.sqliteWrite) ??
     (receipt.outcome === 'not-sent' ? 'not-sent' : 'unknown') : receipt.outcome === 'pending' ? 'unknown' : receipt.outcome;
   const recovered = { ...receipt, outcome };
-  return { ...safe, batchSyncReceipt: recovered, status: batchSyncReceiptStatus(recovered), progress: outcome === 'committed' ? 100 : 0,
-    message: batchSyncReceiptZh[outcome], finishedAt: task.finishedAt ?? new Date().toISOString() };
+  return { ...safe, dataSyncReceipt: recovered, status: dataSyncReceiptStatus(recovered), progress: outcome === 'committed' ? 100 : 0,
+    message: dataSyncReceiptMessage(recovered), finishedAt: task.finishedAt ?? new Date().toISOString() };
 }
