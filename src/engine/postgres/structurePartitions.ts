@@ -11,6 +11,8 @@ import { isPostgresStructureConstant, verifyPostgresStructureConvertedDefault,
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const tableName = (part: PostgresPartitionMember) => quote(part.schema) + '.' + quote(part.name);
+const addedPartitionName = (root: string, source: string) => quote(postgresRelationName(root).schema) + '.' +
+  quote('tabrelio_part_' + hash(root + '\0' + source).slice(0, 24));
 const differenceId = (key: string) => JSON.stringify(['partition', key]);
 // 父表注释由通用结构回读核对。分区投影独立核对实际树及子分区定义。
 const memberState = (part: PostgresPartitionMember) => part.parent === '0' ? { ...part, comment: null, columns: [] } : part;
@@ -29,15 +31,16 @@ function byBound(tree: readonly PostgresPartitionMember[] | undefined) {
   return members;
 }
 
-/** 从已配对的两棵树核对边界路径，复比时继续引用实际子分区，即使补建后的名称不同。 */
+/** 从已配对的两棵树核对边界路径。缺失路径先投影出名称，只有选中对应分区差异才会实际补建。 */
 export async function readPostgresPairedPartitions(source: PostgresConnection, target: PostgresConnection,
   bindings: ReadonlyMap<string, string>, creating: readonly PostgresStructureTablePair[], check: () => void, references?: readonly string[]) {
-  const pending = new Set(creating.map(pair => postgresStructureTableName(pair.source)));
-  const leftRoots = await readPostgresPartitionRoots(source, [...bindings.keys()].filter(name => !pending.has(name)), check, references);
+  const creatingSources = new Set(creating.map(pair => postgresStructureTableName(pair.source)));
+  const leftRoots = await readPostgresPartitionRoots(source, [...bindings.keys()].filter(name => !creatingSources.has(name)), check, references);
   const rightRoots = await readPostgresPartitionRoots(target, [...leftRoots.keys()].map(name => bindings.get(name)!), check);
-  const reserved = new Set(bindings.values()), inferred = new Map<string, string>();
+  const reserved = new Set(bindings.values()), existing = new Map<string, string>(), pending = new Map<string, string>();
   for (const [name, leftOid] of leftRoots) {
-    const rightOid = rightRoots.get(bindings.get(name)!);
+    const targetRoot = bindings.get(name)!;
+    const rightOid = rightRoots.get(targetRoot);
     if (!rightOid) continue;
     const left = byBound(await readPostgresPartitionTree(source, leftOid));
     const right = byBound(await readPostgresPartitionTree(target, rightOid));
@@ -45,15 +48,18 @@ export async function readPostgresPairedPartitions(source: PostgresConnection, t
     const compatible = new Set<string>();
     for (const [key, { part, parent }] of left) {
       const corresponding = right.get(key)?.part;
-      if (!corresponding || part.issue || corresponding.issue || part.key !== corresponding.key || key && !compatible.has(parent)) continue;
+      if (part.issue || corresponding && (corresponding.issue || part.key !== corresponding.key) || key && !compatible.has(parent)) continue;
+      if (!key && !corresponding) continue;
+      const from = tableName(part), to = corresponding ? tableName(corresponding) : addedPartitionName(targetRoot, from);
+      const occupied = bindings.has(from) || reserved.has(to);
+      if (!corresponding && occupied) continue;
       compatible.add(key);
-      if (!key) continue;
-      const from = tableName(part), to = tableName(corresponding);
-      if (bindings.has(from) || reserved.has(to)) continue;
-      inferred.set(from, to); reserved.add(to);
+      if (!key || occupied) continue;
+      (corresponding ? existing : pending).set(from, to);
+      reserved.add(to);
     }
   }
-  return inferred;
+  return { existing, pending };
 }
 
 export function postgresPartitionDifferences(source: readonly PostgresPartitionMember[] | undefined,
@@ -100,7 +106,7 @@ export async function preparePostgresPartitionAdditions(connection: PostgresConn
     const targetParent = names.get(parent);
     if (!targetParent) throw Error('请一并选择待建的上级分区 ' + tableName(left.get(parent)!.part));
     const from = tableName(part);
-    const to = quote(schema) + '.' + quote('tabrelio_part_' + hash(table + '\0' + from).slice(0, 24));
+    const to = addedPartitionName(table, from);
     creations.set(key, postgresPartitionCreation(part, to, targetParent));
     names.set(key, to);
     bindings.push({ sourceOid: part.oid, source: from, target: to });
@@ -128,6 +134,8 @@ export async function preparePostgresPartitionAdditions(connection: PostgresConn
     },
   };
 }
+
+export type PostgresPartitionAdditionPlan = Awaited<ReturnType<typeof preparePostgresPartitionAdditions>>;
 
 /** 分区目录以相对父级的差异表示默认值，逐级还原直接写入时生效的定义。 */
 export function postgresPartitionDefaults(tree: readonly PostgresPartitionMember[], rootDefaults: ReadonlyMap<string, string | null>) {

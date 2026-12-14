@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { postgresStructureCompareZh, type PostgresStructureBatchPreviewInput } from '../../shared/postgresStructureCompare';
 import { postgresTableTransferLimits } from '../../shared/postgresTableTransfer';
-import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
+import { postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresConnection } from './connection';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
-import { commitPostgresStructureSync, postgresStructureForeignPhase, preparePostgresStructureSync, readPostgresStructureSnapshots,
-  startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
+import { commitPostgresStructureSync, postgresStructureForeignPhase, postgresStructurePartitionPhase, preparePostgresStructurePartitionSync,
+  preparePostgresStructureSync, readPostgresStructureSnapshots, startPostgresStructureTransactions, type PostgresStructureBatchParents } from './structureCompare';
 import { postgresStructurePairBindings, postgresStructureTableName } from './structureDefinitions';
 import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './pairIdentity';
@@ -14,7 +14,7 @@ import { preparePostgresTransferCreate } from './tableTransferCreate';
 import { preparePostgresStructureTransfer } from './tableTransfer';
 import { postgresTransferEnumSql } from './tableTransferEnums';
 import { preparePostgresTransferPartitionBatch } from './tableTransferPartitions';
-import { readPostgresPairedPartitions } from './structurePartitions';
+import { readPostgresPairedPartitions, type PostgresPartitionAdditionPlan } from './structurePartitions';
 
 type Snapshots = Awaited<ReturnType<typeof readPostgresStructureSnapshots>>;
 const small = { rows: 2, bytes: 8192 };
@@ -82,16 +82,29 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const explicitPairs = [...(input.tablePairs ?? tables), ...createTables, ...createdPartitions];
   const explicitBindings = postgresStructurePairBindings(explicitPairs);
   const pairedPartitions = await readPostgresPairedPartitions(source, target, explicitBindings, createTables, check);
-  const allPairs = [...explicitPairs, ...Array.from(pairedPartitions, ([source, target]) => ({ source, target }))];
-  const bindings = new Map([...explicitBindings, ...pairedPartitions]);
+  const existingBindings = new Map([...explicitBindings, ...pairedPartitions.existing]);
+  const bindings = new Map([...existingBindings, ...pairedPartitions.pending]);
+  const allPairs = Array.from(bindings, ([source, target]) => ({ source, target }));
   if (tables.some(table => bindings.get(table.source) !== table.target)) throw Error('所选表与多表清单配对不一致');
   const snapshots = new Map<string, { snapshot: Snapshots; selected: string[] }>();
   for (const table of tables) {
-    const snapshot = await readPostgresStructureSnapshots(source, target, table.source, table.target, check, bindings);
+    const snapshot = await readPostgresStructureSnapshots(source, target, table.source, table.target, check, bindings, { pending: pairedPartitions.pending });
     if (snapshot.report.stamp !== table.comparison) throw Error(postgresStructureCompareZh.stale + '：' + table.target);
     snapshots.set(table.target, { snapshot, selected: table.selected });
   }
-  const sources = new Map(createdPartitions.map(part => [part.target, { name: part.source, oid: part.sourceOid }]));
+  const additions = new Map<string, PostgresPartitionAdditionPlan>();
+  for (const [name, { snapshot, selected }] of snapshots) {
+    const plan = await preparePostgresStructurePartitionSync(target, snapshot, selected);
+    if (plan) additions.set(name, plan);
+    check();
+  }
+  const attachedPartitions = [...additions.values()].flatMap(plan => plan.bindings);
+  const attachedTargets = new Map(attachedPartitions.map(part => [part.source, part.target]));
+  const viewBindings = postgresStructurePairBindings([
+    ...Array.from(existingBindings, ([source, target]) => ({ source, target })), ...attachedPartitions, ...(input.viewPairs ?? []),
+  ]);
+  const partitionBindings = [...createdPartitions, ...attachedPartitions];
+  const sources = new Map(partitionBindings.map(part => [part.target, { name: part.source, oid: part.sourceOid }]));
   for (const table of createTables) {
     const facts = await readPostgresStructureFacts(source, table.source);
     sources.set(table.target, { name: table.source, oid: facts.oid });
@@ -102,6 +115,10 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     async keys(name, sourceName) {
       const entry = snapshots.get(name);
       const newSource = sources.get(name);
+      const attached = attachedTargets.get(sourceName);
+      if (attached && attached !== name) throw Error('无法核对待建外键父分区的目标配对 ' + sourceName);
+      if (!newSource && pairedPartitions.pending.get(sourceName) === name)
+        throw Error('请一并选择需要补建的外键父分区 ' + sourceName);
       if (!entry && !newSource) return;
       if (newSource && newSource.name !== sourceName) throw Error('待建目标名称与未配对的外键父表冲突 ' + name);
       const cached = projected.get(name);
@@ -141,7 +158,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
   const serialRelations = new Set<string>();
   for (const [name, item] of snapshots) {
-    const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents);
+    const plan = await preparePostgresStructureSync(source, target, item.snapshot, item.selected, check, parents, additions.get(name));
     for (const relation of plan.partitionRelations) {
       if (reservedNames.has(relation)) throw Error('待建分区或索引名称冲突 ' + relation);
       reservedNames.add(relation);
@@ -155,21 +172,11 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     check();
   }
   const enumPlans = [...plans, ...newPlans].flatMap(({ plan }) => plan.enumPlans);
-  const existingReferences = [...snapshots.values()].flatMap(({ snapshot, selected }) =>
-    snapshot.left.facts.output.constraints.flatMap(({ name, foreign }) => foreign && selected.includes(JSON.stringify(['constraint', name]))
-      ? [postgresIdentifier(foreign.schema) + '.' + postgresIdentifier(foreign.table)] : []));
-  const attachedPartitions = plans.flatMap(({ plan }) => plan.partitionBindings);
-  // 已有分区树的补建在最后一个结构阶段执行，其子分区只可用于随后的视图重绑。
-  const references = new Set([...existingReferences, ...newPlans.flatMap(({ plan }) => [...plan.referencedParents])]);
-  if (attachedPartitions.some(part => references.has(part.source)))
-    throw Error('外键直接引用已有分区树中本批待补建的子分区，请先完成分区补建');
-  const partitionBindings = [...createdPartitions, ...attachedPartitions];
   const enumSql = postgresTransferEnumSql(enumPlans, [...operations.map(item => item.target), ...partitionBindings.map(item => item.target), ...serialRelations]);
-  const viewBindings = postgresStructurePairBindings([...allPairs, ...attachedPartitions, ...(input.viewPairs ?? [])]);
-  const viewPlans = await preparePostgresStructureViews(source, target, input, viewBindings, [
+  const unselectedPartitions = new Set([...pairedPartitions.pending.keys()].filter(name => !attachedTargets.has(name)));
+  const viewPlans = await preparePostgresStructureViews(source, target, { ...input, unselectedPartitions }, viewBindings, [
     ...Array.from(snapshots, ([target, { snapshot }]) => ({ sourceOid: snapshot.left.facts.oid, target, oid: snapshot.right.facts.oid })),
     ...Array.from(sources, ([target, origin]) => ({ sourceOid: origin.oid, target })),
-    ...attachedPartitions,
   ], reservedNames, writing, check, enumPlans);
   const existingSteps = plans.flatMap(({ name, plan }) => plan.steps.map(({ sql, phase }, index) => ({ name, sql, phase, execute: () => plan.execute(index) })))
     .sort((a, b) => a.phase - b.phase);
@@ -181,7 +188,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   } });
   const ddl = (stage: 'beforeData' | 'afterData' | 'foreignSql' | 'triggerSql' | 'policySql') =>
     newPlans.flatMap(({ name, plan }) => plan[stage].map(sql => createStep(name, sql)));
-  // 已有表先建立新键，随后填充全部新表。双向外键、用户触发器和行级策略要等历史记录核对完再启用。
+  // 已有表先建立新键，随后填充全部新表。补建分区在外键之前，以核对实际产生的子分区唯一键。
   const early = existingSteps.filter(step => step.phase < postgresStructureForeignPhase);
   const bytes = { remaining: postgresTableTransferLimits.bytes };
   const copies = newPlans.flatMap(({ name, copy }) => copy?.statements.length
@@ -189,7 +196,9 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const sequences = newPlans.flatMap(({ name, copy }) => copy?.advanceSql.length
     ? [{ name, sql: copy.advanceSql.join(';\n\n'), execute: copy.advance }] : []);
   const remaining = [...ddl('beforeData'), ...copies, ...ddl('afterData'),
-    ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase), ...ddl('foreignSql'), ...ddl('triggerSql'), ...sequences, ...ddl('policySql')];
+    ...existingSteps.filter(step => step.phase === postgresStructurePartitionPhase),
+    ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase && step.phase !== postgresStructurePartitionPhase),
+    ...ddl('foreignSql'), ...ddl('triggerSql'), ...sequences, ...ddl('policySql')];
   // 显式重置建表所在表空间，并把这个会话设置纳入可单独执行的预览。
   const tablespaceSql = "SET LOCAL default_tablespace = ''";
   const tablespace = { name: input.target.database, sql: tablespaceSql, async execute() {

@@ -14,7 +14,7 @@ type ViewSelection = PostgresViewStaged | (Pick<PostgresViewStaged, 'source' | '
 });
 type Scope = Omit<PostgresViewCompareInput['source'], 'table'>;
 type Batch = { source: Scope; target: Scope; views?: readonly ViewSelection[]; viewPairs?: readonly { source: string; target: string }[];
-  viewReferencePairs?: readonly PostgresTransferViewReferencePair[] };
+  viewReferencePairs?: readonly PostgresTransferViewReferencePair[]; unselectedPartitions?: ReadonlySet<string> };
 type Snapshots = Awaited<ReturnType<typeof readPostgresViewComparison>>;
 const small = { rows: 2, bytes: 8192 };
 
@@ -77,6 +77,7 @@ export async function preparePostgresStructureViews(source: PostgresConnection, 
     const plan = await preparePostgresViewSync(target, view.target, snapshot, view.selected, check, dep => {
       if (!dep.relation) return;
       const name = names.get(dep.relation)!;
+      if (input.unselectedPartitions?.has(name)) throw Error('请一并选择视图引用的待建分区 ' + name);
       const destination = paired.get(name), owner = targetPairs.get(name);
       const expected = expectedRelations.get(name);
       if (expected) {

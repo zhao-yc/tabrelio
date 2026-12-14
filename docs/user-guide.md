@@ -2271,6 +2271,8 @@ SQLite 结构同步预览可「另存同步 SQL」，将本次语句按顺序写
 
 父表迁往不同 schema 或改名时，可在多表清单把来源父表与实际目标父表配对。子表详情会显示新的引用对象，确认前可在 SQL 预览核对。[批量结构同步](development/postgres-structure-compare-20261202.md#批量结构同步)
 
+父表已经配对时，可将缺失子分区、所需上级分区及引用差异一起加入批次。同步会补建空分区，再安装外键及视图。引用校验失败时整批回滚。[补建缺失的子分区](development/postgres-structure-compare-20261202.md#补建缺失的子分区)
+
 PostgreSQL 的 `varchar` 缩容以及整数和 `numeric` 的精确转换，可在预览和执行时核对目标原值。超长、越界或需要舍入的记录会阻止同步。类型与默认值可同批选择。[同步字段缩容和精确数值类型](development/postgres-structure-compare-20261202.md#同步字段缩容和精确数值类型)
 
 在 PostgreSQL 结构比较的「触发器」类别勾选差异后，可预览普通表触发器的新增、替换、移除，以及触发模式和备注变更。新增或替换需要目标已有定义一致的触发器函数。引用的字段缺失时，可在同一批里选择字段新增。[同步普通触发器](development/postgres-structure-compare-20261202.md#同步普通触发器)

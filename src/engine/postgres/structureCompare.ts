@@ -9,7 +9,8 @@ import { startPostgresDdl } from './createTable';
 import { readPostgresForeignTarget } from './foreignKeyEdit';
 import { readPostgresStructureFacts } from './relationStructure';
 import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPartitionDifferences,
-  preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion, readPostgresPairedPartitions } from './structurePartitions';
+  preparePostgresPartitionAdditions, preparePostgresPartitionDefaultConversion, readPostgresPairedPartitions,
+  type PostgresPartitionAdditionPlan } from './structurePartitions';
 import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
 import { readPostgresPartitionCheckIds, readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
 import { preparePostgresTransferPartitionBatch, readPostgresPartitionTree } from './tableTransferPartitions';
@@ -50,13 +51,14 @@ const phase = { sequenceGuard: -2, enumType: -1, dropForeignKey: 0, dropDependen
   dropGenerated: 6, dropColumn: 7, columnAttribute: 8, attachIdentity: 9, addConstraint: 10, addIndex: 11, addForeignKey: 12, trigger: 13,
   policy: 14, comment: 15, rowSecurity: 16, partition: 17 };
 export const postgresStructureForeignPhase = phase.addForeignKey;
+export const postgresStructurePartitionPhase = phase.partition;
 
 type Facts = Awaited<ReturnType<typeof readPostgresStructureFacts>>;
 type Column = Facts['output']['columns'][number];
 type Definitions = Awaited<ReturnType<typeof readPostgresStructureDefinitions>>;
 type Constraint = Definitions['constraints'][number];
 type Entry = { category: PostgresStructureDifferenceCategory; name: string; value: string; signature: string };
-type RedirectedParent = { source: string; target: string; original: string; blocked?: string };
+type RedirectedParent = NonNullable<PostgresStructureDifference['foreignBinding']> & { original: string; blocked?: string };
 
 const constraintDefinition = (constraint: Constraint) => {
   if (constraint.self) return constraint.self.prefix + '当前表' + constraint.self.tail;
@@ -253,7 +255,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 
 /** 以来源外键的目录身份选择目标父表。只替换目录确认的引用位置，保留字段列表、动作和验证状态。 */
-function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string, string>) {
+function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string, string>, pending?: ReadonlyMap<string, string>) {
   const redirected = new Map<string, RedirectedParent>();
   if (!bindings?.size) return { snapshot, redirected };
   const constraints = new Map(snapshot.constraints), entries = new Map(snapshot.entries);
@@ -261,8 +263,10 @@ function projectForeignTargets(snapshot: Snapshot, bindings?: ReadonlyMap<string
     const constraint = constraints.get(item.name);
     if (!item.foreign || !constraint || constraint.self) continue;
     const source = qualified(item.foreign.schema, item.foreign.table), target = bindings.get(source);
-    if (!target || target === source) continue;
+    const requiresPartition = pending?.has(source);
+    if (!target || target === source && !requiresPartition) continue;
     redirected.set(item.name, { source, target, original: entries.get(id('constraint', item.name))!.value,
+      ...(requiresPartition ? { requiresPartition: true } : {}),
       blocked: constraint.reference ? undefined : '无法核对外键父表在来源定义中的引用位置' });
     if (!constraint.reference) continue;
     const projected = { ...constraint, reference: { ...constraint.reference, ...postgresRelationName(target) } };
@@ -433,7 +437,7 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
   for (const key of new Set([...source.entries.keys(), ...target.entries.keys()])) {
     const left = source.entries.get(key), right = target.entries.get(key), entry = (left ?? right)!;
     const reference = entry.category === 'constraint' ? redirected.get(entry.name) : undefined;
-    if (left?.signature === right?.signature && !reference?.blocked) continue;
+    if (left?.signature === right?.signature && !reference?.blocked && !reference?.requiresPartition) continue;
     if (columnCategories.has(entry.category) && (!source.columns.has(entry.name) || !target.columns.has(entry.name))) continue;
     const drop = entry.category === 'column' && !left ? drops.get(entry.name) : undefined;
     const detail = (side: Snapshot, item?: Entry) => item && entry.category === 'column' && (!left || !right)
@@ -442,7 +446,8 @@ function comparison(source: Snapshot, target: Snapshot, drops: ReadonlyMap<strin
         return property ? [property.category === 'default' ? 'DEFAULT ' + property.value : property.value] : [];
       })].join('\n') : item?.value;
     differences.push({ id: key, category: entry.category, name: entry.name, source: reference?.original ?? detail(source, left), target: detail(target, right),
-      foreignBinding: reference && { source: reference.source, target: reference.target },
+      foreignBinding: reference && { source: reference.source, target: reference.target,
+        ...(reference.requiresPartition ? { requiresPartition: true } : {}) },
       blocked: reference?.blocked ?? blocked(entry, source, target, drop), removal: drop && {
         name: entry.name, required: drop.required.map(dropDependencyLabel), implicit: drop.implicit,
       } });
@@ -508,14 +513,15 @@ export async function startPostgresStructureTransactions(source: PostgresConnect
 
 export async function readPostgresStructureSnapshots(source: PostgresConnection, target: PostgresConnection,
   leftTable: string, rightTable: string, check: () => void, bindings?: ReadonlyMap<string, string>,
-  partitionContext?: { creating: readonly PostgresStructureTablePair[] }) {
+  partitionContext?: { creating: readonly PostgresStructureTablePair[] } | { pending: ReadonlyMap<string, string> }) {
   // 两端连接独立。等目录读取都结束后再处理错误，避免回滚与另一端正在读取的查询交错。
   const [origin, destination] = await Promise.allSettled([readSnapshot(source, leftTable), readSnapshot(target, rightTable)]);
   if (origin.status === 'rejected') throw origin.reason;
   if (destination.status === 'rejected') throw destination.reason;
   check();
   let projected = bindings;
-  if (bindings && partitionContext) {
+  let pending = partitionContext && 'pending' in partitionContext ? partitionContext.pending : undefined;
+  if (bindings && partitionContext && 'creating' in partitionContext) {
     // 单表比较仅解析涉及的分区树；已有分区树按实际边界核对，待建树沿用批次的目标命名规则。
     const references = origin.value.facts.output.constraints.flatMap(({ foreign, inherited }) => foreign && !inherited
       ? [qualified(foreign.schema, foreign.table)] : []);
@@ -525,10 +531,11 @@ export async function readPostgresStructureSnapshots(source: PostgresConnection,
     const explicit = pendingParts.length ? postgresStructurePairBindings([
       ...[...bindings].map(([source, target]) => ({ source, target })), ...pendingParts,
     ]) : bindings;
-    const existingParts = await readPostgresPairedPartitions(source, target, explicit, creating, check, references);
-    projected = new Map([...explicit, ...existingParts]);
+    const paired = await readPostgresPairedPartitions(source, target, explicit, creating, check, references);
+    projected = new Map([...explicit, ...paired.existing, ...paired.pending]);
+    pending = paired.pending;
   }
-  const { snapshot: left, redirected } = projectForeignTargets(origin.value, projected);
+  const { snapshot: left, redirected } = projectForeignTargets(origin.value, projected, pending);
   const right = destination.value;
   const drops = await readPostgresColumnDropEffects(target, right.facts.oid,
     right.facts.output.editStamp ? right.order.filter(name => !left.columns.has(name)) : []);
@@ -544,10 +551,19 @@ export type PostgresStructureBatchParents = {
 };
 const matchesForeignFields = (key: string[], fields: string[]) => key.length === fields.length && key.every(name => fields.includes(name));
 
+/** 先预规划明确勾选的分区差异，供整批外键核对实际将建立的子分区。 */
+export function preparePostgresStructurePartitionSync(target: PostgresConnection, pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
+  selected: readonly string[]) {
+  const { left, right, report } = pair;
+  const choices = new Set(selected);
+  if (left.partitions && right.partitions && report.differences.some(diff => diff.category === 'partition' && !diff.blocked && choices.has(diff.id)))
+    return preparePostgresPartitionAdditions(target, right.sql, left.partitions, right.partitions, choices);
+}
+
 /** 目标投影只改变所选差异，未选定义也在提交前核对。解除依赖、字段变更、键与外键按顺序执行。 */
 export async function preparePostgresStructureSync(sourceConnection: PostgresConnection, target: PostgresConnection,
   pair: Awaited<ReturnType<typeof readPostgresStructurePair>>,
-  selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents) {
+  selected: readonly string[], check: () => void, batch?: PostgresStructureBatchParents, plannedPartitions?: PostgresPartitionAdditionPlan) {
   const { left, right, drops, report } = pair;
   const diffs = new Map(report.differences.map(item => [item.id, item]));
   const entries = selected.map(key => {
@@ -555,8 +571,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     if (!diff || diff.blocked) throw Error('所选差异不可同步 ' + (diff?.name ?? ''));
     return diff;
   });
-  const partitions = entries.some(entry => entry.category === 'partition') && left.partitions && right.partitions
-    ? await preparePostgresPartitionAdditions(target, right.sql, left.partitions, right.partitions, new Set(selected)) : undefined;
+  if (!batch && entries.some(entry => entry.foreignBinding?.requiresPartition)) throw Error('请将此外键与缺失分区加入同一批次同步');
+  const partitions = plannedPartitions ?? await preparePostgresStructurePartitionSync(target, pair, selected);
   const parentChanges = right.partitions && entries.some(entry => entry.category !== 'partition') ? right.partitions : undefined;
   const existingPartitions = new Set(parentChanges?.map(part => part.oid));
   const changedFields = new Set(entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name));
@@ -977,7 +993,6 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   return { statements, generationEdits, columnDrops, steps: updates, enumPlans, checkedColumns: conversions.filter(item => item.change.invalid).map(item => item.name),
     serialRelations: [...newSerials.values()].map(plan => plan.name),
     partitionRelations: [...(partitions?.names ?? []), ...[...partitionIndexes.values()].flatMap(item => item.names)],
-    partitionBindings: partitions?.bindings ?? [],
     stamp: digest([report.stamp, statements, [...foreignParents], [...triggerBindings], [...policyBindings], enumPlans,
       [...newSerials.values()].map(plan => plan.stamp), [...partitionIndexes].map(([name, plan]) => [name, plan.stamp]),
       [...constraintFamilies], [...validateChecks]]),

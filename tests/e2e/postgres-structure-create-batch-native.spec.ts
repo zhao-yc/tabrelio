@@ -1018,6 +1018,152 @@ test('结构目录补建整棵分区树，已有表、新表和视图重绑叶�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
+test('已有分区树补建叶片后同批安装外键，并在历史数据冲突时回滚', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const origin = '联动分区.来源', target = '联动分区.目标';
+  const name = (schema: string, table: string) => postgresIdentifier(schema) + '.' + postgresIdentifier(table);
+  const from = (table: string) => name(origin, table), to = (table: string) => name(target, table);
+  const label = (table: string) => `${from(table)} → ${to(table)}`;
+  const root = '(bucket int,id int,PRIMARY KEY(bucket,id)) PARTITION BY RANGE (bucket)';
+  const dependent = `(event int PRIMARY KEY, bucket int, id int,
+    CONSTRAINT leaf_fk FOREIGN KEY(bucket,id) REFERENCES ${from('leaf')}(bucket,id))`;
+  const profile = (label: string, db: string, dbPort: number): PostgresConnectionProfile => ({ id: '', dialect: 'postgresql', name: label,
+    group: '', color: '#426381', host: '127.0.0.1', port: dbPort, database: db, user, password, rememberPassword: false });
+  const main = page.getByRole('dialog', { name: structure.title, exact: true });
+  const batch = page.getByRole('dialog', { name: compare.title, exact: true });
+  const directory = batch.locator('.schema-compare-catalogue-differences');
+  const category = directory.getByLabel(compare.catalogueCategory, { exact: true });
+  const form = batch.locator('details').filter({ has: page.getByText(compare.schemaScope, { exact: true }) });
+  const queue = batch.getByRole('group', { name: compare.batchTitle, exact: true });
+  const review = batch.getByRole('group', { name: compare.batchSql, exact: true });
+  const differences = batch.getByRole('group', { name: compare.compareDetails, exact: true });
+  const alert = batch.getByRole('alert');
+  const binding = `SELECT oid::text, confrelid::text AS parent, conindid::text AS key
+    FROM pg_constraint WHERE conrelid=$1::regclass AND conname='leaf_fk' AND conparentid=0`;
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE SCHEMA ${postgresIdentifier(origin)};
+      CREATE TABLE ${from('stock')} ${root};
+      CREATE TABLE ${from('old')} PARTITION OF ${from('stock')} FOR VALUES FROM (0) TO (10);
+      CREATE TABLE ${from('branch')} PARTITION OF ${from('stock')} FOR VALUES FROM (10) TO (20) PARTITION BY LIST(id);
+      CREATE TABLE ${from('leaf')} PARTITION OF ${from('branch')} DEFAULT;
+      INSERT INTO ${from('stock')} VALUES (15,7);
+      CREATE TABLE ${from('live')} ${dependent};
+      CREATE TABLE ${from('new_events')} ${dependent}; INSERT INTO ${from('new_events')} VALUES (99,NULL,NULL);
+      CREATE VIEW ${from('report')} AS SELECT e.event,e.bucket,e.id FROM ${from('leaf')} s JOIN ${from('live')} e USING(bucket,id);`);
+    await right.query(`CREATE SCHEMA ${postgresIdentifier(origin)}; CREATE SCHEMA ${postgresIdentifier(target)};
+      CREATE TABLE ${from('leaf')}(bucket int,id int,PRIMARY KEY(bucket,id)); INSERT INTO ${from('leaf')} VALUES (15,7);
+      CREATE TABLE ${to('stock')} ${root};
+      CREATE TABLE ${to('keep')} PARTITION OF ${to('stock')} FOR VALUES FROM (0) TO (10);
+      INSERT INTO ${to('stock')} VALUES (1,9);
+      CREATE TABLE ${to('live')} ${dependent}; INSERT INTO ${to('live')} VALUES(1,15,7);`);
+    const original = (await right.query(binding, [to('live')])).rows;
+    const originalPartition = (await right.query('SELECT to_regclass($1)::oid::text AS oid', [to('keep')])).rows;
+    await page.evaluate(async profiles => {
+      for (const item of profiles) await window.dbark.invoke('connections.save', item);
+    }, [profile('已有分区来源', database, port), profile('已有分区目标', destination, targetPort)]);
+    await page.reload();
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: structure.title, exact: true })).click();
+    await main.getByRole('button', { name: compare.open, exact: true }).click();
+    for (const [side, connection, db] of [[compare.source, '已有分区来源', database], [compare.target, '已有分区目标', destination]]) {
+      await batch.getByLabel(side + endpoint.connection, { exact: true }).selectOption({ label: connection });
+      await batch.getByLabel(side + endpoint.database, { exact: true }).selectOption(db);
+    }
+    await batch.getByRole('button', { name: compare.load, exact: true }).click();
+    await form.locator('summary').click();
+    await form.getByLabel(compare.sourceSchema, { exact: true }).selectOption(origin);
+    await form.getByLabel(compare.targetSchema, { exact: true }).fill(target);
+    await form.getByRole('button', { name: compare.applySchemaScope, exact: true }).click();
+    await expect(batch.getByText(compare.currentSchemaScope(origin, target), { exact: true })).toBeVisible();
+    if (await directory.getAttribute('open') === null) await directory.locator('summary').click();
+    await category.selectOption('matched');
+    for (const item of ['stock', 'live']) await directory.getByRole('checkbox', { name: `${label(item)} · 表`, exact: true }).check();
+    await category.selectOption('sourceOnly');
+    await directory.getByRole('checkbox', { name: `${label('new_events')} · 表`, exact: true }).check();
+    await directory.getByRole('checkbox', { name: `${label('report')} · 视图`, exact: true }).check();
+    await directory.getByRole('button', { name: compare.configureCreation(1), exact: true }).click();
+    const creation = page.getByRole('dialog', { name: transfer.createFromComparison, exact: true });
+    await creation.getByLabel(transfer.mode, { exact: true }).selectOption('create-data');
+    await creation.getByRole('button', { name: transfer.stageCreation, exact: true }).click();
+    await expect(queue).toContainText(to('new_events'));
+    await directory.getByRole('button', { name: compare.addCatalogueObjects, exact: true }).click();
+    await batch.getByRole('button', { name: compare.run, exact: true }).click();
+    await expect(batch.getByRole('status')).toContainText(compare.finished);
+    const details = (item: string) => differences.locator(':scope > details').filter({ hasText: label(item) });
+    const live = details('live');
+    await live.locator('summary').click();
+    await expect(live.getByText(structure.requiresPartition, { exact: true })).toBeVisible();
+    await live.getByRole('checkbox', { name: `${structure.categories.constraint} leaf_fk`, exact: true }).check();
+    const preview = queue.getByRole('button', { name: compare.batchPlan, exact: true });
+    await preview.click();
+    await expect(alert).toContainText('请一并选择需要补建的外键父分区 ' + from('leaf'));
+    const stock = details('stock');
+    await stock.locator('summary').click();
+    await stock.getByRole('checkbox', { name: `${structure.categories.partition} ${from('leaf')}`, exact: true }).check();
+    await preview.click();
+    await expect(alert).toContainText('请一并选择待建的上级分区 ' + from('branch'));
+    await stock.getByRole('checkbox', { name: `${structure.categories.partition} ${from('branch')}`, exact: true }).check();
+    await details('report').locator('summary').click();
+    await details('report').getByRole('checkbox', { name: viewText.actions.create, exact: true }).check();
+    const plan = async () => {
+      await preview.click();
+      await expect(review.or(alert).first()).toBeVisible();
+      expect(await alert.allTextContents()).toEqual([]);
+      const sql = await review.locator('pre').innerText();
+      const references = [...sql.matchAll(/REFERENCES ("联动分区\.目标"\."tabrelio_part_[a-f0-9]{24}")/g)].map(([, table]) => table);
+      expect(references).toHaveLength(2);
+      expect(references[1]).toBe(references[0]);
+      expect(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`)).toBeGreaterThanOrEqual(0);
+      expect(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`)).toBeLessThan(sql.indexOf(`REFERENCES ${references[0]}`));
+      await expect(review.getByText(`${from('leaf')} → ${references[0]}`, { exact: true })).toBeVisible();
+      await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
+      return references[0];
+    };
+    const leaf = await plan();
+    const apply = () => review.getByRole('button', { name: compare.batchApply, exact: true }).click();
+    await apply();
+    await expect(alert).toContainText('leaf_fk');
+    expect((await right.query(binding, [to('live')])).rows).toEqual(original);
+    expect((await right.query('SELECT to_regclass($1) AS leaf,to_regclass($2) AS added,to_regclass($3) AS report',
+      [leaf, to('new_events'), to('report')])).rows).toEqual([{ leaf: null, added: null, report: null }]);
+    expect((await right.query('SELECT count(*)::int AS members FROM pg_partition_tree($1::regclass)', [to('stock')])).rows).toEqual([{ members: 2 }]);
+    await right.query(`UPDATE ${to('live')} SET bucket=NULL,id=NULL WHERE event=1`);
+    expect(await plan()).toBe(leaf);
+    await apply();
+    await expect(batch.getByRole('status')).toContainText('已复制并核对 1 行');
+    const targetLeaf = (await right.query('SELECT relid::oid::text AS oid,level,isleaf FROM pg_partition_tree($1::regclass) WHERE relid=$2::regclass',
+      [to('stock'), leaf])).rows[0];
+    expect(targetLeaf).toMatchObject({ level: 2, isleaf: true });
+    expect((await right.query('SELECT to_regclass($1)::oid::text AS oid', [to('keep')])).rows).toEqual(originalPartition);
+    for (const table of ['live', 'new_events']) {
+      const actual = (await right.query(binding, [to(table)])).rows[0];
+      expect(actual.parent).toBe(targetLeaf.oid);
+      expect((await right.query('SELECT indrelid::text,indisunique FROM pg_index WHERE indexrelid=$1::oid', [actual.key])).rows)
+        .toEqual([{ indrelid: targetLeaf.oid, indisunique: true }]);
+    }
+    await expect(right.query(`UPDATE ${to('live')} SET bucket=1,id=9 WHERE event=1`)).rejects.toMatchObject({ constraint: 'leaf_fk' });
+    await right.query(`INSERT INTO ${to('stock')} VALUES (15,7); UPDATE ${to('live')} SET bucket=15,id=7 WHERE event=1`);
+    expect((await right.query(`SELECT * FROM ${to('report')}`)).rows).toEqual([{ event: 1, bucket: 15, id: 7 }]);
+    expect((await right.query(`SELECT EXISTS (SELECT FROM pg_rewrite r JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
+      WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass AND d.refobjid=$2::oid) AS bound`,
+      [to('report'), targetLeaf.oid])).rows).toEqual([{ bound: true }]);
+    expect((await right.query(`SELECT * FROM ${to('new_events')}`)).rows).toEqual([{ event: 99, bucket: null, id: null }]);
+    expect((await right.query(`SELECT * FROM ${from('leaf')}`)).rows).toEqual([{ bucket: 15, id: 7 }]);
+    await batch.getByRole('button', { name: compare.run, exact: true }).click();
+    await expect(batch.getByRole('status')).toContainText(compare.finished);
+    for (const item of ['live', 'new_events']) {
+      const row = batch.getByRole('row').filter({ has: page.getByRole('cell', { name: from(item), exact: true }) });
+      await expect(row.getByRole('cell', { name: compare.same, exact: true })).toBeVisible();
+    }
+    expect(pageErrors).toEqual([]);
+    await batch.getByRole('button', { name: structure.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
 async function mixedCreation(info: TestInfo, withData: boolean) {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const suffix = withData ? '数据' : '';

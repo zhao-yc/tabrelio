@@ -99,7 +99,7 @@ export interface PostgresStructureDifference {
   target?: string;
   blocked?: string;
   removal?: PostgresStructureColumnDrop;
-  foreignBinding?: { source: string; target: string };
+  foreignBinding?: { source: string; target: string; requiresPartition?: true };
 }
 export interface PostgresStructureComparison {
   stamp: string;
@@ -139,6 +139,7 @@ export const postgresStructureCompareZh = {
   dropColumn: '删除字段', dropStoredValues: '以下字段及其存量值将被删除',
   dropRequired: '须一并选择的差异', dropImplicit: '字段移除时一并删除',
   foreignBinding: '按表配对引用目标父表',
+  requiresPartition: '请同批补建引用的子分区',
   select: '选择', category: '类别', name: '名称', operation: '同步范围', review: '查看定义', blocked: '仅供核对',
   missing: '无', noDiff: '两侧表结构没有差异', selected: (n: number) => `已选 ${n} 项`,
   stale: '两侧结构已变化，请重新比较',
