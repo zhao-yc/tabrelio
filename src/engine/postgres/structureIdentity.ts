@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresIdentifier } from '../../shared/postgresSql';
 import { postgresSequenceInteger } from '../../shared/postgresSequence';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
@@ -81,13 +82,13 @@ export function postgresIdentityStartAfter(settings: SequenceBounds, extreme: st
 
 /** 普通列必须没有原属序列，读出准确的全表边界后才能安全初始化新序列。 */
 export async function preparePostgresIdentityAttachment(target: PostgresConnection, table: string, tableOid: string,
-  position: number, source: StructureIdentity, previous?: PostgresSequenceReplacementBound): Promise<string> {
-  return preparePostgresSequenceAttachment(target, table, tableOid, position, source, true, previous);
+  position: number, source: StructureIdentity, previous?: PostgresSequenceReplacementBound, partitioned = false): Promise<string> {
+  return preparePostgresSequenceAttachment(target, table, tableOid, position, source, true, previous, partitioned);
 }
 
 /** 已有列加默认值时保留 NULL 和编号，新序列从越过现有编号的位置起步。 */
 export async function preparePostgresSequenceAttachment(target: PostgresConnection, table: string, tableOid: string,
-  position: number, source: SequenceBackfill, requireNotNull: boolean, previous?: PostgresSequenceReplacementBound): Promise<string> {
+  position: number, source: SequenceBackfill, requireNotNull: boolean, previous?: PostgresSequenceReplacementBound, partitioned = false): Promise<string> {
   const owned = await target.query(`
     SELECT EXISTS (SELECT FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON c.oid=d.objid AND c.relkind='S'
       WHERE d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid=$1::oid AND d.refobjsubid=$2::int
@@ -99,8 +100,10 @@ export async function preparePostgresSequenceAttachment(target: PostgresConnecti
   await target.query('SET LOCAL row_security = off', undefined, budget());
   const field = postgresIdentifier(source.column);
   const extremum = BigInt(source.settings.increment) > 0n ? 'max' : 'min';
+  // 分区父表没有物理记录，所有叶分区共用新序列，需要检查整棵树的编号及 NULL。
+  const relation = (partitioned ? '' : 'ONLY ') + table;
   const result = await target.query(`SELECT pg_catalog.${extremum}(${field})::text,
-    ${requireNotNull ? `EXISTS (SELECT 1 FROM ONLY ${table} WHERE ${field} IS NULL)` : 'false'} FROM ONLY ${table}`, undefined, budget());
+    ${requireNotNull ? `EXISTS (SELECT 1 FROM ${relation} WHERE ${field} IS NULL)` : 'false'} FROM ${relation}`, undefined, budget());
   const row = result.rows[0];
   if (result.truncated || result.rows.length !== 1 || (row.c0 !== null && !postgresSequenceInteger.safeParse(row.c0).success) ||
       (row.c1 !== 't' && row.c1 !== 'f')) throw Error('目标已有编号的范围未完整返回');
@@ -129,19 +132,44 @@ export async function validatePostgresIdentityDetachment(target: PostgresConnect
 
 /** 补列会替已有行分配新值，必须确认原生序列在首轮分配中不会耗尽或循环。 */
 export async function validatePostgresSequenceBackfill(target: PostgresConnection, table: string,
-  sequences: readonly SequenceBackfill[]): Promise<void> {
+  sequences: readonly SequenceBackfill[], partitioned = false): Promise<void> {
   if (!sequences.length) return;
   await target.query('SET LOCAL row_security = off', undefined, budget());
-  const result = await target.query('SELECT count(*)::text FROM ONLY ' + table, undefined, budget());
+  const result = await target.query('SELECT count(*)::text FROM ' + (partitioned ? '' : 'ONLY ') + table, undefined, budget());
   const rows = result.rows[0]?.c0;
   if (result.truncated || result.rows.length !== 1 || typeof rows !== 'string' || !/^\d+$/.test(rows))
     throw Error('未核对目标表待补编号的行数');
-  for (const { column, settings, label = '标识序列' } of sequences) {
-    const increment = BigInt(settings.increment), start = BigInt(settings.start);
-    const capacity = increment > 0n ? (BigInt(settings.maximum) - start) / increment + 1n
-      : (start - BigInt(settings.minimum)) / -increment + 1n;
-    if (BigInt(rows) > capacity) throw Error(label + '可分配的编号不足以补齐目标已有行：' + column);
-  }
+  for (const { column, settings, label = '标识序列' } of sequences)
+    if (BigInt(rows) > sequenceBackfillCapacity(settings)) throw Error(label + '可分配的编号不足以补齐目标已有行：' + column);
+}
+
+function sequenceBackfillCapacity(settings: SequenceBounds): bigint {
+  const increment = BigInt(settings.increment), start = BigInt(settings.start);
+  return increment > 0n ? (BigInt(settings.maximum) - start) / increment + 1n
+    : (start - BigInt(settings.minimum)) / -increment + 1n;
+}
+
+/** 另存的 SQL 也在分区树写锁内复核编号边界，防止旧脚本重用编号或循环补号。 */
+export function postgresPartitionIdentityGuardSql(table: string, attached: readonly { column: string; first: string; increment: string }[],
+  backfilled: readonly SequenceBackfill[]) {
+  if (!attached.length && !backfilled.length) return;
+  const outside = attached.map(({ column, first, increment }) => {
+    const field = postgresIdentifier(column);
+    return `${field} IS NULL OR ${field} ${BigInt(increment) > 0n ? '>=' : '<='} ${BigInt(first)}`;
+  }).join(' OR ');
+  const capacities = backfilled.map(({ settings }) => sequenceBackfillCapacity(settings));
+  const capacity = capacities.reduce<bigint | undefined>((minimum, value) =>
+    minimum === undefined || minimum > value ? value : minimum, undefined);
+  return 'DO ' + postgresDdlLiteral(`BEGIN
+  LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE;
+  PERFORM pg_catalog.set_config('row_security', 'off', true);
+  ${outside ? `IF EXISTS (SELECT FROM ${table} WHERE ${outside}) THEN
+    RAISE EXCEPTION '目标分区存量编号已变化，请重新比较';
+  END IF;` : ''}
+  ${capacity !== undefined ? `IF (SELECT pg_catalog.count(*) FROM ${table}) > ${capacity} THEN
+    RAISE EXCEPTION '标识序列可分配的编号不足以补齐目标分区已有行';
+  END IF;` : ''}
+END`);
 }
 
 /** ALTER SEQUENCE 不重启编号。预览与执行各读取最新分配值，执行回读确认锁前没有竞态或隐式重置。 */

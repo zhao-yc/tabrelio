@@ -31,7 +31,7 @@ import { postgresTriggerDefinitionSql, postgresTriggerModeSql } from './tableTri
 import { postgresPolicyRequiresReplacement } from '../../shared/postgresPolicy';
 import { postgresStructurePolicyBlocked, readPostgresStructurePolicies } from './structurePolicies';
 import { bindPostgresPolicyRoles, postgresAlterPolicySql, postgresCreatePolicySql, postgresRowSecuritySql } from './tablePolicies';
-import { postgresIdentityMode, postgresStructureIdentitySql, preparePostgresIdentityAttachment, preparePostgresIdentityOptions,
+import { postgresIdentityMode, postgresPartitionIdentityGuardSql, postgresStructureIdentitySql, preparePostgresIdentityAttachment, preparePostgresIdentityOptions,
   readPostgresStructureIdentities, validatePostgresSequenceBackfill, validatePostgresIdentityDetachment,
   verifyPostgresIdentityAttachment, type StructureIdentity } from './structureIdentity';
 import { postgresStructureSerialShape, preparePostgresSerialOptions, preparePostgresStructureSerial,
@@ -288,15 +288,25 @@ function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snaps
   if (target.partitions.some(part => part.issue || !part.owned)) return '目标分区树含需单独处理的关系或本地定义';
   if (category === 'table-comment' || category === 'column-comment') return;
   const left = source.columns.get(name), right = target.columns.get(name);
+  const identity = left?.identity || right?.identity;
+  if ((category === 'identity' || identity && ['column', 'default', 'nullability'].includes(category)) &&
+      !target.facts.output.identityStamp) return '分区父表的标识列同步需要目标 PostgreSQL 17 或更新版本和管理权限';
+  if (category === 'identity') {
+    if (source.serials.has(name) || target.serials.has(name)) return '分区表的传统自增与标识列转换需单独处理';
+    if (left?.identity && !right?.identity && target.partitions.some(part => part.defaults.some(([column]) => column === name)))
+      return '启用标识列前需要先处理子分区本地默认值';
+    return;
+  }
   if (category === 'column') {
     if (!left) return '删除已有分区字段需单独处理';
-    if (left.identity || right?.identity || source.serials.has(name) || target.serials.has(name)) return '分区表的标识列或序列字段需单独处理';
+    if (source.serials.has(name) || target.serials.has(name)) return '分区表的传统自增字段需单独处理';
+    if (right && identity) return '变更已存在的标识列类型需单独处理';
     if (right && target.partitions.some(part => part.keyFields.includes(name))) return '此字段参与目标分区键或子分区键';
     if (right && !postgresStructureTypeChange(left, right)) return '此分区字段类型或排序规则变更需单独处理';
     return;
   }
   if (category === 'default' || category === 'nullability') {
-    if (left?.identity || right?.identity || source.serials.has(name) || target.serials.has(name)) return '分区表的标识列或序列字段需单独处理';
+    if (source.serials.has(name) || target.serials.has(name)) return '分区表的传统自增字段需单独处理';
     return;
   }
   if (category === 'constraint') {
@@ -577,7 +587,11 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   const existingPartitions = new Set(parentChanges?.map(part => part.oid));
   const changedFields = new Set(entries.filter(entry => entry.category === 'column' && right.columns.has(entry.name)).map(entry => entry.name));
   const convertedFields = parentChanges ? changedFields : new Set<string>();
-  const defaultFields = entries.filter(entry => entry.category === 'default' && !convertedFields.has(entry.name)).map(entry => entry.name);
+  // 启用标识时原默认值须从整棵树解除，移除标识后所选新默认值也由整棵树继承。
+  const identityTransitions = new Set(parentChanges ? entries.flatMap(({ category, name }) =>
+    category === 'identity' && !!left.identities.get(name) !== !!right.identities.get(name) ? [name] : []) : []);
+  const defaultFields = entries.filter(entry => entry.category === 'default' && !convertedFields.has(entry.name) &&
+    !identityTransitions.has(entry.name)).map(entry => entry.name);
   const rootDefaults = (snapshot: Snapshot, names: Iterable<string>) =>
     new Map([...names].map(name => [name, snapshot.columns.get(name)?.defaultExpression ?? null]));
   const directDefaults = (snapshot: Snapshot) => rootDefaults(snapshot, defaultFields);
@@ -659,6 +673,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   };
   const identityBindings = new Map<string, { sequence: StructureIdentity['sequence']; verifyAllocation?: () => Promise<void> }>();
   const attachedIdentities = new Map<string, string>();
+  const partitionIdentityStarts: { column: string; first: string; increment: string }[] = [];
   const enableForcedSecurity = selectedIds.has(id('row-security', '')) &&
     left.facts.output.rowSecurity && left.facts.output.forceRowSecurity &&
     !(right.facts.output.rowSecurity && right.facts.output.forceRowSecurity);
@@ -734,6 +749,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       if (source.type !== destination.type && !selected.includes(id('column', name))) throw Error('同步默认值前请同步兼容的字段定义 ' + name);
       if (destination.generation && !selected.includes(id('column', name))) throw Error('请一并选择转为普通字段的生成列 ' + name);
       if (destination.identity && !selectedIds.has(id('identity', name))) throw Error('请一并选择移除标识属性 ' + name);
+      if (parentChanges && source.identity && !destination.identity && !identityTransitions.has(name))
+        throw Error('请同时选择启用标识属性：' + name);
       const sourceSerial = left.serials.get(name), targetSerial = right.serials.get(name);
       if (sourceSerial && targetSerial) {
         const plan = await preparePostgresSerialOptions(target, right.sql, name, sourceSerial, targetSerial);
@@ -759,7 +776,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       const sequence = sourceSerial ? await addSerial(name, destination, replacement) : undefined;
       const defaultExpression = sequence?.expression ?? source.defaultExpression;
       if (defaultExpression !== null || !droppedDefaults.has(name))
-        add(phase.columnAttribute, alterOnly + 'ALTER COLUMN ' + identifier + (defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + defaultExpression + ')'));
+        add(phase.columnAttribute, (identityTransitions.has(name) ? alter : alterOnly) + 'ALTER COLUMN ' + identifier +
+          (defaultExpression === null ? ' DROP DEFAULT' : ' SET DEFAULT (' + defaultExpression + ')'));
       for (const sql of sequence?.after ?? []) add(phase.columnAttribute, sql);
     } else if (category === 'nullability' && source) {
       if (source.nullable && destination?.identity && !selectedIds.has(id('identity', name)))
@@ -791,7 +809,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         const oldSerial = right.serials.get(name);
         const previousSerial = oldSerial ? await preparePostgresSequenceTransition(target, oldSerial.name, oldSerial.oid,
           right.facts.oid, destination.position, false, after.settings.increment) : undefined;
-        const first = await preparePostgresIdentityAttachment(target, right.sql, right.facts.oid, destination.position, after, previousSerial);
+        const first = await preparePostgresIdentityAttachment(target, right.sql, right.facts.oid, destination.position, after, previousSerial, !!parentChanges);
         check();
         if (oldSerial && previousSerial) {
           detachSerial(name, oldSerial);
@@ -800,6 +818,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         add(phase.attachIdentity, column + 'ADD ' + postgresStructureIdentitySql(after));
         if (first !== after.settings.start) add(phase.attachIdentity, column + 'RESTART WITH ' + first);
         attachedIdentities.set(name, first);
+        if (parentChanges) partitionIdentityStarts.push({ column: name, first, increment: after.settings.increment });
         continue;
       }
       if (!previous || !after) throw Error('未找到原标识列与序列：' + name);
@@ -982,11 +1001,15 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
   }
   const enumPlans = await preparePostgresTransferEnums(target, syncedEnums);
   if (!batch) for (const sql of postgresTransferEnumSql(enumPlans, [right.sql])) add(phase.enumType, sql);
+  if (parentChanges) {
+    const guard = postgresPartitionIdentityGuardSql(right.sql, partitionIdentityStarts, newIdentities);
+    if (guard) add(phase.sequenceGuard, guard);
+  }
   const statements = updates.sort((a, b) => a.phase - b.phase).map(item => item.sql);
   if (!statements.length) throw Error('没有可执行的结构变更');
   await validatePostgresStructureConversions(target, right.sql, conversions, check,
     { partitioned: !!parentChanges, partitionDefaults: partitionDefaults.flatMap(item => item.checks) });
-  await validatePostgresSequenceBackfill(target, right.sql, [...newIdentities, ...serialBackfill]);
+  await validatePostgresSequenceBackfill(target, right.sql, [...newIdentities, ...serialBackfill], !!parentChanges);
   check();
   const firstDrop = updates.findIndex(item => item.phase === phase.dropGenerated || item.phase === phase.dropColumn);
   const firstSecuritySwitch = updates.findIndex(item => item.phase === phase.rowSecurity);
