@@ -92,7 +92,7 @@ export async function stageMysqlPostgresKeyed(connection: PostgresConnection, sl
       const missing = `FROM ${stage} AS source WHERE NOT EXISTS (SELECT FROM ${plan.range} AS destination WHERE ${match})`;
       await verifyMysqlPostgresRows(connection, `INSERT INTO ${target} (${names.join(', ')}) OVERRIDING SYSTEM VALUE
         SELECT ${names.map(name => 'source.' + name).join(', ')} ${missing}${matchGate ? ' AND (TABLE match_gate)' : ''} RETURNING ${mysqlPostgresProof(fields)}`,
-      `SELECT ${mysqlPostgresProof(fields, 'source')} ${missing}`, counts.inserted, matchGate);
+      `SELECT ${mysqlPostgresProof(fields, 'source')} ${missing}`, counts.inserted, { matchGate });
     } else if (matchGate) {
       const current = await connection.query('SELECT ' + matchGate, undefined, budget());
       if (current.truncated || current.rows[0]?.c0 !== 't') throw Error('目标匹配记录已变化，请重新预览');

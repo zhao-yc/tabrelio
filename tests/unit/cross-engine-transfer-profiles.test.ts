@@ -24,6 +24,8 @@ const backward: CrossEngineTransferConfiguration = {
   tables: [
     { source: 'legacy_order', target: '"internal"."订单"', mode: 'update-existing', fields: [{ source: 'reference', target: '单号' }] },
     { source: 'legacy_log', target: '"归档 区"."结构副本"', mode: 'create-structure', fields: [{ source: 'id', target: '编号' }] },
+    { source: 'legacy_log', target: '"internal"."当期记录"', mode: 'replace', fields: [{ source: 'id', target: '编号' }],
+      replacement: { scope: 'filtered', filter: { mode: 'all', rules: [{ column: '批次', operator: '=', value: '当期' }] } } },
   ],
 };
 const add = { kind: 'add' as const, profile: { name: '跨库归档', configuration: forward } };
@@ -68,12 +70,20 @@ it('路由或方案修订改变后拒绝旧引用，手动更新可绑定新路�
 
 it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新建策略', () => {
   const initial = readFileSync(file);
+  const replacement = backward.tables[2];
+  const rules = [{ column: '批次', operator: '=', value: '当期' }];
   for (const configuration of [
     { ...forward, taskId: 'b1c30e4b-b3bd-4aac-90da-bef6532c1872' },
     { ...forward, previewId: 'b1c30e4b-b3bd-4aac-90da-bef6532c1872', confirmed: true },
     { ...forward, source: { ...forward.source, password: '无效资料' } },
     { ...forward, tables: [forward.tables[0], { ...forward.tables[1], mode: 'create-structure' }] },
     { ...forward, tables: [{ ...forward.tables[0], filter: { ...forward.tables[0].filter, group: { mode: 'any', children: [0] } } }] },
+    { ...forward, tables: [{ ...forward.tables[1], mode: 'replace', replacement: { scope: 'all' } }] },
+    { ...backward, tables: [{ ...replacement, replacement: undefined }] },
+    { ...backward, tables: [{ ...replacement, mode: 'append' }] },
+    { ...backward, tables: [{ ...replacement, replacement: { scope: 'filtered', filter: { mode: 'all', rules: [] } } }] },
+    { ...backward, tables: [{ ...replacement, replacement: { scope: 'filtered',
+      filter: { mode: 'all', rules, group: { mode: 'all', children: [0] } } } }] },
   ]) {
     const attempt = { ...add, profile: { ...add.profile, configuration } };
     expect(() => validateCommand('crossEngineTransferProfiles.mutate', attempt)).toThrow();

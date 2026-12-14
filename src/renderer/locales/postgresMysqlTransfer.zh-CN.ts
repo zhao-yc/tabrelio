@@ -10,6 +10,7 @@ export const crossEngineTransferProfilesZh = {
   schemaMissing: (name: string) => `无权在方案的目标 schema「${name}」建表或该 schema 已不存在`,
   sourceFieldMissing: (table: string, field: string) => `来源表「${table}」已缺少方案中的字段「${field}」`,
   targetFieldMissing: (table: string, field: string) => `目标表「${table}」的字段「${field}」已缺失或不可写`,
+  targetFilterFieldMissing: (table: string, field: string) => `目标表「${table}」已缺少筛选字段「${field}」`,
   keyChanged: (table: string, key: string) => `目标表「${table}」的匹配键「${key}」已缺失或定义已变化`,
 };
 
@@ -18,6 +19,10 @@ export const postgresMysqlTransferZh = {
   mysqlSource: 'MySQL／MariaDB 来源', postgresTarget: 'PostgreSQL 目标', direction: '传输方向',
   targetMode: '目标写入方式', append: '追加到已有表', create: '新建表并复制数据', createStructure: '仅新建表结构',
   merge: '按键合并到已有表', update: '仅更新匹配行', insertMissing: '仅新增未匹配行', key: '目标匹配键', primary: '使用目标主键',
+  replace: '替换已有表记录', replacementTitle: '预计删除行数', applyReplace: '确认替换并传输',
+  chooseReplacement: '请为每张替换表选择目标范围。', enableTargetFilter: '按条件替换时，请至少启用一条目标筛选条件。',
+  replaceConfirmation: '确认目标数据库', replaceConfirmationHint: '请输入目标数据库名称以确认删除并替换记录。',
+  replacementRows: (deleted: number, written: number) => `删除 ${deleted} 行 · 写入 ${written} 行`,
   targetSchema: '目标 schema', targetTableName: '新表名称', previewTransfer: '预览传输', applyTransfer: '确认传输',
   separateMysqlBatch: 'MySQL／MariaDB 的新建表和已有表追加分别提交。',
   table: '表配对', sourceField: '来源字段', targetField: '目标字段', skip: '跳过', remove: '移除',

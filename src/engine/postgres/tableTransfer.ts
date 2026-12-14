@@ -6,7 +6,7 @@ import { isPostgresImportUpdateColumn, type PostgresTableOutcome } from '../../s
 import type { PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { postgresTableTransferBatchLimits, postgresTableTransferCreatesTable, postgresTableTransferLimits as limits,
   postgresTableTransferUsesKey, postgresTableTransferZh as text, type PostgresTableTransferBatchInput,
-  type PostgresTableTransferBatchPreview, type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
+  type PostgresTableReplacement, type PostgresTableTransferBatchPreview, type PostgresTableTransferInput, type PostgresTableTransferMode } from '../../shared/postgresTableTransfer';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mappedColumns, mappedKeyNames } from '../../shared/dataCompareMapping';
 import type { PostgresConnection } from './connection';
@@ -175,12 +175,13 @@ async function readTransferScopeVersion(connection: PostgresConnection, scope: s
 
 /** 删除前拦截会改写其它记录的外键动作，普通约束仍由目标数据库验证。 */
 async function prepareReplacement(connection: PostgresConnection, target: Awaited<ReturnType<typeof relation>>,
-  replacement: NonNullable<PostgresTableTransferInput['replacement']>) {
+  replacement: PostgresTableReplacement) {
   const guard = await connection.query(`SELECT EXISTS (
     SELECT FROM pg_catalog.pg_constraint WHERE contype = 'f' AND confrelid = ANY($1::oid[]) AND confdeltype IN ('c', 'n', 'd')
   )`, [target.partitions?.members ?? [target.oid]], budget());
   if (guard.truncated || guard.rows[0]?.c0 !== 'f') throw Error('目标存在可能级联删除、清空或重设引用列的外键');
   const condition = transferCondition(target, replacement.scope === 'filtered' ? replacement.filter : undefined, '目标');
+  if (replacement.scope === 'filtered' && !condition) throw Error('目标筛选未生成有效条件，无法替换');
   const scope = `FROM ${relationRange(target)}` + (condition ? ' WHERE ' + condition : '');
   const snapshot = await readTransferScopeVersion(connection, scope, '目标');
   return { deleted: snapshot.rows, stamp: snapshot.stamp, deleteSql: 'DELETE ' + scope, condition };
@@ -425,12 +426,14 @@ async function stageExpectedTransfer(source: PostgresConnection, target: Postgre
   return counts;
 }
 
-async function deleteTransferRows(target: PostgresConnection, replacement: NonNullable<TransferPlan['replacement']>, check: () => void) {
+async function deleteTransferRows(target: PostgresConnection, replacement: Awaited<ReturnType<typeof prepareReplacement>>, check: () => void) {
   const removed = await target.query(`WITH deleted AS (${replacement.deleteSql} RETURNING 1)
     SELECT pg_catalog.count(*)::text FROM deleted`, undefined, budget());
   if (removed.truncated || removed.rows[0]?.c0 !== String(replacement.deleted)) throw Error('实际删除量与预览不同，整批未提交');
   check();
 }
+
+export { prepareReplacement as preparePostgresTransferReplacement, deleteTransferRows as deletePostgresTransferRows };
 
 async function writeTransferRows(target: PostgresConnection, plan: TransferPlan, counts: FileImportConflictCounts | undefined, check: () => void) {
   if (counts?.matchedUpdates && plan.merge?.update) {

@@ -12,12 +12,13 @@ export const postgresTableTransferExistingModes = ['append', 'merge', 'update-ex
 export const postgresTableTransferModes = [...postgresTableTransferExistingModes, 'create-structure', 'create-data'] as const;
 const mode = z.enum(postgresTableTransferModes);
 const activeFilter = postgresAdvancedTableFilterSchema.refine(filter => filter.rules.some(rule => rule.enabled !== false), '请启用至少一条筛选条件');
-const replacement = z.discriminatedUnion('scope', [
+export const postgresTableReplacementSchema = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('all') }).strict(),
   z.object({ scope: z.literal('filtered'), filter: activeFilter }).strict(),
 ]);
+export type PostgresTableReplacement = z.infer<typeof postgresTableReplacementSchema>;
 const configuration = z.object({ source: endpoint, target: endpoint, mode: mode.optional(),
-  mapping: dataFieldMappingSchema.optional(), sourceFilter: activeFilter.optional(), replacement: replacement.optional(),
+  mapping: dataFieldMappingSchema.optional(), sourceFilter: activeFilter.optional(), replacement: postgresTableReplacementSchema.optional(),
   parentPairs: postgresStructureTablePairsSchema.optional() });
 const distinct = ({ source, target }: z.infer<typeof configuration>) =>
   source.connectionId !== target.connectionId || source.database !== target.database || source.table !== target.table;
@@ -81,7 +82,7 @@ export interface PostgresTableTransferPreview {
 export const postgresTableTransferLimits = { rows: 100_000, bytes: 256 * 1024 * 1024, lifetimeMs: 5 * 60_000, timeoutMs: 180_000 };
 export const postgresTableTransferBatchLimits = { tables: 16, sqlBytes: 2 * 1024 * 1024 };
 const batchEntry = z.object({ source: endpoint.shape.table, target: endpoint.shape.table, sourceFilter: activeFilter.optional(),
-  mode: mode.optional(), mapping: dataFieldMappingSchema.optional(), replacement: replacement.optional(),
+  mode: mode.optional(), mapping: dataFieldMappingSchema.optional(), replacement: postgresTableReplacementSchema.optional(),
 }).strict();
 const batchCreatesTable = (input: { mode: PostgresTableTransferMode; tables: readonly { mode?: PostgresTableTransferMode }[] }) =>
   input.tables.some(table => postgresTableTransferCreatesTable(table.mode ?? input.mode));

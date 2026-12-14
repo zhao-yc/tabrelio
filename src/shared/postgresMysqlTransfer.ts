@@ -4,6 +4,7 @@ import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits as limits } from './mysqlDataTransfer';
 import { parsePostgresCatalogName } from './postgresSql';
 import { isPostgresTableFiltered, postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
+import { postgresTableReplacementSchema } from './postgresTableTransfer';
 
 export const postgresMysqlTransferTitle = 'PostgreSQL → MySQL／MariaDB 数据传输';
 export const mysqlPostgresTransferTitle = 'MySQL／MariaDB → PostgreSQL 数据传输';
@@ -22,7 +23,7 @@ const filter = postgresAdvancedTableFilterSchema.refine(isPostgresTableFiltered,
 const modes = ['append', 'create', 'create-structure'] as const;
 const keyedModes = ['merge', 'update-existing', 'skip-existing'] as const;
 export type MysqlPostgresKeyMode = typeof keyedModes[number];
-export type MysqlPostgresTransferMode = typeof modes[number] | MysqlPostgresKeyMode;
+export type MysqlPostgresTransferMode = typeof modes[number] | MysqlPostgresKeyMode | 'replace';
 const mode = z.enum([...modes, ...keyedModes]).optional();
 const matchKey = z.object({ name: column, columns: z.array(column).min(1).max(limits.columns) }).strict().optional();
 type CrossFields = z.infer<typeof fields>;
@@ -42,12 +43,14 @@ const table = z.object({
   filter: filter.optional(),
 }).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选').refine(mappedMatchKey, keyError);
 const reverseTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
-  mode,
+  mode: z.enum([...modes, ...keyedModes, 'replace']).optional(),
+  replacement: postgresTableReplacementSchema.optional(),
   key: matchKey,
   fields: fields.refine(fields => new Set(fields.map(field => field.source.toLowerCase())).size === fields.length &&
     new Set(fields.map(field => field.target)).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.refine(value => !value.group, 'MySQL／MariaDB 来源使用平铺筛选条件').optional(),
 }).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选')
+  .refine(value => (value.mode === 'replace') === !!value.replacement, '替换须明确选择整表或目标筛选范围')
   .refine(mappedMatchKey, keyError);
 export function crossTransferCreatesTable(value: MysqlPostgresTransferMode | undefined) {
   return value === 'create' || value === 'create-structure';
@@ -55,8 +58,9 @@ export function crossTransferCreatesTable(value: MysqlPostgresTransferMode | und
 export function crossTransferUsesKey(value: MysqlPostgresTransferMode | undefined): value is MysqlPostgresKeyMode {
   return value === 'merge' || value === 'update-existing' || value === 'skip-existing';
 }
-const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter> }[] }) =>
-  new TextEncoder().encode(JSON.stringify(input.tables.map(table => table.filter))).length <= limits.filterBytes;
+const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter>; replacement?: z.infer<typeof postgresTableReplacementSchema> }[] }) =>
+  new TextEncoder().encode(JSON.stringify([...input.tables.map(table => table.filter), ...input.tables.flatMap(table =>
+    table.replacement?.scope === 'filtered' ? [table.replacement.filter] : [])])).length <= limits.filterBytes;
 const postgresMysqlTransferConfigurationSchema = endpoints.extend({
   tables: z.array(table).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => item.target.toLowerCase())).size === tables.length, '本批目标表不能重复'),
@@ -65,13 +69,14 @@ const postgresMysqlTransferConfigurationSchema = endpoints.extend({
 const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({
   tables: z.array(reverseTable).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => item.target)).size === tables.length, '本批目标表不能重复'),
-}).refine(filtersInBudget, '来源筛选超过字节上限');
+}).refine(filtersInBudget, '来源与目标筛选超过字节上限');
 export const crossEngineTransferConfigurationSchema = z.union([postgresMysqlTransferConfigurationSchema, mysqlPostgresTransferConfigurationSchema]);
 const task = { taskId: z.uuid() };
 export const postgresMysqlTransferPreviewSchema = postgresMysqlTransferConfigurationSchema.safeExtend(task);
 export const mysqlPostgresTransferPreviewSchema = mysqlPostgresTransferConfigurationSchema.safeExtend(task);
 export const postgresMysqlTransferApplySchema = endpoints.extend({ ...task, previewId: z.uuid(), confirmed: z.literal(true) });
-export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ ...task, previewId: z.uuid(), confirmed: z.literal(true) });
+export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ ...task, previewId: z.uuid(), confirmed: z.literal(true),
+  confirmation: postgresEndpoint.shape.database.optional() });
 export const crossEngineTransferPreviewSchema = z.union([postgresMysqlTransferPreviewSchema, mysqlPostgresTransferPreviewSchema]);
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
@@ -88,8 +93,11 @@ export interface PostgresMysqlTransferPreview {
   expiresAt: string;
   tables: { source: string; target: string; records: number; defaultFields: string[];
     matching?: { key: string; counts: FileImportConflictCounts };
+    replacement?: { deleted: number };
     creation?: { statements: string[]; notes: string[]; structureOnly: boolean } }[];
   records: number;
+  confirmation?: string;
 }
-export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true; counts?: FileImportConflictCounts }[]; message?: string } |
+export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true;
+  counts?: FileImportConflictCounts; deleted?: number }[]; message?: string } |
   { status: 'rolledBack' | 'notPublished' | 'publishedUnverified' | 'unknown'; message: string };

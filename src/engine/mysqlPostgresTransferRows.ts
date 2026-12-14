@@ -131,29 +131,39 @@ export function mysqlPostgresProof(fields: readonly MysqlPostgresField[], qualif
   return fields.map(field => `(${field.actual(qualifier)})${c}`).join(', ');
 }
 
+export class MysqlPostgresTargetScopeError extends Error {
+  constructor() { super('有写入记录不满足目标筛选条件'); }
+}
+
 /** 双向比较整个多重集合，避免先转换后核对掩盖舍入或重复数据。 */
 export async function verifyMysqlPostgresRows(connection: PostgresConnection, observed: string, wanted: string, expected: number,
-  matchGate?: string) {
+  options: { matchGate?: string; scope?: { condition: string; fields: readonly MysqlPostgresField[] } } = {}) {
+  const { matchGate, scope } = options;
+  const projection = scope ? `SELECT ${mysqlPostgresProof(scope.fields)} FROM written` : 'TABLE written';
+  const check = matchGate ? ', (TABLE match_gate)' : scope ? `, NOT EXISTS (SELECT FROM written WHERE (${scope.condition}) IS NOT TRUE)` : '';
   const actual = await connection.query(`
     WITH ${matchGate ? `match_gate AS MATERIALIZED (SELECT ${matchGate}), ` : ''}written AS (${observed}), expected AS (${wanted})
     SELECT (SELECT pg_catalog.count(*) FROM written), NOT EXISTS (
-      (TABLE written EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE written)
-    )${matchGate ? ', (TABLE match_gate)' : ''}`, undefined, budget());
+      (${projection} EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL ${projection})
+    )${check}`, undefined, budget());
   if (matchGate && actual.rows[0]?.c2 !== 't') throw Error('目标匹配记录已变化，请重新预览');
   if (actual.truncated || actual.rows[0]?.c0 !== String(expected) || actual.rows[0]?.c1 !== 't')
     throw Error('目标实际字段值或行数与来源不一致');
+  if (scope && actual.rows[0]?.c2 !== 't') throw new MysqlPostgresTargetScopeError();
 }
 
 /** 追加以实际 INSERT RETURNING 为准，插入前的转换不能代替写入后的证明。 */
 export async function stageMysqlPostgresRows(connection: PostgresConnection, slot: number, target: string, fields: readonly MysqlPostgresField[],
-  batches: AsyncIterable<TransferValues[]>, expected: number, check: () => void) {
+  batches: AsyncIterable<TransferValues[]>, expected: number, check: () => void, condition?: string) {
   const { stage, values, wanted } = await stageMysqlPostgresInput(connection, slot, fields, batches, expected, check);
   return async () => {
     if (!expected) return;
     check();
+    // 目标条件可引用未映射的默认列或生成列，以插入后的完整行核对。
     await verifyMysqlPostgresRows(connection, `
       INSERT INTO ${target} (${fields.map(field => quote(field.target)).join(', ')}) OVERRIDING SYSTEM VALUE
-      SELECT ${values} FROM ${stage} RETURNING ${mysqlPostgresProof(fields)}`, wanted, expected);
+      SELECT ${values} FROM ${stage} RETURNING ${condition ? '*' : mysqlPostgresProof(fields)}`, wanted, expected,
+      condition ? { scope: { condition, fields } } : undefined);
     await connection.query('DROP TABLE ' + stage, undefined, budget());
   };
 }
