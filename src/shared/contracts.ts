@@ -202,6 +202,7 @@ export interface CommandMap {
   'gridRange.savePng': { input: import('./gridRangePng').GridRangePngInput; output: import('./binaryCellFiles').BinaryCellFileSaveOutput };
   'cellFiles.saveText': { input: import('./binaryCellFiles').TextCellFileSaveInput; output: import('./binaryCellFiles').BinaryCellFileSaveOutput };
   'dataCompare.report.save': { input: { report: import('./dataCompareReport').DataCompareReportDocument }; output: { name: string } | null };
+  'structureCompare.report.save': { input: { report: import('./structureCompareReport').StructureCompareReport }; output: { name: string } | null };
   'files.importPresets.list': { input: Record<string, never>; output: import('./importPresets').ImportPresetSnapshot };
   'files.importPresets.save': { input: import('./importPresets').ImportPresetSaveInput; output: import('./importPresets').ImportPresetSnapshot };
   'files.importPresets.delete': { input: import('./importPresets').ImportPresetDeleteInput; output: import('./importPresets').ImportPresetSnapshot };

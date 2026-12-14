@@ -5,6 +5,7 @@ import { schemaCompareDefaultEncoding } from '../../src/shared/schemaCompare';
 import { schemaCompareZh as text } from '../../src/renderer/locales/schemaCompare.zh-CN';
 import { confirmOwnedDesktopExit, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveStructureReport } from './structure-report-fixture';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 const crossFamily = process.env.DBARK_TRANSFER_CROSS_FAMILY === '1';
@@ -128,6 +129,17 @@ test('跨版本或跨系列同步字段、索引和约束，核对原数据', as
       "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='portable_catalogue'"))[0];
     const before = (await target.query('SHOW CREATE TABLE portable_catalogue'))[0];
     await compare.click();
+    const report = await saveStructureReport(comparison, info);
+    expect(report).toMatchObject({ engine: 'mysql-family', scope: 'table',
+      source: { version: versions[0], database: user, table: 'portable_catalogue' },
+      target: { version: versions[1], database: dest, table: 'portable_catalogue' } });
+    expect(report.differences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'threshold', status: 'changed', source: { definition: expect.stringContaining('9007199254740993.1250'), ordinal: expect.any(Number) },
+        target: { definition: expect.stringContaining('1.2500'), ordinal: expect.any(Number) } }),
+      expect.objectContaining({ name: 'keep_bytes', status: 'removed' }),
+    ]));
+    expect(report.coverage?.same).toBeGreaterThan(0);
+    expect((await target.query('SHOW CREATE TABLE portable_catalogue'))[0]).toEqual(before);
     await choice('columns', 'threshold').check();
     await choice('columns', 'metric').check();
     await choice('indexes', 'uq_code').check();

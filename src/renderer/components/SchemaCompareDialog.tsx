@@ -6,6 +6,9 @@ import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import { SchemaCompareCollationFields, SchemaCompareResults } from './SchemaCompareResults';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { StructureScriptExport } from './StructureScriptExport';
+import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { structureCompareReportFormat } from '../../shared/structureCompareReport';
+import { mysqlStructureReportRows, structureReportEndpoint } from '../structureCompareReport';
 import type { SchemaCompareExportSqlInput } from '../../shared/schemaCompare';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 import type { MysqlDataTransferDependencies, MysqlDataTransferDependenciesInput } from '../../shared/mysqlDataTransfer';
@@ -217,6 +220,14 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     </div>}<ErrorBox message={error}/>
     <div role="status">{closing ? text.closing : busy ? text.reading : report ? <>{Object.entries(report.counts).map(([status, count]) => <span className="schema-compare-count" key={status}>{text.statuses[status as keyof typeof text.statuses]}：{count}</span>)}{report.counts.unknown > 0 ? text.unknown : report.counts.added + report.counts.removed + report.counts.changed === 0 ? text.allSame : ''}</> : syncMessage || text.empty}</div>
     {report && <><p className="schema-compare-direction">{endpointName(report.source)}（{text.version} {report.sourceVersion}） → {endpointName(report.target)}（{text.version} {report.targetVersion}）</p>
+      <StructureCompareReportExport key={report.snapshotId} disabled={endpointsDisabled} capture={() => ({
+        format: structureCompareReportFormat, version: 1, engine: 'mysql-family', scope: 'table',
+        source: { ...structureReportEndpoint(report.source, connections), version: report.sourceVersion },
+        target: { ...structureReportEndpoint(report.target, connections), version: report.targetVersion },
+        differences: mysqlStructureReportRows(report),
+        coverage: { comparable: report.comparable, same: report.counts.same, ignored: report.ignored,
+          ignoredFragments: report.ignoredFragments.map(({ side, category, rawSql }) => ({ side, category, definition: rawSql })) },
+      })}/>
       <SchemaCompareResults report={report} selectedIds={selected} disabled={busy || closing || previewBusy} syncTriggers={!!services.apply} onSelectionChange={event => {
         // 回调捕获原快照，接纳前活读父级归属和忙碌状态，旧报告不能借新报告改选择或撤销预览。
         if (!alive.current || event.snapshotId !== report.snapshotId || snapshot.current !== report.snapshotId || selectionBlocked.current || active.current || closeRequested.current) return;

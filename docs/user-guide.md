@@ -2261,6 +2261,8 @@ SQLite 结构同步预览可「另存同步 SQL」，将本次语句按顺序写
 
 从「工具 → PostgreSQL 结构比较与同步」选择两张表，查看字段、默认值、约束和索引等差异。勾选受支持的差异后预览 SQL，输入准确目标全名即可在同一事务同步。执行时重读两端目录，提交前核对所选变更和未选定义。[PostgreSQL 结构比较与同步](development/postgres-structure-compare-20261202.md)
 
+在 SQLite、PostgreSQL、MySQL 或 MariaDB 的单表结构比较结果中，点击「导出结构差异报告」可将两侧表名、比较范围、差异定义及无法核对的原因保存为 UTF-8 JSON。SQLite 按当前选定的比较类别导出，并附本次读取到的建表定义和触发器。报告包含全部已比较差异，大小上限为 20 MiB。[结构差异报告](development/schema-compare-connected-preview.md#导出单表结构差异报告)
+
 已有表缺少枚举或枚举数组字段时，在「字段定义」勾选字段。缺少的类型会先创建，已有同名枚举须有相同的成员及顺序。可一起选择引用这些字段的检查约束和部分索引。兼容字段也可单独同步默认值。[补建枚举字段](development/postgres-structure-compare-20261202.md#补建枚举字段)
 
 已有表缺少 `serial` 字段时，可勾选字段并为目标原有行补号。已有同类型整数列可单独同步自增默认值，后续编号按原步长越过目标已有编号。两端均为同类型自增列时，在「默认值」勾选序列参数差异可原位更新目标序列。[同步自增字段](development/postgres-structure-compare-20261202.md#同步自增字段)

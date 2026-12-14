@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript, setStructureScriptPath } from './structure-script-fixture';
+import { saveStructureReport } from './structure-report-fixture';
 import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
@@ -76,6 +77,17 @@ test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回�
     const single = page.getByRole('dialog', { name: text.title, exact: true });
     await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
     await single.getByRole('button', { name: text.compare, exact: true }).click();
+    const targetBeforeReport = readFileSync(targetPath);
+    const report = await saveStructureReport(single, info, true);
+    expect(report).toMatchObject({ engine: 'sqlite', scope: 'columns',
+      source: { connection: 'batch-source', database: 'main', table: 'single' },
+      target: { connection: 'batch-target', database: 'main', table: 'single' } });
+    expect(report.differences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'added', status: 'added', source: { definition: expect.stringContaining('新增') } }),
+      expect.objectContaining({ name: 'local', status: 'removed' }),
+    ]));
+    expect(report.tableDefinitions?.target.tableSql).toContain('AUTOINCREMENT');
+    expect(readFileSync(targetPath)).toEqual(targetBeforeReport);
     await single.getByRole('checkbox', { name: text.selectColumn('added'), exact: true }).check();
     await single.getByRole('checkbox', { name: text.alignColumnOrder, exact: true }).check();
     await expect(single.getByLabel(text.plannedColumnOrder, { exact: true })).toHaveText('note → local → id → added → payload → stamp');

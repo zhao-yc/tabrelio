@@ -52,6 +52,7 @@ import type { TableFilteredDeletePreviewInput, TableFilteredDeleteApplyInput, Ta
 import { readBinaryCellFile, writeBinaryCellFile, writeOwnedLocalFile, writeTextCellFile } from './binaryCellFiles';
 import { privateAtomicFileIO } from '../engine/atomicFile';
 import { dataCompareBatchReportFormat, dataCompareReportBytes, dataCompareReportZh, encodeDataCompareReport } from '../shared/dataCompareReport';
+import { structureCompareReportBytes, structureCompareReportZh } from '../shared/structureCompareReport';
 import { TableFilteredUpdateOwners } from './tableFilteredUpdateOwners';
 import { mergeTableFilteredUpdateProgress } from './tableFilteredUpdateProgress';
 import type { TableFilteredUpdatePreviewInput, TableFilteredUpdateApplyInput, TableFilteredUpdateProgress } from '../shared/tableFilteredUpdate';
@@ -2152,7 +2153,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'table.filteredUpdate.release') return filteredUpdates.release(input, columns!);
   if (command === 'query.cancel' && filteredUpdates.has(input.taskId)) return filteredUpdates.cancel(input.taskId, columns!);
   // 选择与写盘绑定原主文档。只用本机连接概要保护 SQLite 文件，不连接数据库。
-  if (command === 'binaryCellFiles.open' || command === 'binaryCellFiles.save' || command === 'cellFiles.saveText' || command === 'dataCompare.report.save' ||
+  if (command === 'binaryCellFiles.open' || command === 'binaryCellFiles.save' || command === 'cellFiles.saveText' || command === 'dataCompare.report.save' || command === 'structureCompare.report.save' ||
       command === 'relationshipDiagram.savePng' || command === 'gridRange.savePng' || command === 'gridRange.choosePng') {
     const assertCurrent = () => { columnsMain.assertCapturedOwner(columns); if (shuttingDown) throw Error(binaryCellFileText.shuttingDown); };
     assertCurrent();
@@ -2162,10 +2163,13 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       return await queryFileOperation(async () => {
         assertCurrent();
         // 先冻结已校验的本地报告，文件授权不包含连接、快照或同步能力。
-        const report = command === 'dataCompare.report.save' ? encodeDataCompareReport(input.report) : undefined;
-        const batchReport = !!report && input.report.format === dataCompareBatchReportFormat;
-        if (report && Buffer.byteLength(report, 'utf8') > dataCompareReportBytes)
-          throw Error(batchReport ? dataCompareReportZh.batchBudget : dataCompareReportZh.budget);
+        const structureReport = command === 'structureCompare.report.save';
+        const report = structureReport ? JSON.stringify(input.report) + '\n' : command === 'dataCompare.report.save' ? encodeDataCompareReport(input.report) : undefined;
+        const batchReport = command === 'dataCompare.report.save' && input.report.format === dataCompareBatchReportFormat;
+        const reportText = structureReport ? structureCompareReportZh : dataCompareReportZh;
+        const reportBytes = structureReport ? structureCompareReportBytes : dataCompareReportBytes;
+        if (report && Buffer.byteLength(report, 'utf8') > reportBytes)
+          throw Error(batchReport ? dataCompareReportZh.batchBudget : reportText.budget);
         const filters = [{ name: binaryCellFileText.allFiles, extensions: ['*'] }];
         if (command === 'binaryCellFiles.open') {
           const chosen = await dialog.showOpenDialog(window!, { title: binaryCellFileText.openTitle, properties: ['openFile'], filters });
@@ -2187,8 +2191,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
             choosingGridPng || command === 'gridRange.savePng' ? gridRangePngText : undefined;
           const chosen = await dialog.showSaveDialog(window!, png ?
             { title: png.title, defaultPath: png.name, filters: [{ name: png.filter, extensions: ['png'] }] } :
-            report ? { title: dataCompareReportZh.save, defaultPath: batchReport ? dataCompareReportZh.batchName : dataCompareReportZh.defaultName,
-              filters: [{ name: dataCompareReportZh.fileType, extensions: ['json'] }] } :
+            report ? { title: reportText.save, defaultPath: batchReport ? dataCompareReportZh.batchName : reportText.defaultName,
+              filters: [{ name: reportText.fileType, extensions: ['json'] }] } :
             command === 'cellFiles.saveText' ?
             { title: textCellFileTitle, defaultPath: 'cell.txt', filters: [{ name: 'UTF-8 文本', extensions: ['txt'] }, ...filters] } :
             { title: binaryCellFileText.saveTitle, defaultPath: input.suggestedName ?? binaryCellFileText.defaultName, filters });
@@ -2211,7 +2215,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
           assertCurrent();
           if (report) {
             const saved = await writeOwnedLocalFile(filePath, Buffer.from(report, 'utf8'), assertCurrent,
-              dataCompareReportBytes, dataCompareReportZh.failed, privateAtomicFileIO);
+              reportBytes, reportText.failed, privateAtomicFileIO);
             return { name: saved.name };
           }
           // 文件替换前最后核活由服务执行；成功替换后的回执不能因迟到导航被改写成可重试失败。
@@ -4265,7 +4269,7 @@ else {
         if (!payload || typeof payload !== 'object' || !('command' in payload) || !('input' in payload) || typeof payload.command !== 'string') throw new Error('请求格式无效');
         const fileCancel = Boolean(payload.command === 'query.cancel' && payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && tasks.get(payload.input.taskId)?.kind.startsWith('queryFileSources.'));
         if (payload.command.startsWith('externalSqlEditor.')) columns = columnsMain.capture(event);
-        if (payload.command === 'dataCompare.report.save') columns = columnsMain.capture(event);
+        if (payload.command === 'dataCompare.report.save' || payload.command === 'structureCompare.report.save') columns = columnsMain.capture(event);
         if (payload.command.startsWith('queries.external')) columns = columnsMain.capture(event);
         const sqliteImportRequest = payload.command.startsWith('sqlite.tableImport.') || payload.command.startsWith('sqlite.importSource.') || payload.command === 'query.cancel' && !!payload.input && typeof payload.input === 'object' && 'taskId' in payload.input && typeof payload.input.taskId === 'string' && (!!tasks.get(payload.input.taskId)?.kind.startsWith('sqlite.tableImport.') || tasks.get(payload.input.taskId)?.kind === 'sqlite.importSource.inspect') && sqliteTableImports.owns(payload.input.taskId);
         if (sqliteImportRequest) columns = columnsMain.capture(event);

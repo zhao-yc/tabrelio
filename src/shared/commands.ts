@@ -188,6 +188,7 @@ export const publicCommands: Record<Command, true> = {
   'gridRange.choosePng': true,
   'cellFiles.saveText': true,
   'dataCompare.report.save': true,
+  'structureCompare.report.save': true,
   'files.importPresets.list': true, 'files.importPresets.save': true, 'files.importPresets.delete': true,
   'result.insertPreview': true, 'result.insertApply': true, 'result.insertRelease': true,
   'explainFiles.open': true, 'explainFiles.save': true,

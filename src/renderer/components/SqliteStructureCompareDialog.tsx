@@ -28,6 +28,9 @@ import { SqliteViewBatchSyncDialog } from './SqliteViewBatchSyncDialog';
 import { SqliteStructureBatchDialog, type SqliteStructurePair } from './SqliteStructureBatchDialog';
 import type { SqliteViewSyncScope } from '../sqliteViewStructureBindings';
 import { StructureScriptExport } from './StructureScriptExport';
+import { StructureCompareReportExport } from './StructureCompareReportExport';
+import { structureCompareReportFormat } from '../../shared/structureCompareReport';
+import { structureReportEndpoint } from '../structureCompareReport';
 import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
 import '../schemaCompare.css';
 
@@ -397,6 +400,15 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
         {onBack && <button disabled={locked} onClick={onBack}>{batchText.back}</button>}
       </div>
       {comparison && !report && <p role="alert">{text.changed}</p>}
+      {report && <StructureCompareReportExport key={report.target.catalogueId} disabled={locked} capture={() => ({
+        format: structureCompareReportFormat, version: 1, engine: 'sqlite', scope: report.scope,
+        source: structureReportEndpoint(report.source.target, connections), target: structureReportEndpoint(report.target.target, connections),
+        differences: rows.map(({ name, source, target, summary }) => ({ category: report.scope, name, summary,
+          status: source === undefined && target === undefined ? 'unknown' : source === undefined ? 'removed' : target === undefined ? 'added' : 'changed',
+          source: source === undefined ? undefined : { definition: source }, target: target === undefined ? undefined : { definition: target },
+        })),
+        tableDefinitions: inspected?.[0] && inspected[1] ? { source: inspected[0], target: inspected[1] } : undefined,
+      })}/>}
       {inspected && inspected.every(item => item !== undefined) && <div className="schema-compare-results"><table><thead><tr><th>{text.table}</th><th>{text.source}</th><th>{text.target}</th></tr></thead><tbody>
         <tr><th scope="row">{inspected[0].tableSql === inspected[1].tableSql ? text.tableSame : text.tableChanged}</th>{inspected.map((item, index) => <td key={index}><pre>{item.tableSql}</pre></td>)}</tr>
         <tr><th scope="row">{JSON.stringify(inspected[0].triggers) === JSON.stringify(inspected[1].triggers) ? text.triggersSame : text.triggersChanged}</th>

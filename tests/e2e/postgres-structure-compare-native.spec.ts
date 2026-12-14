@@ -8,6 +8,7 @@ import { schemaCompareBatchProfilesZh as profileText } from '../../src/renderer/
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
+import { saveStructureReport } from './structure-report-fixture';
 
 test.skip(process.env.DBARK_POSTGRES_STRUCTURE_COMPARE_NATIVE !== '1', '仅运行本轮隔离 PostgreSQL 结构同步');
 test.use({ preserveOnUnconfirmedExit: true, trace: 'off', screenshot: 'off', video: 'off' });
@@ -117,6 +118,16 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     `, [targetTable])).rows[0];
     const original = await fingerprint();
     await select();
+    const report = await saveStructureReport(modal, info);
+    expect(report).toMatchObject({ engine: 'postgresql', scope: 'table',
+      source: { connection: '比较来源', database, table: sourceTable },
+      target: { connection: '同步目标', database: targetDatabase, table: targetTable } });
+    expect(report.differences).toEqual(expect.arrayContaining([
+      expect.objectContaining({ category: 'column', name: 'feature', status: 'added' }),
+      expect.objectContaining({ category: 'column', name: 'old', status: 'removed' }),
+      expect.objectContaining({ category: 'default', name: 'secret_number', blocked: expect.stringContaining('依赖目标库尚未核对') }),
+    ]));
+    expect(await fingerprint()).toEqual(original);
     await plan();
     expect(await fingerprint()).toEqual(original);
     await apply.click();
