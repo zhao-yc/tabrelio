@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { LocalStore } from '../../src/main/storage';
 import type { TaskRecord } from '../../src/shared/contracts';
+import type { DataTransferReceipt } from '../../src/shared/dataTransferReceipt';
 import type { SqliteTableCreateFact } from '../../src/shared/sqliteTableCreate';
 import { commandSchemas } from '../../src/shared/validation';
 import { publicCommands } from '../../src/shared/commands';
@@ -47,6 +48,23 @@ it('矛盾/缺失建表回执不会在重启伪造完成或继承额外字段', 
   f.store.saveTask({ ...task('missing', 'committed'), sqliteCreate: undefined, errors: ['PRIVATE_CREATE_STORAGE_921'] });
   f.store.close(); stores.delete(f.store); const reopened = await f.open();
   for (const row of reopened.tasks()) { expect(row.status).toBe('failed'); expect(row.sqliteCreate).toBeUndefined(); expect(row.message).toContain('无法核验'); expect(row.errors).toBeUndefined(); }
+});
+it('SQLite 传输只在核实 COMMIT 后恢复逐表行数，原事实在途时丢弃未确认计数', async () => {
+  const f = await fixture();
+  const receipt: DataTransferReceipt = { kind: 'sqlite', outcome: 'completed',
+    source: { connection: '来源连接', dialect: 'sqlite', database: 'main' },
+    target: { connection: '目标连接', dialect: 'sqlite', database: 'main' },
+    tables: [{ name: 'subject', sourceName: 'original', structure: 'created', rows: 100001 }],
+  };
+  f.store.saveTask({ ...task('committed', 'committed'), dataTransferReceipt: receipt });
+  f.store.saveTask({ ...task('pending', 'commit-pending'), dataTransferReceipt: receipt });
+  f.store.saveTask({ ...task('rolled-back', 'rolled-back'), dataTransferReceipt: { ...receipt, outcome: 'rolled-back', tables: [] } });
+  f.store.close(); stores.delete(f.store);
+  const store = await f.open();
+  const tasks = new Map(store.tasks().map(item => [item.id, item]));
+  expect(tasks.get('committed')).toMatchObject({ status: 'completed', dataTransferReceipt: receipt });
+  expect(tasks.get('pending')).toMatchObject({ status: 'failed', dataTransferReceipt: { ...receipt, outcome: 'unknown', tables: [] } });
+  expect(tasks.get('rolled-back')).toMatchObject({ status: 'failed', dataTransferReceipt: { ...receipt, outcome: 'rolled-back', tables: [] } });
 });
 it('新公开命令无SQL/路径/回调/operationId权限，完整Main内部能力不能从preload输入伪造', () => {
   const input = { previewId: 'preview', taskId: 'task', confirmation: 'main.subject' };

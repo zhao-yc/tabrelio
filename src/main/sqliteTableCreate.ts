@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { SqliteConnectionProfile } from '../shared/contracts';
+import type { DataTransferObjects } from '../shared/dataTransferReceipt';
 import { sqliteSynchronizedTriggerDefinition } from '../shared/sqliteObjects';
 import { buildSqliteStagedTableCreate, buildSqliteTableCreate, sqliteExistingTransferAction, sqliteExistingTransferBatchAction, sqliteTableCreateApplySchema, sqliteTableCreateConfirmation, sqliteTableCreateNames, sqliteTableCreateLimits as limits, sqliteTransferIncludesReplacement, writesExistingSqliteTables, type SqliteExistingTransferMode, type SqliteTableCopyDraft, type SqliteTableExistingTransferDraft, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
@@ -13,7 +14,11 @@ import { SqliteTransferForeignKeyError } from './sqliteTableTransferForeignKeys'
 import { prepareSqliteTransferViews, verifySqliteTransferView, type SqliteTransferView } from './sqliteTableTransferViews';
 
 export type SqliteTableCreatePreviewRequest = SqliteTableCreatePreviewInput & { assertCurrent(): void };
-export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInput { operationId: string; assertCurrent(): void; recordCreateFact(fact: SqliteTableCreateFact): void; }
+export interface SqliteTableCreateApplyRequest extends SqliteTableCreateApplyInput {
+  operationId: string;
+  assertCurrent(): void;
+  recordCreateFact(fact: SqliteTableCreateFact, transferred?: DataTransferObjects): void;
+}
 export interface SqliteTableCreateControl extends SqliteTableBrowseControl { beginCommit(): void; }
 type CopyGroup = Awaited<ReturnType<typeof prepareSqliteCopyGroup>>;
 type ExistingGroup = Awaited<ReturnType<typeof prepareSqliteExistingTransfer>>;
@@ -298,6 +303,7 @@ export function sqliteCreateNotSent(claim: SqliteCreateClaim, input: SqliteTable
 export async function applySqliteTableCreate(driver: SqliteDriverSession, claim: SqliteCreateClaim, input: SqliteTableCreateApplyRequest, control: SqliteTableCreateControl): Promise<SqliteTableCreateOutcome> {
   let begun = false, commitSent = false, committed = false, rollback = false, verified = false, completedStatements = 0, warning = false;
   let copiedRows: string | undefined, writeError: string | undefined;
+  let transferred: DataTransferObjects | undefined;
   const changes = new Map<number, string>();
   const copy = claim.copy, existing = copy?.existing, views = copy?.views ?? [];
   const batch = (copy?.tables.length ?? 0) + views.length > 1;
@@ -306,7 +312,10 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
   const firstTrigger = claim.compiled.sql.length - triggers.length;
   const firstView = firstTrigger - views.length;
   const fact = (phase: SqliteTableCreateFact['phase']): SqliteTableCreateFact => ({ operationId: input.operationId, target: { ...claim.target }, ...(existing ? { action: existing.action } : {}), phase, requestedStatements: claim.compiled.sql.length, completedStatements, commitMayHaveBeenSent: commitSent || phase === 'commit-pending', commitAcknowledged: committed, rollbackAcknowledged: rollback });
-  const record = (phase: SqliteTableCreateFact['phase']) => { const value: unknown = input.recordCreateFact(fact(phase)); if (value && typeof (value as { then?: unknown }).then === 'function') throw Error('SQLite建表事实必须同步持久化'); };
+  const record = (phase: SqliteTableCreateFact['phase']) => {
+    const value: unknown = input.recordCreateFact(fact(phase), phase === 'committed' ? transferred : undefined);
+    if (value && typeof (value as { then?: unknown }).then === 'function') throw Error('SQLite建表事实必须同步持久化');
+  };
   try {
     control.check(); if (driver.readOnly || JSON.stringify(driver.identity) !== JSON.stringify(claim.identity) || driver.version !== claim.version) throw Error('SQLite建表实际连接或版本已变化');
     const attachment = claim.copy?.attachment;
@@ -402,6 +411,27 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, predicate);
     if (claim.staged) await verifySqliteStagedRows(driver, claim, claim.staged, control);
     if (changes.size) copiedRows = [...changes.values()].reduce((total, rows) => total + BigInt(rows), 0n).toString();
+    // 新表行数来自原生写入回读。已有表的写入和删除计数已逐语句检查，只有 COMMIT 确认后发布整批。
+    if (copy) transferred = {
+      tables: [
+        ...copy.tables.map(({ draft, insertAt }) => ({
+          name: draft.name, sourceName: draft.source, structure: 'created' as const,
+          rows: insertAt === undefined ? null : Number(changes.get(insertAt)),
+        })),
+        ...(existing?.tables ?? []).map(table => {
+          const rows = table.updated + table.inserted;
+          return { name: table.target, sourceName: table.source, structure: 'existing' as const, rows,
+            ...(table.mode !== 'append' && table.mode !== 'replace' && {
+              matchedRows: table.updated, insertedRows: table.inserted, skippedSourceRows: table.rows - rows,
+            }),
+            ...(table.mode === 'replace' && { replacedRows: table.deleted }) };
+        }),
+        ...views.map(view => ({ name: view.name, sourceName: view.source, structure: 'created' as const, kind: 'view' as const, rows: null })),
+      ],
+      ...(triggers.length && { triggers: triggers.map(({ name, table }) => ({
+        name, table: table ?? claim.target.table, status: 'verified' as const,
+      })) }),
+    };
     verified = true; await assertSqliteCreateFile(claim, control); if (attachment) await assertSqliteCreateFile(attachment, control);
     record('commit-pending'); control.check(); control.beginCommit(); commitSent = true;
     await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }

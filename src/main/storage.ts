@@ -271,7 +271,7 @@ export class LocalStore {
       const restored = recoverDataSyncTask(task);
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
-    for (const task of storedTasks) if (task.dataTransferReceipt !== undefined && isDataTransferApplyCommand(task.kind)) {
+    for (const task of storedTasks) if (task.dataTransferReceipt !== undefined && task.kind !== 'sqlite.tableCreate.apply' && isDataTransferApplyCommand(task.kind)) {
       const restored = recoverDataTransferTask(task);
       if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }

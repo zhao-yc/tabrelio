@@ -1,6 +1,6 @@
 import { dataTransferReceiptZh as text, type DataTransferReceipt } from '../../shared/dataTransferReceipt';
 
-const engine = { mysql: 'MySQL', mariadb: 'MariaDB', postgresql: 'PostgreSQL' } as const;
+const engine = { mysql: 'MySQL', mariadb: 'MariaDB', postgresql: 'PostgreSQL', sqlite: 'SQLite' } as const;
 const endpoint = ({ connection, database, dialect }: DataTransferReceipt['target']) => `${engine[dialect]} · ${connection} / ${database}`;
 
 export function DataTransferReceiptSummary({ receipt }: { receipt?: DataTransferReceipt }) {

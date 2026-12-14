@@ -1,10 +1,12 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { sqliteDataTransferProfilesZh as profileText, sqliteTableTransferZh as text } from '../../src/renderer/locales/sqliteTableTransfer.zh-CN';
 import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
+import { zh } from '../../src/renderer/locales/zh-CN';
+import { dataTransferReceiptZh as receiptText } from '../../src/shared/dataTransferReceipt';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(process.env.DBARK_SQLITE_TABLE_TRANSFER_NATIVE_TEST !== '1', '需要显式启用离线 SQLite 批量传输专项');
@@ -96,6 +98,12 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '输出列与来源不一致' })).toContainText('整批已回滚');
     expect(readFileSync(targetPath)).toEqual(targetBytes);
+    const rolledBack = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'rolled-back');
+    expect(rolledBack).toMatchObject({ status: 'failed', sqliteCreate: { rollbackAcknowledged: true }, dataTransferReceipt: {
+      kind: 'sqlite', outcome: 'rolled-back', tables: [],
+      source: { connection: 'transfer-source', database: 'main' }, target: { connection: 'transfer-target', database: 'main' },
+    } });
 
     await dialog.getByRole('button', { name: text.remove('b_wrong_shape'), exact: true }).click();
     await preview.click();
@@ -103,6 +111,17 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     await dialog.getByLabel(text.confirm, { exact: true }).fill('main');
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已确认创建 2 个 SQLite 视图' })).toBeVisible();
+    const committed = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'completed');
+    expect(committed).toMatchObject({ status: 'completed', sqliteCreate: { commitAcknowledged: true }, dataTransferReceipt: {
+      kind: 'sqlite', tables: expect.arrayContaining([
+        { name: 'carrier_archive', sourceName: 'carrier', structure: 'existing', rows: 1 },
+        { name: 'detail_archive', sourceName: 'detail', structure: 'created', rows: 1 },
+        { name: '归档汇总', sourceName: 'a_child', kind: 'view', structure: 'created', rows: null },
+      ]),
+    } });
+    expect(JSON.stringify(committed)).not.toContain(sourcePath);
+    expect(JSON.stringify(committed)).not.toContain(targetPath);
     const readback = new DatabaseSync(':memory:');
     try {
       // 再次作为附件打开目标文件，证明持久视图仍然可跨文件读取，并且没有绑定到错误库。
@@ -126,6 +145,16 @@ test('跨文件同批新建表、写入已有表并迁移依赖视图', async ({
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+    const taskPage = (await restartOwnedDesktop(info)).page;
+    const durable = await taskPage.evaluate(() => window.dbark.invoke('tasks.list', {}));
+    for (const task of [committed, rolledBack])
+      expect(durable.find(item => item.id === task?.id)?.dataTransferReceipt).toEqual(task?.dataTransferReceipt);
+    await (await navigationMenuItem(taskPage.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+    const center = taskPage.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
+    const mixed = center.locator('article').filter({ hasText: receiptText.completed }).filter({ hasText: '归档汇总' });
+    await mixed.getByText(receiptText.detail, { exact: true }).click();
+    await expect(mixed.getByRole('row').filter({ hasText: '归档汇总' })).toContainText(receiptText.structures.created);
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);
@@ -634,6 +663,11 @@ test('SQLite 同批建表与写入已有表，双向绑定外键并在外键失�
     await button(text.apply).click();
     await expect(dialog.getByText('已确认创建 2 张 SQLite 表，已复制 1 行，已复制 1 个触发器。已传输 2 张 SQLite 表，更新 1 行，写入 2 行',
       { exact: true })).toBeVisible();
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'completed')).toMatchObject({ dataTransferReceipt: {
+      tables: expect.arrayContaining([{ name: 'scratch_copy', sourceName: 'scratch_old', structure: 'created', rows: null }]),
+      triggers: [expect.objectContaining({ table: 'detail_copy', status: 'verified' })],
+    } });
     expect(inspect()).toEqual({ names: ['detail_copy', 'scratch_copy', ...before.names], links: [{ id: 4, detail_id: 20 }],
       parents: [{ id: 1, note: '更新父项' }, { id: 2, note: '新父项' }], unpaired: before.unpaired,
       details: [{ id: 20, parent_id: 2 }], emptyCopy: [], references: [{ table: 'target_parent' }] });
@@ -755,6 +789,13 @@ test('SQLite 逐表替换、补入和追加，按替换后的父键写入并整�
     await plan();
     await button(text.applyMixedReplace).click();
     await expect(dialog.getByText('已传输 3 张 SQLite 表，删除 1 行，更新 0 行，写入 3 行', { exact: true })).toBeVisible();
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.dataTransferReceipt?.outcome === 'completed')).toMatchObject({ dataTransferReceipt: {
+      tables: expect.arrayContaining([
+        { name: 'target_parent', sourceName: 'source_parent', structure: 'existing', rows: 1, replacedRows: 1 },
+        { name: 'target_stock', sourceName: 'source_stock', structure: 'existing', rows: 1, matchedRows: 0, insertedRows: 1, skippedSourceRows: 1 },
+      ]),
+    } });
     expect(inspect()).toEqual({ parents: [{ id: 101, code: 'new-account' }],
       children: [...before.children, { id: 20, parent_id: 101, note: '新明细' }],
       stock: [...before.stock, { id: 2, note: '新库存' }], sequence: 101, violations: [] });

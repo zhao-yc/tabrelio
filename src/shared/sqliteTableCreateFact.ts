@@ -1,4 +1,5 @@
 import type { TaskRecord } from './contracts';
+import { dataTransferReceiptSchema, dataTransferReceiptZh, settleSqliteTransferReceipt } from './dataTransferReceipt';
 import { sqliteExistingTransferAction, sqliteTableCreateFactSchema, sqliteTableCreateMessages as text, type SqliteTableCreateFact } from './sqliteTableCreate';
 
 /** 持久化只使用最小事务事实，不保存设计、SQL、默认值、驱动原错或文件路径。 */
@@ -18,5 +19,13 @@ export function recoverSqliteTableCreateTask(task: TaskRecord): TaskRecord {
   const parsed = sqliteTableCreateFactSchema.safeParse(task.sqliteCreate);
   if (!parsed.success) return { ...safe, status: 'failed', finishedAt: task.finishedAt ?? new Date().toISOString(), message: 'SQLite上次建表回执无法核验，请核对原库，不会自动重放。' };
   const original = parsed.data, fact: SqliteTableCreateFact = ['writing', 'commit-pending'].includes(original.phase) ? { ...original, phase: 'unknown', commitAcknowledged: false, rollbackAcknowledged: false } : original;
-  return { ...safe, sqliteCreate: fact, status: fact.commitAcknowledged ? 'completed' : task.status === 'cancelled' && (fact.phase === 'not-sent' || fact.rollbackAcknowledged) ? 'cancelled' : 'failed', progress: fact.commitAcknowledged ? 100 : safe.progress, finishedAt: task.finishedAt ?? new Date().toISOString(), message: sqliteCreateFactMessage(fact) };
+  // 重启后仍以同一原生事务的事实为准。在途的对象计数不能成为提交记录。
+  const parsedTransfer = dataTransferReceiptSchema.safeParse(task.dataTransferReceipt);
+  const transfer = parsedTransfer.success && parsedTransfer.data.kind === 'sqlite' ? parsedTransfer.data : undefined;
+  const outcome = fact.commitAcknowledged ? 'committed' : fact.rollbackAcknowledged ? 'rolled-back' : fact.phase === 'not-sent' ? 'not-sent' : 'unknown';
+  const receipt = transfer && settleSqliteTransferReceipt(transfer, outcome, transfer);
+  return { ...safe, sqliteCreate: fact, ...(receipt && { dataTransferReceipt: receipt }),
+    status: fact.commitAcknowledged ? 'completed' : task.status === 'cancelled' && (fact.phase === 'not-sent' || fact.rollbackAcknowledged) ? 'cancelled' : 'failed',
+    progress: fact.commitAcknowledged ? 100 : safe.progress, finishedAt: task.finishedAt ?? new Date().toISOString(),
+    message: receipt ? dataTransferReceiptZh[receipt.outcome] : sqliteCreateFactMessage(fact) };
 }

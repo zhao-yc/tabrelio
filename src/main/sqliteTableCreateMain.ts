@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ColumnsInvocation } from './columnsMainCapabilities';
 import type { SqliteConnectionProfile, TaskEvent, TaskRecord } from '../shared/contracts';
+import { dataTransferReceiptSchema, dataTransferReceiptZh, settleSqliteTransferReceipt,
+  type DataTransferObjects, type DataTransferReceipt } from '../shared/dataTransferReceipt';
 import { assertSqliteTableCreateFactTransition, buildSqliteStagedTableCreate, buildSqliteTableCreate, sqliteTableCreateApplySchema, sqliteTableCreateFactSchema, sqliteTableCreateLimits as limits, sqliteTableCreateMessages as text, sqliteTableCreateOutcomeSchema, sqliteTableCreatePreviewSchema, sqliteTableCreateReleaseSchema, type SqliteTableCreateApplyInput, type SqliteTableCreateFact, type SqliteTableCreateOutcome, type SqliteTableCreatePreviewInput, type SqliteTableCreatePreviewOutput, type SqliteTableCreateTarget } from '../shared/sqliteTableCreate';
 import { sqliteDriverLimits } from '../engine/sqlite/protocol';
 import { sqliteCreateFactMessage } from '../shared/sqliteTableCreateFact';
@@ -14,7 +16,7 @@ interface Ports {
   task(id: string): TaskRecord | undefined; replace(task: TaskRecord): void; save(task: TaskRecord): void;
   event(event: TaskEvent): void;
 }
-interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; views?: string[]; maxStatements: number; includeTriggers: boolean; action?: SqliteTableCreateFact['action']; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; cancelled?(): boolean; }
+interface Source { owner: ColumnsInvocation; revision: number; epoch: object; profile: string; target: SqliteTableCreateTarget; names: string[]; views?: string[]; maxStatements: number; includeTriggers: boolean; action?: SqliteTableCreateFact['action']; expires: number; expected?: { fingerprint: string; statements: number }; attachment?: { id: string; epoch: object; profile: string }; transferReceipt?: DataTransferReceipt; cancelled?(): boolean; }
 interface Preview extends Source { id: string; statements: number; }
 interface Operation { owner: ColumnsInvocation; cancelled: boolean; sent: boolean; check(): void; stop?: Promise<void>; settled: Promise<void>; settle(): void; }
 /** 摘要只比较来源，不把路径或完整SQL复制到Main预览表。 */
@@ -72,15 +74,22 @@ export class SqliteTableCreateMain {
       includeTriggers ? sqliteTableCopySingleStatements : limits.statements;
     const sourceId = copy?.sourceConnectionId;
     let attachment: Source['attachment'];
+    let sourceName = profile.name;
     if (sourceId) {
       this.ports.available(sourceId);
       const original = this.ports.profile(sourceId);
       if (!original || original.pendingFiles?.length || !original.sqlite.filePath) throw Error('请先保存并授权 SQLite 复制来源文件');
       attachment = { id: sourceId, epoch: this.ports.epoch(sourceId), profile: profileKey(original) };
+      sourceName = original.name;
     }
+    const receipt = copy && dataTransferReceiptSchema.safeParse({ kind: 'sqlite', outcome: 'pending', tables: [],
+      source: { connection: sourceName, database: 'main', dialect: 'sqlite' },
+      target: { connection: profile.name, database: 'main', dialect: 'sqlite' },
+    });
     const source: Source = { owner, revision: this.ports.revision(), epoch: this.ports.epoch(input.connectionId), profile: profileKey(profile), target: { connectionId: input.connectionId, database: 'main', table: names[0] }, names, maxStatements, expires: Date.now() + limits.previewLifetimeMs,
       includeTriggers, views, action: copy && 'tables' in copy ? sqliteExistingTransferBatchAction(copy) : undefined,
-      attachment, expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
+      attachment, transferReceipt: receipt && receipt.success ? receipt.data : undefined,
+      expected: plan && { fingerprint: fingerprint(plan.sql), statements: plan.sql.length } };
     this.valid(source); return source;
   }
   /** 首个await之前占住任务编号，取消和退出始终指向原操作。 */
@@ -91,8 +100,10 @@ export class SqliteTableCreateMain {
     operation.check(); this.operations.set(taskId, operation); return operation;
   }
   /** 投递前保存脱敏概要，存储失败不能开始原生写入。 */
-  private startTask(taskId: string, command: string): void {
-    const record: TaskRecord = { id: taskId, kind: command, status: 'running', progress: 0, message: command.endsWith('.preview') ? '正在只读准备SQLite建表预览；设计、SQL和默认值不保存到任务概要。' : text.running, startedAt: new Date().toISOString() };
+  private startTask(taskId: string, command: string, transferReceipt?: DataTransferReceipt): void {
+    const record: TaskRecord = { id: taskId, kind: command, status: 'running', progress: 0,
+      message: transferReceipt ? dataTransferReceiptZh.pending : command.endsWith('.preview') ? '正在只读准备SQLite建表预览；设计、SQL和默认值不保存到任务概要。' : text.running,
+      startedAt: new Date().toISOString(), ...(transferReceipt && { dataTransferReceipt: transferReceipt }) };
     this.ports.replace(record); this.ports.save(record);
   }
   /** 取消应答与原请求均完成后才解除Main占用。 */
@@ -162,11 +173,20 @@ export class SqliteTableCreateMain {
     } finally { await this.finish(input.taskId, operation); }
   }
   /** 真实随机operationId和同步持久化回调仅Main注入，公开IPC不能自带这些能力。 */
-  private record(taskId: string, operationId: string, source: Preview, value: SqliteTableCreateFact): void {
+  private record(taskId: string, operationId: string, source: Preview, value: SqliteTableCreateFact, objects?: DataTransferObjects): void {
     const fact = sqliteTableCreateFactSchema.parse(value), current = this.ports.task(taskId);
     if (!current || current.kind !== 'sqlite.tableCreate.apply' || fact.operationId !== operationId || fact.action !== source.action || !sameTarget(fact.target, source.target) || fact.requestedStatements !== source.statements) throw Error('SQLite建表回执不属于原操作');
     if (current.sqliteCreate) assertSqliteTableCreateFactTransition(current.sqliteCreate, fact);
-    const next: TaskRecord = { ...current, sqliteCreate: fact, message: sqliteCreateFactMessage(fact), ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
+    const receipt = current.dataTransferReceipt;
+    const phase = fact.phase;
+    const exactObjects = objects?.tables.length === source.names.length && objects.tables.every(table =>
+      source.names.includes(table.name) && !!table.kind === (source.views?.includes(table.name) ?? false));
+    const transferReceipt = receipt && (phase === 'committed' || phase === 'rolled-back' || phase === 'unknown')
+      ? settleSqliteTransferReceipt(receipt, phase, exactObjects ? objects : receipt) : receipt;
+    const next: TaskRecord = { ...current, sqliteCreate: fact,
+      ...(transferReceipt && { dataTransferReceipt: transferReceipt }),
+      message: transferReceipt ? dataTransferReceiptZh[transferReceipt.outcome] : sqliteCreateFactMessage(fact),
+      ...(fact.commitAcknowledged ? { status: 'completed', progress: 100, finishedAt: new Date().toISOString() } : {}) };
     this.ports.replace(next);
     // 后续DDL计数只更新内存；每个阶段及COMMIT/ROLLBACK边界必须同步落盘。
     if (current.sqliteCreate?.phase !== 'writing' || fact.phase !== 'writing') this.ports.save(next);
@@ -187,12 +207,15 @@ export class SqliteTableCreateMain {
     this.previews.delete(source.id);
     let result: SqliteTableCreateOutcome | undefined;
     try {
-      this.startTask(input.taskId, 'sqlite.tableCreate.apply');
+      this.startTask(input.taskId, 'sqlite.tableCreate.apply', source.transferReceipt);
       this.record(input.taskId, operationId, source, { operationId, target: source.target, ...(source.action ? { action: source.action } : {}), phase: 'not-sent', requestedStatements: source.statements, completedStatements: 0, commitMayHaveBeenSent: false, commitAcknowledged: false, rollbackAcknowledged: false });
       if (this.ports.profile(source.target.connectionId)?.sqlite.readOnly) throw Error(source.action ? 'SQLite 目标连接为只读，不能写入记录' : 'SQLite连接为只读，不能创建表；原设计保留');
       if (input.confirmation !== sqliteTableCreateConfirmation(source.names, source.action)) throw Error('SQLite 目标确认不匹配，原预览已消费，请重新预览');
       operation.check(); operation.sent = true;
-      const value = await this.ports.request('sqlite.tableCreate.apply', { ...input, operationId, recordCreateFact: (fact: SqliteTableCreateFact) => this.record(input.taskId, operationId, source, fact), assertCurrent: operation.check });
+      const value = await this.ports.request('sqlite.tableCreate.apply', {
+        ...input, operationId, recordCreateFact: (fact: SqliteTableCreateFact, objects?: DataTransferObjects) => this.record(input.taskId, operationId, source, fact, objects),
+        assertCurrent: operation.check,
+      });
       result = this.outcome(input.taskId, operationId, value);
     } catch (reason) {
       let fact = this.ports.task(input.taskId)?.sqliteCreate;
@@ -207,6 +230,9 @@ export class SqliteTableCreateMain {
       try { await this.finish(input.taskId, operation); } catch { if (result) result = { ...result, cleanupWarning: true }; }
     }
     if (!result) throw Error(text.unknown);
+    const task = this.ports.task(input.taskId), receipt = task?.dataTransferReceipt;
+    if (task && receipt?.outcome === 'pending')
+      this.ports.replace({ ...task, dataTransferReceipt: settleSqliteTransferReceipt(receipt, result.outcome) });
     this.ports.event({ taskId: input.taskId, status: result.fact.commitAcknowledged ? 'completed' : operation.cancelled && result.outcome !== 'unknown' ? 'cancelled' : 'failed', progress: result.fact.commitAcknowledged ? 100 : 0, message: sqliteCreateFactMessage(result.fact) });
     return result;
   }
