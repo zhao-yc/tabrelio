@@ -13,6 +13,7 @@ import { postgresPartitionAttributeState, postgresPartitionDefaults, postgresPar
   type PostgresPartitionAdditionPlan } from './structurePartitions';
 import { preparePostgresPartitionIndex } from './structurePartitionIndexes';
 import { readPostgresPartitionCheckIds, readPostgresPartitionConstraintFamily, type PostgresPartitionConstraintKind } from './structurePartitionConstraints';
+import { postgresPartitionTriggerBlocked, preparePostgresPartitionTrigger, readPostgresPartitionTriggers } from './structurePartitionTriggers';
 import { preparePostgresTransferPartitionBatch, readPostgresPartitionTree } from './tableTransferPartitions';
 import { readPostgresColumnDropEffects, type PostgresColumnDropEffects } from './structureColumnDrop';
 import { containsPostgresSequenceCall, postgresForeignReferenceSql, postgresStructurePairBindings, postgresStructureTableName as tableName,
@@ -183,6 +184,7 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   const output = facts.output;
   if (output.kind !== 'r' && output.kind !== 'p') throw Error('PostgreSQL 结构比较需要表');
   const partitions = output.kind === 'p' && !output.partitionBound ? await readPostgresPartitionTree(connection, facts.oid) : undefined;
+  const partitionTriggers = partitions && await readPostgresPartitionTriggers(connection, partitions);
   // 普通表引用分区父表也会生成派生外键。根表按逻辑定义比较，派生项随其所属约束一同修改。
   const definitions = await readPostgresStructureDefinitions(connection, facts.oid, output.kind === 'p' || !output.partitionBound
     ? { ...output, constraints: output.constraints.filter(item => item.kind !== 'f' || !item.inherited) } : output);
@@ -244,12 +246,13 @@ async function readSnapshot(connection: PostgresConnection, table: string) {
   for (const [name, { shape }] of policies) addEntry(entries, 'policy', name, JSON.stringify(shape, null, 2), shape);
   const order = [...columns.keys()];
   const stamp = digest([facts.oid, state.c0, output.editStamp, order, [...entries], [...dependencies].sort(), databaseCollation, partitions,
+    partitionTriggers && [...partitionTriggers],
     expressions.map(column => generationInputs.get(column.name)),
     [...facts.indexIds], [...facts.keyIds], [...facts.checkIds], [...facts.foreignIds], [...triggers].map(([name, { native, meta }]) => [name, native.oid, meta]),
     [...policies].map(([name, policy]) => [name, policy.native, policy.columns, policy.external]), [...identities],
     [...enumTypes], [...enumColumns].map(([name, field]) => [name, field.typeOid]), [...enumReferences], [...references], [...indexTraits], [...serials]]);
   return { facts, sql: tableName(table), entries, columns, enumColumns, enumReferences, references, indexTraits, identities, serials, indexes, constraints, triggers, policies,
-    dependencies, generationInputs, order, stamp, databaseCollation, partitions };
+    dependencies, generationInputs, order, stamp, databaseCollation, partitions, partitionTriggers };
 }
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
@@ -285,9 +288,14 @@ const isPartitionKeyConstraint = (kind: string | undefined): kind is PostgresPar
 function partitionAttributeBlocked(entry: Entry, source: Snapshot, target: Snapshot) {
   const { category, name } = entry;
   if (!target.partitions?.[0].owned) return '目标需要有修改权限的声明式分区父表';
-  if (target.partitions.some(part => part.issue || !part.owned)) return '目标分区树含需单独处理的关系或本地定义';
-  if (category === 'table-comment' || category === 'column-comment') return;
   const left = source.columns.get(name), right = target.columns.get(name);
+  // 新增字段及父表触发器同步保留子分区的独立触发器。其它结构变化沿用原门槛。
+  const preservesLocalTriggers = category === 'trigger' || category === 'column' && !!left && !right;
+  if (target.partitions.some(part => !part.owned || part.issue && !(part.localTriggerOnly && preservesLocalTriggers)))
+    return '目标分区树含需单独处理的关系或本地定义';
+  if (category === 'table-comment' || category === 'column-comment') return;
+  if (category === 'trigger') return postgresPartitionTriggerBlocked(target.partitions, target.partitionTriggers, name,
+    target.triggers.get(name), source.triggers.get(name), target.facts.output.serverVersion ?? 0);
   const identity = left?.identity || right?.identity;
   if ((category === 'identity' || identity && ['column', 'default', 'nullability'].includes(category)) &&
       !target.facts.output.identityStamp) return '分区父表的标识列同步需要目标 PostgreSQL 17 或更新版本和管理权限';
@@ -340,7 +348,7 @@ function blocked(entry: Entry, source: Snapshot, target: Snapshot, removal?: Pos
     if (problem) return problem;
   } else if (!target.facts.output.editStamp || target.facts.output.kind !== 'r') return '目标需要有结构修改权限的普通表';
   if (category === 'trigger') {
-    if (source.facts.output.kind !== 'r') return '触发器同步需要普通来源表';
+    if (source.facts.output.kind !== 'r' && !source.partitions) return '触发器同步需要普通来源表或分区父表';
     if (target.facts.output.triggers?.some(trigger => trigger.name === name && trigger.internal))
       return '目标已有同名内部触发器';
     return postgresStructureTriggerBlocked(source.triggers.get(name), target.triggers.get(name), target.facts.output.serverVersion ?? 0);
@@ -653,6 +661,7 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     for (const field of fields) syncedEnums.set(field, left.enumColumns.get(field)!);
   };
   const triggerBindings = new Map<string, { oid?: string; functionOid: string; argsHex: string; fingerprint: string }>();
+  const partitionTriggerPlans: ReturnType<typeof preparePostgresPartitionTrigger>[] = [];
   const policyBindings = new Map<string, { oid?: string; roles: string[] }>();
   const newIdentities: StructureIdentity[] = [];
   const newSerials = new Map<string, Awaited<ReturnType<typeof preparePostgresStructureSerial>>>();
@@ -831,25 +840,31 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
       if (options) add(phase.columnAttribute, options.sql);
     } else if (category === 'trigger') {
       const before = right.triggers.get(name), after = left.triggers.get(name);
-      if (!after) {
-        add(phase.dropDependency, 'DROP TRIGGER ' + identifier + ' ON ' + right.sql + ' RESTRICT');
-        continue;
+      const definitionChanged = before?.definitionKey !== after?.definitionKey;
+      const family = parentChanges && right.partitionTriggers
+        ? preparePostgresPartitionTrigger(parentChanges, right.partitionTriggers, name, before, after, definitionChanged) : undefined;
+      if (family) {
+        partitionTriggerPlans.push(family);
+        if (family.guard) add(phase.sequenceGuard, family.guard);
       }
-      const definitionChanged = before?.definitionKey !== after.definitionKey;
+      if (!after || family?.rebuild) add(phase.dropDependency, 'DROP TRIGGER ' + identifier + ' ON ' + right.sql + ' RESTRICT');
+      if (!after) continue;
       if (definitionChanged) {
         const binding = await bindPostgresStructureTrigger(target, after);
         check();
-        triggerBindings.set(name, { oid: before?.native.oid, functionOid: binding.oid, argsHex: binding.argsHex, fingerprint: binding.fingerprint });
+        triggerBindings.set(name, { oid: family?.rebuild ? undefined : before?.native.oid, functionOid: binding.oid,
+          argsHex: binding.argsHex, fingerprint: binding.fingerprint });
         expressionFields.push({ kind: '触发器', name, fields: [...new Set([...binding.draft.updateOf, ...binding.columns])] });
-        add(phase.trigger, postgresTriggerDefinitionSql(right.sql, name, binding.draft, !!before));
+        add(phase.trigger, postgresTriggerDefinitionSql(right.sql, name, binding.draft, !!before && !family?.rebuild));
       } else if (before?.meta) {
         triggerBindings.set(name, { oid: before.native.oid, functionOid: before.native.functionOid,
           argsHex: before.native.argsHex, fingerprint: before.meta.fingerprint });
       }
       // 新增或替换使用 PostgreSQL 原生默认模式，后续语句再恢复来源模式。
-      if (after.native.mode !== (definitionChanged ? 'O' : before?.native.mode))
+      if (family) for (const sql of family.modeStatements) add(phase.trigger, sql);
+      else if (after.native.mode !== (definitionChanged ? 'O' : before?.native.mode))
         add(phase.trigger, postgresTriggerModeSql(right.sql, name, after.native.mode));
-      if (after.native.comment !== (before?.native.comment ?? null))
+      if (after.native.comment !== (family?.rebuild ? null : before?.native.comment ?? null))
         add(phase.comment, comment('TRIGGER ' + identifier + ' ON ' + right.sql, after.native.comment));
     } else if (category === 'policy') {
       const before = right.policies.get(name), after = left.policies.get(name);
@@ -1109,6 +1124,11 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
         if (!actual || (binding.oid && actual.native.oid !== binding.oid) || actual.native.functionOid !== binding.functionOid ||
             actual.native.argsHex !== binding.argsHex || actual.meta?.fingerprint !== binding.fingerprint)
           throw Error('目标触发器函数或参数与预览不同，事务未提交：' + name);
+      }
+      for (const plan of partitionTriggerPlans) {
+        if (!final.partitions || !final.partitionTriggers) throw Error('目标分区触发器目录未完整回读');
+        plan.verify(final.partitions, final.partitionTriggers);
+        check();
       }
       for (const [name, binding] of policyBindings) {
         const actual = final.policies.get(name)?.native;

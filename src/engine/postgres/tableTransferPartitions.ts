@@ -16,7 +16,7 @@ export interface PostgresPartitionMember {
   keyFields: string[];
   heap: boolean; comment: string | null; columns: Comments;
   defaults: DefaultChange[]; checks: PartitionCheck[]; indexes: PartitionIndex[];
-  owned: boolean; issue?: string;
+  owned: boolean; issue?: string; localTriggerOnly?: true;
 }
 
 /** 区分各级可重放的本地定义和附属对象。附属索引必须挂在直接父分区的索引下。 */
@@ -113,8 +113,6 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
         AND (t.depth=0 OR (
           NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND a.shape IS NOT DISTINCT FROM parent.shape
           AND COALESCE(df.portable,true) AND COALESCE(ck.portable,true) AND COALESCE(ix.portable,true)
-          AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal
-            AND COALESCE((pg_catalog.to_jsonb(g)->>'tgparentid')::oid,0)=0)
           AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conrelid=c.oid AND k.contype<>'c'
             AND (k.conislocal OR k.coninhcount=0 OR pg_catalog.obj_description(k.oid,'pg_constraint') IS NOT NULL))
           AND NOT EXISTS (
@@ -122,7 +120,9 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
               AND d.refobjid>=16384
               AND NOT (d.refclassid='pg_catalog.pg_class'::regclass AND d.refobjid IN (c.oid,t.parent))
               AND NOT (d.refclassid='pg_catalog.pg_namespace'::regclass AND d.refobjid=n.oid))
-        ))
+        )),
+      t.depth>0 AND EXISTS (SELECT FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal
+        AND COALESCE((pg_catalog.to_jsonb(g)->>'tgparentid')::oid,0)=0)
     FROM bounded t JOIN pg_catalog.pg_class c ON c.oid=t.oid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
     LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid=c.oid
     LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam LEFT JOIN shapes a ON a.oid=c.oid LEFT JOIN shapes parent ON parent.oid=t.parent
@@ -141,6 +141,10 @@ export async function readPostgresPartitionTree(connection: PostgresConnection, 
     else if (part.parent === '0' && (!part.key || part.bound) ||
         part.parent !== '0' && (!part.bound || !/^(?:DEFAULT$|FOR VALUES )/.test(part.bound)) ||
         part.key && !/^(?:RANGE|LIST|HASH) \(/.test(part.key)) part.issue = '无法核对分区策略或边界';
+    else if (row.c2 === 't') {
+      part.issue = '子分区包含独立定义的触发器';
+      part.localTriggerOnly = true;
+    }
     return part;
   });
 }

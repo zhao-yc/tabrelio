@@ -98,6 +98,8 @@
 
 ## 同步普通触发器
 
+结构比较也可同步声明式分区父表的普通触发器。新增或替换行级触发器时，由 PostgreSQL 在各级分区创建或更新克隆。同步前会拦截同名的独立触发器，提交前逐级核对定义、函数绑定和启停状态。对仍需保留的派生触发器，保留子分区单独设置的模式和备注。行级与语句级互转会重建触发器；转换为语句级时，原有分区克隆随旧触发器移除。替换脚本也会在分区树锁内检查同名冲突。[PostgreSQL 触发器与分区](https://www.postgresql.org/docs/18/sql-createtrigger.html)
+
 在「触发器」类别查看两端定义、备注和触发模式。勾选差异可新增、替换或移除普通触发器。定义相同时可单独同步备注和触发模式，保留现有触发器身份。模式包括普通会话、停用、仅复制会话和始终启用。替换定义需要目标 PostgreSQL 14 或更新版本。[CREATE TRIGGER](https://www.postgresql.org/docs/18/sql-createtrigger.html) · [ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html)
 
 新增或替换使用目标库中同名、可执行且定义一致的触发器函数。预览会检查函数、触发参数、`WHEN` 条件和 `UPDATE OF` 所引用的字段。目标缺少兼容字段时须一起勾选字段差异。约束、分区继承和扩展管理的触发器可查看差异。涉及自定义条件依赖的定义需单独核对。[pg_trigger 目录](https://www.postgresql.org/docs/18/catalog-pg-trigger.html)
