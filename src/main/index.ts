@@ -2784,6 +2784,9 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     case 'postgresBatchDataTransferProfiles.list': return store.listPostgresBatchDataTransferProfiles();
     case 'postgresBatchDataTransferProfiles.read': return store.readPostgresBatchDataTransferProfile(input);
     case 'postgresBatchDataTransferProfiles.mutate': return store.mutatePostgresBatchDataTransferProfiles(input);
+    case 'crossEngineTransferProfiles.list': return store.listCrossEngineTransferProfiles();
+    case 'crossEngineTransferProfiles.read': return store.readCrossEngineTransferProfile(input);
+    case 'crossEngineTransferProfiles.mutate': return store.mutateCrossEngineTransferProfiles(input);
     case 'sqliteDataTransferProfiles.list': return store.listSqliteDataTransferProfiles();
     case 'sqliteDataTransferProfiles.read': return store.readSqliteDataTransferProfile(input);
     case 'sqliteDataTransferProfiles.mutate': return store.mutateSqliteDataTransferProfiles(input);

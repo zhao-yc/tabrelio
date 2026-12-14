@@ -80,6 +80,8 @@ MySQL／MariaDB 向已有 PostgreSQL 表批量传输时，每张表可选追加�
 
 PostgreSQL 向已有 MySQL／MariaDB 表批量传输时，也可逐表混用追加、按键合并、仅更新和仅补入。匹配与判重使用目标唯一键的类型及排序规则，更新保留目标原键和表内其他记录。M01 继续为部分覆盖。[跨引擎按键传输](user-guide.md)
 
+PostgreSQL 与 MySQL／MariaDB 双向批量传输可在本机保存和复用命名方案。方案携带两端库、表配对、新建或写入方式、字段映射、筛选和匹配键。恢复前复核连接及目录，载入后重新生成预览。M01 继续为部分覆盖。[跨库传输方案](user-guide.md)
+
 MySQL 或 MariaDB 到 PostgreSQL 的批次可逐表新建结构、建表并复制数据或追加到已有表。预览展示字段及约束转换、目标外键配对和实际建表语句。目标表、索引、外键及记录同批验证，在一个事务内提交或回滚。M01 继续为部分覆盖。[跨引擎新建 PostgreSQL 表](user-guide.md)
 
 PostgreSQL 到 MySQL 或 MariaDB 的新建批次可逐表复制结构及数据或仅建结构。中间 InnoDB 表通过字段、记录和同批外键核对后，以一条原子重命名发布正式表名，旧表追加单独提交。M01 继续为部分覆盖。[跨引擎新建 InnoDB 表](user-guide.md)

@@ -1,4 +1,17 @@
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
+import { fullQueryExportProfilesZh as profiles } from './fullQueryExportProfiles.zh-CN';
+
+export const crossEngineTransferProfilesZh = {
+  ...profiles,
+  title: '跨库传输方案',
+  hint: '在本机保存传输方向、两端库、表配对、字段映射、写入方式和筛选。载入后需重新预览。',
+  applied: '已载入跨库传输方案，请重新预览',
+  databaseMissing: (name: string) => `无法读取方案中的数据库「${name}」`,
+  schemaMissing: (name: string) => `无权在方案的目标 schema「${name}」建表或该 schema 已不存在`,
+  sourceFieldMissing: (table: string, field: string) => `来源表「${table}」已缺少方案中的字段「${field}」`,
+  targetFieldMissing: (table: string, field: string) => `目标表「${table}」的字段「${field}」已缺失或不可写`,
+  keyChanged: (table: string, key: string) => `目标表「${table}」的匹配键「${key}」已缺失或定义已变化`,
+};
 
 export const postgresMysqlTransferZh = {
   source: 'PostgreSQL 来源', target: 'MySQL／MariaDB 目标', add: '添加表配对', slots: '已选表配对',

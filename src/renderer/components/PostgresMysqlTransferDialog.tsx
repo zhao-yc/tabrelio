@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
+import { crossEngineTransferProfileConfigurationSchema } from '../../shared/crossEngineTransferProfiles';
+import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfer';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferPreviewSchema, mysqlPostgresTransferTitle, postgresMysqlTransferPreviewSchema,
-  postgresMysqlTransferTitle, type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
+import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferTitle, postgresMysqlTransferTitle,
+  type CrossEngineTransferConfiguration, type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { errorMessage, invoke, uid } from '../lib';
-import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
+import { crossEngineTransferProfilesZh as profileText, postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
+import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
 import { TableFilterPanel } from './TableFilterPanel';
 import { ErrorBox, Field, Modal } from './ui';
@@ -25,6 +28,12 @@ type Pair = { source: string; target: string; fields: { source: string; target: 
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
 const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure,
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing };
+const listProfiles = () => invoke('crossEngineTransferProfiles.list', {});
+function mutateProfiles(input: NamedProfileChange<CrossEngineTransferConfiguration>) {
+  if (input.kind === 'delete') return invoke('crossEngineTransferProfiles.mutate', input);
+  const { profile: { name, options }, ...change } = input;
+  return invoke('crossEngineTransferProfiles.mutate', { ...change, profile: { name, configuration: options } });
+}
 
 /** 依据已读取的结构给出候选键，最终可写性随预览在 PostgreSQL 目录中核对。 */
 function matchingKeys(table: PostgresStructureResult): Key[] {
@@ -35,6 +44,28 @@ function matchingKeys(table: PostgresStructureResult): Key[] {
     const columns = index.parts?.filter(part => part.key).map(part => part.column);
     return columns?.length && columns.every((name): name is string => !!name && nonNull.has(name)) ? [{ name: index.name, columns }] : [];
   });
+}
+
+/** 添加配对和恢复方案共用实际目录；只有目标新表可以暂时没有字段目录。 */
+async function readPairCatalogue(reverse: boolean, source: Endpoint, target: Endpoint, destination: MysqlPostgresTransferMode, taskId: string) {
+  const creating = crossTransferCreatesTable(destination);
+  const network = reverse ? source : target, postgres = reverse ? target : source;
+  const [networkResult, postgresResult] = await Promise.allSettled([
+    creating && !reverse ? Promise.resolve(undefined) : invoke('mysql.dataTransfer.fields', { ...network, taskId }),
+    creating && reverse ? Promise.resolve(undefined) : reverse ? invoke('postgres.structure.read', postgres) : invoke('postgres.compareData.catalogue', postgres),
+  ]);
+  if (networkResult.status === 'rejected') throw networkResult.reason;
+  if (postgresResult.status === 'rejected') throw postgresResult.reason;
+  const mysqlTable = networkResult.value, postgresTable = postgresResult.value;
+  if (mysqlTable && (mysqlTable.objectKind !== 'table' || mysqlTable.engine.toUpperCase() !== 'INNODB' || !mysqlTable.columns.length) ||
+    postgresTable && !Array.isArray(postgresTable) && !['r', 'p'].includes(postgresTable.kind)) throw Error(text.invalid);
+  const fields = Array.isArray(postgresTable) ? postgresTable : mysqlTable?.columns.map(column => column.name) ?? [];
+  const catalogue = !postgresTable ? [] : Array.isArray(postgresTable) ? mysqlTable?.columns.filter(column => !column.generated) ?? [] :
+    postgresTable.columns.filter(column => !column.generation);
+  if (!fields.length || !creating && (!catalogue.length || catalogue.length > limits.columns) || creating && fields.length > limits.columns) throw Error(text.invalid);
+  const targets = catalogue.map(({ name, type }) => ({ name, type }));
+  const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : mysqlTable?.transferMatchKeys ?? [];
+  return { fields, targets, keys };
 }
 
 export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommitted, onBusy }: {
@@ -51,6 +82,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const [result, setResult] = useState<PostgresMysqlTransferResult>();
   const [error, setError] = useState(''), [busy, setBusy] = useState(false), [task, setTask] = useState<string>();
   const active = useRef(false), alive = useRef(true), lease = useRef<string | undefined>(undefined);
+  const restoring = useRef<{ cancelled: boolean } | undefined>(undefined);
   function release() {
     const previewId = lease.current;
     lease.current = undefined;
@@ -72,65 +104,112 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   }, [creating, reverse, target.connectionId, target.database]);
 
   function invalidate() { release(); setPreview(undefined); setResult(undefined); setError(''); }
-  async function run(action: () => Promise<void>, taskId?: string) {
-    if (active.current) return;
+  async function run(action: () => Promise<void | false>, taskId?: string) {
+    if (active.current) return false;
     active.current = true;
     setBusy(true); setTask(taskId); setError(''); onBusy(true);
-    try { await action(); }
-    catch (reason) { if (alive.current) setError(errorMessage(reason)); }
+    try { return await action() !== false && alive.current; }
     finally {
       active.current = false;
       if (alive.current) { setTask(undefined); setBusy(false); onBusy(false); }
     }
   }
+  function startTransferTask(action: () => Promise<void>, taskId: string) {
+    void run(action, taskId).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
+  }
   function changeEndpoint(previous: Endpoint, next: Endpoint, change: (value: Endpoint) => void) {
+    if (active.current) return;
     if (previous.connectionId !== next.connectionId || previous.database !== next.database) {
       invalidate(); setPairs([]);
     }
     change(next);
   }
   function updatePair(targetName: string, change: Partial<Pair>) {
+    if (active.current) return false;
     invalidate();
     setPairs(current => current.map(pair => pair.target === targetName ? { ...pair, ...change } : pair));
     return true;
   }
   function addPair() {
     const taskId = uid();
-    void run(async () => {
-      const network = reverse ? source : target, postgres = reverse ? target : source;
-      const [mysqlTable, postgresTable] = await Promise.all([
-        creating && !reverse ? Promise.resolve(undefined) : invoke('mysql.dataTransfer.fields', { ...network, taskId }),
-        creating && reverse ? Promise.resolve(undefined) : reverse ? invoke('postgres.structure.read', postgres) : invoke('postgres.compareData.catalogue', postgres),
-      ]);
+    startTransferTask(async () => {
+      const { fields, targets, keys } = await readPairCatalogue(reverse, source, { ...target, table: selectedTarget }, destination, taskId);
       if (!alive.current) return;
-      if (mysqlTable && (mysqlTable.objectKind !== 'table' || mysqlTable.engine.toUpperCase() !== 'INNODB' || !mysqlTable.columns.length) ||
-          postgresTable && !Array.isArray(postgresTable) && !['r', 'p'].includes(postgresTable.kind)) throw Error(text.invalid);
-      const fields = Array.isArray(postgresTable) ? postgresTable : mysqlTable?.columns.map(column => column.name) ?? [];
-      const catalogue = !postgresTable ? [] : Array.isArray(postgresTable) ? mysqlTable?.columns.filter(column => !column.generated) ?? [] :
-        postgresTable.columns.filter(column => !column.generation);
-      if (!fields.length || !creating && (!catalogue.length || catalogue.length > limits.columns) || creating && fields.length > limits.columns) throw Error(text.invalid);
-      const targets = catalogue.map(({ name, type }) => ({ name, type }));
       const names = new Set(targets.map(column => column.name));
       invalidate();
-      const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : mysqlTable?.transferMatchKeys ?? [];
       setPairs(current => [...current, { source: source.table, target: selectedTarget, targets, destination, mode: 'all', filters: [], keys,
         fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) }]);
-    });
+    }, taskId);
+  }
+
+  const configuration = crossEngineTransferProfileConfigurationSchema.safeParse({
+    source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
+    tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
+      ...(pair.destination !== 'append' ? { mode: pair.destination } : {}),
+      ...(pair.selectedKey ? { key: pair.keys.find(key => key.name === pair.selectedKey) } : {}),
+      ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })),
+  });
+
+  /** 两端连接、目录、键及方案修订全部通过后才替换表单。取消或失败保留原配对和预览。 */
+  function applyProfile(selected: DataTransferProfileSummary) {
+    const taskId = uid(), ticket = { cancelled: false };
+    const current = () => alive.current && restoring.current === ticket && !ticket.cancelled;
+    return run(async () => {
+      restoring.current = ticket;
+      try {
+        const saved = await invoke('crossEngineTransferProfiles.read', { selected });
+        if (!current()) return false;
+        const reversed = 'direction' in saved, postgresScope = reversed ? saved.target : saved.source;
+        const mysqlScope = reversed ? saved.source : saved.target;
+        const [postgresDatabases, mysqlDatabases, targetSchemas] = await Promise.all([
+          invoke('postgres.compareData.catalogue', { connectionId: postgresScope.connectionId }),
+          invoke('mysql.compareData.catalogue', { connectionId: mysqlScope.connectionId }),
+          reversed && saved.tables.some(pair => crossTransferCreatesTable(pair.mode)) ? invoke('postgres.createTable.schemas', saved.target) : Promise.resolve([]),
+        ]);
+        if (!current()) return false;
+        if (!postgresDatabases.includes(postgresScope.database)) throw Error(profileText.databaseMissing(postgresScope.database));
+        if (!mysqlDatabases.includes(mysqlScope.database)) throw Error(profileText.databaseMissing(mysqlScope.database));
+        const next: Pair[] = [];
+        for (const pair of saved.tables) {
+          const destination = pair.mode ?? 'append', creating = crossTransferCreatesTable(destination);
+          if (creating && reversed) {
+            const schema = postgresRelationName(pair.target).schema;
+            if (!targetSchemas.includes(schema)) throw Error(profileText.schemaMissing(schema));
+          }
+          const { fields, targets, keys } = await readPairCatalogue(reversed, { ...saved.source, table: pair.source },
+            { ...saved.target, table: pair.target }, destination, taskId);
+          if (!current()) return false;
+          const available = new Set(fields);
+          for (const name of [...pair.fields.map(field => field.source), ...(pair.filter?.rules.map(rule => rule.column) ?? [])])
+            if (!available.has(name)) throw Error(profileText.sourceFieldMissing(pair.source, name));
+          const targetNames = new Set(targets.map(column => column.name));
+          for (const { target } of pair.fields)
+            if (!creating && !targetNames.has(target)) throw Error(profileText.targetFieldMissing(pair.target, target));
+          const savedKey = pair.key;
+          if (savedKey && !keys.some(key => key.name === savedKey.name && key.columns.length === savedKey.columns.length &&
+            key.columns.every((name, index) => name === savedKey.columns[index]))) throw Error(profileText.keyChanged(pair.target, savedKey.name));
+          const mapped = new Map(pair.fields.map(field => [field.source, field.target]));
+          next.push({ source: pair.source, target: pair.target, targets, keys, selectedKey: pair.key?.name, destination,
+            mode: pair.filter?.mode ?? 'all', filters: pair.filter?.rules ?? [], fields: fields.map(source => ({ source, target: mapped.get(source) ?? '' })) });
+        }
+        await invoke('crossEngineTransferProfiles.read', { selected });
+        if (!current()) return false;
+        invalidate(); setReverse(reversed); setDestination('append'); setNewName(undefined);
+        setSource({ ...saved.source, table: '' }); setTarget({ ...saved.target, table: '' }); setPairs(next);
+      } catch (reason) {
+        if (!current()) return false;
+        throw reason;
+      } finally { restoring.current = undefined; }
+    }, taskId);
   }
 
   function review() {
+    if (active.current) return;
     const taskId = uid();
-    const draft = { source: scope(source), target: scope(target), taskId,
-      tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
-        ...(pair.destination !== 'append' ? { mode: pair.destination } : {}),
-        ...(pair.selectedKey ? { key: pair.keys.find(key => key.name === pair.selectedKey) } : {}),
-        ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })) };
-    const parsed = reverse ? mysqlPostgresTransferPreviewSchema.safeParse({ ...draft, direction: 'mysql-to-postgres' }) :
-      postgresMysqlTransferPreviewSchema.safeParse(draft);
-    if (!parsed.success) { setError(parsed.error.issues[0]?.message || text.invalid); return; }
+    if (!configuration.success) { setError(configuration.error.issues[0]?.message || text.invalid); return; }
     invalidate();
-    void run(async () => {
-      const response = await invoke('mysql.dataTransfer.crossPreview', parsed.data);
+    startTransferTask(async () => {
+      const response = await invoke('mysql.dataTransfer.crossPreview', { ...configuration.data, taskId });
       lease.current = response.previewId;
       if (alive.current) setPreview(response);
       else release();
@@ -138,10 +217,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   }
 
   function apply() {
-    if (!preview || !lease.current) return;
+    if (active.current || !preview || !lease.current) return;
     if (Date.parse(preview.expiresAt) <= Date.now()) { invalidate(); setError(text.needPreview); return; }
     const previewId = lease.current, taskId = uid();
-    void run(async () => {
+    startTransferTask(async () => {
       setPreview(undefined);
       try {
         const draft = { source: scope(source), target: scope(target), taskId, previewId, confirmed: true as const };
@@ -155,6 +234,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   }
 
   function cancel() {
+    if (restoring.current) restoring.current.cancelled = true;
     if (task) void invoke('query.cancel', { taskId: task }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
   const close = () => { if (!active.current) onClose(); };
@@ -169,7 +249,10 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const canAdd = !!source.table && !!target.database && !!selectedTarget && !incompatible && pairs.length < limits.tables &&
     !pairs.some(pair => reverse ? pair.target === selectedTarget : pair.target.toLowerCase() === selectedTarget.toLowerCase());
   return <Modal title={reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle} wide onClose={close}><div className="modal-content schema-compare-content">
+    <NamedProfiles options={configuration.data} disabled={busy} limits={dataTransferProfileLimits} text={profileText}
+      list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
     <Field label={text.direction}><select aria-label={text.direction} value={reverse ? 'reverse' : 'forward'} disabled={busy} onChange={event => {
+      if (active.current) return;
       invalidate(); setPairs([]); setSource(blank); setTarget(blank); setDestination('append'); setNewName(undefined); setReverse(event.target.value === 'reverse');
     }}><option value="forward">{postgresMysqlTransferTitle}</option><option value="reverse">{mysqlPostgresTransferTitle}</option></select></Field>
     <Field label={text.targetMode}><select aria-label={text.targetMode} value={destination} disabled={busy} onChange={event => setDestination(event.target.value as MysqlPostgresTransferMode)}>

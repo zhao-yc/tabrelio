@@ -64,6 +64,8 @@ import { dataTransferProfileReadSchema, type DataTransferProfileMutation, type D
 import { readSqliteDataTransferProfiles, sqliteDataTransferProfileMutationSchema } from '../shared/sqliteDataTransferProfiles';
 import type { SqliteTableTransferConfiguration } from '../shared/sqliteTableCreate';
 import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
+import type { CrossEngineTransferConfiguration } from '../shared/postgresMysqlTransfer';
+import { crossEngineTransferProfileMutationSchema, readCrossEngineTransferProfiles } from '../shared/crossEngineTransferProfiles';
 import { tablePresetDocumentSchema, tablePresetListSchema, tablePresetSaveSchema, tablePresetSelectSchema, validateTablePresetBudget, type TablePresetTarget, type TablePresetSource, type TablePresetStoredSnapshot as TablePresetSnapshot, type TablePresetSelect } from '../shared/tablePresets';
 import { mysqlPresetLayoutsSchema, postgresPresetLayoutsSchema, postgresTablePresetDocumentSchema, postgresTablePresetListSchema, postgresTablePresetSaveSchema, postgresTablePresetSelectSchema, type TablePresetSave } from '../shared/tablePresets';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
@@ -101,6 +103,7 @@ type QueryDesignLocation = { table: 'manual_join_designs' | 'single_table_query_
 const dataTransferProfileTables = {
   mysql: 'mysql_data_transfer_profiles', postgres: 'postgres_data_transfer_profiles',
   postgres_batch: 'postgres_batch_data_transfer_profiles', sqlite: 'data_transfer_profiles_sqlite',
+  cross_engine: 'cross_engine_data_transfer_profiles',
 } as const;
 type DataTransferProfileStore = keyof typeof dataTransferProfileTables;
 
@@ -1663,6 +1666,9 @@ export class LocalStore {
   listPostgresBatchDataTransferProfiles(): DataTransferProfileSummary[] {
     return this.savedDataTransferProfiles('postgres_batch', readPostgresBatchDataTransferProfiles).map(({ name, revision }) => ({ name, revision }));
   }
+  listCrossEngineTransferProfiles(): DataTransferProfileSummary[] {
+    return this.savedDataTransferProfiles('cross_engine', readCrossEngineTransferProfiles).map(({ name, revision }) => ({ name, revision }));
+  }
   listSqliteDataTransferProfiles(): DataTransferProfileSummary[] {
     return this.savedDataTransferProfiles('sqlite', readSqliteDataTransferProfiles).map(({ name, revision }) => ({ name, revision }));
   }
@@ -1689,6 +1695,18 @@ export class LocalStore {
       return queryConnectionDigest(profile);
     };
     return [bind(configuration.source.connectionId), bind(configuration.target.connectionId)];
+  }
+  /** 分别绑定方向两端的已保存路由。摘要不携带登录凭据。 */
+  private crossEngineTransferBindings(configuration: CrossEngineTransferConfiguration): [string, string] {
+    const connections = this.connections();
+    const reverse = 'direction' in configuration;
+    const bind = (id: string, postgres: boolean) => {
+      const profile = connections.find(connection => connection.id === id);
+      if (!profile || profile.pendingFiles?.length || (postgres ? profile.dialect !== 'postgresql' :
+        profile.dialect !== 'mysql' && profile.dialect !== 'mariadb')) throw Error('传输方案的连接不可用或与方向不符，请重新选择连接');
+      return queryConnectionDigest(profile);
+    };
+    return [bind(configuration.source.connectionId, !reverse), bind(configuration.target.connectionId, reverse)];
   }
   /** 只保存连接 ID 和路由摘要。改名可保留方案，重新指向另一文件或改为只读时需核对两端。 */
   private sqliteDataTransferBindings(configuration: SqliteTableTransferConfiguration): [string, string] {
@@ -1721,6 +1739,9 @@ export class LocalStore {
   }
   readPostgresBatchDataTransferProfile(raw: unknown): PostgresTableTransferBatchConfiguration {
     return this.readBoundDataTransferProfile(raw, 'postgres_batch', readPostgresBatchDataTransferProfiles, value => this.postgresDataTransferBindings(value));
+  }
+  readCrossEngineTransferProfile(raw: unknown): CrossEngineTransferConfiguration {
+    return this.readBoundDataTransferProfile(raw, 'cross_engine', readCrossEngineTransferProfiles, value => this.crossEngineTransferBindings(value));
   }
   readSqliteDataTransferProfile(raw: unknown): SqliteTableTransferConfiguration {
     return this.readBoundDataTransferProfile(raw, 'sqlite', readSqliteDataTransferProfiles, value => this.sqliteDataTransferBindings(value));
@@ -1758,6 +1779,10 @@ export class LocalStore {
   mutatePostgresBatchDataTransferProfiles(raw: unknown): DataTransferProfileSummary[] {
     return this.mutateDataTransferProfiles(postgresBatchDataTransferProfileMutationSchema.parse(raw), 'postgres_batch', readPostgresBatchDataTransferProfiles,
       value => this.postgresDataTransferBindings(value));
+  }
+  mutateCrossEngineTransferProfiles(raw: unknown): DataTransferProfileSummary[] {
+    return this.mutateDataTransferProfiles(crossEngineTransferProfileMutationSchema.parse(raw), 'cross_engine', readCrossEngineTransferProfiles,
+      value => this.crossEngineTransferBindings(value));
   }
   mutateSqliteDataTransferProfiles(raw: unknown): DataTransferProfileSummary[] {
     return this.mutateDataTransferProfiles(sqliteDataTransferProfileMutationSchema.parse(raw), 'sqlite', readSqliteDataTransferProfiles,

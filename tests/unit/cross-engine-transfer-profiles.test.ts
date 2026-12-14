@@ -1,0 +1,86 @@
+import { createRequire } from 'node:module';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { LocalStore } from '../../src/main/storage';
+import type { CrossEngineTransferConfiguration } from '../../src/shared/postgresMysqlTransfer';
+import { validateCommand } from '../../src/shared/validation';
+
+const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
+const protector = { available: () => false, encrypt() { throw Error('方案不得写入凭据'); }, decrypt() { throw Error('方案不得读取凭据'); } };
+const postgres = { id: 'profile-pg', name: '业务 PostgreSQL', group: '', color: '', dialect: 'postgresql' as const, host: 'postgres.invalid', port: 5432, user: 'operator' };
+const mysql = { ...postgres, id: 'profile-mysql', name: '归档 MariaDB', dialect: 'mariadb' as const, host: 'maria.invalid', port: 3306 };
+const forward: CrossEngineTransferConfiguration = {
+  source: { connectionId: postgres.id, database: '订单' }, target: { connectionId: mysql.id, database: 'archive' },
+  tables: [
+    { source: '"public"."订单"', target: 'legacy_order', mode: 'merge', fields: [{ source: '单号', target: 'reference' }],
+      key: { name: 'business_key', columns: ['reference'] }, filter: { mode: 'any', rules: [{ column: '地区', operator: '=', value: '北区' }] } },
+    { source: '"public"."记录"', target: 'legacy_log', fields: [{ source: '编号', target: 'id' }] },
+  ],
+};
+const backward: CrossEngineTransferConfiguration = {
+  direction: 'mysql-to-postgres', source: forward.target, target: forward.source,
+  tables: [
+    { source: 'legacy_order', target: '"internal"."订单"', mode: 'update-existing', fields: [{ source: 'reference', target: '单号' }] },
+    { source: 'legacy_log', target: '"归档 区"."结构副本"', mode: 'create-structure', fields: [{ source: 'id', target: '编号' }] },
+  ],
+};
+const add = { kind: 'add' as const, profile: { name: '跨库归档', configuration: forward } };
+let root: string, file: string, store: LocalStore;
+
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), 'tabrelio-cross-transfer-profiles-'));
+  file = join(root, 'local.sqlite');
+  store = await LocalStore.open(file, wasm, protector);
+  store.saveConnection(postgres);
+  store.saveConnection(mysql);
+});
+afterEach(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+
+it('重开配置库后恢复双向批次、键、异名映射和筛选，读取列表不写入旧库', async () => {
+  const initial = readFileSync(file);
+  expect(store.listCrossEngineTransferProfiles()).toEqual([]);
+  expect(readFileSync(file)).toEqual(initial);
+  const [source] = store.mutateCrossEngineTransferProfiles(validateCommand('crossEngineTransferProfiles.mutate', add));
+  const [, target] = store.mutateCrossEngineTransferProfiles({ ...add, profile: { name: '回写及新建', configuration: backward } });
+  store.saveConnection({ ...postgres, name: '来源已改名' });
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.listCrossEngineTransferProfiles()).toEqual([source, target]);
+  expect(Object.keys(source).sort()).toEqual(['name', 'revision']);
+  expect(store.readCrossEngineTransferProfile({ selected: source })).toEqual(forward);
+  expect(store.readCrossEngineTransferProfile({ selected: target })).toEqual(backward);
+  expect(store.listMysqlDataTransferProfiles()).toEqual([]);
+  expect(store.listPostgresBatchDataTransferProfiles()).toEqual([]);
+});
+
+it('路由或方案修订改变后拒绝旧引用，手动更新可绑定新路由', () => {
+  const [selected] = store.mutateCrossEngineTransferProfiles(add);
+  store.saveConnection({ ...mysql, host: 'other-maria.invalid' });
+  expect(() => store.readCrossEngineTransferProfile({ selected })).toThrow('连接配置已变化');
+  const [updated] = store.mutateCrossEngineTransferProfiles({ ...add, kind: 'update', selected });
+  expect(updated.revision).not.toBe(selected.revision);
+  expect(store.readCrossEngineTransferProfile({ selected: updated })).toEqual(forward);
+  expect(() => store.mutateCrossEngineTransferProfiles({ kind: 'delete', selected })).toThrow('方案已变化');
+  expect(store.mutateCrossEngineTransferProfiles({ kind: 'delete', selected: updated })).toEqual([]);
+});
+
+it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新建策略', () => {
+  const initial = readFileSync(file);
+  for (const configuration of [
+    { ...forward, taskId: 'b1c30e4b-b3bd-4aac-90da-bef6532c1872' },
+    { ...forward, previewId: 'b1c30e4b-b3bd-4aac-90da-bef6532c1872', confirmed: true },
+    { ...forward, source: { ...forward.source, password: '无效资料' } },
+    { ...forward, tables: [forward.tables[0], { ...forward.tables[1], mode: 'create-structure' }] },
+    { ...forward, tables: [{ ...forward.tables[0], filter: { ...forward.tables[0].filter, group: { mode: 'any', children: [0] } } }] },
+  ]) {
+    const attempt = { ...add, profile: { ...add.profile, configuration } };
+    expect(() => validateCommand('crossEngineTransferProfiles.mutate', attempt)).toThrow();
+    expect(() => store.mutateCrossEngineTransferProfiles(attempt)).toThrow();
+  }
+  expect(() => store.mutateCrossEngineTransferProfiles({ ...add, profile: { ...add.profile,
+    configuration: { ...forward, source: forward.target, target: forward.source } } })).toThrow('与方向不符');
+  expect(() => validateCommand('crossEngineTransferProfiles.list', { direction: 'all' })).toThrow();
+  expect(readFileSync(file)).toEqual(initial);
+});

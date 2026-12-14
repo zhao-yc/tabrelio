@@ -9,9 +9,9 @@ export const postgresMysqlTransferTitle = 'PostgreSQL → MySQL／MariaDB 数据
 export const mysqlPostgresTransferTitle = 'MySQL／MariaDB → PostgreSQL 数据传输';
 export const postgresMysqlTransferMenu = 'PostgreSQL 与 MySQL／MariaDB 数据传输';
 const postgresEndpoint = postgresTableTargetSchema.omit({ table: true, tabId: true });
-const endpoints = z.object({ source: postgresEndpoint, target: mysqlDataTransferEndpointSchema, taskId: z.uuid() }).strict();
+const endpoints = z.object({ source: postgresEndpoint, target: mysqlDataTransferEndpointSchema }).strict();
 const reverseEndpoints = z.object({ direction: z.literal('mysql-to-postgres'), source: mysqlDataTransferEndpointSchema,
-  target: postgresEndpoint, taskId: z.uuid() }).strict();
+  target: postgresEndpoint }).strict();
 const column = z.string().min(1).max(128).refine(value => !value.includes('\0'));
 const postgresTable = postgresTableTargetSchema.shape.table.refine(value => {
   const name = parsePostgresCatalogName(value);
@@ -57,17 +57,21 @@ export function crossTransferUsesKey(value: MysqlPostgresTransferMode | undefine
 }
 const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter> }[] }) =>
   new TextEncoder().encode(JSON.stringify(input.tables.map(table => table.filter))).length <= limits.filterBytes;
-export const postgresMysqlTransferPreviewSchema = endpoints.extend({
+const postgresMysqlTransferConfigurationSchema = endpoints.extend({
   tables: z.array(table).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => item.target.toLowerCase())).size === tables.length, '本批目标表不能重复'),
 }).refine(({ tables }) => tables.every(entry => crossTransferCreatesTable(entry.mode) === crossTransferCreatesTable(tables[0].mode)),
   '向 MySQL／MariaDB 新建表与追加到已有表须分别提交').refine(filtersInBudget, '来源筛选超过字节上限');
-export const mysqlPostgresTransferPreviewSchema = reverseEndpoints.extend({
+const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({
   tables: z.array(reverseTable).min(1).max(limits.tables).refine(tables =>
     new Set(tables.map(item => item.target)).size === tables.length, '本批目标表不能重复'),
 }).refine(filtersInBudget, '来源筛选超过字节上限');
-export const postgresMysqlTransferApplySchema = endpoints.extend({ previewId: z.uuid(), confirmed: z.literal(true) });
-export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ previewId: z.uuid(), confirmed: z.literal(true) });
+export const crossEngineTransferConfigurationSchema = z.union([postgresMysqlTransferConfigurationSchema, mysqlPostgresTransferConfigurationSchema]);
+const task = { taskId: z.uuid() };
+export const postgresMysqlTransferPreviewSchema = postgresMysqlTransferConfigurationSchema.safeExtend(task);
+export const mysqlPostgresTransferPreviewSchema = mysqlPostgresTransferConfigurationSchema.safeExtend(task);
+export const postgresMysqlTransferApplySchema = endpoints.extend({ ...task, previewId: z.uuid(), confirmed: z.literal(true) });
+export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ ...task, previewId: z.uuid(), confirmed: z.literal(true) });
 export const crossEngineTransferPreviewSchema = z.union([postgresMysqlTransferPreviewSchema, mysqlPostgresTransferPreviewSchema]);
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
@@ -77,6 +81,7 @@ export type PostgresMysqlTransferApplyInput = z.infer<typeof postgresMysqlTransf
 export type PostgresMysqlTransferTable = z.infer<typeof table>;
 export type MysqlPostgresTransferPreviewInput = z.infer<typeof mysqlPostgresTransferPreviewSchema>;
 export type CrossEngineTransferPreviewInput = z.infer<typeof crossEngineTransferPreviewSchema>;
+export type CrossEngineTransferConfiguration = z.infer<typeof crossEngineTransferConfigurationSchema>;
 export type CrossEngineTransferApplyInput = z.infer<typeof crossEngineTransferApplySchema>;
 export interface PostgresMysqlTransferPreview {
   previewId: string;
