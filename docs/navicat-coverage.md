@@ -76,6 +76,8 @@ MySQL 和 MariaDB 可在统一入口从暂存记录新建 InnoDB 表。独占临
 
 PostgreSQL 普通表和本地分区表可与 MySQL 或 MariaDB 已有 InnoDB 表双向批量追加。支持字段映射、来源筛选、来源快照复核、外键顺序以及同一事务回读与回滚。MySQL 或 MariaDB 的无符号大整数可追加到 PostgreSQL `numeric`，TIMESTAMP 可追加到带时区时间戳。M01 继续为部分覆盖。[跨引擎批量传输](user-guide.md)
 
+MySQL／MariaDB 向已有 PostgreSQL 表批量传输时，每张表可选追加、按主键或非空唯一键合并、仅更新或仅补入。预览按表核对匹配范围，写入时复核源数据和目标行版本，并回读实际写入值。M01 继续为部分覆盖。[跨引擎按键传输](user-guide.md)
+
 MySQL 或 MariaDB 到 PostgreSQL 的批次可逐表新建结构、建表并复制数据或追加到已有表。预览展示字段及约束转换、目标外键配对和实际建表语句。目标表、索引、外键及记录同批验证，在一个事务内提交或回滚。M01 继续为部分覆盖。[跨引擎新建 PostgreSQL 表](user-guide.md)
 
 PostgreSQL 到 MySQL 或 MariaDB 的新建批次可逐表复制结构及数据或仅建结构。中间 InnoDB 表通过字段、记录和同批外键核对后，以一条原子重命名发布正式表名，旧表追加单独提交。M01 继续为部分覆盖。[跨引擎新建 InnoDB 表](user-guide.md)

@@ -1,16 +1,24 @@
+import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
+
 export const postgresMysqlTransferZh = {
   source: 'PostgreSQL 来源', target: 'MySQL／MariaDB 目标', add: '添加表配对', slots: '已选表配对',
   mysqlSource: 'MySQL／MariaDB 来源', postgresTarget: 'PostgreSQL 目标', direction: '传输方向',
   targetMode: '目标写入方式', append: '追加到已有表', create: '新建表并复制数据', createStructure: '仅新建表结构',
+  merge: '按键合并到已有表', update: '仅更新匹配行', insertMissing: '仅新增未匹配行', key: '目标匹配键', primary: '使用目标主键',
   targetSchema: '目标 schema', targetTableName: '新表名称', previewTransfer: '预览传输', applyTransfer: '确认传输',
   separateMysqlBatch: 'MySQL／MariaDB 的新建表和已有表追加分别提交。',
   table: '表配对', sourceField: '来源字段', targetField: '目标字段', skip: '跳过', remove: '移除',
   filter: '筛选来源记录', preview: '预览追加', apply: '确认追加',
   working: '正在处理', cancel: '取消任务', close: '关闭', rows: '追加行数', defaults: '由目标填充的字段',
   previewTitle: '追加预览', committed: '已提交', totalRows: (count: number) => `共追加 ${count} 条记录`,
+  sourceCount: '来源行数', sourceRows: (count: number) => `共读取 ${count} 条来源记录`, written: (count: number) => `共写入 ${count} 条记录`,
+  keyPreview: '匹配键及预计写入',
+  keyCounts: ({ inserted, matchedUpdates, skippedExisting, skippedMissing }: FileImportConflictCounts) =>
+    `新增 ${inserted} · 更新 ${matchedUpdates} · 跳过已存在 ${skippedExisting} · 跳过未匹配 ${skippedMissing}`,
   creationPreview: '建表语句', created: (count: number, rows: number) => `已创建 ${count} 张表，写入 ${rows} 条记录`,
   keepExisting: '记录将追加到现有 InnoDB 表。目标保留原有记录，任一表写入或回读失败时整批回滚。',
   postgresExisting: '记录将追加到现有 PostgreSQL 表。任一表写入、回读或约束校验失败时整批回滚。',
+  postgresKeyed: '默认使用目标主键，也可选完整非空唯一键。更新保留目标主键、匹配键和序列字段。',
   invalid: '请选择有效的来源和目标，并为每张表映射至少一个字段。',
   needPreview: '预览已过期，请重新预览后确认。',
 } as const;

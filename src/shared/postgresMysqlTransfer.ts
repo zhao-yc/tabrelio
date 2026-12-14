@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { FileImportConflictCounts } from './fileImportConflict';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits as limits } from './mysqlDataTransfer';
 import { parsePostgresCatalogName } from './postgresSql';
@@ -18,7 +19,11 @@ const postgresTable = postgresTableTargetSchema.shape.table.refine(value => {
 }, '请选择 PostgreSQL 普通表或分区表');
 const fields = z.array(z.object({ source: column, target: column }).strict()).min(1).max(limits.columns);
 const filter = postgresAdvancedTableFilterSchema.refine(isPostgresTableFiltered, '至少启用一条来源筛选条件');
-const mode = z.enum(['append', 'create', 'create-structure']).optional();
+const modes = ['append', 'create', 'create-structure'] as const;
+const keyedModes = ['merge', 'update-existing', 'skip-existing'] as const;
+export type MysqlPostgresKeyMode = typeof keyedModes[number];
+export type MysqlPostgresTransferMode = typeof modes[number] | MysqlPostgresKeyMode;
+const mode = z.enum(modes).optional();
 const table = z.object({
   source: postgresTable,
   target: mysqlBackupTableName,
@@ -29,13 +34,20 @@ const table = z.object({
   filter: filter.optional(),
 }).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选');
 const reverseTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
-  mode,
+  mode: z.enum([...modes, ...keyedModes]).optional(),
+  key: z.object({ name: column, columns: z.array(column).min(1).max(limits.columns) }).strict().optional(),
   fields: fields.refine(fields => new Set(fields.map(field => field.source.toLowerCase())).size === fields.length &&
     new Set(fields.map(field => field.target)).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.refine(value => !value.group, 'MySQL／MariaDB 来源使用平铺筛选条件').optional(),
-}).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选');
-export function crossTransferCreatesTable(value: z.infer<typeof mode>) {
+}).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选')
+  .refine(({ mode, key, fields }) => !key || crossTransferUsesKey(mode) &&
+    new Set(key.columns).size === key.columns.length && key.columns.every(name => fields.some(field => field.target === name)),
+  '仅按键传输可选择匹配键，且键的全部字段须参与映射');
+export function crossTransferCreatesTable(value: MysqlPostgresTransferMode | undefined) {
   return value === 'create' || value === 'create-structure';
+}
+export function crossTransferUsesKey(value: MysqlPostgresTransferMode | undefined): value is MysqlPostgresKeyMode {
+  return value === 'merge' || value === 'update-existing' || value === 'skip-existing';
 }
 const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter> }[] }) =>
   new TextEncoder().encode(JSON.stringify(input.tables.map(table => table.filter))).length <= limits.filterBytes;
@@ -64,8 +76,9 @@ export interface PostgresMysqlTransferPreview {
   previewId: string;
   expiresAt: string;
   tables: { source: string; target: string; records: number; defaultFields: string[];
+    matching?: { key: string; counts: FileImportConflictCounts };
     creation?: { statements: string[]; notes: string[]; structureOnly: boolean } }[];
   records: number;
 }
-export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true }[]; message?: string } |
+export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true; counts?: FileImportConflictCounts }[]; message?: string } |
   { status: 'rolledBack' | 'notPublished' | 'publishedUnverified' | 'unknown'; message: string };

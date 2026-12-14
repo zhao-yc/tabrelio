@@ -2,9 +2,36 @@ import { describe, expect, it } from 'vitest';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine } from '../../src/engine/mysqlPostgresTransferRows';
 import type { TransferRowTable } from '../../src/engine/mysqlDataTransfer';
 import type { PostgresTableColumn } from '../../src/shared/postgresTable';
+import { mysqlPostgresTransferPreviewSchema, postgresMysqlTransferPreviewSchema } from '../../src/shared/postgresMysqlTransfer';
 
 const mysql = (typeName: string, binary = false): TransferRowTable['columns'][number] => ({
   name: '来源值', type: typeName, typeName, binary, expression: '', typeSignature: '', allowsOmission: true,
+});
+
+describe('跨引擎按键传输的 IPC 参数', () => {
+  const taskId = '4fd15d0d-5015-4bdf-8e9a-9358b6baafbf';
+  const postgres = { connectionId: 'pg', database: 'warehouse' }, mysql = { connectionId: 'mysql', database: 'sales' };
+  const table = { source: 'orders', target: '"public"."orders"', mode: 'merge',
+    fields: [{ source: 'id', target: 'id' }, { source: 'region', target: 'region' }] };
+  const parse = (entries: unknown[]) => mysqlPostgresTransferPreviewSchema.safeParse({ taskId, direction: 'mysql-to-postgres',
+    source: mysql, target: postgres, tables: entries }).success;
+
+  it('反向匹配键必须由实际映射的完整列组成，已有模式仍可沿用原参数', () => {
+    expect(parse([{ ...table, key: { name: 'business_key', columns: ['id', 'region'] } }])).toBe(true);
+    expect(parse([{ ...table, mode: 'update-existing' }])).toBe(true);
+    expect(parse([{ ...table, mode: 'append' }])).toBe(true);
+    expect(parse([{ ...table, key: { name: 'business_key', columns: ['id', 'id'] } }])).toBe(false);
+    expect(parse([{ ...table, key: { name: 'business_key', columns: ['other'] } }])).toBe(false);
+    expect(parse([{ ...table, mode: 'append', key: { name: 'pk', columns: ['id'] } }])).toBe(false);
+  });
+
+  it('正向 PostgreSQL 到 MySQL／MariaDB 仍只接受原有三种策略', () => {
+    const forward = { ...table, source: table.target, target: table.source };
+    const parseForward = (entry: unknown) => postgresMysqlTransferPreviewSchema.safeParse({ taskId, source: postgres, target: mysql, tables: [entry] }).success;
+    expect(parseForward(forward)).toBe(false);
+    expect(parseForward({ ...forward, mode: 'append' })).toBe(true);
+    expect(parseForward({ ...forward, mode: 'append', key: { name: 'pk', columns: ['id'] } })).toBe(false);
+  });
 });
 const pg: PostgresTableColumn = { name: '目标值', type: 'text', key: 'c0', nullable: true, defaultValue: false, generated: false, primary: false, binary: false };
 const hex = (value: string) => Buffer.from(value).toString('hex');

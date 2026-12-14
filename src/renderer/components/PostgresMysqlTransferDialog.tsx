@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
+import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
 import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfer';
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { mysqlPostgresTransferPreviewSchema, mysqlPostgresTransferTitle, postgresMysqlTransferPreviewSchema, postgresMysqlTransferTitle, type PostgresMysqlTransferPreview,
+import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferPreviewSchema, mysqlPostgresTransferTitle, postgresMysqlTransferPreviewSchema,
+  postgresMysqlTransferTitle, type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
+import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { errorMessage, invoke, uid } from '../lib';
 import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
 import { CompareEndpoint } from './ServerDataCompareDialog';
@@ -16,10 +19,23 @@ import '../schemaCompare.css';
 const blank = { connectionId: '', database: '', table: '' };
 type Endpoint = typeof blank;
 type Connection = { id: string; name: string };
-type DestinationMode = 'append' | 'create' | 'create-structure';
+type Key = { name: string; columns: string[] };
 type Pair = { source: string; target: string; fields: { source: string; target: string }[]; targets: { name: string; type: string }[];
-  filters: FilterRule[]; mode: FilterMode; destination: DestinationMode };
+  filters: FilterRule[]; mode: FilterMode; destination: MysqlPostgresTransferMode; keys: Key[]; selectedKey?: string };
 const scope = ({ connectionId, database }: Endpoint) => ({ connectionId, database });
+const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.append, create: text.create, 'create-structure': text.createStructure,
+  merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing };
+
+/** 依据已读取的结构给出候选键，最终可写性随预览在 PostgreSQL 目录中核对。 */
+function matchingKeys(table: PostgresStructureResult): Key[] {
+  const nonNull = new Set(table.columns.filter(column => !column.nullable && !column.generation).map(column => column.name));
+  return table.indexes.flatMap(index => {
+    if (!index.unique || !index.valid || !index.ready || index.method !== 'btree' ||
+      table.constraints.some(constraint => constraint.name === index.constraint && constraint.deferrable)) return [];
+    const columns = index.parts?.filter(part => part.key).map(part => part.column);
+    return columns?.length && columns.every((name): name is string => !!name && nonNull.has(name)) ? [{ name: index.name, columns }] : [];
+  });
+}
 
 export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommitted, onBusy }: {
   postgres: readonly Connection[]; mysql: readonly Connection[];
@@ -27,7 +43,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
 }) {
   const [source, setSource] = useState<Endpoint>(blank), [target, setTarget] = useState<Endpoint>(blank);
   const [reverse, setReverse] = useState(false);
-  const [destination, setDestination] = useState<DestinationMode>('append');
+  const [destination, setDestination] = useState<MysqlPostgresTransferMode>('append');
   const [schemas, setSchemas] = useState<string[]>([]), [schema, setSchema] = useState('');
   const [newName, setNewName] = useState<string>();
   const [pairs, setPairs] = useState<Pair[]>([]);
@@ -44,7 +60,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     alive.current = true;
     return () => { alive.current = false; release(); };
   }, []);
-  const creating = destination !== 'append';
+  const creating = crossTransferCreatesTable(destination);
   useEffect(() => {
     setSchemas([]); setSchema('');
     if (!creating || !reverse || !target.connectionId || !target.database) return;
@@ -96,7 +112,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       const targets = catalogue.map(({ name, type }) => ({ name, type }));
       const names = new Set(targets.map(column => column.name));
       invalidate();
-      setPairs(current => [...current, { source: source.table, target: selectedTarget, targets, destination: creating ? destination : 'append', mode: 'all', filters: [],
+      const keys = postgresTable && !Array.isArray(postgresTable) ? matchingKeys(postgresTable) : [];
+      setPairs(current => [...current, { source: source.table, target: selectedTarget, targets, destination, mode: 'all', filters: [], keys,
         fields: fields.map(field => ({ source: field, target: creating || names.has(field) ? field : '' })) }]);
     });
   }
@@ -106,6 +123,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     const draft = { source: scope(source), target: scope(target), taskId,
       tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
         ...(pair.destination !== 'append' ? { mode: pair.destination } : {}),
+        ...(pair.selectedKey ? { key: pair.keys.find(key => key.name === pair.selectedKey) } : {}),
         ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })) };
     const parsed = reverse ? mysqlPostgresTransferPreviewSchema.safeParse({ ...draft, direction: 'mysql-to-postgres' }) :
       postgresMysqlTransferPreviewSchema.safeParse(draft);
@@ -144,7 +162,9 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const selectedTarget = !creating ? target.table : reverse ?
     schema && postgresNewIdentifier.safeParse(freshName).success ? postgresIdentifier(schema) + '.' + postgresIdentifier(freshName) : '' :
     mysqlBackupTableName.safeParse(freshName).success ? freshName : '';
-  const hasCreations = pairs.some(pair => pair.destination !== 'append');
+  const hasCreations = pairs.some(pair => crossTransferCreatesTable(pair.destination));
+  const hasKeyed = pairs.some(pair => crossTransferUsesKey(pair.destination));
+  const generalTransfer = hasCreations || hasKeyed;
   const incompatible = !reverse && pairs.length > 0 && hasCreations !== creating;
   const canAdd = !!source.table && !!target.database && !!selectedTarget && !incompatible && pairs.length < limits.tables &&
     !pairs.some(pair => reverse ? pair.target === selectedTarget : pair.target.toLowerCase() === selectedTarget.toLowerCase());
@@ -152,11 +172,12 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     <Field label={text.direction}><select aria-label={text.direction} value={reverse ? 'reverse' : 'forward'} disabled={busy} onChange={event => {
       invalidate(); setPairs([]); setSource(blank); setTarget(blank); setDestination('append'); setNewName(undefined); setReverse(event.target.value === 'reverse');
     }}><option value="forward">{postgresMysqlTransferTitle}</option><option value="reverse">{mysqlPostgresTransferTitle}</option></select></Field>
-    <Field label={text.targetMode}><select aria-label={text.targetMode} value={destination} disabled={busy} onChange={event => setDestination(event.target.value as DestinationMode)}>
+    <Field label={text.targetMode}><select aria-label={text.targetMode} value={destination} disabled={busy} onChange={event => setDestination(event.target.value as MysqlPostgresTransferMode)}>
+      {reverse && (['merge', 'update-existing', 'skip-existing'] as const).map(mode => <option key={mode} value={mode}>{modeText[mode]}</option>)}
       <option value="append">{text.append}</option><option value="create">{text.create}</option><option value="create-structure">{text.createStructure}</option>
     </select></Field>
     {incompatible && <p>{text.separateMysqlBatch}</p>}
-    {!creating && <p>{reverse ? text.postgresExisting : text.keepExisting}</p>}
+    {!creating && <p>{crossTransferUsesKey(destination) ? text.postgresKeyed : reverse ? text.postgresExisting : text.keepExisting}</p>}
     <div className="schema-compare-endpoints">
       <CompareEndpoint label={reverse ? text.mysqlSource : text.source} dialect={reverse ? 'mysql' : 'postgres'} connections={reverse ? mysql : postgres} disabled={busy} value={source}
         change={next => { changeEndpoint(source, next, setSource); setNewName(undefined); }}/>
@@ -171,11 +192,15 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     </div>}
     <button type="button" disabled={busy || !canAdd} onClick={addPair}>{text.add}</button>
     {!!pairs.length && <fieldset className="schema-compare-results" disabled={busy}><legend>{text.slots}</legend>
-      {pairs.map(pair => <details key={pair.target} open><summary>{pair.source} → {pair.target}{pair.destination !== 'append' &&
-        ' · ' + (pair.destination === 'create' ? text.create : text.createStructure)}</summary>
+      {pairs.map(pair => <details key={pair.target} open><summary>{pair.source} → {pair.target}{pair.destination !== 'append' && ' · ' + modeText[pair.destination]}</summary>
+        {crossTransferUsesKey(pair.destination) && <Field label={text.key}><select aria-label={pair.target + ' ' + text.key} value={pair.selectedKey ?? ''}
+          onChange={event => updatePair(pair.target, { selectedKey: event.target.value || undefined })}>
+          <option value="">{text.primary}</option>{pair.keys.map(key => <option key={key.name} value={key.name}
+            disabled={key.columns.some(name => !pair.fields.some(field => field.target === name))}>{key.name} ({key.columns.join('、')})</option>)}
+        </select></Field>}
         <table><thead><tr><th>{text.sourceField}</th><th>{text.targetField}</th></tr></thead><tbody>
           {pair.fields.map(field => <tr key={field.source}><td>{field.source}</td><td>
-            {pair.destination !== 'append' ? <input aria-label={pair.target + ' ' + field.source + ' ' + text.targetField} value={field.target}
+            {crossTransferCreatesTable(pair.destination) ? <input aria-label={pair.target + ' ' + field.source + ' ' + text.targetField} value={field.target}
               placeholder={text.skip} onChange={event => updatePair(pair.target, { fields: pair.fields.map(item => item.source === field.source ? { ...item, target: event.target.value } : item) })}/> :
             <select aria-label={pair.target + ' ' + field.source + ' ' + text.targetField} value={field.target} onChange={event => {
               const value = event.target.value;
@@ -189,24 +214,27 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         <button type="button" aria-label={text.remove + ' ' + pair.target} onClick={() => { invalidate(); setPairs(current => current.filter(item => item.target !== pair.target)); }}>{text.remove}</button>
       </details>)}
     </fieldset>}
-    {preview && <section className="schema-compare-results" aria-label={text.previewTitle}>
-      <p>{text.totalRows(preview.records)}</p>
-      <table><thead><tr><th>{text.table}</th><th>{text.rows}</th><th>{text.defaults}</th></tr></thead><tbody>
-        {preview.tables.map(table => <tr key={table.target}><td>{table.source} → {table.target}</td><td>{table.records}</td><td>{table.defaultFields.join('、')}</td></tr>)}
+    {preview && <section className="schema-compare-results" aria-label={generalTransfer ? text.previewTransfer : text.previewTitle}>
+      <p>{generalTransfer ? text.sourceRows(preview.records) : text.totalRows(preview.records)}</p>
+      <table><thead><tr><th>{text.table}</th><th>{generalTransfer ? text.sourceCount : text.rows}</th><th>{text.defaults}</th>{hasKeyed && <th>{text.keyPreview}</th>}</tr></thead><tbody>
+        {preview.tables.map(table => <tr key={table.target}><td>{table.source} → {table.target}</td><td>{table.records}</td><td>{table.defaultFields.join('、')}</td>
+          {hasKeyed && <td>{table.matching && `${table.matching.key} · ${text.keyCounts(table.matching.counts)}`}</td>}</tr>)}
       </tbody></table>
       {preview.tables.map(table => table.creation && <div key={table.target}>
         {!!table.creation.notes.length && <ul>{table.creation.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
         <details><summary>{text.creationPreview} · {table.target}</summary><pre>{table.creation.statements.join(';\n\n') + ';'}</pre></details>
       </div>)}
     </section>}
-    {result?.status === 'committed' && <p role="status">{text.committed} · {result.tables.some(table => table.created) ?
-      text.created(result.tables.filter(table => table.created).length, result.tables.reduce((sum, item) => sum + item.records, 0)) :
-      text.totalRows(result.tables.reduce((sum, item) => sum + item.records, 0))}</p>}
+    {result?.status === 'committed' && <div role="status">{text.committed} · {result.tables.some(table => table.created) ?
+      text.created(result.tables.filter(table => table.created).length, result.tables.reduce((sum, item) => sum + item.records, 0)) : hasKeyed ?
+      text.written(result.tables.reduce((sum, item) => sum + item.records, 0)) : text.totalRows(result.tables.reduce((sum, item) => sum + item.records, 0))}
+      {result.tables.filter((table): table is typeof table & { counts: FileImportConflictCounts } => !!table.counts)
+        .map(table => <div key={table.target}>{table.target} · {text.keyCounts(table.counts)}</div>)}</div>}
     <ErrorBox message={error || result?.message || ''}/>
   </div><footer className="modal-footer">
     <button type="button" disabled={busy} onClick={close}>{text.close}</button>
     {task && <button type="button" onClick={cancel}>{text.cancel}</button>}
-    <button type="button" disabled={busy || !pairs.length} onClick={review}>{busy ? text.working : hasCreations ? text.previewTransfer : text.preview}</button>
-    {preview && <button type="button" className="primary" disabled={busy || !preview.records && !hasCreations} onClick={apply}>{hasCreations ? text.applyTransfer : text.apply}</button>}
+    <button type="button" disabled={busy || !pairs.length} onClick={review}>{busy ? text.working : generalTransfer ? text.previewTransfer : text.preview}</button>
+    {preview && <button type="button" className="primary" disabled={busy || !preview.records && !hasCreations} onClick={apply}>{generalTransfer ? text.applyTransfer : text.apply}</button>}
   </footer></Modal>;
 }

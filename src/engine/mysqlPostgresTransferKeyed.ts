@@ -1,0 +1,102 @@
+import type { FileImportConflictCounts } from '../shared/fileImportConflict';
+import { isPostgresImportUpdateColumn, type PostgresTableColumn } from '../shared/postgresTable';
+import type { MysqlPostgresKeyMode } from '../shared/postgresMysqlTransfer';
+import { postgresIdentifier as quote } from '../shared/postgresSql';
+import type { TransferValues } from './mysqlDataTransfer';
+import { mysqlPostgresProof, stageMysqlPostgresInput, verifyMysqlPostgresRows, type MysqlPostgresField } from './mysqlPostgresTransferRows';
+import type { PostgresConnection } from './postgres/connection';
+import { createPostgresImportStage, indexPostgresImportStage, readPostgresImportKeys } from './postgres/importConflict';
+import type { readPostgresTransferRelation } from './postgres/tableTransfer';
+
+const budget = () => ({ rows: 1, bytes: 4096 });
+
+export interface MysqlPostgresKeyPlan {
+  id: string; name: string; keys: string[]; mode: MysqlPostgresKeyMode; range: string;
+  columns: PostgresTableColumn[]; updates: string[]; required?: string;
+}
+
+export interface MysqlPostgresKeyEvidence {
+  stamp: string;
+  counts: FileImportConflictCounts;
+}
+
+/** 使用目标目录确认键的比较规则，并沿用 PostgreSQL 导入对可更新列的约束。 */
+export async function prepareMysqlPostgresKey(connection: PostgresConnection,
+  relation: Awaited<ReturnType<typeof readPostgresTransferRelation>>, columns: PostgresTableColumn[], mode: MysqlPostgresKeyMode,
+  selection: { name: string; columns: string[] } | undefined, required: string | undefined): Promise<MysqlPostgresKeyPlan> {
+  const keys = selection?.columns ?? relation.keys;
+  if (!keys.length || keys.some(name => !columns.some(column => column.name === name)))
+    throw Error('请选择目标的完整匹配键，并映射键的全部字段');
+  const selected = new Set(columns.filter(column => keys.includes(column.name)).map(column => column.key));
+  const allowed = await readPostgresImportKeys(connection, relation, mode === 'skip-existing' ? 'INSERT' : 'UPDATE');
+  const key = allowed.find(candidate => (!selection || candidate.name === selection.name) &&
+    candidate.columns.length === selected.size && candidate.columns.every(column => selected.has(column)));
+  if (!key) throw Error('按键传输需要当前写入方式允许的完整、非空、立即生效的唯一键');
+  const updates = mode === 'skip-existing' ? [] : columns.filter(column => isPostgresImportUpdateColumn(column, key)).map(column => column.name);
+  if (mode === 'update-existing' && !updates.length) throw Error('仅更新需要至少一个可更新的已映射非键字段');
+  return { id: key.id, name: key.name, keys, columns, mode, updates, required, range: (relation.kind === 'p' ? '' : 'ONLY ') + relation.sql };
+}
+
+/** 以带目标类型及排序规则的临时主键拒绝重复或 NULL，再绑定匹配目标的行版本。 */
+export async function stageMysqlPostgresKeyed(connection: PostgresConnection, slot: number, target: string, plan: MysqlPostgresKeyPlan,
+  fields: MysqlPostgresField[], batches: AsyncIterable<TransferValues[]>, rows: number, check: () => void) {
+  const raw = await stageMysqlPostgresInput(connection, slot, fields, batches, rows, check);
+  const stage = await createPostgresImportStage(connection, plan.range, plan.columns);
+  const names = fields.map(field => quote(field.target));
+  await connection.query(`INSERT INTO ${stage} (${names.join(', ')}) SELECT ${raw.values} FROM ${raw.stage}`, undefined, budget());
+  await verifyMysqlPostgresRows(connection, `SELECT ${mysqlPostgresProof(fields)} FROM ${stage}`, raw.wanted, rows);
+  await connection.query('DROP TABLE ' + raw.stage, undefined, budget());
+  try { await indexPostgresImportStage(connection, stage, plan.keys); }
+  catch (error) {
+    const state = (error as { postgresSqlState?: string }).postgresSqlState;
+    if (state === '23502' || state === '23505') throw Error('来源匹配键不能包含空值或按目标规则等价的重复值');
+    throw error;
+  }
+  check();
+  const match = plan.keys.map(name => `destination.${quote(name)} OPERATOR(pg_catalog.=) source.${quote(name)}`).join(' AND ');
+  const scope = `SELECT pg_catalog.count(*) AS matched, pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE(
+      pg_catalog.string_agg(destination.tableoid::text || '/' || destination.ctid::text || '/' || destination.xmin::text,
+        ',' ORDER BY destination.tableoid, destination.ctid), ''), 'UTF8')), 'hex') AS stamp
+    FROM ${stage} AS source JOIN ${plan.range} AS destination ON ${match}`;
+  const result = await connection.query(scope, undefined, budget());
+  const row = result.rows[0], matched = Number(row?.c0);
+  if (result.truncated || typeof row?.c0 !== 'string' || !/^\d+$/.test(row.c0) || !Number.isSafeInteger(matched) || matched > rows ||
+    typeof row.c1 !== 'string' || !/^[a-f0-9]{64}$/.test(row.c1)) throw Error('无法核对 PostgreSQL 目标匹配记录');
+  const counts: FileImportConflictCounts = {
+    inserted: plan.mode === 'update-existing' ? 0 : rows - matched,
+    matchedUpdates: plan.updates.length ? matched : 0,
+    skippedExisting: plan.updates.length ? 0 : matched,
+    skippedMissing: plan.mode === 'update-existing' ? rows - matched : 0,
+  };
+  if (counts.inserted && plan.required) throw Error('目标表需要新增记录，但字段「' + plan.required + '」没有默认值，请补充映射');
+  const evidence: MysqlPostgresKeyEvidence = { stamp: row.c1, counts };
+  // 普通表仅补入可使用只有 SELECT 和 INSERT 的账号。在真正插入的同一语句快照内再次核对匹配范围。
+  const matchGate = plan.mode === 'skip-existing' ? `(SELECT matched = ${matched} AND stamp = '${evidence.stamp}' FROM (${scope}) AS current_scope)` : undefined;
+  return { evidence, async write() {
+    check();
+    if (counts.matchedUpdates) {
+      const updates = new Set(plan.updates);
+      const projection = fields.filter(field => updates.has(field.target));
+      const assignments = projection.map(field => `${quote(field.target)} = source.${quote(field.target)}`).join(', ');
+      const equal = projection.map(field => `(${mysqlPostgresProof([field], 'destination')} IS NOT DISTINCT FROM ${mysqlPostgresProof([field], 'source')})`).join(' AND ');
+      const updated = await connection.query(`WITH written AS (
+        UPDATE ${plan.range} AS destination SET ${assignments} FROM ${stage} AS source WHERE ${match}
+        RETURNING (${equal}) AS verified
+      ) SELECT pg_catalog.count(*), pg_catalog.count(*) FILTER (WHERE verified) FROM written`, undefined, budget());
+      if (updated.truncated || updated.rows[0]?.c0 !== String(counts.matchedUpdates) || updated.rows[0]?.c1 !== String(counts.matchedUpdates))
+        throw Error('目标实际更新的字段值或行数与来源不一致');
+    }
+    if (counts.inserted) {
+      check();
+      // 同一语句的插入和期望投影读取同一目标快照。更新已匹配行时保留匹配键。
+      const missing = `FROM ${stage} AS source WHERE NOT EXISTS (SELECT FROM ${plan.range} AS destination WHERE ${match})`;
+      await verifyMysqlPostgresRows(connection, `INSERT INTO ${target} (${names.join(', ')}) OVERRIDING SYSTEM VALUE
+        SELECT ${names.map(name => 'source.' + name).join(', ')} ${missing}${matchGate ? ' AND (TABLE match_gate)' : ''} RETURNING ${mysqlPostgresProof(fields)}`,
+      `SELECT ${mysqlPostgresProof(fields, 'source')} ${missing}`, counts.inserted, matchGate);
+    } else if (matchGate) {
+      const current = await connection.query('SELECT ' + matchGate, undefined, budget());
+      if (current.truncated || current.rows[0]?.c0 !== 't') throw Error('目标匹配记录已变化，请重新预览');
+    }
+    await connection.query('DROP TABLE ' + stage, undefined, budget());
+  } };
+}

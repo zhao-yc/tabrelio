@@ -13,17 +13,18 @@ const c = ' COLLATE pg_catalog."C"';
 const budget = () => ({ rows: 1, bytes: 4096 });
 const trimFraction = (value: string) => value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value;
 
-interface Field {
-  target: string; cast: string; actual: string; floating: boolean;
+export interface MysqlPostgresField {
+  target: string; cast: string; actual(qualifier?: string): string; floating: boolean;
   convert(raw: string): { input: string; proof?: string };
 }
 
 /** 转换读取到的原生值，同时构造与 PostgreSQL 实际存储值比较的标量表示。 */
-export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTableColumn, 'name'>, oid: string): Field {
+export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTableColumn, 'name'>, oid: string): MysqlPostgresField {
   const name = quote(target.name), kind = source.typeName;
   const incompatible = () => Error('来源字段「' + source.name + '」的值无法完整写入目标字段「' + target.name + '」');
-  const field = (cast: string, convert: (value: string) => string, actual = name + '::pg_catalog.text'): Field => ({
-    target: target.name, cast: 'pg_catalog.' + cast, actual, floating: false,
+  const field = (cast: string, convert: (value: string) => string, representation = (value: string) => value + '::pg_catalog.text'): MysqlPostgresField => ({
+    target: target.name, cast: 'pg_catalog.' + cast, floating: false,
+    actual: qualifier => representation(qualifier ? qualifier + '.' + name : name),
     convert: raw => ({ input: convert(utf8.decode(Buffer.from(raw, 'hex'))) }),
   });
   if (textTypes.has(kind) && ['25', '1043'].includes(oid)) return field('text', value => {
@@ -55,9 +56,10 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
     return normalized.toString();
   });
   if ((integerTypes.has(kind) || kind === 'DECIMAL' || kind === 'NUMERIC') && oid === '1700') {
-    const representation = name + '::pg_catalog.text';
-    return field('numeric', value => trimFraction(value).replace(/^-0$/, '0').replace(/^0+(?=\d)/, ''),
-      `CASE WHEN pg_catalog.strpos(${representation}, '.') > 0 THEN pg_catalog.rtrim(pg_catalog.rtrim(${representation}, '0'), '.') ELSE ${representation} END`);
+    return field('numeric', value => trimFraction(value).replace(/^-0$/, '0').replace(/^0+(?=\d)/, ''), column => {
+      const representation = column + '::pg_catalog.text';
+      return `CASE WHEN pg_catalog.strpos(${representation}, '.') > 0 THEN pg_catalog.rtrim(pg_catalog.rtrim(${representation}, '0'), '.') ELSE ${representation} END`;
+    });
   }
   if (oid === '16' && (kind === 'TINYINT' || kind === 'BIT' && /^bit\s*\(1\)$/i.test(source.type)))
     return field('bool', value => {
@@ -73,7 +75,7 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
   });
   if (kind === 'FLOAT' && (oid === '700' || oid === '701') || kind === 'DOUBLE' && oid === '701') return {
     ...field(oid === '700' ? 'float4' : 'float8', value => value,
-      'pg_catalog.encode(pg_catalog.float8send(' + name + '::pg_catalog.float8), \'hex\')'),
+      column => 'pg_catalog.encode(pg_catalog.float8send(' + column + '::pg_catalog.float8), \'hex\')'),
     floating: true,
     convert: raw => {
       const bytes = Buffer.from(raw, 'hex');
@@ -83,14 +85,14 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTa
       return { input: Object.is(value, -0) ? '-0' : String(value), proof: raw.toLowerCase() };
     },
   };
-  throw Error('来源字段「' + source.name + '」与目标字段「' + target.name + '」的类型组合不支持无损追加');
+  throw Error('来源字段「' + source.name + '」与目标字段「' + target.name + '」的类型组合不支持无损传输');
 }
 
 const escapes: Record<string, string> = { '\\': '\\\\', '\t': '\\t', '\r': '\\r', '\n': '\\n' };
 function copyCell(value: string | null) { return value === null ? '\\N' : value.replace(/[\\\t\r\n]/g, character => escapes[character]); }
 
 /** 将加密暂存逐行转为 COPY 文本并单独携带浮点位证明；NULL、空串和反斜线保留区别。 */
-export function mysqlPostgresCopyLine(fields: readonly Field[], values: TransferValues): string {
+export function mysqlPostgresCopyLine(fields: readonly MysqlPostgresField[], values: TransferValues): string {
   const proof: (string | null)[] = [];
   const inputs = fields.map((field, index) => {
     const value = values[index];
@@ -101,8 +103,8 @@ export function mysqlPostgresCopyLine(fields: readonly Field[], values: Transfer
   return [...inputs, ...proof].map(copyCell).join('\t') + '\n';
 }
 
-/** 暂存列保持文本形态；真实 INSERT 的 RETURNING 与来源逐值比较，避免先转换后核对掩盖舍入。 */
-export async function stageMysqlPostgresRows(connection: PostgresConnection, slot: number, target: string, fields: readonly Field[],
+/** 暂存列保持文本形态，保留 PostgreSQL 转换前的原值证明。 */
+export async function stageMysqlPostgresInput(connection: PostgresConnection, slot: number, fields: readonly MysqlPostgresField[],
   batches: AsyncIterable<TransferValues[]>, expected: number, check: () => void) {
   const name = quote('tabrelio_cross_transfer_' + slot), stage = 'pg_temp.' + name;
   const inputs = fields.map((_, index) => 'v' + index);
@@ -120,25 +122,38 @@ export async function stageMysqlPostgresRows(connection: PostgresConnection, slo
     const copies = await connection.copyIn('COPY ' + stage + ' (' + columns.join(', ') + ") FROM STDIN WITH (FORMAT text, ENCODING 'UTF8')", stream);
     if (copies !== expected) throw Error('目标暂存行数与来源快照不一致');
   } finally { stream.destroy(); }
+  let proofIndex = 0;
+  return { stage, values: fields.map((field, index) => inputs[index] + '::' + field.cast).join(', '),
+    wanted: 'SELECT ' + fields.map((field, index) => (field.floating ? proofs[proofIndex++] : inputs[index]) + c).join(', ') + ' FROM ' + stage };
+}
+
+export function mysqlPostgresProof(fields: readonly MysqlPostgresField[], qualifier?: string) {
+  return fields.map(field => `(${field.actual(qualifier)})${c}`).join(', ');
+}
+
+/** 双向比较整个多重集合，避免先转换后核对掩盖舍入或重复数据。 */
+export async function verifyMysqlPostgresRows(connection: PostgresConnection, observed: string, wanted: string, expected: number,
+  matchGate?: string) {
+  const actual = await connection.query(`
+    WITH ${matchGate ? `match_gate AS MATERIALIZED (SELECT ${matchGate}), ` : ''}written AS (${observed}), expected AS (${wanted})
+    SELECT (SELECT pg_catalog.count(*) FROM written), NOT EXISTS (
+      (TABLE written EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE written)
+    )${matchGate ? ', (TABLE match_gate)' : ''}`, undefined, budget());
+  if (matchGate && actual.rows[0]?.c2 !== 't') throw Error('目标匹配记录已变化，请重新预览');
+  if (actual.truncated || actual.rows[0]?.c0 !== String(expected) || actual.rows[0]?.c1 !== 't')
+    throw Error('目标实际字段值或行数与来源不一致');
+}
+
+/** 追加以实际 INSERT RETURNING 为准，插入前的转换不能代替写入后的证明。 */
+export async function stageMysqlPostgresRows(connection: PostgresConnection, slot: number, target: string, fields: readonly MysqlPostgresField[],
+  batches: AsyncIterable<TransferValues[]>, expected: number, check: () => void) {
+  const { stage, values, wanted } = await stageMysqlPostgresInput(connection, slot, fields, batches, expected, check);
   return async () => {
     if (!expected) return;
     check();
-    let proofIndex = 0;
-    const observed = fields.map((field, index) => field.actual + c + ' AS ' + inputs[index]).join(', ');
-    const wanted = fields.map((field, index) => (field.floating ? proofs[proofIndex++] : inputs[index]) + c).join(', ');
-    const actual = await connection.query(`
-      WITH written AS (
-        INSERT INTO ${target} (${fields.map(field => quote(field.target)).join(', ')}) OVERRIDING SYSTEM VALUE
-        SELECT ${fields.map((field, index) => inputs[index] + '::' + field.cast).join(', ')} FROM ${stage}
-        RETURNING ${observed}
-      )
-      SELECT (SELECT pg_catalog.count(*) FROM written), NOT EXISTS (
-        (TABLE written EXCEPT ALL SELECT ${wanted} FROM ${stage})
-        UNION ALL
-        (SELECT ${wanted} FROM ${stage} EXCEPT ALL TABLE written)
-      )`, undefined, budget());
-    if (actual.truncated || actual.rows[0]?.c0 !== String(expected) || actual.rows[0]?.c1 !== 't')
-      throw Error('目标实际写入的字段值或行数与来源不一致');
+    await verifyMysqlPostgresRows(connection, `
+      INSERT INTO ${target} (${fields.map(field => quote(field.target)).join(', ')}) OVERRIDING SYSTEM VALUE
+      SELECT ${values} FROM ${stage} RETURNING ${mysqlPostgresProof(fields)}`, wanted, expected);
     await connection.query('DROP TABLE ' + stage, undefined, budget());
   };
 }

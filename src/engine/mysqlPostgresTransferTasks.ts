@@ -1,11 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { crossTransferCreatesTable, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
+import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferApplySchema, mysqlPostgresTransferPreviewSchema, type MysqlPostgresTransferPreviewInput,
   type PostgresMysqlTransferPreview, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { mysqlPostgresColumn, mysqlPostgresCopyLine, stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
 import { assertTransferJsonVersion, readTransferRows, readTransferTable, transferRowsWhere, type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
+import { prepareMysqlPostgresKey, stageMysqlPostgresKeyed, type MysqlPostgresKeyEvidence, type MysqlPostgresKeyPlan } from './mysqlPostgresTransferKeyed';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import type { PostgresConnection } from './postgres/connection';
 import { beginPostgresTransferTransaction, readPostgresTransferRelation } from './postgres/tableTransfer';
@@ -18,7 +19,7 @@ interface Ports {
   target<T>(profile: PostgresConnectionProfile, database: string, signal: AbortSignal | undefined,
     run: (connection: PostgresConnection) => Promise<T>): Promise<T>;
 }
-interface Evidence { source: string; target: string; rows: TransferRows; }
+interface Evidence { source: string; target: string; rows: TransferRows; matched?: MysqlPostgresKeyEvidence; }
 interface Plan {
   input: MysqlPostgresTransferPreviewInput; evidence: Evidence[]; order: number[];
   key: Buffer; expires: number; revision: number; owner: string;
@@ -28,7 +29,7 @@ const noRows = () => ({ rows: 0, bytes: 0 });
 
 interface TargetPlan {
   sql: string; stamp: string; members: string[]; defaults: string[];
-  mapped: { column: { name: string }; oid: string }[]; creation?: MysqlPostgresCreation;
+  mapped: { column: { name: string }; oid: string }[]; creation?: MysqlPostgresCreation; keyed?: MysqlPostgresKeyPlan;
 }
 
 async function beginMysqlSource(context: TransferContext) {
@@ -44,7 +45,9 @@ async function beginMysqlSource(context: TransferContext) {
 async function prepareTargets(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, source: TransferTable[],
   writing: boolean, check: () => void) {
   if (!connection.serverIdentity || connection.database !== input.target.database) throw Error('无法核对实际 PostgreSQL 目标库');
-  await beginPostgresTransferTransaction(connection, writing ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', check);
+  const hasKeys = input.tables.some(entry => crossTransferUsesKey(entry.mode));
+  await beginPostgresTransferTransaction(connection, writing ? 'BEGIN ISOLATION LEVEL READ COMMITTED' :
+    hasKeys ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', check);
   const role = await connection.query('SHOW session_replication_role', undefined, { rows: 1, bytes: 256 });
   if (role.rows[0]?.c0 !== 'origin') throw Error('目标 PostgreSQL 会话未启用正常的外键检查');
   const targets: TargetPlan[] = [];
@@ -64,8 +67,10 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
         stamp: JSON.stringify([connection.serverIdentity, connection.version, creation.schemaOid, creation.statements, creation.foreign, creation.notes]) });
       continue;
     }
-    const relation = await readPostgresTransferRelation(connection, entry.target, { insert: true, update: false, delete: false },
-      writing ? 'ROW EXCLUSIVE' : undefined);
+    const keyMode = crossTransferUsesKey(entry.mode) ? entry.mode : undefined;
+    const relation = await readPostgresTransferRelation(connection, entry.target, {
+      insert: keyMode !== 'update-existing', update: keyMode === 'merge' || keyMode === 'update-existing', delete: false,
+    }, writing ? keyMode && keyMode !== 'skip-existing' ? 'SHARE ROW EXCLUSIVE' : 'ROW EXCLUSIVE' : undefined);
     const members = relation.partitions?.members ?? [relation.oid];
     const state = await connection.query(`SELECT NOT EXISTS (
       SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_constraint f ON f.oid=t.tgconstraint
@@ -82,9 +87,10 @@ async function prepareTargets(connection: PostgresConnection, input: MysqlPostgr
     });
     const omitted = [...available.values()].map(({ column }) => column);
     const required = omitted.find(column => !column.nullable && !column.defaultValue && !column.generated);
-    if (required) throw Error('目标字段「' + entry.target + '.' + required.name + '」没有默认值，必须映射');
-    targets.push({ sql: relation.sql, stamp: JSON.stringify([connection.serverIdentity, connection.version, relation.stamp]),
-      members, mapped, defaults: omitted.map(column => column.name) });
+    if (required && !keyMode) throw Error('目标字段「' + entry.target + '.' + required.name + '」没有默认值，必须映射');
+    const keyed = keyMode ? await prepareMysqlPostgresKey(connection, relation, mapped.map(field => field.column), keyMode, entry.key, required?.name) : undefined;
+    targets.push({ sql: relation.sql, stamp: JSON.stringify([connection.serverIdentity, connection.version, relation.stamp, keyed?.id]),
+      members, mapped, keyed, defaults: omitted.filter(column => column !== required).map(column => column.name) });
   }
   const current = await readPostgresTransferOrder(connection, targets.map(target => target.members), check);
   if (!targets.some(target => target.creation)) return { targets, order: current.order };
@@ -145,10 +151,35 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
     if (previous && JSON.stringify(previous.rows) !== JSON.stringify(rows)) throw Error('来源表「' + entry.source + '」的记录已变化，请重新预览');
     budget.rows -= rows.records;
     budget.bytes -= rows.bytes;
-    result.push({ evidence: { source: stamp, target: target.stamp, rows }, fields, sourceTable });
+    const evidence: Evidence = { source: stamp, target: target.stamp, rows };
+    result.push({ evidence, fields, sourceTable });
   }
   await structureTaskQuery(context, 'ROLLBACK');
   return result;
+}
+
+/** 先核对全批已暂存记录及匹配范围，再允许建表或写入任何持久目标。 */
+async function prepareWrites(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput, targets: TargetPlan[],
+  observed: Awaited<ReturnType<typeof readSource>>, staging: MysqlDataTransferStaging, check: () => void, plan?: Plan) {
+  const commands: ((() => Promise<void>) | undefined)[] = [];
+  let slot = 0;
+  for (const [index, entry] of observed.entries()) {
+    if (input.tables[index].mode === 'create-structure') continue;
+    const position = slot++;
+    const { keyed, sql } = targets[index], rows = entry.evidence.rows;
+    if (!keyed && !plan) continue;
+    const batches = staging.read(position, entry.sourceTable, rows, check);
+    if (keyed) {
+      const command = await stageMysqlPostgresKeyed(connection, index, sql, keyed, entry.fields, batches, rows.records, check);
+      entry.evidence.matched = command.evidence;
+      if (plan && JSON.stringify(command.evidence) !== JSON.stringify(plan.evidence[index].matched))
+        throw Error('目标表「' + input.tables[index].target + '」的匹配记录已变化，请重新预览');
+      commands[index] = command.write;
+    } else {
+      commands[index] = await stageMysqlPostgresRows(connection, index, sql, entry.fields, batches, rows.records, check);
+    }
+  }
+  return commands;
 }
 
 export class MysqlPostgresTransferTasks {
@@ -175,15 +206,21 @@ export class MysqlPostgresTransferTasks {
         this.ports.target(profile, input.target.database, context.managed.signal, async connection => {
           const source = await readDefinitions(context, input);
           const { targets, order } = await prepareTargets(connection, input, source, false, context.checkCancelled);
-          const observed = await readSource(context, input, source, targets, key);
-          await connection.query('ROLLBACK', undefined, noRows());
-          return { targets, order, observed };
+          const staging = targets.some(target => target.keyed) ? new MysqlDataTransferStaging(key) : undefined;
+          try {
+            const observed = await readSource(context, input, source, targets, key, undefined, staging);
+            if (staging) await prepareWrites(connection, input, targets, observed, staging, context.checkCancelled);
+            await connection.query('ROLLBACK', undefined, noRows());
+            return { targets, order, observed };
+          } finally { await staging?.dispose(); }
         }), () => false);
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       const evidence = observed.map(entry => entry.evidence);
       const tables = order.map(index => {
-        const creation = targets[index].creation, pair = input.tables[index];
-        return { source: pair.source, target: pair.target, records: evidence[index].rows.records, defaultFields: targets[index].defaults,
+        const { creation, keyed } = targets[index], pair = input.tables[index], matched = evidence[index].matched;
+        return { source: pair.source, target: pair.target, records: evidence[index].rows.records,
+          defaultFields: matched && !matched.counts.inserted ? [] : targets[index].defaults,
+          ...(keyed && matched ? { matching: { key: keyed.name, counts: matched.counts } } : {}),
           ...(creation ? { creation: { statements: [...creation.statements, ...creation.foreign], notes: creation.notes,
             structureOnly: pair.mode === 'create-structure' } } : {}) };
       });
@@ -217,6 +254,9 @@ export class MysqlPostgresTransferTasks {
             const { targets, order } = await prepareTargets(connection, plan.input, source, true, context.checkCancelled);
             if (order.some((index, position) => index !== plan.order[position])) throw Error('目标外键顺序已变化，请重新预览');
             const observed = await readSource(context, plan.input, source, targets, staging.digestKey, plan, staging);
+            const commands = await prepareWrites(connection, plan.input, targets, observed, staging, context.checkCancelled, plan);
+            await staging.dispose();
+            disposed = true;
             // 先建全批表及索引，再绑定外键；新表校验、记录回读和最终提交位于同一事务。
             const creations = targets.flatMap(target => target.creation ? [target.creation] : []);
             for (const creation of creations) {
@@ -235,23 +275,14 @@ export class MysqlPostgresTransferTasks {
               }
               await creation.verify();
             }
-            const commands = [];
-            let slot = 0;
-            for (const [index, entry] of observed.entries()) {
-              if (plan.input.tables[index].mode === 'create-structure') continue;
-              const rows = entry.evidence.rows;
-              const batches = staging.read(slot++, entry.sourceTable, rows, context.checkCancelled);
-              commands[index] = await stageMysqlPostgresRows(connection, index, targets[index].sql, entry.fields, batches, rows.records, context.checkCancelled);
-            }
-            await staging.dispose();
-            disposed = true;
             // 跨表循环依赖沿用 PostgreSQL 可延迟约束；提交前强制立即核对。
             await connection.query('SET CONSTRAINTS ALL DEFERRED', undefined, noRows());
             for (const index of order) {
-              if (!observed[index].evidence.rows.records) continue;
+              const write = commands[index];
+              if (!write || !observed[index].evidence.rows.records) continue;
               stage = '写入及回读目标表「' + plan.input.tables[index].target + '」失败';
               writeStarted = true;
-              await commands[index]();
+              await write();
             }
             stage = '核对目标约束失败';
             await connection.query('SET CONSTRAINTS ALL IMMEDIATE', undefined, noRows());
@@ -260,8 +291,12 @@ export class MysqlPostgresTransferTasks {
             const reply = await connection.query('COMMIT', undefined, noRows());
             const state = connection.state();
             if (state.transactionKnown && !state.transactionOpen && reply.postgresCommand === 'COMMIT')
-              return finish({ status: 'committed', tables: order.map(index => ({ target: plan.input.tables[index].target,
-                records: observed[index].evidence.rows.records, ...(targets[index].creation ? { created: true } : {}) })) });
+              return finish({ status: 'committed', tables: order.map(index => {
+                const { rows, matched } = observed[index].evidence;
+                return { target: plan.input.tables[index].target,
+                  records: matched ? matched.counts.inserted + matched.counts.matchedUpdates : rows.records,
+                  ...(matched ? { counts: matched.counts } : {}), ...(targets[index].creation ? { created: true } : {}) };
+              }) });
             if (state.transactionKnown && !state.transactionOpen && reply.postgresCommand === 'ROLLBACK')
               return finish({ status: 'rolledBack', message: '目标事务已回滚' });
             return finish({ status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' });
@@ -272,7 +307,7 @@ export class MysqlPostgresTransferTasks {
               if (rolledBack.postgresCommand !== 'ROLLBACK') throw Error('未确认回滚');
             } catch { if (writeStarted) return finish({ status: 'unknown', message: '目标事务回滚未获确认，请核对目标记录后再操作' }); }
             if (!writeStarted) throw error;
-            const sqlState = (error as { code?: string })?.code;
+            const sqlState = (error as { postgresSqlState?: string })?.postgresSqlState;
             return finish({ status: 'rolledBack', message: stage + (sqlState && /^[A-Z0-9]{5}$/.test(sqlState) ? '（' + sqlState + '）' : '') +
               '，本批记录均已回滚' + (ddlStarted ? '，本次建表也已回滚' : '') });
           }
