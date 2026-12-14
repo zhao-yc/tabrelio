@@ -17,6 +17,8 @@ import { captureDataCompareReport, collectDataCompareBatchReport, useDataCompare
 import { mappedColumns, type DataCompareMapping as Mapping } from '../../shared/dataCompareMapping';
 import { readDataCompareFields } from '../dataCompareFields';
 import { DataCompareMapping } from './DataCompareMapping';
+import { BatchSyncReceiptSummary } from './BatchSyncReceiptSummary';
+import { useWorkspace } from '../store';
 import { emptyNetworkCompareFilter, emptySqliteCompareFilter, NetworkCompareFilterFields, SqliteCompareFilterFields } from './DataCompareFilterFields';
 import { errorMessage, invoke, uid } from '../lib';
 import { dataCompareBatchZh as text } from '../locales/dataCompareBatch.zh-CN';
@@ -115,6 +117,8 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   const [editing, setEditing] = useState<PairEditor>();
   const [review, setReview] = useState<ComparePair>();
   const [results, setResults] = useState<Map<ComparePair, Result>>(() => new Map());
+  const [receiptTaskId, setReceiptTaskId] = useState<string>();
+  const receipt = useWorkspace(state => state.tasks.find(task => task.id === receiptTaskId)?.batchSyncReceipt);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [catalogueError, setCatalogueError] = useState('');
@@ -414,6 +418,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
   async function applySync() {
     if (!syncPreview || !selection?.groups.length || selectionIssue || confirmation !== selection.confirmation || syncWork.current) return;
     const taskId = uid();
+    setReceiptTaskId(taskId);
     syncWork.current = { taskId, phase: 'apply' }; setSyncPhase('apply'); setError(''); setNotice('');
     try {
       const request = { previewId: syncPreview.previewId, confirmation, taskId, selected };
@@ -652,6 +657,7 @@ export function DataCompareBatchDialog({ family, initial, connections, onClose, 
       {catalogues && !pairs.length && <p>{text.noPairs}</p>}
       {running && <p role="status">{text.progress(results.size, pairs.length)}</p>}
       {notice && <p role="status">{notice}</p>}
+      {!syncPreview && <BatchSyncReceiptSummary receipt={receipt}/>}
       {reportSave.status && <p role="status">{reportSave.status}</p>}
       <ErrorBox message={catalogueError || error}/>
       <ErrorBox message={reportSave.error}/>

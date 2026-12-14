@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
 import { Client } from 'pg';
 import type { NetworkConnectionProfile, PostgresConnectionProfile } from '../../src/shared/contracts';
+import { batchSyncReceiptZh as receiptText } from '../../src/shared/batchSyncReceipt';
 import { dataCompareBatchReportSchema, dataCompareReportSchema, dataCompareReportZh as reportText } from '../../src/shared/dataCompareReport';
 import { mysqlDataCompareZh } from '../../src/shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh } from '../../src/shared/postgresDataCompare';
@@ -15,7 +16,7 @@ import { dataCompareBatchProfilesZh as profileText } from '../../src/renderer/lo
 import { mysqlBatchSyncZh, postgresBatchSyncZh, sqliteBatchSyncZh } from '../../src/renderer/locales/sqliteBatchSync.zh-CN';
 import { sqliteZh } from '../../src/renderer/locales/sqlite.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
-import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
+import { confirmOwnedDesktopExit, dataDir, expect, ownedDesktopResources, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
 const dialect = process.env.DBARK_BATCH_FILTER_DIALECT;
@@ -71,8 +72,9 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     right = await open(1);
     for (const db of [left, right]) for (const table of ['alpha', 'beta', 'gamma', 'delta']) {
       const mappedTarget = db === right && table === 'alpha';
+      const constraint = !mysqlFamily && db === right && table === 'beta' ? ", CHECK (note <> '回滚验证值')" : '';
       await db.exec('CREATE TABLE ' + table + ' (id INTEGER' + (mysqlFamily && mappedTarget ? ' NOT NULL' : ' PRIMARY KEY') +
-        ', ' + (mappedTarget ? 'district' : 'region') + ' INTEGER NOT NULL, note VARCHAR(32))' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
+        ', ' + (mappedTarget ? 'district' : 'region') + ' INTEGER NOT NULL, note VARCHAR(32)' + constraint + ')' + (mysqlFamily ? ' ENGINE=InnoDB' : ''));
     }
     await left.exec("INSERT INTO alpha VALUES(1,41,'左更新'),(2,0,'范围外左'),(3,41,'左新增'),(5,0,'外侧左独有')");
     await right.exec("INSERT INTO alpha VALUES(1,0,'右原值'),(2,0,'范围外右'),(4,41,'右删除'),(6,0,'外侧右独有')");
@@ -350,6 +352,12 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     }
     await apply();
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
+    const submitted = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.batchSyncReceipt?.outcome === 'committed' && task.batchSyncReceipt.tables.length === 2);
+    expect(submitted?.batchSyncReceipt?.target).toEqual({ connection: names[1], database: sqlite ? 'main' : targetDb });
+    expect(submitted?.batchSyncReceipt?.tables.map(item => item.counts)).toEqual(Array.from({ length: 2 }, () => ({ insert: 1, update: 1, delete: 1 })));
+    await overview.getByText(receiptText.detail, { exact: true }).click();
+    await expect(overview.getByRole('table', { name: receiptText.committedScope })).toContainText('alpha');
     expect(await data(right)).toEqual([
       [{ id: 1, region: 41, note: '左更新' }, { id: 2, region: 0, note: '范围外右' }, { id: 3, region: 41, note: '左新增' }, { id: 6, region: 0, note: '外侧右独有' }],
       [{ id: 11, region: 0, note: '左更新二' }, { id: 12, region: 73, note: '左新增二' }, { id: 16, region: 41, note: '另一范围保留' }],
@@ -532,6 +540,48 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     expect(await right.read('SELECT id FROM beta WHERE id>=21990 ORDER BY id')).toEqual([
       ...Array.from({ length: 10 }, (_, index) => ({ id: 21990 + index })), { id: 22000 }, { id: 23001 },
     ]);
+    await single.getByRole('button', { name: text.close, exact: true }).click();
+    if (mysqlFamily) {
+      // 网络同步已支持对外键表写入，使用缺失父键触发第二条写入失败。
+      await right.exec('CREATE TABLE receipt_parent (region INTEGER PRIMARY KEY) ENGINE=InnoDB');
+      await right.exec('INSERT INTO receipt_parent VALUES (0),(41),(73)');
+      await right.exec('ALTER TABLE beta ADD CONSTRAINT receipt_parent_fk FOREIGN KEY (region) REFERENCES receipt_parent (region)');
+      await pair('beta').getByRole('button', { name: batch.configuredFilter('region'), exact: true }).click();
+      await overview.getByRole('region', { name: batch.filterEditor(relation('beta'), relation('beta')), exact: true })
+        .getByRole('button', { name: batch.clearPairFilter, exact: true }).click();
+    }
+    await left.exec(`INSERT INTO beta VALUES(24000,73,'同批应回滚'),(24001,${mysqlFamily ? 777 : 73},'回滚验证值')`);
+    await prepare.click();
+    await expect(preview).toBeVisible();
+    await preview.getByLabel(sync.filterKey, { exact: true }).fill('2400');
+    await expect(preview.getByText(sync.matches(2), { exact: true })).toBeVisible();
+    await preview.getByRole('button', { name: sync.selectMatches, exact: true }).click();
+    await confirmation.fill(betaTarget);
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(preview).toBeHidden();
+    expect(await right.read('SELECT id FROM beta WHERE id>=24000')).toEqual([]);
+    const rolledBack = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.batchSyncReceipt?.outcome === 'rolled-back' && task.batchSyncReceipt.tables.length === 1 && task.batchSyncReceipt.tables[0].counts.insert === 2);
+    expect(rolledBack?.batchSyncReceipt?.tables).toHaveLength(1);
+    expect(rolledBack?.batchSyncReceipt?.tables[0].counts).toEqual({ insert: 2, update: 0, delete: 0 });
+    expect(JSON.stringify(rolledBack)).not.toContain('回滚验证值');
+
+    await overview.getByRole('button', { name: batch.return, exact: true }).click();
+    await single.getByRole('button', { name: text.close, exact: true }).click();
+    let taskPage = page;
+    if (sqlite) {
+      await confirmOwnedDesktopExit(info);
+      taskPage = (await restartOwnedDesktop(info)).page;
+    } else await taskPage.reload();
+    const durable = await taskPage.evaluate(() => window.dbark.invoke('tasks.list', {}));
+    expect(durable.find(task => task.id === submitted?.id)?.batchSyncReceipt).toEqual(submitted?.batchSyncReceipt);
+    expect(durable.find(task => task.id === rolledBack?.id)?.batchSyncReceipt).toEqual(rolledBack?.batchSyncReceipt);
+    await (await navigationMenuItem(taskPage.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+    const taskCenter = taskPage.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
+    const failedTask = taskCenter.locator('article').filter({ hasText: receiptText['rolled-back'] });
+    await failedTask.getByText(receiptText.detail, { exact: true }).click();
+    await expect(failedTask.getByRole('table', { name: receiptText.selectedScope })).toContainText('beta');
+    await expect(failedTask.getByText(receiptText.total(2, receiptText.selectedScope), { exact: false })).toBeVisible();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

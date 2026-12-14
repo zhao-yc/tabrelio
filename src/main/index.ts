@@ -12,6 +12,8 @@ import { inspectMysqlRestoreSql } from '../engine/mysqlSqlFileInspection';
 import type { PostgresBatchSyncPreview, PostgresBatchSyncPreviewInput } from '../shared/postgresBatchSync';
 import type { MysqlBatchSyncPreviewInput } from '../shared/mysqlBatchSync';
 import { requireBatchSyncSelection, type BatchSyncApplyInput } from '../shared/dataCompareBatchSync';
+import { batchSyncReceiptStatus, batchSyncReceiptZh, createBatchSyncReceipt, syncReceiptCount,
+  type BatchSyncReceipt, type BatchSyncReceiptOutcome } from '../shared/batchSyncReceipt';
 import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
@@ -645,6 +647,8 @@ function engineTaskEvent(event:TaskEvent):void {
 
 /** 任务进度只保留概要；分批结果直接传输，不把整批数据写入配置库。 */
 function taskEvent(event: TaskEvent, deliverInsert=true): void {
+  // 多表回执只从 Main 保存的原写入任务附加，普通进度事件不能声明提交或改写范围。
+  const { batchSyncReceipt: _untrustedBatchSync, ...taskProgress } = event; event = taskProgress;
   if (event.tableFilteredDelete) {
     const next = mergeTableFilteredDeleteProgress(filteredDeleteProgress.get(event.taskId), event.tableFilteredDelete);
     filteredDeleteProgress.set(event.taskId, next); event = { ...event, tableFilteredDelete: next }; filteredDeletes.observe();
@@ -713,12 +717,16 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
   if (current?.sqliteCreate) event = { ...event, sqliteCreate: structuredClone(current.sqliteCreate) };
   if (current?.sqliteCreate?.commitAcknowledged) event = { ...event, status: 'completed', progress: 100, message: sqliteCreateFactMessage(current.sqliteCreate) };
   if (current?.sqliteWrite?.commitAcknowledged) event = { ...event, status: 'completed', progress: 100, message: current.kind === 'sqlite.tableImport.apply' ? sqliteImportFactMessage(current.sqliteWrite) : sqliteTableEditMessages.committed };
+  const batchSync = current?.batchSyncReceipt;
+  if (batchSync) event = { ...event, batchSyncReceipt: structuredClone(batchSync), status: batchSyncReceiptStatus(batchSync),
+    progress: batchSync.outcome === 'committed' ? 100 : 0, message: batchSyncReceiptZh[batchSync.outcome] };
   if (current?.kind === 'sqlite.tableEdit.apply') sqliteEdits.observe();
   if (current?.kind === 'table.exportFiltered' || current?.kind === 'sqlite.tableExport' || current?.kind === 'sqlite.queryExport' || current?.kind === 'sqlite.workbookExport' || current?.kind === 'postgres.workbookExport' || current?.kind === 'mysql.workbookExport') tableFilteredExports.observe(event.taskId);
   if (current) {
     // 服务器错误可能回显已绑定值；参数查询的失败细节仅送给当前界面，不写入磁盘任务记录。
-    const message = current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
-    const record = { ...current, status: event.status, progress: event.progress, message, finishedAt: event.status === 'running' ? undefined : new Date().toISOString() };
+    const message = batchSync ? event.message : current.kind === 'sqlite.tableRebuild.apply' && current.sqliteTableRebuild ? sqliteTableRebuildFactMessage(current.sqliteTableRebuild) : current.kind === 'sqlite.objects.apply' && current.sqliteObjects ? sqliteObjectsFactMessage(current.sqliteObjects) : current.kind === 'sqlite.tableMaintenance.apply' && current.sqliteTableMaintenance ? sqliteTableMaintenanceFactMessage(current.sqliteTableMaintenance) : current.kind === 'sqlite.tableRename.apply' && current.sqliteTableRename ? sqliteTableRenameFactMessage(current.sqliteTableRename) : current.kind === 'sqlite.columns.apply' && current.sqliteColumns ? sqliteColumnsFactMessage(current.sqliteColumns) : current.kind === 'sqlite.indexes.apply' && current.sqliteIndexes ? sqliteIndexesFactMessage(current.sqliteIndexes) : current.kind === 'sqlite.tableCreate.apply' && current.sqliteCreate ? sqliteCreateFactMessage(current.sqliteCreate) : current.kind === 'sqlite.tableImport.apply' && current.sqliteWrite ? sqliteImportFactMessage(current.sqliteWrite) : current.kind === 'sqlite.tableEdit.apply' && current.sqliteWrite ? sqliteWriteFactMessage(current.sqliteWrite) : persistedTaskMessage(current.kind, event);
+    const record = { ...current, status: event.status, progress: event.progress, message,
+      finishedAt: event.status === 'running' ? undefined : (batchSync ? current.finishedAt : undefined) ?? new Date().toISOString() };
     tasks.set(event.taskId, record);
     if (event.status !== 'running' || Date.now() - (lastPersist.get(event.taskId) ?? 0) > 1000) {
       persistAuxiliary(() => store.saveTask(record)); lastPersist.set(event.taskId, Date.now());
@@ -1322,28 +1330,53 @@ function applyNetworkBatchSync(dialect: 'postgres' | 'mysql', input: BatchSyncAp
   if (!record || record.dialect !== dialect || record.previewId !== input.previewId ||
       record.revision !== store.connectionRevision() || record.expires <= Date.now() || networkDataComparison ||
       shuttingDown || !columnsMain.sharesDocumentOwner(record.owner, owner!)) throw Error(stale);
-  if (requireBatchSyncSelection(record.tables, input.selected).confirmation !== input.confirmation) throw Error(stale);
-  if (tasks.has(input.taskId) || completionTasks.has(input.taskId) || broker.isSqliteTask(input.taskId)) throw Error('同步任务编号已使用');
+  const selection = requireBatchSyncSelection(record.tables, input.selected);
+  if (selection.confirmation !== input.confirmation) throw Error(stale);
+  assertNewBatchSyncTask(input.taskId);
   connectionConfig.assertAvailable(record.sourceId); connectionConfig.assertAvailable(record.target.connectionId);
   const targetProfile = store.resolveConnection(record.target.connectionId);
-  if (dialect === 'postgres' ? targetProfile.dialect !== 'postgresql' : !['mysql', 'mariadb'].includes(targetProfile.dialect)) throw Error(stale);
+  const engine = targetProfile.dialect;
+  if (!(dialect === 'postgres' && engine === 'postgresql' || dialect === 'mysql' && (engine === 'mysql' || engine === 'mariadb'))) throw Error(stale);
+  const receipt = createBatchSyncReceipt(engine, { connection: targetProfile.name, database: record.target.database }, record.tables, selection);
   networkBatchSyncTarget = undefined;
   const command = dialect + '.compareData.batchApply';
   return runNetworkSyncWrite(command, input.taskId, () => broker.request(command, {
     ...input, owner: networkCompareOwner(owner!), connectionRevision: record.revision, targetProfile,
-  }));
+  }), receipt);
 }
 
-async function runNetworkSyncWrite(command: string, taskId: string, apply: () => Promise<import('../shared/postgresTable').PostgresTableOutcome>) {
-  tasks.set(taskId, { id: taskId, kind: command, status: 'running', progress: 0,
-    message: postgresDataSyncZh.working, startedAt: new Date().toISOString() });
+function assertNewBatchSyncTask(taskId: string) {
+  if (tasks.has(taskId) || completionTasks.has(taskId) || broker.isSqliteTask(taskId) || store.tasks().some(task => task.id === taskId))
+    throw Error('同步任务编号已使用');
+}
+
+function finishBatchSyncReceipt(taskId: string, outcome: BatchSyncReceiptOutcome) {
+  const task = tasks.get(taskId), receipt = task?.batchSyncReceipt;
+  if (task && receipt?.outcome === 'pending') tasks.set(taskId, { ...task, batchSyncReceipt: { ...receipt, outcome } });
+}
+
+async function runNetworkSyncWrite(command: string, taskId: string, apply: () => Promise<import('../shared/postgresTable').PostgresTableOutcome>,
+  receipt?: BatchSyncReceipt) {
+  const task: TaskRecord = { id: taskId, kind: command, status: 'running', progress: 0,
+    message: receipt ? batchSyncReceiptZh.pending : postgresDataSyncZh.working, startedAt: new Date().toISOString(),
+    ...(receipt ? { batchSyncReceipt: receipt } : {}) };
+  if (receipt) {
+    try { store.saveTask(task); }
+    catch (reason) { throw Error('多表同步回执登记失败，写入尚未发起', { cause: reason }); }
+  }
+  tasks.set(taskId, task);
   let result;
   try { result = await apply(); }
   catch (reason) {
+    finishBatchSyncReceipt(taskId, 'unknown');
     taskEvent({ taskId, status: 'failed', progress: 0, message: '同步未取得完整回执，请核对右侧数据库' });
     throw reason;
   }
   const committed = result.outcome === 'committed';
+  if (receipt) {
+    const outcome = result.outcome === 'rolledBack' ? 'rolled-back' : result.outcome === 'notSent' ? 'not-sent' : result.outcome;
+    finishBatchSyncReceipt(taskId, committed && result.affected !== syncReceiptCount(receipt) ? 'unknown' : outcome);
+  }
   try {
     taskEvent({ taskId, status: committed ? 'completed' : 'failed', progress: committed ? 100 : 0,
       message: committed ? '差异同步已确认提交' : result.outcome === 'unknown' ? '差异同步终态待核对' : '差异同步未提交' });
@@ -1458,24 +1491,28 @@ function applySqliteBatchSync(input: BatchSyncApplyInput, owner: MainInvocation 
   if (record.id !== input.previewId) throw Error(sqliteDataSyncZh.stale);
   const selection = requireBatchSyncSelection(record.tables, input.selected);
   if (selection.confirmation !== input.confirmation) throw Error(sqliteDataSyncZh.stale);
-  if (tasks.has(input.taskId) || broker.isSqliteTask(input.taskId)) throw Error('SQLite 任务编号已使用');
+  assertNewBatchSyncTask(input.taskId);
   const profile = store.resolveConnection(record.targetConnectionId);
   if (profile.dialect !== 'sqlite') throw Error(sqliteDataSyncZh.stale);
   const claim = selectSqliteBatchSyncClaim(record.groups, selection, profile);
+  const receipt = createBatchSyncReceipt('sqlite', { connection: profile.name, database: 'main' }, record.tables, selection);
   sqliteBatchSync = undefined;
   const { previewId, taskId, confirmation } = input;
-  return executeSqliteSync({ previewId, taskId, confirmation }, claim, () => assertSqliteSyncOwner(record, owner));
+  return executeSqliteSync({ previewId, taskId, confirmation }, claim, () => assertSqliteSyncOwner(record, owner), receipt);
 }
 
-async function executeSqliteSync(input: import('../shared/sqliteTableEdit').SqliteTableEditApplyInput, claim: SqliteEditClaim, assertCurrent: () => void) {
+async function executeSqliteSync(input: import('../shared/sqliteTableEdit').SqliteTableEditApplyInput, claim: SqliteEditClaim, assertCurrent: () => void,
+  receipt?: BatchSyncReceipt) {
   const startedAt = new Date().toISOString();
-  const task: TaskRecord = { id: input.taskId, kind: 'sqlite.tableEdit.apply', status: 'running', progress: 0, message: sqliteDataSyncZh.working, startedAt };
+  const task: TaskRecord = { id: input.taskId, kind: 'sqlite.tableEdit.apply', status: 'running', progress: 0, message: sqliteDataSyncZh.working, startedAt,
+    ...(receipt ? { batchSyncReceipt: receipt } : {}) };
   tasks.set(task.id, task);
   try {
     const write = sqliteWrites.begin(task.id, claim.snapshot.target, claim.statements.length, claim.batch?.map(group => group.snapshot.target.table));
     const result = sqliteWrites.outcome(task.id, await broker.request('sqlite.compareSync.apply', {
       claim, request: { ...input, operationId: write.operationId, recordWriteFact: write.record, assertCurrent }
     }));
+    finishBatchSyncReceipt(task.id, result.outcome);
     try { taskEvent({ taskId: task.id, status: result.outcome === 'committed' ? 'completed' : 'failed', progress: result.outcome === 'committed' ? 100 : 0, message: result.message }); }
     catch { result.cleanupWarning = true; }
     return result;
@@ -1483,6 +1520,7 @@ async function executeSqliteSync(input: import('../shared/sqliteTableEdit').Sqli
     const committed = sqliteWrites.committed(task.id);
     if (committed) return { operationId: committed.operationId, target: committed.target, counts: claim.counts, fact: committed,
       outcome: 'committed', message: 'SQLite 同步已提交，附加回执未完整，请刷新右侧核对', cleanupWarning: true };
+    finishBatchSyncReceipt(task.id, 'unknown');
     taskEvent({ taskId: task.id, status: 'failed', progress: 0, message: 'SQLite 同步未取得完整回执，请核对右侧数据库' });
     throw error;
   }

@@ -21,6 +21,7 @@ import { assertSqlKeywordCaseWrite, readSqlKeywordCase } from '../shared/sqlKeyw
 import { assertSqlExpressionWidthWrite, readSqlExpressionWidth } from '../shared/sqlExpressionWidth';
 import { recoverSqliteImportTask } from '../shared/sqliteTableImportFact';
 import { recoverSqliteWriteTask } from '../shared/sqliteWriteFact';
+import { recoverBatchSyncTask } from '../shared/batchSyncReceipt';
 import { recoverSqliteTableCreateTask } from '../shared/sqliteTableCreateFact';
 import { assertQueryTabPinWrite } from '../shared/queryTabPin';
 import { assertObjectBrowserTabs, readObjectBrowserTabs } from '../shared/objectBrowser';
@@ -255,9 +256,16 @@ export class LocalStore {
     }
     // SQLite最小提交事实独立恢复；已确认ACK不因旧running状态降级，COMMIT未知不重放。
     for (const task of this.tasks()) if (task.kind === 'sqlite.importSource.inspect' || task.kind === 'sqlite.tableImport.apply' || task.kind === 'sqlite.tableEdit.apply') {
-      const restored = task.kind === 'sqlite.tableImport.apply' || task.kind === 'sqlite.importSource.inspect' ? recoverSqliteImportTask(task) : recoverSqliteWriteTask(task);
+      const write = task.kind === 'sqlite.tableImport.apply' || task.kind === 'sqlite.importSource.inspect' ? recoverSqliteImportTask(task) : recoverSqliteWriteTask(task);
+      const restored = task.batchSyncReceipt && task.kind === 'sqlite.tableEdit.apply'
+        ? recoverBatchSyncTask({ ...write, batchSyncReceipt: task.batchSyncReceipt }) : write;
       // 已完成且已脱敏的记录无需每次启动重写整份本地配置。
-      if (Object.keys(task).length !== Object.keys(restored).length || Object.entries(restored).some(([key, value]) => key === 'sqliteWrite' ? JSON.stringify(task.sqliteWrite) !== JSON.stringify(value) : task[key as keyof TaskRecord] !== value)) this.saveTask(restored);
+      if (Object.keys(task).length !== Object.keys(restored).length || Object.entries(restored).some(([key, value]) =>
+        key === 'sqliteWrite' || key === 'batchSyncReceipt' ? JSON.stringify(task[key]) !== JSON.stringify(value) : task[key as keyof TaskRecord] !== value)) this.saveTask(restored);
+    }
+    for (const task of this.tasks()) if (task.batchSyncReceipt && (task.kind === 'postgres.compareData.batchApply' || task.kind === 'mysql.compareData.batchApply')) {
+      const restored = recoverBatchSyncTask(task);
+      if (JSON.stringify(task) !== JSON.stringify(restored)) this.saveTask(restored);
     }
     // 索引DDL按独立语句事实恢复；只读目录与能力、表达式和SQL均不随任务恢复。
     for (const task of this.tasks()) if (task.kind.startsWith('sqlite.indexes.')) {

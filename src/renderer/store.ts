@@ -22,6 +22,7 @@ import { zh } from './locales/zh-CN';
 import { queryDuplicateZh } from './locales/queryDuplicate.zh-CN';
 import { savedQueryPagesZh } from './locales/savedQueryPages.zh-CN';
 import { sqliteWriteFactMessage, sqliteWriteFactSchema } from '../shared/sqliteWriteFact';
+import { batchSyncReceiptSchema, batchSyncReceiptStatus, batchSyncReceiptTaskKind, batchSyncReceiptZh } from '../shared/batchSyncReceipt';
 import { sqliteImportWriteFactSchema, assertSqliteImportWriteFactTransition } from '../shared/sqliteTableImport';
 import { sqliteImportFactMessage, sqliteImportTaskMessage } from '../shared/sqliteTableImportFact';
 import { assertSqliteTableCreateFactTransition, sqliteTableCreateFactSchema, sqliteTableCreateMessages } from '../shared/sqliteTableCreate';
@@ -326,6 +327,9 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     // 已终态的文件任务不被迟到事件复活或改写；原RPC仍可通过专用收尾发布真实事实。
     if (state.queryFileTasks[event.taskId]?.running === false) return {};
     const previous = state.tasks.find(task => task.id === event.taskId);
+    const receivedBatchSync = event.batchSyncReceipt && batchSyncReceiptSchema.safeParse(event.batchSyncReceipt);
+    const batchSync = receivedBatchSync?.success ? receivedBatchSync.data : undefined;
+    if (previous?.batchSyncReceipt && (!batchSync || previous.batchSyncReceipt.outcome !== 'pending' && previous.batchSyncReceipt.outcome !== batchSync.outcome)) return {};
     const rebuildKind = event.sqliteTableRebuildOperation ? `sqlite.tableRebuild.${event.sqliteTableRebuildOperation}` : undefined;
     if (rebuildKind && (event.sqliteObjectsOperation || event.sqliteTableMaintenanceOperation || event.sqliteTableRenameOperation || event.sqliteColumnsOperation || event.sqliteIndexesOperation || event.sqliteImportOperation || event.sqliteCreateOperation)) return {};
     if (rebuildKind && previous && previous.kind !== rebuildKind && previous.kind !== zh.workspace.text001) return {};
@@ -489,6 +493,13 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       if (fact.success && (!previous?.sqliteWrite?.commitAcknowledged || fact.data.operationId === previous.sqliteWrite.operationId && fact.data.commitAcknowledged)) { task.sqliteWrite = fact.data; task.kind = 'sqlite.tableEdit.apply'; }
     }
     if (task.sqliteWrite?.commitAcknowledged) { task.status = 'completed'; task.progress = 100; task.message = task.kind === 'sqlite.tableImport.apply' ? sqliteImportFactMessage(task.sqliteWrite) : sqliteWriteFactMessage(task.sqliteWrite); }
+    if (batchSync) {
+      task.batchSyncReceipt = batchSync;
+      task.kind = batchSyncReceiptTaskKind(batchSync.engine);
+      task.status = batchSyncReceiptStatus(batchSync);
+      task.progress = batchSync.outcome === 'committed' ? 100 : 0;
+      task.message = batchSyncReceiptZh[batchSync.outcome];
+    }
     const value = rebuildTask || sourceTask || indexesTask || columnsTask || renameTask || maintenanceTask || objectsTask ? undefined : event.queryFileSource, queryFileTasks = { ...state.queryFileTasks };
     // 未持有本窗口操作租约的文件事件也明确分类，但不能借普通SQL取消命令获取取消权。
     if (value) queryFileTasks[event.taskId] = { taskId: event.taskId, tabId: value.tabId, operation: value.operation, phase: value.phase, bytesProcessed: value.bytesProcessed, ...(value.totalBytes === undefined ? {} : { totalBytes: value.totalBytes }), wrote: value.wrote, cancellable: false, running: event.status === 'running', committed: value.wrote !== 'no' || ['replacing', 'verifying', 'recording'].includes(value.phase), cancelState: 'denied', status: event.status, progress: event.progress, message: task.message, startedAt: task.startedAt };
