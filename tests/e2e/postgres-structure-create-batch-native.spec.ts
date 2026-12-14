@@ -878,6 +878,17 @@ test('表和普通视图按异名配对同步，按实际依赖排序并整批�
     await plan();
     await apply.click();
     await expect(comparison.getByRole('status')).toContainText('已同步并核对 10 项结构差异');
+    const synced = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.structureCompare.batch.apply' && task.structureSyncReceipt?.outcome === 'verified');
+    expect(synced).toMatchObject({ status: 'completed', structureSyncReceipt: {
+      mode: 'batch', planned: 4,
+      tables: expect.arrayContaining([
+        expect.objectContaining({ table: base, stage: 'verified' }),
+        expect.objectContaining({ table: alias, create: true, verified: 1 }),
+        expect.objectContaining({ table: parentTarget, kind: 'view', verified: 2 }),
+        expect.objectContaining({ table: child, kind: 'view', create: true, verified: 1 }),
+      ]),
+    } });
     await expect(queue).toHaveCount(0);
     expect(await viewIdentity()).toEqual({ ...before, note: '同步备注' });
     expect((await right.query(`SELECT * FROM ${child}`)).rows).toEqual([{

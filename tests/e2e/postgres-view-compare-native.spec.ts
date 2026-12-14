@@ -102,6 +102,11 @@ test('跨库同步或补建普通视图，保留目标授权并核对实际依�
     await verifyPlan(targetView, '"security_barrier"');
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已同步并核对 2 项' })).toBeVisible();
+    const receipt = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task => task.kind === 'postgres.structureCompare.view.apply');
+    expect(receipt).toMatchObject({ status: 'completed', structureSyncReceipt: {
+      outcome: 'verified', viewSync: true, target: { table: targetView },
+      tables: [{ table: targetView, kind: 'view', stage: 'verified', selected: 2, verified: 2, source: { table: sourceView } }],
+    } });
     expect(await facts()).toEqual({ ...original, reloptions: ['security_barrier=true'], comment: '来源备注' });
     await read.click();
     await expect(dialog.getByText(text.noDiff, { exact: true })).toBeVisible();
@@ -123,6 +128,9 @@ test('跨库同步或补建普通视图，保留目标授权并核对实际依�
     await verifyPlan(newView, 'CREATE VIEW ' + newView);
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已同步并核对 1 项' })).toBeVisible();
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.structureCompare.view.apply' && task.structureSyncReceipt?.target.table === newView))
+      .toMatchObject({ structureSyncReceipt: { outcome: 'verified', tables: [{ table: newView, kind: 'view', create: true, verified: 1 }] } });
     expect((await right.query('SELECT * FROM ' + newView)).rows).toEqual([{ id: 8 }]);
 
     await dialog.getByLabel(text.mode, { exact: true }).selectOption('existing');

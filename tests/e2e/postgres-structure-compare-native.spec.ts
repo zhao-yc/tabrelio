@@ -1,5 +1,6 @@
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
+import { structureSyncReceiptZh as receiptText } from '../../src/shared/structureSyncReceipt';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresStructureCompareZh as text } from '../../src/shared/postgresStructureCompare';
 import { postgresTableTransferZh as transferText } from '../../src/shared/postgresTableTransfer';
@@ -525,6 +526,11 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await apply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已同步并核对' })).toContainText('1 项');
     expect((await right.query(`SELECT id,marker FROM ${batchMain}`)).rows).toEqual([{ id: 1, marker: '来源标记' }]);
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.structureCompare.apply' && task.structureSyncReceipt?.target.table === batchMain))
+      .toMatchObject({ status: 'completed', structureSyncReceipt: { mode: 'single', outcome: 'verified', target: {
+        connection: '同步目标', dialect: 'postgresql', database: targetDatabase, table: batchMain,
+      }, tables: [{ table: batchMain, selected: 1, verified: 1, stage: 'verified' }] } });
     expect((await right.query(`SELECT * FROM ${crossTarget}`)).rows).toEqual([{ id: 7 }]);
     await modal.getByRole('button', { name: batchText.back, exact: true }).click();
     await expect(batch.getByRole('status')).toHaveText(batchText.stale);
@@ -604,10 +610,23 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await applyBatch.click();
     await expect(batch.getByRole('alert')).toContainText(/foreign key constraint/i);
     await untouched();
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.structureCompare.batch.apply')).toMatchObject({ status: 'failed', structureSyncReceipt: {
+      outcome: 'not-committed', tables: expect.arrayContaining([
+        expect.objectContaining({ table: childTable, stage: 'not-committed', selected: 3, verified: 0 }),
+        expect.objectContaining({ table: pairedParent, stage: 'not-committed', selected: 1, verified: 0 }),
+      ]),
+    } });
     await right.query(`UPDATE ${childTable} SET parent_code=20 WHERE id=1`);
     await batchPlan();
     await applyBatch.click();
     await expect(batch.getByRole('status')).toContainText('已同步并核对 4 项');
+    const batchReceipt = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.structureCompare.batch.apply' && task.structureSyncReceipt?.outcome === 'verified');
+    expect(batchReceipt).toMatchObject({ status: 'completed', structureSyncReceipt: { tables: expect.arrayContaining([
+      expect.objectContaining({ table: childTable, stage: 'verified', selected: 3, verified: 3 }),
+      expect.objectContaining({ table: pairedParent, stage: 'verified', selected: 1, verified: 1 }),
+    ]) } });
     expect((await right.query(`SELECT * FROM ${childTable}`)).rows).toEqual([{ id: 1, parent_code: 20, existing_code: 25, marker: '批量标记' }]);
     expect((await right.query(`SELECT confrelid=$1::regclass AS parent_matches, conindid=$2::regclass AS key_matches
       FROM pg_constraint WHERE conrelid=$3::regclass AND conname='联动外键'`,
@@ -740,6 +759,14 @@ test('PostgreSQL 跨库结构比较与同步保留未勾选定义，失败时回
     await expect(modal.getByLabel(text.source + endpoint.database, { exact: true })).toHaveValue(database);
     expect(pageErrors).toEqual([]);
     await modal.getByRole('button', { name: text.close, exact: true }).click();
+    await page.reload();
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task => task.id === batchReceipt?.id)?.structureSyncReceipt)
+      .toEqual(batchReceipt?.structureSyncReceipt);
+    await (await navigationMenuItem(page.locator('.navigation-toolbar'), { name: zh.common.taskCenter, exact: true })).click();
+    const history = page.getByRole('dialog', { name: zh.common.taskCenter, exact: true });
+    const entries = history.locator('article').filter({ hasText: receiptText.verified }).filter({ hasText: childTable });
+    await entries.getByText(receiptText.detail, { exact: true }).click();
+    await expect(entries.getByRole('row').filter({ hasText: childTable })).toContainText('3 / 3');
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

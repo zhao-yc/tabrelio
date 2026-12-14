@@ -16,8 +16,9 @@ import { createBatchSyncReceipt, createDataSyncReceipt, dataSyncReceiptMessage, 
   type DataSyncReceipt, type DataSyncReceiptOutcome } from '../shared/dataSyncReceipt';
 import { dataTransferReceiptSchema, dataTransferReceiptZh, dataTransferTaskStatus, finishDataTransferReceipt,
   type DataTransferReceipt } from '../shared/dataTransferReceipt';
-import { mergeStructureSyncProgress, settleStructureSyncReceipt, structureSyncProgressSchema, structureSyncReceiptSchema,
-  structureSyncReceiptZh, structureSyncTaskStatus, type StructureSyncReceipt } from '../shared/structureSyncReceipt';
+import { createPostgresStructureReceipt, isPostgresStructureSyncCommand, mergeStructureSyncProgress, settlePostgresStructureReceipt,
+  settleStructureSyncReceipt, structureSyncProgressSchema, structureSyncReceiptSchema,
+  structureSyncReceiptZh, structureSyncTaskStatus, type PostgresStructureApplyInput, type StructureSyncReceipt } from '../shared/structureSyncReceipt';
 import { mysqlDataCompareZh, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
 import { postgresDataCompareZh, postgresDataSyncZh, postgresDataSyncLimits,
   type PostgresDataCompareInput, type PostgresDataSyncApplyInput, type PostgresDataSyncPreview, type PostgresDataSyncPreviewInput } from '../shared/postgresDataCompare';
@@ -1190,9 +1191,10 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
     throw Error('PostgreSQL 双端任务繁忙或编号重复');
   const transferKind = command === 'postgres.tableTransfer.apply' ? 'postgresql-single'
     : command === 'postgres.tableTransfer.batch.apply' ? 'postgresql-batch' : undefined;
-  if (transferKind && (broker.isSqliteTask(input.taskId) || completionTasks.has(input.taskId) ||
+  const structureApply = isPostgresStructureSyncCommand(command);
+  if ((transferKind || structureApply) && (broker.isSqliteTask(input.taskId) || completionTasks.has(input.taskId) ||
       savedQueryPages?.owns(input.taskId) || historyPages?.owns(input.taskId) || historyDelete?.owns(input.taskId) ||
-      store.tasks().some(task => task.id === input.taskId))) throw Error('传输任务编号已使用，请重新发起操作');
+      store.tasks().some(task => task.id === input.taskId))) throw Error('任务编号已使用，请重新发起操作');
   const connectionRevision = store.connectionRevision();
   connectionConfig.assertAvailable(input.source.connectionId);
   connectionConfig.assertAvailable(input.target.connectionId);
@@ -1202,15 +1204,28 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
     ? postgresStructureScripts.begin(owner!.owner.document, connectionRevision, input.source.connectionId, input.target) : undefined;
   postgresScopedTaskOwners.set(input.taskId, owner!);
   let receipt: DataTransferReceipt | undefined;
+  let structureReceipt: StructureSyncReceipt | undefined;
   try {
     if (transferKind) receipt = registerDataTransferReceipt({
       id: input.taskId, kind: command, status: 'running', progress: 0, startedAt: new Date().toISOString(), message: dataTransferReceiptZh.pending,
     }, transferKind, { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
     { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect });
+    if (structureApply) {
+      // IPC 已按具体命令校验完整请求。保存配对和数量，终态仍以原执行连接的事务回包为准。
+      structureReceipt = createPostgresStructureReceipt(command, input as PostgresStructureApplyInput, sourceProfile.name, targetProfile.name);
+      const record: TaskRecord = { id: input.taskId, kind: command, startedAt: new Date().toISOString(),
+        status: 'running', progress: 0, message: structureSyncReceiptZh.pending, structureSyncReceipt: structureReceipt };
+      store.saveTask(record); tasks.set(record.id, record);
+    }
     const result = await broker.request(command, { ...input, sourceProfile, targetProfile, connectionRevision, owner: networkCompareOwner(owner!) });
     if (receipt) {
       if ('outcome' in result) publishDataTransferReceipt(input.taskId, finishDataTransferReceipt(receipt, result), result.cancelled);
       else publishDataTransferReceipt(input.taskId, { ...receipt, outcome: 'unknown' });
+    }
+    const structureTask = structureReceipt && tasks.get(input.taskId);
+    if (structureTask && structureReceipt) {
+      const outcome = 'outcome' in result ? result.outcome : 'unknown';
+      updateStructureSyncTask(structureTask, settlePostgresStructureReceipt(structureReceipt, outcome), 'outcome' in result && !!result.cancelled);
     }
     // 提交回执在原文档撤销后仍交付。读取计划须绑定当前连接修订及文档。
     if (!command.endsWith('.apply')) {
@@ -1228,6 +1243,7 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
     return result;
   } catch (error) {
     if (receipt) publishDataTransferReceipt(input.taskId, { ...receipt, outcome: 'unknown' });
+    if (structureReceipt) finishStructureSyncTask(input.taskId, 'lost');
     throw error;
   } finally { postgresScopedTaskOwners.delete(input.taskId); }
 }

@@ -98,12 +98,24 @@ test('按依赖批量新建并迁移视图，外部依赖漂移和回读失败�
     await apply.click();
     await expect(alert).toContainText('目标视图定义、属性或依赖与来源不同');
     expect(await targetViews()).toEqual([]);
+    expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.structureCompare.view.batch.apply')).toMatchObject({ status: 'failed', structureSyncReceipt: {
+      viewSync: true, outcome: 'not-committed', tables: Array.from({ length: 3 }, () => ({
+        kind: 'view', create: true, stage: 'not-committed', verified: 0,
+      })),
+    } });
     expect((await right.query('SELECT amount::text FROM ' + external)).rows).toEqual([{ amount: '42' }]);
 
     await right.query('ALTER TABLE ' + external + ' ALTER COLUMN amount TYPE integer');
     await plan();
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已同步并核对 3 项' })).toBeVisible();
+    const receipt = (await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
+      task.kind === 'postgres.structureCompare.view.batch.apply');
+    expect(receipt).toMatchObject({ status: 'completed', structureSyncReceipt: { outcome: 'verified', viewSync: true, tables:
+      expect.arrayContaining([parentCopy, middleCopy, childCopy].map(table =>
+        expect.objectContaining({ table, kind: 'view', create: true, selected: 1, verified: 1, stage: 'verified' }))),
+    } });
     expect(await targetViews()).toEqual(['中新名', '父新名', '顶新名'].map(relname => ({ nspname: '发布 区', relname })));
     expect((await right.query('SELECT * FROM ' + childCopy)).rows).toEqual([{ id: 4, amount: 42 }]);
     const rules = 'SELECT EXISTS (SELECT FROM pg_rewrite r JOIN pg_depend d ON d.classid=\'pg_rewrite\'::regclass AND d.objid=r.oid ' +

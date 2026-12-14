@@ -1,23 +1,32 @@
 import { z } from 'zod';
 import type { TaskRecord } from './contracts';
 import { schemaCompareLimits, schemaCompareScopeSchema, schemaCompareTargetSchema } from './schemaCompare';
+import { batchPairLimit } from './dataCompareBatch';
+import { postgresStructureSelectionLimit, type PostgresStructureBatchApplyInput, type PostgresStructureSyncApplyInput } from './postgresStructureCompare';
+import type { PostgresViewBatchApplyInput, PostgresViewSyncApplyInput } from './postgresViewCompare';
+import type { PostgresTableOutcome } from './postgresTable';
+import { postgresIdentifier, postgresRelationName } from './postgresSql';
 
 const name = schemaCompareTargetSchema.shape.table;
-const stage = z.enum(['not-sent', 'submitted', 'verified', 'rejected', 'unverified']);
+const mysqlStage = z.enum(['not-sent', 'submitted', 'verified', 'rejected', 'unverified']);
+const stage = z.enum([...mysqlStage.options, 'pending', 'not-committed', 'rolled-back']);
+const relation = z.string().min(1).max(1026).refine(value => !value.includes('\0'));
+const database = z.string().min(1).max(200).refine(value => !value.includes('\0'));
 const facts = {
-  table: name,
+  table: relation,
   stage,
-  selected: z.number().int().min(1).max(schemaCompareLimits.selections),
-  verified: z.number().int().min(0).max(schemaCompareLimits.selections),
+  selected: z.number().int().min(1).max(postgresStructureSelectionLimit),
+  verified: z.number().int().min(0).max(postgresStructureSelectionLimit),
   warnings: z.number().int().nonnegative().nullable(),
 };
 const coherent = ({ stage, verified, selected, warnings }: z.infer<z.ZodObject<typeof facts>>) =>
   verified <= selected && (stage === 'verified' ? verified === selected
     : stage === 'unverified' || (verified === 0 && warnings === null));
-const progressTable = z.object({ ...facts, source: schemaCompareTargetSchema }).strict().refine(coherent);
+const progressTable = z.object({ ...facts, table: name, stage: mysqlStage, source: schemaCompareTargetSchema }).strict()
+  .refine(value => coherent(value) && value.selected <= schemaCompareLimits.selections);
 const tableReceipt = z.object({ ...facts, source: z.object({
-  connection: z.string().min(1).max(1024).refine(value => !value.includes('\0')), database: name, table: name,
-}).strict() }).strict().refine(coherent);
+  connection: z.string().min(1).max(1024).refine(value => !value.includes('\0')), database, table: relation,
+}).strict(), kind: z.literal('view').optional(), create: z.literal(true).optional() }).strict().refine(coherent);
 const uniqueTables = ({ tables }: { tables: readonly { table: string }[] }) =>
   new Set(tables.map(({ table }) => table.toLowerCase())).size === tables.length;
 
@@ -27,31 +36,65 @@ export const structureSyncProgressSchema = z.object({
 }).strict().refine(uniqueTables).refine(value => !value.finished || value.tables.every(table => table.stage !== 'submitted'));
 export type StructureSyncProgress = z.infer<typeof structureSyncProgressSchema>;
 
+const atomicStages = {
+  pending: 'pending', verified: 'verified', unknown: 'unverified', 'not-committed': 'not-committed', 'rolled-back': 'rolled-back',
+  incomplete: undefined, 'not-sent': undefined,
+} as const;
+
 /** 持久化回执记录显示名及数量，不保存差异定义、说明原文或预览能力。 */
 export const structureSyncReceiptSchema = z.object({
-  mode: z.enum(['single', 'batch']),
-  target: z.object({ connection: tableReceipt.shape.source.shape.connection, database: name, dialect: z.enum(['mysql', 'mariadb']), table: name.optional() }).strict(),
-  planned: z.number().int().min(1).max(schemaCompareLimits.snapshots),
-  outcome: z.enum(['pending', 'verified', 'incomplete', 'unknown', 'not-sent']),
-  tables: z.array(tableReceipt).max(schemaCompareLimits.snapshots),
-}).strict().refine(uniqueTables).refine(receipt =>
-  (receipt.mode === 'single' ? receipt.planned === 1 && !!receipt.target.table : receipt.planned > 1 && !receipt.target.table) &&
-  (!receipt.tables.length || receipt.tables.length === receipt.planned) &&
-  (receipt.mode !== 'single' || receipt.tables.every(table => table.table === receipt.target.table)) &&
-  (receipt.outcome === 'pending' || receipt.tables.every(table => table.stage !== 'submitted')) &&
-  (receipt.outcome !== 'verified' || receipt.tables.length === receipt.planned && receipt.tables.every(table => table.stage === 'verified')) &&
-  (receipt.outcome !== 'not-sent' || receipt.tables.every(table => table.stage === 'not-sent')));
+  mode: z.enum(['single', 'batch']), viewSync: z.literal(true).optional(),
+  target: z.object({ connection: tableReceipt.shape.source.shape.connection, database,
+    dialect: z.enum(['mysql', 'mariadb', 'postgresql']), table: relation.optional() }).strict(),
+  planned: z.number().int().min(1).max(batchPairLimit),
+  outcome: z.enum(['pending', 'verified', 'incomplete', 'unknown', 'not-sent', 'not-committed', 'rolled-back']),
+  tables: z.array(tableReceipt).max(batchPairLimit),
+}).strict().refine(receipt => {
+  const single = receipt.mode === 'single';
+  if (single ? receipt.planned !== 1 || !receipt.target.table || receipt.tables.some(table => table.table !== receipt.target.table) : receipt.target.table)
+    return false;
+  if (receipt.target.dialect === 'postgresql') {
+    const expected = atomicStages[receipt.outcome];
+    return !!expected && receipt.tables.length === receipt.planned &&
+      new Set(receipt.tables.map(table => table.table)).size === receipt.tables.length &&
+      receipt.tables.every(table => table.stage === expected && table.warnings === null &&
+        (expected === 'verified' || table.verified === 0) && (!receipt.viewSync || table.kind === 'view'));
+  }
+  return !receipt.viewSync && (single || receipt.planned > 1) && receipt.planned <= schemaCompareLimits.snapshots &&
+    uniqueTables(receipt) && (!receipt.tables.length || receipt.tables.length === receipt.planned) &&
+    receipt.outcome !== 'not-committed' && receipt.outcome !== 'rolled-back' &&
+    receipt.tables.every(table => !table.kind && !table.create && mysqlStage.safeParse(table.stage).success && table.selected <= schemaCompareLimits.selections) &&
+    (receipt.outcome === 'pending' || receipt.tables.every(table => table.stage !== 'submitted')) &&
+    (receipt.outcome !== 'verified' || receipt.tables.length === receipt.planned && receipt.tables.every(table => table.stage === 'verified')) &&
+    (receipt.outcome !== 'not-sent' || receipt.tables.every(table => table.stage === 'not-sent'));
+});
 export type StructureSyncReceipt = z.infer<typeof structureSyncReceiptSchema>;
 
 export const structureSyncReceiptZh = {
-  title: '结构同步', detail: '查看结构同步回执', target: '目标', source: '来源', table: '目标表', state: '执行状态',
+  title: '结构同步', detail: '查看结构同步回执', target: '目标', source: '来源', table: '目标对象', state: '执行状态',
   changes: '已核验变更', warnings: '警告数', unavailable: '—',
+  view: '视图', create: '补建',
   pending: '正在同步并核对结构', verified: '结构同步已回读核验', incomplete: '结构同步未全部核验，请查看逐表结果',
   unknown: '结构同步结果待核对，请重新比较目标', 'not-sent': '结构同步尚未发送',
-  stages: { 'not-sent': '未发送', submitted: '已发送，待核对', verified: '已回读核验', rejected: '服务器已拒绝', unverified: '结果待核对' },
+  'not-committed': '目标事务未提交', 'rolled-back': '目标事务已回滚',
+  stages: { 'not-sent': '未发送', submitted: '已发送，待核对', verified: '已回读核验', rejected: '服务器已拒绝',
+    unverified: '结果待核对', pending: '事务待结算', 'not-committed': '未提交', 'rolled-back': '已回滚' },
 } as const;
 
+const postgresStructureCommands = [
+  'postgres.structureCompare.apply', 'postgres.structureCompare.batch.apply',
+  'postgres.structureCompare.view.apply', 'postgres.structureCompare.view.batch.apply',
+] as const;
+export type PostgresStructureSyncCommand = typeof postgresStructureCommands[number];
+export type PostgresStructureApplyInput = PostgresStructureSyncApplyInput | PostgresStructureBatchApplyInput | PostgresViewSyncApplyInput | PostgresViewBatchApplyInput;
+export function isPostgresStructureSyncCommand(command: string): command is PostgresStructureSyncCommand {
+  return postgresStructureCommands.some(value => value === command);
+}
+
 export function structureSyncTaskKind(receipt: StructureSyncReceipt) {
+  if (receipt.target.dialect === 'postgresql') return receipt.viewSync
+    ? receipt.mode === 'single' ? 'postgres.structureCompare.view.apply' : 'postgres.structureCompare.view.batch.apply'
+    : receipt.mode === 'single' ? 'postgres.structureCompare.apply' : 'postgres.structureCompare.batch.apply';
   return receipt.mode === 'single' ? 'schema.compareApply' : 'schema.compareBatchApply';
 }
 
@@ -64,11 +107,51 @@ export function structureSyncTaskStatus(receipt: StructureSyncReceipt, status: T
 /** 丢失终态时，晚到或未送达的发送事件无法证明其余 DDL 未执行。 */
 export function settleStructureSyncReceipt(receipt: StructureSyncReceipt, delivery: 'finished' | 'lost' | 'not-sent'): StructureSyncReceipt {
   if (receipt.outcome !== 'pending') return receipt;
+  if (receipt.target.dialect === 'postgresql') return settlePostgresStructureReceipt(receipt, delivery === 'not-sent' ? 'notSent' : 'unknown');
   const tables = receipt.tables.map(table => table.stage === 'submitted' || delivery === 'lost' && table.stage === 'not-sent'
     ? { ...table, stage: 'unverified' as const } : table);
   const outcome = tables.length === receipt.planned && tables.every(table => table.stage === 'verified') ? 'verified'
     : delivery === 'lost' ? 'unknown' : tables.every(table => table.stage === 'not-sent') ? 'not-sent' : 'incomplete';
   return { ...receipt, tables, outcome };
+}
+
+/** 执行前登记请求的配对和选择数，建立原事务的核对范围。 */
+export function createPostgresStructureReceipt(command: PostgresStructureSyncCommand, input: PostgresStructureApplyInput,
+  sourceConnection: string, targetConnection: string): StructureSyncReceipt {
+  const qualified = (value: string) => {
+    const { schema, name } = postgresRelationName(value);
+    return postgresIdentifier(schema) + '.' + postgresIdentifier(name);
+  };
+  const target = { connection: targetConnection, database: input.target.database, dialect: 'postgresql' };
+  const object = (source: string, target: string, selected: number, kind?: 'view', create?: boolean) => ({
+    table: qualified(target), source: { connection: sourceConnection, database: input.source.database, table: qualified(source) },
+    selected, verified: 0, warnings: null, stage: 'pending', kind, ...(create ? { create: true } : {}),
+  });
+  const viewSync = command === 'postgres.structureCompare.view.apply' || command === 'postgres.structureCompare.view.batch.apply';
+  if ('tables' in input) {
+    const tables = [
+      ...input.tables.map(pair => object(pair.source, pair.target, pair.selected.length)),
+      ...(input.createTables ?? []).map(pair => object(pair.source, pair.target, 1, undefined, true)),
+      ...(input.views ?? []).map(pair => object(pair.source, pair.target, pair.selected.length, 'view', pair.create)),
+    ];
+    return structureSyncReceiptSchema.parse({ outcome: 'pending', mode: 'batch', planned: tables.length, target, tables });
+  }
+  if ('views' in input) return structureSyncReceiptSchema.parse({ outcome: 'pending', mode: 'batch', viewSync: true,
+    planned: input.views.length, target, tables: input.views.map(pair => object(pair.source, pair.target, 1, 'view', true)),
+  });
+  return structureSyncReceiptSchema.parse({
+    outcome: 'pending', mode: 'single', ...(viewSync ? { viewSync: true } : {}), planned: 1, target: { ...target, table: qualified(input.target.table) },
+    tables: [object(input.source.table, input.target.table, input.selected.length, viewSync ? 'view' : undefined, 'create' in input && input.create)],
+  });
+}
+
+/** 结构比较先核对整批结果再发送 COMMIT。只有原事务确认提交才把所选差异记为已核验。 */
+export function settlePostgresStructureReceipt(receipt: StructureSyncReceipt, result: PostgresTableOutcome['outcome']): StructureSyncReceipt {
+  if (receipt.target.dialect !== 'postgresql' || receipt.outcome !== 'pending') return receipt;
+  const outcomes = { committed: 'verified', rolledBack: 'rolled-back', notSent: 'not-committed', unknown: 'unknown' } as const;
+  const outcome = outcomes[result];
+  return { ...receipt, outcome, tables: receipt.tables.map(table =>
+    ({ ...table, stage: atomicStages[outcome], verified: outcome === 'verified' ? table.selected : 0 })) };
 }
 
 /** 原计划固定后，只接受同一顺序和身份的结果，不让旧进度擦掉已核验事实。 */

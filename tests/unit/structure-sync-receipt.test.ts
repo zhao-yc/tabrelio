@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { LocalStore } from '../../src/main/storage';
 import {
-  mergeStructureSyncProgress, settleStructureSyncReceipt, structureSyncProgressSchema,
+  createPostgresStructureReceipt, mergeStructureSyncProgress, settlePostgresStructureReceipt, settleStructureSyncReceipt,
+  structureSyncProgressSchema, structureSyncReceiptSchema, structureSyncTaskKind,
   type StructureSyncProgress, type StructureSyncReceipt,
 } from '../../src/shared/structureSyncReceipt';
 
@@ -20,6 +21,14 @@ const planned: StructureSyncProgress = {
   })),
 };
 const displayName = () => '来源连接';
+const postgresPending = createPostgresStructureReceipt('postgres.structureCompare.batch.apply', {
+  source: { connectionId: 'source-id', database: 'source_db' },
+  target: { connectionId: 'target-id', database: 'target_db' },
+  taskId: '4d89d79c-d998-4fbb-beb8-ed25a022e547', token: '4d89d79c-d998-4fbb-beb8-ed25a022e548', confirmation: 'target_db',
+  tables: [{ source: '"源 区"."case"', target: '"目标 区"."Case"', comparison: 'a'.repeat(64), selected: ['所选字段', '所选约束'] }],
+  createTables: [{ source: '"源 区"."new_table"', target: '"目标 区"."case"' }],
+  views: [{ source: '"源 区"."old_view"', target: '"目标 区"."new_view"', create: true, comparison: 'b'.repeat(64), selected: ['create'] }],
+}, 'PostgreSQL 来源连接', 'PostgreSQL 目标连接');
 
 it('保留已回读前缀，批次正常失败时区分已拒绝与后续尚未发送', () => {
   const started = mergeStructureSyncProgress(pending, planned, displayName)!;
@@ -47,6 +56,27 @@ it('拒绝其它目标与未核验的完成事件', () => {
   expect(structureSyncProgressSchema.safeParse({ ...planned, sql: '原始 SQL' }).success).toBe(false);
 });
 
+it('PostgreSQL 整批提交后才核验计数，同时保留大小写不同的对象及补建用途', () => {
+  expect(structureSyncTaskKind(postgresPending)).toBe('postgres.structureCompare.batch.apply');
+  expect(postgresPending.tables.map(table => table.stage)).toEqual(['pending', 'pending', 'pending']);
+  for (const [result, stage, verified] of [
+    ['committed', 'verified', [2, 1, 1]], ['rolledBack', 'rolled-back', [0, 0, 0]], ['notSent', 'not-committed', [0, 0, 0]],
+    ['unknown', 'unverified', [0, 0, 0]],
+  ] as const) {
+    const receipt = settlePostgresStructureReceipt(postgresPending, result);
+    expect(structureSyncReceiptSchema.safeParse(receipt).success).toBe(true);
+    expect(receipt.tables.map(table => table.stage)).toEqual([stage, stage, stage]);
+    expect(receipt.tables.map(table => table.verified)).toEqual(verified);
+  }
+  expect(postgresPending.tables[1]).toMatchObject({ table: '"目标 区"."case"', create: true });
+  expect(postgresPending.tables[2]).toMatchObject({ table: '"目标 区"."new_view"', create: true, kind: 'view' });
+  expect(JSON.stringify(postgresPending)).not.toMatch(/所选字段|所选约束|source-id/);
+  const uncertain = settlePostgresStructureReceipt(postgresPending, 'unknown');
+  expect(structureSyncReceiptSchema.safeParse({ ...uncertain,
+    tables: [{ ...uncertain.tables[0], verified: 1 }, ...uncertain.tables.slice(1)],
+  }).success).toBe(false);
+});
+
 it('重开本地任务库后保留已核验前表，在途表待核对并移除旧错误原文', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'dbark-structure-sync-'));
   const filename = join(directory, 'dbark.sqlite');
@@ -63,11 +93,20 @@ it('重开本地任务库后保留已核验前表，在途表待核对并移除�
     try {
       store.saveTask({ id: '同步中', kind: 'schema.compareBatchApply', status: 'running', progress: 33,
         startedAt: '2026-12-15T00:00:00Z', message: '服务器私有原文', errors: ['服务器私有原文'], structureSyncReceipt: running });
+      store.saveTask({ id: 'PostgreSQL 在途', kind: 'postgres.structureCompare.batch.apply', status: 'running', progress: 0,
+        startedAt: '2026-12-15T00:00:00Z', message: '正在提交', structureSyncReceipt: postgresPending });
+      store.saveTask({ id: 'PostgreSQL 已提交', kind: 'postgres.structureCompare.batch.apply', status: 'completed', progress: 100,
+        startedAt: '2026-12-15T00:00:00Z', message: '已提交', structureSyncReceipt: settlePostgresStructureReceipt(postgresPending, 'committed') });
     } finally { store.close(); }
     const reopened = await open();
     try {
-      expect(reopened.tasks()[0]).toMatchObject({ status: 'failed', structureSyncReceipt: settleStructureSyncReceipt(running, 'lost') });
-      expect(reopened.tasks()[0].structureSyncReceipt?.tables.map(table => table.stage)).toEqual(['verified', 'unverified', 'unverified']);
+      const tasks = new Map(reopened.tasks().map(task => [task.id, task]));
+      expect(tasks.get('同步中')).toMatchObject({ status: 'failed', structureSyncReceipt: settleStructureSyncReceipt(running, 'lost') });
+      expect(tasks.get('同步中')?.structureSyncReceipt?.tables.map(table => table.stage)).toEqual(['verified', 'unverified', 'unverified']);
+      expect(tasks.get('PostgreSQL 在途')?.status).toBe('failed');
+      expect(tasks.get('PostgreSQL 已提交')?.status).toBe('completed');
+      expect(tasks.get('PostgreSQL 在途')?.structureSyncReceipt).toEqual(settlePostgresStructureReceipt(postgresPending, 'unknown'));
+      expect(tasks.get('PostgreSQL 已提交')?.structureSyncReceipt).toEqual(settlePostgresStructureReceipt(postgresPending, 'committed'));
       expect(JSON.stringify(reopened.tasks())).not.toContain('私有原文');
     } finally { reopened.close(); }
   } finally { rmSync(directory, { recursive: true, force: true }); }
