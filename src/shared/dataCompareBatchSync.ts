@@ -6,6 +6,7 @@ export const batchSyncActions = ['insert', 'update', 'delete'] as const;
 export type BatchSyncAction = typeof batchSyncActions[number];
 export type BatchSyncCounts = Record<BatchSyncAction, number>;
 export const batchSyncLimits = { candidates: 2000, previewBytes: 8 * 1024 * 1024, selected: 100, writeBytes: 1024 * 1024, page: 25 } as const;
+export const batchSyncWindowOffsetSchema = z.number().int().nonnegative().optional();
 
 /** 即使两侧独立筛选恰好显示零差异，也不能据此签发其它表的批量写入预览。 */
 export function requireBatchSyncFilterScope(table: string, scope?: DataCompareFilterScope) {
@@ -15,11 +16,13 @@ export function requireBatchSyncFilterScope(table: string, scope?: DataCompareFi
 interface BatchSyncCell<Value> { sourceColumn: string; targetColumn: string; source?: Value; target?: Value; }
 interface BatchSyncRow<Value> { action: BatchSyncAction; key: Value[]; cells: BatchSyncCell<Value>[]; writeBytes: number; }
 interface BatchSyncTable<Value> { table: string; confirmation: string; counts: BatchSyncCounts; rows: BatchSyncRow<Value>[]; }
+interface BatchSyncWindow { total: number; start: number; end: number; oversized: number; nextOffset?: number; }
 export interface BatchSyncPreview<Key> {
   previewId: string;
   confirmation: string;
   counts: BatchSyncCounts;
   tables: BatchSyncTable<Key>[];
+  window?: BatchSyncWindow;
 }
 
 export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: Value[]; cells: { column: number; source?: Value; target?: Value }[] },
@@ -32,13 +35,27 @@ export function batchSyncPreviewRow<Value>(action: BatchSyncAction, row: { key: 
 const utf8 = new TextEncoder();
 const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).length;
 
-/** 同时计入冻结证据和字段详情，候选分页不放宽进程间负载预算。 */
-export function createBatchSyncPreviewBudget() {
-  let rows = 0, bytes = 0;
-  return (row: BatchSyncRow<unknown>) => {
-    if (++rows > batchSyncLimits.candidates) throw Error('多表同步预览最多 2,000 条差异，请减少表对或操作范围');
-    bytes += row.writeBytes + jsonBytes(row);
-    if (bytes > batchSyncLimits.previewBytes) throw Error('多表同步预览超过 8 MiB，请减少表对或操作范围');
+/** 只冻结当前候选段，仍遍历其余差异核对范围。证据和字段详情共用原负载预算。 */
+export function createBatchSyncPreviewWindow(offset = 0) {
+  let total = 0, kept = 0, bytes = 0, oversized = 0, nextOffset: number | undefined;
+  return {
+    include<Value>(build: () => BatchSyncRow<Value>) {
+      const index = total++;
+      if (index < offset || nextOffset !== undefined) return;
+      if (kept === batchSyncLimits.candidates) { nextOffset = index; return; }
+      const row = build();
+      const size = row.writeBytes + jsonBytes(row);
+      // 单条就超出整个预算时继续浏览后续差异，并明确报告跳过的数量。
+      if (size > batchSyncLimits.previewBytes) { oversized++; return; }
+      if (bytes + size > batchSyncLimits.previewBytes) { nextOffset = index; return; }
+      kept++; bytes += size;
+      return row;
+    },
+    range(): BatchSyncWindow | undefined {
+      if (!total || (!offset && nextOffset === undefined && !oversized)) return;
+      return { total, start: Math.min(offset, total), end: nextOffset ?? total, oversized,
+        ...(nextOffset !== undefined ? { nextOffset } : {}) };
+    },
   };
 }
 

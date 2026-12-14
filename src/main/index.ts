@@ -1282,7 +1282,7 @@ function previewNetworkBatchSync(dialect: 'postgres' | 'mysql', input: PostgresB
   const command = `${dialect}.compareData.batchPreview` as const;
   return runNetworkDataComparison<PostgresBatchSyncPreview | null>(command, input, owner,
     scope => broker.request(command, { ...input, ...scope }), (result, revision) => {
-      if (result) networkBatchSyncTarget = { dialect, previewId: result.previewId, owner: owner!, revision,
+      if (result?.tables.length) networkBatchSyncTarget = { dialect, previewId: result.previewId, owner: owner!, revision,
         expires: Date.now() + postgresDataSyncLimits.lifetimeMs, sourceId: input.source.connectionId, target: input.target, tables: result.tables };
     });
 }
@@ -1410,6 +1410,7 @@ async function previewSqliteBatchSync(input: SqliteBatchSyncPreviewInput, owner:
     if (!prepared) return null;
     const { groups, ...preview } = prepared;
     const id = randomUUID();
+    if (!groups.length) return { previewId: id, ...preview };
     sqliteBatchSync = { id, groups, tables: preview.tables, owner: owner!, revision,
       expires: Date.now() + sqliteDataSyncLimits.lifetimeMs, targetConnectionId: input.targetConnectionId };
     setTimeout(() => { if (sqliteBatchSync?.id === id) sqliteBatchSync = undefined; }, sqliteDataSyncLimits.lifetimeMs).unref();

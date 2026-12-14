@@ -310,6 +310,37 @@ test('多表同步使用各表筛选，既核对同键行也拒绝不完整范�
     await expect(overview.getByRole('status')).toContainText(sync.confirmed);
     expect(await right.read(`SELECT CAST(count(*) AS ${integer}) AS total FROM beta WHERE id>=1000 AND note='本轮批选'`)).toEqual([{ total: 130 }]);
     expect(await right.read('SELECT note FROM beta WHERE id=12')).toEqual([{ note: '留给下一批' }]);
+
+    // 跨段重新读取，旧序号及确认文字失效。可直接处理后段记录，并在提交后回到第一段。
+    await fill(left, 'beta', 20000, 22000, () => 73, '分段读取');
+    await prepare.click();
+    await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
+    await preview.getByRole('checkbox').first().check();
+    await confirmation.fill(betaTarget);
+    await preview.getByLabel(sync.filterKey, { exact: true }).fill('22000');
+    await expect(preview).toContainText(sync.hiddenSelected(1));
+    await left.exec("UPDATE beta SET note='换段前新值' WHERE id=22000");
+    await preview.getByRole('button', { name: sync.nextCandidates, exact: true }).click();
+    await expect(preview).toContainText(sync.candidateRange(2001, 2001, 2001));
+    await expect(preview).toContainText(sync.selectionCount(0, 1));
+    await expect(confirmation).toHaveValue('');
+    await expect(preview.getByLabel(sync.filterKey, { exact: true })).toHaveValue('22000');
+    await preview.getByRole('listitem').getByRole('button').click();
+    await expect(preview.getByRole('group', { name: sync.detailHeading, exact: true })).toContainText('换段前新值');
+    await preview.getByRole('button', { name: sync.previousCandidates, exact: true }).click();
+    await expect(preview).toContainText(sync.candidateRange(1, 2000, 2001));
+    await preview.getByRole('button', { name: sync.nextCandidates, exact: true }).click();
+    await expect(preview).toContainText(sync.candidateRange(2001, 2001, 2001));
+    await preview.getByRole('checkbox').check();
+    await confirmation.fill(betaTarget);
+    await overview.getByRole('button', { name: sync.apply, exact: true }).click();
+    await expect(overview.getByRole('status').filter({ hasText: sync.confirmed })).toBeVisible();
+    expect(await right.read('SELECT id,note FROM beta WHERE id>=20000')).toEqual([{ id: 22000, note: '换段前新值' }]);
+    await overview.getByRole('button', { name: sync.previewRemaining, exact: true }).click();
+    await expect(preview).toContainText(sync.selectionCount(0, 2000));
+    await expect(preview.getByLabel(sync.filterKey, { exact: true })).toHaveValue('22000');
+    await expect(preview).toContainText(sync.noMatches);
+    await overview.getByRole('button', { name: sync.back, exact: true }).click();
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }

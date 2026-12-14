@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { batchSyncLimits, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncSelection, resolveBatchSyncSelection,
+import { batchSyncLimits, batchSyncPreviewRow, createBatchSyncPreviewWindow, requireBatchSyncSelection, resolveBatchSyncSelection,
   type BatchSyncPreview } from '../../src/shared/dataCompareBatchSync';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -35,6 +35,22 @@ describe('多表预览的差异选择', () => {
     expect(() => validateCommand('sqlite.compareSync.apply', { ...base, selected: [3] })).toThrow();
   });
 
+  it('三个批量预览入口接受候选偏移，写入入口不接受偏移', () => {
+    const taskId = '31f0759b-9e09-4eb3-ac92-a1b50f6000d3';
+    const base = { pairs: [{ source: 'a', target: 'b' }], actions: ['insert'], taskId };
+    const network = { ...base, source: { connectionId: 'left', database: 'db' }, target: { connectionId: 'right', database: 'db' } };
+    for (const [command, input] of [
+      ['sqlite.compareSync.batchPreview', { ...base, sourceConnectionId: 'left', targetConnectionId: 'right' }],
+      ['postgres.compareData.batchPreview', network],
+      ['mysql.compareData.batchPreview', network],
+    ] as const) {
+      expect(validateCommand(command, { ...input, windowOffset: 2000 })).toEqual({ ...input, windowOffset: 2000 });
+      for (const windowOffset of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '2000'])
+        expect(() => validateCommand(command, { ...input, windowOffset })).toThrow();
+    }
+    expect(() => validateCommand('sqlite.compareSync.batchApply', { previewId: taskId, taskId, confirmation: 'main.b', windowOffset: 1 })).toThrow();
+  });
+
   it('字段详情保留两侧的异名字段、空值与缺行', () => {
     const detail = batchSyncPreviewRow('insert', { key: ['1'], cells: [{ column: 0, source: '1' }, { column: 1, source: null }] },
       ['id', 'value'], { after: ['1', '中文'] },
@@ -55,9 +71,36 @@ describe('多表预览的差异选择', () => {
     const heavy = [{ ...tables[0], rows: [{ ...row, writeBytes: batchSyncLimits.writeBytes }, row] }];
     expect(() => requireBatchSyncSelection(heavy, [0])).toThrow('1 MiB');
     expect(requireBatchSyncSelection(heavy, [1]).rowCount).toBe(1);
-    const reserve = createBatchSyncPreviewBudget();
-    for (let index = 0; index < batchSyncLimits.candidates; index++) reserve(row);
-    expect(() => reserve(row)).toThrow('2,000');
-    expect(() => createBatchSyncPreviewBudget()({ ...row, writeBytes: batchSyncLimits.previewBytes })).toThrow('8 MiB');
+  });
+
+  it('计入所有候选，上一段和下一段各自只生成对应区间的证据', () => {
+    const row = tables[0].rows[0];
+    const first = createBatchSyncPreviewWindow();
+    let built = 0;
+    const total = batchSyncLimits.candidates + 3;
+    for (let index = 0; index < total; index++) first.include(() => { built++; return row; });
+    expect(built).toBe(batchSyncLimits.candidates);
+    expect(first.range()).toEqual({ total, start: 0, end: batchSyncLimits.candidates, oversized: 0, nextOffset: batchSyncLimits.candidates });
+    const next = createBatchSyncPreviewWindow(first.range()!.nextOffset);
+    const kept = Array.from({ length: total }, (_, index) => next.include(() => ({ ...row, key: [String(index)] }))).filter(Boolean);
+    expect(kept.map(item => item?.key[0])).toEqual(['2000', '2001', '2002']);
+    expect(next.range()).toEqual({ total, start: 2000, end: total, oversized: 0 });
+  });
+
+  it('候选段先触及字节上限时可换段，单条超限和已失效的偏移有明确信息', () => {
+    const row = tables[0].rows[0];
+    const half = { ...row, writeBytes: batchSyncLimits.previewBytes / 2 };
+    const oversized = { ...row, writeBytes: batchSyncLimits.previewBytes };
+    const preview = createBatchSyncPreviewWindow();
+    expect(preview.include(() => oversized)).toBeUndefined();
+    expect(preview.include(() => half)).toBe(half);
+    expect(preview.include(() => half)).toBeUndefined();
+    expect(preview.range()).toEqual({ total: 3, start: 0, end: 2, oversized: 1, nextOffset: 2 });
+    const empty = createBatchSyncPreviewWindow(20);
+    expect(empty.include(() => row)).toBeUndefined();
+    expect(empty.range()).toEqual({ total: 1, start: 1, end: 1, oversized: 0 });
+    const normal = createBatchSyncPreviewWindow();
+    expect(normal.include(() => row)).toBe(row);
+    expect(normal.range()).toBeUndefined();
   });
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { SqliteConnectionProfile } from '../shared/contracts';
 import type { SqliteBatchSyncPreview, SqliteBatchSyncPreviewInput } from '../shared/sqliteBatchSync';
-import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
+import { batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, type requireBatchSyncSelection } from '../shared/dataCompareBatchSync';
 import { sqliteCompareCondition } from '../shared/dataComparePairFilter';
 import type { SqliteDataCompareEndpoint, SqliteDataCompareInput, SqliteDataCompareOutput } from '../shared/sqliteDataCompare';
 import { sqliteDataSyncLimits as limits } from '../shared/sqliteDataCompare';
@@ -73,8 +73,9 @@ export async function buildSqliteBatchSync(
   if (profile.id !== input.targetConnectionId || profile.sqlite.readOnly) throw Error('SQLite 多表同步需要可写的右侧连接');
   const groups: SqliteSyncEvidence[] = [], tables: SqliteBatchSyncPreview['tables'] = [];
   const counts = { insert: 0, update: 0, delete: 0 };
-  const reserve = createBatchSyncPreviewBudget();
+  const candidates = createBatchSyncPreviewWindow(input.windowOffset);
   const byDifference = { insert: 'source-only', update: 'different', delete: 'target-only' } as const;
+  let initialTarget: Pick<SqliteSyncEvidence, 'identity' | 'schemaVersion'> | undefined;
   for (const pair of input.pairs) {
     let evidence: SqliteSyncEvidence | undefined;
     const output = await compare({
@@ -86,26 +87,33 @@ export async function buildSqliteBatchSync(
     const requested = input.actions.reduce((count, action) => count + output.counts[byDifference[action]], 0);
     if (!requested) continue;
     if (!evidence) throw Error('右侧表不能生成完整同步证据：' + pair.target);
+    const { identity, schemaVersion } = evidence;
+    if (initialTarget && (JSON.stringify(initialTarget.identity) !== JSON.stringify(identity) || initialTarget.schemaVersion !== schemaVersion))
+      throw Error('预览期间右侧文件身份或表结构已变化，请重新比较');
+    initialTarget ??= { identity, schemaVersion };
     const selected: SqliteSyncEvidence['rows'] = [];
     const rows: SqliteBatchSyncPreview['tables'][number]['rows'] = [];
     const tableCounts = { insert: 0, update: 0, delete: 0 };
+    let found = 0;
     for (const [index, row] of evidence.rows.entries()) {
       const action = row.before ? row.after ? 'update' : 'delete' : 'insert';
       if (!input.actions.includes(action)) continue;
-      const detail = batchSyncPreviewRow(action, output.differences[index], output.columns, row, pair.mapping);
-      reserve(detail);
+      found++;
+      const difference = output.differences[index];
+      if (!difference || difference.kind !== byDifference[action]) throw Error('SQLite 多表同步证据与比较结果不一致');
+      const detail = candidates.include(() => batchSyncPreviewRow(action, difference, output.columns, row, pair.mapping));
+      if (!detail) continue;
       selected.push(row); rows.push(detail);
       tableCounts[action]++; counts[action]++;
     }
-    if (selected.length !== requested) throw Error('SQLite 多表同步证据与比较计数不一致');
-    const first = groups[0];
-    if (first && (JSON.stringify(first.identity) !== JSON.stringify(evidence.identity) || first.schemaVersion !== evidence.schemaVersion))
-      throw Error('预览期间右侧文件身份或表结构已变化，请重新比较');
+    if (found !== requested) throw Error('SQLite 多表同步证据与比较计数不一致');
+    if (!rows.length) continue;
     groups.push({ ...evidence, rows: selected });
     tables.push({ table: pair.target, confirmation: 'main.' + pair.target, counts: tableCounts, rows });
   }
-  if (!groups.length) return;
-  return { groups, counts, confirmation: batchSyncConfirmation(tables.map(table => table.confirmation)), tables };
+  const window = candidates.range();
+  if (!groups.length && !window) return;
+  return { groups, counts, confirmation: batchSyncConfirmation(tables.map(table => table.confirmation)), tables, ...(window ? { window } : {}) };
 }
 
 function combineSqliteSyncClaims(groups: SqliteEditClaim[], counts: SqliteEditClaim['counts'], confirmation: string): SqliteEditClaim {

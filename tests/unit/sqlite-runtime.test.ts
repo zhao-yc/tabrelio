@@ -490,6 +490,32 @@ describe('SQLite 差异同步事务', () => {
     );
   });
 
+  it('在真实 SQLite 读快照中按 8 MiB 分段，并在后段按原值同步选中行', async () => {
+    const a = fixture(), { runtime: app } = runtime([a]);
+    seed(a, `CREATE TABLE a(id INTEGER PRIMARY KEY, note TEXT); CREATE TABLE b(id INTEGER PRIMARY KEY, note TEXT);
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<48)
+      INSERT INTO a SELECT i,'new-'||hex(zeroblob(25000)) FROM n;
+      INSERT INTO b SELECT id,'old-'||hex(zeroblob(25000)) FROM a;`);
+    const preview = (windowOffset?: number) => app.request('sqlite.compareSync.batchPreview', {
+      source: { sourceConnectionId: a.id, targetConnectionId: a.id, actions: ['update'], taskId: randomUUID(),
+        pairs: [{ source: 'a', target: 'b' }], windowOffset },
+      signal: new AbortController().signal, assertOwner() {},
+    });
+    const first = await preview();
+    const loaded = first.tables[0].rows.length;
+    expect(loaded).toBeGreaterThan(0);
+    expect(loaded).toBeLessThan(48);
+    expect(first.window).toEqual({ total: 48, start: 0, end: loaded, oversized: 0, nextOffset: loaded });
+    const next = await preview(first.window.nextOffset);
+    expect(next.window).toEqual({ total: 48, start: loaded, end: 48, oversized: 0 });
+    const row = next.tables[0].rows.at(-1);
+    expect(next.counts.update).toBe(48 - loaded);
+    const selection = requireBatchSyncSelection(next.tables, [next.counts.update - 1]);
+    expect(await apply(app, selectSqliteBatchSyncClaim(next.groups, selection, a), 'sqlite-sync-window-bytes'))
+      .toMatchObject({ outcome: 'committed', fact: { appliedRows: 1 } });
+    expect(diskValue(a, "SELECT group_concat(id) FROM b WHERE substr(note,1,4)='new-'")).toBe(row.key[0].value);
+  });
+
   it('跨文件在同一事务中提交所选插入、更新、删除，保留未选行与左侧原值', async () => {
     const a = fixture('left'), b = fixture('right'), { runtime: app } = runtime([a, b]);
     seed(a, "CREATE TABLE ledger(id INTEGER PRIMARY KEY, v); INSERT INTO ledger VALUES(1,X'00FF80'),(2,'新值'),(4,NULL);");

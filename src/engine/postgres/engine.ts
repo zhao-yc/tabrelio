@@ -1045,6 +1045,7 @@ export class PostgresEngine {
       throw Error(postgresDataSyncZh.stale);
     const prepared = await this.withCompareTask(input.taskId, left, right, input, compare => preparePostgresBatchSync(input, compare));
     if (!prepared) return null;
+    if (!prepared.groups.length) return prepared.preview;
     const expires = Date.now() + postgresDataSyncLimits.lifetimeMs;
     const id = prepared.preview.previewId;
     this.batchSync = { ...prepared, owner, revision: connectionRevision, expires, sourceId: left.id, target: input.target };

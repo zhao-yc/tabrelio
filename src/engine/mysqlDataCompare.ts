@@ -2,7 +2,7 @@ import { mappedColumns, mappedKeyNames, type CompareSide } from '../shared/dataC
 import { compareFilterColumn } from '../shared/dataComparePairFilter';
 import { randomUUID } from 'node:crypto';
 import type { CellValue, TaskEvent } from '../shared/contracts';
-import { batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewBudget, requireBatchSyncFilterScope, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
+import { batchSyncApplySchema, batchSyncConfirmation, batchSyncPreviewRow, createBatchSyncPreviewWindow, requireBatchSyncFilterScope, requireBatchSyncSelection, type BatchSyncPreview } from '../shared/dataCompareBatchSync';
 import { mysqlBatchSyncPreviewSchema } from '../shared/mysqlBatchSync';
 import { mysqlDataCompareSchema, mysqlDataCompareZh as text, mysqlDataSyncZh } from '../shared/mysqlDataCompare';
 import { postgresDataCompareLimits as limits, postgresDataSyncLimits as syncLimits,
@@ -249,7 +249,7 @@ export class MysqlDataCompareTasks {
       const groups: MysqlSyncGroup[] = [], tables: BatchSyncPreview<CellValue>['tables'] = [];
       const counts = { insert: 0, update: 0, delete: 0 };
       const actions = { 'source-only': 'insert', 'target-only': 'delete', different: 'update' } as const;
-      const reserve = createBatchSyncPreviewBudget();
+      const candidates = createBatchSyncPreviewWindow(input.windowOffset);
       for (const pair of input.pairs) {
         const target = { ...input.target, table: pair.target };
         const { result, evidence } = await compare({
@@ -265,8 +265,8 @@ export class MysqlDataCompareTasks {
           if (!input.actions.includes(action)) continue;
           const row = evidence?.rows[index];
           if (!row) throw Error('右侧表不能生成同步证据：' + table);
-          const detail = batchSyncPreviewRow(action, difference, columns, row, pair.mapping);
-          reserve(detail);
+          const detail = candidates.include(() => batchSyncPreviewRow(action, difference, columns, row, pair.mapping));
+          if (!detail) continue;
           tableCounts[action]++; counts[action]++;
           rows.push(row); details.push(detail);
         }
@@ -275,13 +275,15 @@ export class MysqlDataCompareTasks {
           tables.push({ table, confirmation: table, counts: tableCounts, rows: details });
         }
       }
-      if (!groups.length) return null;
+      const window = candidates.range();
+      if (!groups.length && !window) return null;
       const confirmation = batchSyncConfirmation(tables.map(table => table.confirmation));
-      const report = { previewId: randomUUID(), confirmation, counts, tables };
+      const report = { previewId: randomUUID(), confirmation, counts, tables, ...(window ? { window } : {}) };
       return { groups, report };
     }));
     if (!prepared) return null;
     const { groups, report } = prepared;
+    if (!groups.length) return report;
     this.batch = { ...scope, expires: Date.now() + syncLimits.lifetimeMs, sourceId: input.source.connectionId, groups, report };
     setTimeout(() => { if (this.batch?.report.previewId === report.previewId) this.batch = undefined; }, syncLimits.lifetimeMs).unref();
     return report;
