@@ -19,7 +19,7 @@ interface Field {
 }
 
 /** 转换读取到的原生值，同时构造与 PostgreSQL 实际存储值比较的标量表示。 */
-export function mysqlPostgresColumn(source: MysqlColumn, target: PostgresTableColumn, oid: string): Field {
+export function mysqlPostgresColumn(source: MysqlColumn, target: Pick<PostgresTableColumn, 'name'>, oid: string): Field {
   const name = quote(target.name), kind = source.typeName;
   const incompatible = () => Error('来源字段「' + source.name + '」的值无法完整写入目标字段「' + target.name + '」');
   const field = (cast: string, convert: (value: string) => string, actual = name + '::pg_catalog.text'): Field => ({
@@ -33,6 +33,19 @@ export function mysqlPostgresColumn(source: MysqlColumn, target: PostgresTableCo
   if (source.binary && oid === '17') return {
     ...field('bytea', value => value), convert: raw => ({ input: '\\x' + raw.toLowerCase() }),
   };
+  if (kind === 'JSON' && oid === '114') return field('json', value => {
+    if (value.includes('\0')) throw incompatible();
+    return value;
+  });
+  if (kind === 'BIT' && oid === '1560') {
+    const width = Number(/^bit\s*\(\s*(\d+)\s*\)$/i.exec(source.type)?.[1] ?? 1);
+    if (!Number.isInteger(width) || width < 1 || width > 64) throw incompatible();
+    return field('bit(' + width + ')', value => {
+      const bits = BigInt(value).toString(2);
+      if (bits.length > width || bits.startsWith('-')) throw incompatible();
+      return bits.padStart(width, '0');
+    });
+  }
   const integer = postgresIntegers.get(oid);
   if (integerTypes.has(kind) && integer) return field(integer, value => {
     const normalized = BigInt(value);

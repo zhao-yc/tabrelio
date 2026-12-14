@@ -766,6 +766,8 @@ MySQL 和 MariaDB 的收集区还提供「复制已收集记录到已有表」�
 
 从 MySQL 或 MariaDB InnoDB 表追加到已有 PostgreSQL 普通表或本地分区表时，可映射无符号大整数到 `numeric`、`0`／`1` 到布尔值、变长文本和二进制到对应 PostgreSQL 字段。DATETIME 按无时区时间传输，TIMESTAMP 按 UTC 写入带时区时间戳。回读比较包括数值精度、小数秒、文本、空值、字节和有限浮点数。目标舍入、截断或约束拒绝会回滚整批记录。
 
+从 MySQL 或 MariaDB 传到 PostgreSQL 时，还可逐表选择「新建表并复制数据」或「仅新建表结构」。选好目标 schema 和表名后可以改名或省略字段，同一批也能追加到已有 PostgreSQL 表。建表预览列出转换后的字段、主键、可完整迁移的 B-tree 索引、已明确配对的外键，以及需要手动调整的定义。可转换的自增列保留下一编号，JSON 按 PostgreSQL `json` 存储。确认期间若目标被占名会停止。新表、索引、外键和数据写入在同一 PostgreSQL 事务中验证与提交。
+
 暂存表页记录或查询结果后，打开「数据库工具 → 传输暂存记录」，选择数据库类型、连接及目标。在 MySQL 或 MariaDB 下选择已有 InnoDB 表并继续追加。读取目标结构后，核对字段映射，填写时间解释偏移，再预览并确认提交。关闭预览会保留暂存，确认提交后关闭窗口会清除本批暂存。[跨库记录传输](development/query-network-record-transfer-20261106.md)
 
 目标是 PostgreSQL 或 SQLite 时，在同一入口选中已有表后点「打开目标并映射字段」。加入草稿后，仍需在目标表预览并确认提交。加入草稿前取消可以再次使用本批暂存。[PostgreSQL 和 SQLite 目标](development/postgres-record-transfer-20261106.md#从数据库工具选择目标)

@@ -27,10 +27,14 @@ const table = z.object({
   filter: filter.optional(),
 }).strict();
 const reverseTable = z.object({ source: mysqlBackupTableName, target: postgresTable,
+  mode: z.enum(['append', 'create', 'create-structure']).optional(),
   fields: fields.refine(fields => new Set(fields.map(field => field.source.toLowerCase())).size === fields.length &&
     new Set(fields.map(field => field.target)).size === fields.length, '源字段和目标字段均不能重复映射'),
   filter: filter.refine(value => !value.group, 'MySQL／MariaDB 来源使用平铺筛选条件').optional(),
-}).strict();
+}).strict().refine(value => value.mode !== 'create-structure' || !value.filter, '仅建结构时无需设置记录筛选');
+export function mysqlPostgresCreatesTable(mode: z.infer<typeof reverseTable>['mode']) {
+  return mode === 'create' || mode === 'create-structure';
+}
 const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter> }[] }) =>
   new TextEncoder().encode(JSON.stringify(input.tables.map(table => table.filter))).length <= limits.filterBytes;
 export const postgresMysqlTransferPreviewSchema = endpoints.extend({
@@ -56,8 +60,9 @@ export type CrossEngineTransferApplyInput = z.infer<typeof crossEngineTransferAp
 export interface PostgresMysqlTransferPreview {
   previewId: string;
   expiresAt: string;
-  tables: { source: string; target: string; records: number; defaultFields: string[] }[];
+  tables: { source: string; target: string; records: number; defaultFields: string[];
+    creation?: { statements: string[]; notes: string[]; structureOnly: boolean } }[];
   records: number;
 }
-export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number }[]; message?: string } |
+export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true }[]; message?: string } |
   { status: 'rolledBack' | 'unknown'; message: string };

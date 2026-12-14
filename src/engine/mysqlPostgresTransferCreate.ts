@@ -1,0 +1,218 @@
+import { createHash } from 'node:crypto';
+import { postgresDdlLiteral, postgresDdlText, postgresNewIdentifier } from '../shared/postgresCreateTable';
+import { postgresIdentifier as quote, postgresRelationName } from '../shared/postgresSql';
+import type { ReadColumnDefault } from '../shared/tableColumnPatches';
+import type { MysqlPostgresTransferPreviewInput } from '../shared/postgresMysqlTransfer';
+import type { TransferTable } from './mysqlDataTransfer';
+import type { PostgresConnection } from './postgres/connection';
+import { preflightPostgresNewRelation } from './postgres/relationPreflight';
+import { readPostgresTransferRelation } from './postgres/tableTransfer';
+import { readRelation } from './postgres/tableWorkspace';
+
+type Column = TransferTable['columns'][number];
+type Entry = MysqlPostgresTransferPreviewInput['tables'][number];
+type ProjectedType = { sql: string; display: string; oid: string; range?: [string, string]; identityMax?: string; character?: true };
+const intBits = new Map([['TINYINT', 8n], ['SMALLINT', 16n], ['MEDIUMINT', 24n], ['INT', 32n], ['INTEGER', 32n], ['BIGINT', 64n]]);
+const plain = (sql: string, oid: string, display = sql): ProjectedType => ({ sql, display, oid });
+const safeInteger = /^\d{1,20}$/;
+const defaultNumber = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const objectName = (table: string, name: string) => 'tabrelio_' + createHash('sha256').update(JSON.stringify([table, name])).digest('hex').slice(0, 24);
+const actionCode = { 'NO ACTION': 'a', RESTRICT: 'r', CASCADE: 'c', 'SET NULL': 'n' } as const;
+
+/** 只从原生已解析类型推导目标 SQL；拓宽的整数仍用 CHECK 保留原始取值范围。 */
+export function mysqlPostgresCreateType(column: Pick<Column, 'type' | 'typeName' | 'binary' | 'name'>): ProjectedType {
+  const { typeName: kind, type } = column, unsigned = /\b(?:UNSIGNED|ZEROFILL)\b/i.test(type);
+  const bits = intBits.get(kind);
+  if (bits !== undefined) {
+    const needed = unsigned ? bits + 1n : bits;
+    const lower = unsigned ? 0n : -(1n << (bits - 1n)), upper = (1n << (unsigned ? bits : bits - 1n)) - 1n;
+    const range: [string, string] = [String(lower), String(upper)];
+    if (needed > 64n) return { ...plain('numeric(20,0)', '1700'), range };
+    const native = needed <= 16n ? plain('smallint', '21') : needed <= 32n ? plain('integer', '23') : plain('bigint', '20');
+    return { ...native, ...(unsigned || ![16n, 32n, 64n].includes(bits) ? { range } : {}), identityMax: String(upper) };
+  }
+  const length = Number(/\(\s*(\d+)\s*\)/.exec(type)?.[1]);
+  if (kind === 'CHAR' || kind === 'VARCHAR') {
+    if (Number.isInteger(length) && length > 0 && length <= 65535)
+      return { ...plain('varchar(' + length + ')', '1043', 'character varying(' + length + ')'), character: true };
+  }
+  if (/^(TINY|MEDIUM|LONG)?TEXT$/.test(kind)) return { ...plain('text', '25'), character: true };
+  if (column.binary) return plain('bytea', '17');
+  if (kind === 'DECIMAL' || kind === 'NUMERIC') {
+    const match = /^(?:decimal|numeric)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)/i.exec(type);
+    const precision = Number(match?.[1]), scale = Number(match?.[2] ?? 0);
+    if (Number.isInteger(precision) && precision >= 1 && precision <= 65 && scale <= precision) {
+      const sql = 'numeric(' + precision + ',' + scale + ')';
+      if (!unsigned) return plain(sql, '1700');
+      const maximum = (precision === scale ? '0' : '9'.repeat(precision - scale)) + (scale ? '.' + '9'.repeat(scale) : '');
+      return { ...plain(sql, '1700'), range: ['0', maximum] };
+    }
+  }
+  if (kind === 'DATE') return plain('date', '1082');
+  if (kind === 'DATETIME' || kind === 'TIMESTAMP') {
+    const precision = Number.isInteger(length) ? length : 0;
+    if (precision <= 6) return plain((kind === 'DATETIME' ? 'timestamp' : 'timestamptz') + '(' + precision + ')',
+      kind === 'DATETIME' ? '1114' : '1184', 'timestamp(' + precision + ') ' + (kind === 'DATETIME' ? 'without' : 'with') + ' time zone');
+  }
+  if (kind === 'BIT') {
+    const width = Number.isInteger(length) ? length : 1;
+    if (width >= 1 && width <= 64) return plain('bit(' + width + ')', '1560');
+  }
+  if (kind === 'FLOAT') return plain('real', '700');
+  if (kind === 'DOUBLE') return plain('double precision', '701');
+  if (kind === 'JSON') return plain('json', '114');
+  throw Error('来源字段「' + column.name + '」的类型暂时无法转换为 PostgreSQL 新表；可取消映射该字段或选用已有目标表');
+}
+
+function literalDefault(value: ReadColumnDefault, column: Column, target: ProjectedType): string | undefined {
+  if (value.kind !== 'literal') return;
+  if (value.valueType === 'binary' && column.binary && value.encoding === 'hex' && /^(?:[\da-f]{2})*$/i.test(value.value))
+    return postgresDdlLiteral('\\x' + value.value) + '::bytea';
+  if (target.oid === '1560' && value.valueType === 'binary' && value.encoding === 'bits' && /^[01]+$/.test(value.value))
+    return postgresDdlLiteral(value.value.padStart(Number(target.sql.slice(4, -1)), '0')) + '::' + target.sql;
+  if (value.valueType === 'number' && defaultNumber.test(value.value)) return postgresDdlLiteral(value.value) + '::' + target.sql;
+  if (value.valueType !== 'text' || column.binary || !postgresDdlText.safeParse(value.value).success) return;
+  if (['date', 'timestamp', 'timestamptz'].some(type => target.sql.startsWith(type)) && /^0000-|^\d{4}-00-|^\d{4}-\d{2}-00/.test(value.value)) return;
+  const text = target.oid === '1184' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value.value) ? value.value + '+00' : value.value;
+  return postgresDdlLiteral(text) + '::' + target.sql;
+}
+
+export interface MysqlPostgresCreation {
+  schemaOid: string; sql: string; statements: string[]; foreign: string[]; notes: string[];
+  reserved: string[]; parents: string[]; verify(): Promise<void>;
+  mapped: { column: { name: string }; oid: string }[];
+}
+
+/** 在只读预览或执行事务中构造同一份建表计划，外键只重绑到本批明确配对的父表。 */
+export async function prepareMysqlPostgresCreate(connection: PostgresConnection, input: MysqlPostgresTransferPreviewInput,
+  entry: Entry, table: TransferTable): Promise<MysqlPostgresCreation> {
+  const origin = table.creationSource;
+  if (!origin) throw Error('新表的来源字段目录不完整');
+  const { schema, name } = postgresRelationName(entry.target), sql = quote(schema) + '.' + quote(name);
+  postgresNewIdentifier.parse(schema);
+  postgresNewIdentifier.parse(name);
+  const sources = new Map(table.columns.map(column => [column.name, column]));
+  const native = new Map(origin.columns.map(column => [column.name, column]));
+  const names = new Map(entry.fields.map(field => [field.source, field.target]));
+  const notes: string[] = [];
+  const children: string[] = [];
+  const comments: string[] = [];
+  const fields = entry.fields.map(mapping => {
+    const source = sources.get(mapping.source), definition = native.get(mapping.source);
+    if (!source || !definition) throw Error('来源字段「' + mapping.source + '」已不存在');
+    const type = mysqlPostgresCreateType(source), name = postgresNewIdentifier.parse(mapping.target), field = quote(name);
+    if (source.generated) notes.push('生成字段「' + source.name + '」按普通字段保存，已存在的计算结果随数据复制');
+    if (source.onUpdate) notes.push('字段「' + source.name + '」的自动更新时间需要在目标重新配置');
+    if (source.typeName === 'CHAR') notes.push('定长字段「' + source.name + '」转换为 PostgreSQL varchar');
+    const parts = [field, type.sql];
+    let identity: { start: string; max: string; sequence: string } | undefined;
+    if (definition.autoIncrement) {
+      const start = origin.autoIncrement, max = type.identityMax;
+      if (max && start && safeInteger.test(start) && BigInt(start) >= 1n && BigInt(start) <= BigInt(max) && origin.step === '1' && origin.offset === '1') {
+        const sequence = objectName(sql, 'identity:' + name);
+        children.push(sequence);
+        identity = { start, max, sequence };
+        parts.push('GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME ' + quote(schema) + '.' + quote(sequence) + ' START WITH ' + start + ' MAXVALUE ' + max + ')');
+      } else notes.push('自增字段「' + source.name + '」保留数值，自增序列需要在目标重新配置');
+    }
+    if (!definition.nullable) parts.push('NOT NULL');
+    let hasDefault = !!identity;
+    if (!identity) {
+      const value = literalDefault(definition.default, source, type);
+      if (value) { parts.push('DEFAULT ' + value); hasDefault = true; }
+      else if (definition.default.kind !== 'none' && definition.default.kind !== 'null') notes.push('字段「' + source.name + '」的默认值需要在目标重新配置');
+    }
+    if (type.range) parts.push('CHECK (' + field + ' BETWEEN ' + type.range[0] + ' AND ' + type.range[1] + ')');
+    if (definition.comment && postgresDdlText.safeParse(definition.comment).success)
+      comments.push('COMMENT ON COLUMN ' + sql + '.' + field + ' IS ' + postgresDdlLiteral(definition.comment));
+    return { name, type, nullable: definition.nullable, identity, hasDefault, definition: parts.join(' ') };
+  });
+  if (fields.some(field => field.type.character)) notes.push('字符字段使用目标数据库的排序规则，大小写及空格比较规则可能变化');
+  for (const check of table.checks) notes.push('来源 CHECK「' + check.name + '」需要在目标重新配置');
+  if (origin.comment && postgresDdlText.safeParse(origin.comment).success) comments.unshift('COMMENT ON TABLE ' + sql + ' IS ' + postgresDdlLiteral(origin.comment));
+  const indexes: string[] = [], primary: string[] = [];
+  for (const index of table.indexes) {
+    const columns = index.parts.map(part => part.columnName && names.get(part.columnName));
+    if (index.method !== 'BTREE' || index.parts.some(part => part.prefixLength !== undefined || part.expressionSql) || columns.some(column => !column)) {
+      notes.push('来源索引「' + index.name + '」的索引方式或字段映射需要在目标重新配置');
+      continue;
+    }
+    const allocated = objectName(sql, 'index:' + index.name);
+    children.push(allocated);
+    const parts = columns.map((column, i) => quote(column!) + (index.parts[i].direction === 'desc' ? ' DESC' : ''));
+    if (index.kind === 'primary') {
+      primary.push(...columns as string[]);
+      continue;
+    }
+    indexes.push('CREATE ' + (index.kind === 'unique' ? 'UNIQUE ' : '') + 'INDEX ' + quote(allocated) + ' ON ' + sql + ' (' + parts.join(', ') + ')');
+  }
+  const primaryName = objectName(sql, 'index:' + table.indexes.find(index => index.kind === 'primary')?.name);
+  const definitions = fields.map(field => field.definition);
+  if (primary.length) definitions.push('CONSTRAINT ' + quote(primaryName) + ' PRIMARY KEY (' + primary.map(quote).join(', ') + ')');
+  const foreign: string[] = [];
+  const expectedKeys: { name: string; target: Entry; local: string[]; remote: string[]; update: string; remove: string }[] = [];
+  for (const key of table.foreignKeys) {
+    const candidates = input.tables.filter(table => table.source === key.parent.table);
+    const target = key.parent.database !== input.source.database ? undefined : key.parent.table === entry.source ? entry : candidates.length === 1 ? candidates[0] : undefined;
+    const remoteNames = new Map(target?.fields.map(field => [field.source, field.target]));
+    const local = key.childColumns.map(column => names.get(column));
+    const remote = key.parentColumns.map(column => remoteNames.get(column));
+    if (!target || local.some(column => !column) || remote.some(column => !column)) {
+      notes.push('外键「' + key.name + '」需要为父表及全部引用字段设置唯一配对');
+      continue;
+    }
+    const name = objectName(sql, 'foreign:' + key.name);
+    const parent = postgresRelationName(target.target);
+    foreign.push('ALTER TABLE ' + sql + ' ADD CONSTRAINT ' + quote(name) + ' FOREIGN KEY (' + local.map(column => quote(column!)).join(', ') +
+      ') REFERENCES ' + quote(parent.schema) + '.' + quote(parent.name) + ' (' + remote.map(column => quote(column!)).join(', ') +
+      ') ON UPDATE ' + key.onUpdate + ' ON DELETE ' + key.onDelete + ' DEFERRABLE INITIALLY IMMEDIATE');
+    expectedKeys.push({ name, target, local: local as string[], remote: remote as string[], update: actionCode[key.onUpdate], remove: actionCode[key.onDelete] });
+  }
+  const schemaOid = await preflightPostgresNewRelation(connection, { database: input.target.database, schema }, name,
+    [...fields.map(field => field.name), ...expectedKeys.map(key => key.name)], '表', children);
+  const types = await connection.query('SELECT 1 FROM pg_catalog.pg_type WHERE typnamespace=$1::oid AND typname::text=$2 LIMIT 1',
+    [schemaOid, name], { rows: 1, bytes: 256 });
+  if (types.rows.length) throw Error('目标 schema 已存在同名类型 ' + quote(name));
+  const statements = ['CREATE TABLE ' + sql + ' (\n  ' + definitions.join(',\n  ') + '\n)', ...indexes, ...comments];
+  return { schemaOid, sql, statements, foreign, notes, mapped: fields.map(field => ({ column: { name: field.name }, oid: field.type.oid })),
+    reserved: [name, ...children].map(relation => quote(schema) + '.' + quote(relation)),
+    parents: expectedKeys.map(key => key.target.target), async verify() {
+      const relation = await readPostgresTransferRelation(connection, entry.target, { insert: true, update: false, delete: false });
+      if (relation.kind !== 'r' || relation.columns.length !== fields.length || relation.columns.some((field, i) =>
+        field.name !== fields[i].name || field.type !== fields[i].type.display || field.nullable !== fields[i].nullable ||
+        field.defaultValue !== fields[i].hasDefault || relation.typeOids[i] !== fields[i].type.oid) ||
+        JSON.stringify(relation.keys) !== JSON.stringify(primary)) throw Error('新表「' + entry.target + '」的字段、类型或主键与预览不同');
+      const catalogue = await connection.query(`
+        SELECT c.relnamespace::text,
+          ARRAY(SELECT i.relname::text FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid=ix.indexrelid
+                WHERE ix.indrelid=c.oid AND ix.indisvalid ORDER BY i.relname)::text,
+          (SELECT pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(a.attname, s.seqstart::text, s.seqmax::text, seq.relname) ORDER BY a.attnum)::text
+           FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_depend d ON d.refobjid=a.attrelid AND d.refobjsubid=a.attnum AND d.deptype='i'
+           JOIN pg_catalog.pg_sequence s ON s.seqrelid=d.objid JOIN pg_catalog.pg_class seq ON seq.oid=s.seqrelid
+           WHERE a.attrelid=c.oid AND a.attidentity='d')
+        FROM pg_catalog.pg_class c WHERE c.oid=$1::oid`, [relation.oid], { rows: 1, bytes: 64 * 1024 });
+      const actual = catalogue.rows[0];
+      const expectedIndexes = children.filter(name => !fields.some(field => field.identity?.sequence === name)).sort();
+      const expectedIdentities = fields.flatMap(field => field.identity ? [[field.name, field.identity.start, field.identity.max, field.identity.sequence]] : []);
+      if (catalogue.truncated || actual?.c0 !== schemaOid || actual.c1 !== '{' + expectedIndexes.join(',') + '}' ||
+        JSON.stringify(actual.c2 === null ? [] : JSON.parse(String(actual.c2))) !== JSON.stringify(expectedIdentities))
+        throw Error('新表「' + entry.target + '」的索引、schema 或自增序列与预览不同');
+      const keys = await connection.query(`SELECT f.conname, f.confrelid::text, f.confupdtype, f.confdeltype, f.convalidated,
+        (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY k.ordinality)::text FROM pg_catalog.unnest(f.conkey) WITH ORDINALITY k(attnum, ordinality)
+         JOIN pg_catalog.pg_attribute a ON a.attrelid=f.conrelid AND a.attnum=k.attnum),
+        (SELECT pg_catalog.jsonb_agg(a.attname ORDER BY k.ordinality)::text FROM pg_catalog.unnest(f.confkey) WITH ORDINALITY k(attnum, ordinality)
+         JOIN pg_catalog.pg_attribute a ON a.attrelid=f.confrelid AND a.attnum=k.attnum)
+        FROM pg_catalog.pg_constraint f WHERE f.conrelid=$1::oid AND f.contype='f'`, [relation.oid], { rows: 257, bytes: 512 * 1024 });
+      if (keys.truncated || keys.rows.length !== expectedKeys.length) throw Error('新表外键数量与预览不同');
+      const byName = new Map(keys.rows.map(row => [row.c0, row]));
+      const parents = new Map<string, string>([[entry.target, relation.oid]]);
+      for (const key of expectedKeys) {
+        const row = byName.get(key.name);
+        let parent = parents.get(key.target.target);
+        if (!parent) { parent = (await readRelation(connection, key.target.target)).oid; parents.set(key.target.target, parent); }
+        if (!row || row.c1 !== parent || row.c2 !== key.update || row.c3 !== key.remove || row.c4 !== 't' ||
+          JSON.stringify(JSON.parse(String(row.c5))) !== JSON.stringify(key.local) ||
+          JSON.stringify(JSON.parse(String(row.c6))) !== JSON.stringify(key.remote)) throw Error('新表外键绑定与预览不同');
+      }
+    } };
+}

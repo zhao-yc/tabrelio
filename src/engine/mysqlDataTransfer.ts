@@ -6,7 +6,7 @@ import { mysqlDataTransferLimits as limits, mysqlDataTransferTableKey,
 import { buildTableFilterSql, tableReadTextLiteral } from '../shared/tableReadSql';
 import { validateTableAutoIncrement } from '../shared/tableAutoIncrement';
 import { validateTableEncodingPair, type TableEncodingPair } from '../shared/tableDefaultEncoding';
-import { assertTableStructureExportable, readControlledTimestampDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
+import { assertTableStructureExportable, readControlledTimestampDefault, type ReadColumnDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { ParsedIndex } from '../shared/tableIndexPatches';
 import { completionQuery } from './completionQuery';
 import { readTransferChecks, type TransferCheck } from './mysqlDataTransferChecks';
@@ -47,6 +47,8 @@ export interface TransferTable {
   indexes: readonly ParsedIndex[]; foreignKeys: TransferForeignKey[]; checks: TransferCheck[];
   storage?: SchemaRowStorage; indexColumns?: [string, InnoDbIndexColumn][]; usesDefaultRowFormat?: true;
   requiredEncodings?: TableEncodingPair[];
+  creationSource?: { columns: { name: string; nullable: boolean; default: ReadColumnDefault; comment?: string; autoIncrement: boolean }[];
+    autoIncrement?: string; step?: string; offset?: string; comment?: string };
   portableDefinition?: { key: string; tableEncoding: TableEncodingPair; encodings: StructureColumnEncoding[];
     columnItems: { name: string; index: number }[] } | { reason: string };
   portableSql?: true;
@@ -125,8 +127,8 @@ export async function readTransferAutoIncrement(context: StructureTaskContext, e
 
 /** 保留服务器原定义和完整的跨库引用，供后续配对及目标回读。 */
 export async function readTransferTable(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string,
-  { preserveTableOptions = false, explicitEncoding = false, portableSql = false, lockedForeignKeys = false }: {
-    preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean; lockedForeignKeys?: boolean;
+  { preserveTableOptions = false, explicitEncoding = false, portableSql = false, lockedForeignKeys = false, creationSource = false }: {
+    preserveTableOptions?: boolean; explicitEncoding?: boolean; portableSql?: boolean; lockedForeignKeys?: boolean; creationSource?: boolean;
   } = {}): Promise<TransferTable> {
   const read = await readSchemaComparisonTarget(context, { ...endpoint, table: name }, { storage: preserveTableOptions }), doc = structureDocumentOf(read);
   const indexes = readSchemaCompareIndexes(doc);
@@ -286,7 +288,23 @@ export async function readTransferTable(context: StructureTaskContext, endpoint:
       columnItems: baseItems.flatMap(({ item }, index) => item.kind === 'column' ? [{ name: item.name, index }] : []),
     };
   }
-  return { name, items, ...(portableDefinition ? { portableDefinition } : {}),
+  let crossEngine: TransferTable['creationSource'];
+  if (creationSource) {
+    const nullability = new Map(read.nullability);
+    const columns = doc.columns.map(column => ({ name: column.name, nullable: nullability.get(column.name) === true,
+      default: column.default, comment: column.comment, autoIncrement: column.attributes.some(attribute => attribute.kind === 'auto-increment') }));
+    const option = options.find(option => option.key === 'COMMENT');
+    const comment = option ? tableDefinitionTokens(option.sql, read.context).find(token => token.kind === 'string')?.value : undefined;
+    crossEngine = { columns, comment };
+    if (columns.some(column => column.autoIncrement)) {
+      const { rows } = await structureTaskQuery<{ step: string; offset: string }[]>(context,
+        'SELECT CAST(@@SESSION.auto_increment_increment AS CHAR) AS step, CAST(@@SESSION.auto_increment_offset AS CHAR) AS `offset`');
+      crossEngine.autoIncrement = await readTransferAutoIncrement(context, endpoint, name);
+      crossEngine.step = rows[0]?.step;
+      crossEngine.offset = rows[0]?.offset;
+    }
+  }
+  return { name, items, ...(portableDefinition ? { portableDefinition } : {}), ...(crossEngine ? { creationSource: crossEngine } : {}),
     options: creationOptions, ...(requiredEncodings ? { requiredEncodings } : {}), ...(autoIncrement !== undefined ? { autoIncrement } : {}),
     ...(read.rowStorage ? { storage: read.rowStorage, indexColumns,
       ...(usesDefaultRowFormat && read.rowStorage.format !== 'COMPRESSED' ? { usesDefaultRowFormat: true as const } : {}) } : {}),
@@ -580,7 +598,7 @@ export function assertTransferJsonVersion(version: string, tables: readonly Tran
   const patch = /^8\.0\.(\d+)(?!\d)/.exec(version)?.[1];
   if (patch !== undefined && Number(patch) < 21 && tables.some(table => table.dialect === 'mysql' &&
     table.columns.some(column => column.typeName === 'JSON')))
-    throw Error('MySQL JSON 数据传输的两端均需 MySQL 8.0.21 或更新的受支持版本');
+    throw Error('MySQL JSON 数据传输需要 MySQL 8.0.21 或更新的受支持版本');
 }
 
 /** MySQL 的 SQL 原生标记可能在转 JSON 文本时丢失；同一条读流检查根值和各层成员。 */
