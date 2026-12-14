@@ -44,6 +44,11 @@ function updateChoices<Key extends string>(selected: Key[], choices: BulkChoice<
   return checked ? [...new Set([...selected, ...keys])] : selected.filter(key => !keys.has(key));
 }
 
+function updateTableSelection({ copyPartitions, ...plan }: Staged, selected: string[]): Staged {
+  const copies = copyPartitions?.filter(id => selected.includes(id));
+  return { ...plan, selected, ...(copies?.length ? { copyPartitions: copies } : {}) };
+}
+
 function comparisonSummary(result: Result | undefined) {
   if (!result) return text.pending;
   if ('error' in result) return `${text.failed} · ${result.error}`;
@@ -122,7 +127,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   onSingle(sides: Sides): void;
   onDirtyChange(value: boolean): void;
   onRefresh(id: string): void;
-  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[] }, back: () => void, invalidate: () => void, stage: (comparison: string, selected: string[]) => void,
+  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[] }, back: () => void, invalidate: () => void,
+    stage: (comparison: string, selected: string[], copyPartitions?: string[]) => void,
     staged?: Staged): ReactNode;
 }) {
   const [sides, setSides] = useState(initial);
@@ -160,7 +166,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const active = useRef<Active | undefined>(undefined);
   const busy = !!running;
   const workCount = staged.length + createTables.length + stagedViews.length;
-  const batchReady = workCount >= 2 && workCount <= batchPairLimit;
+  const minimum = staged.some(plan => plan.copyPartitions?.length) ? 1 : 2;
+  const batchReady = workCount >= minimum && workCount <= batchPairLimit;
   const createTablePairs = createTables.length ? createTables.map(({ source, target }) => ({ source, target })) : undefined;
   const projectedPairs = [...tablePairs, ...(createTablePairs ?? [])];
   const comparedPairs: ComparedPair[] = [
@@ -189,8 +196,9 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       const { stamp, differences } = result.report;
       const choices = differences.filter(row => !row.blocked && (bulkCategory === 'all' || row.category === bulkCategory))
         .map(row => ({ key: row.id, targetOnly: row.source === undefined }));
-      const selected = staged.find(plan => plan.source === item.pair.source && plan.target === item.pair.target && plan.comparison === stamp)?.selected ?? [];
-      return choices.length ? [{ kind: 'table', plan: { source: item.pair.source, target: item.pair.target, comparison: stamp, selected }, choices }] : [];
+      const plan = staged.find(plan => plan.source === item.pair.source && plan.target === item.pair.target && plan.comparison === stamp) ??
+        { source: item.pair.source, target: item.pair.target, comparison: stamp, selected: [] };
+      return choices.length ? [{ kind: 'table', plan, choices }] : [];
     }
     if (item.kind !== 'view' || result.kind !== 'view' || bulkCategory !== 'all' && bulkCategory !== 'view') return [];
     const { stamp, differences, source } = result.report;
@@ -545,11 +553,23 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   function pickTableDifference(pair: ComparePair, report: PostgresStructureComparison, id: string, checked: boolean) {
     if (active.current || unknown || !report.differences.some(item => item.id === id && !item.blocked)) return;
     const previous = staged.find(item => item.source === pair.source);
-    const selected = previous?.comparison === report.stamp ? previous.selected : [];
+    const current = previous?.comparison === report.stamp ? previous : undefined;
+    const selected = current?.selected ?? [];
     if (checked && (selected.length >= postgresStructureSelectionLimit || !previous && workCount >= batchPairLimit)) return;
     const next = checked ? [...new Set([...selected, id])] : selected.filter(item => item !== id);
-    setStaged(current => [...current.filter(item => item.source !== pair.source), ...(next.length ?
-      [{ source: pair.source, target: pair.target, comparison: report.stamp, selected: next }] : [])]);
+    setStaged(plans => [...plans.filter(item => item.source !== pair.source), ...(next.length ?
+      [updateTableSelection(current ?? { ...pair, comparison: report.stamp, selected: [] }, next)] : [])]);
+    clearPreview(); setError('');
+  }
+
+  function pickPartitionCopy(sourceName: string, report: PostgresStructureComparison, id: string, checked: boolean) {
+    if (active.current || unknown || !report.differences.some(item => item.id === id && item.copyPartition)) return;
+    setStaged(current => current.map(plan => {
+      if (plan.source !== sourceName || plan.comparison !== report.stamp || !plan.selected.includes(id)) return plan;
+      const copies = new Set(plan.copyPartitions);
+      if (checked) copies.add(id); else copies.delete(id);
+      return updateTableSelection({ ...plan, copyPartitions: [...copies] }, plan.selected);
+    }));
     clearPreview(); setError('');
   }
 
@@ -579,7 +599,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           return;
         }
         if (selected.length === plan.selected.length) continue;
-        if (selected.length) tables.set(plan.source, { ...item.plan, selected });
+        if (selected.length) tables.set(plan.source, updateTableSelection(item.plan, selected));
         else tables.delete(plan.source);
       } else {
         const selected = updateChoices(item.plan.selected, item.choices, checked, includeTargetOnly);
@@ -652,8 +672,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     initialPair={viewEditor.pair} staged={viewEditor.staged} onRemember={keepViewPair}
     onStage={view => keepViewPair({ source: view.source, target: view.target, create: view.create }, view)}
     onBack={() => setViewEditor(undefined)} onClose={() => setViewEditor(undefined)}/>;
-  if (review) return renderPair({ ...review, tablePairs: projectedPairs, ...(createTablePairs ? { createTablePairs } : {}) }, () => setReview(undefined), invalidate, (comparison, selected) => {
-    const value = { source: review.source.table, target: review.target.table, comparison, selected };
+  if (review) return renderPair({ ...review, tablePairs: projectedPairs, ...(createTablePairs ? { createTablePairs } : {}) }, () => setReview(undefined), invalidate, (comparison, selected, copyPartitions) => {
+    const value = { source: review.source.table, target: review.target.table, comparison, selected, ...(copyPartitions ? { copyPartitions } : {}) };
     setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
     forgetResult('table', value.source, comparison);
     setNotice(text.staged); setReview(undefined); clearPreview();
@@ -761,7 +781,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             const selected = staged.find(plan => plan.source === pair.source && plan.comparison === result.report.stamp);
             return <ComparedObjectDetails key={key} label={label}>
               <PostgresTableStructureDifferences key={result.report.stamp} differences={result.report.differences} selected={selected?.selected ?? []}
-                disabled={disabled || !selected && workCount >= batchPairLimit} pick={(id, checked) => pickTableDifference(pair, result.report, id, checked)}/>
+                disabled={disabled || !selected && workCount >= batchPairLimit} pick={(id, checked) => pickTableDifference(pair, result.report, id, checked)}
+                partitionCopies={{ selected: selected?.copyPartitions ?? [], pick: (id, checked) => pickPartitionCopy(pair.source, result.report, id, checked) }}/>
             </ComparedObjectDetails>;
           }
           if (item.kind !== 'view') return null;
@@ -779,7 +800,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       </fieldset>}
       {workCount > 0 && <fieldset>
         <legend>{text.batchTitle}</legend>
-        <ul>{staged.map(table => <li key={table.source}>{table.target} · {text.stagedCount(table.selected.length)}{' '}
+        <ul>{staged.map(table => <li key={table.source}>{table.target} · {text.stagedCount(table.selected.length)}
+          {table.copyPartitions?.length ? ' · ' + text.plannedPartitionCopies(table.copyPartitions.length) : ''}{' '}
           <button disabled={busy} onClick={() => removeStage(table.source)}>{text.removePlan}</button></li>)}
           {createTables.map(table => <li key={table.source}>{table.source} → {table.target} · {table.withData
             ? table.sourceFilter ? text.plannedFilteredData : text.plannedData : text.plannedCreation}{' '}
@@ -791,7 +813,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             }}>{text.reviewView}</button>{' '}
             <button disabled={busy} onClick={() => removeView(pair)}>{text.removePlan}</button></li>)}
         </ul>
-        {workCount < 2 && <p>{text.batchMinimum}</p>}
+        {workCount < minimum && <p>{text.batchMinimum}</p>}
         {workCount > batchPairLimit && <p>{text.objectLimit(batchPairLimit)}</p>}
         <button disabled={busy || unknown || !batchReady} onClick={() => void sync(false)}>{text.batchPlan}</button>
       </fieldset>}
@@ -800,6 +822,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <p>{connections.find(item => item.id === target.connectionId)?.name ?? target.connectionId} / <strong>{preview.confirmation}</strong></p>
         <p>{text.batchRisk}</p>
         {preview.createTables?.map(table => <p key={table.source}>{table.target} · {table.rows === undefined ? text.plannedCreation : text.copyRows(table.rows)}</p>)}
+        {preview.partitionCopies?.map(table => <p key={table.source}>{table.source} → {table.target} · {text.copyRows(table.rows)}</p>)}
         {preview.views?.map(view => <div key={view.source}>
           <p>{view.target} · {view.create ? text.plannedView : text.alterView}</p>
           {view.mappedRelations.length > 0 && <ul aria-label={text.viewDependencies}>
@@ -813,7 +836,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             {drop.implicit.length ? ' · ' + drop.implicit.join('、') : ''}</p>)}
         </div>)}
         <pre className="pg-create-sql">{preview.statements.map(item => item.sql).join(';\n\n') + ';'}</pre>
-        {preview.createTables?.some(table => table.rows !== undefined) ? <p>{text.dataPreviewScope}</p>
+        {preview.partitionCopies?.length || preview.createTables?.some(table => table.rows !== undefined) ? <p>{text.dataPreviewScope}</p>
           : <StructureScriptExport key={preview.token} disabled={busy || unknown}
             save={() => invoke('postgres.structureCompare.exportSql', { token: preview.token })}/>}
         <Field label={text.batchConfirm}><input aria-label={text.batchConfirm} value={confirmation} disabled={busy}

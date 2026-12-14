@@ -64,7 +64,8 @@ export const postgresStructureCreationPairSchema = tablePair.extend({ withData: 
   '只有补建并复制数据时才能设置来源筛选，且至少启用一条条件').refine(validCreationPair, '待建表需要有效的来源限定名和目标 schema、表名');
 export const postgresStructureBatchPreviewSchema = z.object({
   taskId: z.uuid(), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
-  tables: z.array(tablePair.extend(selection)).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
+  tables: z.array(tablePair.extend({ ...selection, copyPartitions: selection.selected.optional() }).refine(({ selected, copyPartitions }) =>
+    (copyPartitions ?? []).every(id => selected.includes(id)), '只能复制已选中补建的子分区')).max(batchPairLimit).refine(distinctTables, '批量结构同步含重复表配对'),
   createTables: z.array(postgresStructureCreationPairSchema).min(1).max(postgresStructureBatchCreateLimit).optional(),
   views: z.array(postgresViewStagedSchema).min(1).max(postgresViewBatchLimits.views).optional(),
   viewPairs: z.array(z.object({ source: catalogueRelationName, target: catalogueRelationName }).strict())
@@ -73,9 +74,10 @@ export const postgresStructureBatchPreviewSchema = z.object({
 }).strict().refine(input => {
   const created = input.createTables ?? [], pairs = [...(input.tablePairs ?? input.tables), ...created];
   const views = input.views ?? [], viewPairs = input.viewPairs ?? [], staged = [...input.tables, ...created, ...views];
-  return staged.length >= 2 && staged.length <= batchPairLimit && pairs.length <= batchPairLimit &&
+  const minimum = input.tables.some(table => table.copyPartitions?.length) ? 1 : 2;
+  return staged.length >= minimum && staged.length <= batchPairLimit && pairs.length <= batchPairLimit &&
     views.length + viewPairs.length <= postgresViewBatchLimits.views && distinctTables(staged) && distinctTables([...pairs, ...views, ...viewPairs]);
-}, '批量结构同步需要 2 至 32 个不同的表或视图，表配对不能超过 32 对');
+}, '批量结构同步需要至少两项操作或补建并复制子分区，总配对不能超过 32 对');
 export const postgresStructureBatchApplySchema = postgresStructureBatchPreviewSchema.safeExtend({ token: z.uuid(), confirmation: postgresStructureScopeSchema.shape.database });
 export type PostgresStructureCompareInput = z.infer<typeof postgresStructureCompareSchema>;
 export type PostgresStructureSyncPreviewInput = z.infer<typeof postgresStructureSyncPreviewSchema>;
@@ -100,6 +102,7 @@ export interface PostgresStructureDifference {
   blocked?: string;
   removal?: PostgresStructureColumnDrop;
   foreignBinding?: { source: string; target: string; requiresPartition?: true };
+  copyPartition?: true;
 }
 export interface PostgresStructureComparison {
   stamp: string;
@@ -124,6 +127,7 @@ export interface PostgresStructureBatchPreview {
   statements: PostgresStructureBatchSql[];
   tables: (Pick<PostgresStructureSyncPreview, 'checkedColumns' | 'generationEdits' | 'columnDrops'> & { target: string })[];
   createTables?: (PostgresStructureTablePair & { rows?: number })[];
+  partitionCopies?: (PostgresStructureTablePair & { rows: number })[];
   views?: { source: string; target: string; create: boolean; mappedRelations: PostgresStructureTablePair[] }[];
 }
 
@@ -140,6 +144,8 @@ export const postgresStructureCompareZh = {
   dropRequired: '须一并选择的差异', dropImplicit: '字段移除时一并删除',
   foreignBinding: '按表配对引用目标父表',
   requiresPartition: '请同批补建引用的子分区',
+  copyPartition: '复制来源记录',
+  copyPartitionFor: (name: string) => `复制子分区 ${name} 的来源记录`,
   select: '选择', category: '类别', name: '名称', operation: '同步范围', review: '查看定义', blocked: '仅供核对',
   missing: '无', noDiff: '两侧表结构没有差异', selected: (n: number) => `已选 ${n} 项`,
   stale: '两侧结构已变化，请重新比较',

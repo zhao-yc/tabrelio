@@ -88,7 +88,8 @@ export function postgresPartitionDifferences(source: readonly PostgresPartitionM
     const blocked = !origin ? '目标独有分区需单独核对' : destination ? '已存在的分区策略需单独调整'
       : rootIssue ?? parentIssue(key);
     differences.push({ id: differenceId(key), category: 'partition', name: tableName((origin ?? destination)!),
-      source: describe(origin), target: describe(destination), blocked });
+      source: describe(origin), target: describe(destination), blocked,
+      ...(origin && !origin.key && !blocked ? { copyPartition: true } : {}) });
   }
   return differences;
 }
@@ -100,7 +101,7 @@ export async function preparePostgresPartitionAdditions(connection: PostgresConn
   const left = byBound(source), right = byBound(target);
   const names = new Map([...right].map(([key, { part }]) => [key, tableName(part)]));
   const creations = new Map<string, ReturnType<typeof postgresPartitionCreation>>();
-  const bindings: { sourceOid: string; source: string; target: string }[] = [];
+  const bindings: { sourceOid: string; source: string; target: string; difference: string; leaf: boolean }[] = [];
   for (const [key, { part, parent }] of left) {
     if (!key || !selected.has(differenceId(key))) continue;
     const targetParent = names.get(parent);
@@ -109,7 +110,7 @@ export async function preparePostgresPartitionAdditions(connection: PostgresConn
     const to = addedPartitionName(table, from);
     creations.set(key, postgresPartitionCreation(part, to, targetParent));
     names.set(key, to);
-    bindings.push({ sourceOid: part.oid, source: from, target: to });
+    bindings.push({ sourceOid: part.oid, source: from, target: to, difference: differenceId(key), leaf: !part.key });
   }
   const parts = [...creations.values()];
   const objects = parts.flatMap(part => part.names);

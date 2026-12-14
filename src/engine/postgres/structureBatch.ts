@@ -11,8 +11,9 @@ import { postgresStructurePairBindings, postgresStructureTableName } from './str
 import { preparePostgresStructureViews } from './structureViews';
 import { assertDistinctPostgresRelations } from './pairIdentity';
 import { preparePostgresTransferCreate } from './tableTransferCreate';
-import { preparePostgresStructureTransfer } from './tableTransfer';
+import { preparePostgresPartitionRowCopies, preparePostgresStructureTransfer } from './tableTransfer';
 import { postgresTransferEnumSql } from './tableTransferEnums';
+import { readPostgresTransferOrder } from './tableTransferOrder';
 import { preparePostgresTransferPartitionBatch } from './tableTransferPartitions';
 import { readPostgresPairedPartitions, type PostgresPartitionAdditionPlan } from './structurePartitions';
 
@@ -50,7 +51,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   const leftNames = new Set(operations.map(table => table.source)), rightNames = new Set(operations.map(table => table.target));
   if (leftNames.size !== operations.length || rightNames.size !== operations.length) throw Error('批量结构同步含重复表配对');
   await startPostgresStructureTransactions(source, target, writing);
-  const copiesData = createTables.some(table => table.withData);
+  const copiesPartitions = tables.some(table => table.copyPartitions?.length);
+  const copiesData = createTables.some(table => table.withData) || copiesPartitions;
   for (const connection of [source, target]) {
     // 批次的总时限仍由原双端任务管理，来源持锁时允许等待另一端完成目录核对和 DDL。
     await connection.query(`SET LOCAL idle_in_transaction_session_timeout = '${postgresTableTransferLimits.timeoutMs}ms'`, undefined, small);
@@ -60,6 +62,7 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
         await connection.query('SET LOCAL ' + setting, undefined, small);
     }
   }
+  if (copiesPartitions) await source.query('SET LOCAL row_security = off', undefined, small);
   if (writing) {
     for (const table of tableOperations.map(pair => pair.source).sort()) {
       await source.query(`LOCK TABLE ONLY ${table} IN ACCESS SHARE MODE`, undefined, small);
@@ -155,6 +158,19 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     newPlans.push({ name, source: table.source, sourceOid: origin.oid, plan, copy });
     check();
   }
+  type PartitionCopyPlans = Awaited<ReturnType<typeof preparePostgresPartitionRowCopies>>;
+  const partitionGroups: { rootOid: string; copies: PartitionCopyPlans }[] = [];
+  for (const table of tables) {
+    if (!table.copyPartitions?.length) continue;
+    const selected = new Set(table.copyPartitions);
+    const leaves = additions.get(table.target)?.bindings.filter(part => part.leaf && selected.has(part.difference)) ?? [];
+    if (leaves.length !== selected.size) throw Error('只能复制本批待建的叶分区：' + table.target);
+    const copies = await preparePostgresPartitionRowCopies(source, target, table.target, leaves, postgresTableTransferLimits.rows - rows, check);
+    rows += copies.reduce((count, copy) => count + copy.rows, 0);
+    partitionGroups.push({ rootOid: snapshots.get(table.target)!.snapshot.right.facts.oid, copies });
+  }
+  const partitionOrder = await readPostgresTransferOrder(target, partitionGroups.map(({ rootOid }) => [rootOid]), check);
+  const partitionCopies = partitionOrder.order.flatMap(index => partitionGroups[index].copies);
   const plans: { name: string; plan: Awaited<ReturnType<typeof preparePostgresStructureSync>> }[] = [];
   const serialRelations = new Set<string>();
   for (const [name, item] of snapshots) {
@@ -197,6 +213,8 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
     ? [{ name, sql: copy.advanceSql.join(';\n\n'), execute: copy.advance }] : []);
   const remaining = [...ddl('beforeData'), ...copies, ...ddl('afterData'),
     ...existingSteps.filter(step => step.phase === postgresStructurePartitionPhase),
+    ...partitionCopies.filter(copy => copy.statements.length).map(copy =>
+      ({ name: copy.target, sql: copy.statements.join(';\n\n'), execute: () => copy.copy(bytes) })),
     ...existingSteps.filter(step => step.phase >= postgresStructureForeignPhase && step.phase !== postgresStructurePartitionPhase),
     ...ddl('foreignSql'), ...ddl('triggerSql'), ...sequences, ...ddl('policySql')];
   // 显式重置建表所在表空间，并把这个会话设置纳入可单独执行的预览。
@@ -214,9 +232,11 @@ export async function preparePostgresStructureBatch(source: PostgresConnection, 
   if (Buffer.byteLength(JSON.stringify([statements, effects])) > 4 * 1024 * 1024) throw Error('批量结构同步预览超过 4 MiB，请减少所选差异');
   const stamp = createHash('sha256').update(JSON.stringify([plans.map(({ name, plan }) => [name, plan.stamp]),
     newPlans.map(({ name, sourceOid, plan, copy }) => [name, sourceOid, plan.stamp, copy?.stamp, copy?.rows]),
+    partitionCopies.map(({ source, target, rows, stamp }) => [source, target, rows, stamp]),
     viewPlans.map(({ view, plan }) => [view.target, plan.stamp])])).digest('hex');
   return { stamp, statements, tables: effects, createTables: newPlans.map(({ name, source, copy }) =>
-    ({ target: name, source, ...(copy ? { rows: copy.rows } : {}) })), views: viewPlans.map(({ view: { source, target, create }, plan }) =>
+    ({ target: name, source, ...(copy ? { rows: copy.rows } : {}) })), partitionCopies: partitionCopies.map(({ source, target, rows }) => ({ source, target, rows })),
+    views: viewPlans.map(({ view: { source, target, create }, plan }) =>
     ({ source, target, create, mappedRelations: plan.mappedRelations })),
     async apply(committing: () => void) {
       for (const step of steps) await step.execute();

@@ -38,13 +38,14 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   onBatch?(sides: Sides): void;
   onViews?(sides: Sides): void;
   onUncertain?(): void;
-  onStage?(comparison: string, selected: string[]): void;
-  staged?: { comparison: string; selected: string[] };
+  onStage?(comparison: string, selected: string[], copyPartitions?: string[]): void;
+  staged?: { comparison: string; selected: string[]; copyPartitions?: string[] };
 }) {
   const initial = { connectionId: connections.length === 1 ? connections[0].id : '', database: '', table: '' };
   const [source, setSource] = useState<Endpoint>(sides?.source ?? initial), [target, setTarget] = useState<Endpoint>(sides?.target ?? initial);
   const [report, setReport] = useState<PostgresStructureComparison>();
   const [selected, setSelected] = useState<string[]>([]);
+  const [copyPartitions, setCopyPartitions] = useState<string[]>([]);
   const [preview, setPreview] = useState<PostgresStructureSyncPreview>();
   const [confirmation, setConfirmation] = useState('');
   const [running, setRunning] = useState<'read' | 'preview' | 'apply'>();
@@ -61,15 +62,21 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
   }
   function changeEndpoint(set: (value: Endpoint) => void, value: Endpoint) {
     if (active.current || unknown) return;
-    set(value); setReport(undefined); setSelected([]); clearPreview();
+    set(value); setReport(undefined); setSelected([]); setCopyPartitions([]); clearPreview();
   }
   function pick(id: string, enabled: boolean) {
     if (active.current || unknown || (enabled && selected.length >= postgresStructureSelectionLimit)) return;
     clearPreview();
     setSelected(current => enabled ? [...current, id] : current.filter(key => key !== id));
+    if (!enabled) setCopyPartitions(current => current.filter(key => key !== id));
+  }
+  function pickPartitionCopy(id: string, enabled: boolean) {
+    if (active.current || unknown || !selected.includes(id)) return;
+    clearPreview();
+    setCopyPartitions(current => enabled ? [...new Set([...current, id])] : current.filter(key => key !== id));
   }
   async function run(operation: 'read' | 'preview' | 'apply') {
-    if (active.current || unknown || !ready || (operation !== 'read' && (!report || !selected.length)) ||
+    if (active.current || unknown || !ready || (operation !== 'read' && (!report || !selected.length || copyPartitions.length > 0)) ||
         (operation === 'apply' && (!preview || preview.confirmation !== confirmation))) return;
     const taskId = uid();
     active.current = taskId;
@@ -78,10 +85,13 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
     const input = { ...pair, comparison: report?.stamp ?? '', selected };
     try {
       if (operation === 'read') {
-        setReport(undefined); setSelected([]);
+        setReport(undefined); setSelected([]); setCopyPartitions([]);
         const result = await invoke('postgres.structureCompare.read', { ...pair, ...(sides?.createTablePairs ? { createTablePairs: sides.createTablePairs } : {}) });
         setReport(result);
-        if (staged?.comparison === result.stamp) setSelected(staged.selected);
+        if (staged?.comparison === result.stamp) {
+          setSelected(staged.selected);
+          setCopyPartitions(staged.copyPartitions ?? []);
+        }
       } else if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.preview', input));
       else {
         const outcome = await invoke('postgres.structureCompare.apply', { ...input, token: preview!.token, confirmation });
@@ -123,7 +133,8 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
         <CompareEndpoint label={text.target} connections={connections} disabled={disabled} dialect="postgres" value={target}
           change={value => changeEndpoint(setTarget, value)}/>
       </div>}
-      {report && <PostgresTableStructureDifferences key={report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}/>}
+      {report && <PostgresTableStructureDifferences key={report.stamp} differences={report.differences} selected={selected} disabled={disabled} pick={pick}
+        partitionCopies={onStage && { selected: copyPartitions, pick: pickPartitionCopy }}/>}
       {preview && <fieldset>
         <legend>{text.statements}</legend>
         <strong>{preview.confirmation}</strong>
@@ -150,9 +161,9 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
       {onViews && <button disabled={disabled} onClick={() => onViews({ source, target })}>{viewText.open}</button>}
       {busy && <button disabled={cancelling} onClick={() => void cancel()}>{text.cancel}</button>}
       <button disabled={disabled || !ready} onClick={() => void run('read')}>{text.run}</button>
-      <button disabled={disabled || !report || !selected.length} onClick={() => void run('preview')}>{text.preview}</button>
+      <button disabled={disabled || !report || !selected.length || copyPartitions.length > 0} onClick={() => void run('preview')}>{text.preview}</button>
       {onStage && <button disabled={disabled || !report || !selected.length} onClick={() => {
-        if (!active.current && report) onStage(report.stamp, selected);
+        if (!active.current && report) onStage(report.stamp, selected, copyPartitions.length ? copyPartitions : undefined);
       }}>{batchText.stage}</button>}
       <button className="primary" disabled={disabled || !preview || confirmation !== preview.confirmation} onClick={() => void run('apply')}>{text.apply}</button>
     </footer>

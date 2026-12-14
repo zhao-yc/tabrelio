@@ -6,7 +6,7 @@ type Dependency = { child: number; parent: number };
 export function orderPostgresTransferTables(count: number, dependencies: readonly Dependency[]) {
   const parents = Array.from({ length: count }, () => new Set<number>());
   for (const { child, parent } of dependencies) if (child !== parent) parents[child].add(parent);
-  // 批次最多 16 张表。先求可达关系，再用互相可达识别环。
+  // 先求批次内的可达关系，再用互相可达识别环。
   for (const via of parents.keys()) {
     for (const reachable of parents) {
       if (reachable.has(via)) for (const parent of parents[via]) reachable.add(parent);

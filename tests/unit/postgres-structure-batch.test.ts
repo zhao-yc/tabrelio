@@ -26,6 +26,15 @@ it('批量 IPC 拒绝重复表、重复选择和仅含一张表的计划', () =>
   }
 });
 
+it('单个父表可补建并复制已选子分区，复制选项不能另行指定表或未选分区', () => {
+  const preview = request(), partition = JSON.stringify(['partition', 'leaf']);
+  const table = { ...preview.tables[0], selected: [partition], copyPartitions: [partition] };
+  expect(validateCommand('postgres.structureCompare.batch.preview', { ...preview, tables: [table] })).toEqual({ ...preview, tables: [table] });
+  for (const changed of [[partition, partition], ['未选分区'], []])
+    expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, tables: [{ ...table, copyPartitions: changed }] })).toThrow();
+  expect(() => validateCommand('postgres.structureCompare.batch.preview', { ...preview, tables: [{ ...table, sql: 'SELECT 1' }] })).toThrow();
+});
+
 it('已有表与待建表共享批量请求，拒绝名称冲突和额外的数据写入选项', () => {
   const regular = request(), [existing, creation] = regular.tables;
   const newTable = { source: creation.source, target: '"部署 区"."异名新表"' };

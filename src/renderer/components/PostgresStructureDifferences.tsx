@@ -15,11 +15,12 @@ export function ColumnDropEffects({ drop }: { drop: PostgresStructureColumnDrop 
   </>;
 }
 
-export function PostgresTableStructureDifferences({ differences, selected, disabled, pick }: {
+export function PostgresTableStructureDifferences({ differences, selected, disabled, pick, partitionCopies }: {
   differences: readonly PostgresStructureDifference[];
   selected: readonly string[];
   disabled: boolean;
   pick(id: string, checked: boolean): void;
+  partitionCopies?: { selected: readonly string[]; pick(id: string, checked: boolean): void };
 }) {
   const [page, setPage] = useState(0);
   const pages = Math.ceil(differences.length / pageSize);
@@ -42,7 +43,10 @@ export function PostgresTableStructureDifferences({ differences, selected, disab
               <div><strong>{tableText.target}</strong><pre className="pg-create-sql">{row.target ?? tableText.missing}</pre></div></div>
             {row.removal && <ColumnDropEffects drop={row.removal}/>}
             {row.foreignBinding && <p>{tableText.foreignBinding} · {row.foreignBinding.source} → {row.foreignBinding.target}</p>}
-          </details></td>
+          </details>{row.copyPartition && partitionCopies && <label>
+            <input type="checkbox" aria-label={tableText.copyPartitionFor(row.name)} disabled={disabled || !checked}
+              checked={partitionCopies.selected.includes(row.id)} onChange={event => partitionCopies.pick(row.id, event.target.checked)}/>{tableText.copyPartition}
+          </label>}</td>
         </tr>;
       })}</tbody>
     </table>

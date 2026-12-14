@@ -862,7 +862,8 @@ export class PostgresEngine {
       const confirmation = draft.target.database;
       const token = this.rememberStructurePreview(owner, raw.connectionRevision, profiles, pair, plan.stamp, confirmation);
       return { token, confirmation, statements: plan.statements, tables: plan.tables,
-        ...(plan.createTables.length ? { createTables: plan.createTables } : {}), ...(plan.views.length ? { views: plan.views } : {}) };
+        ...(plan.createTables.length ? { createTables: plan.createTables } : {}), ...(plan.partitionCopies.length ? { partitionCopies: plan.partitionCopies } : {}),
+        ...(plan.views.length ? { views: plan.views } : {}) };
     });
   }
 

@@ -1,9 +1,10 @@
 import { readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import type { TestInfo } from '@playwright/test';
 import { Client } from 'pg';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
-import { postgresStructureCompareZh as structure } from '../../src/shared/postgresStructureCompare';
+import { postgresStructureCompareZh as structure, type PostgresStructureBatchPreviewInput } from '../../src/shared/postgresStructureCompare';
 import { postgresTableTransferZh as transfer } from '../../src/shared/postgresTableTransfer';
 import { postgresIdentifier } from '../../src/shared/postgresSql';
 import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as compare } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
@@ -1018,13 +1019,14 @@ test('结构目录补建整棵分区树，已有表、新表和视图重绑叶�
   } finally { await Promise.allSettled([left.end(), right.end()]); }
 });
 
-test('已有分区树补建叶片后同批安装外键，并在历史数据冲突时回滚', async ({}, info) => {
+test('已有分区树补建叶片可同批复制数据和安装外键，来源内容变化时撤销预览', async ({}, info) => {
   const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
   const origin = '联动分区.来源', target = '联动分区.目标';
   const name = (schema: string, table: string) => postgresIdentifier(schema) + '.' + postgresIdentifier(table);
   const from = (table: string) => name(origin, table), to = (table: string) => name(target, table);
   const label = (table: string) => `${from(table)} → ${to(table)}`;
-  const root = '(bucket int,id int,PRIMARY KEY(bucket,id)) PARTITION BY RANGE (bucket)';
+  const root = '(bucket int,id int,payload bytea,size int GENERATED ALWAYS AS (octet_length(payload)) STORED,' +
+    'PRIMARY KEY(bucket,id)) PARTITION BY RANGE (bucket)';
   const dependent = `(event int PRIMARY KEY, bucket int, id int,
     CONSTRAINT leaf_fk FOREIGN KEY(bucket,id) REFERENCES ${from('leaf')}(bucket,id))`;
   const profile = (label: string, db: string, dbPort: number): PostgresConnectionProfile => ({ id: '', dialect: 'postgresql', name: label,
@@ -1047,7 +1049,7 @@ test('已有分区树补建叶片后同批安装外键，并在历史数据冲�
       CREATE TABLE ${from('old')} PARTITION OF ${from('stock')} FOR VALUES FROM (0) TO (10);
       CREATE TABLE ${from('branch')} PARTITION OF ${from('stock')} FOR VALUES FROM (10) TO (20) PARTITION BY LIST(id);
       CREATE TABLE ${from('leaf')} PARTITION OF ${from('branch')} DEFAULT;
-      INSERT INTO ${from('stock')} VALUES (15,7);
+      INSERT INTO ${from('stock')}(bucket,id,payload) VALUES (15,7,decode('00ff','hex'));
       CREATE TABLE ${from('live')} ${dependent};
       CREATE TABLE ${from('new_events')} ${dependent}; INSERT INTO ${from('new_events')} VALUES (99,NULL,NULL);
       CREATE VIEW ${from('report')} AS SELECT e.event,e.bucket,e.id FROM ${from('leaf')} s JOIN ${from('live')} e USING(bucket,id);`);
@@ -1055,7 +1057,7 @@ test('已有分区树补建叶片后同批安装外键，并在历史数据冲�
       CREATE TABLE ${from('leaf')}(bucket int,id int,PRIMARY KEY(bucket,id)); INSERT INTO ${from('leaf')} VALUES (15,7);
       CREATE TABLE ${to('stock')} ${root};
       CREATE TABLE ${to('keep')} PARTITION OF ${to('stock')} FOR VALUES FROM (0) TO (10);
-      INSERT INTO ${to('stock')} VALUES (1,9);
+      INSERT INTO ${to('stock')}(bucket,id) VALUES (1,9);
       CREATE TABLE ${to('live')} ${dependent}; INSERT INTO ${to('live')} VALUES(1,15,7);`);
     const original = (await right.query(binding, [to('live')])).rows;
     const originalPartition = (await right.query('SELECT to_regclass($1)::oid::text AS oid', [to('keep')])).rows;
@@ -1099,13 +1101,16 @@ test('已有分区树补建叶片后同批安装外键，并在历史数据冲�
     await expect(alert).toContainText('请一并选择需要补建的外键父分区 ' + from('leaf'));
     const stock = details('stock');
     await stock.locator('summary').click();
+    const copy = stock.getByRole('checkbox', { name: structure.copyPartitionFor(from('leaf')), exact: true });
+    await expect(copy).toBeDisabled();
+    await expect(stock.getByRole('checkbox', { name: structure.copyPartitionFor(from('branch')), exact: true })).toHaveCount(0);
     await stock.getByRole('checkbox', { name: `${structure.categories.partition} ${from('leaf')}`, exact: true }).check();
     await preview.click();
     await expect(alert).toContainText('请一并选择待建的上级分区 ' + from('branch'));
     await stock.getByRole('checkbox', { name: `${structure.categories.partition} ${from('branch')}`, exact: true }).check();
     await details('report').locator('summary').click();
     await details('report').getByRole('checkbox', { name: viewText.actions.create, exact: true }).check();
-    const plan = async () => {
+    const plan = async (copyData = false) => {
       await preview.click();
       await expect(review.or(alert).first()).toBeVisible();
       expect(await alert.allTextContents()).toEqual([]);
@@ -1115,6 +1120,12 @@ test('已有分区树补建叶片后同批安装外键，并在历史数据冲�
       expect(references[1]).toBe(references[0]);
       expect(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`)).toBeGreaterThanOrEqual(0);
       expect(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`)).toBeLessThan(sql.indexOf(`REFERENCES ${references[0]}`));
+      if (copyData) {
+        const insert = sql.indexOf(`INSERT INTO ${references[0]}`);
+        expect(insert).toBeGreaterThan(sql.indexOf(`CREATE TABLE ${references[0]} PARTITION OF`));
+        expect(insert).toBeLessThan(sql.indexOf(`REFERENCES ${references[0]}`));
+        await expect(review.getByText(`${from('leaf')} → ${references[0]} · ${compare.copyRows(1)}`, { exact: true })).toBeVisible();
+      }
       await expect(review.getByText(`${from('leaf')} → ${references[0]}`, { exact: true })).toBeVisible();
       await review.getByLabel(compare.batchConfirm, { exact: true }).fill(destination);
       return references[0];
@@ -1123,14 +1134,24 @@ test('已有分区树补建叶片后同批安装外键，并在历史数据冲�
     const apply = () => review.getByRole('button', { name: compare.batchApply, exact: true }).click();
     await apply();
     await expect(alert).toContainText('leaf_fk');
-    expect((await right.query(binding, [to('live')])).rows).toEqual(original);
-    expect((await right.query('SELECT to_regclass($1) AS leaf,to_regclass($2) AS added,to_regclass($3) AS report',
-      [leaf, to('new_events'), to('report')])).rows).toEqual([{ leaf: null, added: null, report: null }]);
-    expect((await right.query('SELECT count(*)::int AS members FROM pg_partition_tree($1::regclass)', [to('stock')])).rows).toEqual([{ members: 2 }]);
-    await right.query(`UPDATE ${to('live')} SET bucket=NULL,id=NULL WHERE event=1`);
-    expect(await plan()).toBe(leaf);
+    const unchanged = async () => {
+      expect((await right.query(binding, [to('live')])).rows).toEqual(original);
+      expect((await right.query('SELECT to_regclass($1) AS leaf,to_regclass($2) AS added,to_regclass($3) AS report',
+        [leaf, to('new_events'), to('report')])).rows).toEqual([{ leaf: null, added: null, report: null }]);
+      expect((await right.query('SELECT count(*)::int AS members FROM pg_partition_tree($1::regclass)', [to('stock')])).rows).toEqual([{ members: 2 }]);
+    };
+    await unchanged();
+    await copy.check();
+    await expect(queue).toContainText(compare.plannedPartitionCopies(1));
+    expect(await plan(true)).toBe(leaf);
+    await left.query(`UPDATE ${from('leaf')} SET payload=decode('ffff','hex') WHERE bucket=15 AND id=7`);
     await apply();
-    await expect(batch.getByRole('status')).toContainText('已复制并核对 1 行');
+    await expect(alert).toContainText(structure.stale);
+    await unchanged();
+    await left.query(`UPDATE ${from('leaf')} SET payload=decode('00ff','hex') WHERE bucket=15 AND id=7`);
+    expect(await plan(true)).toBe(leaf);
+    await apply();
+    await expect(batch.getByRole('status')).toContainText('已复制并核对 2 行');
     const targetLeaf = (await right.query('SELECT relid::oid::text AS oid,level,isleaf FROM pg_partition_tree($1::regclass) WHERE relid=$2::regclass',
       [to('stock'), leaf])).rows[0];
     expect(targetLeaf).toMatchObject({ level: 2, isleaf: true });
@@ -1142,13 +1163,14 @@ test('已有分区树补建叶片后同批安装外键，并在历史数据冲�
         .toEqual([{ indrelid: targetLeaf.oid, indisunique: true }]);
     }
     await expect(right.query(`UPDATE ${to('live')} SET bucket=1,id=9 WHERE event=1`)).rejects.toMatchObject({ constraint: 'leaf_fk' });
-    await right.query(`INSERT INTO ${to('stock')} VALUES (15,7); UPDATE ${to('live')} SET bucket=15,id=7 WHERE event=1`);
+    expect((await right.query(`SELECT bucket,id,encode(payload,'hex') AS payload,size FROM ${leaf}`)).rows)
+      .toEqual([{ bucket: 15, id: 7, payload: '00ff', size: 2 }]);
     expect((await right.query(`SELECT * FROM ${to('report')}`)).rows).toEqual([{ event: 1, bucket: 15, id: 7 }]);
     expect((await right.query(`SELECT EXISTS (SELECT FROM pg_rewrite r JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
       WHERE r.ev_class=$1::regclass AND d.refclassid='pg_class'::regclass AND d.refobjid=$2::oid) AS bound`,
       [to('report'), targetLeaf.oid])).rows).toEqual([{ bound: true }]);
     expect((await right.query(`SELECT * FROM ${to('new_events')}`)).rows).toEqual([{ event: 99, bucket: null, id: null }]);
-    expect((await right.query(`SELECT * FROM ${from('leaf')}`)).rows).toEqual([{ bucket: 15, id: 7 }]);
+    expect((await right.query(`SELECT bucket,id FROM ${from('leaf')}`)).rows).toEqual([{ bucket: 15, id: 7 }]);
     await batch.getByRole('button', { name: compare.run, exact: true }).click();
     await expect(batch.getByRole('status')).toContainText(compare.finished);
     for (const item of ['live', 'new_events']) {
@@ -1157,6 +1179,57 @@ test('已有分区树补建叶片后同批安装外键，并在历史数据冲�
     }
     expect(pageErrors).toEqual([]);
     await batch.getByRole('button', { name: structure.close, exact: true }).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  } finally { await Promise.allSettled([left.end(), right.end()]); }
+});
+
+test('可单独补建并复制叶分区，保留标识值且不签发跨库复制的 SQL 导出', async ({}, info) => {
+  const { page, left, right, database, destination, port, targetPort, user, password } = creationFixture(info);
+  const origin = '"public"."单独复制来源"', target = '"public"."单独复制目标"', leaf = '"public"."单独复制来源叶"';
+  const shape = '(bucket int,id bigint GENERATED ALWAYS AS IDENTITY (START WITH 500),PRIMARY KEY(bucket,id)) PARTITION BY RANGE(bucket)';
+  const profile = (name: string, db: string, dbPort: number): PostgresConnectionProfile => ({ id: '', dialect: 'postgresql', name,
+    group: '', color: '#426381', host: '127.0.0.1', port: dbPort, database: db, user, password, rememberPassword: false });
+  try {
+    await left.connect(); await right.connect();
+    await left.query(`CREATE TABLE ${origin} ${shape}; CREATE TABLE ${leaf} PARTITION OF ${origin} FOR VALUES FROM (0) TO (10);
+      INSERT INTO ${origin} (bucket,id) OVERRIDING SYSTEM VALUE VALUES (1,9007199254740993);`);
+    await right.query(`CREATE TABLE ${target} ${shape};
+      CREATE FUNCTION public.reject_partition_copy() RETURNS trigger LANGUAGE plpgsql
+      AS $$ BEGIN RAISE EXCEPTION '不应触发此函数'; END $$;
+      CREATE TRIGGER guard_insert BEFORE INSERT ON ${target} FOR EACH ROW EXECUTE FUNCTION public.reject_partition_copy();`);
+    const ids = await page.evaluate(async profiles => {
+      const entries: string[] = [];
+      for (const item of profiles) entries.push((await window.dbark.invoke('connections.save', item)).id);
+      return entries;
+    }, [profile('单独复制来源', database, port), profile('单独复制目标', destination, targetPort)]);
+    const source = { connectionId: ids[0], database }, dest = { connectionId: ids[1], database: destination };
+    const compareLeaf = async () => {
+      const report = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.read', input), {
+        source: { ...source, table: origin }, target: { ...dest, table: target }, taskId: randomUUID(),
+      });
+      const copy = report.differences.find(item => item.name === leaf && item.copyPartition);
+      expect(copy).toBeDefined();
+      return { source, target: dest, taskId: randomUUID(), tables: [{ source: origin, target, comparison: report.stamp,
+        selected: [copy!.id], copyPartitions: [copy!.id] }] } satisfies PostgresStructureBatchPreviewInput;
+    };
+    const preview = (input: PostgresStructureBatchPreviewInput) => page.evaluate(value => window.dbark.invoke('postgres.structureCompare.batch.preview', value), input);
+    await expect(preview(await compareLeaf())).rejects.toThrow('INSERT 触发器会阻止复制');
+    await right.query(`DROP TRIGGER guard_insert ON ${target}`);
+    const request = await compareLeaf();
+    const plan = await preview(request);
+    expect(plan.partitionCopies).toEqual([{ source: leaf, target: expect.stringMatching(/^"public"\."tabrelio_part_/), rows: 1 }]);
+    await expect(page.evaluate(token => window.dbark.invoke('postgres.structureCompare.exportSql', { token }), plan.token))
+      .rejects.toThrow('结构同步预览已过期或变更');
+    const result = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.batch.apply', input),
+      { ...request, taskId: randomUUID(), token: plan.token, confirmation: plan.confirmation });
+    expect(result).toMatchObject({ outcome: 'committed', affected: 1, message: expect.stringContaining('已复制并核对 1 行') });
+    expect((await right.query(`SELECT bucket,id::text FROM ${target}`)).rows).toEqual([{ bucket: 1, id: '9007199254740993' }]);
+    expect((await right.query(`INSERT INTO ${target}(bucket) VALUES (2) RETURNING id::text`)).rows).toEqual([{ id: '500' }]);
+    expect((await left.query(`SELECT bucket,id::text FROM ${origin}`)).rows).toEqual([{ bucket: 1, id: '9007199254740993' }]);
+    expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (reason) {
     retainOwnedDesktopResources(info);

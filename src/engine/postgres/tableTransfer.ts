@@ -21,6 +21,7 @@ import { preparePostgresTransferCreate } from './tableTransferCreate';
 import { compatiblePostgresTransferEnums, postgresTransferEnumSql, readPostgresTransferEnumColumns } from './tableTransferEnums';
 import { readPostgresTransferOrder } from './tableTransferOrder';
 import { preparePostgresTransferPartitionBatch, type PostgresTransferPartitionPlan } from './tableTransferPartitions';
+import type { PostgresPartitionAdditionPlan } from './structurePartitions';
 
 const budget = () => ({ rows: 1, bytes: 4096 });
 const stage = 'pg_temp."dbark_transfer_rows"';
@@ -157,7 +158,7 @@ function transferRowCount(value: unknown, side: '来源' | '目标') {
   return rows;
 }
 
-/** 替换绑定范围内每条可见记录的版本。排序后计算摘要，物理读取顺序变化不会使预览失效。 */
+/** 绑定范围内每条可见记录的版本。排序后计算摘要，物理读取顺序变化不会使预览失效。 */
 async function readTransferScopeVersion(connection: PostgresConnection, scope: string, side: '来源' | '目标') {
   const result = await connection.query(`
     SELECT pg_catalog.count(*)::text,
@@ -206,6 +207,32 @@ async function beginTransfer(source: PostgresConnection, target: PostgresConnect
   return lockLatest && skipExisting;
 }
 
+type TransferRelation = Awaited<ReturnType<typeof readRelation>>;
+type TransferColumn = TransferRelation['columns'][number];
+type TransferEnums = Awaited<ReturnType<typeof readPostgresTransferEnumColumns>>;
+
+/** 复制整表和新叶分区共用类型与生成字段检查，写入后按相同列清单回读。 */
+function transferColumns(source: TransferColumn[], target: TransferColumn[], left: TransferRelation, right: TransferRelation | undefined,
+  leftEnums: TransferEnums, rightEnums: TransferEnums | undefined, copiesData: boolean) {
+  const leftTypes = new Set(left.syncColumns), rightTypes = right ? new Set(right.syncColumns) : leftTypes;
+  const verifiedEnumTypes = new Set<string>();
+  const columns = source.map((column, index) => {
+    const match = target[index];
+    const sourceEnum = leftEnums.get(column.name), targetEnum = rightEnums?.get(match.name);
+    if (copiesData && (sourceEnum || targetEnum)) {
+      if (right && !compatiblePostgresTransferEnums(sourceEnum, targetEnum))
+        throw Error('映射字段的枚举名称、成员顺序或数组类型不兼容：' + column.name + ' → ' + match.name);
+      if (targetEnum) verifiedEnumTypes.add(targetEnum.typeOid);
+    } else if (copiesData && (match.type !== column.type || !leftTypes.has(column.name) || !rightTypes.has(match.name))) {
+      throw Error('映射字段需要同声明类型的内置字段或兼容枚举：' + column.name + ' → ' + match.name);
+    }
+    return { name: match.name, source: column.name, type: match.type, generated: match.generated && !match.identityAlways };
+  });
+  return { columns, verifiedEnumTypes, names: columns.map(column => quote(column.name)).join(', '),
+    sourceNames: columns.map(column => quote(column.source)).join(', '),
+    writable: columns.filter(column => !column.generated).map(column => quote(column.name)).join(', ') };
+}
+
 /** 检查两端声明后按映射顺序投影。目标可有额外字段，由目标默认规则和约束处理。 */
 async function planTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput,
   check: () => void, writing: boolean, { batchTargets, lockSkipRange = false, plannedPartitions, projectedParents }: {
@@ -237,28 +264,12 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const mapping = input.mapping ?? left.columns.map(({ name }) => ({ source: name, target: name, key: false }));
   const sourceColumns = mappedColumns(left.columns, mapping, 'source');
   const targetColumns = destination ? mappedColumns(destination.columns, mapping, 'target') : sourceColumns;
-  const leftTypes = new Set(left.syncColumns), rightTypes = destination ? new Set(destination.syncColumns) : leftTypes;
   const [leftEnums, rightEnums] = await Promise.all([
     creation?.enumColumns ?? readPostgresTransferEnumColumns(source, left.oid),
     destination ? readPostgresTransferEnumColumns(target, destination.oid) : undefined,
   ]);
   check();
-  const verifiedEnumTypes = new Set<string>();
-  const columns = sourceColumns.map((column, index) => {
-    const match = targetColumns[index];
-    const sourceEnum = leftEnums.get(column.name), targetEnum = rightEnums?.get(match.name);
-    if (copiesData && (sourceEnum || targetEnum)) {
-      if (destination && !compatiblePostgresTransferEnums(sourceEnum, targetEnum))
-        throw Error('映射字段的枚举名称、成员顺序或数组类型不兼容：' + column.name + ' → ' + match.name);
-      if (targetEnum) verifiedEnumTypes.add(targetEnum.typeOid);
-    } else if (copiesData && (match.type !== column.type || !leftTypes.has(column.name) || !rightTypes.has(match.name))) {
-      throw Error('映射字段需要同声明类型的内置字段或兼容枚举：' + column.name + ' → ' + match.name);
-    }
-    return { name: match.name, source: column.name, type: match.type, generated: match.generated && !match.identityAlways };
-  });
-  const names = columns.map(column => quote(column.name)).join(', ');
-  const sourceNames = columns.map(column => quote(column.source)).join(', ');
-  const writable = columns.filter(column => !column.generated).map(column => quote(column.name)).join(', ');
+  const { columns, verifiedEnumTypes, names, sourceNames, writable } = transferColumns(sourceColumns, targetColumns, left, destination, leftEnums, rightEnums, copiesData);
   if (writes.insert && !writable) throw Error('目标表没有可写入的对应字段');
   const merge = keyed && destination
     ? await prepareKeyed(target, destination, targetColumns, mappedKeyNames(mapping, 'target'), mode, writes, [...verifiedEnumTypes]) : undefined;
@@ -315,18 +326,20 @@ function validateTransferParents(pairs: readonly PostgresStructureTablePair[] | 
 }
 
 type TransferPlan = Awaited<ReturnType<typeof planTransfer>>;
+type CopyRowsPlan = Pick<TransferPlan, 'columns' | 'rows' | 'names' | 'sourceNames' | 'sourceScope' | 'target' | 'targetRange'> &
+  Partial<Pick<TransferPlan, 'insert' | 'incoming' | 'merge' | 'replacement'>>;
 type StreamBudget = { remaining: number };
-const createStageSql = (plan: TransferPlan) => `CREATE TEMP TABLE "dbark_transfer_rows" ON COMMIT DROP AS SELECT ${plan.names} FROM ONLY ${plan.target} WITH NO DATA`;
-const receiveStageSql = (plan: TransferPlan) => `COPY ${stage} (${plan.names}) FROM STDIN WITH (FORMAT text, ENCODING 'UTF8')`;
-const sendStageSql = (plan: TransferPlan) => `COPY (SELECT ${plan.sourceNames} ${plan.sourceScope}) TO STDOUT WITH (FORMAT text, ENCODING 'UTF8')`;
+const createStageSql = (plan: CopyRowsPlan) => `CREATE TEMP TABLE "dbark_transfer_rows" ON COMMIT DROP AS SELECT ${plan.names} FROM ONLY ${plan.target} WITH NO DATA`;
+const receiveStageSql = (plan: CopyRowsPlan) => `COPY ${stage} (${plan.names}) FROM STDIN WITH (FORMAT text, ENCODING 'UTF8')`;
+const sendStageSql = (plan: CopyRowsPlan) => `COPY (SELECT ${plan.sourceNames} ${plan.sourceScope}) TO STDOUT WITH (FORMAT text, ENCODING 'UTF8')`;
 const dropStageSql = `DROP TABLE ${stage}`;
-const stagedTransferSql = (plan: TransferPlan) => [createStageSql(plan), '-- 来源会话读取\n' + sendStageSql(plan),
+const stagedTransferSql = (plan: CopyRowsPlan) => [createStageSql(plan), '-- 来源会话读取\n' + sendStageSql(plan),
   '-- 目标会话接收\n' + receiveStageSql(plan), plan.merge?.update,
   plan.insert && (plan.incoming ? `WITH incoming AS MATERIALIZED (${plan.incoming})\n` : '') + plan.insert, dropStageSql,
 ].filter((sql): sql is string => sql !== undefined);
 
 /** 流按目标接收速度加背压，先确认两条 COPY 命令退出，再决定目标事务是否提交。 */
-async function relay(source: PostgresConnection, target: PostgresConnection, plan: TransferPlan, check: () => void, bytes: StreamBudget) {
+async function relay(source: PostgresConnection, target: PostgresConnection, plan: CopyRowsPlan, check: () => void, bytes: StreamBudget) {
   const pipe = new PassThrough({ highWaterMark: 128 * 1024 });
   let failure: unknown;
   const track = (command: Promise<number>) => command.catch(reason => {
@@ -348,7 +361,7 @@ async function relay(source: PostgresConnection, target: PostgresConnection, pla
 
 /** 按键预览也使用目标临时表，按目标存储类型、排序规则和唯一性核对实际匹配数。 */
 export async function stagePostgresTransfer(source: PostgresConnection, target: PostgresConnection,
-  plan: TransferPlan, check: () => void, bytes: StreamBudget = { remaining: limits.bytes }): Promise<FileImportConflictCounts | undefined> {
+  plan: CopyRowsPlan, check: () => void, bytes: StreamBudget = { remaining: limits.bytes }): Promise<FileImportConflictCounts | undefined> {
   await target.query(createStageSql(plan), undefined, budget());
   check();
   await relay(source, target, plan, check, bytes);
@@ -367,7 +380,7 @@ export async function stagePostgresTransfer(source: PostgresConnection, target: 
 }
 
 /** 在目标事务核对实际写入的多重集合，保留重复行、NULL、文本原值和生成列差异。 */
-async function verifyInsert(target: PostgresConnection, plan: TransferPlan, rows: number) {
+async function verifyInsert(target: PostgresConnection, plan: CopyRowsPlan, rows: number) {
   if (!rows) return;
   if (!plan.insert) throw Error('传输方式不允许新增行');
   const fields = plan.columns.map(column => exactText(quote(column.name))).join(', ');
@@ -430,6 +443,76 @@ async function writeTransferRows(target: PostgresConnection, plan: TransferPlan,
   check();
 }
 
+async function copyRows(source: PostgresConnection, target: PostgresConnection, plan: CopyRowsPlan, bytes: StreamBudget, check: () => void) {
+  if (!plan.rows) return;
+  await stagePostgresTransfer(source, target, plan, check, bytes);
+  await verifyInsert(target, plan, plan.rows);
+  await target.query(dropStageSql, undefined, budget());
+  check();
+}
+
+/** 新叶分区可能继承现有触发器。只向本事务已建且属于计划父表的安全分区直接写入。 */
+async function assertPartitionCopyTarget(target: PostgresConnection, table: string, rootOid?: string) {
+  const result = await target.query(`
+    SELECT c.oid::text FROM pg_catalog.pg_class c
+    WHERE c.oid=pg_catalog.to_regclass($1) AND c.relpersistence='p' AND NOT c.relhasrules
+      AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND pg_catalog.has_table_privilege(c.oid,'INSERT')
+      AND CASE WHEN $2::oid IS NULL THEN c.relkind='p' AND NOT c.relispartition
+        ELSE c.relkind='r' AND c.relispartition AND pg_catalog.pg_partition_root(c.oid)::oid=$2::oid END
+      AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal
+        AND t.tgenabled<>'D' AND (t.tgtype::int & 4)<>0 AND ($2::oid IS NOT NULL OR (t.tgtype::int & 1)<>0))
+  `, [table, rootOid ?? null], budget());
+  const oid = result.rows[0]?.c0;
+  if (result.truncated || typeof oid !== 'string')
+    throw Error('复制子分区需要可写的本地分区树，目标行级安全、规则或启用的 INSERT 触发器会阻止复制：' + table);
+  return oid;
+}
+
+type PartitionRowCopy = { source: string; target: string; rows: number; stamp: string; statements: string[];
+  copy(bytes: StreamBudget): Promise<void> };
+
+/** 只按已核对身份的物理叶分区取数。源行版本纳入预览，目标列与实际写入值在事务内核对。 */
+export async function preparePostgresPartitionRowCopies(source: PostgresConnection, target: PostgresConnection,
+  root: string, parts: readonly PostgresPartitionAdditionPlan['bindings'][number][], maxRows: number, check: () => void): Promise<PartitionRowCopy[]> {
+  const right = await readRelation(target, root, { partitionTransfer: true });
+  if (await assertPartitionCopyTarget(target, root) !== right.oid) throw Error('目标分区父表身份已变化');
+  const rightEnums = await readPostgresTransferEnumColumns(target, right.oid);
+  check();
+  const plans: PartitionRowCopy[] = [];
+  let remaining = maxRows;
+  for (const part of parts) {
+    await source.query('LOCK TABLE ONLY ' + part.source + ' IN ACCESS SHARE MODE', undefined, budget());
+    const left = await readRelation(source, part.source);
+    if (left.oid !== part.sourceOid || left.kind !== 'r' || !left.canReadSystemColumns)
+      throw Error('来源子分区身份已变化或缺少读取权限：' + part.source);
+    if (left.columns.length !== right.columns.length) throw Error('来源子分区与目标父表的字段数量不同：' + part.source);
+    const leftEnums = await readPostgresTransferEnumColumns(source, left.oid);
+    const mapping = left.columns.map(({ name }) => ({ source: name, target: name, key: false }));
+    const fields = transferColumns(left.columns, mappedColumns(right.columns, mapping, 'target'), left, right, leftEnums, rightEnums, true);
+    if (!fields.writable) throw Error('子分区没有可复制的基础字段：' + part.source);
+    const sourceScope = 'FROM ONLY ' + left.sql;
+    const version = await readTransferScopeVersion(source, sourceScope, '来源');
+    check();
+    remaining -= version.rows;
+    if (remaining < 0) throw Error('批量补建复制超过 100,000 行，请减少要复制的子分区');
+    const plan: CopyRowsPlan = { ...fields, sourceScope, rows: version.rows, target: part.target, targetRange: 'ONLY ' + part.target,
+      insert: `INSERT INTO ${part.target} (${fields.writable}) OVERRIDING SYSTEM VALUE SELECT ${fields.writable} FROM ${stage}` };
+    plans.push({ source: part.source, target: part.target, rows: version.rows, stamp: JSON.stringify([left.oid, left.fingerprint, fields.columns, version]),
+      statements: plan.rows ? stagedTransferSql(plan) : [], async copy(bytes: StreamBudget) {
+        if (!plan.rows) return;
+        const oid = await assertPartitionCopyTarget(target, part.target, right.oid);
+        const actual = await readRelation(target, part.target);
+        const actualEnums = await readPostgresTransferEnumColumns(target, oid);
+        const actualFields = transferColumns(left.columns, mappedColumns(actual.columns, mapping, 'target'), left, actual, leftEnums, actualEnums, true);
+        if (actual.oid !== oid || actual.columns.length !== left.columns.length || JSON.stringify(actualFields.columns) !== JSON.stringify(fields.columns))
+          throw Error('新子分区字段与复制预览不同：' + part.target);
+        check();
+        await copyRows(source, target, plan, bytes, check);
+      } });
+  }
+  return plans;
+}
+
 /** 结构批次负责事务及建表顺序，此处沿用传输的来源快照、COPY 预算、写入回读和独占序列校验。 */
 export async function preparePostgresStructureTransfer(source: PostgresConnection, target: PostgresConnection, input: PostgresTableTransferInput,
   projectedParents: PostgresStructureBatchParents, check: () => void, plannedPartitions?: PostgresTransferPartitionPlan) {
@@ -437,13 +520,7 @@ export async function preparePostgresStructureTransfer(source: PostgresConnectio
   if (!plan.creation) throw Error('结构同步未能生成待建表的传输计划');
   return { creation: plan.creation, sourceOid: plan.sourceOid, rows: plan.rows, stamp: plan.stamp,
     statements: plan.rows ? stagedTransferSql(plan) : [], advanceSql: plan.rows ? plan.creation.advance : [],
-    async copy(bytes: StreamBudget) {
-      if (!plan.rows) return;
-      await stageExpectedTransfer(source, target, plan, undefined, check, bytes);
-      await writeTransferRows(target, plan, undefined, check);
-      await target.query(dropStageSql, undefined, budget());
-      check();
-    },
+    copy: (bytes: StreamBudget) => copyRows(source, target, plan, bytes, check),
     advance: () => advanceTransferSequences(target, plan, check),
   };
 }

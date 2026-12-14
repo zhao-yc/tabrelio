@@ -1132,7 +1132,8 @@ async function runPostgresPair(command: 'postgres.tableTransfer.preview' | 'post
     }
     if (publish && command.endsWith('.preview') && 'token' in result) {
       if ('sql' in result) publish(result.token, result.sql);
-      else if ('statements' in result && !('createTables' in result && result.createTables?.some((table: { rows?: number }) => table.rows !== undefined)))
+      else if ('statements' in result && !('partitionCopies' in result && result.partitionCopies?.length) &&
+        !('createTables' in result && result.createTables?.some((table: { rows?: number }) => table.rows !== undefined)))
         publish(result.token, result.statements.map((item: string | { sql: string }) => typeof item === 'string' ? item : item.sql));
     }
     return result;

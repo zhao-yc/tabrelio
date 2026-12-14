@@ -43,6 +43,7 @@ export const postgresStructureBatchZh = {
   plannedCreation: '待建空表', stagedCreation: '已加入待建表。已有外键引用这些表时，请重新核对相关差异。',
   plannedData: '待补建并复制整表数据', plannedFilteredData: '待补建并复制筛选记录',
   copyRows: (count: number) => `补建并复制 ${count} 行`,
+  plannedPartitionCopies: (count: number) => `复制 ${count} 个子分区的记录`,
   dataPreviewScope: '数据取自执行时的来源快照。复制需要两端连接，请在此窗口确认同步。',
   creationLimit: (limit: number) => `一个结构同步清单最多暂存 ${limit} 张待建表`,
   creationConflict: '待建表的来源已配对或目标名称已使用，请调整后重试',
