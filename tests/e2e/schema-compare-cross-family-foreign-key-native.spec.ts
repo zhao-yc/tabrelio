@@ -44,7 +44,7 @@ test('跨系列外键增删、同名替换和自引用配对，保留失败前�
     await source.query(link + 'CONSTRAINT fk_link_new FOREIGN KEY (linked) REFERENCES legacy_parent (id) ON DELETE SET NULL) ENGINE=InnoDB');
     await target.query(link + 'CONSTRAINT fk_link_old FOREIGN KEY (legacy) REFERENCES legacy_parent (id)) ENGINE=InnoDB');
     await target.query('INSERT INTO fk_link_child VALUES (1,2,77)');
-    await target.query('CREATE TABLE name_holder (id INT PRIMARY KEY, linked INT, CONSTRAINT fk_link_new ' +
+    await target.query('CREATE TABLE Name_Holder (id INT PRIMARY KEY, linked INT, CONSTRAINT FK_Link_New ' +
       'FOREIGN KEY (linked) REFERENCES legacy_parent(id)) ENGINE=InnoDB');
     await source.query(swap + 'stage_flag INT NOT NULL DEFAULT 7, CONSTRAINT fk_swap_ref FOREIGN KEY (region,sku) ' +
       'REFERENCES modern_parent (region,sku) ON UPDATE CASCADE ON DELETE SET NULL) ENGINE=InnoDB');
@@ -89,8 +89,9 @@ test('跨系列外键增删、同名替换和自引用配对，保留失败前�
       await comparison.getByRole('checkbox', { name: text.syncRisk, exact: true }).check();
       return comparison.getByRole('textbox', { name: text.syncSql, exact: true }).inputValue();
     };
-    const keys = async (table: string) => (await target!.query('SELECT CONSTRAINT_NAME AS name, UNIQUE_CONSTRAINT_SCHEMA AS db, ' +
-      'REFERENCED_TABLE_NAME AS parent FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY CONSTRAINT_NAME', [table]))[0];
+    // MariaDB 在部分大小写模式下对规则目录返回空父表名。字段目录仍记录每列实际引用的库和表。
+    const keys = async (table: string) => (await target!.query('SELECT DISTINCT CONSTRAINT_NAME AS name, REFERENCED_TABLE_SCHEMA AS db, ' +
+      'REFERENCED_TABLE_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME=? AND REFERENCED_TABLE_NAME IS NOT NULL ORDER BY name', [table]))[0];
 
     const chooseLink = async () => {
       await select('fk_link_child');
@@ -101,7 +102,7 @@ test('跨系列外键增删、同名替换和自引用配对，保留失败前�
     await preview.click();
     await expect(comparison.getByText(/目标库已有外键占用该名称/)).toBeVisible();
     await expect(apply).toHaveCount(0);
-    await target.query('ALTER TABLE name_holder DROP FOREIGN KEY fk_link_new');
+    await target.query('ALTER TABLE Name_Holder DROP FOREIGN KEY FK_Link_New');
     await chooseLink();
     const linkSql = await confirm('fk_link_child');
     expect(linkSql).toContain('DROP FOREIGN KEY `fk_link_old`');

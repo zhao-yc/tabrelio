@@ -60,7 +60,7 @@ export async function readSchemaForeignKeyAvailability(context: StructureTaskCon
   const supportedName = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
   const candidates = [...new Set(names.filter(name => supportedName.test(name)))];
   if (!supportedName.test(database) || !candidates.length || candidates.length > foreignKeyNamespaceLimits.candidates) return;
-  const { evidence } = await readForeignKeyNamespace(context);
+  const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true });
   if (context.managed.broken || context.managed.signal?.aborted) throw Error('外键名称核验的结构会话已断开');
   if (evidence.kind !== 'complete') return;
   const availability = await compareForeignKeyNames(context, evidence, database, candidates);

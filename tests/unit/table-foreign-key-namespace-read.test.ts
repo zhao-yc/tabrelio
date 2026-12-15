@@ -68,6 +68,14 @@ function expectedBytes(input: ForeignKeyNamespaceInput): number {
 }
 
 describe('全局外键目录的有界分页读取', () => {
+  it('只有明确采用模式 2 规则的操作才读取已验 macOS 全局目录', async () => {
+    const value = catalog(1, { ...mysql, serverVersion: '8.4.13', compileOs: 'macos15', lowerCaseTableNames: 2 });
+    const ordinary = host(value), schema = host(value);
+    expect((await readForeignKeyNamespace(ordinary.context)).evidence).toMatchObject({ kind: 'partial', reason: 'capability' });
+    expect(ordinary.commands).toHaveLength(1);
+    expect((await readForeignKeyNamespace(schema.context, { allowMacMode2: true })).evidence).toEqual(buildForeignKeyNamespaceEvidence(value));
+    expect(schema.commands).toHaveLength(6);
+  });
   it.each(baselines)('$dialect $serverVersion 使用精确分支和固定全局字段', async facts => {
     const value = catalog(1, facts), test = host(value); const result = await readForeignKeyNamespace(test.context);
     expect(result.evidence).toEqual(buildForeignKeyNamespaceEvidence(value)); expect(result.bytes).toBe(expectedBytes(value));

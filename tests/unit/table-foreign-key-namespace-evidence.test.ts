@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { buildForeignKeyNamespaceEvidence as build, planForeignKeyNameComparisons as plan, mergeForeignKeyNameComparisons as merge, foreignKeyNamespaceLimits, type ForeignKeyNamespaceFacts, type ForeignKeyNamespaceInput, type ForeignKeyNameComparisonPlan, type ForeignKeyNameComparisonReply } from '../../src/engine/tableForeignKeyNamespaceEvidence';
 
 const mysql: ForeignKeyNamespaceFacts = { dialect: 'mysql', serverVersion: '8.4.11', compileOs: 'Linux', lowerCaseTableNames: 0 };
+const macMysql: ForeignKeyNamespaceFacts = { ...mysql, serverVersion: '8.4.13', compileOs: 'macos15', lowerCaseTableNames: 2 };
+const macMaria: ForeignKeyNamespaceFacts = { ...mysql, dialect: 'mariadb', serverVersion: '11.4.14-MariaDB', compileOs: 'osx10.23', lowerCaseTableNames: 2 };
 const versions: ForeignKeyNamespaceFacts[] = [
   { ...mysql, serverVersion: '5.7.44' }, { ...mysql, serverVersion: '8.0.46' }, mysql,
   { ...mysql, dialect: 'mariadb', serverVersion: '10.11.19-MariaDB', compileOs: 'debian-linux-gnu' },
@@ -39,6 +41,30 @@ function replies(value: Extract<ForeignKeyNameComparisonPlan, { kind: 'ready' }>
 }
 
 describe('全局外键命名空间可信目录闭合', () => {
+  it.each([macMysql, macMaria])('$dialect 使用实测的子对象拼写形式核对跨库外键', facts => {
+    const value = fixture(facts, 'FK_Parent', 'Mixed_Db');
+    const maria = facts.dialect === 'mariadb';
+    const id = (maria ? 'mixed_db' : 'Mixed_Db') + '/FK_Parent';
+    Object.assign(value.headers[0], { ID: id, FOR_NAME: maria ? 'mixed_db/mixed_child' : 'Mixed_Db/Mixed_Child', REF_NAME: 'OTHER/PaReNt' });
+    Object.assign(value.rc[0], { TABLE_NAME: 'Mixed_Child', UNIQUE_CONSTRAINT_SCHEMA: 'OTHER', REFERENCED_TABLE_NAME: maria ? null : 'PaReNt' });
+    for (const row of value.nativeColumns) row.ID = id;
+    for (const row of value.kcu) Object.assign(row, { TABLE_NAME: 'Mixed_Child', REFERENCED_TABLE_SCHEMA: 'OTHER', REFERENCED_TABLE_NAME: 'PaReNt' });
+    expect(build(value)).toMatchObject({ kind: 'complete', entries: [{ id, child: { database: 'Mixed_Db', table: 'Mixed_Child' },
+      parent: { database: 'OTHER', table: 'PaReNt' }, name: 'FK_Parent' }] });
+    value.headers[0].REF_NAME = 'OTHER/wrong_parent';
+    expect(build(value)).toMatchObject({ kind: 'partial', reason: 'inconsistent' });
+  });
+  it('MySQL 模式 2 的库名别名也必须核对原外键名称', () => {
+    const value = build(fixture(macMysql, 'FK_Parent', 'Mixed_Db'));
+    const result = plan(value, 'mixed_db', ['fk_parent']);
+    expect(result).toMatchObject({ kind: 'ready', queries: [{ existingCount: 2 }] });
+    if (result.kind !== 'ready') throw Error('需要真实名称比较计划');
+    expect(result.initial.size).toBe(0);
+    expect(merge(result, replies(result, 1)).get('fk_parent')).toBe('conflict');
+  });
+  it.each([{ ...macMysql, compileOs: 'Linux' }, { ...macMysql, lowerCaseTableNames: 1 }, { ...macMaria, serverVersion: '11.4.15-MariaDB' }])('相近的 $serverVersion $compileOs 构建保持能力拒绝', facts => {
+    expect(build(empty(facts))).toMatchObject({ kind: 'partial', reason: 'capability' });
+  });
   it.each(versions)('按 $dialect $serverVersion 的实际 POS 基数接受双向对应', facts => {
     const result = build(fixture(facts));
     expect(result.kind).toBe('complete');

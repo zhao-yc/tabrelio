@@ -26,8 +26,12 @@ export type ForeignKeyNameAvailability = 'available' | 'conflict' | 'unknown';
 const ascii = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 class EvidenceError extends Error { constructor(readonly reason: 'capability' | 'incomplete' | 'budget' | 'inconsistent', message: string) { super(message); } }
-/** 所有判断按已证版本和构建精确收窄，不从任意 linux 子串或相似版本扩展权限证明。 */
-function family(facts: ForeignKeyNamespaceFacts): 'mysql8' | 'sys' {
+/** 按实测版本、构建和大小写模式选择原生目录格式。 */
+function family(facts: ForeignKeyNamespaceFacts): 'mysql8' | 'sys' | 'mariaMac' {
+  if (facts.lowerCaseTableNames === 2) {
+    if (facts.dialect === 'mysql' && facts.serverVersion === '8.4.13' && facts.compileOs === 'macos15') return 'mysql8';
+    if (facts.dialect === 'mariadb' && facts.serverVersion === '11.4.14-MariaDB' && facts.compileOs === 'osx10.23') return 'mariaMac';
+  }
   try { defaultForeignKeyAction(facts); } catch { throw new EvidenceError('capability', '当前版本尚无外键目录及名称比较规则证明'); }
   const version = /^(\d+\.\d+\.\d+)(?:$|-)/.exec(facts.serverVersion)?.[1];
   const linux = facts.compileOs === 'Linux' || (facts.dialect === 'mariadb' && ['10.11.19', '11.4.13'].includes(version ?? '') && facts.compileOs === 'debian-linux-gnu');
@@ -125,9 +129,11 @@ export function buildForeignKeyNamespaceEvidence(input: ForeignKeyNamespaceInput
     const used = new Set<string>(), entries: CanonicalNamespaceForeignKey[] = [];
     for (const [key, rule] of rules) {
       const child = { database: name(rule, 'CONSTRAINT_SCHEMA'), table: name(rule, 'TABLE_NAME') }, constraint = name(rule, 'CONSTRAINT_NAME');
-      // 从逻辑 ASCII 身份构造预期值，再精确查 Map；绝不 split/substring opaque ID 或解码文件名。
-      const id = child.database + '/' + constraint, header = headers.get(id), parts = native.get(id), mapped = logical.get(key);
-      if (!header || !parts || !mapped || used.has(id) || scalarText(header, 'FOR_NAME') !== child.database + '/' + child.table) throw new EvidenceError('inconsistent', '原生与逻辑外键对象身份未形成唯一对应');
+      // MariaDB 的 macOS 原生目录将子库和子表小写存入头部，仍保留约束名及引用中声明的父表拼写。
+      const childDatabase = kind === 'mariaMac' ? child.database.toLowerCase() : child.database;
+      const childTable = kind === 'mariaMac' ? child.table.toLowerCase() : child.table;
+      const id = childDatabase + '/' + constraint, header = headers.get(id), parts = native.get(id), mapped = logical.get(key);
+      if (!header || !parts || !mapped || used.has(id) || scalarText(header, 'FOR_NAME') !== childDatabase + '/' + childTable) throw new EvidenceError('inconsistent', '原生与逻辑外键对象身份未形成唯一对应');
       const count = ordinal(own(header, 'N_COLS'), 1, 32);
       if (parts.length !== count || mapped.length !== count) throw new EvidenceError('inconsistent', '原生与逻辑字段数不一致或遗漏');
       // 已验证的 MariaDB 规则目录可以显式返回 NULL。父表名须由 KCU 全部列与 InnoDB 原生头共同证明。
@@ -179,7 +185,11 @@ export function planForeignKeyNameComparisons(evidence: ForeignKeyNamespaceEvide
   if (evidence.kind !== 'complete') return { kind: 'unknown', candidates, reason: '全局外键命名空间尚未形成完整证据' };
   const modern = family(evidence.facts) === 'mysql8';
   const valueOf = (name: string) => modern ? name : database + '/' + name;
-  const existing = evidence.entries.filter(entry => !modern || entry.child.database === database).map(entry => ({ value: modern ? entry.name : entry.id, ordinal: -1 }));
+  // mode 2 的库名查找忽略大小写。逻辑库名已过 ASCII 校验，约束名继续交由数据库排序规则比较。
+  const compareDatabase = (value: string) => evidence.facts.lowerCaseTableNames === 2 ? value.toLowerCase() : value;
+  const targetDatabase = compareDatabase(database);
+  const existing = evidence.entries.filter(entry => !modern || compareDatabase(entry.child.database) === targetDatabase)
+    .map(entry => ({ value: modern ? entry.name : entry.id, ordinal: -1 }));
   const initial = new Map<string, 'available'>(), queries: ForeignKeyNameComparisonQuery[] = [];
   if (!existing.length && candidates.length === 1) { initial.set(candidates[0], 'available'); return { kind: 'ready', candidates, evidenceDigest: evidence.digest, initial, queries }; }
   const comparisons = [...existing, ...candidates.map((name, ordinal) => ({ value: valueOf(name), ordinal }))];

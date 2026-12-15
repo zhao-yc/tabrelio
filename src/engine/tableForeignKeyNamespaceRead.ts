@@ -96,7 +96,7 @@ function readFailure(error: unknown): NamespaceReadError {
 }
 
 /** 在原结构短会话中全局读取四套目录；EOF、容量和前后规则均已证后才交给纯证据模块闭合。 */
-export async function readForeignKeyNamespace(context: StructureTaskContext): Promise<{ evidence: ForeignKeyNamespaceEvidence; warnings: string[]; bytes: number }> {
+export async function readForeignKeyNamespace(context: StructureTaskContext, { allowMacMode2 = false } = {}): Promise<{ evidence: ForeignKeyNamespaceEvidence; warnings: string[]; bytes: number }> {
   checkCancelled(context);
   const warnings = [externalDdlWarning], budget = { bytes: 8 };
   /** partial 从不携带可用名称证明，即使已有其它目录真实返回空集。 */
@@ -107,6 +107,9 @@ export async function readForeignKeyNamespace(context: StructureTaskContext): Pr
   let facts: ForeignKeyNamespaceFacts;
   try { facts = await readFacts(context); }
   catch (error) { checkCancelled(context); return partial(readFailure(error)); }
+  // 结构同步占名按服务器规则匹配库名。其余调用方沿用原目录门槛，直至各自核对大小写别名对入向依赖的影响。
+  if (facts.lowerCaseTableNames === 2 && !allowMacMode2)
+    return partial(new NamespaceReadError('capability', '当前操作尚无不区分大小写的外键目录核对证明'));
   const input: ForeignKeyNamespaceInput = { facts, readComplete: { headers: false, nativeColumns: false, rc: false, kcu: false }, headers: [], nativeColumns: [], rc: [], kcu: [] };
   // 复用冻结模块的精确能力门，仅检查 capability；此空输入绝不作为读取结论返回。
   const capability = buildForeignKeyNamespaceEvidence(input);

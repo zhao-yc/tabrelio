@@ -463,3 +463,5 @@ macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了未选索引和 
 两条 ALTER 分别提交。第一条成功而恢复原名未能确认时，回执列出临时外键名。重新比较目标后，如果临时外键仍是实际有效的约束，可明确选择新增原名外键和移除临时外键，在同一条 ALTER 中完成恢复。两步使用独立结构会话，保持外键与唯一性检查开启，目标表和涉及的父表在执行期间暂停写入。
 
 macOS 源码桌面在 MySQL 8.4.11 和 MariaDB 11.4.13 验证了复合外键改指向、存量孤儿记录拦截、第一条失败后原定义及数据保留、批量先补建父键后同步子表，以及原名恢复后对级联更新、删除置空和无父记录写入的约束效果。内核探针验证第一条成功后父子表的并发写入仍被阻止。单元测试覆盖恢复原名失败后的回执及临时外键保留。Windows、安装包及其它版本尚待验收。
+
+macOS arm64 原生 MySQL 8.4.13（`macos15`）和 MariaDB 11.4.14（`osx10.23`）在 `lower_case_table_names=2` 下也可核对结构同步的外键占名。逻辑目录保留库表拼写。MariaDB 的 InnoDB 头和 ID 使用小写子库名，头中的子表名同样为小写。应用按服务器规则定位目标库，再比较约束名。四套目录必须完整吻合，库、表、列和约束名须符合已验证的 ASCII 范围。两种原生数据库的双向桌面测试覆盖不同大小写的占名冲突、添加和同名替换、存量孤儿拦截、SQL 另存及外键动作回读。[MySQL 大小写规则](https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html) · [MariaDB 大小写规则](https://mariadb.com/docs/server/reference/sql-structure/sql-language-structure/identifier-case-sensitivity)
