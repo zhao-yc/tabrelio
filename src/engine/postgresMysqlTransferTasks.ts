@@ -8,6 +8,7 @@ import { orderTransferTables, readTransferRows, transferRowsWhere, writeTransfer
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
 import { setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
+import { bindTransferBatchParentAliases } from './mysqlDataTransferParents';
 import { assertTransferReplacementActions, readReplacementTargetRows, transferDeleteSql } from './mysqlDataTransferReplace';
 import { assertTransferMergeBoundary, planTransferMergeTarget, transferMergeFacts, verifyTransferMergeTarget, writeTransferMergeRows,
   type MergeColumns } from './mysqlDataTransferMerge';
@@ -88,7 +89,8 @@ async function readTargets(context: TransferContext, input: PostgresMysqlTransfe
     }
     output.push(result);
   }
-  const ordered = orderTransferTables(output.map(entry => entry.table), input.target.database);
+  const tables = await bindTransferBatchParentAliases(context, input.target, output.map(entry => entry.table));
+  const ordered = orderTransferTables(tables, input.target.database);
   if (ordered.deferred.size) throw Error('本批目标表之间有循环外键，无法按父表先写入');
   return { entries: output, order: ordered.definitions.map(table => input.tables.findIndex(entry => entry.target === table.name)) };
 }

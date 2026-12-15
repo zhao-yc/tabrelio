@@ -7,6 +7,7 @@ import { readTransferRows, transferColumnExpression, transferParameter, transfer
   type TransferContext, type TransferRows, type TransferRowTable, type TransferTable, type TransferValues } from './mysqlDataTransfer';
 import type { ExistingTransferTarget } from './mysqlDataTransferExisting';
 import { identifier, qualified } from './sql';
+import { foreignKeyNamespaceRelationKey } from './tableForeignKeyNamespaceEvidence';
 import { readForeignKeyNamespace } from './tableForeignKeyNamespaceRead';
 import type { StructureTaskContext } from './structureDefinition';
 
@@ -120,14 +121,18 @@ function mergeColumns(target: MergeColumns['target'], mode: MysqlDataTransferPri
 /** 禁止合并改写有外键引用的非主键和生成列，避免事务内触发任何表外级联更新。 */
 export async function assertTransferMergeBoundary(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
   plans: readonly MergeColumns[], facts: readonly MergeFacts[]): Promise<void> {
-  const updated = new Map(plans.flatMap(({ target, update }, index) => !update.length || !facts[index].matchedRows ? [] :
+  const updated = plans.flatMap(({ target, update }, index) => !update.length || !facts[index].matchedRows ? [] :
     [[target.table.name, new Set([...update.map(slot => target.write.columns[slot].name),
-      ...target.table.columns.filter(column => column.generated).map(column => column.name)].map(name => name.toLowerCase()))] as const]));
-  if (!updated.size) return;
-  const { evidence } = await readForeignKeyNamespace(context);
+      ...target.table.columns.filter(column => column.generated).map(column => column.name)].map(name => name.toLowerCase()))] as const]);
+  if (!updated.length) return;
+  const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true });
   if (evidence.kind !== 'complete') throw Error('无法完整核对合并目标的入向外键');
-  const outside = evidence.entries.find(key => key.parent.database === endpoint.database &&
-    key.parentColumns.some(column => updated.get(key.parent.table)?.has(column.toLowerCase())));
+  const byRelation = new Map(updated.map(([table, columns]) =>
+    [foreignKeyNamespaceRelationKey(evidence.facts, { database: endpoint.database, table }), columns] as const));
+  const outside = evidence.entries.find(key => {
+    const columns = byRelation.get(foreignKeyNamespaceRelationKey(evidence.facts, key.parent));
+    return key.parentColumns.some(column => columns?.has(column.toLowerCase()));
+  });
   if (outside) throw Error('合并会更新外键「' + outside.name + '」引用的目标字段，未写入数据');
 }
 

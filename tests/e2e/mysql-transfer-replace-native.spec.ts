@@ -1,4 +1,4 @@
-import mysql from 'mysql2/promise';
+import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle } from '../../src/shared/mysqlDataTransfer';
 import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
@@ -24,6 +24,10 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
   try {
     const source = await connect(sourcePort, sourceDatabase);
     try {
+      const [settings] = await observer.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+      const aliases = Number(settings[0].nameMode) === 2;
+      const mappedTable = aliases ? 'Replace_Map_Live' : 'replace_map_live';
+      const referenceDatabase = aliases ? targetDatabase.toUpperCase() : targetDatabase;
       for (const connection of [source, observer]) {
         await connection.query('CREATE TABLE replace_rows (id INT PRIMARY KEY, amount INT, payload VARBINARY(8)) ENGINE=InnoDB');
         await connection.query('CREATE TABLE replace_empty (id INT PRIMARY KEY) ENGINE=InnoDB');
@@ -38,7 +42,8 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
         const first = connection === source ? 1 : 21;
         await connection.query('INSERT INTO replace_cycle_a VALUES (?,?)', [first, first + 1]);
         await connection.query('INSERT INTO replace_cycle_b VALUES (?,?)', [first + 1, first]);
-        await connection.query('ALTER TABLE replace_cycle_a ADD CONSTRAINT fk_replace_a FOREIGN KEY(peer) REFERENCES replace_cycle_b(id)');
+        const cycleParent = connection === observer && aliases ? 'REPLACE_CYCLE_B' : 'replace_cycle_b';
+        await connection.query('ALTER TABLE replace_cycle_a ADD CONSTRAINT fk_replace_a FOREIGN KEY(peer) REFERENCES ??(id)', [cycleParent]);
         await connection.query('ALTER TABLE replace_cycle_b ADD CONSTRAINT fk_replace_b FOREIGN KEY(peer) REFERENCES replace_cycle_a(id)');
       }
       await source.query("INSERT INTO replace_rows VALUES (3,20,X'00FF')");
@@ -47,8 +52,8 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       // 原生身份核验需要 PROCESS。此同库场景使用已授予该权限的目标测试实例。
       await observer.query('CREATE TABLE replace_map (id INT PRIMARY KEY, old_payload VARBINARY(8), retired INT) ENGINE=InnoDB');
       await observer.query("INSERT INTO replace_map VALUES (5,X'00F0',8)");
-      await observer.query('CREATE TABLE replace_map_live (note INT NOT NULL DEFAULT 17, payload VARBINARY(8), id INT PRIMARY KEY) ENGINE=InnoDB');
-      await observer.query("INSERT INTO replace_map_live VALUES (99,X'ABBA',1)");
+      await observer.query('CREATE TABLE ?? (note INT NOT NULL DEFAULT 17, payload VARBINARY(8), id INT PRIMARY KEY) ENGINE=InnoDB', [mappedTable]);
+      await observer.query("INSERT INTO ?? VALUES (99,X'ABBA',1)", [mappedTable]);
       const originalRows = [{ id: 1, amount: 10, payload: 'ABAB' }, { id: 2, amount: 11, payload: 'CDCD' }];
       const readRows = async () => (await observer.query('SELECT id,amount,HEX(payload) AS payload FROM replace_rows ORDER BY id'))[0];
       const profile = (port: number, database: string, name: string): NetworkConnectionProfile => ({
@@ -109,8 +114,13 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       await observer.query('UPDATE replace_rows SET amount = 10 WHERE id = 1');
 
       await preview();
-      await observer.query('CREATE TABLE replace_outside (id INT PRIMARY KEY, FOREIGN KEY(id) REFERENCES replace_rows(id) ON DELETE CASCADE) ENGINE=InnoDB');
+      await observer.query('CREATE TABLE replace_outside (id INT PRIMARY KEY, FOREIGN KEY(id) REFERENCES ??.??(id) ON DELETE CASCADE) ENGINE=InnoDB',
+        [referenceDatabase, aliases ? 'REPLACE_ROWS' : 'replace_rows']);
       await observer.query('INSERT INTO replace_outside VALUES (1)');
+      expect((await observer.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE ' +
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='replace_outside' AND REFERENCED_TABLE_NAME IS NOT NULL"))[0]).toEqual([
+        { db: referenceDatabase, parent: aliases ? 'REPLACE_ROWS' : 'replace_rows' },
+      ]);
       await submit();
       await expect(alert).toContainText('被批次外的表 ' + targetDatabase + '.replace_outside 引用');
       expect(await readRows()).toEqual(originalRows);
@@ -157,21 +167,21 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       await dialog.getByLabel('目标端 连接', { exact: true }).selectOption(ids[1]);
       await review.click();
       await expect(alert).toContainText('同库传输时，每张源表都须指定不同名称的目标表');
-      await dialog.getByLabel(transfer.targetTable, { exact: true }).fill('replace_map_live');
+      await dialog.getByLabel(transfer.targetTable, { exact: true }).fill(mappedTable);
       await dialog.getByRole('button', { name: transfer.loadFields, exact: true }).click();
       await dialog.getByRole('combobox', { name: transfer.mappingTarget('old_payload'), exact: true }).selectOption('payload');
       await dialog.getByRole('button', { name: transfer.saveMapping, exact: true }).click();
-      const readMappedRows = async () => (await observer.query('SELECT id,note,HEX(payload) AS payload FROM replace_map_live'))[0];
+      const readMappedRows = async () => (await observer.query('SELECT id,note,HEX(payload) AS payload FROM ??', [mappedTable]))[0];
       await preview();
-      await observer.query('CREATE TABLE replace_map_watch (id INT PRIMARY KEY, FOREIGN KEY(id) REFERENCES replace_map_live(id)) ENGINE=InnoDB');
+      await observer.query('CREATE TABLE replace_map_watch (id INT PRIMARY KEY, FOREIGN KEY(id) REFERENCES ??(id)) ENGINE=InnoDB', [mappedTable]);
       await observer.query('INSERT INTO replace_map_watch VALUES (1)');
       await submit();
-      await expect(alert).toContainText('替换目标表 replace_map_live 被批次外的表');
+      await expect(alert).toContainText(`替换目标表 ${mappedTable} 被批次外的表`);
       expect(await readMappedRows()).toEqual([{ id: 1, note: 99, payload: 'ABBA' }]);
       await observer.query('DROP TABLE replace_map_watch');
 
       await preview();
-      await observer.query('UPDATE replace_map_live SET note=98 WHERE id=1');
+      await observer.query('UPDATE ?? SET note=98 WHERE id=1', [mappedTable]);
       await submit();
       await expect(alert).toContainText('目标原有数据已变化');
       expect(await readMappedRows()).toEqual([{ id: 1, note: 98, payload: 'ABBA' }]);
@@ -179,7 +189,7 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       await preview();
       await submit();
       await expect(receipt).toContainText(transfer.completed, { timeout: 20000 });
-      await expect(receipt.getByText(/replace_map → replace_map_live.*已移除 1 行.*已提交 1 行/)).toBeVisible();
+      await expect(receipt.getByText(new RegExp(`replace_map → ${mappedTable}.*已移除 1 行.*已提交 1 行`))).toBeVisible();
       expect(await readMappedRows()).toEqual([{ id: 5, note: 17, payload: '00F0' }]);
       expect((await observer.query('SELECT id,retired,HEX(old_payload) AS payload FROM replace_map'))[0]).toEqual([{ id: 5, retired: 8, payload: '00F0' }]);
       await receipt.screenshot({ path: info.outputPath('字段映射替换回执.png') });

@@ -1,5 +1,5 @@
 import { Client } from 'pg';
-import mysql from 'mysql2/promise';
+import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
@@ -37,7 +37,7 @@ test('正向混合追加及按键写入，核对目标排序规则、原值、�
     await target.query(`CREATE TABLE fm_merge_dst (id int AUTO_INCREMENT PRIMARY KEY, area varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci,
       item double NOT NULL, amount decimal(24,6), UNIQUE KEY fm_business (area,item)) ENGINE=InnoDB`);
     await target.query("INSERT INTO fm_merge_dst VALUES (99,NULL,0.125,8),(100,'NORTH',0.125,1)");
-    await target.query("CREATE TABLE fm_update_dst (id int PRIMARY KEY, note varchar(30) CHECK (note <> '拒绝'), local_note varchar(40) NOT NULL) ENGINE=InnoDB");
+    await target.query("CREATE TABLE fm_update_dst (id int PRIMARY KEY, note varchar(30) CHECK (note <> '拒绝'), local_note varchar(40) NOT NULL, UNIQUE KEY uq_note(note)) ENGINE=InnoDB");
     await target.query("INSERT INTO fm_update_dst VALUES (1,'原值','保留')");
     await target.query('CREATE TABLE fm_skip_dst (id int PRIMARY KEY, note varchar(30)) ENGINE=InnoDB');
     await target.query("INSERT INTO fm_skip_dst VALUES (1,'原值')");
@@ -124,6 +124,21 @@ test('正向混合追加及按键写入，核对目标排序规则、原值、�
     await review.click();
     await expect(outcome).toContainText('来源匹配键不能包含空值');
     expect(await merged()).toHaveLength(3);
+
+    await source.query('DELETE FROM fm_merge_src WHERE id=13');
+    const [settings] = await target.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+    const aliases = Number(settings[0].nameMode) === 2;
+    const reference = { db: aliases ? targetName.toUpperCase() : targetName, parent: aliases ? 'FM_UPDATE_DST' : 'fm_update_dst' };
+    await target.query('CREATE TABLE fm_update_watch (id INT PRIMARY KEY, note varchar(30), CONSTRAINT fk_fm_note FOREIGN KEY(note) ' +
+      'REFERENCES ??.??(note) ON UPDATE CASCADE) ENGINE=InnoDB', [reference.db, reference.parent]);
+    await target.query("INSERT INTO fm_update_watch VALUES (1,'更新')");
+    expect((await target.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE ' +
+      "WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_NAME='fk_fm_note'"))[0]).toEqual([reference]);
+    await source.query("UPDATE fm_update_src SET note='本次不可写入' WHERE id=1");
+    await review.click();
+    await expect(outcome).toContainText('外键「fk_fm_note」引用的目标字段');
+    expect((await target.query('SELECT note FROM fm_update_watch'))[0]).toEqual([{ note: '更新' }]);
+    expect((await target.query('SELECT id,note,local_note FROM fm_update_dst'))[0]).toEqual([{ id: 1, note: '更新', local_note: '保留' }]);
     expect(pageErrors).toEqual([]);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
   finally { await target?.end(); await source.end(); }

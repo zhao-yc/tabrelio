@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { FieldPacket } from 'mysql2';
 import type { ManagedConnection } from '../../src/engine/connection';
 import type { StructureTaskContext } from '../../src/engine/structureDefinition';
+import { assertTransferReplacementActions } from '../../src/engine/mysqlDataTransferReplace';
 import { readForeignKeyNamespace, compareForeignKeyNames } from '../../src/engine/tableForeignKeyNamespaceRead';
 import {
   buildForeignKeyNamespaceEvidence, foreignKeyNamespaceLimits, planForeignKeyNameComparisons,
@@ -68,6 +69,21 @@ function expectedBytes(input: ForeignKeyNamespaceInput): number {
 }
 
 describe('全局外键目录的有界分页读取', () => {
+  it.each([
+    { ...mysql, serverVersion: '8.4.13', compileOs: 'macos15', lowerCaseTableNames: 2 },
+    { ...mysql, dialect: 'mariadb' as const, serverVersion: '11.4.14-MariaDB', compileOs: 'osx10.23', lowerCaseTableNames: 2 },
+  ])('跨库替换核对 $dialect 由大小写别名引用的删除动作', async facts => {
+    const value = catalog(1, facts), modern = facts.dialect === 'mysql';
+    Object.assign(value.headers[0], { REF_NAME: 'OTHER/PARENT', TYPE: modern ? 33 : 1 });
+    Object.assign(value.rc[0], { UNIQUE_CONSTRAINT_SCHEMA: 'OTHER', REFERENCED_TABLE_NAME: modern ? 'PARENT' : null, DELETE_RULE: 'CASCADE' });
+    Object.assign(value.kcu[0], { REFERENCED_TABLE_SCHEMA: 'OTHER', REFERENCED_TABLE_NAME: 'PARENT' });
+    const options = [{ name: 'parent' }], endpoint = { connectionId: 'target', database: 'other' };
+    const fixture = () => host(value, sql => sql.includes('@@SESSION.foreign_key_checks') ? { rows: [{ enabled: 1 }] } : undefined);
+    await expect(assertTransferReplacementActions(fixture().context, endpoint, options)).rejects.toThrow('存在可能级联删除');
+    value.headers[0].TYPE = modern ? 48 : 0;
+    value.rc[0].DELETE_RULE = modern ? 'NO ACTION' : 'RESTRICT';
+    await expect(assertTransferReplacementActions(fixture().context, endpoint, options)).resolves.toBeUndefined();
+  });
   it('只有明确采用模式 2 规则的操作才读取已验 macOS 全局目录', async () => {
     const value = catalog(1, { ...mysql, serverVersion: '8.4.13', compileOs: 'macos15', lowerCaseTableNames: 2 });
     const ordinary = host(value), schema = host(value);

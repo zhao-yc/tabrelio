@@ -11,7 +11,7 @@ import { assertTransferJsonVersion, matchesTransferDefinition, mysqlDataTransfer
 import { appendTransferSummary, readExistingTransferTargets, selectTransferSourceColumns, transferWriteOperation,
   type ExistingTransferTarget } from './mysqlDataTransferExisting';
 import { planTransferForeignKeyChecks, setTransferForeignKeyChecks } from './mysqlDataTransferIntegrity';
-import { readExistingTransferParents, readTransferTableId } from './mysqlDataTransferParents';
+import { bindTransferBatchParentAliases, readExistingTransferParents, readTransferTableId } from './mysqlDataTransferParents';
 import { assertTransferReplacementBoundary, readReplacementTargetRows, transferDeleteSql } from './mysqlDataTransferReplace';
 import { MysqlDataTransferStaging } from './mysqlDataTransferStaging';
 import { assertTransferMergeBoundary, newTransferMergeBudget, planTransferMerge, readTransferMergeTarget, transferMergeFacts, transferMergeKey,
@@ -101,7 +101,7 @@ export class MysqlDataTransferTasks {
     const planned = creating ? await transferDestination(context, target, creation.definitions, source,
       'create', request.source.database, viewNames, creation.deferred, request.collationMappings) : undefined;
     if (planned?.collationSelectionRequired) return { pendingCollations: planned };
-    const existingTables = existing.map(item => item.table).sort(bySelection);
+    const existingTables = await bindTransferBatchParentAliases(context, target, existing.map(item => item.table).sort(bySelection));
     const current = !creating || existing.length ? await transferDestination(context, target, existingTables, source,
       viewSync ? 'syncViews' : 'writeExisting', undefined, viewSync ? viewNames : [], undefined, viewSync ? request.collationMappings : undefined) : undefined;
     if (current?.collationSelectionRequired) return { pendingCollations: current };

@@ -34,7 +34,7 @@ function fieldsMatch(fields: FieldPacket[], expected: readonly string[]): boolea
   return Array.isArray(fields) && fields.length === expected.length && fields.every((field, index) => field?.name === expected[index]);
 }
 /** 编译平台与大小写模式在读取前后都取服务器真值，版本和方言取原结构会话身份。 */
-async function readFacts(context: StructureTaskContext): Promise<ForeignKeyNamespaceFacts> {
+export async function readForeignKeyNamespaceFacts(context: StructureTaskContext): Promise<ForeignKeyNamespaceFacts> {
   checkCancelled(context);
   const { rows, fields } = await structureTaskQuery<unknown>(context, factsSql);
   checkCancelled(context);
@@ -105,9 +105,9 @@ export async function readForeignKeyNamespace(context: StructureTaskContext, { a
     return { evidence: { kind: 'partial', reason: failure.reason, warnings: messages, bytes: budget.bytes } as ForeignKeyNamespaceEvidence, warnings: messages, bytes: budget.bytes };
   };
   let facts: ForeignKeyNamespaceFacts;
-  try { facts = await readFacts(context); }
+  try { facts = await readForeignKeyNamespaceFacts(context); }
   catch (error) { checkCancelled(context); return partial(readFailure(error)); }
-  // 结构同步占名按服务器规则匹配库名。其余调用方沿用原目录门槛，直至各自核对大小写别名对入向依赖的影响。
+  // 由调用方明确声明使用已核验的大小写规则，避免以精确字符串比较漏掉入向依赖。
   if (facts.lowerCaseTableNames === 2 && !allowMacMode2)
     return partial(new NamespaceReadError('capability', '当前操作尚无不区分大小写的外键目录核对证明'));
   const input: ForeignKeyNamespaceInput = { facts, readComplete: { headers: false, nativeColumns: false, rc: false, kcu: false }, headers: [], nativeColumns: [], rc: [], kcu: [] };
@@ -131,7 +131,7 @@ export async function readForeignKeyNamespace(context: StructureTaskContext, { a
     }
   } catch (error) { checkCancelled(context); failure = readFailure(error); }
   try {
-    const after = await readFacts(context);
+    const after = await readForeignKeyNamespaceFacts(context);
     if (!sameFacts(facts, after)) failure = new NamespaceReadError('inconsistent', '读取期间服务器版本、平台或标识符大小写规则变化，必须重新读取');
   } catch (error) { checkCancelled(context); failure ??= readFailure(error); }
   checkCancelled(context);
@@ -149,14 +149,14 @@ export async function compareForeignKeyNames(context: StructureTaskContext, evid
   if (plan.kind !== 'ready' || evidence.kind !== 'complete') return unknown();
   const replies: ForeignKeyNameComparisonReply[] = [];
   try {
-    if (!sameFacts(evidence.facts, await readFacts(context))) return unknown();
+    if (!sameFacts(evidence.facts, await readForeignKeyNamespaceFacts(context))) return unknown();
     for (const query of plan.queries) {
       checkCancelled(context);
       const { rows, fields } = await structureTaskQuery<unknown>(context, query.sql);
       checkCancelled(context);
       replies.push({ id: query.id, rows: fieldsMatch(fields, ['candidateOrdinal', 'matched']) && Array.isArray(rows) && rows.length <= foreignKeyNamespaceLimits.candidateBatch ? rows : [] });
     }
-    if (!sameFacts(evidence.facts, await readFacts(context))) return unknown();
+    if (!sameFacts(evidence.facts, await readForeignKeyNamespaceFacts(context))) return unknown();
   } catch { checkCancelled(context); return unknown(); }
   checkCancelled(context);
   return mergeForeignKeyNameComparisons(plan, replies);

@@ -26,12 +26,22 @@ export type ForeignKeyNameAvailability = 'available' | 'conflict' | 'unknown';
 const ascii = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 class EvidenceError extends Error { constructor(readonly reason: 'capability' | 'incomplete' | 'budget' | 'inconsistent', message: string) { super(message); } }
+/** 实库已核验的 macOS 大小写模式及 InnoDB 目录构建。 */
+export function hasMacMode2ForeignKeyNamespace(facts: ForeignKeyNamespaceFacts): boolean {
+  return facts.lowerCaseTableNames === 2 && (facts.dialect === 'mysql'
+    ? facts.serverVersion === '8.4.13' && facts.compileOs === 'macos15'
+    : facts.serverVersion === '11.4.14-MariaDB' && facts.compileOs === 'osx10.23');
+}
+/** 以已证明的 ASCII 大小写规则关联库表别名。 */
+export function foreignKeyNamespaceRelationKey(facts: ForeignKeyNamespaceFacts, { database, table }: { database: string; table: string }): string {
+  if (facts.lowerCaseTableNames !== 2) return JSON.stringify([database, table]);
+  if (!/^[\x20-\x7e]+$/.test(database) || !/^[\x20-\x7e]+$/.test(table))
+    throw Error('外键依赖包含尚无法核对大小写关系的库名或表名');
+  return JSON.stringify([database.toLowerCase(), table.toLowerCase()]);
+}
 /** 按实测版本、构建和大小写模式选择原生目录格式。 */
 function family(facts: ForeignKeyNamespaceFacts): 'mysql8' | 'sys' | 'mariaMac' {
-  if (facts.lowerCaseTableNames === 2) {
-    if (facts.dialect === 'mysql' && facts.serverVersion === '8.4.13' && facts.compileOs === 'macos15') return 'mysql8';
-    if (facts.dialect === 'mariadb' && facts.serverVersion === '11.4.14-MariaDB' && facts.compileOs === 'osx10.23') return 'mariaMac';
-  }
+  if (hasMacMode2ForeignKeyNamespace(facts)) return facts.dialect === 'mysql' ? 'mysql8' : 'mariaMac';
   try { defaultForeignKeyAction(facts); } catch { throw new EvidenceError('capability', '当前版本尚无外键目录及名称比较规则证明'); }
   const version = /^(\d+\.\d+\.\d+)(?:$|-)/.exec(facts.serverVersion)?.[1];
   const linux = facts.compileOs === 'Linux' || (facts.dialect === 'mariadb' && ['10.11.19', '11.4.13'].includes(version ?? '') && facts.compileOs === 'debian-linux-gnu');

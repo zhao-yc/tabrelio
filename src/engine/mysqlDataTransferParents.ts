@@ -6,7 +6,8 @@ import { qualified } from './sql';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { supportsForeignKeyParentIndex } from './tableForeignKeyDefinition';
-import { foreignKeyNamespaceLimits } from './tableForeignKeyNamespaceEvidence';
+import { foreignKeyNamespaceLimits, hasMacMode2ForeignKeyNamespace } from './tableForeignKeyNamespaceEvidence';
+import { readForeignKeyNamespaceFacts } from './tableForeignKeyNamespaceRead';
 import { readTableIndexDefinition } from './tableIndexDefinition';
 import { innoDbNativeTableName } from './schemaCompareRowFormat';
 import { portableTransferType } from './mysqlTransferPortableTable';
@@ -17,17 +18,45 @@ export interface TransferParentProof extends MysqlDataTransferTableReference {
   tableId?: string;
 }
 
-/** 全局外键目录已经核对方言及名称规则，继续绑定同一目录中的原生表编号。 */
+/** 按 InnoDB 实际存储的拼写绑定原生表编号，识别预览后重建的同名表。 */
 export async function readTransferTableId(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint, name: string): Promise<string> {
   const catalogue = context.managed.status.dialect === 'mysql' ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES';
-  const nativeName = innoDbNativeTableName(endpoint.database, name);
+  let nativeName = innoDbNativeTableName(endpoint.database, name);
   if (!nativeName) throw Error('无法确认目标表 ' + name + ' 的原生目录名称');
-  const { rows } = await completionQuery<{ id: string; name: string }[]>(context.managed, context,
-    'SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.' + catalogue + ' WHERE BINARY NAME = BINARY ? LIMIT 2', [nativeName]);
+  const lookup = (value: string) => completionQuery<{ id: string; name: string }[]>(context.managed, context,
+    'SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.' + catalogue + ' WHERE BINARY NAME = BINARY ? LIMIT 2', [value]);
+  let { rows } = await lookup(nativeName);
+  // 两个已验证的 macOS 实例都将 ASCII 库表名以小写写入原生表目录。
+  if (!rows.length && /[A-Z]/.test(nativeName) && /^[A-Za-z0-9_]+\/[A-Za-z0-9_]+$/.test(nativeName) &&
+      hasMacMode2ForeignKeyNamespace(await readForeignKeyNamespaceFacts(context))) {
+    nativeName = nativeName.toLowerCase();
+    ({ rows } = await lookup(nativeName));
+  }
   const id = rows[0]?.id;
   if (rows.length !== 1 || rows[0].name !== nativeName || typeof id !== 'string' || !/^[1-9]\d{0,19}$/.test(id))
     throw Error('无法确认目标表 ' + name + ' 的物理身份');
   return id;
+}
+
+/** 让已选目标表的父键支持、排序和提交前回读使用与目标目录一致的库表拼写。 */
+export async function bindTransferBatchParentAliases(context: StructureTaskContext, endpoint: MysqlDataTransferEndpoint,
+  tables: TransferTable[]): Promise<TransferTable[]> {
+  const simple = /^[A-Za-z0-9_]+$/;
+  if (!simple.test(endpoint.database)) return tables;
+  const database = endpoint.database.toLowerCase();
+  const names = new Map(tables.filter(table => simple.test(table.name)).map(table => [table.name.toLowerCase(), table.name]));
+  let changed = false;
+  const bound = tables.map(table => {
+    const foreignKeys = table.foreignKeys.map(key => {
+      if (!simple.test(key.parent.database) || !simple.test(key.parent.table) || key.parent.database.toLowerCase() !== database) return key;
+      const actual = names.get(key.parent.table.toLowerCase());
+      if (!actual || actual === key.parent.table && key.parent.database === endpoint.database) return key;
+      changed = true;
+      return { ...key, parent: { database: endpoint.database, table: actual } };
+    });
+    return { ...table, foreignKeys };
+  });
+  return changed && hasMacMode2ForeignKeyNamespace(await readForeignKeyNamespaceFacts(context)) ? bound : tables;
 }
 
 /** 只读未选入批次的父表。对比实际引用字段，允许目标父表有其它字段、索引和已有记录。 */

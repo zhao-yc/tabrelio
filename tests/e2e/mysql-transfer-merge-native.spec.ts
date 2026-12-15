@@ -1,4 +1,4 @@
-import mysql from 'mysql2/promise';
+import mysql, { type RowDataPacket } from 'mysql2/promise';
 import type { NetworkConnectionProfile } from '../../src/shared/contracts';
 import { mysqlDataTransferTitle, type MysqlDataTransferConfiguration } from '../../src/shared/mysqlDataTransfer';
 import { mysqlDataTransferZh as transfer } from '../../src/renderer/locales/mysqlDataTransfer.zh-CN';
@@ -133,13 +133,19 @@ test('按复合主键合并已存在表，复核源和目标并保护整批事�
     expect(await run({ ...config, tables: ['merge_text_key'] })).toMatchObject({ status: 'incomplete', message: expect.stringContaining('整批合并已回滚') });
     expect((await target.query('SELECT * FROM merge_text_key'))[0]).toEqual([{ tag: 'abc', n: 1 }]);
 
+    const [settings] = await target.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+    const aliases = Number(settings[0].nameMode) === 2;
+    const reference = { db: aliases ? targetDb.toUpperCase() : targetDb, parent: aliases ? 'MERGE_ALT_PARENT' : 'merge_alt_parent' };
     await target.query('CREATE TABLE merge_alt_child (id INT PRIMARY KEY, code INT, CONSTRAINT fk_merge_alt FOREIGN KEY (code) ' +
-      'REFERENCES merge_alt_parent (code) ON UPDATE CASCADE) ENGINE=InnoDB');
+      'REFERENCES ??.?? (code) ON UPDATE CASCADE) ENGINE=InnoDB', [reference.db, reference.parent]);
     await source.query('INSERT INTO merge_alt_parent VALUES (1,7)');
     await target.query('INSERT INTO merge_alt_parent VALUES (1,1)');
     await target.query('INSERT INTO merge_alt_child VALUES (2,1)');
+    expect((await target.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS parent ' +
+      "FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_NAME='fk_merge_alt'"))[0]).toEqual([reference]);
     await expect(run({ ...config, tables: ['merge_alt_parent'] })).rejects.toThrow('外键「fk_merge_alt」引用的目标字段');
     expect((await target.query('SELECT * FROM merge_alt_child'))[0]).toEqual([{ id: 2, code: 1 }]);
+    expect((await target.query('SELECT * FROM merge_alt_parent'))[0]).toEqual([{ id: 1, code: 1 }]);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (error) { retainOwnedDesktopResources(info); throw error; }
