@@ -2001,6 +2001,14 @@ test('批量写入已有表，核对逐表映射、按键策略、替换顺序�
       window.dbark.invoke('postgres.tableTransfer.batch.apply', input), { ...base, mode, taskId: randomUUID(), token, confirmation: target });
     await left.query('UPDATE ' + parent + " SET source_label='父-更新'; INSERT INTO " + parent +
       " VALUES(3,'父-补入'); UPDATE " + child + " SET body='子-更新'; INSERT INTO " + child + " VALUES (31,3,'子-补入')");
+    const beforeSourceChanges = await readTarget();
+    for (const [mode, id, label] of [['update-existing', 2, '父-更新'], ['skip-existing', 3, '父-补入'], ['merge', 2, '父-更新']] as const) {
+      const stale = await preview(mode);
+      await left.query('UPDATE ' + parent + ' SET source_label=$1 WHERE id=$2', ['父-改值', id]);
+      expect(await apply(mode, stale.token)).toMatchObject({ outcome: 'notSent', affected: 0, message: expect.stringContaining('记录范围已变化') });
+      expect(await readTarget()).toEqual(beforeSourceChanges);
+      await left.query('UPDATE ' + parent + ' SET source_label=$1 WHERE id=$2', [label, id]);
+    }
     const update = await preview('update-existing');
     expect(update.tables.map(table => table.merge?.counts)).toEqual(Array(2).fill({ inserted: 0, matchedUpdates: 1, skippedExisting: 0, skippedMissing: 1 }));
     expect(await apply('update-existing', update.token)).toMatchObject({ outcome: 'committed', affected: 2 });

@@ -137,7 +137,7 @@ function transferRowCount(value: unknown, side: '来源' | '目标') {
   return rows;
 }
 
-/** 核对范围内的记录版本，或核对补建时实际复制的字段值。摘要保留重复记录并独立于扫描顺序。 */
+/** 核对范围内的记录版本或实际传输的字段值。摘要保留重复记录并独立于扫描顺序。 */
 async function readTransferScopeVersion(connection: PostgresConnection, scope: string, side: '来源' | '目标', fields?: string) {
   // 只有从已核对目录生成的字段标识符会进入 ROW，单行摘要的定长表示使聚合内存有界。
   const projection = fields === undefined ? 'tableoid, ctid, xmin' :
@@ -267,14 +267,10 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const sourceScope = `FROM ${relationRange(left)}` + (sourceCondition ? ' WHERE ' + sourceCondition : '');
   const replacement = input.replacement && destination ? await prepareReplacement(target, destination, input.replacement) : undefined;
   check();
-  const sourceVersion = replacement ? await readTransferScopeVersion(source, sourceScope, '来源')
-    : creating && copiesData ? await readTransferScopeVersion(source, sourceScope, '来源', sourceNames) : undefined;
-  const count = sourceVersion || !copiesData ? undefined : await source.query(`
-    SELECT pg_catalog.count(*)::text FROM (SELECT 1 ${sourceScope} LIMIT ${limits.rows + 1}) AS bounded
-  `, undefined, budget());
+  // 替换保留原有记录版本校验，其余写入按实际映射字段复核来源原值。
+  const sourceVersion = copiesData ? await readTransferScopeVersion(source, sourceScope, '来源', replacement ? undefined : sourceNames) : undefined;
   check();
-  if (count?.truncated) throw Error('无法核对来源行数');
-  const rows = !copiesData ? 0 : sourceVersion?.rows ?? transferRowCount(count?.rows[0]?.c0, '来源');
+  const rows = sourceVersion?.rows ?? 0;
   const incoming = writes.insert && merge ? `SELECT source.* FROM ${stage} AS source
   WHERE NOT EXISTS (SELECT 1 FROM ${targetRange} AS destination WHERE ${merge.match})` : undefined;
   const insert = writes.insert ? `INSERT INTO ${targetSql} (${writable}) OVERRIDING SYSTEM VALUE SELECT ${writable} FROM ${incoming ? 'incoming' : stage}` : undefined;

@@ -197,6 +197,13 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     expect(await contents(right)).toEqual(originalTarget);
 
     await plan(2, qualified);
+    await left.query(`UPDATE ${qualified} SET raw=decode('00ff81','hex') WHERE id=1`);
+    await apply.click();
+    await expect(modal.getByRole('alert')).toContainText('来源记录已变化，请重新预览');
+    expect(await contents(right)).toEqual(originalTarget);
+    await left.query(`UPDATE ${qualified} SET raw=decode('00ff80','hex') WHERE id=1`);
+
+    await plan(2, qualified);
     await apply.click();
     await expect(modal.getByRole('status')).toContainText('已确认追加并核对 2 行');
     expect((await page.evaluate(() => window.dbark.invoke('tasks.list', {}))).find(task =>
@@ -281,6 +288,7 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await mapField('item_id', 'id');
     await mapField('price', 'amount');
     await plan(2, appendTable);
+    await left.query(`UPDATE ${supplier} SET ignored='未映射字段已修改' WHERE item_id=1`);
     await apply.click();
     await expect(modal.getByRole('status')).toContainText('已确认追加并核对 2 行');
     expect((await right.query('SELECT id::text,amount::text,local_note FROM ' + appendTable + ' ORDER BY id')).rows).toEqual([
@@ -404,8 +412,10 @@ test('跨 PostgreSQL 数据库传输，核对新建、映射、按键写入、�
     await mapBatch(false);
     await plan(2, filteredAppend);
     await expect(modal.getByText(text.filteredRows(2), { exact: true })).toBeVisible();
+    await left.query(`UPDATE ${batch} SET amount=31.75 WHERE id=103`);
     await apply.click();
     await expect(modal.getByRole('status').filter({ hasText: '已确认追加' })).toContainText('已确认追加并核对 2 行');
+    await left.query(`UPDATE ${batch} SET amount=3.75 WHERE id=103`);
     expect(await readBatch(filteredAppend)).toEqual([
       { id: 101, amount: '1.25', local_note: '目标默认' }, { id: 102, amount: '2.50', local_note: '目标默认' },
     ]);
