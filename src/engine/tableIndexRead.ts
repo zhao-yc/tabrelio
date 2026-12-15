@@ -3,6 +3,7 @@ import { structureTaskQuery, readStructureDefinition, structureDocumentOf, asser
 import { readTableIndexDefinition, editableIndexDefinition } from './tableIndexDefinition';
 import { crossCheckIndexStatistics, deriveIndexCapabilities, deriveStatisticsCapabilities, deriveTrustedIndexColumn, type IndexColumnMetadata } from './tableIndexMetadata';
 import { readIndexDependencies } from './tableIndexDependencyRead';
+import { hasVerifiedMacMode2InnoDbCatalog } from './tableForeignKeyNamespaceEvidence';
 import { deriveSpecialIndexColumn } from './tableSpecialIndexMetadata';
 import type { TableIndexPatchTarget } from '../shared/tableIndexTasks';
 import type { IndexPlanOptions, IndexPlanSnapshot, TrustedIndexColumn, TrustedIndexDefinition } from '../shared/tableIndexPatches';
@@ -51,7 +52,8 @@ async function prepare(context: StructureTaskContext): Promise<{ generatedPrimar
 }
 
 /** 读取原定义和实际目录并交叉证明索引能力；未知能力保留只读显示，不推断可写。 */
-export async function readIndexStructure(context: StructureTaskContext, target: TableIndexPatchTarget, refs?: IndexReferenceNames): Promise<IndexStructureRead> {
+export async function readIndexStructure(context: StructureTaskContext, target: TableIndexPatchTarget, refs?: IndexReferenceNames,
+  { forForeignKeys = false } = {}): Promise<IndexStructureRead> {
   const flags = await prepare(context);
   const read = await readStructureDefinition(context, target, true), definition = structureDocumentOf(read), indexDocument = readTableIndexDefinition(definition);
   const db = literal(target.database), table = literal(target.table);
@@ -65,7 +67,9 @@ export async function readIndexStructure(context: StructureTaskContext, target: 
   }
   const tables = (await structureTaskQuery<{ ENGINE: string; ROW_FORMAT: string }[]>(context, `SELECT ENGINE, ROW_FORMAT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ${db} AND TABLE_NAME = ${table} LIMIT 2`)).rows;
   if (tables.length !== 1 || typeof tables[0].ENGINE !== 'string' || typeof tables[0].ROW_FORMAT !== 'string') throw new Error('无法唯一确认表引擎和行格式');
-  const capability = deriveIndexCapabilities({ dialect: read.context.dialect, serverVersion: read.serverVersion, engine: tables[0].ENGINE, rowFormat: tables[0].ROW_FORMAT, pageSize: facts[0].pageSize as number, largePrefix });
+  const server = { dialect: read.context.dialect, serverVersion: read.serverVersion, lowerCaseTableNames: Number(facts[0].lowerCaseTableNames), compileOs: facts[0].compileOs as string };
+  const capability = deriveIndexCapabilities({ ...server, engine: tables[0].ENGINE, rowFormat: tables[0].ROW_FORMAT,
+    pageSize: facts[0].pageSize as number, largePrefix, foreignKeyCatalogue: forForeignKeys ? server : undefined });
   // 不向5.7/MariaDB盲查SRS_ID；先读取目录自身能力，缺失时只关闭MySQL8空间写入。
   const sridHeaders = (await structureTaskQuery<{ COLUMN_NAME: string }[]>(context, "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'COLUMNS' AND COLUMN_NAME = 'SRS_ID' LIMIT 2")).rows;
   if (sridHeaders.length > 1 || sridHeaders.some(row => row.COLUMN_NAME !== 'SRS_ID')) throw new Error('空间字段SRID目录能力无效');
@@ -109,8 +113,9 @@ export async function readIndexStructure(context: StructureTaskContext, target: 
     if (visible === 'unknown' && capability.writable && knownPlain && ((read.context.dialect === 'mysql' && /^5\.7\.44(?:$|-)/.test(read.serverVersion) && !statsCapabilities.visibility) || (read.context.dialect === 'mariadb' && statsCapabilities.ignored && rows.every(row => row.IGNORED === 'NO')))) visible = true;
     indexes.set(reference(refs?.indexes, parsed.name), { parsed, ...(value ? { definition: value } : {}), visible, generated: knownPlain ? false : 'unknown' });
   }
-  const dependencyRead = await readIndexDependencies(context, target, definition, columns, indexes, { dialect: read.context.dialect, serverVersion: read.serverVersion, lowerCaseTableNames: Number(facts[0].lowerCaseTableNames), compileOs: facts[0].compileOs as string, ...flags });
-  warnings.push(...dependencyRead.warnings);
+  const dependencyRead = await readIndexDependencies(context, target, definition, columns, indexes, { ...server, ...flags });
+  // 外键窗口在这两个原生构建上使用已完整交叉核对的外键命名空间，索引编辑的局部依赖证明不适用。
+  if (!forForeignKeys || !hasVerifiedMacMode2InnoDbCatalog(server)) warnings.push(...dependencyRead.warnings);
   // 多次目录查询之间若目标自身发生 DDL，不能把前后两个表结构拼成一个可执行快照。
   const endRead = await readStructureDefinition(context, target, false);
   assertStructureDefinitionUnchanged(read, { ...endRead, originalMode: read.originalMode });

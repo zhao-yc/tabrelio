@@ -1,10 +1,13 @@
 import { tableDefinitionTokens } from './tableColumnDefinition';
 import { readControlledTimestampDefault, type TableColumnDefinition, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import type { IndexPlanOptions, ParsedIndex, TrustedIndexColumn } from '../shared/tableIndexPatches';
+import { hasVerifiedMacMode2InnoDbCatalog, type ForeignKeyNamespaceFacts } from './tableForeignKeyNamespaceEvidence';
 
 export interface IndexCapabilityMetadata {
   dialect: 'mysql' | 'mariadb'; serverVersion: string; engine: string; rowFormat: string;
   pageSize: number | string; largePrefix?: boolean;
+  /** 外键编辑可复用已核验构建的索引读能力，通用索引编辑继续按原版本判断。 */
+  foreignKeyCatalogue?: ForeignKeyNamespaceFacts;
 }
 export interface IndexCapabilityResult { writable: boolean; capabilities?: IndexPlanOptions['capabilities']; reasons: string[]; }
 export interface IndexColumnMetadata {
@@ -29,7 +32,9 @@ export function deriveIndexCapabilities(input: IndexCapabilityMetadata): IndexCa
   const reasons: string[] = [];
   const version = /^(\d+\.\d+\.\d+)(?:$|-)/.exec(input.serverVersion)?.[1];
   const baseline = input.dialect === 'mysql' ? ['5.7.44', '8.0.46', '8.4.11'] : ['10.11.19', '11.4.13'];
-  if (!version || !baseline.includes(version) || (input.dialect === 'mysql' && /mariadb/i.test(input.serverVersion))) reasons.push('该服务器版本尚无本批索引能力实证');
+  const catalogue = input.foreignKeyCatalogue;
+  const verifiedMac = catalogue && catalogue.dialect === input.dialect && catalogue.serverVersion === input.serverVersion && hasVerifiedMacMode2InnoDbCatalog(catalogue);
+  if ((!version || !baseline.includes(version)) && !verifiedMac || (input.dialect === 'mysql' && /mariadb/i.test(input.serverVersion))) reasons.push('该服务器版本尚无本批索引能力实证');
   if (input.engine.toUpperCase() !== 'INNODB') reasons.push('首批索引修改只支持已证明的 InnoDB');
   if (input.rowFormat.toUpperCase() !== 'DYNAMIC') reasons.push('该行格式尚未证明键长度和索引操作能力');
   try { if (metadataInteger(input.pageSize, '页大小') !== 16384) reasons.push('首批仅证明 16 KiB InnoDB 页大小'); } catch { reasons.push('无法确认实际 InnoDB 页大小'); }

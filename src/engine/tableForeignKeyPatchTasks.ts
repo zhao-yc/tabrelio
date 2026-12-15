@@ -37,12 +37,14 @@ export function foreignKeyViews(read: ForeignKeyStructureRead): TableForeignKeyV
   const parsed = readTableForeignKeyDefinition(read.snapshot.child.definition, read.target.database, read.childRead.serverVersion);
   return [...read.snapshot.foreignKeys].map(([foreignKeyRef, foreignKey]) => {
     const source = parsed.foreignKeys.find(value => value.name === foreignKey.name), unsupportedReasons = [...foreignKey.opaqueReasons];
+    const parentTarget = (foreignKey.definition ? read.snapshot.parents.get(foreignKey.definition.parentRef)?.target : undefined) ?? source?.parentTarget;
+    const onUpdate = foreignKey.definition?.onUpdate ?? source?.onUpdate, onDelete = foreignKey.definition?.onDelete ?? source?.onDelete;
     if (!foreignKey.definition) unsupportedReasons.push('父子字段或父表快照尚未完整对应，仅保留原始定义');
     if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(foreignKey.name)) unsupportedReasons.push('该旧外键名称尚未证明受控修改规则，首批仅保留原始定义');
     const dropPlan = read.options ? planTableForeignKeyPatches(read.snapshot, [{ op: 'drop', foreignKeyRef }], read.options) : undefined;
     const drop = dropPlan?.kind === 'ready' ? { allowed: true, reasons: [] } : { allowed: false, reasons: dropPlan?.kind === 'blocked' ? dropPlan.issues.map(issue => issue.message) : ['当前外键能力尚未证明'] };
     const replace = read.options && read.snapshot.outgoingComplete && !unsupportedReasons.length ? { allowed: true, reasons: [] } : { allowed: false, reasons: unsupportedReasons.length ? [...unsupportedReasons] : ['当前外键能力尚未证明'] };
-    return { foreignKeyRef, name: foreignKey.name, rawSql: foreignKey.rawSql, ...(foreignKey.definition ? { editableDefinition: structuredClone(foreignKey.definition) } : {}), childColumnNames: source?.childColumnNames ?? [], parentColumnNames: source?.parentColumnNames ?? [], ...(source?.parentTarget ? { parentTarget: { ...source.parentTarget } } : {}), ...(source?.onUpdate ? { onUpdate: source.onUpdate } : {}), ...(source?.onDelete ? { onDelete: source.onDelete } : {}), unsupportedReasons: [...new Set(unsupportedReasons)], access: { drop, replace } };
+    return { foreignKeyRef, name: foreignKey.name, rawSql: foreignKey.rawSql, ...(foreignKey.definition ? { editableDefinition: structuredClone(foreignKey.definition) } : {}), childColumnNames: source?.childColumnNames ?? [], parentColumnNames: source?.parentColumnNames ?? [], ...(parentTarget ? { parentTarget: { ...parentTarget } } : {}), ...(onUpdate ? { onUpdate } : {}), ...(onDelete ? { onDelete } : {}), unsupportedReasons: [...new Set(unsupportedReasons)], access: { drop, replace } };
   });
 }
 /** 新增与替换名称来自经过验证的补丁和可信旧定义，不能把 SQL 或名称可用投影传回执行。 */
@@ -86,9 +88,10 @@ export class TableForeignKeyPatchTasks {
     const output = await this.host.run(input.connectionId, input.taskId, async context => {
       progress.phase = 'reading'; context.report();
       const target = { connectionId: input.connectionId, database: input.database, table: input.table };
-      const read = await readForeignKeyStructure(context, target, { additionalParents: input.parentTargets });
-      const namespace = await readForeignKeyNamespace(context);
-      read.snapshot = { ...read.snapshot, namespaceNames: { complete: namespace.evidence.kind === 'complete', names: namespace.evidence.kind === 'complete' ? namespace.evidence.entries.filter(value => value.child.database === target.database).map(value => value.name) : [] } };
+      const namespace = await readForeignKeyNamespace(context, { allowMacMode2: true });
+      const read = await readForeignKeyStructure(context, target, { additionalParents: input.parentTargets, namespace: namespace.evidence });
+      const sameDatabase = (database: string) => read.options?.nativeMacMode2 ? database.toLowerCase() === target.database.toLowerCase() : database === target.database;
+      read.snapshot = { ...read.snapshot, namespaceNames: { complete: namespace.evidence.kind === 'complete', names: namespace.evidence.kind === 'complete' ? namespace.evidence.entries.filter(value => sameDatabase(value.child.database)).map(value => value.name) : [] } };
       const bytes = read.bytes + namespace.bytes + 4096;
       this.cache.capacity(bytes, 'snapshot'); snapshot = { ...read, bytes, id: randomUUID(), revision: currentRevision, expires: this.now() + structureCacheLimits.ttlMs, namespace: namespace.evidence };
       return { target, snapshotId: snapshot.id, expiresAt: new Date(snapshot.expires).toISOString(), ddlHash: hash(read.snapshot.child.definition.source), columns: columns(read.snapshot.child.columns), parents: parentViews(read), foreignKeys: foreignKeyViews(read), writable: !!read.options && read.snapshot.outgoingComplete, incomingCoverage: read.snapshot.incomingCoverage, namespaceCoverage: namespace.evidence.kind, warnings: [...new Set([...read.warnings, ...namespace.warnings, '结构读取使用独立短会话；执行前重新核对仍存在外部 DDL 并发窗口。', '新增与替换外键需要已有子表支持索引及父表完整唯一键；客户端不会自动创建索引或修复数据。'])], ...(read.options ? { capabilities: { dialect: read.options.dialect, serverVersion: read.options.serverVersion, defaultAction: defaultForeignKeyAction(read.options) } } : {}) };
@@ -97,10 +100,10 @@ export class TableForeignKeyPatchTasks {
   }
   /** 完整重读所有原父表、子表与命名空间，原始 SQL 仅由可信计划器生成。 */
   private async recheck(context: StructureTaskContext, snapshot: Snapshot, patches?: ForeignKeyPatch[]): Promise<ForeignKeyStructureRead> {
-    const read = await readForeignKeyStructure(context, snapshot.target, { refs: snapshot.refs, retainedParents: retainedParents(snapshot), namespaceNames: snapshot.snapshot.namespaceNames });
-    assertForeignKeyStructureUnchanged(snapshot, read);
-    const namespace = await readForeignKeyNamespace(context);
+    const namespace = await readForeignKeyNamespace(context, { allowMacMode2: true });
     if (JSON.stringify(namespace.evidence) !== JSON.stringify(snapshot.namespace)) throw new Error('外键命名空间或可见性已变化，请重新读取和预览；未发送 DDL');
+    const read = await readForeignKeyStructure(context, snapshot.target, { refs: snapshot.refs, retainedParents: retainedParents(snapshot), namespaceNames: snapshot.snapshot.namespaceNames, namespace: namespace.evidence });
+    assertForeignKeyStructureUnchanged(snapshot, read);
     const names = patches ? candidateNames(read, patches) : [];
     if (names.length) read.snapshot = { ...read.snapshot, namespaceNames: { ...read.snapshot.namespaceNames, comparisons: await compareForeignKeyNames(context, namespace.evidence, snapshot.target.database, names) } };
     return read;
@@ -156,7 +159,8 @@ export class TableForeignKeyPatchTasks {
         } catch { output.warnings.push('DDL 已完成，但警告读取失败或被取消；请核对实际定义，不要重复执行。'); }
       }
       try {
-        const after = await readForeignKeyStructure(context, snapshot.target, { refs: afterReferences(preview), retainedParents: retainedParents(snapshot) });
+        const namespace = snapshot.options?.nativeMacMode2 ? (await readForeignKeyNamespace(context, { allowMacMode2: true })).evidence : undefined;
+        const after = await readForeignKeyStructure(context, snapshot.target, { refs: afterReferences(preview), retainedParents: retainedParents(snapshot), namespace });
         output.definitionVerified = progress.definitionVerified = verifyForeignKeyAfter(preview.plannedRead.snapshot, preview.plan, after.snapshot);
         output.after = { ddlHash: hash(after.snapshot.child.definition.source), foreignKeys: foreignKeyViews(after) };
         if (!output.definitionVerified) output.verificationError = 'DDL 已完成，但外键、原字段、索引或相关父表尚未全部核验一致；请核对最新定义，不要重复执行';

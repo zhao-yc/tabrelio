@@ -199,6 +199,21 @@ describe('外键最终定义独立核验', () => {
     const before = snapshot(childSql(oldClause + ',' + second)), plan = ready(before, [replace()]);
     expect(verifyForeignKeyAfter(before, plan, snapshot(childSql(second + ',' + replaced)))).toBe(true);
   });
+  it('已证父表别名可以变更拼写，引用动作仍须一致', () => {
+    const second = oldClause.replace('old_fk', 'another_old');
+    const before = snapshot(childSql(oldClause + ',' + second)), plan = ready(before, [replace()]);
+    const after = snapshot(childSql(replaced + ',' + second.replace('`parent`', '`PARENT`')));
+    const old = before.foreignKeys.get('fk:another_old')!, actual = after.foreignKeys.get('fk:another_old')!;
+    actual.definition = old.definition;
+    expect(verifyForeignKeyAfter(before, plan, after)).toBe(false);
+    for (const value of [old, actual]) {
+      const start = value.rawSql.indexOf('REFERENCES ') + 'REFERENCES '.length;
+      value.parentAliasRange = { start, end: start + '`parent`'.length };
+    }
+    expect(verifyForeignKeyAfter(before, plan, after)).toBe(true);
+    actual.definition = { ...old.definition!, onUpdate: 'CASCADE' };
+    expect(verifyForeignKeyAfter(before, plan, after)).toBe(false);
+  });
   it('父表发生变化和元数据失去完整证明均不假核验', () => {
     const before = snapshot(), plan = ready(before, [replace()]);
     const after = snapshot(childSql(replaced), options, `CREATE TABLE parent (${parentBody}) ENGINE=InnoDB COMMENT='changed'`);

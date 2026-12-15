@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readIndexStructure, indexReferenceNames, type IndexReferenceNames, type IndexStructureRead } from './tableIndexRead';
 import { readStructureDefinition, structureDocumentOf, structureTaskQuery, assertStructureDefinitionUnchanged, type StructureTaskContext } from './structureDefinition';
-import { readTableForeignKeyDefinition } from './tableForeignKeyDefinition';
-import { crossCheckForeignKeyCatalog, proveTableForeignKeyActions, type ForeignKeyCatalogEntry } from './tableForeignKeyMetadata';
+import { readTableForeignKeyDefinition, type ForeignKeyActionProof } from './tableForeignKeyDefinition';
+import { crossCheckForeignKeyCatalog, proveTableForeignKeyActions, proveTableForeignKeyCatalog, type ForeignKeyCatalogEntry } from './tableForeignKeyMetadata';
+import { foreignKeyNamespaceRelationKey, hasVerifiedMacMode2InnoDbCatalog, type ForeignKeyNamespaceEvidence } from './tableForeignKeyNamespaceEvidence';
 import { defaultForeignKeyAction, type ForeignKeyPlanSnapshot, type ForeignKeyPlanOptions, type ForeignKeyTableSnapshot, type TrustedForeignKey } from '../shared/tableForeignKeyPatches';
 import type { DefinitionRange, TableColumnDefinitionDocument, TableColumnPatchTarget } from '../shared/tableColumnPatches';
 
 type Target = { database: string; table: string };
 type Row = Record<string, unknown>;
+type CompleteNamespace = Extract<ForeignKeyNamespaceEvidence, { kind: 'complete' }>;
+type ForeignKeyMapping = Pick<ForeignKeyCatalogEntry, 'name' | 'parentTarget' | 'childColumnNames' | 'parentColumnNames' | 'onUpdate' | 'onDelete'>;
 export interface ForeignKeyReferenceNames {
   parents: ReadonlyMap<string, Target>; foreignKeys: ReadonlyMap<string, string>;
   /** JSON 精确目标元组仅为内部 Map 键，不解析 renderer 的 opaque ref。 */
@@ -18,6 +21,7 @@ export interface ForeignKeyReadOptions {
   /** 仅任务从此前实际持有的父快照取非子表目标（最多31），用于删除/改指向后复核旧父；禁止 renderer 提供。 */
   retainedParents?: readonly Target[];
   namespaceNames?: ForeignKeyPlanSnapshot['namespaceNames'];
+  namespace?: ForeignKeyNamespaceEvidence;
 }
 export interface ForeignKeyReadIO {
   readIndex: typeof readIndexStructure; readDefinition: typeof readStructureDefinition;
@@ -105,40 +109,94 @@ function externalIncoming(read: IndexStructureRead): string {
   return hash(values.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 }
 
+/** SHOW CREATE 可能省略同库前缀。用已对照三类目录的身份和有序列回核原定义及省略的动作。 */
+function readNativeForeignKeys(namespace: CompleteNamespace, target: Target, document: TableColumnDefinitionDocument) {
+  const identity = (value: Target) => foreignKeyNamespaceRelationKey(namespace.facts, value);
+  const childKey = identity(target);
+  const keys = namespace.entries.filter(key => identity(key.child) === childKey);
+  const proof = new Map(keys.map(key => [key.name, { parentTarget: key.parent, onUpdate: key.onUpdate, onDelete: key.onDelete,
+    matchesParent: (database: string, table: string) => identity({ database, table }) === identity(key.parent) } satisfies ForeignKeyActionProof]));
+  const parsed = readTableForeignKeyDefinition(document, target.database, '', [], proof);
+  if (!parsed.complete || parsed.foreignKeys.length !== keys.length || keys.some(key => {
+    const actual = parsed.foreignKeys.find(value => value.name === key.name);
+    return !actual || hash(actual.childColumnNames) !== hash(key.childColumns) || hash(actual.parentColumnNames) !== hash(key.parentColumns);
+  })) throw Error('原生外键目录与子表原定义未完整对应');
+  const entries: ForeignKeyMapping[] = keys.map(key => ({ name: key.name, parentTarget: key.parent, childColumnNames: [...key.childColumns],
+    parentColumnNames: [...key.parentColumns], onUpdate: key.onUpdate, onDelete: key.onDelete }));
+  return { parsed, entries, outgoingDigest: hash(keys),
+    incomingDigest: hash(namespace.entries.filter(key => identity(key.parent) === childKey && identity(key.child) !== childKey)) };
+}
+
+/** 父表快照使用服务器保留的实际拼写，避免别名造成重复租约、自引用读两次或错误的索引快照身份。 */
+async function readNativeParentTarget(context: StructureTaskContext, target: Target, namespace: CompleteNamespace, io: ForeignKeyReadIO): Promise<Target> {
+  const { rows } = await io.query<{ database: string; table: string }[]>(context,
+    `SELECT TABLE_SCHEMA AS \`database\`, TABLE_NAME AS \`table\` FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND BINARY LOWER(TABLE_SCHEMA) = BINARY LOWER(${literal(target.database)}) AND BINARY LOWER(TABLE_NAME) = BINARY LOWER(${literal(target.table)}) LIMIT 2`);
+  if (rows.length !== 1) throw Error('无法唯一绑定实际外键父表');
+  const actual = checkedTarget(rows[0]);
+  if (foreignKeyNamespaceRelationKey(namespace.facts, actual) !== foreignKeyNamespaceRelationKey(namespace.facts, target))
+    throw Error('外键父表目录身份与已证别名不一致');
+  return actual;
+}
+
 /** 组合读取仅展开当前子表直接父目标，不递归；读取结束再核对所有成功取得的定义。 */
 export async function readForeignKeyStructure(context: StructureTaskContext, target: TableColumnPatchTarget, request: ForeignKeyReadOptions = {}, io: ForeignKeyReadIO = productionIO): Promise<ForeignKeyStructureRead> {
   const childTarget = checkedTarget(target), extras = request.additionalParents ?? [], retained = request.retainedParents ?? [];
   if (!Array.isArray(extras) || extras.length > limits.explicitParents) throw new Error('一次最多显式选择 16 个父表');
   if (!Array.isArray(retained) || retained.length > limits.targets - 1) throw new Error('内部旧父表目标超过 31 个');
   const explicit = [...extras.map(checkedTarget), ...retained.map(checkedTarget)], childKey = targetKey(childTarget);
-  const childRead = await io.readIndex(context, target, request.refs?.tables.get(childKey));
+  const native = request.namespace?.kind === 'complete' && hasVerifiedMacMode2InnoDbCatalog(request.namespace.facts) &&
+    [childTarget.database, childTarget.table].every(name => /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name)) ? request.namespace : undefined;
+  const indexScope = native ? { forForeignKeys: true } : undefined;
+  const relationKey = (value: Target) => native ? foreignKeyNamespaceRelationKey(native.facts, value) : targetKey(value);
+  const childRead = await io.readIndex(context, target, request.refs?.tables.get(childKey), indexScope);
   if (Buffer.byteLength(childRead.source) > limits.definitionBytes || childRead.bytes > limits.bytes) throw new Error('子表定义或结构快照超过预算');
   const child = tableSnapshot(childRead, childTarget), warnings = [...childRead.warnings];
   let bytes = childRead.bytes, options: ForeignKeyPlanOptions | undefined;
   try {
-    defaultForeignKeyAction({ dialect: childRead.context.dialect, serverVersion: childRead.serverVersion });
-    if (childRead.options) options = { database: target.database, dialect: childRead.context.dialect, serverVersion: childRead.serverVersion, sqlMode: childRead.context.mode, checks: childRead.options.checks };
+    const actionOptions = { dialect: childRead.context.dialect, serverVersion: childRead.serverVersion, ...(native ? { nativeMacMode2: true as const } : {}) };
+    defaultForeignKeyAction(actionOptions);
+    if (childRead.options) options = { database: target.database, ...actionOptions, sqlMode: childRead.context.mode, checks: childRead.options.checks };
   } catch { warnings.push('当前版本未证明外键动作与变更策略，只读显示'); }
-  const parsed = readTableForeignKeyDefinition(child.definition, target.database, childRead.serverVersion);
+  let parsed = readTableForeignKeyDefinition(child.definition, target.database, childRead.serverVersion);
   if (parsed.foreignKeys.length > limits.foreignKeys || parsed.foreignKeys.reduce((count, key) => count + key.childColumnNames.length, 0) > limits.parts) throw new Error('源外键定义超过受控预算');
-  let entries: ForeignKeyCatalogEntry[] = [], outgoingComplete = false, outgoingDigest = hash(['unread']);
+  let entries: ForeignKeyMapping[] = [], outgoingComplete = false, outgoingDigest = hash(['unread']);
+  let incomingCoverage = childRead.model.dependencies.incomingCoverage, incomingDigest = externalIncoming(childRead);
   try {
-    const rows = await readOutgoingForeignKeyRows(context, childTarget, io);
-    if (bytes + rows.bytes > limits.bytes) throw new Error('外键结构总快照超过 16 MiB');
-    bytes += rows.bytes;
-    outgoingDigest = hash([rows.rc.map(row => Object.entries(row).sort()).sort(), rows.kcu.map(row => Object.entries(row).sort()).sort()]);
-    entries = crossCheckForeignKeyCatalog(parsed, childTarget, rows.rc, rows.kcu); outgoingComplete = true;
+    if (native) {
+      const proven = readNativeForeignKeys(native, childTarget, child.definition);
+      ({ parsed, entries, outgoingDigest, incomingDigest } = proven);
+      incomingCoverage = { kind: 'complete', source: 'innodb-dictionary' };
+    } else {
+      const rows = await readOutgoingForeignKeyRows(context, childTarget, io);
+      if (bytes + rows.bytes > limits.bytes) throw new Error('外键结构总快照超过 16 MiB');
+      bytes += rows.bytes;
+      outgoingDigest = hash([rows.rc.map(row => Object.entries(row).sort()).sort(), rows.kcu.map(row => Object.entries(row).sort()).sort()]);
+      if (childRead.context.dialect === 'mariadb' && rows.rc.some(rule => rule.REFERENCED_TABLE_NAME === null)) {
+        const proven = proveTableForeignKeyCatalog(child.definition, childTarget, [], rows.rc, rows.kcu);
+        parsed = proven.source; entries = proven.entries;
+      } else entries = crossCheckForeignKeyCatalog(parsed, childTarget, rows.rc, rows.kcu);
+    }
+    outgoingComplete = true;
   } catch (error) {
     if (!canRetainReadOnly(context, error)) throw error;
     warnings.push('子表现有外键原定义与逻辑目录未完整核对，外键变更只读');
   }
   // 自引用始终可选，复用已核验子表对象，不要求为新增 self 外键再手工加载自身。
   const targets = new Map<string, Target>([[childKey, childTarget]]);
+  const identities = new Set([relationKey(childTarget)]);
   for (const parent of [...parsed.foreignKeys.flatMap(key => key.parentTarget ? [key.parentTarget] : []), ...explicit]) {
-    const valid = checkedTarget(parent), key = targetKey(valid);
-    if (targets.has(key)) continue;
-    if (key !== childKey && [...targets.keys()].filter(value => value !== childKey).length >= limits.targets - 1) { outgoingComplete = false; warnings.push('父表目标超过总计 32 个表的读取预算，未读取目标保持只读'); continue; }
-    targets.set(key, valid);
+    try {
+      const valid = checkedTarget(parent), identity = relationKey(valid);
+      if (identities.has(identity)) continue;
+      if (targets.size >= limits.targets) { outgoingComplete = false; warnings.push('父表目标超过总计 32 个表的读取预算，未读取目标保持只读'); continue; }
+      identities.add(identity);
+      const actual = native ? await readNativeParentTarget(context, valid, native, io) : valid;
+      targets.set(targetKey(actual), actual);
+    } catch (error) {
+      if (!canRetainReadOnly(context, error)) throw error;
+      outgoingComplete = false;
+      warnings.push(`无法确认父表 ${JSON.stringify(parent.database)}.${JSON.stringify(parent.table)} 的实际名称`);
+    }
   }
   const parents = new Map<string, ForeignKeyTableSnapshot>(), parentReads = new Map<string, IndexStructureRead>(), parentNames = new Map<string, Target>();
   const tableRefs = new Map<string, IndexReferenceNames>([[childKey, indexReferenceNames(childRead)]]);
@@ -147,7 +205,7 @@ export async function readForeignKeyStructure(context: StructureTaskContext, tar
     parentNames.set(ref, parentTarget);
     if (key === childKey) { parents.set(ref, child); parentReads.set(ref, childRead); continue; }
     try {
-      const read = await io.readIndex(context, { connectionId: target.connectionId, ...parentTarget }, request.refs?.tables.get(key));
+      const read = await io.readIndex(context, { connectionId: target.connectionId, ...parentTarget }, request.refs?.tables.get(key), indexScope);
       if (read.identity !== childRead.identity || read.serverVersion !== childRead.serverVersion || read.normalizedMode !== childRead.normalizedMode) throw new Error('父表服务器身份或规范模式与子表不一致');
       if (Buffer.byteLength(read.source) > limits.definitionBytes || bytes + read.bytes > limits.bytes) throw new Error('父表定义或总快照超过预算');
       bytes += read.bytes; parents.set(ref, tableSnapshot(read, parentTarget)); parentReads.set(ref, read); tableRefs.set(key, indexReferenceNames(read)); warnings.push(...read.warnings);
@@ -163,11 +221,13 @@ export async function readForeignKeyStructure(context: StructureTaskContext, tar
     const name = key.name ?? '', ref = reference(request.refs?.foreignKeys, name, (a, b) => a === b);
     foreignKeyNames.set(ref, name);
     const entry = entries.find(value => value.name === name), reasons = [...key.opaqueReasons];
-    const parentPair = entry ? [...parents].find(([, table]) => targetKey(table.target) === targetKey(entry.parentTarget)) : undefined;
+    const parentPair = entry ? [...parents].find(([, table]) => relationKey(table.target) === relationKey(entry.parentTarget)) : undefined;
     const pairs = entry && parentPair ? entry.childColumnNames.map((column, i) => ({ childColumnRef: columnRef(child, column), parentColumnRef: columnRef(parentPair[1], entry.parentColumnNames[i]) })) : undefined;
     const mapped = child.catalogComplete && !!entry && !!parentPair && parentPair[1].catalogComplete && !!pairs && pairs.every(pair => pair.childColumnRef !== undefined && pair.parentColumnRef !== undefined);
     if (!mapped) { outgoingComplete = false; reasons.push('父子完整目录或有序字段引用尚未证明'); }
-    foreignKeys.set(ref, { name, range: key.range, rawSql: key.rawSql, opaqueReasons: reasons, ...(mapped ? { definition: { name, parentRef: parentPair![0], pairs: pairs!.map(pair => ({ childColumnRef: pair.childColumnRef!, parentColumnRef: pair.parentColumnRef! })), onUpdate: entry!.onUpdate, onDelete: entry!.onDelete } } : {}) });
+    foreignKeys.set(ref, { name, range: key.range, rawSql: key.rawSql, opaqueReasons: reasons,
+      ...(native && mapped && key.referenceRange ? { parentAliasRange: key.referenceRange } : {}),
+      ...(mapped ? { definition: { name, parentRef: parentPair![0], pairs: pairs!.map(pair => ({ childColumnRef: pair.childColumnRef!, parentColumnRef: pair.parentColumnRef! })), onUpdate: entry!.onUpdate, onDelete: entry!.onDelete } } : {}) });
   }
   const allReads = new Map<string, { target: Target; read: IndexStructureRead }>([[childKey, { target: childTarget, read: childRead }]]);
   for (const [ref, read] of parentReads) allReads.set(targetKey(parents.get(ref)!.target), { target: parents.get(ref)!.target, read });
@@ -177,7 +237,7 @@ export async function readForeignKeyStructure(context: StructureTaskContext, tar
   }
   context.checkCancelled();
   const namespace = request.namespaceNames;
-  const snapshot: ForeignKeyPlanSnapshot = { child, parents, foreignKeys, outgoingComplete, incomingCoverage: childRead.model.dependencies.incomingCoverage, externalIncomingDigest: externalIncoming(childRead), namespaceNames: namespace ? { complete: namespace.complete, names: [...namespace.names], ...(namespace.comparisons ? { comparisons: new Map(namespace.comparisons) } : {}) } : { complete: false, names: [...foreignKeyNames.values()] } };
+  const snapshot: ForeignKeyPlanSnapshot = { child, parents, foreignKeys, outgoingComplete, incomingCoverage, externalIncomingDigest: incomingDigest, namespaceNames: namespace ? { complete: namespace.complete, names: [...namespace.names], ...(namespace.comparisons ? { comparisons: new Map(namespace.comparisons) } : {}) } : { complete: false, names: [...foreignKeyNames.values()] } };
   const refs = { parents: parentNames, foreignKeys: foreignKeyNames, tables: tableRefs };
   bytes += Buffer.byteLength(JSON.stringify({ warnings, refs: [...parentNames], foreignKeys: [...foreignKeys] }));
   if (bytes > limits.bytes) throw new Error('外键结构总快照超过 16 MiB');

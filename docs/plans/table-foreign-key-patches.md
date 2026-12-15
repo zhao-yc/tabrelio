@@ -29,3 +29,11 @@ run01/run02 在五个隔离基线共执行125个自主结构变体，保存原�
 run04 仅只读空目录与服务器名称比较；run05 仅审查既有原件和固定官方源码公式，两者不冒称采过非空 TYPE。随后 run06 实际创建并清理10个随机隔离库、50张空表和40个复合外键：五版四套目录均完整闭合；20项断言、50个名称判定通过。MySQL 8 实测默认 TYPE=48、POS从1开始；MySQL 5.7/MariaDB 默认 TYPE=0、POS从0开始，双CASCADE=5、双SET NULL=10、双RESTRICT=0、双NO ACTION=48。记录的库、线程、研究连接和本机研究进程均核零。
 
 上述研究本身不代表产品 API、UI 或安装通过。后续产品链路已完成五基线及 SSH/严格 TLS 各25项、五版 Windows 新增界面各7项，实际父子互斥、锁等待取消、普通会话保留、草稿保护和迟到令牌释放分别断言。最小权限、完整回归、实际安装和公开阶段继续独立记录，见[产品验收](../../tests/integration/acceptance-o01-foreign-keys-20261014.md)。分页/字节预算与特殊编码等纯模块边界不能当作对应实库极限通过；macOS私网及发行签名/公证继续未验。
+
+## macOS 原生服务器
+
+外键编辑支持 `lower_case_table_names=2` 的 MySQL 8.4.13 `macos15` 构建及 MariaDB 11.4.14 `osx10.23` 构建。完整 InnoDB 与 SQL 目录提供父库、父表、字段顺序、约束动作和名称占用的证据。窗口按实际目录拼写加载父表，自引用复用子表快照。读取原生外键目录需要 `PROCESS` 权限。[MySQL 外键目录](https://dev.mysql.com/doc/refman/8.4/en/information-schema-innodb-foreign-table.html) · [MariaDB 外键目录](https://mariadb.com/docs/server/reference/system-tables/information-schema/information-schema-tables/information-schema-innodb-tables/information-schema-innodb_sys_foreign-table)
+
+MySQL 以明确的新名称替换外键时，可能把原有自引用的父表别名重写为目录拼写。执行后的核验先确认两份定义指向同一实际父表，并核对有序字段和两个动作。原始片段只允许父表标识符的这处变化。
+
+2026-12-15 使用 macOS arm64 源码 Electron，在两套 macOS 原生库及 Server-200 隔离的 Linux MySQL 8.4.11、MariaDB 11.4.13 上通过 4 项桌面实库回归。界面完成异名替换，正式 IPC 核对占名拒绝及约束增删，独立查询确认实际动作和原行。Linux MariaDB 规则目录省略父表名时，通过有序键列及原始定义补核。1263 项定向单测、严格类型检查、生产构建通过。Windows 和本轮安装包验收待验证。[实库用例](../../tests/e2e/table-foreign-key-editor-native.spec.ts)

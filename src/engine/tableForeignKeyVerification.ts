@@ -1,7 +1,7 @@
 import { sameStructureFragment } from './structureDefinition';
-import { hasUnprovenBinaryDefault, tableColumnDefaultRisks } from '../shared/tableColumnPatches';
+import { hasUnprovenBinaryDefault, tableColumnDefaultRisks, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import { sameForeignKeyDefinition } from './tableForeignKeyPatchSql';
-import type { ForeignKeyPlanResult, ForeignKeyPlanSnapshot, ForeignKeyTableSnapshot } from '../shared/tableForeignKeyPatches';
+import type { ForeignKeyPlanResult, ForeignKeyPlanSnapshot, ForeignKeyTableSnapshot, TrustedForeignKey } from '../shared/tableForeignKeyPatches';
 
 type ReadyPlan = Extract<ForeignKeyPlanResult, { kind: 'ready' }>;
 /** 对象身份不由显示名或连接编号替代；父子同表只允许相同数据库和表名。 */
@@ -44,6 +44,15 @@ function sameOtherConstraints(before: ForeignKeyPlanSnapshot, after: ForeignKeyP
   return true;
 }
 
+/** 已独立核对同一父表、有序映射和动作后，只容许已证原生目录的父表标识符拼写变化。 */
+function sameForeignKeySource(before: TrustedForeignKey, after: TrustedForeignKey, context: TableDefinitionContext): boolean {
+  if (sameStructureFragment(before.rawSql, after.rawSql, context)) return true;
+  const a = before.parentAliasRange, b = after.parentAliasRange;
+  return !!a && !!b && !!before.definition && !!after.definition && sameForeignKeyDefinition(before.definition, after.definition) &&
+    sameStructureFragment(before.rawSql.slice(0, a.start), after.rawSql.slice(0, b.start), context) &&
+    sameStructureFragment(before.rawSql.slice(a.end), after.rawSql.slice(b.end), context);
+}
+
 /** 独立核对预期最终约束集合；收到 OK 与完整核验分离，不推断失败或取消已撤销 DDL。 */
 export function verifyForeignKeyAfter(before: ForeignKeyPlanSnapshot, plan: ReadyPlan, after: ForeignKeyPlanSnapshot): boolean {
   try {
@@ -68,7 +77,7 @@ export function verifyForeignKeyAfter(before: ForeignKeyPlanSnapshot, plan: Read
         if (!unchanged && actual.opaqueReasons.length) return false;
       }
       if (!expected.definition || (expected.sourceForeignKeyRef !== undefined && plan.verification.unchangedForeignKeyRefs.includes(expected.sourceForeignKeyRef))) {
-        if (!previous || !sameStructureFragment(previous.rawSql, actual.rawSql, after.child.definition.context)) return false;
+        if (!previous || !sameForeignKeySource(previous, actual, after.child.definition.context)) return false;
       }
     }
     for (const ref of plan.verification.parentRefs) {

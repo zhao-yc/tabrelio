@@ -9,7 +9,11 @@ export interface ForeignKeyPair { childColumnRef: string; parentColumnRef: strin
 export interface ForeignKeyDefinition { name: string; parentRef: string; pairs: ForeignKeyPair[]; onUpdate: ForeignKeyAction; onDelete: ForeignKeyAction; }
 export type ForeignKeyChanges = Partial<ForeignKeyDefinition>;
 export type ForeignKeyPatch = { op: 'add'; clientKey: string; definition: ForeignKeyDefinition } | { op: 'drop'; foreignKeyRef: string } | { op: 'alter'; foreignKeyRef: string; changes: ForeignKeyChanges };
-export interface TrustedForeignKey { name: string; rawSql: string; range: DefinitionRange; definition?: Readonly<ForeignKeyDefinition>; opaqueReasons: readonly string[]; }
+export interface TrustedForeignKey {
+  name: string; rawSql: string; range: DefinitionRange; definition?: Readonly<ForeignKeyDefinition>; opaqueReasons: readonly string[];
+  /** 已证明父表别名规则时，REFERENCES 目标在 rawSql 内的范围。 */
+  parentAliasRange?: DefinitionRange;
+}
 export interface ForeignKeyTableSnapshot {
   target: { database: string; table: string }; identity: string;
   definition: TableColumnDefinitionDocument; columns: ReadonlyMap<string, TrustedIndexColumn>; indexes: ReadonlyMap<string, TrustedIndexDefinition>;
@@ -31,6 +35,8 @@ export interface ForeignKeyPlanSnapshot {
 }
 export interface ForeignKeyPlanOptions {
   database: string; dialect: 'mysql' | 'mariadb'; serverVersion: string;
+  /** 仅由引擎在确认原生构建、名称模式和完整外键目录后设置。 */
+  nativeMacMode2?: true;
   sqlMode: { ansiQuotes: boolean; noBackslashEscapes: boolean };
   checks: { foreignKeyChecks: 1; uniqueChecks: 1 };
 }
@@ -70,12 +76,14 @@ export function validateForeignKeyPatches(input: unknown): ForeignKeyPatch[] {
 }
 
 /** 只规范已证明版本中省略的动作，不把 RESTRICT 与 NO ACTION 的目录语义合并。 */
-export function defaultForeignKeyAction(options: Pick<ForeignKeyPlanOptions, 'dialect' | 'serverVersion'>): ForeignKeyAction {
+export function defaultForeignKeyAction(options: Pick<ForeignKeyPlanOptions, 'dialect' | 'serverVersion' | 'nativeMacMode2'>): ForeignKeyAction {
   const version = /^(\d+\.\d+\.\d+)(?:$|-)/.exec(options.serverVersion)?.[1];
   if (options.dialect === 'mysql' && !/mariadb/i.test(options.serverVersion)) {
     if (version === '5.7.44') return 'RESTRICT';
     if (version === '8.0.46' || version === '8.4.11') return 'NO ACTION';
+    if (options.nativeMacMode2 && options.serverVersion === '8.4.13') return 'NO ACTION';
   }
   if (options.dialect === 'mariadb' && (version === '10.11.19' || version === '11.4.13')) return 'RESTRICT';
+  if (options.dialect === 'mariadb' && options.nativeMacMode2 && options.serverVersion === '11.4.14-MariaDB') return 'RESTRICT';
   throw new Error('该版本外键动作及修改策略尚未证明');
 }

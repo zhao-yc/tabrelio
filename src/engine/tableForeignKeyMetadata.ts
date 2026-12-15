@@ -54,6 +54,12 @@ function catalogAction(row: Row, key: 'UPDATE_RULE' | 'DELETE_RULE'): ForeignKey
 /** 从实际子表目录补全省略动作。仍须回核原 DDL 与两个目录的父表身份和有序字段。 */
 export function proveTableForeignKeyActions(document: TableColumnDefinitionDocument, target: Target,
   verifiedChecks: readonly DefinitionRange[], rcRows: readonly Row[], kcuRows: readonly Row[]): TableForeignKeyDefinitionRead {
+  return proveTableForeignKeyCatalog(document, target, verifiedChecks, rcRows, kcuRows).source;
+}
+
+/** 同时返回已核对的编辑映射，供规则目录省略父表名的 MariaDB 使用。 */
+export function proveTableForeignKeyCatalog(document: TableColumnDefinitionDocument, target: Target,
+  verifiedChecks: readonly DefinitionRange[], rcRows: readonly Row[], kcuRows: readonly Row[]) {
   const catalog = readCatalog(target, rcRows, kcuRows);
   const proof = new Map<string, ForeignKeyActionProof>();
   for (const [name, row] of catalog.rules) {
@@ -65,8 +71,7 @@ export function proveTableForeignKeyActions(document: TableColumnDefinitionDocum
       onUpdate: catalogAction(row, 'UPDATE_RULE'), onDelete: catalogAction(row, 'DELETE_RULE') });
   }
   const source = readTableForeignKeyDefinition(document, target.database, '', verifiedChecks, proof);
-  validateCatalog(source, catalog);
-  return source;
+  return { source, entries: validateCatalog(source, catalog) };
 }
 
 /** 将完整源定义与两套独立目录逐约束、逐有序字段交叉核对，不把权限空集当成无外键。 */
