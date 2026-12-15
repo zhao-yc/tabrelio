@@ -50,6 +50,8 @@ import { batchSyncApplySchema } from '../shared/dataCompareBatchSync';
 import { dataSyncSqlReviewSchema } from '../shared/dataSyncSqlReview';
 import { MysqlDataTransferTasks, type MysqlTransferTargetPort } from './mysqlDataTransferTasks';
 import { PostgresMysqlTransferTasks } from './postgresMysqlTransferTasks';
+import { compareCrossEngineTransfer } from './crossEngineTransferCompare';
+import { crossEngineTransferCompareSchema } from '../shared/postgresMysqlTransfer';
 import { mysqlSqliteSourceSchema } from '../shared/mysqlSqliteTransfer';
 import { readMysqlSqliteSnapshot } from './mysqlSqliteTransferSource';
 import { MysqlPostgresTransferTasks } from './mysqlPostgresTransferTasks';
@@ -367,7 +369,7 @@ export class Engine {
       return this.dataSearches.release(input);
     }
     const postgresSessionSetting = command.startsWith('postgres.transactionSettings.') || command.startsWith('postgres.searchPath.') || command.startsWith('postgres.queryTimeouts.');
-    const crossTransfer = command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply';
+    const crossTransfer = command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply' || command === 'mysql.dataTransfer.crossCompare';
     if (command === '__connections.prepareSave') this.postgres.prepareSave(input);
     else if (postgresSessionSetting || command.startsWith('postgres.roles.') || command === 'postgres.workbookExport' || command.startsWith('postgres.compareData') || command.startsWith('postgres.tableTransfer.') || command.startsWith('postgres.structureCompare.') || command === 'postgres.explain' || command.startsWith('postgres.analyze') || command === 'postgres.completion' || command === 'postgres.resultOrigins' || command === 'postgres.queryRecordPage' || command.startsWith('postgres.routine.') || command.startsWith('postgres.structure.') || command.startsWith('postgres.queryBuilder.') || command.startsWith('postgres.sequence.') || command.startsWith('postgres.createTable.') || command.startsWith('postgres.createView.') || command.startsWith('postgres.editView.') || command.startsWith('postgres.viewManage.') || command.startsWith('postgres.materializedRefresh.') || command.startsWith('postgres.columnEdit.') || command.startsWith('postgres.indexEdit.') || command.startsWith('postgres.keyEdit.') || command.startsWith('postgres.foreignEdit.') || command.startsWith('postgres.checkEdit.') || command.startsWith('postgres.table.') || !crossTransfer && this.postgres.accepts(input)) {
       if (this.closing && !['connections.close', 'sessions.close', 'query.cancel', 'query.sessionState', 'postgres.table.release'].includes(command)) {
@@ -646,6 +648,20 @@ export class Engine {
             : this.mysqlDataTransfers.apply(request, connectionRevision, owner)));
       }
       case 'mysql.dataTransfer.release': return this.mysqlDataTransfers.release(input.previewId, input.owner);
+      case 'mysql.dataTransfer.crossCompare': {
+        const { sourceProfile, targetProfile, connectionRevision, owner, ...value } = input;
+        const request = crossEngineTransferCompareSchema.parse(value), reverse = 'direction' in request;
+        const mysql = reverse ? sourceProfile : targetProfile, postgres = reverse ? targetProfile : sourceProfile;
+        const endpoint = reverse ? request.source : request.target, pgEndpoint = reverse ? request.target : request.source;
+        if (!owner || (mysql?.dialect !== 'mysql' && mysql?.dialect !== 'mariadb') || mysql.id !== endpoint.connectionId ||
+          postgres?.dialect !== 'postgresql' || postgres.id !== pgEndpoint.connectionId) throw Error('缺少可信的跨库数据核对连接');
+        this.copySourceProfile({ connectionId: endpoint.connectionId, profile: mysql });
+        const label = '跨库数据核对';
+        return this.withConnectionUse(request.source.connectionId, () => this.withConnectionUse(request.target.connectionId, () =>
+          this.withIndependentTask(endpoint.connectionId, request.taskId, (managed, control) =>
+            compareCrossEngineTransfer({ managed, ...control, stopRead: () => this.stopIndependentRead(request.taskId, label, null) }, request, postgres),
+          undefined, label, 'no-default-database')));
+      }
       case 'mysql.dataTransfer.crossPreview':
       case 'mysql.dataTransfer.crossApply': {
         const { sourceProfile, targetProfile, connectionRevision, owner, ...request } = input;

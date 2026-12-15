@@ -4,6 +4,7 @@ import type { TestInfo } from '@playwright/test';
 import type { ConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { mysqlPostgresTransferTitle, postgresMysqlTransferMenu, postgresMysqlTransferTitle } from '../../src/shared/postgresMysqlTransfer';
+import { postgresTableTransferZh as replacement } from '../../src/shared/postgresTableTransfer';
 import { postgresMysqlTransferZh as text } from '../../src/renderer/locales/postgresMysqlTransfer.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
@@ -48,6 +49,66 @@ function fixture(info: TestInfo) {
     return dialog;
   };
   return { page, name, mysqlDb, pgAlt, mysqlAlt, pg, network, open };
+}
+
+for (const reverse of [false, true]) {
+  test(`跨库核对${reverse ? ' PostgreSQL' : ' InnoDB'} 目标保留重复、双端筛选和精确映射值`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name), table = reverse ? 'check_reverse' : 'check_forward', qualified = `"public"."${table}"`;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      await postgres.query(`CREATE TABLE ${qualified} (tag int, amount numeric(24,3), payload bytea, note text, scope text)`);
+      await mysql.query(`CREATE TABLE ${table} (tag INT, amount DECIMAL(24,3), payload VARBINARY(24), memo VARCHAR(64), scope VARCHAR(24)) ENGINE=InnoDB`);
+      await postgres.query(`INSERT INTO ${qualified} VALUES
+        (1,9007199254740993.125,decode('00FF','hex'),'重复','核对'),(1,9007199254740993.125,decode('00FF','hex'),'重复','核对'),
+        (2,1,decode('','hex'),NULL,'核对'),(3,0,NULL,'','核对'),(4,1,NULL,'另一批 PostgreSQL','忽略')`);
+      await mysql.query(`INSERT INTO ${table} VALUES
+        (1,9007199254740993.125,X'00FF','重复','核对'),(2,1,X'',NULL,'核对'),(3,0,NULL,NULL,'核对'),(5,1,NULL,'另一批 InnoDB','忽略')`);
+      const snapshot = async () => [
+        (await postgres.query(`SELECT * FROM ${qualified} ORDER BY tag`)).rows,
+        (await mysql!.query(`SELECT * FROM ${table} ORDER BY tag`))[0],
+      ];
+      const before = await snapshot();
+      const dialog = await open(reverse);
+      await dialog.getByLabel(text.targetMode, { exact: true }).selectOption('replace');
+      await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(reverse ? table : qualified);
+      await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(reverse ? qualified : table);
+      await dialog.getByRole('button', { name: text.add, exact: true }).click();
+      const target = reverse ? qualified : table;
+      await dialog.getByLabel(`${target} ${reverse ? 'memo' : 'note'} ${text.targetField}`, { exact: true }).selectOption(reverse ? 'note' : 'memo');
+      await dialog.getByLabel(`${target} scope ${text.targetField}`, { exact: true }).selectOption('');
+      await dialog.getByLabel(replacement.targetScope, { exact: true }).selectOption('filtered');
+      for (const label of [text.filter, replacement.targetFilter]) {
+        const heading = dialog.getByText(label, { exact: true });
+        await heading.click();
+        const form = heading.locator('..').locator('form.filter-rule-form');
+        await form.getByLabel(zh.table.text009).selectOption('scope');
+        await form.getByLabel(zh.table.filterOperatorLabel).selectOption('=');
+        await form.getByLabel(zh.table.text011).fill('核对');
+        await form.locator('button[type="submit"]').click();
+      }
+      const check = dialog.getByRole('button', { name: text.compareTarget, exact: true });
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const counts = comparison.getByRole('row').nth(1).getByRole('cell');
+      await check.click();
+      await expect(comparison.getByRole('status')).toHaveText(text.comparisonDifferent);
+      await expect(counts).toHaveText(reverse ? ['2', '1', '2'] : ['2', '2', '1']);
+      expect(await snapshot()).toEqual(before);
+
+      await mysql.query(`INSERT INTO ${table} SELECT * FROM ${table} WHERE tag = 1`);
+      await mysql.query(`UPDATE ${table} SET memo = '' WHERE tag = 3`);
+      await check.click();
+      await expect(comparison.getByRole('status')).toHaveText(text.comparisonEqual);
+      await expect(counts).toHaveText(['4', '0', '0']);
+      await dialog.getByLabel(`${target} scope ${text.targetField}`, { exact: true }).selectOption('scope');
+      await expect(comparison).toHaveCount(0);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
 }
 
 test('更换跨引擎清单的两端数据库，保留异名字段、业务键和来源筛选', async ({}, info) => {

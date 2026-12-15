@@ -95,13 +95,12 @@ export async function withPostgresMysqlSource<T>(context: TransferContext, sourc
   }
 }
 
-/** PostgreSQL 只发送由目录列计算的十六进制和独立 NULL 标记，不需要缓冲原始记录或解释转义。 */
-export async function openPostgresMysqlRows(connection: PostgresConnection, entry: PostgresMysqlTransferTable,
-  target: TransferRowTable, check: () => void, creating = false) {
-  const { schema, name } = postgresRelationName(entry.source);
+/** 固定本地表及分区目录。跨库快照不得通过外部分区读取另一套事务中的记录。 */
+export async function readLockedPostgresTransferRelation(connection: PostgresConnection, table: string) {
+  const { schema, name } = postgresRelationName(table);
   await connection.query('LOCK TABLE ' + quote(schema) + '.' + quote(name) + ' IN ACCESS SHARE MODE', undefined, noRows());
-  const relation = await readRelation(connection, entry.source);
-  if (!['r', 'p'].includes(relation.kind)) throw Error('来源必须是 PostgreSQL 本地表');
+  const relation = await readRelation(connection, table);
+  if (!['r', 'p'].includes(relation.kind)) throw Error('跨库读取需要 PostgreSQL 本地表');
   if (relation.kind === 'p') {
     const partitions = await connection.query(`SELECT c.oid, c.relkind, p.parentrelid FROM pg_catalog.pg_partition_tree($1::pg_catalog.oid::pg_catalog.regclass) p
       JOIN pg_catalog.pg_class c ON c.oid = p.relid ORDER BY c.oid`, [relation.oid], { rows: 1024, bytes: 128 * 1024 });
@@ -110,6 +109,12 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
     // 在复用行摘要前也核对分区树身份，防止同名对象重建后沿用旧预览。
     relation.fingerprint += JSON.stringify(partitions.rows);
   }
+  return relation;
+}
+
+export async function openPostgresMysqlRows(connection: PostgresConnection, entry: Pick<PostgresMysqlTransferTable, 'source' | 'fields' | 'filter'>,
+  target: TransferRowTable, check: () => void, creating = false) {
+  const relation = await readLockedPostgresTransferRelation(connection, entry.source);
   const columnIndexes = new Map(relation.columns.map((column, index) => [column.name, index]));
   const fields = entry.fields.map(({ source }, index) => {
     const position = columnIndexes.get(source);
@@ -122,8 +127,14 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
   }, postgresDdlLiteral);
   const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
   const stamp = JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint]);
-  return { stamp, async read(budget: { rows: number; bytes: number }, key: Buffer,
-    accept?: (row: TransferValues, bytes: number) => Promise<void>): Promise<TransferRows> {
+  return { stamp, read: streamPostgresTransferRows(connection, fields, from, check) };
+}
+
+/** COPY 只发送目录列的十六进制及独立 NULL 标记，逐行核对预算与终包。 */
+export function streamPostgresTransferRows(connection: PostgresConnection,
+  fields: readonly { sql: string; convert(raw: string): string }[], from: string, check: () => void) {
+  return async (budget: { rows: number; bytes: number }, key: Buffer,
+    accept?: (row: TransferValues, bytes: number) => Promise<void>): Promise<TransferRows> => {
     const width = fields.map(field => 'COALESCE(pg_catalog.octet_length(' + field.sql + '), 0)::bigint + 8').join(' + ');
     const { rows } = await connection.query('SELECT count(*), COALESCE(sum(width), 0), COALESCE(max(width), 0) FROM (SELECT ' +
       width + ' AS width' + from + ' LIMIT ' + (budget.rows + 1) + ') input', undefined, { rows: 1, bytes: 1024 });
@@ -157,5 +168,5 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
     });
     if (pending || copied !== expected || records !== expected) throw Error('来源 COPY 未确认全部预期记录');
     return { records, bytes, digest: sum.toString(16) };
-  } };
+  };
 }
