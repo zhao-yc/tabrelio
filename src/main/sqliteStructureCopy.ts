@@ -5,7 +5,7 @@ import { sqliteStructureCopyNames, sqliteStructureCopyObjects, type SqliteColumn
 import { sqliteTableCopyBatchStatements } from '../shared/sqliteTableCreate';
 import { sqliteSynchronizedTriggerDefinition } from '../shared/sqliteObjects';
 import { quoteSqliteIdentifier, type SqliteTableBrowseControl } from './sqliteTableBrowse';
-import { prepareSqliteCopyGroup, verifySqliteTableCopy } from './sqliteTableCopy';
+import { prepareSqliteCopyGroup, SqliteTableCopyDataError, verifySqliteTableCopy } from './sqliteTableCopy';
 import { assertSqliteCreateFile } from './sqliteTableCreate';
 import { prepareSqliteTransferViews, verifySqliteTransferView } from './sqliteTableTransferViews';
 import { readSqliteSchemaRows } from './sqliteSchemaExport';
@@ -61,14 +61,14 @@ export async function prepareSqliteStructureCopy(driver: SqliteDriverSession, re
   return { ...attachment, draft, plan, rebuildWriter };
 }
 
-/** 写锁下重读来源定义、身份及已预览的筛选行数，使用同一来源快照复制。 */
+/** 写锁下核对来源身份、定义及筛选记录的内容，使用同一来源快照复制。 */
 export async function recheckSqliteStructureCopy(driver: SqliteDriverSession, copy: SqliteStructureCopySnapshot, control: SqliteTableBrowseControl) {
   if (JSON.stringify(driver.copySourceIdentity) !== JSON.stringify(copy.identity)) throw Error('SQLite补建来源文件身份已变化');
   await assertSqliteCreateFile(copy, control);
   if (copy.rebuildWriter !== driver.isRebuildWriter) throw Error('SQLite补建写入连接与预览不符');
   const current = await prepareStructureCopyPlan(driver, copy.draft, control, copy.rebuildWriter);
   if (current.sourceKey !== copy.plan.sourceKey || JSON.stringify(current.compiled) !== JSON.stringify(copy.plan.compiled))
-    throw Error('SQLite补建的来源目录或筛选行数已变化，请重新预览');
+    throw new SqliteStructureCopyVerificationError('SQLite 补建的来源目录或筛选记录已变化，请重新预览。');
 }
 
 export class SqliteStructureCopyVerificationError extends Error {}
@@ -89,8 +89,12 @@ export async function verifySqliteStructureCreatedObjects<T extends StructureObj
   }
   if ([...remaining.values()].some(object => object.type !== 'index' || object.sql !== null || !object.name.startsWith('sqlite_autoindex_')))
     throw Error('SQLite补建出现未预览的目录对象');
-  for (const { draft, insertAt, predicate } of copy.plan.tables) {
-    await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, predicate);
+  for (const { draft, insertAt, scope } of copy.plan.tables) {
+    try { await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, scope); }
+    catch (reason) {
+      if (reason instanceof SqliteTableCopyDataError) throw new SqliteStructureCopyVerificationError(reason.message + '。');
+      throw reason;
+    }
     const table = quoteSqliteIdentifier(draft.name);
     const explained = await driver.execute('EXPLAIN INSERT INTO main.' + table + ' DEFAULT VALUES', { parameters: [], maxRows: 1 });
     control.check();

@@ -1970,7 +1970,12 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
     target.exec(`CREATE TABLE categories_archive(id INTEGER PRIMARY KEY,label TEXT);
       INSERT INTO categories_archive VALUES(8,'目标已有记录');`);
   } finally { source.close(); target.close(); }
-  const sourceBytes = readFileSync(sourcePath), initialTarget = readFileSync(targetPath);
+  const initialTarget = readFileSync(targetPath);
+  const changePayload = (id: bigint, payload: Uint8Array) => {
+    const db = new DatabaseSync(sourcePath);
+    try { db.prepare('UPDATE records SET payload=? WHERE id=?').run(payload, id); }
+    finally { db.close(); }
+  };
   try {
     const dialog = await openBatchFromFiles(sourcePath, targetPath);
     const button = (name: string) => dialog.getByRole('button', { name, exact: true });
@@ -1995,6 +2000,18 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
     await expect(dialog.getByRole('list', { name: batch.copyDataReview })).toContainText(batch.copyDataConditions(1));
     await expect(button(structureScriptExportZh.exportSql)).toHaveCount(0);
     expect(readFileSync(targetPath)).toEqual(initialTarget);
+
+    changePayload(9223372036854775807n, Buffer.from([0xfe, 0xff]));
+    const editedSource = readFileSync(sourcePath);
+    await confirmation.fill('main.records_archive');
+    await apply.click();
+    await expect(dialog.getByRole('status').filter({ hasText: '筛选范围内的来源记录已变化' })).toContainText('已确认回滚');
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.tableCreate.apply')?.sqliteCreate))
+      .toMatchObject({ completedStatements: 0, rollbackAcknowledged: true, commitMayHaveBeenSent: false });
+    expect(readFileSync(targetPath)).toEqual(initialTarget);
+    expect(readFileSync(sourcePath)).toEqual(editedSource);
+    changePayload(9223372036854775807n, Buffer.from([0, 0xff]));
 
     await select('tags').check();
     await dialog.getByText(batch.missingViews, { exact: true }).click();
@@ -2034,6 +2051,9 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
     const seed = new DatabaseSync(targetPath);
     try { seed.exec("INSERT INTO categories_archive VALUES(7,'目标配对标签')"); } finally { seed.close(); }
     await button(batch.previewData).click();
+    await expect(confirmation).toBeVisible();
+    changePayload(9n, Buffer.from([0xde, 0xad]));
+    const sourceBytes = readFileSync(sourcePath);
     await confirmation.fill('main');
     await apply.click();
     await expect(dialog.getByRole('status').filter({ hasText: '已复制 2 行' })).toContainText('已确认创建 1 个 SQLite 视图');
@@ -2100,7 +2120,6 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
       CREATE VIEW stable_total AS SELECT amount FROM totals;
       CREATE TABLE skew(value TEXT, extra TEXT);`);
   } finally { source.close(); target.close(); }
-  const sourceBytes = readFileSync(sourcePath);
   function inspect() {
     const db = new DatabaseSync(targetPath, { readOnly: true });
     try {
@@ -2154,6 +2173,18 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
     expect(nativeSql.indexOf('INSERT OR ABORT INTO main."order_notes"')).toBeLessThan(nativeSql.indexOf('CREATE VIEW main."order_summary"'));
     expect(nativeSql.indexOf('CREATE VIEW main."order_summary"')).toBeLessThan(nativeSql.indexOf('CREATE TRIGGER "order_note_added"'));
     expect(inspect()).toEqual(original);
+    const changeSource = new DatabaseSync(sourcePath);
+    try { changeSource.exec('UPDATE order_notes SET id=9007199254740996 WHERE id=9007199254740995'); }
+    finally { changeSource.close(); }
+    const sourceBytes = readFileSync(sourcePath);
+    await commit();
+    await expect(status.filter({ hasText: '来源目录或筛选记录已变化' })).toContainText('已确认整批回滚');
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns))
+      .toMatchObject({ completedStatements: 0, rollbackAcknowledged: true, commitMayHaveBeenSent: false });
+    expect(inspect()).toEqual(original);
+
+    await preview.click();
     await commit();
     await expect(status.filter({ hasText: 'wrong_shape' })).toContainText('已确认整批回滚');
     expect(inspect()).toEqual(original);
@@ -2229,7 +2260,7 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
       expect(saved.prepare('SELECT id FROM order_flags ORDER BY id').all()).toEqual([{ id: 1 }, { id: 2 }]);
       expect(saved.prepare('SELECT id FROM order_template').all()).toEqual([]);
       expect(saved.prepare('SELECT CAST(id AS TEXT) AS id, typeof(payload) AS kind, hex(payload) AS bytes FROM order_notes ORDER BY id').all())
-        .toEqual([{ id: '9007199254740993', kind: 'blob', bytes: '00FF' }, { id: '9007199254740995', kind: 'null', bytes: '' }]);
+        .toEqual([{ id: '9007199254740993', kind: 'blob', bytes: '00FF' }, { id: '9007199254740996', kind: 'null', bytes: '' }]);
       expect(saved.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(saved.prepare('SELECT * FROM order_note_log').all()).toEqual([]);
       saved.exec('INSERT INTO order_notes VALUES(12,7,NULL); INSERT INTO totals(id) VALUES(2)');

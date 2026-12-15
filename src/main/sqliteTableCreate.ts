@@ -7,7 +7,7 @@ import { buildSqliteStagedTableCreate, buildSqliteTableCreate, sqliteExistingTra
 import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/session';
 import { sqliteDriverLimits, sqliteExportTextFunction, type SqliteFileIdentity, type SqliteValue } from '../engine/sqlite/protocol';
 import { quoteSqliteIdentifier as quote, type SqliteTableBrowseControl } from './sqliteTableBrowse';
-import { prepareSqliteCopyGroup, verifySqliteTableCopy, type SqliteCopyBatch } from './sqliteTableCopy';
+import { prepareSqliteCopyGroup, SqliteTableCopyDataError, verifySqliteTableCopy, type SqliteCopyBatch } from './sqliteTableCopy';
 import { prepareSqliteExistingTransfer, runSqliteExistingTransferChecks, runSqliteVerifiedTransfer, SqliteExistingTransferMismatch } from './sqliteTableExistingTransfer';
 import { compileTriggerEvents } from './sqliteObjects';
 import { SqliteTransferForeignKeyError } from './sqliteTableTransferForeignKeys';
@@ -263,10 +263,11 @@ export class SqliteTableCreates {
     if (sqliteTransferIncludesReplacement(existing?.action)) warnings.push('重新核对选中来源值与目标原记录。任一端变化、约束冲突或删除波及其它记录时须重新预览或修正配对。');
     else if (filtered) warnings.push('来源筛选条件使用类型绑定。确认后读取本次事务的筛选结果，所选行数变化时需要重新预览。');
     if (dataCopies.length) {
-      if (dataCopies.every(table => !table.predicate)) warnings.push('确认时读取待复制数据表的全部来源记录。');
+      if (dataCopies.some(table => table.scope)) warnings.push('筛选后新建表时，提交前核对来源原值和副本。筛选记录内容变化时须重新预览。');
+      else warnings.push('确认时读取待复制数据表的全部来源记录。');
       warnings.push('生成列重新计算，AUTOINCREMENT 按副本现有行重新建立高水位。');
-      for (const table of dataCopies) if (table.sourceRows !== undefined)
-        warnings.push(`${table.draft.source} → ${table.draft.name} · 筛选后 ${table.sourceRows} 行`);
+      for (const table of dataCopies) if (table.scope)
+        warnings.push(`${table.draft.source} → ${table.draft.name} · 筛选后 ${table.scope.rows} 行`);
     }
     if (value.staged) warnings.push(`写入已暂存的 ${value.staged.count} 行，提交前核对每格的值及存储类型。`);
     if (value.databasePlan) warnings.push(value.databasePlan.rows === null ? '确认后按预览创建字段。' :
@@ -338,12 +339,15 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     if (copy) {
       const current = await prepareTransfer(driver, copy.draft, control);
       if (current.sourceKey !== copy.sourceKey) {
+        if (copy.tables.some(({ scope }, index) => scope &&
+          (scope.rows !== current.tables[index]?.scope?.rows || scope.digest !== current.tables[index]?.scope?.digest)))
+          throw new SqliteTableCopyDataError('SQLite 筛选范围内的来源记录已变化，请重新预览');
         if (existing?.tables.some(table => table.foreignKeyRemaps))
           throw new SqliteExistingTransferMismatch('来源记录、父键配对结果或两端定义已变化，请重新预览');
         if (existing) throw new SqliteExistingTransferMismatch(existing.tables.some(table => table.matchKey) ?
           '来源记录、唯一键匹配范围、目标原值或两端定义已变化，请重新预览' :
           existingTransferScopeChanged[existing.action] ?? '来源记录数、匹配数量、字段映射或两端定义已变化');
-        throw Error('SQLite复制来源定义或筛选行数已变化');
+        throw Error('SQLite复制来源定义已变化');
       }
     }
     await assertSqliteCreateNamesAvailable(driver, claim.compiled, control, views); record('writing');
@@ -416,8 +420,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
         (expected.type === 'trigger' && typeof definition === 'string' ? sqliteSynchronizedTriggerDefinition(definition, expected.name, expected.table) : definition) !== expected.sql)
         throw Error('SQLite真实storedSql与原预览定义不一致');
     }
-    for (const { draft, insertAt, predicate } of copy?.tables ?? [])
-      await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, predicate);
+    for (const { draft, insertAt, scope } of copy?.tables ?? [])
+      await verifySqliteTableCopy(driver, draft, insertAt === undefined ? undefined : changes.get(insertAt), control, scope);
     if (claim.staged) await verifySqliteStagedRows(driver, claim, claim.staged, control);
     if (changes.size) copiedRows = [...changes.values()].reduce((total, rows) => total + BigInt(rows), 0n).toString();
     // 新表行数来自原生写入回读。已有表的写入和删除计数已逐语句检查，只有 COMMIT 确认后发布整批。
@@ -455,7 +459,8 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
     record('commit-pending'); control.check(); control.beginCommit(); commitSent = true;
     await driver.execute('COMMIT'); committed = true; try { record('committed'); } catch { warning = true; }
   } catch (reason) {
-    if (existing && (reason instanceof SqliteExistingTransferMismatch || reason instanceof SqliteTransferForeignKeyError)) writeError = reason.message;
+    if (reason instanceof SqliteTableCopyDataError ||
+      existing && (reason instanceof SqliteExistingTransferMismatch || reason instanceof SqliteTransferForeignKeyError)) writeError = reason.message;
     if (sqliteTransferIncludesReplacement(existing?.action) && reason instanceof SqliteDriverError && reason.code === 'SQLITE_NATIVE_787')
       writeError = existing?.action === 'replace' ? '替换后的记录违反外键约束' : '目标记录违反外键约束';
     // 单条COMMIT的statementEnd是真实ACK；不能因最终completed/进程随后丢失而冒充unknown。

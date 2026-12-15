@@ -15,6 +15,7 @@ import { validSqliteStatementTimeout } from '../../shared/sqliteStatementTimeout
 import { checkSqliteSyntax } from './syntaxCheck';
 import { consumeSqliteRawFrames } from './rawFrames';
 import { installSqliteSearchFunctions } from './dataSearchFunctions';
+import { installSqliteCopyScopeDigest } from './copyScopeDigest';
 import { SqliteRawValueError } from './rawValue';
 import type { QueryFailureSourceRange } from '../../shared/queryFailure';
 import { scanSqliteStatementPositions } from '../../shared/sqliteStatementScanner';
@@ -218,6 +219,7 @@ export class SqliteWorkerCore {
         const sourceAfter = statSync(sourcePath, { bigint: true });
         if (!location || realpathSync.native(location) !== sourcePath || !sourceAfter.isFile() || sourceBefore.dev !== sourceAfter.dev || sourceBefore.ino !== sourceAfter.ino) throw invalid();
         copySourceIdentity = { path: sourcePath, device: sourceBefore.dev.toString(), inode: sourceBefore.ino.toString() };
+        installSqliteCopyScopeDigest(opened);
       }
       {
         const encoding = Object.values(opened.prepare('PRAGMA encoding').get() ?? {})[0];
