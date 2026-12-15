@@ -263,11 +263,10 @@ export class SqliteTableCreates {
     if (sqliteTransferIncludesReplacement(existing?.action)) warnings.push('重新核对选中来源值与目标原记录。任一端变化、约束冲突或删除波及其它记录时须重新预览或修正配对。');
     else if (filtered) warnings.push('来源筛选条件使用类型绑定。确认后读取本次事务的筛选结果，所选行数变化时需要重新预览。');
     if (dataCopies.length) {
-      if (dataCopies.some(table => table.scope)) warnings.push('筛选后新建表时，提交前核对来源原值和副本。筛选记录内容变化时须重新预览。');
-      else warnings.push('确认时读取待复制数据表的全部来源记录。');
+      warnings.push('复制前复核待传记录的原值，提交前回读副本。来源记录变化时须重新预览。');
       warnings.push('生成列重新计算，AUTOINCREMENT 按副本现有行重新建立高水位。');
-      for (const table of dataCopies) if (table.scope)
-        warnings.push(`${table.draft.source} → ${table.draft.name} · 筛选后 ${table.scope.rows} 行`);
+      for (const { draft: table, scope } of dataCopies) if (scope)
+        warnings.push(`${table.source} → ${table.name} · ${table.sourceFilter ? '筛选后' : '全部'} ${scope.rows} 行`);
     }
     if (value.staged) warnings.push(`写入已暂存的 ${value.staged.count} 行，提交前核对每格的值及存储类型。`);
     if (value.databasePlan) warnings.push(value.databasePlan.rows === null ? '确认后按预览创建字段。' :
@@ -341,7 +340,7 @@ export async function applySqliteTableCreate(driver: SqliteDriverSession, claim:
       if (current.sourceKey !== copy.sourceKey) {
         if (copy.tables.some(({ scope }, index) => scope &&
           (scope.rows !== current.tables[index]?.scope?.rows || scope.digest !== current.tables[index]?.scope?.digest)))
-          throw new SqliteTableCopyDataError('SQLite 筛选范围内的来源记录已变化，请重新预览');
+          throw new SqliteTableCopyDataError('SQLite 待复制的来源记录已变化，请重新预览');
         if (existing?.tables.some(table => table.foreignKeyRemaps))
           throw new SqliteExistingTransferMismatch('来源记录、父键配对结果或两端定义已变化，请重新预览');
         if (existing) throw new SqliteExistingTransferMismatch(existing.tables.some(table => table.matchKey) ?

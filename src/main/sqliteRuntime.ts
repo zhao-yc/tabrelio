@@ -232,7 +232,7 @@ export class SqliteRuntime {
     void work.then(() => connection.pending.delete(work), () => connection.pending.delete(work)); return work;
   }
   /** 工厂产生的每个准确对象都登记到真实exit，打开失败也不能只清理Promise。 */
-  private async driver(connection: Connection, profile: SqliteConnectionProfile, readOnly = profile.sqlite.readOnly, register?: (resource: Resource) => void, rebuild = false, sourcePath?: string, readonlyMode?: 'data-search' | 'calendar-statistics'): Promise<SqliteDriverSession> {
+  private async driver(connection: Connection, profile: SqliteConnectionProfile, readOnly = profile.sqlite.readOnly, register?: (resource: Resource) => void, rebuild = false, sourcePath?: string, taskMode?: 'data-search' | 'calendar-statistics' | 'table-copy'): Promise<SqliteDriverSession> {
     const owned: { resource?: Resource } = {};
     try {
       const create = () => {
@@ -243,7 +243,10 @@ export class SqliteRuntime {
         return transport;
       };
       const options = { path: profile.sqlite.filePath!, readOnly, busyTimeoutMs: profile.sqlite.busyTimeoutMs };
-      const driver = await (rebuild ? SqliteDriverSession.openRebuild(create, options, sourcePath) : sourcePath ? SqliteDriverSession.openTableCopy(create, options, sourcePath) : readonlyMode === 'data-search' ? SqliteDriverSession.openDataSearch(create, options) : readonlyMode === 'calendar-statistics' ? SqliteDriverSession.openCalendarStatistics(create, options) : SqliteDriverSession.open(create, options));
+      const driver = await (rebuild ? SqliteDriverSession.openRebuild(create, options, sourcePath)
+        : sourcePath || taskMode === 'table-copy' ? SqliteDriverSession.openTableCopy(create, options, sourcePath)
+        : taskMode === 'data-search' ? SqliteDriverSession.openDataSearch(create, options)
+        : taskMode === 'calendar-statistics' ? SqliteDriverSession.openCalendarStatistics(create, options) : SqliteDriverSession.open(create, options));
       // 并发open始终绑定各自工厂闭包中的原对象，不能依赖资源集合顺序或PID。
       if (!owned.resource || !connection.resources.has(owned.resource)) {
         await driver.close(); throw new SqliteDriverError('SQLite打开期间准确资源已退出', 'SQLITE_PROCESS_EXIT', null, 0, driver.isClosed);
@@ -985,7 +988,8 @@ export class SqliteRuntime {
     let snapshot: SqliteCreateSnapshot | undefined, failure: unknown, failed = false;
     try {
       this.options.emit({ taskId: task.input.taskId, status: 'running', progress: 0, message: '正在读取SQLite建表只读预览，概要不保存设计、SQL或路径' }); this.createCheck(task);
-      task.driver = await this.driver(task.connection, profile, true, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; this.retireCreate(task.input.taskId, task); }, () => {}); }, false, task.attachment?.profile.sqlite.filePath); this.createCheck(task);
+      task.driver = await this.driver(task.connection, profile, true, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; this.retireCreate(task.input.taskId, task); }, () => {}); },
+        false, task.attachment?.profile.sqlite.filePath, 'copy' in task.input ? 'table-copy' : undefined); this.createCheck(task);
       snapshot = await prepareSqliteCreateSnapshot(task.driver, task.input, profile, { check: () => this.createCheck(task), beginCleanup: () => { task.cleaning = true; }, cleanupFailed: reason => { task.cleanupFailure = reason; } }, task.attachment?.profile, task.input.databasePlan);
     } catch (reason) { failed = true; failure = reason; }
     if (task.driver) {
@@ -1026,7 +1030,8 @@ export class SqliteRuntime {
     try {
       this.options.emit({ taskId: task.input.taskId, status: 'running', progress: 0, message: '正在创建SQLite表，概要不保存设计、SQL或路径' }); this.createCheck(task);
       const profile = this.profile(this.options.resolveProfile(task.claim.target.connectionId)); if (profile.sqlite.readOnly || !sameTarget(profile, task.claim.profile)) throw Error('SQLite建表连接修订或只读属性已变化');
-      task.driver = await this.driver(task.connection, profile, false, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; this.retireCreate(task.input.taskId, task); }, () => {}); }, false, task.attachment?.profile.sqlite.filePath); this.createCheck(task);
+      task.driver = await this.driver(task.connection, profile, false, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; this.retireCreate(task.input.taskId, task); }, () => {}); },
+        false, task.attachment?.profile.sqlite.filePath, task.claim.copy ? 'table-copy' : undefined); this.createCheck(task);
       result = await applySqliteTableCreate(task.driver, task.claim, task.input, { check: () => this.createCheck(task), beginCommit: () => { this.createCheck(task); task.committing = true; }, beginCleanup: () => { task.cleaning = true; }, cleanupFailed: reason => { task.cleanupFailure = reason; } });
     } catch { result = sqliteCreateNotSent(task.claim, task.input); }
     if (task.driver) {

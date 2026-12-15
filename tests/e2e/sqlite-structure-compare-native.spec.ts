@@ -2005,7 +2005,7 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
     const editedSource = readFileSync(sourcePath);
     await confirmation.fill('main.records_archive');
     await apply.click();
-    await expect(dialog.getByRole('status').filter({ hasText: '筛选范围内的来源记录已变化' })).toContainText('已确认回滚');
+    await expect(dialog.getByRole('status').filter({ hasText: '待复制的来源记录已变化' })).toContainText('已确认回滚');
     expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.tableCreate.apply')?.sqliteCreate))
       .toMatchObject({ completedStatements: 0, rollbackAcknowledged: true, commitMayHaveBeenSent: false });
@@ -2173,12 +2173,25 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
     expect(nativeSql.indexOf('INSERT OR ABORT INTO main."order_notes"')).toBeLessThan(nativeSql.indexOf('CREATE VIEW main."order_summary"'));
     expect(nativeSql.indexOf('CREATE VIEW main."order_summary"')).toBeLessThan(nativeSql.indexOf('CREATE TRIGGER "order_note_added"'));
     expect(inspect()).toEqual(original);
-    const changeSource = new DatabaseSync(sourcePath);
-    try { changeSource.exec('UPDATE order_notes SET id=9007199254740996 WHERE id=9007199254740995'); }
-    finally { changeSource.close(); }
+    const changeSource = (sql: string) => {
+      const db = new DatabaseSync(sourcePath);
+      try { db.exec(sql); } finally { db.close(); }
+    };
+    changeSource('UPDATE order_flags SET id=3 WHERE id=2');
+    await commit();
+    await expect(status.filter({ hasText: '来源目录或记录内容已变化' })).toContainText('已确认整批回滚');
+    expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns))
+      .toMatchObject({ completedStatements: 0, rollbackAcknowledged: true, commitMayHaveBeenSent: false });
+    expect(inspect()).toEqual(original);
+    changeSource('UPDATE order_flags SET id=2 WHERE id=3');
+
+    await preview.click();
+    await expect(sql).toContainText('INSERT OR ABORT INTO main."order_notes"');
+    changeSource('UPDATE order_notes SET id=9007199254740996 WHERE id=9007199254740995');
     const sourceBytes = readFileSync(sourcePath);
     await commit();
-    await expect(status.filter({ hasText: '来源目录或筛选记录已变化' })).toContainText('已确认整批回滚');
+    await expect(status.filter({ hasText: '来源目录或记录内容已变化' })).toContainText('已确认整批回滚');
     expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns))
       .toMatchObject({ completedStatements: 0, rollbackAcknowledged: true, commitMayHaveBeenSent: false });

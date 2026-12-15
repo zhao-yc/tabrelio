@@ -61,14 +61,14 @@ export async function prepareSqliteStructureCopy(driver: SqliteDriverSession, re
   return { ...attachment, draft, plan, rebuildWriter };
 }
 
-/** 写锁下核对来源身份、定义及筛选记录的内容，使用同一来源快照复制。 */
+/** 写锁下核对来源身份、定义及待复制记录的内容，使用同一来源快照复制。 */
 export async function recheckSqliteStructureCopy(driver: SqliteDriverSession, copy: SqliteStructureCopySnapshot, control: SqliteTableBrowseControl) {
   if (JSON.stringify(driver.copySourceIdentity) !== JSON.stringify(copy.identity)) throw Error('SQLite补建来源文件身份已变化');
   await assertSqliteCreateFile(copy, control);
   if (copy.rebuildWriter !== driver.isRebuildWriter) throw Error('SQLite补建写入连接与预览不符');
   const current = await prepareStructureCopyPlan(driver, copy.draft, control, copy.rebuildWriter);
   if (current.sourceKey !== copy.plan.sourceKey || JSON.stringify(current.compiled) !== JSON.stringify(copy.plan.compiled))
-    throw new SqliteStructureCopyVerificationError('SQLite 补建的来源目录或筛选记录已变化，请重新预览。');
+    throw new SqliteStructureCopyVerificationError('SQLite 补建的来源目录或记录内容已变化，请重新预览。');
 }
 
 export class SqliteStructureCopyVerificationError extends Error {}

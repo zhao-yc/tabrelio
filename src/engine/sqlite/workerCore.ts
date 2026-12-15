@@ -219,8 +219,9 @@ export class SqliteWorkerCore {
         const sourceAfter = statSync(sourcePath, { bigint: true });
         if (!location || realpathSync.native(location) !== sourcePath || !sourceAfter.isFile() || sourceBefore.dev !== sourceAfter.dev || sourceBefore.ino !== sourceAfter.ino) throw invalid();
         copySourceIdentity = { path: sourcePath, device: sourceBefore.dev.toString(), inode: sourceBefore.ino.toString() };
-        installSqliteCopyScopeDigest(opened);
       }
+      // 本文件复制也需要原值摘要。仅复制会话或附带只读来源的重建会话安装函数。
+      if (options.mode === 'table-copy' || copySourceIdentity) installSqliteCopyScopeDigest(opened);
       {
         const encoding = Object.values(opened.prepare('PRAGMA encoding').get() ?? {})[0];
         const label = encoding === 'UTF-8' ? 'utf-8' : encoding === 'UTF-16le' ? 'utf-16le' : encoding === 'UTF-16be' ? 'utf-16be' : undefined;

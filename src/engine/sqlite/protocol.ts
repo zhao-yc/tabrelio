@@ -91,7 +91,7 @@ function copyOpenOptions(input: unknown, allowRebuild: boolean): SqliteWorkerOpe
   if ((mode === 'table-copy' || mode === 'table-rebuild' && !values.readOnly) &&
     typeof values.sourcePath === 'string' && values.sourcePath && !values.sourcePath.includes('\0')) return { ...base, mode, sourcePath: values.sourcePath };
   if ((mode === 'data-search' || mode === 'calendar-statistics') && values.readOnly && !keys.includes('sourcePath')) return { ...base, mode };
-  if (mode === 'table-rebuild' && !values.readOnly && !keys.includes('sourcePath')) return { ...base, mode };
+  if ((mode === 'table-copy' || mode === 'table-rebuild' && !values.readOnly) && !keys.includes('sourcePath')) return { ...base, mode };
   if (keys.includes('mode') || keys.includes('sourcePath')) throw fail();
   return base;
 }

@@ -77,7 +77,7 @@ export async function prepareSqliteTableCopy(driver: SqliteDriverSession, copy: 
     }
     const fields = columns.map(quote), selected = fields.join(', '), from = sourceFrom(copy, predicate);
     sql.push(`INSERT OR ABORT INTO ${qualified(name)} (${selected}) SELECT ${selected} FROM ${from}`);
-    if (predicate) scope = await readCopyScope(driver, from, fields, predicate.parameters, control);
+    scope = await readCopyScope(driver, from, fields, predicate?.parameters ?? [], control);
   }
   return {
     sql, storedSql: definitions.map(definition => definition.stored), predicate, scope,
@@ -149,16 +149,15 @@ export async function prepareSqliteCopyGroup(driver: SqliteDriverSession, input:
     parents, tables, firstInsert, deferForeignKeys };
 }
 
-/** 复核两端行数以及本批原生写入回执，避免约束策略或异常表定义留下部分副本。 */
+/** 复核行数和存储值，避免约束策略或异常表定义留下不完整的副本。 */
 export async function verifySqliteTableCopy(driver: SqliteDriverSession, copy: SqliteCopyDraft, copiedRows: string | undefined, control: SqliteTableBrowseControl, scope?: CopyScope): Promise<void> {
-  if (scope) {
+  if (copy.mode === 'data') {
+    if (!scope || copiedRows !== scope.rows) throw new SqliteTableCopyDataError('SQLite 副本的写入行数与预览不一致');
     const actual = await readCopyScope(driver, qualified(copy.name), scope.fields, [], control);
-    if (copiedRows !== scope.rows || actual.rows !== scope.rows || actual.digest !== scope.digest)
-      throw new SqliteTableCopyDataError('SQLite 副本的行数或内容与预览的筛选记录不一致');
+    if (actual.rows !== scope.rows || actual.digest !== scope.digest)
+      throw new SqliteTableCopyDataError('SQLite 副本的行数或内容与预览不一致');
     return;
   }
-  const select = (from: string) => '(SELECT CAST(count(*) AS TEXT) FROM ' + from + ')';
-  const rows = await read(driver, 'SELECT ' + select(qualified(copy.name)) + (copy.mode === 'data' ? ', ' + select(sourceFrom(copy)) : ''), [], 1, control);
-  if (rows.length !== 1 || (copy.mode === 'data' ? copiedRows === undefined || rows[0][0] !== copiedRows || rows[0][1] !== copiedRows : rows[0][0] !== '0'))
-    throw Error('SQLite实际副本行数与本次复制回执不同，未提交');
+  const [[count] = []] = await read(driver, 'SELECT CAST(count(*) AS TEXT) FROM ' + qualified(copy.name), [], 1, control);
+  if (count !== '0') throw new SqliteTableCopyDataError('SQLite 仅结构副本应为空表');
 }

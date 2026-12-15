@@ -104,7 +104,7 @@ export const sqliteStructureBatchZh = {
   previewMixed: '预览补建缺表与已有表变更', applyMixed: '确认补建缺表与已有表变更',
   previewMixedObjects: '预览补建与已有表同步', applyMixedObjects: '确认补建与已有表同步',
   previewMixedData: '预览结构同步与补建表数据', applyMixedData: '确认结构同步与补建表数据',
-  mixedDataTarget: '在同一事务同步已有表结构、补建选中的对象并按逐表范围复制数据。筛选记录的原值发生变化时须重新预览。',
+  mixedDataTarget: '在同一事务同步已有表结构、补建选中的对象并按逐表范围复制数据。待复制记录的原值发生变化时须重新预览。',
   copyDataScope: (name: string) => name + ' 的数据复制范围',
   copyDataFilter: (name: string) => name + ' 的来源数据筛选',
   copyDataModes: { all: '全部记录', filtered: '筛选后的记录', structure: '仅结构' },

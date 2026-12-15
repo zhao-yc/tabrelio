@@ -889,7 +889,10 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(exists(target, 'shared')).toBe(0);
     disk(source, db => db.exec("INSERT INTO shared VALUES(-9223372036854775808,NULL,'0007')"));
     const sourceBytes = readFileSync(special);
-    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true, message: expect.stringContaining('已复制 3 行') });
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 } });
+    expect(exists(target, 'shared')).toBe(0);
+    const current = await copyPreview(app, target, 'shared', 'shared', 'data', source.id);
+    expect(await apply(app, current).result).toMatchObject({ outcome: 'committed', definitionVerified: true, message: expect.stringContaining('已复制 3 行') });
     expect(readFileSync(special)).toEqual(sourceBytes);
     const read = (profile: SqliteConnectionProfile) => disk(profile, db => db.prepare('SELECT CAST(id AS TEXT) AS id, value, generated FROM shared ORDER BY shared.id').all());
     expect(read(target)).toEqual(read(source));
@@ -933,7 +936,7 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(disk(source, db => db.prepare('SELECT id,note FROM base').get())).toEqual({ id: 6, note: '保留' });
   });
 
-  it('同文件复制精确结构和当前完整数据，重新绑定自引用且独立分配 AUTOINCREMENT', async () => {
+  it('同文件复制先复核整表原值，重新绑定自引用且独立分配 AUTOINCREMENT', async () => {
     const profile = fixture(), { app } = runtime(profile);
     disk(profile, db => db.exec(`CREATE TABLE [原.表](id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER REFERENCES [原.表](id),
       value ANY, raw BLOB, memo TEXT DEFAULT 'REFERENCES 原.表', derived TEXT AS (memo || '副本') STORED) STRICT;
@@ -951,8 +954,16 @@ describe('SQLite可视化建表真实只读预览、准确原子提交与一次�
     expect(plan.sql[0]).toContain('REFERENCES "副""表"(id)');
     expect(plan.sql[0]).toContain("DEFAULT 'REFERENCES 原.表'");
     expect(plan.sql[1]).toContain('ON "副""表" (lower(memo)) WHERE parent IS NOT NULL');
+    disk(profile, db => db.exec("UPDATE [原.表] SET raw=X'01FF' WHERE id=9007199254740993"));
+    expect(await apply(app, plan).result).toMatchObject({ outcome: 'rolled-back',
+      message: expect.stringContaining('来源记录已变化'), fact: { completedStatements: 0, rollbackAcknowledged: true } });
+    expect(exists(profile, '副"表')).toBe(0);
+    const beforeInsert = await copyPreview(app, profile, '原.表', '副"表');
     disk(profile, db => db.exec("INSERT INTO [原.表](id,parent,value,raw,memo) VALUES(9007199254740994,9007199254740993,-0.0,X'','新增')"));
-    expect(await apply(app, plan).result).toMatchObject({ outcome: 'committed', definitionVerified: true, message: expect.stringContaining('已复制 2 行') });
+    expect(await apply(app, beforeInsert).result).toMatchObject({ outcome: 'rolled-back', fact: { completedStatements: 0 } });
+    const current = await copyPreview(app, profile, '原.表', '副"表');
+    expect(current.warnings).toContain('原.表 → 副"表 · 全部 2 行');
+    expect(await apply(app, current).result).toMatchObject({ outcome: 'committed', definitionVerified: true, message: expect.stringContaining('已复制 2 行') });
     disk(profile, db => {
       const read = (table: string) => db.prepare(`SELECT CAST(id AS TEXT) AS id, typeof(value) AS storage, value, hex(raw) AS raw, derived FROM ${table} ORDER BY id`).all();
       expect(read('"副""表"')).toEqual(read('[原.表]'));

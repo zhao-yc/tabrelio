@@ -106,9 +106,10 @@ export class SqliteDriverSession {
     return this.openOwned(create, copySqliteWorkerOpenOptions({ ...normal, mode: 'table-rebuild',
       ...(sourcePath === undefined ? {} : { sourcePath }) }));
   }
-  /** 只有复制任务能在启动时给原生连接附加一个只读文件。 */
-  static async openTableCopy(create: () => SqliteProcessTransport, options: SqliteOpenOptions, sourcePath: string): Promise<SqliteDriverSession> {
-    return this.openOwned(create, copySqliteWorkerOpenOptions({ ...copySqliteOpenOptions(options), mode: 'table-copy', sourcePath }));
+  /** 同文件复制使用独立会话，跨文件复制可在启动时附加一个只读来源。 */
+  static async openTableCopy(create: () => SqliteProcessTransport, options: SqliteOpenOptions, sourcePath?: string): Promise<SqliteDriverSession> {
+    return this.openOwned(create, copySqliteWorkerOpenOptions({ ...copySqliteOpenOptions(options), mode: 'table-copy',
+      ...(sourcePath === undefined ? {} : { sourcePath }) }));
   }
   /** 搜索函数只在专用物理只读会话存在，普通查询无法选择此模式。 */
   static async openDataSearch(create: () => SqliteProcessTransport, options: SqliteOpenOptions): Promise<SqliteDriverSession> {
