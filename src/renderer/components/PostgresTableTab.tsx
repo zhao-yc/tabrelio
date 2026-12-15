@@ -51,7 +51,8 @@ import { postgresGridPasteZh as pasteText } from '../locales/postgresGridPaste.z
 import { postgresRecordTransferZh as transferText } from '../locales/postgresRecordTransfer.zh-CN';
 import { appModalSelector } from '../modalSelectors';
 import type { StagedDraftTransferRequest } from './StagedDraftTransferDialog';
-import { capturePostgresCollectedTransfer, capturePostgresRecordTransfer, postgresTransferChanges, samePostgresTransferTable, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
+import { capturePostgresCollectedTransfer, capturePostgresRecordTransfer, consumeStagedRecordTransfer, postgresTransferChanges, samePostgresTransferTable,
+  stagedRecordTransferInput, usePostgresRecordTransfer, type PostgresRecordTransfer, type RecordTransferInput } from '../postgresRecordTransfer';
 import { PostgresTableFindPanel, type PostgresFindRequest } from './PostgresTableFindPanel';
 import { postgresFindPlan, postgresFindRows, postgresFindWritable, type PostgresFindPlan } from '../postgresTableFind';
 import { postgresTableFindZh as findText } from '../locales/postgresTableFind.zh-CN';
@@ -176,8 +177,9 @@ interface InlineEdit {
 }
 
 /** 浏览、选择、草稿及回执归属于同一标签及原页，隐藏标签保留本地工作。 */
-export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDraftTransfer }: {
+export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDraftTransfer, onChooseTransfer }: {
   tab: WorkspaceTab; active: boolean; onInspect(): void; onCopyTable?(): void; stagedDraftTransfer?: StagedDraftTransferRequest;
+  onChooseTransfer?(snapshot: PostgresRecordTransfer): void;
 }) {
   const limit = useWorkspace(state => state.settings.pageSize);
   const resultLimit = useWorkspace(state => state.settings.resultLimit);
@@ -236,7 +238,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   const queryTemplateOwner = useRef<QueryTemplateIntent>(undefined);
   const [pasteAppend, setPasteAppend] = useState<PasteAppendInput>();
   const transfer = usePostgresRecordTransfer(state => state.snapshot);
-  const [transferIntent, setTransferIntent] = useState<{ snapshot: PostgresRecordTransfer; scope: object }>();
+  const [transferIntent, setTransferIntent] = useState<RecordTransferInput & { scope: object }>();
   const connectionCatalog = useWorkspace(state => state.connections);
   const pageCatalog = useRef<typeof connectionCatalog>(undefined);
   const connectionName = connectionCatalog.find(item => item.id === tab.connectionId)?.name;
@@ -1222,21 +1224,22 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
     gridLayout.columns.some(column => !column.generated);
   const canCaptureTransfer = cellMenuEnabled && !page?.truncated && gridLayout.columns.length > 0 &&
     gridLayout.columns.length <= postgresTableLimits.fields;
-  const canReceiveTransfer = active && writable && pageConnectionVersion === connectionVersion && page?.capabilities.insert &&
-    page.columns.some(column => !column.generated) && !!transfer && !samePostgresTransferTable(transfer.source, transferTable);
+  const canAcceptTransfer = active && writable && pageConnectionVersion === connectionVersion && page?.capabilities.insert &&
+    page.columns.some(column => !column.generated);
+  const canReceiveTransfer = canAcceptTransfer && !!transfer && !samePostgresTransferTable(transfer.source, transferTable);
 
   useLayoutEffect(() => {
-    if (transferIntent && (!active || transferIntent.scope !== cellScope || transferIntent.snapshot !== transfer))
+    if (transferIntent && (!active || transferIntent.scope !== cellScope || !transferIntent.current()))
       setTransferIntent(undefined);
-  }, [active, cellScope, transfer, transferIntent]);
+  });
 
   /** 直接进入与手动菜单相同的映射，仍绑定当前页票据及连接目录。 */
-  function openTransfer(snapshot: PostgresRecordTransfer): void {
-    if (!canReceiveTransfer || snapshot !== usePostgresRecordTransfer.getState().snapshot ||
+  function openTransfer(source: RecordTransferInput): void {
+    if (!canAcceptTransfer || !source.current() || samePostgresTransferTable(source.snapshot.source, transferTable) ||
         !page?.pageToken || page.pageToken !== issued.current || !layoutScope.current.current() ||
         lease.current || recordInput.current) return;
     if (pageCatalog.current !== useWorkspace.getState().connections) { setError(transferText.refreshTarget); return; }
-    setTransferIntent({ snapshot, scope: cellScope });
+    setTransferIntent({ ...source, scope: cellScope });
   }
 
   useEffect(() => {
@@ -1246,8 +1249,8 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
       stagedDraftTransfer.finish(transferText.targetPicker.unavailable);
       return;
     }
-    if (canReceiveTransfer && page?.pageToken === issued.current && layoutScope.current.current() &&
-        stagedDraftTransfer.finish()) openTransfer(stagedDraftTransfer.snapshot);
+    if (canAcceptTransfer && page?.pageToken === issued.current && layoutScope.current.current() &&
+        stagedDraftTransfer.finish()) openTransfer(stagedDraftTransfer.source);
   });
 
   /** 只保留可见字段的数据库原值，源页草稿及操作状态保持独立。 */
@@ -1262,11 +1265,12 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   }
 
   /** 收集的记录来自各次原页读取，按页序暂存到现有跨库目标入口。 */
-  function captureCollectedTransfer(): void {
+  function captureCollectedTransfer(choose?: (snapshot: PostgresRecordTransfer) => void): void {
     const collection = checkedExport.value;
     if (!collection || !checkedExportCurrent()) return;
     try {
       const snapshot = capturePostgresCollectedTransfer(transferTable, collection.result, gridLayout.columns);
+      if (choose) { choose(snapshot); return; }
       usePostgresRecordTransfer.setState({ snapshot });
       setError('');
       setMessage(transferText.tableCapturedToNetwork(snapshot.rows.length));
@@ -1277,12 +1281,12 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   function stageTransfer(mapping: ReadonlyMap<string, string>) {
     if (pageCatalog.current !== useWorkspace.getState().connections) throw Error(transferText.refreshTarget);
     if (!transferIntent || !page?.pageToken || issued.current !== page.pageToken || transferIntent.scope !== cellScope ||
-        transferIntent.snapshot !== usePostgresRecordTransfer.getState().snapshot || !layoutScope.current.current() ||
+        !transferIntent.current() || !layoutScope.current.current() ||
         recordInput.current || lease.current || samePostgresTransferTable(transferIntent.snapshot.source, transferTable)) throw Error(transferText.stale);
     const changes = postgresTransferChanges(transferIntent.snapshot, page, mapping);
     if (!stageChanges(changes)) throw Error(transferText.stale);
     setTransferIntent(undefined);
-    usePostgresRecordTransfer.setState({ snapshot: undefined });
+    consumeStagedRecordTransfer(transferIntent.snapshot);
     setError(''); setMessage(transferText.staged(changes.length));
   }
 
@@ -1875,7 +1879,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
       <button disabled={!active || !writable || !draft.length} onClick={() => setDraftFile('save')}>{draftFilesText.save}</button>
       <button disabled={!active || !writable || !!draft.length} onClick={() => setDraftFile('restore')}>{draftFilesText.restore}</button>
       <button disabled={!canPasteAppend} onClick={() => openPasteAppend()}>{pasteText.append}</button>
-      <button disabled={!canReceiveTransfer} onClick={() => { if (transfer) openTransfer(transfer); }}>{transfer && 'title' in transfer.source ? transferText.openQuery : transferText.open}</button>
+      <button disabled={!canReceiveTransfer} onClick={() => { if (transfer) openTransfer(stagedRecordTransferInput(transfer)); }}>{transfer && 'title' in transfer.source ? transferText.openQuery : transferText.open}</button>
       {transfer && <button disabled={blocked || !active} onClick={() => {
         if (layoutScope.current.current() && usePostgresRecordTransfer.getState().snapshot === transfer)
           usePostgresRecordTransfer.setState({ snapshot: undefined });
@@ -2097,7 +2101,8 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
               }) : undefined}
               onReplaceFiltered={checkedExport.replaceFiltered}
               buildInsertSql={isPostgresSqlExportRelation(page.relationKind) ? collection => postgresCopyCollectedInsertSql(target.table, page, collection) : undefined}
-              onTransfer={captureCollectedTransfer} stageTransfer
+              onTransfer={() => captureCollectedTransfer()} stageTransfer
+              onChooseTransfer={onChooseTransfer ? () => captureCollectedTransfer(onChooseTransfer) : undefined}
               canTransfer={!!checkedExport.value && !checkedExport.value.result.truncated}
               onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>
             {!!selected.size && <span>{fillText.count(selected.size)}</span>}

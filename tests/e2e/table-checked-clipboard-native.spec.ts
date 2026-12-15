@@ -4,18 +4,29 @@ import { DatabaseSync } from 'node:sqlite';
 import { Client } from 'pg';
 import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import type { ConnectionProfile } from '../../src/shared/contracts';
+import { sqliteDataCompareZh as sqliteEndpoint } from '../../src/shared/sqliteDataCompare';
+import { postgresDataCompareZh as postgresEndpoint } from '../../src/shared/postgresDataCompare';
+import { mysqlDataCompareZh as mysqlEndpoint } from '../../src/shared/mysqlDataCompare';
+import { uiCommandLabels } from '../../src/shared/uiCommands.zh-CN';
 import { parseTabularText } from '../../src/renderer/gridClipboard';
 import { postgresTableZh as postgresText } from '../../src/renderer/locales/postgresTable.zh-CN';
 import { sqliteTableBrowseZh as sqliteText } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { tableCheckedExportZh as text } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
+import { postgresRecordTransferZh as transfer } from '../../src/renderer/locales/postgresRecordTransfer.zh-CN';
+import { sqliteRecordTransferZh as sqliteTransfer } from '../../src/renderer/locales/sqliteRecordTransfer.zh-CN';
+import { sqliteTableClipboardZh as clipboard } from '../../src/renderer/locales/sqliteTableClipboard.zh-CN';
+import { sqliteTableEditZh as edit } from '../../src/renderer/locales/sqliteTableEdit.zh-CN';
+import { sqliteTableCreateZh as create } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
+import { resultInsertZh as resultInsert } from '../../src/renderer/locales/resultInsert.zh-CN';
 import { zh } from '../../src/renderer/locales/zh-CN';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { readGridMenuClipboard } from './grid-cell-range-clipboard';
+import { navigationMenuItem } from './navigation-menu';
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(!process.env.DBARK_CHECKED_CLIPBOARD_DIALECT, '仅在独占数据库测试跨页剪贴板');
 
-test('跨页勾选和整组筛选收集保留原值，可复制数据与 INSERT SQL', async ({}, info) => {
+test('表页收集可复制数据和 SQL，也可直接选目标传输并保留原暂存', async ({}, info) => {
   const dialect = process.env.DBARK_CHECKED_CLIPBOARD_DIALECT;
   if (dialect !== 'sqlite' && dialect !== 'postgresql' && dialect !== 'mysql' && dialect !== 'mariadb') throw Error('本例需要明确指定数据库');
   const local = dialect === 'sqlite', postgres = dialect === 'postgresql', host = '127.0.0.1';
@@ -33,11 +44,25 @@ test('跨页勾选和整组筛选收集保留原值，可复制数据与 INSERT 
   const sqliteSchema = 'CREATE TABLE checked_copy (id INTEGER PRIMARY KEY, note TEXT, amount, payload BLOB, exact_id INTEGER, computed INTEGER GENERATED ALWAYS AS (id + 10) STORED)';
   const viewSchema = 'CREATE VIEW checked_view AS SELECT id, note, amount, payload, exact_id, computed FROM checked_copy';
   const file = join(dataDir, 'checked-clipboard.sqlite');
+  const targetFile = join(dataDir, 'checked-direct-target.sqlite'), targetName = '筛选收集复制目标';
   const network = { host, port, database, user: database, password };
   const profile = { id: '', dialect, name: '跨页复制专项', group: '', color: '#123456', ...network, rememberPassword: false };
   const pg = postgres ? new Client({ ...network, connectionTimeoutMillis: 5000 }) : undefined;
   const mysql = local || postgres ? undefined : await createConnection({ ...network, connectTimeout: 5000 });
   try {
+    const target = new DatabaseSync(targetFile);
+    try {
+      target.exec('CREATE TABLE direct_rows (id INTEGER PRIMARY KEY, note TEXT, amount TEXT, payload BLOB, exact_id INTEGER) STRICT');
+    } finally { target.close(); }
+    await desktop.evaluate(({ dialog }, files) => {
+      const original = dialog.showOpenDialog;
+      dialog.showOpenDialog = (async (...args: unknown[]) => {
+        const file = files.shift();
+        if (!file || !(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite')) throw Error('仅允许本例选择 SQLite 文件');
+        if (!files.length) dialog.showOpenDialog = original;
+        return { canceled: false, filePaths: [file] };
+      }) as typeof original;
+    }, local ? [file, targetFile] : [targetFile]);
     if (local) {
       const db = new DatabaseSync(file);
       try {
@@ -52,39 +77,38 @@ test('跨页勾选和整组筛选收集保留原值，可复制数据与 INSERT 
         db.exec('COMMIT');
         db.exec(viewSchema);
       } finally { db.close(); }
-      await desktop.evaluate(({ dialog }, path) => {
-        const original = dialog.showOpenDialog;
-        dialog.showOpenDialog = (async (...args: unknown[]) => {
-          dialog.showOpenDialog = original;
-          if (!(args.at(-1) as Electron.OpenDialogOptions).filters?.[0]?.extensions.includes('sqlite')) throw Error('仅允许本例选择 SQLite 文件');
-          return { canceled: false, filePaths: [path] };
-        }) as typeof original;
-      }, file);
     } else if (pg) {
       await pg.connect();
       await pg.query('CREATE TABLE checked_copy (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note text, amount numeric(28,12), payload bytea, exact_id bigint, computed bigint GENERATED ALWAYS AS (id + 10) STORED)');
       await pg.query("INSERT INTO checked_copy (id, note, amount, payload, exact_id) OVERRIDING SYSTEM VALUE VALUES (1,'跳过首行',NULL,NULL,NULL),(2,$1,$2,decode('00ff','hex'),$3),(3,'下一页原值',NULL,NULL,NULL),(4,'第三条原值',NULL,NULL,NULL)", [note, amount, exact]);
       await pg.query("INSERT INTO checked_copy (id, note) OVERRIDING SYSTEM VALUE SELECT id, '批量' FROM generate_series($1::int, $2::int) AS rows(id)", [bulkIds[0], bulkIds.at(-1)]);
       await pg.query(viewSchema);
+      await pg.query('CREATE TABLE direct_rows (id bigint PRIMARY KEY, note text, amount numeric(28,12), payload bytea, exact_id bigint)');
     } else {
       await mysql!.query('CREATE TABLE checked_copy (id bigint PRIMARY KEY, note text, amount decimal(28,12), payload blob, exact_id bigint, computed bigint GENERATED ALWAYS AS (id + 10) STORED) ENGINE=InnoDB');
       await mysql!.execute("INSERT INTO checked_copy (id, note, amount, payload, exact_id) VALUES (1,'跳过首行',NULL,NULL,NULL),(2,?,?,X'00FF',?),(3,'下一页原值',NULL,NULL,NULL),(4,'第三条原值',NULL,NULL,NULL)", [note, amount, exact]);
       await mysql!.execute("INSERT INTO checked_copy (id, note) VALUES " + bulkIds.map(() => "(?,'批量')").join(','), bulkIds);
       await mysql!.query(viewSchema);
+      await mysql!.query('CREATE TABLE IF NOT EXISTS direct_rows (id bigint PRIMARY KEY, note text, amount decimal(28,12), payload blob, exact_id bigint) ENGINE=InnoDB');
     }
     const before = local ? readFileSync(file) : undefined;
-    await page.evaluate(async ({ profile, local, postgres }) => {
+    await page.evaluate(async ({ profile, local, postgres, targetName }) => {
       const id = 'checked-clipboard-sqlite';
       const picked = local ? await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: id }) : undefined;
       if (local && !picked) throw Error('本例 SQLite 文件未授权');
       const connection = await window.dbark.invoke('connections.save', local ? { id, dialect: 'sqlite', name: '跨页复制专项', group: '', color: '#123456',
         sqlite: { fileToken: picked!.token, readOnly: true, busyTimeoutMs: 1000 } } : profile as ConnectionProfile);
+      const targetId = 'checked-direct-target';
+      const targetFile = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: targetId });
+      if (!targetFile) throw Error('本例 SQLite 目标未授权');
+      await window.dbark.invoke('connections.save', { id: targetId, dialect: 'sqlite', name: targetName, group: '', color: '#123456',
+        sqlite: { fileToken: targetFile.token, readOnly: false, busyTimeoutMs: 1000 } });
       const settings = await window.dbark.invoke('settings.get', {});
       await window.dbark.invoke('settings.save', { ...settings, pageSize: 2, activeTabId: 'checked-clipboard-tab', tabs: [{
         id: 'checked-clipboard-tab', kind: 'table', title: '跨页复制', connectionId: connection.id, database: profile.database,
         table: postgres ? '"public"."checked_copy"' : 'checked_copy',
       }] });
-    }, { profile, local, postgres });
+    }, { profile, local, postgres, targetName });
     await page.reload();
     const tab = page.locator('.table-tab:visible, .postgres-table-tab:visible');
     const group = tab.getByRole('group', { name: text.region, exact: true });
@@ -201,6 +225,7 @@ test('跨页勾选和整组筛选收集保留原值，可复制数据与 INSERT 
     await checkbox(4).check();
     await button(text.collect).click();
     await expect(group.getByRole('status')).toHaveText(text.summary(1, 1));
+    await (await navigationMenuItem(tab, { name: text.stageTransfer, exact: true })).click();
     await button(text.collectFiltered).click();
     await expect(group.getByRole('status')).toHaveText(text.filteredSummary(3));
     await expect(checkbox(4)).toBeChecked();
@@ -211,6 +236,119 @@ test('跨页勾选和整组筛选收集保留原值，可复制数据与 INSERT 
     await button(text.copy).click();
     const filteredSql = await readGridMenuClipboard(page, page.getByRole('menuitem', { name: text.copyInsert, exact: true }));
     expect(filteredSql.text.match(/^INSERT INTO /gm)).toHaveLength(3);
+
+    const choose = () => button(text.chooseTransfer).click();
+    const picker = page.getByRole('dialog', { name: transfer.targetPicker.collectedTitle, exact: true });
+    const stagedPicker = page.getByRole('dialog', { name: transfer.targetPicker.title, exact: true });
+    const assertStaged = async () => {
+      const nav = page.locator('.navigation-toolbar');
+      await (await navigationMenuItem(nav, { name: uiCommandLabels['staged-draft-transfer'], exact: true })).click();
+      await expect(stagedPicker.getByText(/ · 1 行$/)).toBeVisible();
+      await stagedPicker.getByRole('button', { name: transfer.targetPicker.close, exact: true }).click();
+    };
+    await choose();
+    await expect(picker.getByText(/ · 3 行$/)).toBeVisible();
+    await picker.getByRole('button', { name: transfer.targetPicker.close, exact: true }).click();
+    await assertStaged();
+    await expect(checkbox(4)).toBeChecked();
+    await choose();
+    await picker.getByLabel(transfer.targetPicker.dialect, { exact: true }).selectOption('sqlite');
+    const targetLabel = transfer.targetPicker.target;
+    await picker.getByLabel(targetLabel + sqliteEndpoint.connection, { exact: true }).selectOption({ label: targetName });
+    await picker.getByLabel(targetLabel + sqliteEndpoint.table, { exact: true }).selectOption('direct_rows');
+    await picker.getByRole('button', { name: transfer.targetPicker.open, exact: true }).click();
+    const engine = local ? 'SQLite' : postgres ? 'PostgreSQL' : dialect === 'mysql' ? 'MySQL' : 'MariaDB';
+    const mapping = page.getByRole('dialog', { name: sqliteTransfer.title(engine), exact: true });
+    await expect(mapping).toBeVisible();
+    const readTarget = () => {
+      const db = new DatabaseSync(targetFile, { readOnly: true });
+      try { return db.prepare(`SELECT id, note, amount, CASE WHEN payload IS NOT NULL THEN lower(hex(payload)) END AS payload,
+        CAST(exact_id AS TEXT) AS exact_id FROM direct_rows ORDER BY rowid`).all(); }
+      finally { db.close(); }
+    };
+    expect(readTarget()).toEqual([]);
+    await mapping.getByRole('button', { name: clipboard.stage, exact: true }).click();
+    expect(readTarget()).toEqual([]);
+    await page.locator('.sqlite-table-tab:visible').getByRole('button', { name: edit.preview, exact: true }).click();
+    const review = page.getByRole('dialog', { name: edit.previewTitle, exact: true });
+    await review.getByRole('checkbox', { name: edit.confirmation, exact: true }).check();
+    expect(readTarget()).toEqual([]);
+    await review.getByRole('button', { name: edit.submit, exact: true }).click();
+    await expect(review).toBeHidden();
+    await expect.poll(readTarget).toEqual([
+      { id: 2, note, amount, payload: '00ff', exact_id: exact },
+      { id: 3, note: '下一页原值', amount: null, payload: null, exact_id: null },
+      { id: 4, note: '第三条原值', amount: null, payload: null, exact_id: null },
+    ]);
+    await assertStaged();
+    await page.locator('[data-workspace-tab-id="checked-clipboard-tab"]').click();
+    await expect(group.getByRole('status')).toHaveText(text.filteredSummary(3));
+
+    if (local) {
+      await choose();
+      await picker.getByLabel(transfer.targetPicker.dialect, { exact: true }).selectOption('sqlite');
+      await picker.getByLabel(targetLabel + sqliteEndpoint.connection, { exact: true }).selectOption({ label: targetName });
+      await picker.getByRole('button', { name: transfer.targetPicker.newSqlite, exact: true }).click();
+      const creation = page.getByRole('dialog', { name: create.stagedTitle, exact: true });
+      await creation.getByLabel(create.name, { exact: true }).fill('direct_new_rows');
+      await creation.getByRole('button', { name: create.preview, exact: true }).click();
+      await expect(creation.locator('pre').and(creation.getByLabel(create.sql, { exact: true }))).toContainText('INSERT');
+      const readNew = () => {
+        const db = new DatabaseSync(targetFile, { readOnly: true });
+        try {
+          return db.prepare("SELECT name FROM sqlite_schema WHERE name='direct_new_rows'").get()
+            ? db.prepare('SELECT CAST(id AS TEXT) AS id, note FROM direct_new_rows ORDER BY id').all() : undefined;
+        } finally { db.close(); }
+      };
+      expect(readNew()).toBeUndefined();
+      await creation.getByLabel(create.confirmation, { exact: true }).fill('main.direct_new_rows');
+      await creation.getByRole('button', { name: create.apply, exact: true }).click();
+      await expect.poll(readNew).toEqual([{ id: '2', note }, { id: '3', note: '下一页原值' }, { id: '4', note: '第三条原值' }]);
+      await creation.getByRole('button', { name: create.close, exact: true }).click();
+      await assertStaged();
+      await page.locator('[data-workspace-tab-id="checked-clipboard-tab"]').click();
+      await expect(group.getByRole('status')).toHaveText(text.filteredSummary(3));
+    } else {
+      await choose();
+      await picker.getByLabel(transfer.targetPicker.dialect, { exact: true }).selectOption(dialect);
+      const labels = postgres ? postgresEndpoint : mysqlEndpoint;
+      await picker.getByLabel(targetLabel + labels.connection, { exact: true }).selectOption({ label: profile.name });
+      await picker.getByLabel(targetLabel + labels.database, { exact: true }).selectOption(database);
+      await picker.getByLabel(targetLabel + labels.table, { exact: true }).selectOption(postgres ? '"public"."direct_rows"' : 'direct_rows');
+      const readNetworkTarget = async () => pg
+        ? (await pg.query(`SELECT id::text, note, amount::text, encode(payload,'hex') AS payload, exact_id::text FROM direct_rows ORDER BY id`)).rows
+        : (await mysql!.query(`SELECT CAST(id AS CHAR) AS id, note, CAST(amount AS CHAR) AS amount, lower(hex(payload)) AS payload,
+          CAST(exact_id AS CHAR) AS exact_id FROM direct_rows ORDER BY id`))[0];
+      await picker.getByRole('button', { name: postgres ? transfer.targetPicker.open : transfer.targetPicker.append, exact: true }).click();
+      if (postgres) {
+        const targetMapping = page.getByRole('dialog', { name: transfer.title, exact: true });
+        await expect(targetMapping).toBeVisible();
+        expect(await readNetworkTarget()).toEqual([]);
+        await targetMapping.getByRole('button', { name: postgresText.stage, exact: true }).click();
+        await page.locator('.postgres-table-tab:visible').getByRole('button', { name: postgresText.preview, exact: true }).click();
+        const targetReview = page.getByRole('dialog', { name: postgresText.preview, exact: true });
+        await expect(targetReview).toBeVisible();
+        expect(await readNetworkTarget()).toEqual([]);
+        await targetReview.getByRole('button', { name: postgresText.apply, exact: true }).click();
+        await expect(targetReview).toBeHidden();
+      } else {
+        const append = page.getByRole('dialog', { name: resultInsert.stagedTitle, exact: true });
+        await append.getByRole('button', { name: resultInsert.metadata, exact: true }).click();
+        await append.getByLabel(resultInsert.timeZone, { exact: true }).fill('+00:00');
+        await append.getByRole('button', { name: resultInsert.preview, exact: true }).click();
+        await expect(append.getByLabel(resultInsert.sql, { exact: true })).toContainText('INSERT');
+        expect(await readNetworkTarget()).toEqual([]);
+        await append.getByLabel(resultInsert.confirmation, { exact: true }).fill(database + '.direct_rows');
+        await append.getByLabel(resultInsert.acknowledge, { exact: true }).check();
+        await append.getByRole('button', { name: resultInsert.apply, exact: true }).click();
+        await expect(append.getByRole('status')).toHaveText(resultInsert.committed(3));
+        await append.getByRole('button', { name: resultInsert.close, exact: true }).click();
+      }
+      await expect.poll(readNetworkTarget).toEqual(readTarget().map(row => ({ ...row, id: String(row.id) })));
+      await assertStaged();
+      if (postgres) await page.locator('[data-workspace-tab-id="checked-clipboard-tab"]').click();
+      await expect(group.getByRole('status')).toHaveText(text.filteredSummary(3));
+    }
 
     await filterNotes('批量', false);
     const last = checkbox(bulkIds.at(-1)!);

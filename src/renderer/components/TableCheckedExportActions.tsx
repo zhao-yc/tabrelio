@@ -23,13 +23,14 @@ interface Props {
   onExport(): void;
   buildInsertSql?(collection: TableCheckedExport): string;
   onTransfer?(): void;
+  onChooseTransfer?(): void;
   canTransfer?: boolean;
   stageTransfer?: boolean;
   onClear(): void;
 }
 
 export function TableCheckedExportActions({ collection, position, selected, ready, hasDrafts, isCurrent, onCollect,
-  filteredReadScope, readFiltered, onReplaceFiltered, onExport, buildInsertSql, onTransfer, canTransfer, stageTransfer, onClear }: Props) {
+  filteredReadScope, readFiltered, onReplaceFiltered, onExport, buildInsertSql, onTransfer, onChooseTransfer, canTransfer, stageTransfer, onClear }: Props) {
   const collectedPage = !collection?.filtered && collection?.pages.has(position);
   const [reading, setReading] = useState(false);
   const pending = useRef<{ scope: readonly unknown[]; collection?: TableCheckedExport; invalid: boolean }>(undefined);
@@ -96,6 +97,9 @@ export function TableCheckedExportActions({ collection, position, selected, read
       {buildInsertSql && <button type="button" onClick={copyInsert}>{text.copyInsert}</button>}
     </ActionMenu>
     <button type="button" disabled={!actionsReady || !collection} onClick={onExport}>{text.export}</button>
+    {onChooseTransfer && <button type="button" disabled={!actionsReady || !collection || !canTransfer} onClick={() => {
+      if (copyCurrent()) onChooseTransfer();
+    }}>{text.chooseTransfer}</button>}
     {onTransfer && <button type="button" disabled={!actionsReady || !collection || !canTransfer} onClick={onTransfer}>{stageTransfer ? text.stageTransfer : text.transfer}</button>}
     <button type="button" disabled={!actionsReady || !collection} onClick={onClear}>{text.clear}</button>
     {collection && <span role="status">{collection.filtered ? text.filteredSummary(collection.result.rows.length) : text.summary(collection.pages.size, collection.result.rows.length)}</span>}

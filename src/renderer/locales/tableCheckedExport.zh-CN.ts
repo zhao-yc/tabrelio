@@ -16,6 +16,7 @@ export const tableCheckedExportZh = {
   copied: (rows: number) => `已复制 ${rows} 条收集记录`,
   transfer: '复制已收集记录到已有表',
   stageTransfer: '暂存已收集记录以跨库复制',
+  chooseTransfer: '选择传输目标',
   clear: '清空已收集记录',
   exportRows: (count: number) => '已收集的 ' + count + ' 行',
   exportScope: '导出各页收集时的可见列和原始值，按页码与页内显示顺序排列。',

@@ -21,6 +21,21 @@ export interface PostgresRecordTransfer {
 // 每个窗口只保留一批有界快照。原值不进入持久化状态或系统剪贴板。
 export const usePostgresRecordTransfer = create<{ snapshot?: PostgresRecordTransfer }>(() => ({}));
 
+export interface RecordTransferInput {
+  readonly snapshot: PostgresRecordTransfer;
+  current(): boolean;
+}
+
+/** 映射窗口可接收明确选中的独立快照，也可持有原暂存区的准确批次。 */
+export function stagedRecordTransferInput(snapshot: PostgresRecordTransfer): RecordTransferInput {
+  return { snapshot, current: () => usePostgresRecordTransfer.getState().snapshot === snapshot };
+}
+
+/** 一次直接传输不能消费同时存在的另一批暂存记录。 */
+export function consumeStagedRecordTransfer(snapshot: PostgresRecordTransfer): void {
+  if (usePostgresRecordTransfer.getState().snapshot === snapshot) usePostgresRecordTransfer.setState({ snapshot: undefined });
+}
+
 export function samePostgresTransferTable(left: PostgresTransferSource, right: PostgresTransferTable) {
   return 'table' in left && left.connectionId === right.connectionId && left.database === right.database && left.table === right.table;
 }

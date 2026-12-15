@@ -150,7 +150,8 @@ import { sqliteTableRangePasteZh as rangeText } from '../locales/sqliteTableRang
 import { readSqliteClipboard, sqlitePastePlanValues, type SqliteClipboardSource, type SqlitePastePlan } from '../sqliteTableClipboard';
 import { sqliteTableClipboardZh as clipboardText } from '../locales/sqliteTableClipboard.zh-CN';
 import { sqliteRecordTransferZh as transferText } from '../locales/sqliteRecordTransfer.zh-CN';
-import { captureSqliteTableTransfer, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
+import { captureSqliteTableTransfer, consumeStagedRecordTransfer, stagedRecordTransferInput, usePostgresRecordTransfer,
+  type PostgresRecordTransfer, type RecordTransferInput } from '../postgresRecordTransfer';
 import { queryToSqliteValues, sqliteColumnAcceptsTransferValue, sqliteTransferEngine, type SqliteTransferEngine } from '../sqliteRecordTransfer';
 import { appModalSelector } from '../modalSelectors';
 import { postgresRecordTransferZh } from '../locales/postgresRecordTransfer.zh-CN';
@@ -166,7 +167,7 @@ interface ImportOwner { source: SqliteTableImportSource; page: SqliteTablePage; 
 interface EditInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; row: SqliteDraftRow; column?: number; duplicate?: { source: SqliteDuplicateSource; valid: boolean }; }
 interface RangeInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; anchor: SqlitePasteAnchor; valid: boolean; source?: SqliteClipboardSource; shape?: GridPasteShape; projection?: string; appendAtEnd?: true; }
 interface PasteInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; valid: boolean; source?: SqliteClipboardSource;
-  transfer?: { snapshot: PostgresRecordTransfer; engine: SqliteTransferEngine; values: ReturnType<typeof queryToSqliteValues> }; }
+  transfer?: RecordTransferInput & { engine: SqliteTransferEngine; values: ReturnType<typeof queryToSqliteValues> }; }
 type FindInputTicket = {
   id: string; page: SqliteTablePage; rows: SqliteDraftRow[]; valid: boolean; preview: boolean; staging: boolean; retiringPreview?: string; seed?: SqliteTableFindSeed;
 } & ({ editor: SqliteTableEditor; source?: undefined; visibleColumns?: undefined } | { editor?: undefined; source: SqliteReadonlyFindSource; refreshVersion: number; projectionKey: string; visibleColumns: readonly number[] });
@@ -184,7 +185,8 @@ interface FilteredWriteOwner {
 /** 初次请求只读取无条件第一页，不恢复未明确应用的草稿条件。 */
 const initialQuery = (): SqliteTableQuery => ({ limit: 100, mode: 'and', filters: [], sort: [] });
 /** 原 table 标签的 SQLite 分支复用分页来源；编辑采用独立快照，不借用查询标签事务。 */
-type SqliteTableTabProps = { tab: WorkspaceTab; active: boolean; stagedDraftTransfer?: StagedDraftTransferRequest; refreshVersion?: number; refreshAutomatically?: boolean; onIndexes?(): void; onColumns?(): void; onRename?(): void; onSqliteTableRebuild?(target: SqliteTableRebuildTarget): void; onCopyTable?(): void; onMaintenance?(action: SqliteTableMaintenanceAction): void; onObject?(action: 'replace' | 'drop'): void };
+type SqliteTableTabProps = { tab: WorkspaceTab; active: boolean; stagedDraftTransfer?: StagedDraftTransferRequest; refreshVersion?: number; refreshAutomatically?: boolean; onIndexes?(): void; onColumns?(): void; onRename?(): void; onSqliteTableRebuild?(target: SqliteTableRebuildTarget): void; onCopyTable?(): void; onMaintenance?(action: SqliteTableMaintenanceAction): void; onObject?(action: 'replace' | 'drop'): void;
+  onChooseTransfer?(snapshot: PostgresRecordTransfer): void };
 /** 重启后关联来源缺失时显示失效状态，绝不自动读取普通全表。 */
 export function SqliteTableTab(props: SqliteTableTabProps) {
   const [related] = useState(() => sqliteRelatedTableScope(props.tab.id));
@@ -192,7 +194,7 @@ export function SqliteTableTab(props: SqliteTableTabProps) {
   return <SqliteTableTabBody {...props} related={related}/>;
 }
 /** 独立关联页复用原浏览及编辑器；固定范围失效只撤权，保留已有草稿供核对。 */
-function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion = 0, refreshAutomatically = true, onIndexes, onColumns, onRename, onSqliteTableRebuild, onCopyTable, onMaintenance, onObject, related }: SqliteTableTabProps & { related?: SqliteRelatedTableScope }) {
+function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion = 0, refreshAutomatically = true, onIndexes, onColumns, onRename, onSqliteTableRebuild, onCopyTable, onMaintenance, onObject, onChooseTransfer, related }: SqliteTableTabProps & { related?: SqliteRelatedTableScope }) {
   const profile = useWorkspace(state => state.connections.find(item => item.id === tab.connectionId));
   const version = useWorkspace(state => state.connectionVersions[tab.connectionId] ?? 0);
   const readHistory = useTableReadHistory(JSON.stringify([tab.connectionId, version, tab.database, tab.table]));
@@ -1445,11 +1447,12 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     return { result, sqliteStorage, insertReady: loaded.insertCopy };
   }
   /** 任一页缺少存储类时只保留文件导出，跨库写入需要每个来源格的已知类型。 */
-  function captureCollectedTransfer(): void {
+  function captureCollectedTransfer(choose?: (snapshot: PostgresRecordTransfer) => void): void {
     if (!page || page.target.kind !== 'table' || !collectedCurrent?.sqliteStorage || collectedCurrent.result.truncated || !checkedExportCurrent()) return;
     try {
       const snapshot = captureSqliteTableTransfer({ connectionId: tab.connectionId, database: 'main', table: page.target.table,
         label: profile?.name ?? tab.connectionId }, collectedCurrent.result, displayColumns, collectedCurrent.sqliteStorage);
+      if (choose) { choose(snapshot); return; }
       usePostgresRecordTransfer.setState({ snapshot });
       setValidation('');
       useWorkspace.getState().notify(transferText.tableCapturedToNetwork(snapshot.rows.length));
@@ -1710,7 +1713,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
   /** 粘贴源仅捕获准确编辑器、原页和整批rows；活动、配置或结构一旦变化即留下失效标记。 */
   function pasteCurrent(ticket: PasteInputTicket): boolean {
     if (pasteRef.current !== ticket || !ticket.valid) return false;
-    if (ticket.transfer && ticket.transfer.snapshot !== usePostgresRecordTransfer.getState().snapshot) {
+    if (ticket.transfer && !ticket.transfer.current()) {
       ticket.valid = false; return false;
     }
     const workspace = useWorkspace.getState();
@@ -1721,13 +1724,13 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     ticket.valid = false; return false;
   }
   /** 显式菜单或本格paste事件只打开本地预览，读取本次DataTransfer后不保留事件对象。 */
-  function openPaste(data?: Pick<DataTransfer, 'types' | 'getData'>, transfer?: PostgresRecordTransfer): void {
+  function openPaste(data?: Pick<DataTransfer, 'types' | 'getData'>, transfer?: RecordTransferInput): void {
     if (!editActionCurrent() || !available() || pasteRef.current || rangeRef.current || inputRef.current || previewRef.current) return;
     try {
       const source = data ? readSqliteClipboard(data) : undefined;
-      const engine = transfer && sqliteTransferEngine(transfer);
-      const incoming = transfer && engine && transfer === usePostgresRecordTransfer.getState().snapshot
-        ? { snapshot: transfer, engine, values: queryToSqliteValues(transfer) } : undefined;
+      const engine = transfer && sqliteTransferEngine(transfer.snapshot);
+      const incoming = transfer && engine && transfer.current()
+        ? { ...transfer, engine, values: queryToSqliteValues(transfer.snapshot) } : undefined;
       if (transfer && !incoming) throw Error(transferText.unavailable);
       if (!editActionCurrent() || !available()) return;
       const editor = renderedEditor!, ticket: PasteInputTicket = { id: uid(), editor, page: editor.page, rows: editor.view.rows,
@@ -1746,7 +1749,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     const ids = ticket.editor.appendRows(sqlitePastePlanValues(plan, ticket.page));
     if (pasteRef.current !== ticket || editorRef.current !== ticket.editor) return;
     closePaste(ticket); if (ids[0]) setSelectedRow(ids[0]);
-    if (ticket.transfer) usePostgresRecordTransfer.setState({ snapshot: undefined });
+    if (ticket.transfer) consumeStagedRecordTransfer(ticket.transfer.snapshot);
   }
   /** 只接纳准确当前grid的选格通知；布局交接允许报告新格，旧已提交render不能污染后来起点。 */
   function selectPasteCell(anchor: SqlitePasteAnchor | undefined): void {
@@ -2034,7 +2037,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     }
     if (!editBlocked && !previewOpen && !tableImport && !fullExport && !exportData && editActionCurrent() &&
         available() && !pasteRef.current && !rangeRef.current && !inputRef.current && !previewRef.current &&
-        stagedDraftTransfer.finish()) openPaste(undefined, stagedDraftTransfer.snapshot);
+        stagedDraftTransfer.finish()) openPaste(undefined, stagedDraftTransfer.source);
   });
   const canDiscardCurrentRow = !editBlocked && !editView?.busy && !previewOpen &&
     renderedEditor?.canDiscardRow(editRows.find(item => item.id === selectedRow));
@@ -2119,7 +2122,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
         {gridQuickValueKinds.map(kind => <button key={kind} type="button" title={quickValueText[`${kind}Hint`]}
           disabled={!canSetQuickValue(kind)} onClick={() => setQuickValue(kind)}>{quickValueText[kind]}</button>)}
         <button aria-label={batchText.entry} disabled={editBlocked || !checkedCount || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openFill('records')}>{batchText.entry}</button><button aria-label={fillText.entry} disabled={editBlocked || !checkedCount || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openFill()}>{fillText.entry}</button><button aria-label={editText.duplicateEntry} disabled={editBlocked || !selectedRow || editRows.find(row => row.id === selectedRow)?.deleted || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={duplicateRow}>{editText.duplicateEntry}</button><button aria-label={editText.removeSelected} title={editText.removeSelectedCount(checkedCount)} disabled={editBlocked || !checkedCount || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={removeCheckedRows}>{editText.removeSelected}（{checkedCount}）</button></ActionMenuSection>}<ActionMenuSection label={tableToolbarZh.transfer}>{editView && <button disabled={editBlocked || !rangeCell || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openRange()}>{rangeText.entry}</button>}{editView && <button disabled={editBlocked || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => openPaste()}>{clipboardText.paste}</button>}
-      {editView && <button disabled={editBlocked || !transferEngine || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (transferSnapshot) openPaste(undefined, transferSnapshot); }}>{transferEngine ? transferEntry(transferEngine) : transferText.emptyEntry}</button>}
+      {editView && <button disabled={editBlocked || !transferEngine || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (transferSnapshot) openPaste(undefined, stagedRecordTransferInput(transferSnapshot)); }}>{transferEngine ? transferEntry(transferEngine) : transferText.emptyEntry}</button>}
       <button aria-label={transferText.tableCapture} title={transferText.tableCapture} disabled={!active || !page || page.target.kind !== 'table' || !page.storageTypes || !tableTransferCount || invalidTarget || view.busy || externalBusy || drafts.dirty || drafts.busy || drafts.unknown || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={stageSqliteTableTransfer}>{transferText.tableCapture}</button></ActionMenuSection><ActionMenuSection label={tableToolbarZh.display}><button type="button" className={showGridImages ? 'selected' : undefined} aria-pressed={showGridImages} disabled={!page || view.busy || externalBusy} onClick={() => setShowGridImages(value => !value)}>{gridImageText.gridImages}</button><button type="button" disabled={!page || view.busy || externalBusy} onClick={() => setShowFieldType(value => !value)}>{showFieldType ? headerText.hideType : headerText.showType}</button>{toggleRowId && <button type="button" disabled={view.busy || externalBusy} onClick={toggleRowId.run}>{toggleRowId.label}</button>}{page?.target.kind === 'table' && <button disabled={!active || view.busy || externalBusy || !!cellInput || !!previewOpen || !!editView?.busy || !!editView?.unknown || (editView ? !selectedRow : !detailSelection)} title={referenceText.choose} onClick={() => openReference()}>{referenceText.entry}</button>}{page?.target.kind === 'table' && <button disabled={!active || view.busy || externalBusy || !!cellInput || !!previewOpen || !!editView?.busy || !!editView?.unknown || (editView ? !selectedRow || editRows.find(row => row.id === selectedRow)?.index === undefined : !detailSelection)} title={incomingText.choose} onClick={() => openReference('incoming')}>{incomingText.entry}</button>}{page?.target.kind === 'table' && <button disabled={!active || view.busy || externalBusy || !!cellInput || !!previewOpen || !!editView?.busy || !!editView?.unknown || (editView ? !selectedRow || editRows.find(row => row.id === selectedRow)?.index === undefined : !detailSelection)} title={incomingText.choose} onClick={() => openReference('relations')}>{relationText.entry}</button>}{editView && <button disabled={editBlocked || !selectedRow || !!cellInput || !!previewOpen} onClick={() => openReference('choose')}>{referenceText.choiceEntry}</button>}{detailPage && <button disabled={!detailSelection || detailSelection.binding !== detailBinding} title={detailText.sqliteChoose} onClick={() => showRowDetail()}>{detailText.open}</button>}<button aria-label={statisticsText.entry} disabled={!active || invalidTarget || view.busy || externalBusy} onClick={() => openStatistics()}>{statisticsText.entry}</button><button aria-label={findText.entry} disabled={editView ? editBlocked : !readFindReady} onClick={() => openFind()}>{findText.entry}</button>{editView && <button aria-label={findText.replaceEntry} disabled={editBlocked} onClick={() => openFind('replace')}>{findText.replaceEntry}</button>}</ActionMenuSection><ActionMenuSection label={tableToolbarZh.generate}><button aria-label={sqliteZh.selectQuery} title={objectQueryShortcutLabel()} aria-keyshortcuts={objectQueryKeyShortcuts()} disabled={invalidTarget || view.busy || externalBusy} onClick={() => { if (available()) openTableObjectQuery(tab, version); }}>{sqliteZh.selectQuery}</button><button aria-label={filteredSelectText.entry} disabled={!filteredSelectReady()} onClick={openFilteredSelect}>{filteredSelectText.entry}</button><button disabled={!active || invalidTarget || view.busy || externalBusy} onClick={() => { if (available() && controller.pageCurrent(page)) void openSqliteSchemaScript(tab.connectionId, page.target.database, { name: page.target.table, kind: page.target.kind }, () => controller.pageCurrent(page) && latest.current.refreshVersion === refreshVersion); }}>{sqliteZh.structureScript}</button></ActionMenuSection><ActionMenuSection label={tableToolbarZh.structure}>{page.target.kind === 'table' && <><button aria-label={diagramText.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={openDiagram}>{diagramText.entry}</button>{onRename && <button aria-label={sqliteTableRenameZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onRename(); }}>{sqliteTableRenameZh.entry}</button>}{onIndexes && <button aria-label={sqliteIndexesZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onIndexes(); }}>{sqliteIndexesZh.entry}</button>}{onSqliteTableRebuild && tab.database === 'main' && <button aria-label={sqliteTableRebuildZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && tab.database === 'main' && typeof tab.table === 'string' && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onSqliteTableRebuild({ connectionId: tab.connectionId, database: 'main', table: tab.table }); }}>{sqliteTableRebuildZh.entry}</button>}{onColumns && <button aria-label={sqliteColumnsZh.entry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onColumns(); }}>{sqliteColumnsZh.entry}</button>}</>}{page.target.kind === 'view' && onObject && <button aria-label={sqliteObjectsZh.editDefinition} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onObject('replace'); }}>{sqliteObjectsZh.editDefinition}</button>}</ActionMenuSection>{onMaintenance && page.target.kind === 'table' && <ActionMenuSection label={sqliteTableMaintenanceZh.dangerGroup}>{(['clear', 'drop'] as const).map(action => <button key={action} aria-label={action === 'clear' ? sqliteTableMaintenanceZh.clearEntry : sqliteTableMaintenanceZh.dropEntry} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onMaintenance(action); }}>{action === 'clear' ? sqliteTableMaintenanceZh.clearEntry : sqliteTableMaintenanceZh.dropEntry}</button>)}</ActionMenuSection>}{page.target.kind === 'view' && onObject && <ActionMenuSection label={sqliteTableMaintenanceZh.dangerGroup}><button aria-label={sqliteObjectsZh.dropView} disabled={drafts.dirty || drafts.busy || !!editView?.unknown || !!cellInput || !!previewOpen || !!tableImport || !!fullExport || !!exportData} onClick={() => { if (available() && controller.pageCurrent(page) && !drafts.dirty && !editorRef.current?.busy && !editorRef.current?.view.unknown) onObject('drop'); }}>{sqliteObjectsZh.dropView}</button></ActionMenuSection>}</> : null}/>
     {/* 筛选、网格及草稿独立滚动，分页栏保持在滚动区域外。 */}
     <div className="sqlite-browse-body">
@@ -2163,7 +2166,8 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
       onReplaceFiltered={checkedExport.replaceFiltered}
       onExport={() => { if (collectedCurrent && checkedExportCurrent()) setExportData({ result: collectedCurrent.result, scope: 'collected' }); }}
       buildInsertSql={page?.insertCopy ? collection => sqliteCopyCollectedInsertSql(page, collection) : undefined}
-      onTransfer={captureCollectedTransfer} stageTransfer
+      onTransfer={() => captureCollectedTransfer()} stageTransfer
+      onChooseTransfer={onChooseTransfer ? () => captureCollectedTransfer(onChooseTransfer) : undefined}
       canTransfer={page?.target.kind === 'table' && !!collectedCurrent?.sqliteStorage && !collectedCurrent.result.truncated}
       onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>}
     {detailPageNotice && <p role="status" className="sqlite-browse-hint">{detailPageNotice}</p>}

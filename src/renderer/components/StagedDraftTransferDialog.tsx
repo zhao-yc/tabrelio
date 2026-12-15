@@ -4,7 +4,7 @@ import { postgresRecordTransferZh } from '../locales/postgresRecordTransfer.zh-C
 import { errorMessage } from '../lib';
 import { gridDialogCurrent } from '../modalSelectors';
 import { networkTransferSource, networkTransferSourceLabel } from '../networkQueryTransfer';
-import { samePostgresTransferTable, usePostgresRecordTransfer, type PostgresRecordTransfer } from '../postgresRecordTransfer';
+import { samePostgresTransferTable, type PostgresRecordTransfer, type RecordTransferInput } from '../postgresRecordTransfer';
 import { sqliteTransferEngine } from '../sqliteRecordTransfer';
 import { CompareEndpoint as ServerEndpoint } from './ServerDataCompareDialog';
 import { SqliteCompareEndpoint } from './SqliteDataCompareDialog';
@@ -17,7 +17,7 @@ const empty = { connectionId: '', database: '', table: '' };
 type Target = typeof empty;
 
 export interface StagedDraftTransferRequest {
-  snapshot: PostgresRecordTransfer;
+  source: RecordTransferInput;
   finish(error?: string): boolean;
 }
 
@@ -28,13 +28,15 @@ export function stagedDraftProfiles(connections: readonly ConnectionProfile[], s
     !profile.sqlite.readOnly && !!profile.sqlite.filePath && sqliteTransferEngine(snapshot)));
 }
 
-export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCreate, onClose }: {
-  snapshot: PostgresRecordTransfer;
+export function StagedDraftTransferDialog({ source, direct, connections, onOpen, onCreate, onClose }: {
+  source: RecordTransferInput;
+  direct?: boolean;
   connections: readonly ConnectionProfile[];
   onOpen(target: Target, current: () => boolean): Promise<boolean>;
   onCreate(target: Pick<Target, 'connectionId' | 'database'>, dialect: Dialect): void;
   onClose(): void;
 }) {
+  const { snapshot } = source;
   const profiles = stagedDraftProfiles(connections, snapshot);
   const dialects = (Object.keys(labels) as Dialect[]).filter(value => profiles.some(profile => profile.dialect === value));
   const [dialect, setDialect] = useState<Dialect>(dialects[0] ?? 'postgresql');
@@ -42,10 +44,9 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
   const [boundProfile, setBoundProfile] = useState<ConnectionProfile>();
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const request = useRef<object | undefined>(undefined), content = useRef<HTMLDivElement>(null);
-  const staged = usePostgresRecordTransfer(state => state.snapshot);
   useLayoutEffect(() => () => { request.current = undefined; }, []);
   const from = networkTransferSource(snapshot);
-  const stale = staged !== snapshot;
+  const stale = !source.current();
   const choices = profiles.filter(profile => profile.dialect === dialect);
   const selected = choices.find(profile => profile.id === target.connectionId);
   const replaced = !!target.connectionId && selected !== boundProfile;
@@ -69,10 +70,10 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
 
   /** 关闭、替换快照或更换模态都会撤销尚未投影的导航。 */
   async function open() {
-    if (!selected || !target.database || !target.table || same || stale || replaced || request.current) return;
+    if (!selected || !target.database || !target.table || same || !source.current() || replaced || request.current) return;
     const ticket = {};
     request.current = ticket;
-    const current = () => request.current === ticket && usePostgresRecordTransfer.getState().snapshot === snapshot &&
+    const current = () => request.current === ticket && source.current() &&
       !!content.current && gridDialogCurrent(content.current, () => content.current?.closest('[role="dialog"]') ?? undefined);
     setError(''); setBusy(true);
     try {
@@ -87,12 +88,12 @@ export function StagedDraftTransferDialog({ snapshot, connections, onOpen, onCre
   }
   const close = () => { request.current = undefined; onClose(); };
   function createTarget() {
-    if (!selected || !target.database || replaced || request.current || usePostgresRecordTransfer.getState().snapshot !== snapshot ||
+    if (!selected || !target.database || replaced || request.current || !source.current() ||
         !content.current || !gridDialogCurrent(content.current, () => content.current?.closest('[role="dialog"]') ?? undefined)) return;
     try { onCreate({ connectionId: selected.id, database: target.database }, dialect); }
     catch (reason) { setError(errorMessage(reason)); }
   }
-  return <Modal title={text.title} wide onClose={close}>
+  return <Modal title={direct ? text.collectedTitle : text.title} wide onClose={close}>
     <div ref={content} className="modal-content">
       {from && <p>{networkTransferSourceLabel(from)} · {postgresRecordTransferZh.rows(snapshot.rows.length)}</p>}
       <Field label={text.dialect}><select aria-label={text.dialect} value={dialect} disabled={busy || stale}

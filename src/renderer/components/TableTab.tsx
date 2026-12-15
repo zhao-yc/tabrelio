@@ -233,7 +233,7 @@ type TableDraftLease = { mode: 'save' | 'restore'; payload?: TableDraftPayload; 
 type TableFilterGroupLease = { scope: object; filters: FilterRule[]; mode: FilterMode; initial?: FilterGroup; invalid: boolean; dialogs: ReturnType<typeof createPresetDialogGuard> };
 type TableSelectedFilterLease = { proposal: TableSelectedFilterProposal; fingerprint: string; metadata: string; scope: object; rows: DraftRow[]; selected: ReadonlySet<string>; selection: { rowId: string; key: string }; rangeCurrent?: () => boolean; generation: number; layout: number; epoch: number; profile: unknown; tab: string; invalid: boolean; dialogs: ReturnType<typeof createPresetDialogGuard> };
 
-export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemplateNavigation, onDesign, onTransfer, onColumnPatches, onIndexPatches, onForeignKeyPatches, onTableCopyData, onTableCopyStructure, onTableRename, onTableAutoIncrement, onTableChecks, onTableComment, onTableDrop, onTableTruncate, onTableDefaultEncoding, incomingQuery, readIncomingQuery, consumeIncomingQuery, refreshVersion = 0, refreshAutomatically = true }: { incomingQuery?: PostgresRecordTransfer; readIncomingQuery?(): PostgresRecordTransfer | undefined; consumeIncomingQuery?(snapshot: PostgresRecordTransfer): void; tab: WorkspaceTab; onViewApplied?(): void; onOpenGeneratedQuery?(candidate: Omit<WorkspaceTab, 'id'>): void; onQueryTemplateNavigation?(): void; onDesign: (isView: boolean) => void; onTransfer: (mode: 'import' | 'export') => void; onColumnPatches(): void; onIndexPatches(): void; onForeignKeyPatches(): void; onTableCopyData?(): void; onTableCopyStructure?(): void; onTableRename(): void; onTableAutoIncrement(): void; onTableChecks?(): void; onTableComment(): void; onTableDrop?(): void; onTableTruncate?(): void; onTableDefaultEncoding(): void; refreshVersion?: number; refreshAutomatically?: boolean }) {
+export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemplateNavigation, onDesign, onTransfer, onColumnPatches, onIndexPatches, onForeignKeyPatches, onTableCopyData, onTableCopyStructure, onTableRename, onTableAutoIncrement, onTableChecks, onTableComment, onTableDrop, onTableTruncate, onTableDefaultEncoding, incomingQuery, readIncomingQuery, consumeIncomingQuery, onChooseTransfer, refreshVersion = 0, refreshAutomatically = true }: { onChooseTransfer?(snapshot: PostgresRecordTransfer): void; incomingQuery?: PostgresRecordTransfer; readIncomingQuery?(): PostgresRecordTransfer | undefined; consumeIncomingQuery?(snapshot: PostgresRecordTransfer): void; tab: WorkspaceTab; onViewApplied?(): void; onOpenGeneratedQuery?(candidate: Omit<WorkspaceTab, 'id'>): void; onQueryTemplateNavigation?(): void; onDesign: (isView: boolean) => void; onTransfer: (mode: 'import' | 'export') => void; onColumnPatches(): void; onIndexPatches(): void; onForeignKeyPatches(): void; onTableCopyData?(): void; onTableCopyStructure?(): void; onTableRename(): void; onTableAutoIncrement(): void; onTableChecks?(): void; onTableComment(): void; onTableDrop?(): void; onTableTruncate?(): void; onTableDefaultEncoding(): void; refreshVersion?: number; refreshAutomatically?: boolean }) {
   const settings = useWorkspace(state => state.settings); const connection = useWorkspace(state => state.connections.find(profile => profile.id === tab.connectionId));
   const connectionVersion = useWorkspace(state => state.connectionVersions[tab.connectionId] ?? 0);
   const readHistory = useTableReadHistory(JSON.stringify([tab.connectionId, connectionVersion, tab.database, tab.table]));
@@ -1282,7 +1282,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
     info?.objectKind === 'table' && info.engine?.toUpperCase() === 'INNODB' && filteredUpdateReadReady();
   const incomingTransferLabel = incomingQuery && 'table' in incomingQuery.source ? resultInsertText.transferTableEntry : resultInsertText.transferEntry;
   /** 本页和已收集记录沿各自列序暂存，供其它数据库按源字段类型映射。 */
-  function stageTableTransfer(collected?: TableCheckedExport): void {
+  function stageTableTransfer(collected?: TableCheckedExport, choose?: (snapshot: PostgresRecordTransfer) => void): void {
     const source = filteredSelectPage.current, state = useWorkspace.getState();
     const available = collected ? checkedRowTransferAvailable && checkedExport.value === collected && checkedExportCurrent() : rowTransferAvailable;
     if (tableReadAction.current !== tableReadRender || !available || !source || !connection ||
@@ -1298,6 +1298,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
         return column;
       });
       const snapshot = captureMysqlTableTransfer({ connectionId: tab.connectionId, database: base.database, table: base.table, label: connection.name }, connection.dialect, data, columns);
+      if (choose) { choose(snapshot); return; }
       usePostgresRecordTransfer.setState({ snapshot });
       if (!collected) setSelectedRows(new Set());
       useWorkspace.getState().notify(recordTransferText.tableCapturedToNetwork(snapshot.rows.length));
@@ -2844,6 +2845,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       readFiltered={filters.some(filter => filter.enabled !== false) ? readFilteredCollection : undefined}
       onReplaceFiltered={checkedExport.replaceFiltered}
       buildInsertSql={info?.objectKind === 'table' ? collection => copyCollectedInsertSql(info, collection) : undefined}
+      onChooseTransfer={onChooseTransfer && checkedExport.value ? () => stageTableTransfer(checkedExport.value, onChooseTransfer) : undefined}
       onTransfer={() => { if (checkedExport.value) openRowTransfer(undefined, checkedExport.value); }}
       canTransfer={checkedRowTransferAvailable}
       onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>}
