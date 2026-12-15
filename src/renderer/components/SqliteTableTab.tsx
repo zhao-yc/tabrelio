@@ -127,7 +127,7 @@ import { useTableCheckedExport } from '../tableCheckedExport';
 import { TableCheckedExportActions } from './TableCheckedExportActions';
 import { Empty, ErrorBox, Spinner } from './ui';
 import { SqliteTableEditor, type SqliteEditView, type SqliteDraftRow } from '../sqliteTableEditor';
-import { sqliteCopyDeleteSql, sqliteCopyInsertSql, sqliteCopyPrimaryKeyQuery, sqliteCopyUpdateSql } from '../sqliteCopyInsertSql';
+import { sqliteCopyCollectedInsertSql, sqliteCopyDeleteSql, sqliteCopyInsertSql, sqliteCopyPrimaryKeyQuery, sqliteCopyUpdateSql } from '../sqliteCopyInsertSql';
 import { SqliteTableEditGrid, type SqliteTableFindGridHit } from './SqliteTableEditGrid';
 import type { TableFieldFindDisplay } from './TableFieldFind';
 import { SqliteTableFindPanel, type SqliteTableFindFocusRequest, type SqliteTableFindHighlights, type SqliteTableFindSeed } from './SqliteTableFindPanel';
@@ -1420,7 +1420,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     try {
       const snapshot = snapshotSqliteCheckedExport(page, displayColumns, indices);
       const storage = projectSqliteTableStorage(page, displayColumns, [...indices].sort((left, right) => left - right));
-      checkedExport.replace(page.offset, snapshot, storage);
+      checkedExport.replace(page.offset, snapshot, storage, page.insertCopy);
       setValidation('');
     }
     catch (reason) { setValidation(errorMessage(reason)); }
@@ -2144,6 +2144,7 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
       ready={exportChecksReady} hasDrafts={drafts.protected} onCollect={collectCheckedPage}
       isCurrent={checkedExportCurrent}
       onExport={() => { if (collectedCurrent && checkedExportCurrent()) setExportData({ result: collectedCurrent.result, scope: 'collected' }); }}
+      buildInsertSql={page?.insertCopy ? collection => sqliteCopyCollectedInsertSql(page, collection) : undefined}
       onTransfer={captureCollectedTransfer} stageTransfer
       canTransfer={page?.target.kind === 'table' && !!collectedCurrent?.sqliteStorage && !collectedCurrent.result.truncated}
       onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>}

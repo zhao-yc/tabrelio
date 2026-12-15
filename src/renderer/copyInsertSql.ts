@@ -1,5 +1,5 @@
-import type { CellValue, ColumnInfo, DataRow, TablePage } from '../shared/contracts';
-import { assertCopyInsertSqlInput, copyInsertColumnKind, copyInsertNumericLiteral, copyInsertSqlLimits as limits, type CopyInsertSqlInput } from '../shared/copyInsertSql';
+import type { CellValue, ColumnInfo, DataRow, TableInfo, TablePage } from '../shared/contracts';
+import { assertCopyInsertSqlInput, buildCopyInsertSql, copyInsertColumnKind, copyInsertNumericLiteral, copyInsertSqlLimits as limits, type CopyInsertSqlInput } from '../shared/copyInsertSql';
 import { copyInsertSqlZh as text } from '../shared/copyInsertSql.zh-CN';
 import { tableReadIdentifier, tableReadTextLiteral } from '../shared/tableReadSql';
 import { decodeBinaryCell } from './binaryCell';
@@ -9,6 +9,16 @@ import { ownCell } from './lib';
 import type { DraftRow } from './dataChanges';
 import { recordCopyMetadataReason, type RecordCopyPage } from './recordCopySource';
 import type { RecordContext } from './recordViews';
+import { checkedInsertColumns, type TableCheckedExport } from './tableCheckedExport';
+
+/** 跨页记录沿用原表目录和精确的 MySQL、MariaDB 字面量生成器。 */
+export function copyCollectedInsertSql(info: TableInfo, collection: TableCheckedExport): string {
+  if (info.objectKind !== 'table') throw Error(text.target);
+  const projected = checkedInsertColumns(collection, info.columns.filter(column => !column.generated).map(column => ({ ...column, key: column.name })));
+  const columns = projected.map(({ name, type, nullable, generated, extra }) => ({ name, type, nullable, generated, extra }));
+  const rows = collection.result.rows.map(row => Object.fromEntries(columns.map(column => [column.name, ownCell(row, column.name)])));
+  return buildCopyInsertSql({ database: info.database, table: info.name, columns, rows });
+}
 
 /** 精确比较已加载快照，不能用 JSON 把 -0、缺失字段与 NULL 折叠成同一值。 */
 function sameRow(left: DataRow | undefined, right: DataRow): boolean {

@@ -87,7 +87,7 @@ import { postgresBatchFillZh as fillText } from '../locales/postgresBatchFill.zh
 import { postgresFilteredDeleteZh as filteredDeleteText, postgresFilteredUpdateZh as filteredUpdateText } from '../locales/postgresFilteredUpdate.zh-CN';
 import { PostgresBatchDeleteDialog } from './PostgresBatchDeleteDialog';
 import { capturePostgresCheckedDelete, planPostgresCheckedDelete, type PostgresCheckedDeletePage } from '../postgresCheckedDelete';
-import { postgresCopyDeleteSql, postgresCopyInsertSql, postgresCopyPrimaryKeyQuery, postgresCopyUpdateSql } from '../postgresCopyInsertSql';
+import { postgresCopyCollectedInsertSql, postgresCopyDeleteSql, postgresCopyInsertSql, postgresCopyPrimaryKeyQuery, postgresCopyUpdateSql } from '../postgresCopyInsertSql';
 import { planPostgresCheckedEdit } from '../postgresCheckedEdit';
 import { capturePostgresCheckedFill, planPostgresCheckedFill, postgresCheckedFillBytes, type PostgresCheckedFillPage } from '../postgresCheckedFill';
 import { capturePostgresCheckedDuplicate, planPostgresCheckedDuplicate, postgresCheckedDuplicateBytes, type PostgresCheckedDuplicatePage } from '../postgresCheckedDuplicate';
@@ -773,7 +773,8 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   const collectQuery = JSON.stringify([options.limit, options.filter, options.sort]);
   const collectScope = useMemo(() => ({}), [tab, layoutKey, collectQuery, requiresRefresh]);
   const collectSignature = page ? JSON.stringify([page.relationKind,
-    page.columns.map(({ key, name, type, binary }) => [key, name, type, binary]), gridLayout.columns.map(({ key }) => key)]) : undefined;
+    page.columns.map(({ key, name, type, binary, generated, identityAlways }) => [key, name, type, binary, generated, identityAlways]),
+    gridLayout.columns.map(({ key }) => key)]) : undefined;
   const fillSignature = page && JSON.stringify([page.relationKind, page.columns, gridLayout.columns.map(column => column.key)]);
   const fillScope = useMemo(() => ({}), [collectScope, fillSignature]);
   const duplicateSignature = page && JSON.stringify([page.relationKind, page.columns]);
@@ -1194,7 +1195,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
     try {
       const snapshot = selected.size ? structuredClone(projectQueryResultRows(page, gridLayout.columns,
         [...selected].sort((left, right) => left - right))) : undefined;
-      checkedExport.replace(options.offset, snapshot);
+      checkedExport.replace(options.offset, snapshot, undefined, !!page.exportToken && isPostgresSqlExportRelation(page.relationKind));
       setError('');
     } catch (reason) { setError(errorMessage(reason)); }
   }
@@ -2089,6 +2090,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
               ready={canFind && !draft.length} hasDrafts={!!draft.length}
               isCurrent={checkedExportCurrent} onCollect={() => collectCheckedPage(selected, current)}
               onExport={() => { if (checkedExport.value && checkedExportCurrent()) setCollectedDialog({ result: checkedExport.value.result, scope: 'collected' }); }}
+              buildInsertSql={isPostgresSqlExportRelation(page.relationKind) ? collection => postgresCopyCollectedInsertSql(target.table, page, collection) : undefined}
               onTransfer={captureCollectedTransfer} stageTransfer
               canTransfer={!!checkedExport.value && !checkedExport.value.result.truncated}
               onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>

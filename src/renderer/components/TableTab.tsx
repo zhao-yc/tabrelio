@@ -200,7 +200,7 @@ import { ActionMenuSection } from './ActionMenu';
 import { useUiCommandScope } from '../uiCommands';
 import { tableToolbarZh } from '../locales/tableToolbar.zh-CN';
 import { primaryKeyCopyZh } from '../locales/primaryKeyCopy.zh-CN';
-import { prepareCopyDeleteSql, prepareCopyInsertSql, prepareCopyPrimaryKeyQuery, prepareCopyUpdateSql } from '../copyInsertSql';
+import { copyCollectedInsertSql, prepareCopyDeleteSql, prepareCopyInsertSql, prepareCopyPrimaryKeyQuery, prepareCopyUpdateSql } from '../copyInsertSql';
 import { saveGridCell } from '../gridCellFile';
 import { gridCellFileZh } from '../locales/gridCellFile.zh-CN';
 import { GridHeaderDetails } from './GridHeaderDetails';
@@ -1404,7 +1404,8 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
     if (!page || !checkedExportCurrent()) return;
     try {
       const snapshot = selectedRows.size ? snapshotTablePageExport(page, rows, visibleKeys, selectedRows) : undefined;
-      checkedExport.replace(page.page, snapshot);
+      const insertReady = info?.objectKind === 'table' && page.copyMetadataKey === tableCopyMetadataKey(info);
+      checkedExport.replace(page.page, snapshot, undefined, insertReady);
       setError('');
     } catch (reason) { setError(errorMessage(reason)); }
   }
@@ -2821,6 +2822,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       position={page?.page ?? -1} selected={selectedRows.size}
       ready={pageExportAvailable && settings.activeTabId === tab.id} hasDrafts={!!changes.length}
       isCurrent={checkedExportCurrent} onCollect={collectCheckedPage} onExport={exportCollectedPages}
+      buildInsertSql={info?.objectKind === 'table' ? collection => copyCollectedInsertSql(info, collection) : undefined}
       onTransfer={() => { if (checkedExport.value) openRowTransfer(undefined, checkedExport.value); }}
       canTransfer={checkedRowTransferAvailable}
       onClear={() => { if (checkedExportCurrent()) checkedExport.clear(); }}/>}

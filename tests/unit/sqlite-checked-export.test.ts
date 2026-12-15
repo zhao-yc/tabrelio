@@ -6,10 +6,13 @@ import type { ResultColumn } from '../../src/shared/contracts';
 import { captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { queryToSqliteValues } from '../../src/renderer/sqliteRecordTransfer';
 import { maxClipboardCells, parseTabularText } from '../../src/renderer/gridClipboard';
+import { sqliteCopyCollectedInsertSql } from '../../src/renderer/sqliteCopyInsertSql';
+import { copyInsertSqlZh } from '../../src/shared/copyInsertSql.zh-CN';
+import { tableCheckedExportZh } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
 
 function collectSqliteCheckedExport(scope: object, current: TableCheckedExport | undefined, page: SqliteTablePage, columns: ResultColumn[], indices: ReadonlySet<number>) {
   return replaceTableCheckedExport(scope, sqliteCheckedExportSignature(page, columns), current, page.offset,
-    snapshotSqliteCheckedExport(page, columns, indices), projectSqliteTableStorage(page, columns, [...indices].sort((a, b) => a - b)));
+    snapshotSqliteCheckedExport(page, columns, indices), projectSqliteTableStorage(page, columns, [...indices].sort((a, b) => a - b)), page.insertCopy);
 }
 
 function fixture(offset: number): SqliteTablePage {
@@ -66,6 +69,30 @@ describe('SQLite 跨页勾选导出', () => {
     })!;
     expect(() => encodeTableCheckedClipboard(collection, true)).toThrow(/50,?000|超|过大/);
     expect(collection.result.rows).toHaveLength(maxClipboardCells);
+  });
+
+  it('生成 INSERT 时保留可见列序和逐格类型，拒绝漏列或混用无来源证明的页', () => {
+    const scope = {}, first = fixture(0), second = fixture(2);
+    for (const page of [first, second]) {
+      page.insertCopy = true;
+      page.result.columns = [{ key: 'c0', name: 'id', type: 'SQLITE' }, { key: 'c1', name: 'data', type: 'SQLITE' }];
+      page.result.rows = page.result.rows.map(({ id, data }) => ({ c0: id, c1: data }));
+    }
+    first.storageTypes = ['ib', 'in'];
+    second.storageTypes = ['tb', 'in'];
+    const reversed = (page: SqliteTablePage) => [...page.result.columns].reverse();
+    const late = collectSqliteCheckedExport(scope, undefined, second, reversed(second), new Set([0]))!;
+    const both = collectSqliteCheckedExport(scope, late, first, reversed(first), new Set([0]))!;
+    expect(sqliteCopyCollectedInsertSql(first, both)).toBe([
+      'INSERT INTO "main"."records" ("data", "id") VALUES (X\'0001\', 9223372036854775807);',
+      'INSERT INTO "main"."records" ("data", "id") VALUES (X\'0001\', \'9223372036854775807\');',
+    ].join('\n'));
+    const partial = collectSqliteCheckedExport(scope, undefined, first, [first.result.columns[0]], new Set([0]))!;
+    expect(() => sqliteCopyCollectedInsertSql(first, partial)).toThrow(tableCheckedExportZh.copyInsertFields);
+    second.insertCopy = undefined;
+    const missingProof = collectSqliteCheckedExport(scope, both, second, reversed(second), new Set([0]))!;
+    expect(() => sqliteCopyCollectedInsertSql(first, missingProof)).toThrow(copyInsertSqlZh.target);
+    expect(encodeTableCheckedClipboard(missingProof, false).text).toBe(encodeTableCheckedClipboard(both, false).text);
   });
 
   it('按页偏移和页内位置输出独立快照，重收与移除同页不会改写旧快照', () => {

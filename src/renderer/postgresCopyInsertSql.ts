@@ -9,6 +9,7 @@ import type { PostgresDraftEntry } from '../shared/postgresTableDraft';
 import { primaryKeyCopyZh as keyText } from './locales/primaryKeyCopy.zh-CN';
 import { updateSqlCopyZh as updateText } from './locales/updateSqlCopy.zh-CN';
 import { cellText, ownCell } from './lib';
+import { checkedInsertColumns, type TableCheckedExport } from './tableCheckedExport';
 
 const utf8 = new TextEncoder();
 type SqlColumn = Pick<PostgresTableColumn, 'key' | 'name' | 'primary' | 'generated' | 'identityAlways'> & { sequenceDefault?: boolean };
@@ -23,7 +24,15 @@ export function postgresCopyInsertSql(table: string, page: PostgresTablePage, in
   return insertSql(table, page, indices, draft);
 }
 
-function insertSql(table: string, page: SqlRows, indices: ReadonlySet<number>, draft: readonly PostgresDraftEntry[]): string {
+/** 跨页收集沿用表结构的标识列规则，计算生成列不进入 INSERT。 */
+export function postgresCopyCollectedInsertSql(table: string, page: PostgresTablePage, collection: TableCheckedExport): string {
+  if (!pageAvailable(page)) throw Error(text.target);
+  const columns = checkedInsertColumns(collection, page.columns.filter(isPostgresSqlExportColumn));
+  const { rows } = collection.result;
+  return insertSql(table, { rows, columns }, new Set(rows.map((_, index) => index)), []);
+}
+
+function insertSql(table: string, page: Pick<SqlRows, 'columns' | 'rows' | 'rowKeys'>, indices: ReadonlySet<number>, draft: readonly PostgresDraftEntry[]): string {
   const { schema, name } = postgresRelationName(table);
   const columns = page.columns.filter(isPostgresSqlExportColumn);
   if (!columns.length || ![schema, name, ...columns.map(column => column.name)].every(value => postgresNewIdentifier.safeParse(value).success) ||
@@ -129,7 +138,7 @@ export function postgresQueryRowSqlBuilders(source: PostgresQueryRowSql, result:
 }
 
 /** 两个复制入口沿相同的值校验与字节预算，整组生成后才交给剪贴板。 */
-function copyRows(page: SqlRows, indices: ReadonlySet<number>, columns: readonly { key: string }[],
+function copyRows(page: Pick<SqlRows, 'rows'>, indices: ReadonlySet<number>, columns: readonly { key: string }[],
   errors: { selection: string; incomplete: string; type: string; limit: string },
   render: (values: readonly string[], index: number) => string, separator: string, sqlBytes = 0): string {
   if (!indices.size) throw Error(errors.selection);

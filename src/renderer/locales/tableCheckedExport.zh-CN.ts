@@ -6,6 +6,8 @@ export const tableCheckedExportZh = {
   copy: '复制已收集记录',
   copyValues: '仅复制数据',
   copyWithHeaders: '复制列名和数据',
+  copyInsert: '复制为 INSERT SQL',
+  copyInsertFields: '收集缺少可写字段。请显示这些列，再重新收集各页记录。',
   copied: (rows: number) => `已复制 ${rows} 条收集记录`,
   transfer: '复制已收集记录到已有表',
   stageTransfer: '暂存已收集记录以跨库复制',
