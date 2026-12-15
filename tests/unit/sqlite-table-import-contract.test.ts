@@ -2,6 +2,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import type { SqliteValue } from '../../src/engine/sqlite/protocol';
 import { sqliteWriteFactSchema } from '../../src/shared/sqliteWriteFact';
+import { sqliteRecordImportLimits, sqliteTableImportInspectRecordsSchema, sqliteTableImportPreviewRecordsSchema } from '../../src/shared/sqliteTableImport';
 import { assertSqliteImportWriteFactTransition, buildSqliteTableImportInsert, buildSqliteTableImportPlan, sqliteImportWriteFactSchema, sqliteTableImportAffinity, sqliteTableImportApplySchema, sqliteTableImportInspectSchema, sqliteTableImportInspectionSchema, sqliteTableImportIssue, sqliteTableImportIssueSchema, sqliteTableImportLimits, sqliteTableImportMappingSchema, SqliteTableImportMappingError, sqliteTableImportOutcomeSchema, sqliteTableImportPreviewOutputSchema, sqliteTableImportPreviewSchema, sqliteTableImportReleaseSchema, sqliteTableImportReportSchema, type SqliteImportWriteFact, type SqliteTableImportColumn, type SqliteTableImportMapping, type SqliteTableImportPlanInput } from '../../src/shared/sqliteTableImport';
 
 const target = { connectionId: 'owned-sqlite', database: 'main' as const, table: '导入"表🚢' }, source = { sha256: 'a'.repeat(64), bytes: 123 }, expiresAt = '2030-01-01T00:00:00.000Z';
@@ -17,6 +18,22 @@ function database(run: (db: DatabaseSync) => void): void { const db = new Databa
 function quote(value: string): string { return '"' + value.replaceAll('"', '""') + '"'; }
 
 describe('SQLite整文件导入的严格公共合同', () => {
+  it('暂存记录只接受有限的齐宽原值。getter、重复目标和文件路径在解析前被拒绝', () => {
+    const input = { ...target, taskId: 'records', schemaKey: 'b'.repeat(64), columns: ['id', 'value'],
+      rows: [[{ kind: 'integer', value: '9223372036854775807' }, { kind: 'blob', value: '' }]] };
+    const getter = vi.fn(() => '不应访问');
+    expect(sqliteTableImportInspectRecordsSchema.parse(input)).toEqual(input);
+    for (const invalid of [
+      { ...input, filePath: '/synthetic/source.sqlite' }, { ...input, columns: ['ID', 'id'] }, { ...input, rows: [[{ kind: 'null' }]] },
+      { ...input, rows: [[{ kind: 'null' }, { kind: 'text', get value() { return getter(); } }]] },
+      { ...input, rows: Array.from({ length: sqliteRecordImportLimits.rows + 1 }, () => input.rows[0]) },
+    ]) expect(sqliteTableImportInspectRecordsSchema.safeParse(invalid).success).toBe(false);
+    expect(getter).not.toHaveBeenCalled();
+    const preview = { inspectionId: 'i', taskId: 'p', conflict: { mode: 'upsert', keyId: 'primary' } };
+    expect(sqliteTableImportPreviewRecordsSchema.safeParse(preview).success).toBe(true);
+    expect(sqliteTableImportPreviewRecordsSchema.safeParse({ ...preview, mapping }).success).toBe(false);
+  });
+
   it('inspect只接main文件令牌与固定格式/编码，JSON不接CSV选项，连显式undefined也拒绝', () => {
     const base = { ...target, fileToken: 'owned-token', format: 'json', encoding: 'utf8', taskId: 'inspect-task' }; expect(sqliteTableImportInspectSchema.parse(base)).toEqual(base);
     for (const invalid of [{ ...base, filePath: '/任意路径' }, { ...base, database: 'temp' }, { ...base, format: 'sql' }, { ...base, encoding: 'utf16be' }, { ...base, csvDelimiter: undefined }, { ...base, csvHasHeader: undefined }, { ...base, csvDelimiter: ',' }]) expect(sqliteTableImportInspectSchema.safeParse(invalid).success).toBe(false);

@@ -60,8 +60,8 @@ import { sqliteTableCreatePreviewSchema, sqliteTableCreateApplySchema, sqliteTab
   type SqliteTableCreatePreviewOutput, type SqliteTableCreateOutcome } from '../shared/sqliteTableCreate';
 import { readSqliteTransferDependencies } from './sqliteTableTransferDependencies';
 import { SqliteTableCreates, prepareSqliteCreateSnapshot, applySqliteTableCreate, sqliteCreateNotSent, type SqliteTableCreatePreviewRequest, type SqliteTableCreateApplyRequest, type SqliteCreateClaim, type SqliteCreateSnapshot } from './sqliteTableCreate';
-import { sqliteTableImportInspectSchema, sqliteTableImportPreviewSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema, sqliteTableImportMessages as importText, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewOutput, type SqliteTableImportOutcome } from '../shared/sqliteTableImport';
-import { SqliteTableImports, assertSqliteImportSource, readSqliteImportTarget, verifySqliteImportTarget, inspectSqliteImportFile, previewSqliteImport, applySqliteImport, sqliteImportNotSent, type SqliteImportInspection, type SqliteTableImportInspectRequest, type SqliteTableImportPreviewRequest, type SqliteTableImportApplyRequest, type SqliteTableImportControl } from './sqliteTableImport';
+import { sqliteTableImportInspectSchema, sqliteTableImportInspectRecordsSchema, sqliteTableImportPreviewSchema, sqliteTableImportPreviewRecordsSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema, sqliteTableImportMessages as importText, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewOutput, type SqliteTableImportOutcome } from '../shared/sqliteTableImport';
+import { SqliteTableImports, assertSqliteImportSource, readSqliteImportTarget, verifySqliteImportTarget, inspectSqliteImportFile, inspectSqliteTypedImport, previewSqliteImport, previewSqliteTypedImport, applySqliteImport, sqliteImportNotSent, type SqliteImportInspection, type SqliteTableImportInspectRequest, type SqliteTableImportApplyRequest, type SqliteTableImportControl } from './sqliteTableImport';
 import { sqliteImportSourceInspectSchema, sqliteImportSourceReleaseSchema, sqliteImportSourceMessages, type SqliteImportSourceInspectOutput } from '../shared/sqliteImportSource';
 import { SqliteImportSources, inspectSqliteImportSource, type SqliteImportSourceRequest } from './sqliteImportSource';
 import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema, sqliteIndexesMessages, sqliteIndexesSelections, type SqliteIndexesInspectOutput, type SqliteIndexesPreviewOutput, type SqliteIndexesOutcome } from '../shared/sqliteIndexes';
@@ -1108,15 +1108,36 @@ export class SqliteRuntime {
       }).then(output => { if (claim) this.importSources.finish(claim, true); return output; }).finally(() => { if (claim) this.importSources.finish(claim, false); });
     } catch (reason) { if (claim) this.importSources.finish(claim, false); throw reason; }
   }
-  private tableImportPreview(source: unknown): Promise<SqliteTableImportPreviewOutput> {
-    const raw = source as SqliteTableImportPreviewRequest; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite导入预检缺少Main原文档能力');
-    const { assertCurrent, ...publicInput } = raw, input = sqliteTableImportPreviewSchema.parse(publicInput); this.reserveImportTask(input.taskId); assertCurrent(); const inspection = this.imports.inspection(input.inspectionId);
+  /** 内存记录不领取文件能力，仍在独立只读目录快照中核实原表。 */
+  private tableImportInspectRecords(source: unknown): Promise<SqliteTableImportInspectOutput> {
+    const raw = source as { assertCurrent(): void };
+    if (!raw || typeof raw.assertCurrent !== 'function') throw Error(importText.stale);
+    const { assertCurrent, ...publicInput } = raw, input = sqliteTableImportInspectRecordsSchema.parse(publicInput);
+    this.reserveImportTask(input.taskId); assertCurrent();
+    const profile = this.profile(this.options.resolveProfile(input.connectionId), input.connectionId), connection = this.connection(profile.id);
+    this.assertTarget(connection, profile); if (profile.sqlite.readOnly) throw Error(importText.stale);
+    return this.startImport({ taskId: input.taskId, assertCurrent }, connection, 'inspect', async task => {
+      task.driver = await this.driver(connection, profile, true, resource => { task.resource = resource; void resource.transport.exited.then(exit => { task.exit = exit; this.retireImport(task); }, () => {}); });
+      this.importCheck(task);
+      const target = await readSqliteImportTarget(task.driver, profile, input.table, this.importControl(task));
+      await this.closeImportDriver(task); this.importCheck(task);
+      return this.imports.publish(inspectSqliteTypedImport(input, target));
+    });
+  }
+  private tableImportPreview(source: unknown, typed = false): Promise<SqliteTableImportPreviewOutput> {
+    const raw = source as { assertCurrent(): void }; if (!raw || typeof raw.assertCurrent !== 'function') throw Error('SQLite导入预检缺少Main原文档能力');
+    const { assertCurrent, ...publicInput } = raw, input = (typed ? sqliteTableImportPreviewRecordsSchema : sqliteTableImportPreviewSchema).parse(publicInput);
+    this.reserveImportTask(input.taskId); assertCurrent(); const inspection = this.imports.inspection(input.inspectionId);
+    if (typed !== !!inspection.typed) throw Error(importText.stale);
     const profile = this.profile(this.options.resolveProfile(inspection.target.connectionId)); if (!sameTarget(profile, inspection.profile)) throw Error(importText.stale); const connection = this.connection(profile.id);
     const retained = this.imports.retainInspection(inspection), checkOwner = () => { assertCurrent(); retained.check(); };
     try {
       return this.startImport({ taskId: input.taskId, assertCurrent: checkOwner }, connection, 'preview', async task => {
         await this.verifyImportCatalogue(task, inspection);
-        const checked = await previewSqliteImport(inspection, { ...input, assertCurrent: checkOwner }, this.importControl(task)); this.importCheck(task);
+        const control = this.importControl(task);
+        const checked = 'mapping' in input ? await previewSqliteImport(inspection, { ...input, assertCurrent: checkOwner }, control)
+          : previewSqliteTypedImport(inspection, input, control);
+        this.importCheck(task);
         await this.verifyImportCatalogue(task, inspection); this.importCheck(task);
         return this.imports.publishPreview(inspection, checked);
       }).finally(retained.release);
@@ -1141,7 +1162,8 @@ export class SqliteRuntime {
         result = await applySqliteImport(task.driver, claim, request, { ...this.importControl(task), beginCommit: () => { this.importCheck(task); task.committing = true; } });
       } catch { result = sqliteImportNotSent(claim, request); }
       this.imports.settle(claim, result.outcome);
-      if (claim.inspection.file.sourceId && ['committed', 'unknown'].includes(result.outcome)) { this.importSources.complete(claim.inspection.file.sourceId, result.outcome); this.imports.releaseSource(claim.inspection.file.sourceId); }
+      const sourceId = claim.inspection.file?.sourceId;
+      if (sourceId && ['committed', 'unknown'].includes(result.outcome)) { this.importSources.complete(sourceId, result.outcome); this.imports.releaseSource(sourceId); }
       return result;
     });
   }
@@ -1707,6 +1729,7 @@ export class SqliteRuntime {
       case 'sqlite.tableCreate.apply': return this.tableCreateApply(input);
       case 'sqlite.tableCreate.release': return this.creates.release(sqliteTableCreateReleaseSchema.parse(input).previewId);
       case 'sqlite.tableImport.inspect': return this.tableImportInspect(input);
+      case 'sqlite.tableImport.inspectRecords': return this.tableImportInspectRecords(input);
       case 'sqlite.indexes.inspect': return this.indexesInspect(input);
       case 'sqlite.indexes.preview': return this.indexesPreview(input);
       case 'sqlite.indexes.apply': return this.indexesApply(input);
@@ -1734,6 +1757,7 @@ export class SqliteRuntime {
       case 'sqlite.importSource.inspect': return this.importSourceInspect(input);
       case 'sqlite.importSource.release': { const id = sqliteImportSourceReleaseSchema.parse(input).sourceId; this.importSources.release(id); this.imports.releaseSource(id); return; }
       case 'sqlite.tableImport.preview': return this.tableImportPreview(input);
+      case 'sqlite.tableImport.previewRecords': return this.tableImportPreview(input, true);
       case 'sqlite.tableImport.apply': return this.tableImportApply(input);
       case 'sqlite.tableImport.release': return this.imports.release(sqliteTableImportReleaseSchema.parse(input));
       case 'metadata.databases': return this.metadata(input, async () => ['main']);

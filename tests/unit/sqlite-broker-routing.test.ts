@@ -103,7 +103,7 @@ it('网络对象结构旧编号不能被后继SQLite连接重用或借错取消�
   expect(ports.sqlite).not.toHaveBeenCalled(); await expect(broker.request('query.objectDefinition', input)).rejects.toThrow('编号已使用');
 });
 
-it.each(['sqlite.tableImport.inspect', 'sqlite.tableImport.preview', 'sqlite.tableImport.apply', 'sqlite.tableImport.release'])('%s沿SQLite原账本，缺连接或后端拒绝不能降级网络引擎', async command => {
+it.each(['sqlite.tableImport.inspect', 'sqlite.tableImport.inspectRecords', 'sqlite.tableImport.preview', 'sqlite.tableImport.previewRecords', 'sqlite.tableImport.apply', 'sqlite.tableImport.release'])('%s沿SQLite原账本，缺连接或后端拒绝不能降级网络引擎', async command => {
   const { broker, profiles } = fixture(); profiles.length = 0; const input = { inspectionId: '原检查', previewId: '原预检', taskId: '原任务' }, failure = Error('原SQLite能力已撤销');
   ports.sqlite.mockRejectedValueOnce(failure); await expect(broker.request(command, input)).rejects.toBe(failure);
   expect(ports.sqlite).toHaveBeenCalledExactlyOnceWith(command, input); expect(ports.fork).not.toHaveBeenCalled();
@@ -111,7 +111,7 @@ it.each(['sqlite.tableImport.inspect', 'sqlite.tableImport.preview', 'sqlite.tab
 it('收尾中的导入只能释放准确能力，文件检查/预检/提交不能跨关闭屏障', async () => {
   const { broker } = fixture(); let finish!: () => void; ports.close.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; })); const closing = broker.close();
   await expect(broker.request('sqlite.tableImport.release', { inspectionId: '原检查' })).resolves.toBe('sqlite');
-  for (const command of ['sqlite.tableImport.inspect', 'sqlite.tableImport.preview', 'sqlite.tableImport.apply']) await expect(broker.request(command, { taskId: '不得启动' })).rejects.toThrow('正在收尾');
+  for (const command of ['sqlite.tableImport.inspect', 'sqlite.tableImport.inspectRecords', 'sqlite.tableImport.preview', 'sqlite.tableImport.previewRecords', 'sqlite.tableImport.apply']) await expect(broker.request(command, { taskId: '不得启动' })).rejects.toThrow('正在收尾');
   expect(ports.sqlite).toHaveBeenCalledTimes(1); expect(ports.fork).not.toHaveBeenCalled(); finish(); await closing;
 });
 

@@ -4606,7 +4606,11 @@ else {
             try { resultInserts.assertPublication(result, columns!); }
             catch (error) { await resultInserts.rejectPublication(result, columns!); throw error; }
           }
-          if (sqliteImportRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableImport.inspect' || payload.command === 'sqlite.tableImport.preview' || payload.command === 'sqlite.importSource.inspect') sqliteTableImports.assertPublication(columns!, result, payload.command); }
+          if (sqliteImportRequest) {
+            columnsMain.assertCapturedOwner(columns);
+            if (payload.command === 'sqlite.tableImport.inspect' || payload.command === 'sqlite.tableImport.inspectRecords' || payload.command === 'sqlite.tableImport.preview' || payload.command === 'sqlite.tableImport.previewRecords' || payload.command === 'sqlite.importSource.inspect')
+              sqliteTableImports.assertPublication(columns!, result, payload.command);
+          }
           let sqlitePreviewGuard: (() => void) | undefined;
           if (sqliteObjectsRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.objects.inspect' || payload.command === 'sqlite.objects.preview') sqlitePreviewGuard = sqliteObjects.assertPublication(columns!, result, payload.command); }
           if (sqliteTableMaintenanceRequest) { columnsMain.assertCapturedOwner(columns); if (payload.command === 'sqlite.tableMaintenance.inspect' || payload.command === 'sqlite.tableMaintenance.preview') sqliteTableMaintenance.assertPublication(columns!, result, payload.command); }

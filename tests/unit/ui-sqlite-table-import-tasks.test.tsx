@@ -60,7 +60,7 @@ it.each(['not-sent', 'writing', 'commit-pending', 'committed', 'rolled-back', 'u
   const value = fact(phase), html = renderToStaticMarkup(<Summary fact={value} importing/>); expect(html).toContain('1001'); expect(html).toContain(value.operationId); expect(html).toContain('原导入表'); expect(html).not.toContain('source.csv'); expect(renderToStaticMarkup(<Summary fact={value}/>)).toBe('');
 });
 it('真实任务面板显示导入阶段及原回执，旧取消闭包不能跨COMMIT边界投递取消', async () => {
-  useWorkspace.getState().onTask(event(fact('writing'))); await mount(); expect(document.body.textContent).toContain('SQLite整文件导入'); expect(document.body.textContent).toContain('1001');
+  useWorkspace.getState().onTask(event(fact('writing'))); await mount(); expect(document.body.textContent).toContain('SQLite批量导入'); expect(document.body.textContent).toContain('1001');
   const stop = document.body.querySelectorAll('button').find(node => (node.textContent ?? '').includes('取消')); expect(stop).toBeDefined(); const old = props(stop!).onClick;
   await act(async () => useWorkspace.getState().onTask(event(fact('commit-pending'))));
   await act(async () => old()); expect(request.mock.calls.filter(([command]) => command === 'query.cancel')).toHaveLength(0);

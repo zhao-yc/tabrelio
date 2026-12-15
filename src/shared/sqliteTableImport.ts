@@ -6,7 +6,7 @@ import { recordImportFormats, sqliteXmlImportOptionsSchema, validXmlImport, xmlI
 import { z } from 'zod';
 import type { DataRow } from './contracts';
 import type { SqliteValue } from '../engine/sqlite/protocol';
-import type { SqliteTableEditOutcome, SqliteWriteFact } from './sqliteTableEdit';
+import { sqliteEditValueSchema, type SqliteOriginalValue, type SqliteTableEditOutcome, type SqliteWriteFact } from './sqliteTableEdit';
 import { csvImportDelimiters, csvRangeInvalid, validCsvRange } from './csvImport';
 import { fileImportConflictCountsSchema, fileImportConflictModes } from './fileImportConflict';
 
@@ -54,6 +54,27 @@ export const sqliteTableImportPreviewSchema = guard(value => { const raw = ownDa
   return !!raw && arrayBound(raw.mapping, sqliteTableImportLimits.mapping) && (!Object.hasOwn(raw, 'conflict') || !!ownData(raw.conflict, 2));
 }).pipe(z.object({ inspectionId: id, mapping: sqliteTableImportMappingSchema, taskId: id, conflict: sqliteImportConflictSelectionSchema.optional() }).strict());
 export const sqliteTableImportApplySchema = z.object({ previewId: id, taskId: id, confirmation: z.string().min(1).max(1024) }).strict();
+export const sqliteRecordImportLimits = { rows: 100, columns: 200, units: 2 * 1024 * 1024 } as const;
+/** 内存来源携带显式存储类型，建立独立能力之前先限制行、列和参数总量。 */
+export const sqliteTableImportInspectRecordsSchema = guard(value => {
+  const raw = ownData(value, 7);
+  if (!raw || !arrayBound(raw.columns, sqliteRecordImportLimits.columns) || !raw.columns.length ||
+      !arrayBound(raw.rows, sqliteRecordImportLimits.rows) || !raw.rows.length) return false;
+  const width = raw.columns.length;
+  let units = 0;
+  return raw.rows.every(row => arrayBound(row, sqliteRecordImportLimits.columns) && row.length === width && row.every(cell => {
+    const field = ownData(cell, 2);
+    if (!field) return false;
+    units += 32 + (typeof field.value === 'string' ? field.value.length : 0);
+    return units <= sqliteRecordImportLimits.units;
+  }));
+}).pipe(targetSchema.extend({ taskId: id, schemaKey: z.string().regex(/^[0-9a-f]{64}$/),
+  columns: z.array(name).min(1).max(sqliteRecordImportLimits.columns).refine(values => new Set(values.map(fold)).size === values.length),
+  rows: z.array(z.array(sqliteEditValueSchema).min(1).max(sqliteRecordImportLimits.columns)).min(1).max(sqliteRecordImportLimits.rows),
+}).strict());
+export const sqliteTableImportPreviewRecordsSchema = z.object({ inspectionId: id, taskId: id, conflict: sqliteImportConflictSelectionSchema }).strict();
+export type SqliteTableImportInspectRecordsInput = z.infer<typeof sqliteTableImportInspectRecordsSchema>;
+export type SqliteTableImportPreviewRecordsInput = z.infer<typeof sqliteTableImportPreviewRecordsSchema>;
 export const sqliteTableImportReleaseSchema = z.object({ inspectionId: id.optional(), previewId: id.optional() }).strict().refine(value => !!value.inspectionId || !!value.previewId, '缺少要释放的SQLite导入来源');
 export type SqliteTableImportInspectInput = z.infer<typeof sqliteTableImportInspectSchema>;
 export type SqliteTableImportPreviewInput = z.infer<typeof sqliteTableImportPreviewSchema>;
@@ -131,18 +152,31 @@ export function sqliteImportOutcomeCounts(fact: SqliteImportWriteFact): SqliteTa
 export const sqliteTableImportOutcomeSchema = z.object({ operationId: z.uuid(), target: targetSchema, outcome: z.enum(['committed', 'rolled-back', 'not-sent', 'unknown']), counts: z.object({ insert: z.number().int().min(0).max(sqliteTableImportLimits.records), update: z.number().int().min(0).max(sqliteTableImportLimits.records), delete: z.literal(0) }).strict(), fact: sqliteImportWriteFactSchema, message: z.string().min(1).max(4096).refine(unicode), cleanupWarning: z.boolean().optional(), failure: sqliteTableImportIssueSchema.optional() }).strict().superRefine((value, context) => {
   if (value.operationId !== value.fact.operationId || JSON.stringify(value.target) !== JSON.stringify(value.fact.target) || value.outcome !== value.fact.phase || JSON.stringify(value.counts) !== JSON.stringify(sqliteImportOutcomeCounts(value.fact)) || value.outcome === 'committed' && value.failure !== undefined) context.addIssue({ code: 'custom', message: 'SQLite导入结果与原操作、目标或行数事实不一致' });
 });
-export const sqliteTableImportMessages = { stale: 'SQLite原导入文件、目录、连接或预检已失效，请重新检查，禁止自动重放。', readonly: 'SQLite连接为只读，不能导入记录。', running: '正在导入SQLite记录；概要不保存文件路径、原值或SQL。', committed: 'SQLite整文件导入事务已确认提交。', rolledBack: 'SQLite整文件导入已确认回滚，未自动重试。', unknown: 'SQLite导入提交结果未知，请独立核对原数据库，禁止重复导入。', notSent: 'SQLite导入尚未发送，未自动重试。', affinity: '映射使用显式动态类型；SQLite声明类型和亲和性可能改变实际存储类型，不能把TEXT精确小数偷偷转成数值。', triggers: '导入执行原表默认值、约束和触发器；未映射字段保留原默认规则。', source: 'JSON数字和字符串沿原reader保留文字，嵌套对象/数组为无损JSON文本；映射类型是显式解析合同，NULL与空字符串不同。' } as const;
+export const sqliteTableImportMessages = { stale: 'SQLite原导入来源、目录、连接或预检已失效，请重新检查，禁止自动重放。', readonly: 'SQLite连接为只读，不能导入记录。', running: '正在导入SQLite记录；概要不保存文件路径、原值或SQL。', committed: 'SQLite整批导入事务已确认提交。', rolledBack: 'SQLite整批导入已确认回滚，未自动重试。', unknown: 'SQLite导入提交结果未知，请独立核对原数据库，禁止重复导入。', notSent: 'SQLite导入尚未发送，未自动重试。', affinity: '映射使用显式动态类型；SQLite声明类型和亲和性可能改变实际存储类型，不能把TEXT精确小数偷偷转成数值。', triggers: '导入执行原表默认值、约束和触发器；未映射字段保留原默认规则。', source: 'JSON数字和字符串沿原reader保留文字，嵌套对象/数组为无损JSON文本；映射类型是显式解析合同，NULL与空字符串不同。' } as const;
 
 /** 原生SQLite亲和性顺序，STRICT ANY保持动态类型，普通ANY仍是NUMERIC。 */
 export function sqliteTableImportAffinity(declaredType: string, strict = false): SqliteTableImportColumn['affinity'] {
   const type = declaredType.toUpperCase(); if (strict && type === 'ANY') return 'blob';
   if (type.includes('INT')) return 'integer'; if (/CHAR|CLOB|TEXT/.test(type)) return 'text'; if (!type || type.includes('BLOB')) return 'blob'; if (/REAL|FLOA|DOUB/.test(type)) return 'real'; return 'numeric';
 }
+
+/** 无文件传输在映射和实际目录预检时共用同一亲和性规则。 */
+export function sqliteColumnAcceptsTypedRecord(column: { declaredType: string; generated: boolean; nullable: boolean; primary?: boolean },
+  strict: boolean, value: SqliteOriginalValue | undefined, preserveStorage = true): boolean {
+  if (!value || column.generated) return false;
+  if (value.kind === 'null') return column.nullable && !column.primary;
+  if (strict && column.declaredType.toUpperCase() === 'ANY') return true;
+  const affinity = sqliteTableImportAffinity(column.declaredType, strict);
+  if (value.kind === 'text') return affinity === 'text' || !strict && affinity === 'blob';
+  if (value.kind === 'integer') return affinity === 'integer' || !preserveStorage && affinity === 'text' || !strict && (affinity === 'numeric' || affinity === 'blob');
+  if (value.kind === 'real') return !strict && affinity === 'blob' || affinity === 'real' && value.value !== '-0';
+  return value.kind === 'blob' && (affinity === 'blob' || !strict && !column.primary);
+}
 function quote(value: string): string { return '"' + value.replaceAll('"', '""') + '"'; }
 /** 固定OR ABORT覆盖原表级IGNORE/REPLACE冲突策略；数据只通过位置参数传递。 */
-export function buildSqliteTableImportInsert(table: string, targets: readonly string[]): string {
-  if (!arrayBound(targets, sqliteTableImportLimits.mapping)) throw Error('SQLite映射目标数量或格式无效');
-  const tableName = name.parse(table), columns = z.array(name).min(1).max(sqliteTableImportLimits.mapping).parse(targets);
+export function buildSqliteTableImportInsert(table: string, targets: readonly string[], maximum: number = sqliteTableImportLimits.mapping): string {
+  if (!arrayBound(targets, maximum)) throw Error('SQLite映射目标数量或格式无效');
+  const tableName = name.parse(table), columns = z.array(name).min(1).max(maximum).parse(targets);
   if (new Set(columns.map(fold)).size !== columns.length) throw Error('SQLite映射目标不能重复');
   return `INSERT OR ABORT INTO "main".${quote(tableName)} (${columns.map(quote).join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`;
 }
@@ -155,8 +189,8 @@ export class SqliteTableImportMappingError extends Error {
 export type SqliteTableImportConvertedRow = { ok: true; parameters: SqliteValue[] } | { ok: false; issues: SqliteTableImportIssue[]; issueCount: number };
 type ImportConflictTarget = { mode: SqliteImportConflictSelection['mode']; key: SqliteImportMatchKey; primaryColumns: readonly string[] };
 /** 匹配使用目标索引的排序规则。只更新非匹配列及非主键列，其余唯一约束仍按 SQLite 的规则执行。 */
-export function buildSqliteImportStatements(table: string, targets: readonly string[], conflict?: ImportConflictTarget) {
-  const insert = buildSqliteTableImportInsert(table, targets);
+export function buildSqliteImportStatements(table: string, targets: readonly string[], conflict?: ImportConflictTarget, maximum: number = sqliteTableImportLimits.mapping) {
+  const insert = buildSqliteTableImportInsert(table, targets, maximum);
   if (!conflict) return { sql: insert, insert };
   const mode = conflictMode.parse(conflict.mode), key = sqliteImportMatchKeySchema.parse(conflict.key);
   const target = '"main".' + quote(table);

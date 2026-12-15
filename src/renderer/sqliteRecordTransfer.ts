@@ -1,7 +1,7 @@
 import type { SqliteTablePage } from '../shared/sqliteTableBrowse';
 import type { CellValue } from '../shared/contracts';
 import { sqliteEditValueSchema, type SqliteEditColumn } from '../shared/sqliteTableEdit';
-import { sqliteTableImportAffinity } from '../shared/sqliteTableImport';
+import { sqliteColumnAcceptsTypedRecord, sqliteTableImportAffinity } from '../shared/sqliteTableImport';
 import { sqliteResultCellMatches } from '../shared/sqliteResultStorage';
 import type { SqliteValue } from '../shared/sqliteInsertLiteral';
 import { sqliteStagedTableDesign, sqliteTableCreateColumnSchema, sqliteTableCreateLimits } from '../shared/sqliteTableCreate';
@@ -98,15 +98,7 @@ export function prepareSqliteStagedTable(snapshot: PostgresRecordTransfer) {
 
 /** 目标可能隐式转换数值。只接受能够保留原类型的亲和性，STRICT ANY 保留所有非 NULL 类型。 */
 export function sqliteColumnAcceptsTransferValue(column: SqliteEditColumn, strict: boolean, value: SqliteClipboardCell, preserveStorage: boolean): boolean {
-  if (!value || column.generated) return false;
-  if (value.kind === 'null') return column.nullable && !column.primary;
-  if (strict && column.declaredType.toUpperCase() === 'ANY') return true;
-  const affinity = sqliteTableImportAffinity(column.declaredType, strict);
-  if (value.kind === 'text') return affinity === 'text' || !strict && affinity === 'blob';
-  if (value.kind === 'integer') return affinity === 'integer' || !preserveStorage && affinity === 'text' || !strict && (affinity === 'numeric' || affinity === 'blob');
-  // SQLite 的 REAL 亲和性可能按整数压缩 -0，只有无亲和性或 STRICT ANY 能保留符号。
-  if (value.kind === 'real') return !strict && affinity === 'blob' || affinity === 'real' && value.value !== '-0';
-  return value.kind === 'blob' && (affinity === 'blob' || !strict && !column.primary);
+  return sqliteColumnAcceptsTypedRecord(column, strict, value, preserveStorage);
 }
 
 export function sqliteTransferTargets(snapshot: PostgresRecordTransfer, page: SqliteTablePage, values: readonly SqliteClipboardCell[][], index: number) {

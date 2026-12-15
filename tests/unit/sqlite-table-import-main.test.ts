@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -56,6 +57,23 @@ it('文件路径只由Main注入；有界检查回包与样本不进入任务持
   const f = fixture(), inspected = await f.inspect(); f.main.assertPublication(f.owner, inspected, 'sqlite.tableImport.inspect');
   expect(f.request.mock.calls[0][1].filePath).toBe(f.file().path); expect(f.request.mock.calls[0][1].assertCurrent).toBeTypeOf('function');
   const disk = JSON.stringify([...f.saved.values()]); for (const marker of ['PRIVATE_IMPORT_FILE', 'PRIVATE_IMPORT_SOURCE', f.source.sha256, 'filePath', 'mapping']) expect(disk).not.toContain(marker);
+});
+it('暂存记录检查绑定原值摘要和准确文档，文件预检不能领取该来源', async () => {
+  const f = fixture(false, 1), columns = ['note'], rows = [[{ kind: 'text', value: 'PRIVATE_STAGED_SQLITE_VALUE' }]];
+  const payload = JSON.stringify([columns, rows]), source = { sha256: createHash('sha256').update(payload).digest('hex'), bytes: Buffer.byteLength(payload) };
+  const input = { ...f.target, taskId: 'staged-inspect', schemaKey: 'b'.repeat(64), columns, rows };
+  const result = { ...f.inspection(), source, sourceColumns: ['c0'], sample: [], sampleOmitted: true };
+  f.request.mockResolvedValueOnce(result);
+  const inspected = await f.main.request(f.owner, 'sqlite.tableImport.inspectRecords', input) as SqliteTableImportInspectOutput;
+  f.main.assertPublication(f.owner, inspected, 'sqlite.tableImport.inspectRecords');
+  expect(f.request.mock.calls[0][0]).toBe('sqlite.tableImport.inspectRecords');
+  expect(f.request.mock.calls[0][1]).not.toHaveProperty('filePath');
+  expect(JSON.stringify([...f.saved.values()])).not.toMatch(/PRIVATE_STAGED_SQLITE_VALUE|sha256|recordColumns/);
+  await expect(f.preview(inspected.inspectionId)).rejects.toThrow();
+  expect(f.request).toHaveBeenCalledTimes(1);
+  f.request.mockResolvedValueOnce({ ...result, inspectionId: 'wrong-typed-inspection', source: f.source });
+  await expect(f.main.request(f.owner, 'sqlite.tableImport.inspectRecords', { ...input, taskId: 'wrong-inspect' })).rejects.toThrow();
+  expect(f.request).toHaveBeenLastCalledWith('sqlite.tableImport.release', { inspectionId: 'wrong-typed-inspection' });
 });
 it.each(['inspect', 'preview'] as const)('最终%s发布前连接换代，拒绝回包并回收准确原能力', async stage => {
   const f = fixture(), inspected = await f.inspect(), output = stage === 'inspect' ? inspected : await f.preview(inspected.inspectionId);

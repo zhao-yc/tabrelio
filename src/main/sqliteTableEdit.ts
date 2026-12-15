@@ -94,7 +94,7 @@ function original(value: SqliteValue): SqliteOriginalValue {
   return value.type === 'binary' ? { kind: 'blob', value: Buffer.from(value.base64, 'base64').toString('hex') } : { kind: value.type, value: value.value };
 }
 /** 新输入严格沿共享typed合同，整数不丢精度，REAL负零不抹除。 */
-function parameter(value: SqliteEditValue): SqliteValue {
+export function sqliteEditParameter(value: SqliteEditValue): SqliteValue {
   if (value.kind === 'null') return null;
   if (value.kind === 'text') return value.value;
   if (value.kind === 'blob') return { type: 'binary', base64: Buffer.from(value.value, 'hex').toString('base64') };
@@ -324,7 +324,7 @@ export class SqliteTableEdits {
         if (touched.has(key)) throw Error('SQLite不同原页包含同一定位记录，不能重复修改'); touched.add(key);
       }
       if (change.kind !== 'insert' && !snapshot.rows[change.row]) throw Error(text.stale);
-      const values = change.kind === 'delete' ? [] : change.values.map(value => { const column = snapshot.columns.find(column => column.name === value.column); if (!column || column.generated) throw Error('SQLite未知列或生成列不能写入'); return { column: column.name, value: parameter(value.value) }; });
+      const values = change.kind === 'delete' ? [] : change.values.map(value => { const column = snapshot.columns.find(column => column.name === value.column); if (!column || column.generated) throw Error('SQLite未知列或生成列不能写入'); return { column: column.name, value: sqliteEditParameter(value.value) }; });
       const where = change.kind === 'insert' ? undefined : locate(snapshot, change.row);
       if (change.kind === 'delete') return { ...origin, kind: change.kind, row: change.row, sql: 'DELETE FROM ' + table + ' WHERE ' + where!.sql, parameters: where!.parameters };
       if (change.kind === 'insert') return { ...origin, kind: change.kind, sql: values.length ? 'INSERT INTO ' + table + ' (' + values.map(value => quote(value.column)).join(',') + ') VALUES (' + values.map(() => '?').join(',') + ')' : 'INSERT INTO ' + table + ' DEFAULT VALUES', parameters: values.map(value => value.value) };

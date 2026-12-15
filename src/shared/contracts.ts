@@ -636,7 +636,9 @@ export interface CommandMap {
   'sqlite.tableCreate.apply': { input: import('./sqliteTableCreate').SqliteTableCreateApplyInput; output: import('./sqliteTableCreate').SqliteTableCreateOutcome };
   'sqlite.tableCreate.release': { input: import('./sqliteTableCreate').SqliteTableCreateReleaseInput; output: void };
   'sqlite.tableImport.inspect': { input: import('./sqliteTableImport').SqliteTableImportInspectInput; output: import('./sqliteTableImport').SqliteTableImportInspectOutput };
+  'sqlite.tableImport.inspectRecords': { input: import('./sqliteTableImport').SqliteTableImportInspectRecordsInput; output: import('./sqliteTableImport').SqliteTableImportInspectOutput };
   'sqlite.tableImport.preview': { input: import('./sqliteTableImport').SqliteTableImportPreviewInput; output: import('./sqliteTableImport').SqliteTableImportPreviewOutput };
+  'sqlite.tableImport.previewRecords': { input: import('./sqliteTableImport').SqliteTableImportPreviewRecordsInput; output: import('./sqliteTableImport').SqliteTableImportPreviewOutput };
   'sqlite.tableImport.apply': { input: import('./sqliteTableImport').SqliteTableImportApplyInput; output: import('./sqliteTableImport').SqliteTableImportOutcome };
   'sqlite.tableImport.release': { input: import('./sqliteTableImport').SqliteTableImportReleaseInput; output: void };
   'sqlite.importSource.inspect': { input: import('./sqliteImportSource').SqliteImportSourceInspectInput; output: import('./sqliteImportSource').SqliteImportSourceInspectOutput };

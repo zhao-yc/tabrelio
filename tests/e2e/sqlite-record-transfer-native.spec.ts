@@ -10,6 +10,8 @@ import { sqliteTableClipboardZh as clipboardText } from '../../src/renderer/loca
 import { sqliteTableCreateZh as copyText } from '../../src/renderer/locales/sqliteTableCreate.zh-CN';
 import { sqliteTableBrowseZh as browseText } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { tableCheckedExportZh as checkedText } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
+import { sqliteTableImportZh as importText } from '../../src/renderer/locales/sqliteTableImport.zh-CN';
+import { sqliteImportWriteFactSchema, sqliteTableImportIssue } from '../../src/shared/sqliteTableImport';
 import { navigationMenuItem } from './navigation-menu';
 import { sidebarMenuItem } from './sidebar-menu';
 
@@ -292,4 +294,108 @@ for (const mode of ['query', 'collected'] as const) test(mode === 'query'
     await mark('专项未完成，保留原窗口和工作区');
     throw error;
   }
+});
+
+test('SQLite 暂存记录按非空唯一键写入，三种策略保留类型并在其它唯一约束失败时整批回滚', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { DatabaseSync } = await import('node:sqlite');
+  const { page, application } = runtime.ownedDesktopResources(info);
+  const sourcePath = join(runtime.dataDir, 'typed-match-source.sqlite'), targetPath = join(runtime.dataDir, 'typed-match-target.sqlite');
+  const modes = ['skip-existing', 'upsert', 'update-existing', 'rollback'] as const;
+  const check = () => {
+    const owner = runtime.ownedDesktopResources(info);
+    if (owner.page !== page || owner.application !== application || owner.closed || info.config.workers !== 1 || info.retry) throw Error('原生测试归属已变化');
+  };
+  const original = { id: 10, code: 'ALPHA', value: '11', storage: 'blob', wide: '10', guard: '原有甲' };
+  const updated = { id: 10, code: 'ALPHA', value: '0007', storage: 'text', wide: '9223372036854775807', guard: '来源甲' };
+  const inserted = { id: 21, code: 'beta', value: '', storage: 'blob', wide: '-9223372036854775808', guard: '来源乙' };
+  const reserved = { id: 20, code: 'ZETA', value: null, storage: 'null', wide: '20', guard: '保留' };
+  const readTarget = (table: string) => {
+    const database = new DatabaseSync(targetPath, { readOnly: true });
+    try { return database.prepare(`SELECT id, code, CASE typeof(payload) WHEN 'blob' THEN hex(payload) ELSE payload END AS value,
+      typeof(payload) AS storage, CAST(wide AS TEXT) AS wide, guard FROM "${table}" ORDER BY id`).all(); }
+    finally { database.close(); }
+  };
+  try {
+    const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+    try {
+      source.exec(`CREATE TABLE source_rows(code TEXT, payload ANY, wide INTEGER, guard TEXT) STRICT;
+        INSERT INTO source_rows VALUES ('alpha','0007',9223372036854775807,'来源甲'),('beta',X'',-9223372036854775808,'来源乙')`);
+      for (const mode of modes) target.exec(`CREATE TABLE "${mode}"(id INTEGER PRIMARY KEY, code TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        payload ANY, wide INTEGER NOT NULL, guard TEXT NOT NULL UNIQUE) STRICT;
+        INSERT INTO "${mode}" VALUES (10,'ALPHA',X'11',10,'原有甲'),(20,'ZETA',NULL,20,'${mode === 'rollback' ? '来源乙' : '保留'}')`);
+    } finally { source.close(); target.close(); }
+    await application.evaluate(({ dialog }, paths) => {
+      const original = dialog.showOpenDialog;
+      dialog.showOpenDialog = (async (...args: unknown[]) => {
+        if (!paths.length || !(args.at(-1) as Electron.OpenDialogOptions).filters?.some(item => item.extensions.includes('sqlite'))) throw Error('只允许本轮 SQLite 文件');
+        const filePaths = [paths.shift()!]; if (!paths.length) dialog.showOpenDialog = original;
+        return { filePaths, canceled: false };
+      }) as typeof dialog.showOpenDialog;
+    }, [sourcePath, targetPath]);
+    await page.evaluate(async tableNames => {
+      for (const name of ['match-source', 'match-target']) {
+        const selected = await window.dbark.invoke('files.choose', { purpose: 'sqlite-database', sqliteConnectionId: name });
+        if (!selected) throw Error('本轮文件未获授权');
+        await window.dbark.invoke('connections.save', { id: name, name, dialect: 'sqlite', color: '#123456', group: '',
+          sqlite: { fileToken: selected.token, readOnly: name === 'match-source', busyTimeoutMs: 1000 } });
+      }
+      const settings = await window.dbark.invoke('settings.get', {});
+      await window.dbark.invoke('settings.save', { ...settings, activeTabId: 'source', tabs: [
+        { id: 'source', title: '来源', kind: 'table', connectionId: 'match-source', database: 'main', table: 'source_rows' },
+        ...tableNames.map(table => ({ id: table, title: table, kind: 'table' as const, connectionId: 'match-target', database: 'main', table })),
+      ] });
+    }, [...modes]);
+    await page.reload();
+    const table = page.locator('.sqlite-table-tab:visible');
+    const collected = table.getByRole('group', { name: checkedText.region, exact: true });
+    const openTab = async (name: string) => page.locator(`[data-workspace-tab-id="${name}"]`).click();
+    const outcomes: unknown[] = [];
+    for (const [index, mode] of modes.entries()) {
+      if (index) await openTab('source');
+      const sourceRow = (code: string) => table.getByRole('gridcell', { name: code, exact: true }).locator('..').getByRole('checkbox');
+      await expect(sourceRow('alpha')).toBeVisible();
+      if (!index) {
+        await sourceRow('alpha').check(); await sourceRow('beta').check();
+        await collected.getByRole('button', { name: checkedText.collect, exact: true }).click();
+      }
+      await collected.getByRole('button', { name: checkedText.stageTransfer, exact: true }).click();
+      await openTab(mode);
+      await expect(table.getByRole('grid', { name: editText.grid, exact: true })).toBeVisible();
+      await (await navigationMenuItem(table, { name: transferText.tableEntry('SQLite'), exact: true }, check)).click();
+      const mapping = page.getByRole('dialog', { name: transferText.title('SQLite'), exact: true });
+      await mapping.getByRole('button', { name: transferText.match, exact: true }).click();
+      const match = page.getByRole('dialog', { name: transferText.matchTitle, exact: true });
+      await expect(match.getByLabel(transferText.matchKey)).toHaveValue(/^unique:/);
+      const selectedMode = mode === 'rollback' ? 'upsert' : mode;
+      await match.getByLabel(transferText.matchMode).selectOption(selectedMode);
+      await match.getByRole('button', { name: transferText.matchPreview, exact: true }).click();
+      await expect(match.getByLabel(transferText.matchSql)).toContainText('"code" COLLATE "NOCASE" = ?');
+      const before = [original, mode === 'rollback' ? { ...reserved, guard: '来源乙' } : reserved];
+      expect(readTarget(mode)).toEqual(before);
+      const apply = match.getByRole('button', { name: transferText.matchApply, exact: true });
+      await expect(apply).toBeDisabled();
+      await match.getByLabel(importText.confirmation, { exact: true }).fill(`main.${mode}`);
+      await apply.click();
+      if (mode === 'rollback') {
+        await expect(match.getByRole('alert')).toHaveText(transferText.matchFailed(2, sqliteTableImportIssue('native-rejected').message));
+        expect(readTarget(mode)).toEqual(before);
+        await match.getByRole('button', { name: importText.close, exact: true }).click();
+      } else {
+        await expect(match).toBeHidden();
+        const expected = [mode === 'skip-existing' ? original : updated, reserved, ...(mode === 'update-existing' ? [] : [inserted])];
+        expect(readTarget(mode)).toEqual(expected);
+      }
+      const tasks = await page.evaluate(() => window.dbark.invoke('tasks.list', {}));
+      const fact = sqliteImportWriteFactSchema.parse(tasks.find(task => task.kind === 'sqlite.tableImport.apply' && task.sqliteWrite?.target.table === mode)?.sqliteWrite);
+      expect(fact.phase).toBe(mode === 'rollback' ? 'rolled-back' : 'committed');
+      expect(fact.conflict).toEqual({ mode: selectedMode, counts: {
+        inserted: mode === 'skip-existing' || mode === 'upsert' ? 1 : 0, matchedUpdates: mode === 'skip-existing' ? 0 : 1,
+        skippedExisting: mode === 'skip-existing' ? 1 : 0, skippedMissing: mode === 'update-existing' ? 1 : 0,
+      } });
+      outcomes.push({ mode, fact, rows: readTarget(mode) });
+    }
+    await writeFile(info.outputPath('SQLite暂存记录按键写入.json'), JSON.stringify({ platform: process.platform, outcomes }, null, 2));
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (error) { runtime.retainOwnedDesktopResources(info); throw error; }
 });

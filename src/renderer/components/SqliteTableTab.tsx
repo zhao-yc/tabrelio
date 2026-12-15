@@ -167,7 +167,7 @@ interface ImportOwner { source: SqliteTableImportSource; page: SqliteTablePage; 
 interface EditInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; row: SqliteDraftRow; column?: number; duplicate?: { source: SqliteDuplicateSource; valid: boolean }; }
 interface RangeInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; anchor: SqlitePasteAnchor; valid: boolean; source?: SqliteClipboardSource; shape?: GridPasteShape; projection?: string; appendAtEnd?: true; }
 interface PasteInputTicket { id: string; editor: SqliteTableEditor; page: SqliteTablePage; rows: SqliteDraftRow[]; valid: boolean; source?: SqliteClipboardSource;
-  transfer?: RecordTransferInput & { engine: SqliteTransferEngine; values: ReturnType<typeof queryToSqliteValues> }; }
+  transfer?: RecordTransferInput & { engine: SqliteTransferEngine; values: ReturnType<typeof queryToSqliteValues> }; matchAcquiring?: boolean; matchLease?: WorkspaceBusyLease; }
 type FindInputTicket = {
   id: string; page: SqliteTablePage; rows: SqliteDraftRow[]; valid: boolean; preview: boolean; staging: boolean; retiringPreview?: string; seed?: SqliteTableFindSeed;
 } & ({ editor: SqliteTableEditor; source?: undefined; visibleColumns?: undefined } | { editor?: undefined; source: SqliteReadonlyFindSource; refreshVersion: number; projectionKey: string; visibleColumns: readonly number[] });
@@ -1719,7 +1719,10 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     const workspace = useWorkspace.getState();
     try {
       // 已接管的脏页可在标签往返后继续编辑；授权来自editor原快照，不借已释放的只读browser页票据。
-      if (editorRef.current === ticket.editor && ticket.editor.page === ticket.page && ticket.editor.view.rows === ticket.rows && ticket.editor.canEdit() && latest.current.active && workspace.settings.activeTabId === tab.id && !workspace.activeJobs[tab.id] && document.querySelectorAll('[role="dialog"], [role="alertdialog"]').length <= 1) return true;
+      const ownsBusy = ticket.matchAcquiring || ticket.matchLease?.owns();
+      if (ownsBusy) ticket.editor.observe();
+      const editable = ownsBusy ? ticket.editor.view.valid && !ticket.editor.view.unknown && !ticket.editor.busy && drafts.isActive(ticket.editor) : ticket.editor.canEdit();
+      if (editorRef.current === ticket.editor && ticket.editor.page === ticket.page && ticket.editor.view.rows === ticket.rows && editable && latest.current.active && workspace.settings.activeTabId === tab.id && (!workspace.activeJobs[tab.id] || ownsBusy) && document.querySelectorAll('[role="dialog"], [role="alertdialog"]').length <= 1) return true;
     } catch { /* 无法确认来源时不转交任何草稿。 */ }
     ticket.valid = false; return false;
   }
@@ -1750,6 +1753,34 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     if (pasteRef.current !== ticket || editorRef.current !== ticket.editor) return;
     closePaste(ticket); if (ids[0]) setSelectedRow(ids[0]);
     if (ticket.transfer) consumeStagedRecordTransfer(ticket.transfer.snapshot);
+  }
+  /** 自己的映射输入可以打开，已有草稿、撤销历史或未知写入必须保留。 */
+  function pasteMatchCurrent(ticket: PasteInputTicket): boolean {
+    return pasteCurrent(ticket) && !layoutDirtyRef.current && !automaticReads.current.blocked && !drafts.unknown && !drafts.busy &&
+      !drafts.pages.some(editor => editor.changes.length || editor.view.undo || editor.view.redo || editor !== ticket.editor && editor.hasInput);
+  }
+  function acquirePasteMatch(ticket: PasteInputTicket): WorkspaceBusyLease {
+    if (!pasteMatchCurrent(ticket) || ticket.matchLease) throw Error(transferText.matchDraft);
+    ticket.matchAcquiring = true;
+    try {
+      const lease = acquireWorkspaceBusy(tab.id);
+      ticket.matchLease = lease;
+      return { owns: lease.owns, release: () => { if (ticket.matchLease === lease) delete ticket.matchLease; return lease.release(); } };
+    } finally { ticket.matchAcquiring = false; }
+  }
+  /** 已确认提交只刷新原表。结果未知时清掉失效的编辑快照，留下手动核对入口。 */
+  function pasteMatchOutcome(ticket: PasteInputTicket, outcome: SqliteTableImportOutcome | undefined): void {
+    const committed = outcome?.outcome === 'committed' && outcome.fact.commitAcknowledged;
+    const current = pasteCurrent(ticket);
+    const sameEditor = pasteRef.current === ticket && editorRef.current === ticket.editor && ticket.editor.view.rows === ticket.rows;
+    const originalTable = sameEditor && controller.pageCurrent(ticket.page);
+    closePaste(ticket); if (ticket.transfer) consumeStagedRecordTransfer(ticket.transfer.snapshot);
+    if (committed) useWorkspace.getState().notify(current ? sqliteImportCommittedMessage(outcome.fact) : importText.committedStale, !current);
+    if (sameEditor) {
+      checkedExport.clear(); dropEditor();
+      if (!committed) { automaticReads.current.blocked = true; setValidation(transferText.matchUnknown); }
+      else if (originalTable && latest.current.active) void controller.load(applied.current, ticket.page.offset);
+    } else if (!committed) useWorkspace.getState().notify(transferText.matchUnknown, true);
   }
   /** 只接纳准确当前grid的选格通知；布局交接允许报告新格，旧已提交render不能污染后来起点。 */
   function selectPasteCell(anchor: SqlitePasteAnchor | undefined): void {
@@ -2228,7 +2259,8 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     {rangeOpen && <SqlitePasteRangeDialog key={rangeOpen.id} page={rangeOpen.page} rows={rangeOpen.rows} anchor={rangeOpen.anchor} initial={rangeOpen.source} shape={rangeOpen.shape} appendAtEnd={rangeOpen.appendAtEnd} current={() => rangeCurrent(rangeOpen)} onStage={plan => stageRange(rangeOpen, plan)} onClose={() => closeRange(rangeOpen)}/>}
     {pasteOpen && (pasteOpen.transfer ? <SqliteRecordTransferDialog key={pasteOpen.id} page={pasteOpen.page}
       targetName={profile?.name ?? tab.connectionId} engine={pasteOpen.transfer.engine} snapshot={pasteOpen.transfer.snapshot} values={pasteOpen.transfer.values}
-      current={() => pasteCurrent(pasteOpen)} onStage={plan => stagePaste(pasteOpen, plan)} onClose={() => closePaste(pasteOpen)}/>
+      current={() => pasteCurrent(pasteOpen)} matchCurrent={() => pasteMatchCurrent(pasteOpen)} acquireMatch={() => acquirePasteMatch(pasteOpen)}
+      onMatchOutcome={outcome => pasteMatchOutcome(pasteOpen, outcome)} onStage={plan => stagePaste(pasteOpen, plan)} onClose={() => closePaste(pasteOpen)}/>
       : <SqlitePasteInsertDialog key={pasteOpen.id} page={pasteOpen.page} initial={pasteOpen.source} current={() => pasteCurrent(pasteOpen)} onStage={plan => stagePaste(pasteOpen, plan)} onClose={() => closePaste(pasteOpen)}/>)}
     {filteredSelectOpen && <SqliteFilteredSelectDialog intent={filteredSelectOpen.intent} ownerId={filteredSelectOpen.id} onOpen={plan => openFilteredSelectQuery(filteredSelectOpen, plan)} onClose={() => closeFilteredSelect(filteredSelectOpen)}/>}
     {filteredWriteOpen && <SqliteSearchRecordEditDialog key={filteredWriteOpen.id} connectionId={filteredWriteOpen.page.target.connectionId}

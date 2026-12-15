@@ -3,23 +3,31 @@ import type { SqliteTablePage } from '../../shared/sqliteTableBrowse';
 import type { PostgresRecordTransfer } from '../postgresRecordTransfer';
 import { errorMessage } from '../lib';
 import { defaultSqliteTransferMapping, prepareSqliteRecordTransfer, sqliteTransferTargets, type SqliteTransferEngine } from '../sqliteRecordTransfer';
-import type { SqliteClipboardCell, SqlitePastePlan } from '../sqliteTableClipboard';
+import { sqlitePastePlanValues, type SqliteClipboardCell, type SqlitePastePlan } from '../sqliteTableClipboard';
 import { sqliteRecordTransferZh as text } from '../locales/sqliteRecordTransfer.zh-CN';
 import { postgresRecordTransferZh } from '../locales/postgresRecordTransfer.zh-CN';
 import { sqliteTableClipboardZh as clipboardText } from '../locales/sqliteTableClipboard.zh-CN';
 import { ErrorBox, Field, Modal } from './ui';
+import { SqliteRecordMatchDialog, type SqliteMappedRecords } from './SqliteRecordMatchDialog';
+import type { WorkspaceBusyLease } from '../store';
+import type { SqliteTableImportOutcome } from '../../shared/sqliteTableImport';
 import '../tableStatistics.css';
 
-/** 映射只生成原目标页的原类型新增计划，集中提交沿用 SQLite 编辑事务。 */
-export function SqliteRecordTransferDialog({ engine, snapshot, page, values, targetName, current, onStage, onClose }: {
+/** 两种写入方式使用同一原页映射，暂存和按键写入都保留已核验的类型。 */
+export function SqliteRecordTransferDialog({ engine, snapshot, page, values, targetName, current, matchCurrent, acquireMatch, onMatchOutcome, onStage, onClose }: {
   engine: SqliteTransferEngine;
   snapshot: PostgresRecordTransfer; page: SqliteTablePage; values: SqliteClipboardCell[][];
   targetName: string; current(): boolean; onStage(plan: SqlitePastePlan): void; onClose(): void;
+  matchCurrent(): boolean; acquireMatch(): WorkspaceBusyLease; onMatchOutcome(outcome: SqliteTableImportOutcome | undefined): void;
 }) {
   const [mapping, setMapping] = useState(() => defaultSqliteTransferMapping(snapshot, page, values));
   const [selected, setSelected] = useState(0);
   const [error, setError] = useState('');
+  const [matched, setMatched] = useState<SqliteMappedRecords>();
+  if (matched) return <SqliteRecordMatchDialog records={matched} current={matchCurrent} acquire={acquireMatch}
+    onBack={() => setMatched(undefined)} onClose={onClose} onOutcome={onMatchOutcome}/>;
   const source = snapshot.source, valid = current();
+  const hasMapping = mapping.some(item => item.column !== null);
   const field = (index: number) => `${index + 1}. ${snapshot.columns[index].name} (${snapshot.columns[index].type})`;
   const destinations = sqliteTransferTargets(snapshot, page, values, selected)
     .filter(column => !mapping.some((item, index) => index !== selected && item.column === column.name));
@@ -49,7 +57,23 @@ export function SqliteRecordTransferDialog({ engine, snapshot, page, values, tar
     </div>
     <footer className="modal-footer">
       <button type="button" onClick={onClose}>{clipboardText.cancel}</button>
-      <button type="button" className="primary" disabled={!valid || !mapping.some(item => item.column !== null)} onClick={() => {
+      <button type="button" disabled={!valid || !hasMapping} onClick={() => {
+        if (!current()) return;
+        if (!matchCurrent()) { setError(text.matchDraft); return; }
+        try {
+          const edit = page.edit;
+          if (edit?.kind !== 'editable') throw Error(clipboardText.stale);
+          const plan = prepareSqliteRecordTransfer(snapshot, page, values, mapping);
+          const names = new Set(mapping.map(entry => entry.column));
+          const columns = edit.columns.flatMap((column, index) => names.has(column.name) ? [{ name: column.name, index }] : []);
+          const rows = sqlitePastePlanValues(plan, page).map(row => columns.map(column => {
+            const value = row[column.index]; if (!value) throw Error(text.incompatible(column.name)); return value;
+          }));
+          const { connectionId, table } = page.target;
+          setMatched({ connectionId, database: 'main', table, schemaKey: page.schemaKey, columns: columns.map(column => column.name), rows }); setError('');
+        } catch (reason) { setError(errorMessage(reason)); }
+      }}>{text.match}</button>
+      <button type="button" className="primary" disabled={!valid || !hasMapping} onClick={() => {
         if (!current()) return;
         try { onStage(prepareSqliteRecordTransfer(snapshot, page, values, mapping)); } catch (reason) { setError(errorMessage(reason)); }
       }}>{clipboardText.stage}</button>

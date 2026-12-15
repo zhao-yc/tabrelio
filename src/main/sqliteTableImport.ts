@@ -10,6 +10,8 @@ import { SqliteDriverError, type SqliteDriverSession } from '../engine/sqlite/se
 import type { SqliteFileIdentity, SqliteValue } from '../engine/sqlite/protocol';
 import { readSqliteBrowseKeys, readSqliteTableCatalogue, type SqliteTableCatalogue, type SqliteTableBrowseControl } from './sqliteTableBrowse';
 import { readSqliteTransferUniqueKeys, SqliteTransferKeyLimitError } from './sqliteTableTransferKeys';
+import { sqliteEditParameter } from './sqliteTableEdit';
+import { buildSqliteImportStatements, sqliteColumnAcceptsTypedRecord, sqliteRecordImportLimits, type SqliteTableImportConvertedRow, type SqliteTableImportInspectRecordsInput, type SqliteTableImportPreviewRecordsInput } from '../shared/sqliteTableImport';
 import { sqliteImportConflictStart, sqliteImportMatchKeySchema, sqliteImportOutcomeCounts, type SqliteImportMatchKey, buildSqliteTableImportPlan, SqliteTableImportMappingError, sqliteTableImportAffinity, sqliteTableImportIssue, sqliteTableImportLimits as limits, sqliteTableImportMessages as text, type SqliteTableImportColumn, type SqliteTableImportInspectInput, type SqliteTableImportInspectOutput, type SqliteTableImportPreviewInput, type SqliteTableImportPreviewOutput, type SqliteTableImportApplyInput, type SqliteTableImportReleaseInput, type SqliteTableImportReport, type SqliteTableImportIssue, type SqliteTableImportOutcome, type SqliteImportWriteFact } from '../shared/sqliteTableImport';
 
 export interface SqliteImportWorkbook { sheetId: string; name: string; source: SqliteTableImportInspectOutput['source']; }
@@ -30,13 +32,21 @@ export interface SqliteImportTarget {
   schemaVersion: string; catalogue: SqliteTableCatalogue; columns: SqliteTableImportColumn[]; strict: boolean;
   matchKeys?: SqliteImportMatchKey[];
 }
-export interface SqliteImportInspection extends SqliteImportTarget {
-  id: string; expires: number; bytes: number; file: Omit<SqliteTableImportInspectRequest, 'assertCurrent' | 'batchPaths' | 'batchWorkbooks' | 'workbookBatch'>;
-  fileIdentity: SourceIdentity; source: SqliteTableImportInspectOutput['source']; records: number; sourceColumns: string[];
-  sample: DataRow[]; sampleOmitted: boolean;
-  members?: SqliteImportMember[];
+interface ImportSourceData extends SqliteImportTarget, SqliteImportFileScan {}
+interface FileImportData extends ImportSourceData {
+  file: Omit<SqliteTableImportInspectRequest, 'assertCurrent' | 'batchPaths' | 'batchWorkbooks' | 'workbookBatch'>;
+  fileIdentity: SourceIdentity; members?: SqliteImportMember[]; typed?: never;
 }
-type ImportPlan = ReturnType<typeof buildSqliteTableImportPlan>;
+interface TypedImportData extends ImportSourceData {
+  typed: Pick<SqliteTableImportInspectRecordsInput, 'columns' | 'rows'>;
+  file?: never; fileIdentity?: never; members?: never;
+}
+type InspectionLease = { id: string; expires: number; bytes: number };
+export type SqliteImportInspection = (FileImportData | TypedImportData) & InspectionLease;
+type FileImportPlan = ReturnType<typeof buildSqliteTableImportPlan>;
+type TypedImportPlan = ReturnType<typeof buildSqliteImportStatements> & { boundRows: SqliteValue[][]; warnings: readonly string[] };
+type ImportPlan = FileImportPlan | TypedImportPlan;
+type ImportPreview = { plan?: ImportPlan; report: SqliteTableImportReport };
 export interface SqliteImportClaim { id: string; expires: number; bytes: number; inspection: SqliteImportInspection; plan: ImportPlan; confirmation: string; confirmed: boolean; }
 class SourceChanged extends Error { constructor() { super('SQLite导入源文件已变化，请重新检查文件'); } }
 class TargetChanged extends Error { constructor() { super('SQLite导入目标实际文件身份已变化'); } }
@@ -111,7 +121,7 @@ export async function verifySqliteImportTarget(driver: SqliteDriverSession, insp
   if (!equal(current.identity, inspection.identity) || current.schemaVersion !== inspection.schemaVersion || current.catalogue.schemaKey !== inspection.catalogue.schemaKey || !equal(current.catalogue.xinfo, inspection.catalogue.xinfo) || current.strict !== inspection.strict || !equal(current.columns, inspection.columns) || !equal(current.matchKeys, inspection.matchKeys)) throw Error('SQLite原导入表目录已变化，请重新检查文件和表');
 }
 /** DB已正常关闭后才扫源文件，长文件检查不会持有数据库读锁。 */
-export async function inspectSqliteImportFile(input: SqliteTableImportInspectRequest, target: SqliteImportTarget, expected: SourceIdentity, control: SqliteTableImportControl): Promise<Omit<SqliteImportInspection, 'id' | 'expires' | 'bytes'>> {
+export async function inspectSqliteImportFile(input: SqliteTableImportInspectRequest, target: SqliteImportTarget, expected: SourceIdentity, control: SqliteTableImportControl): Promise<FileImportData> {
   const { assertCurrent: _owner, batchPaths, batchWorkbooks, workbookBatch: _batch, ...file } = input;
   // 同一本工作簿的目录与整文件扫描必须指向相同字节，后续预检和写入继续使用原选工作表。
   const scan = async (filePath: string, identity: SourceIdentity, index: number, offset: number) => {
@@ -171,18 +181,19 @@ export async function inspectSqliteImportRecords(input: SqliteImportFileInput, p
 function issue(report: SqliteTableImportReport, value: SqliteTableImportIssue): void { report.issueCount++; if (report.issues.length < limits.issues) report.issues.push(value); report.truncated = report.issueCount > report.issues.length; }
 const report = (): SqliteTableImportReport => ({ checkedRecords: 0, validRecords: 0, invalidRecords: 0, issueCount: 0, issues: [], truncated: false, complete: false });
 
-function inspectionMembers(inspection: SqliteImportInspection): SqliteImportMember[] {
+function inspectionMembers(inspection: FileImportData): SqliteImportMember[] {
   return inspection.members ?? [{
     filePath: inspection.file.filePath, fileIdentity: inspection.fileIdentity, source: inspection.source, records: inspection.records,
   }];
 }
 
 async function assertInspectionFiles(inspection: SqliteImportInspection, control: SqliteTableImportControl): Promise<void> {
+  if (inspection.typed) return;
   for (const file of inspectionMembers(inspection)) await assertSqliteImportSource(file.filePath, inspection.profile, control, file.fileIdentity);
 }
 
 /** 预检与写入按相同顺序耗尽每份文件，上一份的回读不能替代下一份的完整核验。 */
-async function* readInspectedRows(inspection: SqliteImportInspection, control: SqliteTableImportControl): AsyncGenerator<DataRow> {
+async function* readInspectedRows(inspection: FileImportData, control: SqliteTableImportControl): AsyncGenerator<DataRow> {
   for (const file of inspectionMembers(inspection)) {
     await assertSqliteImportSource(file.filePath, inspection.profile, control, file.fileIdentity);
     let count = 0;
@@ -196,8 +207,9 @@ async function* readInspectedRows(inspection: SqliteImportInspection, control: S
   }
 }
 
-export async function previewSqliteImport(inspection: SqliteImportInspection, input: SqliteTableImportPreviewRequest, control: SqliteTableImportControl): Promise<{ plan?: ImportPlan; report: SqliteTableImportReport }> {
-  const checked = report(); let plan: ImportPlan | undefined;
+export async function previewSqliteImport(inspection: SqliteImportInspection, input: SqliteTableImportPreviewRequest, control: SqliteTableImportControl): Promise<ImportPreview> {
+  if (inspection.typed) throw Error(text.stale);
+  const checked = report(); let plan: FileImportPlan | undefined;
   try {
     await assertInspectionFiles(inspection, control); await assertDatabase(inspection, control);
     const key = input.conflict && !inspection.file.sourceId ? inspection.matchKeys?.find(key => key.id === input.conflict!.keyId) : undefined;
@@ -216,6 +228,60 @@ export async function previewSqliteImport(inspection: SqliteImportInspection, in
     if (!checked.checkedRecords) issue(checked, sqliteTableImportIssue('empty-file'));
   } catch (reason) { control.check(); checked.complete = false; issue(checked, sqliteTableImportIssue(reason instanceof SourceChanged || reason instanceof Error && /变化|替换|移动/.test(reason.message) ? 'source-changed' : 'parse-error')); }
   return { ...(plan && !checked.issueCount && checked.complete ? { plan } : {}), report: checked };
+}
+
+/** 已解析的原值只留在 SQLite 能力表，公开检查结果只包含摘要、映射和目录。 */
+export function inspectSqliteTypedImport(input: SqliteTableImportInspectRecordsInput, target: SqliteImportTarget): TypedImportData {
+  if (input.schemaKey !== target.catalogue.schemaKey || target.profile.sqlite.readOnly) throw Error(text.stale);
+  const { columns, rows } = input, payload = JSON.stringify([columns, rows]);
+  return { ...target, typed: { columns, rows }, source: { sha256: createHash('sha256').update(payload).digest('hex'), bytes: Buffer.byteLength(payload) },
+    records: rows.length, sourceColumns: columns.map((_, index) => `c${index}`), sample: [], sampleOmitted: true };
+}
+
+/** 按真实目录核对映射和非空键，直接绑定原类型参数，避免经文本重新解释。 */
+export function previewSqliteTypedImport(inspection: SqliteImportInspection, input: SqliteTableImportPreviewRecordsInput, control: SqliteTableImportControl): ImportPreview {
+  if (!inspection.typed) throw Error(text.stale);
+  const { columns, rows } = inspection.typed, checked = report();
+  const key = inspection.matchKeys?.find(candidate => candidate.id === input.conflict.keyId);
+  if (!key) { issue(checked, sqliteTableImportIssue('invalid-match-key')); return { report: checked }; }
+  const available = new Map(inspection.columns.map(column => [column.name, column]));
+  const mapped = columns.map(name => available.get(name));
+  for (const [index, column] of mapped.entries()) if (!column || column.generated) issue(checked, sqliteTableImportIssue('invalid-mapping', { target: columns[index] }));
+  if (input.conflict.mode !== 'update-existing') for (const column of inspection.columns)
+    if (!columns.includes(column.name) && !column.generated && !column.nullable && !column.hasDefault && !column.autoGenerated) issue(checked, sqliteTableImportIssue('invalid-mapping', { target: column.name }));
+  if (checked.issueCount) return { report: checked };
+  let statements: ReturnType<typeof buildSqliteImportStatements>;
+  try {
+    statements = buildSqliteImportStatements(inspection.target.table, columns, { mode: input.conflict.mode, key,
+      primaryColumns: inspection.columns.filter(column => column.primary).map(column => column.name) }, sqliteRecordImportLimits.columns);
+  } catch (reason) {
+    if (!(reason instanceof SqliteTableImportMappingError)) throw reason;
+    for (const value of reason.issues) issue(checked, value);
+    return { report: checked };
+  }
+  const matching = new Set(statements.conflict!.matchPositions), boundRows: SqliteValue[][] = [];
+  for (const [index, row] of rows.entries()) {
+    control.check(); const previous = checked.issueCount;
+    for (const [position, value] of row.entries()) {
+      const field = { record: index + 1, target: columns[position] };
+      if (matching.has(position) && value.kind === 'null') issue(checked, sqliteTableImportIssue('null-match-key', field));
+      else if (!sqliteColumnAcceptsTypedRecord(mapped[position]!, inspection.strict, value)) issue(checked, sqliteTableImportIssue('unsafe-affinity', field));
+    }
+    checked.checkedRecords++;
+    if (checked.issueCount === previous) { checked.validRecords++; boundRows.push(row.map(sqliteEditParameter)); } else checked.invalidRecords++;
+  }
+  checked.complete = true;
+  return { ...(checked.issueCount ? {} : { plan: { ...statements, boundRows, warnings: [text.triggers] } }), report: checked };
+}
+
+async function* readImportParameters(inspection: SqliteImportInspection, plan: ImportPlan, control: SqliteTableImportControl): AsyncGenerator<SqliteTableImportConvertedRow> {
+  if ('boundRows' in plan) {
+    for (const parameters of plan.boundRows) yield { ok: true, parameters };
+    return;
+  }
+  if (inspection.typed) throw Error(text.stale);
+  let record = 0;
+  for await (const row of readInspectedRows(inspection, control)) yield plan.convertRow(row, ++record);
 }
 
 /** 来源和预检能力独立TTL，已claim任务只持准确强引用，不再因TTL中断其原事务。 */
@@ -237,11 +303,11 @@ export class SqliteTableImports {
   /** 过期但仍在途的快照继续占原64个/64MiB预算，不能以TTL删除Map来隐去强引用的成本。 */
   private inspectionCount(): number { let count = this.inspections.size; for (const value of this.pendingInspections.keys()) if (this.inspections.get(value.id) !== value) count++; return count; }
   private prune(): void { for (const value of this.previews.values()) if (value.expires <= Date.now()) this.dropPreview(value.id); for (const value of this.inspections.values()) if (value.expires <= Date.now()) this.dropInspection(value.id, false); }
-  publish(value: Omit<SqliteImportInspection, 'id' | 'expires' | 'bytes'>): SqliteTableImportInspectOutput {
+  publish(value: FileImportData | TypedImportData): SqliteTableImportInspectOutput {
     this.prune(); const bytes = Buffer.byteLength(JSON.stringify(value)); if (this.inspectionCount() >= limits.inspections || this.bytes + bytes > limits.previewBytes) throw Error('SQLite导入来源预算已满，请释放旧来源');
     const inspection = { ...value, id: randomUUID(), expires: Date.now() + limits.previewLifetimeMs, bytes }; this.inspections.set(inspection.id, inspection); this.bytes += bytes;
     return { inspectionId: inspection.id, target: { ...inspection.target }, source: { ...inspection.source }, sourceColumns: [...inspection.sourceColumns], sample: structuredClone(inspection.sample), sampleOmitted: inspection.sampleOmitted, records: inspection.records, columns: structuredClone(inspection.columns), strict: inspection.strict, readOnly: inspection.profile.sqlite.readOnly, expiresAt: new Date(inspection.expires).toISOString(),
-      ...(inspection.matchKeys && !inspection.file.sourceId ? { matchKeys: structuredClone(inspection.matchKeys) } : {}),
+      ...(inspection.matchKeys && !inspection.file?.sourceId ? { matchKeys: structuredClone(inspection.matchKeys) } : {}),
       ...(inspection.members ? { files: inspection.members.map(file => ({ name: basename(file.filePath), records: file.records, ...(file.workbook ? { sheet: file.workbook.name } : {}) })) } : {}) };
   }
   inspection(id: string): SqliteImportInspection { this.prune(); const value = this.inspections.get(id); if (!value) throw Error(text.stale); return value; }
@@ -258,18 +324,19 @@ export class SqliteTableImports {
       },
     };
   }
-  publishPreview(inspection: SqliteImportInspection, checked: Awaited<ReturnType<typeof previewSqliteImport>>): SqliteTableImportPreviewOutput {
+  publishPreview(inspection: SqliteImportInspection, checked: ImportPreview): SqliteTableImportPreviewOutput {
     if (this.revokedInspections.has(inspection)) throw Error(text.stale);
-    const common = { inspectionId: inspection.id, target: { ...inspection.target }, source: { ...inspection.source }, records: inspection.records, report: checked.report, warnings: [text.source, text.triggers] };
+    const common = { inspectionId: inspection.id, target: { ...inspection.target }, source: { ...inspection.source }, records: inspection.records, report: checked.report, warnings: inspection.typed ? [text.triggers] : [text.source, text.triggers] };
     if (!checked.plan) return { ok: false, ...common };
-    this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ inspection, sql: checked.plan.sql, mapping: checked.plan.mapping })); if (this.previews.size >= limits.previews || this.bytes + bytes > limits.previewBytes) throw Error('SQLite导入预检预算已满，请释放旧来源');
+    const plan = checked.plan;
+    this.prune(); const bytes = Buffer.byteLength(JSON.stringify({ inspection, sql: plan.sql, parameters: 'boundRows' in plan ? plan.boundRows : plan.mapping })); if (this.previews.size >= limits.previews || this.bytes + bytes > limits.previewBytes) throw Error('SQLite导入预检预算已满，请释放旧来源');
     const value: SqliteImportClaim = { id: randomUUID(), expires: Date.now() + limits.previewLifetimeMs, bytes, inspection, plan: checked.plan, confirmation: 'main.' + inspection.target.table, confirmed: false }; this.previews.set(value.id, value); this.bytes += bytes;
     return { ok: true, ...common, warnings: [...new Set([...common.warnings, ...checked.plan.warnings])], previewId: value.id, sql: value.plan.sql, confirmation: value.confirmation, expiresAt: new Date(value.expires).toISOString() };
   }
   claim(input: SqliteTableImportApplyInput): SqliteImportClaim { this.prune(); const value = this.previews.get(input.previewId); if (!value) throw Error(text.stale); this.dropPreview(value.id); return { ...value, confirmed: value.confirmation === input.confirmation }; }
   release(input: SqliteTableImportReleaseInput): void { if (input.previewId) this.dropPreview(input.previewId); if (input.inspectionId) this.dropInspection(input.inspectionId, true); }
   /** 来源显式释放或写批终态级联未领取能力；已claim writer仍持原快照，不冒充事务取消。 */
-  releaseSource(id: string): void { for (const value of new Set([...this.inspections.values(), ...this.pendingInspections.keys()])) if (value.file.sourceId === id) this.dropInspection(value.id, true); for (const value of this.previews.values()) if (value.inspection.file.sourceId === id) this.dropPreview(value.id); }
+  releaseSource(id: string): void { for (const value of new Set([...this.inspections.values(), ...this.pendingInspections.keys()])) if (value.file?.sourceId === id) this.dropInspection(value.id, true); for (const value of this.previews.values()) if (value.inspection.file?.sourceId === id) this.dropPreview(value.id); }
   releaseConnection(id: string): void { for (const value of new Set([...this.inspections.values(), ...this.pendingInspections.keys()])) if (value.target.connectionId === id) this.dropInspection(value.id, true); for (const value of this.previews.values()) if (value.inspection.target.connectionId === id) this.dropPreview(value.id); }
   settle(value: SqliteImportClaim, outcome: SqliteTableImportOutcome['outcome']): void { if (outcome === 'committed' || outcome === 'unknown') this.dropInspection(value.inspection.id, true); }
 }
@@ -302,8 +369,8 @@ export async function applySqliteImport(driver: SqliteDriverSession, claim: Sqli
       if (!equal(keys, inspection.matchKeys)) throw Error(text.stale);
     }
     stage = 'source'; await assertInspectionFiles(inspection, control); stage = 'transaction'; record('writing'); stage = 'source';
-    for await (const row of readInspectedRows(inspection, control)) {
-      control.check(); if (appliedRows >= inspection.records) throw new SourceChanged(); currentRecord = appliedRows + 1; stage = 'row'; const converted = claim.plan.convertRow(row, currentRecord); if (!converted.ok) { failure = converted.issues[0]; throw Error('SQLite导入原行未通过预检规则'); }
+    for await (const converted of readImportParameters(inspection, plan, control)) {
+      control.check(); if (appliedRows >= inspection.records) throw new SourceChanged(); currentRecord = appliedRows + 1; stage = 'row'; if (!converted.ok) { failure = converted.issues[0]; throw Error('SQLite导入原行未通过预检规则'); }
       let sql = plan.insert, parameters = converted.parameters, count: 'inserted' | 'matchedUpdates' | 'skippedExisting' | 'skippedMissing' = 'inserted';
       if (plan.conflict) {
         const key = plan.conflict.matchPositions.map(index => converted.parameters[index]);

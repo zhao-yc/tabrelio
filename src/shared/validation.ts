@@ -103,7 +103,7 @@ import { tableHistogramSchema } from './tableHistogram';
 import { sqliteImportSourceInspectSchema, sqliteImportSourceReleaseSchema } from './sqliteImportSource';
 import { sqliteIndexesInspectSchema, sqliteIndexesPreviewSchema, sqliteIndexesApplySchema, sqliteIndexesReleaseSchema } from './sqliteIndexes';
 import { sqliteTableCreatePreviewSchema, sqliteTableCreateApplySchema, sqliteTableCreateReleaseSchema, sqliteTransferDependenciesSchema } from './sqliteTableCreate';
-import { sqliteTableImportInspectSchema, sqliteTableImportPreviewSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema } from './sqliteTableImport';
+import { sqliteTableImportInspectSchema, sqliteTableImportInspectRecordsSchema, sqliteTableImportPreviewSchema, sqliteTableImportPreviewRecordsSchema, sqliteTableImportApplySchema, sqliteTableImportReleaseSchema } from './sqliteTableImport';
 import { sqlSyntaxCheckLimits } from './sqlSyntaxCheck';
 import { sqliteQueryExportSchema, sqliteQueryExportSourceSchema } from './sqliteQueryExport';
 import { sqliteTableExportSchema, sqliteWorkbookExportSchema } from './sqliteTableExport';
@@ -556,7 +556,9 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'sqlite.tableCreate.apply': sqliteTableCreateApplySchema,
   'sqlite.tableCreate.release': sqliteTableCreateReleaseSchema,
   'sqlite.tableImport.inspect': sqliteTableImportInspectSchema,
+  'sqlite.tableImport.inspectRecords': sqliteTableImportInspectRecordsSchema,
   'sqlite.tableImport.preview': sqliteTableImportPreviewSchema,
+  'sqlite.tableImport.previewRecords': sqliteTableImportPreviewRecordsSchema,
   'sqlite.tableImport.apply': sqliteTableImportApplySchema,
   'sqlite.tableImport.release': sqliteTableImportReleaseSchema,
   'sqlite.importSource.inspect': sqliteImportSourceInspectSchema,
