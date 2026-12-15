@@ -533,6 +533,9 @@ export interface CommandMap {
   'mysql.dataTransfer.crossPreview': { input: import('./postgresMysqlTransfer').CrossEngineTransferPreviewInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferPreview };
   'mysql.dataTransfer.crossApply': { input: import('./postgresMysqlTransfer').CrossEngineTransferApplyInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferResult };
   'mysql.dataTransfer.crossRelease': { input: { previewId: string }; output: void };
+  'mysql.dataTransfer.sqlitePreview': { input: import('./postgresMysqlTransfer').SqliteMysqlTransferPreviewInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferPreview };
+  'mysql.dataTransfer.sqliteApply': { input: { source: { connectionId: string; database: 'main' }; target: import('./mysqlDataTransfer').MysqlDataTransferEndpoint;
+    taskId: string; previewId: string; confirmed: true }; output: import('./postgresMysqlTransfer').PostgresMysqlTransferResult };
   'mysql.stagedTable.preview': { input: import('./mysqlStagedTable').MysqlStagedTableInput; output: import('./mysqlStagedTable').MysqlStagedTablePreview };
   'mysql.stagedTable.apply': { input: import('./mysqlStagedTable').MysqlStagedTableApply; output: import('./mysqlStagedTable').MysqlStagedTableResult };
   'mysql.stagedTable.release': { input: { connectionId: string; token: string }; output: void };

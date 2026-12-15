@@ -666,6 +666,17 @@ export class Engine {
       case 'mysql.dataTransfer.crossRelease':
         this.postgresMysqlTransfers.release(input.previewId, input.owner);
         return this.mysqlPostgresTransfers.release(input.previewId, input.owner);
+      case 'mysql.dataTransfer.sqlitePreview':
+      case 'mysql.dataTransfer.sqliteApply': {
+        const { targetProfile, connectionRevision, owner, snapshot, ...request } = input;
+        if ((targetProfile?.dialect !== 'mysql' && targetProfile?.dialect !== 'mariadb') ||
+            targetProfile.id !== request.target.connectionId || snapshot?.sqliteSnapshot !== true)
+          throw Error('缺少可信的 SQLite 来源快照或 MySQL／MariaDB 目标连接');
+        this.copySourceProfile({ connectionId: request.target.connectionId, profile: targetProfile });
+        return this.withConnectionUse(request.target.connectionId, async () => command === 'mysql.dataTransfer.sqlitePreview'
+          ? this.postgresMysqlTransfers.previewSqlite(request, snapshot, connectionRevision, owner)
+          : this.postgresMysqlTransfers.applySqlite(request, snapshot, connectionRevision, owner));
+      }
       case 'mysql.stagedTable.preview':
       case 'mysql.stagedTable.apply': {
         const { connectionRevision, owner, profile, ...request } = input;

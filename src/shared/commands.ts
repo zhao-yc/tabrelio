@@ -104,6 +104,7 @@ export const publicCommands: Record<Command, true> = {
   'mysql.dataTransfer.fields': true, 'mysql.dataTransfer.dependencies': true,
   'mysql.dataTransfer.preview': true, 'mysql.dataTransfer.apply': true, 'mysql.dataTransfer.release': true,
   'mysql.dataTransfer.crossPreview': true, 'mysql.dataTransfer.crossApply': true, 'mysql.dataTransfer.crossRelease': true,
+  'mysql.dataTransfer.sqlitePreview': true, 'mysql.dataTransfer.sqliteApply': true,
   'mysql.stagedTable.preview': true, 'mysql.stagedTable.apply': true, 'mysql.stagedTable.release': true,
   'mysql.sqlFile.choose': true, 'mysql.sqlFile.execute': true,
   'mysql.sqlFile.inspect': true, 'mysql.sqlFile.cancelInspection': true,

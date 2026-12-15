@@ -56,6 +56,7 @@ function fixture(filterGroup: FilterGroup | undefined = undefined, restoredDraft
     checkedRange: { toggle: vi.fn() }, isGridContextKey: vi.fn(() => false), tableEdits: new TableEditWorkspace(), workspaceText, connection: {}, workspaceSkipLoad: { current: undefined }, selectedRowsRef: { current: new Set() }, applyRecovery: new TableApplyRecovery(), publishApplyRecovery: vi.fn(), tableApplyRecoveryZh,
     // 勾选转入用途在本组未打开；保留原blocked/load/reloadBlocked的真实可空初值。
     rowTransferDialog: null, rowTransferIntent: { current: null }, rowTransferSource: { current: null },
+    sqliteTransfer: undefined,
     // JOIN对话框是新增的真实blocked依赖；旧跨页场景保持未打开的生产初值。
     foreignKeyJoinDialog: null,
     // 提取的真实选择/load及blocked表达式引用这些意图；旧跨页场景均未打开，保持生产初值。
@@ -178,7 +179,7 @@ describe('D04与现有TableTab工具的混合正负向接线', () => {
     expect(c.getRecordPageContext().scope).toBe(scope); expect(f.select).not.toHaveBeenCalled();
     expect(c.selectionRef.current).toBeUndefined(); expect(f.gate.pending).toBe(false);
   });
-  it.each(['previewing', 'preview', 'busy', 'referenceBusy', 'applying', 'preferencesPending', '布局面板', '模态', '外键读取'])('%s阻止跨页且四种表工具维持独立busy保护', kind => {
+  it.each(['previewing', 'preview', 'busy', 'referenceBusy', 'sqliteTransfer', 'applying', 'preferencesPending', '布局面板', '模态', '外键读取'])('%s阻止跨页且四种表工具维持独立busy保护', kind => {
     const f = fixture(), c = f.context;
     if (kind === '布局面板') c.showPreferences = true;
     else if (kind === '模态') c.document.querySelector.mockReturnValue({});

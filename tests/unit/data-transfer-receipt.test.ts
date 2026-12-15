@@ -69,6 +69,21 @@ describe('任务中心数据传输回执', () => {
     }
   });
 
+  it('SQLite 到 MySQL 的回执按原任务恢复，并保留执行前拦截或已提交的结果', () => {
+    const cross: DataTransferReceipt = { ...pending, kind: 'cross-engine',
+      source: { connection: 'SQLite 来源', database: 'main', dialect: 'sqlite' } };
+    const task = { id: 'sqlite-mysql', kind: 'mysql.dataTransfer.sqliteApply', status: 'running', progress: 0, message: '',
+      startedAt: '2026-12-15T12:00:00.000Z' } satisfies TaskRecord;
+    const blocked = finishDataTransferReceipt(cross, { status: 'notSent', message: '来源发生变化' });
+    expect(recoverDataTransferTask({ ...task, dataTransferReceipt: blocked })).toMatchObject({
+      status: 'failed', dataTransferReceipt: { outcome: 'not-sent' },
+    });
+    const committed = finishDataTransferReceipt(cross, { status: 'committed', tables: [{ target: '目标表', records: 7 }] });
+    expect(recoverDataTransferTask({ ...task, dataTransferReceipt: committed })).toMatchObject({
+      status: 'completed', dataTransferReceipt: { outcome: 'completed', tables: [{ name: '目标表', structure: 'existing', rows: 7 }] },
+    });
+  });
+
   it('PostgreSQL 失败时只记录事务结算，成功时区分视图和实际写入行数', () => {
     const postgres: DataTransferReceipt = { ...pending, kind: 'postgresql-batch',
       source: { ...pending.source, dialect: 'postgresql' }, target: { ...pending.target, dialect: 'postgresql' },

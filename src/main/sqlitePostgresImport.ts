@@ -25,7 +25,7 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
       parameters: [source.table], maxRows: 2, onBatch: batch => { check(); kinds.push(...batch.rows.map(row => row[0])); },
     });
     if (kindResult.statements[0]?.truncated || kinds.length !== 1 || kinds[0] !== 'table' || /^sqlite_/i.test(source.table))
-      throw Error('只有 SQLite 普通用户表可传输到 PostgreSQL');
+      throw Error('只有 SQLite 普通用户表可跨引擎传输');
     const catalogue = await readSqliteTableCatalogue(driver, source.table, control);
     const header = catalogue.columns.map(column => column.name);
     const plan = buildSqliteTableSelect({ ...source, database: 'main', taskId, offset: 0, limit: 1, sort: [] },
@@ -83,7 +83,7 @@ export function readSqlitePostgresSource(driver: SqliteDriverSession, source: Sq
   });
 }
 
-/** 临时数据仅存在于确认后的在途任务；文件随事务回执释放，目录和文件只清理原身份。 */
+/** 临时数据仅存在于在途任务；文件随任务回执释放，目录和文件只清理原身份。 */
 export async function createSqlitePostgresSpool() {
   const created = await mkdtemp(join(tmpdir(), 'dbark-sqlite-postgres-'));
   let directory = created;

@@ -35,8 +35,9 @@ export const dataTransferReceiptSchema = z.object({
   const mysqlFamily = receipt.kind === 'mysql-family';
   const sqlite = receipt.kind === 'sqlite';
   const postgres = receipt.kind === 'postgresql-single' || receipt.kind === 'postgresql-batch';
+  const sqliteToMysql = receipt.kind === 'cross-engine' && sourceSqlite && receipt.source.database === 'main' && !targetSqlite && !targetPostgres;
   const dialectsMatch = sqlite ? sourceSqlite && targetSqlite && receipt.source.database === 'main' && receipt.target.database === 'main'
-    : !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
+    : sqliteToMysql || !sourceSqlite && !targetSqlite && (postgres ? sourcePostgres && targetPostgres : mysqlFamily ? !sourcePostgres && !targetPostgres : sourcePostgres !== targetPostgres);
   return dialectsMatch && (mysqlFamily || !receipt.dataOutcome) && (mysqlFamily || sqlite || !receipt.triggers) &&
     (receipt.outcome !== 'pending' || (mysqlFamily && receipt.dataOutcome !== undefined && receipt.tables.length > 0 ||
       !receipt.tables.length && !receipt.triggers && !receipt.dataOutcome)) &&
@@ -66,9 +67,10 @@ const transferCommands = {
   'postgresql-single': 'postgres.tableTransfer.apply', 'postgresql-batch': 'postgres.tableTransfer.batch.apply',
   sqlite: 'sqlite.tableCreate.apply',
 } as const satisfies Record<DataTransferReceipt['kind'], string>;
-export type DataTransferApplyCommand = typeof transferCommands[keyof typeof transferCommands];
+const sqliteMysqlApply = 'mysql.dataTransfer.sqliteApply';
+export type DataTransferApplyCommand = typeof transferCommands[keyof typeof transferCommands] | typeof sqliteMysqlApply;
 export function isDataTransferApplyCommand(command: string): command is DataTransferApplyCommand {
-  return Object.values(transferCommands).some(value => value === command);
+  return command === sqliteMysqlApply || Object.values(transferCommands).some(value => value === command);
 }
 
 export const dataTransferReceiptZh = {
@@ -85,7 +87,7 @@ export const dataTransferReceiptZh = {
 } as const;
 
 export function dataTransferReceiptTaskKind(receipt: DataTransferReceipt): DataTransferApplyCommand {
-  return transferCommands[receipt.kind];
+  return receipt.kind === 'cross-engine' && receipt.source.dialect === 'sqlite' ? sqliteMysqlApply : transferCommands[receipt.kind];
 }
 
 export function dataTransferTaskStatus(receipt: DataTransferReceipt, status: TaskRecord['status']): TaskRecord['status'] {
@@ -177,7 +179,8 @@ export function finishDataTransferReceipt(receipt: DataTransferReceipt,
   } else if (receipt.kind === 'cross-engine' && result.status === 'committed' && Array.isArray(result.tables)) {
     candidate = { ...receipt, outcome: 'completed', tables: result.tables.map(projectTransferredObject) };
   } else if (receipt.kind === 'cross-engine' && !('tables' in result)) {
-    const outcomes = { rolledBack: 'rolled-back', notPublished: 'not-published', publishedUnverified: 'published-unverified', unknown: 'unknown' } as const;
+    const outcomes = { rolledBack: 'rolled-back', notSent: 'not-sent', notPublished: 'not-published',
+      publishedUnverified: 'published-unverified', unknown: 'unknown' } as const;
     candidate = { ...receipt, outcome: outcomes[result.status] };
   }
   const parsed = dataTransferReceiptSchema.safeParse(candidate);

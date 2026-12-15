@@ -2,8 +2,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { PostgresConnectionProfile } from '../shared/contracts';
 import { mysqlDataTransferLimits as limits, type MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
-import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
-  type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
+import { crossTransferCreatesTable, crossTransferUsesKey, postgresMysqlTransferApplySchema, postgresMysqlTransferPreviewSchema,
+  sqliteMysqlTransferApplySchema, sqliteMysqlTransferPreviewSchema, type PostgresMysqlTransferPreview,
+  type PostgresMysqlTransferApplyInput, type PostgresMysqlTransferPreviewInput, type PostgresMysqlTransferResult } from '../shared/postgresMysqlTransfer';
 import { orderTransferTables, readTransferRows, transferRowsWhere, writeTransferRows, type TransferContext, type TransferRows, type TransferRowTable,
   type TransferTable } from './mysqlDataTransfer';
 import { appendTransferSummary, readTransferTargetGrants, readTransferWriteTarget } from './mysqlDataTransferExisting';
@@ -18,13 +19,15 @@ import { postgresMysqlMatchCounts, readPostgresMysqlMatches } from './postgresMy
 import { openPostgresMysqlRows, withPostgresMysqlSource } from './postgresMysqlTransferRows';
 import { PostgresMysqlCreateTasks } from './postgresMysqlCreateTasks';
 import { structureTaskQuery } from './structureDefinition';
+import { readSqliteMysqlRows, type SqliteMysqlSnapshot } from './sqliteMysqlTransferRows';
 
 interface Evidence { stamp: string; rows: TransferRows; }
+type TransferSource = PostgresConnectionProfile | SqliteMysqlSnapshot;
 interface Plan {
   input: PostgresMysqlTransferPreviewInput; evidence: Evidence[]; targetStamps: string[];
   matches: (ReturnType<typeof transferMergeFacts> | undefined)[];
   replacements: (TransferRows | undefined)[];
-  key: Buffer; expires: number; revision: number; owner: string;
+  key: Buffer; expires: number; revision: number; owner: string; sqlite: boolean;
 }
 interface TargetEntry {
   table: TransferTable; write: TransferRowTable; stamp: string; defaults: string[];
@@ -153,8 +156,18 @@ async function observeReplacements(context: TransferContext, endpoint: MysqlData
   return observed;
 }
 
-async function streamSource(context: TransferContext, input: PostgresMysqlTransferPreviewInput, profile: PostgresConnectionProfile,
+async function streamSource(context: TransferContext, input: PostgresMysqlTransferPreviewInput, profile: TransferSource,
   tables: TransferRowTable[], key: Buffer, staging?: MysqlDataTransferStaging, expected?: Evidence[]): Promise<Evidence[]> {
+  if ('sqliteSnapshot' in profile) {
+    const stamp = JSON.stringify([profile.schemaKey, profile.sha256]);
+    if (expected && stamp !== expected[0].stamp) throw Error('SQLite 来源在预览后已变化，请重新预览');
+    const names = input.tables[0].fields.map(field => field.source);
+    const rows = staging ? await staging.stageRows(context.checkCancelled,
+      accept => readSqliteMysqlRows(profile, names, tables[0], key, context.checkCancelled, accept)) :
+      await readSqliteMysqlRows(profile, names, tables[0], key, context.checkCancelled);
+    if (expected && !sameRows(rows, expected[0].rows)) throw Error('SQLite 来源记录已变化，请重新预览');
+    return [{ stamp, rows }];
+  }
   return withPostgresMysqlSource(context, input.source, profile, async connection => {
     const budget = { rows: limits.rows as number, bytes: limits.bytes as number };
     const evidence: Evidence[] = [];
@@ -192,6 +205,17 @@ export class PostgresMysqlTransferTasks {
   async preview(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferPreview> {
     const input = postgresMysqlTransferPreviewSchema.parse(value);
     if (crossTransferCreatesTable(input.tables[0].mode)) return this.creations.preview(input, source, revision, owner);
+    return this.previewExisting(input, source, revision, owner);
+  }
+
+  previewSqlite(value: unknown, snapshot: SqliteMysqlSnapshot, revision: number, owner: string) {
+    const { source, target, taskId, table, mode, key, fields } = sqliteMysqlTransferPreviewSchema.parse(value);
+    return this.previewExisting({ source: { connectionId: source.connectionId, database: source.database }, target, taskId,
+      tables: [{ source: source.table, target: table, mode, key, fields }] }, snapshot, revision, owner);
+  }
+
+  private async previewExisting(input: PostgresMysqlTransferPreviewInput, source: TransferSource, revision: number,
+    owner: string): Promise<PostgresMysqlTransferPreview> {
     for (const [id, plan] of this.previews) if (plan.expires <= this.now()) this.release(id, plan.owner);
     if (!owner || this.running || this.previews.size >= 8) throw Error('跨引擎数据传输正在运行或预览已达上限');
     this.running = true;
@@ -218,7 +242,8 @@ export class PostgresMysqlTransferTasks {
       });
       const previewId = randomUUID(), expires = this.now() + limits.ttlMs;
       this.previews.set(previewId, { input, evidence: result.evidence, targetStamps: result.targets.entries.map(entry => entry.stamp),
-        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, key, expires, revision, owner });
+        matches: result.observed.map(entry => entry.facts), replacements: result.replacements, key, expires, revision, owner,
+        sqlite: 'sqliteSnapshot' in source });
       return { previewId, expiresAt: new Date(expires).toISOString(), tables, records: tables.reduce((count, table) => count + table.records, 0),
         ...(tables.some(table => table.replacement) ? { confirmation: input.target.database } : {}) };
     } catch (error) {
@@ -230,9 +255,18 @@ export class PostgresMysqlTransferTasks {
   async apply(value: unknown, source: PostgresConnectionProfile, revision: number, owner: string): Promise<PostgresMysqlTransferResult> {
     const input = postgresMysqlTransferApplySchema.parse(value);
     if (this.creations.has(input.previewId)) return this.creations.apply(input, source, revision, owner);
+    return this.applyExisting(input, source, revision, owner);
+  }
+
+  applySqlite(value: unknown, snapshot: SqliteMysqlSnapshot, revision: number, owner: string) {
+    return this.applyExisting(sqliteMysqlTransferApplySchema.parse(value), snapshot, revision, owner);
+  }
+
+  private async applyExisting(input: PostgresMysqlTransferApplyInput, source: TransferSource, revision: number,
+    owner: string): Promise<PostgresMysqlTransferResult> {
     const plan = this.previews.get(input.previewId);
     if (this.running) throw Error('跨引擎数据传输正在运行');
-    if (!plan || plan.owner !== owner || plan.revision !== revision || plan.expires <= this.now() ||
+    if (!plan || plan.sqlite !== ('sqliteSnapshot' in source) || plan.owner !== owner || plan.revision !== revision || plan.expires <= this.now() ||
       !sameEndpoint(input.source, plan.input.source) || !sameEndpoint(input.target, plan.input.target)) throw Error('数据传输预览已失效，请重新预览');
     if (plan.replacements.some(Boolean) && input.confirmation !== plan.input.target.database)
       throw Error('请准确输入预览中的目标数据库名称以确认替换');
@@ -304,7 +338,10 @@ export class PostgresMysqlTransferTasks {
           if (commitSubmitted) return { status: 'unknown', message: '目标提交结果未知，请核对目标记录后再操作' };
           try { await structureTaskQuery(context, 'ROLLBACK'); }
           catch { if (writeStarted) return { status: 'unknown', message: '目标事务回滚未获确认，请核对目标记录后再操作' }; }
-          if (!writeStarted) throw reason;
+          if (!writeStarted) {
+            if (plan.sqlite) return { status: 'notSent', message: reason instanceof Error ? reason.message : stage };
+            throw reason;
+          }
           const code = (reason as { code?: unknown })?.code;
           const serverCode = typeof code === 'string' && /^ER_[A-Z0-9_]{1,80}$/.test(code) ? '（' + code + '）' : '';
           return { status: 'rolledBack', message: stage + serverCode + '，本批记录均已回滚' };

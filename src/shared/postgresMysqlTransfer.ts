@@ -3,7 +3,7 @@ import type { FileImportConflictCounts } from './fileImportConflict';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferEndpointSchema, mysqlDataTransferLimits as limits } from './mysqlDataTransfer';
 import { parsePostgresCatalogName } from './postgresSql';
-import { isPostgresTableFiltered, postgresAdvancedTableFilterSchema, postgresTableTargetSchema } from './postgresTable';
+import { isPostgresTableFiltered, postgresAdvancedTableFilterSchema, postgresTableTargetSchema, sqlitePostgresSourceSchema } from './postgresTable';
 import { postgresTableReplacementSchema } from './postgresTableTransfer';
 
 export const postgresMysqlTransferTitle = 'PostgreSQL → MySQL／MariaDB 数据传输';
@@ -89,6 +89,19 @@ export const crossEngineTransferPreviewSchema = z.union([postgresMysqlTransferPr
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 
+const sqliteEndpoint = sqlitePostgresSourceSchema.pick({ connectionId: true }).extend({ database: z.literal('main') });
+export const sqliteMysqlTransferPreviewSchema = z.object({
+  ...task, source: sqlitePostgresSourceSchema.extend(sqliteEndpoint.shape), target: mysqlDataTransferEndpointSchema,
+  table: mysqlBackupTableName, mode: z.enum(['append', ...keyedModes]), key: matchKey,
+  fields: fields.refine(mapping => new Set(mapping.map(field => field.source)).size === mapping.length &&
+    new Set(mapping.map(field => field.target.toLowerCase())).size === mapping.length, '源字段和目标字段均不能重复映射'),
+}).strict().refine(mappedMatchKey, keyError).refine(input =>
+  new TextEncoder().encode(JSON.stringify(input.source.filters)).length <= limits.filterBytes, 'SQLite 来源筛选超过字节上限');
+export const sqliteMysqlTransferApplySchema = z.object({
+  ...task, source: sqliteEndpoint, target: mysqlDataTransferEndpointSchema, previewId: z.uuid(), confirmed: z.literal(true),
+}).strict();
+export type SqliteMysqlTransferPreviewInput = z.infer<typeof sqliteMysqlTransferPreviewSchema>;
+
 export type PostgresMysqlTransferPreviewInput = z.infer<typeof postgresMysqlTransferPreviewSchema>;
 export type PostgresMysqlTransferApplyInput = z.infer<typeof postgresMysqlTransferApplySchema>;
 export type PostgresMysqlTransferTable = z.infer<typeof table>;
@@ -108,4 +121,4 @@ export interface PostgresMysqlTransferPreview {
 }
 export type PostgresMysqlTransferResult = { status: 'committed'; tables: { target: string; records: number; created?: true;
   counts?: FileImportConflictCounts; deleted?: number }[]; message?: string } |
-  { status: 'rolledBack' | 'notPublished' | 'publishedUnverified' | 'unknown'; message: string };
+  { status: 'rolledBack' | 'notSent' | 'notPublished' | 'publishedUnverified' | 'unknown'; message: string };

@@ -47,6 +47,8 @@ import { ArrowDownToLine, ArrowUpFromLine, ChevronLeft, ChevronRight, CopyPlus, 
 import type { FilterRule, FilterGroup, SortRule, SqlPreview, TableInfo, TablePage, ResultExportData } from '../../shared/contracts';
 import { cellPreview, cellText, errorMessage, invoke, ownCell, rowEqual, uid } from '../lib';
 import { acquireWorkspaceBusy, useWorkspace, type WorkspaceBusyLease, type WorkspaceTab } from '../store';
+import { sqliteMysqlTransferZh } from '../locales/sqliteMysqlTransfer.zh-CN';
+import { SqliteMysqlTransferDialog } from './SqliteMysqlTransferDialog';
 import { SqlEditor } from './SqlEditor';
 import { ErrorBox, Modal, Spinner } from './ui';
 import { collectChanges, discardDraftCells, discardDraftRow, draftCellsChanged, draftRowChanged, newDraftRow, type DraftRow } from '../dataChanges';
@@ -240,6 +242,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
   const columnChooser = useTableColumnChooser(JSON.stringify([tab.connectionId, connectionVersion, tab.database, tab.table]));
   const presetUiEpoch=useRef(0);
   const [info, setInfo] = useState<TableInfo | null>(null); const [page, setPage] = useState<TablePage | null>(null);
+  const [sqliteTransfer, setSqliteTransfer] = useState<{ version: number; committed: boolean }>();
   const [pageRequest, setPageRequest] = useState<number | { from: number }>(1);
   const pageIndex = typeof pageRequest === 'number' ? pageRequest : page?.page ?? pageRequest.from;
   const lastPageRead = useRef<TableLastPageRead | undefined>(undefined), [lastPageStopping, setLastPageStopping] = useState(false);
@@ -417,7 +420,7 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
     rowsRef.current = next; setRowsState(next); useWorkspace.getState().setDirty(tab.id, collectChanges(tableEdits.allRows(next)).length > 0 || inputDirtyRef.current);
   }
   const applyingRef = useRef(applying); applyingRef.current = applying;
-  const blocked = busy || referenceBusy || !!rowTransferDialog || !!foreignKeyJoinDialog || !!childReferenceDialog || !!tableStatisticsDialog || !!tableValueOptionsDialog || !!filteredExportDialog || !!filteredUpdateDialog || !!filteredDeleteDialog || !!filteredSelectDialog || applying || preferencesPending || previewing || !!preview || copyPending; const blockedRef = useRef(blocked); blockedRef.current = blocked;
+  const blocked = busy || referenceBusy || !!sqliteTransfer || !!rowTransferDialog || !!foreignKeyJoinDialog || !!childReferenceDialog || !!tableStatisticsDialog || !!tableValueOptionsDialog || !!filteredExportDialog || !!filteredUpdateDialog || !!filteredDeleteDialog || !!filteredSelectDialog || applying || preferencesPending || previewing || !!preview || copyPending; const blockedRef = useRef(blocked); blockedRef.current = blocked;
   const changes = useMemo(() => collectChanges(tableEdits.allRows(rows)), [rows, tableEdits.revision]);
   const loadGeneration = useRef(0);
   const recordPages = useRef(new RecordPageNavigation()).current;
@@ -2711,6 +2714,11 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       onClick={clearTableFilters}>{tableFilterEnabledZh.clear}</button> },
     { key: 'sort', content: (<button aria-label={sortText.entry} title={sortText.hint} className={sortPanel || sort.length ? 'selected' : ''} disabled={!sortPanelAvailable} onClick={openSortPanel}>{sortText.entry}{sort.length ? ` (${sort.length})` : ''}</button>) },
     { key: 'import', content: (<button onClick={() => onTransfer('import')}><ArrowDownToLine size={14}/>{zh.common.import}</button>) },
+    { key: 'sqlite-transfer', content: <button type="button"
+      disabled={blocked || gridEditing || externalStale || !page || info?.objectKind !== 'table' || info.engine !== 'InnoDB' || !!changes.length || record.hasInput()}
+      onClick={() => { if (tableToolbarCurrent()) setSqliteTransfer({ version: connectionVersion, committed: false }); }}>
+      {sqliteMysqlTransferZh.entry}
+    </button> },
     { key: 'export', content: (<button onClick={() => onTransfer('export')}><ArrowUpFromLine size={14}/>{zh.common.export}</button>) }
   ]}
   more={<>
@@ -2868,6 +2876,16 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       <button type="button" disabled={!statisticsAvailable || !countPageAvailable} title={tableStatisticsZh.countHint} onClick={() => openTableStatistics(true)}>{tableStatisticsZh.countTitle}</button>
       <span aria-live="polite" title={visiblePageCount === undefined ? undefined : tableStatisticsZh.recentCountHint}>{visiblePageCount === undefined ? '' : tableStatisticsZh.recentCount(visiblePageCount)}</span>
     </div>
+    {sqliteTransfer && <SqliteMysqlTransferDialog target={{ connectionId: base.connectionId, database: base.database }} table={base.table}
+      tabId={tab.id} isCurrent={() => sqliteTransfer.version === connectionVersion && tableTabCurrent(true)}
+      onClose={() => {
+        setSqliteTransfer(undefined);
+        if (sqliteTransfer.committed && tableTabCurrent(true)) { checkedExport.clear(); void load(); }
+      }}
+      onCommitted={() => {
+        setSqliteTransfer(previous => previous && { ...previous, committed: true });
+        setExternalStale(true);
+      }}/>}
     {rowTransferDialog && <ResultInsertDialog intent={rowTransferDialog.intent} sourceMode={rowTransferDialog.collected ? 'table-collection' : 'table-selection'} fixed={incomingTransfer.current?.fixed} onActivity={rowTransferActivity} onClose={() => closeRowTransfer(rowTransferDialog.intent)} onCommitted={output => {
       if (rowTransferIntent.current === rowTransferDialog.intent && incomingTransfer.current) incomingTransfer.current.committed = true;
       useWorkspace.getState().notify(rowTransferText.committed(output.rows));

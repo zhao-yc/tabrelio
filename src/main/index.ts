@@ -33,6 +33,8 @@ import { sameConnectionFamily } from '../shared/connectionDialect';
 import { postgresTableExportExtension, type PostgresImportKey, type PostgresSqliteImportPreviewInput, type PostgresTableImportCheckInput, type PostgresTableImportChooseInput } from '../shared/postgresTable';
 import { createSqlitePostgresSpool, type SqlitePostgresPreview } from './sqlitePostgresImport';
 import { sqlitePostgresImportOptions, type PostgresSqliteImportSource } from '../engine/postgres/sqliteImportSnapshot';
+import type { SqliteMysqlSnapshot } from '../engine/sqliteMysqlTransferRows';
+import type { SqliteMysqlTransferPreviewInput } from '../shared/postgresMysqlTransfer';
 import { inspectPostgresCopySource, preflightPostgresCopySource } from '../engine/postgres/copyImportFile';
 import { inspectPostgresRestoreSql, inspectPostgresSqlFile, type PostgresSqlFileSource } from '../engine/postgres/sqlFile';
 import { postgresSqlFileTitle, type PostgresSqlFileChooseInput, type PostgresSqlFileResult } from '../shared/postgresSqlFile';
@@ -1261,6 +1263,8 @@ interface SqlitePostgresImportGrant {
   conflictKeys: PostgresImportKey[]; revision: number; expires: number;
 }
 const postgresSqliteImports = new WeakMap<object, SqlitePostgresImportGrant>();
+const sqliteMysqlTransfers = new WeakMap<object, { previewId: string; request: SqliteMysqlTransferPreviewInput;
+  revision: number; expires: number; schemaKey: string; sha256: string }>();
 const postgresImportChecks = new Map<string, { owner: ColumnsInvocation; controller: AbortController }>();
 const mysqlViewRenamePlans = new Map<string, {
   owner: ColumnsInvocation; target: MysqlViewRenameTarget; revision: number; expires: number; stamp: string;
@@ -2915,9 +2919,11 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   if (command === 'schema.tableChecks.release') return tableChecksMain.release(checkRequest!, input);
   // 纯能力释放先同步撤销父及关联预览，退出/保存锁不得阻止精确回收。
   if (command === 'schema.columns.release') return columnsMain.release(columnRequest!, input);
-  const dataTransfer = command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
+  const sqliteMysqlPreview = command === 'mysql.dataTransfer.sqlitePreview', sqliteMysqlApply = command === 'mysql.dataTransfer.sqliteApply';
+  const sqliteMysqlTransfer = sqliteMysqlPreview || sqliteMysqlApply;
+  const dataTransfer = sqliteMysqlTransfer || command === 'mysql.dataTransfer.preview' || command === 'mysql.dataTransfer.apply' ||
     command === 'mysql.dataTransfer.crossPreview' || command === 'mysql.dataTransfer.crossApply';
-  const transferApply = command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';
+  const transferApply = sqliteMysqlApply || command === 'mysql.dataTransfer.apply' || command === 'mysql.dataTransfer.crossApply';
   const structureSyncApply = command === 'schema.compareApply' || command === 'schema.compareBatchApply';
   if (dataTransfer) {
     if (shuttingDown) throw Error('客户端正在退出，不能开始数据传输');
@@ -4094,6 +4100,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
   let releaseTarget: (() => void) | undefined;
   let filteredExportLease: TableFilteredExportMainLease | undefined;
   let sqliteImportSpool: Awaited<ReturnType<typeof createSqlitePostgresSpool>> | undefined;
+  let sqliteMysqlRequest: SqliteMysqlTransferPreviewInput | undefined;
   let sentToEngine = false;
   let writeTraceOwner: { operationId: string; trace?: import('../shared/tableWriteTrace').TableWriteTrace } | undefined;
   const previewConnectionRevision = command === 'table.preview' ? store.connectionRevision() : 0;
@@ -4190,17 +4197,62 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     if (command.startsWith('mysql.dataTransfer.')) {
       columnsMain.assertCapturedOwner(columns);
       input = { ...input, owner: networkCompareOwner(columns!), connectionRevision: store.connectionRevision() };
+      const document = columns!.owner.document;
+      if (command === 'mysql.dataTransfer.crossRelease' && sqliteMysqlTransfers.get(document)?.previewId === input.previewId)
+        sqliteMysqlTransfers.delete(document);
       if (dataTransfer) {
         connectionConfig.assertAvailable(input.source.connectionId); connectionConfig.assertAvailable(input.target.connectionId);
         const sourceProfile = store.resolveConnection(input.source.connectionId), targetProfile = store.resolveConnection(input.target.connectionId);
-        input = { ...input, sourceProfile, targetProfile };
+        if (sqliteMysqlTransfer && (sourceProfile.dialect !== 'sqlite' || targetProfile.dialect !== 'mysql' && targetProfile.dialect !== 'mariadb'))
+          throw Error('需要已保存的 SQLite 来源连接和 MySQL／MariaDB 目标连接');
+        input = sqliteMysqlTransfer ? { ...input, targetProfile } : { ...input, sourceProfile, targetProfile };
         if (transferApply && taskId) {
-          if (sourceProfile.dialect === 'sqlite' || targetProfile.dialect === 'sqlite') throw Error('双端数据传输需要 MySQL、MariaDB 或 PostgreSQL 连接');
+          if (!sqliteMysqlTransfer && (sourceProfile.dialect === 'sqlite' || targetProfile.dialect === 'sqlite'))
+            throw Error('双端数据传输需要 MySQL、MariaDB 或 PostgreSQL 连接');
           registerDataTransferReceipt(tasks.get(taskId)!, command === 'mysql.dataTransfer.apply' ? 'mysql-family' : 'cross-engine',
             { connection: sourceProfile.name, database: input.source.database, dialect: sourceProfile.dialect },
             { connection: targetProfile.name, database: input.target.database, dialect: targetProfile.dialect });
           if (command === 'mysql.dataTransfer.apply')
             mysqlTransferScopes.set(taskId, { previewId: input.previewId, source: input.source, target: input.target });
+        }
+        if (sqliteMysqlTransfer) {
+          const previous = sqliteMysqlTransfers.get(document);
+          if (sqliteMysqlApply && (!previous || previous.previewId !== input.previewId ||
+              previous.expires <= Date.now() || previous.revision !== input.connectionRevision ||
+              previous.request.source.connectionId !== input.source.connectionId ||
+              previous.request.target.connectionId !== input.target.connectionId || previous.request.target.database !== input.target.database))
+            throw Error('SQLite 数据传输预览已失效，请重新预览');
+          if (previous) {
+            sqliteMysqlTransfers.delete(document);
+            if (sqliteMysqlPreview) await broker.request('mysql.dataTransfer.crossRelease', { previewId: previous.previewId, owner: input.owner });
+          }
+          const source = sqliteMysqlApply ? previous!.request.source : input.source as SqliteMysqlTransferPreviewInput['source'];
+          if (sqliteMysqlPreview) {
+            const { owner, connectionRevision, targetProfile, ...request } = input;
+            sqliteMysqlRequest = request;
+          }
+          // SQLite 文件仅由本地连接打开。网络进程只获得原文档本次任务的私有快照与证据。
+          const check = () => {
+            columnsMain.assertCapturedOwner(columns);
+            connectionConfig.assertAvailable(source.connectionId);
+            connectionConfig.assertAvailable(input.target.connectionId);
+            if (preparing.cancelled || preparing.failure || shuttingDown || store.connectionRevision() !== input.connectionRevision)
+              throw Error(preparing.failure ?? 'SQLite 数据传输已取消或连接已变化');
+          };
+          check();
+          sqliteImportSpool = await createSqlitePostgresSpool();
+          const { connectionId, table, mode, filters } = source;
+          const verified: SqlitePostgresPreview = await broker.request('sqlite.tableTransfer.postgresSnapshot', {
+            source: { connectionId, table, mode, filters }, taskId, assertCurrent: check, write: sqliteImportSpool.write,
+          });
+          await sqliteImportSpool.close();
+          check();
+          const { schemaKey, header, bytes, sha256, records } = verified;
+          if (sqliteMysqlApply && (previous!.schemaKey !== schemaKey || previous!.sha256 !== sha256))
+            throw Error('SQLite 来源在预览后已变化，请重新预览；尚未写入目标表');
+          const snapshot: SqliteMysqlSnapshot = { sqliteSnapshot: true, options: sqlitePostgresImportOptions, path: sqliteImportSpool.path,
+            schemaKey, header, bytes, sha256, records };
+          input = { ...input, snapshot };
         }
       }
     }
@@ -4236,14 +4288,16 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     let result = command==='search.savedQueries'?await savedQuerySearches.start(input):command==='search.savedQueriesContinue'?await savedQuerySearches.next(input):await broker.request(command, input);
     if (sqliteImportSpool) {
       try { await sqliteImportSpool.dispose(); }
-      catch { result = { ...result, message: result.message + '；SQLite 临时快照清理未确认' }; }
+      catch { result = { ...result, message: [result.message, 'SQLite 临时快照清理未确认'].filter(Boolean).join('；') }; }
       sqliteImportSpool = undefined;
     }
     if (structureSyncApply && taskId) finishStructureSyncTask(taskId, 'lost');
-    if (command === 'mysql.dataTransfer.crossPreview') {
+    if (command === 'mysql.dataTransfer.crossPreview' || sqliteMysqlPreview) {
       try {
         columnsMain.assertCapturedOwner(columns);
         if (shuttingDown || store.connectionRevision() !== input.connectionRevision) throw Error('传输连接已变化，请重新预览');
+        if (sqliteMysqlRequest) sqliteMysqlTransfers.set(columns!.owner.document, { previewId: result.previewId, request: sqliteMysqlRequest,
+          revision: input.connectionRevision, expires: Date.parse(result.expiresAt), schemaKey: input.snapshot.schemaKey, sha256: input.snapshot.sha256 });
       } catch (reason) {
         await broker.request('mysql.dataTransfer.crossRelease', { previewId: result.previewId, owner: input.owner }).catch(() => undefined);
         throw reason;
