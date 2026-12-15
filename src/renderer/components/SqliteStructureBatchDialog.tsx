@@ -3,7 +3,7 @@ import type { SqliteConnectionProfile } from '../../shared/contracts';
 import type { SqliteColumnsInspectOutput, SqliteColumnsPreviewOutput, SqliteColumnsSelection, SqliteStructureCopy } from '../../shared/sqliteColumns';
 import type { SqliteTableRebuildPreviewInput, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
-  type SqliteStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
+  type SqliteStructureBatchConfiguration, type SqliteStructureSavedColumnPair } from '../../shared/dataCompareProfiles';
 import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair,
   type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput, type SqliteTransferCatalogueObject, type SqliteTransferDependencyObject } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
@@ -451,7 +451,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [picked, setPicked] = useState<DifferenceSelection>({});
   const [differenceFilter, setDifferenceFilter] = useState<DifferenceFilter>('all');
   const [includeRemoval, setIncludeRemoval] = useState(false);
-  const [columnRenames, setColumnRenames] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map());
+  const [columnProfiles, setColumnProfiles] = useState<ReadonlyMap<string, SqliteStructureSavedColumnPair[]>>(() => new Map());
+  const columnRenames = useMemo(() => new Map([...columnProfiles].map(([table, columns]) => [table,
+    new Map(columns.map(({ source, target }) => [source, target]))])), [columnProfiles]);
   const [editingColumnPair, setEditingColumnPair] = useState<{ table: string; column: string }>();
   const [acknowledgements, setAcknowledgements] = useState<SqliteObjectsAcknowledgement[]>([]);
   const [preview, setPreview] = useState<Preview>(), [confirmation, setConfirmation] = useState('');
@@ -603,9 +605,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       ...(views.length ? { views } : {}),
       pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source) && row.newTarget !== '' || columnRenames.has(row.source))
         .map(row => {
-          const mappings = row.target ? columnRenames.get(row.source) : undefined;
+          const mappings = row.target ? columnProfiles.get(row.source) : undefined;
           return { source: row.source, target: row.target || null, selected: selected.has(row.source),
-            ...(mappings?.size ? { columnPairs: [...mappings].map(([source, target]) => ({ source, target })) } : {}),
+            ...(mappings?.length ? { columnPairs: mappings } : {}),
             ...(row.newTarget === undefined ? {} : { newTarget: row.newTarget }) };
         }) }) : undefined;
 
@@ -616,22 +618,22 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
   function clearComparison(keepColumnPairs = false) {
     setMeasured(undefined); setPicked({}); setEditingColumnPair(undefined); setIncludeRemoval(false);
-    if (!keepColumnPairs) setColumnRenames(new Map());
+    if (!keepColumnPairs) setColumnProfiles(new Map());
   }
   function pairColumn(table: string, column: string, targetColumn: string) {
     const choices = renameChoicesByTable.get(table);
     if (running.current || unknown || !choices || !selected.has(table) || targetProfile?.sqlite.readOnly) return;
     const { sources, targets } = choices;
     const current = columnRenames.get(table);
+    if (current?.get(column) === targetColumn) return;
     if (!sources.has(column) || targetColumn &&
       (!targets.includes(targetColumn) || [...(current ?? [])].some(([name, target]) => name !== column && target === targetColumn))) return;
     clearPlan(); setReceipt(''); setError('');
-    const mappings = new Map(current);
-    if (targetColumn) mappings.set(column, targetColumn);
-    else mappings.delete(column);
-    setColumnRenames(previous => {
+    setColumnProfiles(previous => {
       const next = new Map(previous);
-      if (mappings.size) next.set(table, mappings);
+      const columns = (previous.get(table) ?? []).filter(pair => pair.source !== column);
+      if (targetColumn) columns.push({ source: column, target: targetColumn });
+      if (columns.length) next.set(table, columns);
       else next.delete(table);
       return next;
     });
@@ -656,7 +658,18 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   }
 
   function togglePairedAttribute(table: string, column: string, attribute: SqlitePairedColumnAttribute, checked: boolean) {
+    if (!picked.columns?.get(table)?.has(column)) return;
     clearPlan(); setReceipt(''); setError('');
+    setColumnProfiles(previous => {
+      const stored = previous.get(table);
+      if (!stored) return previous;
+      return new Map(previous).set(table, stored.map(pair => {
+        if (pair.source !== column) return pair;
+        const attributes = new Set(pair.attributes);
+        if (checked) attributes.add(attribute); else attributes.delete(attribute);
+        return { ...pair, attributes: attributes.size ? [...attributes] : undefined };
+      }));
+    });
     setPicked(previous => {
       if (!previous.columns?.get(table)?.has(column)) return previous;
       const tables = new Map(previous.pairedAttributes);
@@ -664,6 +677,31 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       if (fields.size) tables.set(table, fields); else tables.delete(table);
       return { ...previous, pairedAttributes: tables };
     });
+  }
+
+  /** 只用本轮报告恢复范围内的配对和附带属性，任一项失效时保留现有选择。 */
+  function restoreColumnAttributes() {
+    if (running.current || unknown || targetProfile?.sqlite.readOnly) return;
+    const columns = new Map(picked.columns), pairedAttributes = new Map(picked.pairedAttributes);
+    for (const { table, difference } of differenceScope) {
+      const chosen = new Set(columns.get(table)), attributes = new Map(pairedAttributes.get(table));
+      for (const pair of columnProfiles.get(table) ?? []) {
+        if (!pair.attributes?.length) continue;
+        const merged = difference.columns.find(column => column.name === pair.source);
+        const originals = rawDifferences?.get(table)?.columns;
+        const left = originals?.find(column => column.name === pair.source)?.comparableAttributes;
+        const right = originals?.find(column => column.name === pair.target)?.comparableAttributes;
+        if (merged?.action?.kind !== 'rename' || pair.attributes.some(attribute => left?.[attribute] === undefined || right?.[attribute] === undefined)) {
+          setError(text.cannotRestoreColumnAttributes(table, pair.source)); return;
+        }
+        const changed = pair.attributes.filter(attribute => merged.pairedAttributes?.[attribute] !== undefined);
+        chosen.add(pair.source);
+        if (changed.length) attributes.set(pair.source, new Set(changed)); else attributes.delete(pair.source);
+      }
+      if (chosen.size) columns.set(table, chosen);
+      if (attributes.size) pairedAttributes.set(table, attributes); else pairedAttributes.delete(table);
+    }
+    clearPlan(); setError(''); setReceipt(''); setPicked({ ...picked, columns, pairedAttributes });
   }
 
   /** 批选覆盖筛选命中的已比较表，保留其它表和类别的勾选。 */
@@ -747,7 +785,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         fold(other.newTarget) === fold(choice.newTarget))) { setError(text.duplicateNewTargets); return; }
     }
     clearPlan(); clearComparison(true); setError(''); setReceipt('');
-    setColumnRenames(previous => {
+    setColumnProfiles(previous => {
       if (!previous.has(row.source)) return previous;
       const next = new Map(previous);
       next.delete(row.source);
@@ -787,7 +825,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       if (!active()) return false;
       const leftNames = new Set(result.source), rightNames = new Set(result.target);
       const restored = new Map<string, TargetChoice>();
-      const restoredColumns = new Map<string, ReadonlyMap<string, string>>();
+      const restoredColumns = new Map<string, SqliteStructureSavedColumnPair[]>();
       for (const pair of saved.pairs) {
         if (!leftNames.has(pair.source)) throw Error(profileText.sourceMissing(pair.source));
         if (pair.target !== null && !rightNames.has(pair.target)) throw Error(profileText.targetMissing(pair.target));
@@ -801,7 +839,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             target: { connectionId: right, table: pair.target } }, mappings, nextTask);
           if (!active()) return false;
           if (invalid) throw Error(profileText.columnPairChanged(pair.source, ...invalid));
-          restoredColumns.set(pair.source, mappings);
+          restoredColumns.set(pair.source, pair.columnPairs);
         }
       }
       const sourceViews = new Set(result.sourceViews);
@@ -819,7 +857,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       setIncludeMissingTriggers(saved.includeMissingTriggers === true);
       // 待补建行保留自动配对，建表回读后可立即打开新目标表。
       setOverrides(restored);
-      setColumnRenames(restoredColumns);
+      setColumnProfiles(restoredColumns);
       setSelected(new Set(saved.pairs.filter(pair => pair.selected).map(pair => pair.source)));
       setSelectedViews(new Map(saved.views?.map(view => [view.source, view.name]))); setViewSearch(''); setViewPage(0);
       return true;
@@ -833,7 +871,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     if (!current()) return;
     const leftNames = new Set(result.source), rightNames = new Set(result.target);
     const reversedOverrides = new Map<string, TargetChoice>(), reversedSelected = new Set<string>();
-    const reversedColumns = new Map<string, ReadonlyMap<string, string>>();
+    const reversedColumns = new Map<string, SqliteStructureSavedColumnPair[]>();
     for (const row of rows) {
       const mappings = columnRenames.get(row.source), checked = selected.has(row.source), manual = overrides.has(row.source);
       if (!row.target || !(checked || manual || mappings?.size)) continue;
@@ -846,7 +884,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           target: { connectionId: source, table: row.source } }, reversed, nextTask);
         if (!current()) return;
         if (invalid) throw Error(text.swapColumnPairChanged(row.target, ...invalid));
-        reversedColumns.set(row.target, reversed);
+        reversedColumns.set(row.target, columnProfiles.get(row.source)!.map(column => ({ ...column, source: column.target, target: column.source })));
       }
     }
     if (source !== target) {
@@ -862,7 +900,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     if (currentState.current.revision !== revision) throw Error(text.changed);
     clearPlan(); clearComparison(true); setReceipt(''); setPage(0); setEditingPair(''); setSearch(''); setViewSearch(''); setViewPage(0);
     setSource(target); setTarget(source); setDirectory(result); setIncludeMissingTriggers(false);
-    setOverrides(reversedOverrides); setSelected(reversedSelected); setColumnRenames(reversedColumns);
+    setOverrides(reversedOverrides); setSelected(reversedSelected); setColumnProfiles(reversedColumns);
   }
 
   /** 每种同步取得一次性事务预览，取消或切换会释放整批能力。 */
@@ -959,7 +997,10 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
             removed = true;
           }
           if (removed) {
-            setColumnRenames(refreshed);
+            setColumnProfiles(previous => new Map([...previous].flatMap(([table, columns]) => {
+              const retained = columns.filter(pair => refreshed.get(table)?.has(pair.source));
+              return retained.length ? [[table, retained] as const] : [];
+            })));
             setError(text.removedColumnPairs);
           }
           const previous = measured?.scope === scope ? withColumnPairs(measured.counts, columnRenames) : undefined;
@@ -1250,6 +1291,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
               onChange={event => setIncludeRemoval(event.target.checked)}/>{text.includeRemoval}</label>
             <button type="button" onClick={() => chooseDifferences(true)}>{text.selectFilteredDifferences}</button>
             <button type="button" disabled={!bulkCanClear} onClick={() => chooseDifferences(false)}>{text.deselectFilteredDifferences}</button>
+            {differenceScope.some(({ table }) => columnProfiles.get(table)?.some(pair => pair.attributes?.length)) &&
+              <button type="button" onClick={restoreColumnAttributes}>{text.restoreColumnAttributes}</button>}
             <p role="status">{text.differencesSelected(bulkSelectionCount)}</p>
           </div>
         </fieldset>}

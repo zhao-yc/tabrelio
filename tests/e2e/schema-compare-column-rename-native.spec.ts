@@ -204,6 +204,12 @@ test('MySQL 与 MariaDB 同步异名字段、类型和所选属性，保留记�
     await button(dialog, text.start).click();
     await pair(dialog);
     await button(dialog, batchText.back).click();
+    await button(row(tables[3]), batchText.inspect).click();
+    await button(dialog, text.start).click();
+    await pair(dialog, 'rank');
+    for (const attribute of ['type', 'default'] as const)
+      await dialog.getByRole('checkbox', { name: text.renameAttribute('new_rank', attribute), exact: true }).check();
+    await button(dialog, batchText.back).click();
     const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
     await profiles.locator('summary').click();
     await profiles.getByLabel(profileText.name, { exact: true }).fill('月度重复改名');
@@ -234,12 +240,12 @@ test('MySQL 与 MariaDB 同步异名字段、类型和所选属性，保留记�
     await search.fill(tables[2]);
     await button(batch, batchText.useSavedColumnPairs).click();
     await search.fill(tables[3]);
+    await button(batch, batchText.useSavedColumnPairs).click();
     const rankLabel = batchText.reviewLabel(tables[3], tables[3]);
     const rankReview = batch.getByRole('region', { name: rankLabel, exact: true });
-    await button(rankReview, rankLabel + ' · ' + batchText.reviewSelected(0)).click();
-    await pair(rankReview, 'rank');
-    await rankReview.getByRole('checkbox', { name: text.renameAttribute('new_rank', 'type'), exact: true }).check();
-    await rankReview.getByRole('checkbox', { name: text.renameAttribute('new_rank', 'default'), exact: true }).check();
+    await button(rankReview, rankLabel + ' · ' + batchText.reviewSelected(1)).click();
+    for (const attribute of ['type', 'default'] as const)
+      await expect(rankReview.getByRole('checkbox', { name: text.renameAttribute('new_rank', attribute), exact: true })).toBeChecked();
     await search.fill('rename_bulk_link');
     const linkLabel = batchText.reviewLabel('rename_bulk_link', 'rename_bulk_link');
     const linkReview = batch.getByRole('region', { name: linkLabel, exact: true });

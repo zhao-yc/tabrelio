@@ -16,6 +16,7 @@ const name = z.string().min(1).max(512).refine(value => unicode(value) && !value
 const sqlText = z.string().max(sqliteColumnsLimits.ddlBytes).refine(value => unicode(value) && !value.includes('\0'));
 export const sqliteColumnsTargetSchema = z.object({ connectionId: id, database: z.literal('main'), table: name }).strict();
 export type SqliteColumnsTarget = z.infer<typeof sqliteColumnsTargetSchema>;
+export const sqlitePairedColumnAttributeSchema = z.enum(['declaredType', 'collation', 'default', 'nullable']);
 
 /** 深解析前计实际UTF8预算，拒访问器、循环及稀疏数组，避免先复制巨大目录。 */
 function withinBudget(input: unknown): boolean {

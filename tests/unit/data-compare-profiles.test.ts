@@ -175,13 +175,14 @@ describe('多表结构比较方案', () => {
   it('持久化表对下的异名字段，拒绝重复目标和预览状态', async () => {
     store.saveConnection(network);
     const [first, second] = configuration.pairs;
-    const columnPairs = [{ source: '新编号', target: 'old_code' }];
+    const columnPairs = [{ source: '新编号', target: 'old_code', attributes: ['type', 'default'] }, { source: '名称', target: 'old_name' }];
     const option = { ...configuration, pairs: [{ ...first, columnPairs }, second] };
     const [selected] = store.mutateDataCompareProfiles({ ...request, profile: { ...request.profile, configuration: option } });
     store.close();
     store = await LocalStore.open(file, wasm, protector);
     expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(option);
-    for (const invalid of [[...columnPairs, { source: '另一列', target: 'OLD_CODE' }], [{ ...columnPairs[0], previewId: '旧预览' }]])
+    for (const invalid of [[...columnPairs, { source: '另一列', target: 'OLD_CODE' }], [{ ...columnPairs[0], previewId: '旧预览' }],
+      [{ ...columnPairs[0], attributes: ['type', 'type'] }], [{ ...columnPairs[0], attributes: ['ALTER TABLE'] }]])
       expect(() => validateCommand('dataCompareProfiles.mutate', { ...request, kind: 'update', selected,
         profile: { ...request.profile, configuration: { ...option, pairs: [{ ...first, columnPairs: invalid }, second] } } })).toThrow();
   });
@@ -286,13 +287,14 @@ describe('PostgreSQL 多表结构比较方案', () => {
   it('保存异名字段配对并拒绝重复目标或预览令牌', async () => {
     store.saveConnection(connection);
     const [first, second] = configuration.pairs;
-    const columnPairs = [{ source: '新编号', target: '原编号' }];
+    const columnPairs = [{ source: '新编号', target: '原编号', attributes: ['column-type', 'nullability'] }, { source: '名称', target: '原名称' }];
     const saved = { ...configuration, pairs: [{ ...first, columnPairs }, second] };
     const [selected] = store.mutateDataCompareProfiles({ ...request, profile: { ...request.profile, configuration: saved } });
     store.close();
     store = await LocalStore.open(file, wasm, protector);
     expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(saved);
-    for (const invalid of [[...columnPairs, { source: '另一列', target: '原编号' }], [{ ...columnPairs[0], previewToken: '旧预览' }]]) {
+    for (const invalid of [[...columnPairs, { source: '另一列', target: '原编号' }], [{ ...columnPairs[0], previewToken: '旧预览' }],
+      [{ ...columnPairs[0], attributes: [] }], [{ ...columnPairs[0], attributes: ['column-type', 'column-type'] }]]) {
       const input = { ...request, kind: 'update', selected,
         profile: { ...request.profile, configuration: { ...saved, pairs: [{ ...first, columnPairs: invalid }, second] } } };
       expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
@@ -417,7 +419,7 @@ describe('SQLite 多表结构比较方案', () => {
   it('持久化已有表的异名字段配对，不接受重叠名称、缺表或执行能力', async () => {
     const pair = {
       ...configuration.pairs[0],
-      columnPairs: [{ source: '订单号', target: 'old_number' }, { source: 'Note', target: 'old_note' }],
+      columnPairs: [{ source: '订单号', target: 'old_number', attributes: ['declaredType', 'collation'] }, { source: 'Note', target: 'old_note' }],
     };
     const request = (table: unknown) => ({
       ...input, profile: { ...input.profile, configuration: { ...configuration, pairs: [table, ...configuration.pairs.slice(1)] } },
@@ -431,6 +433,7 @@ describe('SQLite 多表结构比较方案', () => {
       { ...pair, columnPairs: [...pair.columnPairs, { source: 'note', target: 'old_misc' }] },
       { ...pair, columnPairs: [...pair.columnPairs, { source: 'Other', target: 'NOTE' }] },
       { ...pair, columnPairs: [{ ...pair.columnPairs[0], taskId: '旧任务' }] },
+      { ...pair, columnPairs: [{ ...pair.columnPairs[0], attributes: ['declaredType', 'declaredType'] }] },
     ]) expect(() => validateCommand('dataCompareProfiles.mutate', request(invalid))).toThrow();
   });
 

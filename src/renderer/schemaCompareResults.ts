@@ -1,5 +1,6 @@
 import { isSchemaPrimaryKeyChange, schemaCompareColumnPairsSchema, schemaCompareDefaultEncoding, schemaCompareLimits, schemaCompareRenameAttributeChoices, schemaCompareTriggerChange, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareRenameSelection, type SchemaCompareResult, type SchemaCompareStatus } from '../shared/schemaCompare';
 import { schemaCompareZh as text } from './locales/schemaCompare.zh-CN';
+import type { SchemaCompareSavedColumnPair } from '../shared/dataCompareProfiles';
 
 export interface SchemaCompareResultsFilter {
   category: 'all' | SchemaCompareCategory;
@@ -47,6 +48,27 @@ export function changeSchemaCompareColumnPairs(report: SchemaCompareResult, sele
   });
   return { ids: pairs.map(pair => schemaCompareResultsId({ category: 'columns', name: pair.source })),
     columnPairs: selection.columnPairs === pairs ? pairs : parsed.data, ...(renameAttributes.length ? { renameAttributes } : {}) };
+}
+
+export function saveSchemaCompareColumnPairs(selection: SchemaCompareSelection): SchemaCompareSavedColumnPair[] {
+  return (selection.columnPairs ?? []).map(pair => {
+    const attributes = selection.renameAttributes?.find(item => item.name === pair.source)?.attributes;
+    return { ...pair, ...(attributes?.length ? { attributes } : {}) };
+  });
+}
+
+/** 方案中的属性仅是意图。相同属性无需选择，无法同步的差异交给界面提示。 */
+export function restoreSchemaCompareColumnPairs(report: SchemaCompareResult, saved: SchemaCompareSavedColumnPair[]) {
+  const pairs = saved.map(({ source, target }) => ({ source, target }));
+  const attributes = saved.flatMap(({ source, attributes }) => attributes?.length ? [{ name: source, attributes }] : []);
+  const selection = changeSchemaCompareColumnPairs(report, { ids: [] }, pairs, attributes);
+  const invalid = saved.find(pair => pair.attributes?.some(attribute => {
+    const left = report.renameFacts?.source.find(column => column.name === pair.source);
+    const right = report.renameFacts?.target.find(column => column.name === pair.target);
+    return !left || !right || left[attribute] !== right[attribute] &&
+      !selection.renameAttributes?.find(item => item.name === pair.source)?.attributes.includes(attribute);
+  }));
+  return { selection, unavailable: invalid?.source };
 }
 
 /** 替代排序规则必须属于原报告的候选，且绑定当前选中的差异。 */

@@ -1,4 +1,4 @@
-import { sqliteColumnsActionsSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
+import { sqliteColumnsActionsSchema, sqlitePairedColumnAttributeSchema, type SqliteColumnsAction, type SqliteColumnsInspectOutput } from '../shared/sqliteColumns';
 import { sqliteTableCreateColumnSchema, sqliteTableCreateDefaultSchema, type SqliteTableCreateColumn, type SqliteTableCreateDefault } from '../shared/sqliteTableCreate';
 import { sqliteTableRebuildChangesSchema, sqliteTableRebuildGeneratedAdditionSchema,
   type SqliteTableRebuildAddition, type SqliteTableRebuildChange, type SqliteTableRebuildInspectOutput } from '../shared/sqliteTableRebuild';
@@ -8,7 +8,7 @@ type Catalogue = SqliteColumnsInspectOutput;
 type Column = Catalogue['columns'][number];
 type Declaration = ReturnType<typeof inspectSqliteTableColumnDefinitions>[number];
 
-export const sqlitePairedColumnAttributes = ['declaredType', 'collation', 'default', 'nullable'] as const;
+export const sqlitePairedColumnAttributes = sqlitePairedColumnAttributeSchema.options;
 export type SqlitePairedColumnAttribute = typeof sqlitePairedColumnAttributes[number];
 export interface SqlitePairedColumnValues {
   declaredType?: string;

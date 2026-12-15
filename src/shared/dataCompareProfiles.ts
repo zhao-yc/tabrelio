@@ -2,16 +2,16 @@ import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, sameCompareScope } from './dataCompareBatch';
 import { tableDataCompareRequestSchema } from './postgresDataCompare';
-import { postgresStructureBatchCreateLimit, postgresStructureColumnPairsSchema, postgresStructureCreationPairSchema, postgresStructureSchemaPairSchema, postgresStructureScopeSchema,
-  postgresStructureTablePairSchema } from './postgresStructureCompare';
+import { postgresRenameAttributeSchema, postgresStructureBatchCreateLimit, postgresStructureColumnPairsSchema, postgresStructureCreationPairSchema, postgresStructureSchemaPairSchema, postgresStructureScopeSchema,
+  postgresStructureSelectionLimit, postgresStructureTablePairSchema } from './postgresStructureCompare';
 import { postgresViewBatchLimits, postgresViewPairSchema } from './postgresViewCompare';
-import { schemaCompareColumnPairsSchema, schemaCompareScopeSchema, schemaCompareTablePairSchema } from './schemaCompare';
+import { schemaCompareColumnPairsSchema, schemaCompareLimits, schemaCompareRenameAttributeSchema, schemaCompareScopeSchema, schemaCompareTablePairSchema } from './schemaCompare';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferLimits } from './mysqlDataTransfer';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
 import { sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
-import { sqliteColumnsLimits, sqliteColumnsTargetSchema } from './sqliteColumns';
+import { sqliteColumnsLimits, sqliteColumnsTargetSchema, sqlitePairedColumnAttributeSchema } from './sqliteColumns';
 import { sqliteObjectsTargetSchema, sqliteViewBatchLimit } from './sqliteObjects';
 
 export const dataCompareProfileLimits = { count: 32, name: 80, bytes: 2 * 1024 * 1024 };
@@ -37,9 +37,24 @@ export type DataCompareConfiguration = z.infer<typeof dataCompareConfigurationSc
 const name = z.string().trim().min(1).max(dataCompareProfileLimits.name).refine(value => !/\p{Cc}/u.test(value));
 const schemaCompareCreation = z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName, kind: z.enum(['table', 'view']) }).strict();
 export type SchemaCompareCreation = z.infer<typeof schemaCompareCreation>;
+
+/** 方案只保存属性名称。对应的值与变更 SQL 始终由新一轮比较提供。 */
+function savedRenameAttributes<T extends z.ZodType>(attribute: T, limit: number) {
+  return z.array(attribute).min(1).max(limit).refine(values => new Set(values).size === values.length).optional();
+}
+const mysqlStructureSavedColumnPair = schemaCompareColumnPairsSchema.element.safeExtend({
+  attributes: savedRenameAttributes(schemaCompareRenameAttributeSchema, schemaCompareRenameAttributeSchema.options.length),
+});
+const postgresStructureSavedColumnPair = postgresStructureColumnPairsSchema.element.safeExtend({
+  attributes: savedRenameAttributes(postgresRenameAttributeSchema, postgresRenameAttributeSchema.options.length),
+});
+export type SchemaCompareSavedColumnPair = z.infer<typeof mysqlStructureSavedColumnPair>;
+export type PostgresStructureSavedColumnPair = z.infer<typeof postgresStructureSavedColumnPair>;
+
 export const schemaCompareBatchConfigurationSchema = z.object({
   family: z.literal('mysql'), area: z.literal('structure'), source: schemaCompareScopeSchema, target: schemaCompareScopeSchema,
-  pairs: z.array(schemaCompareTablePairSchema.extend({ columnPairs: schemaCompareColumnPairsSchema.optional() })).max(batchPairLimit),
+  pairs: z.array(schemaCompareTablePairSchema.extend({ columnPairs: z.array(mysqlStructureSavedColumnPair).min(1).max(schemaCompareLimits.selections)
+    .refine(pairs => schemaCompareColumnPairsSchema.safeParse(pairs.map(({ source, target }) => ({ source, target }))).success).optional() })).max(batchPairLimit),
   viewPairs: z.array(z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict()).min(1).max(mysqlDataTransferLimits.tables).optional(),
   creations: z.array(schemaCompareCreation).min(1).max(mysqlDataTransferLimits.tables).optional(),
   includeTriggers: z.literal(true).optional(),
@@ -62,7 +77,9 @@ export const schemaCompareBatchConfigurationSchema = z.object({
 export type SchemaCompareBatchConfiguration = z.infer<typeof schemaCompareBatchConfigurationSchema>;
 export const postgresStructureBatchConfigurationSchema = z.object({
   family: z.literal('postgresql'), area: z.literal('structure'), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
-  pairs: z.array(postgresStructureTablePairSchema.extend({ columnPairs: postgresStructureColumnPairsSchema.optional() })).max(batchPairLimit),
+  pairs: z.array(postgresStructureTablePairSchema.extend({ columnPairs: z.array(postgresStructureSavedColumnPair).min(1).max(postgresStructureSelectionLimit)
+    .refine(pairs => pairs.reduce((count, pair) => count + 1 + (pair.attributes?.length ?? 0), 0) <= postgresStructureSelectionLimit &&
+      postgresStructureColumnPairsSchema.safeParse(pairs.map(({ source, target }) => ({ source, target }))).success).optional() })).max(batchPairLimit),
   createTables: z.array(postgresStructureCreationPairSchema).min(1).max(postgresStructureBatchCreateLimit).optional(),
   viewPairs: z.array(postgresViewPairSchema).min(1).max(postgresViewBatchLimits.views).optional(),
   schemaPair: postgresStructureSchemaPairSchema.optional(),
@@ -77,7 +94,9 @@ const sqliteStructureScope = sqlite.source.omit({ table: true });
 const sqliteNameKey = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const sqliteStructureColumnPair = z.object({
   source: sqliteTableCreateColumnSchema.shape.name, target: sqliteColumnsTargetSchema.shape.table,
+  attributes: savedRenameAttributes(sqlitePairedColumnAttributeSchema, sqlitePairedColumnAttributeSchema.options.length),
 }).strict();
+export type SqliteStructureSavedColumnPair = z.infer<typeof sqliteStructureColumnPair>;
 const sqliteStructurePair = z.object({ source: sqlite.source.shape.table, target: sqlite.target.shape.table.nullable(),
   newTarget: sqliteTableCopyDraftSchema.shape.name.optional(), selected: z.boolean(),
   columnPairs: z.array(sqliteStructureColumnPair).min(1).max(sqliteColumnsLimits.actions).optional(),

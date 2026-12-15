@@ -107,7 +107,8 @@ export interface PostgresStructureColumnDrop {
   required: string[];
   implicit: string[];
 }
-export type PostgresRenameAttribute = 'column-type' | 'default' | 'nullability' | 'column-comment';
+export const postgresRenameAttributeSchema = z.enum(['column-type', 'default', 'nullability', 'column-comment']);
+export type PostgresRenameAttribute = z.infer<typeof postgresRenameAttributeSchema>;
 export interface PostgresRenameColumnAttributes {
   type?: string;
   /** 服务端按内置转换类型族和排序规则生成，只有两端匹配才能发起类型同步。 */

@@ -40,7 +40,8 @@ export function unavailableSchemaCompareColumnPair(pairs: readonly SchemaCompare
     rightNames.has(pair.source.toLowerCase()) || leftNames.has(pair.target.toLowerCase()));
 }
 const collationName = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
-const renameAttribute = z.enum(['type', 'default', 'nullable', 'comment']);
+export const schemaCompareRenameAttributeSchema = z.enum(['type', 'default', 'nullable', 'comment']);
+const renameAttribute = schemaCompareRenameAttributeSchema;
 const renameSelection = z.object({ name, attributes: z.array(renameAttribute).min(1).max(renameAttribute.options.length)
   .refine(attributes => new Set(attributes).size === attributes.length) }).strict();
 export type SchemaCompareRenameSelection = z.infer<typeof renameSelection>;

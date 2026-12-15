@@ -31,6 +31,7 @@ export const schemaCompareBatchZh = {
   clearColumnPairs: (table: string) => `清除 ${table} 的字段配对`,
   unavailableColumnPair: (table: string, source: string, target: string) => `${table} 的字段配对 ${source} → ${target} 已不符合两侧结构。`,
   cannotRestoreColumnPairs: (table: string) => `无法在 ${table} 的本轮结果中恢复字段配对，请核对两侧字段。`,
+  cannotRestoreColumnAttributes: (table: string, column: string) => `无法恢复 ${table} 中字段「${column}」的附带属性，请打开表明细核对。`,
   unavailableProfile: (source: string, target: string) => `方案中的表配对「${source} → ${target}」当前不可用。`,
   unavailableProfileView: (source: string, target: string) => `方案中的视图配对「${source} → ${target}」当前不可用。`,
   unpairedViewsSwap: '请先补全或取消选中无效的视图配对，再交换方向。',

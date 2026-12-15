@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { validateCommand } from '../../src/shared/validation';
 import { postgresStructureRenameDifferences, type PostgresStructureDifference } from '../../src/shared/postgresStructureCompare';
 import { collectPostgresDirectoryDependencies } from '../../src/renderer/postgresStructureDependencies';
+import { restorePostgresStructureColumnPairs, savePostgresStructureColumnPairs } from '../../src/renderer/postgresStructureRenameProfiles';
 import type { PostgresDirectoryCandidate } from '../../src/renderer/components/PostgresStructureCatalogueDifferences';
 
 const request = () => ({
@@ -22,6 +23,22 @@ it('配对后的属性选择拒绝不兼容默认值及移除主键非空性，�
   expect(defaultValue).toMatchObject({ category: 'default', blocked: expect.any(String) });
   expect(nullable).toMatchObject({ category: 'nullability', blocked: expect.any(String) });
   expect(comment).toEqual({ id: '["column-comment","new_code"]', category: 'column-comment', name: 'new_code', source: '新备注', target: undefined });
+});
+
+it('恢复方案时跳过相同属性，目标类型不兼容或缺少类型选择时提示核对', () => {
+  const differences: PostgresStructureDifference[] = [
+    { id: 'left', category: 'column', name: 'new_code', source: 'integer', renameAttributes: { type: 'integer', typeBinding: 'numeric',
+      defaultExpression: '42', defaultSignature: 'integer', nullable: false, comment: null } },
+    { id: 'right', category: 'column', name: 'old_code', target: 'smallint', renameAttributes: { type: 'smallint', typeBinding: 'numeric',
+      defaultExpression: '7', defaultSignature: 'smallint', nullable: false, comment: null } },
+  ];
+  const selected = ['["column-type","new_code"]', '["default","new_code"]'];
+  const pairs = [{ source: 'new_code', target: 'old_code' }];
+  const saved = savePostgresStructureColumnPairs(pairs, [...selected, '["column-comment","new_code"]']);
+  expect(restorePostgresStructureColumnPairs(differences, saved)).toEqual({ pairs, selected, unavailable: undefined });
+  expect(restorePostgresStructureColumnPairs(differences, savePostgresStructureColumnPairs(pairs, selected.slice(1))).unavailable).toBe('new_code');
+  differences[1].renameAttributes!.typeBinding = 'text';
+  expect(restorePostgresStructureColumnPairs(differences, saved)).toEqual({ pairs, selected: [], unavailable: 'new_code' });
 });
 
 it('批量 IPC 只接收两侧范围、各表的差异摘要及选择，执行另需令牌和目标名', () => {

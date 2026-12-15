@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareColumnPair, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
+import type { SchemaCompareSavedColumnPair } from '../../shared/dataCompareProfiles';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
 import { SchemaCompareCollationFields, SchemaCompareColumnPairFields, SchemaCompareResults } from './SchemaCompareResults';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
@@ -11,7 +12,8 @@ import { captureMysqlStructureReport } from '../structureCompareReport';
 import type { SchemaCompareExportSqlInput } from '../../shared/schemaCompare';
 import type { StructureScriptExportResult } from '../../shared/structureScriptExport';
 import type { MysqlDataTransferDependencies, MysqlDataTransferDependenciesInput } from '../../shared/mysqlDataTransfer';
-import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, changeSchemaCompareColumnPairs, schemaComparePreviewInput, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareSelection } from '../schemaCompareResults';
+import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, changeSchemaCompareColumnPairs, restoreSchemaCompareColumnPairs, saveSchemaCompareColumnPairs,
+  schemaComparePreviewInput, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareSelection } from '../schemaCompareResults';
 import '../schemaCompare.css';
 
 export interface SchemaCompareServices {
@@ -33,8 +35,8 @@ export interface SchemaCompareDialogProps {
   connections: readonly { id: string; name: string; database?: string }[]; services: SchemaCompareServices;
   initialSource?: SchemaCompareTarget; initialTarget?: SchemaCompareTarget; fixedPair?: boolean; closeLabel?: string;
   parentPairs?: SchemaCompareInput['parentPairs'];
-  columnPairs?: SchemaCompareColumnPair[];
-  onColumnPairsChange?(pairs: SchemaCompareColumnPair[]): void;
+  columnPairs?: SchemaCompareSavedColumnPair[];
+  onColumnPairsChange?(pairs: SchemaCompareSavedColumnPair[]): void;
   onClose(): void; onRefresh?(connectionId: string, renamed?: SchemaCompareColumnPair[]): void; onBatch?(sides: SchemaCompareSides): void;
   onStage?(plan: SchemaCompareStagedPlan): boolean;
 }
@@ -82,9 +84,9 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         const result = await current.compare(parsed.data);
         if (alive.current && !stopRequested.current) {
           snapshot.current = result.snapshotId;
-          const empty: SchemaCompareSelection = { ids: [] };
-          const next = columnPairs?.length ? changeSchemaCompareColumnPairs(result, empty, columnPairs) : empty;
-          if (columnPairs?.length && next === empty) setError(batchText.cannotRestoreColumnPairs(target.table));
+          const { selection: next, unavailable } = restoreSchemaCompareColumnPairs(result, columnPairs ?? []);
+          if (columnPairs?.length && !next.columnPairs?.length) setError(batchText.cannotRestoreColumnPairs(target.table));
+          else if (unavailable) setError(batchText.cannotRestoreColumnAttributes(target.table, unavailable));
           acceptedSelection.current = { ...next, report: result, revision: 0 };
           setSelection(next); setReport(result);
         } else await current.release(result.snapshotId);
@@ -246,7 +248,8 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         if (next === current) return;
         acceptedSelection.current = { ...next, report, revision: current.revision + 1 };
         acceptedPreview.current = null;
-        if (next.columnPairs !== current.columnPairs) onColumnPairsChange?.(next.columnPairs ?? []);
+        if (next.columnPairs !== current.columnPairs || next.renameAttributes !== current.renameAttributes)
+          onColumnPairsChange?.(saveSchemaCompareColumnPairs(next));
         setSelection(next); setPreview(null); setSaved(false);
       }}/>
       {!selection.columnPairs?.length && <><SchemaCompareResults report={report} selectedIds={selected} disabled={endpointsDisabled} syncTriggers={!!services.apply} onSelectionChange={event => {

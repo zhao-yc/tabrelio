@@ -12,6 +12,7 @@ import { structureDocumentOf } from '../../src/engine/structureDefinition';
 import { editableColumnType } from '../../src/engine/tableColumnDefinition';
 import { schemaColumnCollationChoices } from '../../src/engine/schemaCompareColumnCollation';
 import { previewSchemaColumnRenames, schemaRenameFacts, verifySchemaColumnRenames } from '../../src/engine/schemaCompareColumnRenames';
+import { restoreSchemaCompareColumnPairs, saveSchemaCompareColumnPairs } from '../../src/renderer/schemaCompareResults';
 
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
@@ -21,6 +22,21 @@ function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof 
   return buildSchemaComparePreview(source, target, report, selections);
 }
 describe('结构比较的保守 SQL 审查稿', () => {
+  it('恢复字段属性选择时按本轮类型判断兼容性，已经相同的属性不生成变更', () => {
+    const source = snapshot('`new_code` int NOT NULL DEFAULT 42', 'source');
+    const current = (definition: string) => {
+      const target = snapshot(definition, 'target'), report = compareSchemaSnapshots(source, target);
+      return { ...report, snapshotId: 'snapshot', comparisonStamp: 'a'.repeat(64), expiresAt: '', canRenameColumns: true as const,
+        renameFacts: schemaRenameFacts(source, target, report.rows) };
+    };
+    const pairs = [{ source: 'new_code', target: 'old_code' }];
+    const saved = saveSchemaCompareColumnPairs({ ids: [], columnPairs: pairs,
+      renameAttributes: [{ name: 'new_code', attributes: ['type', 'default', 'nullable'] }] });
+    const restored = restoreSchemaCompareColumnPairs(current('`old_code` smallint NOT NULL DEFAULT 7'), saved);
+    expect(restored.unavailable).toBeUndefined();
+    expect(restored.selection.renameAttributes).toEqual([{ name: 'new_code', attributes: ['type', 'default'] }]);
+    expect(restoreSchemaCompareColumnPairs(current('`old_code` varchar(30) DEFAULT \'旧值\''), saved).unavailable).toBe('new_code');
+  });
   it('异名字段按原位改名，核对目标定义和索引，拒绝有表达式依赖的目标', () => {
     const source = snapshot('`new_code` int', 'source');
     const target = snapshot("`old_code` varchar(16) NOT NULL DEFAULT '保留', UNIQUE KEY `uq` (`old_code`(8))", 'target');

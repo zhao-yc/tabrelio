@@ -14,6 +14,7 @@ export const postgresStructureBatchZh = {
   stageSavedColumnPairs: '将已配对字段加入批次',
   clearColumnPairs: (table: string) => `清除 ${table} 的字段配对`,
   changedColumnPair: (table: string, source: string, target: string) => `${table} 的字段配对 ${source} → ${target} 已不符合两端结构。`,
+  cannotRestoreColumnAttributes: (table: string, column: string) => `无法恢复 ${table} 中字段「${column}」的附带属性，请打开表明细核对。`,
   cannotRenameTarget: (table: string) => `${table} 当前不能通过结构同步重命名字段。`,
   load: '读取两侧对象目录',
   filter: '筛选对象名称',

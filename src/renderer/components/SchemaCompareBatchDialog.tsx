@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
-import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration, type SchemaCompareCreation } from '../../shared/dataCompareProfiles';
+import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration, type SchemaCompareCreation,
+  type SchemaCompareSavedColumnPair } from '../../shared/dataCompareProfiles';
 import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, unavailableSchemaCompareColumnPair, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareRenameSelection, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
@@ -9,7 +10,8 @@ import { errorMessage, invoke } from '../lib';
 import { collectMysqlStructureDependencies, mysqlStructureTriggerBindings } from '../mysqlStructureDependencies';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
-import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, changeSchemaCompareColumnPairs, isSchemaCompareSelectable, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
+import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, changeSchemaCompareColumnPairs, isSchemaCompareSelectable, restoreSchemaCompareColumnPairs,
+  saveSchemaCompareColumnPairs, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { mysqlStructureCreationIssue, SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
@@ -92,8 +94,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   onClose(): void;
   onSingle(sides: SchemaCompareSides): void;
   onRefresh?(connectionId: string): void;
-  renderPair(sides: SchemaCompareSides & { parentPairs: SchemaCompareTablePair[]; columnPairs?: SchemaCompareColumnPair[] }, back: () => void,
-    invalidate: (renamed?: SchemaCompareColumnPair[]) => void, remember: (columnPairs: SchemaCompareColumnPair[]) => void,
+  renderPair(sides: SchemaCompareSides & { parentPairs: SchemaCompareTablePair[]; columnPairs?: SchemaCompareSavedColumnPair[] }, back: () => void,
+    invalidate: (renamed?: SchemaCompareColumnPair[]) => void, remember: (columnPairs: SchemaCompareSavedColumnPair[]) => void,
     stage?: (plan: SchemaCompareStagedPlan) => boolean): ReactNode;
   renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: (result?: MysqlDataTransferResult) => void): ReactNode;
 }) {
@@ -102,7 +104,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [catalogueRevision, setCatalogueRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [pairs, setPairs] = useState<ComparePair[]>([]);
-  const [savedColumns, setSavedColumns] = useState(() => new Map<ComparePair, SchemaCompareColumnPair[]>());
+  const [savedColumns, setSavedColumns] = useState(() => new Map<ComparePair, SchemaCompareSavedColumnPair[]>());
   const [viewPairs, setViewPairs] = useState<ComparePair[]>([]);
   const [creations, setCreations] = useState<SchemaCompareCreation[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(false);
@@ -271,7 +273,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       if (missingView) throw Error(text.unavailableProfileView(missingView.source, missingView.target));
       const invalidCreation = next.creations && mysqlStructureCreationIssue([left, right], next.creations);
       if (invalidCreation) throw Error(invalidCreation);
-      const mappings = new Map<ComparePair, SchemaCompareColumnPair[]>();
+      const mappings = new Map<ComparePair, SchemaCompareSavedColumnPair[]>();
       const nextPairs = next.pairs.map(({ source, target, columnPairs }) => {
         const pair = { source, target };
         if (columnPairs?.length) mappings.set(pair, columnPairs);
@@ -301,11 +303,11 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     const owner = {};
     directoryOwner.current = owner; setLoading(true);
     try {
-      const reversed = new Map<ComparePair, SchemaCompareColumnPair[]>();
+      const reversed = new Map<ComparePair, SchemaCompareSavedColumnPair[]>();
       const nextPairs = pairs.map(pair => {
         const next = { source: pair.target, target: pair.source };
         const columns = savedColumns.get(pair);
-        if (columns?.length) reversed.set(next, columns.map(({ source, target }) => ({ source: target, target: source })));
+        if (columns?.length) reversed.set(next, columns.map(column => ({ ...column, source: column.target, target: column.source })));
         return next;
       });
       if (reversed.size && !await checkSavedColumns(owner, target, source, reversed)) return;
@@ -544,7 +546,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     updateStages(retained);
   }
 
-  function rememberColumns(pair: ComparePair, columns: SchemaCompareColumnPair[]) {
+  function rememberColumns(pair: ComparePair, columns: SchemaCompareSavedColumnPair[]) {
     setSavedColumns(previous => {
       const next = new Map(previous);
       if (columns.length) next.set(pair, columns); else next.delete(pair);
@@ -575,7 +577,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if (!result || !('counts' in result) || result.review?.report !== report) return;
     const selection = edit(result.review.selection);
     if (selection === result.review.selection) return;
-    if (selection.columnPairs !== result.review.selection.columnPairs) rememberColumns(pair, selection.columnPairs ?? []);
+    if (selection.columnPairs !== result.review.selection.columnPairs || selection.renameAttributes !== result.review.selection.renameAttributes)
+      rememberColumns(pair, saveSchemaCompareColumnPairs(selection));
     updateResults(previous => new Map(previous).set(pair, { ...result, review: { report, selection } }));
     invalidateBatchPreview(); setReceipt(undefined); setError('');
   }
@@ -588,8 +591,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     for (const { pair, review } of restorableReviews) {
       const result = current.get(pair), columns = savedColumns.get(pair);
       if (!result || !('counts' in result) || result.review !== review || !columns?.length) return;
-      const selection = changeSchemaCompareColumnPairs(review.report, review.selection, columns);
+      const { selection, unavailable } = restoreSchemaCompareColumnPairs(review.report, columns);
       if (!selection.columnPairs?.length) { setError(text.cannotRestoreColumnPairs(pair.target)); return; }
+      if (unavailable) { setError(text.cannotRestoreColumnAttributes(pair.target, unavailable)); return; }
       next.set(pair, { ...result, review: { report: review.report, selection } });
     }
     const targets = [...plans.map(plan => plan.target.table), ...collectSelectedReviews(pairs, next, plans).map(item => item.pair.target)]

@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, type DataCompareProfileSummary,
-  type PostgresStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
+  type PostgresStructureBatchConfiguration, type PostgresStructureSavedColumnPair } from '../../shared/dataCompareProfiles';
 import { postgresStructureBatchCreateLimit, postgresStructureColumnDifferenceId, postgresStructureColumnPairAvailable, postgresStructureColumnPairsSchema,
   postgresStructureCompareZh, postgresStructureSchemaPairSchema, postgresStructureSelectionLimit,
   type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput, type PostgresStructureCatalogueObject, type PostgresStructureCompareInput,
@@ -11,6 +11,7 @@ import { postgresViewBatchLimits, type PostgresViewComparison, type PostgresView
 import { suggestComparePairs } from '../dataCompareBatch';
 import { errorMessage, invoke, uid } from '../lib';
 import { collectPostgresDirectoryDependencies } from '../postgresStructureDependencies';
+import { restorePostgresStructureColumnPairs, savePostgresStructureColumnPairs } from '../postgresStructureRenameProfiles';
 import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as text } from '../locales/postgresStructureBatch.zh-CN';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { CompareEndpoint } from './ServerDataCompareDialog';
@@ -151,7 +152,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   onSingle(sides: Sides): void;
   onDirtyChange(value: boolean): void;
   onRefresh(id: string): void;
-  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[]; columnPairs?: Staged['columnPairs'] },
+  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[]; columnPairs?: PostgresStructureSavedColumnPair[] },
     back: () => void, invalidate: (renamed?: boolean) => void,
     stage: (comparison: string, selected: string[], copyPartitions?: string[], columnPairs?: Staged['columnPairs']) => void,
     staged?: Staged): ReactNode;
@@ -379,9 +380,11 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       const views = viewPairs.filter(pair => !pair.create).map(pair => ({ source: pair.target, target: pair.source, create: false }));
       const dropped = createTables.length + viewPairs.length - views.length;
       const next = { source: target, target: source };
-      const reversed = pairs.map(pair => ({ source: pair.target, target: pair.source,
-        ...(pair.columnPairs?.length ? { columnPairs: postgresStructureColumnPairsSchema.parse(
-          pair.columnPairs.map(({ source, target }) => ({ source: target, target: source }))) } : {}) }));
+      const reversed = pairs.map(pair => {
+        const columnPairs = pair.columnPairs?.map(column => ({ ...column, source: column.target, target: column.source }));
+        if (columnPairs) postgresStructureColumnPairsSchema.parse(columnPairs.map(({ source, target }) => ({ source, target })));
+        return { source: pair.target, target: pair.source, ...(columnPairs ? { columnPairs } : {}) };
+      });
       if (!await checkSavedColumns(next, reversed, () => !work.stopped)) return;
       replaceComparison(next, [catalogue[1], catalogue[0]], reversed, views, [],
         schemas && { source: schemas.target, target: schemas.source }, dropped ? text.swappedWithCreations(dropped) : text.swapped);
@@ -558,8 +561,11 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       const targetNames = new Set(differences.filter(row => row.category === 'column' && row.target !== undefined && row.source === undefined).map(row => row.name));
       const invalid = pair.columnPairs.find(({ source, target }) => !sourceNames.has(source) || !targetNames.has(target));
       if (invalid) { setError(text.changedColumnPair(pair.target, invalid.source, invalid.target)); return; }
-      additions.push({ source: pair.source, target: pair.target, comparison: stamp, columnPairs: pair.columnPairs,
-        selected: pair.columnPairs.map(column => postgresStructureColumnDifferenceId(column.source)) });
+      const restored = restorePostgresStructureColumnPairs(differences, pair.columnPairs);
+      if (restored.unavailable) { setError(text.cannotRestoreColumnAttributes(pair.target, restored.unavailable)); return; }
+      const selected = [...restored.pairs.map(column => postgresStructureColumnDifferenceId(column.source)), ...restored.selected];
+      if (selected.length > postgresStructureSelectionLimit) { setError(text.bulkSelectionLimit(pair.target, postgresStructureSelectionLimit)); return; }
+      additions.push({ source: pair.source, target: pair.target, comparison: stamp, columnPairs: restored.pairs, selected });
     }
     setStaged(current => [...current, ...additions]); clearPreview(); setError(''); setNotice(text.staged);
   }
@@ -748,7 +754,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     }, (comparison, selected, copyPartitions, columnPairs) => {
       const { table: source } = review.source, { table: target } = review.target;
       const value = { source, target, comparison, selected, ...(copyPartitions ? { copyPartitions } : {}), ...(columnPairs ? { columnPairs } : {}) };
-      setPairs(current => current.map(pair => pair.source === source && pair.target === target ? { source, target, columnPairs } : pair));
+      const saved = columnPairs && savePostgresStructureColumnPairs(columnPairs, selected);
+      setPairs(current => current.map(pair => pair.source === source && pair.target === target ? { source, target, columnPairs: saved } : pair));
       setStaged(previous => [...previous.filter(item => item.source !== source), value]);
       forgetResult('table', source, comparison);
       setNotice(text.staged); setReview(undefined); clearPreview();

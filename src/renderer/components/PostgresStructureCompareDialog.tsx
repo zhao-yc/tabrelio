@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { PostgresStructureSavedColumnPair } from '../../shared/dataCompareProfiles';
 import { postgresStructureColumnDifferenceId, postgresStructureCompareZh as text, postgresStructureRenameDifferences, postgresStructureSelectionLimit,
   type PostgresStructureColumnPair, type PostgresStructureCompareInput,
   type PostgresStructureComparison, type PostgresStructureSyncPreview } from '../../shared/postgresStructureCompare';
@@ -14,9 +15,10 @@ import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
 import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { capturePostgresStructureReport } from '../structureCompareReport';
+import { restorePostgresStructureColumnPairs } from '../postgresStructureRenameProfiles';
 
 type Endpoint = PostgresStructureCompareInput['source'];
-type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs' | 'createTablePairs'> & { columnPairs?: PostgresStructureColumnPair[] };
+type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs' | 'createTablePairs'> & { columnPairs?: PostgresStructureSavedColumnPair[] };
 type Props = {
   connections: readonly { id: string; name: string }[];
   onClose(): void;
@@ -135,10 +137,14 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
           if (!result.canRenameColumns) setError(batchText.cannotRenameTarget(target.table));
           else if (invalid) setError(batchText.changedColumnPair(target.table, invalid.source, invalid.target));
           else {
-            setColumnPairs(saved);
+            const restored = restorePostgresStructureColumnPairs(result.differences, saved);
+            setColumnPairs(restored.pairs);
             if (currentStage) {
-              const available = new Set(postgresStructureRenameDifferences(result.differences, saved).filter(row => !row.blocked).map(row => row.id));
+              const available = new Set(postgresStructureRenameDifferences(result.differences, restored.pairs).filter(row => !row.blocked).map(row => row.id));
               setPairedSelected(staged.selected.filter(id => available.has(id)));
+            } else {
+              setPairedSelected(restored.selected);
+              if (restored.unavailable) setError(batchText.cannotRestoreColumnAttributes(target.table, restored.unavailable));
             }
           }
         }

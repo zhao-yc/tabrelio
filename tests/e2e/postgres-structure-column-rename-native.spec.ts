@@ -136,8 +136,11 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
       const row = batch.getByRole('row').filter({ has: page.getByRole('cell', { name: table, exact: true }) });
       await button(row, batchText.inspect).click();
       await compare();
-      if (table === parent) await pair('new_code', 'old_code');
-      else await modal.getByRole('checkbox', { name: '约束 batch_parent_fk', exact: true }).check();
+      if (table === parent) {
+        await pair('new_code', 'old_code');
+        await fieldAttribute('column-type', 'new_code').check();
+        await fieldAttribute('default', 'new_code').check();
+      } else await modal.getByRole('checkbox', { name: '约束 batch_parent_fk', exact: true }).check();
       await button(modal, batchText.stage).click();
     }
     const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
@@ -163,9 +166,9 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
     const parentRow = batch.getByRole('row').filter({ has: page.getByRole('cell', { name: parent, exact: true }) });
     await button(parentRow, batchText.inspect).click();
     await compare();
-    await fieldAttribute('column-type', 'new_code').check();
+    await expect(fieldAttribute('column-type', 'new_code')).toBeChecked();
     const defaultValue = modal.getByRole('checkbox', { name: `${text.categories.default} new_code`, exact: true });
-    await defaultValue.check();
+    await expect(defaultValue).toBeChecked();
     await button(modal, batchText.stage).click();
     await button(parentRow, batchText.inspect).click();
     await compare();

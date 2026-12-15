@@ -124,6 +124,8 @@ export const sqliteStructureBatchZh = {
   pairColumn: (table: string, column: string) => `将 ${table} 的目标已有字段重命名为「${column}」`,
   renameColumnObjects: '请先预览并提交字段重命名，重新比较后再同步索引、触发器或补建对象。',
   removedColumnPairs: '已移除不再符合当前目录的异名字段配对，请核对新的比较结果。',
+  restoreColumnAttributes: '选用筛选内已保存的字段属性',
+  cannotRestoreColumnAttributes: (table: string, column: string) => `无法恢复「${table}」中字段「${column}」的附带属性，请核对本轮结构差异。`,
   removedSelections: (count: number) => `有 ${count} 项原勾选需要重新核对，已取消勾选。`,
   alignColumnOrder: (table: string) => `按来源同步 ${table} 的字段顺序`,
   checkChanges: '选择检查约束差异', selectCheck: (table: string, check: string) => `同步 ${table} 的检查约束 ${check}`,

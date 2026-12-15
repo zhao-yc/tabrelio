@@ -748,7 +748,7 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
   const targetPath = join(realpathSync(dataDir), '字段方案目标.sqlite');
   const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
   try {
-    source.exec('CREATE TABLE ledger(id INTEGER PRIMARY KEY, sku TEXT, title TEXT);');
+    source.exec('CREATE TABLE ledger(id INTEGER PRIMARY KEY, sku TEXT NOT NULL, title TEXT);');
     target.exec("CREATE TABLE ledger(id INTEGER PRIMARY KEY, code TEXT, label TEXT); INSERT INTO ledger VALUES(1,'A','原值');");
   } finally { source.close(); target.close(); }
   const sourceBytes = readFileSync(sourcePath);
@@ -756,6 +756,7 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
     const dialog = await openBatchFromFiles(sourcePath, targetPath);
     const row = dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select('ledger'), exact: true }) });
     const check = (name: string) => row.getByRole('checkbox', { name: batch.selectColumn('ledger', name), exact: true });
+    const nullable = row.getByRole('checkbox', { name: text.pairedAttributeName('nullable', 'sku', 'ledger'), exact: true });
     const pairing = (name: string) => row.getByLabel(batch.pairColumn('ledger', name), { exact: true });
     const showPair = async (name: string) => {
       const button = row.getByRole('button', { name: batch.openColumnPair('ledger', name), exact: true });
@@ -770,6 +771,7 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
     await changes.click();
     await (await showPair('sku')).selectOption('code');
     await check('sku').check();
+    await nullable.check();
     await dialog.getByText(profiles.title, { exact: true }).click();
     await dialog.getByLabel(profiles.name, { exact: true }).fill('库存字段配对');
     await dialog.getByRole('button', { name: profiles.add, exact: true }).click();
@@ -786,10 +788,14 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
     await expect(await showPair('sku')).toHaveValue('code');
     await expect(check('sku')).not.toBeChecked();
     await expect(check('code')).toHaveCount(0);
-    await check('sku').check();
+    const restore = dialog.getByRole('button', { name: batch.restoreColumnAttributes, exact: true });
+    await restore.click();
+    await expect(check('sku')).toBeChecked();
+    await expect(nullable).toBeChecked();
     await preview.click();
     const sql = dialog.locator('.pg-create-sql');
     await expect(sql).toContainText('RENAME COLUMN "code" TO "sku"');
+    await expect(sql).toContainText('ALTER COLUMN "sku" SET NOT NULL');
 
     await compare.click();
     await expect(sql).toHaveCount(0);
@@ -816,6 +822,24 @@ test('SQLite 结构方案恢复异名字段配对，字段变化时保留当前�
     await expect(await showPair('sku')).toHaveValue('');
     await expect(check('sku')).not.toBeChecked();
     await expect(check('barcode')).toBeVisible();
+    const repaired = new DatabaseSync(targetPath);
+    try { repaired.exec('ALTER TABLE ledger RENAME COLUMN barcode TO code'); } finally { repaired.close(); }
+    await load.click();
+    await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await compare.click();
+    await restore.click();
+    await preview.click();
+    await expect(sql).toContainText('ALTER COLUMN "sku" SET NOT NULL');
+    const confirmation = dialog.getByLabel(batch.columnConfirmation, { exact: true });
+    await expect(confirmation).toHaveAttribute('placeholder', 'main.ledger');
+    await confirmation.fill('main.ledger');
+    await dialog.getByRole('button', { name: batch.applyColumns, exact: true }).click();
+    await expect(dialog.getByText(columnMessages.committed, { exact: true })).toBeVisible();
+    const confirmed = new DatabaseSync(targetPath, { readOnly: true });
+    try {
+      expect(confirmed.prepare('SELECT sku, label FROM ledger').get()).toEqual({ sku: 'A', label: '原值' });
+      expect(confirmed.prepare(`SELECT "notnull" AS required FROM pragma_table_info('ledger') WHERE name='sku'`).get()).toEqual({ required: 1 });
+    } finally { confirmed.close(); }
     expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await dialog.getByRole('button', { name: text.close, exact: true }).click();
