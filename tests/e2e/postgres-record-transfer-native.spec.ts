@@ -1,4 +1,5 @@
 import { writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, test as base } from '@playwright/test';
@@ -355,4 +356,121 @@ test('PostgreSQL 从只读视图跨库映射并追加两条记录', async ({}, i
     await mark('专项未完成，保留原窗口和工作区');
     throw error;
   } finally { await Promise.all([source.end(), target.end()]); }
+});
+
+test('PostgreSQL 暂存记录按键写入普通表和分区表，支持单一写权限并在冲突时回滚', async ({}, info) => {
+  const runtime = require('./desktop-fixture') as Runtime;
+  const { page, application } = runtime.ownedDesktopResources(info);
+  const database = process.env.DBARK_POSTGRES_TEST_DATABASE ?? '', password = process.env.DBARK_POSTGRES_TEST_PASSWORD ?? '';
+  const port = Number(process.env.DBARK_POSTGRES_TEST_PORT), restricted = `${database}_update`, restrictedPassword = randomBytes(32).toString('hex');
+  const insertUser = `${database}_insert`, insertPassword = randomBytes(32).toString('hex');
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '1' || !/^tabrelio_pg_[a-f0-9]{12}$/.test(database) ||
+      process.env.DBARK_POSTGRES_TEST_USER !== database || !/^[a-f0-9]{64}$/.test(password) || !Number.isInteger(port) || port <= 1024 || port > 65535)
+    throw Error('只允许本轮独占回环 PostgreSQL');
+  const check = () => {
+    const owner = runtime.ownedDesktopResources(info);
+    if (owner.page !== page || owner.application !== application || owner.closed || info.config.workers !== 1 || info.retry) throw Error('原生测试归属已变化');
+  };
+  const sql = new Client({ host: '127.0.0.1', port, database, user: database, password, connectionTimeoutMillis: 3000 });
+  const cases = [
+    { table: 'match_skip', mode: 'skip-existing', added: 1, updated: 0, existing: 1, missing: 0 },
+    { table: 'match_skip_rollback', mode: 'skip-existing', rolledBack: true },
+    { table: 'match_partition', mode: 'upsert', added: 1, updated: 1, existing: 0, missing: 0 },
+    { table: 'match_update', mode: 'update-existing', added: 0, updated: 1, existing: 0, missing: 1 },
+    { table: 'match_identity', mode: 'upsert', added: 1, updated: 1, existing: 0, missing: 0 },
+    { table: 'match_rollback', mode: 'upsert', rolledBack: true },
+    { table: 'match_duplicate', mode: 'upsert', rolledBack: true },
+    { table: 'match_stale', mode: 'upsert', stale: true },
+  ] as const;
+  const amount = '9007199254740993.000000000000000001';
+  const original = { id: '100', tenant: 'A', code: '9223372036854775807', payload: '原记录', amount: '1.000000000000000000', raw: '01', guard: '原键' };
+  const updated = { ...original, payload: '来源甲', amount, raw: '00ff', guard: '来源键甲' };
+  const reserved = { id: '200', tenant: 'A', code: '5', payload: '保留行', amount: null, raw: null, guard: '保留键' };
+  const inserted = { id: '300', tenant: 'A', code: '-9223372036854775808', payload: '来源乙', amount: null, raw: '', guard: '来源键乙' };
+  const tab = page.locator('.postgres-table-tab:visible'), switchTo = (id: string) => page.locator(`[data-workspace-tab-id="${id}"] .tab-select`).click();
+  try {
+    await sql.connect();
+    await sql.query(`CREATE TABLE public.match_source(id bigint, tenant text, code bigint, payload text, amount numeric(40,18), raw bytea, guard text);
+      INSERT INTO public.match_source VALUES (100,'A',9223372036854775807,'来源甲',${amount},decode('00ff','hex'),'来源键甲'),
+        (102,'A',-9223372036854775808,'来源乙',NULL,decode('','hex'),'来源键乙');
+      CREATE TABLE public.match_dupe_source AS SELECT * FROM public.match_source;
+      UPDATE public.match_dupe_source SET code = 9223372036854775807;
+      CREATE ROLE "${restricted}" LOGIN PASSWORD '${restrictedPassword}'; CREATE ROLE "${insertUser}" LOGIN PASSWORD '${insertPassword}';
+      GRANT CONNECT, TEMP ON DATABASE "${database}" TO "${restricted}", "${insertUser}";
+      GRANT USAGE ON SCHEMA public TO "${restricted}", "${insertUser}";`);
+    for (const { table } of cases) {
+      const partition = table === 'match_partition', updateOnly = table === 'match_update';
+      await sql.query(`CREATE TABLE public."${table}" (id bigint ${updateOnly ? 'NOT NULL' : 'GENERATED ALWAYS AS IDENTITY (START WITH 300)'},
+        tenant text NOT NULL, code bigint NOT NULL, payload text NOT NULL, amount numeric(40,18), raw bytea, guard text NOT NULL,
+        ${updateOnly ? 'required_on_insert text NOT NULL,' : partition ? 'PRIMARY KEY (tenant,id),' : 'PRIMARY KEY(id),'}
+        CONSTRAINT "${table}_key" UNIQUE(tenant,code), UNIQUE(tenant,guard)) ${partition ? 'PARTITION BY LIST (tenant)' : ''}`);
+      if (partition) await sql.query(`CREATE TABLE public.match_partition_a PARTITION OF public.match_partition FOR VALUES IN ('A')`);
+      await sql.query(`INSERT INTO public."${table}" (id,tenant,code,payload,amount,raw,guard${updateOnly ? ',required_on_insert' : ''})
+        ${updateOnly ? '' : 'OVERRIDING SYSTEM VALUE'} VALUES
+        (100,'A',9223372036854775807,'原记录',1,decode('01','hex'),'原键'${updateOnly ? ",'须保留'" : ''}),
+        (200,'A',5,'保留行',NULL,NULL,$1${updateOnly ? ",'须保留'" : ''})`, [table.endsWith('rollback') ? '来源键乙' : '保留键']);
+    }
+    await sql.query(`GRANT SELECT, UPDATE ON public.match_update TO "${restricted}";
+      GRANT SELECT, INSERT ON public.match_skip, public.match_skip_rollback TO "${insertUser}";
+      GRANT USAGE ON SEQUENCE public.match_skip_id_seq, public.match_skip_rollback_id_seq TO "${insertUser}"`);
+    await page.evaluate(async ({ database, password, port, restricted, restrictedPassword, insertUser, insertPassword, tables }) => {
+      const save = (name: string, user: string, password: string) => window.dbark.invoke('connections.save', {
+        id: '', name, group: '', color: '#123456', dialect: 'postgresql', user, database, host: '127.0.0.1', port, password, rememberPassword: false,
+      });
+      const writer = await save('按键传输隔离连接', database, password), update = await save('仅有更新权限', restricted, restrictedPassword);
+      const insert = await save('仅有新增权限', insertUser, insertPassword);
+      const tab = (table: string) => ({ id: table, title: table, kind: 'table' as const, connectionId: table === 'match_update' ? update.id : table.startsWith('match_skip') ? insert.id : writer.id,
+        database, table: `"public"."${table}"` });
+      const settings = await window.dbark.invoke('settings.get', {});
+      await window.dbark.invoke('settings.save', { ...settings, activeTabId: 'match_source', tabs: ['match_source', 'match_dupe_source', ...tables].map(tab) });
+    }, { database, password, port, restricted, restrictedPassword, insertUser, insertPassword, tables: cases.map(item => item.table) });
+    await page.reload();
+    const evidence: unknown[] = [];
+    for (const item of cases) {
+      const { table, mode } = item;
+      await switchTo(table === 'match_duplicate' ? 'match_dupe_source' : 'match_source');
+      for (const payload of ['来源甲', '来源乙']) await tab.getByRole('row').filter({ has: page.getByRole('gridcell', { name: payload, exact: true }) }).getByRole('checkbox').check();
+      await tab.getByRole('button', { name: transferText.capture, exact: true }).click();
+      await switchTo(table);
+      await tab.getByRole('button', { name: transferText.open, exact: true }).click();
+      const mapping = page.getByRole('dialog', { name: transferText.title, exact: true });
+      await mapping.getByRole('button', { name: transferText.match, exact: true }).click();
+      const modeInput = mapping.getByLabel(transferText.matchMode);
+      await expect(modeInput).toBeVisible();
+      if (table === 'match_update') await expect(modeInput.getByRole('option', { name: transferText.matchModes.upsert })).toHaveAttribute('disabled', '');
+      if (table === 'match_skip') await expect(modeInput.getByRole('option', { name: transferText.matchModes['update-existing'] })).toHaveAttribute('disabled', '');
+      await modeInput.selectOption(mode);
+      if (table === 'match_identity') {
+        await mapping.getByLabel(transferText.targetColumn, { exact: true }).selectOption({ label: 'id (bigint)' });
+        await mapping.getByLabel(transferText.sourceColumn, { exact: true }).selectOption({ label: 'id (bigint)' });
+        await mapping.getByRole('button', { name: transferText.add, exact: true }).click();
+      }
+      const key = table === 'match_identity' ? `${table}_pkey (id)` : `${table}_key (tenant, code)`;
+      await mapping.getByLabel(transferText.matchKey).selectOption({ label: key });
+      const read = async () => (await sql.query(`SELECT id::text, tenant, code::text, payload, amount::text, encode(raw,'hex') AS raw, guard FROM public."${table}" ORDER BY id`)).rows;
+      const initial = [original, table.endsWith('rollback') ? { ...reserved, guard: '来源键乙' } : reserved];
+      await mapping.getByRole('button', { name: transferText.matchPreview, exact: true }).click();
+      const preview = page.getByRole('dialog', { name: transferText.matchTitle, exact: true });
+      await expect(preview.locator('pre').first()).toContainText('OPERATOR(pg_catalog.=)');
+      expect(await read()).toEqual(initial);
+      const confirm = preview.getByRole('button', { name: transferText.matchApply, exact: true });
+      await expect(confirm).toBeDisabled();
+      await preview.getByLabel(transferText.matchConfirm, { exact: true }).fill(`${database}."public"."${table}"`);
+      if ('stale' in item) await sql.query('ALTER TABLE public.match_stale DROP CONSTRAINT match_stale_key');
+      await confirm.click(); await expect(preview).toBeHidden();
+      if ('rolledBack' in item || 'stale' in item) {
+        await expect(tab.getByRole('status')).toContainText('stale' in item ? '原匹配键或写入权限已变化' : '整批已回滚');
+        expect(await read()).toEqual(initial);
+      } else {
+        await expect(tab.getByRole('status')).toContainText(`新增 ${item.added} 行，匹配更新 ${item.updated} 行，跳过已有 ${item.existing} 行，跳过未匹配 ${item.missing} 行`);
+        expect(await read()).toEqual([item.updated ? updated : original, reserved, ...(item.added ? [{ ...inserted, id: table === 'match_identity' ? '102' : '300' }] : [])].sort((a, b) => Number(a.id) - Number(b.id)));
+      }
+      if (table === 'match_update') expect((await sql.query('SELECT DISTINCT required_on_insert FROM public.match_update')).rows).toEqual([{ required_on_insert: '须保留' }]);
+      evidence.push({ table, mode, rows: await read() });
+    }
+    expect(runtime.pageErrors).toEqual([]);
+    await writeFile(info.outputPath('PostgreSQL暂存记录按键写入.json'), JSON.stringify({ platform: process.platform, evidence }, null, 2));
+    await runtime.confirmOwnedDesktopExit(info);
+  } catch (error) { runtime.retainOwnedDesktopResources(info); throw error; }
+  finally { await sql.end(); }
 });

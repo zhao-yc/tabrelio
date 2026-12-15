@@ -18,6 +18,7 @@ import { isPostgresPresetTabId, postgresPresetIdFromTab } from '../../shared/pos
 import {
   isPostgresFilteredUpdateColumn, isPostgresSqlExportRelation, isPostgresTableFiltered, postgresTableLimits, postgresTablePageOffset, postgresTablePreviewSchema, postgresTableSortRules, type PostgresTableChange, type PostgresTableColumn, type PostgresTableField,
   type PostgresTablePage, type PostgresTablePageInput, type PostgresTablePreview, type PostgresTableTarget,
+  type PostgresImportConflict, type PostgresRecordMatchKeys,
 } from '../../shared/postgresTable';
 import { cellPreview, cellText, errorMessage, invoke, ownCell, uid } from '../lib';
 import { postgresStructureZh } from '../locales/postgresStructure.zh-CN';
@@ -51,7 +52,7 @@ import { postgresGridPasteZh as pasteText } from '../locales/postgresGridPaste.z
 import { postgresRecordTransferZh as transferText } from '../locales/postgresRecordTransfer.zh-CN';
 import { appModalSelector } from '../modalSelectors';
 import type { StagedDraftTransferRequest } from './StagedDraftTransferDialog';
-import { capturePostgresCollectedTransfer, capturePostgresRecordTransfer, consumeStagedRecordTransfer, postgresTransferChanges, samePostgresTransferTable,
+import { capturePostgresCollectedTransfer, capturePostgresRecordTransfer, consumeStagedRecordTransfer, postgresTransferChanges, postgresTransferMatchRecords, samePostgresTransferTable,
   stagedRecordTransferInput, usePostgresRecordTransfer, type PostgresRecordTransfer, type RecordTransferInput } from '../postgresRecordTransfer';
 import { PostgresTableFindPanel, type PostgresFindRequest } from './PostgresTableFindPanel';
 import { postgresFindPlan, postgresFindRows, postgresFindWritable, type PostgresFindPlan } from '../postgresTableFind';
@@ -238,7 +239,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   const queryTemplateOwner = useRef<QueryTemplateIntent>(undefined);
   const [pasteAppend, setPasteAppend] = useState<PasteAppendInput>();
   const transfer = usePostgresRecordTransfer(state => state.snapshot);
-  const [transferIntent, setTransferIntent] = useState<RecordTransferInput & { scope: object }>();
+  const [transferIntent, setTransferIntent] = useState<RecordTransferInput & { scope: object; matchKeys?: PostgresRecordMatchKeys }>();
   const connectionCatalog = useWorkspace(state => state.connections);
   const pageCatalog = useRef<typeof connectionCatalog>(undefined);
   const connectionName = connectionCatalog.find(item => item.id === tab.connectionId)?.name;
@@ -255,6 +256,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   const filteredCount = preview?.filteredDelete ? preview.counts.delete : preview?.filteredUpdate ? preview.counts.update : undefined;
   const [filteredUpdate, setFilteredUpdate] = useState<{ page: PostgresTablePage; fields?: PostgresTableField[] }>();
   const [confirmedRows, setConfirmedRows] = useState('');
+  const [confirmedMatchTarget, setConfirmedMatchTarget] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -551,16 +553,21 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
   function apply() {
     const pageToken = page?.exportToken;
     if (!pageToken || !preview || !active) return;
+    const match = preview.recordMatch, source = match ? transferIntent : undefined;
+    if (match && (!recordMatchCurrent() || confirmedMatchTarget !== match.confirmation)) return;
     if (filteredCount !== undefined && (confirmedRows !== String(filteredCount) || issued.current !== pageToken ||
         !layoutScope.current.current() || requiresRefresh || pageConnectionVersion !== connectionVersion)) return;
     const previewToken = preview.previewToken;
     void run(async isCurrent => {
-      const result = await invoke('postgres.table.apply', { ...target, pageToken, previewToken, includeWriteTrace: true,
+      const result = await invoke('postgres.table.apply', { ...target, pageToken, previewToken,
+        ...(match ? { confirmedTarget: confirmedMatchTarget } : { includeWriteTrace: true as const }),
         ...(filteredCount === undefined ? {} : { confirmedRows: filteredCount }) });
+      if (source && (result.outcome === 'committed' || result.outcome === 'unknown')) consumeStagedRecordTransfer(source.snapshot);
       if (!isCurrent()) return;
       const outcome = result.outcome === 'rolledBack' ? 'rolled-back' : result.outcome === 'notSent' ? 'not-sent' : result.outcome;
       readHistory.recordWrite(result.writeTrace, outcome);
       setPreview(undefined);
+      if (source) setTransferIntent(undefined);
       if (result.outcome === 'rolledBack' && result.draftsRetained && issued.current === pageToken) {
         setMessage(result.message + ' ' + (preview.filteredDelete ? filteredDeleteText.retry :
           preview.filteredUpdate ? filteredUpdateText.retry : text.retryAfterRollback));
@@ -579,6 +586,7 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
       }
     }, () => {
       setPreview(undefined);
+      if (source) { consumeStagedRecordTransfer(source.snapshot); setTransferIntent(undefined); }
       if (!issued.current) return;
       checkedExport.clear();
       history.reset(draftRef.current);
@@ -1224,32 +1232,35 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
     gridLayout.columns.some(column => !column.generated);
   const canCaptureTransfer = cellMenuEnabled && !page?.truncated && gridLayout.columns.length > 0 &&
     gridLayout.columns.length <= postgresTableLimits.fields;
-  const canAcceptTransfer = active && writable && pageConnectionVersion === connectionVersion && page?.capabilities.insert &&
-    page.columns.some(column => !column.generated);
+  const canStageTransfer = !!page?.capabilities.insert && page.columns.some(column => !column.generated);
+  const canAcceptTransfer = active && !blocked && !requiresRefresh && pageConnectionVersion === connectionVersion && !!page?.exportToken &&
+    (canStageTransfer || !!page.canMatchRecords);
   const canReceiveTransfer = canAcceptTransfer && !!transfer && !samePostgresTransferTable(transfer.source, transferTable);
 
   useLayoutEffect(() => {
-    if (transferIntent && (!active || transferIntent.scope !== cellScope || !transferIntent.current()))
+    if (transferIntent && (!active || transferIntent.scope !== cellScope || !transferIntent.current())) {
       setTransferIntent(undefined);
+      if (preview?.recordMatch && !lease.current) closePreview();
+    }
   });
 
   /** 直接进入与手动菜单相同的映射，仍绑定当前页票据及连接目录。 */
   function openTransfer(source: RecordTransferInput): void {
     if (!canAcceptTransfer || !source.current() || samePostgresTransferTable(source.snapshot.source, transferTable) ||
-        !page?.pageToken || page.pageToken !== issued.current || !layoutScope.current.current() ||
+        !page?.exportToken || page.exportToken !== issued.current || !layoutScope.current.current() ||
         lease.current || recordInput.current) return;
     if (pageCatalog.current !== useWorkspace.getState().connections) { setError(transferText.refreshTarget); return; }
-    setTransferIntent({ ...source, scope: cellScope });
+    setError(''); setTransferIntent({ ...source, scope: cellScope });
   }
 
   useEffect(() => {
     if (!stagedDraftTransfer || !active || busy || workspaceBusy || document.querySelector(appModalSelector)) return;
     if ((!page && error) || requiresRefresh ||
-        (page && (!page.capabilities.insert || !page.columns.some(column => !column.generated)))) {
+        (page && !canStageTransfer && !page.canMatchRecords)) {
       stagedDraftTransfer.finish(transferText.targetPicker.unavailable);
       return;
     }
-    if (canAcceptTransfer && page?.pageToken === issued.current && layoutScope.current.current() &&
+    if (canAcceptTransfer && page?.exportToken === issued.current && layoutScope.current.current() &&
         stagedDraftTransfer.finish()) openTransfer(stagedDraftTransfer.source);
   });
 
@@ -1288,6 +1299,43 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
     setTransferIntent(undefined);
     consumeStagedRecordTransfer(transferIntent.snapshot);
     setError(''); setMessage(transferText.staged(changes.length));
+  }
+
+  /** 按键写入始终绑定原表页和来源，已有草稿或撤销记录留在目标页。 */
+  function recordMatchCurrent(): boolean {
+    return !!transferIntent && !!page?.canMatchRecords && !!page.exportToken && issued.current === page.exportToken &&
+      transferIntent.scope === cellScope && transferIntent.current() && layoutScope.current.current() &&
+      pageCatalog.current === useWorkspace.getState().connections && !requiresRefresh && !recordInput.current &&
+      !draftRef.current.length && !history.status.undo && !history.status.redo && !layout.view.dirty;
+  }
+  function loadRecordMatchKeys(): void {
+    if (!recordMatchCurrent() || !page?.exportToken) { setError(transferText.matchDraft); return; }
+    const intent = transferIntent, pageToken = page.exportToken;
+    void run(async isCurrent => {
+      const matchKeys = await invoke('postgres.table.recordMatchKeys', { ...target, pageToken });
+      if (!isCurrent() || !recordMatchCurrent()) return;
+      setTransferIntent(value => value && value === intent ? { ...value, matchKeys } : value);
+    });
+  }
+  function prepareRecordMatch(mapping: ReadonlyMap<string, string>, conflict: PostgresImportConflict): void {
+    if (!recordMatchCurrent() || !transferIntent?.matchKeys || !page?.exportToken) throw Error(transferText.stale);
+    const pageToken = page.exportToken, records = postgresTransferMatchRecords(transferIntent.snapshot, page, mapping, conflict.mode);
+    void run(async isCurrent => {
+      const result = await invoke('postgres.table.recordMatchPreview', { ...target, pageToken, ...records, conflict });
+      if (!isCurrent() || !recordMatchCurrent()) {
+        await invoke('postgres.table.release', { ...target, pageToken, previewToken: result.previewToken }).catch(() => {});
+        return;
+      }
+      setConfirmedMatchTarget(''); setPreview(result);
+    });
+  }
+  function closePreview(): void {
+    if (busy || lease.current) return;
+    if (preview?.recordMatch && page?.exportToken) {
+      void invoke('postgres.table.release', { ...target, pageToken: page.exportToken, previewToken: preview.previewToken }).catch(reason => setError(errorMessage(reason)));
+      setTransferIntent(undefined);
+    }
+    setPreview(undefined);
   }
 
   /** 空网格的原生粘贴只给当前新增窗口附加一次输入，暂存仍由窗口明确触发。 */
@@ -2148,8 +2196,10 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
     {pasteAppend && <PostgresGridPasteDialog columns={gridLayout.columns} initial={pasteAppend.initial}
       onClose={() => closePasteAppend(pasteAppend)}
       onStage={(start, source) => stageGridPaste(start, source, undefined, pasteAppend)}/>}
-    {transferIntent && page && <PostgresRecordTransferDialog snapshot={transferIntent.snapshot} target={transferTable} columns={page.columns}
-      onStage={stageTransfer} onClose={() => setTransferIntent(undefined)}/>}
+    {transferIntent && page && !preview && <PostgresRecordTransferDialog snapshot={transferIntent.snapshot} target={transferTable} columns={page.columns}
+      canStage={canStageTransfer} busy={busy} requestError={error} matchKeys={transferIntent.matchKeys} onMatch={page.canMatchRecords ? loadRecordMatchKeys : undefined}
+      onMatchBack={() => { setError(''); setTransferIntent(value => value && { ...value, matchKeys: undefined }); }}
+      onMatchPreview={prepareRecordMatch} onStage={stageTransfer} onClose={() => setTransferIntent(undefined)}/>}
     {batch?.kind === 'fill' && <PostgresBatchFillDialog columns={fillColumns} count={batch.selected.size}
       onStage={fields => stageBatch(batch, () => ({
         changes: postgresBatchFillChanges(batch.page, gridLayout.columns, batch.selected, fields,
@@ -2293,10 +2343,18 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
       filtered={{ initial: filteredUpdate.fields, busy, error: error || (filteredUpdate.fields ? message : '') }} onStage={prepareFilteredUpdate} onClose={() => {
         if (!busy) { setFilteredUpdate(undefined); setError(''); }
       }}/>}
-    {preview && <Modal title={preview.filteredDelete ? filteredDeleteText.title : text.preview} onClose={() => { if (!busy) setPreview(undefined); }} wide>
+    {preview && <Modal title={preview.recordMatch ? transferText.matchTitle : preview.filteredDelete ? filteredDeleteText.title : text.preview} onClose={closePreview} wide>
       <div className="modal-content pg-table-preview">
-        {preview.filteredDelete ? <p>{filteredDeleteText.sideEffects}</p> : <p>{text.previewHint}</p>}
-        <p>{text.change.insert} {preview.counts.insert}　{text.change.update} {preview.counts.update}　{text.change.delete} {preview.counts.delete}</p>
+        {preview.recordMatch ? <>
+          <p>{transferText.matchCount(preview.recordMatch.rows, transferText.matchModes[preview.recordMatch.mode], preview.recordMatch.key.name)}</p>
+          <p>{transferText.matchHint}</p>
+          {preview.statements.map(statement => <pre key={statement}>{statement}</pre>)}
+          <Field label={transferText.matchConfirmHint(preview.recordMatch.confirmation)}><input aria-label={transferText.matchConfirm}
+            value={confirmedMatchTarget} disabled={busy} onChange={event => setConfirmedMatchTarget(event.target.value)}/></Field>
+        </> : <>
+          <p>{preview.filteredDelete ? filteredDeleteText.sideEffects : text.previewHint}</p>
+          <p>{text.change.insert} {preview.counts.insert}　{text.change.update} {preview.counts.update}　{text.change.delete} {preview.counts.delete}</p>
+        </>}
         {filteredPreview && <>
           <p>{preview.filteredDelete ? filteredDeleteText.affected(target.table, preview.counts.delete) : filteredUpdateText.affected(preview.counts.update)} {filteredUpdateText.verify}</p>
           <h3>{filteredUpdateText.conditions}</h3><pre>{filteredPreview.condition}</pre>
@@ -2318,12 +2376,13 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
           <pre>{preview.statements[index]}</pre>
         </li>)}</ol>
       </div>
-      <footer className="modal-footer"><button disabled={busy} onClick={() => setPreview(undefined)}>{text.cancel}</button>
+      <footer className="modal-footer"><button disabled={busy} onClick={closePreview}>{text.cancel}</button>
         {preview.filteredUpdate && page && <button disabled={busy} onClick={() => {
           setFilteredUpdate({ page, fields: preview.filteredUpdate?.fields }); setPreview(undefined);
         }}>{filteredUpdateText.edit}</button>}
-        <button className={preview.filteredDelete ? 'danger' : 'primary'} disabled={busy || !active || filteredCount !== undefined && confirmedRows !== String(filteredCount)}
-          onClick={apply}>{preview.filteredDelete ? filteredDeleteText.apply : text.apply}</button></footer>
+        <button className={preview.filteredDelete ? 'danger' : 'primary'} disabled={busy || !active || filteredCount !== undefined && confirmedRows !== String(filteredCount) ||
+          !!preview.recordMatch && (!recordMatchCurrent() || confirmedMatchTarget !== preview.recordMatch.confirmation)}
+          onClick={apply}>{preview.recordMatch ? transferText.matchApply : preview.filteredDelete ? filteredDeleteText.apply : text.apply}</button></footer>
     </Modal>}
   </div>;
 }

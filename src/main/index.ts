@@ -2167,6 +2167,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
     });
   }
   if (command === 'postgres.queryRecordPage' || command === 'postgres.table.page' || command === 'postgres.table.collect' || command === 'postgres.table.preview' || command === 'postgres.table.references' || command === 'postgres.table.related' ||
+      command === 'postgres.table.recordMatchKeys' || command === 'postgres.table.recordMatchPreview' ||
       command === 'postgres.table.values' || command === 'postgres.table.statistics' || command === 'postgres.table.histogram' || command === 'postgres.table.calendar' ||
       command === 'postgres.table.apply' || command === 'postgres.table.filteredUpdate' || command === 'postgres.table.filteredDelete' || command === 'postgres.table.release') {
     columnsMain.assertCapturedOwner(columns);
@@ -2210,7 +2211,8 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
         if (pageToken) {
           const { connectionId, database, tabId, connectionRevision } = request;
           const table = command === 'postgres.queryRecordPage' ? result.table : request.table;
-          await broker.request('postgres.table.release', { connectionId, database, table, tabId, connectionRevision, owner, pageToken }).catch(() => {});
+          await broker.request('postgres.table.release', { connectionId, database, table, tabId, connectionRevision, owner, pageToken,
+            ...(command === 'postgres.table.recordMatchPreview' && result?.previewToken ? { previewToken: result.previewToken } : {}) }).catch(() => {});
         }
         // 来源已经撤销时仍交付实际回滚结果，避免界面误判事务终态。
         if (command === 'postgres.table.apply') return { ...result, draftsRetained: undefined };

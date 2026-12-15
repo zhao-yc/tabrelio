@@ -77,6 +77,7 @@ import { postgresStructureBatchApplySchema, postgresStructureBatchPreviewSchema,
   postgresStructureSyncApplySchema, postgresStructureSyncPreviewSchema } from './postgresStructureCompare';
 import { postgresQueryObjectDefinitionSchema, postgresStructureInputSchema } from './postgresStructure';
 import { postgresBackupCatalogueSchema, postgresBackupSetSchema, postgresTableExportChooseSchema, postgresTableExportSchema, postgresTableImportCheckSchema, postgresTableImportChooseSchema, postgresTableImportSchema, postgresTablePageSchema, postgresTableCollectSchema, postgresTablePreviewSchema, postgresTableApplySchema, postgresTableReleaseSchema, postgresTableReferenceSchema, postgresRelatedTableSchema, postgresTableValuesSchema, postgresTableStatisticsSchema } from './postgresTable';
+import { postgresRecordMatchPreviewSchema, postgresTableReleaseCommandSchema } from './postgresTable';
 import { postgresTableCalendarSchema, postgresTableHistogramSchema } from './postgresTable';
 import { postgresFilteredUpdateSchema } from './postgresTable';
 import { sqliteDraftSaveSchema, sqliteDraftOpenSchema, sqliteDraftRestoreSchema } from './sqliteTableDraft';
@@ -482,10 +483,12 @@ export const commandSchemas: Record<Command, z.ZodType> = {
   'postgres.table.presets.read': postgresTablePresetSelectSchema,
   'postgres.table.presets.open': postgresTablePresetOpenSchema,
   'postgres.table.preview': postgresTablePreviewSchema,
+  'postgres.table.recordMatchKeys': postgresTableReleaseSchema,
+  'postgres.table.recordMatchPreview': postgresRecordMatchPreviewSchema,
   'postgres.table.filteredUpdate': postgresFilteredUpdateSchema,
   'postgres.table.filteredDelete': postgresTableReleaseSchema,
   'postgres.table.apply': postgresTableApplySchema,
-  'postgres.table.release': postgresTableReleaseSchema,
+  'postgres.table.release': postgresTableReleaseCommandSchema,
   'sqlite.tablePage': sqliteTablePageSchema,
   'sqlite.valueOptions': sqliteValueOptionsInputSchema,
   'sqlite.calendar': sqliteCalendarInputSchema,

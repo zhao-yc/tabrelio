@@ -157,8 +157,10 @@ export const postgresTablePreviewSchema = target.extend({
 export const postgresFilteredWriteMaxRows = 1000;
 const filteredWriteRows = z.number().int().min(1).max(postgresFilteredWriteMaxRows);
 export const postgresTableApplySchema = target.extend({ pageToken: token, previewToken: token, confirmedRows: filteredWriteRows.optional(),
+  confirmedTarget: z.string().min(1).max(713).refine(value => !value.includes('\0')).optional(),
   includeWriteTrace: z.literal(true).optional() }).strict();
 export const postgresTableReleaseSchema = target.extend({ pageToken: token }).strict();
+export const postgresTableReleaseCommandSchema = postgresTableReleaseSchema.extend({ previewToken: token.optional() }).strict();
 export const postgresFilteredUpdateSchema = postgresTableReleaseSchema.extend({ fields: z.array(field).min(1).max(postgresTableLimits.fields) })
   .strict().superRefine(({ fields }, context) => {
     if (new Set(fields.map(item => item.column)).size !== fields.length)
@@ -319,6 +321,25 @@ export const postgresTableImportChooseSchema = z.union([
 const postgresImportConflict = z.object({ mode: z.enum(fileImportConflictModes), keyId: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export type PostgresImportConflict = z.infer<typeof postgresImportConflict>;
 export interface PostgresImportKey { id: string; name: string; columns: string[]; }
+export interface PostgresRecordMatchKeys { insert: PostgresImportKey[]; update: PostgresImportKey[]; }
+/** 只接收同一列映射下的有界原值。默认表达式由目标表决定，不能作为匹配参数。 */
+export const postgresRecordMatchPreviewSchema = postgresTableReleaseSchema.extend({
+  columns: z.array(column).min(1).max(postgresTableLimits.fields).refine(values => new Set(values).size === values.length),
+  rows: z.array(z.array(postgresTableFieldValueSchema).max(postgresTableLimits.fields)).min(1).max(postgresTableLimits.changes),
+  conflict: postgresImportConflict,
+}).strict().superRefine(({ columns, rows }, context) => {
+  let size = 0;
+  for (const row of rows) {
+    if (row.length !== columns.length || row.some(value => value.mode === 'default')) {
+      context.addIssue({ code: 'custom', message: '暂存记录与目标列映射不一致' }); return;
+    }
+    for (const value of row) size += 32 + ('value' in value ? 4 * value.value.length : 0);
+  }
+  if (size > postgresTableLimits.draft) context.addIssue({ code: 'custom', message: '暂存记录超过大小预算' });
+});
+export type PostgresRecordMatchPreviewInput = z.infer<typeof postgresRecordMatchPreviewSchema>;
+export type PostgresTableReleaseCommandInput = z.infer<typeof postgresTableReleaseCommandSchema>;
+export const postgresRecordMatchConfirmation = (target: { database: string; table: string }) => `${target.database}.${target.table}`;
 const importTarget = target.extend({ pageToken: token, taskId: identity, fileToken: token, conflict: postgresImportConflict.optional() });
 export const postgresTableImportCheckSchema = target.extend({ pageToken: token, taskId: token, fileToken: token }).strict();
 export type PostgresTableImportCheckInput = z.infer<typeof postgresTableImportCheckSchema>;
@@ -374,6 +395,7 @@ export interface PostgresTablePage {
   exportToken?: string;
   retainedHistoryPageTokens?: string[];
   canImport?: true;
+  canMatchRecords?: true;
   canBrowseReferences?: true;
   columns: PostgresTableColumn[];
   primaryKey?: string[];
@@ -395,6 +417,7 @@ export interface PostgresTablePreview {
   counts: { insert: number; update: number; delete: number };
   filteredUpdate?: PostgresFilteredWriteScope & { fields: PostgresTableField[] };
   filteredDelete?: PostgresFilteredWriteScope;
+  recordMatch?: { rows: number; key: PostgresImportKey; mode: PostgresImportConflict['mode']; confirmation: string };
 }
 
 /** 批量赋值保留主键，生成列仍由数据库维护。 */

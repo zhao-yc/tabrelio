@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { PostgresTableColumn, PostgresTablePage } from '../../src/shared/postgresTable';
-import { captureMysqlQueryTransfer, capturePostgresCollectedTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, defaultPostgresTransferMapping, postgresTransferChanges, samePostgresTransferTable } from '../../src/renderer/postgresRecordTransfer';
+import { postgresRecordMatchPreviewSchema, type PostgresTableColumn, type PostgresTablePage } from '../../src/shared/postgresTable';
+import { captureMysqlQueryTransfer, capturePostgresCollectedTransfer, capturePostgresQueryTransfer, capturePostgresRecordTransfer, captureSqliteQueryTransfer, defaultPostgresTransferMapping, postgresTransferChanges, postgresTransferMatchRecords, samePostgresTransferTable } from '../../src/renderer/postgresRecordTransfer';
 import { ResultExportSelection } from '../../src/renderer/resultExport';
 import { replaceTableCheckedExport } from '../../src/renderer/tableCheckedExport';
 import { projectQueryResultRows } from '../../src/renderer/queryResultColumns';
@@ -23,6 +23,25 @@ const target: PostgresTablePage = {
 const capture = () => capturePostgresRecordTransfer(relation, source, source.columns, new Set([1, 0]));
 
 describe('PostgreSQL 跨库记录草稿', () => {
+  it('仅更新可映射标识匹配键并保留原始二进制。新增仍要求全部必填列', () => {
+    const editable = { ...target, canMatchRecords: true as const, columns: [
+      ...target.columns.map(column => column.key === id.key ? { ...column, generated: true, identityAlways: true as const } : column),
+      { ...note, key: 'c4', name: '新增必填', nullable: false },
+    ] };
+    const mapping = new Map([['c3', 'c3'], ['c0', 'c1'], ['c1', 'c2']]);
+    const records = postgresTransferMatchRecords(capture(), editable, mapping, 'update-existing');
+    expect(records.columns).toEqual(['c3', 'c0', 'c1']);
+    expect(records.rows[0]).toEqual([{ mode: 'text', value: '1' },
+      { mode: 'text', value: '9007199254740993.000000000000000001' }, { mode: 'binary', value: '00ff' }]);
+    expect(() => postgresTransferMatchRecords(capture(), editable, mapping, 'upsert')).toThrow('新增必填');
+    const input = { connectionId: '目标', database: '库', table: '表', tabId: '页', pageToken: 'a5e80917-c3d4-450c-bf8e-d096ede93c73',
+      ...records, conflict: { mode: 'update-existing', keyId: 'a'.repeat(64) } };
+    expect(postgresRecordMatchPreviewSchema.safeParse(input).success).toBe(true);
+    for (const invalid of [{ ...input, sql: '不可从渲染器传入' }, { ...input, columns: ['c3', 'c0', 'c3'] },
+      { ...input, rows: [[{ mode: 'default' }, ...records.rows[0].slice(1)]] }, { ...input, rows: [records.rows[0].slice(1)] }])
+      expect(postgresRecordMatchPreviewSchema.safeParse(invalid).success).toBe(false);
+  });
+
   it('跨页暂存按页序保留 PostgreSQL 列类型和原值，拒绝不一致投影及截断来源', () => {
     const scope = {}, columns = [bytes, amount];
     const late = replaceTableCheckedExport(scope, 'columns', undefined, 2, projectQueryResultRows(source, columns, [1]))!;

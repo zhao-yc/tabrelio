@@ -15,10 +15,11 @@ import { tableReadStatements, withTableReadTrace, type RecordTableRead } from '.
 import { TableWriteTraceCapture } from '../../shared/tableWriteTrace';
 import {
   assertPostgresValueDistribution, isPostgresSqlExportColumn, isPostgresSqlExportRelation, isPostgresFilteredUpdateColumn, isPostgresTableFiltered, postgresCountedWindow, postgresFilteredWriteMaxRows,
+  postgresRecordMatchConfirmation, postgresRecordMatchPreviewSchema, type PostgresImportKey, type PostgresRecordMatchKeys, type PostgresRecordMatchPreviewInput,
   postgresFilteredUpdateSchema, postgresTableLimits, postgresTableSortRules, postgresTableSortSchema, postgresTableValueLimits,
   type PostgresTableApplyInput, type PostgresTableCollectInput, type PostgresTableColumn, type PostgresTableExportInput, type PostgresTableField, type PostgresTableImportInput, type PostgresTableOutcome,
   type PostgresTablePage, type PostgresTablePageInput, type PostgresTablePreview, type PostgresTablePreviewInput,
-  type PostgresTableReleaseInput, type PostgresTableTarget,
+  type PostgresTableReleaseInput, type PostgresTableReleaseCommandInput, type PostgresTableTarget,
   type PostgresTableReferenceInput, type PostgresTableReferenceResult, type PostgresTableColumnReadInput, type PostgresTableValuesInput, type PostgresTableValues, type PostgresTableHistogramInput,
   type PostgresRelatedTableInput, type PostgresRelatedTablePage,
   type PostgresFilteredUpdateInput, type PostgresTableCalendarInput, type PostgresTableStatisticsInput,
@@ -32,7 +33,7 @@ import { tableDataKey } from '../tableDataDifferences';
 import { readPostgresSqlExportSettings, type PostgresSqlExportSettings, type PostgresTableBackupSql } from './sqlExport';
 import { readPostgresTableBackup } from './tableBackup';
 import { readPostgresCopySource } from './copyImportFile';
-import { createPostgresImportStage, indexPostgresImportStage, readPostgresImportKeys, writePostgresImportConflict } from './importConflict';
+import { createPostgresImportStage, indexPostgresImportStage, postgresImportConflictStatements, readPostgresImportKeyDetails, readPostgresImportKeys, writePostgresImportConflict } from './importConflict';
 import { isPostgresImportUpdateColumn } from '../../shared/postgresTable';
 import { postgresTableCondition, postgresTableReadOrder } from '../../shared/postgresTableReadSql';
 import { readPostgresTableReferences, type PostgresReferenceSourceRow, type PostgresReferenceRowVersion } from './tableReferences';
@@ -61,6 +62,7 @@ interface Relation {
   fingerprint: string;
   capabilities: Capabilities;
   canImport: boolean;
+  canMatchRecords: boolean;
   canReadSystemColumns: boolean;
   syncCompatible: boolean;
   syncCapabilities: Capabilities;
@@ -86,6 +88,8 @@ export function requireDistinctPostgresSyncTargets(groups: readonly PostgresSync
 }
 interface FilteredWriteMatch { sql: string; values: unknown[]; signature: string; count: number; }
 type FilteredWrite = { kind: 'update'; fields: PostgresTableField[] } | { kind: 'delete' };
+interface RecordMatchWrite { key: PostgresImportKey; mode: PostgresRecordMatchPreviewInput['conflict']['mode']; confirmation: string;
+  columns: PostgresTableColumn[]; keys: string[]; rowCount: number; values: unknown[]; tuples: string; }
 type ExportSource = { kind: 'copy'; write: (sink: (chunk: Buffer) => Promise<void>) => Promise<number> } |
   { kind: 'cursor'; columns: PostgresTableColumn[]; rows: AsyncIterable<CellValue[]>;
     replay?: { table: string; settings: PostgresSqlExportSettings; backup?: PostgresTableBackupSql } };
@@ -101,7 +105,7 @@ interface Snapshot {
   related?: RelatedScope;
   recordServerCheck?: (connection: PostgresConnection) => Promise<void>;
   referenceCurrent?: () => void;
-  preview?: { token: string; expires: number; writes: Write[]; filtered?: FilteredWriteMatch };
+  preview?: { token: string; expires: number; writes: Write[]; filtered?: FilteredWriteMatch; recordMatch?: RecordMatchWrite };
 }
 interface TableSnapshots { current: Snapshot; retained: Map<string, Snapshot>; }
 interface RelatedScope {
@@ -248,6 +252,7 @@ export async function readRelation(connection: PostgresConnection, table: string
     // 比较写入凭冻结的行版本定位。常规表格编辑仍要求真实主键。
     syncCapabilities: { insert: syncEligible && info.c5 === 't', update: syncEligible && info.c6 === 't', delete: syncEligible && info.c7 === 't' },
     canImport: (kind === 'r' || kind === 'p') && info.c4 === 'f' && info.c5 === 't' && info.c10 === 'f',
+    canMatchRecords: (kind === 'r' || kind === 'p') && info.c4 === 'f' && info.c10 === 'f' && info.c12 === 't' && (info.c5 === 't' || info.c6 === 't'),
     canReadSystemColumns: (kind === 'r' || kind === 'p') && info.c12 === 't',
     capabilities: {
       insert: editable && info.c5 === 't',
@@ -600,6 +605,7 @@ export class PostgresTableWorkspace {
           ? row.key : digest([result.relation.fingerprint, row.tableOid, row.tid, row.version])) } : {}),
         ...(!result.truncated && result.originals.length ? { canBrowseReferences: true as const } : {}),
         ...(result.relation.canImport ? { canImport: true as const } : {}),
+        ...(result.relation.canMatchRecords ? { canMatchRecords: true as const } : {}),
       };
       return { page, entries };
     } finally { this.active.delete(key); }
@@ -637,6 +643,117 @@ export class PostgresTableWorkspace {
     });
     this.snapshot(input);
     return keys;
+  }
+
+  /** 追加与更新各自使用实际权限核验，普通表翻页不额外读取匹配键。 */
+  async recordMatchKeys(input: Scoped<PostgresTableReleaseInput>, connect: Connect): Promise<PostgresRecordMatchKeys> {
+    const original = this.snapshot(input);
+    const keys = await connect(async connection => {
+      await begin(connection, 'page');
+      const relation = await this.recordMatchRelation(connection, input.table, original.relation);
+      const insert = relation.canImport ? await readPostgresImportKeys(connection, relation, 'INSERT') : [];
+      const update = await readPostgresImportKeys(connection, relation, 'UPDATE');
+      if ((await connection.query('COMMIT', undefined, small())).postgresCommand !== 'COMMIT') throw Error('匹配键目录读取未确认');
+      return { insert, update };
+    });
+    if (this.snapshot(input) !== original) throw Error('原表页已变化，请重新预览');
+    return keys;
+  }
+
+  private async recordMatchRelation(connection: PostgresConnection, table: string, original: Relation): Promise<Relation> {
+    const relation = await readRelation(connection, table);
+    if (!relation.canMatchRecords || relation.fingerprint !== original.fingerprint)
+      throw Error('PostgreSQL 目标表结构或写入权限已变化，请刷新表页');
+    return relation;
+  }
+
+  private async recordMatchKey(connection: PostgresConnection, relation: Relation, conflict: PostgresRecordMatchPreviewInput['conflict']) {
+    const privilege = conflict.mode === 'skip-existing' ? 'INSERT' : 'UPDATE';
+    const key = (await readPostgresImportKeyDetails(connection, relation, privilege)).find(key => key.id === conflict.keyId);
+    if (!key || conflict.mode !== 'update-existing' && !relation.canImport) throw Error('PostgreSQL 原匹配键或写入权限已变化，请重新选择');
+    return key;
+  }
+
+  /** 预览只核对目录及整批参数，保存一次性写入计划，不执行数据库写入。 */
+  async previewRecordMatch(request: Scoped<PostgresRecordMatchPreviewInput>, connect: Connect): Promise<PostgresTablePreview> {
+    const { connectionId, database, table, tabId, pageToken, columns: targetColumns, rows, conflict } = request;
+    const input = postgresRecordMatchPreviewSchema.parse({ connectionId, database, table, tabId, pageToken, columns: targetColumns, rows, conflict });
+    const scope = this.key(request), snapshot = this.snapshot(request);
+    if (this.active.has(scope)) throw Error('当前 PostgreSQL 表页仍有在途操作');
+    snapshot.preview = undefined;
+    this.active.add(scope);
+    try {
+      const { conflictColumns, ...key } = await connect(async connection => {
+        await begin(connection, 'page');
+        const relation = await this.recordMatchRelation(connection, input.table, snapshot.relation);
+        const key = await this.recordMatchKey(connection, relation, input.conflict);
+        if ((await connection.query('COMMIT', undefined, small())).postgresCommand !== 'COMMIT') throw Error('暂存记录预检未完成');
+        return key;
+      });
+      if (this.snapshot(request) !== snapshot) throw Error('原表页已变化，请重新预览');
+      const relation = snapshot.relation, available = new Map(relation.columns.map(column => [column.key, column]));
+      const columns = input.columns.map(key => {
+        const column = available.get(key);
+        if (!column || !isPostgresSqlExportColumn(column)) throw Error('PostgreSQL 目标列已变化或不可写');
+        return column;
+      });
+      const mapped = new Set(input.columns), { mode } = input.conflict;
+      if (!key.columns.every(column => mapped.has(column))) throw Error('匹配键的所有列都需要映射');
+      if (mode !== 'skip-existing' && !columns.some(column => isPostgresImportUpdateColumn(column, key)))
+        throw Error('没有可更新的已映射非匹配键列');
+      const required = mode === 'update-existing' ? undefined : relation.columns.find(column => !column.generated && !column.nullable && !column.defaultValue && !mapped.has(column.key));
+      if (required) throw Error('必需字段尚未映射：' + required.name);
+      const keys = key.columns.map(column => available.get(column)!.name), values: unknown[] = [];
+      const tuples = input.rows.map(row => '(' + row.map((value, index) => {
+        const column = columns[index];
+        if (column.identityAlways) {
+          // 标识列可显式写入暂存表；事务新增时使用 OVERRIDING SYSTEM VALUE。
+          if (value.mode !== 'text') throw Error('标识列需要明确的非空数字：' + column.name);
+          return '$' + values.push(value.value);
+        }
+        return fieldExpression({ column: column.key, value }, relation, values).expression;
+      }).join(', ') + ')').join(', ');
+      const token = randomUUID(), confirmation = postgresRecordMatchConfirmation(input);
+      snapshot.preview = { token, expires: Math.min(snapshot.expires, Date.now() + 5 * 60 * 1000), writes: [],
+        recordMatch: { key, mode, confirmation, columns, keys, values, tuples, rowCount: input.rows.length } };
+      const statements = postgresImportConflictStatements({ target: only(relation), insertTarget: relation.sql,
+        stage: 'pg_temp.' + postgresIdentifier('tabrelio_import_preview'), columns, key, keys, mode,
+        ...(mode === 'skip-existing' ? { conflictColumns } : {}) });
+      return { previewToken: token, statements: [statements.match, ...[statements.update, statements.insert].filter((sql): sql is string => !!sql)],
+        counts: { insert: 0, update: 0, delete: 0 }, recordMatch: { rows: input.rows.length, key, mode, confirmation } };
+    } finally { this.active.delete(scope); }
+  }
+
+  /** 先将绑定值和非空唯一键交给 PostgreSQL 核验，再锁定目标并执行同一批次。 */
+  private async applyRecordMatch(connection: PostgresConnection, original: Relation, table: string, plan: RecordMatchWrite): Promise<PostgresTableOutcome> {
+    const target = only(original), request = { mode: plan.mode, keyId: plan.key.id };
+    let sent = false, commitAttempted = false;
+    try {
+      await begin(connection, 'filteredWrite');
+      const lock = async (mode: 'ACCESS SHARE' | 'ROW EXCLUSIVE' | 'SHARE ROW EXCLUSIVE') => {
+        if ((await connection.query(`LOCK TABLE ${target} IN ${mode} MODE`, undefined, small())).postgresCommand !== 'LOCK')
+          throw Error('PostgreSQL 未确认目标表锁');
+        const current = await this.recordMatchRelation(connection, table, original);
+        return this.recordMatchKey(connection, current, request);
+      };
+      await lock('ACCESS SHARE');
+      const stage = await createPostgresImportStage(connection, target, plan.columns);
+      const columns = plan.columns.map(column => postgresIdentifier(column.name)).join(', ');
+      sent = true;
+      const staged = await connection.query(`INSERT INTO ${stage} (${columns}) VALUES ${plan.tuples}`, plan.values, small());
+      if (staged.postgresCommand !== 'INSERT' || staged.affectedRows !== plan.rowCount) throw Error('PostgreSQL 暂存行数不一致');
+      await indexPostgresImportStage(connection, stage, plan.keys);
+      const skip = plan.mode === 'skip-existing';
+      const { conflictColumns } = await lock(skip ? 'ROW EXCLUSIVE' : 'SHARE ROW EXCLUSIVE');
+      const counts = await writePostgresImportConflict(connection, { target, insertTarget: original.sql, stage, columns: plan.columns,
+        key: plan.key, keys: plan.keys, mode: plan.mode, rows: plan.rowCount, check: () => {}, ...(skip ? { conflictColumns } : {}) });
+      commitAttempted = true;
+      const completed = await connection.query('COMMIT', undefined, small());
+      if (completed.postgresCommand !== 'COMMIT' || !connection.state().transactionKnown || connection.state().transactionOpen)
+        throw Error('PostgreSQL 未确认暂存记录提交');
+      return { outcome: 'committed', affected: counts.inserted + counts.matchedUpdates, conflictCounts: counts,
+        message: `PostgreSQL 已确认提交，新增 ${counts.inserted} 行，匹配更新 ${counts.matchedUpdates} 行，跳过已有 ${counts.skippedExisting} 行，跳过未匹配 ${counts.skippedMissing} 行` };
+    } catch (reason) { return this.rollbackWrite(connection, sent, commitAttempted, reason); }
   }
 
   /** 消费原页及确认过的列映射；只有数据库确认 COMMIT 后才报告导入行数。 */
@@ -1203,6 +1320,7 @@ export class PostgresTableWorkspace {
     const snapshot = this.snapshot(input, false, false, true), preview = snapshot.preview;
     if (!preview || preview.token !== input.previewToken || preview.expires <= Date.now()) throw Error('PostgreSQL提交预览已失效');
     if (input.confirmedRows !== preview.filtered?.count) throw Error('确认行数与按筛选操作的预览不一致');
+    if (input.confirmedTarget !== preview.recordMatch?.confirmation) throw Error('确认名称与 PostgreSQL 匹配写入目标不一致');
     const group = this.snapshots.get(key);
     snapshot.preview = undefined;
     this.active.add(key);
@@ -1212,8 +1330,9 @@ export class PostgresTableWorkspace {
     try {
       try {
         await connect(async connection => {
-          receipt = await this.applyTransaction(connection, snapshot.relation, input.table, preview.writes,
-            snapshot.related, preview.filtered, undefined, snapshot.recordServerCheck, trace);
+          receipt = preview.recordMatch ? await this.applyRecordMatch(connection, snapshot.relation, input.table, preview.recordMatch) :
+            await this.applyTransaction(connection, snapshot.relation, input.table, preview.writes,
+              snapshot.related, preview.filtered, undefined, snapshot.recordServerCheck, trace);
         }, true);
       } catch (reason) {
         const message = reason instanceof Error ? reason.message : String(reason);
@@ -1447,10 +1566,14 @@ export class PostgresTableWorkspace {
     }
   }
   /** 释放仅消费同一文档的原页令牌，旧标签销毁不影响后来读取的快照。 */
-  release(input: Scoped<PostgresTableReleaseInput>): void {
+  release(input: Scoped<PostgresTableReleaseCommandInput>): void {
     const key = this.key(input);
     const snapshot = this.snapshots.get(key)?.current;
-    if (snapshot?.token === input.pageToken && snapshot.scope.connectionId === input.connectionId) this.snapshots.delete(key);
+    if (snapshot?.token !== input.pageToken || snapshot.scope.connectionId !== input.connectionId) return;
+    if (input.previewToken) {
+      if (snapshot.preview?.token === input.previewToken && snapshot.scope.connectionRevision === input.connectionRevision &&
+          snapshot.scope.database === input.database && snapshot.scope.table === input.table) snapshot.preview = undefined;
+    } else this.snapshots.delete(key);
   }
 
   /** 原表能力也参与连接断开路由，冷打开的表页无需额外缓存密码。 */

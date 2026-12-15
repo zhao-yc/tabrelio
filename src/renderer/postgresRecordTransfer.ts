@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { CellValue, DataRow, QueryResult, ResultColumn, ResultExportData } from '../shared/contracts';
 import { copySqliteResultStorage, type SqliteResultStorageCode } from '../shared/sqliteResultStorage';
-import { postgresTableLimits, type PostgresTableChange, type PostgresTableColumn, type PostgresTablePage, type PostgresTableTarget } from '../shared/postgresTable';
+import { postgresTableLimits, type PostgresImportConflict, type PostgresTableChange, type PostgresTableColumn, type PostgresTablePage, type PostgresTableTarget } from '../shared/postgresTable';
 import { ownCell } from './lib';
 import { postgresRecordTransferZh as text } from './locales/postgresRecordTransfer.zh-CN';
 import { postgresClipboardFieldValue } from './postgresGridPaste';
@@ -191,8 +191,8 @@ function captureRows(source: PostgresTransferSource, original: readonly DataRow[
   return { source, columns: columns.map(column => ({ ...column })), rows };
 }
 
-export function postgresTransferColumnsCompatible(source: PostgresTransferColumn, target: PostgresTableColumn) {
-  return !target.generated && !source.mixedBinary && (source.binary === undefined || source.binary === !!target.binary);
+export function postgresTransferColumnsCompatible(source: PostgresTransferColumn, target: PostgresTableColumn, matching = false) {
+  return (!target.generated || matching && target.identityAlways === true) && !source.mixedBinary && (source.binary === undefined || source.binary === !!target.binary);
 }
 
 /** 自动匹配要求名称和类型相同。带序列默认的目标列由用户明确决定是否复制。 */
@@ -207,33 +207,40 @@ export function defaultPostgresTransferMapping(source: PostgresRecordTransfer, t
   }).slice(0, postgresTableLimits.fields));
 }
 
-/** 所有记录先完成映射和字段校验，再作为一组 INSERT 草稿交给目标表。 */
-export function postgresTransferChanges(
-  source: PostgresRecordTransfer, page: PostgresTablePage, mapping: ReadonlyMap<string, string>,
-): PostgresTableChange[] {
-  if (!page.pageToken || !page.capabilities.insert) throw Error(text.stale);
+/** 两种写入方式共用原值编码和映射预算。只有允许新增时才检查缺少默认值的字段。 */
+function mappedPostgresTransfer(source: PostgresRecordTransfer, page: PostgresTablePage, mapping: ReadonlyMap<string, string>,
+  mode?: PostgresImportConflict['mode']) {
+  if (mode ? !page.exportToken || !page.canMatchRecords : !page.pageToken || !page.capabilities.insert) throw Error(text.stale);
   if (!mapping.size) throw Error(text.empty);
   if (mapping.size > postgresTableLimits.fields) throw Error(text.limits);
   const targets = new Map(page.columns.map(column => [column.key, column]));
   const inputs = new Map(source.columns.map(column => [column.key, column]));
   const fields = [...mapping].map(([targetKey, sourceKey]) => {
     const target = targets.get(targetKey), input = inputs.get(sourceKey);
-    if (!target || !input || !postgresTransferColumnsCompatible(input, target)) throw Error(text.incompatible(target?.name ?? targetKey));
+    if (!target || !input || !postgresTransferColumnsCompatible(input, target, !!mode)) throw Error(text.incompatible(target?.name ?? targetKey));
     return { target, input };
   });
-  const required = page.columns.find(column => !column.generated && !column.nullable && !column.defaultValue && !mapping.has(column.key));
+  const required = mode === 'update-existing' ? undefined : page.columns.find(column => !column.generated && !column.nullable && !column.defaultValue && !mapping.has(column.key));
   if (required) throw Error(text.required(required.name));
   let size = 0;
-  return source.rows.map(row => ({
-    kind: 'insert',
-    fields: fields.map(({ target, input }) => {
+  const rows = source.rows.map(row => fields.map(({ target, input }) => {
       const original = row.get(input.key);
       if (original === undefined) throw Error(text.invalid(input.name));
       const value = postgresClipboardFieldValue(original, target);
       // 同一来源允许映射给多个目标列，生成整批前限制放大后的草稿尺寸。
       size += 32 + ('value' in value ? 4 * value.value.length : 0);
       if (size > postgresTableLimits.draft) throw Error(text.limits);
-      return { column: target.key, value };
-    }),
+      return value;
   }));
+  return { columns: fields.map(({ target }) => target.key), rows };
+}
+
+export function postgresTransferChanges(source: PostgresRecordTransfer, page: PostgresTablePage, mapping: ReadonlyMap<string, string>): PostgresTableChange[] {
+  const { columns, rows } = mappedPostgresTransfer(source, page, mapping);
+  return rows.map(row => ({ kind: 'insert', fields: row.map((value, index) => ({ column: columns[index], value })) }));
+}
+
+export function postgresTransferMatchRecords(source: PostgresRecordTransfer, page: PostgresTablePage,
+  mapping: ReadonlyMap<string, string>, mode: PostgresImportConflict['mode']) {
+  return mappedPostgresTransfer(source, page, mapping, mode);
 }

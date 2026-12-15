@@ -561,10 +561,12 @@ export interface CommandMap {
   'postgres.table.presets.read': { input: TablePresetSelect; output: TablePresetConfiguration };
   'postgres.table.presets.open': { input: import('./tablePresets').PostgresTablePresetOpen; output: import('./tablePresets').PostgresTablePresetOpening };
   'postgres.table.preview': { input: import('./postgresTable').PostgresTablePreviewInput; output: import('./postgresTable').PostgresTablePreview };
+  'postgres.table.recordMatchKeys': { input: import('./postgresTable').PostgresTableReleaseInput; output: import('./postgresTable').PostgresRecordMatchKeys };
+  'postgres.table.recordMatchPreview': { input: import('./postgresTable').PostgresRecordMatchPreviewInput; output: import('./postgresTable').PostgresTablePreview };
   'postgres.table.filteredUpdate': { input: import('./postgresTable').PostgresFilteredUpdateInput; output: import('./postgresTable').PostgresTablePreview };
   'postgres.table.filteredDelete': { input: import('./postgresTable').PostgresTableReleaseInput; output: import('./postgresTable').PostgresTablePreview };
   'postgres.table.apply': { input: import('./postgresTable').PostgresTableApplyInput; output: import('./postgresTable').PostgresTableOutcome };
-  'postgres.table.release': { input: import('./postgresTable').PostgresTableReleaseInput; output: void };
+  'postgres.table.release': { input: import('./postgresTable').PostgresTableReleaseCommandInput; output: void };
   'sqlite.tablePage': { input: import('./sqliteTableBrowse').SqliteTablePageInput; output: import('./sqliteTableBrowse').SqliteTablePage };
   'sqlite.valueOptions': { input: import('./sqliteValueOptions').SqliteValueOptionsInput; output: import('./sqliteValueOptions').SqliteValueOptionsOutput };
   'sqlite.calendar': { input: import('./sqliteStatistics').SqliteCalendarInput; output: import('./sqliteStatistics').SqliteCalendarOutput };
