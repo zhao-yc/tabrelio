@@ -1,5 +1,5 @@
 import type { ColumnsInvocation } from './columnsMainCapabilities';
-import { resultInsertApplyInputSchema, resultInsertApplyOutputSchema, resultInsertConfirmation, resultInsertLimits, resultInsertPreviewInputSchema, resultInsertPreviewOutputSchema, resultInsertReleaseInputSchema, resultInsertText as text } from '../shared/resultInsert';
+import { resultInsertApplyInputSchema, resultInsertApplyOutputSchema, resultInsertConfirmation, resultInsertCountsMatch, sameResultInsertConflict, resultInsertLimits, resultInsertPreviewInputSchema, resultInsertPreviewOutputSchema, resultInsertReleaseInputSchema, resultInsertText as text } from '../shared/resultInsert';
 import type { ResultInsertApplyInput, ResultInsertApplyOutput, ResultInsertPreviewInput, ResultInsertPreviewOutput, ResultInsertReleaseInput, ResultInsertTarget } from '../shared/resultInsert';
 
 type RunInput = ResultInsertPreviewInput | ResultInsertApplyInput;
@@ -13,7 +13,7 @@ interface Runtime {
   release(input: ResultInsertReleaseInput): Promise<unknown>;
   stop(taskId: string): Promise<unknown>;
 }
-interface Binding { owner: ColumnsInvocation; revision: number; generation: object; engine: number; target: ResultInsertTarget; expires: number; rows: number; }
+interface Binding { owner: ColumnsInvocation; revision: number; generation: object; engine: number; target: ResultInsertTarget; expires: number; rows: number; conflict?: ResultInsertPreviewInput['conflict']; }
 interface Operation extends Binding { taskId: string; sent: boolean; invalid: boolean; done: Promise<void>; finish(): void; stop?: Promise<void>; stopFailure?: unknown; listeners: { event: string; callback(): void }[]; }
 
 /** 真实文档持有一次性写入能力；旧窗口、旧连接及迟到响应均不能复活预览。 */
@@ -83,10 +83,10 @@ export class ResultInsertOwners {
       if (value && typeof value === 'object' && 'previewToken' in value && typeof value.previewToken === 'string' && /^[a-f0-9-]{36}$/i.test(value.previewToken) && !this.previews.has(value.previewToken)) returnedToken = value.previewToken;
       result = resultInsertPreviewOutputSchema.parse(value);
       const expected = operation.target, actual = result.target;
-      if (actual.connectionId !== expected.connectionId || actual.database !== expected.database || actual.table !== expected.table || result.rows !== input.data.rows.length || result.sourceTruncated !== input.data.truncated || result.timeZone !== input.timeZone || JSON.stringify(result.mapping) !== JSON.stringify(input.mapping) || Date.parse(result.expiresAt) <= this.now() || Date.parse(result.expiresAt) > this.now() + resultInsertLimits.lifetimeMs || Buffer.byteLength(result.sql) > resultInsertLimits.previewSqlBytes || result.shownRows > Math.min(result.rows, resultInsertLimits.shownRows) || this.previews.has(result.previewToken)) throw Error(text.stale);
+      if (actual.connectionId !== expected.connectionId || actual.database !== expected.database || actual.table !== expected.table || result.rows !== input.data.rows.length || result.sourceTruncated !== input.data.truncated || result.timeZone !== input.timeZone || JSON.stringify(result.mapping) !== JSON.stringify(input.mapping) || !sameResultInsertConflict(result.conflict, input.conflict) || Date.parse(result.expiresAt) <= this.now() || Date.parse(result.expiresAt) > this.now() + resultInsertLimits.lifetimeMs || Buffer.byteLength(result.sql) > resultInsertLimits.previewSqlBytes || result.shownRows > Math.min(result.rows, resultInsertLimits.shownRows) || this.previews.has(result.previewToken)) throw Error(text.stale);
       this.check(operation); await this.settle(operation); this.assert(operation);
       if (operation.invalid || operation.stopFailure) throw operation.stopFailure ?? Error(text.stale);
-      this.previews.set(result.previewToken, { ...operation, expires: Date.parse(result.expiresAt), rows: result.rows }); success = true; return result;
+      this.previews.set(result.previewToken, { ...operation, expires: Date.parse(result.expiresAt), rows: result.rows, conflict: input.conflict }); success = true; return result;
     } finally {
       await this.settle(operation);
       if (!success && returnedToken) await this.queueRelease({ connectionId: input.connectionId, previewToken: returnedToken }, operation.engine);
@@ -115,7 +115,7 @@ export class ResultInsertOwners {
     try {
       this.assert(operation); operation.sent = true;
       const result = resultInsertApplyOutputSchema.parse(await this.runtime.run('result.insertApply', input, binding.revision));
-      if (result.target.connectionId !== binding.target.connectionId || result.target.database !== binding.target.database || result.target.table !== binding.target.table || result.rows !== binding.rows) throw Error(text.unknown);
+      if (result.target.connectionId !== binding.target.connectionId || result.target.database !== binding.target.database || result.target.table !== binding.target.table || result.rows !== binding.rows || !resultInsertCountsMatch(binding.conflict, result.conflictCounts)) throw Error(text.unknown);
       // 已知COMMIT优先于晚导航/取消；不能诱导重新插入同一批。
       committed = true;
       return result;

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { ResultExportData } from './contracts';
 import { resultExportLimits, validateResultExportData } from './resultExport';
+import { fileImportConflictCountsSchema, fileImportConflictSelectionSchema, type FileImportConflictCounts, type FileImportConflictSelection } from './fileImportConflict';
 
 export const resultInsertLimits = Object.freeze({ ...resultExportLimits, previews: 8, retainedBytes: 64 * 1024 * 1024, lifetimeMs: 120000, shownRows: 20, previewSqlBytes: 4 * 1024 * 1024, definitionBytes: 2 * 1024 * 1024 });
 export const resultInsertText = Object.freeze({
@@ -19,6 +20,12 @@ export const resultInsertText = Object.freeze({
   closed: '结果插入任务正在关闭，不能新建或应用预览',
   timeZone: '请选择明确的数值时区偏移（-13:59～+14:00），服务器还会核验支持范围',
   exactText: '含负零、无穷大或 NaN 的数值字段只可映射到文本列，或跳过该字段。',
+  matchChanged: '目标结构或匹配键已变化，请重新读取匹配键并预览。',
+  matchFields: '匹配键的每一列都必须映射，且键值不能为 NULL。',
+  matchFlags: '无法确认按键写入的匹配结果或事务状态。',
+  matchChangedKey: '该匹配键包含会自动更新的列，请换一个键。',
+  matchApproximateKey: '浮点列不能作为精确匹配键，请选择其它可靠的主键或唯一键。',
+  matchNoUpdate: '请选择至少一个可更新的非匹配键字段。',
 });
 const unicode = (value: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
 const name = z.string().min(1).max(64).refine(value => !value.includes('\0') && unicode(value), resultInsertText.invalid);
@@ -62,6 +69,7 @@ const data = z.unknown().transform((value, context): ResultExportData => {
 export const resultInsertPreviewInputSchema = resultInsertTargetSchema.extend({
   taskId, data, mapping: mappings, timeZone: resultInsertTimeZoneSchema,
   textOnlySources: z.array(resultInsertMappingSchema.shape.source).min(1).max(resultInsertLimits.columns).optional(),
+  conflict: fileImportConflictSelectionSchema.optional(),
 }).strict().refine(input => {
   if (!input.textOnlySources) return true;
   const keys = new Set(input.data.columns.map(column => column.key));
@@ -76,11 +84,28 @@ export const resultInsertApplyInputSchema = z.object({ connectionId, taskId, pre
 export type ResultInsertApplyInput = z.infer<typeof resultInsertApplyInputSchema>;
 export const resultInsertReleaseInputSchema = z.object({ connectionId, previewToken: z.string().uuid() }).strict();
 export type ResultInsertReleaseInput = z.infer<typeof resultInsertReleaseInputSchema>;
-export const resultInsertPreviewOutputSchema = z.object({ previewToken: z.string().uuid(), target: resultInsertTargetSchema, rows: z.number().int().min(1).max(resultInsertLimits.rows), mapping: mappings, shownRows: z.number().int().min(0).max(resultInsertLimits.shownRows), sql: z.string().max(resultInsertLimits.previewSqlBytes).refine(value => new TextEncoder().encode(value).length <= resultInsertLimits.previewSqlBytes, resultInsertText.budget), expiresAt: z.string().datetime(), definitionDigest: z.string().regex(/^[a-f0-9]{64}$/), sourceTruncated: z.boolean(), timeZone: resultInsertTimeZoneSchema, warnings: z.array(z.string().max(2000)).max(32) }).strict();
+export const resultInsertPreviewOutputSchema = z.object({ previewToken: z.string().uuid(), target: resultInsertTargetSchema, rows: z.number().int().min(1).max(resultInsertLimits.rows), mapping: mappings, shownRows: z.number().int().min(0).max(resultInsertLimits.shownRows), sql: z.string().max(resultInsertLimits.previewSqlBytes).refine(value => new TextEncoder().encode(value).length <= resultInsertLimits.previewSqlBytes, resultInsertText.budget), expiresAt: z.string().datetime(), definitionDigest: z.string().regex(/^[a-f0-9]{64}$/), sourceTruncated: z.boolean(), timeZone: resultInsertTimeZoneSchema, warnings: z.array(z.string().max(2000)).max(32), conflict: fileImportConflictSelectionSchema.optional() }).strict();
 export type ResultInsertPreviewOutput = z.infer<typeof resultInsertPreviewOutputSchema>;
-export const resultInsertApplyOutputSchema = z.object({ target: resultInsertTargetSchema, rows: z.number().int().min(1).max(resultInsertLimits.rows), outcome: z.literal('committed'), commitAcknowledged: z.literal(true) }).strict();
+function countedRows(counts: FileImportConflictCounts): number {
+  return counts.inserted + counts.matchedUpdates + counts.skippedExisting + counts.skippedMissing;
+}
+export function sameResultInsertConflict(left: FileImportConflictSelection | undefined, right: FileImportConflictSelection | undefined): boolean {
+  if (!left || !right) return !left && !right;
+  return left.mode === right.mode && left.schemaHash === right.schemaHash && left.key.name === right.key.name &&
+    JSON.stringify(left.key.columns) === JSON.stringify(right.key.columns);
+}
+/** 带策略的回执必须有同一批的实际分类，禁止把跳过的记录算成插入。 */
+export function resultInsertCountsMatch(conflict: FileImportConflictSelection | undefined, counts: FileImportConflictCounts | undefined): boolean {
+  if (!conflict || !counts) return !conflict && !counts;
+  if (conflict.mode === 'skip-existing') return counts.matchedUpdates === 0 && counts.skippedMissing === 0;
+  if (conflict.mode === 'update-existing') return counts.inserted === 0 && counts.skippedExisting === 0;
+  return counts.skippedExisting === 0 && counts.skippedMissing === 0;
+}
+export const resultInsertApplyOutputSchema = z.object({ target: resultInsertTargetSchema, rows: z.number().int().min(1).max(resultInsertLimits.rows), outcome: z.literal('committed'), commitAcknowledged: z.literal(true), conflictCounts: fileImportConflictCountsSchema.optional() }).strict()
+  .refine(value => !value.conflictCounts || countedRows(value.conflictCounts) === value.rows, resultInsertText.invalid);
 export type ResultInsertApplyOutput = z.infer<typeof resultInsertApplyOutputSchema>;
-export const resultInsertProgressSchema = z.object({ phase: z.enum(['preparing', 'validating', 'inserting', 'committing', 'rolling-back', 'releasing', 'finished']), rows: z.number().int().min(0).max(resultInsertLimits.rows), totalRows: z.number().int().min(0).max(resultInsertLimits.rows), dmlMayHaveBeenSent: z.boolean(), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean(), transactionProtected: z.boolean(), outcome: z.enum(['not-sent', 'rolled-back', 'unknown', 'committed']) }).strict();
+export const resultInsertProgressSchema = z.object({ phase: z.enum(['preparing', 'validating', 'inserting', 'committing', 'rolling-back', 'releasing', 'finished']), rows: z.number().int().min(0).max(resultInsertLimits.rows), totalRows: z.number().int().min(0).max(resultInsertLimits.rows), dmlMayHaveBeenSent: z.boolean(), commitMayHaveBeenSent: z.boolean(), commitAcknowledged: z.boolean(), rollbackAcknowledged: z.boolean(), transactionProtected: z.boolean(), outcome: z.enum(['not-sent', 'rolled-back', 'unknown', 'committed']), conflictCounts: fileImportConflictCountsSchema.optional() }).strict()
+  .refine(value => !value.conflictCounts || countedRows(value.conflictCounts) === value.rows, resultInsertText.invalid);
 /** transactionProtected记录本轮曾完整证明的事务保护，不表示COMMIT/ROLLBACK后仍在事务中。 */
 export type ResultInsertProgress = z.infer<typeof resultInsertProgressSchema>;
 /** 确认仅比较准确库名.表名，不从确认输入构造SQL。 */

@@ -91,10 +91,10 @@ export async function readFileImportKeyCatalog(managed: ManagedConnection, targe
   return { info, catalog: { ...target, schemaHash, keys } };
 }
 
-/** 获取持有目标元数据锁的短只读快照，扫描文件之前先收尾该事务。 */
-export async function readFileImportKeySnapshot(context: StructureTaskContext, target: FileImportTarget): Promise<FileImportCatalogRead> {
+/** 目录与按键查找复用原连接的真实协议警告和事务证明。 */
+export function fileImportCatalogQuery(context: StructureTaskContext): FileImportCatalogQuery {
   const { managed } = context;
-  const query = async <T>(sql: string, values: (string | number | boolean | null | Buffer)[] = []): Promise<T> => {
+  return async <T>(sql: string, values: (string | number | boolean | null | Buffer)[] = []): Promise<T> => {
     const actual = values.length ? inlineParameters(sql, values.map(value => Buffer.isBuffer(value) ? { type: 'binary' as const, base64: value.toString('base64') } : value)) : sql;
     managed.serverStatus = undefined; managed.transactionStateKnown = false;
     let warningKnown = false, warningBad = false;
@@ -112,6 +112,11 @@ export async function readFileImportKeySnapshot(context: StructureTaskContext, t
       return rows;
     } finally { managed.connection.removeListener('dbark:session-state', onPacket); }
   };
+}
+
+/** 获取持有目标元数据锁的短只读快照，扫描文件之前先收尾该事务。 */
+export async function readFileImportKeySnapshot(context: StructureTaskContext, target: FileImportTarget): Promise<FileImportCatalogRead> {
+  const { managed } = context, query = fileImportCatalogQuery(context);
   await query('SET SESSION lock_wait_timeout = 5');
   await query('SET SESSION innodb_lock_wait_timeout = 5');
   await query('START TRANSACTION');

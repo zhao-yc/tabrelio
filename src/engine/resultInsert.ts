@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import type { EventEmitter } from 'node:events';
-import type { ColumnInfo, ResultExportData, TableInfo } from '../shared/contracts';
+import type { CellValue, ColumnInfo, ResultExportData, TableInfo } from '../shared/contracts';
+import type { FileImportConflictCounts, FileImportConflictSelection, FileImportKeyCatalog } from '../shared/fileImportConflict';
 import { resultInsertApplyInputSchema, resultInsertConfirmation, resultInsertExactTextType, resultInsertLimits as limits, resultInsertPreviewInputSchema, resultInsertReleaseInputSchema, resultInsertText as text, type ResultInsertApplyInput, type ResultInsertApplyOutput, type ResultInsertMapping, type ResultInsertPreviewInput, type ResultInsertPreviewOutput, type ResultInsertProgress, type ResultInsertReleaseInput, type ResultInsertTarget } from '../shared/resultInsert';
 import { readControlledTimestampDefault, type TableDefinitionContext } from '../shared/tableColumnPatches';
 import { readIncomingReferenceTable, incomingReferenceSourceDigest } from './incomingReferences';
@@ -9,6 +10,7 @@ import { validateLosslessImport } from './losslessImport';
 import { deserializeCell, identifier, inlineParameters, qualified, typedCellPlaceholder } from './sql';
 import { parseTableColumnDefinition, tableDefinitionTokens } from './tableColumnDefinition';
 import { structureTaskQuery, type StructureTaskContext } from './structureDefinition';
+import { fileImportCatalogQuery, readFileImportKeyCatalog, readFileImportKeySnapshot, type FileImportCatalogQuery } from './fileImportConflictCatalog';
 
 export interface ResultInsertHost {
   run<T>(target: ResultInsertTarget, taskId: string, action: (context: StructureTaskContext) => Promise<T>, progress: ResultInsertProgress, execution: boolean): Promise<T>;
@@ -17,6 +19,7 @@ interface TargetRead { source: TableInfo; definitionDigest: string; serverIdenti
 interface Preview {
   token: string; target: ResultInsertTarget; revision: number; generation: number; expires: number; bytes: number;
   data: ResultExportData; mapping: ResultInsertMapping[]; textOnlySources: ReadonlySet<string>; timeZone: string; read?: TargetRead; applying: boolean; pending: boolean; revoked: boolean; timer?: ReturnType<typeof setTimeout>;
+  conflict?: FileImportConflictSelection;
 }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const literal = (value: string) => `_utf8mb4 X'${Buffer.from(value, 'utf8').toString('hex')}'`;
@@ -108,7 +111,7 @@ async function readTarget(context: StructureTaskContext, target: ResultInsertTar
   return { source, definitionDigest, serverIdentity: before, context: definitionContext };
 }
 /** 所有映射和全部行必须先过类型守卫；未知空间/插件类型不能落入无检查分支。 */
-export function validateResultInsertRows(source: TableInfo, data: ResultExportData, mapping: ResultInsertMapping[], dialect: 'mysql' | 'mariadb', definitionContext: TableDefinitionContext, textOnlySources?: ReadonlySet<string>): ColumnInfo[] {
+export function validateResultInsertRows(source: TableInfo, data: ResultExportData, mapping: ResultInsertMapping[], dialect: 'mysql' | 'mariadb', definitionContext: TableDefinitionContext, textOnlySources?: ReadonlySet<string>, mayInsert = true): ColumnInfo[] {
   const keys = new Set(data.columns.map(column => column.key)), targets = new Set<string>(), parsed = parseTableColumnDefinition(source.ddl, definitionContext);
   if (parsed.columns.length !== source.columns.length || parsed.columns.some((column, index) => column.name !== source.columns[index].name)) throw Error(text.changed);
   const columns = mapping.map(item => {
@@ -120,7 +123,7 @@ export function validateResultInsertRows(source: TableInfo, data: ResultExportDa
     if (!/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|BOOL|BOOLEAN|DECIMAL|NUMERIC|FIXED|FLOAT|DOUBLE|REAL|BIT|DATE|YEAR|TIME|DATETIME|TIMESTAMP|CHAR|VARCHAR|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|JSON|ENUM|SET)\b/i.test(column.type)) throw Error(text.unsupported);
     return column;
   });
-  for (const column of source.columns) if (!targets.has(column.name) && !column.generated && !column.nullable && !/\bauto_increment\b/i.test(column.extra) && ['none', 'null'].includes(parsed.columnsByName.get(column.name)!.default.kind)) throw Error(text.required);
+  for (const column of source.columns) if (mayInsert && !targets.has(column.name) && !column.generated && !column.nullable && !/\bauto_increment\b/i.test(column.extra) && ['none', 'null'].includes(parsed.columnsByName.get(column.name)!.default.kind)) throw Error(text.required);
   for (const row of data.rows) for (const [index, column] of columns.entries()) {
     const value = row[mapping[index].source]; validateLosslessImport(column, value, dialect); typedCellPlaceholder(column, value);
     const jsonAlias = dialect === 'mariadb' && parsed.columnsByName.get(column.name)!.attributes.some(attribute => attribute.kind === 'check' && /\bjson_valid\s*\(/i.test(attribute.raw));
@@ -136,6 +139,59 @@ export function validateResultInsertRows(source: TableInfo, data: ResultExportDa
 export function resultInsertStatement(target: ResultInsertTarget, columns: ColumnInfo[], mapping: ResultInsertMapping[], row: ResultExportData['rows'][number]): { sql: string; values: (string | number | boolean | null | Buffer)[] } {
   const cells = mapping.map(item => row[item.source]);
   return { sql: `INSERT INTO ${qualified(target.database, target.table)} (${columns.map(column => identifier(column.name)).join(', ')}) VALUES (${columns.map((column, index) => typedCellPlaceholder(column, cells[index])).join(', ')})`, values: cells.map(deserializeCell) };
+}
+
+interface MatchField { column: ColumnInfo; source: string }
+interface MatchPlan { mode: FileImportConflictSelection['mode']; from: string; keys: MatchField[]; updates: MatchField[] }
+
+/** 精确数字键必须显式定型。字符串与 BIGINT 直接比较可能进入浮点运算，误命中相邻的大整数。 */
+function matchPlaceholder(column: ColumnInfo, value: CellValue): string {
+  const type = column.type.toUpperCase();
+  if (/^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|BOOL|BOOLEAN|YEAR)\b/.test(type)) return 'CAST(? AS DECIMAL(20,0))';
+  const decimal = /^(?:DECIMAL|NUMERIC|FIXED)\b(?:\((\d+)(?:,\s*(\d+))?\))?/.exec(type);
+  if (decimal) return `CAST(? AS DECIMAL(${Number(decimal[1] ?? 10)},${Number(decimal[2] ?? 0)}))`;
+  if (/^DATE\b/.test(type)) return 'CAST(? AS DATE)';
+  if (/^TIME\b/.test(type)) return 'CAST(? AS TIME(6))';
+  if (/^(?:DATETIME|TIMESTAMP)\b/.test(type)) return 'CAST(? AS DATETIME(6))';
+  return typedCellPlaceholder(column, value);
+}
+
+function matchPlan(entry: Preview, columns: ColumnInfo[], catalog: FileImportKeyCatalog, selection: FileImportConflictSelection): MatchPlan {
+  const key = catalog.keys.find(item => item.name === selection.key.name);
+  if (catalog.schemaHash !== selection.schemaHash || !key?.reliable || JSON.stringify(key.columns) !== JSON.stringify(selection.key.columns))
+    throw Error(text.matchChanged);
+  const fields = columns.map((column, index) => ({ column, source: entry.mapping[index].source }));
+  const keys = key.columns.map(name => {
+    const field = fields.find(item => item.column.name === name);
+    if (!field || entry.data.rows.some(row => row[field.source] == null)) throw Error(text.matchFields);
+    if (/^(?:FLOAT|DOUBLE|REAL)\b/i.test(field.column.type)) throw Error(text.matchApproximateKey);
+    if (selection.mode !== 'skip-existing' && /\bon update\b/i.test(field.column.extra)) throw Error(text.matchChangedKey);
+    return field;
+  });
+  const updates = fields.filter(field => !key.columns.includes(field.column.name));
+  if (selection.mode !== 'skip-existing' && !updates.length) throw Error(text.matchNoUpdate);
+  return { mode: selection.mode, from: qualified(entry.target.database, entry.target.table) + ` FORCE INDEX (${identifier(key.name)})`, keys, updates };
+}
+
+/** 匹配只在显式选定的唯一键上进行。复用相同的定型条件锁定原行并执行 UPDATE。 */
+function matchStatements(plan: MatchPlan, row: ResultExportData['rows'][number]) {
+  const where = plan.keys.map(({ column, source }) => `${identifier(column.name)} = ${matchPlaceholder(column, row[source])}`).join(' AND ');
+  const keyValues = plan.keys.map(field => row[field.source]);
+  const select = { sql: `SELECT 1 AS present FROM ${plan.from} WHERE ${where} LIMIT 2 FOR UPDATE`, values: keyValues };
+  if (plan.mode === 'skip-existing') return { select };
+  const assignments = plan.updates.map(({ column, source }) => `${identifier(column.name)} = ${typedCellPlaceholder(column, row[source])}`);
+  return { select, update: { sql: `UPDATE ${plan.from} SET ${assignments.join(', ')} WHERE ${where}`,
+    values: [...plan.updates.map(field => row[field.source]), ...keyValues] } };
+}
+
+function rowSample(entry: Preview, columns: ColumnInfo[], row: ResultExportData['rows'][number], plan?: MatchPlan): string {
+  const insertion = () => inlineParameters(resultInsertStatement(entry.target, columns, entry.mapping, row).sql, entry.mapping.map(item => row[item.source])) + ';';
+  if (!plan) return insertion();
+  const { select, update } = matchStatements(plan, row);
+  const lines = [inlineParameters(select.sql, select.values) + ';'];
+  if (update) lines.push('-- 匹配到原行时更新', inlineParameters(update.sql, update.values) + ';');
+  if (plan.mode !== 'update-existing') lines.push('-- 匹配不到原行时新增', insertion());
+  return lines.join('\n');
 }
 /** 生命周期沿原结构命令回调/断线/取消终态；COMMIT ACK在任何报告或后续检查之前入账。 */
 function command(context: StructureTaskContext, sql: string, values: (string | number | boolean | null | Buffer)[] | undefined, submitted?: () => void, acknowledged?: (header: ResultSetHeader) => void, rollingBack = false): Promise<ResultSetHeader> {
@@ -174,11 +230,31 @@ function command(context: StructureTaskContext, sql: string, values: (string | n
     } catch (error) { failure ??= error; callbackSeen = true; terminal = true; finish(); }
   });
 }
-function header(value: ResultSetHeader, inTransaction: boolean, affected: number): void {
-  if (!value || value.affectedRows !== affected || value.warningStatus !== 0 || !Number.isSafeInteger(value.serverStatus) || Boolean(value.serverStatus & 1) !== inTransaction) throw Error(text.warnings);
+function header(value: ResultSetHeader, inTransaction: boolean, affected: number | 'update'): void {
+  if (!value || (affected === 'update' ? value.affectedRows !== 0 && value.affectedRows !== 1 : value.affectedRows !== affected) ||
+      value.warningStatus !== 0 || !Number.isSafeInteger(value.serverStatus) || Boolean(value.serverStatus & 1) !== inTransaction) throw Error(text.warnings);
 }
 function transaction(context: StructureTaskContext): void {
   if (context.managed.broken || context.managed.signal?.aborted || context.managed.transactionStateKnown !== true || !Number.isSafeInteger(context.managed.serverStatus) || !(context.managed.serverStatus! & 1)) throw Error(text.transaction);
+}
+
+type ResultWrite = (sql: string, values: (string | number | boolean | null | Buffer)[], affected: 1 | 'update') => Promise<void>;
+/** 在同一事务中按源顺序判断同键记录。匹配之外的唯一约束错误仍让原批次回滚。 */
+async function writeMatchedRow(entry: Preview, columns: ColumnInfo[], row: ResultExportData['rows'][number], plan: MatchPlan,
+  read: FileImportCatalogQuery, write: ResultWrite): Promise<keyof FileImportConflictCounts> {
+  const { select, update } = matchStatements(plan, row);
+  const found = await read<unknown[]>(inlineParameters(select.sql, select.values));
+  if (!Array.isArray(found) || found.length > 1 || found.some(item => !item || typeof item !== 'object' ||
+    Reflect.ownKeys(item).length !== 1 || ![1, '1'].includes(Object.getOwnPropertyDescriptor(item, 'present')?.value))) throw Error(text.matchFlags);
+  if (found.length) {
+    if (!update) return 'skippedExisting';
+    await write(update.sql, update.values.map(deserializeCell), 'update');
+    return 'matchedUpdates';
+  }
+  if (plan.mode === 'update-existing') return 'skippedMissing';
+  const insertion = resultInsertStatement(entry.target, columns, entry.mapping, row);
+  await write(insertion.sql, insertion.values, 1);
+  return 'inserted';
 }
 /** 独立会话增加严格写值模式与显式时区，读回实际值，绝不修改父查询会话。 */
 async function configure(context: StructureTaskContext, timeZone: string): Promise<void> {
@@ -215,27 +291,36 @@ export class ResultInsertTasks {
   /** 全部行校验和真实元数据前后核验完成且资源已关闭后才发布预览。 */
   async preview(raw: ResultInsertPreviewInput, revision: number): Promise<ResultInsertPreviewOutput> {
     const input = resultInsertPreviewInputSchema.parse(raw); version(revision); this.prune();
-    const bytes = reservedBytes(input.data, input.mapping) + Buffer.byteLength(JSON.stringify(input.textOnlySources ?? []));
+    const bytes = reservedBytes(input.data, input.mapping) + Buffer.byteLength(JSON.stringify([input.textOnlySources, input.conflict]));
     if (this.entries.size >= limits.previews || bytes + [...this.entries.values()].reduce((sum, item) => sum + item.bytes, 0) > limits.retainedBytes) throw Error(text.budget);
     const token = randomUUID(), target = { connectionId: input.connectionId, database: input.database, table: input.table };
     const entry: Preview = { token, target, revision, generation: this.generations.get(input.connectionId) ?? 0, expires: this.time() + limits.lifetimeMs, bytes, data: freezeData(input.data), mapping: input.mapping.map(item => Object.freeze({ ...item })), textOnlySources: new Set(input.textOnlySources), timeZone: input.timeZone, applying: false, pending: true, revoked: false };
+    if (input.conflict) entry.conflict = structuredClone(input.conflict);
     this.entries.set(token, entry); const state = resultInsertProgress(entry.data.rows.length);
     try {
       const result = await this.host.run(target, input.taskId, async context => {
         this.current(entry); state.phase = 'validating'; context.report(); const read = await readTarget(context, target);
-        const columns = validateResultInsertRows(read.source, entry.data, entry.mapping, read.context.dialect, read.context, entry.textOnlySources); this.current(entry);
+        const columns = validateResultInsertRows(read.source, entry.data, entry.mapping, read.context.dialect, read.context, entry.textOnlySources, entry.conflict?.mode !== 'update-existing');
+        const plan = entry.conflict ? matchPlan(entry, columns, (await readFileImportKeySnapshot(context, target)).catalog, entry.conflict) : undefined;
+        this.current(entry);
         const sample: string[] = []; let shownRows = 0, sampleBytes = 0;
         for (const row of entry.data.rows.slice(0, limits.shownRows)) {
-          const statement = resultInsertStatement(target, columns, entry.mapping, row), text = inlineParameters(statement.sql, entry.mapping.map(item => row[item.source])) + ';';
-          const size = Buffer.byteLength(text) + 1; if (size > limits.previewSqlBytes - sampleBytes) break;
-          sample.push(text); sampleBytes += size; shownRows++;
+          const sql = rowSample(entry, columns, row, plan);
+          const size = Buffer.byteLength(sql) + 1; if (size > limits.previewSqlBytes - sampleBytes) break;
+          sample.push(sql); sampleBytes += size; shownRows++;
         }
         if (!shownRows) throw Error(text.budget);
         const after = await readTarget(context, target); if (read.definitionDigest !== after.definitionDigest || read.serverIdentity !== after.serverIdentity) throw Error(text.changed);
         this.current(entry); entry.read = read;
         // 初始按最大元数据和样本预留；原任务收尾前不缩减在途额度。
         state.phase = 'releasing'; context.report();
-        return { previewToken: token, target: { ...target }, rows: entry.data.rows.length, mapping: entry.mapping.map(item => ({ ...item })), shownRows, sql: sample.join('\n'), expiresAt: new Date(entry.expires).toISOString(), definitionDigest: read.definitionDigest, sourceTruncated: entry.data.truncated, timeZone: entry.timeZone, warnings: ['仅插入明确已返回的冻结行，不重新执行源SQL；截断结果不包含未返回的数据。', '整批只执行INSERT，不更新或覆盖目标原行；失败或提交结果未知时不会自动重放。', 'TIMESTAMP按所选数值时区解释，不推测来源时区；自动生成列和未映射默认列由服务器计算。', 'JSON原文不在客户端重序列化，由服务器验证并规范化；不承诺任意JSON数值或重复成员的存储表示无损。'] };
+        return { previewToken: token, target: { ...target }, rows: entry.data.rows.length, mapping: entry.mapping.map(item => ({ ...item })), shownRows, sql: sample.join('\n'), expiresAt: new Date(entry.expires).toISOString(), definitionDigest: read.definitionDigest, sourceTruncated: entry.data.truncated, timeZone: entry.timeZone,
+          ...(entry.conflict ? { conflict: entry.conflict } : {}), warnings: [
+            '本次使用已冻结的返回行，截断范围以外的数据不参与。',
+            plan ? '服务器在提交事务内按所选匹配键和源行顺序决定分支。样本展示判断及各自的写入语句，分类行数以提交回执为准。' : '整批只执行INSERT，不更新或覆盖目标原行；失败或提交结果未知时不会自动重放。',
+            'TIMESTAMP按所选数值时区解释，不推测来源时区；自动生成列和未映射默认列由服务器计算。',
+            'JSON原文不在客户端重序列化，由服务器验证并规范化；不承诺任意JSON数值或重复成员的存储表示无损。',
+          ] };
       }, state, false);
       this.current(entry); entry.pending = false;
       entry.bytes = bytes - 2 * limits.definitionBytes - limits.previewSqlBytes + Buffer.byteLength(JSON.stringify(entry.read)) + Buffer.byteLength(result.sql);
@@ -248,6 +333,7 @@ export class ResultInsertTasks {
     const input = resultInsertApplyInputSchema.parse(raw), entry = this.entries.get(input.previewToken);
     if (!entry || entry.applying) throw Error(text.stale); entry.applying = true; if (entry.timer) clearTimeout(entry.timer); entry.timer = undefined;
     const state = resultInsertProgress(entry.data.rows.length); let committed: ResultInsertApplyOutput | undefined;
+    if (entry.conflict) state.conflictCounts = { inserted: 0, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 };
     try {
       this.current(entry);
       if (entry.pending || entry.expires <= this.time() || !entry.read || entry.revision !== version(revision) || input.connectionId !== entry.target.connectionId || input.confirmation !== resultInsertConfirmation(entry.target)) throw Error(text.stale);
@@ -258,23 +344,41 @@ export class ResultInsertTasks {
         this.current(entry); await configure(context, entry.timeZone); this.current(entry);
         let begun = false;
         try {
+          if (entry.conflict) {
+            // InnoDB 以同一可靠键锁定匹配行或不存在键的间隙，避免查找后插入的并发空窗。
+            header(await command(context, 'SET SESSION innodb_lock_wait_timeout = 5', undefined), false, 0);
+            header(await command(context, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', undefined), false, 0);
+          }
           header(await command(context, 'START TRANSACTION', undefined), true, 0); begun = true;
           await structureTaskQuery(context, `SELECT 1 FROM ${qualified(entry.target.database, entry.target.table)} LIMIT 0`); transaction(context);
           const read = await readTarget(context, entry.target); transaction(context);
           if (read.definitionDigest !== entry.read!.definitionDigest || read.serverIdentity !== entry.read!.serverIdentity) throw Error(text.changed);
-          state.phase = 'validating'; context.report(); const columns = validateResultInsertRows(read.source, entry.data, entry.mapping, read.context.dialect, read.context, entry.textOnlySources);
+          state.phase = 'validating'; context.report(); const columns = validateResultInsertRows(read.source, entry.data, entry.mapping, read.context.dialect, read.context, entry.textOnlySources, entry.conflict?.mode !== 'update-existing');
+          const readMatch = fileImportCatalogQuery(context);
+          const plan = entry.conflict ? matchPlan(entry, columns, (await readFileImportKeyCatalog(context.managed, entry.target, readMatch)).catalog, entry.conflict) : undefined;
           this.current(entry); transaction(context); state.transactionProtected = true;
+          const write: ResultWrite = async (sql, values, affected) => {
+            this.current(entry); transaction(context); context.checkCancelled();
+            const result = await command(context, sql, values, () => { state.dmlMayHaveBeenSent = true; state.outcome = 'unknown'; context.report(); });
+            header(result, true, affected);
+          };
           for (const row of entry.data.rows) {
             this.current(entry); transaction(context); context.checkCancelled(); state.phase = 'inserting';
-            const statement = resultInsertStatement(entry.target, columns, entry.mapping, row);
-            const inserted = await command(context, statement.sql, statement.values, () => { state.dmlMayHaveBeenSent = true; state.outcome = 'unknown'; context.report(); });
-            header(inserted, true, 1); transaction(context); state.rows++; context.report();
+            if (plan && state.conflictCounts) {
+              const outcome = await writeMatchedRow(entry, columns, row, plan, readMatch, write);
+              state.conflictCounts = { ...state.conflictCounts, [outcome]: state.conflictCounts[outcome] + 1 };
+            } else {
+              const statement = resultInsertStatement(entry.target, columns, entry.mapping, row);
+              await write(statement.sql, statement.values, 1);
+            }
+            transaction(context); state.rows++; context.report();
           }
           this.current(entry); transaction(context); context.checkCancelled(); state.phase = 'committing';
           await command(context, 'COMMIT', undefined, () => { state.commitMayHaveBeenSent = true; context.report(); }, acknowledged => {
             if (!acknowledged || acknowledged.affectedRows !== 0 || !Number.isSafeInteger(acknowledged.serverStatus) || acknowledged.serverStatus & 1) throw Error(text.unknown);
             state.commitAcknowledged = true; state.outcome = 'committed';
-            committed = { target: { ...entry.target }, rows: state.rows, outcome: 'committed', commitAcknowledged: true };
+            committed = { target: { ...entry.target }, rows: state.rows, outcome: 'committed', commitAcknowledged: true,
+              ...(state.conflictCounts ? { conflictCounts: state.conflictCounts } : {}) };
             // 已收到明确COMMIT OK时，晚警告或收尾异常不能反称未提交。
             header(acknowledged, false, 0);
           });

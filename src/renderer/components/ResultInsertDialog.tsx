@@ -1,9 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DatabaseObject, TableInfo, TaskEvent } from '../../shared/contracts';
 import { resultInsertConfirmation, resultInsertExactTextType, resultInsertPreviewInputSchema, resultInsertReleaseInputSchema, resultInsertTimeZoneSchema, type ResultInsertApplyInput, type ResultInsertApplyOutput, type ResultInsertMapping, type ResultInsertPreviewInput, type ResultInsertPreviewOutput, type ResultInsertProgress, type ResultInsertTarget } from '../../shared/resultInsert';
-import { ResultInsertSourceIntent, checkResultInsertApplied, checkResultInsertMapping, checkResultInsertPreview, mergeResultInsertProgress, resultInsertWritableColumns, suggestResultInsertMapping } from '../resultInsertUi';
+import { ResultInsertSourceIntent, checkResultInsertApplied, checkResultInsertMapping, checkResultInsertPreview, mergeResultInsertProgress, resultInsertAcknowledged, resultInsertWritableColumns, suggestResultInsertMapping } from '../resultInsertUi';
 import { resultInsertZh as text } from '../locales/resultInsert.zh-CN';
 import { tableRowTransferZh } from '../locales/tableRowTransfer.zh-CN';
+import type { FileImportKeyCatalog } from '../../shared/fileImportConflict';
+import { ImportConflictController, initialImportConflictState, type ImportConflictMode, type ImportConflictSource } from '../importConflict';
+import { ImportConflictFields } from './ImportConflictFields';
 import { errorMessage, invoke, uid } from '../lib';
 import { useWorkspace } from '../store';
 import { ErrorBox, Field, Modal, Spinner, UsageHelp } from './ui';
@@ -12,6 +15,7 @@ export interface ResultInsertServices {
   open(connectionId: string): Promise<unknown>; databases(connectionId: string): Promise<string[]>;
   objects(target: Pick<ResultInsertTarget, 'connectionId' | 'database'>): Promise<DatabaseObject[]>;
   metadata(target: ResultInsertTarget): Promise<TableInfo>;
+  keys?(target: ResultInsertTarget, taskId: string): Promise<FileImportKeyCatalog>;
   preview(input: ResultInsertPreviewInput): Promise<ResultInsertPreviewOutput>;
   apply(input: ResultInsertApplyInput): Promise<ResultInsertApplyOutput>;
   release(input: { connectionId: string; previewToken: string }): Promise<unknown>;
@@ -19,6 +23,7 @@ export interface ResultInsertServices {
 }
 const services: ResultInsertServices = {
   open: id => invoke('connections.open', { id }), databases: connectionId => invoke('metadata.databases', { connectionId }), objects: input => invoke('metadata.objects', input), metadata: input => invoke('metadata.table', input),
+  keys: (target, taskId) => invoke('files.importKeys', { ...target, taskId }),
   preview: input => invoke('result.insertPreview', input), apply: input => invoke('result.insertApply', input), release: input => invoke('result.insertRelease', input), cancel: taskId => invoke('query.cancel', { taskId }), subscribe: listener => window.dbark.onTask(listener),
 };
 export interface FixedResultInsertTarget {
@@ -52,10 +57,29 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   const [confirmation, setConfirmation] = useState(''), [acknowledged, setAcknowledged] = useState(false), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false), [error, setError] = useState(''), [stale, setStale] = useState(false), [progress, setProgress] = useState<ResultInsertProgress>(), [done, setDone] = useState<ResultInsertApplyOutput>(), [clock, setClock] = useState(Date.now());
   const mounted = useRef(true), closed = useRef(false), invalid = useRef(false), consumed = useRef(false), revision = useRef(0), committed = useRef<object | undefined>(undefined), operation = useRef<Operation | undefined>(undefined);
   const targetOwner = useRef<{ connectionId: string; profile: unknown; version: number } | undefined>(undefined), releases = useRef(new Map<string, { connectionId: string; previewToken: string }>()), releasing = useRef(new Map<string, Promise<void>>());
+  const [conflictState, setConflictState] = useState(initialImportConflictState);
+  const conflictSourceRef = useRef<ImportConflictSource | null>(null);
+  const [conflictController] = useState(() => new ImportConflictController({
+    current: source => conflictSourceRef.current === source && source.revision === revision.current &&
+      !!targetOwner.current && source.connectionVersion === targetOwner.current.version && current(),
+    read: (source, taskId) => owner.port.keys!({ connectionId: source.connectionId, database: source.database, table: source.table }, taskId),
+    cancel: taskId => owner.port.cancel(taskId), uid,
+  }, setConflictState, conflictState));
+  const conflictSource = useMemo<ImportConflictSource | null>(() => {
+    if (!owner.port.keys || !draft.info || !draft.mapping.length || !targetOwner.current) return null;
+    return { identity: uid(), connectionId: draft.connectionId, database: draft.database, table: draft.table,
+      connectionVersion: targetOwner.current.version, revision: revision.current,
+      mapping: Object.fromEntries(draft.mapping.map(({ source, target }) => [source, target])), rows: owner.intent.data.rows.slice(0, 20) };
+  }, [draft, owner]);
+  useLayoutEffect(() => { conflictSourceRef.current = conflictSource; }, [conflictSource]);
   const ticket = {};
   useLayoutEffect(() => { committed.current = ticket; return () => { if (committed.current === ticket) committed.current = undefined; }; });
   if (intent !== owner.intent || port !== owner.port || sourceMode !== owner.sourceMode || fixed !== owner.fixed) invalid.current = true;
-  function replace(value: Draft): void { live.current = value; setDraft(value); }
+  function replace(value: Draft): void {
+    conflictSourceRef.current = null;
+    if (conflictController.snapshot().mode !== 'insert') conflictController.reset();
+    live.current = value; setDraft(value);
+  }
   function cleanup(reason: unknown): void { try { owner.callbacks.onCleanupError(errorMessage(reason)); } catch {} }
   /** 源租约只单向撤销；旧渲染、其它模态或后继窗口不能接管原任务。 */
   function current(): boolean { if (!mounted.current || closed.current || invalid.current) return false; if (!owner.intent.current()) { invalid.current = true; setStale(true); return false; } return true; }
@@ -78,6 +102,16 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   }
   async function drain(): Promise<void> { for (const value of [...releases.current.values()]) await release(value); }
   function revokePreview(): void { const old = previewRef.current; previewRef.current = undefined; setPreview(undefined); setConfirmation(''); setAcknowledged(false); if (old) void release({ connectionId: old.target.connectionId, previewToken: old.previewToken }).catch(cleanup); }
+
+  /** 策略或匹配键变化后原预览只能释放，不能再领取旧批次的提交能力。 */
+  function changeConflictMode(mode: ImportConflictMode): void {
+    if (!conflictSource || !editable() || !conflictController.current(conflictSource, conflictState)) return;
+    revokePreview(); setError(''); void conflictController.chooseMode(conflictSource, mode, conflictState);
+  }
+  function changeConflictKey(name: string): void {
+    if (!conflictSource || !editable() || !conflictController.current(conflictSource, conflictState)) return;
+    revokePreview(); setError(''); conflictController.chooseKey(conflictSource, name, conflictState);
+  }
   /** 目标/映射/时区修改立即换代，A→B→A不重新允许旧预览或旧回调。 */
   function change(next: Draft, connectionChanged = false): void { if (!editable()) return; revision.current++; revokePreview(); if (connectionChanged) targetOwner.current = undefined; replace(next); setError(''); setProgress(undefined); }
   /** 只能取消未进入COMMIT的原任务；目录无taskId时等待原读取自然终结。 */
@@ -122,14 +156,15 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   }
   /** 原请求含完整typed快照；所有回包先与原目标、映射、时区、总行数一一回证。 */
   function prepare(): void {
-    if (!editable() || !draft.info || !targetOwner.current) return;
+    if (!editable() || !draft.info || !targetOwner.current || conflictController.snapshot() !== conflictState) return;
     let input: ResultInsertPreviewInput;
     try {
       if (!resultInsertTimeZoneSchema.safeParse(draft.timeZone).success) throw Error(text.timeZoneInvalid);
       const mapping = checkResultInsertMapping(owner.intent.data, draft.info, draft.mapping);
       if (mapping.some(item => !acceptsMapping(exactTextTargets, item.source, item.target))) throw Error(text.transferExactText);
+      const conflict = conflictState.mode === 'insert' ? undefined : conflictController.selection(conflictSource, conflictState);
       input = resultInsertPreviewInputSchema.parse({ ...target(), taskId: uid(), data: owner.intent.data, mapping, timeZone: draft.timeZone,
-        ...(stagedSource?.textOnly.size ? { textOnlySources: [...stagedSource.textOnly] } : {}) });
+        ...(stagedSource?.textOnly.size ? { textOnlySources: [...stagedSource.textOnly] } : {}), ...(conflict ? { conflict } : {}) });
     }
     catch (reason) { setError(errorMessage(reason)); return; }
     revokePreview(); setProgress(undefined);
@@ -153,7 +188,8 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
       let output: ResultInsertApplyOutput | undefined;
       try { active.dispatched = true; output = checkResultInsertApplied(await owner.port.apply(input), expected); }
       catch (reason) {
-        if (active.progress?.commitAcknowledged) { output = { target: expected.target, rows: expected.rows, outcome: 'committed', commitAcknowledged: true }; if (mounted.current && !closed.current) setError(`${text.committedCleanup} ${errorMessage(reason)}`); }
+        output = resultInsertAcknowledged(expected, active.progress);
+        if (output) { if (mounted.current && !closed.current) setError(`${text.committedCleanup} ${errorMessage(reason)}`); }
         else if (mounted.current && !closed.current) setError(`${active.progress?.outcome === 'rolled-back' && active.progress.rollbackAcknowledged && active.progress.transactionProtected ? text.rolledBack : active.progress?.outcome === 'not-sent' && !active.progress.dmlMayHaveBeenSent ? text.notSent : text.unknown} ${errorMessage(reason)}`);
       }
       if (output) { if (mounted.current && !closed.current) setDone(output); try { owner.callbacks.onCommitted(output); } catch (reason) { cleanup(reason); } }
@@ -174,7 +210,7 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
   }
   useEffect(() => {
     mounted.current = true;
-    const unsubscribeIntent = owner.intent.subscribe(() => { invalid.current = true; if (mounted.current) setStale(true); cancel(); });
+    const unsubscribeIntent = owner.intent.subscribe(() => { invalid.current = true; if (mounted.current) setStale(true); conflictController.dispose(); cancel(); });
     const unsubscribeStore = useWorkspace.subscribe(state => {
       const original = targetOwner.current; if (!original) return;
       if (state.connections.find(item => item.id === original.connectionId) !== original.profile || (state.connectionVersions[original.connectionId] ?? 0) !== original.version) {
@@ -184,17 +220,19 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
     const unsubscribeTask = owner.port.subscribe(event => {
       const active = operation.current; if (!active || event.taskId !== active.taskId || active.kind !== 'apply') return;
       active.progress = mergeResultInsertProgress(active.progress, (event as TaskEvent & { resultInsert?: unknown }).resultInsert, active.preview?.rows);
-      if (mounted.current && !closed.current) { setProgress(active.progress); if (active.progress?.commitAcknowledged && active.preview) setDone({ target: active.preview.target, rows: active.preview.rows, outcome: 'committed', commitAcknowledged: true }); }
+      if (mounted.current && !closed.current) { setProgress(active.progress); const acknowledged = active.preview && resultInsertAcknowledged(active.preview, active.progress); if (acknowledged) setDone(acknowledged); }
     });
     const inspect = () => { const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]'); if (dialogs.length !== 1 || dialogs[0].querySelector('[data-result-insert-owner]')?.getAttribute('data-result-insert-owner') !== owner.intent.owner) owner.intent.invalidate(); };
     const observer = typeof MutationObserver === 'function' ? new MutationObserver(inspect) : undefined; observer?.observe(document.body, { childList: true, subtree: true }); inspect();
     const timer = setInterval(() => { if (mounted.current) setClock(Date.now()); }, 1000);
     const block = (event: KeyboardEvent) => { if ((event.ctrlKey || event.metaKey) && (event.key === 'Enter' || event.key.toLowerCase() === 's')) { event.preventDefault(); event.stopImmediatePropagation(); } }; document.addEventListener('keydown', block, true);
-    return () => { mounted.current = false; unsubscribeIntent(); unsubscribeStore(); observer?.disconnect(); clearInterval(timer); document.removeEventListener('keydown', block, true); const active = operation.current; cancel(active); const old = previewRef.current; previewRef.current = undefined; if (old) releases.current.set(old.target.connectionId + ':' + old.previewToken, { connectionId: old.target.connectionId, previewToken: old.previewToken }); void (async () => { try { if (active) { await active.promise; await active.cancel; } await drain(); } finally { unsubscribeTask(); } })().catch(cleanup); };
+    return () => { mounted.current = false; conflictController.dispose(); unsubscribeIntent(); unsubscribeStore(); observer?.disconnect(); clearInterval(timer); document.removeEventListener('keydown', block, true); const active = operation.current; cancel(active); const old = previewRef.current; previewRef.current = undefined; if (old) releases.current.set(old.target.connectionId + ':' + old.previewToken, { connectionId: old.target.connectionId, previewToken: old.previewToken }); void (async () => { try { if (active) { await active.promise; await active.cancel; } await drain(); } finally { unsubscribeTask(); } })().catch(cleanup); };
   }, []);
   const disabled = busy || closing || stale || invalid.current || consumed.current, expired = !!preview && Date.parse(preview.expiresAt) <= clock;
   const writable = draft.info ? resultInsertWritableColumns(draft.info) : [];
   const exactTextTargets = textDestinations(draft.info);
+  const matchReady = conflictState.mode === 'insert' || conflictController.canExecute(conflictSource, conflictState);
+  const acknowledgement = preview?.conflict ? text.matchAcknowledge : text.acknowledge;
   return <Modal title={title} wide onClose={close}><div className="modal-content" data-result-insert-owner={owner.intent.owner} aria-busy={busy || closing}>
     <p>{text.source(owner.intent.data.rows.length, owner.intent.data.columns.length, owner.intent.selected)}</p><UsageHelp><p>{scopeText}</p><p>{text.mappingHint}</p><p>{text.previewScope}</p></UsageHelp>{owner.intent.data.truncated && <p className="warning-text">{text.truncated}</p>}
     {stagedSource && <p>{stagedSource.sourceLabel}</p>}
@@ -206,8 +244,10 @@ export function ResultInsertDialog({ intent, initialConnectionId = '', sourceMod
     {!!stagedSource?.textOnly.size && <p className="warning-text">{text.transferExactText}</p>}
     <Field label={text.timeZone}><input aria-label={text.timeZone} value={draft.timeZone} maxLength={6} disabled={disabled} onChange={event => change({ ...draft, timeZone: event.target.value })}/></Field><p className="warning-text">{stagedSource ? text.transferTimeZone : sourceText.timeZoneHint}</p>
     {draft.info && <section aria-label={text.mapping}><strong>{text.mapping}</strong>{owner.intent.data.columns.map((column, index) => <Field key={column.key} label={text.sourceColumn(index + 1, column.name, column.key)}><select aria-label={text.mappingColumn(column.key)} value={draft.mapping.find(item => item.source === column.key)?.target ?? ''} disabled={disabled} onChange={event => change({ ...draft, mapping: [...draft.mapping.filter(item => item.source !== column.key), ...(event.target.value ? [{ source: column.key, target: event.target.value }] : [])] })}><option value="">{text.skip}</option>{writable.filter(name => acceptsMapping(exactTextTargets, column.key, name)).map(name => <option key={name} value={name} disabled={draft.mapping.some(item => item.target === name && item.source !== column.key)}>{name}</option>)}</select></Field>)}</section>}
-    {busy && <Spinner text={operation.current?.kind === 'apply' ? text.applying : operation.current?.kind === 'preview' ? text.previewing : text.loading}/>}{closing && <p>{text.closing}</p>}{progress?.commitMayHaveBeenSent && !progress.commitAcknowledged && <p className="warning-text">{text.committing}</p>}
-    {preview && <section><strong>{text.target(preview.target.database, preview.target.table)}</strong><p>{text.sample(preview.shownRows, preview.rows)}</p><ul>{preview.mapping.map(item => <li key={item.source}>{text.sourceColumn(owner.intent.data.columns.findIndex(column => column.key === item.source) + 1, owner.intent.data.columns.find(column => column.key === item.source)?.name ?? '', item.source)} → {item.target}</li>)}</ul>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<pre className="sql-preview" aria-label={text.sql}>{preview.sql}</pre><Field label={text.confirmation}><textarea rows={2} aria-label={text.confirmation} value={confirmation} disabled={disabled || expired} onChange={event => { if (editable()) setConfirmation(event.target.value); }}/></Field><label><input type="checkbox" aria-label={text.acknowledge} checked={acknowledged} disabled={disabled || expired} onChange={event => { if (editable()) setAcknowledged(event.target.checked); }}/>{text.acknowledge}</label></section>}
-    {done && <p className="success-box" role="status">{text.committed(done.rows)}</p>}<ErrorBox message={stale || invalid.current ? text.stale : error || (expired && !consumed.current ? text.expired : '')}/>{consumed.current && !done && !busy && <p className="warning-text">{text.consumed}</p>}
-  </div><footer className="modal-footer"><button disabled={closing} onClick={close}>{text.close}</button><span className="grow"/>{busy && operation.current?.taskId && <button disabled={closing || operation.current.cancelled || !!operation.current.progress?.commitMayHaveBeenSent || !!operation.current.progress?.commitAcknowledged} onClick={() => { if (committed.current === ticket) cancel(); }}>{text.cancel}</button>}<button disabled={disabled || !draft.info || !draft.mapping.length} onClick={prepare}>{text.preview}</button><button className="primary" disabled={disabled || expired || !preview || confirmation !== (preview ? resultInsertConfirmation(preview.target) : '') || !acknowledged} onClick={apply}>{text.apply}</button></footer></Modal>;
+    {conflictSource && <ImportConflictFields state={conflictState} source={conflictSource} busy={disabled}
+      scope={text.matchScope} hint={text.matchHint} onMode={changeConflictMode} onKey={changeConflictKey} onRefresh={() => changeConflictMode(conflictState.mode)}/>}
+    {busy && <Spinner text={operation.current?.kind === 'apply' ? (preview?.conflict ? text.matchApplying : text.applying) : operation.current?.kind === 'preview' ? text.previewing : text.loading}/>}{closing && <p>{text.closing}</p>}{progress?.commitMayHaveBeenSent && !progress.commitAcknowledged && <p className="warning-text">{text.committing}</p>}
+    {preview && <section><strong>{text.target(preview.target.database, preview.target.table)}</strong>{preview.conflict && <p>{text.matchMode[preview.conflict.mode]} · {preview.conflict.key.name}（{preview.conflict.key.columns.join(', ')}）</p>}<p>{(preview.conflict ? text.matchSample : text.sample)(preview.shownRows, preview.rows)}</p><ul>{preview.mapping.map(item => <li key={item.source}>{text.sourceColumn(owner.intent.data.columns.findIndex(column => column.key === item.source) + 1, owner.intent.data.columns.find(column => column.key === item.source)?.name ?? '', item.source)} → {item.target}</li>)}</ul>{preview.warnings.map((warning, index) => <p className="warning-text" key={index}>{warning}</p>)}<pre className="sql-preview" aria-label={preview.conflict ? text.matchSql : text.sql}>{preview.sql}</pre><Field label={text.confirmation}><textarea rows={2} aria-label={text.confirmation} value={confirmation} disabled={disabled || expired} onChange={event => { if (editable()) setConfirmation(event.target.value); }}/></Field><label><input type="checkbox" aria-label={acknowledgement} checked={acknowledged} disabled={disabled || expired} onChange={event => { if (editable()) setAcknowledged(event.target.checked); }}/>{acknowledgement}</label></section>}
+    {done && <p className="success-box" role="status">{done.conflictCounts ? text.matchCommitted(done.conflictCounts) : preview?.conflict ? text.matchCommittedUncounted : text.committed(done.rows)}</p>}<ErrorBox message={stale || invalid.current ? text.stale : error || (expired && !consumed.current ? text.expired : '')}/>{consumed.current && !done && !busy && <p className="warning-text">{text.consumed}</p>}
+  </div><footer className="modal-footer"><button disabled={closing} onClick={close}>{text.close}</button><span className="grow"/>{busy && operation.current?.taskId && <button disabled={closing || operation.current.cancelled || !!operation.current.progress?.commitMayHaveBeenSent || !!operation.current.progress?.commitAcknowledged} onClick={() => { if (committed.current === ticket) cancel(); }}>{text.cancel}</button>}<button disabled={disabled || !draft.info || !draft.mapping.length || !matchReady} onClick={prepare}>{text.preview}</button><button className="primary" disabled={disabled || expired || !preview || confirmation !== (preview ? resultInsertConfirmation(preview.target) : '') || !acknowledged} onClick={apply}>{preview?.conflict ? text.matchApply : text.apply}</button></footer></Modal>;
 }

@@ -707,7 +707,7 @@ function taskEvent(event: TaskEvent, deliverInsert=true): void {
     const before = resultInsertProgress.get(event.taskId), next = { ...event.resultInsert };
     next.dmlMayHaveBeenSent ||= !!before?.dmlMayHaveBeenSent; next.commitMayHaveBeenSent ||= !!before?.commitMayHaveBeenSent;
     next.commitAcknowledged ||= !!before?.commitAcknowledged; next.rollbackAcknowledged ||= !!before?.rollbackAcknowledged; next.transactionProtected ||= !!before?.transactionProtected;
-    if (before?.commitAcknowledged) { next.rows = before.rows; next.totalRows = before.totalRows; }
+    if (before?.commitAcknowledged) { next.rows = before.rows; next.totalRows = before.totalRows; next.conflictCounts = before.conflictCounts; }
     if (next.commitAcknowledged) next.outcome = 'committed';
     else if (next.rollbackAcknowledged && next.transactionProtected) next.outcome = 'rolled-back';
     else if (before?.outcome === 'unknown' && next.outcome === 'not-sent') next.outcome = 'unknown';

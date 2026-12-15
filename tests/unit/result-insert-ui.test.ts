@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import type { ResultExportData, TableInfo } from '../../src/shared/contracts';
 import type { ResultInsertPreviewInput, ResultInsertProgress } from '../../src/shared/resultInsert';
-import { ResultInsertSourceIntent, checkResultInsertApplied, checkResultInsertMapping, checkResultInsertPreview, mergeResultInsertProgress, suggestResultInsertMapping } from '../../src/renderer/resultInsertUi';
+import { ResultInsertSourceIntent, checkResultInsertApplied, checkResultInsertMapping, checkResultInsertPreview, mergeResultInsertProgress, resultInsertAcknowledged, suggestResultInsertMapping } from '../../src/renderer/resultInsertUi';
 
 const data = (): ResultExportData => ({ columns: [{ key: 'a', name: '同名' }, { key: 'b', name: '同名' }, { key: 'id', name: 'id' }, { key: 'bytes', name: 'bytes' }], rows: [{ a: '0.12345678901234567890', b: '2026-10-24 00:00:00.123456', id: '18446744073709551615', bytes: { type: 'binary', base64: 'AP8=' } }], truncated: true });
 const info = (): TableInfo => ({ database: 'db', name: 'dest', objectKind: 'table', engine: 'InnoDB', columns: ['id', '同名', 'bytes', 'computed', 'virtual'].map(name => ({ name, type: 'TEXT', nullable: true, defaultValue: null, extra: name === 'virtual' ? 'VIRTUAL GENERATED' : '', generated: name === 'computed', comment: '' })), primaryKey: [], editableKey: [], indexes: [], foreignKeys: [], ddl: '' });
@@ -40,5 +40,19 @@ describe('结果插入UI完整快照与确认边界（纯本地）', () => {
     expect(mergeResultInsertProgress(undefined, { ...progress(), rows: NaN })).toBeUndefined();
     expect(mergeResultInsertProgress(undefined, progress({ commitAcknowledged: true, rows: 0, totalRows: 1, outcome: 'committed' }), 1)).toBeUndefined();
     expect(mergeResultInsertProgress(undefined, progress({ commitAcknowledged: true, rows: 1, totalRows: 1, outcome: 'committed' }), 1)?.outcome).toBe('committed');
+  });
+  it('按键回执须与预览策略一致，迟到进度不能抹掉已提交的跳过计数', () => {
+    const conflict = { mode: 'skip-existing' as const, key: { name: 'PRIMARY', columns: ['id'] }, schemaHash: 'a'.repeat(64) };
+    const request = { ...input(), conflict }, preview = { ...output(request), conflict };
+    expect(() => checkResultInsertPreview(output(request), request)).toThrow();
+    expect(checkResultInsertPreview(preview, request)).toEqual(preview);
+    const counts = { inserted: 0, matchedUpdates: 0, skippedExisting: 1, skippedMissing: 0 };
+    const commit = progress({ rows: 1, phase: 'finished', commitAcknowledged: true, outcome: 'committed', conflictCounts: counts });
+    const late = mergeResultInsertProgress(commit, progress(), 1);
+    expect(resultInsertAcknowledged(preview, late)?.conflictCounts).toEqual(counts);
+    const receipt = { target: preview.target, rows: 1, outcome: 'committed', commitAcknowledged: true, conflictCounts: counts };
+    expect(checkResultInsertApplied(receipt, preview)).toEqual(receipt);
+    expect(() => checkResultInsertApplied({ ...receipt, conflictCounts: { ...counts, skippedExisting: 0, matchedUpdates: 1 } }, preview)).toThrow();
+    expect(() => checkResultInsertApplied({ ...receipt, conflictCounts: { ...counts, skippedExisting: 2 } }, preview)).toThrow();
   });
 });
