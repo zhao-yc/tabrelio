@@ -7,9 +7,11 @@ import { prepareSqliteDuplicate } from '../sqliteTableDuplicate';
 import { dataSearchRecordsZh as text } from '../locales/dataSearchRecords.zh-CN';
 import { SqliteTablePreviewDialog, SqliteTableValueDialog } from './SqliteTableEditDialog';
 import { sqliteQueryRecordIndices, type SqliteQueryRecordInput } from '../../shared/sqliteTableBrowse';
+import type { SqliteTableQuery } from '../sqliteTableBrowser';
+import { sqliteFilteredDeleteZh as filteredText } from '../locales/sqliteFilteredDelete.zh-CN';
 import { stageSqliteQueryRangeFill, type SqliteQueryRangeFill } from '../sqliteQueryRangeFill';
 import { stageSqliteQueryReplace, type SqliteQueryReplacePlan } from '../sqliteQueryReplace';
-import type { SqliteOriginalValue } from '../../shared/sqliteTableEdit';
+import { sqliteTableEditLimits, type SqliteOriginalValue } from '../../shared/sqliteTableEdit';
 import { SqliteQueryInlineCellEditor, type SqliteQueryInlineCell } from './SqliteQueryInlineCellEditor';
 import { SqlitePasteRangeDialog } from './SqlitePasteRangeDialog';
 import { sqliteRangePastePlanValues, type SqlitePasteAnchor } from '../sqliteTableRangePaste';
@@ -23,7 +25,7 @@ interface BaseProps {
   table: string;
   focusColumn?: string;
   onDirty(value: boolean): void;
-  onDone(committed: boolean): void;
+  onDone(committed: boolean, unknown?: boolean): void;
 }
 
 export interface SqliteQueryRangePaste {
@@ -33,14 +35,15 @@ export interface SqliteQueryRangePaste {
   source: SqliteClipboardSource;
 }
 
-type Props = BaseProps & ({ recordRef: string; queryRecord?: never; isCurrent?: never } |
-  { recordRef?: never; queryRecord: SqliteQueryRecordInput; isCurrent(): boolean; cell?: SqliteQueryInlineCell; rangeFill?: SqliteQueryRangeFill;
+type Props = BaseProps & ({ recordRef: string; queryRecord?: never; filteredDelete?: never; isCurrent?: never } |
+  { recordRef?: never; queryRecord?: never; filteredDelete: { query: SqliteTableQuery; schemaKey: string; acquire(): { owns(): boolean; release(): boolean } }; isCurrent(): boolean } |
+  { recordRef?: never; queryRecord: SqliteQueryRecordInput; filteredDelete?: never; isCurrent(): boolean; cell?: SqliteQueryInlineCell; rangeFill?: SqliteQueryRangeFill;
     rangePaste?: SqliteQueryRangePaste; rangeReplace?: SqliteQueryReplacePlan;
     deletePositions?: readonly number[]; duplicatePositions?: readonly number[]; visible?: boolean });
 
 /** 只编辑已核验的原行，沿用表页签发的编辑快照和原有预览提交链。 */
 export function SqliteSearchRecordEditDialog(props: Props) {
-  const { connectionId, table, recordRef, queryRecord, focusColumn } = props;
+  const { connectionId, table, recordRef, queryRecord, filteredDelete, focusColumn } = props;
   const operation = queryRecord && 'operation' in queryRecord ? queryRecord.operation : undefined;
   const inserting = operation === 'insert', duplicating = operation === 'duplicate';
   const cell = props.queryRecord ? props.cell : undefined;
@@ -51,7 +54,8 @@ export function SqliteSearchRecordEditDialog(props: Props) {
   const duplicatePositions = props.queryRecord ? props.duplicatePositions : undefined;
   const [pasteAnchor, setPasteAnchor] = useState<SqlitePasteAnchor>();
   const typedConsumed = useRef(false);
-  const labels = inserting ? { title: queryText.insertOpen, hint: queryText.insertHint, discard: queryText.rangeDiscard, back: queryText.editBack, stale: queryText.editStale }
+  const labels = filteredDelete ? { title: filteredText.title, hint: filteredText.hint, discard: queryText.rangeDiscard, back: filteredText.cancel, stale: filteredText.stale }
+    : inserting ? { title: queryText.insertOpen, hint: queryText.insertHint, discard: queryText.rangeDiscard, back: queryText.editBack, stale: queryText.editStale }
     : duplicating ? { title: queryText.duplicateTitle, hint: queryText.duplicateHint, discard: queryText.duplicateDiscard, back: queryText.editBack, stale: queryText.editStale }
     : deletePositions ? { title: queryText.deleteTitle, hint: queryText.deleteHint, discard: queryText.rangeDiscard, back: queryText.editBack, stale: queryText.editStale }
     : rangeReplace ? { title: queryText.replaceTitle, hint: queryText.replaceHint, discard: queryText.rangeDiscard, back: queryText.editBack, stale: queryText.editStale }
@@ -88,23 +92,39 @@ export function SqliteSearchRecordEditDialog(props: Props) {
         await Promise.resolve();
         if (!live || closingRef.current) return;
         if (!current()) throw Error(labels.stale);
-        read.sent = true;
-        const count = queryRecord ? sqliteQueryRecordIndices(queryRecord).length : 1, limit = Math.max(1, count);
-        const page = await invoke('sqlite.tablePage', {
-          connectionId, database: 'main', table, taskId: read.id, ...(queryRecord ? { queryRecord } : { searchRecordRef: recordRef }), editing: true,
-          offset: 0, limit, mode: 'and', filters: [], sort: [],
-        });
+        const expectedCount = queryRecord ? sqliteQueryRecordIndices(queryRecord).length : 1;
+        const limit = filteredDelete ? sqliteTableEditLimits.changes : Math.max(1, expectedCount);
+        const query = filteredDelete?.query ?? { mode: 'and' as const, filters: [], sort: [] };
+        if (filteredDelete && !query.filters.some(rule => rule.enabled !== false)) throw Error(labels.stale);
+        const lease = filteredDelete?.acquire();
+        const page = await (async () => {
+          try {
+            if (!current() || lease?.owns() === false) throw Error(labels.stale);
+            read.sent = true;
+            return await invoke('sqlite.tablePage', {
+              ...query, connectionId, database: 'main', table, taskId: read.id,
+              ...(queryRecord ? { queryRecord } : recordRef ? { searchRecordRef: recordRef } : {}), editing: true, offset: 0, limit,
+            });
+          } finally { lease?.release(); }
+        })();
         if (page.edit?.kind !== 'editable') throw Error(page.edit?.reason ?? labels.stale);
         const release = () => invoke('sqlite.tableEdit.release', { snapshotId: page.edit?.kind === 'editable' ? page.edit.snapshotId : undefined });
         let accepted = false;
         try {
+          const count = page.result.rows.length;
           if (!current() || page.target.connectionId !== connectionId || page.target.database !== 'main' ||
-              page.target.table !== table || page.target.kind !== 'table' || page.result.rows.length !== count || page.hasMore ||
+              page.target.table !== table || page.target.kind !== 'table' || page.edit.rows.length !== count ||
               (inserting ? !!page.edit.locator : !page.edit.locator))
             throw Error(labels.stale);
+          if (filteredDelete) {
+            if (page.schemaKey !== filteredDelete.schemaKey || page.offset !== 0 || page.limit !== limit) throw Error(labels.stale);
+            if (page.hasMore || count > limit) throw Error(filteredText.limit);
+            if (!count) throw Error(filteredText.empty);
+          } else if (count !== expectedCount || page.hasMore) throw Error(labels.stale);
           const instance: SqliteTableEditor = new SqliteTableEditor(page, {
             current, active: () => editor.current === instance, available: () => !busy,
             acquire: () => {
+              if (filteredDelete) return filteredDelete.acquire();
               if (busy) throw Error(text.editBusy);
               const owner = {}; busy = owner;
               return { owns: () => busy === owner, release: () => {
@@ -123,10 +143,10 @@ export function SqliteSearchRecordEditDialog(props: Props) {
             },
           });
           editor.current = instance;
-          if (rangeFill || deletePositions || rangeReplace) {
-            if (deletePositions) {
+          if (rangeFill || deletePositions || filteredDelete || rangeReplace) {
+            if (deletePositions || filteredDelete) {
               // 先暂存已核验的整批原行。预览和明确确认沿用编辑器的事务入口。
-              if (deletePositions.length !== limit || instance.removeRows(instance.view.rows.map(row => row.id)) !== limit)
+              if (deletePositions && deletePositions.length !== count || instance.removeRows(instance.view.rows.map(row => row.id)) !== count)
                 throw Error(labels.stale);
             } else if (rangeReplace) {
               if (!stageSqliteQueryReplace(instance, rangeReplace)) throw Error(queryText.replaceNoChange);
@@ -168,12 +188,12 @@ export function SqliteSearchRecordEditDialog(props: Props) {
         callbacks.current.onDirty(false);
       }
     };
-  }, [connectionId, table, recordRef, queryRecord, rangeFill, rangePaste, rangeReplace, deletePositions, duplicatePositions, inserting, duplicating]);
+  }, [connectionId, table, recordRef, queryRecord, filteredDelete, rangeFill, rangePaste, rangeReplace, deletePositions, duplicatePositions, inserting, duplicating]);
 
   function close() {
     if (closeWork.current || editor.current?.busy) return;
     const instance = editor.current;
-    if (instance && (instance.view.unknown || copies?.edited || !deletePositions && instance.changes.length) && !window.confirm(labels.discard)) return;
+    if (instance && (instance.view.unknown || copies?.edited || !deletePositions && !filteredDelete && instance.changes.length) && !window.confirm(labels.discard)) return;
     const read = load.current;
     closingRef.current = true; setClosing(true);
     const work = (async () => {
@@ -182,7 +202,7 @@ export function SqliteSearchRecordEditDialog(props: Props) {
         await read?.done;
         instance?.dispose();
         if (instance?.view.unknown) useWorkspace.getState().notify(instance.view.message, true);
-        callbacks.current.onDone(false);
+        callbacks.current.onDone(false, instance?.view.unknown);
       } catch (reason) { closingRef.current = false; setClosing(false); setError(errorMessage(reason)); }
     })();
     closeWork.current = work;
@@ -204,7 +224,9 @@ export function SqliteSearchRecordEditDialog(props: Props) {
   }
 
   if (view && instance && preview) return <SqliteTablePreviewDialog key={view.preview?.previewId ?? 'pending'} ticket={ticket} view={view}
-    review={deletePositions ? { title: labels.title, hint: labels.hint, details: queryText.deleteRows(deletePositions),
+    review={filteredDelete ? { title: labels.title, hint: labels.hint, details: filteredText.details,
+      confirmation: filteredText.count, submit: filteredText.apply, close: labels.back, danger: true, confirmDeleteCount: true }
+      : deletePositions ? { title: labels.title, hint: labels.hint, details: queryText.deleteRows(deletePositions),
       confirmation: queryText.deleteConfirm, submit: queryText.deleteApply, danger: true }
       : duplicatePositions ? { title: labels.title, hint: labels.hint, details: queryText.duplicateRows(duplicatePositions),
         confirmation: queryText.duplicateConfirm, submit: queryText.duplicateApply, close: queryText.duplicateBack }
@@ -213,7 +235,7 @@ export function SqliteSearchRecordEditDialog(props: Props) {
     current={() => editor.current === instance && !closingRef.current}
     onApply={() => void instance.apply()} onStop={() => instance.stop()}
     onClose={() => {
-      if (rangeFill || rangePaste || rangeReplace || deletePositions || !instance.view.valid || instance.view.unknown) { close(); return; }
+      if (rangeFill || rangePaste || rangeReplace || deletePositions || filteredDelete || !instance.view.valid || instance.view.unknown) { close(); return; }
       instance.closePreview();
       // 副本作为一次追加暂存。退回表单时撤销这一步，表单继续保留各条副本输入。
       if (copies) instance.undo();
