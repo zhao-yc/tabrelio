@@ -137,13 +137,19 @@ function transferRowCount(value: unknown, side: '来源' | '目标') {
   return rows;
 }
 
-/** 绑定范围内每条可见记录的版本。排序后计算摘要，物理读取顺序变化不会使预览失效。 */
-async function readTransferScopeVersion(connection: PostgresConnection, scope: string, side: '来源' | '目标') {
+/** 核对范围内的记录版本，或核对补建时实际复制的字段值。摘要保留重复记录并独立于扫描顺序。 */
+async function readTransferScopeVersion(connection: PostgresConnection, scope: string, side: '来源' | '目标', fields?: string) {
+  // 只有从已核对目录生成的字段标识符会进入 ROW，单行摘要的定长表示使聚合内存有界。
+  const projection = fields === undefined ? 'tableoid, ctid, xmin' :
+    `pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(ROW(${fields})::pg_catalog.text, 'UTF8')), 'hex') AS row_digest`;
+  const ordered = fields === undefined
+    ? "tableoid::text || '/' || ctid::text || '/' || xmin::text, ',' ORDER BY tableoid, ctid"
+    : `row_digest, '' ORDER BY row_digest COLLATE pg_catalog."C"`;
   const result = await connection.query(`
     SELECT pg_catalog.count(*)::text,
       pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE(
-        pg_catalog.string_agg(tableoid::text || '/' || ctid::text || '/' || xmin::text, ',' ORDER BY tableoid, ctid), ''), 'UTF8')), 'hex')
-    FROM (SELECT tableoid, ctid, xmin ${scope} LIMIT ${limits.rows + 1}) AS scoped
+        pg_catalog.string_agg(${ordered}), ''), 'UTF8')), 'hex')
+    FROM (SELECT ${projection} ${scope} LIMIT ${limits.rows + 1}) AS scoped
   `, undefined, budget());
   const row = result.rows[0];
   if (result.truncated || typeof row?.c1 !== 'string' || !/^[a-f0-9]{64}$/.test(row.c1)) throw Error('无法复核' + side + '记录版本');
@@ -261,7 +267,8 @@ async function planTransfer(source: PostgresConnection, target: PostgresConnecti
   const sourceScope = `FROM ${relationRange(left)}` + (sourceCondition ? ' WHERE ' + sourceCondition : '');
   const replacement = input.replacement && destination ? await prepareReplacement(target, destination, input.replacement) : undefined;
   check();
-  const sourceVersion = replacement ? await readTransferScopeVersion(source, sourceScope, '来源') : undefined;
+  const sourceVersion = replacement ? await readTransferScopeVersion(source, sourceScope, '来源')
+    : creating && copiesData ? await readTransferScopeVersion(source, sourceScope, '来源', sourceNames) : undefined;
   const count = sourceVersion || !copiesData ? undefined : await source.query(`
     SELECT pg_catalog.count(*)::text FROM (SELECT 1 ${sourceScope} LIMIT ${limits.rows + 1}) AS bounded
   `, undefined, budget());
@@ -505,7 +512,7 @@ export async function preparePostgresStructureTransfer(source: PostgresConnectio
   projectedParents: PostgresStructureBatchParents, check: () => void, plannedPartitions?: PostgresTransferPartitionPlan) {
   const plan = await planTransfer(source, target, { ...input, mode: 'create-data' }, check, false, { projectedParents, plannedPartitions });
   if (!plan.creation) throw Error('结构同步未能生成待建表的传输计划');
-  return { creation: plan.creation, sourceOid: plan.sourceOid, rows: plan.rows, stamp: plan.stamp,
+  return { creation: plan.creation, sourceOid: plan.sourceOid, rows: plan.rows, stamp: JSON.stringify([plan.stamp, plan.sourceVersion]),
     statements: plan.rows ? stagedTransferSql(plan) : [], advanceSql: plan.rows ? plan.creation.advance : [],
     copy: (bytes: StreamBudget) => copyRows(source, target, plan, bytes, check),
     advance: () => advanceTransferSequences(target, plan, check),

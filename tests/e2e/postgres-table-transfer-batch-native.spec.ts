@@ -1169,11 +1169,17 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
     const beforeIndexChange = await prepare({ ...create, taskId: randomUUID() });
     await left.query("COMMENT ON INDEX public.transfer_tree_hot_local IS '热区索引说明'");
     expect(await apply(create, beforeIndexChange)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('已变化') });
-    expect(await apply(create, await prepare({ ...create, taskId: randomUUID() }))).toMatchObject({ outcome: 'committed', affected: 3 });
+    const beforeRowChange = await prepare({ ...create, taskId: randomUUID() });
+    await left.query(`UPDATE ${origin} SET score=4 WHERE bucket=1 AND id=40`);
+    expect(await apply(create, beforeRowChange)).toMatchObject({ outcome: 'notSent', message: expect.stringContaining('来源记录已变化') });
+    expect((await right.query('SELECT to_regclass($1)::text AS relation', [dataCopy])).rows).toEqual([{ relation: null }]);
+    const updated = await prepare({ ...create, taskId: randomUUID() });
+    await left.query(`UPDATE ${origin} SET note=note WHERE bucket=1 AND id=40`);
+    expect(await apply(create, updated)).toMatchObject({ outcome: 'committed', affected: 3 });
     const rows = await right.query(`SELECT bucket,id::text,score,note,pg_get_expr(c.relpartbound,c.oid) AS leaf
       FROM ${dataCopy} d JOIN pg_class c ON c.oid=d.tableoid ORDER BY bucket`);
     expect(rows.rows).toEqual([
-      { bucket: 1, id: '40', score: 1, note: '冷区', leaf: 'DEFAULT' },
+      { bucket: 1, id: '40', score: 4, note: '冷区', leaf: 'DEFAULT' },
       { bucket: 12, id: '43', score: 1, note: '热区', leaf: 'FOR VALUES FROM (10) TO (20)' },
       { bucket: 25, id: '22', score: 1, note: '默认区', leaf: 'DEFAULT' },
     ]);
@@ -1227,8 +1233,15 @@ test('迁移声明式分区树，保留分区路由、约束、序列与视图�
     ], taskId: randomUUID() } satisfies PostgresTableTransferBatchInput;
     const group = await page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.preview', input), grouped);
     expect(group.tables.map(table => table.rows)).toEqual([1, 1]);
+    await left.query(`UPDATE ${marker} SET id=2 WHERE id=1`);
     expect(await page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.apply', input),
-      { ...grouped, taskId: randomUUID(), token: group.token, confirmation: group.confirmation })).toMatchObject({ outcome: 'committed', affected: 2 });
+      { ...grouped, taskId: randomUUID(), token: group.token, confirmation: group.confirmation }))
+      .toMatchObject({ outcome: 'notSent', message: expect.stringContaining('记录范围已变化') });
+    expect((await right.query('SELECT to_regclass($1)::text AS relation', [groupedCopy])).rows).toEqual([{ relation: null }]);
+    const latest = await page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.preview', input), { ...grouped, taskId: randomUUID() });
+    expect(await page.evaluate(input => window.dbark.invoke('postgres.tableTransfer.batch.apply', input),
+      { ...grouped, taskId: randomUUID(), token: latest.token, confirmation: latest.confirmation })).toMatchObject({ outcome: 'committed', affected: 2 });
+    expect((await right.query('SELECT id FROM "分区 接收"."标记副本"')).rows).toEqual([{ id: 2 }]);
     expect((await right.query(`SELECT bucket,note FROM ${groupedCopy}`)).rows).toEqual([{ bucket: 12, note: '热区' }]);
 
     const view = await page.evaluate(input => window.dbark.invoke('postgres.structureCompare.view.read', input), {

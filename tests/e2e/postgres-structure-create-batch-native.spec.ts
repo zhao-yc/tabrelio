@@ -1465,6 +1465,11 @@ async function mixedCreation(info: TestInfo, withData: boolean) {
     if (withData) {
       await left.query(`UPDATE ${missing} SET id=101 WHERE id=102`);
       await plan();
+      await left.query(`UPDATE ${missing} SET payload=decode('feff','hex') WHERE id=101`);
+      await apply.click();
+      await expect(alert).toContainText(structure.stale);
+      await expectNoChanges();
+      await plan();
       await left.query(`INSERT INTO ${missing} VALUES (103,7,'本批',decode('ee','hex'))`);
       await apply.click();
       await expect(alert).toContainText(structure.stale);
@@ -1472,12 +1477,13 @@ async function mixedCreation(info: TestInfo, withData: boolean) {
       await left.query(`DELETE FROM ${missing} WHERE id=103`);
     } else await right.query(`UPDATE ${live} SET link=NULL WHERE id=1`);
     await plan();
+    if (withData) await left.query(`UPDATE ${missing} SET payload=decode('55','hex') WHERE id=999`);
     await apply.click();
     await expect(comparison.getByRole('status')).toContainText('已同步并核对 3 项结构差异');
     await expect(queue).toHaveCount(0);
     expect((await right.query(`SELECT * FROM ${live}`)).rows).toEqual([{ id: 1, code: 7, link: withData ? 101 : null, note: '原记录' }]);
     expect((await right.query(`SELECT id, code, encode(payload,'hex') AS payload FROM ${created}`)).rows)
-      .toEqual(withData ? [{ id: 101, code: 7, payload: '00ff' }] : []);
+      .toEqual(withData ? [{ id: 101, code: 7, payload: 'feff' }] : []);
     if (withData) {
       await expect(comparison.getByRole('status')).toContainText('已复制并核对 1 行');
       expect((await right.query(`INSERT INTO ${created}(code) VALUES (7) RETURNING id`)).rows).toEqual([{ id: 102 }]);
