@@ -2090,6 +2090,12 @@ export function PostgresTableTab({ tab, active, onInspect, onCopyTable, stagedDr
               ready={canFind && !draft.length} hasDrafts={!!draft.length}
               isCurrent={checkedExportCurrent} onCollect={() => collectCheckedPage(selected, current)}
               onExport={() => { if (checkedExport.value && checkedExportCurrent()) setCollectedDialog({ result: checkedExport.value.result, scope: 'collected' }); }}
+              filteredReadScope={[collectScope, page, gridLayout.columns]}
+              readFiltered={page.exportToken && isPostgresTableFiltered(options.filter) ? async () => ({
+                result: await invoke('postgres.table.collect', { ...target, exportToken: page.exportToken!, columns: gridLayout.columns.map(column => column.key) }),
+                insertReady: isPostgresSqlExportRelation(page.relationKind),
+              }) : undefined}
+              onReplaceFiltered={checkedExport.replaceFiltered}
               buildInsertSql={isPostgresSqlExportRelation(page.relationKind) ? collection => postgresCopyCollectedInsertSql(target.table, page, collection) : undefined}
               onTransfer={captureCollectedTransfer} stageTransfer
               canTransfer={!!checkedExport.value && !checkedExport.value.result.truncated}

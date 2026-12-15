@@ -123,7 +123,9 @@ import { SqliteTableExportIntent } from '../sqliteTableExportUi';
 import { sqliteTableExportZh as exportText } from '../locales/sqliteTableExport.zh-CN';
 import { ResultExportDialog } from './ResultExportDialog';
 import { projectSqliteTableStorage, sqliteCheckedExportSignature, snapshotSqliteCheckedExport } from '../sqliteCheckedExport';
-import { useTableCheckedExport } from '../tableCheckedExport';
+import { projectFilteredCollection, useTableCheckedExport, type FilteredCollectionRead } from '../tableCheckedExport';
+import { tableFilteredCollectionMaxRows } from '../../shared/tableFilteredCollection';
+import { tableCheckedExportZh } from '../locales/tableCheckedExport.zh-CN';
 import { TableCheckedExportActions } from './TableCheckedExportActions';
 import { Empty, ErrorBox, Spinner } from './ui';
 import { SqliteTableEditor, type SqliteEditView, type SqliteDraftRow } from '../sqliteTableEditor';
@@ -1429,6 +1431,19 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
     return !!page && checkedExport.current() && browseNavigationCurrent() && controller.pageCurrent(page)
       && !drafts.protected && !drafts.busy && !drafts.unknown;
   }
+
+  /** 按已应用的条件单独读取，不申请编辑快照；逐格类型与可见列一起冻结。 */
+  async function readFilteredCollection(): Promise<FilteredCollectionRead> {
+    const query = applied.current;
+    if (!page || !checkedExportCurrent() || !query.filters.some(filter => filter.enabled !== false)) throw Error(tableCheckedExportZh.invalid);
+    const { connectionId, database, table } = page.target;
+    const loaded = await invoke('sqlite.tablePage', { ...query, connectionId, database, table, taskId: uid(),
+      offset: 0, limit: tableFilteredCollectionMaxRows, ...(page.relation ? { relation: page.relation } : {}) });
+    if (loaded.schemaKey !== page.schemaKey || loaded.target.kind !== page.target.kind) throw Error(tableCheckedExportZh.invalid);
+    const { result, columns } = projectFilteredCollection(loaded.result, displayColumns, loaded.hasMore);
+    const sqliteStorage = projectSqliteTableStorage(loaded, columns, result.rows.map((_, index) => index));
+    return { result, sqliteStorage, insertReady: loaded.insertCopy };
+  }
   /** 任一页缺少存储类时只保留文件导出，跨库写入需要每个来源格的已知类型。 */
   function captureCollectedTransfer(): void {
     if (!page || page.target.kind !== 'table' || !collectedCurrent?.sqliteStorage || collectedCurrent.result.truncated || !checkedExportCurrent()) return;
@@ -2143,6 +2158,9 @@ function SqliteTableTabBody({ tab, active, stagedDraftTransfer, refreshVersion =
       position={page?.offset ?? -1} selected={renderedEditor ? checkedCount : readCheckedCount}
       ready={exportChecksReady} hasDrafts={drafts.protected} onCollect={collectCheckedPage}
       isCurrent={checkedExportCurrent}
+      filteredReadScope={[collectScope, page, displayColumns]}
+      readFiltered={page && applied.current.filters.some(filter => filter.enabled !== false) ? readFilteredCollection : undefined}
+      onReplaceFiltered={checkedExport.replaceFiltered}
       onExport={() => { if (collectedCurrent && checkedExportCurrent()) setExportData({ result: collectedCurrent.result, scope: 'collected' }); }}
       buildInsertSql={page?.insertCopy ? collection => sqliteCopyCollectedInsertSql(page, collection) : undefined}
       onTransfer={captureCollectedTransfer} stageTransfer

@@ -69,7 +69,8 @@ import { tableFilterGroupAfterChange, tableFilterGroupWithMode, tableFilterGroup
 import { tableFilterGroupsZh as groupText } from '../locales/tableFilterGroups.zh-CN';
 import { validateFilterGroup } from '../../shared/filtering';
 import { snapshotTablePageExport } from '../tablePageExport';
-import { useTableCheckedExport, type TableCheckedExport } from '../tableCheckedExport';
+import { projectFilteredCollection, useTableCheckedExport, type FilteredCollectionRead, type TableCheckedExport } from '../tableCheckedExport';
+import { tableFilteredCollectionMaxRows } from '../../shared/tableFilteredCollection';
 import { tableCheckedExportZh as checkedExportText } from '../locales/tableCheckedExport.zh-CN';
 import { TableCheckedExportActions } from './TableCheckedExportActions';
 import { tablePageExportZh as pageExportText } from '../locales/tablePageExport.zh-CN';
@@ -1408,6 +1409,23 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       checkedExport.replace(page.page, snapshot, undefined, insertReady);
       setError('');
     } catch (reason) { setError(errorMessage(reason)); }
+  }
+
+  /** 一次读取有界的首段结果，额外一行只用于识别超量。原浏览页及其复制租约独立保留。 */
+  async function readFilteredCollection(): Promise<FilteredCollectionRead> {
+    const source = filteredSelectPage.current;
+    if (!checkedExportCurrent() || !filteredSelectReadReady(source) || !filters.some(filter => filter.enabled !== false))
+      throw Error(checkedExportText.invalid);
+    const metadataKey = tableCopyMetadataKey(source.info);
+    const loaded = await invoke('table.page', { ...base, ...statisticsConditions.current, sort, page: 1,
+      pageSize: tableFilteredCollectionMaxRows, copySource: true, taskId: uid() });
+    try {
+      if (loaded.copyMetadataKey !== metadataKey) throw Error(checkedExportText.invalid);
+      const { result } = projectFilteredCollection({ ...loaded, truncated: false }, visibleColumns, loaded.hasMore);
+      return { result, insertReady: source.info.objectKind === 'table' };
+    } finally {
+      if (loaded.copySource?.status === 'ready') await invoke('table.copySourceRelease', { connectionId: base.connectionId, pageRef: loaded.copySource.pageRef });
+    }
   }
 
   function exportCollectedPages(): void {
@@ -2822,6 +2840,9 @@ export function TableTab({ tab, onViewApplied, onOpenGeneratedQuery, onQueryTemp
       position={page?.page ?? -1} selected={selectedRows.size}
       ready={pageExportAvailable && settings.activeTabId === tab.id} hasDrafts={!!changes.length}
       isCurrent={checkedExportCurrent} onCollect={collectCheckedPage} onExport={exportCollectedPages}
+      filteredReadScope={[sortScope, visibleKeys, loadGeneration.current]}
+      readFiltered={filters.some(filter => filter.enabled !== false) ? readFilteredCollection : undefined}
+      onReplaceFiltered={checkedExport.replaceFiltered}
       buildInsertSql={info?.objectKind === 'table' ? collection => copyCollectedInsertSql(info, collection) : undefined}
       onTransfer={() => { if (checkedExport.value) openRowTransfer(undefined, checkedExport.value); }}
       canTransfer={checkedRowTransferAvailable}

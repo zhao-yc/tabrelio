@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import type { ResultExportData } from '../shared/contracts';
+import type { QueryResult, ResultColumn, ResultExportData } from '../shared/contracts';
 import { copyInsertSqlLimits } from '../shared/copyInsertSql';
 import { copyInsertSqlZh } from '../shared/copyInsertSql.zh-CN';
 import { validateResultExportData } from '../shared/resultExport';
@@ -7,6 +7,8 @@ import { encodeClipboard, maxClipboardCells } from './gridClipboard';
 import { encodeSqliteResultClipboard } from './sqliteTableClipboard';
 import { tableCheckedExportZh as text } from './locales/tableCheckedExport.zh-CN';
 import { zh } from './locales/zh-CN';
+import { assertCompleteFilteredCollection } from '../shared/tableFilteredCollection';
+import { projectQueryResultRows } from './queryResultColumns';
 
 export interface TableCheckedExport {
   readonly scope: object;
@@ -14,6 +16,21 @@ export interface TableCheckedExport {
   readonly pages: ReadonlyMap<number, { result: ResultExportData; sqliteStorage?: readonly string[]; insertReady?: boolean }>;
   readonly result: ResultExportData;
   readonly sqliteStorage?: readonly string[];
+  readonly filtered?: true;
+}
+
+export interface FilteredCollectionRead { result: ResultExportData; sqliteStorage?: string[]; insertReady?: boolean }
+
+/** 仅接受完整批次，且新读取的每个可见字段都须与当前布局引用同名同类型的来源。 */
+export function projectFilteredCollection(source: Pick<QueryResult, 'columns' | 'rows' | 'truncated'>, visible: readonly ResultColumn[], hasMore: boolean) {
+  assertCompleteFilteredCollection(source.rows.length, hasMore, source.truncated);
+  const columns = new Map(source.columns.map(column => [column.key, column]));
+  const projected = visible.map(column => {
+    const actual = columns.get(column.key);
+    if (!actual || actual.name !== column.name || actual.type !== column.type) throw Error(text.invalid);
+    return actual;
+  });
+  return { result: projectQueryResultRows(source, projected), columns: projected };
 }
 
 /** 按原页位置合并已验证的独立快照。超预算或列投影不一致时保留原收集。 */
@@ -81,7 +98,13 @@ export function useTableCheckedExport(scope: object, signature: string | undefin
     clear: () => publish(),
     replace(position: number, snapshot?: ResultExportData, sqliteStorage?: readonly string[], insertReady?: boolean) {
       if (live.current !== saved || signature === undefined) return;
-      publish(replaceTableCheckedExport(scope, signature, value, position, snapshot, sqliteStorage, insertReady));
+      publish(replaceTableCheckedExport(scope, signature, value?.filtered ? undefined : value, position, snapshot, sqliteStorage, insertReady));
+    },
+    replaceFiltered(read: FilteredCollectionRead) {
+      if (live.current !== saved || signature === undefined) return;
+      assertCompleteFilteredCollection(read.result.rows.length, false, read.result.truncated);
+      const captured = replaceTableCheckedExport(scope, signature, undefined, 0, read.result, read.sqliteStorage, read.insertReady);
+      if (captured) publish({ ...captured, filtered: true });
     },
   };
 }

@@ -2166,7 +2166,7 @@ async function dispatch(command: Command, input: any, columns?: MainInvocation):
       return { ...result, name: selected.name };
     });
   }
-  if (command === 'postgres.queryRecordPage' || command === 'postgres.table.page' || command === 'postgres.table.preview' || command === 'postgres.table.references' || command === 'postgres.table.related' ||
+  if (command === 'postgres.queryRecordPage' || command === 'postgres.table.page' || command === 'postgres.table.collect' || command === 'postgres.table.preview' || command === 'postgres.table.references' || command === 'postgres.table.related' ||
       command === 'postgres.table.values' || command === 'postgres.table.statistics' || command === 'postgres.table.histogram' || command === 'postgres.table.calendar' ||
       command === 'postgres.table.apply' || command === 'postgres.table.filteredUpdate' || command === 'postgres.table.filteredDelete' || command === 'postgres.table.release') {
     columnsMain.assertCapturedOwner(columns);

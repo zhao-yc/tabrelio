@@ -3,7 +3,9 @@ import { postgresImportColumnOrder, postgresImportFileRecords, type PostgresImpo
 import { importBatchLimit } from '../../shared/fileImportBatch';
 import type { Readable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
-import type { CellValue, DataRow } from '../../shared/contracts';
+import type { CellValue, DataRow, ResultExportData } from '../../shared/contracts';
+import { validateResultExportData } from '../../shared/resultExport';
+import { assertCompleteFilteredCollection, tableFilteredCollectionMaxRows } from '../../shared/tableFilteredCollection';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
 import { isPostgresRelatedTabId } from '../../shared/postgresRelatedTab';
 import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
@@ -14,7 +16,7 @@ import { TableWriteTraceCapture } from '../../shared/tableWriteTrace';
 import {
   assertPostgresValueDistribution, isPostgresSqlExportColumn, isPostgresSqlExportRelation, isPostgresFilteredUpdateColumn, isPostgresTableFiltered, postgresCountedWindow, postgresFilteredWriteMaxRows,
   postgresFilteredUpdateSchema, postgresTableLimits, postgresTableSortRules, postgresTableSortSchema, postgresTableValueLimits,
-  type PostgresTableApplyInput, type PostgresTableColumn, type PostgresTableExportInput, type PostgresTableField, type PostgresTableImportInput, type PostgresTableOutcome,
+  type PostgresTableApplyInput, type PostgresTableCollectInput, type PostgresTableColumn, type PostgresTableExportInput, type PostgresTableField, type PostgresTableImportInput, type PostgresTableOutcome,
   type PostgresTablePage, type PostgresTablePageInput, type PostgresTablePreview, type PostgresTablePreviewInput,
   type PostgresTableReleaseInput, type PostgresTableTarget,
   type PostgresTableReferenceInput, type PostgresTableReferenceResult, type PostgresTableColumnReadInput, type PostgresTableValuesInput, type PostgresTableValues, type PostgresTableHistogramInput,
@@ -370,6 +372,7 @@ async function filteredWriteVersions(connection: PostgresConnection, sql: string
 export class PostgresTableWorkspace {
   private readonly snapshots = new Map<string, TableSnapshots>();
   private readonly active = new Set<string>();
+  private readonly collecting = new Set<string>();
   private readonly related = new Map<string, RelatedScope>();
 
   private key(scope: Scoped<PostgresTableTarget>): string { return JSON.stringify([scope.owner, scope.tabId]); }
@@ -378,6 +381,41 @@ export class PostgresTableWorkspace {
   async page(input: Scoped<PostgresTablePageInput>, connect: Connect): Promise<PostgresTablePage> {
     if (input.searchRecordRef) throw Error('PostgreSQL 搜索编辑缺少原行核验');
     return withTableReadTrace(input.includeReadStatements, async record => (await this.loadPage(input, connect, undefined, record)).page);
+  }
+
+  /** 沿用原页已应用的条件和排序，独立只读快照不替换原页，也不签发写入令牌。 */
+  async collect(input: Scoped<PostgresTableCollectInput>, connect: Connect): Promise<ResultExportData> {
+    const key = this.key(input), source = { ...input, pageToken: input.exportToken };
+    const snapshot = this.snapshot(source);
+    if (!snapshot.window || !isPostgresTableFiltered(snapshot.options.filter)) throw Error('请先应用表页筛选。');
+    if (this.collecting.has(key) || this.collecting.size >= 8) throw Error('筛选收集繁忙，请稍后重试。');
+    this.collecting.add(key);
+    try {
+      const result = await connect(async connection => {
+        await begin(connection, 'export');
+        const relation = await readRelation(connection, input.table);
+        if (relation.fingerprint !== snapshot.relation.fingerprint) throw Error('筛选收集的关系结构已变化，请刷新表页。');
+        const columns = input.columns.map(key => {
+          const column = relation.columns.find(item => item.key === key);
+          if (!column) throw Error('筛选收集的列已变化，请刷新表页。');
+          return column;
+        });
+        const { sql, args } = readSql(relation, snapshot.options, undefined, columns);
+        const limit = tableFilteredCollectionMaxRows + 1;
+        const records = await connection.query(sql + ' LIMIT ' + limit, args, { rows: limit, bytes: 8 * 1024 * 1024 });
+        // SELECT 已持有实际读取对象的关系锁。再核对目录可识别读取前的同名替换，也适用于普通视图。
+        if ((await readRelation(connection, input.table)).fingerprint !== snapshot.relation.fingerprint)
+          throw Error('筛选收集的关系结构已变化，请刷新表页。');
+        assertCompleteFilteredCollection(records.rows.length, false, records.truncated);
+        const result = { columns: columns.map(({ key, name }) => ({ key, name })),
+          rows: records.rows.map(row => Object.fromEntries(columns.map(({ key }, index) => [key, row['c' + index]]))), truncated: false };
+        validateResultExportData(result);
+        if ((await connection.query('COMMIT', undefined, small())).postgresCommand !== 'COMMIT') throw Error('筛选收集的读取事务未完成。');
+        return result;
+      });
+      if (this.snapshot(source) !== snapshot) throw Error('筛选收集的表页已变化，请重试。');
+      return result;
+    } finally { this.collecting.delete(key); }
   }
 
   /** 查询和搜索只获得指定原行的单一操作能力，不能替换已有表页或借此获得整表操作。 */

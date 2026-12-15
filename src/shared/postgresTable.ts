@@ -30,6 +30,11 @@ const token = z.uuid();
 const column = z.string().regex(/^c[0-9]{1,4}$/);
 export const postgresTableTargetSchema = z.object({ connectionId: identity, database: identity, table: relation, tabId: identity }).strict();
 const target = postgresTableTargetSchema;
+export const postgresTableCollectSchema = target.extend({
+  exportToken: token,
+  columns: z.array(column).min(1).max(1022).refine(keys => new Set(keys).size === keys.length, '收集列不能重复'),
+}).strict();
+export type PostgresTableCollectInput = z.infer<typeof postgresTableCollectSchema>;
 export const postgresQuickTableFilterSchema = z.object({ column: relation, text: z.string().max(4096).refine(value => !value.includes('\0')) }).strict();
 export const postgresAdvancedTableFilterSchema = z.object({
   rules: z.array(filterRuleSchema).min(1).max(FILTER_LIMITS.conditions),

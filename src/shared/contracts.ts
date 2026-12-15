@@ -543,6 +543,7 @@ export interface CommandMap {
   'postgres.table.importCheck': { input: import('./postgresTable').PostgresTableImportCheckInput; output: { state: 'checked'; records: number } | { state: 'cancelled' } };
   'postgres.table.import': { input: import('./postgresTable').PostgresTableImportInput; output: import('./postgresTable').PostgresTableOutcome };
   'postgres.table.page': { input: import('./postgresTable').PostgresTablePageInput; output: import('./postgresTable').PostgresTablePage };
+  'postgres.table.collect': { input: import('./postgresTable').PostgresTableCollectInput; output: ResultExportData };
   'postgres.table.draft.save': { input: import('./postgresTable').PostgresTablePreviewInput; output: { name: string } | null };
   'postgres.table.draft.restore': { input: import('./postgresTable').PostgresTableReleaseInput; output: import('./postgresTableDraft').PostgresDraftRestored | null };
   'postgres.table.values': { input: import('./postgresTable').PostgresTableValuesInput; output: import('./postgresTable').PostgresTableValues };

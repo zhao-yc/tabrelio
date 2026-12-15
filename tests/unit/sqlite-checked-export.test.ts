@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SqliteTablePage } from '../../src/shared/sqliteTableBrowse';
 import { projectSqliteTableStorage, snapshotSqliteCheckedExport, sqliteCheckedExportSignature } from '../../src/renderer/sqliteCheckedExport';
-import { encodeTableCheckedClipboard, replaceTableCheckedExport, type TableCheckedExport } from '../../src/renderer/tableCheckedExport';
+import { encodeTableCheckedClipboard, projectFilteredCollection, replaceTableCheckedExport, type TableCheckedExport } from '../../src/renderer/tableCheckedExport';
 import type { ResultColumn } from '../../src/shared/contracts';
 import { captureSqliteTableTransfer } from '../../src/renderer/postgresRecordTransfer';
 import { queryToSqliteValues } from '../../src/renderer/sqliteRecordTransfer';
@@ -9,6 +9,7 @@ import { maxClipboardCells, parseTabularText } from '../../src/renderer/gridClip
 import { sqliteCopyCollectedInsertSql } from '../../src/renderer/sqliteCopyInsertSql';
 import { copyInsertSqlZh } from '../../src/shared/copyInsertSql.zh-CN';
 import { tableCheckedExportZh } from '../../src/renderer/locales/tableCheckedExport.zh-CN';
+import { tableFilteredCollectionMaxRows } from '../../src/shared/tableFilteredCollection';
 
 function collectSqliteCheckedExport(scope: object, current: TableCheckedExport | undefined, page: SqliteTablePage, columns: ResultColumn[], indices: ReadonlySet<number>) {
   return replaceTableCheckedExport(scope, sqliteCheckedExportSignature(page, columns), current, page.offset,
@@ -29,6 +30,17 @@ function fixture(offset: number): SqliteTablePage {
 }
 
 describe('SQLite 跨页勾选导出', () => {
+  it('筛选收集只提交同布局的完整结果，行数边界内保留可见列序', () => {
+    const { result } = fixture(0), visible = [...result.columns].reverse();
+    const maximum = { ...result, rows: Array.from({ length: tableFilteredCollectionMaxRows }, () => result.rows[0]) };
+    const projected = projectFilteredCollection(maximum, visible, false).result;
+    expect(projected.columns.map(column => column.key)).toEqual(['data', 'id']);
+    expect(projected.rows).toHaveLength(tableFilteredCollectionMaxRows);
+    expect(() => projectFilteredCollection(maximum, visible, true)).toThrow(/超过 1000 行/);
+    expect(() => projectFilteredCollection({ ...result, truncated: true }, visible, false)).toThrow(/预算/);
+    expect(() => projectFilteredCollection({ ...result, rows: [] }, visible, false)).toThrow(/没有匹配/);
+    expect(() => projectFilteredCollection(result, [{ ...visible[0], type: 'TEXT' }], false)).toThrow(tableCheckedExportZh.invalid);
+  });
   it('跨页按记录顺序保留逐格存储类，数字文本和整数原文相同也能区分', () => {
     const scope = {}, first = fixture(0), second = fixture(2);
     for (const page of [first, second]) for (const column of page.result.columns) column.type = 'SQLITE';

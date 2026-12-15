@@ -2141,6 +2141,7 @@ export class PostgresEngine {
       }
       case 'postgres.table.related':
       case 'postgres.table.page':
+      case 'postgres.table.collect':
       case 'postgres.table.draft.restoreVerified':
       case 'postgres.table.values':
       case 'postgres.table.statistics':
@@ -2167,6 +2168,7 @@ export class PostgresEngine {
           ? this.tables.relatedEdit(input as Parameters<PostgresTableWorkspace['relatedEdit']>[0], connect)
           : this.tables.relatedPage(input as Parameters<PostgresTableWorkspace['relatedPage']>[0], connect);
         if (command === 'postgres.table.export') return this.exportTable(input as PostgresTableExportRequest | PostgresBackupSetRequest, profile);
+        if (command === 'postgres.table.collect') return this.tables.collect(input as Parameters<PostgresTableWorkspace['collect']>[0], connect);
         if (command === 'postgres.table.import') return this.importTable(input as PostgresTableImportRequest, profile);
         if (command === 'postgres.table.importKeys') return this.tables.importKeys(input as Parameters<PostgresTableWorkspace['importKeys']>[0], connect);
         if (command === 'postgres.table.references') return this.tables.references(input as Parameters<PostgresTableWorkspace['references']>[0], connect);

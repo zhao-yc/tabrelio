@@ -15,7 +15,7 @@ import { readGridMenuClipboard } from './grid-cell-range-clipboard';
 test.use({ trace: 'off', screenshot: 'off', video: 'off', preserveOnUnconfirmedExit: true });
 test.skip(!process.env.DBARK_CHECKED_CLIPBOARD_DIALECT, '仅在独占数据库测试跨页剪贴板');
 
-test('跨页按原页序复制数据与 INSERT SQL，实库重放保留原值类型', async ({}, info) => {
+test('跨页勾选和整组筛选收集保留原值，可复制数据与 INSERT SQL', async ({}, info) => {
   const dialect = process.env.DBARK_CHECKED_CLIPBOARD_DIALECT;
   if (dialect !== 'sqlite' && dialect !== 'postgresql' && dialect !== 'mysql' && dialect !== 'mariadb') throw Error('本例需要明确指定数据库');
   const local = dialect === 'sqlite', postgres = dialect === 'postgresql', host = '127.0.0.1';
@@ -29,7 +29,9 @@ test('跨页按原页序复制数据与 INSERT SQL，实库重放保留原值类
 
   const note = '原文\t含"双引号"和\'单引号\'\\\n续行', amount = '1234567890123456.123456789012';
   const exact = '9007199254740993';
+  const bulkIds = Array.from({ length: 1001 }, (_, index) => index + 10);
   const sqliteSchema = 'CREATE TABLE checked_copy (id INTEGER PRIMARY KEY, note TEXT, amount, payload BLOB, exact_id INTEGER, computed INTEGER GENERATED ALWAYS AS (id + 10) STORED)';
+  const viewSchema = 'CREATE VIEW checked_view AS SELECT id, note, amount, payload, exact_id, computed FROM checked_copy';
   const file = join(dataDir, 'checked-clipboard.sqlite');
   const network = { host, port, database, user: database, password };
   const profile = { id: '', dialect, name: '跨页复制专项', group: '', color: '#123456', ...network, rememberPassword: false };
@@ -44,6 +46,11 @@ test('跨页按原页序复制数据与 INSERT SQL，实库重放保留原值类
         insert.run(1, '跳过首行', null, null, null);
         insert.run(2, note, amount, new Uint8Array([0, 255]), BigInt(exact));
         insert.run(3, '下一页原值', null, null, null);
+        insert.run(4, '第三条原值', null, null, null);
+        db.exec('BEGIN');
+        for (const id of bulkIds) insert.run(id, '批量', null, null, null);
+        db.exec('COMMIT');
+        db.exec(viewSchema);
       } finally { db.close(); }
       await desktop.evaluate(({ dialog }, path) => {
         const original = dialog.showOpenDialog;
@@ -56,10 +63,14 @@ test('跨页按原页序复制数据与 INSERT SQL，实库重放保留原值类
     } else if (pg) {
       await pg.connect();
       await pg.query('CREATE TABLE checked_copy (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note text, amount numeric(28,12), payload bytea, exact_id bigint, computed bigint GENERATED ALWAYS AS (id + 10) STORED)');
-      await pg.query("INSERT INTO checked_copy (id, note, amount, payload, exact_id) OVERRIDING SYSTEM VALUE VALUES (1,'跳过首行',NULL,NULL,NULL),(2,$1,$2,decode('00ff','hex'),$3),(3,'下一页原值',NULL,NULL,NULL)", [note, amount, exact]);
+      await pg.query("INSERT INTO checked_copy (id, note, amount, payload, exact_id) OVERRIDING SYSTEM VALUE VALUES (1,'跳过首行',NULL,NULL,NULL),(2,$1,$2,decode('00ff','hex'),$3),(3,'下一页原值',NULL,NULL,NULL),(4,'第三条原值',NULL,NULL,NULL)", [note, amount, exact]);
+      await pg.query("INSERT INTO checked_copy (id, note) OVERRIDING SYSTEM VALUE SELECT id, '批量' FROM generate_series($1::int, $2::int) AS rows(id)", [bulkIds[0], bulkIds.at(-1)]);
+      await pg.query(viewSchema);
     } else {
       await mysql!.query('CREATE TABLE checked_copy (id bigint PRIMARY KEY, note text, amount decimal(28,12), payload blob, exact_id bigint, computed bigint GENERATED ALWAYS AS (id + 10) STORED) ENGINE=InnoDB');
-      await mysql!.execute("INSERT INTO checked_copy (id, note, amount, payload, exact_id) VALUES (1,'跳过首行',NULL,NULL,NULL),(2,?,?,X'00FF',?),(3,'下一页原值',NULL,NULL,NULL)", [note, amount, exact]);
+      await mysql!.execute("INSERT INTO checked_copy (id, note, amount, payload, exact_id) VALUES (1,'跳过首行',NULL,NULL,NULL),(2,?,?,X'00FF',?),(3,'下一页原值',NULL,NULL,NULL),(4,'第三条原值',NULL,NULL,NULL)", [note, amount, exact]);
+      await mysql!.execute("INSERT INTO checked_copy (id, note) VALUES " + bulkIds.map(() => "(?,'批量')").join(','), bulkIds);
+      await mysql!.query(viewSchema);
     }
     const before = local ? readFileSync(file) : undefined;
     await page.evaluate(async ({ profile, local, postgres }) => {
@@ -150,9 +161,83 @@ test('跨页按原页序复制数据与 INSERT SQL，实库重放保留原值类
     }
     await button(text.clear).click();
     await expect(button(text.copy)).toBeDisabled();
+    expect(await button(text.collectFiltered).count()).toBe(0);
+    async function filterNotes(value: string, first: boolean): Promise<void> {
+      if (local) {
+        if (first) {
+          await tab.getByRole('button', { name: sqliteText.conditions, exact: true }).click();
+          await tab.getByRole('button', { name: sqliteText.addFilter, exact: true }).click();
+          await tab.getByLabel(sqliteText.filterColumn(1), { exact: true }).selectOption('note');
+          await tab.getByLabel(sqliteText.filterOperator(1), { exact: true }).selectOption('contains');
+          await tab.getByLabel(sqliteText.filterKind(1), { exact: true }).selectOption('text');
+        }
+        await tab.getByLabel(sqliteText.filterValue(1), { exact: true }).fill(value);
+        await tab.getByRole('button', { name: sqliteText.apply, exact: true }).click();
+      } else if (postgres) {
+        await tab.getByLabel(postgresText.filterColumn, { exact: true }).selectOption('note');
+        await tab.getByLabel(postgresText.filterText, { exact: true }).fill(value);
+        await tab.getByRole('button', { name: postgresText.filter, exact: true }).click();
+      } else {
+        const form = tab.locator('.filter-rule-form');
+        if (first) {
+          await tab.getByRole('button', { name: zh.table.text006, exact: true }).click();
+          await form.getByLabel(zh.table.text009, { exact: true }).selectOption('note');
+          await form.getByLabel(zh.table.filterOperatorLabel, { exact: true }).selectOption('LIKE');
+        } else await tab.getByRole('button', { name: zh.table.filterEditCondition.replace('{0}', '1'), exact: true }).click();
+        await form.getByRole('textbox', { name: zh.table.text011, exact: true }).fill('%' + value + '%');
+        await form.getByRole('button', { name: first ? zh.table.text013 : zh.table.filterSaveCondition, exact: true }).click();
+      }
+    }
+    await filterNotes('原', true);
+    await expect(button(text.collectFiltered)).toBeEnabled();
+    await expect(checkbox(1)).toHaveCount(0);
+    await expect(checkbox(4)).toHaveCount(0);
+    const idHeader = tab.getByRole('columnheader', { name: /^id\b/ });
+    await idHeader.click();
+    await expect(button(text.collectFiltered)).toBeEnabled();
+    await idHeader.click();
+    await expect(checkbox(4)).toBeVisible();
+    await expect(checkbox(2)).toHaveCount(0);
+    await checkbox(4).check();
+    await button(text.collect).click();
+    await expect(group.getByRole('status')).toHaveText(text.summary(1, 1));
+    await button(text.collectFiltered).click();
+    await expect(group.getByRole('status')).toHaveText(text.filteredSummary(3));
+    await expect(checkbox(4)).toBeChecked();
+    await expect(checkbox(2)).toHaveCount(0);
+    await button(text.copy).click();
+    const filtered = await readGridMenuClipboard(page, page.getByRole('menuitem', { name: text.copyValues, exact: true }));
+    expect(parseTabularText(filtered.text)).toEqual([['4', '第三条原值', 'NULL', 'NULL', 'NULL', '14'], plain[1], plain[0]]);
+    await button(text.copy).click();
+    const filteredSql = await readGridMenuClipboard(page, page.getByRole('menuitem', { name: text.copyInsert, exact: true }));
+    expect(filteredSql.text.match(/^INSERT INTO /gm)).toHaveLength(3);
+
+    await filterNotes('批量', false);
+    const last = checkbox(bulkIds.at(-1)!);
+    await last.check();
+    await button(text.collect).click();
+    await expect(group.getByRole('status')).toHaveText(text.summary(1, 1));
+    await button(text.collectFiltered).click();
+    await expect(page.getByText(/筛选结果超过 1000 行/)).toBeVisible();
+    await expect(group.getByRole('status')).toHaveText(text.summary(1, 1));
+    await expect(last).toBeChecked();
+
+    await page.evaluate(async table => {
+      const settings = await window.dbark.invoke('settings.get', {});
+      await window.dbark.invoke('settings.save', { ...settings,
+        tabs: settings.tabs.map(tab => tab.id === 'checked-clipboard-tab' ? { ...tab, table } : tab) });
+    }, postgres ? '"public"."checked_view"' : 'checked_view');
+    await page.reload();
+    await checkbox(1).waitFor();
+    await filterNotes('原', true);
+    await button(text.collectFiltered).click();
+    await expect(group.getByRole('status')).toHaveText(text.filteredSummary(3));
+    await button(text.copy).click();
+    await expect(page.getByRole('menuitem', { name: text.copyValues, exact: true })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: text.copyInsert, exact: true })).toHaveCount(0);
     if (before) expect(readFileSync(file)).toEqual(before);
-    else if (pg) expect((await pg.query('SELECT count(*)::int AS n FROM checked_copy')).rows).toEqual([{ n: 3 }]);
-    else expect(Number((await mysql!.query<RowDataPacket[]>('SELECT count(*) AS n FROM checked_copy'))[0][0].n)).toBe(3);
+    else if (pg) expect((await pg.query('SELECT count(*)::int AS n FROM checked_copy')).rows).toEqual([{ n: bulkIds.length + 4 }]);
+    else expect(Number((await mysql!.query<RowDataPacket[]>('SELECT count(*) AS n FROM checked_copy'))[0][0].n)).toBe(bulkIds.length + 4);
     expect(pageErrors).toEqual([]);
     await confirmOwnedDesktopExit(info);
   } catch (reason) { retainOwnedDesktopResources(info); throw reason; }

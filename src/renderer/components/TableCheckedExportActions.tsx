@@ -1,4 +1,5 @@
-import { encodeTableCheckedClipboard, type TableCheckedExport } from '../tableCheckedExport';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { encodeTableCheckedClipboard, type FilteredCollectionRead, type TableCheckedExport } from '../tableCheckedExport';
 import { tableCheckedExportZh as text } from '../locales/tableCheckedExport.zh-CN';
 import { copyInsertSqlZh } from '../../shared/copyInsertSql.zh-CN';
 import { cellClipboardType, writeTableClipboardEvent } from '../gridClipboard';
@@ -16,6 +17,9 @@ interface Props {
   hasDrafts: boolean;
   isCurrent(): boolean;
   onCollect(): void;
+  filteredReadScope?: readonly unknown[];
+  readFiltered?(): Promise<FilteredCollectionRead>;
+  onReplaceFiltered?(read: FilteredCollectionRead): void;
   onExport(): void;
   buildInsertSql?(collection: TableCheckedExport): string;
   onTransfer?(): void;
@@ -24,9 +28,42 @@ interface Props {
   onClear(): void;
 }
 
-export function TableCheckedExportActions({ collection, position, selected, ready, hasDrafts, isCurrent, onCollect, onExport, buildInsertSql, onTransfer, canTransfer, stageTransfer, onClear }: Props) {
-  const collectedPage = collection?.pages.has(position);
-  const copyCurrent = () => ready && !!collection && isCurrent() && !document.querySelector(appModalSelector);
+export function TableCheckedExportActions({ collection, position, selected, ready, hasDrafts, isCurrent, onCollect,
+  filteredReadScope, readFiltered, onReplaceFiltered, onExport, buildInsertSql, onTransfer, canTransfer, stageTransfer, onClear }: Props) {
+  const collectedPage = !collection?.filtered && collection?.pages.has(position);
+  const [reading, setReading] = useState(false);
+  const pending = useRef<{ scope: readonly unknown[]; collection?: TableCheckedExport; invalid: boolean }>(undefined);
+  const sourceCurrent = () => ready && isCurrent() && !document.querySelector(appModalSelector);
+  const currentSource = useRef(sourceCurrent);
+  const copyCurrent = () => !pending.current && !!collection && sourceCurrent();
+  // 切走、刷新或改布局后即使恢复原值，也不能发布旧读取结果。
+  useLayoutEffect(() => {
+    currentSource.current = sourceCurrent;
+    const request = pending.current;
+    if (request && (!ready || !readFiltered || request.collection !== collection || request.scope.length !== filteredReadScope?.length ||
+        request.scope.some((value, index) => !Object.is(value, filteredReadScope[index])))) request.invalid = true;
+  });
+  useEffect(() => {
+    const stop = useWorkspace.subscribe((state, previous) => {
+      if (pending.current && state.settings.activeTabId !== previous.settings.activeTabId) pending.current.invalid = true;
+    });
+    return () => { stop(); pending.current = undefined; };
+  }, []);
+  async function collectFiltered(): Promise<void> {
+    if (!readFiltered || !onReplaceFiltered || !filteredReadScope || pending.current || !sourceCurrent()) return;
+    const request = { scope: filteredReadScope, collection, invalid: false };
+    pending.current = request;
+    setReading(true);
+    const current = () => pending.current === request && !request.invalid && currentSource.current();
+    try {
+      const result = await readFiltered();
+      if (current()) onReplaceFiltered(result);
+    } catch (reason) {
+      if (current()) useWorkspace.getState().notify(errorMessage(reason), true);
+    } finally {
+      if (pending.current === request) { pending.current = undefined; setReading(false); }
+    }
+  }
   function copy(includeHeaders: boolean): void {
     if (!collection || !copyCurrent()) return;
     try {
@@ -47,16 +84,20 @@ export function TableCheckedExportActions({ collection, position, selected, read
       useWorkspace.getState().notify(copyInsertSqlZh.copied);
     } catch (reason) { useWorkspace.getState().notify(errorMessage(reason), true); }
   }
+  const actionsReady = ready && !reading;
   return <div className="query-row-details-actions" role="group" aria-label={text.region} title={hasDrafts ? text.clean : text.hint}>
-    <button type="button" disabled={!ready || !collectedPage && !selected} onClick={onCollect}>{collectedPage ? text.replace : text.collect}</button>
-    <ActionMenu label={text.copy} disabled={!ready || !collection} isCurrent={copyCurrent}>
+    <button type="button" title={collection?.filtered ? text.collectPageAfterFilterHint : undefined}
+      disabled={!actionsReady || !collectedPage && !selected} onClick={onCollect}>{collectedPage ? text.replace : text.collect}</button>
+    {readFiltered && <button type="button" title={text.collectFilteredHint} disabled={!actionsReady}
+      onClick={() => void collectFiltered()}>{reading ? text.collectingFiltered : text.collectFiltered}</button>}
+    <ActionMenu label={text.copy} disabled={!actionsReady || !collection} isCurrent={copyCurrent}>
       <button type="button" onClick={() => copy(false)}>{text.copyValues}</button>
       <button type="button" onClick={() => copy(true)}>{text.copyWithHeaders}</button>
       {buildInsertSql && <button type="button" onClick={copyInsert}>{text.copyInsert}</button>}
     </ActionMenu>
-    <button type="button" disabled={!ready || !collection} onClick={onExport}>{text.export}</button>
-    {onTransfer && <button type="button" disabled={!ready || !collection || !canTransfer} onClick={onTransfer}>{stageTransfer ? text.stageTransfer : text.transfer}</button>}
-    <button type="button" disabled={!ready || !collection} onClick={onClear}>{text.clear}</button>
-    {collection && <span role="status">{text.summary(collection.pages.size, collection.result.rows.length)}</span>}
+    <button type="button" disabled={!actionsReady || !collection} onClick={onExport}>{text.export}</button>
+    {onTransfer && <button type="button" disabled={!actionsReady || !collection || !canTransfer} onClick={onTransfer}>{stageTransfer ? text.stageTransfer : text.transfer}</button>}
+    <button type="button" disabled={!actionsReady || !collection} onClick={onClear}>{text.clear}</button>
+    {collection && <span role="status">{collection.filtered ? text.filteredSummary(collection.result.rows.length) : text.summary(collection.pages.size, collection.result.rows.length)}</span>}
   </div>;
 }
