@@ -494,6 +494,94 @@ for (const reverse of [false, true]) {
 }
 
 for (const reverse of [false, true]) {
+  test(`跨页补选差异并同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，保留其它表与待删除勾选`, async ({}, info) => {
+    test.setTimeout(120000);
+    const { name, mysqlDb, pg, network, open } = fixture(info);
+    const postgres = pg(name);
+    const stem = reverse ? 'bulk_compare_reverse' : 'bulk_compare_forward';
+    const pairs = [stem, stem + '_other'].map(table => {
+      const pgTable = `"public"."${table}"`;
+      return { table, pgTable, source: reverse ? table : pgTable, target: reverse ? pgTable : table };
+    });
+    const [primary, secondary] = pairs;
+    let mysql: Awaited<ReturnType<typeof network>> | undefined;
+    try {
+      await postgres.connect(); mysql = await network(mysqlDb);
+      for (const { pgTable, table } of pairs) {
+        await postgres.query(`CREATE TABLE ${pgTable} (id bigint PRIMARY KEY, note text)`);
+        await mysql.query(`CREATE TABLE ${table} (id BIGINT PRIMARY KEY, note VARCHAR(24)) ENGINE=InnoDB`);
+      }
+      const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
+      const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
+      const rows = Array.from({ length: 120 }, (_, index) => `(${index + 1},'新增')`).join(',');
+      await sourceSql(`INSERT INTO ${primary.source} VALUES ${rows},(200,'改后')`);
+      await sourceSql(`INSERT INTO ${secondary.source} VALUES (999,'另一表')`);
+      await targetSql(`INSERT INTO ${primary.target} VALUES (200,'目标原值'),(300,'目标独有'),(301,'目标独有')`);
+      const dialog = await open(reverse);
+      for (const { source, target } of pairs) {
+        await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
+        await dialog.getByLabel((reverse ? text.postgresTarget : text.target) + endpoint.table, { exact: true }).selectOption(target);
+        await dialog.getByRole('button', { name: text.add, exact: true }).click();
+        await dialog.getByText(text.compareKey, { exact: true }).last().click();
+        await dialog.getByRole('checkbox', { name: 'id → id', exact: true }).last().check();
+      }
+
+      await dialog.getByRole('button', { name: text.compareTarget, exact: true }).click();
+      const comparison = dialog.getByRole('region', { name: text.comparisonTitle, exact: true });
+      const details = dialog.getByRole('region', { name: text.differenceDetails, exact: true });
+      const recordTable = details.getByRole('table', { name: text.differenceRows, exact: true });
+      const category = details.getByLabel(text.differenceSide, { exact: true });
+      const preview = dialog.getByRole('region', { name: text.compareSyncPreview, exact: true });
+      const review = comparison.getByRole('button', { name: text.compareSyncPreview, exact: true });
+      const openPair = (target: string) => comparison.getByRole('row').filter({ hasText: `→ ${target}` }).getByRole('button', { name: text.openDifferences, exact: true });
+      await openPair(secondary.target).click();
+      await recordTable.getByRole('checkbox').check();
+      await comparison.getByRole('button', { name: text.openDifferences, exact: true }).first().click();
+      await category.selectOption('target');
+      await details.getByRole('button', { name: text.fillCompareDeletes, exact: true }).click();
+      await expect(details.getByText(text.compareSelectionFilled(2, 0), { exact: true })).toBeVisible();
+      await category.selectOption('source');
+      for (let page = 1; page < 6; page++) await details.getByRole('button', { name: text.nextDifferences, exact: true }).click();
+      await recordTable.getByRole('checkbox', { name: text.compareSyncRow(120), exact: true }).check();
+      const fill = details.getByRole('button', { name: text.fillCompareSelection, exact: true });
+      await fill.click();
+      await expect(details.getByText(text.compareSelectionFilled(96, 23), { exact: true })).toBeVisible();
+      await expect(comparison.getByText(text.compareSyncSelected(100, 100), { exact: true })).toBeVisible();
+      await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(120), exact: true })).toBeChecked();
+      await expect(recordTable.getByRole('checkbox', { name: text.compareSyncRow(119), exact: true })).toBeDisabled();
+      await details.getByRole('button', { name: text.previousDifferences, exact: true }).click();
+      await expect(recordTable.getByRole('checkbox', { checked: true })).toHaveCount(16);
+      await review.click();
+      await expect(preview).toContainText(text.keyCounts({ inserted: 97, matchedUpdates: 0, skippedExisting: 0, skippedMissing: 0 }));
+      await details.getByRole('button', { name: text.clearCompareSelection, exact: true }).click();
+      await expect(preview).toHaveCount(0);
+      await expect(comparison.getByText(text.compareSyncSelected(3, 100), { exact: true })).toBeVisible();
+      await category.selectOption('target');
+      await expect(recordTable.getByRole('checkbox', { checked: true })).toHaveCount(2);
+      await category.selectOption('source');
+      await fill.click();
+      await expect(details.getByText(text.compareSelectionFilled(97, 23), { exact: true })).toBeVisible();
+      await review.click();
+      const apply = dialog.getByRole('button', { name: text.compareSyncApply, exact: true });
+      await expect(apply).toBeDisabled();
+      await preview.getByLabel(text.replaceConfirmation, { exact: true }).fill(reverse ? name : mysqlDb);
+      await apply.click();
+      await expect(dialog.getByRole('status').filter({ hasText: text.committed })).toContainText(text.compareSyncWritten(98, 2));
+      const summary = `SELECT COUNT(*) AS total, SUM(CASE WHEN id = 200 AND note = '目标原值' THEN 1 ELSE 0 END) AS untouched,
+        SUM(CASE WHEN id IN (300,301) THEN 1 ELSE 0 END) AS deleted FROM ${primary.target}`;
+      const after = reverse ? (await postgres.query(summary)).rows : (await mysql.query<import('mysql2').RowDataPacket[]>(summary))[0];
+      expect([Number(after[0].total), Number(after[0].untouched), Number(after[0].deleted)]).toEqual([98, 1, 0]);
+      const other = reverse ? (await postgres.query(`SELECT note FROM ${secondary.target}`)).rows :
+        (await mysql.query<import('mysql2').RowDataPacket[]>(`SELECT note FROM ${secondary.target}`))[0];
+      expect(other).toEqual([{ note: '另一表' }]);
+      expect(pageErrors).toEqual([]);
+    } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
+    finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }
+    await confirmOwnedDesktopExit(info);
+  });
+}
+
+for (const reverse of [false, true]) {
   test(`十万行以上带双端筛选同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，限定所选匹配键`, async ({}, info) => {
     test.setTimeout(180000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { crossEngineCompareReportZh as reportText } from '../../shared/crossEngineCompareReport';
-import { crossEngineComparePageSize, crossEngineSyncLimit, crossEngineSyncRowId, type CrossEngineComparePage, type CrossEngineComparePageInput,
+import { crossEngineComparePageSize, crossEngineSyncLimit, crossEngineSyncRowId, type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineSyncRow, type CrossEngineTransferCompareTable } from '../../shared/postgresMysqlTransfer';
 import { errorMessage, invoke } from '../lib';
 import { postgresMysqlTransferZh as text } from '../locales/postgresMysqlTransfer.zh-CN';
@@ -12,8 +12,10 @@ function CompareValue({ value, shortened = false }: { value: string | null; shor
   return <code>{value}{shortened && '…'}</code>;
 }
 
-export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, onSelect, onExport, onClose }: {
+export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locked, selected, fillResult, onSelect, onFill, onClear, onExport, onClose }: {
   snapshotId: string; tableIndex: number; table: CrossEngineTransferCompareTable; locked: boolean; onExport(): void; onClose(): void;
+  fillResult?: CrossEngineCompareFillResult & Pick<CrossEngineSyncRow, 'side'>;
+  onFill(side: CrossEngineSyncRow['side']): void; onClear(side: CrossEngineSyncRow['side']): void;
   selected: ReadonlyMap<string, CrossEngineSyncRow>; onSelect(row: CrossEngineSyncRow, value: boolean): void;
 }) {
   const [side, setSide] = useState<CrossEngineComparePageInput['side']>(table.changed ? 'changed' : table.sourceOnly ? 'source' : 'target');
@@ -42,6 +44,7 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
   const pageCount = Math.max(1, Math.ceil((page?.groups ?? 0) / crossEngineComparePageSize));
   const deleting = side === 'target';
   const selectable = table.canSync;
+  const selectedHere = [...selected.values()].filter(row => row.tableIndex === tableIndex && row.side === side).length;
   return <section className="cross-compare-details" aria-label={text.differenceDetails}>
     <div className="schema-compare-pair-actions">
       <Field label={text.differenceSide}>
@@ -58,6 +61,13 @@ export function CrossEngineCompareDetails({ snapshotId, tableIndex, table, locke
       <button type="button" disabled={locked} onClick={onExport}>{reportText.saveTable}</button>
       <button type="button" disabled={locked} onClick={onClose}>{text.closeDifferences}</button>
     </div>
+    {selectable && <div className="schema-compare-pair-actions">
+      <button type="button" disabled={locked || !page || page.groups <= selectedHere || selected.size >= crossEngineSyncLimit}
+        onClick={() => onFill(side)}>{deleting ? text.fillCompareDeletes : text.fillCompareSelection}</button>
+      <button type="button" disabled={locked || !selectedHere} onClick={() => onClear(side)}>{text.clearCompareSelection}</button>
+    </div>}
+    {fillResult?.side === side && <p role="status">{fillResult.added.length
+      ? text.compareSelectionFilled(fillResult.added.length, fillResult.remaining) : text.compareSelectionFull}</p>}
     <ErrorBox message={error}/>
     {!page && !error && <p role="status">{text.working}</p>}
     {page && (!page.records.length ? <p>{text.noDifferencesOnSide}</p> : <>

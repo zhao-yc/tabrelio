@@ -542,6 +542,7 @@ export interface CommandMap {
   'mysql.dataTransfer.crossCompare': { input: import('./postgresMysqlTransfer').CrossEngineTransferCompareInput; output: import('./postgresMysqlTransfer').CrossEngineTransferCompareResult };
   'mysql.dataTransfer.crossComparePage': { input: import('./postgresMysqlTransfer').CrossEngineComparePageInput; output: import('./postgresMysqlTransfer').CrossEngineComparePage };
   'mysql.dataTransfer.crossCompareRecord': { input: import('./postgresMysqlTransfer').CrossEngineCompareRecordInput; output: import('./postgresMysqlTransfer').CrossEngineCompareRecord };
+  'mysql.dataTransfer.crossCompareFillSelection': { input: import('./postgresMysqlTransfer').CrossEngineCompareFillInput; output: import('./postgresMysqlTransfer').CrossEngineCompareFillResult };
   'mysql.dataTransfer.crossCompareRelease': { input: { snapshotId: string }; output: void };
   'mysql.dataTransfer.crossApply': { input: import('./postgresMysqlTransfer').CrossEngineTransferApplyInput; output: import('./postgresMysqlTransfer').PostgresMysqlTransferResult };
   'mysql.dataTransfer.crossRelease': { input: { previewId: string }; output: void };

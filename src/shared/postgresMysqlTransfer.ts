@@ -172,11 +172,14 @@ export const crossEngineCompareRecordSchema = crossEngineCompareDetailSchema.ext
   rowIndex: z.number().int().min(0).max(limits.rows - 1),
 });
 export const crossEngineSyncLimit = 100;
+export const crossEngineSyncByteLimit = 1024 * 1024;
 const crossEngineSyncRow = crossEngineCompareRecordSchema.omit({ snapshotId: true });
+const crossEngineSyncRows = z.array(crossEngineSyncRow).max(crossEngineSyncLimit).refine(rows =>
+  new Set(rows.map(row => `${row.tableIndex}/${row.side}/${row.rowIndex}`)).size === rows.length, '不能重复选择同一差异记录');
 const crossEngineSyncSelection = crossEngineCompareReleaseSchema.extend({
-  rows: z.array(crossEngineSyncRow).min(1).max(crossEngineSyncLimit).refine(rows =>
-    new Set(rows.map(row => `${row.tableIndex}/${row.side}/${row.rowIndex}`)).size === rows.length, '不能重复选择同一差异记录'),
+  rows: crossEngineSyncRows.min(1),
 });
+export const crossEngineCompareFillSchema = crossEngineCompareDetailSchema.extend({ selected: crossEngineSyncRows });
 const crossEngineSyncPreviewFields = { ...task, selection: crossEngineSyncSelection };
 export const crossEngineSyncPreviewSchema = z.union([
   reverseEndpoints.extend(crossEngineSyncPreviewFields), endpoints.extend(crossEngineSyncPreviewFields),
@@ -185,6 +188,11 @@ export const crossEngineTransferPreviewSchema = z.union([postgresMysqlTransferPr
 export type CrossEngineSyncPreviewInput = z.infer<typeof crossEngineSyncPreviewSchema>;
 export type CrossEngineSyncRow = z.infer<typeof crossEngineSyncRow>;
 export const crossEngineSyncRowId = (row: CrossEngineSyncRow) => `${row.tableIndex}/${row.side}/${row.rowIndex}`;
+export type CrossEngineCompareFillInput = z.infer<typeof crossEngineCompareFillSchema>;
+export interface CrossEngineCompareFillResult {
+  added: CrossEngineSyncRow[];
+  remaining: number;
+}
 export type CrossEngineComparePageInput = z.infer<typeof crossEngineComparePageSchema>;
 export type CrossEngineCompareRecordInput = z.infer<typeof crossEngineCompareRecordSchema>;
 interface CrossEngineCompareRow {

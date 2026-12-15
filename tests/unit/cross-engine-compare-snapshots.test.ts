@@ -3,7 +3,7 @@ import { countComparedRow, CrossEngineCompareSnapshots, packCompareRow, type Com
 import { verifyFilteredCrossSyncResult, type CrossSyncTable } from '../../src/engine/crossEngineCompareSync';
 import { addTransferRowDigest } from '../../src/engine/transferRowDigest';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport } from '../../src/shared/crossEngineCompareReport';
-import { canReverseCrossEngineCompareBatch, crossEngineComparePageSize, crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
+import { canReverseCrossEngineCompareBatch, crossEngineCompareFillSchema, crossEngineComparePageSize, crossEngineSyncPreviewSchema, crossEngineTransferCompareSchema,
   reverseCrossEngineCompareRequest } from '../../src/shared/postgresMysqlTransfer';
 import { validateCommand } from '../../src/shared/validation';
 
@@ -228,6 +228,60 @@ describe('跨库数据核对快照', () => {
     expect(table.targetFilter).toEqual(filter);
     expect(table.before).toEqual([['31', hex('旧').toUpperCase()]]);
     expect(table.deletions).toEqual([['33', hex('旧').toUpperCase()]]);
+    store.clear();
+  });
+
+  it('跨页补选保留其它表与类别，按预览预算计入筛选更新的目标原值', async () => {
+    const store = new CrossEngineCompareSnapshots();
+    const fields = [{ source: 'id', target: 'id' }, { source: 'note', target: 'note' }];
+    const filter = { mode: 'all' as const, rules: [{ column: 'scope', operator: '=' as const, value: '启用' }] };
+    const route = { source: { connectionId: 'postgres', database: 'source' }, target: { connectionId: 'mysql', database: 'target' },
+      taskId: 'a54b1e88-ffe0-4ffa-9aff-cc99771f9fcd' };
+    const input = crossEngineTransferCompareSchema.parse({ ...route, tables: [
+      { source: '"public"."feed"', target: 'feed', fields, compareKey: ['id'], targetFilter: filter },
+      { source: '"public"."other"', target: 'other', fields, compareKey: ['id'] },
+    ] });
+    const proof = { stamp: '目标身份', sourceStamp: '来源身份', target: { records: 2, bytes: 30, digest: '123' } };
+    const formats = ['text', 'text'] as const;
+    const { snapshotId } = await store.capture('窗口一', 4, async () => ({
+      tables: [{ ...input.tables[0], equal: 0, sourceOnly: 110, targetOnly: 1, changed: 2 },
+        { ...input.tables[1], equal: 0, sourceOnly: 1, targetOnly: 0, changed: 0 }],
+      details: [{
+        source: { formats: [...formats], rows: Array.from({ length: 110 }, (_, index) => packCompareRow([hex(String(index + 10)), null])) },
+        target: { formats: [...formats], rows: [packCompareRow([hex('5'), ''])] },
+        changed: [
+          { source: packCompareRow([hex('1'), '61'.repeat(640 * 1024)]), target: packCompareRow([hex('1'), '62'.repeat(370 * 1024)]), fieldIndexes: Uint8Array.of(1) },
+          { source: packCompareRow([hex('2'), hex('新')]), target: packCompareRow([hex('2'), hex('原')]), fieldIndexes: Uint8Array.of(1) },
+        ],
+        sync: { ...proof, targetFilter: filter },
+      }, {
+        source: { formats: [...formats], rows: [packCompareRow([hex('1'), '63'.repeat(32 * 1024)])] },
+        target: { formats: [...formats], rows: [] }, sync: proof,
+      }],
+      sync: { input, targetKey: '证明密钥' },
+    }));
+    const other = { tableIndex: 1, side: 'source' as const, rowIndex: 0 };
+    const deleteOne = { tableIndex: 0, side: 'target' as const, rowIndex: 0 };
+    const far = { tableIndex: 0, side: 'source' as const, rowIndex: 109 };
+    const request = crossEngineCompareFillSchema.parse({ snapshotId, tableIndex: 0, side: 'source', selected: [other, deleteOne, far] });
+    const filled = store.fillSelection(request, '窗口一', 4);
+    expect(filled.added).toEqual(Array.from({ length: 97 }, (_, rowIndex) => ({ tableIndex: 0, side: 'source', rowIndex })));
+    expect(filled.remaining).toBe(12);
+    expect(store.fillSelection({ ...request, selected: [...request.selected, ...filled.added] }, '窗口一', 4)).toEqual({ added: [], remaining: 12 });
+
+    const changed = { ...request, side: 'changed' as const, selected: [other, deleteOne] };
+    const small = { tableIndex: 0, side: 'changed', rowIndex: 1 };
+    const large = { ...small, rowIndex: 0 };
+    expect(store.fillSelection(changed, '窗口一', 4)).toEqual({ added: [small], remaining: 1 });
+    const preview = (rows: unknown[]) => crossEngineSyncPreviewSchema.parse({ ...route, selection: { snapshotId, rows } });
+    expect(store.syncSelection(preview([...changed.selected, small]), '窗口一', 4).selection.tables[1].before).toEqual([['32', hex('原').toUpperCase()]]);
+    expect(() => store.syncSelection(preview([...changed.selected, large]), '窗口一', 4)).toThrow('所选差异超过 1 MiB');
+    expect(() => store.fillSelection({ ...changed, selected: [...changed.selected, { ...other, rowIndex: 1 }] }, '窗口一', 4)).toThrow('所选差异记录不存在');
+    expect(() => store.fillSelection(changed, '窗口二', 4)).toThrow('快照已失效');
+    expect(validateCommand('mysql.dataTransfer.crossCompareFillSelection', request)).toEqual(request);
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareFillSelection', { ...request, selected: [other, other] })).toThrow();
+    expect(() => validateCommand('mysql.dataTransfer.crossCompareFillSelection', { ...request, selected: [{ ...other, bytes: 0 }] })).toThrow();
+    expect(() => store.fillSelection(changed, '窗口一', 5)).toThrow('快照已失效');
     store.clear();
   });
 });

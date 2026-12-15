@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { crossEngineCompareReportFormat, crossEngineCompareReportZh, type CrossEngineCompareReport, type CrossEngineCompareReportConnection,
   type CrossEngineCompareReportInput } from '../shared/crossEngineCompareReport';
 import { dataCompareReportBytes } from '../shared/dataCompareReport';
-import { crossEngineComparePageSize, type CrossEngineComparePage, type CrossEngineComparePageInput,
+import { crossEngineComparePageSize, crossEngineSyncByteLimit, crossEngineSyncLimit, type CrossEngineCompareFillInput,
+  type CrossEngineCompareFillResult, type CrossEngineComparePage, type CrossEngineComparePageInput,
   type CrossEngineCompareRecord, type CrossEngineCompareRecordInput, type CrossEngineTransferCompareResult,
-  type CrossEngineSyncPreviewInput, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
+  type CrossEngineSyncPreviewInput, type CrossEngineSyncRow, type CrossEngineTransferCompareInput, type CrossEngineTransferCompareTable } from '../shared/postgresMysqlTransfer';
 import type { CrossSyncProof, CrossSyncSelection, CrossSyncTable } from './crossEngineCompareSync';
 import type { TransferValues } from './mysqlDataTransfer';
 
@@ -19,6 +20,7 @@ export interface CompletedCrossEngineCompare {
 }
 
 const expired = '核对快照已失效，请重新核对';
+const selectionTooLarge = '所选差异超过 1 MiB，请分批同步';
 const previewLength = 64;
 const idleTime = 300_000;
 const snapshotLimit = 2;
@@ -88,6 +90,26 @@ interface Snapshot extends CompletedCrossEngineCompare {
   revision: number;
   reportRoute?: CompareReportRoute;
   timer: NodeJS.Timeout;
+}
+
+function differenceRows(table: CompareTableSnapshot, side: CrossEngineSyncRow['side']) {
+  return side === 'changed' ? table.changed ?? [] : table[side].rows;
+}
+
+function syncScope(snapshot: Snapshot, { tableIndex, side }: Pick<CrossEngineSyncRow, 'tableIndex' | 'side'>) {
+  const table = snapshot.details[tableIndex], pair = snapshot.sync?.input.tables[tableIndex];
+  if (!table?.sync || !pair?.compareKey) throw Error('所选表须按键核对并能确认目标身份');
+  return { proof: table.sync, pair, keys: pair.compareKey, rows: differenceRows(table, side) };
+}
+
+/** 批选和预览按同一规则计量。筛选更新同时计入需要复核的目标原值。 */
+function syncRow(entry: PackedCompareRow | PackedChangedRow | undefined, proof: CrossSyncProof) {
+  if (!entry) throw Error('所选差异记录不存在，请重新核对');
+  if ('fieldIndexes' in entry) {
+    const before = proof.targetFilter ? entry.target : undefined;
+    return { row: entry.source, before, changedFields: entry.fieldIndexes, bytes: entry.source.bytes.length + (before?.bytes.length ?? 0) };
+  }
+  return { row: entry, bytes: entry.bytes.length };
 }
 
 /** 仅在当前引擎会话保留比较快照。翻页需绑定原窗口和连接修订，编辑、关闭及空闲均可释放。 */
@@ -179,6 +201,30 @@ export class CrossEngineCompareSnapshots {
     return { json: chunks.join(''), tableCount: indexes.length };
   }
 
+  /** 从当前表和类别跨页补选。仅返回位置，跳过放不下的行，保留原勾选。 */
+  fillSelection(input: CrossEngineCompareFillInput, owner: string, revision: number): CrossEngineCompareFillResult {
+    const { snapshotId, tableIndex, side, selected } = input;
+    const snapshot = this.get(snapshotId, owner, revision);
+    const { proof, rows } = syncScope(snapshot, input);
+    const marked = new Set<number>();
+    let bytes = 0;
+    for (const entry of selected) {
+      const scope = syncScope(snapshot, entry);
+      bytes += syncRow(scope.rows[entry.rowIndex], scope.proof).bytes;
+      if (bytes > crossEngineSyncByteLimit) throw Error(selectionTooLarge);
+      if (entry.tableIndex === tableIndex && entry.side === side) marked.add(entry.rowIndex);
+    }
+    const added: CrossEngineSyncRow[] = [];
+    for (let rowIndex = 0; rowIndex < rows.length && selected.length + added.length < crossEngineSyncLimit; rowIndex++) {
+      if (marked.has(rowIndex)) continue;
+      const size = syncRow(rows[rowIndex], proof).bytes;
+      if (bytes + size > crossEngineSyncByteLimit) continue;
+      bytes += size;
+      added.push({ tableIndex, side, rowIndex });
+    }
+    return { added, remaining: rows.length - marked.size - added.length };
+  }
+
   /** 将行位置解析为引擎保存的原值，不从界面接收字段、匹配键或写入内容。 */
   syncSelection(request: CrossEngineSyncPreviewInput, owner: string, revision: number) {
     const id = request.selection.snapshotId, snapshot = this.get(id, owner, revision), sync = snapshot.sync;
@@ -187,22 +233,19 @@ export class CrossEngineCompareSnapshots {
     if (!sync || !sameEndpoint('source') || !sameEndpoint('target') || ('direction' in sync.input) !== ('direction' in request)) throw Error(expired);
     const choices = new Map<number, CrossSyncTable>();
     let bytes = 0;
-    for (const { tableIndex, side, rowIndex } of request.selection.rows) {
-      const table = snapshot.details[tableIndex], pair = sync.input.tables[tableIndex];
-      if (!table?.sync || !pair?.compareKey) throw Error('所选表须按键核对并能确认目标身份');
-      const changed = side === 'changed' ? table.changed?.[rowIndex] : undefined;
-      const row = side === 'changed' ? changed?.source : table[side].rows[rowIndex];
-      if (!row) throw Error('所选差异记录不存在，请重新核对');
-      const before = table.sync.targetFilter ? changed?.target : undefined;
-      bytes += row.bytes.length + (before?.bytes.length ?? 0);
-      if (bytes > 1024 * 1024) throw Error('所选差异超过 1 MiB，请分批同步');
+    for (const entry of request.selection.rows) {
+      const { tableIndex, side, rowIndex } = entry;
+      const { proof, pair, keys, rows } = syncScope(snapshot, entry);
+      const { row, before, changedFields, bytes: size } = syncRow(rows[rowIndex], proof);
+      bytes += size;
+      if (bytes > crossEngineSyncByteLimit) throw Error(selectionTooLarge);
       let choice = choices.get(tableIndex);
       if (!choice) {
-        choice = { ...table.sync, keys: pair.compareKey, changedFields: [], inserted: 0, rows: [], before: [], deletions: [] };
+        choice = { ...proof, keys, changedFields: [], inserted: 0, rows: [], before: [], deletions: [] };
         choices.set(tableIndex, choice);
       }
-      if (changed) {
-        for (const index of changed.fieldIndexes) {
+      if (changedFields) {
+        for (const index of changedFields) {
           const name = pair.fields[index].target;
           if (!choice.changedFields.includes(name)) choice.changedFields.push(name);
         }
@@ -233,7 +276,7 @@ export class CrossEngineCompareSnapshots {
     const table = snapshot.details[input.tableIndex];
     if (!table) throw Error('核对表配对已变化，请重新核对');
     const side = input.side === 'target' ? table.target : table.source;
-    return { table, rows: input.side === 'changed' ? table.changed ?? [] : side.rows, formats: side.formats };
+    return { table, rows: differenceRows(table, input.side), formats: side.formats };
   }
 
   private get(id: string, owner: string, revision: number) {
