@@ -48,6 +48,20 @@ describe('SQLite普通表原生字段管理合同', () => {
     expect(sqliteColumnsPreviewOutputSchema.safeParse({ ...plan, confirmation: 'main.' + target.table }).success).toBe(false);
   });
 
+  it('联合补建可按表选择复制范围，拒绝结构表上的筛选和全停用的条件', () => {
+    const input = { catalogueId: 'catalogue', taskId: 'preview', actions: [{ kind: 'add', column: column() }] };
+    const sourceFilter = { mode: 'and', filters: [{ column: 'id', operator: 'eq', value: { kind: 'integer', value: '9223372036854775807' } }] };
+    const filtered = { source: 'rows', name: 'row_copy', mode: 'data', sourceFilter };
+    const structure = { source: 'template', name: 'template_copy', mode: 'structure' };
+    const create = { sourceConnectionId: 'source', mode: 'data', tables: [filtered, structure] };
+    expect(validateCommand('sqlite.columns.preview', { ...input, create })).toEqual({ ...input, create });
+    expect(validateCommand('sqlite.columns.preview', { ...input, create: { ...create, tables: [filtered] } })).toMatchObject({ create: { tables: [filtered] } });
+    for (const table of [{ ...filtered, mode: 'structure' }, { ...filtered, mode: 'append' }, { ...filtered,
+      sourceFilter: { ...sourceFilter, filters: [{ ...sourceFilter.filters[0], enabled: false }] } }]) {
+      expect(() => validateCommand('sqlite.columns.preview', { ...input, create: { ...create, tables: [table, structure] } })).toThrow();
+    }
+  });
+
   it('四命令严格公开边界，不接受任意SQL、路径、profile或内部持久化回调', () => {
     const input = { ...target, taskId: 'inspect' }, preview = { catalogueId: 'c', taskId: 'preview', actions: [{ kind: 'add', column: column() }] }, apply = { previewId: 'p', taskId: 'apply', confirmation: 'main.' + target.table };
     for (const command of ['sqlite.columns.inspect', 'sqlite.columns.preview', 'sqlite.columns.apply', 'sqlite.columns.release'] as const) expect(publicCommands[command]).toBe(true);

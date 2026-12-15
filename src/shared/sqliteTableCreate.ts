@@ -189,13 +189,21 @@ const transferFilter: z.ZodType<SqliteTransferSourceFilter> = z.object({ mode: s
     ...value, connectionId: 'transfer', taskId: 'transfer', database: 'main', table: 'transfer', sort: [], limit: 1, offset: 0,
   }).success, '传输筛选必须包含启用的条件，并符合 SQLite 筛选预算');
 const copyPair = z.object({ source: objectName, name: objectName, sourceFilter: transferFilter.optional() }).strict();
+const createCopyPair = copyPair.extend({ mode: sqliteTableCopyDraftSchema.shape.mode.optional() });
+export const sqliteNewTableCopyDataSchema = z.object({
+  mode: sqliteTableCopyDraftSchema.shape.mode, sourceFilter: transferFilter.optional(),
+}).strict().refine(value => value.mode === 'data' || !value.sourceFilter, '仅结构传输不能指定来源筛选');
+const validCreateCopyFilter = (pair: z.infer<typeof createCopyPair>, mode: 'structure' | 'data') =>
+  (pair.mode ?? mode) === 'data' || !pair.sourceFilter;
 export const sqliteTableCopyBatchDraftSchema = z.object({
   sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode,
-  tables: z.array(copyPair).min(2).max(sqliteTableCopyBatchLimit),
+  tables: z.array(createCopyPair).min(1).max(sqliteTableCopyBatchLimit),
   parentTables, includeTriggers: z.literal(true).optional(),
-}).strict().refine(value => uniquePairs(value.tables), '批量复制的来源与目标表名分别不能重复')
+}).strict().refine(value => value.tables.length >= 2 || !!value.tables[0]?.sourceFilter || !!value.parentTables,
+  '单表批次须指定来源筛选或已有父表配对')
+  .refine(value => uniquePairs(value.tables), '批量复制的来源与目标表名分别不能重复')
   .refine(value => !value.parentTables || distinctBindings(value.tables, value.parentTables), 'SQLite 新表与已有父表的来源和目标分别不能重复')
-  .refine(value => value.mode === 'data' || value.tables.every(table => !table.sourceFilter), '仅结构传输不能指定来源筛选');
+  .refine(value => value.tables.every(table => validCreateCopyFilter(table, value.mode)), '仅结构传输不能指定来源筛选');
 const appendColumns = z.array(z.object({ source: identifier, name: identifier }).strict()).max(sqliteTableExistingTransferLimits.columns)
   .refine(columns => new Set(columns.map(column => fold(column.name))).size === columns.length, '目标字段不能重复');
 export const sqliteExistingTransferModes = ['append', 'merge', 'update-existing', 'skip-existing', 'replace'] as const;
@@ -252,18 +260,20 @@ const transferPair = copyPair.extend({ mode: transferMode.optional(), columns: a
 const transferView = z.object({ source: objectName, name: objectName }).strict();
 /** 联合同步的补建清单只写入新表，沿用表、视图和已有父表的配对规则。 */
 export const sqliteStructureViewsCopySchema = z.object({
-  sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode, tables: z.array(transferView).max(sqliteTableCopyBatchLimit),
+  sourceConnectionId: id, mode: sqliteTableCopyDraftSchema.shape.mode, tables: z.array(createCopyPair).max(sqliteTableCopyBatchLimit),
   views: z.array(transferView).min(1).max(sqliteTableCopyBatchLimit), parentTables, includeTriggers: z.literal(true).optional(),
 }).strict().refine(value => value.tables.length + value.views.length <= sqliteTableCopyBatchLimit &&
   (!(value.includeTriggers || value.mode === 'data') || value.tables.length > 0) &&
   distinctBindings([...value.tables, ...value.views], value.parentTables),
-'SQLite 批内表、视图和已有表的来源及目标分别不能重复，且须符合批次预算');
+'SQLite 批内表、视图和已有表的来源及目标分别不能重复，且须符合批次预算')
+  .refine(value => value.tables.every(table => validCreateCopyFilter(table, value.mode)), '仅结构传输不能指定来源筛选');
 const transferDraft = z.object({ sourceConnectionId: id, mode: transferMode,
   tables: z.array(transferPair).max(sqliteTableCopyBatchLimit), views: z.array(transferView).min(1).max(sqliteTableCopyBatchLimit).optional(),
   parentTables, includeTriggers: z.literal(true).optional(),
 }).strict().refine(value => value.tables.length + (value.views?.length ?? 0) <= sqliteTableCopyBatchLimit, '表和视图总数超过 SQLite 批量传输上限')
   .refine(value => !!value.views || value.tables.length >= 2 || value.tables.length === 1 &&
-    (!!value.parentTables || writesExistingSqliteTables(value.tables[0].mode ?? value.mode)), '批量新建至少需要两张来源表、普通视图或已有父表配对')
+    (!!value.parentTables || !!value.tables[0].sourceFilter || writesExistingSqliteTables(value.tables[0].mode ?? value.mode)),
+    '单表批次须选择来源筛选、已有父表配对、普通视图或已有目标表')
   .refine(value => !value.includeTriggers || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),
     '复制触发器仅用于新建表')
   .refine(value => !value.parentTables || !!value.views || value.tables.some(table => !writesExistingSqliteTables(table.mode ?? value.mode)),

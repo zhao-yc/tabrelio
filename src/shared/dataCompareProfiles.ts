@@ -10,7 +10,7 @@ import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferLimits } from './mysqlDataTransfer';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
 import { networkCompareFilterSchema, sqliteCompareFilterSchema } from './dataComparePairFilter';
-import { sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
+import { sqliteNewTableCopyDataSchema, sqliteTableCopyBatchLimit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, sqliteTableCreateColumnSchema } from './sqliteTableCreate';
 import { sqliteColumnsLimits, sqliteColumnsTargetSchema, sqlitePairedColumnAttributeSchema } from './sqliteColumns';
 import { sqliteObjectsTargetSchema, sqliteViewBatchLimit } from './sqliteObjects';
 
@@ -100,7 +100,9 @@ export type SqliteStructureSavedColumnPair = z.infer<typeof sqliteStructureColum
 const sqliteStructurePair = z.object({ source: sqlite.source.shape.table, target: sqlite.target.shape.table.nullable(),
   newTarget: sqliteTableCopyDraftSchema.shape.name.optional(), selected: z.boolean(),
   columnPairs: z.array(sqliteStructureColumnPair).min(1).max(sqliteColumnsLimits.actions).optional(),
+  copyData: sqliteNewTableCopyDataSchema.optional(),
 }).strict().refine(pair => pair.newTarget === undefined || pair.target === null, 'SQLite 配对只能使用已有表或新建表')
+  .refine(pair => !pair.copyData || pair.selected && pair.target === null, '数据复制范围只能保存到本批选中的待补建表')
   .refine(({ target, columnPairs }) => !columnPairs || target !== null &&
     new Set(columnPairs.flatMap(pair => [sqliteNameKey(pair.source), sqliteNameKey(pair.target)])).size === columnPairs.length * 2,
   'SQLite 异名字段配对须绑定已有表，字段名称不能重复');

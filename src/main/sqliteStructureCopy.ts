@@ -33,7 +33,8 @@ async function prepareStructureCopyPlan(driver: SqliteDriverSession, draft: Sqli
   return { ...plan, firstView, triggers, views, compiled: { ...compiled, sql }, sourceKey: JSON.stringify([plan.sourceKey, sourceKey]) };
 }
 
-export function sqliteStructureCopyFacts(copy?: SqliteStructureCopySnapshot): Pick<SqliteColumnsFact, 'createdTables' | 'createdViews' | 'createdStatements' | 'copyCreatedTableData'> {
+export function sqliteStructureCopyFacts(copy?: SqliteStructureCopySnapshot): Pick<SqliteColumnsFact,
+  'createdTables' | 'createdViews' | 'createdStatements' | 'copyCreatedTableData' | 'createdDataTables'> {
   return copy ? { ...sqliteStructureCopyObjects(copy.draft), createdStatements: copy.plan.compiled.sql.length } : {};
 }
 

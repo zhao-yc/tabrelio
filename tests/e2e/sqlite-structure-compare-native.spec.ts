@@ -1,12 +1,14 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { Locator } from '@playwright/test';
 import { confirmOwnedDesktopExit, dataDir, desktop, expect, page, pageErrors, restartOwnedDesktop, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 import { saveSqliteStructureScript, setStructureScriptPath } from './structure-script-fixture';
 import { saveStructureBatchReport, saveStructureReport } from './structure-report-fixture';
 import { roundTripCompareProfile } from './compare-profile-file-fixture';
 import { sqliteStructureBatchProfilesZh as profiles, sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../../src/renderer/locales/sqliteStructureCompare.zh-CN';
+import { sqliteTableBrowseZh as filters } from '../../src/renderer/locales/sqliteTableBrowse.zh-CN';
 import { sqliteObjectsZh } from '../../src/renderer/locales/sqliteObjects.zh-CN';
 import { structureScriptExportZh } from '../../src/shared/structureScriptExport';
 import { sqliteTableRebuildMessages as rebuild } from '../../src/shared/sqliteTableRebuild';
@@ -45,6 +47,21 @@ async function openBatchFromFiles(sourcePath: string, targetPath: string, source
   await dialog.getByLabel(text.target + text.connection, { exact: true }).selectOption('batch-target');
   await dialog.getByRole('button', { name: batch.read, exact: true }).click();
   return dialog;
+}
+
+/** 经实际筛选编辑器配置整数条件，保留超出 JavaScript 安全整数范围的原值。 */
+async function filterMissingTable(dialog: Locator, table: string, operator: 'eq' | 'gt', value: string, preview: Locator) {
+  await dialog.getByLabel(batch.copyDataScope(table), { exact: true }).selectOption('filtered');
+  await expect(preview).toBeDisabled();
+  const title = batch.copyDataFilter(table);
+  await dialog.getByText(title, { exact: true }).click();
+  const group = dialog.getByRole('group', { name: title, exact: true });
+  await group.getByRole('button', { name: filters.addFilter, exact: true }).click();
+  await group.getByLabel(filters.filterColumn(1), { exact: true }).selectOption('id');
+  await group.getByLabel(filters.filterOperator(1), { exact: true }).selectOption(operator);
+  await group.getByLabel(filters.filterKind(1), { exact: true }).selectOption('integer');
+  await group.getByLabel(filters.filterValue(1), { exact: true }).fill(value);
+  await expect(preview).toBeEnabled();
 }
 
 test('SQLite 单表和多表同步字段顺序，保留存量数据与整批回滚', async ({}, info) => {
@@ -1943,7 +1960,7 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
     source.exec(`CREATE TABLE categories(id INTEGER PRIMARY KEY, label TEXT);
       INSERT INTO categories VALUES(7,'来源父表');
       CREATE TABLE records(id INTEGER PRIMARY KEY, code_id INTEGER REFERENCES categories(id), payload BLOB);
-      INSERT INTO records VALUES(9223372036854775807,7,X'00FF');
+      INSERT INTO records VALUES(9,7,X'AA'),(9223372036854775807,7,X'00FF');
       CREATE TABLE tags(id INTEGER PRIMARY KEY, record_id INTEGER REFERENCES records(id));
       INSERT INTO tags VALUES(4,9223372036854775807);
       CREATE TRIGGER records_guard BEFORE INSERT ON records WHEN length(NEW.payload)>1
@@ -1969,17 +1986,35 @@ test('SQLite 从结构比较补建缺表并复制数据，按表配对核对依�
     await rename('tags', 'tags_archive');
     await select('records').check();
     await dialog.getByRole('checkbox', { name: batch.includeMissingTriggers, exact: true }).check();
+    await filterMissingTable(dialog, 'records', 'eq', '9223372036854775807', button(batch.previewData));
     await button(batch.previewData).click();
     const confirmation = dialog.getByLabel(batch.copyConfirmation, { exact: true });
     const apply = button(batch.applyData);
     await expect(confirmation).toHaveAttribute('placeholder', 'main.records_archive');
     await expect(dialog.locator('pre')).toContainText('INSERT OR ABORT INTO main."records_archive"');
+    await expect(dialog.getByRole('list', { name: batch.copyDataReview })).toContainText(batch.copyDataConditions(1));
     await expect(button(structureScriptExportZh.exportSql)).toHaveCount(0);
     expect(readFileSync(targetPath)).toEqual(initialTarget);
 
     await select('tags').check();
     await dialog.getByText(batch.missingViews, { exact: true }).click();
     await dialog.getByRole('checkbox', { name: batch.selectView('summary'), exact: true }).check();
+    await dialog.getByText(profiles.title, { exact: true }).click();
+    await dialog.getByLabel(profiles.name, { exact: true }).fill('筛选归档');
+    await button(profiles.add).click();
+    await expect(dialog.getByText(profiles.saved, { exact: true })).toBeVisible();
+    const exported = await roundTripCompareProfile(dialog, desktop, info, { filename: 'structure-copy-filter.json',
+      savedName: '筛选归档', importedName: '重载筛选归档', sourceId: 'batch-source', targetId: 'batch-target' });
+    expect(exported.profile.configuration).toMatchObject({ pairs: expect.arrayContaining([
+      expect.objectContaining({ source: 'records', copyData: { mode: 'data', sourceFilter: {
+        mode: 'and', filters: [{ column: 'id', operator: 'eq', value: { kind: 'integer', value: '9223372036854775807' } }],
+      } } }),
+    ]) });
+    await dialog.getByLabel(batch.copyDataScope('records'), { exact: true }).selectOption('all');
+    await dialog.getByLabel(profiles.select, { exact: true }).selectOption('重载筛选归档');
+    await button(profiles.apply).click();
+    await expect(dialog.getByText(profiles.applied, { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel(batch.copyDataScope('records'), { exact: true })).toHaveValue('filtered');
     await button(batch.previewObjects).click();
     await expect(dialog.locator('pre')).toContainText('CREATE VIEW main."summary"');
     await expect(dialog.locator('pre')).not.toContainText('INSERT OR ABORT');
@@ -2041,15 +2076,19 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
       INSERT INTO orders(id) VALUES(7);
       CREATE VIEW order_summary AS SELECT id, memo FROM orders;
       CREATE TABLE order_notes(id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), payload BLOB);
-      INSERT INTO order_notes VALUES(9007199254740993,7,X'00FF'),(9,7,NULL);
+      INSERT INTO order_notes VALUES(9007199254740993,7,X'00FF'),(9007199254740995,7,NULL),(9,7,NULL);
+      CREATE TABLE order_flags(id INTEGER PRIMARY KEY);
+      INSERT INTO order_flags VALUES(1),(2);
+      CREATE TABLE order_template(id INTEGER PRIMARY KEY);
+      INSERT INTO order_template VALUES(1);
       CREATE TABLE order_note_log(id INTEGER);
       CREATE TRIGGER order_note_added AFTER INSERT ON order_notes BEGIN
         INSERT INTO order_note_log VALUES(new.id);
       END;
       CREATE TABLE totals(id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 12);
-      INSERT INTO totals(id) VALUES(1);
+      INSERT INTO totals(id) VALUES(1),(2);
       CREATE TABLE labels(id INTEGER PRIMARY KEY REFERENCES totals(id), label TEXT);
-      INSERT INTO labels VALUES(1,'来自源表');
+      INSERT INTO labels VALUES(1,'来自源表'),(2,'被筛除');
       CREATE VIEW total_summary AS SELECT t.amount, l.label FROM totals t JOIN labels l ON t.id=l.id;
       CREATE TABLE skew(value TEXT);
       CREATE VIEW wrong_shape AS SELECT * FROM skew;`);
@@ -2095,6 +2134,10 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
     await table('orders').check();
     await chooseColumn('orders', 'memo');
     await table('order_notes').check();
+    await table('order_flags').check();
+    await table('order_template').check();
+    await dialog.getByLabel(batch.copyDataScope('order_template'), { exact: true }).selectOption('structure');
+    await filterMissingTable(dialog, 'order_notes', 'gt', '9007199254740992', preview);
     await dialog.getByRole('checkbox', { name: batch.includeMissingTriggers, exact: true }).check();
     await dialog.getByText(batch.missingViews, { exact: true }).click();
     await view('order_summary').check();
@@ -2103,6 +2146,10 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
     await preview.click();
     await expect(sql).toContainText('FROM "orders_target" AS "orders"');
     await expect(sql).toContainText('INSERT OR ABORT INTO main."order_notes"');
+    await expect(dialog.getByRole('list', { name: batch.copyDataReview }).getByRole('listitem')).toHaveText([
+      'order_flags · ' + batch.copyDataModes.all, 'order_notes · ' + batch.copyDataConditions(1),
+      'order_template · ' + batch.copyDataModes.structure,
+    ]);
     const nativeSql = await sql.innerText();
     expect(nativeSql.indexOf('INSERT OR ABORT INTO main."order_notes"')).toBeLessThan(nativeSql.indexOf('CREATE VIEW main."order_summary"'));
     expect(nativeSql.indexOf('CREATE VIEW main."order_summary"')).toBeLessThan(nativeSql.indexOf('CREATE TRIGGER "order_note_added"'));
@@ -2119,13 +2166,16 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
     await expect(status.filter({ hasText: 'SQLite结构同步事务已确认提交。' })).toBeVisible();
     const columnFact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.columns.apply')?.sqliteColumns);
-    expect(columnFact).toMatchObject({ createdTables: ['order_notes'], createdViews: ['order_summary'], copyCreatedTableData: true,
-      createdStatements: 5, completedStatements: 6, commitAcknowledged: true });
+    expect(columnFact).toMatchObject({ createdTables: ['order_flags', 'order_notes', 'order_template'],
+      createdDataTables: ['order_flags', 'order_notes'], createdViews: ['order_summary'], copyCreatedTableData: true,
+      createdStatements: 8, completedStatements: 9, commitAcknowledged: true });
     expect(await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.columns.apply')?.structureSyncReceipt)).toMatchObject({
       outcome: 'verified', tables: [
         { table: 'orders_target', stage: 'verified', source: { table: 'orders' } },
+        { table: 'order_flags', stage: 'verified', create: true },
         { table: 'order_notes', stage: 'verified', create: true },
+        { table: 'order_template', stage: 'verified', create: true },
         { table: 'order_summary', stage: 'verified', kind: 'view', create: true },
       ],
     });
@@ -2138,6 +2188,7 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
     await dialog.getByRole('button', { name: batch.includeDependencies, exact: true }).click();
     await expect(status.filter({ hasText: batch.dependenciesAdded(1, 0) })).toBeVisible();
     await expect(table('labels')).toBeChecked();
+    await filterMissingTable(dialog, 'labels', 'eq', '1', preview);
     await expect(dialog.getByRole('checkbox', { name: batch.selectColumn('totals', 'amount'), exact: true })).toBeChecked();
     const beforeRebuild = inspect();
     await preview.click();
@@ -2168,15 +2219,17 @@ test('SQLite 同批修改已有表和补建表数据及视图，原生 ALTER 和
     await expect(status.filter({ hasText: 'SQLite重建事务已确认提交。' })).toBeVisible();
     const rebuildFact = await page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.kind === 'sqlite.tableRebuild.apply')?.sqliteTableRebuild);
-    expect(rebuildFact).toMatchObject({ createdTables: ['labels'], createdViews: ['total_summary'],
+    expect(rebuildFact).toMatchObject({ createdTables: ['labels'], createdDataTables: ['labels'], createdViews: ['total_summary'],
       createdStatements: 3, copyCreatedTableData: true, verifiedRows: '1', commitAcknowledged: true });
     const saved = new DatabaseSync(targetPath);
     try {
       expect(saved.prepare('SELECT * FROM order_summary').all()).toEqual([{ id: 7, memo: '同步' }]);
       expect(saved.prepare('SELECT * FROM stable_total').all()).toEqual([{ amount: 5 }]);
       expect(saved.prepare('SELECT * FROM total_summary').all()).toEqual([{ amount: 5, label: '来自源表' }]);
+      expect(saved.prepare('SELECT id FROM order_flags ORDER BY id').all()).toEqual([{ id: 1 }, { id: 2 }]);
+      expect(saved.prepare('SELECT id FROM order_template').all()).toEqual([]);
       expect(saved.prepare('SELECT CAST(id AS TEXT) AS id, typeof(payload) AS kind, hex(payload) AS bytes FROM order_notes ORDER BY id').all())
-        .toEqual([{ id: '9', kind: 'null', bytes: '' }, { id: '9007199254740993', kind: 'blob', bytes: '00FF' }]);
+        .toEqual([{ id: '9007199254740993', kind: 'blob', bytes: '00FF' }, { id: '9007199254740995', kind: 'null', bytes: '' }]);
       expect(saved.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(saved.prepare('SELECT * FROM order_note_log').all()).toEqual([]);
       saved.exec('INSERT INTO order_notes VALUES(12,7,NULL); INSERT INTO totals(id) VALUES(2)');

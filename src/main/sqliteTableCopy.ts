@@ -9,9 +9,7 @@ import { verifySqliteCopyParents } from './sqliteTableCopyParents';
 
 type SqliteCopyDraft = SqliteTableCopyDraft & { sourceFilter?: SqliteTransferSourceFilter };
 type SourceScope = ReturnType<typeof buildSqliteTransferPredicate>;
-export type SqliteCopyBatch = Omit<SqliteTableCopyBatchDraft, 'tables'> & {
-  tables: (SqliteTableCopyBatchDraft['tables'][number] & { mode?: SqliteTableCopyDraft['mode'] })[];
-};
+export type SqliteCopyBatch = SqliteTableCopyBatchDraft;
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const sourceSchema = (copy: SqliteCopyDraft) => copy.sourceConnectionId ? sqliteCopySourceSchema : 'main';
 const qualified = (name: string, schema = 'main') => schema + '.' + quote(name);

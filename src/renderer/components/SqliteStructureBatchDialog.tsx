@@ -4,8 +4,8 @@ import type { SqliteColumnsInspectOutput, SqliteColumnsPreviewOutput, SqliteColu
 import type { SqliteTableRebuildPreviewInput, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import { dataCompareProfileLimits, sqliteStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type SqliteStructureBatchConfiguration, type SqliteStructureSavedColumnPair } from '../../shared/dataCompareProfiles';
-import { sqliteTableCopyBatchLimit as limit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair,
-  type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput, type SqliteTransferCatalogueObject, type SqliteTransferDependencyObject } from '../../shared/sqliteTableCreate';
+import { sqliteNewTableCopyDataSchema, sqliteTableCopyBatchLimit as limit, sqliteTableCopyDraftSchema, sqliteTableCopyParentLimit, type SqliteTableCopyParentPair,
+  type SqliteTableCreateOutcome, type SqliteTableCreatePreviewOutput, type SqliteTransferCatalogueObject, type SqliteTransferDependencyObject, type SqliteTransferSourceFilter } from '../../shared/sqliteTableCreate';
 import type { SqliteIndexesPreviewOutput, SqliteIndexesTarget } from '../../shared/sqliteIndexes';
 import { bindSqliteTriggerDefinition, sqliteTriggerBatchLimit, type SqliteObjectsAcknowledgement, type SqliteObjectsAction,
   type SqliteObjectsOutcome, type SqliteObjectsPreviewOutput, type SqliteObjectsTarget, type SqliteTriggerBatchItem } from '../../shared/sqliteObjects';
@@ -24,6 +24,7 @@ import { compareSqlitePrimaryKey, type SqlitePrimaryKeyDifference } from '../sql
 import { compareSqliteForeignKeys, type SqliteForeignKeyDifference } from '../sqliteStructureForeignKeyCompare';
 import { assertSqliteColumnsTargetAvailable } from '../sqliteColumnsAvailability';
 import { assertSqliteTableRebuildTargetAvailable } from '../sqliteTableRebuildAvailability';
+import { sqliteFilterDrafts, sqliteTableDraft } from '../sqliteTableBrowser';
 import { compareSqliteTriggers, sameSqliteTriggerCatalogue, type SqliteTriggerDifference } from '../sqliteTriggerCompare';
 import { assertSqliteObjectsTargetAvailable } from '../sqliteObjectsAvailability';
 import { sqliteObjectsZh } from '../locales/sqliteObjects.zh-CN';
@@ -38,6 +39,7 @@ import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { structureCompareReportFormat } from '../../shared/structureCompareReport';
 import { captureStructureCompareBatch, sqliteStructureReportRow, structureReportEndpoint } from '../structureCompareReport';
 import { SqliteStructureColumnPair } from './SqliteStructureColumnPair';
+import { SqliteTransferFilter, type SqliteTransferFilterDraft } from './SqliteTransferFilter';
 import { ErrorBox, Field, Modal } from './ui';
 
 export type SqliteStructurePair = { source: SqliteStructureSelection; target: SqliteStructureSelection };
@@ -45,6 +47,9 @@ type Directory = { scope: string; source: string[]; target: string[]; sourceView
 type TargetChoice = string | { newTarget: string };
 type Row = { source: string; target: string; createName: string; newTarget?: string; missing: boolean };
 type NewTablePair = { source: string; name: string };
+type CopyDataSetting = 'structure' | SqliteTransferFilterDraft;
+type CopyDataScope = { mode: 'structure' | 'data'; sourceFilter?: SqliteTransferSourceFilter };
+type CopyDataReview = { name: string; mode: 'structure' | 'all' | 'filtered'; conditions?: number }[];
 type Difference = { tableChanged: boolean; columns: readonly SqliteColumnDifference[]; sourceOrder: string[]; targetOrder: string[];
   checks: SqliteCheckDifference[]; uniques: SqliteUniqueDifference[]; primary: SqlitePrimaryKeyDifference[]; foreign: SqliteForeignKeyDifference[]; indexes: SqliteIndexDifference[]; triggers: SqliteTriggerDifference[] };
 type TableWriter = 'indexes' | 'columns' | 'rebuild';
@@ -54,10 +59,10 @@ type DifferenceFilter = SelectionWriter | 'all';
 type DifferenceSelection = Partial<Record<SelectionWriter, Map<string, Set<string>>>> & {
   pairedAttributes?: ReadonlyMap<string, SqlitePairedColumnSelection>;
 };
-type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[]; withData?: true } |
+type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[]; copyData?: CopyDataReview } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
-  { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
-  { kind: 'rebuild'; data: SqliteTableRebuildPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
+  { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[]; copyData?: CopyDataReview } |
+  { kind: 'rebuild'; data: SqliteTableRebuildPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[]; copyData?: CopyDataReview } |
   { kind: 'triggers'; data: SqliteObjectsPreviewOutput; catalogues: string[] };
 type Job = { scope: string; taskId?: string; cancelled: boolean };
 const pageSize = 40;
@@ -445,6 +450,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const [overrides, setOverrides] = useState(() => new Map<string, TargetChoice>(initial?.source.table && initial.target.table ? [[initial.source.table, initial.target.table]] : []));
   const [selected, setSelected] = useState<Set<string>>(() => new Set()), [search, setSearch] = useState('');
   const [includeMissingTriggers, setIncludeMissingTriggers] = useState(false);
+  const [copyDataSettings, setCopyDataSettings] = useState<ReadonlyMap<string, CopyDataSetting>>(() => new Map());
   const [page, setPage] = useState(0), [editingPair, setEditingPair] = useState('');
   const [targetSearch, setTargetSearch] = useState('');
   const [draftNewTarget, setDraftNewTarget] = useState('');
@@ -527,7 +533,20 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     views.some(view => !sqliteTableCopyDraftSchema.shape.name.safeParse(view.name).success) ? text.invalidViewTarget :
       new Set(missingNames).size !== missingNames.length ? text.duplicateObjectTargets : '';
   const canCreate = !!directory && source !== target && (missing.length > 0 || views.length > 0) && !createError && !viewError && !targetProfile?.sqlite.readOnly;
-  const canCopyMissingData = canCreate && missing.length > 0;
+  const copyScopes = new Map<string, CopyDataScope>();
+  let copyScopeError = '';
+  for (const row of missing) {
+    const setting = copyDataSettings.get(row.source);
+    if (setting === 'structure') copyScopes.set(row.source, { mode: 'structure' });
+    else if (setting) {
+      try {
+        const { mode, filters } = sqliteTableDraft({ connectionId: source, database: 'main', table: row.source },
+          1, setting.mode, setting.filters, []);
+        copyScopes.set(row.source, sqliteNewTableCopyDataSchema.parse({ mode: 'data', sourceFilter: { mode, filters } }));
+      } catch { copyScopeError ||= text.invalidDataFilter(row.source); }
+    }
+  }
+  const canCopyMissingData = canCreate && !copyScopeError && missing.some(row => copyScopes.get(row.source)?.mode !== 'structure');
   const canFindDependencies = !!directory && source !== target && !targetProfile?.sqlite.readOnly &&
     (chosen.some(row => !row.target) || views.length > 0);
   const rawDifferences = directory && measured?.revision === revision && measured.scope === scope ? measured.counts : undefined;
@@ -600,15 +619,17 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const locked = busy || unknown;
   const swapBlocked = chosen.length !== selected.size || chosen.some(row => !row.target) ||
     selectedViews.size > 0 || rows.some(row => !!row.newTarget);
-  const profileOptions = directory && chosen.length === selected.size && chosen.every(row => row.target || row.missing)
+  const profileOptions = directory && !copyScopeError && chosen.length === selected.size && chosen.every(row => row.target || row.missing)
     ? sqliteStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: { connectionId: source, database: 'main' },
       target: { connectionId: target, database: 'main' }, ...(missing.length && includeMissingTriggers ? { includeMissingTriggers: true } : {}),
       ...(views.length ? { views } : {}),
       pairs: rows.filter(row => selected.has(row.source) || overrides.has(row.source) && row.newTarget !== '' || columnRenames.has(row.source))
         .map(row => {
           const mappings = row.target ? columnProfiles.get(row.source) : undefined;
+          const copyData = copyScopes.get(row.source);
           return { source: row.source, target: row.target || null, selected: selected.has(row.source),
             ...(mappings?.length ? { columnPairs: mappings } : {}),
+            ...(copyData ? { copyData } : {}),
             ...(row.newTarget === undefined ? {} : { newTarget: row.newTarget }) };
         }) }) : undefined;
 
@@ -620,6 +641,17 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   function clearComparison(keepColumnPairs = false) {
     setMeasured(undefined); setPicked({}); setEditingColumnPair(undefined); setIncludeRemoval(false);
     if (!keepColumnPairs) setColumnProfiles(new Map());
+  }
+  /** 改变数据范围会使已确认的清单和筛选参数失效。 */
+  function changeCopyData(table: string, update: (setting?: CopyDataSetting) => CopyDataSetting | undefined) {
+    if (running.current || unknown || targetProfile?.sqlite.readOnly) return;
+    clearPlan(); setError(''); setReceipt('');
+    setCopyDataSettings(previous => {
+      const next = new Map(previous), setting = update(previous.get(table));
+      if (setting) next.set(table, setting);
+      else next.delete(table);
+      return next;
+    });
   }
   function pairColumn(table: string, column: string, targetColumn: string) {
     const choices = renameChoicesByTable.get(table);
@@ -803,7 +835,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   function changeEndpoint(update: () => void) {
     if (running.current || unknown) return;
     clearPlan(); update(); setDirectory(undefined); clearComparison(); setOverrides(new Map()); setSelected(new Set()); setError(''); setReceipt('');
-    setPage(0); setEditingPair(''); setIncludeMissingTriggers(false); setSelectedViews(new Map()); setViewSearch(''); setViewPage(0);
+    setPage(0); setEditingPair(''); setIncludeMissingTriggers(false); setCopyDataSettings(new Map());
+    setSelectedViews(new Map()); setViewSearch(''); setViewPage(0);
   }
 
   /** 在替换现有表单之前核对目录和方案修订。失败或取消时保留当前比较与预览。 */
@@ -827,6 +860,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       const leftNames = new Set(result.source), rightNames = new Set(result.target);
       const restored = new Map<string, TargetChoice>();
       const restoredColumns = new Map<string, SqliteStructureSavedColumnPair[]>();
+      const restoredCopyData = new Map<string, CopyDataSetting>();
       for (const pair of saved.pairs) {
         if (!leftNames.has(pair.source)) throw Error(profileText.sourceMissing(pair.source));
         if (pair.target !== null && !rightNames.has(pair.target)) throw Error(profileText.targetMissing(pair.target));
@@ -834,6 +868,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         if (pair.target === null && (pair.selected || pair.newTarget !== undefined) && result.occupied.has(fold(planned))) throw Error(profileText.occupied(planned));
         if (pair.newTarget !== undefined) restored.set(pair.source, { newTarget: pair.newTarget });
         else if (pair.target !== null || !pair.selected) restored.set(pair.source, pair.target ?? '');
+        if (pair.copyData?.mode === 'structure') restoredCopyData.set(pair.source, 'structure');
+        if (pair.copyData?.sourceFilter) restoredCopyData.set(pair.source, { mode: pair.copyData.sourceFilter.mode,
+          filters: sqliteFilterDrafts(pair.copyData.sourceFilter.filters, uid) });
         if (pair.target !== null && pair.columnPairs) {
           const mappings = new Map(pair.columnPairs.map(column => [column.source, column.target]));
           const invalid = await readInvalidColumnPair({ source: { connectionId: left, table: pair.source },
@@ -856,6 +893,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       clearPlan(); clearComparison(); setError(''); setReceipt(''); setPage(0); setEditingPair(''); setSearch('');
       setSource(left); setTarget(right); setDirectory(result);
       setIncludeMissingTriggers(saved.includeMissingTriggers === true);
+      setCopyDataSettings(restoredCopyData);
       // 待补建行保留自动配对，建表回读后可立即打开新目标表。
       setOverrides(restored);
       setColumnProfiles(restoredColumns);
@@ -900,7 +938,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     }
     if (currentState.current.revision !== revision) throw Error(text.changed);
     clearPlan(); clearComparison(true); setReceipt(''); setPage(0); setEditingPair(''); setSearch(''); setViewSearch(''); setViewPage(0);
-    setSource(target); setTarget(source); setDirectory(result); setIncludeMissingTriggers(false);
+    setSource(target); setTarget(source); setDirectory(result); setIncludeMissingTriggers(false); setCopyDataSettings(new Map());
     setOverrides(reversedOverrides); setSelected(reversedSelected); setColumnProfiles(reversedColumns);
   }
 
@@ -933,6 +971,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         for (const { source, name } of pairs) if (source !== name || next.has(source)) next.set(source, name);
         return next;
       });
+      setCopyDataSettings(previous => {
+        const next = new Map(previous);
+        for (const pair of pairs) next.delete(pair.source);
+        return next;
+      });
       if (createdViews?.length) setSelectedViews(new Map());
       clearComparison(); setDirectory(undefined); setSelected(new Set());
       const refreshed = await readDirectory(source, target, scope);
@@ -944,6 +987,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     try {
       if (kind === 'directory') {
         clearPlan(); clearComparison(); setDirectory(undefined); setSelected(new Set()); setSelectedViews(new Map()); setViewSearch(''); setViewPage(0); setPage(0); setEditingPair('');
+        setCopyDataSettings(new Map());
         const result = await readDirectory(source, target, scope);
         if (current()) setDirectory(result);
       } else if (kind === 'swap') {
@@ -1014,7 +1058,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         }
       } else if (kind === 'preview' || kind === 'preview-data' || mixed) {
         clearPlan();
-        const tables = missing.map(row => ({ source: row.source, name: row.createName }));
+        const tables = missing.map(row => ({ source: row.source, name: row.createName, ...(withData ? copyScopes.get(row.source) : undefined) }));
+        const copyData = withData ? tables.map(({ name, mode, sourceFilter }): CopyDataReview[number] => ({ name,
+          mode: mode === 'structure' ? 'structure' : sourceFilter ? 'filtered' : 'all',
+          ...(sourceFilter ? { conditions: sourceFilter.filters.filter(rule => rule.enabled !== false).length } : {}),
+        })) : undefined;
         // 只提交本批实际依赖的已有表配对。执行器在独立快照中重新核对这些引用。
         const pairs = new Map(rows.filter(row => row.target).map(row => [fold(row.source), { source: row.source, target: row.target }]));
         const parents = new Map<string, SqliteTableCopyParentPair>();
@@ -1036,14 +1084,15 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           ...(tables.length && includeMissingTriggers ? { includeTriggers: true as const } : {}),
           ...(parents.size ? { parentTables: [...parents.values()] } : {}) };
         const copy = views.length ? { ...base, tables, views }
-          : tables.length === 1 ? { ...base, ...tables[0] } : { ...base, tables };
+          : tables.length === 1 && !tables[0].sourceFilter ? { ...base, source: tables[0].source, name: tables[0].name }
+            : { ...base, tables };
         if (mixed) {
           const groups = selectedChanges.filter(group => hasColumnSelection(group) || group.indexes.length || group.triggers.length);
-          if (needsRebuild) await publish({ createdPairs: tables, ...await previewSelectedRebuild(groups, nextTask, copy, parentTables) });
-          else await publish({ kind: 'columns', createdPairs: tables, ...await previewCombinedStructure(groups, nextTask, copy, parentTables) });
+          if (needsRebuild) await publish({ createdPairs: tables, copyData, ...await previewSelectedRebuild(groups, nextTask, copy, parentTables) });
+          else await publish({ kind: 'columns', createdPairs: tables, copyData, ...await previewCombinedStructure(groups, nextTask, copy, parentTables) });
         } else {
           const output = await invoke('sqlite.tableCreate.preview', { connectionId: target, database: 'main', taskId: nextTask(), copy });
-          await publish({ kind: 'create', data: output, pairs: tables, ...(withData ? { withData: true } : {}) });
+          await publish({ kind: 'create', data: output, pairs: tables, copyData });
         }
       } else if (kind === 'preview-indexes') {
         clearPlan();
@@ -1194,7 +1243,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
     reviewed?.kind === 'columns' && reviewed.data.confirmDrop ? reviewed.data.removed : undefined;
   const createdViews = reviewed?.kind === 'create' ? reviewed.data.views :
     reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild' ? reviewed.data.createdViews : undefined;
-  const copyingMissingData = reviewed?.kind === 'create' && reviewed.withData;
+  const copyingMissingData = reviewed?.kind === 'create' && reviewed.copyData;
   const copyingMixedData = (reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild') && reviewed.data.copyCreatedTableData;
   const reviewText = (reviewed?.kind === 'columns' || reviewed?.kind === 'rebuild') && reviewed.createdPairs
     ? { confirmation: text.mixedConfirmation, apply: copyingMixedData ? text.applyMixedData : createdViews ? text.applyMixedObjects : text.applyMixed,
@@ -1260,7 +1309,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           onClick={() => void run('preview-data')}>{text.previewData}</button>}
         {(missing.length > 0 || views.length > 0) && <button disabled={locked || !canPreviewMixed} onClick={() => void run('preview-mixed')}>
           {views.length ? text.previewMixedObjects : text.previewMixed}</button>}
-        {missing.length > 0 && kinds > 0 && <button disabled={locked || !canPreviewMixed} onClick={() => void run('preview-mixed-data')}>
+        {missing.length > 0 && kinds > 0 && <button disabled={locked || !canPreviewMixed || !canCopyMissingData} onClick={() => void run('preview-mixed-data')}>
           {text.previewMixedData}</button>}
         <button disabled={locked || !indexGroups.length || indexesNeedColumns || targetProfile?.sqlite.readOnly} onClick={() => void run('preview-indexes')}>{text.previewIndexes}</button>
         <button disabled={locked || !canPreviewColumns} onClick={() => void run('preview-columns')}>{text.previewColumns}</button>
@@ -1274,6 +1323,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       {renameConflict && <p role="status">{common.renameColumnConflict}</p>}
       {renamesColumns && (kinds > 1 || canCreate) && <p role="status">{text.renameColumnObjects}</p>}
       {(createError || viewError) && <p role="alert">{createError || viewError}</p>}
+      {copyScopeError && <p role="alert">{copyScopeError}</p>}
       {triggerCount > sqliteTriggerBatchLimit && <p role="alert">{text.triggerMaximum(sqliteTriggerBatchLimit)}</p>}
       {loaded && !directory && <p role="alert">{text.changed}</p>}
       {directory && <>
@@ -1302,6 +1352,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         </fieldset>}
         <div className="schema-compare-results"><table><thead><tr><th>{common.source + common.table}</th><th>{common.target + common.table}</th><th>{common.compare}</th></tr></thead><tbody>
           {visibleRows.map(row => {
+            const copyData = copyDataSettings.get(row.source);
             const difference = differences?.get(row.source);
             const renameChoices = targetProfile?.sqlite.readOnly ? undefined : renameChoicesByTable.get(row.source);
             const selectedChange = selectedChanges.find(group => group.pair.source.table === row.source);
@@ -1326,7 +1377,22 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                   onClick={() => chooseTarget(row)}>{text.resetTarget}</button>}
               </div>}
             </div>}</td>
-            <td>{difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers.length, difference.checks.length, difference.uniques.length, difference.primary.length, difference.foreign.length)}</p>
+            <td>{row.missing && selected.has(row.source) && !targetProfile?.sqlite.readOnly && <div className="schema-compare-catalogue-fields">
+              <Field label={text.copyDataScope(row.source)}><select aria-label={text.copyDataScope(row.source)} disabled={locked}
+                value={copyData === 'structure' ? 'structure' : copyData ? 'filtered' : 'all'}
+                onChange={event => {
+                  const mode = event.currentTarget.value;
+                  changeCopyData(row.source, () => mode === 'structure' ? 'structure' : mode === 'filtered' ? { mode: 'and', filters: [] } : undefined);
+                }}>
+                <option value="all">{text.copyDataModes.all}</option>
+                <option value="structure">{text.copyDataModes.structure}</option>
+                <option value="filtered">{text.copyDataModes.filtered}</option>
+              </select></Field>
+              {copyData && copyData !== 'structure' && <SqliteTransferFilter key={JSON.stringify([source, versions[source]])}
+                connectionId={source} table={row.source} title={text.copyDataFilter(row.source)} draft={copyData} disabled={locked}
+                onChange={update => changeCopyData(row.source, setting => setting && setting !== 'structure' ? update(setting) : setting)}/>}
+            </div>}
+              {difference && <><p>{difference.tableChanged ? text.different : text.same}</p><p>{text.counts(difference.columns.length, difference.indexes.length, difference.triggers.length, difference.checks.length, difference.uniques.length, difference.primary.length, difference.foreign.length)}</p>
               {!!difference.columns.length && <details><summary>{text.columnChanges}</summary>{difference.columns.map(column => <div key={column.name}>
                 <label className="inline-field">
                   <input type="checkbox" aria-label={text.selectColumn(row.source, column.name)} checked={picked.columns?.get(row.source)?.has(column.name) ?? false}
@@ -1428,6 +1494,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       </>}
       {reviewed && plan && <fieldset disabled={locked}>
         <p>{reviewText.hint}</p>
+        {'copyData' in reviewed && reviewed.copyData && <ul aria-label={text.copyDataReview}>
+          {reviewed.copyData.map(item => <li key={item.name}>
+            {item.name} · {item.conditions ? text.copyDataConditions(item.conditions) : text.copyDataModes[item.mode]}
+          </li>)}
+        </ul>}
         {(reviewed.kind === 'columns' || reviewed.kind === 'rebuild') && reviewed.data.createdTables &&
           <p>{text.mixedCreateNames(reviewed.data.createdTables)}</p>}
         {combined && <p>{text.combinedCounts(combined.added, combined.removed)}</p>}
