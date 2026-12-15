@@ -5,7 +5,7 @@ import { tableDataCompareRequestSchema } from './postgresDataCompare';
 import { postgresStructureBatchCreateLimit, postgresStructureColumnPairsSchema, postgresStructureCreationPairSchema, postgresStructureSchemaPairSchema, postgresStructureScopeSchema,
   postgresStructureTablePairSchema } from './postgresStructureCompare';
 import { postgresViewBatchLimits, postgresViewPairSchema } from './postgresViewCompare';
-import { schemaCompareScopeSchema, schemaCompareTablePairSchema } from './schemaCompare';
+import { schemaCompareColumnPairsSchema, schemaCompareScopeSchema, schemaCompareTablePairSchema } from './schemaCompare';
 import { mysqlBackupTableName } from './mysqlDatabaseBackup';
 import { mysqlDataTransferLimits } from './mysqlDataTransfer';
 import { sqliteDataCompareSchema } from './sqliteDataCompare';
@@ -39,7 +39,7 @@ const schemaCompareCreation = z.object({ source: mysqlBackupTableName, target: m
 export type SchemaCompareCreation = z.infer<typeof schemaCompareCreation>;
 export const schemaCompareBatchConfigurationSchema = z.object({
   family: z.literal('mysql'), area: z.literal('structure'), source: schemaCompareScopeSchema, target: schemaCompareScopeSchema,
-  pairs: z.array(schemaCompareTablePairSchema).max(batchPairLimit),
+  pairs: z.array(schemaCompareTablePairSchema.extend({ columnPairs: schemaCompareColumnPairsSchema.optional() })).max(batchPairLimit),
   viewPairs: z.array(z.object({ source: mysqlBackupTableName, target: mysqlBackupTableName }).strict()).min(1).max(mysqlDataTransferLimits.tables).optional(),
   creations: z.array(schemaCompareCreation).min(1).max(mysqlDataTransferLimits.tables).optional(),
   includeTriggers: z.literal(true).optional(),

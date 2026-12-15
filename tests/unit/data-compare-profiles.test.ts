@@ -172,6 +172,20 @@ describe('多表结构比较方案', () => {
   const request = { ...scope, kind: 'add', profile: { name: '账簿核对', configuration } };
   const viewPairs = [{ source: '报表', target: '归档报表' }, { source: '明细', target: '归档明细' }];
 
+  it('持久化表对下的异名字段，拒绝重复目标和预览状态', async () => {
+    store.saveConnection(network);
+    const [first, second] = configuration.pairs;
+    const columnPairs = [{ source: '新编号', target: 'old_code' }];
+    const option = { ...configuration, pairs: [{ ...first, columnPairs }, second] };
+    const [selected] = store.mutateDataCompareProfiles({ ...request, profile: { ...request.profile, configuration: option } });
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(option);
+    for (const invalid of [[...columnPairs, { source: '另一列', target: 'OLD_CODE' }], [{ ...columnPairs[0], previewId: '旧预览' }]])
+      expect(() => validateCommand('dataCompareProfiles.mutate', { ...request, kind: 'update', selected,
+        profile: { ...request.profile, configuration: { ...option, pairs: [{ ...first, columnPairs: invalid }, second] } } })).toThrow();
+  });
+
   it('与数据比较方案独立，重开后保留两侧及配对顺序，连接变更禁止沿用旧绑定', async () => {
     store.saveConnection(network);
     const dataScope = { ...mysql, area: 'batch' };

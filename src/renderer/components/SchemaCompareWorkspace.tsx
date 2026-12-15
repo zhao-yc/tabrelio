@@ -14,7 +14,8 @@ export function SchemaCompareWorkspace(props: Pick<SchemaCompareDialogProps, 'co
       title={selection.synchronizeViews ? text.viewComparisonTitle : selection.views?.length ? text.createObjectsTitle : text.createTitle}
       closeLabel={text.back} onClose={back} onRefresh={(connectionId, result) => { invalidate(result); props.onRefresh?.(connectionId); }}/>}
     onRefresh={props.onRefresh}
-    renderPair={({ source, target, parentPairs }, back, invalidate, stage) => <SchemaCompareDialog {...props} initialSource={source} initialTarget={target} parentPairs={parentPairs}
-      fixedPair closeLabel={text.back} onClose={back} onStage={stage} onRefresh={connectionId => { invalidate(); props.onRefresh?.(connectionId); }}/>}/>;
+    renderPair={({ source, target, parentPairs, columnPairs }, back, invalidate, remember, stage) => <SchemaCompareDialog {...props}
+      initialSource={source} initialTarget={target} parentPairs={parentPairs} columnPairs={columnPairs} onColumnPairsChange={remember}
+      fixedPair closeLabel={text.back} onClose={back} onStage={stage} onRefresh={(connectionId, renamed) => { invalidate(renamed); props.onRefresh?.(connectionId); }}/>}/>;
   return <SchemaCompareDialog {...props} initialSource={single?.source} initialTarget={single?.target} onBatch={props.services.catalogue ? setBatch : undefined}/>;
 }

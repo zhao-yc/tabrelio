@@ -30,6 +30,14 @@ export type SchemaCompareColumnPair = z.infer<typeof schemaCompareColumnPairSche
 export const schemaCompareColumnPairsSchema = z.array(schemaCompareColumnPairSchema).min(1).max(schemaCompareLimits.selections)
   .refine(pairs => new Set(pairs.map(pair => pair.source.toLowerCase())).size === pairs.length &&
     new Set(pairs.map(pair => pair.target.toLowerCase())).size === pairs.length, '异名字段配对不能重复');
+
+/** 读取真实列名后同时检查准确拼写和不区分大小写的占名。 */
+export function unavailableSchemaCompareColumnPair(pairs: readonly SchemaCompareColumnPair[], source: Iterable<string>, target: Iterable<string>) {
+  const left = new Set(source), right = new Set(target);
+  const leftNames = new Set([...left].map(name => name.toLowerCase())), rightNames = new Set([...right].map(name => name.toLowerCase()));
+  return pairs.find(pair => !left.has(pair.source) || !right.has(pair.target) ||
+    rightNames.has(pair.source.toLowerCase()) || leftNames.has(pair.target.toLowerCase()));
+}
 const collationName = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
 export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(1).max(200),
   selections: z.array(schemaCompareSelectionSchema).min(1).max(schemaCompareLimits.selections),

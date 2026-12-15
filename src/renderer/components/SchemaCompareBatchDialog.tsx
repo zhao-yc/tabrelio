@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration, type SchemaCompareCreation } from '../../shared/dataCompareProfiles';
-import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, unavailableSchemaCompareColumnPair, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
@@ -92,7 +92,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   onClose(): void;
   onSingle(sides: SchemaCompareSides): void;
   onRefresh?(connectionId: string): void;
-  renderPair(sides: SchemaCompareSides & { parentPairs: SchemaCompareTablePair[] }, back: () => void, invalidate: () => void, stage?: (plan: SchemaCompareStagedPlan) => boolean): ReactNode;
+  renderPair(sides: SchemaCompareSides & { parentPairs: SchemaCompareTablePair[]; columnPairs?: SchemaCompareColumnPair[] }, back: () => void,
+    invalidate: (renamed?: SchemaCompareColumnPair[]) => void, remember: (columnPairs: SchemaCompareColumnPair[]) => void,
+    stage?: (plan: SchemaCompareStagedPlan) => boolean): ReactNode;
   renderCreate(selection: MysqlDataTransferStructureSelection, back: () => void, invalidate: (result?: MysqlDataTransferResult) => void): ReactNode;
 }) {
   const [{ source, target }, setSides] = useState(initial);
@@ -100,6 +102,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const [catalogueRevision, setCatalogueRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [pairs, setPairs] = useState<ComparePair[]>([]);
+  const [savedColumns, setSavedColumns] = useState(() => new Map<ComparePair, SchemaCompareColumnPair[]>());
   const [viewPairs, setViewPairs] = useState<ComparePair[]>([]);
   const [creations, setCreations] = useState<SchemaCompareCreation[]>([]);
   const [includeTriggers, setIncludeTriggers] = useState(false);
@@ -146,6 +149,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   });
   const visibleReviews = allReviews.filter(({ pair }) =>
     pair.source.toLowerCase().includes(reviewNeedle) || pair.target.toLowerCase().includes(reviewNeedle));
+  const restorableReviews = visibleReviews.filter(({ pair, review, locked }) => !locked && !review.selection.ids.length && savedColumns.has(pair));
   const reviewScopes = visibleReviews.flatMap(({ pair, review, locked }) => {
     if (locked || review.selection.columnPairs?.length) return [];
     const rows = review.report.rows.filter(row => isSchemaCompareSelectable(row, true) && (reviewCategory === 'all' || row.category === reviewCategory));
@@ -159,7 +163,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const reviewSelectedCount = reviewScopes.reduce((count, scope) => count + scope.toClear.length, 0);
   const reviewCanSelect = reviewScopes.some(scope => scope.toSelect.length > 0);
   const profileOptions = schemaCompareBatchConfigurationSchema.safeParse({ ...profileScope,
-    source: sourceScope.data, target: targetScope.data, pairs, ...(viewPairs.length ? { viewPairs } : {}),
+    source: sourceScope.data, target: targetScope.data,
+    pairs: pairs.map(pair => ({ ...pair, ...(savedColumns.has(pair) ? { columnPairs: savedColumns.get(pair) } : {}) })),
+    ...(viewPairs.length ? { viewPairs } : {}),
     ...(creations.length ? { creations, ...(includeTriggers ? { includeTriggers: true } : {}) } : {}) });
   const missingView = catalogue && viewPairs.length ? unavailableViewPair(viewPairs, catalogue) : undefined;
   const invalidCreation = catalogue && creations.length ? mysqlStructureCreationIssue(catalogue, creations) : undefined;
@@ -189,6 +195,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     // 载入另一份目录时清除目录面板的临时勾选与筛选，避免沿用旧对象。
     setCatalogueRevision(previous => previous + 1);
     setCatalogue(undefined); setPairs([]); setViewPairs([]); setCreations([]); updateResults(() => new Map()); setDraft(emptyPair); setFilter(''); setNotice(''); setError('');
+    setSavedColumns(new Map());
     setIncludeTriggers(false);
     setReviewSearch(''); setReviewCategory('all'); setIncludeTargetOnly(false);
     setReceipt(undefined); discardStages();
@@ -212,7 +219,9 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       if (directoryOwner.current === owner) {
         const leftNames = new Set(innoDBNames(left)), rightNames = new Set(innoDBNames(right));
         const leftViews = viewNames(left), rightViews = viewNames(right);
-        setPairs(previous => previous.filter(pair => leftNames.has(pair.source) && rightNames.has(pair.target)));
+        const retained = new Set(pairs.filter(pair => leftNames.has(pair.source) && rightNames.has(pair.target)));
+        setPairs([...retained]);
+        setSavedColumns(previous => new Map([...previous].filter(([pair]) => retained.has(pair))));
         setViewPairs(previous => previous.filter(pair => leftViews.has(pair.source)).map(pair => ({ ...pair,
           target: pair.target || (rightViews.has(pair.source) ? pair.source : '') })));
         setCatalogue([left, right]);
@@ -222,6 +231,23 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     } finally {
       if (directoryOwner.current === owner) { directoryOwner.current = null; setLoading(false); }
     }
+  }
+
+  /** 载入与换向只核对配对意图，字段漂移时保留之前的结果和预览。 */
+  async function checkSavedColumns(owner: object, left: SchemaCompareScope, right: SchemaCompareScope,
+    mappings: ReadonlyMap<ComparePair, SchemaCompareColumnPair[]>): Promise<boolean> {
+    for (const [pair, columns] of mappings) {
+      if (!services.columnNames) throw Error(text.cannotRestoreColumnPairs(pair.target));
+      const [sourceRead, targetRead] = await Promise.allSettled([
+        services.columnNames({ ...left, table: pair.source }), services.columnNames({ ...right, table: pair.target }),
+      ]);
+      if (directoryOwner.current !== owner) return false;
+      if (sourceRead.status === 'rejected') throw sourceRead.reason;
+      if (targetRead.status === 'rejected') throw targetRead.reason;
+      const invalid = unavailableSchemaCompareColumnPair(columns, sourceRead.value, targetRead.value);
+      if (invalid) throw Error(text.unavailableColumnPair(pair.target, invalid.source, invalid.target));
+    }
+    return directoryOwner.current === owner;
   }
 
   /** 读取方案和两侧目录期间占用同一目录操作。失败保留原配置及当前同步清单。 */
@@ -245,12 +271,19 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
       if (missingView) throw Error(text.unavailableProfileView(missingView.source, missingView.target));
       const invalidCreation = next.creations && mysqlStructureCreationIssue([left, right], next.creations);
       if (invalidCreation) throw Error(invalidCreation);
+      const mappings = new Map<ComparePair, SchemaCompareColumnPair[]>();
+      const nextPairs = next.pairs.map(({ source, target, columnPairs }) => {
+        const pair = { source, target };
+        if (columnPairs?.length) mappings.set(pair, columnPairs);
+        return pair;
+      });
+      if (!await checkSavedColumns(owner, next.source, next.target, mappings)) return false;
       // 目录读取期间方案或连接可能已被修改。替换当前清单前再次核对所选修订和连接绑定。
       await invoke('dataCompareProfiles.read', request);
       if (directoryOwner.current !== owner) return false;
       resetCatalogue();
       setSides({ source: { ...next.source, table: '' }, target: { ...next.target, table: '' } });
-      setCatalogue([left, right]); setPairs(next.pairs); setViewPairs(next.viewPairs ?? []); setCreations(next.creations ?? []);
+      setCatalogue([left, right]); setPairs(nextPairs); setSavedColumns(mappings); setViewPairs(next.viewPairs ?? []); setCreations(next.creations ?? []);
       setIncludeTriggers(next.includeTriggers === true);
       return true;
     } finally {
@@ -259,18 +292,34 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   }
 
   /** 换向保留配对顺序，旧方向的结果和写入预览全部失效。 */
-  function swap() {
+  async function swap() {
     if (!catalogue || active.current || directoryOwner.current || writeOwner.current) return;
     if (creations.length) { setError(text.creationsSwap); return; }
     if (viewPairs.length && (!profileOptions.success || missingView)) {
       setError(text.unpairedViewsSwap); return;
     }
-    resetCatalogue();
-    setSides({ source: target, target: source });
-    setCatalogue([catalogue[1], catalogue[0]]);
-    setPairs(pairs.map(pair => ({ source: pair.target, target: pair.source })));
-    setViewPairs(viewPairs.map(pair => ({ source: pair.target, target: pair.source })));
-    setNotice(text.swapped);
+    const owner = {};
+    directoryOwner.current = owner; setLoading(true);
+    try {
+      const reversed = new Map<ComparePair, SchemaCompareColumnPair[]>();
+      const nextPairs = pairs.map(pair => {
+        const next = { source: pair.target, target: pair.source };
+        const columns = savedColumns.get(pair);
+        if (columns?.length) reversed.set(next, columns.map(({ source, target }) => ({ source: target, target: source })));
+        return next;
+      });
+      if (reversed.size && !await checkSavedColumns(owner, target, source, reversed)) return;
+      resetCatalogue();
+      setSides({ source: target, target: source });
+      setCatalogue([catalogue[1], catalogue[0]]);
+      setPairs(nextPairs); setSavedColumns(reversed);
+      setViewPairs(viewPairs.map(pair => ({ source: pair.target, target: pair.source })));
+      setNotice(text.swapped);
+    } catch (reason) {
+      if (directoryOwner.current === owner) setError(errorMessage(reason));
+    } finally {
+      if (directoryOwner.current === owner) { directoryOwner.current = null; setLoading(false); }
+    }
   }
 
   const query = filter.trim().toLocaleLowerCase();
@@ -364,6 +413,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if (active.current || directoryOwner.current || writeOwner.current) return;
     resetPairResults();
     setPairs(previous => previous.filter(item => item !== pair));
+    rememberColumns(pair, []);
   }
 
   function summarize(result: Result | undefined): ReactNode {
@@ -494,6 +544,29 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     updateStages(retained);
   }
 
+  function rememberColumns(pair: ComparePair, columns: SchemaCompareColumnPair[]) {
+    setSavedColumns(previous => {
+      const next = new Map(previous);
+      if (columns.length) next.set(pair, columns); else next.delete(pair);
+      return next;
+    });
+  }
+
+  /** 仅清除回执已核验的实际改名，保留失败和未发送的配对。 */
+  function forgetVerifiedRenames(applied: ReadonlyMap<string, SchemaCompareColumnPair[]>) {
+    if (!applied.size) return;
+    setSavedColumns(previous => {
+      const next = new Map(previous);
+      for (const [pair, columns] of previous) {
+        const renamed = applied.get(pair.target);
+        if (!renamed?.length) continue;
+        const rest = columns.filter(column => !renamed.some(item => item.source === column.source && item.target === column.target));
+        if (rest.length) next.set(pair, rest); else next.delete(pair);
+      }
+      return next;
+    });
+  }
+
   /** 比较结果可以比引擎快照更长寿，但选择只承认当前配对的同一份报告。 */
   function changeReview(pair: ComparePair, report: SchemaCompareResult, edit: (selection: SchemaCompareSelection) => SchemaCompareSelection) {
     if (!alive.current || active.current || directoryOwner.current || writeOwner.current ||
@@ -502,8 +575,37 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     if (!result || !('counts' in result) || result.review?.report !== report) return;
     const selection = edit(result.review.selection);
     if (selection === result.review.selection) return;
+    if (selection.columnPairs !== result.review.selection.columnPairs) rememberColumns(pair, selection.columnPairs ?? []);
     updateResults(previous => new Map(previous).set(pair, { ...result, review: { report, selection } }));
     invalidateBatchPreview(); setReceipt(undefined); setError('');
+  }
+
+  /** 用当前比较重新建立字段选择。任一配对失效或超过批次容量时，整组选择保持原状。 */
+  function useSavedColumnPairs() {
+    if (!alive.current || active.current || directoryOwner.current || writeOwner.current || !services.planBatch || !services.applyBatch || !restorableReviews.length) return;
+    const current = resultsRef.current, plans = stagedRef.current;
+    const next = new Map(current);
+    for (const { pair, review } of restorableReviews) {
+      const result = current.get(pair), columns = savedColumns.get(pair);
+      if (!result || !('counts' in result) || result.review !== review || !columns?.length) return;
+      const selection = changeSchemaCompareColumnPairs(review.report, review.selection, columns);
+      if (!selection.columnPairs?.length) { setError(text.cannotRestoreColumnPairs(pair.target)); return; }
+      next.set(pair, { ...result, review: { report: review.report, selection } });
+    }
+    const targets = [...plans.map(plan => plan.target.table), ...collectSelectedReviews(pairs, next, plans).map(item => item.pair.target)]
+      .map(name => name.toLowerCase());
+    if (targets.length > schemaCompareLimits.snapshots) { setError(text.batchLimit(schemaCompareLimits.snapshots)); return; }
+    if (new Set(targets).size !== targets.length) { setError(text.duplicateBatchTarget); return; }
+    updateResults(() => next);
+    invalidateBatchPreview(); setReceipt(undefined); setError('');
+  }
+
+  function clearSavedColumnPairs(pair: ComparePair) {
+    if (active.current || directoryOwner.current || writeOwner.current || stagedRef.current.some(item => item.target.table.toLowerCase() === pair.target.toLowerCase())) return;
+    const result = resultsRef.current.get(pair);
+    if (result && 'counts' in result && result.review?.selection.columnPairs?.length)
+      changeReview(pair, result.review.report, () => ({ ids: [] }));
+    else { rememberColumns(pair, []); setError(''); }
   }
 
   /** 先核对每张表和整批快照预算。任一表超限时，原选择、替代排序规则及预览均保留。 */
@@ -609,7 +711,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         entries.push({ snapshotId: fresh.snapshotId, previewId: preview.synchronization.previewId, target: actual,
           expiresAt: preview.expiresAt, sql: preview.synchronization.sql,
           warnings: [...new Set([...preview.warnings, ...synchronizationWarnings(preview.statements)])],
-          ...(preview.statements.some(item => item.category === 'triggers') ? { triggers: true } : {}) });
+          ...(preview.statements.some(item => item.category === 'triggers') ? { triggers: true } : {}),
+          ...(selection.columnPairs ? { columnPairs: selection.columnPairs } : {}) });
       }
       const response = await plan({ target: targetScope.data, plans: entries.map(({ snapshotId, previewId }) => ({ snapshotId, previewId })) });
       if (work.stopped || !alive.current || stagedRef.current !== staged) return;
@@ -651,7 +754,12 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
     const affected = new Set(plans.map(plan => plan.target.table));
     try {
       const result = await apply(parsed.data);
-      if (alive.current) setReceipt(result);
+      if (alive.current) {
+        const verified = new Set(result.tables.filter(item => item.status === 'verified').map(item => item.target.table));
+        forgetVerifiedRenames(new Map(plans.flatMap(plan => plan.columnPairs && verified.has(plan.target.table)
+          ? [[plan.target.table, plan.columnPairs]] : [])));
+        setReceipt(result);
+      }
     } catch (reason) {
       if (alive.current) setError(text.batchUnconfirmed + ' ' + errorMessage(reason));
     } finally {
@@ -683,8 +791,13 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
 
   if (creation) return renderCreate(creation, () => setCreation(undefined), invalidateAfterCreation);
 
-  if (inspection) return renderPair(endpoints(inspection), () => setInspection(undefined), () => {
+  if (inspection) return renderPair({ ...endpoints(inspection), columnPairs: savedColumns.get(inspection) }, () => setInspection(undefined), renamed => {
+    if (renamed?.length) forgetVerifiedRenames(new Map([[inspection.target, renamed]]));
     updateResults(previous => new Map(previous).set(inspection, { stale: true }));
+  }, columnPairs => {
+    rememberColumns(inspection, columnPairs);
+    clearReviewSelections(new Set([inspection.target]));
+    invalidateBatchPreview(); setReceipt(undefined); setError('');
   }, services.planBatch && services.applyBatch ? plan => stage(inspection, plan) : undefined);
 
   const close = () => { if (!active.current && !directoryOwner.current && !writeOwner.current) onClose(); };
@@ -696,7 +809,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         <SchemaCompareEndpoint label={text.target} connections={connections} value={target} disabled={busy} databaseOnly catalogue={services.catalogue} onChange={value => changeScope('target', value)}/>
       </div>
       <button onClick={() => void load()} disabled={busy || !sourceScope.success || !targetScope.success}>{loading ? text.loading : text.load}</button>
-      <button onClick={swap} disabled={busy || !catalogue}>{text.swap}</button>
+      <button onClick={() => void swap()} disabled={busy || !catalogue}>{text.swap}</button>
       <NamedProfiles options={catalogue && !missingView && !invalidCreation ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
       <ErrorBox message={error}/>
@@ -739,10 +852,13 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
         <table aria-label={text.title}>
           <thead><tr><th>{singleText.source}</th><th>{singleText.target}</th><th>{text.summary}</th><th></th></tr></thead>
           <tbody>{pairs.map(pair => <tr key={pair.source}>
-            <td>{pair.source}</td><td>{pair.target}</td><td>{staged.some(item => item.target.table === pair.target) ? text.staged : summarize(results.get(pair))}</td>
+            <td>{pair.source}</td><td>{pair.target}</td><td>{staged.some(item => item.target.table === pair.target) ? text.staged : summarize(results.get(pair))}
+              {savedColumns.has(pair) && <span> · {text.savedColumnPairs(savedColumns.get(pair)!.length)}</span>}</td>
             <td><div className="schema-compare-pair-actions">
               <button disabled={busy || !catalogue || staged.length >= schemaCompareLimits.snapshots || staged.some(item => item.target.table === pair.target)}
                 onClick={() => { if (!active.current && !directoryOwner.current && !writeOwner.current && catalogue) setInspection(pair); }}>{text.inspect}</button>
+              {savedColumns.has(pair) && <button disabled={busy || lockedTargets.has(pair.target.toLowerCase())}
+                onClick={() => clearSavedColumnPairs(pair)}>{text.clearColumnPairs(pair.source)}</button>}
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button>
             </div></td>
           </tr>)}</tbody>
@@ -764,6 +880,8 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
             onClick={() => chooseFilteredReviews(true)}>{text.selectFilteredReviews}</button>
           <button type="button" disabled={busy || !services.planBatch || !services.applyBatch || !reviewSelectedCount}
             onClick={() => chooseFilteredReviews(false)}>{text.clearFilteredReviews}</button>
+          {!!restorableReviews.length && <button type="button" disabled={busy || !services.planBatch || !services.applyBatch}
+            onClick={useSavedColumnPairs}>{text.useSavedColumnPairs}</button>}
         </div>
         <p>{text.filteredReviewSelected(reviewSelectedCount)}</p>
         {!visibleReviews.length && <p>{text.reviewNoMatches}</p>}

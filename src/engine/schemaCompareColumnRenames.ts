@@ -1,4 +1,4 @@
-import type { SchemaCompareColumnPair, SchemaComparePreview, SchemaCompareResult } from '../shared/schemaCompare';
+import { unavailableSchemaCompareColumnPair, type SchemaCompareColumnPair, type SchemaComparePreview, type SchemaCompareResult } from '../shared/schemaCompare';
 import { hasUnprovenBinaryDefault, tableColumnDefaultRisks } from '../shared/tableColumnPatches';
 import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot } from './schemaCompare';
 import { schemaForeignKeyRelationKey } from './schemaCompareForeignKeys';
@@ -37,8 +37,6 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
   const preview: SchemaComparePreview = { direction: 'source-to-target', target: target.target, expiresAt: report.expiresAt,
     statements: [], blocked: [], warnings: [], sql: '', executable: false };
   const left = structureDocumentOf(source), right = structureDocumentOf(target);
-  const leftNames = new Set(left.columns.map(column => column.name.toLowerCase()));
-  const rightNames = new Set(right.columns.map(column => column.name.toLowerCase()));
   const names = new Set(pairs.map(pair => pair.target.toLowerCase()));
   const matches = (raw: string) => tableDefinitionTokens(raw, right.context).some(token => token.kind === 'executable' ||
     (token.kind === 'identifier' || token.kind === 'word') && names.has(token.value.toLowerCase()));
@@ -52,8 +50,8 @@ export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, tar
   const reasons: string[] = [];
   if (!schemaCanRenameColumns(target)) reasons.push('当前目标表不支持原生字段改名。');
   if (tableColumnDefaultRisks(right).length || right.columns.some(hasUnprovenBinaryDefault) || dependency) reasons.push(unproven);
-  if (pairs.some(pair => !left.columnsByName.has(pair.source) || !right.columnsByName.has(pair.target) ||
-      rightNames.has(pair.source.toLowerCase()) || leftNames.has(pair.target.toLowerCase()))) reasons.push('字段配对已变化，请重新比较来源独有字段与目标独有字段。');
+  if (unavailableSchemaCompareColumnPair(pairs, left.columnsByName.keys(), right.columnsByName.keys()))
+    reasons.push('字段配对已变化，请重新比较来源独有字段与目标独有字段。');
   if (reasons.length) {
     preview.blocked = pairs.map(pair => ({ category: 'columns', name: pair.source, reasons }));
     return preview;

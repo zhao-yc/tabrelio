@@ -9,7 +9,7 @@ export const schemaCompareBatchProfilesZh = {
 
 export const mysqlSchemaCompareBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '在本机保存两侧数据库、已有配对及待补建对象。载入后可重新比较或预览补建。',
+  hint: '在本机保存两侧数据库、表和视图配对、异名字段配对及待补建对象。载入后请重新比较。',
 };
 
 export const schemaCompareBatchZh = {
@@ -26,6 +26,11 @@ export const schemaCompareBatchZh = {
   pairsChanged: '表配对已变化，请重新比较外键引用和其它差异。',
   swap: '交换源库与目标库',
   swapped: '已交换比较方向，请重新比较。',
+  savedColumnPairs: (count: number) => `已配对 ${count} 组异名字段`,
+  useSavedColumnPairs: '将筛选内的字段配对加入批次',
+  clearColumnPairs: (table: string) => `清除 ${table} 的字段配对`,
+  unavailableColumnPair: (table: string, source: string, target: string) => `${table} 的字段配对 ${source} → ${target} 已不符合两侧结构。`,
+  cannotRestoreColumnPairs: (table: string) => `无法在 ${table} 的本轮结果中恢复字段配对，请核对两侧字段。`,
   unavailableProfile: (source: string, target: string) => `方案中的表配对「${source} → ${target}」当前不可用。`,
   unavailableProfileView: (source: string, target: string) => `方案中的视图配对「${source} → ${target}」当前不可用。`,
   unpairedViewsSwap: '请先补全或取消选中无效的视图配对，再交换方向。',

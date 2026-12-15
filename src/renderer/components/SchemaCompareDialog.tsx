@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareInputSchema, type SchemaCompareApplyInput, type SchemaCompareApplyResult, type SchemaCompareBatchApplyInput, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareCatalogueObject, type SchemaCompareColumnPair, type SchemaCompareInput, type SchemaCompareResult, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareScope, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { schemaCompareZh as text } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareBatchZh as batchText } from '../locales/schemaCompareBatch.zh-CN';
 import { ErrorBox, Field, Modal, UsageHelp } from './ui';
@@ -17,6 +17,7 @@ import '../schemaCompare.css';
 export interface SchemaCompareServices {
   catalogue?(scope: { connectionId: string; database?: string }): Promise<string[]>;
   objectCatalogue?(scope: SchemaCompareScope & { taskId?: string }): Promise<SchemaCompareCatalogueObject[]>;
+  columnNames?(target: SchemaCompareTarget): Promise<string[]>;
   dependencies?(input: MysqlDataTransferDependenciesInput): Promise<MysqlDataTransferDependencies>;
   compare(input: SchemaCompareInput): Promise<SchemaCompareResult>;
   cancel(taskId: string): Promise<unknown>;
@@ -32,20 +33,23 @@ export interface SchemaCompareDialogProps {
   connections: readonly { id: string; name: string; database?: string }[]; services: SchemaCompareServices;
   initialSource?: SchemaCompareTarget; initialTarget?: SchemaCompareTarget; fixedPair?: boolean; closeLabel?: string;
   parentPairs?: SchemaCompareInput['parentPairs'];
-  onClose(): void; onRefresh?(connectionId: string): void; onBatch?(sides: SchemaCompareSides): void;
+  columnPairs?: SchemaCompareColumnPair[];
+  onColumnPairsChange?(pairs: SchemaCompareColumnPair[]): void;
+  onClose(): void; onRefresh?(connectionId: string, renamed?: SchemaCompareColumnPair[]): void; onBatch?(sides: SchemaCompareSides): void;
   onStage?(plan: SchemaCompareStagedPlan): boolean;
 }
 export interface SchemaCompareSides { source: SchemaCompareTarget; target: SchemaCompareTarget; }
 export interface SchemaCompareStagedPlan {
   snapshotId: string; previewId: string; target: SchemaCompareTarget; sql: string; expiresAt: string; warnings: string[];
   triggers?: true;
+  columnPairs?: SchemaCompareColumnPair[];
 }
 /** 已接纳选择以同步引用为权威；React state 只负责投影，不能作为请求范围的同步屏障。 */
 interface AcceptedSelection extends SchemaCompareSelection {
   report: SchemaCompareResult; revision: number;
 }
 /** 通过注入服务接线，渲染侧只提交连接引用和表名，不能持有凭据或自行借用查询会话。 */
-export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, parentPairs, closeLabel = text.close }: SchemaCompareDialogProps) {
+export function SchemaCompareDialog({ connections, services, initialSource, initialTarget, onClose, onRefresh, onBatch, onStage, fixedPair, parentPairs, columnPairs, onColumnPairsChange, closeLabel = text.close }: SchemaCompareDialogProps) {
   const fallback = { connectionId: '', database: '', table: '' };
   const [source, setSource] = useState<SchemaCompareTarget>(initialSource ?? fallback), [target, setTarget] = useState<SchemaCompareTarget>(initialTarget ?? fallback);
   const [report, setReport] = useState<SchemaCompareResult | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false), [closing, setClosing] = useState(false);
@@ -73,7 +77,17 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     activeService.current = current;
     active.current = taskId; stopRequested.current = false; cancelFailure.current = null; setBusy(true); setReport(null); setError('');
     const operation = (async () => {
-      try { const result = await current.compare(parsed.data); if (alive.current && !stopRequested.current) { snapshot.current = result.snapshotId; acceptedSelection.current = { report: result, ids: [], revision: 0 }; setReport(result); } else await current.release(result.snapshotId); }
+      try {
+        const result = await current.compare(parsed.data);
+        if (alive.current && !stopRequested.current) {
+          snapshot.current = result.snapshotId;
+          const empty: SchemaCompareSelection = { ids: [] };
+          const next = columnPairs?.length ? changeSchemaCompareColumnPairs(result, empty, columnPairs) : empty;
+          if (columnPairs?.length && next === empty) setError(batchText.cannotRestoreColumnPairs(target.table));
+          acceptedSelection.current = { ...next, report: result, revision: 0 };
+          setSelection(next); setReport(result);
+        } else await current.release(result.snapshotId);
+      }
       catch (reason) { if (alive.current) setError(stopRequested.current ? cancelFailure.current ?? text.stopped : reason instanceof Error ? reason.message : text.failed); }
       finally { if (alive.current) { setBusy(false); if (stopRequested.current) setError(cancelFailure.current ?? text.stopped); } active.current = null; }
     })();
@@ -172,13 +186,15 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     const owner = {}, id = report.snapshotId;
     previewOwner.current = owner; selectionBlocked.current = true; setPreviewBusy(true); setError(''); setSyncMessage('');
     const operation = (async () => {
+      let renamed: SchemaCompareColumnPair[] | undefined;
       try {
         const result = await apply({ taskId: crypto.randomUUID(), snapshotId: id, previewId: draft.value.synchronization!.previewId,
           target: draft.value.target, confirmation, acknowledge: true });
+        if (result.status === 'verified') renamed = draft.selection.columnPairs;
         if (alive.current) setSyncMessage(result.status === 'verified' ? text.syncSuccess(result.changed) : result.message ?? text.syncUnverified);
       } catch (reason) { if (alive.current) setError(reason instanceof Error ? reason.message : text.failed); }
       finally {
-        onRefresh?.(draft.value.target.connectionId);
+        onRefresh?.(draft.value.target.connectionId, renamed);
         snapshot.current = null; acceptedSelection.current = null; acceptedPreview.current = null;
         previewOwner.current = null; selectionBlocked.current = closeRequested.current;
         if (alive.current) { setPreviewBusy(false); setReport(null); setPreview(null); setSelection({ ids: [] }); }
@@ -197,7 +213,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
     const triggers = draft.value.statements.some(item => item.category === 'triggers');
     if (!onStage({ snapshotId: report.snapshotId, previewId: plan.previewId, target: draft.value.target, sql: plan.sql,
         expiresAt: draft.value.expiresAt, warnings: [...new Set([...draft.value.warnings, ...synchronizationWarnings(draft.value.statements)])],
-        ...(triggers ? { triggers: true } : {}) })) return;
+        ...(triggers ? { triggers: true } : {}), ...(draft.selection.columnPairs ? { columnPairs: draft.selection.columnPairs } : {}) })) return;
     snapshot.current = null;
     acceptedSelection.current = null; acceptedPreview.current = null;
     closeRequested.current = true;
@@ -228,6 +244,7 @@ export function SchemaCompareDialog({ connections, services, initialSource, init
         if (next === current) return;
         acceptedSelection.current = { ...next, report, revision: current.revision + 1 };
         acceptedPreview.current = null;
+        onColumnPairsChange?.(next.columnPairs ?? []);
         setSelection(next); setPreview(null); setSaved(false);
       }}/>
       {!selection.columnPairs?.length && <><SchemaCompareResults report={report} selectedIds={selected} disabled={endpointsDisabled} syncTriggers={!!services.apply} onSelectionChange={event => {
