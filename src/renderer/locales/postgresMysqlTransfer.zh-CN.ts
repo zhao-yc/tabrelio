@@ -4,8 +4,8 @@ import { fullQueryExportProfilesZh as profiles } from './fullQueryExportProfiles
 export const crossEngineTransferProfilesZh = {
   ...profiles,
   title: '跨库传输方案',
-  hint: '在本机保存传输方向、两端库、表配对、字段映射、写入方式和筛选。载入后需重新预览。',
-  applied: '已载入跨库传输方案，请重新预览',
+  hint: '可保存两端连接、表配对、字段映射、写入方式、核对匹配键和两端筛选。载入后可重新核对或预览传输。',
+  applied: '已载入跨库传输方案',
   databaseMissing: (name: string) => `无法读取方案中的数据库「${name}」`,
   schemaMissing: (name: string) => `无权在方案的目标 schema「${name}」建表或该 schema 已不存在`,
   sourceFieldMissing: (table: string, field: string) => `来源表「${table}」已缺少方案中的字段「${field}」`,

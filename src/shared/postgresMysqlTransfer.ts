@@ -29,12 +29,16 @@ const mode = z.enum([...modes, ...keyedModes, 'replace']).optional();
 const flatReplacement = postgresTableReplacementSchema.refine(replacement => replacement.scope === 'all' || !replacement.filter.group,
   'MySQL／MariaDB 目标使用平铺筛选条件');
 const matchKey = z.object({ name: column, columns: z.array(column).min(1).max(limits.columns) }).strict().optional();
+const compareKey = z.array(column).min(1).max(limits.columns).optional();
 type CrossFields = z.infer<typeof fields>;
 function mappedMatchKey({ mode, key, fields }: { mode?: MysqlPostgresTransferMode; key?: z.infer<typeof matchKey>; fields: CrossFields }) {
   return !key || crossTransferUsesKey(mode) && new Set(key.columns).size === key.columns.length &&
     key.columns.every(name => fields.some(field => field.target === name));
 }
 const keyError = '仅按键传输可选择匹配键，且键的全部字段须参与映射';
+const mappedCompareKey = (pair: { compareKey?: string[]; fields: CrossFields }) => !pair.compareKey ||
+  new Set(pair.compareKey).size === pair.compareKey.length && pair.compareKey.every(name => pair.fields.some(field => field.target === name));
+const compareKeyError = '核对键须由不同的已映射字段组成';
 const hasReplacementScope = (value: { mode?: MysqlPostgresTransferMode; replacement?: unknown }) =>
   (value.mode === 'replace') === !!value.replacement;
 const replacementError = '替换须明确选择整表或目标筛选范围';
@@ -64,20 +68,38 @@ export function crossTransferCreatesTable(value: MysqlPostgresTransferMode | und
 export function crossTransferUsesKey(value: MysqlPostgresTransferMode | undefined): value is MysqlPostgresKeyMode {
   return value === 'merge' || value === 'update-existing' || value === 'skip-existing';
 }
-const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter>; targetFilter?: z.infer<typeof filter>;
+const filtersInBudget = (input: { tables: readonly { filter?: z.infer<typeof filter>; targetFilter?: z.infer<typeof filter>; compareTargetFilter?: z.infer<typeof filter>;
   replacement?: z.infer<typeof postgresTableReplacementSchema> }[] }) =>
   new TextEncoder().encode(JSON.stringify([...input.tables.map(table => table.filter), ...input.tables.flatMap(table =>
-    table.replacement?.scope === 'filtered' ? [table.replacement.filter] : table.targetFilter ? [table.targetFilter] : [])])).length <= limits.filterBytes;
+    [table.replacement?.scope === 'filtered' ? table.replacement.filter : undefined, table.targetFilter, table.compareTargetFilter]
+      .filter(value => value !== undefined))])).length <= limits.filterBytes;
+const transferTables = <Row extends z.ZodType<{ target: string }>>(row: Row, caseInsensitive = false) =>
+  z.array(row).min(1).max(limits.tables).refine(tables =>
+    new Set(tables.map(item => caseInsensitive ? item.target.toLowerCase() : item.target)).size === tables.length, '本批目标表不能重复');
 const postgresMysqlTransferConfigurationSchema = endpoints.extend({
-  tables: z.array(table).min(1).max(limits.tables).refine(tables =>
-    new Set(tables.map(item => item.target.toLowerCase())).size === tables.length, '本批目标表不能重复'),
+  tables: transferTables(table, true),
 }).refine(({ tables }) => tables.every(entry => crossTransferCreatesTable(entry.mode) === crossTransferCreatesTable(tables[0].mode)),
   '向 MySQL／MariaDB 新建表与写入已有表须分别提交').refine(filtersInBudget, '来源与目标筛选超过字节上限');
 const mysqlPostgresTransferConfigurationSchema = reverseEndpoints.extend({
-  tables: z.array(reverseTable).min(1).max(limits.tables).refine(tables =>
-    new Set(tables.map(item => item.target)).size === tables.length, '本批目标表不能重复'),
+  tables: transferTables(reverseTable),
 }).refine(filtersInBudget, '来源与目标筛选超过字节上限');
 export const crossEngineTransferConfigurationSchema = z.union([postgresMysqlTransferConfigurationSchema, mysqlPostgresTransferConfigurationSchema]);
+
+// 核对设置只随本机方案和方案文件保存。传输预览继续使用严格的写入配置。
+const existingComparison = (pair: { mode?: MysqlPostgresTransferMode; compareKey?: string[]; compareTargetFilter?: unknown }) =>
+  !crossTransferCreatesTable(pair.mode) || !pair.compareKey && !pair.compareTargetFilter;
+const compareTargetScope = (pair: { mode?: MysqlPostgresTransferMode; compareTargetFilter?: unknown }) =>
+  pair.mode !== 'replace' || !pair.compareTargetFilter;
+const comparisonTableError = '仅已有目标表可保存核对设置';
+const compareTargetScopeError = '替换模式的核对沿用替换目标筛选';
+const forwardProfileTable = table.safeExtend({ compareKey, compareTargetFilter: mysqlFilter.optional() })
+  .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
+const reverseProfileTable = reverseTable.safeExtend({ compareKey, compareTargetFilter: filter.optional() })
+  .refine(mappedCompareKey, compareKeyError).refine(existingComparison, comparisonTableError).refine(compareTargetScope, compareTargetScopeError);
+export const crossEngineTransferSavedConfigurationSchema = z.union([
+  postgresMysqlTransferConfigurationSchema.safeExtend({ tables: transferTables(forwardProfileTable, true) }),
+  mysqlPostgresTransferConfigurationSchema.safeExtend({ tables: transferTables(reverseProfileTable) }),
+]);
 const task = { taskId: z.uuid() };
 export const postgresMysqlTransferPreviewSchema = postgresMysqlTransferConfigurationSchema.safeExtend(task);
 export const mysqlPostgresTransferPreviewSchema = mysqlPostgresTransferConfigurationSchema.safeExtend(task);
@@ -88,20 +110,13 @@ export const mysqlPostgresTransferApplySchema = reverseEndpoints.extend({ ...tas
 export const crossEngineTransferApplySchema = z.union([postgresMysqlTransferApplySchema, mysqlPostgresTransferApplySchema]);
 export const postgresMysqlTransferReleaseSchema = z.object({ previewId: z.uuid() }).strict();
 
-const compareKey = z.array(column).min(1).max(limits.columns).optional();
-const mappedCompareKey = (pair: { compareKey?: string[]; fields: CrossFields }) => !pair.compareKey ||
-  new Set(pair.compareKey).size === pair.compareKey.length && pair.compareKey.every(name => pair.fields.some(field => field.target === name));
-const compareKeyError = '核对键须由不同的已映射字段组成';
-
 // 核对请求由读取范围、字段映射和可选的核对键组成。
 export const crossEngineTransferCompareSchema = z.union([
-  endpoints.extend({ ...task, tables: z.array(forwardReadTable.extend({ targetFilter: mysqlFilter.optional(), compareKey })
-    .refine(mappedCompareKey, compareKeyError)).min(1).max(limits.tables)
-    .refine(tables => new Set(tables.map(table => table.target.toLowerCase())).size === tables.length, '本批目标表不能重复'),
+  endpoints.extend({ ...task, tables: transferTables(forwardReadTable.extend({ targetFilter: mysqlFilter.optional(), compareKey })
+    .refine(mappedCompareKey, compareKeyError), true),
   }).refine(filtersInBudget, '来源与目标筛选超过字节上限'),
-  reverseEndpoints.extend({ ...task, tables: z.array(reverseReadTable.extend({ targetFilter: filter.optional(), compareKey })
-    .refine(mappedCompareKey, compareKeyError)).min(1).max(limits.tables)
-    .refine(tables => new Set(tables.map(table => table.target)).size === tables.length, '本批目标表不能重复'),
+  reverseEndpoints.extend({ ...task, tables: transferTables(reverseReadTable.extend({ targetFilter: filter.optional(), compareKey })
+    .refine(mappedCompareKey, compareKeyError)),
   }).refine(filtersInBudget, '来源与目标筛选超过字节上限'),
 ]);
 export type CrossEngineTransferCompareInput = z.infer<typeof crossEngineTransferCompareSchema>;

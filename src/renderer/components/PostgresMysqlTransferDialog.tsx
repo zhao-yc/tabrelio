@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FilterMode, FilterRule } from '../../shared/contracts';
-import { crossEngineTransferProfileConfigurationSchema } from '../../shared/crossEngineTransferProfiles';
+import { crossEngineTransferProfileConfigurationSchema, type CrossEngineTransferProfileConfiguration } from '../../shared/crossEngineTransferProfiles';
 import { sameCompareScope } from '../../shared/dataCompareBatch';
 import { dataTransferProfileLimits, type DataTransferProfileSummary } from '../../shared/dataTransferProfiles';
 import type { FileImportConflictCounts } from '../../shared/fileImportConflict';
@@ -8,9 +8,10 @@ import { mysqlDataTransferLimits as limits } from '../../shared/mysqlDataTransfe
 import { mysqlBackupTableName } from '../../shared/mysqlDatabaseBackup';
 import { postgresNewIdentifier } from '../../shared/postgresCreateTable';
 import { postgresIdentifier, postgresRelationName } from '../../shared/postgresSql';
-import { crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema, crossTransferCreatesTable, crossTransferUsesKey,
+import { crossEngineSyncLimit, crossEngineSyncRowId, crossEngineTransferCompareSchema, crossEngineTransferConfigurationSchema,
+  crossTransferCreatesTable, crossTransferUsesKey,
   mysqlPostgresTransferTitle, postgresMysqlTransferTitle, type CrossEngineSyncRow, type CrossEngineTransferCompareResult,
-  type CrossEngineTransferConfiguration, type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
+  type MysqlPostgresTransferMode, type PostgresMysqlTransferPreview,
   type PostgresMysqlTransferResult } from '../../shared/postgresMysqlTransfer';
 import type { PostgresStructureResult } from '../../shared/postgresStructure';
 import { suggestCrossEnginePairs, type CrossEngineTablePair } from '../crossEngineTransferPairs';
@@ -41,7 +42,7 @@ const modeText: Record<MysqlPostgresTransferMode, string> = { append: text.appen
   merge: text.merge, 'update-existing': text.update, 'skip-existing': text.insertMissing, replace: text.replace };
 const suggestionPageSize = 20;
 const listProfiles = () => invoke('crossEngineTransferProfiles.list', {});
-function mutateProfiles(input: NamedProfileChange<CrossEngineTransferConfiguration>) {
+function mutateProfiles(input: NamedProfileChange<CrossEngineTransferProfileConfiguration>) {
   if (input.kind === 'delete') return invoke('crossEngineTransferProfiles.mutate', input);
   const { profile: { name, options }, ...change } = input;
   return invoke('crossEngineTransferProfiles.mutate', { ...change, profile: { name, configuration: options } });
@@ -254,7 +255,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
     }).catch(reason => { if (alive.current) setError(errorMessage(reason)); });
   }
 
-  const configuration = crossEngineTransferProfileConfigurationSchema.safeParse({
+  const transferDraft = {
     source: scope(source), target: scope(target), ...(reverse ? { direction: 'mysql-to-postgres' } : {}),
     tables: pairs.map(pair => ({ source: pair.source, target: pair.target, fields: pair.fields.filter(field => field.target),
       ...(pair.destination !== 'append' ? { mode: pair.destination } : {}),
@@ -263,6 +264,13 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       ...(pair.replacement.scope === 'filtered' ? { replacement: { scope: 'filtered',
         filter: { mode: pair.replacement.mode, rules: pair.replacement.filters } } } : {}),
       ...(pair.filters.some(rule => rule.enabled !== false) ? { filter: { mode: pair.mode, rules: pair.filters } } : {}) })),
+  };
+  const profileConfiguration = crossEngineTransferProfileConfigurationSchema.safeParse({
+    ...transferDraft, tables: transferDraft.tables.map((table, index) => {
+      const { compareKey, compareTargetFilter } = pairs[index];
+      return { ...table, ...(compareKey?.length ? { compareKey } : {}),
+        ...(compareTargetFilter?.rules.some(rule => rule.enabled !== false) ? { compareTargetFilter } : {}) };
+    }),
   });
 
   /** 新路由的所有表均核对后才释放旧预览。中途失败或取消时保留两端及完整清单。 */
@@ -329,7 +337,8 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
         const targetFilter = savedReplacement?.scope === 'filtered' ? savedReplacement.filter : undefined;
         next.push(await readConfiguredPair(reversed, route, { source: pair.source, target: pair.target, fields: pair.fields, key: pair.key, destination,
           replacement: savedReplacement ? { scope: savedReplacement.scope, filters: targetFilter?.rules ?? [], mode: targetFilter?.mode ?? 'all' } : emptyReplacement,
-          mode: pair.filter?.mode ?? 'all', filters: pair.filter?.rules ?? [] }, nextTaskId()));
+          mode: pair.filter?.mode ?? 'all', filters: pair.filter?.rules ?? [], compareKey: pair.compareKey,
+          compareTargetFilter: pair.compareTargetFilter }, nextTaskId()));
         if (!current()) return false;
       }
       await invoke('crossEngineTransferProfiles.read', { selected });
@@ -346,6 +355,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
       setError(text.enableTargetFilter); return;
     }
     const taskId = uid();
+    const configuration = crossEngineTransferConfigurationSchema.safeParse(transferDraft);
     if (!configuration.success) { setError(configuration.error.issues[0]?.message || text.invalid); return; }
     invalidate();
     startTransferTask(async () => {
@@ -466,7 +476,7 @@ export function PostgresMysqlTransferDialog({ postgres, mysql, onClose, onCommit
   const shown = matching.slice(page * suggestionPageSize, (page + 1) * suggestionPageSize);
   const checkedOutsideFilter = new Set(selectedSuggestions.filter(pair => !matching.includes(pair)).map(pair => pair.target));
   return <Modal title={reverse ? mysqlPostgresTransferTitle : postgresMysqlTransferTitle} wide onClose={close}><div className="modal-content schema-compare-content">
-    <TransferNamedProfiles kind="cross_engine" options={configuration.data} disabled={locked} limits={dataTransferProfileLimits} text={profileText}
+    <TransferNamedProfiles kind="cross_engine" options={profileConfiguration.data} disabled={locked} limits={dataTransferProfileLimits} text={profileText}
       list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
     <Field label={text.direction}><select aria-label={text.direction} value={reverse ? 'reverse' : 'forward'} disabled={locked} onChange={event => {
       if (active.current) return;

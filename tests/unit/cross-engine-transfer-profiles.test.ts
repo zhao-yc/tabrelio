@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { LocalStore } from '../../src/main/storage';
-import type { CrossEngineTransferConfiguration } from '../../src/shared/postgresMysqlTransfer';
+import { crossEngineTransferConfigurationSchema, type CrossEngineTransferConfiguration } from '../../src/shared/postgresMysqlTransfer';
+import type { CrossEngineTransferProfileConfiguration } from '../../src/shared/crossEngineTransferProfiles';
 import { validateCommand } from '../../src/shared/validation';
 
 const wasm = createRequire(import.meta.url).resolve('sql.js/dist/sql-wasm.wasm');
@@ -70,6 +71,21 @@ it('路由或方案修订改变后拒绝旧引用，手动更新可绑定新路�
   expect(store.mutateCrossEngineTransferProfiles({ kind: 'delete', selected: updated })).toEqual([]);
 });
 
+it('新旧方案可并存，核对复合键和两端筛选随方案重开，传输配置保持严格', async () => {
+  const [legacy] = store.mutateCrossEngineTransferProfiles(add);
+  const configured: CrossEngineTransferProfileConfiguration = { ...forward, tables: [
+    { ...forward.tables[0], fields: [...forward.tables[0].fields, { source: '子号', target: 'line_id' }],
+      compareKey: ['reference', 'line_id'], compareTargetFilter: { mode: 'all', rules: [{ column: '阶段', operator: '=', value: '完成' }] } },
+    { ...forward.tables[2], compareKey: ['id'] },
+  ] };
+  const [, selected] = store.mutateCrossEngineTransferProfiles({ kind: 'add', profile: { name: '核对并归档', configuration: configured } });
+  store.close();
+  store = await LocalStore.open(file, wasm, protector);
+  expect(store.readCrossEngineTransferProfile({ selected })).toEqual(configured);
+  expect(store.readCrossEngineTransferProfile({ selected: legacy })).toEqual(forward);
+  expect(crossEngineTransferConfigurationSchema.safeParse(configured).success).toBe(false);
+});
+
 it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新建策略', () => {
   const initial = readFileSync(file);
   const replacement = backward.tables[2];
@@ -90,6 +106,13 @@ it('拒绝错向连接、凭据、运行回执、嵌套筛选和混合正向新�
     { ...backward, tables: [{ ...replacement, replacement: { scope: 'filtered', filter: { mode: 'all', rules: [] } } }] },
     { ...backward, tables: [{ ...replacement, replacement: { scope: 'filtered',
       filter: { mode: 'all', rules, group: { mode: 'all', children: [0] } } } }] },
+    { ...forward, tables: [{ ...forward.tables[0], compareKey: ['reference', 'reference'] }] },
+    { ...forward, tables: [{ ...forward.tables[0], compareKey: ['没映射'] }] },
+    { ...backward, tables: [{ ...backward.tables[1], compareKey: ['编号'] }] },
+    { ...forward, tables: [{ ...forward.tables[2], compareTargetFilter: { mode: 'all', rules } }] },
+    { ...backward, tables: [{ ...backward.tables[0], compareTargetFilter: { mode: 'all', rules, group: { mode: 'all', children: [0] } } }] },
+    { ...forward, tables: [{ ...forward.tables[0], compareTargetFilter: { mode: 'any',
+      rules: Array.from({ length: 30 }, (_, i) => ({ column: '范围' + i, operator: '=', value: '汉'.repeat(4096) })) } }] },
   ]) {
     const attempt = { ...add, profile: { ...add.profile, configuration } };
     expect(() => validateCommand('crossEngineTransferProfiles.mutate', attempt)).toThrow();

@@ -40,11 +40,12 @@ const cases = [
   } },
   { kind: 'cross_engine', read: 'readCrossEngineTransferProfile', save: 'mutateCrossEngineTransferProfiles', configuration: {
     source: postgres, target: mysqlTarget, tables: [{ source: '"public"."原表"', target: 'ledger', mode: 'merge',
-      fields: [{ source: '编号', target: 'id' }], key: { name: 'business_key', columns: ['id'] } }],
+      fields: [{ source: '编号', target: 'id' }, { source: '子编号', target: 'line_id' }], key: { name: 'business_key', columns: ['id'] },
+      compareKey: ['id', 'line_id'], filter, compareTargetFilter: { mode: 'any', rules: [{ column: 'batch', operator: '=', value: 'current' }] } }],
   } },
   { kind: 'cross_engine', read: 'readCrossEngineTransferProfile', save: 'mutateCrossEngineTransferProfiles', configuration: {
     direction: 'mysql-to-postgres', source: mysql, target: pgTarget, tables: [{ source: 'ledger', target: '"public"."原表"',
-      mode: 'replace', fields: [{ source: 'id', target: 'id' }], replacement: { scope: 'filtered', filter } }],
+      mode: 'replace', fields: [{ source: 'id', target: 'id' }], compareKey: ['id'], replacement: { scope: 'filtered', filter } }],
   } },
 ] as const satisfies readonly { kind: TransferProfileKind; read: keyof LocalStore; save: keyof LocalStore; configuration: TransferProfileConfiguration }[];
 

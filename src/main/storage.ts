@@ -70,7 +70,7 @@ import { readSqliteDataTransferProfiles, sqliteDataTransferProfileMutationSchema
 import type { SqliteTableTransferConfiguration } from '../shared/sqliteTableCreate';
 import type { PostgresTableTransferBatchConfiguration, PostgresTableTransferConfiguration } from '../shared/postgresTableTransfer';
 import type { CrossEngineTransferConfiguration } from '../shared/postgresMysqlTransfer';
-import { crossEngineTransferProfileMutationSchema, readCrossEngineTransferProfiles } from '../shared/crossEngineTransferProfiles';
+import { crossEngineTransferProfileMutationSchema, readCrossEngineTransferProfiles, type CrossEngineTransferProfileConfiguration } from '../shared/crossEngineTransferProfiles';
 import { tablePresetDocumentSchema, tablePresetListSchema, tablePresetSaveSchema, tablePresetSelectSchema, validateTablePresetBudget, type TablePresetTarget, type TablePresetSource, type TablePresetStoredSnapshot as TablePresetSnapshot, type TablePresetSelect } from '../shared/tablePresets';
 import { mysqlPresetLayoutsSchema, postgresPresetLayoutsSchema, postgresTablePresetDocumentSchema, postgresTablePresetListSchema, postgresTablePresetSaveSchema, postgresTablePresetSelectSchema, type TablePresetSave } from '../shared/tablePresets';
 import { postgresIdentifier, postgresRelationName } from '../shared/postgresSql';
@@ -1768,7 +1768,7 @@ export class LocalStore {
   readPostgresBatchDataTransferProfile(raw: unknown): PostgresTableTransferBatchConfiguration {
     return this.readBoundDataTransferProfile(raw, 'postgres_batch', readPostgresBatchDataTransferProfiles, value => this.postgresDataTransferBindings(value));
   }
-  readCrossEngineTransferProfile(raw: unknown): CrossEngineTransferConfiguration {
+  readCrossEngineTransferProfile(raw: unknown): CrossEngineTransferProfileConfiguration {
     return this.readBoundDataTransferProfile(raw, 'cross_engine', readCrossEngineTransferProfiles, value => this.crossEngineTransferBindings(value));
   }
   readSqliteDataTransferProfile(raw: unknown): SqliteTableTransferConfiguration {
