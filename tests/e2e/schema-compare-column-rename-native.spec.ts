@@ -37,6 +37,12 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
       await right.query('CREATE TABLE ?? (id INT PRIMARY KEY, old_code INT NOT NULL DEFAULT 17 COMMENT ?, UNIQUE KEY uq_code (old_code)) ENGINE=InnoDB', [table, '保留原属性']);
       await right.query('INSERT INTO ?? VALUES (1, 23)', [table]);
     }
+    await source.query('ALTER TABLE rename_bulk_a ADD CONSTRAINT fk_bulk_keep FOREIGN KEY (new_code) REFERENCES rename_bulk_b (new_code)');
+    await right.query('ALTER TABLE rename_bulk_a ADD CONSTRAINT fk_bulk_keep FOREIGN KEY (old_code) REFERENCES rename_bulk_b (old_code)');
+    for (const connection of [source, right]) await connection.query(
+      'CREATE TABLE rename_bulk_link (id INT PRIMARY KEY, parent_code INT, KEY ix_parent (parent_code)) ENGINE=InnoDB');
+    await source.query('ALTER TABLE rename_bulk_link ADD CONSTRAINT fk_bulk_add FOREIGN KEY (parent_code) REFERENCES rename_bulk_b (new_code)');
+    await right.query('INSERT INTO rename_bulk_link VALUES (1,23)');
     await right.query('CREATE TABLE rename_child (id INT PRIMARY KEY, parent_code INT, CONSTRAINT fk_original FOREIGN KEY (parent_code) REFERENCES rename_single (old_code)) ENGINE=InnoDB');
     await right.query('INSERT INTO rename_child VALUES (1, 23)');
     const profile = (index: number, database: string): NetworkConnectionProfile => ({
@@ -129,13 +135,24 @@ test('MySQL 与 MariaDB 原位同步异名字段，保留记录和索引', async
     await expect(button(batch, batchText.batchPlan)).toBeDisabled();
     await search.fill(tables[2]);
     await button(batch, batchText.useSavedColumnPairs).click();
+    await search.fill('rename_bulk_link');
+    const linkLabel = batchText.reviewLabel('rename_bulk_link', 'rename_bulk_link');
+    const linkReview = batch.getByRole('region', { name: linkLabel, exact: true });
+    await button(linkReview, linkLabel + ' · ' + batchText.reviewSelected(0)).click();
+    await linkReview.getByRole('checkbox', { name: '选择 外键 fk_bulk_add', exact: true }).check();
     await button(batch, batchText.batchPlan).click();
+    await expect(batch.getByText(batchText.renameDependency(tables[2], tables[1], 'fk_bulk_keep'), { exact: true })).toBeVisible();
+    await expect(batch.getByText(batchText.renameDependency(tables[2], 'rename_bulk_link', 'fk_bulk_add'), { exact: true })).toBeVisible();
     await confirm.fill(destination);
     await batch.getByRole('checkbox', { name: batchText.batchRisk, exact: true }).check();
     await button(batch, batchText.batchApply).click();
     await expect(batch.getByText(batchText.batchDone, { exact: true })).toBeVisible();
     await expect(batch.getByText(batchText.savedColumnPairs(1), { exact: false })).toHaveCount(0);
-    for (const table of tables) {
+    expect((await right.query("SELECT CONSTRAINT_NAME AS name,COLUMN_NAME AS localColumn,REFERENCED_COLUMN_NAME AS parentColumn FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_NAME IN ('fk_bulk_keep','fk_bulk_add') ORDER BY CONSTRAINT_NAME"))[0])
+      .toEqual([{ name: 'fk_bulk_add', localColumn: 'parent_code', parentColumn: 'new_code' }, { name: 'fk_bulk_keep', localColumn: 'new_code', parentColumn: 'new_code' }]);
+    await expect(right.query('INSERT INTO rename_bulk_link VALUES (2,99)')).rejects.toMatchObject({ errno: 1452 });
+    await expect(right.query('INSERT INTO rename_bulk_a VALUES (3,99)')).rejects.toMatchObject({ errno: 1452 });
+    for (const table of [tables[0], tables[2], tables[1]]) {
       expect((await right.query('SELECT id,new_code FROM ??', [table]))[0]).toEqual([{ id: 1, new_code: 23 }]);
       const [indexes] = await right.query<RowDataPacket[]>("SHOW INDEX FROM ?? WHERE Key_name='uq_code'", [table]);
       expect(indexes).toEqual([expect.objectContaining({ Column_name: 'new_code', Non_unique: 0 })]);

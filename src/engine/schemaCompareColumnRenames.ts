@@ -31,6 +31,11 @@ export function schemaRenameSql(target: SchemaComparisonSnapshot, statements: Sc
   return prefix + clauses.join(',\n  ') + ';';
 }
 
+/** 批量依赖和回读共用同一组已确认的原列名到新列名映射。 */
+export function schemaRenamedColumns(statements: SchemaComparePreview['statements']): Map<string, string> {
+  return new Map(statements.flatMap(({ name, renameColumnFrom }) => renameColumnFrom ? [[renameColumnFrom.toLowerCase(), name]] : []));
+}
+
 /** 从两侧原目录确认独有列，在目标保留列定义，只提交原生改名。 */
 export function previewSchemaColumnRenames(source: SchemaComparisonSnapshot, target: SchemaComparisonSnapshot,
   report: Pick<SchemaCompareResult, 'expiresAt'>, pairs: SchemaCompareColumnPair[]): SchemaComparePreview {
@@ -91,6 +96,6 @@ function renameSignature(snapshot: SchemaComparisonSnapshot, mapping: ReadonlyMa
 
 export function verifySchemaColumnRenames(before: SchemaComparisonSnapshot, after: SchemaComparisonSnapshot,
   statements: SchemaComparePreview['statements']): boolean {
-  const names = new Map(statements.flatMap(({ name, renameColumnFrom }) => renameColumnFrom ? [[renameColumnFrom.toLowerCase(), name]] : []));
+  const names = schemaRenamedColumns(statements);
   return readSchemaCompareForeignKeys(after).complete && renameSignature(before, names) === renameSignature(after, new Map());
 }

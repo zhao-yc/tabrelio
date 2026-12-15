@@ -83,7 +83,7 @@ export interface SchemaCompareScript {
 }
 export interface SchemaCompareBatchPlan {
   plans: SchemaCompareBatchPlanInput['plans'];
-  dependencies: { table: string; parentTable: string; foreignKey: string }[];
+  dependencies: { table: string; parentTable: string; foreignKey: string; parentColumnRename?: true }[];
 }
 export const schemaCompareBatchApplySchema = z.object({
   taskId: z.string().min(1).max(200), ...batchPlanShape,

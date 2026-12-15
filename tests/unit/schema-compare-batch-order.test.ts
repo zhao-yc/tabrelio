@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { orderSchemaCompareBatch } from '../../src/engine/schemaCompareBatchOrder';
+import { readSchemaCompareForeignKeys } from '../../src/engine/schemaCompare';
+import { structureDocumentOf } from '../../src/engine/structureDefinition';
+import { readTableForeignKeyDefinition } from '../../src/engine/tableForeignKeyDefinition';
 import type { SchemaComparePreview } from '../../src/shared/schemaCompare';
 import { comparisonSnapshot as snapshot } from './schema-compare-fixtures';
 
@@ -85,6 +88,28 @@ describe('批量结构同步外键依赖', () => {
     const parent = entry('parent', [], [unique], [['indexes', 'uq']]);
     parent.preview.statements[0].indexChange = 'drop';
     expect(() => orderSchemaCompareBatch([child, parent])).toThrow('完整支持索引');
+  });
+
+  it('按改名后的索引编排新增外键，并只投影已有外键的父列元组', () => {
+    const parent = entry('parent', [unique], [unique], [['columns', 'code']]);
+    parent.target = snapshot([columns, unique].join(', ').replaceAll('`code`', '`old_code`'), 'parent');
+    parent.preview.statements[0].renameColumnFrom = 'old_code';
+    const existing = entry('existing', [childIndex], [childIndex, foreign('old_code', 'parent').replace('(`code`) ON', '(`old_code`) ON')],
+      [['tableOptions', 'COMMENT']]);
+    existing.target.provenForeignKeys = readTableForeignKeyDefinition(structureDocumentOf(existing.target), 'db', existing.target.serverVersion);
+    const addition = entry('addition', [childIndex, foreign('fk_add', 'parent')], [childIndex], [['foreignKeys', 'fk_add']]);
+    const plan = orderSchemaCompareBatch([existing, addition, parent]);
+    expect(plan.order).toEqual([2, 0, 1]);
+    expect(plan.dependencies).toEqual([
+      { table: 'existing', parentTable: 'parent', foreignKey: 'old_code', parentColumnRename: true },
+      { table: 'addition', parentTable: 'parent', foreignKey: 'fk_add', parentColumnRename: true },
+    ]);
+    const expected = plan.expectedTargets!.get(0)!;
+    expect(expected.source).toBe(existing.target.source.replace('REFERENCES `parent` (`old_code`)', 'REFERENCES `parent` (`code`)'));
+    expect(readSchemaCompareForeignKeys(expected).foreignKeys[0]).toMatchObject({ name: 'old_code', childColumnNames: ['code'], parentColumnNames: ['code'] });
+    expect(plan.expectedTargets?.has(1)).toBe(false);
+    addition.source.source = addition.source.source.replace('REFERENCES `parent` (`code`)', 'REFERENCES `parent` (`old_code`)');
+    expect(() => orderSchemaCompareBatch([addition, parent])).toThrow('完整支持索引');
   });
 
   it('缺失或未选择的父键及 MySQL 8.4 的非标准父键阻止开始批量执行', () => {

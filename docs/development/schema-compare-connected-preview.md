@@ -12,7 +12,9 @@
 
 MySQL 8.0／8.4 和 MariaDB 10.11／11.4 的普通 InnoDB 目标表可在单表比较或多表的逐表明细中使用「配对异名字段」。选择来源独有字段和目标已有字段，点击「添加字段配对」。预览用服务器原生 `RENAME COLUMN`，保留目标字段类型、原值和索引。每张表的多组配对合并到一条 ALTER。其它字段差异可在改名后重新比较。
 
-执行前重新读取来源字段，再在目标表写锁内核对原预览。涉及未能确认的表达式依赖或目标定义变化时停止执行。视图、触发器和例程中使用旧列名的引用需要事先核对。批量同步逐表提交。有子表依赖父表待改名字段时，先同步父表，再重新比较子表。 [MySQL 字段改名](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+执行前重新读取来源字段，再在目标表写锁内核对原预览。涉及未能确认的表达式依赖或目标定义变化时停止执行。视图、触发器和例程中使用旧列名的引用需要事先核对。 [MySQL 字段改名](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) · [MariaDB ALTER TABLE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table)
+
+在同一批次内，可先改名父键字段，再同步引用该字段的子表。预览按改名后的支持索引编排已有和新增外键。父表改名提交后，应用核对服务器是否准确更新子表引用，再执行子表自己的变更。每张表的 ALTER 分别提交，检测到额外的目标变化时停止后续操作。
 
 多表清单可以把每对已有表的异名字段配对保存在「结构比较方案」中。从逐表明细或单表详情添加配对后，返回清单即可另存或更新方案。载入或交换比较方向时，重新核对字段是否仍分别为来源独有和目标独有。核对失败时保留当前清单和预览。
 

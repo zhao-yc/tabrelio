@@ -245,9 +245,9 @@ export class SchemaCompareTasks {
           plan.preview.statements.some(statement => !isSchemaRowFormat(statement) && (statement.category !== 'tableOptions' || statement.name !== 'COMMENT')))
         throw Error(`触发器依赖的目标表 ${JSON.stringify(snapshot.target.target.table)} 同批还有影响定义的变更，请先同步该表结构，再重新比较触发器。`);
     }
-    const { order, dependencies } = orderSchemaCompareBatch(entries.map(({ snapshot, plan }) =>
+    const { order, dependencies, expectedTargets } = orderSchemaCompareBatch(entries.map(({ snapshot, plan }) =>
       ({ source: snapshot.source, target: snapshot.target, preview: plan.preview })));
-    return { entries, targets, first, order, dependencies, triggerEntries, triggerLocks };
+    return { entries, targets, first, order, dependencies, triggerEntries, triggerLocks, expectedTargets };
   }
 
   planBatch(input: unknown, revision: number, owner: string): SchemaCompareBatchPlan {
@@ -281,7 +281,7 @@ export class SchemaCompareTasks {
     const write = this.host.writeBatch;
     if (!write) throw Error('批量结构同步不可用');
     if (this.batchBytes) throw Error('已有批量结构同步正在执行');
-    const { entries, targets, first, order, triggerEntries, triggerLocks } = this.resolveBatch(checked, revision, owner);
+    const { entries, targets, first, order, triggerEntries, triggerLocks, expectedTargets } = this.resolveBatch(checked, revision, owner);
     if (order.some((index, position) => index !== position)) throw Error('批量执行顺序与父键依赖不符，请先重新生成批量预览并核对顺序');
     const result: SchemaCompareBatchApplyResult = { status: 'incomplete',
       tables: targets.map(target => ({ target, status: 'not-sent', changed: 0, warningCount: null })) };
@@ -326,7 +326,8 @@ export class SchemaCompareTasks {
         for (const { index, snapshot, triggers, crossFamily, proofs } of guards) {
           current = index;
           check();
-          const target: SchemaComparisonSnapshot = normalized || prepared.length ? { ...snapshot.target, originalMode: first.normalizedMode } : snapshot.target;
+          const definition = execute ? expectedTargets?.get(index) ?? snapshot.target : snapshot.target;
+          const target: SchemaComparisonSnapshot = normalized || prepared.length ? { ...definition, originalMode: first.normalizedMode } : definition;
           prepared.push({ index, change: await prepareSchemaTriggerChanges(context, target, triggers, proofs, crossFamily) });
         }
         if (!execute) return;
@@ -355,7 +356,8 @@ export class SchemaCompareTasks {
           current = index;
           submitted = false;
           check();
-          const target = { ...snapshot.target, originalMode: first.normalizedMode };
+          // 父表成功回读后，只接受预览已核对的原生外键引用变化，其余定义仍与预览严格一致。
+          const target = { ...(expectedTargets?.get(index) ?? snapshot.target), originalMode: first.normalizedMode };
           const receipt = await applySchemaSynchronization(context, snapshot.source, target, plan.preview, plan.sql, () => sending(index), check);
           if (!record(index, receipt)) return;
         }

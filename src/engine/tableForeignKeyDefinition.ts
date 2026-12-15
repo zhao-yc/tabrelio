@@ -7,6 +7,8 @@ export interface ParsedForeignKey {
   range: DefinitionRange; rawSql: string; name?: string;
   /** 相对 rawSql 的父表标识符范围，包含显式库名。 */
   referenceRange?: DefinitionRange;
+  /** 相对 rawSql 的父列标识符范围，与父列名称逐项对应。 */
+  parentColumnRanges?: DefinitionRange[];
   childColumnNames: string[]; parentTarget?: { database: string; table: string }; parentColumnNames: string[];
   onUpdate?: ForeignKeyAction; onDelete?: ForeignKeyAction; opaqueReasons: string[];
 }
@@ -45,13 +47,14 @@ function knownOtherConstraint(tokens: TableDefinitionToken[]): boolean {
 }
 
 /** 外键只接受完整有序列名元组，表达式、前缀、方向和重复列均保留只读。 */
-function names(tokens: TableDefinitionToken[], start: number): { names: string[]; end: number } | undefined {
+function names(tokens: TableDefinitionToken[], start: number): { names: string[]; ranges: DefinitionRange[]; end: number } | undefined {
   if (!symbol(tokens[start], '(')) return;
-  const values: string[] = []; let cursor = start + 1;
+  const values: string[] = [], ranges: DefinitionRange[] = []; let cursor = start + 1;
   while (cursor < tokens.length) {
     if (!isName(tokens[cursor]) || values.length >= 32 || values.includes(tokens[cursor].value)) return;
-    values.push(tokens[cursor++].value);
-    if (symbol(tokens[cursor], ')')) return { names: values, end: cursor + 1 };
+    const { value, start, end } = tokens[cursor++];
+    values.push(value); ranges.push({ start, end });
+    if (symbol(tokens[cursor], ')')) return { names: values, ranges, end: cursor + 1 };
     if (!symbol(tokens[cursor++], ',')) return;
   }
 }
@@ -96,7 +99,7 @@ function parseForeignKey(document: TableColumnDefinitionDocument, range: Definit
   result.parentTarget = { database: parentDatabase, table: parentTable };
   const parent = names(tokens, cursor);
   if (!parent || parent.names.length !== child.names.length) return fail('父子字段元组数量或形式不匹配');
-  result.parentColumnNames = parent.names; cursor = parent.end;
+  result.parentColumnNames = parent.names; result.parentColumnRanges = parent.ranges; cursor = parent.end;
   const seen = new Set<string>();
   while (cursor < tokens.length) {
     if (word(tokens[cursor]) !== 'ON') return fail('外键包含 MATCH 或其它未证明属性');
