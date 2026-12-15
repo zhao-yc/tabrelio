@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareSqliteColumns, sqliteStructureColumnOrder, sqliteStructureColumnRenames } from '../../src/renderer/sqliteStructureColumnsCompare';
+import { compareSqliteColumns, sqliteStructureColumnActions, sqliteStructureColumnOrder, sqliteStructureColumnRenames } from '../../src/renderer/sqliteStructureColumnsCompare';
 import type { SqliteColumnsInspectOutput } from '../../src/shared/sqliteColumns';
 
 function catalogue(connectionId: string, table: string, generated: string, storage: 'VIRTUAL' | 'STORED' | 'ORDINARY'): SqliteColumnsInspectOutput {
@@ -96,6 +96,20 @@ describe('SQLite结构比较的手动异名字段配对', () => {
       inspected[1], inspected[3], inspected[4],
     ]);
     expect(sqliteStructureColumnRenames(inspected, new Map())).toBe(inspected);
+  });
+
+  it('异名普通字段只在原生版本支持时提供可空性，且修改使用新字段名', () => {
+    const source = catalogue('source', 'source_table', '', 'ORDINARY');
+    const target = catalogue('target', 'target_table', '', 'ORDINARY');
+    source.columns[2] = { ...source.columns[2], name: 'caption', notNull: true };
+    source.tableSql = source.tableSql.replace('computed INTEGER', 'caption INTEGER NOT NULL');
+    const pair = new Map([['caption', 'computed']]);
+    const paired = () => sqliteStructureColumnRenames(compareSqliteColumns(source, target), pair).find(row => row.name === 'caption')!;
+    const rename = { kind: 'rename', name: 'computed', newName: 'caption' };
+    expect(sqliteStructureColumnActions(paired())).toEqual([rename]);
+    expect(sqliteStructureColumnActions(paired(), true)).toEqual([rename, { kind: 'nullable', name: 'caption', nullable: false }]);
+    target.capabilities.alterNullability = false;
+    expect(sqliteStructureColumnActions(paired(), true)).toEqual([rename]);
   });
 
   it('原生重命名加上的字段名引号不产生额外结构差异', () => {

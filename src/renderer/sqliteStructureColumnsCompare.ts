@@ -16,6 +16,8 @@ export interface SqliteColumnDifference {
   rebuild?: SqliteTableRebuildChange;
   addition?: SqliteTableRebuildAddition;
   requiredConstraints?: readonly string[];
+  nativeNullable?: boolean;
+  pairedNullable?: boolean;
 }
 
 const fold = (name: string) => name.replace(/[A-Z]/g, letter => letter.toLowerCase());
@@ -43,9 +45,21 @@ export function sqliteStructureColumnRenames(differences: readonly SqliteColumnD
     const action = { kind: 'rename' as const, name: targetName, newName: item.name };
     if (!sqliteColumnsActionsSchema.safeParse([action]).success) return item;
     paired.add(targetName);
-    return { name: item.name, source: item.source, target: target.target, action };
+    const pairedNullable = item.nativeNullable !== undefined && target.nativeNullable !== undefined &&
+      item.nativeNullable !== target.nativeNullable ? item.nativeNullable : undefined;
+    return { name: item.name, source: item.source, target: target.target, action,
+      ...(pairedNullable !== undefined ? { pairedNullable } : {}) };
   });
   return merged.filter(item => !paired.has(item.name));
+}
+
+/** 原生 ALTER 使用改名后的准确字段名，两步进入同一个目标事务。 */
+export function sqliteStructureColumnActions(change: SqliteColumnDifference, withNullability = false): SqliteColumnsAction[] {
+  const { action, pairedNullable } = change;
+  if (!action) return [];
+  if (withNullability && action.kind === 'rename' && pairedNullable !== undefined)
+    return [action, { kind: 'nullable', name: action.newName, nullable: pairedNullable }];
+  return [action];
 }
 
 export function sqliteStructureColumnAdditions(changes: readonly SqliteColumnDifference[]): SqliteTableRebuildAddition[] {
@@ -214,8 +228,13 @@ export function compareSqliteColumns(source: Catalogue, target: Catalogue, allow
     }
     const display = (value: typeof donor) => value?.declaration?.sql ?? (value && value.column.name + ' ' + value.column.declaredType +
       (value.column.notNull ? ' NOT NULL' : '') + (value.column.defaultSql === null ? '' : ' DEFAULT ' + value.column.defaultSql));
+    const unmatched = donor && current ? undefined : donor ?? current;
+    // 只对原生可修改的普通列提供可空性选择，已有复合定义仍由原重建路径处理。
+    const nativeNullable = !target.readOnly && target.capabilities.alterNullability && unmatched?.declaration?.simple &&
+      unmatched.column.primaryKey === 0 && unmatched.column.hidden === 0 ? !unmatched.column.notNull : undefined;
     differences.push({ name: donor?.column.name ?? current!.column.name, source: display(donor), target: display(current),
       action: target.readOnly ? undefined : action, rebuild: target.readOnly ? undefined : rebuild,
+      ...(nativeNullable !== undefined ? { nativeNullable } : {}),
       ...(addition && !target.readOnly ? { addition, ...(requiredConstraints ? { requiredConstraints } : {}) } : {}) });
   }
   return differences;

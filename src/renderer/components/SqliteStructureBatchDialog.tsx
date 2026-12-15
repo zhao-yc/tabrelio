@@ -14,7 +14,7 @@ import { applySqliteStructureSync } from '../sqliteStructureSync';
 import { sqliteStructureSyncObjectLimit } from '../../shared/sqliteStructureSync';
 import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
-import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
+import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnActions, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
   sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks, type SqliteCheckDifference } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques, type SqliteUniqueDifference } from '../sqliteStructureUniquesCompare';
@@ -48,7 +48,7 @@ type TableWriter = 'indexes' | 'columns' | 'rebuild';
 type Writer = TableWriter | 'triggers';
 type SelectionWriter = typeof differenceWriters[number];
 type DifferenceFilter = SelectionWriter | 'all';
-type DifferenceSelection = Partial<Record<SelectionWriter, Map<string, Set<string>>>>;
+type DifferenceSelection = Partial<Record<SelectionWriter | 'pairedNullability', Map<string, Set<string>>>>;
 type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[]; withData?: true } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
   { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
@@ -168,6 +168,18 @@ type TableChanges = { pair: SqliteStructurePair; columns: SqliteColumnDifference
 const hasColumnSelection = (group: TableChanges) => !!(group.columnOrder || group.columns.length || group.checks.length || group.uniques.length || group.primary.length || group.foreign.length);
 const selectableColumn = (column: SqliteColumnDifference) => !!(column.action || column.rebuild || column.addition);
 
+/** 附带可空性仅随仍被勾选的重命名有效。重新配对或清除字段时一起清除。 */
+function retainPairedNullability(picked: DifferenceSelection, columns: DifferenceSelection['columns']) {
+  if (!picked.pairedNullability?.size) return;
+  const kept = new Map<string, Set<string>>();
+  for (const [table, fields] of picked.pairedNullability) {
+    const selected = columns?.get(table);
+    const names = new Set([...fields].filter(name => selected?.has(name)));
+    if (names.size) kept.set(table, names);
+  }
+  if (kept.size) return kept;
+}
+
 /** 批选和重新比较都沿用逐项勾选的有效差异。 */
 function selectableItems(writer: Exclude<SelectionWriter, 'order'>, difference: Difference, includeRemoval: boolean) {
   switch (writer) {
@@ -236,6 +248,7 @@ function retainSelections(picked: DifferenceSelection, previous: Map<string, Dif
     }
     if (tables.size) retained[writer] = tables;
   }
+  retained.pairedNullability = retainPairedNullability(picked, retained.columns);
   return { retained, removed };
 }
 
@@ -297,7 +310,7 @@ async function previewSelected<Catalogue extends { catalogueId: string }, Change
   groups: { pair: SqliteStructurePair; changes: Change[] }[], writer: Writer, nextTask: () => string, services: {
     inspect(input: SqliteStructureSelection & { database: 'main'; taskId: string }): Promise<Catalogue>;
     compare(source: Catalogue, target: Catalogue, chosen: readonly Change[]): readonly Change[];
-    actions(change: Change): Action[];
+    actions(change: Change, pair: SqliteStructurePair): Action[];
     preview(input: Selection<Action> & { additional?: Selection<Action>[]; taskId: string }): Promise<Output>;
     changed: string;
   },
@@ -311,7 +324,7 @@ async function previewSelected<Catalogue extends { catalogueId: string }, Change
       const right = await services.inspect({ ...pair.target, database: 'main', taskId: nextTask() });
       catalogues.push(right.catalogueId);
       if (!sameSelectedChanges(changes, services.compare(left, right, changes))) throw Error(services.changed);
-      selections.push({ catalogueId: right.catalogueId, actions: changes.flatMap(services.actions) });
+      selections.push({ catalogueId: right.catalogueId, actions: changes.flatMap(change => services.actions(change, pair)) });
     }
     const [first, ...additional] = selections;
     const data = await services.preview({ ...first, ...(additional.length ? { additional } : {}), taskId: nextTask() });
@@ -615,16 +628,17 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       chosen.delete(column);
       if (targetColumn) chosen.delete(targetColumn);
       tables.set(table, chosen);
-      return { ...previous, columns: tables };
+      return { ...previous, columns: tables, pairedNullability: retainPairedNullability(previous, tables) };
     });
   }
-  function toggleDifference(writer: SelectionWriter, table: string, name: string, checked: boolean) {
+  function toggleDifference(writer: SelectionWriter | 'pairedNullability', table: string, name: string, checked: boolean) {
     clearPlan(); setReceipt(''); setError('');
     setPicked(previous => {
       const tables = new Map(previous[writer]), current = new Set(tables.get(table));
       if (checked) current.add(name); else current.delete(name);
       tables.set(table, current);
-      return { ...previous, [writer]: tables };
+      return writer === 'columns' ? { ...previous, columns: tables, pairedNullability: retainPairedNullability(previous, tables) } :
+        { ...previous, [writer]: tables };
     });
   }
 
@@ -651,7 +665,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       next[writer] = tables;
     }
     if (!changed) return;
-    clearPlan(); setError(''); setReceipt(''); setPicked(next);
+    clearPlan(); setError(''); setReceipt(''); setPicked({ ...next, pairedNullability: retainPairedNullability(next, next.columns) });
   }
   /** 批量补建先核对表和视图的共享目标名及数量，失败时保留当前清单和预览。 */
   function choose(next: Set<string>, nextViews = selectedViews, bulkCreate = false) {
@@ -983,7 +997,8 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           inspect: input => invoke('sqlite.columns.inspect', input),
           compare: (left, right, changes) => sqliteStructureColumnRenames(compareSqliteColumns(left, right),
             new Map(changes.flatMap(change => change.action?.kind === 'rename' ? [[change.name, change.action.name] as const] : []))),
-          actions: change => change.action ? [change.action] : [], preview: input => invoke('sqlite.columns.preview', {
+          actions: (change, pair) => sqliteStructureColumnActions(change, picked.pairedNullability?.get(pair.source.table)?.has(change.name)),
+          preview: input => invoke('sqlite.columns.preview', {
             ...input, ...(columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')) ? { confirmDrop: true as const } : {}),
           }), changed: text.columnChanged,
         });
@@ -1255,6 +1270,11 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                   <SqliteStructureColumnPair table={row.source} column={column.name} targets={renameChoices.targets} pairs={columnRenames.get(row.source)}
                     editing={editingColumnPair?.table === row.source && editingColumnPair.column === column.name}
                     disabled={locked || !selected.has(row.source)}
+                    nullability={column.pairedNullable !== undefined ? {
+                      nullable: column.pairedNullable, checked: picked.pairedNullability?.get(row.source)?.has(column.name) ?? false,
+                      disabled: !picked.columns?.get(row.source)?.has(column.name),
+                      onChange: checked => toggleDifference('pairedNullability', row.source, column.name, checked),
+                    } : undefined}
                     onToggle={() => setEditingColumnPair(previous => previous?.table === row.source && previous.column === column.name
                       ? undefined : { table: row.source, column: column.name })}
                     onChange={targetColumn => pairColumn(row.source, column.name, targetColumn)}/>}
@@ -1344,7 +1364,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
         {combined && <p>{text.combinedCounts(combined.added, combined.removed)}</p>}
         {combinedTriggers && <ul>{combinedTriggers.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>)}</ul>}
         {removedColumns !== undefined && <p>{common.dropColumnWarning(removedColumns)}</p>}
-        {reviewed.kind === 'columns' && reviewed.data.renamed > 0 && <p>{common.renameColumnSnapshot}</p>}
+        {reviewed.kind === 'columns' && reviewed.data.renamed > 0 && <p>{reviewed.data.nullabilityChanged > 0 ? common.renameNullableSnapshot : common.renameColumnSnapshot}</p>}
         {reviewed.kind === 'triggers' ? <ol>{reviewed.data.triggers?.map(item => <li key={item.name}>{item.table} · {item.name} · {actionLabels[item.action]}</li>) ??
           <li>{reviewed.data.target.name} · {actionLabels[reviewed.data.action]}</li>}</ol> :
           <ol>{(reviewed.data.tables ?? (reviewed.kind === 'create' && createdViews ? [] : [reviewed.data.target.table])).map(name => <li key={name}>{name}</li>)}

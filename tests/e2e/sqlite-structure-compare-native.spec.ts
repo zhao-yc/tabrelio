@@ -347,8 +347,8 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
   const sourcePath = join(realpathSync(dataDir), '字段配对来源.sqlite'), targetPath = join(realpathSync(dataDir), '字段配对目标.sqlite');
   const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
   try {
-    source.exec("CREATE TABLE inventory(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, title TEXT, added TEXT DEFAULT '新增');");
-    target.exec(`CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT UNIQUE, label TEXT, retired BLOB);
+    source.exec("CREATE TABLE inventory(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, title TEXT NOT NULL DEFAULT '标题默认值', added TEXT DEFAULT '新增');");
+    target.exec(`CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT UNIQUE, label TEXT DEFAULT '标题默认值', retired BLOB);
       CREATE INDEX inventory_lookup ON inventory(code,label);
       CREATE VIEW inventory_read AS SELECT code AS current_code,label AS current_label FROM inventory;
       CREATE TABLE label_lookup(title TEXT);
@@ -404,15 +404,20 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
     const restored = new DatabaseSync(sourcePath);
     try { restored.exec('ALTER TABLE inventory RENAME COLUMN interim_code TO sku'); } finally { restored.close(); }
     const sourceBytes = readFileSync(sourcePath);
-    const reviewRenames = async () => {
+    const reviewRenames = async (syncNullable = false) => {
       await compare.click();
       await pickRenames();
       await field('added').check();
+      const nullable = single.getByRole('checkbox', { name: text.pairedNullabilityName('title'), exact: true });
+      await expect(nullable).not.toBeChecked();
+      if (syncNullable) await nullable.check();
       await preview.click();
       const sql = single.locator('.pg-create-sql');
       await expect(sql).toContainText('RENAME COLUMN "code" TO "sku"');
       await expect(sql).toContainText('RENAME COLUMN "label" TO "title"');
       await expect(sql).toContainText('ADD COLUMN "added"');
+      if (syncNullable) await expect(sql).toContainText('RENAME COLUMN "label" TO "title";\n\nALTER TABLE main."inventory" ALTER COLUMN "title" SET NOT NULL');
+      else await expect(sql).not.toContainText('SET NOT NULL');
     };
     const apply = async () => {
       await single.getByLabel(text.confirmation, { exact: true }).fill('main.inventory');
@@ -430,8 +435,24 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
     const repair = new DatabaseSync(targetPath);
     try {
       repair.exec('DROP VIEW inventory_ambiguous; CREATE VIEW inventory_ambiguous AS SELECT inventory.label FROM inventory CROSS JOIN label_lookup;');
+      repair.exec("INSERT INTO inventory(id,code,label) VALUES(2,'空标题',NULL)");
     } finally { repair.close(); }
-    await reviewRenames();
+    const beforeNullFailure = readFileSync(targetPath);
+    await reviewRenames(true);
+    await apply();
+    await expect(single.getByText('SQLite原生字段约束拒绝本批修改，原整批事务已确认回滚。', { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .find(task => task.sqliteColumns?.requestedStatements === 4 && task.sqliteColumns.phase === 'rolled-back')?.sqliteColumns))
+      .toMatchObject({ completedStatements: 2, rollbackAcknowledged: true });
+    expect(readFileSync(targetPath)).toEqual(beforeNullFailure);
+    const removeNull = new DatabaseSync(targetPath);
+    try { removeNull.exec('DELETE FROM inventory WHERE id=2'); } finally { removeNull.close(); }
+    await reviewRenames(true);
+    const nullable = single.getByRole('checkbox', { name: text.pairedNullabilityName('title'), exact: true });
+    await nullable.uncheck();
+    await expect(single.locator('.pg-create-sql')).toHaveCount(0);
+    await nullable.check();
+    await preview.click();
     await apply();
     await expect(single.getByText(columnMessages.committed, { exact: true })).toBeVisible();
     const db = new DatabaseSync(targetPath);
@@ -439,6 +460,9 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
       expect(db.prepare('SELECT CAST(id AS TEXT) AS id,sku,title,hex(retired) AS raw,added FROM inventory INDEXED BY inventory_lookup').all())
         .toEqual([{ id: '9007199254740993', sku: '商品一', title: '原标题', raw: '00FF80', added: '新增' }]);
       expect(db.prepare('SELECT * FROM inventory_read').get()).toEqual({ current_code: '商品一', current_label: '原标题' });
+      expect(db.prepare("SELECT \"notnull\" AS required,dflt_value AS defaultSql FROM pragma_table_xinfo('inventory') WHERE name='title'").get())
+        .toEqual({ required: 1, defaultSql: "'标题默认值'" });
+      expect(() => db.exec("INSERT INTO inventory(id,sku,title) VALUES(2,'拒绝空标题',NULL)")).toThrow(/NOT NULL constraint failed/);
       expect(db.prepare("SELECT \"to\" FROM pragma_foreign_key_list('child')").get()).toEqual({ to: 'sku' });
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(db.prepare('SELECT COUNT(*) AS count FROM audit').get()).toEqual({ count: 0 });
@@ -466,13 +490,13 @@ test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时�
   const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
   try {
     source.exec(`CREATE TABLE a_parent(id INTEGER PRIMARY KEY, sku TEXT UNIQUE, memo TEXT DEFAULT '保留');
-      CREATE TABLE z_child(id INTEGER PRIMARY KEY, parent_sku TEXT REFERENCES a_parent(sku));`);
+      CREATE TABLE z_child(id INTEGER PRIMARY KEY, parent_sku TEXT REFERENCES a_parent(sku), tag TEXT DEFAULT '原标记');`);
     target.exec(`CREATE TABLE a_parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE);
-      CREATE TABLE z_child(id INTEGER PRIMARY KEY, ref TEXT REFERENCES a_parent(code));
+      CREATE TABLE z_child(id INTEGER PRIMARY KEY, ref TEXT REFERENCES a_parent(code), marker TEXT NOT NULL DEFAULT '原标记');
       CREATE INDEX child_ref ON z_child(ref);
       CREATE TABLE lookup(parent_sku TEXT); INSERT INTO lookup VALUES('用于联接');
       CREATE VIEW child_lookup AS SELECT ref AS linked FROM z_child CROSS JOIN lookup;
-      INSERT INTO a_parent VALUES(9007199254740993,'精确值'); INSERT INTO z_child VALUES(1,'精确值');`);
+      INSERT INTO a_parent VALUES(9007199254740993,'精确值'); INSERT INTO z_child(id,ref) VALUES(1,'精确值');`);
   } finally { source.close(); target.close(); }
   const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
   try {
@@ -492,12 +516,19 @@ test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时�
       await expect(field(table, original)).toHaveCount(0);
       await field(table, column).check();
     }
+    await row('z_child').getByRole('button', { name: batch.openColumnPair('z_child', 'tag'), exact: true }).click();
+    await row('z_child').getByLabel(batch.pairColumn('z_child', 'tag'), { exact: true }).selectOption('marker');
+    await field('z_child', 'tag').check();
+    const nullable = row('z_child').getByRole('checkbox', { name: text.pairedNullabilityName('tag', 'z_child'), exact: true });
+    await expect(nullable).not.toBeChecked();
+    await nullable.check();
     await field('a_parent', 'memo').check();
     const apply = async () => {
       await preview.click();
       const sql = dialog.locator('.pg-create-sql');
       await expect(sql).toContainText('ALTER TABLE main."a_parent" RENAME COLUMN "code" TO "sku"');
       await expect(sql).toContainText('ALTER TABLE main."z_child" RENAME COLUMN "ref" TO "parent_sku"');
+      await expect(sql).toContainText('ALTER TABLE main."z_child" RENAME COLUMN "marker" TO "tag";\n\nALTER TABLE main."z_child" ALTER COLUMN "tag" DROP NOT NULL');
       await expect(sql).toContainText('ADD COLUMN "memo"');
       await expect(dialog.locator('ol > li')).toHaveText(['a_parent', 'z_child']);
       const confirmation = dialog.getByLabel(batch.columnConfirmation, { exact: true });
@@ -509,7 +540,7 @@ test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时�
     await expect(dialog.getByText(columnMessages.rolledBack, { exact: true })).toBeVisible();
     await expect.poll(() => page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
       .find(task => task.sqliteColumns?.phase === 'rolled-back')?.sqliteColumns)).toMatchObject({
-      tables: ['a_parent', 'z_child'], requestedStatements: 3, completedStatements: 2, rollbackAcknowledged: true,
+      tables: ['a_parent', 'z_child'], requestedStatements: 5, completedStatements: 2, rollbackAcknowledged: true,
     });
     expect(readFileSync(targetPath)).toEqual(targetBytes);
 
@@ -528,7 +559,9 @@ test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时�
       expect(db.prepare('SELECT "from","to" FROM pragma_foreign_key_list(\'z_child\')').get())
         .toEqual({ from: 'parent_sku', to: 'sku' });
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-      expect(() => db.exec("INSERT INTO z_child VALUES(2,'未知')")).toThrow(/FOREIGN KEY constraint failed/);
+      expect(() => db.exec("INSERT INTO z_child(id,parent_sku) VALUES(2,'未知')")).toThrow(/FOREIGN KEY constraint failed/);
+      db.exec("INSERT INTO z_child VALUES(2,'精确值',NULL)");
+      expect(db.prepare('SELECT tag FROM z_child ORDER BY id').all()).toEqual([{ tag: '原标记' }, { tag: null }]);
     } finally { db.close(); }
     await compare.click();
     for (const table of ['a_parent', 'z_child']) {

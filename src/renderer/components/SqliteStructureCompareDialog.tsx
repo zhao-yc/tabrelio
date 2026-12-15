@@ -7,7 +7,7 @@ import { bindSqliteTriggerDefinition, sqliteObjectsTargetSchema, type SqliteObje
 import type { SqliteTableRebuildOutcome, SqliteTableRebuildPreviewOutput } from '../../shared/sqliteTableRebuild';
 import type { SqliteTableCreateOutcome } from '../../shared/sqliteTableCreate';
 import { compareSqliteIndexes } from '../sqliteStructureCompare';
-import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
+import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnActions, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
   sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques } from '../sqliteStructureUniquesCompare';
@@ -98,6 +98,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const [scope, setScope] = useState<Scope>('indexes');
   const [comparison, setComparison] = useState<Comparison>();
   const [columnRenames, setColumnRenames] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [pairedNullability, setPairedNullability] = useState<ReadonlySet<string>>(() => new Set());
   const [editingColumnPair, setEditingColumnPair] = useState('');
   const [foreignParentMappings, setForeignParentMappings] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [preview, setPreview] = useState<Preview>();
@@ -143,7 +144,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const validTriggerName = !!triggerTargetName && sqliteObjectsTargetSchema.shape.name.safeParse(triggerTargetName).success;
   const indexActions = indexes.filter(item => selected.has(item.name)).flatMap(item => item.actions);
   const chosenColumns = columns.filter(item => selected.has(item.name));
-  const columnActions = chosenColumns.flatMap(item => item.action ? [item.action] : []);
+  const columnActions = chosenColumns.flatMap(item => sqliteStructureColumnActions(item, pairedNullability.has(item.name)));
   const rebuildChanges = chosenColumns.flatMap(item => item.rebuild ? [item.rebuild] : []);
   const chosenChecks = checks.filter(item => selected.has(item.key));
   const checkEdits = chosenChecks.flatMap(item => item.edit ? [item.edit] : []);
@@ -165,7 +166,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const hasActions = !!(columnOrder || indexActions.length || columnActions.length || rebuildChanges.length || additions.length || checkEdits.length || uniqueEdits.length || primaryKeyEdit || foreignKeyEdits.length || selectedTrigger?.action && validTriggerName);
   const inspected = report && [tableStructure(report.source), tableStructure(report.target)];
   const rows = scope === 'columns' ? columns.map(item => ({
-    name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition),
+    name: item.name, source: item.source, target: item.target, selectable: !!(item.action || item.rebuild || item.addition), pairedNullable: item.pairedNullable,
     summary: item.addition && 'generation' in item.addition ? text.addGenerated(item.addition.generation.storage) :
       item.action?.kind === 'add' || item.addition ? text.create : item.action?.kind === 'drop' ? text.dropColumn :
         item.action?.kind === 'rename' ? text.renameColumn(item.action.name, item.action.newName) :
@@ -192,7 +193,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
   const locked = busy || unknown;
   const reviewed = report ? preview : undefined, plan = reviewed?.data;
   const objectPlan = reviewed?.scope === 'objects' ? reviewed.data : undefined;
-  const dropPlan = reviewed?.scope === 'columns' && 'confirmDrop' in reviewed.data && reviewed.data.confirmDrop ? reviewed.data : undefined;
+  const columnPlan = reviewed?.scope === 'columns' && 'nullabilityChanged' in reviewed.data ? reviewed.data : undefined;
+  const dropPlan = columnPlan?.confirmDrop ? columnPlan : undefined;
   const removedColumns = reviewed?.scope === 'rebuild' && 'removedColumns' in reviewed.data ? reviewed.data.removedColumns : dropPlan?.removed;
   const acknowledged = !objectPlan || objectPlan.requiredAcknowledgements.every(item => acknowledgements.includes(item));
 
@@ -208,6 +210,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     setComparison(undefined); setSelected(new Set()); setPreview(undefined); setConfirmation(''); setAcknowledgements([]); setTriggerName('');
     setForeignParentMappings(new Map());
     setColumnRenames(new Map());
+    setPairedNullability(new Set());
     setEditingColumnPair('');
     setAlignColumns(false);
     if (previous.catalogue) void release(previous.catalogue);
@@ -225,12 +228,20 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
     if (targetName) next.set(name, targetName);
     else next.delete(name);
     setColumnRenames(next);
+    selectPairedNullability(name, false);
     // 配对改变写入动作，清除相应新增及删除，再让用户勾选重命名。
     setSelected(previous => {
       const chosen = new Set(previous);
       chosen.delete(name);
       if (targetName) chosen.delete(targetName);
       return chosen;
+    });
+  }
+  function selectPairedNullability(name: string, checked: boolean) {
+    setPairedNullability(previous => {
+      const next = new Set(previous);
+      if (checked) next.add(name); else next.delete(name);
+      return next;
     });
   }
   function committed(result: SqliteIndexesOutcome | SqliteColumnsOutcome | SqliteTableRebuildOutcome, version: number, writer: WriteScope) {
@@ -419,6 +430,7 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
           checked={selected.has(item.name)} onChange={event => {
             clearPlan();
             if (scope === 'triggers') { setSelected(new Set([item.name])); setTriggerName(item.name); return; }
+            if (scope === 'columns' && !event.target.checked) selectPairedNullability(item.name, false);
             const next = new Set(selected); if (event.target.checked) next.add(item.name); else next.delete(item.name); setSelected(next);
           }}/>{item.name}</label><p>{item.summary}</p></th>
           <td>{item.source ? <pre>{item.source}</pre> : '—'}</td>
@@ -426,6 +438,10 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
             {report.scope === 'columns' && !report.target.readOnly && renameSources.has(item.name) && renameTargets.length > 0 &&
               <SqliteStructureColumnPair column={item.name} targets={renameTargets} pairs={columnRenames}
                 editing={editingColumnPair === item.name} disabled={locked}
+                nullability={'pairedNullable' in item && typeof item.pairedNullable === 'boolean' ? {
+                  nullable: item.pairedNullable, checked: pairedNullability.has(item.name), disabled: !selected.has(item.name),
+                  onChange: checked => { clearPlan(); selectPairedNullability(item.name, checked); },
+                } : undefined}
                 onToggle={() => setEditingColumnPair(previous => previous === item.name ? '' : item.name)}
                 onChange={targetName => pairColumn(item.name, targetName)}/>}
           </td></tr>)}
@@ -450,7 +466,8 @@ function SqliteTableStructureCompareDialog({ connections, versions, onApplied, o
       })}
       {plan && <fieldset disabled={locked}>
         <p>{objectPlan ? text.triggerSnapshot : reviewed?.scope === 'rebuild' ? text.rebuildSnapshot :
-          reviewed?.scope === 'columns' && renamesColumns ? text.renameColumnSnapshot : scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
+          columnPlan?.renamed ? (columnPlan.nullabilityChanged > 0 ? text.renameNullableSnapshot : text.renameColumnSnapshot) :
+            scope === 'columns' ? text.columnSnapshot : text.sourceSnapshot}</p>
         {removedColumns !== undefined && <p>{text.dropColumnWarning(removedColumns)}</p>}
         {'warnings' in plan && plan.warnings.map(warning => <p key={warning}>{warning}</p>)}
         <pre className="pg-create-sql">{plan.sql.join(';\n\n') + ';'}</pre>
