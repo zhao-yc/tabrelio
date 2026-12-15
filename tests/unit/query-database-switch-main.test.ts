@@ -1,4 +1,4 @@
-import { extractMainProductionFunction } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction } from './main-production-function';
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import { randomUUID } from 'node:crypto';
@@ -32,7 +32,7 @@ function fixture() {
     store: { resolveConnection, saveTask(value: TaskRecord) { persisted.push(structuredClone(value)); }, addHistory(value: HistoryEntry) { entries.push(structuredClone(value)); } },
     persistAuxiliary: (action: () => void) => action(), broker: { request },
   });
-  runInContext(ts.transpileModule(event + dispatch + '\nglobalThis.handlers={dispatch,taskEvent}', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + event + dispatch + '\nglobalThis.handlers={dispatch,taskEvent}', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   const handlers = context.handlers as { dispatch(command: string, input: unknown): Promise<any>; taskEvent(event: TaskEvent): void };
   return { context, handlers, request, available, resolveConnection, entries, persisted, sent };
 }

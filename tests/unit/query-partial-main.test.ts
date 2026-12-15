@@ -1,4 +1,4 @@
-import { extractMainProductionFunction } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction } from './main-production-function';
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +26,7 @@ function fixture() {
     persistAuxiliary: (action: () => void) => action(), broker: { request },
     resolveFileToken: () => '/selected/export.json', exportReservations: { acquire: async () => () => {} }
   });
-  runInContext(ts.transpileModule(event + dispatch + '\nglobalThis.handlers={dispatch,taskEvent}', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + event + dispatch + '\nglobalThis.handlers={dispatch,taskEvent}', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   const handlers = context.handlers as { dispatch(command: string, input: unknown): Promise<any>; taskEvent(event: TaskEvent): void };
   return { context, handlers, request, entries, persisted, sent };
 }

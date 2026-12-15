@@ -1,5 +1,9 @@
 # 版本记录
 
+## 0.29.49 — 按键数据传输、结构差异报告与任务回执
+
+PostgreSQL 与 MySQL／MariaDB 双向跨库传输增加按键更新和受限替换，可保存并复用传输方案。多表数据同步增加外键依赖排序，数据比较和结构比较可导出差异报告。任务中心可回看数据传输、数据同步与结构同步的执行回执。见[版本说明](docs/releases/v0.29.49.md)。
+
 ## 0.29.48 — PostgreSQL 与 MySQL／MariaDB 双向数据传输
 
 PostgreSQL 与 MySQL／MariaDB 可双向批量追加数据、新建目标表并复制数据，或仅新建表结构。结构同步新增 PostgreSQL 分区树和叶分区复制，以及 MySQL／MariaDB 已有表触发器的比较与批量同步。见[版本说明](docs/releases/v0.29.48.md)。

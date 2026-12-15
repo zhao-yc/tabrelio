@@ -1,3 +1,4 @@
+import { extractMainCancellationOwners } from './main-production-function';
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
@@ -16,7 +17,7 @@ function fixture() {
     store, broker: { request }, connectionConfig: { assertAvailable() {} }, persistAuxiliary: (f: () => void) => f(), persistedTaskMessage, taskCancelSnapshot, SavedQuerySearchCancelled: class extends Error {}, shuttingDown: false });
   const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8'), ast = ts.createSourceFile('main.ts', source, ts.ScriptTarget.Latest, true);
   const functions = ['taskEvent', 'dispatch'].map(name => ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name)!.getText(ast)).join('\n');
-  runInContext(ts.transpileModule(functions + '\nglobalThis.entry={dispatch,taskEvent}', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + functions + '\nglobalThis.entry={dispatch,taskEvent}', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   const entry = context.entry as { dispatch(command: string, input: any): Promise<any>; taskEvent(event: any): void };
   const changes = [{ kind: 'insert' as const, values: { text: '合成秘密值' } }], target = { connectionId: 'c', connectionRevision: 1, database: 'db', table: 'subject' }, plan = { sql: '合成秘密SQL', statements: [{ sql: '合成秘密SQL', params: ['合成秘密值'] }], warnings: [] };
   const p = service.preview(target, changes, plan), input = { connectionId: 'c', database: 'db', table: 'subject', taskId: 'task', previewId: p.previewId, changes };

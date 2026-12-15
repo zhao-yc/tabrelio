@@ -17,8 +17,8 @@ export function extractMainProductionBinding(source: string, name: string): stri
   return matches[0].getText(tree);
 }
 
-/** IPC 夹具复用生产任务登记表的初始化，保留取消路由及窗口归属检查。 */
+/** IPC 夹具复用生产任务登记表，保留取消路由、窗口归属及结构同步回执检查。 */
 export function extractMainCancellationOwners(source: string): string {
-  return ['postgresScopedTaskOwners', 'sqliteTransferDependencyOwners', 'mysqlStagedTaskOwners']
+  return ['postgresScopedTaskOwners', 'sqliteTransferDependencyOwners', 'mysqlStagedTaskOwners', 'sqliteStructureSyncTasks']
     .map(name => extractMainProductionBinding(source, name)).join('\n') + '\n';
 }

@@ -1,4 +1,4 @@
-import { extractMainProductionFunction } from './main-production-function';
+import { extractMainCancellationOwners, extractMainProductionFunction } from './main-production-function';
 import{SavedQuerySearchCancelled}from'../../src/main/savedQuerySearch';
 import {readFileSync} from 'node:fs';
 import {createContext,runInContext} from 'node:vm';
@@ -21,7 +21,7 @@ function fixture(){
     store:{saveTask(){},addHistory(entry:HistoryEntry){entries.push(structuredClone(entry));}},persistAuxiliary:(action:()=>void)=>action(),broker:{request},
     resolveFileToken:()=>'/selected/export.json',exportReservations:{acquire:async()=>()=>{}}
   });
-  runInContext(ts.transpileModule(event+dispatch+'\nglobalThis.handlers={dispatch,taskEvent}',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
+  runInContext(ts.transpileModule(extractMainCancellationOwners(source) + event+dispatch+'\nglobalThis.handlers={dispatch,taskEvent}',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
   return{entries,request,context,handlers:context.handlers as{dispatch(command:string,input:unknown):Promise<any>;taskEvent(event:TaskEvent):void}};
 }
 
