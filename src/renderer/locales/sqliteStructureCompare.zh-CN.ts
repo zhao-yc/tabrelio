@@ -1,6 +1,9 @@
 import { sqliteStructureCompareTitle } from '../../shared/sqliteIndexes';
 import type { SqliteTableRebuildChange } from '../../shared/sqliteTableRebuild';
+import type { SqlitePairedColumnAttribute } from '../sqliteStructureColumnsCompare';
 import { schemaCompareBatchProfilesZh } from './schemaCompareBatch.zh-CN';
+
+const pairedAttributeNames = { declaredType: '字段类型', collation: '排序规则', default: '默认值', nullable: '可空性' };
 
 export const sqliteStructureCompareZh = {
   title: sqliteStructureCompareTitle, source: '来源', target: '目标', connection: '连接', table: '表',
@@ -36,10 +39,10 @@ export const sqliteStructureCompareZh = {
   pairColumn: (name: string) => `将目标已有字段重命名为「${name}」`,
   pairColumnNone: '指定要重命名的目标字段',
   renameColumn: (name: string, next: string) => `重命名目标字段 ${name} → ${next}`,
-  pairedNullabilityName: (column: string, table?: string) => `同步${table === undefined ? '' : `表「${table}」`}字段「${column}」的可空性`,
+  pairedAttributeName: (attribute: SqlitePairedColumnAttribute, column: string, table?: string) =>
+    `同步${table === undefined ? '' : `表「${table}」`}字段「${column}」的${pairedAttributeNames[attribute]}`,
   pairedNullability: (nullable: boolean) => nullable ? '改名时允许 NULL' : '改名时设为不允许 NULL',
-  pairedDefaultName: (column: string, table?: string) => `同步${table === undefined ? '' : `表「${table}」`}字段「${column}」的默认值`,
-  pairedDefault: '改名时同步默认值',
+  pairedAttribute: (attribute: Exclude<SqlitePairedColumnAttribute, 'nullable'>) => `改名时同步${pairedAttributeNames[attribute]}`,
   renameColumnSnapshot: '重命名保留目标记录和字段属性。SQLite 会更新可辨识的依赖引用，请核对视图输出及隐式联接。',
   renameNullableSnapshot: '重命名和所选可空性变更会在同一事务提交。若存量记录违反所选约束，整批回滚。请核对视图输出及隐式联接。',
   renameColumnConflict: '字段改名可与字段属性同批同步。删除字段、调整顺序或修改约束需单独预览。',

@@ -267,8 +267,8 @@ test('SQLite 同步普通列排序规则，索引与存量唯一性按最终规�
     source.exec('CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE CONSTRAINT uq UNIQUE, note TEXT NOT NULL COLLATE RTRIM);' + indexes);
     target.exec('CREATE TABLE inventory(id INTEGER PRIMARY KEY, code TEXT CONSTRAINT uq UNIQUE, note TEXT);' + indexes);
     target.exec("INSERT INTO inventory VALUES(1,'Alpha','文本 '),(2,'alpha','保留')");
-    source.exec("CREATE TABLE display_label(id INTEGER PRIMARY KEY, label TEXT DEFAULT 'x')");
-    target.exec("CREATE TABLE display_label(id INTEGER PRIMARY KEY, label TEXT COLLATE RTRIM DEFAULT 'x'); INSERT INTO display_label VALUES(1,'x ');");
+    source.exec("CREATE TABLE display_label(id INTEGER PRIMARY KEY, label TEXT DEFAULT 'x', amount REAL DEFAULT '0.5')");
+    target.exec("CREATE TABLE display_label(id INTEGER PRIMARY KEY, old_label TEXT COLLATE RTRIM DEFAULT 'x', old_amount TEXT DEFAULT '0.5'); INSERT INTO display_label VALUES(1,'x ','0.5');");
   } finally { source.close(); target.close(); }
   const sourceBytes = readFileSync(sourcePath), targetBytes = readFileSync(targetPath);
   try {
@@ -318,9 +318,15 @@ test('SQLite 同步普通列排序规则，索引与存量唯一性按最终规�
     const single = page.getByRole('dialog', { name: text.title, exact: true });
     await single.getByLabel(text.scope, { exact: true }).selectOption('columns');
     await single.getByRole('button', { name: text.compare, exact: true }).click();
-    await single.getByRole('checkbox', { name: text.selectColumn('label'), exact: true }).check();
+    for (const [name, old, attribute] of [['label', 'old_label', 'collation'], ['amount', 'old_amount', 'declaredType']] as const) {
+      await single.getByRole('button', { name: text.openColumnPair(name), exact: true }).click();
+      await single.getByLabel(text.pairColumn(name), { exact: true }).selectOption(old);
+      await single.getByRole('checkbox', { name: text.selectColumn(name), exact: true }).check();
+      await single.getByRole('checkbox', { name: text.pairedAttributeName(attribute, name), exact: true }).check();
+    }
     await single.getByRole('button', { name: text.previewColumns, exact: true }).click();
     await expect(single.locator('.pg-create-sql')).toContainText('COLLATE "BINARY"');
+    await expect(single.locator('.pg-create-sql')).toContainText(/old_amount\s+"REAL"\s+DEFAULT '0\.5'/);
     await single.getByLabel(text.confirmation, { exact: true }).fill('main.display_label');
     await single.getByRole('button', { name: text.applyColumns, exact: true }).click();
     await expect(single.getByText(rebuild.committed, { exact: true })).toBeVisible();
@@ -328,6 +334,7 @@ test('SQLite 同步普通列排序规则，索引与存量唯一性按最终规�
     try {
       expect(readback.prepare("SELECT label, label='x' AS matches FROM display_label").get())
         .toEqual({ label: 'x ', matches: 0 });
+      expect(readback.prepare('SELECT amount, typeof(amount) AS storage FROM display_label').get()).toEqual({ amount: 0.5, storage: 'real' });
     } finally { readback.close(); }
     await single.getByRole('button', { name: text.compare, exact: true }).click();
     await expect(single.getByText(text.columnsSame, { exact: true })).toBeVisible();
@@ -408,7 +415,7 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
       await compare.click();
       await pickRenames();
       await field('added').check();
-      const nullable = single.getByRole('checkbox', { name: text.pairedNullabilityName('title'), exact: true });
+      const nullable = single.getByRole('checkbox', { name: text.pairedAttributeName('nullable', 'title'), exact: true });
       await expect(nullable).not.toBeChecked();
       if (syncNullable) await nullable.check();
       await preview.click();
@@ -448,11 +455,11 @@ test('SQLite 结构比较手动配对异名字段，原位重命名并保留依�
     const removeNull = new DatabaseSync(targetPath);
     try { removeNull.exec('DELETE FROM inventory WHERE id=2'); } finally { removeNull.close(); }
     await reviewRenames(true);
-    const nullable = single.getByRole('checkbox', { name: text.pairedNullabilityName('title'), exact: true });
+    const nullable = single.getByRole('checkbox', { name: text.pairedAttributeName('nullable', 'title'), exact: true });
     await nullable.uncheck();
     await expect(single.locator('.pg-create-sql')).toHaveCount(0);
     await nullable.check();
-    await single.getByRole('checkbox', { name: text.pairedDefaultName('title'), exact: true }).check();
+    await single.getByRole('checkbox', { name: text.pairedAttributeName('default', 'title'), exact: true }).check();
     await preview.click();
     await expect(single.locator('.pg-create-sql')).toContainText("DEFAULT '来源默认值'");
     await expect(single.locator('.pg-create-sql')).toContainText('RENAME COLUMN "label" TO "title"');
@@ -522,7 +529,7 @@ test('SQLite 多表异名字段配对同批修改外键两端，依赖歧义时�
     await row('z_child').getByRole('button', { name: batch.openColumnPair('z_child', 'tag'), exact: true }).click();
     await row('z_child').getByLabel(batch.pairColumn('z_child', 'tag'), { exact: true }).selectOption('marker');
     await field('z_child', 'tag').check();
-    const nullable = row('z_child').getByRole('checkbox', { name: text.pairedNullabilityName('tag', 'z_child'), exact: true });
+    const nullable = row('z_child').getByRole('checkbox', { name: text.pairedAttributeName('nullable', 'tag', 'z_child'), exact: true });
     await expect(nullable).not.toBeChecked();
     await nullable.check();
     await field('a_parent', 'memo').check();
@@ -615,7 +622,7 @@ test('SQLite 多表配对异名字段与默认值重建同批核验再提交', a
       await row(table).getByLabel(batch.pairColumn(table, column), { exact: true }).selectOption(old);
       await row(table).getByRole('checkbox', { name: batch.selectColumn(table, column), exact: true }).check();
     }
-    const attr = row('a_catalog').getByRole('checkbox', { name: text.pairedDefaultName('memo', 'a_catalog'), exact: true });
+    const attr = row('a_catalog').getByRole('checkbox', { name: text.pairedAttributeName('default', 'memo', 'a_catalog'), exact: true });
     await expect(attr).not.toBeChecked();
     await attr.check();
     const apply = async () => {
@@ -647,6 +654,84 @@ test('SQLite 多表配对异名字段与默认值重建同批核验再提交', a
       expect(verify.prepare('SELECT memo FROM audit').get()).toEqual({ memo: '修改记录' });
     } finally { verify.close(); }
     expect(readFileSync(sourcePath)).toEqual(originalSource);
+    expect(pageErrors).toEqual([]);
+    await button(text.close).click();
+    await confirmOwnedDesktopExit(info);
+  } catch (reason) {
+    retainOwnedDesktopResources(info);
+    throw reason;
+  }
+});
+
+test('SQLite 多表配对异名字段同步类型和排序规则，拒绝有损转换及唯一键冲突', async ({}, info) => {
+  if (process.env.DBARK_INTEGRATION_ENABLED !== '0' || process.env.DBARK_EXECUTABLE_PATH || process.env.DBARK_DEV_URL)
+    throw Error('只允许离线 SQLite 源码验收');
+  const sourcePath = join(realpathSync(dataDir), '配对字段属性来源.sqlite'), targetPath = join(realpathSync(dataDir), '配对字段属性目标.sqlite');
+  const source = new DatabaseSync(sourcePath), target = new DatabaseSync(targetPath);
+  try {
+    source.exec(`CREATE TABLE a_amount(id INTEGER PRIMARY KEY, amount REAL);
+      CREATE TABLE z_label(id INTEGER PRIMARY KEY, caption TEXT COLLATE NOCASE UNIQUE);`);
+    target.exec(`CREATE TABLE a_amount(id INTEGER PRIMARY KEY, amount_text TEXT DEFAULT '0.125');
+      CREATE TABLE z_label(id INTEGER PRIMARY KEY, caption_text TEXT UNIQUE);
+      CREATE INDEX caption_binary ON z_label(caption_text COLLATE BINARY);
+      INSERT INTO a_amount VALUES(9007199254740993,'0.1');
+      INSERT INTO z_label VALUES(1,'Alpha'),(2,'alpha');`);
+  } finally { source.close(); target.close(); }
+  const sourceBytes = readFileSync(sourcePath);
+  const repair = (sql: string) => {
+    const db = new DatabaseSync(targetPath);
+    try { db.exec(sql); } finally { db.close(); }
+  };
+  try {
+    const dialog = await openBatchFromFiles(sourcePath, targetPath);
+    const row = (table: string) => dialog.getByRole('row').filter({ has: page.getByRole('checkbox', { name: batch.select(table), exact: true }) });
+    const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+    for (const table of ['a_amount', 'z_label']) await dialog.getByRole('checkbox', { name: batch.select(table), exact: true }).check();
+    await button(batch.compare).click();
+    for (const [table, column, old, attribute] of [['a_amount', 'amount', 'amount_text', 'declaredType'], ['z_label', 'caption', 'caption_text', 'collation']] as const) {
+      await row(table).getByText(batch.columnChanges, { exact: true }).click();
+      await row(table).getByRole('button', { name: batch.openColumnPair(table, column), exact: true }).click();
+      await row(table).getByLabel(batch.pairColumn(table, column), { exact: true }).selectOption(old);
+      const change = row(table).getByRole('checkbox', { name: text.pairedAttributeName(attribute, column, table), exact: true });
+      await expect(change).toBeDisabled();
+      await row(table).getByRole('checkbox', { name: batch.selectColumn(table, column), exact: true }).check();
+      await change.check();
+    }
+    const apply = async () => {
+      await button(batch.previewColumns).click();
+      const sql = dialog.locator('.pg-create-sql');
+      await expect(sql).toContainText(/amount_text\s+"REAL"\s+DEFAULT '0\.125'/);
+      await expect(sql).toContainText('caption_text TEXT UNIQUE COLLATE "NOCASE"');
+      await expect(sql).toContainText('RENAME COLUMN "amount_text" TO "amount"');
+      await expect(sql).toContainText('RENAME COLUMN "caption_text" TO "caption"');
+      await dialog.getByLabel(batch.columnConfirmation, { exact: true }).fill('main');
+      await button(batch.applyColumns).click();
+    };
+    const initial = readFileSync(targetPath);
+    await apply();
+    await expect(dialog.getByText(rebuild.rolledBack, { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(initial);
+    repair("UPDATE a_amount SET amount_text='0.5'");
+    const beforeConflict = readFileSync(targetPath);
+    await apply();
+    await expect(dialog.getByText(rebuild.rolledBack, { exact: true })).toBeVisible();
+    expect(readFileSync(targetPath)).toEqual(beforeConflict);
+    await expect.poll(() => page.evaluate(async () => (await window.dbark.invoke('tasks.list', {}))
+      .some(task => task.sqliteTableRebuild?.phase === 'rolled-back' && task.sqliteTableRebuild.verifiedRows === '1'))).toBe(true);
+    repair("UPDATE z_label SET caption_text='Beta' WHERE id=2");
+    await apply();
+    await expect(dialog.getByText(rebuild.committed, { exact: true })).toBeVisible();
+    const db = new DatabaseSync(targetPath);
+    try {
+      expect(db.prepare('SELECT CAST(id AS TEXT) AS id,amount,typeof(amount) AS storage FROM a_amount').get())
+        .toEqual({ id: '9007199254740993', amount: 0.5, storage: 'real' });
+      db.exec('INSERT INTO a_amount(id) VALUES(1)');
+      expect(db.prepare('SELECT amount FROM a_amount WHERE id=1').get()).toEqual({ amount: 0.125 });
+      expect(db.prepare("SELECT id FROM z_label WHERE caption='ALPHA'").get()).toEqual({ id: 1 });
+      expect(db.prepare("SELECT name,coll FROM pragma_index_xinfo('caption_binary') WHERE \"key\"=1").get()).toEqual({ name: 'caption', coll: 'BINARY' });
+      expect(() => db.exec("INSERT INTO z_label VALUES(3,'ALPHA')")).toThrow(/UNIQUE constraint failed/);
+    } finally { db.close(); }
+    expect(readFileSync(sourcePath)).toEqual(sourceBytes);
     expect(pageErrors).toEqual([]);
     await button(text.close).click();
     await confirmOwnedDesktopExit(info);

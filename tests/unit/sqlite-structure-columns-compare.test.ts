@@ -122,8 +122,22 @@ describe('SQLite结构比较的手动异名字段配对', () => {
     const pair = new Map([['caption', 'computed']]);
     const row = sqliteStructureColumnRenames(compareSqliteColumns(source, target), pair).find(item => item.name === 'caption')!;
     expect(sqliteStructureColumnRebuildChanges(row)).toEqual([]);
-    expect(sqliteStructureColumnRebuildChanges(row, true)).toEqual([{ column: 'computed', default: { kind: 'none' } }]);
-    expect(sqliteStructureColumnRebuildChanges(row, true, true)).toEqual([{ column: 'computed', default: { kind: 'none' }, notNull: true }]);
+    expect(sqliteStructureColumnRebuildChanges(row, new Set(['default']))).toEqual([{ column: 'computed', default: { kind: 'none' } }]);
+    expect(sqliteStructureColumnRebuildChanges(row, new Set(['default', 'nullable']))).toEqual([{ column: 'computed', default: { kind: 'none' }, notNull: true }]);
+  });
+
+  it('异名字段的空声明类型和排序规则可独立选择，STRICT 目标不提供无类型选项', () => {
+    const source = catalogue('source', 'source_table', '', 'ORDINARY');
+    const target = catalogue('target', 'target_table', '', 'ORDINARY');
+    source.columns[2] = { ...source.columns[2], name: 'caption', declaredType: '' };
+    source.tableSql = source.tableSql.replace('computed INTEGER', 'caption COLLATE NOCASE');
+    const pair = new Map([['caption', 'computed']]);
+    const preview = () => sqliteStructureColumnRenames(compareSqliteColumns(source, target), pair).find(item => item.name === 'caption')!;
+    expect(sqliteStructureColumnRebuildChanges(preview(), new Set(['declaredType']))).toEqual([{ column: 'computed', declaredType: '' }]);
+    expect(sqliteStructureColumnRebuildChanges(preview(), new Set(['collation']))).toEqual([{ column: 'computed', collation: 'NOCASE' }]);
+    target.strict = true;
+    target.tableSql += ' STRICT';
+    expect(sqliteStructureColumnRebuildChanges(preview(), new Set(['declaredType', 'collation']))).toEqual([{ column: 'computed', collation: 'NOCASE' }]);
   });
 
   it('原生重命名加上的字段名引号不产生额外结构差异', () => {

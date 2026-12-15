@@ -14,8 +14,10 @@ import { applySqliteStructureSync } from '../sqliteStructureSync';
 import { sqliteStructureSyncObjectLimit } from '../../shared/sqliteStructureSync';
 import { sqliteStructureBatchProfilesZh as profileText, sqliteStructureBatchZh as text, sqliteStructureCompareZh as common } from '../locales/sqliteStructureCompare.zh-CN';
 import { compareSqliteIndexes, type SqliteIndexDifference } from '../sqliteStructureCompare';
-import { compareSqliteColumns, sqliteColumnStructureKey, sqliteStructureColumnActions, sqliteStructureColumnAdditions, sqliteStructureColumnOrder,
-  sqliteStructureColumnRebuildChanges, sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames, type SqliteColumnDifference } from '../sqliteStructureColumnsCompare';
+import { compareSqliteColumns, selectSqlitePairedColumnAttribute, sqliteColumnStructureKey, sqlitePairedColumnNeedsRebuild,
+  sqliteStructureColumnActions, sqliteStructureColumnAdditions, sqliteStructureColumnOrder, sqliteStructureColumnRebuildChanges,
+  sqliteStructureColumnRenameChoices, sqliteStructureColumnRenames, type SqliteColumnDifference,
+  type SqlitePairedColumnAttribute, type SqlitePairedColumnSelection } from '../sqliteStructureColumnsCompare';
 import { compareSqliteChecks, type SqliteCheckDifference } from '../sqliteStructureChecksCompare';
 import { compareSqliteUniques, type SqliteUniqueDifference } from '../sqliteStructureUniquesCompare';
 import { compareSqlitePrimaryKey, type SqlitePrimaryKeyDifference } from '../sqliteStructurePrimaryKeyCompare';
@@ -48,8 +50,9 @@ type TableWriter = 'indexes' | 'columns' | 'rebuild';
 type Writer = TableWriter | 'triggers';
 type SelectionWriter = typeof differenceWriters[number];
 type DifferenceFilter = SelectionWriter | 'all';
-type PairedAttributeWriter = 'pairedNullability' | 'pairedDefaults';
-type DifferenceSelection = Partial<Record<SelectionWriter | PairedAttributeWriter, Map<string, Set<string>>>>;
+type DifferenceSelection = Partial<Record<SelectionWriter, Map<string, Set<string>>>> & {
+  pairedAttributes?: ReadonlyMap<string, SqlitePairedColumnSelection>;
+};
 type Preview = { kind: 'create'; data: SqliteTableCreatePreviewOutput; pairs: NewTablePair[]; withData?: true } |
   { kind: 'indexes'; data: SqliteIndexesPreviewOutput; catalogues: string[] } |
   { kind: 'columns'; data: SqliteColumnsPreviewOutput; catalogues: string[]; createdPairs?: NewTablePair[] } |
@@ -171,16 +174,13 @@ const selectableColumn = (column: SqliteColumnDifference) => !!(column.action ||
 
 /** 附带属性仅随仍被勾选的重命名有效。重新配对或清除字段时一起清除。 */
 function retainPairedAttributes(picked: DifferenceSelection, columns: DifferenceSelection['columns']) {
-  const retain = (writer: PairedAttributeWriter) => {
-    const kept = new Map<string, Set<string>>();
-    for (const [table, fields] of picked[writer] ?? []) {
-      const selected = columns?.get(table);
-      const names = new Set([...fields].filter(name => selected?.has(name)));
-      if (names.size) kept.set(table, names);
-    }
-    if (kept.size) return kept;
-  };
-  return { pairedNullability: retain('pairedNullability'), pairedDefaults: retain('pairedDefaults') };
+  const kept = new Map<string, SqlitePairedColumnSelection>();
+  for (const [table, fields] of picked.pairedAttributes ?? []) {
+    const selected = columns?.get(table);
+    const names = new Map([...fields].filter(([name]) => selected?.has(name)));
+    if (names.size) kept.set(table, names);
+  }
+  return kept.size ? kept : undefined;
 }
 
 /** 批选和重新比较都沿用逐项勾选的有效差异。 */
@@ -251,7 +251,7 @@ function retainSelections(picked: DifferenceSelection, previous: Map<string, Dif
     }
     if (tables.size) retained[writer] = tables;
   }
-  return { retained: { ...retained, ...retainPairedAttributes(picked, retained.columns) }, removed };
+  return { retained: { ...retained, pairedAttributes: retainPairedAttributes(picked, retained.columns) }, removed };
 }
 
 function sameSelectedChecks(chosen: readonly SqliteCheckDifference[], latest: readonly SqliteCheckDifference[]) {
@@ -346,8 +346,7 @@ async function previewSelectedRebuild(groups: TableChanges[], nextTask: () => st
   try {
     const prepared = groups.map(group => {
       const table = group.pair.source.table;
-      const changes = group.columns.flatMap(column => sqliteStructureColumnRebuildChanges(column,
-        picked?.pairedDefaults?.get(table)?.has(column.name), picked?.pairedNullability?.get(table)?.has(column.name)));
+      const changes = group.columns.flatMap(column => sqliteStructureColumnRebuildChanges(column, picked?.pairedAttributes?.get(table)?.get(column.name)));
       return { ...group, changes, additions: sqliteStructureColumnAdditions(group.columns) };
     });
     const rebuilds = (group: typeof prepared[number]) => !!(group.columnOrder || group.checks.length || group.uniques.length || group.primary.length ||
@@ -564,7 +563,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
   const rebuildGroups = selectedChanges.filter(hasColumnSelection);
   const advancedEdits = (group: TableChanges) => !!(group.columnOrder || group.checks.length || group.uniques.length || group.primary.length || group.foreign.length);
   const needsRebuild = rebuildGroups.some(group => advancedEdits(group) || group.columns.some(change => !change.action && (change.rebuild || change.addition) ||
-    change.pairedDefault && picked.pairedDefaults?.get(group.pair.source.table)?.has(change.name)));
+    sqlitePairedColumnNeedsRebuild(change, picked.pairedAttributes?.get(group.pair.source.table)?.get(change.name))));
   const renamesColumns = columnGroups.some(group => group.changes.some(change => change.action?.kind === 'rename'));
   const renameConflict = renamesColumns && (rebuildGroups.some(advancedEdits) || columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')));
   const requiredForeignParents = rebuildGroups.flatMap(group => group.foreign.flatMap(key => key.requiredParent ? [key.requiredParent] : []));
@@ -642,17 +641,28 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       chosen.delete(column);
       if (targetColumn) chosen.delete(targetColumn);
       tables.set(table, chosen);
-      return { ...previous, columns: tables, ...retainPairedAttributes(previous, tables) };
+      return { ...previous, columns: tables, pairedAttributes: retainPairedAttributes(previous, tables) };
     });
   }
-  function toggleDifference(writer: SelectionWriter | PairedAttributeWriter, table: string, name: string, checked: boolean) {
+  function toggleDifference(writer: SelectionWriter, table: string, name: string, checked: boolean) {
     clearPlan(); setReceipt(''); setError('');
     setPicked(previous => {
       const tables = new Map(previous[writer]), current = new Set(tables.get(table));
       if (checked) current.add(name); else current.delete(name);
       tables.set(table, current);
-      return writer === 'columns' ? { ...previous, columns: tables, ...retainPairedAttributes(previous, tables) } :
+      return writer === 'columns' ? { ...previous, columns: tables, pairedAttributes: retainPairedAttributes(previous, tables) } :
         { ...previous, [writer]: tables };
+    });
+  }
+
+  function togglePairedAttribute(table: string, column: string, attribute: SqlitePairedColumnAttribute, checked: boolean) {
+    clearPlan(); setReceipt(''); setError('');
+    setPicked(previous => {
+      if (!previous.columns?.get(table)?.has(column)) return previous;
+      const tables = new Map(previous.pairedAttributes);
+      const fields = selectSqlitePairedColumnAttribute(tables.get(table), column, attribute, checked);
+      if (fields.size) tables.set(table, fields); else tables.delete(table);
+      return { ...previous, pairedAttributes: tables };
     });
   }
 
@@ -679,7 +689,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
       next[writer] = tables;
     }
     if (!changed) return;
-    clearPlan(); setError(''); setReceipt(''); setPicked({ ...next, ...retainPairedAttributes(next, next.columns) });
+    clearPlan(); setError(''); setReceipt(''); setPicked({ ...next, pairedAttributes: retainPairedAttributes(next, next.columns) });
   }
   /** 批量补建先核对表和视图的共享目标名及数量，失败时保留当前清单和预览。 */
   function choose(next: Set<string>, nextViews = selectedViews, bulkCreate = false) {
@@ -1011,7 +1021,7 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
           inspect: input => invoke('sqlite.columns.inspect', input),
           compare: (left, right, changes) => sqliteStructureColumnRenames(compareSqliteColumns(left, right),
             new Map(changes.flatMap(change => change.action?.kind === 'rename' ? [[change.name, change.action.name] as const] : []))),
-          actions: (change, pair) => sqliteStructureColumnActions(change, picked.pairedNullability?.get(pair.source.table)?.has(change.name)),
+          actions: (change, pair) => sqliteStructureColumnActions(change, picked.pairedAttributes?.get(pair.source.table)?.get(change.name)?.has('nullable')),
           preview: input => invoke('sqlite.columns.preview', {
             ...input, ...(columnGroups.some(group => group.changes.some(change => change.action?.kind === 'drop')) ? { confirmDrop: true as const } : {}),
           }), changed: text.columnChanged,
@@ -1284,16 +1294,9 @@ export function SqliteStructureBatchDialog({ connections, versions, initial, vis
                   <SqliteStructureColumnPair table={row.source} column={column.name} targets={renameChoices.targets} pairs={columnRenames.get(row.source)}
                     editing={editingColumnPair?.table === row.source && editingColumnPair.column === column.name}
                     disabled={locked || !selected.has(row.source)}
-                    nullability={column.pairedNullable !== undefined ? {
-                      nullable: column.pairedNullable, checked: picked.pairedNullability?.get(row.source)?.has(column.name) ?? false,
-                      disabled: !picked.columns?.get(row.source)?.has(column.name),
-                      onChange: checked => toggleDifference('pairedNullability', row.source, column.name, checked),
-                    } : undefined}
-                    defaultValue={column.pairedDefault ? {
-                      checked: picked.pairedDefaults?.get(row.source)?.has(column.name) ?? false,
-                      disabled: !picked.columns?.get(row.source)?.has(column.name),
-                      onChange: checked => toggleDifference('pairedDefaults', row.source, column.name, checked),
-                    } : undefined}
+                    attributes={column.pairedAttributes} selectedAttributes={picked.pairedAttributes?.get(row.source)?.get(column.name)}
+                    attributesDisabled={!picked.columns?.get(row.source)?.has(column.name)}
+                    onAttributeChange={(attribute, checked) => togglePairedAttribute(row.source, column.name, attribute, checked)}
                     onToggle={() => setEditingColumnPair(previous => previous?.table === row.source && previous.column === column.name
                       ? undefined : { table: row.source, column: column.name })}
                     onChange={targetColumn => pairColumn(row.source, column.name, targetColumn)}/>}

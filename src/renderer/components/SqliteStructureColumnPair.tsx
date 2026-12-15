@@ -1,4 +1,5 @@
 import { sqliteStructureBatchZh as batch, sqliteStructureCompareZh as text } from '../locales/sqliteStructureCompare.zh-CN';
+import { sqlitePairedColumnAttributes, type SqlitePairedColumnAttribute, type SqlitePairedColumnValues } from '../sqliteStructureColumnsCompare';
 
 interface Props {
   table?: string;
@@ -7,14 +8,17 @@ interface Props {
   pairs?: ReadonlyMap<string, string>;
   editing: boolean;
   disabled: boolean;
-  nullability?: { nullable: boolean; checked: boolean; disabled: boolean; onChange(checked: boolean): void };
-  defaultValue?: { checked: boolean; disabled: boolean; onChange(checked: boolean): void };
+  attributes?: SqlitePairedColumnValues;
+  selectedAttributes?: ReadonlySet<SqlitePairedColumnAttribute>;
+  attributesDisabled: boolean;
+  onAttributeChange(attribute: SqlitePairedColumnAttribute, checked: boolean): void;
   onToggle(): void;
   onChange(target: string): void;
 }
 
 /** 仅为正在编辑的字段渲染候选列表，避免宽表逐行重复创建全部选项。 */
-export function SqliteStructureColumnPair({ table, column, targets, pairs, editing, disabled, nullability, defaultValue, onToggle, onChange }: Props) {
+export function SqliteStructureColumnPair({ table, column, targets, pairs, editing, disabled, attributes,
+  selectedAttributes, attributesDisabled, onAttributeChange, onToggle, onChange }: Props) {
   const selected = pairs?.get(column) ?? '';
   const used = editing ? new Set(pairs?.values()) : undefined;
   return <div>
@@ -25,15 +29,10 @@ export function SqliteStructureColumnPair({ table, column, targets, pairs, editi
       <option value="">{text.pairColumnNone}</option>
       {targets.map(name => <option key={name} value={name} disabled={name !== selected && used?.has(name)}>{name}</option>)}
     </select>}
-    {selected && nullability && <label className="inline-field">
-      <input type="checkbox" aria-label={text.pairedNullabilityName(column, table)} checked={nullability.checked}
-        disabled={disabled || nullability.disabled} onChange={event => nullability.onChange(event.target.checked)}/>
-      {text.pairedNullability(nullability.nullable)}
-    </label>}
-    {selected && defaultValue && <label className="inline-field">
-      <input type="checkbox" aria-label={text.pairedDefaultName(column, table)} checked={defaultValue.checked}
-        disabled={disabled || defaultValue.disabled} onChange={event => defaultValue.onChange(event.target.checked)}/>
-      {text.pairedDefault}
-    </label>}
+    {selected && attributes && sqlitePairedColumnAttributes.filter(attribute => attributes[attribute] !== undefined).map(attribute => <label key={attribute} className="inline-field">
+      <input type="checkbox" aria-label={text.pairedAttributeName(attribute, column, table)} checked={selectedAttributes?.has(attribute) ?? false}
+        disabled={disabled || attributesDisabled} onChange={event => onAttributeChange(attribute, event.target.checked)}/>
+      {attribute === 'nullable' ? text.pairedNullability(attributes.nullable === true) : text.pairedAttribute(attribute)}
+    </label>)}
   </div>;
 }
