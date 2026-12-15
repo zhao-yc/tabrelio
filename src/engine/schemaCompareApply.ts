@@ -23,6 +23,7 @@ import { planTableDefaultEncoding, tableDefaultEncodingClause, tableDefaultEncod
 import { sameTableEncodingPair } from '../shared/tableDefaultEncoding';
 import { assertSchemaColumnCollationPlans } from './schemaCompareColumnCollation';
 import { assertInnoDbCompressionCatalog, isSchemaRowFormat, requireInnoDbCompressedWrites, requireInnoDbStrictMode, sameSchemaRowStorage, schemaRowStorageOptions, schemaRowStoragePlan } from './schemaCompareRowFormat';
+import { schemaRenameSql, verifySchemaColumnRenames } from './schemaCompareColumnRenames';
 
 /** 只合并引擎生成的变更。同名外键恢复原名时另发一条原子 ALTER。 */
 export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, report: Pick<SchemaCompareResult, 'rows'>, preview: SchemaComparePreview): string | undefined {
@@ -32,6 +33,7 @@ export function schemaSynchronizationSql(target: SchemaComparisonSnapshot, repor
   if (!tail.some((token, index) => token.kind === 'word' && token.value.toUpperCase() === 'ENGINE' &&
     tail[index + 1]?.value === '=' && tail[index + 2]?.value.toUpperCase() === 'INNODB')) return;
   if (!target.normalizedMode.split(',').some(mode => mode === 'STRICT_TRANS_TABLES' || mode === 'STRICT_ALL_TABLES')) return;
+  if (preview.statements.some(statement => statement.renameColumnFrom)) return schemaRenameSql(target, preview.statements);
   const prefix = 'ALTER TABLE ' + qualified(target.target.database, target.target.table) + ' ';
   const clauses = preview.statements.map(statement => {
     if (!statement.sql.startsWith(prefix) || !statement.sql.endsWith(';')) return;
@@ -216,7 +218,7 @@ export async function applySchemaSynchronization(context: StructureTaskContext, 
   const checksLockedValues = checksLockedNulls || preview.statements.some(needsSchemaCapacityValueCheck);
   const locksColumnOrder = usesPortableSchemaDefinitions(source, target) && preview.statements.some(statement => statement.movesColumn);
   if (!finalSql && !checksLockedValues && !locksColumnOrder && !preview.statements.some(statement =>
-    isSchemaColumnDrop(statement) || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
+    isSchemaColumnDrop(statement) || statement.renameColumnFrom || statement.generatedColumn || statement.columnCollation || isSchemaRowFormat(statement)))
     return executeSchemaSynchronization(context, source, target, preview, sql, undefined, submitting, check);
   if (finalSql && !sql.endsWith('\n' + finalSql)) throw Error('两阶段预览已经失效，未发送 ALTER');
   const first = finalSql ? sql.slice(0, -finalSql.length - 1) : sql;
@@ -241,6 +243,7 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
   const changesChecks = preview.statements.some(statement => statement.checkChange);
   const changesGenerated = preview.statements.some(statement => statement.generatedColumn);
   const changesColumnCollation = preview.statements.some(statement => statement.columnCollation);
+  const renamesColumns = preview.statements.some(statement => statement.renameColumnFrom);
   const checksCapacityValues = preview.statements.some(needsSchemaCapacityValueCheck);
   const changesStorage = preview.statements.some(isSchemaRowFormat);
   const portableDefinitions = usesPortableSchemaDefinitions(source, target);
@@ -317,7 +320,14 @@ async function executeSchemaSynchronization(context: StructureTaskContext, sourc
     if (keepDataChecks) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(target.normalizedMode));
     const after = await readSchemaComparisonTarget(context, target.target, {
       generated: verifyGenerated, storage: changesStorage, requireForeignKeyCatalog: !!target.provenForeignKeys,
-    }), report = compareSchemaSnapshots(source, after);
+    });
+    if (renamesColumns) {
+      if (warningsVerified && after.identity === target.identity && verifySchemaColumnRenames(target, after, preview.statements)) {
+        result.status = 'verified'; result.changed = preview.statements.length;
+      }
+      return result;
+    }
+    const report = compareSchemaSnapshots(source, after);
     const removesForeignKey = (statement: SchemaComparePreview['statements'][number]) =>
       statement.category === 'foreignKeys' && statement.destructive && !statement.foreignKeyReplacement;
     const remainingForeignKeys = preview.statements.some(removesForeignKey) ? readSchemaCompareForeignKeys(after) : undefined;

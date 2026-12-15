@@ -24,9 +24,16 @@ export type SchemaCompareTarget = z.infer<typeof schemaCompareTargetSchema>;
 export type SchemaCompareInput = z.infer<typeof schemaCompareInputSchema>;
 export const schemaCompareLimits = { active: 2, snapshots: 8, snapshotMs: 120_000, definitionBytes: 2 * 1024 * 1024, objects: 4608, reportBytes: 12 * 1024 * 1024, cacheBytes: 32 * 1024 * 1024, selections: 100 } as const;
 export const schemaCompareSelectionSchema = z.object({ category: z.enum(['columns', 'indexes', 'foreignKeys', 'checks', 'unclassified', 'tableOptions', 'triggers']), name }).strict();
+const schemaCompareColumnPairSchema = z.object({ source: name, target: name }).strict()
+  .refine(pair => pair.source.toLowerCase() !== pair.target.toLowerCase());
+export type SchemaCompareColumnPair = z.infer<typeof schemaCompareColumnPairSchema>;
+export const schemaCompareColumnPairsSchema = z.array(schemaCompareColumnPairSchema).min(1).max(schemaCompareLimits.selections)
+  .refine(pairs => new Set(pairs.map(pair => pair.source.toLowerCase())).size === pairs.length &&
+    new Set(pairs.map(pair => pair.target.toLowerCase())).size === pairs.length, '异名字段配对不能重复');
 const collationName = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
 export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(1).max(200),
   selections: z.array(schemaCompareSelectionSchema).min(1).max(schemaCompareLimits.selections),
+  columnPairs: schemaCompareColumnPairsSchema.optional(),
   targetDefaultCollation: collationName.optional(),
   targetColumnCollations: z.array(z.object({ name, collation: collationName }).strict()).min(1).max(schemaCompareLimits.selections).optional(),
 }).strict().superRefine((value, context) => {
@@ -37,6 +44,9 @@ export const schemaComparePreviewSchema = z.object({ snapshotId: z.string().min(
   const mappings = value.targetColumnCollations ?? [];
   if (new Set(mappings.map(item => item.name)).size !== mappings.length || mappings.some(item => !columnNames.has(item.name)))
     context.addIssue({ code: 'custom', path: ['targetColumnCollations'], message: '每个所选字段只能设置一个替代排序规则' });
+  if (value.columnPairs && (value.targetDefaultCollation || value.targetColumnCollations ||
+      value.columnPairs.length !== value.selections.length || value.columnPairs.some(pair => !columnNames.has(pair.source))))
+    context.addIssue({ code: 'custom', path: ['columnPairs'], message: '字段改名需单独核对，同表其它差异请在改名后重新比较' });
 });
 export const schemaCompareReleaseSchema = z.object({ snapshotId: z.string().min(1).max(200) }).strict();
 export const schemaCompareApplySchema = z.object({
@@ -82,6 +92,7 @@ export interface SchemaCompareResult extends SchemaCompareReport {
   snapshotId: string; expiresAt: string;
   /** 供批量结果在释放快照后核对新读取，避免把旧选择套到变化后的定义。 */
   comparisonStamp: string;
+  canRenameColumns?: true;
   defaultCollationChoices?: { source: TableEncodingPair; targets: string[] };
   columnCollationChoices?: { columns: { name: string; source: TableEncodingPair; current: TableEncodingPair }[];
     targetsByCharset: Record<string, string[]> };
@@ -90,7 +101,7 @@ export interface SchemaComparePreview {
   direction: 'source-to-target'; target: SchemaCompareTarget; expiresAt: string; sql: string;
   statements: { category: SchemaCompareCategory; name: string; sql: string; destructive: boolean;
     nullability?: 'nullable' | 'required'; increasesCapacity?: true; reducesCapacity?: true; numericConversion?: true; columnMembers?: true;
-    movesColumn?: true; indexChange?: 'add' | 'replace' | 'drop';
+    movesColumn?: true; renameColumnFrom?: string; indexChange?: 'add' | 'replace' | 'drop';
     generatedColumn?: 'add' | 'modify'; columnCollation?: true; columnCharset?: true; targetColumnCollation?: string;
     foreignKeyReplacement?: { temporaryName: string; finalClause: string };
     checkChange?: 'add' | 'replace' | 'drop' | 'enforcement'; triggerChange?: SchemaCompareTriggerChange }[];

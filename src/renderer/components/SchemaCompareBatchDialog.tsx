@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, schemaCompareBatchConfigurationSchema, type DataCompareProfileSummary, type SchemaCompareBatchConfiguration, type SchemaCompareCreation } from '../../shared/dataCompareProfiles';
-import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
+import { schemaCompareBatchApplySchema, schemaCompareLimits, schemaCompareScopeSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareCatalogueObject, type SchemaCompareCategory, type SchemaCompareColumnPair, type SchemaCompareResult, type SchemaCompareScope, type SchemaCompareTablePair, type SchemaCompareTarget } from '../../shared/schemaCompare';
 import { mysqlDataTransferLimits, mysqlDataTransferPreviewSchema, type MysqlDataTransferResult, type MysqlDataTransferStructureSelection } from '../../shared/mysqlDataTransfer';
 import { mysqlDataTransferZh } from '../locales/mysqlDataTransfer.zh-CN';
 import { suggestComparePairs } from '../dataCompareBatch';
@@ -9,11 +9,11 @@ import { errorMessage, invoke } from '../lib';
 import { collectMysqlStructureDependencies, mysqlStructureTriggerBindings } from '../mysqlStructureDependencies';
 import { schemaCompareZh as singleText } from '../locales/schemaCompare.zh-CN';
 import { mysqlSchemaCompareBatchProfilesZh as profileText, schemaCompareBatchZh as text } from '../locales/schemaCompareBatch.zh-CN';
-import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, isSchemaCompareSelectable, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
+import { applySchemaCompareResultsSelection, changeSchemaCompareCollation, changeSchemaCompareColumnPairs, isSchemaCompareSelectable, schemaComparePreviewInput, schemaCompareResultsId, synchronizationWarnings, type SchemaCompareCollationChange, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
 import type { SchemaCompareServices, SchemaCompareSides, SchemaCompareStagedPlan } from './SchemaCompareDialog';
 import { SchemaCompareEndpoint } from './SchemaCompareEndpoint';
 import { mysqlStructureCreationIssue, SchemaCompareCatalogueDifferences } from './SchemaCompareCatalogueDifferences';
-import { SchemaCompareCollationFields, SchemaCompareResults } from './SchemaCompareResults';
+import { SchemaCompareCollationFields, SchemaCompareColumnPairFields, SchemaCompareResults } from './SchemaCompareResults';
 import { NamedProfiles, type NamedProfileChange } from './NamedProfiles';
 import { ErrorBox, Field, Modal } from './ui';
 import { StructureScriptExport } from './StructureScriptExport';
@@ -41,10 +41,11 @@ function collectSelectedReviews(pairs: readonly ComparePair[], results: Readonly
 }
 
 /** 只在展开后挂载差异行，避免同时渲染本批所有表的定义。 */
-function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollation }: {
+function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollation, onColumnPairs }: {
   pair: ComparePair; review: Review; disabled: boolean;
   onSelect(event: SchemaCompareResultsSelection): void;
   onCollation(change: SchemaCompareCollationChange): void;
+  onColumnPairs(pairs: SchemaCompareColumnPair[]): void;
 }) {
   const [expanded, setExpanded] = useState(false);
   return <section className="schema-compare-batch-review" aria-label={text.reviewLabel(pair.source, pair.target)}>
@@ -52,8 +53,11 @@ function SchemaCompareBatchReview({ pair, review, disabled, onSelect, onCollatio
       {text.reviewLabel(pair.source, pair.target)} · {text.reviewSelected(review.selection.ids.length)}
     </button>
     {expanded && <>
-      <SchemaCompareResults report={review.report} selectedIds={review.selection.ids} disabled={disabled} syncTriggers onSelectionChange={onSelect}/>
-      <SchemaCompareCollationFields report={review.report} selection={review.selection} disabled={disabled} onChange={onCollation}/>
+      <SchemaCompareColumnPairFields report={review.report} selection={review.selection} disabled={disabled} onChange={onColumnPairs}/>
+      {!review.selection.columnPairs?.length && <>
+        <SchemaCompareResults report={review.report} selectedIds={review.selection.ids} disabled={disabled} syncTriggers onSelectionChange={onSelect}/>
+        <SchemaCompareCollationFields report={review.report} selection={review.selection} disabled={disabled} onChange={onCollation}/>
+      </>}
     </>}
   </section>;
 }
@@ -143,7 +147,7 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
   const visibleReviews = allReviews.filter(({ pair }) =>
     pair.source.toLowerCase().includes(reviewNeedle) || pair.target.toLowerCase().includes(reviewNeedle));
   const reviewScopes = visibleReviews.flatMap(({ pair, review, locked }) => {
-    if (locked) return [];
+    if (locked || review.selection.columnPairs?.length) return [];
     const rows = review.report.rows.filter(row => isSchemaCompareSelectable(row, true) && (reviewCategory === 'all' || row.category === reviewCategory));
     const selected = new Set(review.selection.ids);
     return [{
@@ -767,11 +771,14 @@ export function SchemaCompareBatchDialog({ connections, services, initial, onClo
           const disabled = busy || !services.planBatch || !services.applyBatch || locked;
           return <SchemaCompareBatchReview key={review.report.snapshotId} pair={pair} review={review} disabled={disabled}
             onSelect={event => changeReview(pair, review.report, selection => {
+              if (selection.columnPairs?.length) return selection;
               const ids = applySchemaCompareResultsSelection(review.report, selection.ids, event, true);
               if (ids.length === selection.ids.length && ids.every((id, index) => id === selection.ids[index])) return selection;
               return { ...selection, ids };
             })}
-            onCollation={change => changeReview(pair, review.report, selection => changeSchemaCompareCollation(review.report, selection, change))}/>;
+            onCollation={change => changeReview(pair, review.report, selection => changeSchemaCompareCollation(review.report, selection, change))}
+            onColumnPairs={columnPairs => changeReview(pair, review.report, selection => selection.ids.length && !selection.columnPairs?.length ? selection :
+              changeSchemaCompareColumnPairs(review.report, selection, columnPairs))}/>;
         })}
       </section>}
       {previewSize > 0 && <fieldset className="schema-compare-preview" disabled={busy}>

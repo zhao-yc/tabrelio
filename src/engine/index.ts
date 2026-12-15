@@ -677,8 +677,8 @@ export class Engine {
           this.schemaComparisons.compare({ taskId, source, target, parentPairs }, input.connectionRevision, input.owner)));
       }
       case 'schema.comparePreview': {
-        const { snapshotId, selections, targetDefaultCollation, targetColumnCollations, connectionRevision, owner } = input;
-        return this.schemaComparisons.preview({ snapshotId, selections, targetDefaultCollation, targetColumnCollations }, connectionRevision, owner);
+        const { connectionRevision, owner, ...request } = input;
+        return this.schemaComparisons.preview(request, connectionRevision, owner);
       }
       case 'schema.compareRelease': return this.schemaComparisons.release(input.snapshotId, input.owner);
       case 'schema.compareScript': {

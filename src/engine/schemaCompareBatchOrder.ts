@@ -23,8 +23,16 @@ export function orderSchemaCompareBatch(entries: readonly Entry[]): { order: num
   const finalIndexes = entries.map(({ source, preview }, i) => schemaCompareFinalIndexes(targetIndexes[i],
     readSchemaCompareIndexes(structureDocumentOf(source)).indexes, preview.statements));
   const triggerPlans = entries.map(({ preview }) => preview.statements.some(statement => statement.category === 'triggers'));
+  const renamed = entries.map(({ preview }) => new Set(preview.statements.flatMap(statement =>
+    statement.renameColumnFrom ? [statement.renameColumnFrom.toLowerCase()] : [])));
 
   for (const [index, { source, target, preview }] of entries.entries()) {
+    if (renamed.some(names => names.size)) for (const key of readSchemaCompareForeignKeys(target).foreignKeys) {
+      if (!key.parentTarget) continue;
+      const parent = indices.get(schemaForeignKeyRelationKey(first, key.parentTarget));
+      if (parent !== undefined && parent !== index && key.parentColumnNames.some(name => renamed[parent].has(name.toLowerCase())))
+        throw Error(`已有外键 ${JSON.stringify(key.name)} 随父表字段改名而变化，请先同步父表改名，再比较子表。`);
+    }
     const additions = preview.statements.filter(addsSchemaForeignKey);
     if (!additions.length) continue;
     const keys = readSchemaCompareForeignKeys(source).foreignKeys;

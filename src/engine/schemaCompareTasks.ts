@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { TaskEvent } from '../shared/contracts';
 import type { StructureSyncProgress } from '../shared/structureSyncReceipt';
-import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaComparePreviewInput, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
+import { schemaCompareApplySchema, schemaCompareBatchApplySchema, schemaCompareBatchPlanSchema, schemaCompareInputSchema, schemaCompareLimits, schemaComparePreviewSchema, type SchemaCompareBatchApplyResult, type SchemaCompareBatchPlan, type SchemaCompareBatchPlanInput, type SchemaCompareInput, type SchemaComparePreview, type SchemaCompareResult, type SchemaCompareTarget } from '../shared/schemaCompare';
 import { compareSchemaSnapshots } from './schemaCompareProjection';
 import { readSchemaCompareForeignKeys, type SchemaComparisonSnapshot, type SchemaEncodingSource } from './schemaCompare';
 import { buildSchemaComparePreview } from './schemaComparePreview';
+import { previewSchemaColumnRenames, schemaCanRenameColumns } from './schemaCompareColumnRenames';
 import { applySchemaSynchronization, checkSchemaSynchronizationTarget, schemaSynchronizationSql } from './schemaCompareApply';
 import { structureDocumentOf, structureTaskQuery, type StructureTaskContext } from './structureDefinition';
 import { orderSchemaCompareBatch } from './schemaCompareBatchOrder';
@@ -80,6 +81,7 @@ export class SchemaCompareTasks {
         .update(JSON.stringify([schemaCompareStampInput(source), schemaCompareStampInput(target), revision])).digest('hex');
       const report: SchemaCompareResult = { ...comparison, snapshotId: randomUUID(), expiresAt: new Date(this.now() + schemaCompareLimits.snapshotMs).toISOString(),
         comparisonStamp,
+        ...(schemaCanRenameColumns(target) ? { canRenameColumns: true } : {}),
         ...(defaultCollationChoices ? { defaultCollationChoices } : {}), ...(columnCollationChoices ? { columnCollationChoices } : {}) };
       const bytes = Buffer.byteLength(JSON.stringify({ source, target, report }));
       if (Buffer.byteLength(JSON.stringify(report)) > schemaCompareLimits.reportBytes || [...this.snapshots.values()].reduce((sum, item) => sum + item.bytes, this.batchBytes + bytes) > schemaCompareLimits.cacheBytes || this.snapshots.size >= schemaCompareLimits.snapshots) throw new Error('结构比较结果超过内存预算，请缩小表结构');
@@ -94,8 +96,8 @@ export class SchemaCompareTasks {
     } finally { this.active.delete(input.taskId); finish(); }
   }
   /** 预览只消费引擎保存的原定义，不接受渲染侧回传 SQL 或差异投影。 */
-  preview(input: SchemaComparePreviewInput, revision: number, owner?: string) {
-    input = schemaComparePreviewSchema.parse(input); this.prune();
+  preview(raw: unknown, revision: number, owner?: string) {
+    const input = schemaComparePreviewSchema.parse(raw); this.prune();
     const snapshot = this.snapshots.get(input.snapshotId);
     if (!snapshot || snapshot.revision !== revision || snapshot.owner !== owner) throw new Error('比较快照已过期或连接配置已变化，请重新比较');
     snapshot.plan = undefined;
@@ -121,8 +123,8 @@ export class SchemaCompareTasks {
         return { ...preview, blocked: input.selections.map(item => ({ ...item, reasons: [reason instanceof Error ? reason.message : '无法核对触发器补建计划。'] })) };
       }
     }
-    const preview = buildSchemaComparePreview(snapshot.source, snapshot.target, snapshot.report, input.selections,
-      input.targetDefaultCollation, input.targetColumnCollations);
+    const preview = input.columnPairs ? previewSchemaColumnRenames(snapshot.source, snapshot.target, snapshot.report, input.columnPairs) :
+      buildSchemaComparePreview(snapshot.source, snapshot.target, snapshot.report, input.selections, input.targetDefaultCollation, input.targetColumnCollations);
     const sql = owner && this.host.write ? schemaSynchronizationSql(snapshot.target, snapshot.report, preview) : undefined;
     if (!sql) return preview;
     const id = randomUUID();
@@ -135,6 +137,17 @@ export class SchemaCompareTasks {
     if (!owner || !snapshot || !plan || plan.id !== checked.previewId || snapshot.owner !== owner ||
         snapshot.revision !== revision) throw Error('同步预览已失效，请重新比较');
     return { snapshot, plan };
+  }
+
+  /** 改名取自来源真实字段名。提交前重新读取，只接受仍是来源独有的字段。 */
+  private async checkRenameSource(snapshot: Snapshot, preview: SchemaComparePreview) {
+    const renames = preview.statements.flatMap(({ name, renameColumnFrom }) => renameColumnFrom ? [{ name, from: renameColumnFrom.toLowerCase() }] : []);
+    if (!renames.length) return;
+    const current = await this.host.read(snapshot.source.target, randomUUID());
+    const names = new Set(structureDocumentOf(current).columns.map(column => column.name));
+    const normalized = new Set([...names].map(name => name.toLowerCase()));
+    if (current.identity !== snapshot.source.identity || renames.some(({ name, from }) => !names.has(name) || normalized.has(from)))
+      throw Error('来源字段配对已变化，请重新比较。未发送 ALTER');
   }
 
   /** 每张表的发送与回读事实立即交给 Main，后续表失败或连接收尾不能抹掉已取得的结果。 */
@@ -192,6 +205,7 @@ export class SchemaCompareTasks {
         return await this.host.write(target, checked.taskId, async context => progress.record(0,
           await applySchemaTriggerChanges(context, snapshot.target, triggers, proofs, crossFamily, sending, check)), () => submitted);
       }
+      await this.checkRenameSource(snapshot, plan.preview);
       return await this.host.write(target, checked.taskId, async context => progress.record(0, await applySchemaSynchronization(context, snapshot.source,
         snapshot.target, plan.preview, plan.sql, sending, () => {
           if (Date.parse(snapshot.report.expiresAt) <= this.now()) throw Error('同步预览已过期，未发送 ALTER');
@@ -283,6 +297,11 @@ export class SchemaCompareTasks {
     try {
       this.emit({ taskId: checked.taskId, status: 'running', progress: 0, message: triggerEntries.length ? '复核来源触发器和目标表' : '复核全部目标表' });
       const guards: (typeof triggerEntries[number] & { crossFamily: boolean; proofs: Awaited<ReturnType<typeof readSchemaTriggerSource>> })[] = [];
+      for (const [index, { snapshot, plan }] of entries.entries()) {
+        current = index;
+        check();
+        await this.checkRenameSource(snapshot, plan.preview);
+      }
       for (const { snapshot, triggers, index } of triggerEntries) {
         current = index;
         check();

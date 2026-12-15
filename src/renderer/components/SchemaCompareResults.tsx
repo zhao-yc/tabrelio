@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { schemaCompareLimits, type SchemaCompareDifference, type SchemaCompareResult } from '../../shared/schemaCompare';
+import { schemaCompareLimits, type SchemaCompareColumnPair, type SchemaCompareDifference, type SchemaCompareResult } from '../../shared/schemaCompare';
 import { schemaCompareZh as labels } from '../locales/schemaCompare.zh-CN';
 import { schemaCompareResultsZh as text } from '../locales/schemaCompareResults.zh-CN';
 import { defaultEncodingSelection, defaultSchemaCompareResultsFilter, isSchemaCompareSelectable, projectSchemaCompareResults, schemaCompareResultsId, type SchemaCompareCollationChange, type SchemaCompareResultsFilter, type SchemaCompareResultsSelection, type SchemaCompareSelection } from '../schemaCompareResults';
@@ -12,6 +12,38 @@ export interface SchemaCompareResultsProps {
   disabled: boolean;
   syncTriggers?: boolean;
   onSelectionChange(event: SchemaCompareResultsSelection): void;
+}
+
+/** 只提供当前比较中的两端独有字段，已配对字段从候选中移除。 */
+export function SchemaCompareColumnPairFields({ report, selection, disabled, onChange }: {
+  report: SchemaCompareResult; selection: SchemaCompareSelection; disabled: boolean;
+  onChange(pairs: SchemaCompareColumnPair[]): void;
+}) {
+  const [sourceChoice, setSource] = useState(''), [targetChoice, setTarget] = useState('');
+  if (!report.canRenameColumns) return null;
+  const pairs = selection.columnPairs ?? [];
+  const unmatched = report.rows.filter(row => row.category === 'columns');
+  const sources = unmatched.filter(row => row.status === 'added' && !pairs.some(pair => pair.source === row.name));
+  const targets = unmatched.filter(row => row.status === 'removed' && !pairs.some(pair => pair.target === row.name));
+  const source = sources.find(row => row.name === sourceChoice)?.name ?? sources[0]?.name;
+  const target = targets.find(row => row.name === targetChoice)?.name ?? targets[0]?.name;
+  if (!pairs.length && (!source || !target)) return null;
+  return <fieldset disabled={disabled}>
+    <legend>{labels.renameColumns}</legend>
+    <p>{labels.renameDescription}</p>
+    {!!pairs.length && <ul>{pairs.map(pair => <li key={pair.source}>{pair.target} → {pair.source}{' '}
+      <button type="button" onClick={() => onChange(pairs.filter(item => item !== pair))}>{labels.removeColumnPair(pair.target)}</button></li>)}</ul>}
+    {!!source && !!target && <div className="inline-field">
+      <Field label={labels.renameSourceColumn}><select aria-label={labels.renameSourceColumn} value={source} onChange={event => setSource(event.currentTarget.value)}>
+        {sources.map(row => <option key={row.name} value={row.name}>{row.name}</option>)}
+      </select></Field>
+      <Field label={labels.renameTargetColumn}><select aria-label={labels.renameTargetColumn} value={target} onChange={event => setTarget(event.currentTarget.value)}>
+        {targets.map(row => <option key={row.name} value={row.name}>{row.name}</option>)}
+      </select></Field>
+      <button type="button" disabled={pairs.length >= schemaCompareLimits.selections || selection.ids.length > 0 && !pairs.length}
+        onClick={() => onChange([...pairs, { source, target }])}>{labels.addColumnPair}</button>
+    </div>}
+  </fieldset>;
 }
 
 export function SchemaCompareCollationFields({ report, selection, disabled, onChange }: {

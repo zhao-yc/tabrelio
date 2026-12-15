@@ -11,6 +11,7 @@ import { readSchemaCompareIndexes } from '../../src/engine/schemaCompareIndexes'
 import { structureDocumentOf } from '../../src/engine/structureDefinition';
 import { editableColumnType } from '../../src/engine/tableColumnDefinition';
 import { schemaColumnCollationChoices } from '../../src/engine/schemaCompareColumnCollation';
+import { previewSchemaColumnRenames, verifySchemaColumnRenames } from '../../src/engine/schemaCompareColumnRenames';
 
 /** 生成计划必须来自真实原定义，选择只传类别和名称。 */
 function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof snapshot>, names?: string[]) {
@@ -20,6 +21,22 @@ function preview(source: ReturnType<typeof snapshot>, target: ReturnType<typeof 
   return buildSchemaComparePreview(source, target, report, selections);
 }
 describe('结构比较的保守 SQL 审查稿', () => {
+  it('异名字段按原位改名，核对目标定义和索引，拒绝有表达式依赖的目标', () => {
+    const source = snapshot('`new_code` int', 'source');
+    const target = snapshot("`old_code` varchar(16) NOT NULL DEFAULT '保留', UNIQUE KEY `uq` (`old_code`(8))", 'target');
+    target.normalizedMode = 'STRICT_TRANS_TABLES';
+    const pairs = [{ source: 'new_code', target: 'old_code' }];
+    const build = (right = target) => previewSchemaColumnRenames(source, right, { expiresAt: '' }, pairs);
+    const draft = build();
+    expect(draft.sql).toBe('ALTER TABLE `db`.`target` RENAME COLUMN `old_code` TO `new_code`,\n  ALGORITHM=INPLACE;');
+    const after = snapshot("`new_code` varchar(16) NOT NULL DEFAULT '保留', UNIQUE KEY `uq` (`new_code`(8))", 'target');
+    expect(verifySchemaColumnRenames(target, after, draft.statements)).toBe(true);
+    expect(verifySchemaColumnRenames(target, { ...after, source: after.source.replace('(8)', '(9)') }, draft.statements)).toBe(false);
+    expect(build(snapshot('`old_code` int, `next_code` int GENERATED ALWAYS AS (`old_code` + 1)', 'target')).blocked).toHaveLength(1);
+    expect(build(snapshot('`old_code` int, `NEW_CODE` int', 'target')).blocked).toHaveLength(1);
+    expect(schemaComparePreviewSchema.safeParse({ snapshotId: 'snapshot', columnPairs: pairs,
+      selections: [{ category: 'columns', name: 'new_code' }, { category: 'indexes', name: 'uq' }] }).success).toBe(false);
+  });
   it('跨系列转码可与目标新索引前缀同批计划，未核对编码会撤回整批', () => {
     const source = snapshot('`code` varchar(240) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, KEY `ix` (`code`(96))', 'source');
     const target = snapshot('`code` varchar(240) CHARACTER SET latin1 COLLATE latin1_bin, KEY `ix` (`code`)', 'target');
