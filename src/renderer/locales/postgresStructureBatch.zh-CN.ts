@@ -4,12 +4,17 @@ const objectKind = { table: '表', view: '视图', occupied: '已占用' };
 
 export const postgresStructureBatchProfilesZh = {
   ...schemaCompareBatchProfilesZh,
-  hint: '在本机保存两侧数据库、schema 匹配范围、表与视图配对及补建目标。载入后请重新比较。',
+  hint: '在本机保存两侧数据库、schema 匹配范围、表和视图配对、异名字段配对及补建目标。载入后请重新比较。',
 };
 
 export const postgresStructureBatchZh = {
   ...schemaCompareBatchZh,
   title: 'PostgreSQL 多表结构比较',
+  savedColumnPairs: (count: number) => `${count} 组异名字段配对`,
+  stageSavedColumnPairs: '将已配对字段加入批次',
+  clearColumnPairs: (table: string) => `清除 ${table} 的字段配对`,
+  changedColumnPair: (table: string, source: string, target: string) => `${table} 的字段配对 ${source} → ${target} 已不符合两端结构。`,
+  cannotRenameTarget: (table: string) => `${table} 当前不能通过结构同步重命名字段。`,
   load: '读取两侧对象目录',
   filter: '筛选对象名称',
   single: '返回单表比较',

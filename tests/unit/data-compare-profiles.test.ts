@@ -269,6 +269,22 @@ describe('PostgreSQL 多表结构比较方案', () => {
   const viewPairs = [{ source: '"public"."日报"', target: '"对照 区"."日报副本"', create: true },
     { source: '"public"."汇总"', target: '"对照 区"."已有汇总"', create: false }];
 
+  it('保存异名字段配对并拒绝重复目标或预览令牌', async () => {
+    store.saveConnection(connection);
+    const [first, second] = configuration.pairs;
+    const columnPairs = [{ source: '新编号', target: '原编号' }];
+    const saved = { ...configuration, pairs: [{ ...first, columnPairs }, second] };
+    const [selected] = store.mutateDataCompareProfiles({ ...request, profile: { ...request.profile, configuration: saved } });
+    store.close();
+    store = await LocalStore.open(file, wasm, protector);
+    expect(store.readDataCompareProfile({ ...scope, selected })).toEqual(saved);
+    for (const invalid of [[...columnPairs, { source: '另一列', target: '原编号' }], [{ ...columnPairs[0], previewToken: '旧预览' }]]) {
+      const input = { ...request, kind: 'update', selected,
+        profile: { ...request.profile, configuration: { ...saved, pairs: [{ ...first, columnPairs: invalid }, second] } } };
+      expect(() => validateCommand('dataCompareProfiles.mutate', input)).toThrow();
+    }
+  });
+
   it('沿用旧存储格式并隔离同名的 MySQL 结构方案和 PostgreSQL 数据方案', async () => {
     store.saveConnection(connection);
     store.saveConnection(network);

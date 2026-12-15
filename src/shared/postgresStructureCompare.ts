@@ -25,15 +25,21 @@ const distinctMessage = '请选择不同的 PostgreSQL 结构比较目标';
 export const postgresStructureSelectionLimit = 128;
 const postgresStructureColumnPairSchema = z.object({ source: postgresNewIdentifier,
   target: z.string().min(1).max(512).refine(value => !value.includes('\0')) }).strict().refine(pair => pair.source !== pair.target);
-const columnPairs = z.array(postgresStructureColumnPairSchema).min(1).max(postgresStructureSelectionLimit).refine(pairs =>
+export const postgresStructureColumnPairsSchema = z.array(postgresStructureColumnPairSchema).min(1).max(postgresStructureSelectionLimit).refine(pairs =>
   new Set(pairs.map(pair => pair.source)).size === pairs.length && new Set(pairs.map(pair => pair.target)).size === pairs.length,
 '结构同步含重复的异名字段配对');
 export type PostgresStructureColumnPair = z.infer<typeof postgresStructureColumnPairSchema>;
 export const postgresStructureColumnDifferenceId = (name: string) => JSON.stringify(['column', name]);
+
+/** 两端分别核对独有字段，防止保存的异名配对覆盖已出现的同名字段。 */
+export function postgresStructureColumnPairAvailable({ source, target }: PostgresStructureColumnPair,
+  sourceNames: Pick<ReadonlySet<string>, 'has'>, targetNames: Pick<ReadonlySet<string>, 'has'>): boolean {
+  return sourceNames.has(source) && !targetNames.has(source) && targetNames.has(target) && !sourceNames.has(target);
+}
 const selection = {
   comparison: z.string().regex(/^[a-f0-9]{64}$/),
   selected: z.array(z.string().min(1).max(1200)).min(1).max(postgresStructureSelectionLimit).refine(items => new Set(items).size === items.length),
-  columnPairs: columnPairs.optional(),
+  columnPairs: postgresStructureColumnPairsSchema.optional(),
 };
 export const postgresStructureCompareSchema = pair.extend({
   createTablePairs: z.array(tablePair.refine(validCreationPair)).min(1).max(postgresStructureBatchCreateLimit).refine(distinctTables).optional(),

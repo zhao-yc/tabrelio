@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { dataCompareMappingSchema } from './dataCompareMapping';
 import { batchPairLimit, dataCompareBatchConfigurationSchema, sameCompareScope } from './dataCompareBatch';
 import { tableDataCompareRequestSchema } from './postgresDataCompare';
-import { postgresStructureBatchCreateLimit, postgresStructureCreationPairSchema, postgresStructureSchemaPairSchema, postgresStructureScopeSchema,
+import { postgresStructureBatchCreateLimit, postgresStructureColumnPairsSchema, postgresStructureCreationPairSchema, postgresStructureSchemaPairSchema, postgresStructureScopeSchema,
   postgresStructureTablePairSchema } from './postgresStructureCompare';
 import { postgresViewBatchLimits, postgresViewPairSchema } from './postgresViewCompare';
 import { schemaCompareScopeSchema, schemaCompareTablePairSchema } from './schemaCompare';
@@ -62,7 +62,7 @@ export const schemaCompareBatchConfigurationSchema = z.object({
 export type SchemaCompareBatchConfiguration = z.infer<typeof schemaCompareBatchConfigurationSchema>;
 export const postgresStructureBatchConfigurationSchema = z.object({
   family: z.literal('postgresql'), area: z.literal('structure'), source: postgresStructureScopeSchema, target: postgresStructureScopeSchema,
-  pairs: z.array(postgresStructureTablePairSchema).max(batchPairLimit),
+  pairs: z.array(postgresStructureTablePairSchema.extend({ columnPairs: postgresStructureColumnPairsSchema.optional() })).max(batchPairLimit),
   createTables: z.array(postgresStructureCreationPairSchema).min(1).max(postgresStructureBatchCreateLimit).optional(),
   viewPairs: z.array(postgresViewPairSchema).min(1).max(postgresViewBatchLimits.views).optional(),
   schemaPair: postgresStructureSchemaPairSchema.optional(),

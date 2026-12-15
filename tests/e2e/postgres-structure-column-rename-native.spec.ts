@@ -3,7 +3,7 @@ import type { Locator } from '@playwright/test';
 import type { PostgresConnectionProfile } from '../../src/shared/contracts';
 import { postgresDataCompareZh as endpoint } from '../../src/shared/postgresDataCompare';
 import { postgresStructureCompareZh as text } from '../../src/shared/postgresStructureCompare';
-import { postgresStructureBatchZh as batchText } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
+import { postgresStructureBatchProfilesZh as profileText, postgresStructureBatchZh as batchText } from '../../src/renderer/locales/postgresStructureBatch.zh-CN';
 import { confirmOwnedDesktopExit, expect, ownedDesktopResources, pageErrors, retainOwnedDesktopResources, test } from './desktop-fixture';
 import { navigationMenuItem } from './navigation-menu';
 
@@ -89,6 +89,31 @@ test('PostgreSQL 单表和批量结构同步原位改名并保留数据与依赖
       else await modal.getByRole('checkbox', { name: '约束 batch_parent_fk', exact: true }).check();
       await button(modal, batchText.stage).click();
     }
+    const profiles = batch.locator('details').filter({ has: page.getByText(profileText.title, { exact: true }) });
+    await profiles.locator('summary').click();
+    await profiles.getByLabel(profileText.name, { exact: true }).fill('重复同步字段改名');
+    await button(profiles, profileText.add).click();
+    await expect(profiles.getByLabel(profileText.select, { exact: true })).toHaveValue('重复同步字段改名');
+    await right.query(`ALTER TABLE ${parent} RENAME COLUMN old_code TO drifted_code`);
+    await button(profiles, profileText.apply).click();
+    await expect(profiles.getByRole('alert')).toContainText(batchText.changedColumnPair(parent, 'new_code', 'old_code'));
+    await expect(button(batch, batchText.batchPlan)).toBeEnabled();
+    await right.query(`ALTER TABLE ${parent} RENAME COLUMN drifted_code TO old_code`);
+    await button(profiles, profileText.apply).click();
+    await expect(profiles).toContainText(profileText.applied);
+    await expect(button(batch, batchText.batchPlan)).toHaveCount(0);
+    await button(batch, batchText.swap).click();
+    await expect(batch.getByLabel(batchText.source + endpoint.database, { exact: true })).toHaveValue(targetDatabase);
+    await button(batch, batchText.swap).click();
+    await expect(batch.getByLabel(batchText.source + endpoint.database, { exact: true })).toHaveValue(database);
+    await button(batch, batchText.run).click();
+    await button(batch, batchText.stageSavedColumnPairs).click();
+    await expect(batch.getByText('old_code → new_code', { exact: false }).last()).toBeVisible();
+    const childRow = batch.getByRole('row').filter({ has: page.getByRole('cell', { name: child, exact: true }) });
+    await button(childRow, batchText.inspect).click();
+    await compare();
+    await modal.getByRole('checkbox', { name: '约束 batch_parent_fk', exact: true }).check();
+    await button(modal, batchText.stage).click();
     const batchPreview = batch.getByRole('group', { name: batchText.batchSql });
     const applyBatch = () => button(batch, batchText.batchApply).click();
     const plan = async () => {

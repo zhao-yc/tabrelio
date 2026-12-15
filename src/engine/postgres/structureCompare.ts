@@ -3,7 +3,7 @@ import { postgresDdlLiteral } from '../../shared/postgresCreateTable';
 import { postgresRenameColumnSql } from '../../shared/postgresColumnEdit';
 import { postgresIdentifier as quote, postgresRelationName } from '../../shared/postgresSql';
 import type { PostgresTableOutcome } from '../../shared/postgresTable';
-import { postgresStructureColumnDifferenceId, postgresStructureCompareZh, type PostgresStructureColumnPair,
+import { postgresStructureColumnDifferenceId, postgresStructureColumnPairAvailable, postgresStructureCompareZh, type PostgresStructureColumnPair,
   type PostgresStructureCompareInput, type PostgresStructureComparison, type PostgresStructureDifference,
   type PostgresStructureDifferenceCategory, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import type { PostgresConnection } from './connection';
@@ -693,8 +693,8 @@ export async function preparePostgresStructureSync(sourceConnection: PostgresCon
     const pairs = pair.columnPairs;
     const selectedNames = new Set(selected);
     if (!right.facts.output.editStamp || pairs.length !== selectedNames.size ||
-        pairs.some(({ source, target }) => !selectedNames.has(postgresStructureColumnDifferenceId(source)) ||
-          !left.columns.has(source) || right.columns.has(source) || !right.columns.has(target) || left.columns.has(target)))
+        pairs.some(pair => !selectedNames.has(postgresStructureColumnDifferenceId(pair.source)) ||
+          !postgresStructureColumnPairAvailable(pair, left.columns, right.columns)))
       throw Error('异名字段配对已失效，或当前表同时选中了其它结构差异，请重新比较');
     // 原生改名保留 attnum 和依赖对象。本表改名完成后再比较基于新名称的属性差异。
     const names = new Map(pairs.map(({ source, target }) => [target, source]));

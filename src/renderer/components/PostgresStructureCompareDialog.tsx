@@ -16,12 +16,12 @@ import { StructureCompareReportExport } from './StructureCompareReportExport';
 import { capturePostgresStructureReport } from '../structureCompareReport';
 
 type Endpoint = PostgresStructureCompareInput['source'];
-type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs' | 'createTablePairs'>;
+type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target' | 'tablePairs' | 'createTablePairs'> & { columnPairs?: PostgresStructureColumnPair[] };
 type Props = {
   connections: readonly { id: string; name: string }[];
   onClose(): void;
   onDirtyChange(value: boolean): void;
-  onRefresh(id: string): void;
+  onRefresh(id: string, renamed?: boolean): void;
 };
 
 export function PostgresStructureCompareDialog(props: Props) {
@@ -31,7 +31,7 @@ export function PostgresStructureCompareDialog(props: Props) {
   if (views) return <PostgresViewCompareDialog {...props} initial={views} onBack={() => { setSingle(views); setViews(undefined); }}/>;
   if (batch) return <PostgresStructureBatchDialog {...props} initial={batch} onSingle={sides => { setSingle(sides); setBatch(undefined); }}
   renderPair={(sides, back, invalidate, stage, staged) => <PostgresStructurePairDialog {...props} initial={sides} fixedPair onStage={stage} staged={staged}
-      onClose={back} onUncertain={invalidate} onRefresh={connectionId => { invalidate(); props.onRefresh(connectionId); }}/>}/>;
+      onClose={back} onUncertain={invalidate} onRefresh={(connectionId, renamed) => { invalidate(renamed); props.onRefresh(connectionId); }}/>}/>;
   return <PostgresStructurePairDialog {...props} initial={single} onBatch={setBatch} onViews={setViews}/>;
 }
 
@@ -108,17 +108,27 @@ function PostgresStructurePairDialog({ connections, onClose, onDirtyChange, onRe
         setReport(undefined); setSelected([]); setCopyPartitions([]); setColumnPairs([]);
         const result = await invoke('postgres.structureCompare.read', { ...pair, ...(sides?.createTablePairs ? { createTablePairs: sides.createTablePairs } : {}) });
         setReport(result);
-        if (staged?.comparison === result.stamp) {
+        const currentStage = staged?.comparison === result.stamp;
+        if (currentStage) {
           setSelected(staged.columnPairs?.length ? [] : staged.selected);
           setCopyPartitions(staged.copyPartitions ?? []);
-          setColumnPairs(staged.columnPairs ?? []);
+        }
+        const saved = currentStage ? staged.columnPairs : sides?.columnPairs;
+        if (saved?.length) {
+          const columns = result.differences.filter(item => item.category === 'column');
+          const sourceOnly = new Set(columns.filter(item => item.source !== undefined && item.target === undefined).map(item => item.name));
+          const targetOnly = new Set(columns.filter(item => item.target !== undefined && item.source === undefined).map(item => item.name));
+          const invalid = saved.find(pair => !sourceOnly.has(pair.source) || !targetOnly.has(pair.target));
+          if (!result.canRenameColumns) setError(batchText.cannotRenameTarget(target.table));
+          else if (invalid) setError(batchText.changedColumnPair(target.table, invalid.source, invalid.target));
+          else setColumnPairs(saved);
         }
       } else if (operation === 'preview') setPreview(await invoke('postgres.structureCompare.preview', input));
       else {
         const outcome = await invoke('postgres.structureCompare.apply', { ...input, token: preview!.token, confirmation });
         if (outcome.outcome === 'committed') {
           setMessage(outcome.message); setReport(undefined); setSelected([]); setColumnPairs([]);
-          onRefresh(target.connectionId);
+          onRefresh(target.connectionId, renaming);
         } else {
           setUnknown(outcome.outcome === 'unknown'); setError(outcome.message);
           if (outcome.outcome === 'unknown') onUncertain?.();

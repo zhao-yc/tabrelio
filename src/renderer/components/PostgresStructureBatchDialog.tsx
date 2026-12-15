@@ -2,7 +2,8 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { batchPairLimit, sameCompareScope, type ComparePair } from '../../shared/dataCompareBatch';
 import { dataCompareProfileLimits, postgresStructureBatchConfigurationSchema, type DataCompareProfileSummary,
   type PostgresStructureBatchConfiguration } from '../../shared/dataCompareProfiles';
-import { postgresStructureBatchCreateLimit, postgresStructureCompareZh, postgresStructureSchemaPairSchema, postgresStructureSelectionLimit,
+import { postgresStructureBatchCreateLimit, postgresStructureColumnDifferenceId, postgresStructureColumnPairAvailable, postgresStructureColumnPairsSchema,
+  postgresStructureCompareZh, postgresStructureSchemaPairSchema, postgresStructureSelectionLimit,
   type PostgresStructureBatchPreview, type PostgresStructureBatchPreviewInput, type PostgresStructureCatalogueObject, type PostgresStructureCompareInput,
   type PostgresStructureComparison, type PostgresStructureCreationPair, type PostgresStructureSchemaPair, type PostgresStructureTablePair } from '../../shared/postgresStructureCompare';
 import { parsePostgresCatalogName } from '../../shared/postgresSql';
@@ -26,7 +27,8 @@ import { capturePostgresStructureReport, captureStructureCompareBatch, structure
 
 type Sides = Pick<PostgresStructureCompareInput, 'source' | 'target'>;
 type Staged = PostgresStructureBatchPreviewInput['tables'][number];
-type ComparedPair = { kind: 'table'; pair: ComparePair } | { kind: 'view'; pair: PostgresViewPair };
+type TablePair = PostgresStructureBatchConfiguration['pairs'][number];
+type ComparedPair = { kind: 'table'; pair: TablePair } | { kind: 'view'; pair: PostgresViewPair };
 type Result = { kind: 'table'; report: PostgresStructureComparison } | { kind: 'view'; report: PostgresViewComparison } | { error: string };
 type BulkCategory = 'all' | 'view' | keyof typeof postgresStructureCompareZh.categories;
 type BulkChoice<Key extends string> = { key: Key; targetOnly: boolean };
@@ -107,6 +109,26 @@ function mutateProfiles(input: NamedProfileChange<PostgresStructureBatchConfigur
   return invoke('dataCompareProfiles.mutate', { ...profileScope, ...change, profile: { name, configuration } });
 }
 
+/** 方案和换向只恢复配对意图。原表目录变化时保留当前清单，禁止用旧名称生成变更。 */
+async function checkSavedColumns(sides: Sides, pairs: TablePair[], current: () => boolean): Promise<boolean> {
+  for (const { source, target, columnPairs } of pairs) {
+    if (!columnPairs?.length) continue;
+    const [leftRead, rightRead] = await Promise.allSettled([
+      invoke('postgres.structure.read', { ...scope(sides.source), table: source }),
+      invoke('postgres.structure.read', { ...scope(sides.target), table: target }),
+    ]);
+    if (!current()) return false;
+    if (leftRead.status === 'rejected') throw leftRead.reason;
+    if (rightRead.status === 'rejected') throw rightRead.reason;
+    const left = leftRead.value, right = rightRead.value;
+    if (!right.editStamp) throw Error(text.cannotRenameTarget(target));
+    const leftNames = new Set(left.columns.map(column => column.name)), rightNames = new Set(right.columns.map(column => column.name));
+    const invalid = columnPairs.find(pair => !postgresStructureColumnPairAvailable(pair, leftNames, rightNames));
+    if (invalid) throw Error(text.changedColumnPair(target, invalid.source, invalid.target));
+  }
+  return current();
+}
+
 function UnpairedTables({ names, label, create, createBatch, disabled }: {
   names: string[]; label: string; create?(name: string): void; createBatch?(): void; disabled?: boolean;
 }) {
@@ -129,7 +151,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   onSingle(sides: Sides): void;
   onDirtyChange(value: boolean): void;
   onRefresh(id: string): void;
-  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[] }, back: () => void, invalidate: () => void,
+  renderPair(sides: Sides & { tablePairs: PostgresStructureTablePair[]; createTablePairs?: PostgresStructureTablePair[]; columnPairs?: Staged['columnPairs'] },
+    back: () => void, invalidate: (renamed?: boolean) => void,
     stage: (comparison: string, selected: string[], copyPartitions?: string[], columnPairs?: Staged['columnPairs']) => void,
     staged?: Staged): ReactNode;
 }) {
@@ -142,7 +165,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const [schemaDraft, setSchemaDraft] = useState(emptyPair);
   const [directorySelection, setDirectorySelection] = useState(emptyDirectorySelection);
   const schemaOptionsId = useId();
-  const [pairs, setPairs] = useState<ComparePair[]>([]);
+  const [pairs, setPairs] = useState<TablePair[]>([]);
   const tablePairs = pairs.map(({ source, target }) => ({ source, target }));
   const [draft, setDraft] = useState(emptyPair);
   const [filter, setFilter] = useState('');
@@ -168,6 +191,10 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   const active = useRef<Active | undefined>(undefined);
   const busy = !!running;
   const workCount = staged.length + createTables.length + stagedViews.length;
+  const unstagedColumnPairs = pairs.filter(pair => {
+    const result = results.get(resultKey('table', pair.source));
+    return pair.columnPairs?.length && result && 'kind' in result && result.kind === 'table' && !staged.some(plan => plan.source === pair.source);
+  });
   const minimum = staged.some(plan => plan.copyPartitions?.length) ? 1 : 2;
   const batchReady = workCount >= minimum && workCount <= batchPairLimit;
   const createTablePairs = createTables.length ? createTables.map(({ source, target }) => ({ source, target })) : undefined;
@@ -177,7 +204,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   ];
   const canCompare = !unknown && hasScopes && comparedPairs.length > 0;
   const pendingViews = viewPairs.filter(pair => !stagedViews.some(item => item.source === pair.source));
-  const profileOptions = postgresStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: scope(source), target: scope(target), pairs: tablePairs,
+  const profileOptions = postgresStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: scope(source), target: scope(target), pairs,
     ...(createTables.length ? { createTables } : {}), ...(viewPairs.length ? { viewPairs } : {}), ...(schemas ? { schemaPair: schemas } : {}) });
   useEffect(() => () => { if (active.current) active.current.stopped = true; }, []);
   useEffect(() => {
@@ -255,7 +282,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     setStaged([]); setCreateTables([]); setStagedViews([]); setResults(new Map()); clearPreview(); setNotice(message);
   }
 
-  function replaceComparison(next: Sides, directories: PostgresStructureCatalogue, nextPairs: ComparePair[], nextViews: PostgresViewPair[],
+  function replaceComparison(next: Sides, directories: PostgresStructureCatalogue, nextPairs: TablePair[], nextViews: PostgresViewPair[],
     nextCreations: PostgresStructureCreationPair[], nextSchemas?: PostgresStructureSchemaPair, message = '') {
     setSides(next); setCatalogue(directories); setPairs(nextPairs);
     setSchemas(nextSchemas); setSchemaDraft(nextSchemas ?? emptyPair); setDirectorySelection(emptyDirectorySelection);
@@ -335,6 +362,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       const missingView = views.find(pair => left.get(pair.source) !== 'view' || !pair.create && right.get(pair.target) !== 'view');
       if (missingView) throw Error(text.unavailableProfileView(missingView.source, missingView.target));
       if (blocked.length) throw Error(text.unavailableCreation(blocked[0]));
+      if (!await checkSavedColumns(sides, next.pairs, () => !work.stopped)) return false;
       await invoke('dataCompareProfiles.read', request);
       if (work.stopped) return false;
       replaceComparison(sides, directories, next.pairs, views, creations, next.schemaPair);
@@ -343,13 +371,22 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
   }
 
   /** 比较方向决定写入目标，换向后必须重新比较和确认。 */
-  function swap() {
+  async function swap() {
     if (active.current || !catalogue || unknown) return;
-    const views = viewPairs.filter(pair => !pair.create).map(pair => ({ source: pair.target, target: pair.source, create: false }));
-    const dropped = createTables.length + viewPairs.length - views.length;
-    replaceComparison({ source: target, target: source }, [catalogue[1], catalogue[0]],
-      pairs.map(pair => ({ source: pair.target, target: pair.source })), views, [],
-      schemas && { source: schemas.target, target: schemas.source }, dropped ? text.swappedWithCreations(dropped) : text.swapped);
+    const work: Active = { stopped: false, taskIds: new Set() };
+    active.current = work; setRunning('catalogue'); setError('');
+    try {
+      const views = viewPairs.filter(pair => !pair.create).map(pair => ({ source: pair.target, target: pair.source, create: false }));
+      const dropped = createTables.length + viewPairs.length - views.length;
+      const next = { source: target, target: source };
+      const reversed = pairs.map(pair => ({ source: pair.target, target: pair.source,
+        ...(pair.columnPairs?.length ? { columnPairs: postgresStructureColumnPairsSchema.parse(
+          pair.columnPairs.map(({ source, target }) => ({ source: target, target: source }))) } : {}) }));
+      if (!await checkSavedColumns(next, reversed, () => !work.stopped)) return;
+      replaceComparison(next, [catalogue[1], catalogue[0]], reversed, views, [],
+        schemas && { source: schemas.target, target: schemas.source }, dropped ? text.swappedWithCreations(dropped) : text.swapped);
+    } catch (reason) { if (!work.stopped) setError(errorMessage(reason)); }
+    finally { active.current = undefined; setRunning(undefined); }
   }
 
   function rememberCreated(created: readonly PostgresStructureTablePair[], message?: string) {
@@ -357,7 +394,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     const paired = created.filter(pair => !usedSource.has(pair.source) && !usedTarget.has(pair.target)).slice(0, batchPairLimit - pairs.length)
       .map(({ source, target }) => ({ source, target }));
     setCatalogue(previous => updateTargetCatalogue(previous, created.map(pair => ({ name: pair.target, kind: 'table' }))));
-    if (paired.length) setPairs([...pairs, ...paired]);
+    if (paired.length) setPairs(current => [...current, ...paired]);
     clearCreatedChoices(created);
     const name = created[0].target;
     invalidate(message ?? (created.length > 1 ? text.createdBatch(created.length, paired.length) : paired.length ? text.createdAndPaired(name) : text.created(name)));
@@ -432,7 +469,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     const selectedTables = items.filter(item => item.kind === 'table');
     const created = selectedTables.filter(item => item.create).map(({ source, target }) => ({ source, target }));
     const views = items.filter(item => item.kind === 'view').map(({ source, target, create }) => ({ source, target, create }));
-    const nextPairs = [...tablePairs, ...selectedTables.filter(item => !item.create).map(({ source, target }) => ({ source, target }))];
+    const nextPairs = [...pairs, ...selectedTables.filter(item => !item.create).map(({ source, target }) => ({ source, target }))];
     const nextCreations = [...createTables, ...created], nextViews = [...viewPairs, ...views];
     const configuration = postgresStructureBatchConfigurationSchema.safeParse({ ...profileScope, source: scope(source), target: scope(target),
       pairs: nextPairs, ...(nextCreations.length ? { createTables: nextCreations } : {}), ...(nextViews.length ? { viewPairs: nextViews } : {}) });
@@ -502,6 +539,31 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     clearPreview();
   }
 
+  function forgetColumnPairs(sources: ReadonlySet<string>) {
+    if (!sources.size) return;
+    setPairs(current => current.map(pair => sources.has(pair.source) ? { source: pair.source, target: pair.target } : pair));
+  }
+
+  /** 从本轮比较取得同步选项，保存的配对不能直接执行。 */
+  function stageSavedColumnPairs() {
+    if (active.current || unknown || !unstagedColumnPairs.length) return;
+    if (workCount + unstagedColumnPairs.length > batchPairLimit) { setError(text.objectLimit(batchPairLimit)); return; }
+    const additions: Staged[] = [];
+    for (const pair of unstagedColumnPairs) {
+      const result = results.get(resultKey('table', pair.source));
+      if (!result || !('kind' in result) || result.kind !== 'table' || !pair.columnPairs) return;
+      const { stamp, differences, canRenameColumns } = result.report;
+      if (!canRenameColumns) { setError(text.cannotRenameTarget(pair.target)); return; }
+      const sourceNames = new Set(differences.filter(row => row.category === 'column' && row.source !== undefined && row.target === undefined).map(row => row.name));
+      const targetNames = new Set(differences.filter(row => row.category === 'column' && row.target !== undefined && row.source === undefined).map(row => row.name));
+      const invalid = pair.columnPairs.find(({ source, target }) => !sourceNames.has(source) || !targetNames.has(target));
+      if (invalid) { setError(text.changedColumnPair(pair.target, invalid.source, invalid.target)); return; }
+      additions.push({ source: pair.source, target: pair.target, comparison: stamp, columnPairs: pair.columnPairs,
+        selected: pair.columnPairs.map(column => postgresStructureColumnDifferenceId(column.source)) });
+    }
+    setStaged(current => [...current, ...additions]); clearPreview(); setError(''); setNotice(text.staged);
+  }
+
   function removeCreation(source: string) {
     setCreateTables(previous => previous.filter(pair => pair.source !== source));
     setResults(new Map()); clearPreview(); setNotice('');
@@ -562,7 +624,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     if (checked && (selected.length >= postgresStructureSelectionLimit || !previous && workCount >= batchPairLimit)) return;
     const next = checked ? [...new Set([...selected, id])] : selected.filter(item => item !== id);
     setStaged(plans => [...plans.filter(item => item.source !== pair.source), ...(next.length ?
-      [updateTableSelection(current ?? { ...pair, comparison: report.stamp, selected: [] }, next)] : [])]);
+      [updateTableSelection(current ?? { source: pair.source, target: pair.target, comparison: report.stamp, selected: [] }, next)] : [])]);
     clearPreview(); setError('');
   }
 
@@ -647,6 +709,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
       } else {
         const result = await invoke('postgres.structureCompare.batch.apply', { ...request, token: preview!.token, confirmation });
         if (result.outcome === 'committed') {
+          forgetColumnPairs(new Set(staged.filter(table => table.columnPairs?.length).map(table => table.source)));
           const newViews = preview?.views?.filter(view => view.create) ?? [];
           const createdViews = new Set(newViews.map(view => view.source));
           setViewPairs(current => current.map(pair => createdViews.has(pair.source) ? { ...pair, create: false } : pair));
@@ -676,13 +739,21 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
     initialPair={viewEditor.pair} staged={viewEditor.staged} onRemember={keepViewPair}
     onStage={view => keepViewPair({ source: view.source, target: view.target, create: view.create }, view)}
     onBack={() => setViewEditor(undefined)} onClose={() => setViewEditor(undefined)}/>;
-  if (review) return renderPair({ ...review, tablePairs: projectedPairs, ...(createTablePairs ? { createTablePairs } : {}) }, () => setReview(undefined), invalidate, (comparison, selected, copyPartitions, columnPairs) => {
-    const value = { source: review.source.table, target: review.target.table, comparison, selected,
-      ...(copyPartitions ? { copyPartitions } : {}), ...(columnPairs ? { columnPairs } : {}) };
-    setStaged(previous => [...previous.filter(item => item.source !== value.source), value]);
-    forgetResult('table', value.source, comparison);
-    setNotice(text.staged); setReview(undefined); clearPreview();
-  }, staged.find(item => item.source === review.source.table));
+  if (review) {
+    const saved = pairs.find(pair => pair.source === review.source.table && pair.target === review.target.table);
+    return renderPair({ ...review, tablePairs: projectedPairs, columnPairs: saved?.columnPairs,
+      ...(createTablePairs ? { createTablePairs } : {}) }, () => setReview(undefined), renamed => {
+      if (renamed) forgetColumnPairs(new Set([review.source.table]));
+      invalidate();
+    }, (comparison, selected, copyPartitions, columnPairs) => {
+      const { table: source } = review.source, { table: target } = review.target;
+      const value = { source, target, comparison, selected, ...(copyPartitions ? { copyPartitions } : {}), ...(columnPairs ? { columnPairs } : {}) };
+      setPairs(current => current.map(pair => pair.source === source && pair.target === target ? { source, target, columnPairs } : pair));
+      setStaged(previous => [...previous.filter(item => item.source !== source), value]);
+      forgetResult('table', source, comparison);
+      setNotice(text.staged); setReview(undefined); clearPreview();
+    }, staged.find(item => item.source === review.source.table));
+  }
   const close = () => { if (!active.current) onClose(); };
   return <Modal title={text.title} wide onClose={close}>
     <div className="modal-content" aria-busy={busy}>
@@ -694,7 +765,7 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
           change={value => changeScope('target', value)}/>
       </div>
       <button type="button" disabled={busy || !hasScopes} onClick={() => void load()}>{text.load}</button>
-      <button type="button" disabled={busy || !catalogue || unknown} onClick={swap}>{text.swap}</button>
+      <button type="button" disabled={busy || !catalogue || unknown} onClick={() => void swap()}>{text.swap}</button>
       <button type="button" disabled={busy || !hasScopes || unknown} onClick={() => { clearPreview(); setViewEditor({}); }}>{text.addView}</button>
       <NamedProfiles options={(catalogue || viewPairs.length) && !unknown ? profileOptions.data : undefined} disabled={busy} limits={dataCompareProfileLimits}
         text={profileText} list={listProfiles} mutate={mutateProfiles} onApply={applyProfile}/>
@@ -752,8 +823,12 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
         <tbody>{pairs.map(pair => {
           const result = results.get(resultKey('table', pair.source));
           return <tr key={pair.source}><td>{pair.source}</td><td>{pair.target}</td>
-            <td>{comparisonSummary(result)}</td>
+            <td>{comparisonSummary(result)}{pair.columnPairs?.length ? ` · ${text.savedColumnPairs(pair.columnPairs.length)}` : ''}</td>
             <td><button disabled={!catalogue || busy || unknown} onClick={() => { clearPreview(); setReview(endpoints(pair)); }}>{text.inspect}</button>{' '}
+              {pair.columnPairs?.length ? <><button disabled={busy || unknown} onClick={() => {
+                forgetColumnPairs(new Set([pair.source]));
+                if (staged.some(plan => plan.source === pair.source && plan.columnPairs?.length)) removeStage(pair.source);
+              }}>{text.clearColumnPairs(pair.source)}</button>{' '}</> : null}
               <button disabled={busy} onClick={() => remove(pair)}>{text.remove}</button></td></tr>;
         })}</tbody>
       </table></div>}
@@ -779,6 +854,8 @@ export function PostgresStructureBatchDialog({ connections, initial, onClose, on
             onChange={event => setIncludeTargetOnly(event.target.checked)}/>{text.includeTargetOnly}</label>
           <button type="button" disabled={busy || unknown || !bulkCanSelect} onClick={() => chooseFilteredDifferences(true)}>{text.selectFilteredDifferences}</button>
           <button type="button" disabled={busy || unknown || !bulkSelectedCount} onClick={() => chooseFilteredDifferences(false)}>{text.clearFilteredDifferences}</button>
+          {!!unstagedColumnPairs.length && <button type="button" disabled={busy || unknown}
+            onClick={stageSavedColumnPairs}>{text.stageSavedColumnPairs}</button>}
         </div>
         <p>{text.selectedFilteredDifferences(bulkSelectedCount)}</p>
         {!filteredCompared.length && <p>{text.noMatches}</p>}
