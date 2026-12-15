@@ -138,12 +138,13 @@ export async function assertTransferMergeBoundary(context: StructureTaskContext,
 
 /** 预览只保留摘要和行数。执行用当前读锁定全表，并按匹配键记录写入及保留字段的验证证据。 */
 export async function readTransferMergeTarget(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
-  incoming: ReadonlySet<string> | (() => Promise<ReadonlySet<string>>), key: Buffer, budget: Budget, lock = false): Promise<MergeTargetState> {
+  incoming: ReadonlySet<string> | (() => Promise<ReadonlySet<string>>), key: Buffer, budget: Budget, lock = false,
+  keyedFrom?: string): Promise<MergeTargetState> {
   const rows = new Map<string, MergeRow>();
   const nullKeyRows = new Map<string, number>();
   let matchingKeys = 0;
   const before = await readTransferRows(context, endpoint, plan.target.table, budget, key, {
-    lock: lock ? 'update' : undefined, async accept(row) {
+    lock: lock ? 'update' : undefined, keyedFrom, async accept(row) {
       const identity = transferMergeKey(key, row, plan.targetKeys);
       if (identity === undefined) {
         // 可空唯一索引可以有多条 NULL 键。按整行有重集合保留这些原记录。
@@ -162,7 +163,7 @@ export async function readTransferMergeTarget(context: TransferContext, endpoint
       });
     },
   });
-  // 跨引擎匹配在全表当前读完成后使用目标原生键规则；此时目标行及间隙仍受保护。
+  // 跨引擎写入先按索引范围取得当前读锁，再用目标原生键规则核对匹配关系。
   const keys = typeof incoming === 'function' ? await incoming() : incoming;
   for (const identity of keys) {
     const row = rows.get(identity);
@@ -285,10 +286,10 @@ export async function writeTransferMergeRows(context: StructureTaskContext, endp
 
 /** 验证新增行及更新字段，核对所有目标独有记录和匹配行未映射的普通字段。 */
 export async function verifyTransferMergeTarget(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
-  state: MergeTargetState, budget: Budget, key: Buffer, deleted = 0): Promise<void> {
+  state: MergeTargetState, budget: Budget, key: Buffer, deleted = 0, keyedFrom?: string): Promise<void> {
   const { rows, nullKeyRows } = state;
   const expected = state.before.records + state.insertedRows - deleted;
-  const result = await readTransferRows(context, endpoint, plan.target.table, budget, key, { lock: 'share', async accept(row) {
+  const result = await readTransferRows(context, endpoint, plan.target.table, budget, key, { lock: 'share', keyedFrom, async accept(row) {
     const id = transferMergeKey(key, row, plan.targetKeys);
     if (id === undefined) {
       const digest = hash(key, row), count = nullKeyRows.get(digest) ?? 0;

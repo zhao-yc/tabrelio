@@ -349,10 +349,10 @@ for (const reverse of [false, true]) {
 }
 
 for (const reverse of [false, true]) {
-  test(`带双端筛选同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，保护筛选范围外的同键及其它记录`, async ({}, info) => {
+  test(`十万行以上带双端筛选同步到${reverse ? ' PostgreSQL' : ' InnoDB'}，限定所选匹配键`, async ({}, info) => {
     test.setTimeout(180000);
     const { page, name, mysqlDb, pg, network, open } = fixture(info);
-    const postgres = pg(name), table = reverse ? 'scoped_reverse' : 'scoped_forward', qualified = `"public"."${table}"`;
+    const postgres = pg(name), table = reverse ? 'scoped_reverse' : 'src', qualified = `"public"."${table}"`;
     const source = reverse ? table : qualified, target = reverse ? qualified : table;
     let mysql: Awaited<ReturnType<typeof network>> | undefined;
     try {
@@ -360,6 +360,13 @@ for (const reverse of [false, true]) {
       await postgres.query(`CREATE TABLE ${qualified} (id bigint PRIMARY KEY, zone text, active int NOT NULL DEFAULT 0, amount numeric(24,3), payload bytea)`);
       await mysql.query(`CREATE TABLE ${table} (id BIGINT PRIMARY KEY, zone VARCHAR(24), active INT NOT NULL DEFAULT 0,
         amount DECIMAL(24,3), payload VARBINARY(24)) ENGINE=InnoDB`);
+      // 两端范围外各保留 100,001 行。整个表的客户端读流会超过核对预算。
+      await postgres.query(`INSERT INTO ${qualified} SELECT id,'范围外',0,0,NULL FROM generate_series(1000,101000) id`);
+      const digits = Array.from({ length: 10 }, (_, n) => 'SELECT ' + n + ' AS n').join(' UNION ALL ');
+      const series = ['a', 'b', 'c', 'd', 'e'].map(name => `(${digits}) ${name}`).join(' CROSS JOIN ');
+      await mysql.query(`INSERT INTO ${table}
+        SELECT 1000 + a.n + 10*b.n + 100*c.n + 1000*d.n + 10000*e.n,'范围外',0,0,NULL FROM ${series}`);
+      await mysql.query(`INSERT INTO ${table} VALUES (101000,'范围外',0,0,NULL)`);
       const sourceSql = (sql: string) => reverse ? mysql!.query(sql) : postgres.query(sql);
       const targetSql = (sql: string) => reverse ? postgres.query(sql) : mysql!.query(sql);
       const binary = (pgSide: boolean, value: string) => pgSide ? `decode('${value}','hex')` : `X'${value}'`;
@@ -371,8 +378,9 @@ for (const reverse of [false, true]) {
         (4,'范围内',99,4,NULL),(5,'范围内',99,5,NULL),(6,'范围内',99,6,NULL),(7,'范围外',99,7,NULL)`);
       const columns = reverse ? "id::text AS id, zone, active, amount::text AS amount, encode(payload,'hex') AS payload" :
         'CAST(id AS CHAR) AS id, zone, active, CAST(amount AS CHAR) AS amount, LOWER(HEX(payload)) AS payload';
-      const readTarget = async () => reverse ? (await postgres.query(`SELECT ${columns} FROM ${target} ORDER BY ${qualified}.id`)).rows :
-        (await mysql!.query(`SELECT ${columns} FROM ${target} ORDER BY ${table}.id`))[0];
+      const fixtureScope = 'WHERE id < 10 OR id = 9007199254740993';
+      const readTarget = async () => reverse ? (await postgres.query(`SELECT ${columns} FROM ${target} ${fixtureScope} ORDER BY ${qualified}.id`)).rows :
+        (await mysql!.query(`SELECT ${columns} FROM ${target} ${fixtureScope} ORDER BY ${table}.id`))[0];
       const original = await readTarget();
       const dialog = await open(reverse);
       await dialog.getByLabel((reverse ? text.mysqlSource : text.source) + endpoint.table, { exact: true }).selectOption(source);
@@ -456,6 +464,9 @@ for (const reverse of [false, true]) {
         { id: '7', zone: '范围外', active: 99, amount: '70.000', payload: null },
         { id: '9007199254740993', zone: '范围内', active: 99, amount: '9007199254740993.125', payload: '00ff' },
       ]);
+      const largeScope = `SELECT COUNT(*) AS records FROM ${target} WHERE id BETWEEN 1000 AND 101000 AND zone='范围外' AND active=0 AND amount=0 AND payload IS NULL`;
+      const bulk = reverse ? (await postgres.query(largeScope)).rows : (await mysql.query(largeScope))[0];
+      expect((bulk as { records: number | string }[]).map(row => Number(row.records))).toEqual([100001]);
       expect(pageErrors).toEqual([]);
     } catch (reason) { retainOwnedDesktopResources(info); throw reason; }
     finally { await Promise.allSettled([postgres.end(), mysql?.end()]); }

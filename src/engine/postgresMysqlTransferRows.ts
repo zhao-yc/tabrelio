@@ -5,6 +5,7 @@ import type { PostgresConnectionProfile } from '../shared/contracts';
 import type { MysqlDataTransferEndpoint } from '../shared/mysqlDataTransfer';
 import { mysqlDataTransferLimits as limits } from '../shared/mysqlDataTransfer';
 import type { PostgresMysqlTransferTable } from '../shared/postgresMysqlTransfer';
+import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
 import { addTransferRowDigest, type TransferContext, type TransferRows, type TransferRowTable, type TransferValues } from './mysqlDataTransfer';
 import { PostgresConnection } from './postgres/connection';
 import { inPostgresCompareSnapshot } from './postgres/dataCompare';
@@ -113,7 +114,7 @@ export async function readLockedPostgresTransferRelation(connection: PostgresCon
 }
 
 export async function openPostgresMysqlRows(connection: PostgresConnection, entry: Pick<PostgresMysqlTransferTable, 'source' | 'fields' | 'filter'>,
-  target: TransferRowTable, check: () => void, creating = false) {
+  target: TransferRowTable, check: () => void, creating = false, deletionKeys?: readonly TransferValues[]) {
   const relation = await readLockedPostgresTransferRelation(connection, entry.source);
   const columnIndexes = new Map(relation.columns.map((column, index) => [column.name, index]));
   const fields = entry.fields.map(({ source }, index) => {
@@ -121,10 +122,44 @@ export async function openPostgresMysqlRows(connection: PostgresConnection, entr
     if (position === undefined) throw Error('来源字段「' + source + '」已不存在');
     return postgresMysqlColumn(relation.typeOids[position], source, target.columns[index], creating);
   });
-  const where = postgresTableCondition(entry.filter, name => {
+  const filter = postgresTableCondition(entry.filter, name => {
     if (!columnIndexes.has(name)) throw Error('来源筛选字段「' + name + '」已不存在');
     return quote(name);
   }, postgresDdlLiteral);
+  const candidate = deletionKeys && crossSyncKeyCandidates(deletionKeys, (raw, index) => {
+    const name = entry.fields[index].source, position = columnIndexes.get(name)!;
+    const oid = relation.typeOids[position], column = quote(name), decoded = Buffer.from(raw, 'hex').toString('utf8');
+    const binary = `pg_catalog.decode('${raw}', 'hex')`;
+    if (oid === '17') return column + ' = ' + binary;
+    if (textOids.has(oid)) {
+      if (connection.serverEncoding === 'UTF8' && (oid === '25' || oid === '1043') && !decoded.includes('\0') &&
+          Buffer.from(decoded, 'utf8').toString('hex') === raw.toLowerCase())
+        return column + ` = pg_catalog.convert_from(${binary}, 'UTF8')`;
+      // UUID、定长字符串及 JSON 的文本形态使用和比较流相同的原始编码。
+      return fields[index].sql + " = '" + raw.toLowerCase() + "'";
+    }
+    if (oid === '16') return decoded === '0' || decoded === '1' ? column + ' = ' + (decoded === '1' ? 'TRUE' : 'FALSE') : 'FALSE';
+    if (integerOids.has(oid) && /^-?\d+(?:\.0+)?$/.test(decoded)) {
+      const candidate = BigInt(decoded.split('.')[0]);
+      const max = oid === '21' ? 32767n : oid === '23' ? 2147483647n : 9223372036854775807n;
+      return candidate < -max - 1n || candidate > max ? 'FALSE' : column + ' = ' + postgresDdlLiteral(candidate.toString()) + '::pg_catalog.int8';
+    }
+    if (oid === '1700' && /^-?\d+(?:\.\d+)?$/.test(decoded))
+      return column + ' = ' + postgresDdlLiteral(decoded) + '::pg_catalog.numeric';
+    if (oid === '1082' || oid === '1114') {
+      const candidate = crossSyncCivilKey(decoded, oid === '1082');
+      if (candidate) return column + ' = ' + postgresDdlLiteral(candidate) + (oid === '1082' ? '::pg_catalog.date' : '::pg_catalog.timestamp');
+    }
+    if (oid === '1560' && /^\d{1,20}$/.test(decoded))
+      return `pg_catalog.ltrim(${column}::pg_catalog.text, '0') = ` +
+        postgresDdlLiteral(BigInt(decoded).toString(2).replace(/^0+/, ''));
+    if ((oid === '700' || oid === '701') && raw.length === 16) {
+      const value = Buffer.from(raw, 'hex').readDoubleBE();
+      if (Number.isFinite(value)) return column + ' = ' + postgresDdlLiteral(String(value)) + '::pg_catalog.float8';
+    }
+    return undefined;
+  });
+  const where = [filter, candidate].filter(Boolean).map(value => '(' + value + ')').join(' AND ');
   const from = ' FROM ' + (relation.kind === 'r' ? 'ONLY ' : '') + relation.sql + (where ? ' WHERE ' + where : '');
   const stamp = JSON.stringify([connection.serverIdentity, connection.version, relation.fingerprint]);
   return { stamp, read: streamPostgresTransferRows(connection, fields, from, check) };

@@ -639,8 +639,8 @@ export function transferRowsWhere(table: TransferTable, condition: MysqlDataTran
 /** 在同一快照预核单行上限，再逐行消费。条件同时作用于统计及读流。 */
 export async function readTransferRows(context: TransferContext, endpoint: MysqlDataTransferEndpoint, table: TransferRowTable,
   remaining: { rows: number; bytes: number }, digestKey: Buffer,
-  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update'; where?: string } = {}): Promise<TransferRows> {
-  const from = qualified(endpoint.database, table.name), scope = from + (options.where ?? '');
+  options: { accept?: (values: TransferValues, bytes: number) => Promise<void>; lock?: 'share' | 'update'; where?: string; keyedFrom?: string } = {}): Promise<TransferRows> {
+  const from = qualified(endpoint.database, table.name), scope = (options.keyedFrom ?? from) + (options.where ?? '');
   const floating = table.columns.map(column => floatingType(column.typeName));
   const length = table.columns.map(({ expression }, i) => floating[i]
     ? 'IF(' + expression + ' IS NULL, 0, ' + floatingBytes * 2 + ') + 8'
@@ -649,7 +649,7 @@ export async function readTransferRows(context: TransferContext, endpoint: Mysql
   const lock = options.lock === 'update' ? ' FOR UPDATE' : options.lock === 'share' ? table.dialect === 'mysql' ? ' FOR SHARE' : ' LOCK IN SHARE MODE' : '';
   const [size] = (await structureTaskQuery<Row[]>(context, 'SELECT COUNT(*) AS records, COALESCE(SUM(' + length + '),0) AS bytes, ' +
     'COALESCE(MAX(' + length + '),0) AS largest FROM ' + scope + lock)).rows;
-  if (options.where && (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows.length)
+  if ((options.where || options.keyedFrom) && (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows.length)
     throw Error('表「' + table.name + '」的筛选统计返回警告，请核对条件值');
   const records = Number(size?.records), bytes = Number(size?.bytes), largest = Number(size?.largest);
   if (![records, bytes, largest].every(value => Number.isSafeInteger(value) && value >= 0) ||

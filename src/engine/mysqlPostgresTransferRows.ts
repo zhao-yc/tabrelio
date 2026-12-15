@@ -1,8 +1,10 @@
 import { Readable } from 'node:stream';
 import type { PostgresTableColumn } from '../shared/postgresTable';
 import { postgresIdentifier as quote } from '../shared/postgresSql';
+import { crossSyncCivilKey, crossSyncKeyCandidates } from './crossEngineCompareSync';
 import type { TransferRowTable, TransferValues } from './mysqlDataTransfer';
 import type { PostgresConnection } from './postgres/connection';
+import { identifier } from './sql';
 
 type MysqlColumn = TransferRowTable['columns'][number];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -12,6 +14,43 @@ const postgresIntegers = new Map([['21', 'int2'], ['23', 'int4'], ['20', 'int8']
 const c = ' COLLATE pg_catalog."C"';
 const budget = () => ({ rows: 1, bytes: 4096 });
 const trimFraction = (value: string) => value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value;
+
+/** 目标键使用 PostgreSQL 回读表示。条件选出所有可能匹配的 MySQL 原值，再由正常转换逐键确认。 */
+export function mysqlPostgresSourceKeyWhere(columns: MysqlColumn[], fields: MysqlPostgresField[], keys: TransferValues[]) {
+  const predicate = crossSyncKeyCandidates(keys, (hex, index) => {
+    const { name, typeName, binary, typeSignature, expression } = columns[index], field = fields[index];
+    const column = identifier(name), decoded = utf8.decode(Buffer.from(hex, 'hex'));
+    if (binary && field.cast === 'pg_catalog.bytea' && /^\\x(?:[0-9a-f]{2})*$/i.test(decoded))
+      return column + " = UNHEX('" + decoded.slice(2) + "')";
+    if (textTypes.has(typeName) && field.cast === 'pg_catalog.text') {
+      const [, charset, collation] = JSON.parse(typeSignature) as unknown[];
+      if (charset === 'utf8mb4' && typeof collation === 'string' && /^[a-z0-9_]+$/i.test(collation))
+        return column + " = CONVERT(UNHEX('" + hex + "') USING utf8mb4) COLLATE " + collation;
+      return expression + " = '" + hex.toUpperCase() + "'";
+    }
+    if (field.cast === 'pg_catalog.bool' && (decoded === 'true' || decoded === 'false'))
+      return column + ' = ' + (decoded === 'true' ? '1' : '0');
+    if (typeName === 'BIT' && field.cast.startsWith('pg_catalog.bit(') && /^[01]{1,64}$/.test(decoded))
+      return column + ' = ' + BigInt('0b' + decoded);
+    if (integerTypes.has(typeName) || typeName === 'DECIMAL' || typeName === 'NUMERIC') {
+      if (/^-?\d+(?:\.\d+)?$/.test(decoded) && decoded.replace(/[-.]/g, '').length <= 65) return column + ' = ' + decoded;
+    }
+    if (typeName === 'DATE' || typeName === 'DATETIME' || typeName === 'TIMESTAMP') {
+      const dateOnly = typeName === 'DATE';
+      const candidate = crossSyncCivilKey(typeName === 'TIMESTAMP' ? decoded.replace(/\+00(?::00)?$/, '') : decoded, dateOnly);
+      if (candidate) {
+        const literal = Buffer.from(candidate, 'ascii').toString('hex');
+        return column + " = CAST(CONVERT(UNHEX('" + literal + "') USING ascii) AS " + (dateOnly ? 'DATE)' : 'DATETIME(6))');
+      }
+    }
+    if (field.floating && /^[0-9a-f]{16}$/i.test(decoded)) {
+      const value = Buffer.from(decoded, 'hex').readDoubleBE();
+      if (Number.isFinite(value)) return column + ' = ' + value.toExponential(17);
+    }
+    return undefined;
+  });
+  return predicate ? ' WHERE ' + predicate : undefined;
+}
 
 export interface MysqlPostgresField {
   target: string; cast: string; actual(qualifier?: string): string; floating: boolean;

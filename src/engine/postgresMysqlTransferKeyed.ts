@@ -36,20 +36,38 @@ function stageColumn(column: Column) {
 export interface PostgresMysqlKeyedState {
   state: MergeTargetState;
   normalize(row: TransferValues): TransferValues;
+  scope?: { from: string; release(): Promise<unknown> };
 }
 
 /** 比较源键与目标原值。实际更新沿用已锁定的目标键，不改变大小写等原始表示。 */
 export async function readPostgresMysqlMatches(context: TransferContext, endpoint: MysqlDataTransferEndpoint, plan: MergeColumns,
-  batches: AsyncIterable<TransferValues[]>, total: number, digestKey: Buffer, budget: { rows: number; bytes: number }, writing: boolean): Promise<PostgresMysqlKeyedState> {
-  if (!total) return { state: await readTransferMergeTarget(context, endpoint, plan, new Set(), digestKey, budget, writing), normalize: row => row };
+  batches: AsyncIterable<TransferValues[]>, total: number, digestKey: Buffer, budget: { rows: number; bytes: number }, writing: boolean,
+  selected?: { index: string; deletions: TransferValues[] }): Promise<PostgresMysqlKeyedState> {
+  if (!total && !selected?.deletions.length)
+    return { state: await readTransferMergeTarget(context, endpoint, plan, new Set(), digestKey, budget, writing), normalize: row => row };
   const actual = plan.keys.map(index => plan.target.write.columns[index]);
-  const columns = actual.map((column, index) => ({ ...column, name: 'k' + index }));
-  const stage: TransferRowTable = { name: 'tabrelio_keys_' + randomUUID().replaceAll('-', ''), columns: [ordinal, ...columns], dialect: plan.target.table.dialect };
+  const nativeIndex = selected && plan.target.table.indexes.find(index => index.name === selected.index);
+  // 隐藏或已忽略的唯一索引仍提供判重约束，但不能强制优化器使用。
+  const hint = nativeIndex && !nativeIndex.opaqueReasons.length ? ' FORCE INDEX (' + identifier(nativeIndex.name) + ')' : '';
+  const table = qualified(endpoint.database, plan.target.write.name);
+  const names = new Set(plan.target.table.columns.map(column => column.name.toLowerCase()));
+  let sequence = 0;
+  const allocate = () => {
+    let name: string;
+    do { name = 'tabrelio_k' + sequence++; } while (names.has(name));
+    return name;
+  };
+  const columns = actual.map(column => ({ ...column, name: allocate() }));
+  const rowNo = allocate();
+  const stageName = 'tabrelio_keys_' + randomUUID().replaceAll('-', '');
+  const stage: TransferRowTable = { name: plan.target.table.name.toLowerCase() === stageName ? stageName + '_scope' : stageName,
+    columns: [{ ...ordinal, name: rowNo }, ...columns], dialect: plan.target.table.dialect };
   const temp = qualified(endpoint.database, stage.name);
   const index = columns.map(column => identifier(column.name)).join(', ');
-  await structureTaskQuery(context, `CREATE TEMPORARY TABLE ${temp} (row_no INT PRIMARY KEY, ${columns.map(stageColumn).join(', ')}, UNIQUE (${index})) ENGINE=InnoDB`);
+  const ordinalSql = identifier(rowNo);
+  await structureTaskQuery(context, `CREATE TEMPORARY TABLE ${temp} (${ordinalSql} INT PRIMARY KEY, ${columns.map(stageColumn).join(', ')}, UNIQUE (${index})) ENGINE=InnoDB`);
   const sourceKeys: string[] = [];
-  for await (const batch of batches) {
+  const append = async (batch: TransferValues[]) => {
     const keys = batch.map(row => {
       const values = plan.keys.map(index => row[index]);
       const hash = transferMergeKey(digestKey, values);
@@ -62,23 +80,28 @@ export async function readPostgresMysqlMatches(context: TransferContext, endpoin
       if ((reason as { code?: string })?.code === 'ER_DUP_ENTRY') throw Error('来源匹配键按目标规则存在重复值');
       throw reason;
     }
-  }
+  };
+  for await (const batch of batches) await append(batch);
   if (sourceKeys.length !== total) throw Error('暂存匹配键的数量与来源记录不符');
+  if (selected?.deletions.length) await append(selected.deletions);
+  // 使用临时键表驱动已核对的真实唯一索引。列别名不与目标列重名，前后只回读所选键。
+  const alias = identifier(stage.name);
+  const scopedFrom = selected ? temp + ' AS ' + alias + ' STRAIGHT_JOIN ' + table + hint + ' ON ' +
+    columns.map((column, i) => alias + '.' + identifier(column.name) + ' = ' + table + '.' + identifier(actual[i].name)).join(' AND ') : undefined;
   const normalized = new Map<string, TransferValues>();
   const state = await readTransferMergeTarget(context, endpoint, plan, async () => {
     const keySet = new Set<string>();
-    const table = qualified(endpoint.database, plan.target.write.name);
     const projection = columns.flatMap((column, i) => [
       transferColumnExpression('src.' + identifier(column.name), column.typeName, column.binary) + ' AS s' + i,
       transferColumnExpression('dest.' + identifier(actual[i].name), column.typeName, column.binary) + ' AS d' + i,
     ]).join(', ');
     const on = columns.map((column, i) => 'src.' + identifier(column.name) + ' = dest.' + identifier(actual[i].name)).join(' AND ');
-    const sql = `SELECT src.row_no, ${projection} FROM ${temp} src LEFT JOIN ${table} dest ON ${on} ` +
-      `WHERE src.row_no > ? ORDER BY src.row_no LIMIT ${pageSize}${writing ? ' FOR UPDATE' : ''}`;
+    const sql = `SELECT src.${ordinalSql} AS row_no, ${projection} FROM ${temp} src LEFT JOIN ${table} dest${hint} ON ${on} ` +
+      `WHERE src.${ordinalSql} > ? ORDER BY src.${ordinalSql} LIMIT ${pageSize}${writing ? ' FOR UPDATE' : ''}`;
     let processed = 0;
-    while (processed < total) {
+    while (processed < sourceKeys.length) {
       const { rows } = await completionQuery<Record<string, unknown>[]>(context.managed, context, sql, [processed]);
-      if (rows.length !== Math.min(pageSize, total - processed) || (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows.length)
+      if (rows.length !== Math.min(pageSize, sourceKeys.length - processed) || (await structureTaskQuery<unknown[]>(context, 'SHOW WARNINGS LIMIT 1')).rows.length)
         throw Error('匹配键读取的行数或警告终态异常');
       for (const row of rows) {
         const original = transferMergeKey(digestKey, encodedKey(columns.map((_, i) => row['s' + i]), columns));
@@ -86,15 +109,19 @@ export async function readPostgresMysqlMatches(context: TransferContext, endpoin
         const values = encodedKey(columns.map((_, i) => row['d' + i]), columns);
         const destination = transferMergeKey(digestKey, values);
         if (!destination && !values.every(value => value === null)) throw Error('目标匹配键读取不完整');
-        if (destination && destination !== original) normalized.set(original!, values);
-        keySet.add(destination ?? original!);
+        if (processed <= total) {
+          if (destination && destination !== original) normalized.set(original!, values);
+          keySet.add(destination ?? original!);
+        }
       }
     }
     if (keySet.size !== total) throw Error('来源匹配键未能唯一绑定目标');
     return keySet;
-  }, digestKey, budget, writing);
-  await structureTaskQuery(context, 'DROP TEMPORARY TABLE ' + temp);
-  return { state, normalize(row) {
+  }, digestKey, budget, writing, scopedFrom);
+  const release = () => structureTaskQuery(context, 'DROP TEMPORARY TABLE ' + temp);
+  const scope = writing && scopedFrom ? { from: scopedFrom, release } : undefined;
+  if (!scope) await release();
+  return { state, scope, normalize(row) {
     const original = transferMergeKey(digestKey, row, plan.keys);
     const actual = original ? normalized.get(original) : undefined;
     if (!actual) return row;

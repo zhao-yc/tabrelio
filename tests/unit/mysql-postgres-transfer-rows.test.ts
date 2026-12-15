@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { mysqlPostgresColumn, mysqlPostgresCopyLine } from '../../src/engine/mysqlPostgresTransferRows';
+import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceKeyWhere } from '../../src/engine/mysqlPostgresTransferRows';
+import { crossSyncKeyCandidates } from '../../src/engine/crossEngineCompareSync';
 import type { TransferRowTable } from '../../src/engine/mysqlDataTransfer';
 import type { PostgresTableColumn } from '../../src/shared/postgresTable';
 import { mysqlPostgresTransferPreviewSchema, postgresMysqlTransferPreviewSchema } from '../../src/shared/postgresMysqlTransfer';
@@ -40,6 +41,19 @@ const pg: PostgresTableColumn = { name: '目标值', type: 'text', key: 'c0', nu
 const hex = (value: string) => Buffer.from(value).toString('hex');
 
 describe('MySQL／MariaDB 到 PostgreSQL 的原值投影', () => {
+  it('删除复查为大整数、字节及文本保留精确候选，无法限定的键沿用原读取', () => {
+    const cols = [{ ...mysql('BIGINT'), name: 'id' }, { ...mysql('VARBINARY', true), name: 'payload' },
+      { ...mysql('VARCHAR'), name: 'tag', typeSignature: JSON.stringify(['varchar(30)', 'utf8mb4', 'utf8mb4_bin']) }];
+    const proof = ['18446744073709551615', '\\x00ff', "含有引号'"].map(hex);
+    const fields = cols.map((column, index) => mysqlPostgresColumn(column, pg, ['1700', '17', '25'][index]));
+    const where = mysqlPostgresSourceKeyWhere(cols, fields, [proof]);
+    expect(where).toContain('`id` = 18446744073709551615');
+    expect(where).toContain("`payload` = UNHEX('00ff')");
+    expect(where).toContain("`tag` = CONVERT(UNHEX('" + proof[2] + "') USING utf8mb4) COLLATE utf8mb4_bin");
+    expect(where).not.toContain("含有引号'");
+    expect(crossSyncKeyCandidates([['31', '32'], ['33', '34']], value => value === '31' ? '字段 = 1' : undefined)).toBeUndefined();
+  });
+
   it('区分空值、空串、COPY 标记、控制符和二进制前缀', () => {
     const text = mysqlPostgresColumn(mysql('VARCHAR'), pg, '25');
     const binary = mysqlPostgresColumn(mysql('BLOB', true), pg, '17');

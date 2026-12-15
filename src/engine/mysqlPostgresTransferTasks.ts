@@ -6,7 +6,8 @@ import { crossTransferCreatesTable, crossTransferUsesKey, mysqlPostgresTransferA
 import { assertCrossSyncCounts, assertCrossSyncSourceAbsence, assertCrossSyncTarget, crossSyncDeleteCount, mysqlCompareTableStamp,
   stageCrossSyncRows, verifyFilteredCrossSyncResult, type CrossSyncSelection } from './crossEngineCompareSync';
 import { mysqlPostgresCompareValues, openPostgresCompareTarget, postgresCompareStamp } from './crossEngineTransferCompare';
-import { mysqlPostgresColumn, mysqlPostgresCopyLine, MysqlPostgresTargetScopeError, stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
+import { mysqlPostgresColumn, mysqlPostgresCopyLine, mysqlPostgresSourceKeyWhere, MysqlPostgresTargetScopeError,
+  stageMysqlPostgresRows } from './mysqlPostgresTransferRows';
 import { assertTransferJsonVersion, beginMysqlTransferSource, readTransferRows, readTransferTable, transferRowsWhere,
   type TransferContext, type TransferRows, type TransferTable } from './mysqlDataTransfer';
 import { prepareMysqlPostgresCreate, type MysqlPostgresCreation } from './mysqlPostgresTransferCreate';
@@ -167,9 +168,11 @@ async function readSource(context: TransferContext, input: MysqlPostgresTransfer
     if (selection?.deletions.length) {
       const indexes = selection.keys.map(name => entry.fields.findIndex(field => field.target === name));
       const keyFields = indexes.map(slot => fields[slot]), keyProjection = { ...sourceTable, columns: indexes.map(slot => selected[slot]) };
+      const selectedWhere = mysqlPostgresSourceKeyWhere(keyProjection.columns, keyFields,
+        selection.deletions.map(row => indexes.map(slot => row[slot])));
       await assertCrossSyncSourceAbsence(selection, sourceStamp!, key, indexes, budget, (remaining, digest, accept) =>
         readTransferRows(context, input.source, keyProjection, remaining, digest, {
-          accept: raw => accept(mysqlPostgresCompareValues(keyFields, raw)),
+          where: selectedWhere, accept: raw => accept(mysqlPostgresCompareValues(keyFields, raw)),
         }));
     }
     const rows = selection ? await stageCrossSyncRows(staging!, selection, context.checkCancelled) :

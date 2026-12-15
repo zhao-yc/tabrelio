@@ -24,6 +24,29 @@ export interface CrossSyncTable extends CrossSyncProof {
 
 export interface CrossSyncSelection { targetKey: string; tables: CrossSyncTable[]; }
 
+/** 只用能证明覆盖所有候选的键条件。遇到无法缩小范围的键时沿用原有读流。 */
+export function crossSyncKeyCandidates(keys: readonly TransferValues[], condition: (value: string, index: number) => string | undefined) {
+  const clauses: string[] = [];
+  for (const tuple of keys) {
+    const parts = tuple.flatMap((value, index) => {
+      if (value === null || !/^(?:[0-9a-f]{2})*$/i.test(value)) throw Error('无法核对待删除记录的匹配键原值');
+      const predicate = condition(value, index);
+      return predicate ? [predicate] : [];
+    });
+    if (!parts.length) return undefined;
+    clauses.push('(' + parts.join(' AND ') + ')');
+  }
+  return clauses.length ? '(' + clauses.join(' OR ') + ')' : undefined;
+}
+
+/** 只为可由两端无歧义解析的公历键生成原生筛选，其它格式仍在原读取路径中核对。 */
+export function crossSyncCivilKey(value: string, dateOnly: boolean) {
+  const shape = dateOnly ? /^[1-9]\d{3}-\d{2}-\d{2}$/ : /^[1-9]\d{3}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?$/;
+  if (!shape.test(value)) return undefined;
+  const date = value.slice(0, 10), parsed = new Date(date + 'T00:00:00Z');
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date ? value : undefined;
+}
+
 /** 删除前再读一次未筛选的来源键。其它来源值变化仍沿用用户确认的核对快照。 */
 export async function assertCrossSyncSourceAbsence(selection: CrossSyncTable, stamp: string, key: Buffer, indexes: number[],
   budget: { rows: number; bytes: number },
