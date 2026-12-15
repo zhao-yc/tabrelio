@@ -39,6 +39,16 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     await reader.query(`CREATE TABLE sqlite_import_rows(id BIGINT PRIMARY KEY, memo VARCHAR(64) NOT NULL, note VARCHAR(64),
       payload VARBINARY(16), measure DOUBLE, marker INT NOT NULL DEFAULT 17) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
     await reader.query("INSERT INTO sqlite_import_rows (id,memo) VALUES(-1,'原记录')");
+    const [server] = await reader.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
+    const mysqlMode1 = dialect === 'mysql' && Number(server[0].nameMode) === 1;
+    const sibling = database + '_copy', parentAlias = database.toUpperCase();
+    if (mysqlMode1) {
+      // 保留一个已存在的跨库外键。它引用匹配键，更新其它字段时仍应完成。
+      await reader.query('ALTER TABLE sqlite_import_rows ADD UNIQUE KEY uq_import_memo (memo)');
+      await reader.query(`CREATE TABLE ${sibling}.MiXeD_Id_Ref (ref BIGINT,
+        CONSTRAINT Fk_Keep_Id FOREIGN KEY (ref) REFERENCES ${parentAlias}.SQLITE_IMPORT_ROWS (ID) ON UPDATE CASCADE) ENGINE=InnoDB`);
+      await reader.query(`INSERT INTO ${sibling}.mixed_id_ref VALUES (-1)`);
+    }
     await application.evaluate(({ dialog }, filePath) => {
       const original = dialog.showOpenDialog;
       dialog.showOpenDialog = (async (...args: unknown[]) => {
@@ -143,6 +153,20 @@ test('SQLite 按筛选直传已有表，复核四种写入方式和来源漂移'
     await modal.getByRole('button', { name: text.apply, exact: true }).click();
     await expect(modal.getByText(/本批记录均已回滚/)).toBeVisible({ timeout: 25000 });
     expect(await read()).toEqual(changedTarget);
+
+    if (mysqlMode1) {
+      await modal.getByRole('button', { name: text.close, exact: true }).click();
+      await preview('merge', 135);
+      // 在预览后创建跨库引用。执行必须识别同一小写父表并保住现有数据，不能触发级联更新。
+      await reader.query(`CREATE TABLE ${sibling}.MiXeD_Memo_Ref (memo VARCHAR(64),
+        CONSTRAINT Fk_Protect_Memo FOREIGN KEY (memo) REFERENCES ${parentAlias}.SQLITE_IMPORT_ROWS (MEMO) ON UPDATE CASCADE)
+        ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
+      await reader.query(`INSERT INTO ${sibling}.mixed_memo_ref VALUES ('目标漂移')`);
+      await modal.getByRole('button', { name: text.apply, exact: true }).click();
+      await expect(modal.getByRole('alert')).toContainText('合并会更新外键「Fk_Protect_Memo」引用的目标字段', { timeout: 25000 });
+      expect(await read()).toEqual(changedTarget);
+      expect((await reader.query(`SELECT memo FROM ${sibling}.mixed_memo_ref`))[0]).toEqual([{ memo: '目标漂移' }]);
+    }
   } finally {
     await reader.end();
   }

@@ -25,8 +25,8 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
     const source = await connect(sourcePort, sourceDatabase);
     try {
       const [settings] = await observer.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
-      const aliases = Number(settings[0].nameMode) === 2;
-      const mappedTable = aliases ? 'Replace_Map_Live' : 'replace_map_live';
+      const nameMode = Number(settings[0].nameMode), aliases = nameMode === 1 || nameMode === 2;
+      const mappedTable = nameMode === 2 ? 'Replace_Map_Live' : 'replace_map_live';
       const referenceDatabase = aliases ? targetDatabase.toUpperCase() : targetDatabase;
       for (const connection of [source, observer]) {
         await connection.query('CREATE TABLE replace_rows (id INT PRIMARY KEY, amount INT, payload VARBINARY(8)) ENGINE=InnoDB');
@@ -119,7 +119,7 @@ test('逐表确认替换量，拦截数据和外键变更，写入失败时保�
       await observer.query('INSERT INTO replace_outside VALUES (1)');
       expect((await observer.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE ' +
         "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='replace_outside' AND REFERENCED_TABLE_NAME IS NOT NULL"))[0]).toEqual([
-        { db: referenceDatabase, parent: aliases ? 'REPLACE_ROWS' : 'replace_rows' },
+        { db: nameMode === 1 ? targetDatabase : referenceDatabase, parent: nameMode === 2 ? 'REPLACE_ROWS' : 'replace_rows' },
       ]);
       await submit();
       await expect(alert).toContainText('被批次外的表 ' + targetDatabase + '.replace_outside 引用');

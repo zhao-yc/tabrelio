@@ -138,6 +138,8 @@ SQLite 普通表也可按整表或筛选范围直传已有 MySQL／MariaDB InnoD
 
 MySQL／MariaDB 新建表可选 SQLite 普通表来源，按所选字段及主键建表，可同时复制整表或筛选记录。核对中间 InnoDB 表后原子发布正式名称，任务中心保留回执。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/sqlite-mysql-create-native.spec.ts)
 
+Linux MySQL 8.0.46 和 8.4.11 的 `lower_case_table_names=1` 模式支持按键传输及结构同步所用的完整外键目录核验。库表按服务器小写规则匹配，跨库外键的有序字段及动作继续与原生目录交叉核对。M01 和 M02 继续为部分覆盖。[数据传输实库用例](../tests/e2e/sqlite-mysql-transfer-native.spec.ts) · [结构同步实库用例](../tests/e2e/schema-compare-primary-key-native.spec.ts)
+
 已有 SQLite 普通表也可直接接收 PostgreSQL 整表或筛选数据，保留大整数、定点数原文与字节数组。预检和提交复核 PostgreSQL 快照，SQLite 在同一事务内核对实际存储值。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/postgres-sqlite-table-transfer-native.spec.ts)
 
 已有 SQLite 普通表可直接接收 MySQL／MariaDB InnoDB 整表或筛选数据，支持字段映射、追加、合并、仅更新和仅补入。保留二进制值、精确定点数及无符号大整数。确认后复核来源，SQLite 在同一事务内回读。M01 继续为部分覆盖。[使用指南](user-guide.md) · [实库用例](../tests/e2e/mysql-sqlite-table-transfer-native.spec.ts)

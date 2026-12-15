@@ -4,6 +4,7 @@ import { buildForeignKeyNamespaceEvidence as build, planForeignKeyNameComparison
 const mysql: ForeignKeyNamespaceFacts = { dialect: 'mysql', serverVersion: '8.4.11', compileOs: 'Linux', lowerCaseTableNames: 0 };
 const macMysql: ForeignKeyNamespaceFacts = { ...mysql, serverVersion: '8.4.13', compileOs: 'macos15', lowerCaseTableNames: 2 };
 const macMaria: ForeignKeyNamespaceFacts = { ...mysql, dialect: 'mariadb', serverVersion: '11.4.14-MariaDB', compileOs: 'osx10.23', lowerCaseTableNames: 2 };
+const linuxMode1 = ['8.0.46', '8.4.11'].map(serverVersion => ({ ...mysql, serverVersion, lowerCaseTableNames: 1 }));
 const versions: ForeignKeyNamespaceFacts[] = [
   { ...mysql, serverVersion: '5.7.44' }, { ...mysql, serverVersion: '8.0.46' }, mysql,
   { ...mysql, dialect: 'mariadb', serverVersion: '10.11.19-MariaDB', compileOs: 'debian-linux-gnu' },
@@ -70,6 +71,31 @@ describe('全局外键命名空间可信目录闭合', () => {
     expect(result.initial.size).toBe(0);
     expect(merge(result, replies(result, 1)).get('fk_parent')).toBe('conflict');
   });
+  it.each(linuxMode1)('Linux MySQL $serverVersion 模式 1 核对小写库表和原拼写的复合外键', facts => {
+    const value = fixture(facts, 'Fk_Mixed', 'mixed_db');
+    const id = 'mixed_db/Fk_Mixed';
+    value.headers[0].TYPE = 6;
+    Object.assign(value.rc[0], { DELETE_RULE: 'SET NULL', UPDATE_RULE: 'CASCADE' });
+    for (const [index, { child, parent }] of [{ child: 'ChildA', parent: 'ParentA' }, { child: 'ChildB', parent: 'ParentB' }].entries()) {
+      Object.assign(value.nativeColumns[index], { FOR_COL_NAME: child, REF_COL_NAME: parent });
+      Object.assign(value.kcu[index], { COLUMN_NAME: child, REFERENCED_COLUMN_NAME: parent });
+    }
+    const evidence = build(value);
+    expect(evidence).toMatchObject({ kind: 'complete', entries: [{ id, name: 'Fk_Mixed', childColumns: ['ChildA', 'ChildB'],
+      parentColumns: ['ParentA', 'ParentB'], onDelete: 'SET NULL', onUpdate: 'CASCADE' }] });
+    expect(foreignKeyNamespaceRelationKey(facts, { database: 'OTHER', table: 'PaRent' })).toBe(
+      foreignKeyNamespaceRelationKey(facts, { database: 'other', table: 'parent' }));
+    expect(() => foreignKeyNamespaceRelationKey(facts, { database: 'other', table: 'Key' })).toThrow('无法核对大小写关系');
+    const names = plan(evidence, 'Mixed_Db', ['fk_mixed']);
+    expect(names).toMatchObject({ kind: 'ready', queries: [{ existingCount: 2 }] });
+    if (names.kind !== 'ready') throw Error('需要实际名称比较计划');
+    expect(merge(names, replies(names, 1)).get('fk_mixed')).toBe('conflict');
+    // 即使四套目录在大写库表拼写上互相一致，也超出了已证明的模式 1 目录形式。
+    value.headers[0].REF_NAME = 'OTHER/PARENT';
+    Object.assign(value.rc[0], { UNIQUE_CONSTRAINT_SCHEMA: 'OTHER', REFERENCED_TABLE_NAME: 'PARENT' });
+    for (const row of value.kcu) Object.assign(row, { REFERENCED_TABLE_SCHEMA: 'OTHER', REFERENCED_TABLE_NAME: 'PARENT' });
+    expect(build(value)).toMatchObject({ kind: 'partial', reason: 'inconsistent' });
+  });
   it.each([{ ...macMysql, compileOs: 'Linux' }, { ...macMysql, lowerCaseTableNames: 1 }, { ...macMaria, serverVersion: '11.4.15-MariaDB' }])('相近的 $serverVersion $compileOs 构建保持能力拒绝', facts => {
     expect(build(empty(facts))).toMatchObject({ kind: 'partial', reason: 'capability' });
   });
@@ -94,7 +120,11 @@ describe('全局外键命名空间可信目录闭合', () => {
     const maria = fixture(versions[3]); delete maria.rc[0].REFERENCED_TABLE_NAME;
     expect(build(maria)).toMatchObject({ kind: 'partial', reason: 'inconsistent' });
   });
-  it.each([{ ...mysql, serverVersion: '8.4.12' }, { ...mysql, compileOs: 'fake-Linux' }, { ...mysql, compileOs: 'debian-linux-gnu' }, { ...mysql, lowerCaseTableNames: 1 }])('未证明构建和大小写规则只返回 partial', facts => {
+  it.each([
+    { ...mysql, serverVersion: '8.4.12' }, { ...mysql, compileOs: 'fake-Linux' }, { ...mysql, compileOs: 'debian-linux-gnu' },
+    { ...mysql, serverVersion: '8.4.12', lowerCaseTableNames: 1 }, { ...mysql, compileOs: 'Win64', lowerCaseTableNames: 1 },
+    { ...versions[3], lowerCaseTableNames: 1 },
+  ])('未证明构建和大小写规则只返回 partial', facts => {
     expect(build(empty(facts))).toMatchObject({ kind: 'partial', reason: 'capability' });
   });
   it.each(['headers', 'nativeColumns', 'rc', 'kcu'] as const)('目录 %s 未结束不能以其它目录空集宣布完整', key => {

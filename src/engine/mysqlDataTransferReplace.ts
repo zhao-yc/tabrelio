@@ -11,7 +11,7 @@ async function incomingReplacementKeys(context: StructureTaskContext, target: My
   const { rows } = await structureTaskQuery<{ enabled: unknown }[]>(context, 'SELECT @@SESSION.foreign_key_checks AS enabled');
   if (rows.length !== 1 || rows[0].enabled !== 1 && rows[0].enabled !== '1')
     throw Error('目标外键检查未启用，未确认数据替换');
-  const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true });
+  const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true, allowMysqlMode1: true });
   if (evidence.kind !== 'complete') throw Error('无法完整核对替换目标的入向外键');
   const keyOf = (reference: MysqlDataTransferTableReference) => foreignKeyNamespaceRelationKey(evidence.facts, reference);
   const parents = new Map(replacing.map(table => [keyOf({ database: target.database, table: table.name }), table.name]));
@@ -26,7 +26,7 @@ export async function assertTransferReplacementBoundary(context: StructureTaskCo
   const outside = keys.find(key => !selected.has(keyOf(key.child)));
   if (outside) throw Error(`替换目标表 ${parents.get(keyOf(outside.parent))} 被批次外的表 ${outside.child.database}.${outside.child.table} 引用`);
   // 替换可能短暂关闭本会话外键检查，批内引用必须已用真实拼写纳入排序和复核。
-  if (facts.lowerCaseTableNames === 2 && keys.some(key => !selected.get(keyOf(key.child))!.foreignKeys.some(planned =>
+  if (facts.lowerCaseTableNames !== 0 && keys.some(key => !selected.get(keyOf(key.child))!.foreignKeys.some(planned =>
     planned.name === key.name && planned.parent.database === target.database && planned.parent.table === parents.get(keyOf(key.parent)))))
     throw Error('无法核对替换计划与实际批内外键，未确认数据替换');
 }

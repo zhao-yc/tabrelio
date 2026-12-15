@@ -32,9 +32,14 @@ export function hasVerifiedMacMode2InnoDbCatalog(facts: ForeignKeyNamespaceFacts
     ? facts.serverVersion === '8.4.13' && facts.compileOs === 'macos15'
     : facts.serverVersion === '11.4.14-MariaDB' && facts.compileOs === 'osx10.23');
 }
+/** 这两种 Linux MySQL 构建在模式 1 的原生和逻辑目录均以小写保存库、表名。 */
+function hasVerifiedMysqlMode1InnoDbCatalog(facts: ForeignKeyNamespaceFacts): boolean {
+  return facts.dialect === 'mysql' && facts.compileOs === 'Linux' && facts.lowerCaseTableNames === 1 &&
+    (facts.serverVersion === '8.0.46' || facts.serverVersion === '8.4.11');
+}
 /** 以已证明的 ASCII 大小写规则关联库表别名。 */
 export function foreignKeyNamespaceRelationKey(facts: ForeignKeyNamespaceFacts, { database, table }: { database: string; table: string }): string {
-  if (facts.lowerCaseTableNames !== 2) return JSON.stringify([database, table]);
+  if (facts.lowerCaseTableNames !== 2 && !hasVerifiedMysqlMode1InnoDbCatalog(facts)) return JSON.stringify([database, table]);
   if (!/^[\x20-\x7e]+$/.test(database) || !/^[\x20-\x7e]+$/.test(table))
     throw Error('外键依赖包含尚无法核对大小写关系的库名或表名');
   return JSON.stringify([database.toLowerCase(), table.toLowerCase()]);
@@ -42,6 +47,7 @@ export function foreignKeyNamespaceRelationKey(facts: ForeignKeyNamespaceFacts, 
 /** 按实测版本、构建和大小写模式选择原生目录格式。 */
 function family(facts: ForeignKeyNamespaceFacts): 'mysql8' | 'sys' | 'mariaMac' {
   if (hasVerifiedMacMode2InnoDbCatalog(facts)) return facts.dialect === 'mysql' ? 'mysql8' : 'mariaMac';
+  if (hasVerifiedMysqlMode1InnoDbCatalog(facts)) return 'mysql8';
   try { defaultForeignKeyAction(facts); } catch { throw new EvidenceError('capability', '当前版本尚无外键目录及名称比较规则证明'); }
   const version = /^(\d+\.\d+\.\d+)(?:$|-)/.exec(facts.serverVersion)?.[1];
   const linux = facts.compileOs === 'Linux' || (facts.dialect === 'mariadb' && ['10.11.19', '11.4.13'].includes(version ?? '') && facts.compileOs === 'debian-linux-gnu');
@@ -150,6 +156,10 @@ export function buildForeignKeyNamespaceEvidence(input: ForeignKeyNamespaceInput
       const parent = { database: name(rule, 'UNIQUE_CONSTRAINT_SCHEMA'),
         table: input.facts.dialect === 'mariadb' && own(rule, 'REFERENCED_TABLE_NAME') === null
           ? name(mapped[0], 'REFERENCED_TABLE_NAME') : name(rule, 'REFERENCED_TABLE_NAME') };
+      // 模式 1 的标识名已在服务器规范化，约束名和字段名保留原目录拼写并继续精确交叉核对。
+      if (input.facts.lowerCaseTableNames === 1 &&
+          [child.database, child.table, parent.database, parent.table].some(value => value !== value.toLowerCase()))
+        throw new EvidenceError('inconsistent', '外键目录的库表名与模式 1 的实际拼写不一致');
       if (scalarText(header, 'REF_NAME') !== parent.database + '/' + parent.table)
         throw new EvidenceError('inconsistent', '原生与逻辑外键父表身份不一致');
       const zero = kind === 'mysql8' ? 1 : 0;
@@ -195,8 +205,8 @@ export function planForeignKeyNameComparisons(evidence: ForeignKeyNamespaceEvide
   if (evidence.kind !== 'complete') return { kind: 'unknown', candidates, reason: '全局外键命名空间尚未形成完整证据' };
   const modern = family(evidence.facts) === 'mysql8';
   const valueOf = (name: string) => modern ? name : database + '/' + name;
-  // mode 2 的库名查找忽略大小写。逻辑库名已过 ASCII 校验，约束名继续交由数据库排序规则比较。
-  const compareDatabase = (value: string) => evidence.facts.lowerCaseTableNames === 2 ? value.toLowerCase() : value;
+  // 已核验的模式 1 和 2 按 ASCII 折叠库名，约束名继续交给数据库排序规则比较。
+  const compareDatabase = (value: string) => evidence.facts.lowerCaseTableNames === 0 ? value : value.toLowerCase();
   const targetDatabase = compareDatabase(database);
   const existing = evidence.entries.filter(entry => !modern || compareDatabase(entry.child.database) === targetDatabase)
     .map(entry => ({ value: modern ? entry.name : entry.id, ordinal: -1 }));

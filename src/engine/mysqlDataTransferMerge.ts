@@ -125,7 +125,7 @@ export async function assertTransferMergeBoundary(context: StructureTaskContext,
     [[target.table.name, new Set([...update.map(slot => target.write.columns[slot].name),
       ...target.table.columns.filter(column => column.generated).map(column => column.name)].map(name => name.toLowerCase()))] as const]);
   if (!updated.length) return;
-  const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true });
+  const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true, allowMysqlMode1: true });
   if (evidence.kind !== 'complete') throw Error('无法完整核对合并目标的入向外键');
   const byRelation = new Map(updated.map(([table, columns]) =>
     [foreignKeyNamespaceRelationKey(evidence.facts, { database: endpoint.database, table }), columns] as const));

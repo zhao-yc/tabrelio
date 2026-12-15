@@ -42,7 +42,7 @@ export async function assertSchemaIndexAndColumnDependencies(context: StructureT
   let incoming: { name: string; parentColumns: readonly string[] }[] = [];
   let outgoing: { name: string; childColumns: readonly string[] }[];
   if (replacesIndex || droppedColumns.size || generatedValues.size || collated.size) {
-    const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true });
+    const { evidence } = await readForeignKeyNamespace(context, { allowMacMode2: true, allowMysqlMode1: true });
     if (evidence.kind !== 'complete') throw Error('无法完整核对目标表的入向及出向外键依赖，未发送 ALTER');
     // 原生目录会保留 REFERENCES 中的库表拼写。按已核验的大小写规则匹配目标，才能覆盖跨库别名。
     const targetKey = foreignKeyNamespaceRelationKey(evidence.facts, target.target);

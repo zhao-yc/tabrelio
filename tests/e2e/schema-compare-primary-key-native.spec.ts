@@ -142,13 +142,14 @@ test('新增、更换和移除主键，保护存量记录及键依赖', async ({
     await select('pk_parent');
     await confirm('pk_parent');
     const [nameSettings] = await target.query<RowDataPacket[]>('SELECT @@lower_case_table_names AS nameMode');
-    const aliases = Number(nameSettings[0].nameMode) === 2;
+    const nameMode = Number(nameSettings[0].nameMode), aliases = nameMode === 1 || nameMode === 2;
     const parent = { db: aliases ? database.toUpperCase() : database, table: aliases ? 'PK_PARENT' : 'pk_parent' };
     // 外库子表在预览之后添加约束，目标表本身的 SHOW CREATE 不会显示这条入向引用。
     await target.query('ALTER TABLE ??.pk_child ADD CONSTRAINT fk_pk_parent FOREIGN KEY (pid) REFERENCES ??.?? (id)',
       [childDatabase, parent.db, parent.table]);
     expect((await target.query('SELECT REFERENCED_TABLE_SCHEMA AS db, REFERENCED_TABLE_NAME AS `table` FROM information_schema.KEY_COLUMN_USAGE ' +
-      "WHERE TABLE_SCHEMA=? AND TABLE_NAME='pk_child' AND CONSTRAINT_NAME='fk_pk_parent'", [childDatabase]))[0]).toEqual([parent]);
+      "WHERE TABLE_SCHEMA=? AND TABLE_NAME='pk_child' AND CONSTRAINT_NAME='fk_pk_parent'", [childDatabase]))[0])
+      .toEqual([nameMode === 1 ? { db: database, table: 'pk_parent' } : parent]);
     await apply.click();
     await expect(comparison.getByRole('alert')).toContainText('入向外键「fk_pk_parent」将失去完整父键索引');
     expect(await indexes('pk_parent')).toEqual([{ name: 'id' }]);

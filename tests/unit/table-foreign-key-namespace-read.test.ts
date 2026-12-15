@@ -92,6 +92,20 @@ describe('全局外键目录的有界分页读取', () => {
     expect((await readForeignKeyNamespace(schema.context, { allowMacMode2: true })).evidence).toEqual(buildForeignKeyNamespaceEvidence(value));
     expect(schema.commands).toHaveLength(6);
   });
+  it('模式 1 仅供已采用别名核对的操作读取，替换仍按真实引用动作限制', async () => {
+    const value = catalog(1, { ...mysql, lowerCaseTableNames: 1 });
+    const baseline = host(value), transfer = host(value);
+    expect((await readForeignKeyNamespace(baseline.context)).evidence).toMatchObject({ kind: 'partial', reason: 'capability' });
+    expect(baseline.commands).toHaveLength(1);
+    expect((await readForeignKeyNamespace(transfer.context, { allowMysqlMode1: true })).evidence).toEqual(buildForeignKeyNamespaceEvidence(value));
+    expect(transfer.commands).toHaveLength(6);
+    const options = [{ name: 'PaRent' }], endpoint = { connectionId: 'target', database: 'OtHeR' };
+    const fixture = () => host(value, sql => sql.includes('@@SESSION.foreign_key_checks') ? { rows: [{ enabled: 1 }] } : undefined);
+    await expect(assertTransferReplacementActions(fixture().context, endpoint, options)).resolves.toBeUndefined();
+    value.headers[0].TYPE = 33;
+    value.rc[0].DELETE_RULE = 'CASCADE';
+    await expect(assertTransferReplacementActions(fixture().context, endpoint, options)).rejects.toThrow('存在可能级联删除');
+  });
   it.each(baselines)('$dialect $serverVersion 使用精确分支和固定全局字段', async facts => {
     const value = catalog(1, facts), test = host(value); const result = await readForeignKeyNamespace(test.context);
     expect(result.evidence).toEqual(buildForeignKeyNamespaceEvidence(value)); expect(result.bytes).toBe(expectedBytes(value));
