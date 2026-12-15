@@ -14,8 +14,10 @@ MySQL 8.0.16 以上的 8.0 和 8.4、MariaDB 10.11／11.4 分别适配。MySQL �
 
 引擎交叉核对 TABLE_CONSTRAINTS、CHECK_CONSTRAINTS 和完整 SHOW CREATE。MySQL 的 80016 NOT ENFORCED 后缀单独解析；未知尾部、目录缺漏、名称歧义或无法证明物理身份时保持只读。MariaDB 通用 DROP CONSTRAINT 的名称匹配由实际目录排序规则核对，不依赖 JavaScript 猜测 Unicode 等价。JSON_VALID 列检查不作为可自动丢弃的辅助信息。
 
-表达式按实际 ANSI_QUOTES／NO_BACKSLASH_ESCAPES 做有界词法封装，禁止逃离 CHECK 括号或注入多语句，不使用生成列的简化算术白名单。CASE、函数、字符串、JSON 等语义最终由服务器裁决，预览不保证数据能够通过检查。完整定义、目录、模式、连接修订和物理 TABLE_ID 绑定短期单次能力；提交同时退休父快照和兄弟预览。当前可写物理身份门沿用已证明的 Linux、lower_case_table_names=0、ASCII 命名、非分区 InnoDB，其它组合仍待扩展。
+表达式按实际 ANSI_QUOTES／NO_BACKSLASH_ESCAPES 做有界词法封装，禁止逃离 CHECK 括号或注入多语句，不使用生成列的简化算术白名单。CASE、函数、字符串、JSON 等语义最终由服务器裁决，预览不保证数据能够通过检查。完整定义、目录、模式、连接修订和物理 TABLE_ID 绑定短期单次能力，提交同时退休父快照和兄弟预览。可写范围包括原有 Linux `lower_case_table_names=0` 和已证明的 macOS 原生 MySQL 8.4.13、MariaDB 11.4.14 `lower_case_table_names=2`。两类映射均要求 ASCII 库表名和非分区 InnoDB。macOS 原生目录按小写查物理编号，逻辑定义、分区和约束目录仍按真实名称逐字节核对。
+
+原生两套数据库和 Linux MySQL 8.4.11、MariaDB 11.4.13（`ubu2404`）均实测会在新增生效约束时复制表，拒绝强制 `ALGORITHM=INPLACE`。这些构建提交生效约束时，独立连接先取得目标表写锁，再复核原表编号和完整目录。执行时使用严格 SQL 模式并保留现有自增零值。执行后在同一把锁内读回服务器身份、未修改定义和所有约束，允许服务器复制产生新表编号。只有零警告且核对通过才会确认完整定义。其余路径核对原编号。写锁等待上限为 10 秒，连接严格关闭时释放。[MySQL ALTER TABLE 说明](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html)
 
 ## 验证与后续
 
-WIN11-TEST已通过类型、分轮257／317项相关单元、完整19326项通过／1平台跳过、构建和正式spec默认／list关闭门。Root已回读原退出码、完整输出及冻结源码；夹具缺依赖、一次测试通道中断和观察器缺证分别保留，结果见[验收记录](../../tests/integration/acceptance-table-checks-20261028.md)。静态实现及 RAM 测试不能替代真实数据库 DDL 和原生窗口；本轮隔离资源仍待独立授权。Windows／macOS 安装包、更多引擎／名字映射、新建表 CHECK、完整兼容性及发布仍属后续，不增加完整工作包或发行计数。
+首次实现的 WIN11-TEST 类型检查、单测、构建和测试开关结果，以及当时的实库验收缺口，见[验收记录](../../tests/integration/acceptance-table-checks-20261028.md)。本次扩展的实库专项覆盖混合大小写库表、正式窗口新增、替换和删除、已有坏行拒绝、旧预览拦截、同名异库隔离，以及 MySQL 停用与重新启用。Windows 和安装包的本次增量仍待单独验收。

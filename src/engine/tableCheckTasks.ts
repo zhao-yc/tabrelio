@@ -1,14 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import type { ResultSetHeader } from 'mysql2';
 import { StructurePatchCache, structureCacheLimits, type StructureCacheScope } from './structurePatchCache';
-import { structureTaskQuery, type StructureTaskHost } from './structureDefinition';
+import { structureTaskQuery, type StructureTaskContext, type StructureTaskHost } from './structureDefinition';
 import { readTableChecks, assertTableChecksUnchanged, verifyTableCheckBase, tableCheckHash, type TableCheckRead } from './tableCheckRead';
 import { planTableCheckChange, verifyTableCheckPlan, type TableCheckPlan } from './tableCheckPlan';
+import { sameTableColumnAutoIncrementMode } from './tableColumnAutoIncrementSql';
+import { qualified, stringLiteral } from './sql';
 import { tableCheckGetSchema, tableCheckPreviewSchema, tableCheckApplySchema, tableCheckReleaseSchema, tableCheckConfirmationsMatch, tableCheckMessages as text, type TableCheckGetInput, type TableCheckGetOutput, type TableCheckPreviewInput, type TableCheckPreviewOutput, type TableCheckApplyInput, type TableCheckApplyOutput, type TableCheckReleaseInput, type TableCheckProgress, type TableCheckTarget, type TableCheckView } from '../shared/tableChecks';
 
 interface Snapshot extends TableCheckRead { id: string; target: TableCheckTarget; revision: number; expires: number; }
-interface Preview { snapshot: Snapshot; plan: TableCheckPlan; bytes: number; expires: number; }
+interface Preview { snapshot: Snapshot; plan: TableCheckPlan; lockedRebuild: boolean; bytes: number; expires: number; }
+// 与结构同步共用已验证的 macOS 原生表编号映射，读取、执行前复核和执行后验证须使用同一范围。
+const checkReadOptions = { allowMacMode2: true };
+const lockedRebuildWarning = '新增或启用生效约束可能复制目标表。本次将在独立连接持有表写锁直到核验完成，需要 LOCK TABLES 权限。';
 const initial = (): TableCheckProgress => ({ phase: 'connecting', ddlSubmitted: false, ddlCompleted: false, definitionVerified: false, outcome: 'not-sent' });
+
+/** 复制已有记录时要求严格检验，并保留自增字段中已有的零值。 */
+async function prepareCheckCopyMode(context: StructureTaskContext, original: string): Promise<void> {
+  const mode = [...new Set([...original.split(',').filter(Boolean), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'])].join(',');
+  await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(mode));
+  const { rows } = await structureTaskQuery<{ mode: unknown }[]>(context, 'SELECT @@SESSION.sql_mode AS mode');
+  if (rows.length !== 1 || typeof rows[0].mode !== 'string' || !sameTableColumnAutoIncrementMode(rows[0].mode, mode))
+    throw Error('未能确认复制检查约束所需的严格 SQL 模式，未发送 ALTER');
+}
 /** 可见副本不与Engine私有access/reasons数组共享，renderer不能改写下一次执行的权限事实。 */
 function view(value: TableCheckView): TableCheckView { return { ...value, reasons: [...value.reasons], access: { drop: { ...value.access.drop, reasons: [...value.access.drop.reasons] }, replace: { ...value.access.replace, reasons: [...value.access.replace.reasons] }, enforcement: { ...value.access.enforcement, reasons: [...value.access.enforcement.reasons] } } }; }
 
@@ -34,7 +48,7 @@ export class TableCheckTasks {
     const checked = tableCheckGetSchema.parse(input), current = this.revision(revision), progress = initial(); let snapshot!: Snapshot;
     const output = await this.host.run(checked.connectionId, checked.taskId, async context => {
       progress.phase = 'reading'; context.report(); const target = { connectionId: checked.connectionId, database: checked.database, table: checked.table };
-      const read = await readTableChecks(context, target); this.cache.capacity(read.bytes, 'snapshot');
+      const read = await readTableChecks(context, target, checkReadOptions); this.cache.capacity(read.bytes, 'snapshot');
       snapshot = { ...read, target, id: randomUUID(), revision: current, expires: this.now() + structureCacheLimits.ttlMs };
       return { target: { ...target }, snapshotId: snapshot.id, expiresAt: new Date(snapshot.expires).toISOString(), ddlHash: tableCheckHash(read.source), serverVersion: read.serverVersion, dialect: read.context.dialect, sqlMode: read.originalMode, coverage: read.coverage, checks: [...read.checks.values()].map(item => view(item.view)), columns: read.definition.columns.map(column => column.name), writable: read.writable, allowsNotEnforced: read.allowsNotEnforced, reasons: [...read.reasons], warnings: [...text.warnings, ...read.warnings] };
     }, { label: text.labels.get, purpose: 'tableChecks', progress });
@@ -46,11 +60,12 @@ export class TableCheckTasks {
     if (!snapshot || snapshot.expires <= this.now() || snapshot.revision !== this.revision(revision)) throw Error(text.stale);
     if (!snapshot.writable) throw Error(snapshot.reasons.join('；') || text.readonly);
     const plan = planTableCheckChange(snapshot, checked.change), progress = initial(), token = randomUUID(); let preview!: Preview;
+    const lockedRebuild = snapshot.canVerifyLockedRebuild === true && plan.change.op !== 'drop' && plan.change.enforced;
     const output = await this.host.run(snapshot.target.connectionId, checked.taskId, async context => {
-      progress.phase = 'rechecking'; context.report(); assertTableChecksUnchanged(snapshot, await readTableChecks(context, snapshot.target));
+      progress.phase = 'rechecking'; context.report(); assertTableChecksUnchanged(snapshot, await readTableChecks(context, snapshot.target, checkReadOptions));
       if (this.snapshots.get(snapshot.id) !== snapshot || snapshot.expires <= this.now()) throw Error(text.stale);
-      preview = { snapshot, plan, expires: snapshot.expires, bytes: snapshot.bytes + Buffer.byteLength(plan.sql) + 8192 }; this.cache.capacity(preview.bytes, 'preview');
-      return { target: { ...snapshot.target }, previewToken: token, expiresAt: new Date(preview.expires).toISOString(), ddlHash: tableCheckHash(snapshot.source), sql: plan.sql, change: { ...plan.change }, ...(plan.before ? { before: view(plan.before) } : {}), ...(plan.after ? { after: { ...plan.after } } : {}), warnings: [...new Set([...text.warnings, ...plan.warnings])], requiredAcknowledgements: [...plan.requiredAcknowledgements] };
+      preview = { snapshot, plan, lockedRebuild, expires: snapshot.expires, bytes: snapshot.bytes + Buffer.byteLength(plan.sql) + 8192 }; this.cache.capacity(preview.bytes, 'preview');
+      return { target: { ...snapshot.target }, previewToken: token, expiresAt: new Date(preview.expires).toISOString(), ddlHash: tableCheckHash(snapshot.source), sql: plan.sql, change: { ...plan.change }, ...(plan.before ? { before: view(plan.before) } : {}), ...(plan.after ? { after: { ...plan.after } } : {}), warnings: [...new Set([...text.warnings, ...plan.warnings, ...(lockedRebuild ? [lockedRebuildWarning] : [])])], requiredAcknowledgements: [...plan.requiredAcknowledgements] };
     }, { label: text.labels.preview, purpose: 'tableChecks', progress });
     if (this.snapshots.get(snapshot.id) !== snapshot || snapshot.expires <= this.now()) throw Error(text.stale);
     this.previews.set(token, preview); return output;
@@ -64,7 +79,18 @@ export class TableCheckTasks {
     if (!tableCheckConfirmationsMatch(checked, snapshot.target) || checked.acknowledgements.length !== preview.plan.requiredAcknowledgements.length || preview.plan.requiredAcknowledgements.some(item => !checked.acknowledgements.includes(item))) throw Error(text.confirmation);
     const progress = initial();
     const output = await this.host.run(snapshot.target.connectionId, checked.taskId, async context => {
-      progress.phase = 'rechecking'; context.report(); assertTableChecksUnchanged(snapshot, await readTableChecks(context, snapshot.target));
+      progress.phase = 'rechecking'; context.report();
+      if (preview.lockedRebuild) {
+        await structureTaskQuery(context, 'SET SESSION lock_wait_timeout = 10');
+        // 写锁覆盖最终复核、DDL 和结果读取。短连接严格关闭后释放锁，失败或取消也不提前放开。
+        await structureTaskQuery(context, 'LOCK TABLES ' + qualified(snapshot.target.database, snapshot.target.table) + ' WRITE');
+      }
+      const current = await readTableChecks(context, snapshot.target, checkReadOptions);
+      assertTableChecksUnchanged(snapshot, current);
+      if (preview.lockedRebuild) {
+        if (!current.canVerifyLockedRebuild) throw Error(text.stale);
+        await prepareCheckCopyMode(context, current.normalizedMode);
+      }
       if (preview.expires <= this.now()) throw Error(text.stale); context.checkCancelled(); progress.phase = 'executing'; context.report();
       try {
         const result = (await structureTaskQuery<ResultSetHeader>(context, preview.plan.sql, () => { progress.ddlSubmitted = true; progress.outcome = 'unknown'; context.report(); })).rows;
@@ -82,8 +108,9 @@ export class TableCheckTasks {
           } catch { answer.warnings.push('警告读取未完成，请核对实际约束，不要重复执行。'); }
         }
         try {
-          const after = await readTableChecks(context, snapshot.target); answer.after = { ddlHash: tableCheckHash(after.source), checks: [...after.checks.values()].map(item => view(item.view)) };
-          answer.definitionVerified = progress.definitionVerified = warningKnown && result.warningStatus === 0 && verifyTableCheckBase(snapshot, after) && verifyTableCheckPlan(preview.plan, snapshot, { ...after, target: snapshot.target });
+          if (preview.lockedRebuild) await structureTaskQuery(context, 'SET SESSION sql_mode = ' + stringLiteral(current.normalizedMode));
+          const after = await readTableChecks(context, snapshot.target, checkReadOptions); answer.after = { ddlHash: tableCheckHash(after.source), checks: [...after.checks.values()].map(item => view(item.view)) };
+          answer.definitionVerified = progress.definitionVerified = warningKnown && result.warningStatus === 0 && verifyTableCheckBase(snapshot, after, preview.lockedRebuild) && verifyTableCheckPlan(preview.plan, snapshot, { ...after, target: snapshot.target });
           if (!answer.definitionVerified) answer.verificationError = text.verify;
         } catch { answer.verificationError = text.verify; }
         context.report(); return answer;

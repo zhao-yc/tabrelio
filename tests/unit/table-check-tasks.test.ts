@@ -6,9 +6,23 @@ import { readTableCheckDefinition } from '../../src/engine/tableCheckDefinition'
 import { TableCheckTasks } from '../../src/engine/tableCheckTasks';
 import { tableCheckMessages as text, type TableCheckApplyInput, type TableCheckPreviewOutput } from '../../src/shared/tableChecks';
 
-const port = vi.hoisted(() => ({ queue: [] as unknown[], ddl: [] as string[], failure: undefined as Error | undefined, warning: 0, afterRead: undefined as (() => void) | undefined }));
+const port = vi.hoisted(() => ({ queue: [] as unknown[], ddl: [] as string[], commands: [] as string[], failure: undefined as Error | undefined, warning: 0, afterRead: undefined as (() => void) | undefined }));
 vi.mock('../../src/engine/tableCheckRead', async original => ({ ...await original<typeof import('../../src/engine/tableCheckRead')>(), readTableChecks: vi.fn(async () => { if (!port.queue.length) throw Error('缺少独立fresh读取夹具'); const value = await port.queue.shift(); port.afterRead?.(); if (value instanceof Error) throw value; return value; }) }));
-vi.mock('../../src/engine/structureDefinition', async original => ({ ...await original<typeof import('../../src/engine/structureDefinition')>(), structureTaskQuery: vi.fn(async (_context, sql: string, submitted?: () => void) => { if (sql.startsWith('ALTER TABLE')) { submitted?.(); port.ddl.push(sql); if (port.failure) throw port.failure; return { rows: { affectedRows: 0, warningStatus: port.warning } }; } if (sql === 'SHOW WARNINGS LIMIT 20') return { rows: [{ Code: 999, Message: '合成服务器警告' }] }; throw Error('意外结构SQL'); }) }));
+vi.mock('../../src/engine/structureDefinition', async original => ({
+  ...await original<typeof import('../../src/engine/structureDefinition')>(),
+  structureTaskQuery: vi.fn(async (_context, sql: string, submitted?: () => void) => {
+    port.commands.push(sql);
+    if (sql.startsWith('ALTER TABLE')) {
+      submitted?.(); port.ddl.push(sql);
+      if (port.failure) throw port.failure;
+      return { rows: { affectedRows: 0, warningStatus: port.warning } };
+    }
+    if (sql === 'SHOW WARNINGS LIMIT 20') return { rows: [{ Code: 999, Message: '合成服务器警告' }] };
+    if (sql === 'SELECT @@SESSION.sql_mode AS mode') return { rows: [{ mode: 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES' }] };
+    if (sql.startsWith('SET SESSION ') || sql === 'LOCK TABLES `fixture`.`subject` WRITE') return { rows: {} };
+    throw Error('意外结构SQL');
+  }),
+}));
 const target = { connectionId: 'c', database: 'fixture', table: 'subject' };
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; }
 /** 用独立SHOW构造前后快照；真实定义/变更planner/后核验和缓存任务均不替换。 */
@@ -20,7 +34,7 @@ function read(hasCheck = true, expression = '(`id` > 0)', enforced = true): Tabl
   return { source, context, originalMode: '', normalizedMode: '', identity: 'server', serverVersion: '8.4.1', nullability: [['id', false]], encodings: [{ name: 'id', charset: null, collation: null }], tableEncoding: { charset: 'utf8mb4', collation: 'utf8mb4_bin' }, definition, checkDefinition, checks, constraintNames: hasCheck ? ['positive'] : [], coverage: 'complete', writable: true, allowsNotEnforced: true, reasons: [], warnings: [], tableId: '101', catalogFingerprint: hasCheck ? 'before' : 'after', engine: 'InnoDB', rowFormat: 'Dynamic', autoIncrement: null, bytes: 4096 };
 }
 function harness() {
-  port.queue = []; port.ddl = []; port.failure = undefined; port.warning = 0; port.afterRead = undefined;
+  port.queue = []; port.ddl = []; port.commands = []; port.failure = undefined; port.warning = 0; port.afterRead = undefined;
   const state = { now: 100000, close: undefined as ReturnType<typeof deferred<void>> | undefined, closedError: undefined as Error | undefined, actionDone: deferred<void>(), actionResult: undefined as unknown, cancelled: false, calls: [] as { connectionId: string; taskId: string; options: StructureTaskOptions }[], events: [] as Record<string, unknown>[] };
   const host: StructureTaskHost = { async run<T>(connectionId: string, taskId: string, action: (context: StructureTaskContext) => Promise<T>, options: StructureTaskOptions): Promise<T> {
     state.calls.push({ connectionId, taskId, options });
@@ -46,6 +60,24 @@ describe('CHECK任务真实缓存和一次性提交生命周期（无数据库�
     expect(settled).toBe(false); expect(f.state.actionResult).not.toHaveProperty('resourcesReleased'); expect(port.ddl).toEqual([preview.sql]);
     f.state.close.resolve(); const result = await operation; expect(result).toMatchObject({ target, ddlSubmitted: true, ddlCompleted: true, definitionVerified: true, resourcesReleased: true }); expect(port.queue).toEqual([]); expect(f.state.calls.at(-1)?.options.executionTarget).toEqual(target);
     await expect(f.tasks.apply(f.input(preview), 1)).rejects.toThrow(text.stale); expect(port.ddl).toHaveLength(1);
+  });
+
+  it('已验证的复制路径在写锁内复核、提交和读回，原表编号改变仍完整核验', async () => {
+    const f = harness(), before = { ...read(false), canVerifyLockedRebuild: true };
+    port.queue.push(before, before);
+    const original = await f.tasks.get({ ...target, taskId: 'get' }, 1);
+    const preview = await f.tasks.preview({ snapshotId: original.snapshotId, taskId: 'preview',
+      change: { op: 'add', name: 'positive', expression: '`id` > 0', enforced: true } }, 1);
+    expect(port.commands).toEqual([]);
+    expect(preview.warnings.join('\n')).toContain('LOCK TABLES');
+    port.queue.push(before, { ...read(), tableId: '202', canVerifyLockedRebuild: true });
+    const reads: string[][] = [];
+    port.afterRead = () => reads.push([...port.commands]);
+    expect(await f.tasks.apply(f.input(preview), 1)).toMatchObject({ definitionVerified: true, resourcesReleased: true });
+    const locks = ['SET SESSION lock_wait_timeout = 10', 'LOCK TABLES `fixture`.`subject` WRITE'];
+    expect(reads).toEqual([locks, [...locks, "SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'",
+      'SELECT @@SESSION.sql_mode AS mode', preview.sql, "SET SESSION sql_mode = ''"]]);
+    expect(port.ddl).toEqual([preview.sql]);
   });
 
   it('坏二段确认消费父和所有兄弟预览，必须fresh get才能再次修改', async () => {

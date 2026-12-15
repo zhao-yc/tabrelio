@@ -11,6 +11,7 @@ export interface TableCheckRead extends StructureDefinitionRead {
   checks: Map<string, { view: TableCheckView; parsed: ParsedTableCheck }>; constraintNames: string[];
   coverage: 'complete' | 'unknown'; writable: boolean; allowsNotEnforced: boolean;
   reasons: string[]; warnings: string[]; tableId?: string; catalogFingerprint: string;
+  canVerifyLockedRebuild?: boolean;
   engine: string; rowFormat: string; autoIncrement: string | null; bytes: number;
 }
 type Row = Record<string, string | number | null>;
@@ -75,7 +76,7 @@ async function prepare(context: StructureTaskContext, read: ReturnType<typeof re
 }
 
 /** 原生表编号沿既有可证明名称映射；没有编号只展示，哈希不冒充物理表身份。 */
-async function physical(read: ReturnType<typeof reader>, context: StructureTaskContext, target: TableCheckTarget, engine: string, allowMacMode2: boolean): Promise<string> {
+async function physical(read: ReturnType<typeof reader>, context: StructureTaskContext, target: TableCheckTarget, engine: string, allowMacMode2: boolean): Promise<{ tableId: string; canVerifyLockedRebuild: boolean }> {
   if (engine !== 'InnoDB' || !/^[A-Za-z0-9_]+$/.test(target.database) || !/^[A-Za-z0-9_]+$/.test(target.table)) throw Error('当前物理表名称映射或引擎尚未证明，仅可查看检查约束');
   const mapping = await read('SELECT @@version_compile_os AS os, @@lower_case_table_names AS lowerNames', ['os', 'lowerNames'], 1);
   if (mapping.length !== 1 || typeof mapping[0].os !== 'string') throw Error('无法证明服务器名称到物理表的精确映射');
@@ -91,7 +92,10 @@ async function physical(read: ReturnType<typeof reader>, context: StructureTaskC
   const catalog = context.managed.status.dialect === 'mysql' && /^8\./.test(context.managed.status.version) ? 'INNODB_TABLES' : 'INNODB_SYS_TABLES';
   const rows = await read(`SELECT CAST(TABLE_ID AS CHAR) AS id, NAME AS name FROM information_schema.${catalog} WHERE CAST(NAME AS BINARY)=CAST(${literal(nativeName)} AS BINARY) LIMIT 2`, ['id', 'name'], 2);
   if (rows.length !== 1 || typeof rows[0].id !== 'string' || !/^[1-9]\d{0,19}$/.test(rows[0].id) || rows[0].name !== nativeName) throw Error('无法唯一证明检查约束目标的InnoDB物理表身份');
-  return rows[0].id;
+  // 这些构建的 COPY ALTER 完成后仍持有执行会话的表写锁，其他构建继续要求原编号不变。
+  const verifiedLinux = (dialect === 'mysql' && version === '8.4.11' && os === 'Linux') ||
+    (dialect === 'mariadb' && version === '11.4.13-MariaDB-ubu2404' && os === 'debian-linux-gnu');
+  return { tableId: rows[0].id, canVerifyLockedRebuild: mac || (linux && verifiedLinux) };
 }
 
 /** 真实TC与CC同时按准确库表筛选，Maria不假定ENFORCED/LEVEL列存在。 */
@@ -106,8 +110,9 @@ export async function readTableChecks(context: StructureTaskContext, target: Tab
   const properties = await read(`SELECT TABLE_TYPE AS kind, ENGINE AS engine, ROW_FORMAT AS rowFormat, CAST(AUTO_INCREMENT AS CHAR) AS autoIncrement FROM information_schema.TABLES WHERE ${where(target)} LIMIT 2`, ['kind', 'engine', 'rowFormat', 'autoIncrement'], 2);
   const property = properties[0];
   if (properties.length !== 1 || property.kind !== 'BASE TABLE' || typeof property.engine !== 'string' || typeof property.rowFormat !== 'string' || !(property.autoIncrement === null || typeof property.autoIncrement === 'string' && /^\d+$/.test(property.autoIncrement))) throw Error(text.incomplete);
-  let tableId: string | undefined;
-  try { tableId = await physical(read, context, target, property.engine, allowMacMode2); } catch (reason) { context.checkCancelled(); reasons.push(reason instanceof Error ? reason.message : text.readonly); }
+  let physicalTable: Awaited<ReturnType<typeof physical>> | undefined;
+  try { physicalTable = await physical(read, context, target, property.engine, allowMacMode2); } catch (reason) { context.checkCancelled(); reasons.push(reason instanceof Error ? reason.message : text.readonly); }
+  const tableId = physicalTable?.tableId;
   let constraints: Row[] = [], clauses: Row[] = [], namespace: Row[] = [], complete = capable && checkDefinition.coverage === 'complete';
   if (checkDefinition.checks.length > limits.checks) throw Error(text.incomplete);
   if (capable) try {
@@ -152,7 +157,7 @@ export async function readTableChecks(context: StructureTaskContext, target: Tab
   const writable = capable && complete && !reasons.length && !!tableId;
   if (!writable) for (const { view } of checks.values()) for (const item of Object.values(view.access)) { item.allowed = false; item.reasons = [...new Set([...item.reasons, ...reasons])]; }
   const catalogFingerprint = hash(JSON.stringify([constraints, clauses, namespace, properties, tableId]));
-  return { ...base, definition, checkDefinition, checks, constraintNames: constraints.map(row => row.name as string), coverage: complete ? 'complete' : 'unknown', writable, allowsNotEnforced: dialect === 'mysql' && capable, reasons: [...new Set(reasons)], warnings, tableId, catalogFingerprint, engine: property.engine, rowFormat: property.rowFormat, autoIncrement: property.autoIncrement as string | null, bytes: Buffer.byteLength(base.source) * 3 + Buffer.byteLength(JSON.stringify([constraints, clauses, namespace])) + 32768 };
+  return { ...base, definition, checkDefinition, checks, constraintNames: constraints.map(row => row.name as string), coverage: complete ? 'complete' : 'unknown', writable, allowsNotEnforced: dialect === 'mysql' && capable, reasons: [...new Set(reasons)], warnings, ...physicalTable, catalogFingerprint, engine: property.engine, rowFormat: property.rowFormat, autoIncrement: property.autoIncrement as string | null, bytes: Buffer.byteLength(base.source) * 3 + Buffer.byteLength(JSON.stringify([constraints, clauses, namespace])) + 32768 };
 }
 
 /** 预览/执行前完整源、目录、模式和原生身份必须仍与原快照一致。 */
@@ -161,7 +166,9 @@ export function assertTableChecksUnchanged(before: TableCheckRead, after: TableC
   if (!before.writable || !after.writable || !before.tableId || before.tableId !== after.tableId || before.catalogFingerprint !== after.catalogFingerprint || before.coverage !== 'complete' || after.coverage !== 'complete') throw Error(text.stale);
 }
 /** ALTER后只豁免真实CHECK范围；OK包和物理编号变化均不冒充完整后核验。 */
-export function verifyTableCheckBase(before: TableCheckRead, after: TableCheckRead): boolean {
-  return after.writable && before.identity === after.identity && before.tableId === after.tableId && before.normalizedMode === after.originalMode && before.normalizedMode === after.normalizedMode && before.checkDefinition.preserved === after.checkDefinition.preserved && JSON.stringify([before.nullability, before.encodings, before.tableEncoding, before.engine, before.rowFormat, before.autoIncrement]) === JSON.stringify([after.nullability, after.encodings, after.tableEncoding, after.engine, after.rowFormat, after.autoIncrement]);
+export function verifyTableCheckBase(before: TableCheckRead, after: TableCheckRead, lockedRebuild = false): boolean {
+  const sameTable = before.tableId && after.tableId && (before.tableId === after.tableId ||
+    (lockedRebuild && before.canVerifyLockedRebuild && after.canVerifyLockedRebuild));
+  return !!sameTable && after.writable && before.identity === after.identity && before.normalizedMode === after.originalMode && before.normalizedMode === after.normalizedMode && before.checkDefinition.preserved === after.checkDefinition.preserved && JSON.stringify([before.nullability, before.encodings, before.tableEncoding, before.engine, before.rowFormat, before.autoIncrement]) === JSON.stringify([after.nullability, after.encodings, after.tableEncoding, after.engine, after.rowFormat, after.autoIncrement]);
 }
 export const tableCheckHash = hash;
